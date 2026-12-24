@@ -1385,31 +1385,6 @@ async fn explain(
     }
 }
 
-async fn suricata_coverage(
-    State(s): State<SharedState>,
-    ApiPath(id): ApiPath<String>,
-    ApiQuery(q): ApiQuery<crate::lists::suricata_coverage::SuricataCoverageQuery>,
-) -> ApiResult<Json<crate::lists::suricata_coverage::SuricataCoveragePage>> {
-    use crate::lists::suricata_coverage::CoverageQueryResult;
-    let id_q = id.clone();
-    let res =
-        s.db.read(move |c| crate::lists::suricata_coverage::query_coverage(c, &id_q, &q))
-            .await?;
-    match res {
-        CoverageQueryResult::Found(page) => Ok(Json(*page)),
-        CoverageQueryResult::NotFound => Err(ApiError::not_found(format!(
-            "no published generated Suricata archive for bundle {id}"
-        ))),
-        CoverageQueryResult::RevisionReplaced { current } => Err(ApiError::new(
-            StatusCode::GONE,
-            "version_not_retained",
-            format!("Suricata coverage revision for bundle {id} was replaced"),
-        )
-        .with_details(serde_json::json!({"bundle": id, "current_revision": current}))),
-        CoverageQueryResult::BadQuery(msg) => Err(ApiError::bad_request(msg)),
-    }
-}
-
 /// The bundle routes beside the generic CRUD, with their operations (`web::openapi`).
 pub fn routes() -> Routes {
     Routes::new()
@@ -1488,18 +1463,6 @@ pub fn routes() -> Routes {
                 .ok::<BuildQueued>()
                 .status("202"),
             build_now,
-        )
-        .route(
-            Op::get(
-                "/bundles/{id}/suricata-coverage",
-                "listBundleSuricataCoverage",
-                "Omitted and narrowed rules from the bundle's published generated Suricata archive, filtered and paginated server-side",
-                "bundles",
-            )
-            .query::<crate::lists::suricata_coverage::SuricataCoverageQuery>()
-            .ok::<crate::lists::suricata_coverage::SuricataCoveragePage>()
-            .err("410", "The requested archive revision was replaced (version_not_retained)"),
-            suricata_coverage,
         )
         .route(
             Op::get(

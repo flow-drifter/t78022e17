@@ -289,14 +289,8 @@ try {
     assert.deepEqual(await panel.locator(".settings-group:visible").evaluateAll((els) =>
       els.filter((e) => e.scrollWidth > e.clientWidth + 1).map((e) => e.querySelector("summary").innerText)), []);
   }
-  // All Allow bundles can generate datasets, independently of original signatures.
+  // An Allow bundle publishes the original signatures of a Suricata feed it takes.
   await p.setViewportSize({ width: 1280, height: 850 });
-  await show("bundles/allow-common");
-  await followLink("Suricata downloads");
-  const download = p.locator(".subscription code");
-  const archive = "https://picket.home.arpa:8444/lists/allow-common.suricata.tar.gz";
-  const original = "https://picket.home.arpa:8444/lists/allow-common.rules";
-  assert.equal(await download.innerText(), archive);
   await show("bundles/allow-common");
   await panel.getByRole("tab", { name: "Settings" }).click();
   await panel.locator('.multi-choice[data-label="Source feeds"] .multi-trigger').click({ position: { x: 8, y: 8 } });
@@ -306,26 +300,8 @@ try {
   await save();
   await panel.getByRole("tab", { name: "Overview" }).click();
   await followLink("Suricata downloads");
-  assert.deepEqual(await download.allInnerTexts(), [archive, original]);
-  const generate = p.getByRole("switch", { name: "Generate rules from domains and IPs" });
-  await generate.click();
-  assert.equal(await download.innerText(), original);
-  await p.getByLabel("Bundle", { exact: true }).click();
-  await p.getByRole("option", { name: "Common blocks · Block" }).click();
-  assert.ok(await generate.isChecked());
-  await p.getByLabel("Bundle", { exact: true }).click();
-  await p.getByRole("option", { name: "Common allows · Allow" }).click();
-  assert.equal(await generate.isChecked(), false);
-  await generate.click();
-  const pending = p.getByText("Building the first archive…", { exact: true });
-  await pending.waitFor();
-  assert.equal(await download.innerText(), original);
-  await generate.click();
-  assert.equal(await pending.count(), 0);
-  await generate.click();
-  await pending.waitFor();
-  await pending.waitFor({ state: "hidden", timeout: 9000 });
-  assert.deepEqual(await download.allInnerTexts(), [archive, original]);
+  const original = "https://picket.home.arpa:8444/lists/allow-common.rules";
+  assert.equal(await p.locator(".subscription code").innerText(), original);
   assert.deepEqual(errors, []);
   console.log(engine.name(), "network policy, upstreams, feeds and lookup settings passed");
 } finally {

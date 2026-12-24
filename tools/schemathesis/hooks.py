@@ -106,8 +106,6 @@ def existing_id(kind: str, path: str, method: str) -> str | int | None:
         return EDGE
     if path == "/lookup-providers/{id}/test" and chance(0.7):
         return "lookupdns"
-    if path == "/bundles/{id}/suricata-coverage":
-        return "bundle0"
     return sample(kind)
 
 

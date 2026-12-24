@@ -31,10 +31,6 @@ Links in the tables refer to the previous demo at revision `ed73878d`. This pass
 
 [Queries](http://localhost:5173/queries) now keeps the search, filters, exact range, zoom and selection in the address bar. [Traffic alerts](http://localhost:5173/alerts/108) with stored evidence have a separate tab with a copy count, paging, JSON download and a current list check. Export evidence includes each available original DNS response as Base64 in the JSON file.
 
-### Generated Suricata archives
-
-Connect the per-bundle switch and archive URL to [#940](https://github.com/flow-drifter/t78022e17/issues/940) on main. Verify the API setting, build readiness, reported omissions and download URL for Block and Allow bundles with no Suricata source. Keep the original signatures URL independent. The offline demo simulates these URLs without generating files.
-
 ### Original Suricata signatures
 
 The demo offers Replace, Aggregate and Ignore for downloaded Suricata signatures, separately from extracted DNS and IP rules. Manual lists retain their originals. Core currently supports modes for DNS, IP and browser entries. Add a signature mode and apply the selected expiry when generating bundle downloads. Test mixed Block bundles and IDS-only bundles, including cases where all signature sources are ignored.
@@ -100,7 +96,6 @@ These rows include completed examples and the production checks that remain.
 
 - Keep Networks → Settings scoped to one network on one gateway. Affected devices previews that assignment only. Bulk edits and multi-gateway previews are out of scope. Use the gateway’s preview token in place of `read_id` and refresh a stale preview before saving.
 
-- Use the published Suricata archive’s actual omission and narrowing counts. Hide the notice for full coverage. The example belongs to the first Common blocks archive only.
 - Show a failed redirect cleanup on the affected gateway even after the network disappears. Keep the last confirmed client assignment until the gateway acknowledges a change. Obtain pending and refused grant states from the gateway.
 - Use provider pause and retry times per sender. Keep cached responses and failed requests separate. Only count recorded cache decisions in the hit rate.
 - For independent checks, validate provider identity, IP, registrable TLS domain and proxy reachability in Core on every affected configuration change. Honour the selected DNS group without a system fallback.

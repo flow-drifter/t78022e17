@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import { QueryClient } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,7 +6,6 @@ import { qk } from "@/api/queries/keys";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
-import { COVERAGE_REASON_LABELS } from "./ids";
 import { chooseComboboxOption as choose } from "./provider-test-helpers";
 
 function renderLive(routePath: string) {
@@ -45,166 +42,7 @@ const EMPTY_TOTALS = {
 
 afterEach(() => {
   cleanup();
-  vi.useRealTimers();
   vi.restoreAllMocks();
-});
-
-describe("Suricata coverage recovery and Core reason label parity (#1274)", () => {
-  it("keeps COVERAGE_REASON_LABELS aligned with Core's REASON_LABELS in suricata_coverage.rs", () => {
-    const coreSource = readFileSync(
-      path.resolve(import.meta.dirname, "../../../apps/picket-core/src/lists/suricata_coverage.rs"),
-      "utf8",
-    );
-    const blockMatch = /const REASON_LABELS:[^=]*=\s*&?\[([\s\S]*?)\];/.exec(coreSource);
-    expect(blockMatch).not.toBeNull();
-    const coreEntries: [string, string][] = [
-      ...(blockMatch?.[1] ?? "").matchAll(/\("([^"]+)",\s*"([^"]+)"\)/g),
-    ].map((m) => [m[1]!, m[2]!]);
-    expect(coreEntries).toHaveLength(10);
-    const uiEntries: [string, string][] = Object.entries(COVERAGE_REASON_LABELS).map(([k, v]) => [
-      k,
-      v.label.toLowerCase(),
-    ]);
-    expect(new Map(uiEntries)).toEqual(new Map(coreEntries));
-  });
-
-  it("fetches fresh revision on Load latest within staleTime, preserves filters, pins new revision, and retries ordinary errors", async () => {
-    let revision = "rev-1";
-    let failNext = false;
-    const queries: { revision: string | null; cursor: string | null; kind: string | null; q: string | null }[] = [];
-
-    mockApi([
-      { method: "GET", path: "/identity", pure: true, body: BASE_IDENTITY },
-      {
-        method: "GET",
-        path: "/bundles",
-        body: { items: [{ id: "block-main", name: "Block main", purpose: "block", suricata_rules: true, feeds: [] }], next_cursor: null },
-      },
-      {
-        method: "GET",
-        path: "/feeds",
-        body: { items: [{ id: "f1", name: "Feed One", format: "adblock" }], next_cursor: null },
-      },
-      {
-        method: "GET",
-        path: "/bundles/block-main/status",
-        body: () => ({
-          bundle: "block-main",
-          head: "abcd1234abcd1234",
-          status: "ok",
-          building: false,
-          behind_feeds: [],
-          open_alerts: 0,
-          previous: "version",
-          feed_runs: {},
-          shards: [],
-          ip_shards: [],
-          edges: {},
-          safety_checks: [],
-          suricata_rules_file: "/lists/block-main-suricata.tar.gz",
-          suricata_rules_state: { status: "ready", revision, written_at: "2026-12-19T04:00:00Z" },
-          compiled_totals: { ...EMPTY_TOTALS, dns_keys: 10 },
-        }),
-      },
-      {
-        method: "GET",
-        path: "/bundles/block-main/suricata-coverage",
-        body: (c: Call) => {
-          const reqRev = c.query.get("revision");
-          const cursor = c.query.get("cursor");
-          const kind = c.query.get("kind");
-          const q = c.query.get("q");
-          const isPanelQuery = c.query.get("limit") !== "1";
-          if (isPanelQuery) {
-            queries.push({ revision: reqRev, cursor, kind, q });
-          }
-          if (failNext && isPanelQuery) {
-            failNext = false;
-            return reply(500, { error: { code: "internal", message: "coverage store busy" } });
-          }
-          if (reqRev && reqRev !== revision) {
-            return reply(410, { error: { code: "coverage_replaced", message: "revision replaced" } });
-          }
-          const isPage2 = cursor === "p2";
-          const rowRule =
-            revision === "rev-1"
-              ? isPage2
-                ? "rev1-page2.example"
-                : "rev1-page1.example"
-              : isPage2
-                ? "rev2-page2.example"
-                : "rev2-page1.example";
-          return {
-            bundle_id: "block-main",
-            purpose: "block",
-            revision,
-            head_id: "abcd1234abcd1234",
-            written_at: "2026-12-19T04:00:00Z",
-            next_cursor: isPage2 ? null : "p2",
-            totals: {
-              total: 4,
-              omitted: 2,
-              narrowed: 2,
-              stored_details: 4,
-              detail_limit: 50000,
-              truncated: false,
-              filtered_total: 2,
-              by_reason: { descendant_exception: 2, wildcard_pattern: 2 },
-            },
-            items: [
-              {
-                id: isPage2 ? 2 : 1,
-                kind: kind || "narrowed",
-                reason: q?.toLowerCase().includes("wildcard") ? "wildcard_pattern" : "descendant_exception",
-                rule: rowRule,
-                feed_id: "f1",
-                feed_name: "Feed One",
-              },
-            ],
-          };
-        },
-      },
-    ]);
-
-    renderLive("/ids/block-main/coverage");
-    expect(await screen.findByText("rev1-page1.example")).toBeInTheDocument();
-
-    // Filter to Reduced + search "Exact only"
-    fireEvent.click(screen.getByRole("button", { name: /^Reduced/ }));
-    fireEvent.change(screen.getByLabelText("Search coverage"), { target: { value: "Exact only" } });
-    await waitFor(() => {
-      expect(queries.some((x) => x.kind === "narrowed" && x.q === "Exact only")).toBe(true);
-    });
-
-    // Archive rebuilds to rev-2 without a WebSocket event while user pages to Next
-    const nextBtn = await screen.findByRole("button", { name: "Next page" });
-    await waitFor(() => expect(nextBtn).not.toBeDisabled());
-    revision = "rev-2";
-    fireEvent.click(nextBtn);
-    expect(await screen.findByText("Archive rebuilt")).toBeInTheDocument();
-
-    // Load latest must fetch rev-2 page 1 (NOT cached rev-1 page 1) and preserve kind + search filters!
-    fireEvent.click(screen.getByRole("button", { name: "Load latest" }));
-    expect(await screen.findByText("rev2-page1.example")).toBeInTheDocument();
-    expect(screen.queryByText("rev1-page1.example")).not.toBeInTheDocument();
-    const latestReq = queries.at(-1);
-    expect(latestReq).toEqual({ revision: null, cursor: null, kind: "narrowed", q: "Exact only" });
-
-    // Next now pins rev-2 and loads rev-2 page 2, then Previous returns to page 1
-    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-    expect(await screen.findByText("rev2-page2.example")).toBeInTheDocument();
-    expect(queries.at(-1)?.revision).toBe("rev-2");
-
-    fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
-    expect(await screen.findByText("rev2-page1.example")).toBeInTheDocument();
-
-    // Ordinary failure offers Retry and recovers
-    failNext = true;
-    fireEvent.change(screen.getByLabelText("Search coverage"), { target: { value: "Wildcard pattern" } });
-    expect(await screen.findByText("Coverage details unavailable")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByText("Wildcard pattern")).toBeInTheDocument();
-  });
 });
 
 describe("Browser integration error/size states and browser_list invalidation (#1275, #1336 #7)", () => {
@@ -371,12 +209,10 @@ describe("Browser integration error/size states and browser_list invalidation (#
   });
 });
 
-describe("Suricata archive publication tracking, rebuild preservation, and coverage error states (#1276, #1336 #7)", () => {
-  it("distinguishes failed bundle reads from empty creation prompt, shows rebuild vs first-build states, and guards BundleCoverageTab", async () => {
+describe("IDS integration error states (#1276, #1336 #7)", () => {
+  it("tells a failed bundles read from having none, lists only bundles with a rules file, and explains a missing downloads address", async () => {
     let failBundles = true;
-    let suricataStatus: "building" | "ready" | "failed" = "building";
-    let hasWritten = true;
-    let failDetail = false;
+    let failStatuses = false;
 
     mockApi([
       { method: "GET", path: "/identity", pure: true, body: { ...BASE_IDENTITY, services: {} } },
@@ -388,213 +224,58 @@ describe("Suricata archive publication tracking, rebuild preservation, and cover
             ? reply(500, { error: { code: "internal", message: "bundles store unavailable" } })
             : {
                 items: [
-                  {
-                    id: "block-ids",
-                    name: "Block IDS",
-                    purpose: "block",
-                    suricata_rules: true,
-                    feeds: [],
-                  },
+                  { id: "block-plain", name: "Block plain", purpose: "block", feeds: [] },
+                  { id: "block-ids", name: "Block IDS", purpose: "block", feeds: [] },
                 ],
                 next_cursor: null,
               },
       },
-      { method: "GET", path: "/bundle-status", body: [] },
-      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundle-status",
+        body: () =>
+          failStatuses
+            ? reply(500, { error: { code: "internal", message: "statuses unavailable" } })
+            : [
+                { bundle: "block-plain", rules_file: null },
+                { bundle: "block-ids", rules_file: "/lists/block-ids.rules" },
+              ],
+      },
       {
         method: "GET",
         path: "/bundles/block-ids/status",
-        body: () =>
-          failDetail
-            ? reply(503, { error: { code: "unavailable", message: "detail read failed" } })
-            : {
-                bundle: "block-ids",
-                head: "1111222233334444",
-                status: "ok",
-                building: false,
-                behind_feeds: [],
-                open_alerts: 0,
-                previous: "version",
-                feed_runs: {},
-                shards: [],
-                ip_shards: [],
-                edges: {},
-                safety_checks: [],
-                suricata_rules_file: hasWritten ? "/lists/block-ids-suricata.tar.gz" : null,
-                rules_file: "/lists/block-ids.rules",
-                suricata_rules_state: {
-                  status: suricataStatus,
-                  revision: "rev-1",
-                  written_at: hasWritten ? "2026-12-19T04:00:00Z" : null,
-                  error: suricataStatus === "failed" ? "dataset limit exceeded" : null,
-                },
-                compiled_totals: { ...EMPTY_TOTALS, dns_keys: 5, suricata_signatures: 3 },
-              },
-      },
-      {
-        method: "GET",
-        path: "/bundles/block-ids/suricata-coverage",
         body: {
-          bundle_id: "block-ids",
-          purpose: "block",
-          revision: "rev-1",
-          head_id: "1111222233334444",
-          written_at: "2026-12-19T04:00:00Z",
-          next_cursor: null,
-          totals: {
-            total: 0,
-            omitted: 0,
-            narrowed: 0,
-            stored_details: 0,
-            detail_limit: 50000,
-            truncated: false,
-            filtered_total: 0,
-            by_reason: {},
-          },
-          items: [],
+          bundle: "block-ids",
+          rules_file: "/lists/block-ids.rules",
+          compiled_totals: { ...EMPTY_TOTALS, dns_keys: 5, suricata_signatures: 3 },
         },
-      },
-      {
-        method: "GET",
-        path: "/bundles/block-ids/safety-findings",
-        body: { counts: { warn: 0, allow: 0, complete: true }, alerts: [], findings: { items: [], next_cursor: null } },
       },
     ]);
 
     renderLive("/ids");
-    // Failed bundles read must show Retry and NOT prompt creating a bundle!
     expect(await screen.findByText("Could not load bundles")).toBeInTheDocument();
-    expect(screen.queryByText(/Create a Block or Allow bundle/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Add a Suricata feed to a bundle/i)).not.toBeInTheDocument();
 
-    // Retry recovers and shows Rebuilding archive (NOT "Building the first archive...") because previous archive exists
     failBundles = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByText("Rebuilding archive…")).toBeInTheDocument();
-    expect(screen.queryByText("Building the first archive…")).not.toBeInTheDocument();
-    expect(screen.getByText(/Original Suricata signatures \(\.rules\)/)).toBeInTheDocument();
+    expect(await screen.findByText(/Original Suricata signatures \(\.rules\)/)).toBeInTheDocument();
+    expect(screen.getByText(/Block IDS/)).toBeInTheDocument();
+    expect(screen.queryByText(/Block plain/)).not.toBeInTheDocument();
     // Missing downloads URL mentions downloads.public_url via API, never Administration
-    expect(await screen.findByText(/copy Suricata archive links/i)).toHaveTextContent(/reverse proxy.*Host.*Core accepts.*403/i);
     expect(await screen.findByText(/copy original Suricata rules links/i)).toHaveTextContent(/reverse proxy.*Host.*Core accepts.*403/i);
-    expect(screen.getAllByText(/downloads\.public_url/i).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/downloads\.public_url/i)).toBeInTheDocument();
     expect(screen.queryByText(/Configure downloads in Administration/i)).not.toBeInTheDocument();
 
-    // Failed rebuild keeps previous archive notice
+    // Without the statuses, no bundle is known to lack a rules file, and a link still opens its bundle.
     cleanup();
-    suricataStatus = "failed";
+    failStatuses = true;
+    renderLive("/ids");
+    expect(await screen.findByText("Could not load bundle statuses")).toBeInTheDocument();
+    expect(screen.queryByText(/Add a Suricata feed to a bundle/i)).not.toBeInTheDocument();
+    cleanup();
     renderLive("/ids/block-ids");
-    expect(await screen.findByText("Latest rebuild failed")).toBeInTheDocument();
-    expect(screen.getByText("dataset limit exceeded")).toBeInTheDocument();
-
-    // BundleCoverageTab with failed detail read must NOT falsely say "Suricata archive not published yet"
-    cleanup();
-    hasWritten = false;
-    failDetail = true;
-    renderLive("/bundles/block-ids/coverage");
-    expect(await screen.findByText("Could not load Suricata archive status")).toBeInTheDocument();
-    expect(screen.queryByText("Suricata archive not published yet")).not.toBeInTheDocument();
-  });
-
-  it("polls Suricata first build while disconnected until ready and stops polling once settled (#1276)", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    let enabled = false;
-    let statusCalls = 0;
-
-    mockApi([
-      { method: "GET", path: "/identity", pure: true, body: BASE_IDENTITY },
-      {
-        method: "GET",
-        path: "/bundles",
-        body: () => ({
-          items: [{ id: "b-first", name: "First Block", purpose: "block", suricata_rules: enabled, feeds: [] }],
-          next_cursor: null,
-        }),
-      },
-      {
-        method: "GET",
-        path: "/bundles/b-first",
-        body: () => ({ id: "b-first", name: "First Block", purpose: "block", suricata_rules: enabled, feeds: [] }),
-      },
-      {
-        method: "PUT",
-        path: "/bundles/b-first",
-        body: () => {
-          enabled = true;
-          return { id: "b-first", name: "First Block", purpose: "block", suricata_rules: true, feeds: [] };
-        },
-      },
-      { method: "GET", path: "/bundle-status", body: [] },
-      {
-        method: "GET",
-        path: "/bundles/b-first/status",
-        body: () => {
-          statusCalls += 1;
-          const phase = !enabled ? "not_built" : statusCalls < 3 ? "building" : "ready";
-          return {
-            bundle: "b-first",
-            head: "1111222233334444",
-            status: "ok",
-            building: false,
-            behind_feeds: [],
-            open_alerts: 0,
-            previous: "version",
-            feed_runs: {},
-            shards: [],
-            ip_shards: [],
-            edges: {},
-            safety_checks: [],
-            suricata_rules_file: phase === "ready" ? "/lists/b-first-suricata.tar.gz" : null,
-            suricata_rules_state:
-              phase === "not_built"
-                ? undefined
-                : {
-                    status: phase,
-                    revision: phase === "ready" ? "rev-first" : null,
-                    written_at: phase === "ready" ? "2026-12-19T04:05:00Z" : null,
-                  },
-            compiled_totals: { ...EMPTY_TOTALS, dns_keys: 5 },
-          };
-        },
-      },
-      {
-        method: "GET",
-        path: "/bundles/b-first/suricata-coverage",
-        body: {
-          bundle_id: "b-first",
-          purpose: "block",
-          revision: "rev-first",
-          head_id: "1111222233334444",
-          written_at: "2026-12-19T04:05:00Z",
-          next_cursor: null,
-          totals: {
-            total: 0,
-            omitted: 0,
-            narrowed: 0,
-            stored_details: 0,
-            detail_limit: 50000,
-            truncated: false,
-            filtered_total: 0,
-            by_reason: {},
-          },
-          items: [],
-        },
-      },
-    ]);
-
-    renderLive("/ids/b-first");
-    const toggle = await screen.findByRole("switch", { name: /Generate rules from domains and IPs/i });
-    fireEvent.click(toggle);
-    expect(await screen.findByText("Building the first archive…")).toBeInTheDocument();
-
-    // Advance fallback poll interval (socket is closed in test env) -> reaches ready
-    await vi.advanceTimersByTimeAsync(3500);
-    expect(await screen.findByText("Archive ready")).toBeInTheDocument();
-    expect(await screen.findByText("https://picket.home.arpa:8444/lists/b-first-suricata.tar.gz")).toBeInTheDocument();
-
-    // Verify polling stops once settled
-    const settledCalls = statusCalls;
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(statusCalls).toBe(settledCalls);
+    expect(await screen.findByText("Could not load bundle statuses")).toBeInTheDocument();
+    expect(await screen.findByText(/Original Suricata signatures \(\.rules\)/)).toBeInTheDocument();
   });
 });
 

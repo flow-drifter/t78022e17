@@ -715,7 +715,7 @@ export function BundleDetails({ b, ctx }: Readonly<{ b: Bundle; ctx: DetailProps
               {b.build.error && <Note severity="warning">{escapeControl(b.build.error)}</Note>}
               <Section title="Latest build" action={b.trial_profile ? <small>{purpose(b.purpose)}</small> : undefined}>
                 <BundleBuildSummary b={b} />
-                {(b.suricata_rules !== undefined || b.rulesUrl) && (
+                {b.rulesUrl && (
                   <a className="text-link" {...go.link("ids", b.id)}>
                     Suricata downloads <ArrowUpRight size={14} />
                   </a>

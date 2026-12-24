@@ -462,11 +462,11 @@ fn decode_ustar_path(raw: &[u8; 512]) -> Vec<u8> {
     }
 }
 
-/// Builds a deterministic POSIX USTAR header block (uid/gid/mtime 0) for a regular file.
-pub(crate) fn ustar_header(path: &str, size: u64, mode: u64) -> io::Result<[u8; 512]> {
+/// A POSIX USTAR header block (mode 0600, uid/gid/mtime 0) for a regular file.
+fn header(path: &str, size: u64) -> io::Result<Vec<u8>> {
     let mut raw = [0u8; 512];
     encode_ustar_path(&mut raw, path)?;
-    write_octal(&mut raw[100..108], mode)?;
+    write_octal(&mut raw[100..108], 0o600)?;
     write_octal(&mut raw[108..116], 0)?;
     write_octal(&mut raw[116..124], 0)?;
     write_size(&mut raw[124..136], size)?;
@@ -477,21 +477,13 @@ pub(crate) fn ustar_header(path: &str, size: u64, mode: u64) -> io::Result<[u8; 
     let sum = ustar_checksum(&raw);
     write_octal(&mut raw[148..155], sum)?;
     raw[155] = b' ';
-    Ok(raw)
+    Ok(raw.to_vec())
 }
 
 /// Zero-padding bytes needed after a tar entry of `size` bytes to align to 512 bytes.
-pub(crate) fn ustar_padding(size: u64) -> usize {
+fn padding(size: u64) -> usize {
     // The remainder is below 512: it fits.
     usize::try_from((512 - size % 512) % 512).unwrap_or(0)
-}
-
-fn header(path: &str, size: u64) -> io::Result<Vec<u8>> {
-    Ok(ustar_header(path, size, 0o600)?.to_vec())
-}
-
-fn padding(size: u64) -> usize {
-    ustar_padding(size)
 }
 
 impl TarStream {

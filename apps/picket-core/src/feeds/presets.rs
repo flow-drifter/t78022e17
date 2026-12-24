@@ -1554,7 +1554,6 @@ mod tests {
         let mut edited = state.config.model().await.unwrap().bundles["block-common"].clone();
         edited.name = "Edited by operator".into();
         edited.description = "Concurrent edit".into();
-        edited.suricata_rules = true;
         edited.feeds.push(BundleFeed {
             feed: "other-feed".into(),
             rule_types: None,
@@ -1602,7 +1601,6 @@ mod tests {
         let bundle = state.config.model().await.unwrap().bundles["block-common"].clone();
         assert_eq!(bundle.name, "Edited by operator");
         assert_eq!(bundle.description, "Concurrent edit");
-        assert!(bundle.suricata_rules);
         let feed_ids: Vec<&str> = bundle.feeds.iter().map(|f| f.feed.as_str()).collect();
         assert_eq!(
             feed_ids,

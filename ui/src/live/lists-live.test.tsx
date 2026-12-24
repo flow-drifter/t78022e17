@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import type { BundleDef, FeedDef, ProfileDef } from "@/api/types";
-import { mockApi, reply, type Call } from "@/test/mock-api";
+import { mockApi, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
 import {
   bundleAcceptsFormat,
@@ -735,8 +735,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     expect(resolvedBeforeDelete).toBe(1);
   });
 
-  it("publishes verified browser downloads with single HTTP warning and profile lists, plus server-paged Suricata coverage with 410 recovery (#1003)", async () => {
-    let returnGone = false;
+  it("publishes verified browser downloads with single HTTP warning and profile lists, and the IDS page's rules file (#1003)", async () => {
     mockApi([
       {
         method: "GET",
@@ -814,12 +813,12 @@ describe("live #1001, #1002, and #1003 console flows", () => {
         path: "/bundles",
         body: {
           items: [
-            { id: "block-main", name: "Main block", purpose: "block", suricata_rules: true, feeds: [] },
+            { id: "block-main", name: "Main block", purpose: "block", feeds: [] },
           ],
           next_cursor: null,
         },
       },
-      { method: "GET", path: "/bundle-status", body: [] },
+      { method: "GET", path: "/bundle-status", body: [{ bundle: "block-main", rules_file: "/lists/block-main.rules" }] },
       {
         method: "GET",
         path: "/bundles/block-main/status",
@@ -838,26 +837,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
           ip_shards: [],
           edges: {},
           safety_checks: [],
-          suricata_rules_file: "/lists/block-main-suricata.tar.gz",
           rules_file: "/lists/block-main.rules",
-          suricata_rules_state: { status: "ready", revision: "rev-1", written_at: "2026-12-19T04:00:00Z" },
-          suricata_rules_stats: {
-            rules: 10,
-            base_sid: 9000001,
-            end_sid: 9000010,
-            exact_domains: 5,
-            subs_domains: 5,
-            subs_only_domains: 0,
-            ipv4_cidrs: 0,
-            ipv6_cidrs: 0,
-            narrowed_subtrees: 1,
-            omitted_patterns: 1,
-            omitted_by_pattern: 0,
-            omitted_rich: 0,
-            omitted_rich_ips: 0,
-            omitted_ip_runs: 0,
-            omitted_ip_cidrs: 0,
-          },
           compiled_totals: {
             dns_keys: 10,
             hot_keys: 10,
@@ -869,43 +849,6 @@ describe("live #1001, #1002, and #1003 console flows", () => {
             browser_rules: 0,
             suricata_signatures: 4,
           },
-        },
-      },
-      {
-        method: "GET",
-        path: "/bundles/block-main/suricata-coverage",
-        body: (c: Call) => {
-          if (returnGone && c.query.get("revision") === "rev-1") {
-            return reply(410, { error: { code: "coverage_replaced", message: "coverage revision replaced" } });
-          }
-          return {
-            bundle_id: "block-main",
-            purpose: "block",
-            revision: returnGone ? "rev-2" : "rev-1",
-            head_id: "abcd1234abcd1234",
-            written_at: "2026-12-19T04:00:00Z",
-            next_cursor: c.query.get("cursor") ? null : "2",
-            totals: {
-              total: 60000,
-              omitted: 59999,
-              narrowed: 1,
-              stored_details: 50000,
-              detail_limit: 50000,
-              truncated: true,
-              filtered_total: 50000,
-              by_reason: { regex: 59999, descendant_exception: 1 },
-            },
-            items: [
-              {
-                id: 1,
-                kind: "omitted",
-                reason: "regex",
-                rule: "/^ad[0-9]+\\.example\\.org$/",
-                feed_id: "hagezi-tif",
-                feed_name: "HaGeZi TIF",
-              },
-            ],
-          };
         },
       },
       { method: "GET", path: "/feeds", body: { items: [{ id: "hagezi-tif", name: "HaGeZi TIF", format: "adblock" }], next_cursor: null } },
@@ -921,16 +864,10 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     expect(await screen.findByText("http://picket.home.arpa:8444/lists/default.txt")).toBeInTheDocument();
     first.unmount();
 
-    // 2. IDS integration + Suricata Coverage with truncation banner and 410 stale-revision recovery.
-    renderLive("/ids/block-main/coverage");
-    expect(await screen.findByText("Detail rows capped")).toBeInTheDocument();
-    expect(screen.getByText("/^ad[0-9]+\\.example\\.org$/")).toBeInTheDocument();
-
-    returnGone = true;
-    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-    expect(await screen.findByText("Archive rebuilt")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Load latest" }));
-    expect(await screen.findByText("/^ad[0-9]+\\.example\\.org$/")).toBeInTheDocument();
+    // 2. IDS integration: the original signatures' rules file.
+    renderLive("/ids/block-main");
+    expect(await screen.findByText("http://picket.home.arpa:8444/lists/block-main.rules")).toBeInTheDocument();
+    expect(screen.getByText(/4 active/)).toBeInTheDocument();
   });
 
   it("saves global category safety settings via PUT /settings and links incomplete safety alerts (#1002)", async () => {

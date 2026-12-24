@@ -26,7 +26,7 @@ hashes. Older bookmarks are not guaranteed to work.
 | `/profiles`, `/new/profile`, `/profiles/$profileId` | Profiles with DNS controls, routing, membership, named endpoints, duplication and trials. | #1334, profile-routing-and-warnings.test.tsx |
 | `/profiles/$profileId/trials/$bundleId` | Consolidated into profile trial cards and matching Queries. | #1334, profile-trials-and-overview.test.tsx |
 | `/check` | Consolidated into saved-profile and bundle name checks. The general simulator, draft comparisons and live lookups are retired. | #1058, profile-safety-and-check.test.tsx |
-| `/browser-extension` | Browser integration (/browser) has downloads and subscriptions. IDS integration (/ids) reports archive coverage. | #1336, publication-and-filters-parity.test.tsx |
+| `/browser-extension` | Browser integration (/browser) has downloads and subscriptions. IDS integration (/ids) has the rules files of original Suricata signatures. | #1336, publication-and-filters-parity.test.tsx |
 | `/feed-providers`, `/new/feed-provider`, `/feed-providers/$providerId` | Feed providers with presets, triggers, connection edits, check history, discovery, probing and file selection. | #1335, provider-discoveries-and-drafts.test.tsx |
 | `/feeds`, `/new/feed`, `/feeds/$feedId` | Feeds with manual files, import and export, update gates, held runs and rejection details. | #1336, feeds-import-and-editor.test.tsx |
 | `/bundles`, `/new/bundle`, `/bundles/$bundleId` | Bundles with checks, builds, findings, guardrail detail and version paging. Per-gateway delivery lists and revision comparisons are retired. | #1336, bundles-parity.test.tsx |
@@ -177,7 +177,7 @@ The following checks carry forward from the group reports and #1006.
   allows. Exercise restricted trial logging, late matches after stop, group
   and tag drift and managed object cleanup after profile deletion.
 - #1335–#1336. Exercise real provider checks, SQS polling and delivery, browser
-  installation in Brave and Firefox and Suricata archive ingestion by a sensor.
+  installation in Brave and Firefox and a sensor loading a bundle's `.rules` file.
   Record failure, retry and reload outcomes for nested editors and quick actions.
 
 ## API inventory at `2beab71f`
@@ -266,7 +266,7 @@ with no direct live caller identified, including the thumbnail gap.
 | #1001 `feed-status` | `listFeedStatus` | — |
 | #1001 `feed-summaries` | — | + `listFeedSummaries` |
 | #1001 `download-modules` | `listDownloadModules` | `resolveFeedProviderDraft` |
-| #1002 `bundles` | `listBundles`, `createBundles`, `deleteBundles`, `getBundles`, `putBundles`, `buildBundleNow`, `explainBundle`, `listBundleSafetyFindings`, `getBundleStatus`, + `listBundleSuricataCoverage`, `listBundleVersions`, `listBundlePublicSuffixes`, `listBundlePublicSuffixRules`, + `listBundleCancellations` | — |
+| #1002 `bundles` | `listBundles`, `createBundles`, `deleteBundles`, `getBundles`, `putBundles`, `buildBundleNow`, `explainBundle`, `listBundleSafetyFindings`, `getBundleStatus`, + `listBundleVersions`, `listBundlePublicSuffixes`, `listBundlePublicSuffixRules`, + `listBundleCancellations` | — |
 | #1002 `bundle-status` | `listBundleStatus` | — |
 | #1002 `preview` | — | `previewQuery` |
 | #1002 `safety-findings` | `listSafetyFindingsByReference` | — |

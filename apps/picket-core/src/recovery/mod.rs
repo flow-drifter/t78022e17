@@ -4,7 +4,7 @@
 //! `picket-core backup` writes: a `.tar.zst` archive ([`archive`]) of a consistent snapshot of
 //! `core.db` and the files its rows name (blobs, feed segments, key-set files), with the marker,
 //! core's identity, the LAN CA and `secrets.key`. Query logs, `metrics.db` and the generated
-//! browser and Suricata lists are left out, and the snapshot's rows that follow the logs are
+//! browser lists are left out, and the snapshot's rows that follow the logs are
 //! cleared ([`backup::CLEARED`]).
 //!
 //! **A recovery** replaces the instance with a backup's while core is stopped, so nothing of the

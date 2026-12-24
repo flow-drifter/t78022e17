@@ -1345,10 +1345,6 @@ pub struct BundleDef {
     /// Pattern matching budget including cache reserve, in MiB. Independent of gateway memory limits.
     #[schemars(range(min = 1, max = 1024))]
     pub pattern_budget_mib: u32,
-    /// Block and allow bundles only: publish a generated Suricata >= 8.0.7 dataset ruleset
-    /// archive at `/lists/<id>.suricata.tar.gz`.
-    #[schemars(extend("x-picket" = {"applies_when": {"purpose": ["block", "allow"]}}))]
-    pub suricata_rules: bool,
     /// System bundles can be edited but not deleted (read-only).
     pub system: bool,
     /// The profile whose feed trial created this bundle, otherwise null (read-only). Stop and
@@ -1378,7 +1374,6 @@ impl Default for BundleDef {
             max_shard_keys: 1_000_000,
             hot_max_mib: None,
             pattern_budget_mib: 224,
-            suricata_rules: false,
             system: false,
             trial_profile: None,
             trial_start_revision: None,

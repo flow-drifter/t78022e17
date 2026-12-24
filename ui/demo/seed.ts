@@ -67,8 +67,6 @@ export function includesDns(source: BundleFeed) {
 
 export interface DemoBundle {
   def: BundleDef;
-  /** Generation was enabled and no archive is available yet. Later builds keep the previous download. */
-  suricataPending?: boolean;
   head: string;
   builtAt: number;
   /** The DNS entries the last build read, by feed: the bundle's figures until it is built again. */
@@ -424,7 +422,6 @@ export function settleBuild(s: DemoState, b: DemoBundle, now: number) {
     b.built = n.built;
     b.runs = n.runs;
     b.builtAt = n.builtAt;
-    b.suricataPending = false;
   }
   if (now >= n.publishedAt) {
     for (const e of s.edges) b.named[e.def.id ?? ""] = n.head;

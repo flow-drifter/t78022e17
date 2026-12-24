@@ -362,7 +362,6 @@ const panelIcons = {
   Overview: Binoculars,
   Timeline: ChartGantt,
   "Recorded evidence": FileSearch,
-  Coverage: FileSearch,
   History: RotateCcwClock,
   Activity: ChartColumn,
   Performance: Gauge,

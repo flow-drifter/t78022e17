@@ -71,7 +71,7 @@ export { StaleEntity };
  * entity's read (a lookup provider's stored intent, #12): it runs in the queue and throws
  * `StaleEntity` itself. `compose` replaces both the comparison and `body`: it runs in the queue,
  * reads what it needs, throws `StaleEntity` itself, and answers the body to send. `over` is
- * "Save mine over it" (`modifyEntity`): it puts the form's edits on what core has now (the stored
+ * "Save mine over it" (`overwriteEntity`): it puts the form's edits on what core has now (the stored
  * intent, for a kind with live defaults), so a field nobody edited here keeps its current value.
  */
 export function useSaveEntity<K extends EntityKind>(kind: K) {
@@ -165,53 +165,20 @@ const INTENT_READ: Partial<Record<EntityKind, (id: string) => Promise<{ stored: 
   bundles: (id) => getEntity("bundles", id).then((b) => ({ stored: b, revision: b.revision })),
 };
 
-/** A change already there: nothing to write. */
-class Unchanged extends Error {}
-
-/** The result of a read-modify-write: the outcome, or null when the change was already there. */
-export async function modifyEntity<K extends EntityKind>(
-  kind: K,
-  id: string,
-  change: (current: EntityTypes[K]) => EntityTypes[K] | null,
-  flags?: SaveFlags,
-): Promise<Outcome | null> {
+/** A read-modify-write: `over` gives the body to save from what core has now. */
+async function overwriteEntity<K extends EntityKind>(kind: K, id: string, over: (current: EntityTypes[K]) => EntityTypes[K], flags?: SaveFlags): Promise<Outcome> {
   return serialised(entityKey(kind, id), async () => {
     const intent = INTENT_READ[kind];
     if (!intent) {
-      const next = change(await getEntity(kind, id));
-      return next === null ? null : updateEntity(kind, id, next, flags);
+      return updateEntity(kind, id, over(await getEntity(kind, id)), flags);
     }
     // Conditional on the read where core keeps a revision (profiles, edges and bundles): a write
     // landing in between is read and the change made again on it, rather than written over.
     const compose = async (): Promise<Composed<EntityTypes[K]>> => {
       const now = await intent(id);
-      const next = change(now.stored as EntityTypes[K]);
-      if (next === null) throw new Unchanged();
-      return { body: next, revision: now.revision };
+      return { body: over(now.stored as EntityTypes[K]), revision: now.revision };
     };
-    try {
-      return await composedWrite(compose, (c) => updateEntity(kind, id, c.body, { ...flags, ...(c.revision ? { base_revision: c.revision } : {}) }));
-    } catch (e) {
-      if (e instanceof Unchanged) return null;
-      throw e;
-    }
-  });
-}
-
-/** `modifyEntity` with a change that always gives a body, so there is always an outcome. */
-async function overwriteEntity<K extends EntityKind>(kind: K, id: string, over: (current: EntityTypes[K]) => EntityTypes[K], flags?: SaveFlags): Promise<Outcome> {
-  const outcome = await modifyEntity(kind, id, over, flags);
-  if (outcome === null) throw new Error("Nothing was saved.");
-  return outcome;
-}
-
-/** `modifyEntity` as a mutation that invalidates the kind afterwards. */
-export function useModifyEntity<K extends EntityKind>(kind: K) {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: ({ id, change, flags }: { id: string; change: (current: EntityTypes[K]) => EntityTypes[K] | null; flags?: SaveFlags }) =>
-      modifyEntity(kind, id, change, flags),
-    onSettled: () => refreshAfterWrite(qc, kind),
+    return composedWrite(compose, (c) => updateEntity(kind, id, c.body, { ...flags, ...(c.revision ? { base_revision: c.revision } : {}) }));
   });
 }
 

@@ -1937,15 +1937,14 @@ async fn backup_and_restore_preserves_secret_display_names_alert_resolved_at_and
     );
 }
 
-/// #1196 / #1200: offline backup documents generated browser and Suricata outputs in `excluded`
+/// #1196 / #1200: offline backup documents the generated browser lists in `excluded`
 /// without archiving `lists/`, writes cleanly to separate destination storage while enforcing
 /// `create_new`, and leaves the source instance untouched when output creation fails.
 #[test]
 fn offline_backup_manifest_exclusions_separate_destination_and_create_new() {
     let (dir, init, _, _) = common::init_dir();
-    std::fs::create_dir_all(dir.path().join("lists/suricata")).unwrap();
+    std::fs::create_dir_all(dir.path().join("lists")).unwrap();
     std::fs::write(dir.path().join("lists/b1.txt"), b"example.com\n").unwrap();
-    std::fs::write(dir.path().join("lists/suricata/b1.tar.gz"), b"suricata-bytes").unwrap();
 
     let dest = tempfile::tempdir().unwrap();
     let file = dest.path().join("separate-backup.tar.zst");
@@ -1964,8 +1963,8 @@ fn offline_backup_manifest_exclusions_separate_destination_and_create_new() {
     assert!(
         m.excluded
             .iter()
-            .any(|line| line.contains("browser") && line.contains("Suricata") && line.contains("lists/")),
-        "manifest exclusions must cover both browser and Suricata outputs: {:?}",
+            .any(|line| line.contains("browser") && line.contains("lists/")),
+        "manifest exclusions must cover the generated browser lists: {:?}",
         m.excluded
     );
     assert!(

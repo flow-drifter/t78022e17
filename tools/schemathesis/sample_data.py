@@ -81,7 +81,7 @@ def add_objects(api: Api, ca: str, dns_port: int, https_port: int) -> dict[str, 
             trigger={"kind": "cron", "cron": "0 */6 * * *"})
 
     for i in range(4):
-        add("bundles", f"bundle{i}", purpose="block", suricata_rules=i == 0,
+        add("bundles", f"bundle{i}", purpose="block",
             feeds=[{"feed": "feed0"}, {"feed": f"feed{i + 1}"}, {"feed": "feedplain"}])
     add("bundles", "bundleallow", purpose="allow", feeds=[{"feed": "feed5"}])
     for i in range(4):

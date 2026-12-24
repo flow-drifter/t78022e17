@@ -484,7 +484,7 @@ function buildDefaultLiveFixtures(populated) {
       },
     ],
     bundles: [
-      { id: "core-block", name: "Core Blocklist", purpose: "block", suricata_rules: false, feeds: [{ feed: "hagezi-pro" }] },
+      { id: "core-block", name: "Core Blocklist", purpose: "block", feeds: [{ feed: "hagezi-pro" }] },
     ],
     bundleStatuses: [
       {
@@ -4051,14 +4051,12 @@ async function installRecordTableFixtures(page) {
   };
   const blockBundle = {
     ...base.bundles[0],
-    suricata_rules: true,
     feeds: [{ feed: "hagezi-pro" }, { feed: "manual-block" }],
   };
   const refBundle = {
     id: "ref-safe",
     name: "Safe Reference",
     purpose: "reference",
-    suricata_rules: false,
     feeds: [],
   };
   // An allow destination: a feed only an allow bundle takes.
@@ -4067,7 +4065,6 @@ async function installRecordTableFixtures(page) {
     id: "allow-own",
     name: "Allow Own",
     purpose: "allow",
-    suricata_rules: false,
     feeds: [{ feed: "manual-allow" }],
   };
   const live = await installLiveCoreStub(page, {
@@ -4132,8 +4129,6 @@ async function installRecordTableFixtures(page) {
         ip_shards: [],
         edges: {},
         safety_checks: [{ reference: "ref-safe", state: "checked", checked_at: now }],
-        suricata_rules_file: "core-block.tar.gz",
-        suricata_rules_state: { status: "ready", revision: "rev-1", written_at: now },
       },
     }),
   );
@@ -4149,37 +4144,6 @@ async function installRecordTableFixtures(page) {
       by_feed: null,
     }));
     return route.fulfill({ json: { counts: { warn: 30, allow: 0, complete: true }, alerts: [], findings: { items, next_cursor: null } } });
-  });
-  await page.route("**/api/ui/v1/bundles/core-block/suricata-coverage*", (route) => {
-    const items = Array.from({ length: 30 }, (_, i) => ({
-      id: i + 1,
-      kind: "omitted",
-      reason: "wildcard_unsupported",
-      feed_id: "manual-block",
-      feed_name: "Manual Block",
-      rule: `*.wild-${i + 1}.example`,
-    }));
-    return route.fulfill({
-      json: {
-        bundle_id: "core-block",
-        purpose: "block",
-        revision: "rev-1",
-        head_id: "abcdef0123456789",
-        written_at: now,
-        next_cursor: null,
-        totals: {
-          total: 30,
-          omitted: 30,
-          narrowed: 0,
-          stored_details: 30,
-          detail_limit: 50000,
-          truncated: false,
-          filtered_total: 30,
-          by_reason: {},
-        },
-        items,
-      },
-    });
   });
   return live;
 }
@@ -4238,22 +4202,6 @@ test("live record tables keep row 1 interactive and headers sticky across themes
       const firstFindingLink = page.getByRole("table", { name: "Safety findings" }).locator("tbody tr").first().getByRole("link").first();
       await press(firstFindingLink);
       await page.waitForURL(liveURL + "/feeds/manual-block/records");
-
-      // 5a. Suricata coverage via Bundle Coverage tab.
-      await page.goto(liveURL + "/bundles/core-block/coverage");
-      await assertRecordTableHeaderAndScroll(page, { tableName: "Suricata coverage", expectTools: true, label: `${tag} Bundle coverage` });
-      const firstBundleCovInfo = page.getByRole("table", { name: "Suricata coverage" }).locator("tbody tr").first().locator(".record-info-trigger");
-      await press(firstBundleCovInfo);
-      await page.locator(".popup.pop").first().waitFor();
-      await page.keyboard.press("Escape");
-
-      // 5b. Suricata coverage via IDS coverage drawer (/ids/<id>/coverage).
-      await page.goto(liveURL + "/ids/core-block/coverage");
-      await assertRecordTableHeaderAndScroll(page, { tableName: "Suricata coverage", expectTools: true, label: `${tag} IDS coverage` });
-      const firstIdsCovInfo = page.getByRole("table", { name: "Suricata coverage" }).locator("tbody tr").first().locator(".record-info-trigger");
-      await press(firstIdsCovInfo);
-      await page.locator(".popup.pop").first().waitFor();
-      await page.keyboard.press("Escape");
     }
 
     assert.deepEqual(errors, [], `${cfg.name} errors`);
@@ -4301,13 +4249,6 @@ test("demo record tables and independent scroll containers keep sticky headers a
       await press(firstProviderBox);
       assert.equal(await firstProviderBox.isChecked(), true, `${tag}: demo provider row-1 checkbox toggled`);
       await press(firstProviderBox);
-
-      await page.goto(demoURL + "#ids/block-common/coverage");
-      await assertRecordTableHeaderAndScroll(page, { tableName: "Suricata coverage", expectTools: true, label: `${tag} Suricata coverage` });
-      const firstCovInfo = page.getByRole("table", { name: "Suricata coverage" }).locator("tbody tr").first().locator(".record-info-trigger");
-      await press(firstCovInfo);
-      await page.locator(".popup.pop").first().waitFor();
-      await page.keyboard.press("Escape");
     }
 
     assert.deepEqual(errors, [], `demo ${cfg.name} errors`);

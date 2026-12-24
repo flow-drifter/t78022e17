@@ -377,22 +377,15 @@ try {
     assert.equal(await panel.locator(".subscription").count(), 0);
     await followLink("Suricata downloads");
     const rulesUrl = at(".suricata-download.subscription code");
-    assert.match(await at(".suricata-download .subscription code").innerText(), /\/lists\/block-common\.suricata\.tar\.gz$/);
     assert.match(await rulesUrl.innerText(), /\/lists\/block-common\.rules$/);
     await field("Bundle").click();
     const options = page.getByRole("option");
     await options.first().waitFor();
     assert.deepEqual((await options.allTextContents()).sort(), [
       "Common IDS rules · IDS",
-      "Common allows · Allow",
       "Common blocks · Block",
-      "Kids: video and social · Block",
-      "Social networks (trial) · Block",
     ]);
-    await page.getByRole("option", { name: "Kids: video and social · Block" }).click();
-    assert.match(await at(".subscription code").innerText(), /\/lists\/block-kids\.suricata\.tar\.gz$/);
-    await choose("Bundle", "Common IDS rules · IDS");
-    assert.equal(await at(".suricata-download .switch").count(), 0);
+    await page.getByRole("option", { name: "Common IDS rules · IDS" }).click();
     assert.match(await rulesUrl.innerText(), /\/lists\/ids-common\.rules$/);
     await nav("Bundles");
     await row("Common blocks");
@@ -535,8 +528,6 @@ try {
   }
   await nav("IDS integration");
   await choose("Bundle", "Common blocks · Block");
-  await btn("Copy Suricata archive URL");
-  assert.equal(await page.evaluate(() => window.copiedURL), "https://picket.home.arpa:8444/lists/block-common.suricata.tar.gz");
   await btn("Copy Suricata rules URL");
   assert.equal(await page.evaluate(() => window.copiedURL), "https://picket.home.arpa:8444/lists/block-common.rules");
   const feedback = at(".suricata-download.subscription").getByRole("status");
@@ -717,17 +708,6 @@ try {
   assert.match(await at(".inline-footer [role=alert]").innerText(), /already exists/);
   await fill("Name", "Study bundle");
   await save("Create bundle");
-  const studyId = currentId();
-  await followLink("Suricata downloads");
-  const generate = page.getByRole("switch", { name: "Generate rules from domains and IPs" });
-  assert.equal(await generate.isChecked(), false);
-  assert.equal(await at(".subscription code").count(), 0);
-  await generate.click();
-  const pending = page.getByText("Building the first archive…", { exact: true });
-  await pending.waitFor();
-  assert.equal(await at(".subscription code").count(), 0);
-  await pending.waitFor({ state: "hidden", timeout: 9000 });
-  assert.ok((await at(".subscription code").innerText()).endsWith("/lists/" + studyId + ".suricata.tar.gz"));
   await nav("Bundles");
   await row("Study bundle");
   await edit();

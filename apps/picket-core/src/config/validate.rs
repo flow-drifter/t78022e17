@@ -3326,15 +3326,6 @@ fn bundle_rules(m: &Model, o: &mut Out) {
                 );
             }
         }
-        if b.suricata_rules && !matches!(b.purpose, BundlePurpose::Block | BundlePurpose::Allow) {
-            o.err(
-                e,
-                id,
-                Some("suricata_rules"),
-                "suricata_rules_purpose",
-                "suricata_rules applies to block and allow bundles only".into(),
-            );
-        }
         if let Some(want) = system::system_bundle_action(id)
             && b.purpose != want
         {

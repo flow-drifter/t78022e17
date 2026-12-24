@@ -38,7 +38,7 @@ export function resolveExtensionDownloadUrl(
 }
 
 /**
- * Resolves a published list, rules file, or Suricata archive URL against Core's downloads service URL.
+ * Resolves a published list or rules file URL against Core's downloads service URL.
  * Rejects traversal segments and non-`/lists/` paths, and never silently downgrades HTTPS to HTTP.
  */
 export function resolveListDownloadUrl(

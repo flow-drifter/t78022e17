@@ -23,7 +23,7 @@ import { catalogPages, type Area, isArea, newKind } from "./catalog";
 import { CatalogEditor } from "./manage";
 import { LanCA, Backup } from "./recovery";
 import { BrowserIntegration } from "./browser";
-import { CoverageDetails, IdsIntegration } from "./ids";
+import { IdsIntegration } from "./ids";
 import { SystemStatus } from "./status";
 import { fieldPath, settingIndex, revealSetting, type SettingHit } from "./setting-search";
 import { SystemSettings, settingsSections } from "./settings";
@@ -663,13 +663,8 @@ function WorkspacePageContent({
   }
 }
 
-function dismissDestination(
-  coverage: boolean,
-  route: Route,
-  copyFromId?: string,
-): Route {
-  const { page, id, search, filters, listPage } = route;
-  if (coverage) return { page, id, search };
+function dismissDestination(route: Route, copyFromId?: string): Route {
+  const { page, search, filters, listPage } = route;
   if (copyFromId) return { page, search, filters, listPage, id: copyFromId, tab: "Settings" };
   return { page, search, filters, listPage };
 }
@@ -750,8 +745,7 @@ function resolveRouteView(route: Route, data: Data) {
   const list = page as List;
   const isList = hasTable(page);
   const found = isList && id ? data[page].find((d) => d.id === id) : undefined;
-  const coverage = page === "ids" && tab === "Coverage" && !!id;
-  const inspectorTitle = coverage ? "Suricata coverage" : titles[list];
+  const inspectorTitle = titles[list];
   const kind = newKind(page);
   const copyFrom =
     create && route.from && canDuplicate(page)
@@ -763,9 +757,7 @@ function resolveRouteView(route: Route, data: Data) {
     list,
     isList,
     found,
-    coverage,
-    selected: !!found || !!create || coverage,
-    inspectorPage: coverage ? ("ids" as const) : list,
+    selected: !!found || !!create,
     inspectorTitle,
     kind,
     createTitle,
@@ -850,7 +842,7 @@ function App() {
     return () => clearInterval(timer);
   }, [demo, follow, following]);
   const {
-    tab, found, coverage, selected, inspectorPage, inspectorTitle, kind, createTitle, copyFrom, draftTitle, heading,
+    tab, list, found, selected, inspectorTitle, kind, createTitle, copyFrom, draftTitle, heading,
   } = resolveRouteView(route, data);
   const tabRoute = (nextTab: string) => ({ ...route, field: undefined, overrides: false, tab: nextTab === "Overview" ? undefined : nextTab });
   const setTab: SelectTab = Object.assign((nextTab: string) => navigate(tabRoute(nextTab), true), {
@@ -937,13 +929,12 @@ function App() {
     setToast(label);
   }
   function panelOpener() {
-    if (coverage) return document.querySelector<HTMLElement>(".suricata-download .note-heading a");
     return document.querySelector<HTMLElement>(create ? ".page-heading .action" : ".workspace tr[aria-selected=true] a");
   }
   function dismiss() {
     const opener = panelOpener();
     guard(() => {
-      commitRoute(dismissDestination(coverage, route, ctx.copyFrom?.id), true, false);
+      commitRoute(dismissDestination(route, ctx.copyFrom?.id), true, false);
       requestAnimationFrame(() => opener?.focus({ preventScroll: true }));
     });
   }
@@ -1042,7 +1033,7 @@ function App() {
       }
     }
     initialLoad.current = false;
-  }, [id, page, signedOut, create, coverage]);
+  }, [id, page, signedOut, create]);
   useEffect(() => {
     if (panel.current) {
       panel.current.scrollTop = 0;
@@ -1164,7 +1155,7 @@ function App() {
           <aside className="inspector" tabIndex={-1} ref={panel} aria-label={create ? draftTitle : inspectorTitle}>
             <InspectorContent
               key={inspectorKey}
-              page={inspectorPage}
+              page={list}
               id={id}
               createTitle={create ? draftTitle : ""}
               heading={heading}
@@ -1283,14 +1274,13 @@ function InspectorHeading({
   heading,
   ctx,
 }: Readonly<{
-  page: List | "ids";
+  page: List;
   id?: string;
   create: boolean;
   createTitle: string;
   heading: string;
   ctx: DetailProps;
 }>) {
-  if (page === "ids") return <strong>{heading}</strong>;
   if (create) return <strong>{createTitle}</strong>;
   return (
     <RecordTitle page={page} id={required(id, "record ID")} saved={heading} ctx={ctx}>
@@ -1308,7 +1298,7 @@ function InspectorBody({
   cancelNew,
   dismiss,
 }: Readonly<{
-  page: List | "ids";
+  page: List;
   id?: string;
   create: boolean;
   ctx: DetailProps;
@@ -1316,7 +1306,6 @@ function InspectorBody({
   cancelNew?: () => void;
   dismiss: () => void;
 }>) {
-  if (page === "ids") return <CoverageDetails key={id} id={id} ctx={ctx} />;
   if (!create) return <Details page={page} id={required(id, "record ID")} ctx={ctx} />;
   if (page === "unifi") return <NewEdge ctx={ctx} cancel={dismiss} />;
   if (page === "feeds") return <FeedSettings ctx={ctx} cancelNew={dismiss} />;
@@ -1337,7 +1326,7 @@ function InspectorContent({
 }: Readonly<{
   cancelNew?: () => void;
   dependency?: Dependency;
-  page: List | "ids";
+  page: List;
   id?: string;
   heading: string;
   createTitle: string;
@@ -1350,7 +1339,7 @@ function InspectorContent({
     ...context,
     nameDraft: [nameDraft, setNameDraft],
   };
-  const isTabBody = create || page === "ids" || (page === "upstreams" && ctx.data.upstreams.some((u) => u.id === id && u.owner));
+  const isTabBody = create || (page === "upstreams" && ctx.data.upstreams.some((u) => u.id === id && u.owner));
   return (
     <>
       {" "}
