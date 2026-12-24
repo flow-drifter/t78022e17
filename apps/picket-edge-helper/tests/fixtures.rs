@@ -485,6 +485,7 @@ fn ambiguous_zone_dispatch_is_an_unknown_layout() {
         ifname: "br10".into(),
         addr: "2001:db8:10::1".parse().expect("valid v6 addr"),
         prefix: 64,
+        stacked: false,
     });
     let mut t = g.b.table(Family::V6, TableName::Filter);
     t.chains
@@ -1005,6 +1006,7 @@ fn ipv4_only_interface_omits_ipv6_catch_all_until_global_ipv6_present() {
         ifname: "br0".into(),
         addr: "2001:db8:1::1".parse().expect("valid v6 addr"),
         prefix: 64,
+        stacked: false,
     });
     g.b.advance(std::time::Duration::from_secs(1));
     let r = g.apply(&enforce_br0);
@@ -1049,6 +1051,7 @@ COMMIT\n";
         ifname: "br0".into(),
         addr: "2001:db8:1::1".parse().expect("valid v6 addr"),
         prefix: 64,
+        stacked: false,
     });
     g.b.advance(std::time::Duration::from_secs(1));
     let r = g.apply(&monitor_br0);
@@ -1238,6 +1241,7 @@ fn conntrack_flush_retries_missing_subnets_and_failures_and_expires_after_drain_
         ifname: "br10".into(),
         addr: "198.51.100.1".parse().unwrap(),
         prefix: 24,
+        stacked: false,
     });
     let rep = g.e.pass(Mode::Reassert);
     assert!(

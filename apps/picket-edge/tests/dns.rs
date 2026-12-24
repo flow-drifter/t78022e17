@@ -6221,6 +6221,7 @@ fn set_helper_redirect(h: &crate::helperkit::Helper, iface: &str, port: u16) {
                 ifname: iface.to_owned(),
                 addr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
                 prefix: 24,
+                stacked: false,
             });
         }
     }
@@ -6577,6 +6578,7 @@ async fn helper_network_status_change_wakes_heartbeat_immediately() {
         ifname: iface.clone(),
         addr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
         prefix: 24,
+        stacked: false,
     });
     let nat_rules = format!(
         "-P PREROUTING ACCEPT\n\

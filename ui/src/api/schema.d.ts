@@ -2663,7 +2663,7 @@ export type DnsEndpoint = {
  * How one family of a network's DNS is intercepted, as the edge's helper proved it on its last
  * pass.
  */
-export type DnsState = 'off' | 'redirect' | 'reject' | 'missing' | 'unavailable';
+export type DnsState = 'off' | 'redirect' | 'redirect_after_sign_in' | 'reject' | 'missing' | 'unavailable';
 
 export type DnssecAudit = {
     enabled?: boolean;

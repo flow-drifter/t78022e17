@@ -257,6 +257,12 @@ pub struct FakeState {
     pub sets: BTreeMap<String, FakeSet>,
     pub list_sets: BTreeMap<String, FakeListSet>,
     pub tables: HashMap<(Family, TableName), FakeTable>,
+    /// `ebtables -t <table> -L` output by table; one not here isn't in the kernel.
+    pub bridge: BTreeMap<String, String>,
+    /// `ebtables` tables whose reads fail.
+    pub bridge_fail: Vec<String>,
+    /// Every `ebtables` table read, in order.
+    pub bridge_reads: Vec<String>,
     pub addrs: Vec<IfAddr>,
     pub files: BTreeMap<String, Vec<u8>>,
     pub wall_ms: i64,
@@ -338,6 +344,9 @@ impl FakeBackend {
                 sets: BTreeMap::new(),
                 list_sets: BTreeMap::new(),
                 tables,
+                bridge: BTreeMap::new(),
+                bridge_fail: Vec::new(),
+                bridge_reads: Vec::new(),
                 addrs: Vec::new(),
                 files: BTreeMap::new(),
                 wall_ms: 1_763_700_000_000,
@@ -762,6 +771,18 @@ impl Backend for FakeBackend {
             .unwrap_or_default())
     }
 
+    fn bridge_table(&self, table: &str) -> Result<String, ExecError> {
+        let mut st = self.st();
+        st.bridge_reads.push(table.into());
+        if st.bridge_fail.iter().any(|t| t == table) {
+            return Err(ExecError::Timeout);
+        }
+        st.bridge.get(table).cloned().ok_or_else(|| ExecError::Failed {
+            code: Some(255),
+            stderr: format!("The kernel doesn't support the ebtables '{table}' table\n"),
+        })
+    }
+
     fn restore(&self, f: Family, text: &str) -> Result<(), ExecError> {
         {
             let (m, cv) = &*self.gate;
@@ -793,7 +814,7 @@ impl Backend for FakeBackend {
         let list_sets = st.list_sets.clone();
         let change = match name {
             TableName::Filter => st.change_after_restore.iter().position(|(x, _)| *x == f),
-            TableName::Nat => None,
+            _ => None,
         }
         .map(|i| st.change_after_restore.remove(i).1);
         let table = st.tables.entry((f, name)).or_default();

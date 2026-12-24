@@ -85,6 +85,7 @@ function describeFamilyState(natStates: ReadonlySet<string>, reportedDns: string
   }
   if (natStates.has("verified")) {
     if (reportedDns === "redirect") return "verified";
+    if (reportedDns === "redirect_after_sign_in") return "verified after sign-in";
     return reportedDns ? `NAT verified, gateway ${reportedDns}` : "NAT verified, gateway unconfirmed";
   }
   return reportedDns || "unconfirmed";

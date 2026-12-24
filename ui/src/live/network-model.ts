@@ -72,6 +72,7 @@ export const NAT_STATE_LABELS: Record<NatStateValue, string> = {
 export const DNS_STATE_LABELS: Record<string, string> = {
   off: "Off",
   redirect: "Redirected to Picket",
+  redirect_after_sign_in: "Redirected to Picket after sign-in",
   reject: "Rejected at gateway",
   missing: "Missing rule",
   unavailable: "Unavailable",
@@ -249,12 +250,17 @@ function isHelperDnsFailure(dns: string | undefined): boolean {
   return dns === "missing" || dns === "unavailable";
 }
 
+/** `redirect_after_sign_in`: as `redirect`, but UniFi answers guests who haven't signed in yet. */
+function isRedirected(dns: string | undefined): boolean {
+  return dns === "redirect" || dns === "redirect_after_sign_in";
+}
+
 function checkIpv4HelperDns(v4: HelperFamilyEntry | undefined): {
   missing: boolean;
   failed: boolean;
   issue: string | null;
 } {
-  if (v4?.dns === "redirect") return { missing: false, failed: false, issue: null };
+  if (isRedirected(v4?.dns)) return { missing: false, failed: false, issue: null };
   if (isHelperDnsFailure(v4?.dns)) {
     return {
       missing: true,
@@ -270,7 +276,7 @@ function checkIpv6HelperDns(
   effectiveIpv6: NetworkPolicy["ipv6"],
 ): { missing: boolean; failed: boolean; issue: string | null } {
   const expected = effectiveIpv6 === "redirect" ? "redirect" : "reject";
-  if (v6?.dns === expected) return { missing: false, failed: false, issue: null };
+  if (expected === "redirect" ? isRedirected(v6?.dns) : v6?.dns === expected) return { missing: false, failed: false, issue: null };
   if (!v6) {
     const missingLabel = expected === "redirect" ? "redirect" : "rejection";
     return {
@@ -432,7 +438,8 @@ function summarizeRedirectVerification(
   if (helper.destProblem) {
     return makeProtectionSummary("Firewall unverified" + staleSuffix, "amber", base);
   }
-  return makeProtectionSummary("Verified" + staleSuffix, stale ? "amber" : "green", {
+  const afterSignIn = policyRow.status.families?.some((f) => f.dns === "redirect_after_sign_in");
+  return makeProtectionSummary((afterSignIn ? "Verified after sign-in" : "Verified") + staleSuffix, stale ? "amber" : "green", {
     verified: !stale,
     needsAttention: stale,
   });

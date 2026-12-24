@@ -139,6 +139,13 @@ impl Default for NetworkPolicy {
     }
 }
 
+impl DnsState {
+    /// Whether every query the network's redirect is meant for is proven to reach the listener.
+    pub fn redirected(self) -> bool {
+        matches!(self, DnsState::Redirect | DnsState::RedirectAfterSignIn)
+    }
+}
+
 impl NetworkPolicy {
     /// Whether it says no more than having no policy does.
     pub fn is_default(&self) -> bool {
@@ -269,9 +276,12 @@ pub enum DnsState {
     Off,
     /// Every port-53 query is proven to reach the listener.
     Redirect,
+    /// As `redirect`, except for guests who haven't signed in at UniFi's hotspot portal: UniFi's
+    /// own resolver answers them (`reason`).
+    RedirectAfterSignIn,
     /// Every IPv6 port-53 query is proven to meet Picket's reject.
     Reject,
-    /// Neither is proven (a missing or wrong rule, or a table or address read that failed:
+    /// None of these is proven (a missing or wrong rule, or a table or address read that failed:
     /// `reason`).
     Missing,
     /// Nothing can be checked: no helper, no verified ingress, or no assignment.

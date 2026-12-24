@@ -5,14 +5,16 @@
 //! libFuzzer's own `-timeout` (run with `-- -timeout=10` as well).
 #![no_main]
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use libfuzzer_sys::fuzz_target;
 use picket_edge_helper::iptables::exec::{restore_bytes, save_text};
 use picket_edge_helper::iptables::layout;
 use picket_edge_helper::iptables::model::Table;
-use picket_edge_helper::iptables::nat::{IfAddr, redirect_present};
+use picket_edge_helper::iptables::nat::{IfAddr, redirect_coverage};
 use picket_edge_helper::iptables::plan::{Family, Want, plan};
+use picket_edge_helper::iptables::portal::{BridgeTable, Marks};
 use picket_helper_api::FwMode;
 
 /// Longest the placement, plan and redirect checks may take for one input.
@@ -22,6 +24,7 @@ fuzz_target!(|data: &[u8]| {
     // Any bytes survive the text model: a rule read back is named again byte for byte.
     let text = save_text(data.to_vec());
     assert_eq!(restore_bytes(&text), data);
+    let bridge = BridgeTable::parse(&text, "PREROUTING");
     let Ok(t) = Table::parse(&text) else { return };
     let start = Instant::now();
     let ifs = vec![
@@ -83,15 +86,22 @@ fuzz_target!(|data: &[u8]| {
             ifname: "br0".into(),
             addr: "192.168.1.1".parse().unwrap(),
             prefix: 24,
+            stacked: false,
         },
         IfAddr {
             ifname: "br0".into(),
             addr: "fd00::1".parse().unwrap(),
             prefix: 64,
+            stacked: false,
         },
     ];
+    let marks = Ok(Marks {
+        bridge: Arc::new(bridge.into_iter().collect()),
+        raw: Some(t.clone()),
+        mangle: Some(t.clone()),
+    });
     for f in [Family::V4, Family::V6] {
-        let _ = redirect_present(&t, f, &["br0".to_string()], 5335, &addrs);
+        let _ = redirect_coverage(&t, f, &["br0".to_string()], 5335, &addrs, &marks);
     }
     let _ = layout::dnsfilter_active(&t);
     assert!(start.elapsed() < LIMIT, "checks took {:?}", start.elapsed());

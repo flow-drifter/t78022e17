@@ -624,6 +624,7 @@ fn redirects_to_the_edge_are_seen_behind_the_bypass_until_they_go() {
         ifname: "br0".into(),
         addr: ip("192.168.1.1"),
         prefix: 24,
+        stacked: false,
     }];
     let left = |b: &Arc<FakeBackend>| {
         Engine::new(b.clone(), Shared::new())
@@ -656,6 +657,7 @@ fn redirects_to_the_edge_are_seen_behind_the_bypass_until_they_go() {
         ifname: "lo".into(),
         addr: ip("127.0.0.1"),
         prefix: 8,
+        stacked: false,
     });
     let filter = fx("ucgf-6.0.19/nat-dnsfilter-active.rules");
     assert!(filter.contains("--to-destination 127.0.0.1:1053"));
@@ -2545,6 +2547,7 @@ fn dpi32_policy_above_network_block_keeps_enforce_active_and_below_withholds() {
         ifname: "br10".into(),
         addr: "192.0.2.1".parse().unwrap(),
         prefix: 24,
+        stacked: false,
     });
     let r = req(&[("br10", FwMode::Enforce)]);
     let resp = g.apply(&r);

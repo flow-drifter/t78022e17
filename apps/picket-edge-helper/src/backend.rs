@@ -68,6 +68,8 @@ pub trait Backend: Send + Sync + 'static {
     // iptables and addresses
     /// `iptables-save` output, with bytes that aren't UTF-8 escaped ([`exec::save_text`]).
     fn save(&self, family: Family, table: TableName) -> Result<String, ExecError>;
+    /// `ebtables -t <table> -L` output.
+    fn bridge_table(&self, table: &str) -> Result<String, ExecError>;
     /// Runs `iptables-restore --noflush` on `text`, escapes undone ([`exec::restore_bytes`]).
     fn restore(&self, family: Family, text: &str) -> Result<(), ExecError>;
     fn addresses(&self) -> Result<Vec<IfAddr>, ExecError>;
@@ -98,6 +100,8 @@ pub trait Backend: Send + Sync + 'static {
 /// Exec limits.
 const SAVE_TIMEOUT: Duration = Duration::from_secs(15);
 const SAVE_MAX: usize = 32 << 20;
+const BRIDGE_TIMEOUT: Duration = Duration::from_secs(5);
+const BRIDGE_MAX: usize = 4 << 20;
 /// `-w 5` waits up to 5 s for the lock, plus the restore itself.
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(20);
 const IP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -216,9 +220,14 @@ impl Backend for RealBackend {
         let cmd = tool(family, "tables-save");
         let args: &[&str] = match table {
             TableName::Filter => &["-c", "-t", "filter"],
-            TableName::Nat => &["-t", "nat"],
+            _ => &["-t", table.as_str()],
         };
         let out = exec::run(&cmd, args, None, SAVE_TIMEOUT, SAVE_MAX)?;
+        Ok(exec::save_text(out.stdout))
+    }
+
+    fn bridge_table(&self, table: &str) -> Result<String, ExecError> {
+        let out = exec::run("ebtables", &["-t", table, "-L"], None, BRIDGE_TIMEOUT, BRIDGE_MAX)?;
         Ok(exec::save_text(out.stdout))
     }
 

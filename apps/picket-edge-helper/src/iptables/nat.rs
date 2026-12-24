@@ -16,6 +16,10 @@
 //!   matches breaks the proof: an earlier rule that shadows the redirect is caught, and a later
 //!   wrong rule shadowed by a correct one doesn't count.
 //!
+//! - UniFi's rule for guests who haven't signed in (`--mark 0x80000000/0x80000000`, to its own
+//!   resolver) is judged by who can carry that mark ([`super::portal`]). Any other mark match is
+//!   `Maybe`.
+//!
 //! The nat table is untrusted input, and the check runs on re-assert passes (triggered by
 //! firewall changes, every 10 s while the lock watch is healthy, or every 2 s otherwise) and in
 //! the start-up pass before `READY=1`: a run of conditional `RETURN`s
@@ -24,13 +28,14 @@
 //! never covered, and the whole check looks at no more than [`MAX_WALK_STEPS`] rules per family.
 //! Running out of any of these counts as not covered (`redirect_missing`), never as present.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use ipnet::IpNet;
 
 use super::model::{Neg, Rule, Spec, Table};
 use super::plan::Family;
+use super::portal::{self, Carried, Marks};
 
 /// One address the gateway holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +43,8 @@ pub struct IfAddr {
     pub ifname: String,
     pub addr: IpAddr,
     pub prefix: u8,
+    /// The interface sits on another device, as a VLAN does.
+    pub stacked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +120,8 @@ struct Class<'a> {
     own: Vec<IpAddr>,
     /// The interface has an address of this family for a REDIRECT to go to.
     redirect_reaches: bool,
+    /// Whether a match on the hotspot portal's mark holds.
+    portal_mark: Tri,
 }
 
 /// Deepest jump nesting followed.
@@ -251,6 +260,12 @@ impl Class<'_> {
                     t = t.and(ot.not_if(o.neg));
                 }
             }
+            "mark" => {
+                t = match portal::portal_match(m) {
+                    Some(neg) => self.portal_mark.not_if(neg),
+                    None => Tri::Maybe,
+                }
+            }
             "conntrack" | "state" => {
                 for o in &m.opts {
                     let ot = match o.name.as_str() {
@@ -383,6 +398,41 @@ impl Class<'_> {
         }
     }
 
+    /// A rule of `t` that may set the hotspot portal's mark on some packet of the class. `tracked`:
+    /// conntrack has seen the packets by then, so the walk's view of their state holds.
+    fn mark_setter(&self, t: &Table, tracked: bool) -> Option<String> {
+        let mut seen = HashSet::from(["PREROUTING"]);
+        let mut todo = vec!["PREROUTING"];
+        while let Some(chain) = todo.pop() {
+            for r in t.chain(chain).into_iter().flat_map(|c| &c.rules) {
+                let Some(s) = r.spec() else {
+                    return Some("rule too long to read".into());
+                };
+                let mut may_match = s.clone();
+                if !tracked {
+                    may_match
+                        .modules
+                        .retain(|m| !matches!(m.name.as_str(), "conntrack" | "state"));
+                }
+                if self.rule_match(&may_match) == Tri::Never {
+                    continue;
+                }
+                match &s.target {
+                    Some(tg) if t.has_chain(&tg.name) => {
+                        if seen.insert(&tg.name) {
+                            todo.push(&tg.name);
+                        }
+                    }
+                    Some(tg) if portal::target_may_set(tg) => {
+                        return Some(portal::shown(&r.args_text().unwrap_or_default()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
     /// The outcome of `chain` for this class and `goal`, walked once and then reused.
     fn walk<'t>(&self, t: &'t Table, chain: &'t str, goal: Goal<'_>, w: &mut Walk<'t>) -> Outcome {
         if let Some(&o) = w.memo.get(chain) {
@@ -441,6 +491,13 @@ impl Class<'_> {
                         return covered(some_fell);
                     }
                 }
+                // The marked packets' walk holds only while they keep the mark.
+                "MARK" | "CONNMARK"
+                    if self.portal_mark == Tri::Always
+                        && s.target.as_ref().is_some_and(portal::target_may_change) =>
+                {
+                    return Outcome::NotCovered;
+                }
                 "LOG" | "NFLOG" | "MARK" | "CONNMARK" | "TRACE" | "AUDIT" => {}
                 "RETURN" => {
                     if m == Tri::Always {
@@ -488,6 +545,18 @@ struct Walk<'t> {
     steps: usize,
 }
 
+/// What the check proves of one interface's port-53 traffic in one family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Coverage {
+    /// Every query reaches the listener.
+    Redirect,
+    /// Every query does, but for guests who haven't signed in at UniFi's hotspot portal: UniFi's
+    /// own resolver answers them.
+    AfterSignIn,
+    /// Neither is proven; why, when it is only that the portal's mark can't be ruled out.
+    Missing(Option<String>),
+}
+
 /// Is the redirect present for one family? `interfaces` are `redirect.interfaces`, `port` the
 /// listener's port.
 pub fn redirect_present(
@@ -497,21 +566,24 @@ pub fn redirect_present(
     port: u16,
     addrs: &[IfAddr],
 ) -> bool {
-    redirect_coverage(nat, family, interfaces, port, addrs)
+    redirect_coverage(nat, family, interfaces, port, addrs, &Ok(Marks::default()))
         .iter()
-        .all(|(_, ok)| *ok)
+        .all(|(_, c)| *c == Coverage::Redirect)
 }
 
 /// [`redirect_present`] per interface, in the order given: each network's coverage is reported
-/// on its own, so one network's gap never hides behind another's redirect.
+/// on its own, so one network's gap never hides behind another's redirect. `marks` counts only if
+/// `nat` matches the hotspot portal's mark ([`portal::uses_portal_mark`]); an error says why it
+/// couldn't be read.
 pub fn redirect_coverage(
     nat: &Table,
     family: Family,
     interfaces: &[String],
     port: u16,
     addrs: &[IfAddr],
-) -> Vec<(String, bool)> {
-    redirect_coverage_within(nat, family, interfaces, port, addrs, MAX_WALK_STEPS)
+    marks: &Result<Marks, String>,
+) -> Vec<(String, Coverage)> {
+    redirect_coverage_within(nat, family, interfaces, port, addrs, marks, MAX_WALK_STEPS)
 }
 
 /// The sources a client on `iface` may send from in `family`: its on-link subnets and, for IPv6,
@@ -551,8 +623,10 @@ fn redirect_coverage_within(
     interfaces: &[String],
     port: u16,
     addrs: &[IfAddr],
+    marks: &Result<Marks, String>,
     steps: usize,
-) -> Vec<(String, bool)> {
+) -> Vec<(String, Coverage)> {
+    let portal = portal::uses_portal_mark(nat);
     let own: Vec<IpAddr> = addrs
         .iter()
         .map(|a| a.addr)
@@ -564,9 +638,8 @@ fn redirect_coverage_within(
         let redirect_reaches = addrs
             .iter()
             .any(|a| &a.ifname == iface && fam_ok(family, &a.addr));
-        let mut ok = true;
-        for proto in [Proto::Udp, Proto::Tcp] {
-            let class = Class {
+        let classes = |port, portal_mark| {
+            [Proto::Udp, Proto::Tcp].map(|proto| Class {
                 family,
                 iface,
                 proto,
@@ -575,20 +648,79 @@ fn redirect_coverage_within(
                 subnets: subnets.clone(),
                 own: own.clone(),
                 redirect_reaches,
-            };
-            let mut w = Walk {
-                memo: HashMap::new(),
-                stack: Vec::new(),
-                steps,
-            };
-            if class.walk(nat, "PREROUTING", Goal::Redirect, &mut w) != Outcome::Covered {
-                ok = false;
-                break;
+                portal_mark,
+            })
+        };
+        let covered = |classes: &[Class<'_>]| {
+            classes.iter().all(|class| {
+                let mut w = Walk {
+                    memo: HashMap::new(),
+                    stack: Vec::new(),
+                    steps,
+                };
+                class.walk(nat, "PREROUTING", Goal::Redirect, &mut w) == Outcome::Covered
+            })
+        };
+        // Who carries the portal's mark is settled once the packets without it are proven.
+        let unmarked = classes(port, Tri::Never);
+        let coverage = if !covered(&unmarked) {
+            Coverage::Missing(None)
+        } else if !portal {
+            Coverage::Redirect
+        } else {
+            let stacked = addrs.iter().any(|a| &a.ifname == iface && a.stacked);
+            match carried(nat, marks, &unmarked, stacked) {
+                Ok(Carried::Never) => Coverage::Redirect,
+                // The gateway's port 53 is UniFi's: none of the marked queries needs a Picket port.
+                Ok(Carried::BeforeSignIn) if covered(&classes(DNS_PORT, Tri::Always)) => {
+                    Coverage::AfterSignIn
+                }
+                Ok(Carried::BeforeSignIn) => Coverage::Missing(Some(format!(
+                    "DNS with UniFi's hotspot mark {:#x} isn't shown to reach UniFi's resolver on port 53",
+                    portal::PORTAL_MARK
+                ))),
+                Err(why) => Coverage::Missing(Some(format!(
+                    "who carries UniFi's hotspot mark {:#x} can't be told: {why}",
+                    portal::PORTAL_MARK
+                ))),
             }
-        }
-        out.push((iface.clone(), ok));
+        };
+        out.push((iface.clone(), coverage));
     }
     out
+}
+
+/// Whose packets on the interface of `classes` carry the hotspot portal's mark in the nat table.
+/// `stacked`: the interface sits on another device, whose bridge may have marked them.
+fn carried(
+    nat: &Table,
+    marks: &Result<Marks, String>,
+    classes: &[Class<'_>],
+    stacked: bool,
+) -> Result<Carried, String> {
+    if stacked {
+        return Err("the interface sits on another device".into());
+    }
+    let marks = marks.as_ref().map_err(Clone::clone)?;
+    // The raw table comes before conntrack.
+    let tables = [
+        (marks.raw.as_ref(), false),
+        (marks.mangle.as_ref(), true),
+        (Some(nat), true),
+    ];
+    for (t, tracked) in tables.into_iter().filter_map(|(t, tracked)| Some((t?, tracked))) {
+        // Wherever it is: it may set or clear the mark before the rest of its rule is compared.
+        if portal::copies_socket_mark(t) {
+            return Err("an iptables rule copies the mark of a socket".into());
+        }
+        if let Some(rule) = classes.iter().find_map(|c| c.mark_setter(t, tracked)) {
+            return Err(format!("iptables {rule}"));
+        }
+    }
+    match classes.first() {
+        Some(c) => portal::bridge_carried(&marks.bridge, c.iface),
+        None => Ok(Carried::Never),
+    }
 }
 
 /// Does every NEW packet of `queries` (protocol and destination port) arriving on `iface` from its
@@ -620,6 +752,7 @@ pub fn hook_reached(
             subnets: subnets.to_vec(),
             own: Vec::new(),
             redirect_reaches: false,
+            portal_mark: Tri::Maybe,
         };
         let mut w = Walk {
             memo: HashMap::new(),
@@ -649,6 +782,7 @@ mod tests {
             ifname: i.into(),
             addr: ip.parse().unwrap(),
             prefix: p,
+            stacked: false,
         };
         vec![
             a("lo", "127.0.0.1", 8),
@@ -822,9 +956,9 @@ mod tests {
         let t = nat(&rules);
         let ifs = ["br0".to_string()];
         let within = |steps| {
-            redirect_coverage_within(&t, Family::V4, &ifs, 5335, &addrs(), steps)
+            redirect_coverage_within(&t, Family::V4, &ifs, 5335, &addrs(), &Ok(Marks::default()), steps)
                 .iter()
-                .all(|(_, ok)| *ok)
+                .all(|(_, c)| *c == Coverage::Redirect)
         };
         assert!(!within(1_000));
         // Within it, the same table is proven.
@@ -850,6 +984,7 @@ mod tests {
             ifname: "br0".into(),
             addr: "fe80::1".parse().unwrap(),
             prefix: 64,
+            stacked: false,
         });
         let ifs = vec!["br0".to_string()];
         let v6 = "-A HOOK -i br0 -p udp -m udp --dport 53 -j DNAT --to-destination [fd00::1]:5335\n\
@@ -892,6 +1027,7 @@ mod tests {
             ifname: "br0".into(),
             addr: "192.168.2.1".parse().unwrap(),
             prefix: 24,
+            stacked: false,
         });
         assert!(on(&a, Family::V4, "br0"));
     }

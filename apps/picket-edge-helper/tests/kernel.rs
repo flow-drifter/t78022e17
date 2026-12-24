@@ -40,7 +40,9 @@ use picket_edge_helper::fast::to_op;
 use picket_edge_helper::ipset::{CreateSpec, Elem, SetFamily, SetType};
 use picket_edge_helper::iptables::layout::{DNS6, FWD, MON};
 use picket_edge_helper::iptables::model::Table;
+use picket_edge_helper::iptables::nat::{Coverage, IfAddr, redirect_coverage};
 use picket_edge_helper::iptables::plan::{chain_rules, dns6_rules};
+use picket_edge_helper::iptables::portal::{BRIDGE_TABLES, BridgeTable, Marks};
 use picket_edge_helper::iptables::{Family, TableName};
 use picket_edge_helper::shared::Shared;
 use picket_edge_helper::snapshot;
@@ -168,6 +170,7 @@ fn kernel_inner() {
     }
     let dir = tempfile::tempdir().unwrap();
     let b = Arc::new(RealBackend::new(dir.path().to_path_buf()));
+    portal_mark_tables(&b);
     for f in Family::BOTH {
         let t = minimal_gateway(&b, f, &["lo", "eth9"], "");
         b.restore(f, &t).unwrap();
@@ -476,6 +479,60 @@ const NET6: Net = Net {
     blocked: "2001:db8:5::5",
     out_prefix: 64,
 };
+
+/// `ebtables` and the raw and mangle tables as the real tools print them: a mark set for one
+/// guest bridge is told apart from the other bridges' traffic.
+fn portal_mark_tables(b: &RealBackend) {
+    for args in [
+        "-t nat -N GUEST",
+        "-t nat -A PREROUTING --logical-in br20 -j GUEST",
+        "-t nat -A GUEST -s 02:00:00:00:00:01 -j RETURN",
+        "-t nat -A GUEST -j mark --mark-or 0x80000000 --mark-target ACCEPT",
+    ] {
+        run("ebtables", &args.split(' ').collect::<Vec<_>>());
+    }
+    let nat = Table::parse(
+        "-A PREROUTING -m mark --mark 0x80000000/0x80000000 -p udp -j REDIRECT --to-ports 53\n\
+-A PREROUTING -m mark --mark 0x80000000/0x80000000 -p tcp -j REDIRECT --to-ports 53\n\
+-A PREROUTING -p udp -m udp --dport 53 -j DNAT --to-destination 192.0.2.1:5335\n\
+-A PREROUTING -p tcp -m tcp --dport 53 -j DNAT --to-destination 192.0.2.1:5335\n",
+    )
+    .unwrap();
+    let addrs = [("br0", "192.0.2.1"), ("br20", "198.51.100.1")].map(|(i, a)| IfAddr {
+        ifname: i.into(),
+        addr: ip(a),
+        prefix: 24,
+        stacked: false,
+    });
+    let bridge =
+        BRIDGE_TABLES.map(|(t, entry)| BridgeTable::parse(&b.bridge_table(t).unwrap(), entry).unwrap());
+    let table = |t| match b.save(Family::V4, t) {
+        Ok(text) => {
+            let t = Table::parse(&text).unwrap();
+            assert!(t.has_chain("PREROUTING"), "{text}");
+            Some(t)
+        }
+        Err(e) => {
+            assert!(e.no_such_table(), "{t:?}: {e}");
+            None
+        }
+    };
+    let marks = Ok(Marks {
+        bridge: Arc::new(bridge.to_vec()),
+        raw: table(TableName::Raw),
+        mangle: table(TableName::Mangle),
+    });
+    let ifs = ["br0".to_string(), "br20".to_string()];
+    assert_eq!(
+        redirect_coverage(&nat, Family::V4, &ifs, 5335, &addrs, &marks),
+        vec![
+            ("br0".to_string(), Coverage::Redirect),
+            ("br20".to_string(), Coverage::AfterSignIn)
+        ]
+    );
+    let e = b.bridge_table("nosuch").unwrap_err();
+    assert!(e.no_such_table(), "{e}");
+}
 
 fn run(cmd: &str, args: &[&str]) {
     let out = Command::new(cmd)

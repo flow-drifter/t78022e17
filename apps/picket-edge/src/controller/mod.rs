@@ -70,9 +70,7 @@ use picket_api::unifi::{
     MAX_CONTROLLER_WRITES, MAX_INVENTORY_BYTES, RETRY_S, WriteResult, WriteState,
 };
 use picket_api::unifi::{Topology, TopologyAck};
-use picket_api::unifi_nat::{
-    DnsState, NatIntent, NatRepair, NatResult, NatRule, NatState, RuleState, nat_description,
-};
+use picket_api::unifi_nat::{NatIntent, NatRepair, NatResult, NatRule, NatState, RuleState, nat_description};
 use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger, TrackedResource, UntrackedResource};
 
 use crate::core_client::ClientError;
@@ -1399,9 +1397,7 @@ impl Worker {
                 .iter()
                 .find(|n| n.network == intent.network)
                 .and_then(|n| n.families.iter().find(|f| f.family == intent.family))
-                .is_some_and(|f| {
-                    f.dns == DnsState::Redirect && intent.target.is_some() && f.target == intent.target
-                })
+                .is_some_and(|f| f.dns.redirected() && intent.target.is_some() && f.target == intent.target)
         };
         let gateway_armed = self.dns_fw_gateway_armed;
         let mut next_persisted = persisted_repairs.clone();
