@@ -2,8 +2,8 @@
 
 Checks that #1716 left open, for #1756, with a bundle of 19.75 million generated names and 5,676 patterns.
 
-**These are results from GitHub's x86-64 and arm64 runners. They are not Cloud Gateway Fiber results.** The
-checks that need a gateway are in #1755.
+**These are results from GitHub's x86-64 and arm64 runners, not from a Cloud Gateway Fiber,** except the one
+restart time that names it. The checks that need a gateway are in #1755.
 
 ## Findings
 
@@ -43,7 +43,8 @@ architecture.
 - **Answers.** Nine listed names were asked for in turn, one from each list. All 443,906 answers after a name's
   first block were right. Without a restart none was lost, and p99 was 0.2 to 0.6 ms.
 - **A restart interrupts DNS** while the edge loads its bundles from disk: 4 to 5 s with one full-size bundle and
-  10 to 12 s with two, by when the edge reported its bundles loaded.
+  10 to 12 s with two on these runners, by when the edge reported its bundles loaded. A Cloud Gateway Fiber took
+  14 to 16 s with one. Both are from before #2044, see [below](#a-restart).
 - **"After a restart of the edge"** is how these commits behaved, before #1853.
 - **A damaged file costs CPU time.** The edge tries again after 1 s, then doubles the wait up to 5 minutes, and
   each try builds everything again. In the first 90 s that took 29 to 39 s of CPU time with one bundle and
@@ -51,6 +52,37 @@ architecture.
 - **After a kill** the edge waits five minutes before it tries again, as
   [decision 0230](../decisions/0230-an-edge-out-of-memory.md) says. It was killed while building, before
   anything new was live.
+
+## A restart
+
+On a Cloud Gateway Fiber, `systemctl restart picket-edge` with one bundle of 19.75 million names stopped DNS for
+14 to 16 s (ten restarts, median 14.2 s, at `0b1687d1`). The name shards loaded one after the other, about 13 s of
+CPU time on one core. Since #2044 the edge loads up to three at a time while no config runs yet, and leaves one core
+free.
+
+Time from the start of the process to the first right answer, on GitHub's arm64 runners, median and range:
+
+| Bundles, budget | Cores | One at a time | Up to three |
+| --- | ---: | ---: | ---: |
+| One, 512 MiB | 4 | 4.06 s (4.06 to 4.08) | 1.51 s (1.49 to 1.53) |
+| Two, 600 MiB | 4 | 8.11 s (8.09 to 8.41) | 2.94 s (2.93 to 3.02) |
+| One, 512 MiB | 3 | 3.39 s | 1.78 s |
+| One, 512 MiB | 2 | 3.39 s (3.38 to 3.39) | 3.41 s (3.41 to 3.78) |
+| One, 512 MiB | 1 | 3.39 s | 3.40 s |
+
+- **Compare within a row only.** The runs with four cores got runners with a Neoverse-N2 and the ones with fewer a
+  faster Neoverse-V3, where the same load took 3.4 s of CPU time instead of 4.05. That is why one at a time is
+  faster with three cores than with four.
+- **Memory:** the highest process memory went from 225 to 226 MiB with one bundle and from 447 to 448 MiB with two.
+  A shard needs at most 1 MiB while it loads beyond what it keeps. No run reached `MemoryHigh`.
+- **CPU time** is the same before and after: 4.05 s with one bundle and 8.1 s with two, on four cores.
+  Bundles still load one after the other.
+- **With one or two cores** the shards load one at a time as before.
+- **Not measured since the change:** a gateway (#1755).
+- **How:** the edge ran as its own process with its service's environment and memory limits, and was asked for a
+  listed name without pause, so the times are within about 20 ms. Both builds took turns, eight restarts each with
+  four cores and three each with fewer. The bundles had 19.8 million generated names each in 32 shards. The build
+  before was `cc950bb6`.
 
 ## A change of patterns that fails part way
 
