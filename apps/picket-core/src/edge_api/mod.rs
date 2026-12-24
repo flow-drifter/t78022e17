@@ -272,17 +272,11 @@ async fn confirmed_install(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     if !state.recovery.confirmed() {
-        let mut r = api::error(
-            StatusCode::SERVICE_UNAVAILABLE,
+        return api::retry_later(
+            1,
             "starting",
             "core is finishing an instance recovery; try again in a moment",
-        )
-        .into_response();
-        r.headers_mut().insert(
-            axum::http::header::RETRY_AFTER,
-            axum::http::HeaderValue::from_static("1"),
         );
-        return r;
     }
     next.run(req).await
 }
