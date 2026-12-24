@@ -25,7 +25,7 @@ ENV CARGO_TARGET_DIR=/target
 RUN cargo build --release --locked --manifest-path "${MANIFEST}" --bin "${BIN}" \
  && install -D -m 0755 "/target/release/${BIN}" /out/picket-provider-run
 
-FROM docker.io/library/debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM docker.io/library/debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 # The security fixes released since the base image was built.
 RUN apt-get update \
  && apt-get upgrade -y \
