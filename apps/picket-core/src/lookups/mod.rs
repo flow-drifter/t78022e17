@@ -1033,9 +1033,9 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
 /// (`lookup_call_ms`) and `lookup_provider_down` (breaker open, or paused by rejections, for
 /// 15 min; core.md §9): core's own client's breaker and pause (read from the client, whether or
 /// not core made a call), and what online edges' heartbeats report: an open breaker, or a pause
-/// (their `paused` or `rejected` totals moved within [`EDGE_PAUSE_FRESH`]). A sample between two
-/// pauses, or between two open periods of the breaker, doesn't restart the 15 minutes: the
-/// provider must look up for [`UP_GRACE`] first.
+/// (one still running, or `paused` or `rejected` totals that moved within [`EDGE_PAUSE_FRESH`]).
+/// A sample between two pauses, or between two open periods of the breaker, doesn't restart the
+/// 15 minutes: the provider must look up for [`UP_GRACE`] first.
 async fn sample(state: SharedState) {
     let mut t = tokio::time::interval(Duration::from_secs(30));
     t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1178,6 +1178,7 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
         let mut edges_refused: Vec<String> = Vec::new();
         let mut edges_auth_failed: Vec<String> = Vec::new();
         let mut earliest_edge_retry: Option<Timestamp> = None;
+        let mut auth_retry_wall: Option<Timestamp> = None;
         for (e, l) in &live {
             let Some(hb) = l.heartbeat.as_ref().filter(|_| {
                 l.heartbeat_at
@@ -1189,26 +1190,35 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
                 continue;
             };
             let est = m.state;
-            if est == LookupClientState::InvalidCredentials {
+            // Failed credentials are their own alert. They cover up any other state, but the edge's
+            // open breaker and moving totals still count below.
+            let earliest = if est == LookupClientState::InvalidCredentials {
                 edges_auth_failed.push(e.clone());
-                continue;
-            }
-            if let Some(edge_retry) = edge_retry_at(l, hb, m, now) {
-                earliest_edge_retry = Some(earliest_edge_retry.map_or(edge_retry, |cur| cur.min(edge_retry)));
+                &mut auth_retry_wall
+            } else {
+                &mut earliest_edge_retry
+            };
+            let retry = edge_retry_at(l, hb, m, now);
+            if let Some(edge_retry) = retry {
+                *earliest = Some(earliest.map_or(edge_retry, |cur| cur.min(edge_retry)));
             }
             if m.breaker_open != 0 || est == LookupClientState::BreakerOpen {
                 edges_open.push(e.clone());
             }
-            if est == LookupClientState::Refused {
-                edges_refused.push(e.clone());
+            // The state outlasts the pause: it stays until a probe call gets an answer, which an
+            // edge makes only for a client's next uncached name. A quiet edge whose pause has
+            // ended (no retry time ahead) must not hold the provider down.
+            let pausing =
+                matches!(est, LookupClientState::RateLimited | LookupClientState::Refused) && retry.is_some();
+            let moved = edge_pauses
+                .get(&(e.clone(), id.clone()))
+                .and_then(|ep| ep.moved)
+                .is_some_and(|t| mono.duration_since(t) <= EDGE_PAUSE_FRESH);
+            if pausing || moved {
                 edges_paused.push(e.clone());
-            } else if est == LookupClientState::RateLimited
-                || edge_pauses
-                    .get(&(e.clone(), id.clone()))
-                    .and_then(|ep| ep.moved)
-                    .is_some_and(|t| mono.duration_since(t) <= EDGE_PAUSE_FRESH)
-            {
-                edges_paused.push(e.clone());
+                if est == LookupClientState::Refused {
+                    edges_refused.push(e.clone());
+                }
             }
         }
         edges_open.sort();
@@ -1222,14 +1232,17 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
         let core_paused = core_paused || core_paused_until.is_some();
         let paused = core_paused || !edges_paused.is_empty();
         let down = breaker || paused;
+        let core_state_retry = core_retry_mono.and_then(|u| {
+            let d = u.saturating_duration_since(tokio::time::Instant::now());
+            jiff::SignedDuration::try_from(d).ok().map(|sd| now + sd)
+        });
         let core_retry_wall = core_paused_until
             .or_else(|| rt.breaker_until.filter(|u| *u > now))
-            .or_else(|| {
-                core_retry_mono.and_then(|u| {
-                    let d = u.saturating_duration_since(tokio::time::Instant::now());
-                    jiff::SignedDuration::try_from(d).ok().map(|sd| now + sd)
-                })
-            });
+            .or_else(|| core_state_retry.filter(|_| !core_auth_failed));
+        let auth_retry_wall = [core_state_retry.filter(|_| core_auth_failed), auth_retry_wall]
+            .into_iter()
+            .flatten()
+            .min();
         let down_retry_wall = [core_retry_wall, earliest_edge_retry].into_iter().flatten().min();
         let mut since = None;
         let mut calls_since: Option<picket_api::Histogram> = None;
@@ -1276,7 +1289,7 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
                 "provider": id,
                 "failed_on_core": core_auth_failed,
                 "failed_on_edges": edges_auth_failed,
-                "retry_at": core_retry_wall.map(|t| crate::util::ts(&t)),
+                "retry_at": auth_retry_wall.map(|t| crate::util::ts(&t)),
             }),
         );
         if let Err(e) = state
@@ -1294,7 +1307,6 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
             format!("Lookup provider {id} is down"),
             serde_json::json!({
                 "provider": id,
-                "state": core_state,
                 "breaker_open": breaker,
                 "breaker_open_on_core": core_breaker,
                 "breaker_open_on_edges": edges_open,

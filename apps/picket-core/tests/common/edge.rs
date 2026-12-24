@@ -462,6 +462,62 @@ where
     super::wait::poll_within(Duration::from_secs(60), f).await
 }
 
+/// Starts the real edge against `c`, with its config file and directories where given, and
+/// approves it. Returns it with its id.
+pub async fn start_real(
+    c: &super::Core,
+    config: &std::path::Path,
+    data: &std::path::Path,
+    run: &std::path::Path,
+    tuning: picket_edge::service::Tuning,
+) -> (picket_edge::service::Running, String) {
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        config,
+        serde_json::to_vec_pretty(&json!({
+            "core_url": format!("https://127.0.0.1:{}", c.info.edge.port()),
+            "core_key": c.info.fingerprint,
+            "updates_enabled": false,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let r = picket_edge::service::start(
+        picket_edge::service::Options {
+            config: Some(config.to_owned()),
+            data_dir: Some(data.to_owned()),
+            runtime_dir: run.to_owned(),
+        },
+        tuning,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let fp = r.edge.identity.fingerprint.clone();
+    assert!(
+        eventually(|| async {
+            picket_core::edges::list_pending(&c.state.db)
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.key == fp)
+        })
+        .await
+    );
+    let approved = picket_core::edges::approve_pending(
+        &c.state.config,
+        &fp,
+        picket_core::config::model::EdgeDef {
+            name: "ucg".into(),
+            ..Default::default()
+        },
+        picket_core::config::Actor::cli(),
+    )
+    .await
+    .unwrap();
+    (r, approved.id)
+}
+
 /// An `answer` record and its id.
 pub fn answer(boot: &str, seq: u64, ts: &str, wire: &[u8]) -> (Value, String) {
     use base64::Engine as _;

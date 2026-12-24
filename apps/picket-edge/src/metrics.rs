@@ -15,9 +15,7 @@ use arc_swap::ArcSwap;
 
 use picket_api::histogram::{BUCKETS, Histogram, bucket_index};
 use picket_api::logs::{Decision, FwRefusal};
-use picket_api::session::{
-    ByDecision, ColdMetrics, LookupMetrics, Metrics as MetricsSnapshot, UpstreamMetrics,
-};
+use picket_api::session::{ByDecision, ColdMetrics, Metrics as MetricsSnapshot, UpstreamMetrics};
 
 /// Most keys a keyed map tracks (bounded; keys come from the config). Further keys share an
 /// `other` entry.
@@ -152,27 +150,6 @@ pub struct UpstreamCounters {
 }
 
 #[derive(Default)]
-pub struct LookupCounters {
-    pub calls: AtomicU64,
-    pub call_ms: MsHistogram,
-    pub timeouts: AtomicU64,
-    pub late: AtomicU64,
-    pub errors: AtomicU64,
-    pub rejected: AtomicU64,
-    /// Gauge: 1 while the breaker is open.
-    pub breaker_open: AtomicU64,
-    pub paused: AtomicU64,
-    pub cache_hits: AtomicU64,
-    pub set_hits: AtomicU64,
-    pub cache_misses: AtomicU64,
-    pub evictions: AtomicU64,
-    /// Gauge.
-    pub entries: AtomicU64,
-    /// Gauge.
-    pub bytes: AtomicU64,
-}
-
-#[derive(Default)]
 pub struct ColdCounters {
     pub blocks: AtomicU64,
     pub unchecked: AtomicU64,
@@ -196,7 +173,6 @@ pub struct Metrics {
     /// [`FwRefusal::ALL`]'s order).
     fw_servfail: [AtomicU64; 5],
     pub upstream: Keyed<UpstreamCounters>,
-    pub lookups: Keyed<LookupCounters>,
     pub cold: Keyed<ColdCounters>,
 }
 
@@ -263,28 +239,9 @@ impl Metrics {
                 scrubbed: u.scrubbed.snapshot(|c| g(c)),
                 skipped_reason: None,
             }),
-            lookups: self.lookups.snapshot(|l| LookupMetrics {
-                calls: g(&l.calls),
-                call_ms: l.call_ms.snapshot(),
-                timeouts: g(&l.timeouts),
-                late: g(&l.late),
-                errors: g(&l.errors),
-                rejected: g(&l.rejected),
-                refused: 0,
-                auth_errors: 0,
-                breaker_open: g(&l.breaker_open),
-                paused: g(&l.paused),
-                state: picket_api::session::LookupClientState::Active,
-                retry_after_s: None,
-                cache_generation: None,
-                cache_hits: g(&l.cache_hits),
-                set_hits: g(&l.set_hits),
-                cache_misses: g(&l.cache_misses),
-                evictions: g(&l.evictions),
-                entries: g(&l.entries),
-                bytes: g(&l.bytes),
-                inflight: None,
-            }),
+            // The lookup clients keep these ([`crate::dns::lookups::Lookups::metrics`]); the heartbeat
+            // adds them.
+            lookups: BTreeMap::new(),
             cold: self.cold.snapshot(|c| ColdMetrics {
                 blocks: g(&c.blocks),
                 unchecked: g(&c.unchecked),

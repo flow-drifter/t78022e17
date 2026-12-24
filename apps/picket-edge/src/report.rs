@@ -142,7 +142,12 @@ pub async fn heartbeat(edge: &Edge, helper_cpu: &mut HelperCpu) -> Heartbeat {
                 m.upstream.entry(k).or_default().skipped_reason = Some(reason);
             }
             // Lookup clients keep their own running totals (picket-lookup).
-            m.lookups.extend(edge.dns.lookups.metrics());
+            m.lookups = edge.dns.lookups.metrics();
+            // An activation updates the clients before queries move to the new publication: core
+            // takes a flush as confirmed once queries run its generation.
+            for (id, l) in &mut m.lookups {
+                l.cache_generation = active.services.lookup(id).map(|c| c.generation().to_string());
+            }
             m
         },
         spool: SpoolInfo {

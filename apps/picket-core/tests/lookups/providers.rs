@@ -575,6 +575,95 @@ async fn provider_down_counts_edge_pauses_and_keeps_its_timer_across_gaps() {
     );
 }
 
+/// A core with `q9` attached before the answer and `lookup_provider_down` raised without delay.
+async fn setup_down_at_once() -> Setup {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        by_name(),
+    )
+    .await;
+    let r = common::bundles::ui(&s.c, reqwest::Method::PUT, "/settings")
+        .json(&json!({"alerts": {"delays": {"lookup_provider_down": "0s"}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    s
+}
+
+/// Sends a heartbeat with `q9`'s metrics, waits until core holds it and takes a sample.
+async fn beat_and_sample(s: &Setup, ws: &mut common::edge::Ws, up: u64, q9: serde_json::Value) {
+    let mut hb = common::edge::heartbeat("b1", s.c.state.clock.now(), up, 0);
+    hb["metrics"]["lookups"] = json!({"q9": q9});
+    common::edge::send(ws, json!({"type": "heartbeat", "data": hb})).await;
+    wait_for("the heartbeat", 10, || async {
+        let live = s.c.state.edges.hub.live(&s.edge.id);
+        live.heartbeat.as_ref().is_some_and(|h| h.up_ms == up)
+    })
+    .await;
+    picket_core::lookups::sample_once(&s.c.state).await.unwrap();
+}
+
+/// An edge whose credentials failed raises `lookup_provider_down` too once its breaker is open or
+/// its lookups are refused as paused, though it reports only `invalid_credentials`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edges_failed_credentials_hide_neither_its_open_breaker_nor_its_pause() {
+    let s = setup_down_at_once().await;
+    let (mut ws, _) = s.edge.session(common::edge::hello("b1")).await;
+    let auth_only = json!({"state": "invalid_credentials", "retry_after_s": 60, "auth_errors": 1});
+    beat_and_sample(&s, &mut ws, 1_000, auth_only).await;
+    let alert = |kind: &str| {
+        let key = format!("{kind}:q9");
+        let alerts = s.c.state.alerts.clone();
+        async move { alerts.get_by_key(&key).await.unwrap() }
+    };
+    let auth = alert("lookup_provider_auth_failed").await.unwrap();
+    assert_eq!(auth.details["failed_on_edges"], json!([s.edge.id]));
+    assert!(auth.details["retry_at"].is_string(), "{}", auth.details);
+    assert!(alert("lookup_provider_down").await.is_none(), "credentials alone");
+
+    let and_breaker = json!({"state": "invalid_credentials", "auth_errors": 1, "breaker_open": 1});
+    beat_and_sample(&s, &mut ws, 31_000, and_breaker).await;
+    let down = alert("lookup_provider_down").await.unwrap();
+    assert_eq!(down.details["breaker_open_on_edges"], json!([s.edge.id]));
+    assert_eq!(down.details["paused_on_edges"], json!([]));
+
+    let and_paused = json!({"state": "invalid_credentials", "auth_errors": 1, "rejected": 1, "paused": 3});
+    beat_and_sample(&s, &mut ws, 61_000, and_paused).await;
+    let down = alert("lookup_provider_down").await.unwrap();
+    assert_eq!(down.details["breaker_open_on_edges"], json!([]));
+    assert_eq!(down.details["paused_on_edges"], json!([s.edge.id]));
+}
+
+/// A rate-limited edge counts as paused while its pause runs. Its state stays `rate_limited` until
+/// its next call gets an answer, which a quiet edge may not make for hours: a pause that ended
+/// doesn't hold the provider down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ended_pause_on_a_quiet_edge_does_not_hold_the_provider_down() {
+    let s = setup_down_at_once().await;
+    let (mut ws, _) = s.edge.session(common::edge::hello("b1")).await;
+    // The first heartbeat of a boot is the baseline of its totals: only the state tells here.
+    let running = json!({"state": "rate_limited", "retry_after_s": 60, "rejected": 1});
+    beat_and_sample(&s, &mut ws, 1_000, running).await;
+    let ended = json!({"state": "rate_limited", "rejected": 1});
+    beat_and_sample(&s, &mut ws, 61_000, ended).await;
+    let alert = || async {
+        let a = s.c.state.alerts.get_by_key("lookup_provider_down:q9").await;
+        a.unwrap().expect("raised while the pause ran")
+    };
+    let raised = alert().await;
+    assert_eq!(raised.state, picket_core::alerts::AlertState::Open);
+    assert_eq!(raised.details["paused_on_edges"], json!([s.edge.id]));
+    let later = tokio::time::Instant::now() + picket_core::lookups::UP_GRACE;
+    picket_core::lookups::sample_at(&s.c.state, later).await.unwrap();
+    assert_eq!(
+        alert().await.state,
+        picket_core::alerts::AlertState::Resolved,
+        "the pause ended"
+    );
+}
+
 /// L14 — providers.md §4 Self-tests ("when the provider is saved"): a save that changes only
 /// settings runs the self-test too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

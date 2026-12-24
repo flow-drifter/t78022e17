@@ -1379,7 +1379,6 @@ function buildLookupOutageRows(
   knownProvider: LookupProviderDef | undefined,
   edges: EdgeView[] | undefined,
 ): FactRow[] {
-  const state = strField(d, "state");
   const retryAt = strField(d, "retry_at");
   const pausedUntil = strField(d, "paused_until");
   const breakerEdges = strArrayField(d, "breaker_open_on_edges");
@@ -1393,7 +1392,6 @@ function buildLookupOutageRows(
   if (providerId) {
     rows.push({ label: "Lookup provider", value: escapeControl(knownProvider?.name || providerId) });
   }
-  if (state) rows.push({ label: "Recorded state", value: lookupInstanceStateLabel(state) });
   rows.push(
     { label: "Core breaker", value: coreBreaker ? "Open" : "Closed" },
     { label: "Core paused", value: corePaused ? "Paused" : "Active" },
