@@ -10,7 +10,7 @@ full-size lists used development machines and hosted runners.
   `MemoryMax` 810 MiB, no swap for the edge.
 
 **Two later changes make some of these figures out of date.** Everything here, the advice on budgets included, is
-for `0b1687d1`. Neither change has been measured on a gateway yet (#2122).
+for `0b1687d1`. Both changes have been [measured on a gateway since](cloud-gateway-fiber-packed.md), with one bundle.
 
 - **Restarts:** since #2044 the edge loads up to three shards at once when it starts
   ([runner results](full-size-checks.md#a-restart)).

@@ -53,6 +53,6 @@ One hot shard, names of one kind under one parent.
 
 ## Limits
 
-- The real size is core's calculation, which a test in `picket-bundle` compares with what the reader holds. No
-  gateway was measured.
+- The real size is core's calculation, which a test in `picket-bundle` compares with what the reader holds. A
+  gateway was measured later ([results](cloud-gateway-fiber-packed.md#hot_max_mib-at-20-and-60-mib)).
 - Real lists were not run. In a full-size bundle of them a name took about 6 bytes (`packed-names.md`).
