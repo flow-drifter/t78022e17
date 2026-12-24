@@ -116,7 +116,7 @@ pub(super) fn locate(
     if dev.id.as_deref() != device_id {
         bail!("it was adopted again since the edge installed the guard");
     }
-    if dev.state != Some(1) {
+    if !crate::controller::read::is_online(dev.state) {
         bail!("the UniFi controller says it isn't connected");
     }
     let ip = dev
@@ -314,6 +314,21 @@ mod tests {
         );
         // Only the one that failed is left for the next run.
         assert_eq!(recorded(&l).unwrap().into_keys().collect::<Vec<_>>(), [AP2]);
+    }
+
+    #[tokio::test]
+    async fn an_ap_that_unifi_is_provisioning_is_cleaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = layout(dir.path());
+        // The uninstall's own changes in UniFi put it in this state for a while.
+        let mut provisioning = device(AP1, "d1", "192.0.2.11");
+        provisioning["state"] = json!(5);
+        let devices = devices(vec![provisioning]).await;
+        let mut aps = recorded(&l).unwrap();
+        aps.retain(|mac, _| mac == AP1);
+        let r = remove_each(&l, &devices, aps, true, async |_, _, _| Ok(())).await;
+        assert!(matches!(&r[..], [r] if r.result.is_ok()), "{r:?}");
+        assert!(!recorded(&l).unwrap().contains_key(AP1));
     }
 
     #[tokio::test]
