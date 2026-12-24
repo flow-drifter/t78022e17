@@ -577,3 +577,22 @@ pub fn outcome(o: &Outcome) -> String {
         }
     }
 }
+
+/// `n` block rules on names of their own, which take about 18 bytes each on an edge: random ones, as
+/// similar names pack into far less.
+pub fn block_rules(prefix: &str, n: usize) -> String {
+    (0..n)
+        .map(|i| format!("||{}^\n", random_name(prefix, i)))
+        .collect()
+}
+
+/// The `i`th name of [`block_rules`].
+pub fn random_name(prefix: &str, i: usize) -> String {
+    let hash = picket_bundle::hash::KeyHash::of(0, format!("{prefix}{i}").as_bytes());
+    format!("{prefix}{:032x}.example", hash.0)
+}
+
+/// The bytes the hot part of `bundle`'s version takes on an edge.
+pub fn hot_bytes(c: &Core, head: &str) -> u64 {
+    load(c, head).2.shards.iter().map(|s| s.ram).sum()
+}

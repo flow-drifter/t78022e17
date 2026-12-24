@@ -2462,7 +2462,7 @@
           },
           "hot_max_mib": {
             "default": null,
-            "description": "Block bundles only: the hot part's cap for `auto` feeds; null = no cap. When their names\ndon't all fit, they fill 95 % of it, which leaves room for new ones.",
+            "description": "Block bundles only: the hot part's cap for `auto` feeds; null = no cap. It limits what the names\ntake in a gateway's memory, about 3 to 26 bytes each depending on the list. When they don't all\nfit, they fill 95 % of it, which leaves room for new ones.",
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 0,

@@ -62,6 +62,7 @@ use super::keyset::{BuildKeys, KeySet};
 use super::side_index::{self, SideIndex};
 use super::source::{Row, View};
 use super::store::{self, IpShardRow, ShardRow, parse_part, part_kind, part_text};
+use super::tier::HotCost;
 
 /// Deltas a shard's chain may hold before its base is rebuilt (bundles.md §5).
 pub const MAX_CHAIN_DELTAS: u64 = 1000;
@@ -898,6 +899,7 @@ async fn plan_parts(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     // The overlay budget of the edges that carry the bundle (bundles.md §5).
     if !fresh {
         overlay_compaction(cx, ctx, &mut a, prev_head.as_ref()).await?;
+        hot_limit_compaction(cx, ctx, &mut a).await?;
     }
     queue_tasks(&mut a);
     if !fresh {
@@ -1340,6 +1342,78 @@ pub fn parse_part_id(s: &str) -> Option<PartId> {
         "ip" => rest.parse().ok().map(PartId::Ip),
         _ => None,
     }
+}
+
+/// Keeps the hot part within `hot_max_mib` while its names fit: a changed name takes far more in an
+/// overlay than in a base, and one that left still takes its bytes of the base. The shards that would
+/// save most are rebuilt first, until the rest fits. Names that leave no room for changes are a
+/// re-rank's to move, unless all that are left are always hot. While the bases hold too few names to
+/// tell what one takes, every changed shard is rebuilt.
+async fn hot_limit_compaction(cx: &BuildCx, ctx: &Ctx, a: &mut Assembly) -> Result<()> {
+    let Some(mib) = ctx.spec.hot_max_mib else {
+        return Ok(());
+    };
+    let Some(pp) = a.hot.as_mut().filter(|_| ctx.spec.cold_capable()) else {
+        return Ok(());
+    };
+    let (b, keyset) = (ctx.spec.id.clone(), cx.keys.clone());
+    let (cost, ops) = cx
+        .db
+        .read(move |c| {
+            let ops = keyset.build(c, &b, false).touched()?;
+            Ok::<_, anyhow::Error>((store::hot_cost(c, &b)?, ops))
+        })
+        .await?;
+    let (mut names, mut total, mut spare) = (0u64, 0u64, Vec::new());
+    for e in pp.dir.entries() {
+        let mut row = a
+            .prev_rows
+            .get(&(Part::Hot, e.shard))
+            .cloned()
+            .unwrap_or_default();
+        let keys = pp.counts.get(&e.shard).copied().unwrap_or(row.keys);
+        names = names.saturating_add(keys);
+        // By the shard's own names, unless most are new.
+        let own = HotCost::of_shard(row.mem_bytes, row.base_keys, keys);
+        let rebuilt = own.unwrap_or(cost).bytes_of(keys);
+        if pp.bases.contains_key(&e.shard) {
+            total = total.saturating_add(rebuilt);
+            continue;
+        }
+        if let Some(growth) = ops.get(&(Part::Hot, e.shard)) {
+            row.overlay_entries = row.overlay_entries.saturating_add(growth.entries);
+            row.overlay_key_bytes = row.overlay_key_bytes.saturating_add(growth.key_bytes);
+        }
+        let bytes = row.mem_bytes.saturating_add(row.overlay_bytes());
+        total = total.saturating_add(bytes);
+        spare.push((bytes.saturating_sub(rebuilt), e.shard));
+    }
+    let limit = super::tier::limit_bytes(mib);
+    let cut = ctx.state.tier.as_ref();
+    // This build moves names by new cutoffs: what they took is counted in the cost still.
+    let ranked = cut.is_some_and(|t| t.left.is_none());
+    let most = if cut.is_some_and(|t| t.last_hot.is_none()) {
+        cost.names_in(limit)
+    } else {
+        cost.for_rank(cut, &ctx.spec).budget(mib).all
+    };
+    let limit = if !cost.tells() && names >= HotCost::TELLING {
+        0
+    } else if names > most && !ranked {
+        return Ok(());
+    } else {
+        limit
+    };
+    spare.sort_unstable_by(|x, y| y.cmp(x));
+    for (bytes, s) in spare {
+        if total <= limit || bytes == 0 {
+            break;
+        }
+        pp.deltas.remove(&s);
+        pp.bases.insert(s, vec![s]);
+        total = total.saturating_sub(bytes);
+    }
+    Ok(())
 }
 
 /// Keeps this build's head within the `overlay_budget_mib` of every edge carrying the bundle
@@ -2135,6 +2209,7 @@ fn base_ref(base: &BaseMeta, s: u32, seq: u64, now: &str) -> (ShardRef, ShardRow
     };
     let row = ShardRow {
         keys: base.keys,
+        base_keys: base.keys,
         mem_bytes: mem,
         disk_bytes: disk,
         overlay_entries: 0,
