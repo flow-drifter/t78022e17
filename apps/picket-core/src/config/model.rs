@@ -1042,7 +1042,10 @@ pub struct FeedProviderDef {
     pub trigger: Trigger,
     /// The files that are its feeds.
     pub files: Vec<FileSelect>,
-    /// Globs of files never to make feeds of (a deleted provider feed's file goes here).
+    /// Files never to make feeds of: exact names and patterns. An entry with an unescaped `*` is a
+    /// pattern: at most 256 of them, of up to 512 bytes each. Any other entry is an exact name,
+    /// where `\*` stands for a `*` in it (and `\\` for a `\` beside one); their number isn't
+    /// limited. A deleted provider feed's file goes here as an exact name.
     pub exclude: Vec<String>,
     /// The feed preset it inherits from, `{"id"}` (#70; feed presets take no parameters): the
     /// preset's `config` and `trigger` apply wherever the provider doesn't set its own, as this

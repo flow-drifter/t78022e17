@@ -1,18 +1,26 @@
 //! The globs of a feed provider's `files` and `exclude` (feeds.md §1 "Provider feeds"): `*`
 //! matches within one path segment, `**` (a whole segment) across any number of segments, and
-//! every other character matches itself. A pattern without `*` is a plain path.
+//! every other character matches itself. An entry without a wildcard is an exact name
+//! ([`literal`]): it selects one path, may be longer than a pattern, and [`Set`] looks it up
+//! instead of matching it.
 //!
 //! **Literal paths** ([`escape`]): in a pattern holding `*`, `\*` stands for a literal `*` and
 //! `\\` for a literal `\` (any other `\` is itself). Core adds a file's path to `files` (adding a
 //! feed) or `exclude` (deleting one) in this form, so a path that holds `*` selects or excludes
 //! only itself, never its siblings (`?` and `[` aren't wildcards here).
 //!
-//! Matching is bounded: at most [`MAX_PATTERN`] bytes per pattern, and the segment matcher
+//! Matching is bounded: at most [`MAX_PATTERN`] bytes per wildcard pattern, and the segment matcher
 //! fills one row of states per pattern segment, so no pattern takes more than
 //! `segments × pattern segments` steps.
 
-/// The longest pattern.
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+/// The longest pattern with a wildcard, in bytes.
 pub const MAX_PATTERN: usize = 512;
+
+/// The longest exact name, in bytes: the longest file a feed may read.
+pub const MAX_LITERAL: usize = 1024;
 
 /// One element of a pattern segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,13 +67,27 @@ fn parse(pattern: &str) -> Vec<Seg> {
         .collect()
 }
 
+/// The one path an entry without a wildcard names, with `\*` and `\\` read as literals; `None`
+/// for a pattern with a wildcard (an unescaped `*`).
+pub fn literal(p: &str) -> Option<Cow<'_, str>> {
+    if !p.contains('*') {
+        return Some(Cow::Borrowed(p));
+    }
+    let mut out = String::with_capacity(p.len());
+    let mut chars = p.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => return None,
+            '\\' => out.push(chars.next_if(|n| matches!(n, '*' | '\\')).unwrap_or(c)),
+            c => out.push(c),
+        }
+    }
+    Some(Cow::Owned(out))
+}
+
 /// True when `p` holds a wildcard (an unescaped `*`): a pattern for a module that lists files.
 pub fn is_glob(p: &str) -> bool {
-    p.contains('*')
-        && parse(p).iter().any(|s| match s {
-            Seg::Any => true,
-            Seg::Toks(t) => t.contains(&Tok::Star),
-        })
+    literal(p).is_none()
 }
 
 /// A literal path as a pattern that matches only it: in a path holding `*`, each `\` becomes
@@ -84,21 +106,27 @@ pub fn escape(path: &str) -> String {
     out
 }
 
-/// Checks a pattern's syntax: a `**` must be a whole segment, and at most 512 bytes.
+/// Checks an entry's syntax: an exact name is at most [`MAX_LITERAL`] bytes (its escapes don't
+/// count); a pattern is at most [`MAX_PATTERN`], and a `**` in it must be a whole segment.
 pub fn check(p: &str) -> Result<(), String> {
-    if p.len() > MAX_PATTERN {
-        return Err(format!("a pattern is at most {MAX_PATTERN} bytes"));
-    }
     if p.chars().any(char::is_control) {
         return Err("a pattern can't hold control characters".into());
     }
-    if p.contains('*') {
-        for seg in parse(p) {
-            if let Seg::Toks(t) = seg
-                && t.windows(2).any(|w| w == [Tok::Star, Tok::Star])
-            {
-                return Err(format!("{p:?}: ** must be a whole path segment"));
-            }
+    if let Some(path) = literal(p) {
+        return if path.len() > MAX_LITERAL {
+            Err(format!("a file name is at most {MAX_LITERAL} bytes"))
+        } else {
+            Ok(())
+        };
+    }
+    if p.len() > MAX_PATTERN {
+        return Err(format!("a pattern with * is at most {MAX_PATTERN} bytes"));
+    }
+    for seg in parse(p) {
+        if let Seg::Toks(t) = seg
+            && t.windows(2).any(|w| w == [Tok::Star, Tok::Star])
+        {
+            return Err(format!("{p:?}: ** must be a whole path segment"));
         }
     }
     Ok(())
@@ -106,11 +134,11 @@ pub fn check(p: &str) -> Result<(), String> {
 
 /// True when `path` matches `pattern`.
 pub fn matches(pattern: &str, path: &str) -> bool {
+    if let Some(name) = literal(pattern) {
+        return name == path;
+    }
     if pattern.len() > MAX_PATTERN {
         return false;
-    }
-    if !pattern.contains('*') {
-        return pattern == path;
     }
     let p = parse(pattern);
     let s: Vec<&str> = path.split('/').collect();
@@ -172,6 +200,43 @@ fn one(p: &[Tok], s: &[u8]) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+/// Entries to match many paths against: exact names are looked up, so only the patterns with a
+/// wildcard are matched one by one.
+pub struct Set<'a> {
+    /// Each exact name's entries, as written (one path can be escaped in more than one way).
+    names: HashMap<Cow<'a, str>, Vec<&'a str>>,
+    patterns: Vec<&'a str>,
+}
+
+impl<'a> Set<'a> {
+    pub fn new(entries: &'a [String]) -> Self {
+        let mut names: HashMap<_, Vec<_>> = HashMap::new();
+        let mut patterns = Vec::new();
+        for entry in entries {
+            match literal(entry) {
+                Some(name) => names.entry(name).or_default().push(entry.as_str()),
+                None => patterns.push(entry.as_str()),
+            }
+        }
+        Self { names, patterns }
+    }
+
+    /// The entries that match `path`: its exact names, then the patterns.
+    pub fn matching(&self, path: &str) -> impl Iterator<Item = &'a str> {
+        self.names
+            .get(path)
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain(self.patterns.iter().copied().filter(move |p| matches(p, path)))
+    }
+
+    /// True when an entry matches `path`.
+    pub fn contains(&self, path: &str) -> bool {
+        self.matching(path).next().is_some()
+    }
 }
 
 /// The directory prefix a pattern can reach: the leading segments without a wildcard (`""` for
@@ -255,7 +320,6 @@ mod tests {
     fn checks_and_reach() {
         assert!(check("a/**/b").is_ok());
         assert!(check("a/x**/b").is_err());
-        assert!(check(&"a".repeat(600)).is_err());
         assert!(is_glob("a/*.txt") && !is_glob("a/b.txt"));
         assert_eq!(literal_prefix("adblock/*.txt"), vec!["adblock"]);
         assert_eq!(literal_prefix("lists/x/list.json"), vec!["lists", "x"]);
@@ -310,6 +374,61 @@ mod tests {
         // A directory a literal path names is reached, its siblings aren't.
         assert!(may_reach(&escape("d*r/x.txt"), &["d*r"]));
         assert!(!may_reach(&escape("d*r/x.txt"), &["dXr"]));
+    }
+
+    /// An exact name may be as long as a path, escaped or not; a pattern keeps its own limit.
+    #[test]
+    fn exact_names_are_longer_than_patterns() {
+        for path in ["a".repeat(600), "*".repeat(MAX_LITERAL)] {
+            let e = escape(&path);
+            assert_eq!(check(&e), Ok(()));
+            assert!(matches(&e, &path) && !matches(&e, "a"));
+        }
+        assert!(check(&"a".repeat(MAX_LITERAL + 1)).is_err());
+        assert!(check(&escape(&"*".repeat(MAX_LITERAL + 1))).is_err());
+        let glob = |n: usize| "a".repeat(n - 1) + "*";
+        assert_eq!(check(&glob(MAX_PATTERN)), Ok(()));
+        assert!(check(&glob(MAX_PATTERN + 1)).is_err());
+        assert!(!matches(&glob(MAX_PATTERN + 1), &"a".repeat(600)));
+    }
+
+    /// A set answers as matching every entry one by one does.
+    #[test]
+    fn a_set_agrees_with_matching_each_entry() {
+        let entries: Vec<String> = [
+            "a/b.txt",
+            r"a/x\*.txt",
+            r"a\b\*",
+            r"a\\b\*",
+            "a/*.txt",
+            "**/deep.txt",
+            r"a\b",
+        ]
+        .map(String::from)
+        .into();
+        let set = Set::new(&entries);
+        for path in [
+            "a/b.txt",
+            "a/x*.txt",
+            "a/xy.txt",
+            r"a\b*",
+            r"a\b",
+            "c/d/deep.txt",
+            "none",
+            "a/*.txt",
+        ] {
+            let mut one_by_one: Vec<&str> = entries
+                .iter()
+                .map(String::as_str)
+                .filter(|e| matches(e, path))
+                .collect();
+            let mut looked_up: Vec<&str> = set.matching(path).collect();
+            one_by_one.sort_unstable();
+            looked_up.sort_unstable();
+            assert_eq!(looked_up, one_by_one, "{path}");
+            assert_eq!(set.contains(path), !one_by_one.is_empty(), "{path}");
+        }
+        assert_eq!(set.matching(r"a\b*").count(), 2, "two spellings of one name");
     }
 
     #[test]

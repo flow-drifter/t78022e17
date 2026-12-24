@@ -105,6 +105,114 @@ async fn settle(c: &Core, provider: &str) {
     .await;
 }
 
+/// Deleting a feed excludes its file by its exact name, which neither the limit on patterns nor
+/// their length refuses: with 256 patterns in `exclude`, and for a 600-byte path holding `*`, one
+/// feed at a time and in one edit of the provider's files. The next check adds none of them again,
+/// and a sibling that the path would match as a pattern keeps its feed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_feed_is_deleted_whatever_exclude_holds_and_however_long_its_path() {
+    let (srv, repo) = github::fake().await;
+    let long = |n: u32| format!("lists/{}/{n}*.txt", vec!["d".repeat(99); 6].join("/"));
+    let sibling = long(1).replace('*', "x");
+    let files = [
+        "lists/a.txt".to_owned(),
+        "lists/b.txt".to_owned(),
+        long(1),
+        long(2),
+        sibling.clone(),
+    ];
+    let tree: Vec<(&str, &str)> = files.iter().map(|f| (f.as_str(), "||a.example^\n")).collect();
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(1, &tree);
+        r.commits = vec![commit("2026-01-01T00:00:00Z", false)];
+    }
+    let c = core_with(Some(&srv), None).await;
+    let mut exclude: Vec<String> = (0..256).map(|i| format!("old/{i}-*.txt")).collect();
+    exclude.extend((0..300).map(|i| format!("old/{i}.txt")));
+    let provider = |exclude: &[String]| {
+        json!({"id": "hz", "name": "HZ", "module": "github", "config": {"owner": "o", "repo": "r"},
+               "files": [{"match": "lists/**", "feed": {"format": "adblock"}}], "exclude": exclude})
+    };
+    // One pattern more is refused, naming `exclude`; exact names don't count.
+    let mut over = exclude.clone();
+    over.push("one/more/*".into());
+    let (st, v) = post(&c, "/feed-providers", provider(&over)).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let issue = &v["error"]["issues"][0];
+    assert_eq!(
+        (&issue["field"], &issue["code"]),
+        (&json!("exclude"), &json!("too_many"))
+    );
+    let (st, v) = post(&c, "/feed-providers", provider(&exclude)).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_until("the listing's feeds", || async {
+        feed_ids(&c).len() == files.len()
+    })
+    .await;
+    settle(&c, "hz").await;
+    let feed_of = |file: &str| {
+        let feeds = c.state.feeds.provider_feeds("hz");
+        feeds
+            .into_iter()
+            .find(|f| f.file.as_deref() == Some(file))
+            .unwrap()
+            .id
+    };
+
+    for file in ["lists/a.txt".to_owned(), long(1)] {
+        let r = ui(&c, Method::DELETE, &format!("/feeds/{}", feed_of(&file)))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        let st = r.status();
+        assert_eq!(st, StatusCode::OK, "{file}: {}", r.text().await.unwrap());
+    }
+    let (st, v) = post(
+        &c,
+        "/feed-providers/hz/files/apply",
+        json!({"remove": [feed_of("lists/b.txt"), feed_of(&long(2))]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // Stored as exact names: each `*` of a path is escaped.
+    exclude.extend([
+        "lists/a.txt".into(),
+        long(1).replace('*', "\\*"),
+        "lists/b.txt".into(),
+    ]);
+    exclude.push(long(2).replace('*', "\\*"));
+    assert_eq!(
+        get_json(&c, "/feed-providers/hz").await["exclude"],
+        json!(exclude)
+    );
+
+    // The next check, of a new head with one more file, adds only that one.
+    {
+        let mut r = repo.lock().unwrap();
+        let mut tree = tree.clone();
+        tree.push(("lists/new.txt", "||new.example^\n"));
+        r.set(2, &tree);
+    }
+    settle(&c, "hz").await;
+    check_provider(&c, "hz").await;
+    wait_until("the new file's feed", || async {
+        feed_ids(&c).contains(&"hz-lists-new".to_string())
+    })
+    .await;
+    settle(&c, "hz").await;
+    let mut left: Vec<String> = c
+        .state
+        .feeds
+        .provider_feeds("hz")
+        .into_iter()
+        .filter_map(|f| f.file)
+        .collect();
+    left.sort();
+    assert_eq!(left, [sibling, "lists/new.txt".into()]);
+}
+
 /// feeds.md §1: a provider whose `files` holds globs lists on its first check (with no feed
 /// yet); each selected file becomes an enabled feed in no bundle, named after its file, with
 /// the entry's settings, checked and ingested, raising `feed_added` until it joins a bundle or is

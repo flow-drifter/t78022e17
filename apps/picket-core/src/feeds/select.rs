@@ -77,21 +77,8 @@ pub fn entries(p: &FeedProviderDef, m: &dyn DownloadModule) -> Vec<(String, Opti
     }
 }
 
-/// True when an `exclude` glob matches `file`.
-pub fn excluded(p: &FeedProviderDef, file: &str) -> bool {
-    p.exclude.iter().any(|x| glob::matches(x, file))
-}
-
-/// The index of the first entry that selects this file.
-fn first_match(
-    p: &FeedProviderDef,
-    lists: bool,
-    entries: &[(String, Option<Value>)],
-    file: &str,
-) -> Option<usize> {
-    if excluded(p, file) {
-        return None;
-    }
+/// The index of the first `files` entry that matches this file, whatever `exclude` holds.
+fn first_match(lists: bool, entries: &[(String, Option<Value>)], file: &str) -> Option<usize> {
     entries.iter().position(|(pattern, _)| {
         if lists {
             glob::matches(pattern, file)
@@ -111,8 +98,16 @@ pub fn lists_files(p: &FeedProviderDef, m: &dyn DownloadModule, has_listing: boo
 
 /// The first matching entry's template, respecting exclusions.
 pub fn selects(p: &FeedProviderDef, m: &dyn DownloadModule, file: &str) -> Option<Option<Value>> {
+    if p.exclude.iter().any(|x| glob::matches(x, file)) {
+        return None;
+    }
+    template(p, m, file)
+}
+
+/// The template of the first entry that matches this file, whatever `exclude` holds.
+fn template(p: &FeedProviderDef, m: &dyn DownloadModule, file: &str) -> Option<Option<Value>> {
     let entries = entries(p, m);
-    first_match(p, m.can_list(&p.config), &entries, file).map(|i| entries[i].1.clone())
+    first_match(m.can_list(&p.config), &entries, file).map(|i| entries[i].1.clone())
 }
 
 /// The one file `p` has ([`DownloadModule::fixed_file_for`]) when it is selected without a format.
@@ -132,11 +127,14 @@ pub(super) fn undetected_fixed_file(p: &FeedProviderDef, m: &dyn DownloadModule)
 pub(super) fn defaults_in_use(model: &Model, p: &FeedProviderDef, m: &dyn DownloadModule) -> Vec<FileSelect> {
     let defaults = entries(p, m);
     let lists = m.can_list(&p.config);
+    let exclude = glob::Set::new(&p.exclude);
     let used: BTreeSet<_> = model
         .feeds
         .values()
         .filter(|f| f.provider.as_ref() == Some(&p.id))
-        .filter_map(|f| first_match(p, lists, &defaults, f.file.as_deref()?))
+        .filter_map(|f| f.file.as_deref())
+        .filter(|file| !exclude.contains(file))
+        .filter_map(|file| first_match(lists, &defaults, file))
         .collect();
     defaults
         .into_iter()
@@ -183,11 +181,13 @@ pub fn selected(
         files_without_listing(p, m)?
     };
     let entries = entries(p, m);
+    let exclude = glob::Set::new(&p.exclude);
     Some(
         files
             .into_iter()
+            .filter(|file| !exclude.contains(file))
             .filter_map(|file| {
-                let i = first_match(p, lists, &entries, &file)?;
+                let i = first_match(lists, &entries, &file)?;
                 Some(Selected {
                     file,
                     template: entries[i].1.clone(),
@@ -456,9 +456,12 @@ pub(super) fn file_options(
     addresses_only: bool,
 ) -> FormatOptions {
     let start = starting_options(m, format, Some(addresses_only));
-    let mut p = p.clone();
-    p.exclude.retain(|x| x != file && *x != glob::escape(file));
-    let Some(Value::Object(mut template)) = selects(&p, m, file).flatten() else {
+    let own = glob::escape(file);
+    let excluded = |x: &String| x != file && *x != own && glob::matches(x, file);
+    if p.exclude.iter().any(excluded) {
+        return start;
+    }
+    let Some(Value::Object(mut template)) = template(p, m, file).flatten() else {
         return start;
     };
     template.insert("format".into(), json!(format.as_str()));
@@ -1136,6 +1139,7 @@ fn covers(a: &str, b: &str) -> bool {
 pub struct FilesView<'a> {
     p: &'a FeedProviderDef,
     module: Option<Arc<dyn DownloadModule>>,
+    exclude: glob::Set<'a>,
     by_file: BTreeMap<&'a str, &'a str>,
     /// Every file, once, in key (byte) order.
     files: Vec<String>,
@@ -1188,6 +1192,7 @@ impl<'a> FilesView<'a> {
         Self {
             p,
             module,
+            exclude: glob::Set::new(&p.exclude),
             by_file,
             files,
         }
@@ -1257,18 +1262,13 @@ impl<'a> FilesView<'a> {
         let selected = self
             .module
             .as_ref()
-            .is_some_and(|m| selects(self.p, m.as_ref(), file).is_some());
+            .is_some_and(|m| !self.exclude.contains(file) && template(self.p, m.as_ref(), file).is_some());
         (selected, self.by_file.get(file).map(ToString::to_string))
     }
 
-    /// Every `exclude` pattern on the provider that matches `file`, using Core's glob rules.
+    /// Every `exclude` entry on the provider that matches `file`: exact names, then patterns.
     pub fn excluded_by(&self, file: &str) -> Vec<String> {
-        self.p
-            .exclude
-            .iter()
-            .filter(|x| glob::matches(x, file))
-            .cloned()
-            .collect()
+        self.exclude.matching(file).map(str::to_owned).collect()
     }
 }
 
