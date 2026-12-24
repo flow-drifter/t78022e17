@@ -48,6 +48,7 @@ import type {
 } from "@/api/types";
 import { parseActivationDetails } from "@/lib/activation-details";
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
+import { ALERT_AREA, ALERT_STATE, ALERT_TYPE, label, options, SEVERITY } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt } from "../../console/art";
 import {
@@ -110,7 +111,7 @@ import {
   UiAuthFailuresSection,
   UpstreamInvalidSpikeSection,
 } from "./alert-findings";
-import { lookupStateLabel, shouldSelectLiveRow } from "./helpers";
+import { asRecord, lookupStateLabel, shouldSelectLiveRow, strField } from "./helpers";
 import { alertNetworkId, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
 import { resolveVerifiedDeviceTarget } from "./unifi-identity";
@@ -150,17 +151,6 @@ function edgeName(edges: readonly EdgeView[] | undefined, edgeId: string | null 
   if (!edgeId) return "—";
   const found = edges?.find((e) => e.id === edgeId);
   return escapeControl(found?.name || edgeId);
-}
-
-function detailsObject(details: unknown): Record<string, unknown> {
-  return details && typeof details === "object" && !Array.isArray(details)
-    ? (details as Record<string, unknown>)
-    : {};
-}
-
-function strField(obj: Record<string, unknown>, key: string): string | undefined {
-  const v = obj[key];
-  return typeof v === "string" && v.length > 0 ? v : undefined;
 }
 
 function numField(obj: Record<string, unknown>, key: string): number | undefined {
@@ -645,8 +635,8 @@ function AlertHistoryPanel({
           { label: "Last seen", value: relativeTime(alert.last_seen) },
           ...(alert.resolved_at ? [{ label: "Resolved at", value: timestamp(alert.resolved_at) }] : []),
           { label: "Occurrences", value: fmt(alert.count) },
-          { label: "Area", value: capitalise(alert.area) },
-          { label: "Type", value: alert.type === "security" ? "Security" : "Operational" },
+          { label: "Area", value: label(ALERT_AREA, alert.area) },
+          { label: "Type", value: label(ALERT_TYPE, alert.type) },
         ]}
       />
       {history_dropped > 0 && (
@@ -1103,7 +1093,7 @@ function RefusedAllowSection({
   go: Go;
 }>) {
   const { alert } = detail;
-  const d = detailsObject(alert.details);
+  const d = asRecord(alert.details);
   const edgeId = alert.edge ?? strField(d, "edge");
   const edge = edges?.find((e) => e.id === edgeId);
   const grantId = strField(d, "grant") ?? strField(d, "grant_id");
@@ -1408,7 +1398,7 @@ function LookupProviderDownSection({
   kindInfo: AlertKindView | undefined;
   go: Go;
 }>) {
-  const d = detailsObject(alert.details);
+  const d = asRecord(alert.details);
   const providerId = strField(d, "provider") ?? strField(d, "lookup");
   const { providersQuery, knownProvider } = useVerifiedLookupProvider(providerId);
   const statusQuery = useLookupProviderStatus(providerId, undefined, Boolean(knownProvider));
@@ -1462,7 +1452,7 @@ function LookupProviderAuthFailedSection({
   kindInfo: AlertKindView | undefined;
   go: Go;
 }>) {
-  const d = detailsObject(alert.details);
+  const d = asRecord(alert.details);
   const providerId = strField(d, "provider") ?? strField(d, "lookup");
   const retryAt = strField(d, "retry_at");
   const failedOnEdges = strArrayField(d, "failed_on_edges");
@@ -1626,10 +1616,10 @@ function LookupSelfTestFailedSection({
   flagged: ReadonlySet<string>;
   go: Go;
 }>) {
-  const d = detailsObject(alert.details);
+  const d = asRecord(alert.details);
   const providerId = strField(d, "provider") ?? strField(d, "lookup");
   const recordedName = strField(d, "provider_name");
-  const flushObj = detailsObject(d.flush);
+  const flushObj = asRecord(d.flush);
   const hasFlushOffer = Boolean(strField(flushObj, "action"));
   const flushLabel = strField(flushObj, "label") ?? "Flush cached verdicts";
 
@@ -1641,7 +1631,7 @@ function LookupSelfTestFailedSection({
 
   const providerLabel = knownProvider?.name || recordedName || providerId || "lookup provider";
   const rows = buildSelfTestAlertRows(d, providerId, knownProvider?.name || recordedName, flagged);
-  const liveSelfTest = detailsObject(statusQuery.data?.last_self_test);
+  const liveSelfTest = asRecord(statusQuery.data?.last_self_test);
   const liveResult = strField(liveSelfTest, "result");
   const liveAt = strField(liveSelfTest, "at");
   const liveWhy = strField(liveSelfTest, "why");
@@ -1778,7 +1768,7 @@ function FwAckLateSection({
   edges: EdgeView[] | undefined;
   go: Go;
 }>) {
-  const d = detailsObject(alert.details);
+  const d = asRecord(alert.details);
   const edgeId = alert.edge ?? strField(d, "edge");
   const edge = edges?.find((e) => e.id === edgeId);
   const observed = numField(d, "observed");
@@ -1994,7 +1984,7 @@ function parseCategoryBlockedProviders(rawProviders: unknown): ProviderAttributi
   if (!Array.isArray(rawProviders)) return [];
   const out: ProviderAttributionEntry[] = [];
   for (const raw of rawProviders) {
-    const rec = detailsObject(raw);
+    const rec = asRecord(raw);
     const provider = strField(rec, "provider");
     if (!provider) continue;
     out.push({
@@ -2148,7 +2138,7 @@ function SecurityAlertSection({
   go: Go;
 }>) {
   const { alert } = detail;
-  const d = detailsObject(alert.details);
+  const d = asRecord(alert.details);
   const providerAttribution = parseProviderAttribution(alert.kind, d);
   const edgeId = alert.edge ?? strField(d, "edge");
   const rawQueryName = normalizeDomainOrRoot(strField(d, "name") ?? strField(d, "qname"));
@@ -2440,7 +2430,7 @@ function GenericAlertSummary({
   const networkId = alertNetworkId(alert.details);
   const rows: FactRow[] = [
     { label: "Kind", value: escapeControl(kindInfo?.title || alert.kind) },
-    { label: "Area", value: capitalise(alert.area) },
+    { label: "Area", value: label(ALERT_AREA, alert.area) },
     { label: "Occurrences", value: fmt(alert.count) },
     { label: "First seen", value: timestamp(alert.first_seen) },
     { label: "Last seen", value: relativeTime(alert.last_seen) },
@@ -3059,8 +3049,7 @@ function AlertsFilterBar({
         value={stateFilter}
         options={[
           { value: "all", label: "All states" },
-          { value: "open", label: "Open" },
-          { value: "resolved", label: "Resolved" },
+          ...options(ALERT_STATE),
         ]}
         onChange={(v) => onStateChange(v as AlertStateFilter)}
       />
@@ -3069,8 +3058,7 @@ function AlertsFilterBar({
         value={typeFilter}
         options={[
           { value: "all", label: "All types" },
-          { value: "security", label: "Security" },
-          { value: "operational", label: "Operational" },
+          ...options(ALERT_TYPE),
         ]}
         onChange={(v) => onTypeChange(v as AlertTypeFilter)}
       />
@@ -3079,9 +3067,7 @@ function AlertsFilterBar({
         value={severityFilter}
         options={[
           { value: "all", label: "All severities" },
-          { value: "critical", label: "Critical" },
-          { value: "warning", label: "Warning" },
-          { value: "info", label: "Info" },
+          ...options(SEVERITY),
         ]}
         onChange={(v) => onSeverityChange(v as "all" | AlertSeverity)}
       />
@@ -3090,9 +3076,7 @@ function AlertsFilterBar({
         value={areaFilter}
         options={[
           { value: "all", label: "All areas" },
-          { value: "health", label: "Health" },
-          { value: "lists", label: "Lists" },
-          { value: "traffic", label: "Traffic" },
+          ...options(ALERT_AREA),
         ]}
         onChange={(v) => onAreaChange(v as AlertAreaFilter)}
       />

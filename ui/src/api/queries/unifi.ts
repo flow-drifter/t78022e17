@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
+import { queryOptions, useMutation, useQuery, useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
 import { fetchAllPagesWithMeta } from "@/api/entities";
 import { client, unwrap } from "@/api/http";
 import type {
@@ -294,12 +294,12 @@ function tempAllowsPageQuery(
   };
 }
 
-export function useTempAllowsResult(
+function tempAllowsOptions(
   params: { state?: "active" | "all" | "recent"; edge?: string; device?: string } = {},
   opts: { enabled?: boolean } = {},
 ) {
   const { state, edge, device } = params;
-  return useQuery({
+  return queryOptions({
     queryKey: [...qk.tempAllows, state ?? "all", edge, device] as const,
     queryFn: ({ signal }) =>
       fetchAllPagesWithMeta<TempAllowView>((cursor) =>
@@ -314,25 +314,18 @@ export function useTempAllowsResult(
   });
 }
 
+export function useTempAllowsResult(
+  params: { state?: "active" | "all" | "recent"; edge?: string; device?: string } = {},
+  opts: { enabled?: boolean } = {},
+) {
+  return useQuery(tempAllowsOptions(params, opts));
+}
+
 export function useTempAllows(
   params: { state?: "active" | "all" | "recent"; edge?: string; device?: string } = {},
   opts: { enabled?: boolean } = {},
 ) {
-  const { state, edge, device } = params;
-  return useQuery({
-    queryKey: [...qk.tempAllows, state ?? "all", edge, device] as const,
-    queryFn: ({ signal }) =>
-      fetchAllPagesWithMeta<TempAllowView>((cursor) =>
-        unwrap(
-          client.GET("/api/ui/v1/temp-allows", {
-            params: { query: tempAllowsPageQuery(state, edge, device, cursor) },
-            signal,
-          }),
-        ),
-      ),
-    select: (result) => result.items,
-    enabled: opts.enabled ?? true,
-  });
+  return useQuery({ ...tempAllowsOptions(params, opts), select: (result) => result.items });
 }
 
 function allowGrantsPageQuery(
@@ -362,7 +355,7 @@ function allowGrantsQueryKey(
   );
 }
 
-export function useAllowGrantsResult(
+function allowGrantsOptions(
   params: {
     edge?: string;
     record?: string;
@@ -371,7 +364,7 @@ export function useAllowGrantsResult(
   opts: { enabled?: boolean } = {},
 ) {
   const { edge, record, state } = params;
-  return useQuery({
+  return queryOptions({
     queryKey: allowGrantsQueryKey(edge, record, state),
     queryFn: ({ signal }) =>
       fetchAllPagesWithMeta<AllowGrant>((cursor) =>
@@ -386,6 +379,17 @@ export function useAllowGrantsResult(
   });
 }
 
+export function useAllowGrantsResult(
+  params: {
+    edge?: string;
+    record?: string;
+    state?: "requested" | "made" | "refused" | "expired" | "revoked";
+  } = {},
+  opts: { enabled?: boolean } = {},
+) {
+  return useQuery(allowGrantsOptions(params, opts));
+}
+
 export function useAllowGrants(
   params: {
     edge?: string;
@@ -394,21 +398,7 @@ export function useAllowGrants(
   } = {},
   opts: { enabled?: boolean } = {},
 ) {
-  const { edge, record, state } = params;
-  return useQuery({
-    queryKey: allowGrantsQueryKey(edge, record, state),
-    queryFn: ({ signal }) =>
-      fetchAllPagesWithMeta<AllowGrant>((cursor) =>
-        unwrap(
-          client.GET("/api/ui/v1/allow-grants", {
-            params: { query: allowGrantsPageQuery(edge, record, state, cursor) },
-            signal,
-          }),
-        ),
-      ),
-    select: (result) => result.items,
-    enabled: opts.enabled ?? true,
-  });
+  return useQuery({ ...allowGrantsOptions(params, opts), select: (result) => result.items });
 }
 
 /** Saves an edge's UniFi controller (`PUT unifi/controllers/{edge}`). */

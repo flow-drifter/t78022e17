@@ -32,7 +32,8 @@ import {
 } from "@/features/check/preview";
 import { effectiveScope } from "@/features/profiles/model";
 import { isIpAddress } from "@/lib/ip";
-import { displayValue, escapeControl } from "@/lib/text";
+import { DECISION, label, matchRoleLabel } from "@/lib/terms";
+import { escapeControl } from "@/lib/text";
 import { Note, Section, State } from "../../console/primitives";
 import { fmt } from "../../console/routes";
 import { keyedEntries } from "./dns-message";
@@ -601,15 +602,9 @@ function stepOutcomeLabel(step: PreviewStep): string {
   if (step.result === "would_block") return "Would block";
   if (step.result === "exception") return "Exception";
   const kind = outcomeName(step.outcome);
-  if (kind === "allow") return "Allowed";
-  if (kind === "block") return "Blocked";
-  if (kind === "rewrite") return "Rewritten";
+  if (kind === "allow" || kind === "block" || kind === "rewrite") return label(DECISION, kind);
   if (kind === "host_mapping") return "Host mapping";
   return "No match";
-}
-
-function formatStepRoleValue(value: unknown): string {
-  return typeof value === "string" ? escapeControl(value) : displayValue(value);
 }
 
 export function ProfileBundleStepList({
@@ -654,7 +649,7 @@ export function ProfileBundleStepList({
                 <div key={matchKey}>
                   <small>
                     {escapeControl(feedName)}
-                    {m.line != null ? ` · line ${fmt(m.line)}` : ""} ({formatStepRoleValue(m.role)})
+                    {m.line != null ? ` · line ${fmt(m.line)}` : ""} ({matchRoleLabel(m.role)})
                   </small>
                   {/* Never defang rules: keep exact rule text with control escaping only. */}
                   <code className="rule">{escapeControl(m.rule)}</code>

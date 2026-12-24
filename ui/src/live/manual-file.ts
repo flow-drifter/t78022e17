@@ -5,6 +5,7 @@ import { feedRunsOf, isReplaced, useConnection, useUiEvent } from "@/api/events"
 import { qk } from "@/api/queries/keys";
 import { useFeedFile, useFeedRun, useFeedRuns, useFeedStatus } from "@/api/queries/lists";
 import type { FeedRunItem, FeedStatus, RunDetail, RunRow, SaveResult } from "@/api/types";
+import { timeOrder } from "@/lib/format";
 
 export interface ManualFileSnapshot {
   content: string;
@@ -34,17 +35,6 @@ export function isMissingManualFileError(error: unknown): boolean {
     error.code === "not_found" &&
     error.message === "the feed has no file yet"
   );
-}
-
-function timeOrder(a: string, b: string): number {
-  const ta = Date.parse(a);
-  const tb = Date.parse(b);
-  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
-    return ta - tb;
-  }
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
 }
 
 function statusHasFileMeta(status: FeedStatus | undefined): boolean {

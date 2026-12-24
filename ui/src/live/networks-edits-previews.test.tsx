@@ -409,11 +409,11 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
 
     const first = renderLive("/networks/e1%3Alan");
     // Overview displays existing gateway-wide global policy accurately.
-    expect(await screen.findByText(/Enforce · All devices on this gateway/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Enforce · Everyone on the gateway/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     expect(await screen.findByRole("combobox", { name: "Firewall scope" })).toHaveTextContent(
-      "All devices on this gateway",
+      "Everyone on the gateway",
     );
     expect(screen.getByText(/Shared across all devices on this gateway/i)).toBeInTheDocument();
     expect(screen.getByRole("combobox", { name: "When set is full" })).toBeInTheDocument();
@@ -838,7 +838,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       expect(screen.getByRole("combobox", { name: "IPv6 DNS" })).toHaveTextContent("Redirect IPv6 DNS to Picket");
       expect(
         await screen.findByText(
-          /Now saved: IPv6 DNS: Reject; firewall: Enforce · All devices on this gateway\. With your edits over it: IPv6 DNS: Redirect; firewall: Enforce · All devices on this gateway\./,
+          /Now saved: IPv6 DNS: Reject; firewall: Enforce · Everyone on the gateway\. With your edits over it: IPv6 DNS: Redirect; firewall: Enforce · Everyone on the gateway\./,
         ),
       ).toBeInTheDocument();
 
@@ -872,7 +872,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       const { core } = policyCore();
       const monitored = { ...off, destination: "monitor", on_full: "servfail" };
       await editIpv6ThenSaveOverEnforce(core, monitored);
-      expect(await screen.findByText(/Now saved: .*Monitor · Requesting device · SERVFAIL when set is full/)).toBeInTheDocument();
+      expect(await screen.findByText(/Now saved: .*Monitor · Per device \(its known addresses\) · SERVFAIL when set is full/)).toBeInTheDocument();
       const overwrite = screen.getByRole("button", { name: "Save mine over it" });
       await waitFor(() => expect(overwrite).toBeEnabled());
       fireEvent.click(overwrite);
@@ -885,8 +885,8 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       core.stored = { ...enforced, add_entries: false };
       renderLive("/networks/e1%3Alan/settings");
       fireEvent.click(await screen.findByRole("switch", { name: "Admit entries from DNS answers" }));
-      expect(screen.getByRole("combobox", { name: "Firewall scope" })).toHaveTextContent("All devices on this gateway");
-      await selectChoice("Firewall scope", "Requesting device");
+      expect(screen.getByRole("combobox", { name: "Firewall scope" })).toHaveTextContent("Everyone on the gateway");
+      await selectChoice("Firewall scope", "Per device (its known addresses)");
       fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
       expect(await screen.findByText("Network policy saved")).toBeInTheDocument();
       expect(core.stored).toEqual({ ...enforced, granularity: "per_device" });
@@ -898,7 +898,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       core.stored = monitored;
       renderLive("/networks/e1%3Alan/settings");
       await screen.findByRole("combobox", { name: "Firewall scope" });
-      await selectChoice("Firewall scope", "All devices on this gateway");
+      await selectChoice("Firewall scope", "Everyone on the gateway");
       core.stored = { ...monitored, on_full: "servfail" };
       fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
       const overwrite = await screen.findByRole("button", { name: "Save mine over it" });

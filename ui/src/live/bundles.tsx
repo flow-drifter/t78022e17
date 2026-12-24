@@ -33,7 +33,7 @@ import type {
 import { PARTIAL_EXPLANATION, REWRITE_ORDER_UNKNOWN, validateBundleCheckInput } from "@/features/check/preview";
 import { formatBytes, formatSeconds } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
-import { BUNDLE_PURPOSE, BUILD_STATE, failedBuildEffect } from "@/lib/terms";
+import { BUILD_STATE, BUNDLE_PURPOSE, failedBuildEffect, label, matchRoleLabel, options, TIER } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
   ActionHint,
@@ -58,8 +58,6 @@ import { bundlePurpose, fmt, type Go, type LinkProps, type LiveFilters, type Sel
 import { relativeTime, timestamp } from "../../console/time";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
 import {
-  BUNDLE_TIER_LABEL,
-  BUNDLE_TIER_OPTIONS,
   classifyBundleCheck,
   computeBundleStorage,
   findBundleConflictFields,
@@ -286,7 +284,7 @@ function memberRuleTypesSummary(
     parts.push(active.join(", ") || "No effective rules");
   }
   if ((purpose ?? "block") === "block" && member) {
-    parts.push(BUNDLE_TIER_LABEL[memberTier(member)]);
+    parts.push(label(TIER, memberTier(member)));
   }
   if (feed.enabled === false) {
     parts.push("Disabled");
@@ -638,7 +636,7 @@ function BundleCheckName({
                   return (
                     <li key={`${m.feed}:${m.rule}:${idx}`}>
                       <span>
-                        {escapeControl(feedName)} ({escapeControl(formatExplainRole(m.role))}):{" "}
+                        {escapeControl(feedName)} ({escapeControl(matchRoleLabel(m.role))}):{" "}
                         <code>{escapeControl(m.rule)}</code>
                       </span>
                     </li>
@@ -654,15 +652,6 @@ function BundleCheckName({
       </output>
     </SettingsGroup>
   );
-}
-
-function formatExplainRole(role: unknown): string {
-  if (typeof role === "string") return role;
-  if (role && typeof role === "object") {
-    const first = Object.keys(role)[0];
-    if (first) return first;
-  }
-  return "matched";
 }
 
 function explainMatchSummary(
@@ -896,7 +885,7 @@ function BundleMemberRow({
             small
             label={`${feed.name || fid}: storage tier`}
             value={memberTier(member)}
-            options={BUNDLE_TIER_OPTIONS}
+            options={options(TIER)}
             onChange={(val) => onTierChange(val as BundleTier)}
           />
         </div>
@@ -1238,9 +1227,9 @@ function BundleSettingsPanel({
               onChange={(e) => patchDraft((d) => ({ ...d, hotMaxMib: e.target.value }))}
             />
             <small>
-              Governs <strong>Auto</strong> feeds. Feeds set to <strong>Hot</strong> (default) always stay in memory,
-              and <strong>Cold</strong> feeds always stay on disk. When the names don’t all fit, Auto feeds fill 95% of
-              the cap, which leaves room for new names.
+              Governs feeds set to <strong>{label(TIER, "auto")}</strong>. When their names don’t all fit, they fill 95%
+              of the cap, which leaves room for new names. Feeds set to <strong>{label(TIER, "hot")}</strong> (default)
+              or <strong>{label(TIER, "cold")}</strong> always stay there.
             </small>
           </label>
         )}

@@ -9,21 +9,6 @@ export function componentSchema(name: string): SchemaObject {
   return deref({ $ref: `#/components/schemas/${name}` }, openapiRoot);
 }
 
-/** A field's description in a component (`RulePolicy`, `redirects`), for tooltips. */
-export function fieldDescription(component: string, field: string): string | undefined {
-  const s = componentSchema(component);
-  const p = s.properties?.[field];
-  if (!p || typeof p !== "object") return undefined;
-  return p.description ?? deref(p, openapiRoot).description;
-}
-
-/** The values a GET's query parameter takes, as core's document lists them (an enum), or [] when it lists none. */
-export function queryEnum(path: string, param: string): string[] {
-  const op = (doc as unknown as { paths: Record<string, { get?: { parameters?: { in: string; name: string; schema?: { enum?: unknown[] } }[] } }> }).paths[path]?.get;
-  const p = op?.parameters?.find((x) => x.in === "query" && x.name === param);
-  return (p?.schema?.enum ?? []).filter((v): v is string => typeof v === "string");
-}
-
 /** A numeric query parameter's bounds as core's document gives them (`minimum`, `maximum`). */
 export interface ParamRange {
   min: number;

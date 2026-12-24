@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { nextRuns, parseCron } from "./cron";
-import { formatBytes, formatSeconds } from "./format";
+import { formatBytes, formatSeconds, timeOrder } from "./format";
 import { ruleFor, ruleSafe } from "@/features/bundles/rule";
 import { importBody, inspectFile, inspectImport, topLevelKeys } from "./import-file";
 import { dohUrl, dotName, encryptedDns } from "@/features/network/edge-dns";
@@ -34,6 +34,11 @@ describe("cron (self-test schedules)", () => {
 });
 
 describe("formatting", () => {
+  it("orders times within one millisecond, however many digits they have", () => {
+    expect(timeOrder("2026-12-24T10:00:00.1234Z", "2026-12-24T10:00:00.12345Z")).toBeLessThan(0);
+    expect(timeOrder("2026-12-24T10:00:00.123450Z", "2026-12-24T10:00:00.12345Z")).toBe(0);
+    expect(timeOrder(null, "2026-12-24T10:00:00Z")).toBeLessThan(0);
+  });
   it("formats sizes and spans", () => {
     expect(formatBytes(1536)).toBe("1.5 KiB");
     expect(formatSeconds(7200)).toBe("2.0 h");

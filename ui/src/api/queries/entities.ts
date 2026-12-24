@@ -290,7 +290,6 @@ export function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: Enti
     void qc.invalidateQueries({ queryKey: ["devices"] });
     void qc.invalidateQueries({ queryKey: ["logs", "item"] });
     void qc.invalidateQueries({ queryKey: ["allow-grants"] });
-    void qc.invalidateQueries({ queryKey: [...qk.tempAllows, "grants"] });
     void qc.invalidateQueries({ queryKey: ["unifi", "profile-usage"] });
     void qc.invalidateQueries({ queryKey: ["unifi", "writes"] });
   }

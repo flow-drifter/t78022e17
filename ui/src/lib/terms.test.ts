@@ -46,18 +46,10 @@ const VOCABULARIES: [string, Record<string, T.Term>][] = [
   ["Mode", T.FEED_MODE],
   ["DomainsAs", T.DOMAINS_AS],
   ["FailMode", T.LOOKUP_FAIL_MODE],
-  ["MatcherOutcome", T.QUERY_PREVIEW_MATCH],
   ["Role", T.MATCH_ROLE],
-  ["PreviewKind", T.QUERY_PREVIEW_POLICY],
-  ["PreviewPolicyName", T.QUERY_PREVIEW_POLICY],
-  ["PreviewOutcome", T.QUERY_PREVIEW_OUTCOME],
-  ["PreviewStage", T.QUERY_PREVIEW_STAGE],
-  ["PreviewConfirmation", T.QUERY_PREVIEW_CONFIRMATION],
-  ["AddressFrom", T.QUERY_PREVIEW_ADDRESS_FROM],
-  ["MacFrom", T.QUERY_PREVIEW_MAC_FROM],
+  ["ListenerCertState", T.LISTENER_CERT_STATE],
   ["ArchiveRefusal", T.ARCHIVE_REFUSAL],
   ["DeliveryState", T.SECRET_DELIVERY],
-  ["RequestState", T.REQUEST_STATE],
   ["LogDecision", T.DECISION],
 ];
 
@@ -98,7 +90,6 @@ describe("wording rules", () => {
 
   it("a feed update that passed its gates is Accepted, not Applied: no edge is implied", () => {
     expect(T.label(T.UPDATE_STATUS, "accepted")).toBe("Accepted");
-    expect(T.ROLLOUT_STAGE.applied!.help).toMatch(/edge/);
   });
 
   it("says whether a lookup can change the reply", () => {

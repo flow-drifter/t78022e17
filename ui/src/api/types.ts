@@ -83,7 +83,6 @@ export type TypeChange = S["TypeChange"];
 export type SkippedCounts = S["SkippedCounts"];
 export type SkippedFile = S["SkippedFile"];
 export type SkippedPage = S["SkippedPage"];
-export type FeedPresetView = S["PresetView"];
 export type FeedProviderDef = S["FeedProviderDef"];
 export type FileSelect = S["FileSelect"];
 export type ForwardZoneDef = S["ForwardZoneDef"];
@@ -97,7 +96,6 @@ export type ModuleInfo = S["ModuleInfo"];
 export type Outcome = S["Outcome"];
 export type PendingEdge = S["PendingEdge"];
 export type PresetView = S["PresetView"];
-export type PresetPending = S["Pending"];
 export type ProxyAuth = S["ProxyAuth"];
 export type ProxyDef = S["ProxyDef"];
 export type ReachableFrom = S["ReachableFrom"];
@@ -110,7 +108,6 @@ export type ProviderCheckView = S["ProviderCheckView"];
 export type ProviderFile = S["ProviderFile"];
 export type ProviderStatus = S["ProviderStatus"];
 export type KChoiceRecord = S["KChoiceRecord"];
-export type PublicSuffixItem = S["PublicSuffixView"];
 /** A rule of a feed that cancels rules of other feeds of its bundle (#1345). */
 export type CancellerItem = S["CancellerView"];
 export type PublicSuffixRule = S["PublicSuffixRule"];
@@ -177,16 +174,13 @@ export type LogRecord = S["LogRecord"];
 export type LogDetail = S["LogDetail"];
 export type LogPage = S["LogPage"];
 export type LogTotals = S["LogTotals"];
-export type LogReply = S["Reply"];
 export type AnswerView = S["AnswerView"];
 export type LookupView = S["LookupView"];
 export type AttributionView = S["AttributionView"];
-export type AttributionMatch = S["Match"];
 export type WouldBlockView = S["WouldBlockView"];
 export type TopItem = S["TopItem"];
 export type SeenDevice = S["Device"];
 export type KnownDevice = S["KnownDevice"];
-export type QuerySummary = S["Summary"];
 export type TrialResults = S["TrialResults"];
 export type EvidenceView = S["EvidenceView"];
 export type EvidenceCopy = S["EvidenceCopy"];
@@ -253,8 +247,6 @@ export type FeedRunItem = S["FeedRunItem"];
 // #12 (decision record 0220): a lookup provider's intent, what it inherits and from where (A-11).
 /** `GET lookup-providers/{id}/resolved`, `POST lookup-modules/{module}/resolve`. */
 export type ResolvedView = S["View"];
-export type ResolvedLayer = S["Layer"];
-export type FieldProvenance = S["Provenance"];
 
 /** A page of a cursor-paginated list (api.md §7). */
 export interface Page<T> {

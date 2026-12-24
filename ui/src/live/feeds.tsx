@@ -59,7 +59,7 @@ import {
   KIND_LABEL,
   type ImportSourceValue,
 } from "@/lib/import-file";
-import { CATEGORY, DOMAINS_AS, RULE_TYPE } from "@/lib/terms";
+import { CATEGORY, DOMAINS_AS, options, POLICY_OPTION, RULE_TYPE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
   Action,
@@ -290,10 +290,7 @@ function importStatusText(reading: boolean, source: ImportSourceValue): string |
   return `Detected input: ${label}${suffix}`;
 }
 
-const IMPORT_POLICY_CHOICES = [
-  { value: "keep", label: "Keep" },
-  { value: "drop", label: "Drop" },
-];
+const IMPORT_POLICY_CHOICES = options(POLICY_OPTION);
 
 function BareListImportOptions({
   format,

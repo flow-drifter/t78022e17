@@ -1,8 +1,6 @@
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 import {
   Activity,
-  ArrowDown,
-  ArrowUp,
   ArrowUpRight,
   Filter,
   Globe,
@@ -53,6 +51,7 @@ import { metricsRangeParams } from "@/features/status/metrics";
 import { assignmentReason } from "@/features/unifi/reasons";
 import { filterEdgeDeviceWrites } from "@/features/unifi/writes";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
+import { ALLOW_STATE, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt } from "../../console/art";
 import {
@@ -110,6 +109,7 @@ import { encodeNetworkKey } from "./network-model";
 import { LivePermanentRule } from "./permanent-rule";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
+import { sortAriaValue, SortIcon } from "./sorting";
 import { describeGrantState, refusalReasonText, useGrantExpiryNow } from "./temporary-allow";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 import { decodeClientKey } from "./unifi-identity";
@@ -120,16 +120,6 @@ import {
   type ClientNetworkInheritanceContext,
 } from "./unifi-writes";
 import { mapWriteError } from "./write-feedback";
-
-function sortAriaValue(active: boolean, desc: boolean): "ascending" | "descending" | "none" {
-  if (!active) return "none";
-  return desc ? "descending" : "ascending";
-}
-
-function SortIcon({ active, desc }: Readonly<{ active: boolean; desc: boolean }>) {
-  if (!active) return null;
-  return desc ? <ArrowDown size={13} aria-hidden /> : <ArrowUp size={13} aria-hidden />;
-}
 
 function SortableClientHeader({
   column,
@@ -831,10 +821,7 @@ function formatTempAllowKind(kind: string | null | undefined): string {
 
 function formatTempAllowState(allow: TempAllowView): { label: string; tone: string } {
   if (allow.revoke_pending) return { label: "Revoke pending", tone: "amber" };
-  if (allow.state === "active") return { label: "Active", tone: "green" };
-  if (allow.state === "revoked") return { label: "Revoked", tone: "gray" };
-  if (allow.state === "expired") return { label: "Expired", tone: "gray" };
-  return { label: "Ended", tone: "gray" };
+  return { label: label(ALLOW_STATE, allow.state), tone: allow.state === "active" ? "green" : "gray" };
 }
 
 /** Scope as Core reports it: a DNS allow's exact target or its subdomains too, an IP allow's address, or unknown. */

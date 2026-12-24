@@ -50,6 +50,7 @@ import {
 import { fmt, names, type Go, type SelectCopy } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { DecodedDnsMessage } from "./dns-message";
+import { asRecord, decisionTone } from "./helpers";
 import {
   asResponseStage,
   evaluateAnswerValueCurrentFeeds,
@@ -178,19 +179,6 @@ function decodedBytesSize(base64: string): number {
   return Math.max(0, Math.floor((trimmed.length * 3) / 4) - pad);
 }
 
-function decisionTone(decision: string): string {
-  if (decision === "block") return "red";
-  if (decision === "allow") return "green";
-  if (decision === "rewrite") return "blue";
-  return "amber";
-}
-
-function detailsObject(details: unknown): Record<string, unknown> {
-  return details && typeof details === "object" && !Array.isArray(details)
-    ? (details as Record<string, unknown>)
-    : {};
-}
-
 function strField(obj: Record<string, unknown>, key: string): string | undefined {
   const v = Object.hasOwn(obj, key) ? obj[key] : undefined;
   return typeof v === "string" && v.trim().length > 0 ? v : undefined;
@@ -244,7 +232,7 @@ function parseAlertFeeds(raw: unknown): Array<{ feed: string; category?: string 
 }
 
 function extractTriggerAlertContext(alert: Alert, item: EvidenceRecord): TriggerAlertContext {
-  const details = detailsObject(alert.details);
+  const details = asRecord(alert.details);
   const triggerRecord = strField(details, "record");
   if (!triggerRecord || triggerRecord !== item.id) return { feeds: [] };
 
@@ -1336,7 +1324,7 @@ function formatStringList(raw: unknown, formatItem: (value: string) => string): 
 }
 
 function buildRecordedWireRows(record: unknown, flagged: ReadonlySet<string>): FactRow[] {
-  const rec = detailsObject(record);
+  const rec = asRecord(record);
   if (Object.keys(rec).length === 0) {
     return [{ label: "Gateway recorded", value: "Not captured" }];
   }
@@ -1397,7 +1385,7 @@ function buildDecodedWireRows(decodedRaw: unknown, flagged: ReadonlySet<string>)
   if (decodedRaw == null) {
     return { rows: [{ label: "Core decoded wire", value: "Not captured" }] };
   }
-  const obj = detailsObject(decodedRaw);
+  const obj = asRecord(decodedRaw);
   const rows: FactRow[] = [];
   if (Object.hasOwn(obj, "error") && obj.error != null) {
     rows.push({
@@ -1405,7 +1393,7 @@ function buildDecodedWireRows(decodedRaw: unknown, flagged: ReadonlySet<string>)
       value: typeof obj.error === "string" ? escapeControl(obj.error) : displayValue(obj.error),
     });
   }
-  const inner = detailsObject(obj.decoded);
+  const inner = asRecord(obj.decoded);
   if (Object.keys(inner).length > 0) {
     appendDecodedInnerRows(rows, inner, (value) => displayText(value, flagged));
   }

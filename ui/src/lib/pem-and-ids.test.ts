@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { derFingerprint, MAX_PEM_BYTES, pemProblem, rootCertificate } from "./pem";
 import { generateEntityId, isDnsLabel, isProfileId, isSlug, profileIdFromName, slugFromName } from "./ids";
 import { isIpAddress, isIpv4Address, isIpv6Address } from "./ip";
-import { componentSchema, fieldDescription, queryEnum } from "./openapi";
+import { componentSchema } from "./openapi";
 
 const SAMPLE_CERT = `-----BEGIN CERTIFICATE-----\n${btoa("example-der-certificate-bytes")}\n-----END CERTIFICATE-----\n`;
 
@@ -97,10 +97,7 @@ describe("entity IDs, DNS labels, IP addresses, and OpenAPI schema lookups", () 
     expect(isIpAddress("[::1]")).toBe(false);
   });
 
-  it("reads component schemas, descriptions, and query enums from openapi.json", () => {
+  it("reads component schemas from openapi.json", () => {
     expect(componentSchema("Settings").properties).toBeDefined();
-    expect(fieldDescription("RulePolicy", "redirects")).toMatch(/Redirects:/);
-    expect(queryEnum("/api/ui/v1/alerts", "state")).toEqual(expect.arrayContaining(["open", "resolved"]));
-    expect(queryEnum("/api/ui/v1/does-not-exist", "state")).toEqual([]);
   });
 });
