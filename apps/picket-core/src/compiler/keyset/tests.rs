@@ -68,6 +68,8 @@ struct World {
     next_shard: u32,
     seed: u64,
     universe: Vec<String>,
+    /// The hits stored so far.
+    hits: u64,
     built: bool,
 }
 
@@ -145,6 +147,7 @@ impl World {
             next_shard: 2,
             seed: bundle_hash_seed(B),
             universe,
+            hits: 0,
             built: false,
         }
     }
@@ -163,11 +166,13 @@ impl World {
             let key = self.rng.pick(&self.universe).clone();
             let at = *self.rng.pick(&TIMES);
             let named = !self.rng.chance(5);
+            self.hits += 1;
             let h = self.hash(&key).0.to_be_bytes();
             for c in [&self.oracle, &self.core] {
                 c.execute(
-                    "INSERT OR REPLACE INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key) VALUES (?1, ?2, ?3, ?4)",
-                    params![B, &h[..], at, named.then_some(key.as_str())],
+                    "INSERT OR REPLACE INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key, stored_seq)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![B, &h[..], at, named.then_some(key.as_str()), self.hits],
                 )
                 .unwrap();
             }
@@ -324,7 +329,7 @@ impl World {
         let seeds = match kind {
             Kind::Full => vec![Seed::All],
             Kind::Incremental if self.rng.chance(3) => {
-                vec![Seed::Auto, Seed::ColdHitAfter(self.rng.pick(&TIMES))]
+                vec![Seed::Auto, Seed::ColdHitAfter(self.hits.saturating_sub(3))]
             }
             _ => Vec::new(),
         };
@@ -459,7 +464,7 @@ impl World {
                 "scan after {after}"
             );
         }
-        for since in ["", "2026-11-03T00:00:00.000000Z", "z"] {
+        for since in [0, self.hits.saturating_sub(3), self.hits] {
             assert_eq!(
                 oracle.cold_hit_after(since).unwrap(),
                 kv.cold_hit_after(since).unwrap()
@@ -643,8 +648,7 @@ fn a_routine_build_walks_the_head_a_bounded_number_of_times() {
         {
             let kv = w.keys.build(&w.core, B, fresh);
             kv.add_changed(std::slice::from_ref(&key)).unwrap();
-            kv.seed(Seed::ColdHitAfter("2026-11-03T00:00:00.000000Z"))
-                .unwrap();
+            kv.seed(Seed::ColdHitAfter(w.hits)).unwrap();
             kv.kept(&key).unwrap();
             kv.write(&ops).unwrap();
             kv.op_counts(Part::Hot).unwrap();

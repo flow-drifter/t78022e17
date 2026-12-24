@@ -91,8 +91,8 @@ pub trait KeySet {
     /// Up to `limit` keys after `after`, in key order, each with its hash.
     fn hashes(&self, after: &str, limit: usize) -> Result<Vec<(String, KeyHash)>>;
 
-    /// True when a cold auto key was hit after `since`.
-    fn cold_hit_after(&self, since: &str) -> Result<bool>;
+    /// True when core stored a hit of a cold auto key after the hit number `since`.
+    fn cold_hit_after(&self, since: u64) -> Result<bool>;
 
     /// The runs of one address shard, sorted.
     fn ip_runs(&self, shard: IpShardId) -> Result<Vec<Run>>;
@@ -103,13 +103,13 @@ pub trait KeySet {
 
 /// The head's keys a build adds to its changed keys ([`BuildKeys::seed`]).
 #[derive(Clone, Copy, Debug)]
-pub enum Seed<'a> {
+pub enum Seed {
     /// Every key (a full build compiles each again).
     All,
     /// The auto keys (new cutoffs: each may change part).
     Auto,
-    /// The cold auto keys hit after this time (promotions).
-    ColdHitAfter(&'a str),
+    /// The cold auto keys with a hit stored after this hit number (promotions).
+    ColdHitAfter(u64),
 }
 
 /// One op of a build: a key whose compiled (part, shard, value), tier or rank changes.
@@ -154,7 +154,7 @@ pub trait BuildKeys {
     fn add_changed(&self, keys: &[String]) -> Result<usize>;
 
     /// Adds keys of the head to the changed keys; returns as [`BuildKeys::add_changed`].
-    fn seed(&self, what: Seed<'_>) -> Result<usize>;
+    fn seed(&self, what: Seed) -> Result<usize>;
 
     /// Up to `limit` changed keys after `after`, in key order.
     fn changed_after(&self, after: &str, limit: usize) -> Result<Vec<String>>;

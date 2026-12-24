@@ -236,9 +236,11 @@ pub struct Schema {
 /// Version 93: columns nothing read are gone (`blobs.refcount` with its index, `feed_store.open_entries`,
 /// `bundle_versions.browser_list_blake3`, `edge_status.session_addr`).
 /// Version 94: `bundle_shards.base_keys`, to tell what a name of a shard takes on an edge.
+/// Version 95: hits are numbered in the order core stores them (`bundle_key_hits.stored_seq`,
+/// `key_hit_seq`), and a build records the last one it saw (`bundle_builds.hits_read`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 94,
+    version: 95,
     sql: CORE_SQL,
 };
 
@@ -1232,8 +1234,13 @@ CREATE TABLE bundle_key_hits (
     -- key: the compiled key a hit names, so retention can find hits whose key left the bundle's
     -- key set (storage.md §4: kept while the key is in the bundle).
     key TEXT,
+    -- stored_seq: the number its last hit got when core stored it. A hit's time is the query's, which
+    -- can be older than a build that didn't see the hit.
+    stored_seq INTEGER NOT NULL,
     PRIMARY KEY (bundle_id, hash128)
 ) STRICT, WITHOUT ROWID;
+-- The next hit number, never handed out twice.
+CREATE TABLE key_hit_seq (next INTEGER NOT NULL) STRICT;
 
 CREATE TABLE bundle_ip_shards (
     bundle_id TEXT NOT NULL,
@@ -2173,7 +2180,9 @@ CREATE TABLE bundle_builds (
     error TEXT,
     failed_at TEXT,
     stats_json TEXT,
-    state_json TEXT
+    state_json TEXT,
+    -- The last hit (bundle_key_hits.stored_seq) the last successful build saw.
+    hits_read INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 -- The blobs each bundle version names (its head, every base and its files, every delta and
@@ -3047,6 +3056,7 @@ mod tests {
         "feed_suricata_signatures",
         "feeds",
         "forward_zones",
+        "key_hit_seq",
         "lanca_roots",
         "log_clamped",
         "log_progress",

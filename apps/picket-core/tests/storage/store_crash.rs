@@ -1080,9 +1080,11 @@ async fn hit(c: &Core, bundle: &'static str, key: &str) {
     c.state
         .db
         .write(move |db| {
+            let seq = picket_core::store::control::next_hit(db)?;
             db.execute(
-                "INSERT OR REPLACE INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key) VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![bundle, hash, now, key],
+                "INSERT OR REPLACE INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key, stored_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![bundle, hash, now, key, seq],
             )?;
             Ok::<_, anyhow::Error>(())
         })

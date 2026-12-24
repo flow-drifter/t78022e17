@@ -22,9 +22,10 @@
 //!   applies other tiers can't: a re-rank goes by the tiers the version's keys have, and they get
 //!   the new ones in this build, whose commit then asks for the re-rank. A build without a limit
 //!   drops the cutoffs.
-//! - **Promotions:** a hit on a cold auto key after the last build makes it a
-//!   changed key of the next build, which ranks it at the top
-//!   ([`super::keyset::Seed::ColdHitAfter`]).
+//! - **Promotions:** a hit on a cold auto key makes it a changed key of the next build, which ranks
+//!   it by the hit's time ([`super::keyset::Seed::ColdHitAfter`]). Which hits a build has seen goes by
+//!   the order core stored them in (`bundle_key_hits.stored_seq`), not by their time: a hit during a
+//!   build, or one whose log arrives after it, is older than the build's version.
 //!
 //! - **Dry run** ([`DryRunJob`], [`dry_runs_due`]): before the first split, and whenever
 //!   `hot_max_mib` or a feed's `tier` changes, core replays the last 72 h of logs (or the log
@@ -62,7 +63,7 @@ use super::BuildCx;
 use super::keyset::KeySet;
 use super::source::Row;
 use super::spec::Spec;
-use super::store::{BuildState, Rank, TierCutoffs};
+use super::store::{Rank, TierCutoffs};
 use crate::config::model::Tier;
 
 /// What the names of a bundle's hot shards take on an edge, by the shards its last build left.
@@ -237,11 +238,14 @@ fn rank(first_seen: Option<&str>, hit: Option<&str>, hash: KeyHash) -> Rank {
     }
 }
 
-/// True when a cold auto key of the bundle was hit after the last build.
-pub async fn pending_promotions(cx: &BuildCx, bundle: &str, st: &BuildState) -> Result<bool> {
-    let (b, last) = (bundle.to_string(), st.last_build_at.clone().unwrap_or_default());
+/// True when a cold auto key of the bundle has a hit stored after the last build read them
+/// (`hits_read`).
+pub async fn pending_promotions(cx: &BuildCx, bundle: &str, hits_read: u64) -> Result<bool> {
+    let b = bundle.to_string();
     let keys = cx.keys.clone();
-    cx.db.read(move |c| keys.head(c, &b).cold_hit_after(&last)).await
+    cx.db
+        .read(move |c| keys.head(c, &b).cold_hit_after(hits_read))
+        .await
 }
 
 /// Keys one re-rank step reads (core.md §3: bounded steps).

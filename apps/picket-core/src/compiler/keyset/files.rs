@@ -127,11 +127,11 @@ impl<'c> KvHead<'c> {
         Ok(at)
     }
 
-    /// Calls `f` with every cold auto key hit after `since`, until it says stop.
+    /// Calls `f` with every cold auto key with a hit stored after `since`, until it says stop.
     /// The hits are read as they come, not held.
-    fn cold_hits(&self, since: &str, f: &mut dyn FnMut(&str) -> Result<bool>) -> Result<()> {
+    fn cold_hits(&self, since: u64, f: &mut dyn FnMut(&str) -> Result<bool>) -> Result<()> {
         let mut st = self.c.prepare_cached(
-            "SELECT hash128, key FROM bundle_key_hits WHERE bundle_id = ?1 AND last_hit_at > ?2",
+            "SELECT hash128, key FROM bundle_key_hits WHERE bundle_id = ?1 AND stored_seq > ?2",
         )?;
         let mut rows = st.query(params![self.view.bundle, since])?;
         let cold_it = |rec: &KeyRec| rec.part == Part::Cold && rec.tier.as_deref() == Some(IT);
@@ -228,7 +228,7 @@ impl KeySet for KvHead<'_> {
         Ok(out)
     }
 
-    fn cold_hit_after(&self, since: &str) -> Result<bool> {
+    fn cold_hit_after(&self, since: u64) -> Result<bool> {
         let mut found = false;
         self.cold_hits(since, &mut |_| {
             found = true;
@@ -313,7 +313,7 @@ impl BuildKeys for KvBuild<'_> {
         self.work().add_changed(keys)
     }
 
-    fn seed(&self, what: Seed<'_>) -> Result<usize> {
+    fn seed(&self, what: Seed) -> Result<usize> {
         match what {
             Seed::All => self.seed_where(|_| true),
             Seed::Auto => self.seed_where(|r| r.tier.as_deref() == Some(IT)),

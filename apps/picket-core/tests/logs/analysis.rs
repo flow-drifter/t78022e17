@@ -1344,6 +1344,82 @@ async fn the_dry_run_ranks_keys_by_the_proposed_tiers() {
     }
 }
 
+/// A cold name hit while its bundle builds turns hot in the next build, though the query is older than
+/// the version that build made; a hit that build has seen asks for none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_name_hit_during_a_build_is_hot_after_the_next_one() {
+    use picket_core::compiler::{BuildEvent, tier};
+    use picket_rules::compile::Part;
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    let state = &s.c.state;
+    state.compiler.set_dry_runs_paused(true);
+    save(&s.c, "f-sec", &common::bundles::block_rules("n", 75_000)).await;
+    let def = json!({"id": "b1", "name": "b1", "hot_max_mib": 1,
+                     "feeds": [{"feed": "f-sec", "tier": "auto"}, {"feed": "f-priv"}]});
+    put_entity(&s.c, "bundles", "b1", def).await;
+    let cx = picket_core::compiler::BuildCx::of(state);
+    let due = tier::dry_runs_due(&cx).await.unwrap();
+    tier::dry_run(&cx, &due[0], state.clock.now()).await.unwrap();
+    build(&s.c, "b1").await.unwrap();
+    common::settled(&s.c).await;
+    let part = |key: &str| {
+        let rows = state.keys.head_rows("b1").unwrap();
+        rows.iter().find(|r| r.0 == key).unwrap().1
+    };
+    let rows = state.keys.head_rows("b1").unwrap();
+    let key = rows.iter().find(|r| r.1 == Part::Cold).unwrap().0.clone();
+    let name = picket_rules::name::reverse_dotted(&key);
+
+    // The query comes after the names were listed and before the build that is held at its commit.
+    time.advance(std::time::Duration::from_secs(60));
+    let asked = state.clock.now();
+    time.advance(std::time::Duration::from_secs(60));
+    let (reached, at_commit) = tokio::sync::oneshot::channel::<()>();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    state.compiler.pause_next_commit(Box::pin(async move {
+        reached.send(()).unwrap();
+        released.await.unwrap();
+    }));
+    let request = || {
+        state.compiler.request(
+            &cx,
+            "b1",
+            picket_core::compiler::Request::default(),
+            picket_core::scheduler::Priority::P0,
+        );
+    };
+    let mut events = state.compiler.events();
+    state.compiler.request(
+        &cx,
+        "b1",
+        picket_core::compiler::Request {
+            force: true,
+            ..Default::default()
+        },
+        picket_core::scheduler::Priority::P0,
+    );
+    tokio::time::timeout(common::wait::LIMIT, at_commit)
+        .await
+        .expect("the build reaches its commit")
+        .unwrap();
+    s.post(vec![s.block("b-p", 1, asked, &name, &name)]).await;
+    s.drain().await;
+    let hits: i64 = s.scalar_core("SELECT count(*) FROM bundle_key_hits").await;
+    assert_eq!(hits, 1);
+    release.send(()).unwrap();
+    common::wait::next_build(&s.c, &mut events, "b1").await;
+    assert_eq!(part(&key), Part::Cold, "that build read the hits before");
+
+    request();
+    let e = common::wait::next_build(&s.c, &mut events, "b1").await;
+    assert!(matches!(e, BuildEvent::Built { .. }), "{e:?}");
+    assert_eq!(part(&key), Part::Hot);
+    request();
+    let e = common::wait::next_build(&s.c, &mut events, "b1").await;
+    assert!(matches!(e, BuildEvent::UpToDate { .. }), "{e:?}");
+}
+
 /// Evidence at its caps (core.md §9): half the first and half the latest copies, exact counts,
 /// and `alert_evidence_full` when the budget fills.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

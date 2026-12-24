@@ -710,22 +710,22 @@ async fn key_hits_go_once_their_key_leaves_the_bundle() {
             let tx = conn.transaction()?;
             let hash = |i: u32| (i as u128).to_be_bytes().to_vec();
             tx.execute(
-                "INSERT INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key) VALUES ('zz', ?1, ?2, 'org.kept')",
+                "INSERT INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key, stored_seq) VALUES ('zz', ?1, ?2, 'org.kept', 1)",
                 rusqlite::params![hash(0), now],
             )?;
             // The same key in another bundle that no longer has it.
             tx.execute(
-                "INSERT INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key) VALUES ('aa', ?1, ?2, 'org.kept')",
+                "INSERT INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key, stored_seq) VALUES ('aa', ?1, ?2, 'org.kept', 1)",
                 rusqlite::params![hash(0), now],
             )?;
             tx.execute(
-                "INSERT INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key) VALUES ('zz', ?1, ?2, NULL)",
+                "INSERT INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key, stored_seq) VALUES ('zz', ?1, ?2, NULL, 1)",
                 rusqlite::params![hash(1), now],
             )?;
             let chunk = picket_core::retention::CHUNK as u32;
             for i in 2..2 * chunk + 3 {
                 tx.execute(
-                    "INSERT INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key) VALUES ('mm', ?1, ?2, ?3)",
+                    "INSERT INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key, stored_seq) VALUES ('mm', ?1, ?2, ?3, 1)",
                     rusqlite::params![hash(i), now, format!("org.gone{i}")],
                 )?;
             }
@@ -809,7 +809,7 @@ async fn key_hits_of_a_damaged_key_set_stay_until_it_is_whole() {
                 .enumerate()
             {
                 tx.execute(
-                    "INSERT INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key) VALUES (?1, ?2, ?3, ?4)",
+                    "INSERT INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key, stored_seq) VALUES (?1, ?2, ?3, ?4, 1)",
                     rusqlite::params![b, (i as u128).to_be_bytes().to_vec(), now, key],
                 )?;
             }
