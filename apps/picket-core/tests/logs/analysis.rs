@@ -324,6 +324,57 @@ async fn wire_check_mismatches_examples_and_releases() {
     );
 }
 
+/// A trial check stores what each rule did on its value: an exception that let one value through
+/// isn't a rule that would have blocked, and an overridden rule keeps its reason. Neither changes
+/// whether the record is a would-block, or how many are counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trial_matches_say_what_each_rule_did() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    let now = time.now();
+    // `@@||ok.trial.example^` lets the query name through; `||trial.example^` blocks its target.
+    let mut chain = s.q("b-t", 1, now, "ok.trial.example", "allow", Value::Null);
+    chain["cname"] = json!(["x.trial.example"]);
+    // Let through altogether.
+    let passed = s.q("b-t", 2, now, "ok.trial.example", "allow", Value::Null);
+    s.post(vec![chain, passed]).await;
+    s.drain().await;
+
+    let (stage, key): (String, String) = (
+        s.part(now, "SELECT stage FROM would_blocks WHERE seq = 1"),
+        s.part(now, "SELECT key FROM would_blocks WHERE seq = 1"),
+    );
+    assert_eq!((stage.as_str(), key.as_str()), ("cname", "trial.example"));
+    let stored: String = s.part(now, "SELECT matches_json FROM would_blocks WHERE seq = 1");
+    let matches: Vec<Value> = serde_json::from_str(&stored).unwrap();
+    let said: Vec<Value> = matches
+        .iter()
+        .map(|m| json!([m["text"], m["value"], m["role"], m["by"]]))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            json!(["||trial.example^", "x.trial.example", "would_block", null]),
+            json!(["@@||ok.trial.example^", "ok.trial.example", "let_through", null]),
+            json!(["||trial.example^", "ok.trial.example", "overridden", "exception"]),
+        ]
+    );
+
+    assert_eq!(
+        s.part::<i64>(
+            now,
+            "SELECT count(*) FROM would_blocks WHERE bundle_id = 'trial-b'"
+        ),
+        1,
+        "the record that was let through is no would-block"
+    );
+    assert_eq!(
+        s.metric_total("trial_would_block", "\"bundle\":\"trial-b\"")
+            .await,
+        1.0
+    );
+}
+
 /// Trial bundles: would-blocks on the query name, a CNAME target and an answer address; an
 /// exception inside the trial bundle; no alert; queries from before a trial starts are never
 /// matched retroactively; stopping and restarting a trial constrains results to the new

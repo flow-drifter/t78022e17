@@ -47,6 +47,7 @@ const VOCABULARIES: [string, Record<string, T.Term>][] = [
   ["DomainsAs", T.DOMAINS_AS],
   ["FailMode", T.LOOKUP_FAIL_MODE],
   ["Role", T.MATCH_ROLE],
+  ["MatchRole", T.MATCH_ROLE],
   ["OverriddenBy", T.OVERRIDDEN_BY],
   ["ListenerCertState", T.LISTENER_CERT_STATE],
   ["ArchiveRefusal", T.ARCHIVE_REFUSAL],
