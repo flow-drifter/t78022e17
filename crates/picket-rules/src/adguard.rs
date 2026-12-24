@@ -357,6 +357,11 @@ pub fn pattern_rust_regex(pattern: &str) -> Result<String, GoRegexError> {
     goregex::translate(&pattern_go_regex_full(pattern))
 }
 
+/// [`pattern_rust_regex`] for ASCII text only ([`goregex::translate_ascii`]).
+pub(crate) fn pattern_ascii_regex(pattern: &str) -> Result<String, GoRegexError> {
+    goregex::translate_ascii(&pattern_go_regex_full(pattern))
+}
+
 /// urlfilter's shortcut for a normalised pattern: the literal that must occur in `"http://"` +
 /// text (lowercased) for the rule to match, or `None` when it has none (shorter than 2 bytes).
 pub fn shortcut(pattern: &str) -> Option<String> {

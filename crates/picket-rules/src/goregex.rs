@@ -29,9 +29,11 @@
 //! Unicode tables Rust lacks (`Cs`, scripts newer than its tables) are written as their (empty)
 //! ASCII part.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+
+use regex_syntax::hir::{Class as HirClass, HirKind};
 
 /// Go's limit on repetition counts (`{n,m}`), also applied to nested repeats' product.
 const MAX_REPEAT: i32 = 1000;
@@ -118,6 +120,8 @@ enum Op {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Atom {
     text: String,
+    /// `text` with only the runes that can match ASCII text ([`translate_ascii`]).
+    ascii: String,
     fold: bool,
 }
 
@@ -187,11 +191,23 @@ impl Node {
 /// Translates a Go RE2 pattern into Rust regex syntax with the same matches on any ASCII text, or
 /// returns the error Go gives.
 pub fn translate(go: &str) -> Result<String, GoRegexError> {
+    write_rust(go, false)
+}
+
+/// [`translate`] for ASCII text only: the same matches there, and none promised elsewhere. Classes are
+/// written without their other runes. Case folding those takes Rust up to 3 ms for one class, and
+/// matching them several automaton states instead of one.
+pub fn translate_ascii(go: &str) -> Result<String, GoRegexError> {
+    write_rust(go, true)
+}
+
+fn write_rust(go: &str, ascii: bool) -> Result<String, GoRegexError> {
     if go.len() > MAX_GO_REGEX_LEN {
         return Err(GoRegexError::Large);
     }
     let mut p = Parser {
         flags: PERL,
+        ascii,
         ..Parser::default()
     };
     let root = p.parse(go)?;
@@ -204,6 +220,8 @@ pub fn translate(go: &str) -> Result<String, GoRegexError> {
 #[derive(Default)]
 struct Parser {
     flags: u16,
+    /// Write for ASCII text only.
+    ascii: bool,
     nodes: Vec<Node>,
     stack: Vec<usize>,
     num_cap: u32,
@@ -1325,6 +1343,7 @@ impl Parser {
         let mut shape: Vec<(u32, u32)> = Vec::new();
         let mut opaque = false;
         let mut body = String::new();
+        let mut ascii = String::new();
         let mut first = true;
         loop {
             if t.is_empty() {
@@ -1342,6 +1361,7 @@ impl Parser {
                 let name = t.get(..i.saturating_add(4)).unwrap_or("");
                 let g = posix_group(name).ok_or(GoRegexError::InvalidCharRange)?;
                 add_group(&g, fold, &mut shape, &mut body);
+                ascii.push_str(&ascii_class(g.negated, &group_body(&g)));
                 t = rest_after(t, name.len());
                 continue;
             }
@@ -1350,6 +1370,7 @@ impl Parser {
                 for a in &c.atoms {
                     // Unicode items (opaque) or ASCII (explicit).
                     body.push_str(a.text.as_str());
+                    ascii.push_str(a.ascii.as_str());
                 }
                 if c.opaque {
                     opaque = true;
@@ -1365,6 +1386,7 @@ impl Parser {
                 .and_then(perl_group)
             {
                 add_group(&g, fold, &mut shape, &mut body);
+                ascii.push_str(&ascii_class(g.negated, &group_body(&g)));
                 t = rest_after(t, 2);
                 continue;
             }
@@ -1379,11 +1401,8 @@ impl Parser {
                 hi = h;
                 t = rest;
             }
-            push_class_char(&mut body, lo);
-            if hi != lo {
-                body.push('-');
-                push_class_char(&mut body, hi);
-            }
+            push_class_range(&mut body, lo, hi);
+            push_ascii_part(&mut ascii, lo, hi);
             if fold {
                 opaque |= range_fold_unknown(u32::from(lo), u32::from(hi));
                 append_folded_range(&mut shape, u32::from(lo), u32::from(hi));
@@ -1396,14 +1415,19 @@ impl Parser {
         if negated {
             shape = negate_class(&shape);
         }
-        let text = format!("[{}{}]", if negated { "^" } else { "" }, body);
+        if ascii.is_empty() {
+            ascii.push_str(NO_RUNE);
+        }
+        let caret = if negated { "^" } else { "" };
+        let text = format!("[{caret}{body}]");
+        let ascii = ascii_class(negated, &ascii);
         let flags = self.flags;
         if let Some(n) = self.nm(id) {
             n.flags = flags;
             n.class = Class {
                 ranges: shape,
                 opaque,
-                atoms: vec![Atom { text, fold }],
+                atoms: vec![Atom { text, ascii, fold }],
             };
         }
         self.push(id)?;
@@ -1434,7 +1458,7 @@ impl Parser {
             }
             Op::CharClass | Op::AnyChar | Op::AnyCharNotNl => {
                 let atoms = node_atoms(node);
-                emit_atoms(&atoms, fold_ctx, out);
+                emit_atoms(&atoms, fold_ctx, self.ascii, out);
             }
             Op::BeginLine => out.push_str("(?m:^)"),
             Op::EndLine => out.push_str("(?m:$)"),
@@ -1552,6 +1576,10 @@ enum Need {
 
 /// A class that matches nothing.
 const EMPTY_CLASS: &str = "[^\\x{0}-\\x{10FFFF}]";
+/// The same, quick to case fold.
+const NO_RUNE: &str = "[0&&1]";
+/// All of ASCII.
+const ASCII_CLASS: &str = "[\\x{0}-\\x{7F}]";
 
 fn rest_after(s: &str, n: usize) -> &str {
     s.get(n..).unwrap_or("")
@@ -1568,6 +1596,7 @@ fn node_atoms(n: &Node) -> Vec<Atom> {
                 push_class_char(&mut text, c);
                 text.push(']');
                 vec![Atom {
+                    ascii: text.clone(),
                     text,
                     fold: n.flags & FOLD_CASE != 0,
                 }]
@@ -1575,23 +1604,26 @@ fn node_atoms(n: &Node) -> Vec<Atom> {
             .unwrap_or_default(),
         Op::AnyChar if n.class.atoms.is_empty() => vec![Atom {
             text: "[\\x{0}-\\x{10FFFF}]".into(),
+            ascii: ASCII_CLASS.into(),
             fold: false,
         }],
         Op::AnyCharNotNl if n.class.atoms.is_empty() => vec![Atom {
             text: "[^\\n]".into(),
+            ascii: "[\\x{0}-\\x{9}\\x{B}-\\x{7F}]".into(),
             fold: false,
         }],
         _ => n.class.atoms.clone(),
     }
 }
 
-/// Writes a union of atoms: one bracket per fold flag, alternated when both occur.
-fn emit_atoms(atoms: &[Atom], fold_ctx: bool, out: &mut String) {
+/// Writes a union of atoms: one bracket per fold flag, alternated when both occur. `ascii`: only the
+/// runes of ASCII text.
+fn emit_atoms(atoms: &[Atom], fold_ctx: bool, ascii: bool, out: &mut String) {
     let group = |fold: bool| -> Option<String> {
         let parts: Vec<&str> = atoms
             .iter()
             .filter(|a| a.fold == fold)
-            .map(|a| a.text.as_str())
+            .map(|a| if ascii { &a.ascii } else { &a.text }.as_str())
             .collect();
         match parts.as_slice() {
             [] => None,
@@ -1649,6 +1681,38 @@ fn push_class_char(out: &mut String, c: char) {
         )]
         let _ = write!(out, "\\x{{{:X}}}", u32::from(c));
     }
+}
+
+/// Writes a range inside a class.
+fn push_class_range(out: &mut String, lo: char, hi: char) {
+    push_class_char(out, lo);
+    if hi != lo {
+        out.push('-');
+        push_class_char(out, hi);
+    }
+}
+
+/// The class of the runes of `body` or of the others, for ASCII text. The others are cut to ASCII at
+/// once: in a union with more, Rust would fold the case of a million runes.
+fn ascii_class(negated: bool, body: &str) -> String {
+    if negated {
+        format!("[[^{body}]&&{ASCII_CLASS}]")
+    } else {
+        format!("[{body}]")
+    }
+}
+
+/// Writes the runes of a range that can match ASCII text: the ASCII ones, and `ſ` and `K`, which fold
+/// to ASCII.
+fn push_ascii_part(out: &mut String, lo: char, hi: char) {
+    if lo.is_ascii() {
+        push_class_range(out, lo, hi.min('\u{7F}'));
+    }
+    out.extend(
+        ['\u{17F}', '\u{212A}']
+            .into_iter()
+            .filter(|c| (lo..=hi).contains(c)),
+    );
 }
 
 // ---- Case folding (exact for ASCII; see the module docs) --------------------------------------
@@ -1957,7 +2021,12 @@ fn posix_group(name: &str) -> Option<Group> {
 
 /// The Rust text of a group's ranges (a bracket, negated for a negated group).
 fn group_text(g: &Group) -> String {
-    let mut s = String::from(if g.negated { "[^" } else { "[" });
+    format!("[{}{}]", if g.negated { "^" } else { "" }, group_body(g))
+}
+
+/// The Rust text of a group's ranges alone.
+fn group_body(g: &Group) -> String {
+    let mut s = String::new();
     for &(lo, hi) in g.ranges {
         push_class_char(&mut s, char::from_u32(lo).unwrap_or('\u{0}'));
         if hi != lo {
@@ -1965,7 +2034,6 @@ fn group_text(g: &Group) -> String {
             push_class_char(&mut s, char::from_u32(hi).unwrap_or('\u{0}'));
         }
     }
-    s.push(']');
     s
 }
 
@@ -1998,6 +2066,7 @@ fn group_class(g: &Group, fold: bool) -> Class {
         opaque: false,
         atoms: vec![Atom {
             // `body` is one bracket already.
+            ascii: ascii_class(g.negated, &group_body(g)),
             text: body,
             fold,
         }],
@@ -2044,24 +2113,26 @@ fn parse_unicode_class(s: &str, flags: u16) -> PResult<(Class, &str)> {
                 opaque: false,
                 atoms: vec![Atom {
                     text: text.into(),
+                    ascii: ascii_class(negated, "\\x{0}-\\x{7F}"),
                     fold,
                 }],
             }
         }
         Table::Rust { text, negate } => {
             let neg = negated != negate;
-            let atom = if rust_knows(&text) {
-                format!("[{}{}]", if neg { "^" } else { "" }, text)
+            let (text, ascii) = if let Some(part) = ascii_part(&text) {
+                let caret = if neg { "^" } else { "" };
+                (format!("[{caret}{text}]"), ascii_class(neg, &part))
             } else if neg {
                 // A table Rust lacks has no ASCII runes (module docs): its complement is all of ASCII.
-                "[\\x{0}-\\x{10FFFF}]".to_string()
+                ("[\\x{0}-\\x{10FFFF}]".into(), ASCII_CLASS.into())
             } else {
-                EMPTY_CLASS.to_string()
+                (EMPTY_CLASS.into(), NO_RUNE.into())
             };
             Class {
                 ranges: Vec::new(),
                 opaque: true,
-                atoms: vec![Atom { text: atom, fold }],
+                atoms: vec![Atom { text, ascii, fold }],
             }
         }
     };
@@ -2372,24 +2443,31 @@ fn unicode_table(name: &str) -> Option<Table> {
     None
 }
 
-/// True when Rust's Unicode tables know the property.
-fn rust_knows(text: &str) -> bool {
-    static KNOWN: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
-    static UNKNOWN: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
-    let known = KNOWN.get_or_init(Default::default);
-    let unknown = UNKNOWN.get_or_init(Default::default);
-    if known.lock().map(|k| k.contains(text)).unwrap_or(false) {
-        return true;
+/// What of a property can match ASCII text ([`push_ascii_part`]), as Rust writes it in a class; `None`
+/// when Rust's Unicode tables lack the property.
+fn ascii_part(text: &str) -> Option<String> {
+    static PARTS: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    let parts = PARTS.get_or_init(Default::default);
+    if let Some(part) = parts.lock().ok().and_then(|p| p.get(text).cloned()) {
+        return part;
     }
-    if unknown.lock().map(|k| k.contains(text)).unwrap_or(false) {
-        return false;
+    let part = regex_automata::util::syntax::parse(text).ok().map(|hir| {
+        let mut part = String::new();
+        // A property of one rune (`Zl`, `Zp`) is a literal, and not an ASCII one.
+        if let HirKind::Class(HirClass::Unicode(class)) = hir.kind() {
+            for r in class.iter() {
+                push_ascii_part(&mut part, r.start(), r.end());
+            }
+        }
+        if part.is_empty() {
+            part.push_str(NO_RUNE);
+        }
+        part
+    });
+    if let Ok(mut parts) = parts.lock() {
+        parts.insert(text.to_string(), part.clone());
     }
-    let ok = regex_automata::util::syntax::parse(text).is_ok();
-    let set = if ok { known } else { unknown };
-    if let Ok(mut s) = set.lock() {
-        s.insert(text.to_string());
-    }
-    ok
+    part
 }
 
 #[cfg(test)]
@@ -2454,6 +2532,48 @@ mod tests {
         assert!(m(r"[a-c-e]", "-"));
         assert!(translate("\\").is_err());
         assert!(translate(r"\y").is_err());
+    }
+
+    #[test]
+    fn ascii_leaves_out_other_runes() {
+        for (go, class) in [
+            (r"[\x{80}-\x{10ffff}]", "[\u{17F}\u{212A}]"),
+            (r"[^b-\x{2000}]", r"[[^b-\x{7F}ſ]&&[\x{0}-\x{7F}]]"),
+            (r"[b\D]", r"[b[[^0-9]&&[\x{0}-\x{7F}]]]"),
+            (r"\p{Greek}", "[[0&&1]]"),
+            (r"\P{Cs}", ASCII_CLASS),
+            (r"\pL", "[A-Za-z\u{17F}\u{212A}]"),
+            (r"[éü]", "[[0&&1]]"),
+        ] {
+            assert_eq!(translate_ascii(go), Ok(format!("(?i)(?-i:{class})")), "{go}");
+        }
+    }
+
+    /// Every table matches the same ASCII either way.
+    #[test]
+    fn ascii_part_of_every_table() {
+        let ascii: Vec<String> = (0..0x80u8).map(|b| char::from(b).to_string()).collect();
+        for table in CATEGORIES
+            .iter()
+            .chain(SCRIPTS)
+            .chain(&["Any", "Assigned", "ASCII"])
+        {
+            let mut matched = 0;
+            for go in [
+                format!(r"\p{{{table}}}"),
+                format!(r"(?i)\p{{{table}}}"),
+                format!(r"(?i)[^\p{{{table}}}]"),
+            ] {
+                let hits = |rust: Result<String, GoRegexError>| -> Vec<bool> {
+                    let re = crate::analysis::build_regex(&rust.unwrap()).unwrap();
+                    ascii.iter().map(|text| re.is_match(text.as_str())).collect()
+                };
+                let hits = [hits(translate_ascii(&go)), hits(translate(&go))];
+                assert_eq!(hits[0], hits[1], "{go}");
+                matched += hits[0].iter().filter(|h| **h).count();
+            }
+            assert!(matched >= 0x80, "{table}: a class and its complement");
+        }
     }
 
     #[test]

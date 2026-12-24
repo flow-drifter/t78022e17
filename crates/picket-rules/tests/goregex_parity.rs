@@ -23,7 +23,7 @@ mod common;
 use std::fmt::Write as _;
 
 use picket_rules::analysis::build_regex;
-use picket_rules::goregex::translate;
+use picket_rules::goregex::{translate, translate_ascii};
 
 const TABLE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -337,6 +337,14 @@ fn ours(pattern: &str, subjects: &[String]) -> String {
         .iter()
         .map(|s| if re.is_match(s.as_str()) { '1' } else { '0' })
         .collect();
+    let ascii = build_regex(&translate_ascii(pattern).unwrap()).expect("no larger than the full regex");
+    for s in subjects.iter().filter(|s| s.is_ascii()) {
+        assert_eq!(
+            ascii.is_match(s.as_str()),
+            re.is_match(s.as_str()),
+            "{pattern:?} on {s:?}"
+        );
+    }
     format!("OK\t{bits}")
 }
 

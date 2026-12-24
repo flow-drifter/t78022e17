@@ -4,16 +4,20 @@
 use std::sync::OnceLock;
 
 use crate::adguard::{self, MatchTarget};
-use crate::analysis::{self, Budget, Overlap};
-use crate::flags::Flags;
+use crate::analysis::{self, Budget, NFA_SIZE_LIMIT};
 use crate::psl;
-use crate::rule::{Kind, Rule, RuleSpec, RuleType};
 
 /// The longest text a rule is decided by, and the work that may take ([`Budget`]). A list is read whole
 /// before any limit on its rules applies, so one line can't take long; past them a rule keeps the
 /// reading of its form.
 const LONGEST_DECIDED: usize = 4096;
 const DECIDING_WORK: u64 = 100_000;
+/// The largest automaton built to read a rule, besides what its own text takes. Building one isn't
+/// charged to the work, and `a{1000}` asks for a large one in a few bytes. The largest in 114 public
+/// lists takes 180 kB.
+const NFA_LIMIT: usize = 512 * 1024;
+/// About what a byte of text takes in an automaton without a repeat, so a long list of names has room.
+const NFA_BYTES_PER_BYTE: usize = 64;
 
 /// The bytes of ordinary hostnames, of IPv4 texts and of IPv6 texts.
 const TEXTS: [&[u8]; 3] = [
@@ -48,24 +52,22 @@ fn is_bounded_name(pattern: &str) -> bool {
 
 /// True unless the automaton of `pattern` matches nothing made of the bytes of one of `texts`.
 fn is_proven_to_match(pattern: &str, texts: &[&[u8]]) -> bool {
-    let rule = Rule {
-        rule_type: RuleType::Dns,
-        kind: Kind::Pattern,
-        key: pattern.to_string(),
-        flags: Flags::B_EXACT,
-        spec: RuleSpec::default(),
-    };
-    let Some(spec) = rule.pattern_spec() else {
+    // A regex that Go refuses, or one too large.
+    let regex = adguard::pattern_ascii_regex(pattern).ok();
+    let Some(nfa) = regex.and_then(|regex| analysis::build_nfa(&regex, nfa_limit(pattern))) else {
         return true;
     };
+    let prefix = analysis::prefix_of(adguard::match_target(pattern));
     let mut budget = Budget::new(DECIDING_WORK);
-    match Overlap::of(&spec, &mut budget) {
-        // A regex that Go refuses.
-        Ok(Overlap::Never) | Err(_) => true,
-        Ok(mut automaton) => texts
-            .iter()
-            .any(|text| automaton.can_match_over(text, &mut budget).unwrap_or(true)),
-    }
+    texts
+        .iter()
+        .any(|text| analysis::can_match_text(&nfa, prefix, text, &mut budget) != Ok(Some(false)))
+}
+
+/// The size limit for the automaton of `pattern`.
+fn nfa_limit(pattern: &str) -> usize {
+    let text = pattern.len().saturating_mul(NFA_BYTES_PER_BYTE);
+    NFA_LIMIT.saturating_add(text).min(NFA_SIZE_LIMIT)
 }
 
 /// True for text that needs a byte outside `bytes` in the name or address itself, not in the `http://` a
@@ -124,10 +126,10 @@ pub(crate) fn without_scheme(pattern: &str) -> Option<String> {
 /// particular hosts would not match: well-known ones, made-up ones for every first character, and
 /// documentation addresses.
 fn names_hosts(pattern: &str) -> bool {
-    let Ok(regex) = adguard::pattern_rust_regex(pattern) else {
+    let Ok(regex) = adguard::pattern_ascii_regex(pattern) else {
         return false;
     };
-    let Ok(built) = analysis::build_regex(&regex) else {
+    let Ok(built) = analysis::build_regex_within(&regex, nfa_limit(pattern)) else {
         return false;
     };
     let shortcut = adguard::shortcut(pattern);
@@ -272,6 +274,38 @@ mod tests {
             "/^a.lan^|/",
         ] {
             assert!(!is_bounded_name(pattern), "{pattern}");
+        }
+    }
+
+    /// Past the limits a rule keeps the reading of its form.
+    #[test]
+    fn automata_are_limited() {
+        let large = "a{1000}".repeat(30);
+        assert!(can_match_dns(&format!("/&{large}/")), "undecided");
+        assert!(!can_match_dns("/&a{1000}/"));
+        let hosts = format!("/^https?:\\/\\/ads{large}/");
+        assert_eq!(without_scheme(&hosts), None);
+        assert!(can_match_dns(&hosts));
+    }
+
+    /// A large but ordinary list of names in one regex isn't too large, nor are classes beyond ASCII.
+    #[test]
+    fn long_and_unicode_regexes_are_decided() {
+        let names: Vec<String> = (0..2500).map(|i| format!("ads{i}x\\.example")).collect();
+        let regex = format!("^({})$/", names.join("|"));
+        assert_eq!(
+            without_scheme(&format!("/^https?:\\/\\/{}", &regex[1..])),
+            Some(format!("/{regex}"))
+        );
+        assert_eq!(
+            without_scheme(r"/^https?:\/\/ads[\pL\d]{1,63}\.com$/").as_deref(),
+            Some(r"/^ads[\pL\d]{1,63}\.com$/")
+        );
+        for text in [r"/\p{Greek}{1000}/", r"/[\x{180}-\x{2000}]/", r"/&\pL/"] {
+            assert!(!can_match_dns(text), "{text}");
+        }
+        for text in [r"/^zz1\pL{1000}$/", r"/\P{Greek}/", r"/[\x{100}-\x{3000}]/"] {
+            assert!(can_match_dns(text), "{text}");
         }
     }
 
