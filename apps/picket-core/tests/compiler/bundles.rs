@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use common::bundles::*;
 use common::{Core, start_core};
+use picket_core::compiler::BuildEvent;
 use picket_core::compiler::guard::{cancel_key, psl_private_key, unsupported_key};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -3263,6 +3264,198 @@ async fn intelligent_tiering_ranks_and_moves_keys() {
         head,
         "the same head"
     );
+}
+
+/// The hot and cold keys of `bundle`'s version.
+fn hot_cold(c: &Core, bundle: &str) -> (usize, usize) {
+    let rows = c.state.keys.head_rows(bundle).unwrap();
+    let cold = rows
+        .iter()
+        .filter(|r| r.1 == picket_rules::compile::Part::Cold)
+        .count();
+    (rows.len() - cold, cold)
+}
+
+/// Saves `bundle` as `body`, waits for the split to apply, and returns its builds: whether each
+/// published a new version.
+async fn resplit(c: &Core, bundle: &str, body: serde_json::Value) -> Vec<bool> {
+    common::idle(c).await;
+    let mut events = c.state.compiler.events();
+    put_entity(c, "bundles", bundle, body).await;
+    settle(c, bundle).await;
+    common::idle(c).await;
+    builds(&mut events, bundle)
+}
+
+/// The builds of `bundle` on `events` so far: whether each published a new version.
+fn builds(events: &mut tokio::sync::broadcast::Receiver<BuildEvent>, bundle: &str) -> Vec<bool> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|e| e.bundle() == bundle)
+        .filter_map(|e| match e {
+            BuildEvent::Built { published, .. } => Some(published),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `n` block rules on names of their own.
+fn block_rules(prefix: &str, n: usize) -> String {
+    (0..n).map(|i| format!("||{prefix}{i}.example^\n")).collect()
+}
+
+/// A raised, lowered or removed `hot_max_mib` ranks the keys again in the build that applies it,
+/// also while a feed stays cold: no key keeps the place an earlier limit gave it, and
+/// `bundle_over_budget` follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_hot_limit_splits_the_keys_again_in_its_own_build() {
+    let c = core().await;
+    for f in ["lh", "la", "lc"] {
+        manual_feed(&c, f, json!({})).await;
+    }
+    // The hot feed's keys alone pass 1 MiB (69,905 keys).
+    save(&c, "lh", &block_rules("h", 70_000)).await;
+    save(&c, "la", &block_rules("a", 5)).await;
+    save(&c, "lc", &block_rules("c", 1)).await;
+    let def = |mib: Option<u32>, hot: &str| {
+        json!({"id": "lim", "name": "lim", "hot_max_mib": mib, "feeds": [
+            {"feed": "lh", "tier": hot}, {"feed": "la", "tier": "auto"}, {"feed": "lc", "tier": "cold"}]})
+    };
+    let over = || async { open_alerts(&c, "bundle_over_budget", "lim").await.len() };
+    resplit(&c, "lim", def(Some(1), "hot")).await;
+    assert_eq!((hot_cold(&c, "lim"), over().await), ((70_000, 6), 1));
+
+    assert_eq!(resplit(&c, "lim", def(Some(2), "hot")).await, [true]);
+    assert_eq!((hot_cold(&c, "lim"), over().await), ((70_005, 1), 0), "raised");
+    assert_eq!(resplit(&c, "lim", def(Some(1), "hot")).await, [true]);
+    assert_eq!((hot_cold(&c, "lim"), over().await), ((70_000, 6), 1), "lowered");
+    assert_eq!(resplit(&c, "lim", def(None, "hot")).await, [true]);
+    assert_eq!((hot_cold(&c, "lim"), over().await), ((70_005, 1), 0), "removed");
+
+    // With a feed's tier in the same save, that build ranks by the tiers the keys had: it takes only
+    // the other feed's few keys for auto ones. The re-rank after it, by the new tiers, sets it right.
+    resplit(&c, "lim", def(Some(1), "hot")).await;
+    assert_eq!((hot_cold(&c, "lim"), over().await), ((70_000, 6), 1));
+    resplit(&c, "lim", def(Some(2), "auto")).await;
+    assert_eq!((hot_cold(&c, "lim"), over().await), ((70_005, 1), 0), "both");
+}
+
+/// A feed's changed tier alone ranks the keys again too, without the daily job: cutoffs from when
+/// the hot feed passed the limit alone would leave all its keys cold and the alert open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_feed_tier_splits_the_keys_again() {
+    let c = core().await;
+    for f in ["th", "ta"] {
+        manual_feed(&c, f, json!({})).await;
+    }
+    save(&c, "th", &block_rules("h", 70_000)).await;
+    save(&c, "ta", &block_rules("a", 5)).await;
+    let def = |tier: &str| {
+        json!({"id": "tch", "name": "tch", "hot_max_mib": 1, "feeds": [
+            {"feed": "th", "tier": tier}, {"feed": "ta", "tier": "auto"}]})
+    };
+    let over = || async { open_alerts(&c, "bundle_over_budget", "tch").await.len() };
+    resplit(&c, "tch", def("hot")).await;
+    assert_eq!((hot_cold(&c, "tch"), over().await), ((70_000, 5), 1));
+    resplit(&c, "tch", def("auto")).await;
+    // A cold key comes back only within 95 % of the limit.
+    assert_eq!((hot_cold(&c, "tch"), over().await), ((66_409, 3_596), 0));
+
+    // A build that changes neither asks for no re-rank.
+    common::idle(&c).await;
+    let mut events = c.state.compiler.events();
+    save(&c, "ta", &block_rules("a", 6)).await;
+    settle(&c, "tch").await;
+    common::idle(&c).await;
+    assert_eq!(builds(&mut events, "tch"), [true]);
+
+    // A stop between a tier change and its re-rank loses the request. The start finds the cutoffs
+    // of other tiers, and the bundle due.
+    let tiers = || async {
+        let row = c
+            .state
+            .db
+            .read(|db| Ok::<_, anyhow::Error>(picket_core::compiler::store::build_row(db, "tch")?));
+        row.await.unwrap().unwrap().state.tier.unwrap().tiers
+    };
+    let ranked = tiers().await;
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE bundle_builds SET state_json = json_set(state_json, '$.tier.tiers', json('{}'))
+                 WHERE bundle_id = 'tch'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let mut events = c.state.compiler.events();
+    let cx = picket_core::compiler::BuildCx::of(&c.state);
+    assert_eq!(
+        picket_core::compiler::derive_pending(&cx, "start").await.unwrap(),
+        1
+    );
+    let e = common::wait::next_build(&c, &mut events, "tch").await;
+    assert!(matches!(e, BuildEvent::Built { .. }), "{e:?}");
+    assert_eq!((ranked.len(), tiers().await), (2, ranked));
+}
+
+/// The build after a damaged key set doesn't re-rank for a changed `hot_max_mib`; the one it asks
+/// for does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_hot_limit_waits_for_the_build_after_a_damaged_key_set() {
+    use picket_core::scheduler::Priority;
+
+    let time = picket_core::clock::ManualTime::starting_at("2030-06-01T12:00:00Z".parse().unwrap());
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    common::wait::park_analysis(&c).await;
+    manual_feed(&c, "df", json!({})).await;
+    save(&c, "df", &block_rules("d", 75_000)).await;
+    let def = |mib: u32| json!({"id": "dam", "name": "dam", "hot_max_mib": mib, "feeds": [{"feed": "df", "tier": "auto"}]});
+    resplit(&c, "dam", def(1)).await;
+    assert_eq!(hot_cold(&c, "dam"), (69_905, 5_095));
+
+    // Nothing builds until the new limit is released and the key set is damaged.
+    let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release) = tokio::sync::oneshot::channel::<()>();
+    c.state
+        .scheduler
+        .heavy
+        .submit_fn("test", "hold", Priority::P0, move || async move {
+            entered_tx.send(()).ok();
+            release.await.ok();
+            Ok(())
+        });
+    entered.await.unwrap();
+    put_entity(&c, "bundles", "dam", def(2)).await;
+    let generation = *c.state.config.subscribe().borrow();
+    common::wait::Signals::of(&c.state)
+        .until("the compiler to register the proposal", || async {
+            c.state.compiler.config_seen() >= generation
+        })
+        .await;
+    time.advance(picket_core::compiler::tier::DRY_RUN_HOLD);
+    let reg = c.state.keys.registry().clone();
+    let mut events = c.state.compiler.events();
+    reg.mark_damaged("dam", "a test found a file missing");
+    release_tx.send(()).unwrap();
+    settle(&c, "dam").await;
+    common::idle(&c).await;
+
+    let mut published = Vec::new();
+    while let Ok(e) = events.try_recv() {
+        match e {
+            BuildEvent::Built { bundle, head, .. } if bundle == "dam" => published.extend(head),
+            e => assert!(!matches!(e, BuildEvent::Failed { .. }), "{e:?}"),
+        }
+    }
+    // The full build kept the old split, as it must not rank a damaged set; the next one applied
+    // the limit.
+    assert!(!reg.is_damaged("dam"));
+    assert_eq!(published.len(), 2, "{published:?}");
+    assert_ne!(published[0], published[1], "the full build's split already fits");
+    assert_eq!(hot_cold(&c, "dam"), (75_000, 0));
 }
 
 /// The grouped public-suffix warning's dedupe key (#49).

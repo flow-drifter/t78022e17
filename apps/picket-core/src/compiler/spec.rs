@@ -192,6 +192,11 @@ impl Spec {
             && self.members.iter().any(|m| m.takes(RuleType::Browser))
     }
 
+    /// Each member feed's tier.
+    pub fn tiers(&self) -> BTreeMap<String, Tier> {
+        self.members.iter().map(|m| (m.feed.clone(), m.tier)).collect()
+    }
+
     /// A block bundle with a cold part possible (bundles.md §1 Tiers).
     pub fn cold_capable(&self) -> bool {
         self.purpose == BundlePurpose::Block

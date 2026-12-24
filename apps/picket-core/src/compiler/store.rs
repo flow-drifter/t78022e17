@@ -12,6 +12,8 @@ use picket_rules::compile::Part;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
+use crate::config::model::Tier;
+
 /// The text of a part, as the tables store it.
 pub fn part_text(p: Part) -> &'static str {
     match p {
@@ -84,12 +86,24 @@ impl Rank {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierCutoffs {
+    /// The `hot_max_mib` they were worked out for.
+    pub hot_max_mib: u32,
+    /// The feeds' tiers the ranked keys had. Empty when the keys have got others since, or when
+    /// they aren't known to be those of the definition ranked for.
+    pub tiers: BTreeMap<String, Tier>,
     /// `None`: nothing fits (every auto key cold).
     pub enter: Option<Rank>,
     pub stay: Option<Rank>,
     /// The hot-tier keys alone exceed `hot_max_mib` (`bundle_over_budget`).
     #[serde(default)]
     pub hot_tier_over: bool,
+}
+
+impl TierCutoffs {
+    /// True when they were worked out for the limit and the feed tiers of `spec`.
+    pub fn hold_for(&self, spec: &super::spec::Spec) -> bool {
+        Some(self.hot_max_mib) == spec.hot_max_mib && self.tiers == spec.tiers()
+    }
 }
 
 /// A bundle's `bundle_builds` row.

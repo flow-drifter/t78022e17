@@ -14,7 +14,11 @@
 //!   hot-tier keys alone exceed it every auto key goes cold and
 //!   `bundle_over_budget` reports it (the version is still published). The build that applies new
 //!   cutoffs recomputes every auto key, so moves (both sides in one head) and their
-//!   descendants follow.
+//!   descendants follow. Cutoffs hold for the `hot_max_mib` and the feed tiers they were worked out
+//!   for ([`TierCutoffs::hold_for`]). A build that applies another limit re-ranks first. One that
+//!   applies other tiers can't: a re-rank goes by the tiers the version's keys have, and they get
+//!   the new ones in this build, whose commit then asks for the re-rank. A build without a limit
+//!   drops the cutoffs.
 //! - **Promotions:** a hit on a cold auto key after the last build makes it a
 //!   changed key of the next build, which ranks it at the top
 //!   ([`super::keyset::Seed::ColdHitAfter`]).
@@ -44,7 +48,7 @@
 //! `last_hit_at` is written by attribution and core's check of unchecked cold lookups
 //! (`logs::analysis`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
 use picket_bundle::hash::KeyHash;
@@ -161,6 +165,8 @@ pub const RANK_ROWS_PER_STEP: usize = 50_000;
 /// rank (most recent first, ties by hash), a page per step; then a walk in rank order fills the
 /// hot part up to `hot_max_mib`, a page per step. The cutoffs equal a sort of every key at once.
 pub struct Rerank {
+    hot_max_mib: u32,
+    tiers: BTreeMap<String, Tier>,
     budget: u64,
     cursor: String,
     /// Hot keys that aren't auto (they count first).
@@ -174,10 +180,13 @@ pub struct Rerank {
 }
 
 impl Rerank {
-    /// A re-rank of a bundle with `hot_max_mib` (`None`: nothing to rank).
-    pub fn new(spec: &Spec) -> Option<Rerank> {
+    /// A re-rank of a bundle with `hot_max_mib` (`None`: nothing to rank), whose version's keys were
+    /// placed by the feed tiers `tiers`.
+    pub fn new(spec: &Spec, tiers: BTreeMap<String, Tier>) -> Option<Rerank> {
         let mib = spec.hot_max_mib?;
         Some(Rerank {
+            hot_max_mib: mib,
+            tiers,
             budget: u64::from(mib).saturating_mul(1024 * 1024),
             cursor: String::new(),
             base: 0,
@@ -257,6 +266,8 @@ async fn rerank_fill(
             rr.bytes = rr.base.saturating_mul(HOT_BYTES_PER_KEY);
             if rr.bytes >= rr.budget {
                 return Ok(Some(Some(TierCutoffs {
+                    hot_max_mib: rr.hot_max_mib,
+                    tiers: std::mem::take(&mut rr.tiers),
                     enter: None,
                     stay: None,
                     hot_tier_over: true,
@@ -324,6 +335,8 @@ pub async fn rerank_step(cx: &BuildCx, bundle: &str, rr: &mut Rerank) -> Result<
         return Ok(Some(None));
     }
     Ok(Some(Some(TierCutoffs {
+        hot_max_mib: rr.hot_max_mib,
+        tiers: std::mem::take(&mut rr.tiers),
         enter: rr.enter.take(),
         stay: rr.stay.take(),
         hot_tier_over: false,

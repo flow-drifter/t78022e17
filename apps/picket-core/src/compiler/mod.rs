@@ -896,6 +896,8 @@ pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize>
                         r.definition_hash != s.def_hash
                             || r.status != "ok"
                             || !spec::feeds_up_to_date(&r.feed_runs, &changed)
+                            // The re-rank its last build asked for hasn't run.
+                            || r.state.tier.as_ref().is_some_and(|t| !t.hold_for(s))
                     }
                 };
                 if behind {

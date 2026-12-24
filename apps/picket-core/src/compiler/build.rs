@@ -694,7 +694,7 @@ impl BuildJob {
         // way reads the damaged files, which stay the view until its commit when a read or the
         // scrub found the damage: not the pending promotions (a fresh build places every key
         // again), nor a re-rank, which waits for a build after this one (the commit asks for
-        // one when the hot part is past `hot_max_mib`, and the daily one comes anyway).
+        // one when the hot part is past `hot_max_mib` or the cutoffs are for another one, and the daily one comes anyway).
         let damaged = self.cx.keys.damage(&self.bundle);
         if let Some(why) = &damaged {
             tracing::warn!(bundle = %self.bundle, why = %why, "the bundle's key set is damaged; this build is a full one");
@@ -726,6 +726,10 @@ impl BuildJob {
         } else {
             Mode::Incremental
         };
+        // Cutoffs worked out for another limit or other feed tiers: the build that changed them asked
+        // for this re-rank, but a stop can have lost its request.
+        request.rerank |=
+            mode == Mode::Incremental && state.tier.as_ref().is_some_and(|t| !t.hold_for(&spec));
         if mode == Mode::Incremental
             && spec::feeds_up_to_date(&old_runs, &changed_runs)
             && !request.force
@@ -742,15 +746,35 @@ impl BuildJob {
             return Ok(None);
         }
         let mut state = state;
-        let rerank = if request.rerank && spec.cold_capable() {
-            super::tier::Rerank::new(&spec)
+        if spec.hot_max_mib.is_none() || !spec.cold_capable() {
+            // Every auto key is hot: no cutoffs.
+            state.tier = None;
+        }
+        if let Some(t) = state.tier.as_mut().filter(|t| t.tiers != spec.tiers()) {
+            // This build gives the keys other tiers than they were ranked by.
+            t.tiers.clear();
+        }
+        // A re-rank goes by the tiers the version's keys have. Unless they are known to be this
+        // definition's, it is not the last one.
+        let tiers = if old_hash == spec.def_hash {
+            spec.tiers()
+        } else {
+            state.tier.as_ref().map(|t| t.tiers.clone()).unwrap_or_default()
+        };
+        // Cutoffs worked out for another `hot_max_mib` place no key: a build that places every key
+        // ranks them first. The commit asks for the re-rank where this build can't do it: after a
+        // damaged key set, and for changed tiers.
+        let rank_first = mode != Mode::Incremental
+            && damaged.is_none()
+            && state
+                .tier
+                .as_ref()
+                .is_some_and(|t| Some(t.hot_max_mib) != spec.hot_max_mib);
+        let rerank = if (request.rerank || rank_first) && spec.cold_capable() {
+            super::tier::Rerank::new(&spec, tiers)
         } else {
             None
         };
-        if request.rerank && spec.cold_capable() && rerank.is_none() {
-            // No `hot_max_mib` any more: no cutoffs.
-            state.tier = None;
-        }
         // The bundle-wide inputs (rewrite orders, the entity table) are read in the wide phase;
         // the exact orders follow in the order phase.
         let last_digest = state_digest(&row);

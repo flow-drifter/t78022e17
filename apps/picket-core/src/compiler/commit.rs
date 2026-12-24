@@ -197,8 +197,10 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     let cold_capable = ctx.spec.cold_capable();
     let hot_over = st.tier.as_ref().is_some_and(|t| t.hot_tier_over);
     let hot_max = ctx.spec.hot_max_mib;
-    // A build that just applied new cutoffs never asks for another re-rank (no loop).
-    let reranked = ctx.request.rerank;
+    let stale_cutoffs = st.tier.as_ref().is_some_and(|t| !t.hold_for(&ctx.spec));
+    // A re-rank goes by the version before the build. One in an incremental build is the last (no
+    // loop); one in a build that placed every key anew can miss what that changed.
+    let reranked = ctx.request.rerank && mode == Mode::Incremental;
     let touched_browser = ctx.touched.browser;
     let touched_ip = ctx.touched.ip;
     let changed_keys =
@@ -507,19 +509,21 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             crate::scheduler::Priority::P2,
         );
     }
-    // A build that pushed the hot part past hot_max_mib re-ranks (bundles.md §2 Tiering).
+    // A build that pushed the hot part past hot_max_mib re-ranks, and so does one that placed its
+    // keys by cutoffs worked out for another limit or other feed tiers.
     if let Some(mib) = hot_max
         && cold_capable
-        && hot_keys.saturating_mul(super::tier::HOT_BYTES_PER_KEY)
-            > u64::from(mib).saturating_mul(1024 * 1024)
-        && !hot_over
-        && !reranked
+        && (stale_cutoffs
+            || !reranked
+                && !hot_over
+                && hot_keys.saturating_mul(super::tier::HOT_BYTES_PER_KEY)
+                    > u64::from(mib).saturating_mul(1024 * 1024))
     {
         cx.compiler.request(
             cx,
             bundle,
             super::build::Request {
-                reasons: ["hot part past hot_max_mib".to_string()].into(),
+                reasons: ["hot part past hot_max_mib, or a changed limit or tier".to_string()].into(),
                 rerank: true,
                 ..super::build::Request::default()
             },
