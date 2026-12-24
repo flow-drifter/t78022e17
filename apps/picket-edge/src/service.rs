@@ -32,7 +32,7 @@ use crate::allows::AllowsStore;
 use crate::bundles::handoff::Trial;
 use crate::clock::Clock;
 use crate::conditions::Conditions;
-use crate::convergence::{self, ConfigActivator, Convergence, DefaultRequests};
+use crate::convergence::{self, Convergence};
 use crate::core_client::CoreClient;
 use crate::edge::{ActiveState, ConvergenceStatus, CoreState, Edge, SessionStatus};
 use crate::fsutil::{self, Owner};
@@ -329,13 +329,13 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     let bundles = crate::bundles::BundleManager::new(Arc::clone(&metrics), tuning.bundles.clone());
     bundles.set_trial(trial.is_some());
     let bypass = crate::bypass::Bypass::new();
-    let hooks = Hooks::new(Box::new(ConfigActivator), Box::new(DefaultRequests));
+    // The data path's and the activation layer's; the caller's `install` may still replace them.
+    let hooks = Hooks::new(
+        Box::new(crate::bundles::EdgeActivator),
+        Box::new(crate::dns::activation::DnsRequests),
+    );
     hooks.add_self_check(Arc::new(firmware::ListenersCheck));
     hooks.add_self_check(Arc::new(firmware::SsdCheck));
-    // The data path's and the activation layer's hooks; the caller's `install` may still replace
-    // them.
-    hooks.set_activator(Box::new(crate::bundles::EdgeActivator));
-    hooks.set_requests(Box::new(crate::dns::activation::DnsRequests));
     // Convergence's wake-up, shared with the release handoff (a background download ending).
     let fetch_now = Arc::new(Notify::new());
     hooks.set_handoff(Box::new(crate::release::ReleaseHandoff::with_wake(

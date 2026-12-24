@@ -18,7 +18,7 @@
 //!   (or read from `secrets/`), opened with the edge's key and its values handed to the lookup
 //!   clients and the proxy routes (#66), before and apart from any activation, so a rotation never waits on a bundle.
 //! - **The config** is fetched by id only when it changed (`config/<id>.json` keeps the last 3,
-//!   as served) and goes with the targets through the [`Activator`] until the edge runs what the
+//!   as served) and goes with the targets through the [`crate::hooks::Activator`] until the edge runs what the
 //!   manifest names, retried with backoff. `config/<id>.json` is written only when the config
 //!   changes; `state.json` then too, and around each attempt on targets the edge doesn't serve
 //!   yet, which it marks as under way (#56, [`crate::oom`]).
@@ -34,14 +34,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use async_trait::async_trait;
 
 use picket_api::edge_api::keys;
 use picket_api::edge_config::{
     ApGuardTarget, EdgeConfig, Flush, GrantedAllow, GuardReleaseOffer, InstallNow, MAX_AP_GUARD_TARGETS,
     ReleaseOffer, RevokedAllows, SecretsRef,
 };
-use picket_api::logs::{Versions, event_kind};
+use picket_api::logs::event_kind;
 use picket_api::session::{ActivationFailure, ActivationState, ActivationStatus, Applied};
 use picket_api::time::Timestamp;
 
@@ -49,7 +48,7 @@ use crate::core_client::{ClientError, CoreClient, ObjectReply};
 use crate::desired::Desired;
 use crate::edge::{ActiveState, ConvergenceStatus, Edge};
 use crate::fsutil::{self, WriteOpts};
-use crate::hooks::{Activation, ActivationTarget, Activator, Component, RequestHandler};
+use crate::hooks::{Activation, ActivationTarget, Component};
 use crate::logs::fields;
 use crate::paths::DataLayout;
 use crate::state::{KEEP_CONFIGS, State, StoredConfig};
@@ -649,71 +648,84 @@ pub(crate) fn push_config(s: &mut State, hash: &str) {
     s.configs.truncate(KEEP_CONFIGS);
 }
 
-/// The foundation's minimal activator (`service::start` installs `bundles::EdgeActivator`
-/// instead): config-only objects go live at once with a new `versions` block; the logging
-/// settings reach the shipper.
-pub struct ConfigActivator;
+/// Stand-ins for the installed activator and request handler.
+#[cfg(feature = "testkit")]
+mod stand_ins {
+    use std::sync::Arc;
 
-#[async_trait]
-impl Activator for ConfigActivator {
-    async fn activate(&self, edge: &Edge, t: &ActivationTarget) -> Activation {
-        if !t.config.bundles.is_empty() || !t.config.verdict_sets.is_empty() {
-            // A config goes live only once every bundle and verdict set it names is active.
-            return Activation::Retry {
-                at: Box::new(Component::config()),
-                stage: "load".into(),
-                reason: "this activator doesn't activate bundles or verdict sets".into(),
+    use anyhow::Result;
+    use async_trait::async_trait;
+
+    use picket_api::edge_config::RevokedAllows;
+    use picket_api::logs::Versions;
+
+    use crate::edge::{ActiveState, Edge};
+    use crate::hooks::{Activation, ActivationTarget, Activator, Component, RequestHandler};
+
+    /// A minimal activator for tests (`service::start` installs `bundles::EdgeActivator`): config-only
+    /// objects go live at once with a new `versions` block; the logging settings reach the shipper.
+    pub struct ConfigActivator;
+
+    #[async_trait]
+    impl Activator for ConfigActivator {
+        async fn activate(&self, edge: &Edge, t: &ActivationTarget) -> Activation {
+            if !t.config.bundles.is_empty() || !t.config.verdict_sets.is_empty() {
+                // A config goes live only once every bundle and verdict set it names is active.
+                return Activation::Retry {
+                    at: Box::new(Component::config()),
+                    stage: "load".into(),
+                    reason: "this activator doesn't activate bundles or verdict sets".into(),
+                };
+            }
+            let versions = Versions {
+                config: picket_api::ids::short_id(&t.config_version).to_owned(),
+                ..Default::default()
             };
+            let prev = edge.active();
+            let assignment = crate::assignment::commit_for_activation(edge, t, &prev).await;
+            edge.publish_active(Arc::new(ActiveState {
+                object_id: Some(t.object_id.clone()),
+                config_version: Some(t.config_version.clone()),
+                config_hash: Some(t.config_hash.clone()),
+                config: Some(Arc::clone(&t.config)),
+                versions: Some(Arc::new(versions)),
+                bundles: Arc::clone(&prev.bundles),
+                dns: prev.dns.clone(),
+                services: Arc::clone(&prev.services),
+                attempt_id: None,
+                undoable: false,
+                publication_id: Some(edge.next_publication_id()),
+                assignment: Some(assignment),
+            }));
+            edge.log_control.set_config(t.config.logging);
+            Activation::Active
         }
-        let versions = Versions {
-            config: picket_api::ids::short_id(&t.config_version).to_owned(),
-            ..Default::default()
-        };
-        let prev = edge.active();
-        let assignment = crate::assignment::commit_for_activation(edge, t, &prev).await;
-        edge.publish_active(Arc::new(ActiveState {
-            object_id: Some(t.object_id.clone()),
-            config_version: Some(t.config_version.clone()),
-            config_hash: Some(t.config_hash.clone()),
-            config: Some(Arc::clone(&t.config)),
-            versions: Some(Arc::new(versions)),
-            bundles: Arc::clone(&prev.bundles),
-            dns: prev.dns.clone(),
-            services: Arc::clone(&prev.services),
-            attempt_id: None,
-            undoable: false,
-            publication_id: Some(edge.next_publication_id()),
-            assignment: Some(assignment),
-        }));
-        edge.log_control.set_config(t.config.logging);
-        Activation::Active
+    }
+
+    /// A request handler for tests, without the DNS data path: flushes succeed at once (nothing is
+    /// cached); revocations end the allows `allows.json` holds (and their firewall entries).
+    pub struct DefaultRequests;
+
+    #[async_trait]
+    impl RequestHandler for DefaultRequests {
+        async fn flush_dns(&self, _edge: &Edge) -> Result<()> {
+            Ok(())
+        }
+        async fn flush_lookups(&self, _edge: &Edge, _provider: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn flush_all_lookups(&self, _edge: &Edge) -> Result<()> {
+            Ok(())
+        }
+        async fn revoke_allows(&self, edge: &Edge, list: &RevokedAllows) -> Result<()> {
+            // IP allows' set entries follow at once (edge.md §12).
+            let b = Arc::clone(&edge.bypass);
+            b.revoke(edge, &list.allows, "core").await.map(|_| ())
+        }
     }
 }
-
-/// The foundation's request handler, for edges started without the DNS data path's hooks:
-/// flushes succeed at once (nothing is cached); revocations end the allows `allows.json` holds
-/// (and their firewall entries).
-pub struct DefaultRequests;
-
-#[async_trait]
-impl RequestHandler for DefaultRequests {
-    async fn flush_dns(&self, _edge: &Edge) -> Result<()> {
-        // Nothing to flush without the DNS data path: `dns::activation::DnsRequests` (installed
-        // by `service::start`) flushes the cache.
-        Ok(())
-    }
-    async fn flush_lookups(&self, _edge: &Edge, _provider: &str) -> Result<()> {
-        Ok(())
-    }
-    async fn flush_all_lookups(&self, _edge: &Edge) -> Result<()> {
-        Ok(())
-    }
-    async fn revoke_allows(&self, edge: &Edge, list: &RevokedAllows) -> Result<()> {
-        // IP allows' set entries follow at once (edge.md §12).
-        let b = Arc::clone(&edge.bypass);
-        b.revoke(edge, &list.allows, "core").await.map(|_| ())
-    }
-}
+#[cfg(feature = "testkit")]
+pub use stand_ins::{ConfigActivator, DefaultRequests};
 
 /// Timing of the convergence loop; tests shorten it.
 #[derive(Clone, Copy, Debug)]

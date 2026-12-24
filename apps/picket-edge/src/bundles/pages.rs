@@ -45,6 +45,7 @@ pub struct PageFile {
 
 /// Wraps a page file read (tests: a slow or failing drive). The call runs in the reader's
 /// blocking thread, in place of the read.
+#[cfg(feature = "testkit")]
 pub type ReadHook = Arc<
     dyn Fn(&std::path::Path, &mut dyn FnMut() -> std::io::Result<()>) -> std::io::Result<()> + Send + Sync,
 >;
@@ -55,6 +56,7 @@ pub struct FilePages {
     write: std::sync::Mutex<()>,
     installs: std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     metrics: Arc<Metrics>,
+    #[cfg(feature = "testkit")]
     hook: arc_swap::ArcSwapOption<ReadHook>,
 }
 
@@ -69,6 +71,7 @@ impl FilePages {
             write: std::sync::Mutex::new(()),
             installs: Default::default(),
             metrics,
+            #[cfg(feature = "testkit")]
             hook: arc_swap::ArcSwapOption::empty(),
         })
     }
@@ -93,6 +96,7 @@ impl FilePages {
     }
 
     /// Installs (or removes) a wrapper around every read (tests).
+    #[cfg(feature = "testkit")]
     pub fn set_read_hook(&self, hook: Option<ReadHook>) {
         self.hook.store(hook.map(Arc::new));
     }
@@ -189,10 +193,11 @@ impl PageReader for FilePages {
             let fh = std::fs::File::open(&f.path)?;
             fh.read_exact_at(buf, offset)
         };
-        match &*self.hook.load() {
-            Some(hook) => hook(&f.path, &mut read),
-            None => read(),
+        #[cfg(feature = "testkit")]
+        if let Some(hook) = &*self.hook.load() {
+            return hook(&f.path, &mut read);
         }
+        read()
     }
 }
 

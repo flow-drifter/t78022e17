@@ -123,6 +123,7 @@ pub fn spawn(
         let mut tick = live.interval();
         let mut exhausted = false;
         loop {
+            #[cfg(feature = "testkit")]
             live.park_if_stalled().await;
             let (tcp, peer) = tokio::select! {
                 _ = shutdown.changed() => return,
