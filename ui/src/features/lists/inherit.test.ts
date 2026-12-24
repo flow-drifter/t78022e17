@@ -25,6 +25,16 @@ describe("saving over a preset switched elsewhere", () => {
     // An address set here for the old preset is not put on theirs.
     expect(overIntent(base, { ...base, ip: "192.0.2.1" }, theirs, UPSTREAM_LAYERS)).toEqual({ ...base, ip: "192.0.2.1" });
   });
+  it("merges a preset's parameters one by one while the preset stays", () => {
+    const quad9 = (params: object) => ({ id: "u", name: "Mine", preset: { id: "quad9", params } });
+    const was = quad9({ transport: "dot", address: "v4a" });
+    expect(overIntent(was, quad9({ transport: "dot", address: "v4b" }), quad9({ transport: "doh", address: "v4a" }), UPSTREAM_LAYERS)).toEqual(quad9({ transport: "doh", address: "v4b" }));
+  });
+  it("keeps a changed protocol's fields together", () => {
+    const dot = { id: "u", name: "Mine", preset: null, protocol: "dot", ip: "192.0.2.1", port: 853, tls_host: "dns.example" };
+    const udp = { id: "u", name: "Mine", preset: null, protocol: "udp", ip: "192.0.2.1", port: 53 };
+    expect(overIntent(dot, udp, { ...dot, name: "Theirs", trust_store: "lan-ca" }, UPSTREAM_LAYERS)).toEqual({ ...udp, name: "Theirs" });
+  });
   it("merges field by field while the preset stays", () => {
     expect(overIntent(base, { ...base, name: "New" }, { ...base, trust_store: null }, UPSTREAM_LAYERS)).toEqual({ ...base, name: "New", trust_store: null });
   });

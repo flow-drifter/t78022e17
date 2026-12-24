@@ -650,6 +650,28 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       });
     });
 
+    it("takes a default chosen again under the conflict, the original one too", async () => {
+      const { saveElsewhere, preview } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
+      await selectChoice("Default profile", /^None \(/);
+      await saveElsewhere([makeBinding({ id: "b1", profile: "kids" })]);
+      await screen.findByText("Default profile changed elsewhere");
+      await selectChoice("Default profile", "Home Safe");
+      expect(defaultProfile()).toHaveTextContent("Home Safe");
+      expect(await preview()).toEqual({
+        upsert: [{ id: "b1", generation: "g1", edge: "e1", object: "lan", profile: "home", additional: false }],
+        delete: [],
+      });
+    });
+
+    it("says why a profile added here can't be saved once the network has no default", async () => {
+      const { saveElsewhere } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
+      fireEvent.click(screen.getByRole("checkbox", { name: /Work DNS/ }));
+      await saveElsewhere([]);
+      expect(await screen.findByText(/no longer has a default profile/)).toBeInTheDocument();
+      await selectChoice("Default profile", "Kids Strict");
+      expect(screen.getByRole("checkbox", { name: /Work DNS/ })).toBeChecked();
+    });
+
     it.each([
       { keep: "Use Kids Strict", shown: "Kids Strict", upsert: [] },
       {

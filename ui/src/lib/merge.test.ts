@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { deepEqual, merge3 } from "./merge";
+import { deepEqual, merge3, merge3Together } from "./merge";
 
 describe("merge3 prototype safety", () => {
   it("preserves an own __proto__ JSON key without altering the result prototype", () => {
@@ -22,5 +22,14 @@ describe("merge3 prototype safety", () => {
     const empty: Record<string, unknown> = {};
     expect(deepEqual(withOwn, empty)).toBe(false);
     expect(deepEqual(empty, withOwn)).toBe(false);
+  });
+});
+
+describe("merge3Together", () => {
+  const base = { name: "Q", key: "K1", secret: "S1" };
+  const over = (mine: object, theirs: object) => merge3Together(base, { ...base, ...mine }, { ...base, ...theirs }, ["key", "secret"]);
+  it("takes the fields that belong together from one side, and the rest one by one", () => {
+    expect(over({ name: "Mine" }, { key: "K3", secret: "S3" })).toEqual({ name: "Mine", key: "K3", secret: "S3" });
+    expect(over({ key: "K2" }, { name: "Theirs", key: "K3", secret: "S3" })).toEqual({ name: "Theirs", key: "K2", secret: "S1" });
   });
 });

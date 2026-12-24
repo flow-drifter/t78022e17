@@ -55,3 +55,9 @@ export function merge3<T>(base: T, mine: T, theirs: T): T {
   }
   return mine;
 }
+
+/** `merge3` with `together` (a login's fields, say) taken as one from `mine` once any of them changed there, else from `theirs`. */
+export function merge3Together<T extends object>(base: T, mine: T, theirs: T, together: readonly (keyof T)[]): T {
+  const side = together.some((k) => !deepEqual(mine[k], base[k])) ? mine : theirs;
+  return { ...merge3(base, mine, theirs), ...Object.fromEntries(together.map((k) => [k, side[k]])) };
+}
