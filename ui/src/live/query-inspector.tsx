@@ -51,6 +51,7 @@ import {
 import { fmt, names, type Go, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { DecodedMessageSection } from "./dns-message";
+import { decisionTone } from "./helpers";
 import { LivePermanentRule } from "./permanent-rule";
 import { stageValueType } from "./profile-check";
 import { QueryCurrentProfileCheck, type QueryCheckCatalog } from "./query-inspector-checks";
@@ -89,13 +90,6 @@ const SELECTION_LABELS: Record<string, string> = {
 function formatUs(us: number): string {
   if (us < 1000) return `${Math.round(us)} µs`;
   return `${(us / 1000).toLocaleString("en-US", { maximumFractionDigits: 2 })} ms`;
-}
-
-function decisionToneFor(decision: string): string {
-  if (decision === "block") return "red";
-  if (decision === "allow") return "green";
-  if (decision === "rewrite") return "blue";
-  return "amber";
 }
 
 function spanTone(s: Span): string {
@@ -318,7 +312,7 @@ function RequestWaterfallSection({
   return (
     <section className="section" aria-label="Request waterfall">
       <fieldset
-        className={"timing-total " + decisionToneFor(detail.decision)}
+        className={"timing-total " + decisionTone(detail.decision)}
         aria-label={names[detail.decision] ?? escapeControl(detail.decision)}
       >
         <span>Request duration</span>
@@ -1295,7 +1289,7 @@ function QueryOverviewContent({
   return (
     <>
       <Identity icon={<Globe size={22} />} title={displayQname}>
-        <State tone={decisionToneFor(detail.decision)}>
+        <State tone={decisionTone(detail.decision)}>
           {names[detail.decision] ?? escapeControl(detail.decision)}
         </State>{" "}
         · {escapeControl(detail.qtype)} · {escapeControl(detail.rcode)} · {relativeTime(detail.ts)}

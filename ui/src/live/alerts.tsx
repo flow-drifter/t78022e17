@@ -48,7 +48,7 @@ import type {
 } from "@/api/types";
 import { parseActivationDetails } from "@/lib/activation-details";
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
-import { ALERT_AREA, ALERT_STATE, ALERT_TYPE, label, options, SEVERITY } from "@/lib/terms";
+import { ALERT_AREA, ALERT_STATE, ALERT_TYPE, label, options, SELF_TEST_RESULT, SEVERITY } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt } from "../../console/art";
 import {
@@ -1533,7 +1533,7 @@ function buildSelfTestAlertRows(
   }
   if (testName) rows.push({ label: "Test domain", value: displayText(testName, flagged) });
   if (expectVerdict) rows.push({ label: "Expected verdict", value: escapeControl(expectVerdict) });
-  if (result) rows.push({ label: "Recorded result", value: escapeControl(result) });
+  if (result) rows.push({ label: "Recorded result", value: escapeControl(label(SELF_TEST_RESULT, result)) });
   if (verdict) rows.push({ label: "Observed verdict", value: escapeControl(verdict) });
   if (reason) rows.push({ label: "Reason", value: escapeControl(reason) });
   if (why) rows.push({ label: "Why", value: escapeControl(why) });
@@ -1726,7 +1726,7 @@ function LookupSelfTestFailedSection({
           <FactList
             rows={[
               { label: "Current provider state", value: lookupStateLabel(statusQuery.data.state) },
-              { label: "Latest self-test result", value: liveResult ? escapeControl(liveResult) : "Not run" },
+              { label: "Latest self-test result", value: liveResult ? escapeControl(label(SELF_TEST_RESULT, liveResult)) : "Not run" },
               ...(liveAt ? [{ label: "Latest self-test time", value: timestamp(liveAt) }] : []),
               ...(liveWhy ? [{ label: "Latest self-test note", value: escapeControl(liveWhy) }] : []),
               {
