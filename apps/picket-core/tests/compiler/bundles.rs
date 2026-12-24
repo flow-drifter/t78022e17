@@ -3201,28 +3201,13 @@ async fn intelligent_tiering_ranks_and_moves_keys() {
     )
     .await;
     let n = 75_000usize;
-    let mut text = String::with_capacity(n * 20);
-    for i in 0..n {
-        text.push_str(&format!("||t{i}.example^\n"));
-    }
-    save(&c, "itf", &text).await;
+    save(&c, "itf", &block_rules("t", n)).await;
     build(&c, "tier").await.unwrap();
     // The re-rank the build asked for (P2) runs; wait for it.
     settle(&c, "tier").await;
-    let parts = || async {
-        let rows = c.state.keys.head_rows("tier").unwrap();
-        let cold = rows
-            .iter()
-            .filter(|r| r.1 == picket_rules::compile::Part::Cold)
-            .count() as i64;
-        (rows.len() as i64 - cold, cold)
-    };
-    let per = picket_core::compiler::tier::HOT_BYTES_PER_KEY as i64;
-    // The keys don't all fit, so they fill 95 % of the limit.
-    let within = (1024 * 1024 - 1024 * 1024 / 20) / per;
-    wait("the re-rank's moves", || async { parts().await.0 == within }).await;
-    let (hot, cold) = parts().await;
-    assert_eq!((hot, cold), (within, n as i64 - within));
+    common::idle(&c).await;
+    let (hot, cold) = full(&c, "tier").await;
+    assert_eq!(hot + cold, n);
     let head = build_row(&c, "tier").await.unwrap().1.unwrap();
     let (b, pages, h) = load(&c, &head);
     assert!(!h.cold_shards.is_empty());
@@ -3259,7 +3244,7 @@ async fn intelligent_tiering_ranks_and_moves_keys() {
         picket_core::scheduler::Priority::P0,
     );
     settle(&c, "tier").await;
-    assert_eq!(parts().await, (hot, cold));
+    assert_eq!(hot_cold(&c, "tier"), (hot, cold));
     assert_eq!(
         build_row(&c, "tier").await.unwrap().1.unwrap(),
         head,
@@ -3299,9 +3284,15 @@ fn builds(events: &mut tokio::sync::broadcast::Receiver<BuildEvent>, bundle: &st
         .collect()
 }
 
-/// `n` block rules on names of their own.
-fn block_rules(prefix: &str, n: usize) -> String {
-    (0..n).map(|i| format!("||{prefix}{i}.example^\n")).collect()
+/// The hot and cold keys of `bundle`'s version, whose auto keys fill a limit of 1 MiB: the hot part
+/// takes at most that on an edge, and not much less.
+async fn full(c: &Core, bundle: &str) -> (usize, usize) {
+    let head = build_row(c, bundle).await.unwrap().1.unwrap();
+    let bytes = hot_bytes(c, &head);
+    assert!((960 << 10..=1 << 20).contains(&bytes), "{bytes} bytes");
+    let (hot, cold) = hot_cold(c, bundle);
+    assert!(cold > 0);
+    (hot, cold)
 }
 
 /// A raised, lowered or removed `hot_max_mib` ranks the keys again in the build that applies it,
@@ -3313,7 +3304,7 @@ async fn a_changed_hot_limit_splits_the_keys_again_in_its_own_build() {
     for f in ["lh", "la", "lc"] {
         manual_feed(&c, f, json!({})).await;
     }
-    // The hot feed's keys alone pass 1 MiB (69,905 keys).
+    // The hot feed's keys alone pass 1 MiB.
     save(&c, "lh", &block_rules("h", 70_000)).await;
     save(&c, "la", &block_rules("a", 5)).await;
     save(&c, "lc", &block_rules("c", 1)).await;
@@ -3358,8 +3349,8 @@ async fn a_changed_feed_tier_splits_the_keys_again() {
     resplit(&c, "tch", def("hot")).await;
     assert_eq!((hot_cold(&c, "tch"), over().await), ((70_000, 5), 1));
     resplit(&c, "tch", def("auto")).await;
-    // They don't all fit, so they fill 95 % of the limit.
-    assert_eq!((hot_cold(&c, "tch"), over().await), ((66_409, 3_596), 0));
+    assert_eq!(over().await, 0);
+    full(&c, "tch").await;
 
     // A build that changes neither asks for no re-rank.
     common::idle(&c).await;
@@ -3402,8 +3393,8 @@ async fn a_changed_feed_tier_splits_the_keys_again() {
     assert_eq!((ranked.len(), tiers().await), (2, ranked));
 }
 
-/// A core with bundle `lim2` at 1 MiB, which holds 69,905 keys and 66,409 in 95 % of it: `hot` keys
-/// of hot feed `h`, and `auto` ones of auto feed `a`.
+/// A core with bundle `lim2` at 1 MiB, which holds about 59,200 keys, and 56,200 in 95 % of it: `hot`
+/// keys of hot feed `h`, and `auto` ones of auto feed `a`.
 async fn limited(hot: usize, auto: usize) -> Core {
     let c = core().await;
     for (feed, n) in [("h", hot), ("a", auto)] {
@@ -3435,42 +3426,43 @@ async fn resize(c: &Core, feed: &str, n: usize) -> (Vec<bool>, (usize, usize), u
 async fn auto_keys_come_back_when_the_hot_feeds_shrink() {
     let c = limited(70_000, 5).await;
     // The alert follows whether the hot feeds fit.
-    for (n, alerts) in [(69_906, 1), (69_900, 0), (69_910, 1)] {
+    for (n, alerts) in [(59_600, 1), (58_600, 0), (59_700, 1)] {
         assert_eq!(resize(&c, "h", n).await, (vec![true], (n, 5), alerts), "{n}");
     }
-    assert_eq!(resize(&c, "h", 60_000).await, (vec![true, true], (60_005, 0), 0));
+    assert_eq!(resize(&c, "h", 45_000).await, (vec![true, true], (45_005, 0), 0));
 }
 
 /// The same when the hot feeds only just fit, but leave the auto keys no room: there is no alert.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auto_keys_come_back_when_nearly_full_hot_feeds_shrink() {
-    let c = limited(69_902, 5).await;
-    assert_eq!(hot_cold(&c, "lim2"), (69_902, 5));
-    assert_eq!(resize(&c, "h", 69_903).await, (vec![true], (69_903, 5), 0));
-    assert_eq!(resize(&c, "h", 60_000).await, (vec![true, true], (60_005, 0), 0));
+    let c = limited(58_800, 1_000).await;
+    assert_eq!(hot_cold(&c, "lim2"), (58_800, 1_000));
+    assert_eq!(resize(&c, "h", 58_810).await, (vec![true], (58_810, 1_000), 0));
+    assert_eq!(resize(&c, "h", 45_000).await, (vec![true, true], (46_000, 0), 0));
 }
 
 /// Room that opens while some auto keys are hot brings the cold ones back too, once it is more than
 /// 5 % of the limit. Smaller changes ask for no re-rank, nor does a shrink while every key fits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cold_auto_keys_come_back_when_some_room_opens() {
-    let c = limited(66_000, 10_000).await;
-    assert_eq!(hot_cold(&c, "lim2"), (66_409, 9_591));
-    assert_eq!(resize(&c, "h", 65_000).await, (vec![true], (65_409, 9_591), 0));
+    let c = limited(50_000, 15_000).await;
+    let (hot, cold) = full(&c, "lim2").await;
     assert_eq!(
-        resize(&c, "h", 60_000).await,
-        (vec![true, true], (66_409, 3_591), 0)
+        resize(&c, "h", 49_000).await,
+        (vec![true], (hot - 1_000, cold), 0)
     );
-    assert_eq!(resize(&c, "h", 40_000).await, (vec![true, true], (50_000, 0), 0));
-    assert_eq!(resize(&c, "h", 30_000).await, (vec![true], (40_000, 0), 0));
+    assert_eq!(resize(&c, "h", 45_000).await.0, [true, true]);
+    full(&c, "lim2").await;
+    assert_eq!(resize(&c, "h", 30_000).await, (vec![true, true], (45_000, 0), 0));
+    assert_eq!(resize(&c, "h", 25_000).await, (vec![true], (40_000, 0), 0));
 }
 
 /// So does room that opens in the build that re-ranks: it ranks the keys there were before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cold_auto_keys_come_back_when_the_re_rank_takes_a_shrunk_feed() {
-    let c = limited(66_000, 10_000).await;
+    let c = limited(50_000, 15_000).await;
     common::idle(&c).await;
-    save_only(&c, "h", &block_rules("h", 40_000), &["lim2"]).await;
+    save_only(&c, "h", &block_rules("h", 30_000), &["lim2"]).await;
     let mut events = c.state.compiler.events();
     c.state.compiler.request(
         &picket_core::compiler::BuildCx::of(&c.state),
@@ -3483,7 +3475,7 @@ async fn cold_auto_keys_come_back_when_the_re_rank_takes_a_shrunk_feed() {
     );
     settle(&c, "lim2").await;
     common::idle(&c).await;
-    assert_eq!(hot_cold(&c, "lim2"), (50_000, 0));
+    assert_eq!(hot_cold(&c, "lim2"), (45_000, 0));
     assert_eq!(builds(&mut events, "lim2"), [true, true]);
 }
 
@@ -3491,18 +3483,143 @@ async fn cold_auto_keys_come_back_when_the_re_rank_takes_a_shrunk_feed() {
 /// again, and one that passes the limit does. While every key fits, none goes cold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_bundle_does_not_re_rank_after_each_small_update() {
-    let c = limited(1, 69_904).await;
-    assert_eq!(hot_cold(&c, "lim2"), (69_905, 0), "every key fits");
-    assert_eq!(
-        resize(&c, "a", 70_000).await,
-        (vec![true, true], (66_409, 3_592), 0)
-    );
+    let c = limited(1, 58_000).await;
+    assert_eq!(hot_cold(&c, "lim2"), (58_001, 0), "every key fits");
+    assert_eq!(resize(&c, "a", 62_000).await.0, [true, true]);
+    let (hot, cold) = full(&c, "lim2").await;
     for n in [10, 20, 30] {
-        let got = resize(&c, "a", 70_000 + n).await;
-        assert_eq!(got, (vec![true], (66_409 + n, 3_592), 0), "{n} more");
+        let got = resize(&c, "a", 62_000 + n).await;
+        assert_eq!(got, (vec![true], (hot + n, cold), 0), "{n} more");
     }
-    let got = resize(&c, "a", 75_000).await;
-    assert_eq!(got, (vec![true, true], (66_409, 8_592), 0), "a large addition");
+    assert_eq!(resize(&c, "a", 67_000).await.0, [true, true], "a large addition");
+    full(&c, "lim2").await;
+}
+
+/// `n` block rules on long random names, which take about 26 bytes each on an edge.
+fn long_rules(n: usize) -> String {
+    let rule = |i| format!("||{}-{}^\n", &random_name("m", i)[1..17], random_name("l", i));
+    (0..n).map(rule).collect()
+}
+
+/// A lowered limit can leave only the always-hot names, which take less than the average of before. The
+/// build that lowers it gives back what the others took, so the rest fits and there is no alert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lowered_limit_gives_back_what_the_cold_names_took() {
+    let c = core().await;
+    for (feed, rules) in [("ls", block_rules("s", 50_000)), ("ll", long_rules(60_000))] {
+        manual_feed(&c, feed, json!({})).await;
+        save(&c, feed, &rules).await;
+    }
+    let def = |mib: u32| {
+        json!({"id": "low", "name": "low", "hot_max_mib": mib, "feeds": [
+            {"feed": "ls", "tier": "hot"}, {"feed": "ll", "tier": "auto"}]})
+    };
+    resplit(&c, "low", def(3)).await;
+    let mut events = c.state.compiler.events();
+    c.state.compiler.request(
+        &picket_core::compiler::BuildCx::of(&c.state),
+        "low",
+        picket_core::compiler::Request {
+            rerank: true,
+            ..Default::default()
+        },
+        picket_core::scheduler::Priority::P0,
+    );
+    common::wait::next_build(&c, &mut events, "low").await;
+    assert_eq!(hot_cold(&c, "low"), (110_000, 0));
+    resplit(&c, "low", def(1)).await;
+    assert_eq!(hot_cold(&c, "low"), (50_000, 60_000));
+    let head = build_row(&c, "low").await.unwrap().1.unwrap();
+    let bytes = hot_bytes(&c, &head);
+    assert!(bytes <= 1 << 20, "{bytes} bytes");
+    assert!(open_alerts(&c, "bundle_over_budget", "low").await.is_empty());
+}
+
+/// The limit is on what the names take on an edge, not on their number: long names that have little in
+/// common take about 26 bytes each, so fewer of them stay hot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bundle_of_long_names_keeps_within_its_limit() {
+    let c = core().await;
+    manual_feed(&c, "lng", json!({})).await;
+    save(&c, "lng", &long_rules(45_000)).await;
+    let def =
+        json!({"id": "lng", "name": "lng", "hot_max_mib": 1, "feeds": [{"feed": "lng", "tier": "auto"}]});
+    resplit(&c, "lng", def).await;
+    let (hot, _) = full(&c, "lng").await;
+    assert!((36_000..42_000).contains(&hot), "{hot}");
+}
+
+/// A small bundle that grows at once: its shards' bases don't tell yet what a name takes, and with the
+/// estimate for that, some of the names would go cold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bundle_that_grows_at_once_counts_its_new_names() {
+    let c = limited(1, 10).await;
+    let rules: String = (0..100_000).map(|i| format!("||g{i}.example^\n")).collect();
+    common::idle(&c).await;
+    let mut events = c.state.compiler.events();
+    save(&c, "a", &rules).await;
+    settle(&c, "lim2").await;
+    common::idle(&c).await;
+    assert_eq!(builds(&mut events, "lim2"), [true]);
+    assert_eq!(hot_cold(&c, "lim2"), (100_001, 0));
+}
+
+/// The names that stay hot can take far less than the ones that go cold. That makes it look as if all
+/// would fit, but no later re-rank brings the others back and out again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cheap_hot_names_bring_no_costly_ones_back() {
+    let c = core().await;
+    manual_feed(&c, "mix", json!({})).await;
+    // The costly names are older, so they go first.
+    let costly = block_rules("c", 40_000);
+    save(&c, "mix", &costly).await;
+    let cheap = |n: usize| -> String { (0..n).map(|i| format!("||g{i}.example^\n")).collect() };
+    save(&c, "mix", &(costly.clone() + &cheap(150_000))).await;
+    let def =
+        json!({"id": "mix", "name": "mix", "hot_max_mib": 1, "feeds": [{"feed": "mix", "tier": "auto"}]});
+    resplit(&c, "mix", def).await;
+    let (hot, cold) = hot_cold(&c, "mix");
+    assert!(cold > 0);
+    for n in [1, 2] {
+        common::idle(&c).await;
+        let mut events = c.state.compiler.events();
+        save(&c, "mix", &(costly.clone() + &cheap(150_000 + n))).await;
+        settle(&c, "mix").await;
+        c.state.compiler.request(
+            &picket_core::compiler::BuildCx::of(&c.state),
+            "mix",
+            picket_core::compiler::Request {
+                rerank: true,
+                force: true,
+                ..Default::default()
+            },
+            picket_core::scheduler::Priority::P0,
+        );
+        common::idle(&c).await;
+        assert_eq!(builds(&mut events, "mix").len(), 2);
+        let (now, _) = hot_cold(&c, "mix");
+        assert!(now.abs_diff(hot) < 100, "{hot} then {now}");
+        let head = build_row(&c, "mix").await.unwrap().1.unwrap();
+        assert!(hot_bytes(&c, &head) <= 1 << 20);
+    }
+}
+
+/// Changed names take more until their shard is rebuilt, and those that left keep their bytes until
+/// then. When that would pass the limit, the build rebuilds the shard; no name goes cold for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replaced_names_keep_a_bundle_within_its_limit() {
+    let c = limited(1, 58_000).await;
+    common::idle(&c).await;
+    let mut events = c.state.compiler.events();
+    let rules = block_rules("a", 56_000) + &block_rules("b", 2_000);
+    save(&c, "a", &rules).await;
+    settle(&c, "lim2").await;
+    common::idle(&c).await;
+    assert_eq!(builds(&mut events, "lim2"), [true]);
+    assert_eq!(hot_cold(&c, "lim2"), (58_001, 0));
+    let head = build_row(&c, "lim2").await.unwrap().1.unwrap();
+    let bytes = hot_bytes(&c, &head);
+    assert!(bytes <= 1 << 20, "{bytes} bytes");
 }
 
 /// The build after a damaged key set doesn't re-rank for a changed `hot_max_mib`; the one it asks
@@ -3518,7 +3635,7 @@ async fn a_changed_hot_limit_waits_for_the_build_after_a_damaged_key_set() {
     save(&c, "df", &block_rules("d", 75_000)).await;
     let def = |mib: u32| json!({"id": "dam", "name": "dam", "hot_max_mib": mib, "feeds": [{"feed": "df", "tier": "auto"}]});
     resplit(&c, "dam", def(1)).await;
-    assert_eq!(hot_cold(&c, "dam"), (66_409, 8_591));
+    full(&c, "dam").await;
 
     // Nothing builds until the new limit is released and the key set is damaged.
     let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();

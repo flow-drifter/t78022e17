@@ -655,7 +655,16 @@ impl BuildJob {
                     Some(_) => None,
                     None => layout_seed(c, &dd, &bundle)?,
                 };
-                Ok(Some((snapshot, row, prev, seed_head, incarnation, lost_file)))
+                let hot_cost = store::hot_cost(c, &bundle)?;
+                Ok(Some((
+                    snapshot,
+                    row,
+                    prev,
+                    seed_head,
+                    incarnation,
+                    lost_file,
+                    hot_cost,
+                )))
             })
             .await?;
         let Some((
@@ -669,6 +678,7 @@ impl BuildJob {
             seed_head,
             incarnation,
             lost_file,
+            hot_cost,
         )) = read
         else {
             // Deleted since the model was read: as above.
@@ -772,7 +782,7 @@ impl BuildJob {
                 .as_ref()
                 .is_some_and(|t| Some(t.hot_max_mib) != spec.hot_max_mib);
         let rerank = if (request.rerank || rank_first) && spec.cold_capable() {
-            super::tier::Rerank::new(&spec, tiers)
+            super::tier::Rerank::new(&spec, tiers, hot_cost.for_rank(state.tier.as_ref(), &spec))
         } else {
             None
         };

@@ -94,11 +94,22 @@ pub struct TierCutoffs {
     pub last_hot: Option<Rank>,
     /// Every ranked key fit within the limit.
     pub all_fit: bool,
-    /// The hot keys the build that applied them left.
-    pub hot_keys: Option<u64>,
+    /// What the re-rank counted a name for.
+    pub cost: super::tier::HotCost,
+    /// The keys it would leave hot when not all fit ([`super::tier::HotBudget::fill`]), and those the
+    /// build that applied it left, or this many when that wasn't the last re-rank.
+    pub fill: u64,
+    pub left: Option<u64>,
 }
 
 impl TierCutoffs {
+    /// What a name counts for at least until the bundle's feeds or their tiers change. Without this,
+    /// cheap names left hot would make all seem to fit, and re-ranks would bring the others back and
+    /// forth. A changed limit keeps it: the names it brings back are those that went cold.
+    pub fn least_cost(&self) -> Option<super::tier::HotCost> {
+        (!self.all_fit && self.cost.tells()).then_some(self.cost)
+    }
+
     /// True when they were worked out for the limit and the feed tiers of `spec`.
     pub fn hold_for(&self, spec: &super::spec::Spec) -> bool {
         Some(self.hot_max_mib) == spec.hot_max_mib && self.tiers == spec.tiers()
@@ -329,6 +340,8 @@ pub fn protect_blobs<'a>(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShardRow {
     pub keys: u64,
+    /// The keys in its base, which takes `mem_bytes`.
+    pub base_keys: u64,
     pub mem_bytes: u64,
     pub disk_bytes: u64,
     pub overlay_entries: u64,
@@ -346,12 +359,26 @@ impl ShardRow {
     }
 }
 
+/// What a name takes in `bundle`'s hot shards.
+pub fn hot_cost(c: &Connection, bundle: &str) -> rusqlite::Result<super::tier::HotCost> {
+    c.query_row(
+        "SELECT coalesce(sum(mem_bytes), 0), coalesce(sum(base_keys), 0) FROM bundle_shards
+         WHERE bundle_id = ?1 AND part = ?2",
+        params![bundle, part_text(Part::Hot)],
+        |r| {
+            let (bytes, keys) = (crate::util::nonneg(r.get(0)?), crate::util::nonneg(r.get(1)?));
+            Ok(super::tier::HotCost::new(bytes, keys))
+        },
+    )
+}
+
 pub fn shard_rows(
     c: &Connection,
     bundle: &str,
 ) -> rusqlite::Result<std::collections::HashMap<(Part, u32), ShardRow>> {
     let mut st = c.prepare(
-        "SELECT part, shard, keys, mem_bytes, disk_bytes, overlay_entries, deltas, coalesce(created_at, ''), overlay_key_bytes
+        "SELECT part, shard, keys, mem_bytes, disk_bytes, overlay_entries, deltas, coalesce(created_at, ''), overlay_key_bytes,
+                base_keys
          FROM bundle_shards WHERE bundle_id = ?1",
     )?;
     let mut out = std::collections::HashMap::new();
@@ -370,6 +397,7 @@ pub fn shard_rows(
                 deltas: crate::util::nonneg(r.get(6)?),
                 created_at: r.get(7)?,
                 overlay_key_bytes: crate::util::nonneg(r.get(8)?),
+                base_keys: crate::util::nonneg(r.get(9)?),
             },
         );
     }

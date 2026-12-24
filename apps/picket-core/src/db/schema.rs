@@ -235,9 +235,10 @@ pub struct Schema {
 /// Version 92: a feed's segments store the place of a rewrite whose line moved.
 /// Version 93: columns nothing read are gone (`blobs.refcount` with its index, `feed_store.open_entries`,
 /// `bundle_versions.browser_list_blake3`, `edge_status.session_addr`).
+/// Version 94: `bundle_shards.base_keys`, to tell what a name of a shard takes on an edge.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 93,
+    version: 94,
     sql: CORE_SQL,
 };
 
@@ -1211,10 +1212,11 @@ CREATE TABLE bundle_shards (
     seq INTEGER,
     overlay_bytes INTEGER,
     created_at TEXT,
-    -- Per-shard bookkeeping: keys, the base's in-memory and on-disk bytes on the edge, its set
+    -- Per-shard bookkeeping: keys, those in the base, the base's in-memory and on-disk bytes on the edge, its set
     -- checksum, the overlay entries its delta chain holds, and its chain length (compaction,
     -- bundles.md §5; budgets, edge.md §17).
     keys INTEGER NOT NULL DEFAULT 0,
+    base_keys INTEGER NOT NULL DEFAULT 0,
     mem_bytes INTEGER NOT NULL DEFAULT 0,
     disk_bytes INTEGER NOT NULL DEFAULT 0,
     overlay_entries INTEGER NOT NULL DEFAULT 0,

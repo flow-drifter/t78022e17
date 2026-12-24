@@ -1275,24 +1275,37 @@ async fn the_dry_run_ranks_keys_by_the_proposed_tiers() {
     const LOGGED: usize = 60;
     let s = Setup::new(None).await;
     s.c.state.compiler.set_dry_runs_paused(true);
-    let names: String = (0..NAMES).map(|i| format!("||n{i}.example^\n")).collect();
-    save(&s.c, "f-sec", &names).await;
-    build(&s.c, "b1").await.unwrap();
+    save(&s.c, "f-sec", &common::bundles::block_rules("n", NAMES)).await;
+    let head = build(&s.c, "b1").await.unwrap();
+    // The names are in the shards' bases, as after a while, so the bundle tells what one takes.
+    let shards = common::bundles::load(&s.c, &head).2.shards;
+    s.c.state.compiler.request(
+        &BuildCx::of(&s.c.state),
+        "b1",
+        picket_core::compiler::Request {
+            compact: shards.iter().map(|r| format!("hot/{}", r.shard)).collect(),
+            ..Default::default()
+        },
+        picket_core::scheduler::Priority::P0,
+    );
+    common::idle(&s.c).await;
     let now = s.c.state.clock.now() - jiff::SignedDuration::from_secs(30);
     let logged = (0..LOGGED).map(|i| {
-        let name = format!("n{i}.example");
+        let name = common::bundles::random_name("n", i);
         s.block("b-d", i as u64 + 1, now, &name, &name)
     });
     s.post(logged.collect()).await;
 
-    // Listed at one time, the names rank by hash, and 95 % of 1 MiB holds 66,409.
+    // Listed at one time, the names rank by hash.
     let seed = picket_bundle::hash::bundle_hash_seed("b1");
     let hash_of = |key: &str| picket_bundle::hash::KeyHash::of(seed, key.as_bytes()).0;
-    let hash = |i: usize| hash_of(&format!("example.n{i}"));
+    let hash = |i: usize| {
+        hash_of(&picket_rules::name::reverse_dotted(
+            &common::bundles::random_name("n", i),
+        ))
+    };
     let mut ranked: Vec<u128> = (0..NAMES).map(hash).collect();
     ranked.sort_unstable();
-    let cold = (0..LOGGED).filter(|i| hash(*i) > ranked[66_408]).count() as i64;
-    assert!(cold > 0);
 
     let cx = BuildCx::of(&s.c.state);
     let def = |tier: &str| {
@@ -1300,18 +1313,13 @@ async fn the_dry_run_ranks_keys_by_the_proposed_tiers() {
                "feeds": [{"feed": "f-sec", "tier": tier}, {"feed": "f-priv", "tier": "auto"}]})
     };
     // A first split; then a hot feed that becomes an `auto` one.
-    for (tier, want) in [("auto", cold), ("hot", 0), ("auto", cold)] {
+    for tier in ["auto", "hot", "auto"] {
         put_entity(&s.c, "bundles", "b1", def(tier)).await;
         let due = tier::dry_runs_due(&cx).await.unwrap();
         let r = tier::dry_run(&cx, &due[0], s.c.state.clock.now()).await.unwrap();
-        assert_eq!(
-            (r.blocks, r.cold_blocks),
-            (Some(LOGGED as i64), Some(want)),
-            "{tier}"
-        );
         build(&s.c, "b1").await.unwrap();
         common::idle(&s.c).await;
-        // The builds make that split. The logged names were hit, so they are hot in it, and as many
+        // The builds make that split. The logged names were hit, so they can be hot in it, and as many
         // others cold in their place.
         let rows = s.c.state.keys.head_rows("b1").unwrap();
         let cold: Vec<&str> = rows
@@ -1319,12 +1327,20 @@ async fn the_dry_run_ranks_keys_by_the_proposed_tiers() {
             .filter(|r| r.1 == picket_rules::compile::Part::Cold)
             .map(|r| r.0.as_str())
             .collect();
+        let hot = rows.len() - cold.len();
+        let mut want = 0;
         if tier == "auto" {
-            assert_eq!(rows.len() - cold.len(), 66_409);
+            want = (0..LOGGED).filter(|i| hash(*i) > ranked[hot - 1]).count() as i64;
+            assert!(want > 0);
             // The other feed's names are older, so cold whatever their hash.
             let mut named = cold.iter().filter(|k| k.starts_with("example.n"));
-            assert!(named.all(|k| hash_of(k) > ranked[66_408 - LOGGED]));
+            assert!(named.all(|k| hash_of(k) > ranked[hot - 1 - LOGGED]));
         }
+        assert_eq!(
+            (r.blocks, r.cold_blocks),
+            (Some(LOGGED as i64), Some(want)),
+            "{tier}"
+        );
     }
 }
 

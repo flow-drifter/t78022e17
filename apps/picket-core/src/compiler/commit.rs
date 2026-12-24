@@ -194,40 +194,45 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     });
     let stats_s = stats.to_string();
     let hot_max = ctx.spec.hot_max_mib;
-    let hot_bytes = hot_keys.saturating_mul(super::tier::HOT_BYTES_PER_KEY);
-    let (max, fill) = hot_max.map_or((u64::MAX, u64::MAX), super::tier::hot_budget);
+    let limit = hot_max.map_or(u64::MAX, super::tier::limit_bytes);
+    // What the hot part takes on an edge, overlays included, and the names a re-rank of this version
+    // would leave in it.
+    let hot_shards = head.as_ref().map(|h| h.shards.as_slice()).unwrap_or_default();
+    let hot_bytes = hot_shards.iter().fold(0u64, |n, r| n.saturating_add(r.ram));
+    let rows = assembly.iter().flat_map(|a| &a.shard_rows);
+    let hot = rows.filter(|((part, _), _)| *part == Part::Hot);
+    let (bytes, names) = hot.fold((0u64, 0u64), |(b, n), (_, r)| {
+        (b.saturating_add(r.mem_bytes), n.saturating_add(r.base_keys))
+    });
+    let cost = super::tier::HotCost::new(bytes, names);
+    let budget = hot_max.map(|mib| cost.for_rank(st.tier.as_ref(), &ctx.spec).budget(mib));
     // A re-rank goes by the version before the build. It is the last one (no loop) unless the build
     // placed every key anew or took new feed runs: it can miss what those changed.
     let reranked = ctx.request.rerank && mode == Mode::Incremental && ctx.runs == ctx.old_runs;
+    // Nor is one that had too few names to tell what they take, when now there are enough.
+    let rough = cost.tells() && st.tier.as_ref().is_some_and(|t| !t.all_fit && !t.cost.tells());
+    let reranked = reranked && !rough;
     if let Some(t) = &mut st.tier {
-        // New cutoffs: what they left. When it wasn't the last re-rank, at least what one fills, so
+        // New cutoffs: what they left. When it wasn't the last re-rank, at least what one leaves, so
         // that room the build itself opened counts.
-        let least = if reranked {
-            0
-        } else {
-            fill / super::tier::HOT_BYTES_PER_KEY
-        };
-        t.hot_keys.get_or_insert(hot_keys.max(least));
+        let least = if reranked { 0 } else { t.fill };
+        t.left.get_or_insert(hot_keys.max(least));
     }
     let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
     let cold_capable = ctx.spec.cold_capable();
     // The hot-tier keys leave the auto ones no room, and pass the limit alone.
     let all_cold = st.tier.as_ref().is_some_and(|t| t.last_hot.is_none());
-    let hot_over = all_cold && hot_bytes > max;
-    // Auto keys that a re-rank left cold could come back: one of them when all are cold, else more
-    // than the share a re-rank keeps free. Counted from what the last re-rank left, as that can be
-    // less than the limit allows, and the next one would leave the same.
-    let room = st.tier.as_ref().is_some_and(|t| {
-        if all_cold {
-            hot_bytes.saturating_add(super::tier::HOT_BYTES_PER_KEY) <= fill
-        } else {
-            let left = t
-                .hot_keys
-                .unwrap_or(0)
-                .saturating_mul(super::tier::HOT_BYTES_PER_KEY);
-            !t.all_fit && hot_bytes.saturating_add(max - fill) < left
-        }
+    let hot_over = all_cold && hot_bytes > limit;
+    // Auto keys that a re-rank left cold could come back: the hot part shrank since by about the share
+    // a re-rank keeps free, and one more fits.
+    let room = st.tier.as_ref().zip(budget).is_some_and(|(t, b)| {
+        let shrank = hot_keys.saturating_add(b.all.saturating_sub(b.fill)) < t.left.unwrap_or(0);
+        !t.all_fit && hot_keys < b.fill && shrank
     });
+    let again = ctx.request.rerank && rough;
+    // Past the limit, a re-rank follows even the last one while that still moved names: the fewer
+    // names there are, the less they have in common, and the more each takes.
+    let past = !all_cold && hot_bytes > limit && (!reranked || ctx.stats.moves > 0);
     let stale_cutoffs = st.tier.as_ref().is_some_and(|t| !t.hold_for(&ctx.spec));
     let touched_browser = ctx.touched.browser;
     let touched_ip = ctx.touched.ip;
@@ -288,8 +293,9 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             if let (Some(a), Some(head), Some(hb)) = (&assembly, &head, &head_blob) {
                 let mut ins = tx.prepare_cached(
                     "INSERT INTO bundle_shards(bundle_id, part, shard, prefix, prefix_bits, base_blake3, base_seq, seq,
-                        overlay_bytes, created_at, keys, mem_bytes, disk_bytes, overlay_entries, deltas, overlay_key_bytes)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                        overlay_bytes, created_at, keys, mem_bytes, disk_bytes, overlay_entries, deltas, overlay_key_bytes,
+                        base_keys)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 )?;
                 for (part, dir, refs) in [
                     (Part::Hot, &head.shard_dir, &head.shards),
@@ -315,6 +321,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                             row.overlay_entries,
                             row.deltas,
                             row.overlay_key_bytes,
+                            row.base_keys,
                         ])?;
                     }
                 }
@@ -541,10 +548,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     // A build that pushed the hot part past hot_max_mib re-ranks. So does one that made room for cold
     // auto keys, and one that placed its keys by cutoffs worked out for another limit or other feed
     // tiers. While the hot-tier keys leave no room, there is nothing to rank.
-    if hot_max.is_some()
-        && cold_capable
-        && (stale_cutoffs || !reranked && (room || !all_cold && hot_bytes > max))
-    {
+    if hot_max.is_some() && cold_capable && (stale_cutoffs || past || again || !reranked && room) {
         cx.compiler.request(
             cx,
             bundle,

@@ -11,7 +11,9 @@
 //! - **Re-rank** ([`Rerank`], bounded steps): the hot-tier keys (and the keys that always stay hot) count first,
 //!   then the auto keys: all of them are hot when they fit within `hot_max_mib`. Otherwise they fill
 //!   the hot part in rank order up to 5 % less, so that a few new names don't push it past the limit
-//!   and ask for the next re-rank ([`hot_budget`]); if the
+//!   and ask for the next re-rank ([`HotCost::budget`]). A name counts as what it takes on an edge in
+//!   the bundle's own last build ([`HotCost`]), or took when the last re-rank left names cold, if that
+//!   was more ([`TierCutoffs::cost`]): the names left hot can be cheaper than the others. If the
 //!   hot-tier keys alone exceed it every auto key goes cold and
 //!   `bundle_over_budget` reports it (the version is still published). The build that applies new
 //!   cutoffs recomputes every auto key, so moves (both sides in one head) and their
@@ -63,9 +65,94 @@ use super::spec::Spec;
 use super::store::{BuildState, Rank, TierCutoffs};
 use crate::config::model::Tier;
 
-/// Bytes counted for one hot key against `hot_max_mib`. A key takes about 6 on the edge (1.1 in the
-/// filter, 5 in the table of names) in a full-size bundle, more in a small one.
-pub const HOT_BYTES_PER_KEY: u64 = 15;
+/// What the names of a bundle's hot shards take on an edge, by the shards its last build left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HotCost {
+    bytes: u64,
+    names: u64,
+}
+
+impl HotCost {
+    /// Fewer names don't tell what more would take: each shard has some 7 KB of its own.
+    pub const TELLING: u64 = 10_000;
+    /// What a name counts for at least while they don't.
+    const ESTIMATE: HotCost = HotCost { bytes: 15, names: 1 };
+
+    /// Hot shards whose bases take `bytes` and hold `names`.
+    pub fn new(bytes: u64, names: u64) -> HotCost {
+        let cost = HotCost { bytes, names };
+        // The shards' own bytes would count most. So few names fit in any limit.
+        if names < 1_000 || bytes == 0 {
+            Self::ESTIMATE
+        } else if cost.tells() {
+            cost
+        } else {
+            cost.at_least(Some(Self::ESTIMATE))
+        }
+    }
+
+    /// What one shard's names take, when its base holds at least half of the `now` it has.
+    pub fn of_shard(bytes: u64, names: u64, now: u64) -> Option<HotCost> {
+        (names > 0 && names >= now / 2).then_some(HotCost { bytes, names })
+    }
+
+    /// What a re-rank for `spec` counts a name for, after the one that left the cutoffs `last`
+    /// ([`TierCutoffs::least_cost`]).
+    pub fn for_rank(self, last: Option<&TierCutoffs>, spec: &Spec) -> HotCost {
+        let last = last.filter(|t| t.tiers == spec.tiers());
+        self.at_least(last.and_then(TierCutoffs::least_cost))
+    }
+
+    /// True when the shards hold enough names to go by.
+    pub fn tells(self) -> bool {
+        self.names >= Self::TELLING
+    }
+
+    /// This, or `other` when a name takes more by that.
+    pub fn at_least(self, other: Option<HotCost>) -> HotCost {
+        let per_name = |a: HotCost, b: HotCost| u128::from(a.bytes).saturating_mul(b.names.into());
+        other
+            .filter(|o| per_name(*o, self) > per_name(self, *o))
+            .unwrap_or(self)
+    }
+
+    /// The names that fit in `bytes`.
+    pub fn names_in(self, bytes: u64) -> u64 {
+        let names = u128::from(bytes).saturating_mul(self.names.into()) / u128::from(self.bytes);
+        u64::try_from(names).unwrap_or(u64::MAX)
+    }
+
+    /// What `names` take once their shards are rebuilt.
+    pub fn bytes_of(self, names: u64) -> u64 {
+        let bytes = u128::from(names)
+            .saturating_mul(self.bytes.into())
+            .div_ceil(self.names.into());
+        u64::try_from(bytes).unwrap_or(u64::MAX)
+    }
+
+    /// The most names a re-rank leaves in the hot part under a limit of `mib`.
+    pub fn budget(self, mib: u32) -> HotBudget {
+        let max = limit_bytes(mib);
+        HotBudget {
+            all: self.names_in(max.saturating_sub(max / 100)),
+            fill: self.names_in(max.saturating_sub(max / 20)),
+        }
+    }
+}
+
+/// The names that may be hot ([`HotCost::budget`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HotBudget {
+    /// When that is all of them: 1 % below the limit, as the shards' names differ a little in size.
+    pub all: u64,
+    /// Else: 5 % below it, which leaves room for new names.
+    pub fill: u64,
+}
+
+/// `hot_max_mib` in bytes.
+pub fn limit_bytes(mib: u32) -> u64 {
+    u64::from(mib).saturating_mul(1024 * 1024)
+}
 
 /// The hex a rank compares hashes by.
 pub fn hash_hex(h: KeyHash) -> String {
@@ -160,13 +247,6 @@ pub async fn pending_promotions(cx: &BuildCx, bundle: &str, st: &BuildState) -> 
 /// Keys one re-rank step reads (core.md §3: bounded steps).
 pub const RANK_ROWS_PER_STEP: usize = 50_000;
 
-/// The bytes of the hot part under a limit of `mib`, and those a re-rank fills when the keys don't all
-/// fit: 5 % less, which leaves room for new names.
-pub fn hot_budget(mib: u32) -> (u64, u64) {
-    let max = u64::from(mib).saturating_mul(1024 * 1024);
-    (max, max.saturating_sub(max / 20))
-}
-
 /// The re-rank (bundles.md §2 Tiering) in bounded steps: a pass over the bundle's keys counts the
 /// keys that are always hot and files each auto key in `bundle_build_rank` (the build's work file) by its
 /// rank (most recent first, ties by hash), a page per step; then a walk in rank order fills the
@@ -174,13 +254,17 @@ pub fn hot_budget(mib: u32) -> (u64, u64) {
 pub struct Rerank {
     hot_max_mib: u32,
     tiers: BTreeMap<String, Tier>,
-    budget: u64,
+    cost: HotCost,
+    budget: HotBudget,
     cursor: String,
     /// Hot keys that aren't auto (they count first).
     base: u64,
+    /// The version's hot keys.
+    hot: u64,
     filled: bool,
     after: Option<(Vec<u8>, Vec<u8>)>,
-    bytes: u64,
+    /// The names that would be hot so far.
+    names: u64,
     /// The last key within the share a re-rank fills, and within the whole limit.
     filled_to: Option<Rank>,
     fits_to: Option<Rank>,
@@ -189,18 +273,20 @@ pub struct Rerank {
 
 impl Rerank {
     /// A re-rank of a bundle with `hot_max_mib` (`None`: nothing to rank), whose version's keys were
-    /// placed by the feed tiers `tiers`.
-    pub fn new(spec: &Spec, tiers: BTreeMap<String, Tier>) -> Option<Rerank> {
+    /// placed by the feed tiers `tiers` and take `cost`.
+    pub fn new(spec: &Spec, tiers: BTreeMap<String, Tier>, cost: HotCost) -> Option<Rerank> {
         let mib = spec.hot_max_mib?;
         Some(Rerank {
             hot_max_mib: mib,
             tiers,
-            budget: hot_budget(mib).0,
+            cost,
+            budget: cost.budget(mib),
             cursor: String::new(),
             base: 0,
+            hot: 0,
             filled: false,
             after: None,
-            bytes: 0,
+            names: 0,
             filled_to: None,
             fits_to: None,
             ranked: 0,
@@ -228,13 +314,14 @@ async fn rerank_fill(
     let b = bundle.to_string();
     let cursor = rr.cursor.clone();
     let keys = cx.keys.clone();
-    let (rows, base, last) = cx
+    let (rows, base, hot, last) = cx
         .db
         .read(move |c| {
             let scanned = keys.head(c, &b).scan(&cursor, per_step)?;
             let n = scanned.len();
-            let (mut out, mut base, mut last) = (Vec::new(), 0u64, None);
+            let (mut out, mut base, mut hot, mut last) = (Vec::new(), 0u64, 0u64, None);
             for s in scanned {
+                hot += u64::from(s.part == Part::Hot);
                 let it = s.tier.as_deref() == Some(Tier::Auto.as_str());
                 if it {
                     out.push((rank_key(&s.rank), s.hash128, s.rank));
@@ -244,10 +331,11 @@ async fn rerank_fill(
                 last = Some(s.key);
             }
             let last = if n >= per_step { last } else { None };
-            Ok::<_, anyhow::Error>((out, base, last))
+            Ok::<_, anyhow::Error>((out, base, hot, last))
         })
         .await?;
     rr.base += base;
+    rr.hot += hot;
     if !rows.is_empty() {
         let b = bundle.to_string();
         cx
@@ -271,14 +359,22 @@ async fn rerank_fill(
         Some(k) => rr.cursor = k,
         None => {
             rr.filled = true;
-            rr.bytes = rr.base.saturating_mul(HOT_BYTES_PER_KEY);
-            if rr.bytes >= rr.budget {
+            rr.names = rr.base;
+            // What a name takes differs a little from build to build. A hot part that is already near
+            // the share stays as large as it is, so a re-rank moves names by their rank alone.
+            let HotBudget { all, fill } = rr.budget;
+            if (fill..=u64::midpoint(fill, all)).contains(&rr.hot) {
+                rr.budget.fill = rr.hot;
+            }
+            if rr.names >= rr.budget.all {
                 return Ok(Some(Some(TierCutoffs {
                     hot_max_mib: rr.hot_max_mib,
                     tiers: std::mem::take(&mut rr.tiers),
                     last_hot: None,
                     all_fit: false,
-                    hot_keys: None,
+                    cost: rr.cost,
+                    fill: rr.budget.fill,
+                    left: None,
                 })));
             }
         }
@@ -311,13 +407,12 @@ pub async fn rerank_step(cx: &BuildCx, bundle: &str, rr: &mut Rerank) -> Result<
             Ok::<_, anyhow::Error>(v)
         })
         .await?;
-    let fill = hot_budget(rr.hot_max_mib).1;
     let n = rows.len();
     let mut over = false;
     for (k, h, at) in rows {
         rr.ranked += 1;
-        rr.bytes = rr.bytes.saturating_add(HOT_BYTES_PER_KEY);
-        if rr.bytes > rr.budget {
+        rr.names = rr.names.saturating_add(1);
+        if rr.names > rr.budget.all {
             over = true;
             break;
         }
@@ -329,7 +424,7 @@ pub async fn rerank_step(cx: &BuildCx, bundle: &str, rr: &mut Rerank) -> Result<
                     .unwrap_or(0),
             )),
         };
-        if rr.bytes <= fill {
+        if rr.names <= rr.budget.fill {
             rr.filled_to = Some(rank.clone());
         }
         rr.fits_to = Some(rank);
@@ -353,7 +448,9 @@ pub async fn rerank_step(cx: &BuildCx, bundle: &str, rr: &mut Rerank) -> Result<
             rr.fits_to.take()
         },
         all_fit: !over,
-        hot_keys: None,
+        cost: rr.cost,
+        fill: rr.budget.fill,
+        left: None,
     })))
 }
 
@@ -943,26 +1040,30 @@ async fn proposed_cutoff(cx: &BuildCx, spec: &Spec, from: &str) -> Result<Cutoff
                     Some((Tier::Cold, _)) | None => {}
                 }
             }
-            Ok(cutoff_among(fixed, auto, (total, sampled), mib))
+            let last = super::store::live_build_row(c, &spec.id)?.and_then(|r| r.state.tier);
+            let cost = super::store::hot_cost(c, &spec.id)?.for_rank(last.as_ref(), &spec);
+            let budget = cost.budget(mib);
+            Ok(cutoff_among(fixed, auto, (total, sampled), budget))
         })
         .await
 }
 
-/// Where a re-rank under `mib` cuts ([`hot_budget`]), with `fixed` always hot keys and the `auto` ones
-/// among the `sampled` of `total` keys.
-fn cutoff_among(fixed: usize, mut auto: Vec<Rank>, (total, sampled): (usize, usize), mib: u32) -> Cutoff {
-    // The sampled keys that stand for those that fit in `bytes`, rounded up.
-    let fit = |bytes: u64| {
-        let keys = u128::from(bytes / HOT_BYTES_PER_KEY).saturating_mul(sampled as u128);
-        usize::try_from(keys.div_ceil(total.max(1) as u128)).unwrap_or(usize::MAX)
-    };
-    let (max, fill) = hot_budget(mib);
-    // Rounded up, a key too many can seem to fit: compared unrounded.
+/// Where a re-rank within `budget` cuts, with `fixed` always hot keys and the `auto` ones among the
+/// `sampled` of `total` keys.
+fn cutoff_among(
+    fixed: usize,
+    mut auto: Vec<Rank>,
+    (total, sampled): (usize, usize),
+    budget: HotBudget,
+) -> Cutoff {
     let listed = (fixed.saturating_add(auto.len()) as u128).saturating_mul(total as u128);
-    if listed <= u128::from(max / HOT_BYTES_PER_KEY).saturating_mul(sampled as u128) {
+    if listed <= u128::from(budget.all).saturating_mul(sampled as u128) {
         return Cutoff::AllHot;
     }
-    let room = fit(fill).saturating_sub(fixed);
+    // The sampled keys that stand for those a re-rank fills, rounded up.
+    let fill = u128::from(budget.fill).saturating_mul(sampled as u128);
+    let fill = usize::try_from(fill.div_ceil(total.max(1) as u128)).unwrap_or(usize::MAX);
+    let room = fill.saturating_sub(fixed);
     if room == 0 {
         return Cutoff::AllCold;
     }
@@ -1500,21 +1601,53 @@ mod tests {
         // Older ones, enough that they don't all fit in the limit.
         let older = (10..5_000u128).map(|h| of("2026-10-01T00:00:00.000000Z", h));
         let auto: Vec<Rank> = [3, 1, 2].map(|h| of(at, h)).into_iter().chain(older).collect();
-        let share = usize::try_from(hot_budget(1).1 / HOT_BYTES_PER_KEY).unwrap();
+        let budget = HotBudget {
+            all: 69_205,
+            fill: 66_409,
+        };
         let all = (1, 1);
-        let cut = cutoff_among(share - 1, auto.clone(), all, 1);
+        let cut = cutoff_among(66_408, auto.clone(), all, budget);
         assert_eq!(cut, Cutoff::Rank(of(at, 1)));
         assert!(!cut.cold(&of(at, 1)), "the smallest hash fits");
         assert!(cut.cold(&of(at, 2)), "a tie with a larger hash doesn't");
         assert!(!cut.cold(&of("2026-11-02T00:00:00.000000Z", 9)), "more recent");
         assert!(cut.cold(&of("2026-10-31T00:00:00.000000Z", 0)), "older");
         // Room for all of them: every one is hot; none at all: every one is cold.
-        assert_eq!(cutoff_among(share - 1, auto.clone(), all, 2), Cutoff::AllHot);
-        assert_eq!(cutoff_among(share, auto.clone(), all, 1), Cutoff::AllCold);
-        // A sample stands for the keys there are, not for a round multiple: 34,950 of 70,000 are more
-        // than the 69,905 that fit.
-        let sample: Vec<Rank> = (0..34_950).map(|h| of(at, h)).collect();
-        let cut = cutoff_among(0, sample, (70_000, 34_950), 1);
-        assert_eq!(cut, Cutoff::Rank(of(at, 33_157)));
+        assert_eq!(cutoff_among(60_000, auto.clone(), all, budget), Cutoff::AllHot);
+        assert_eq!(cutoff_among(66_409, auto.clone(), all, budget), Cutoff::AllCold);
+        // A sample stands for the keys there are, not for a round multiple: 34,610 of 70,000 are more
+        // than the 69,205 that fit.
+        let sample: Vec<Rank> = (0..34_610).map(|h| of(at, h)).collect();
+        let cut = cutoff_among(0, sample, (70_000, 34_610), budget);
+        assert_eq!(cut, Cutoff::Rank(of(at, 32834)));
+    }
+
+    /// A name counts as what it takes in the bundle's hot shards, and as the estimate when they hold
+    /// too few to tell.
+    #[test]
+    fn a_hot_name_counts_as_what_it_takes() {
+        let cost = HotCost::new(600_000, 100_000);
+        assert_eq!(
+            cost.budget(1),
+            HotBudget {
+                all: 173015,
+                fill: 166024
+            }
+        );
+        assert_eq!((cost.names_in(1_000), cost.bytes_of(100_001)), (166, 600_006));
+        // Too few names to tell: at least the estimate. Far too few: only that.
+        let few = |bytes, names| {
+            let cost = HotCost::new(bytes, names);
+            (cost.names_in(1_000), cost.tells())
+        };
+        assert_eq!(few(60_000, 9_999), (66, false));
+        assert_eq!(few(999_900, 9_999), (10, false));
+        assert_eq!((few(999_900, 999), few(0, 0)), ((66, false), (66, false)));
+        let more = HotCost::new(1_000_000, 100_000);
+        assert_eq!(
+            (cost.at_least(Some(more)), more.at_least(Some(cost))),
+            (more, more)
+        );
+        assert_eq!(cost.at_least(None), cost);
     }
 }
