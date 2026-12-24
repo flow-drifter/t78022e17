@@ -5,6 +5,7 @@
 use std::io::{self, Read};
 
 use minisign_verify::{PublicKey, Signature};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// The only permitted names, in manifest order.
@@ -52,6 +53,48 @@ struct Entry {
     name: String,
     size: u64,
     blake3: String,
+}
+
+/// What sets one signed format apart from the other. [`verify`] does every check.
+trait Signed: DeserializeOwned {
+    /// Names the format in errors.
+    const KIND: &str;
+    /// The trusted comment is this, the version and the architecture. Each format has its own,
+    /// so a manifest signed as one is never accepted as the other.
+    const COMMENT: &str;
+    /// The names of the files, in manifest order.
+    const FILES: &[&str];
+
+    fn target(&self) -> (u32, &str, &str);
+    fn entries(&self) -> &[Entry];
+}
+
+impl Signed for Document {
+    const KIND: &str = "edge";
+    const COMMENT: &str = "picket-edge-manifest";
+    const FILES: &[&str] = &BINARIES;
+
+    fn target(&self) -> (u32, &str, &str) {
+        (self.format, &self.version, &self.arch)
+    }
+
+    fn entries(&self) -> &[Entry] {
+        &self.binaries
+    }
+}
+
+impl Signed for GuardDocument {
+    const KIND: &str = "guard";
+    const COMMENT: &str = "picket-unifi-guard-manifest";
+    const FILES: &[&str] = &[GUARD_BINARY];
+
+    fn target(&self) -> (u32, &str, &str) {
+        (self.format, &self.version, &self.arch)
+    }
+
+    fn entries(&self) -> &[Entry] {
+        std::slice::from_ref(&self.binary)
+    }
 }
 
 fn invalid(reason: &str) -> io::Error {
@@ -119,6 +162,67 @@ fn bounded(reader: impl Read, max: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Authenticate the exact bytes before parsing, then check the format, version, architecture,
+/// trusted comment and every file entry. Returns the digest of the bytes and the document.
+fn verify<D: Signed>(
+    document: impl Read,
+    signature: impl Read,
+    keys: &[String],
+    version: &str,
+    arch: &str,
+) -> io::Result<(blake3::Hash, D)> {
+    check_target(version, arch)?;
+    let bytes = bounded(document, MAX_MANIFEST)?;
+    let sig = bounded(signature, MAX_SIGNATURE)?;
+    let text = std::str::from_utf8(&sig).map_err(|_| invalid("signature is not UTF-8"))?;
+    let sig = Signature::decode(text).map_err(|_| invalid("invalid minisign signature"))?;
+    if !keys
+        .iter()
+        .any(|k| PublicKey::from_base64(k.trim()).is_ok_and(|key| key.verify(&bytes, &sig, false).is_ok()))
+    {
+        return Err(invalid(&format!(
+            "no trusted signature for {} release manifest",
+            D::KIND
+        )));
+    }
+    let doc: D = serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if doc.target() != (FORMAT, version, arch)
+        || sig.trusted_comment() != format!("{} {version} {arch}", D::COMMENT)
+    {
+        return Err(invalid(&format!(
+            "wrong {} release format, version or architecture",
+            D::KIND
+        )));
+    }
+    let entries = doc.entries();
+    if entries.len() != D::FILES.len()
+        || !entries
+            .iter()
+            .zip(D::FILES)
+            .all(|(entry, name)| entry.is_valid(name))
+    {
+        return Err(invalid(&format!("invalid {} release binary entry", D::KIND)));
+    }
+    Ok((blake3::hash(&bytes), doc))
+}
+
+impl Entry {
+    fn is_valid(&self, name: &str) -> bool {
+        self.name == name
+            && (1..=MAX_BINARY).contains(&self.size)
+            && self.blake3.len() == 64
+            && self
+                .blake3
+                .bytes()
+                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    fn matches(&self, input: impl Read) -> io::Result<bool> {
+        let (size, hash) = digest(input, self.size)?;
+        Ok(size == self.size && hash.to_hex().as_str() == self.blake3)
+    }
+}
+
 impl Manifest {
     /// Authenticate the exact bytes before parsing. The expected version and
     /// architecture come from the request and host, independently of the signer.
@@ -129,39 +233,9 @@ impl Manifest {
         version: &str,
         arch: &str,
     ) -> io::Result<Self> {
-        check_target(version, arch)?;
-        let bytes = bounded(document, MAX_MANIFEST)?;
-        let sig = bounded(signature, MAX_SIGNATURE)?;
-        let text = std::str::from_utf8(&sig).map_err(|_| invalid("signature is not UTF-8"))?;
-        let sig = Signature::decode(text).map_err(|_| invalid("invalid minisign signature"))?;
-        if !keys.iter().any(|k| {
-            PublicKey::from_base64(k.trim()).is_ok_and(|key| key.verify(&bytes, &sig, false).is_ok())
-        }) {
-            return Err(invalid("no trusted signature for edge release manifest"));
-        }
-        let doc: Document =
-            serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if doc.format != FORMAT
-            || doc.version != version
-            || doc.arch != arch
-            || sig.trusted_comment() != format!("picket-edge-manifest {version} {arch}")
-        {
-            return Err(invalid("wrong edge release format, version or architecture"));
-        }
-        for (entry, name) in doc.binaries.iter().zip(BINARIES) {
-            if entry.name != name
-                || !(1..=MAX_BINARY).contains(&entry.size)
-                || entry.blake3.len() != 64
-                || !entry
-                    .blake3
-                    .bytes()
-                    .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-            {
-                return Err(invalid("invalid edge release binary entry"));
-            }
-        }
+        let (id, doc) = verify::<Document>(document, signature, keys, version, arch)?;
         Ok(Self {
-            id: blake3::hash(&bytes),
+            id,
             binaries: doc.binaries,
         })
     }
@@ -190,8 +264,7 @@ impl Manifest {
             .iter()
             .find(|e| e.name == name)
             .ok_or_else(|| invalid("unknown binary"))?;
-        let (size, hash) = digest(input, entry.size)?;
-        Ok(size == entry.size && hash.to_hex().as_str() == entry.blake3)
+        entry.matches(input)
     }
 
     /// Check the complete set on disk before executing even the new updater.
@@ -245,38 +318,9 @@ impl GuardManifest {
         version: &str,
         arch: &str,
     ) -> io::Result<Self> {
-        check_target(version, arch)?;
-        let bytes = bounded(document, MAX_MANIFEST)?;
-        let sig = bounded(signature, MAX_SIGNATURE)?;
-        let text = std::str::from_utf8(&sig).map_err(|_| invalid("signature is not UTF-8"))?;
-        let sig = Signature::decode(text).map_err(|_| invalid("invalid minisign signature"))?;
-        if !keys.iter().any(|k| {
-            PublicKey::from_base64(k.trim()).is_ok_and(|key| key.verify(&bytes, &sig, false).is_ok())
-        }) {
-            return Err(invalid("no trusted signature for guard release manifest"));
-        }
-        let doc: GuardDocument =
-            serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if doc.format != FORMAT
-            || doc.version != version
-            || doc.arch != arch
-            || sig.trusted_comment() != format!("picket-unifi-guard-manifest {version} {arch}")
-        {
-            return Err(invalid("wrong guard release format, version or architecture"));
-        }
-        let entry = &doc.binary;
-        if entry.name != GUARD_BINARY
-            || !(1..=MAX_BINARY).contains(&entry.size)
-            || entry.blake3.len() != 64
-            || !entry
-                .blake3
-                .bytes()
-                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Err(invalid("invalid guard release binary entry"));
-        }
+        let (id, doc) = verify::<GuardDocument>(document, signature, keys, version, arch)?;
         Ok(Self {
-            id: blake3::hash(&bytes),
+            id,
             binary: doc.binary,
         })
     }
@@ -294,8 +338,7 @@ impl GuardManifest {
     }
 
     pub fn matches(&self, input: impl Read) -> io::Result<bool> {
-        let (size, hash) = digest(input, self.binary.size)?;
-        Ok(size == self.binary.size && hash.to_hex().as_str() == self.binary.blake3)
+        self.binary.matches(input)
     }
 }
 

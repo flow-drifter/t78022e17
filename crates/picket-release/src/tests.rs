@@ -57,13 +57,15 @@ fn exact_bytes_determine_the_offer_across_signing_keys() {
     }
 }
 
+type Verify = fn(&[u8], &[u8], &[String], &str, &str) -> io::Result<blake3::Hash>;
+
 /// One manifest format, so that every check runs against both.
 struct Kind {
     doc: Vec<u8>,
     comment: &'static str,
     /// JSON pointer and name of each file entry.
     files: &'static [(&'static str, &'static str)],
-    verify: fn(&[u8], &[u8], &[String], &str, &str) -> io::Result<blake3::Hash>,
+    verify: Verify,
 }
 
 fn kinds() -> [Kind; 2] {

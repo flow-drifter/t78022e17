@@ -19,6 +19,7 @@ use serde::Deserialize;
 use crate::api::{self, Outcome, Pending, UpdateResult, compare_versions, is_release_version, stage};
 use crate::error::{Context, Result};
 use crate::fsx::{self, Dir, ReadError, Root, is_link_or_not_dir};
+use crate::install::prune;
 use crate::lock::{self, LOCK_WAIT};
 use crate::platform::{LAYOUT, Layout, Purpose, Settings, check_data_dir, check_dir_setting, load_settings};
 use crate::release;
@@ -409,7 +410,10 @@ impl Run<'_> {
         if let Some(c) = &snap.manifest.current {
             keep.push(c);
         }
-        self.prune(&keep);
+        match prune(&self.bin, &keep) {
+            Ok(pruned) => pruned.iter().for_each(|r| log(r.as_ref().unwrap_or_else(|e| e))),
+            Err(e) => log(&format!("can't list bin: {e}")),
+        }
         Ok(RunEnd::Result(r))
     }
 
@@ -944,30 +948,6 @@ impl Run<'_> {
             Ok(())
         } else {
             Err(failures.join("; "))
-        }
-    }
-
-    /// Keeps only these `bin/<version>/` directories (edge.md §2).
-    fn prune(&self, keep: &[&str]) {
-        let names = match self.bin.names(10_000) {
-            Ok(n) => n,
-            Err(e) => {
-                log(&format!("can't list bin: {e}"));
-                return;
-            }
-        };
-        for name in names {
-            if !is_release_version(&name) || keep.contains(&name.as_str()) {
-                continue;
-            }
-            if let Ok(Some(meta)) = self.bin.lstat(&name)
-                && meta.file_type().is_dir()
-            {
-                match self.bin.remove(&name) {
-                    Ok(_) => log(&format!("deleted bin/{name}")),
-                    Err(e) => log(&format!("can't delete bin/{name}: {e}")),
-                }
-            }
         }
     }
 

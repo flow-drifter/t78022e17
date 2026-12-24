@@ -162,7 +162,12 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
         // Only the current and previous versions are kept; with no valid previous link there
         // is no previous version to tell apart, so nothing is deleted.
         if let Some(c) = &current {
-            prune(&bin, &[opts.version.as_str(), c], &mut rep);
+            for pruned in prune(&bin, &[opts.version.as_str(), c]).unwrap_or_default() {
+                match pruned {
+                    Ok(done) => rep.actions.push(done),
+                    Err(e) => rep.warnings.push(e),
+                }
+            }
         }
     }
 
@@ -406,24 +411,23 @@ fn copy_binaries(
     Ok(())
 }
 
-/// Keeps only the current and previous `bin/<version>/`.
-fn prune(bin: &Dir, keep: &[&str], rep: &mut InstallReport) {
-    let Ok(names) = bin.names(10_000) else { return };
-    for name in names {
-        if is_release_version(&name)
-            && !keep.contains(&name.as_str())
-            && bin
-                .lstat(&name)
-                .ok()
-                .flatten()
-                .is_some_and(|m| m.file_type().is_dir())
+/// Deletes every `bin/<version>/` directory but those in `keep`. Each entry is what was deleted, or
+/// why it couldn't be.
+pub(crate) fn prune(bin: &Dir, keep: &[&str]) -> std::io::Result<Vec<Result<String, String>>> {
+    let mut done = Vec::new();
+    for name in bin.names(10_000)? {
+        if !is_release_version(&name)
+            || keep.contains(&name.as_str())
+            || !matches!(bin.lstat(&name), Ok(Some(m)) if m.file_type().is_dir())
         {
-            match bin.remove(&name) {
-                Ok(_) => rep.actions.push(format!("deleted bin/{name}")),
-                Err(e) => rep.warnings.push(format!("can't delete bin/{name}: {e}")),
-            }
+            continue;
         }
+        done.push(match bin.remove(&name) {
+            Ok(_) => Ok(format!("deleted bin/{name}")),
+            Err(e) => Err(format!("can't delete bin/{name}: {e}")),
+        });
     }
+    Ok(done)
 }
 
 /// Step 5: write the units as files, retire unlisted `picket-edge*` units, delete a leftover
