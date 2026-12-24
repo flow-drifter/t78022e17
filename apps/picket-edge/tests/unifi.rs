@@ -3086,7 +3086,7 @@ mod nat_rules {
     /// A create whose answer is lost is found at the next pass by the redirect it asked for, not
     /// created twice; a rule merely named like Picket's is never taken for it.
     #[tokio::test]
-    async fn an_interrupted_create_is_found_by_its_marker_never_by_name() {
+    async fn an_interrupted_create_is_found_by_its_redirect_never_by_name() {
         let lookalike = json!({
             "_id": "lookalike", "type": "DNAT", "enabled": false, "description": "PicketEdge:DNS[0000]",
             "in_interface": "s1n2", "ip_version": "IPV4", "protocol": "tcp_udp", "ip_address": "192.168.20.1",
@@ -3631,7 +3631,7 @@ mod nat_rules {
     /// A rule Picket owned whose prefix an administrator removes during a pass is released at
     /// the next read-back, never written to again in that pass.
     #[tokio::test]
-    async fn a_marker_removed_during_a_pass_releases_the_rule_at_once() {
+    async fn a_prefix_removed_during_a_pass_releases_the_rule_at_once() {
         let (f, c, mut sim, x) = nat_setup(vec![]).await;
         sim.pass_one(&c, &x, &managed("k1", "192.168.20.1:53")).await;
         let first = sim.owned()["k1"].clone();
