@@ -117,12 +117,17 @@ pub struct Dnssec {
     /// The client the audit and the cross-check share for their groups (#72).
     pub group: group::GroupClient,
     resolver: Mutex<Option<Arc<dyn ChainResolver>>>,
+    /// What tests set in place of hickory's built-in root KSKs.
+    #[cfg(feature = "testkit")]
     anchors: Mutex<Option<Arc<TrustAnchors>>>,
     turn: tokio::sync::Mutex<()>,
     batch: Arc<crate::queues::Claims<()>>,
     pub(crate) claims: Arc<crate::queues::Claims<i64>>,
+    #[cfg(feature = "testkit")]
     paused: AtomicBool,
-    cap: std::sync::atomic::AtomicI64,
+    /// What tests set in place of [`queue::QUEUE_CAP`].
+    #[cfg(feature = "testkit")]
+    cap: Mutex<Option<i64>>,
     /// Items may wait for their stamps ([`restamp`]): set at start and by an admission while
     /// the wall clock isn't synchronised.
     unstamped: AtomicBool,
@@ -138,12 +143,15 @@ impl Default for Dnssec {
             crosscheck: crosscheck::Runtime::default(),
             group: group::GroupClient::default(),
             resolver: Mutex::new(None),
+            #[cfg(feature = "testkit")]
             anchors: Mutex::new(None),
             turn: Default::default(),
             claims: Default::default(),
             batch: Default::default(),
+            #[cfg(feature = "testkit")]
             paused: AtomicBool::new(false),
-            cap: std::sync::atomic::AtomicI64::new(queue::QUEUE_CAP),
+            #[cfg(feature = "testkit")]
+            cap: Mutex::new(None),
             unstamped: AtomicBool::new(true),
         }
     }
@@ -151,6 +159,8 @@ impl Default for Dnssec {
 
 impl Dnssec {
     /// Replaces the chain resolver (tests: a local zone set).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn set_resolver(&self, r: Arc<dyn ChainResolver>) {
         if let Ok(mut g) = self.resolver.lock() {
             *g = Some(r);
@@ -158,6 +168,8 @@ impl Dnssec {
     }
 
     /// Replaces hickory's built-in root KSKs (tests: their own signed root).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn set_trust_anchors(&self, a: TrustAnchors) {
         if let Ok(mut g) = self.anchors.lock() {
             *g = Some(Arc::new(a));
@@ -167,6 +179,8 @@ impl Dnssec {
     }
 
     /// Stops (or resumes) the background loop's work (tests drive [`drain`] themselves).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
         if !paused {
@@ -188,18 +202,30 @@ impl Dnssec {
     }
 
     /// Lowers the queue's cap (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn set_queue_cap(&self, cap: i64) {
-        self.cap.store(cap.max(1), Ordering::Relaxed);
+        *self.cap.lock().unwrap_or_else(PoisonError::into_inner) = Some(cap.max(1));
+    }
+
+    fn queue_cap(&self) -> i64 {
+        #[cfg(feature = "testkit")]
+        if let Some(cap) = *self.cap.lock().unwrap_or_else(PoisonError::into_inner) {
+            return cap;
+        }
+        queue::QUEUE_CAP
     }
 
     fn shared(&self, clock: &Arc<crate::clock::Clock>) -> Option<Shared> {
         let resolver = self.resolver.lock().ok()?.clone()?;
+        let anchors = Arc::new(TrustAnchors::default());
+        #[cfg(feature = "testkit")]
         let anchors = self
             .anchors
             .lock()
             .ok()
             .and_then(|a| a.clone())
-            .unwrap_or_else(|| Arc::new(TrustAnchors::default()));
+            .unwrap_or(anchors);
         Some(Shared {
             resolver,
             cache: self.cache.clone(),
@@ -291,9 +317,10 @@ pub fn start(state: &SharedState, opts: &crate::modules::download::client::HttpO
     tokio::spawn(async move {
         let mut last_unavailable: Option<tokio::time::Instant> = None;
         loop {
-            if !st.dnssec.paused.load(Ordering::Relaxed)
-                && last_unavailable.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
-            {
+            let due = last_unavailable.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+            #[cfg(feature = "testkit")]
+            let due = due && !st.dnssec.paused.load(Ordering::Relaxed);
+            if due {
                 last_unavailable = Some(tokio::time::Instant::now());
                 if let Err(e) = unavailable_check(&st).await {
                     tracing::warn!(error = %format!("{e:#}"), "dnssec_unavailable check failed");
@@ -394,7 +421,7 @@ pub async fn admit(state: &SharedState, recs: &[Rec]) -> anyhow::Result<Admissio
     let enabled = settings.dnssec.audit.enabled;
     let model = state.analysis.model(state).await?;
     let st = state.clone();
-    let cap = state.dnssec.cap.load(Ordering::Relaxed);
+    let cap = state.dnssec.queue_cap();
     let recs2 = relevant.clone();
     // Classify on a read connection (published config parts; the cross-check's scope check).
     let classes: Vec<(Class, Option<Vec<std::net::IpAddr>>)> = {
@@ -908,9 +935,11 @@ impl crate::queues::ItemQueue for Validation {
         &state.dnssec.claims.wake
     }
     async fn turn(state: &SharedState) -> anyhow::Result<Duration> {
-        if !state.dnssec.paused.load(Ordering::Relaxed) {
-            turn(state).await?;
+        #[cfg(feature = "testkit")]
+        if state.dnssec.paused.load(Ordering::Relaxed) {
+            return Ok(TICK);
         }
+        turn(state).await?;
         Ok(TICK)
     }
 }

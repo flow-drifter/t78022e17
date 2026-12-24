@@ -111,6 +111,7 @@ pub struct Releases {
     /// cleared only by one that commits a publication or a check's refusal.
     storage_failed: std::sync::atomic::AtomicBool,
     /// Registrations [`Self::retry_while_storage_fails`] has made.
+    #[cfg(feature = "testkit")]
     retries: std::sync::atomic::AtomicU32,
 }
 
@@ -125,6 +126,7 @@ impl Releases {
             files: ArcSwap::from_pointee(BTreeMap::new()),
             registered: tokio::sync::Mutex::new(None),
             storage_failed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "testkit")]
             retries: std::sync::atomic::AtomicU32::new(0),
         }
     }
@@ -195,12 +197,14 @@ impl Releases {
             if let Err(e) = self.register(&state).await {
                 tracing::warn!(error = %format!("{e:#}"), "cannot register the bundled edge release");
             }
+            #[cfg(feature = "testkit")]
             self.retries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             wait = (wait * 2).min(longest);
         }
     }
 
     /// How many registrations the retry has made (tests).
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn retries(&self) -> u32 {
         self.retries.load(std::sync::atomic::Ordering::SeqCst)

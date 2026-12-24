@@ -398,6 +398,8 @@ impl ChainCache {
     }
 
     /// Drops every entry (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn clear(&self) {
         if let Ok(mut g) = self.inner.lock() {
             g.map.clear();
@@ -1784,6 +1786,8 @@ impl CryptoMemo {
         }
     }
 
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn clear(&self) {
         if let Ok(mut g) = self.inner.lock() {
             g.0.clear();

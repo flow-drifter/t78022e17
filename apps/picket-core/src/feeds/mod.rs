@@ -926,6 +926,7 @@ impl Feeds {
     /// a check something already asked for (an edit, a nudge, a due ask), isn't held back by it
     /// (tests drive several checks in a row; not used by core itself). A provider checked before
     /// stays one: this alone makes no check due.
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn clear_last_check(&self, provider: &str) {
         let now = self.clock.now();

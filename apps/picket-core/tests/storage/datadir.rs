@@ -191,15 +191,10 @@ fn init_cut_off_at_each_step_then_restarted() {
                 data_dir: d.path().to_path_buf(),
                 web_port: Some(w),
                 edge_port: Some(e),
+                stop_after: Some(stop),
                 ..Default::default()
             };
-            let r = instance::init_with_hook(&opts, &mut |s: InitStep| {
-                if s == stop {
-                    anyhow::bail!("simulated crash")
-                } else {
-                    Ok(())
-                }
-            });
+            let r = instance::init(&opts);
             assert!(r.is_err(), "{stop:?}");
             assert!(
                 d.path().join(INIT_FILE).exists(),

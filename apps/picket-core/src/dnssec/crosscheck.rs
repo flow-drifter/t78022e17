@@ -606,9 +606,11 @@ impl ItemQueue for Checks {
     }
 
     async fn turn(state: &SharedState) -> anyhow::Result<Duration> {
-        if !state.dnssec.paused.load(std::sync::atomic::Ordering::Relaxed) {
-            turn(state).await?;
+        #[cfg(feature = "testkit")]
+        if state.dnssec.paused.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(super::TICK);
         }
+        turn(state).await?;
         Ok(super::TICK)
     }
 }

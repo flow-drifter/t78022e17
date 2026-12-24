@@ -111,6 +111,8 @@ impl GroupClient {
     }
 
     /// Replaces the transport (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn set_client(&self, c: Arc<dyn DnsServerClient>) {
         if let Ok(mut g) = self.client.lock() {
             *g = Some(c);

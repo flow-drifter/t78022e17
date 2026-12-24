@@ -2,6 +2,7 @@
 //! histogram rows and heartbeat samples.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "testkit")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -44,6 +45,7 @@ pub struct SeriesCache {
 #[derive(Default)]
 struct Shared {
     inner: Mutex<Inner>,
+    #[cfg(feature = "testkit")]
     scans: AtomicU64,
 }
 
@@ -129,6 +131,7 @@ impl SeriesCache {
         if let Some(m) = self.inner().per_edge.as_ref() {
             return Ok(m.get(edge).copied().unwrap_or(0));
         }
+        #[cfg(feature = "testkit")]
         self.shared.scans.fetch_add(1, Ordering::Relaxed);
         let mut st = tx.prepare(
             "SELECT CAST(json_extract(labels_json, '$.edge') AS TEXT), count(*) FROM series
@@ -199,6 +202,8 @@ impl SeriesCache {
     }
 
     /// Full-table counts of series per edge since start (one is expected; diagnostics, tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn scans(&self) -> u64 {
         self.shared.scans.load(Ordering::Relaxed)
     }

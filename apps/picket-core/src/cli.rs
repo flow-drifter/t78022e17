@@ -215,6 +215,8 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
                 metrics_port,
                 edge_port,
                 lanca_zones,
+                #[cfg(feature = "testkit")]
+                stop_after: None,
             })?;
             let mut o = std::io::stdout().lock();
             #[expect(clippy::let_underscore_must_use, reason = "best-effort CLI output write")]
@@ -870,6 +872,7 @@ mod tests {
                 metrics_port: None,
                 edge_port: None,
                 lanca_zones: None,
+                stop_after: None,
             })
             .unwrap();
             let opts = crate::db::DbOptions::core(dir.path());

@@ -594,6 +594,7 @@ impl BuildJob {
         let mut request = self.cx.compiler.take_request(&self.bundle);
         let start_fresh = self.fresh.is_some();
         request.merge(self.fresh.take().unwrap_or_default());
+        #[cfg(feature = "testkit")]
         if let Some(error) = self.cx.compiler.take_injected_failure(&self.bundle) {
             anyhow::bail!(error);
         }
@@ -957,7 +958,7 @@ impl BuildJob {
         let ctx = self.ctx()?;
         let mut pass = ctx.order.take().ok_or_else(|| anyhow!("order pass missing"))?;
         let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
-        let page_rows = self.cx.compiler.order_rows().unwrap_or(ORDER_ROWS_PER_STEP);
+        let page_rows = self.cx.compiler.order_rows();
         let entries = self.cx.entries.clone();
         let mut feed_idx = pass.feed;
         let mut stream = pass.stream.take();

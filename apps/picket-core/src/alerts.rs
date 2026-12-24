@@ -42,6 +42,7 @@
 //! in `logs::cold_share` (through [`Alerts::condition_in`] and its threshold).
 
 use std::collections::HashMap;
+#[cfg(feature = "testkit")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -461,6 +462,7 @@ pub struct Alerts {
     total_cap: i64,
     per_edge_cap: i64,
     history_cap: usize,
+    #[cfg(feature = "testkit")]
     dropped: Arc<AtomicU64>,
     /// Called on the writer after a delete committed with the alerts' evidence (core.md §9):
     /// `logs::evidence` recounts its budget before its next admission.
@@ -623,6 +625,7 @@ impl Alerts {
             total_cap: MAX_TOTAL,
             per_edge_cap: MAX_PER_EDGE_KIND,
             history_cap: MAX_HISTORY,
+            #[cfg(feature = "testkit")]
             dropped: Arc::new(AtomicU64::new(0)),
             evidence_deleted: Arc::new(std::sync::OnceLock::new()),
         }
@@ -636,6 +639,8 @@ impl Alerts {
     }
 
     /// The same engine with other caps on new alerts (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn with_caps(mut self, per_kind: i64, total: i64) -> Self {
         self.per_kind_cap = per_kind;
         self.total_cap = total;
@@ -643,18 +648,24 @@ impl Alerts {
     }
 
     /// The same engine with another per-edge share of each kind (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn with_edge_cap(mut self, per_edge: i64) -> Self {
         self.per_edge_cap = per_edge;
         self
     }
 
     /// The same engine with another cap on history rows per alert (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn with_history_cap(mut self, rows: usize) -> Self {
         self.history_cap = rows.max(2);
         self
     }
 
     /// New alerts dropped because their kind or the table was at its cap.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
@@ -1228,10 +1239,10 @@ impl Alerts {
         }
     }
 
-    /// Logs committed changes (noted for the UI by [`Alerts::committed`]), and counts the dropped
-    /// ones.
+    /// Logs committed changes (noted for the UI by [`Alerts::committed`]) and the dropped ones.
     pub fn announce(&self, ch: Changes) {
         for kind in &ch.dropped {
+            #[cfg(feature = "testkit")]
             self.dropped.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(kind = %kind, "alert dropped: its kind, its edge's share or the alert table is at its cap");
         }
