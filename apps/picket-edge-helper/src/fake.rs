@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Cursor, Read, Write};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -308,6 +309,8 @@ pub struct FakeState {
     pub add_ctl_cuts: VecDeque<usize>,
     /// Recorded `flush_dns_conntrack` calls, in order.
     pub conntrack_flushes: Vec<(Family, Vec<IpNet>)>,
+    /// The addresses given to the calls that had any: link-local flows they answer are flushed.
+    pub conntrack_answering: Vec<Vec<IpAddr>>,
     /// Queued errors for `flush_dns_conntrack`, popped one per call.
     pub conntrack_errors: VecDeque<ExecError>,
     /// While set, every `flush_dns_conntrack` call fails with a timeout.
@@ -371,6 +374,7 @@ impl FakeBackend {
                 ctl_write_fail: Vec::new(),
                 add_ctl_cuts: VecDeque::new(),
                 conntrack_flushes: Vec::new(),
+                conntrack_answering: Vec::new(),
                 conntrack_errors: VecDeque::new(),
                 conntrack_fail: false,
             }),
@@ -839,7 +843,12 @@ impl Backend for FakeBackend {
         Ok(st.addrs.clone())
     }
 
-    fn flush_dns_conntrack(&self, family: Family, src_nets: &[IpNet]) -> Result<(), ExecError> {
+    fn flush_dns_conntrack(
+        &self,
+        family: Family,
+        src_nets: &[IpNet],
+        answering: &[IpAddr],
+    ) -> Result<(), ExecError> {
         let mut st = self.st();
         if let Some(e) = st.conntrack_errors.pop_front() {
             return Err(e);
@@ -849,6 +858,9 @@ impl Backend for FakeBackend {
         }
         if !src_nets.is_empty() {
             st.conntrack_flushes.push((family, src_nets.to_vec()));
+        }
+        if !answering.is_empty() {
+            st.conntrack_answering.push(answering.to_vec());
         }
         Ok(())
     }

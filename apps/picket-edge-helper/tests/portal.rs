@@ -478,6 +478,36 @@ fn a_redirect_proven_again_after_an_undecided_pass_flushes() {
     }
 }
 
+/// Nor can a pass tell where queries go that can't read the nat table or the gateway's addresses:
+/// the same rules read again may have been gone in between.
+#[test]
+fn a_redirect_proven_again_after_a_failed_read_flushes() {
+    let mut g = gateway(RULE);
+    g.apply(&check(&["br0"], 5335));
+    g.b.st().conntrack_flushes.clear();
+
+    g.b.st().save_fail.push((Family::V4, TableName::Nat));
+    g.e.pass(Mode::Reassert);
+    assert!(g.b.st().conntrack_flushes.is_empty());
+    g.b.st().save_fail.clear();
+    for _ in 0..2 {
+        g.e.pass(Mode::Reassert);
+        let st = g.b.st();
+        assert_eq!(st.conntrack_flushes.len(), 1, "once, the failed family alone");
+        assert_eq!(st.conntrack_flushes[0].0, Family::V4);
+    }
+
+    g.b.st().conntrack_flushes.clear();
+    g.b.st().addr_fail = true;
+    g.e.pass(Mode::Reassert);
+    assert!(g.b.st().conntrack_flushes.is_empty());
+    g.b.st().addr_fail = false;
+    for _ in 0..2 {
+        g.e.pass(Mode::Reassert);
+        assert_eq!(g.b.st().conntrack_flushes.len(), 2, "once in both families");
+    }
+}
+
 /// When the portal goes, flows that UniFi's resolver answered are flushed.
 #[test]
 fn removing_the_portal_flushes_the_guest_networks_flows() {

@@ -28,7 +28,7 @@ use crate::iptables::model::{Rule, Table};
 use crate::iptables::nat::{Coverage, IfAddr, redirect_coverage};
 use crate::iptables::plan::{self, IfFinding, Obj, ObjState, Want};
 use crate::iptables::portal::{BRIDGE_TABLES, BridgeTable, Marks, uses_portal_mark};
-use crate::iptables::{Family, TableName};
+use crate::iptables::{ExecError, Family, TableName};
 use crate::rules::{Desired, RULES_FILE, RULES_MAX, RulesFile};
 use crate::shared::{Shared, WAKE_FAST, WAKE_LOCK, WAKE_STATE, WAKE_WATCH_EVENT};
 use crate::snapshot::{self, SNAP_FILE};
@@ -142,14 +142,38 @@ pub enum Mode {
 /// How long to keep watching a network whose redirect left `desired.redirect` so we flush
 /// port-53 conntrack as soon as UniFi removes its DNAT rule.
 const REMOVED_REDIRECT_WATCH: Duration = Duration::from_secs(300);
-/// How long to retry a pending port-53 conntrack flush after a redirect change (matches Linux's
-/// default `nf_conntrack_udp_timeout_stream`, after which any old UDP NAT mapping has expired).
+/// How long a pending port-53 conntrack flush is tried on every pass, and waits for its
+/// interface to hold a client subnet (Linux's default `nf_conntrack_udp_timeout_stream`).
 const CONNTRACK_FLUSH_RETRY: Duration = Duration::from_secs(180);
+/// How often a flush that kept failing for that long is tried after it. It is never given up: a
+/// client that keeps using its socket renews the old mapping, however long ago the redirect moved.
+const CONNTRACK_FLUSH_SLOW_RETRY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug)]
 struct PendingConntrack {
     since: Duration,
     require_subnets: bool,
+    /// When the interface last held a client subnet to flush, or `since`.
+    subnets_at: Duration,
+    /// Set once it has kept failing for [`CONNTRACK_FLUSH_RETRY`].
+    stuck: Option<StuckFlush>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StuckFlush {
+    tried: Duration,
+    code: &'static str,
+}
+
+impl PendingConntrack {
+    fn new(now: Duration, require_subnets: bool) -> Self {
+        Self {
+            since: now,
+            require_subnets,
+            subnets_at: now,
+            stuck: None,
+        }
+    }
 }
 
 /// What one pass did.
@@ -212,7 +236,9 @@ pub struct Engine<B: Backend> {
     /// flushed after rule removal rather than before.
     removed_redirects: BTreeMap<(Family, String), (u16, Duration)>,
     /// Port-53 conntrack flushes waiting on gateway addresses, interface subnets, or a
-    /// succeeding `conntrack -D` call, retried on every pass until [`CONNTRACK_FLUSH_RETRY`].
+    /// succeeding `conntrack -D` call. Only one whose interface has held no subnet for
+    /// [`CONNTRACK_FLUSH_RETRY`] is dropped, or a network that lost its IPv6 prefix would wait for
+    /// good.
     pending_conntrack_flushes: BTreeMap<(Family, String), PendingConntrack>,
     /// Interfaces verified on the latest IPv6 filter pass to have no non-link-local IPv6 subnets
     /// (empty when addresses could not be verified, failing closed).
@@ -955,6 +981,14 @@ impl<B: Backend> Engine<B> {
                 }
                 (None, None) => Err(self.missing_addrs_reason(now)),
             };
+            if v.is_err() {
+                // Queries may go elsewhere until the redirects are proven again.
+                for (_, seen) in self.redirect_seen.iter_mut().filter(|((k, _), _)| *k == f) {
+                    if let Some(seen) = seen {
+                        seen.undecided = true;
+                    }
+                }
+            }
             self.redirect_cov.insert(f, v);
         }
         self.flush_pending_conntrack(now, pending);
@@ -1102,14 +1136,8 @@ impl<B: Backend> Engine<B> {
     fn queue_conntrack_flush(&mut self, key: (Family, String), now: Duration, require_subnets: bool) {
         self.pending_conntrack_flushes
             .entry(key)
-            .and_modify(|e| {
-                e.since = now;
-                e.require_subnets |= require_subnets;
-            })
-            .or_insert(PendingConntrack {
-                since: now,
-                require_subnets,
-            });
+            .and_modify(|e| *e = PendingConntrack::new(now, e.require_subnets | require_subnets))
+            .or_insert(PendingConntrack::new(now, require_subnets));
     }
 
     fn queue_bypass_flushes(
@@ -1192,7 +1220,8 @@ struct SeenRedirect {
     port: u16,
     /// UniFi answers guests who haven't signed in.
     after_sign_in: bool,
-    /// A later pass couldn't tell who carries the portal's mark.
+    /// A later pass couldn't tell who carries the portal's mark, or couldn't read the nat table
+    /// or the gateway's addresses.
     undecided: bool,
 }
 
@@ -1340,8 +1369,6 @@ impl<B: Backend> Engine<B> {
     }
 
     fn flush_pending_conntrack(&mut self, now: Duration, pending: &mut Vec<String>) {
-        self.pending_conntrack_flushes
-            .retain(|_, e| now.saturating_sub(e.since) < CONNTRACK_FLUSH_RETRY);
         if self.pending_conntrack_flushes.is_empty() {
             return;
         }
@@ -1356,32 +1383,62 @@ impl<B: Backend> Engine<B> {
             .map(|(k, v)| (k.clone(), *v))
             .collect();
         let mut done = Vec::new();
+        let mut waiting = Vec::new();
+        // One call that hangs stands for the rest of this pass: they would hold up the engine
+        // thread as long each.
+        let mut hung = false;
         for ((f, iface), entry) in entries {
             let nets: Vec<IpNet> = crate::iptables::nat::client_subnets(addrs, f, &iface)
                 .into_iter()
                 .filter(|n| !is_link_local(n))
                 .collect();
             if nets.is_empty() {
-                if entry.require_subnets {
+                if entry.require_subnets && now.saturating_sub(entry.subnets_at) < CONNTRACK_FLUSH_RETRY {
                     pending.push(format!("conntrack{}:{iface}:no_subnets", f.digit()));
                 } else {
                     done.push((f, iface));
                 }
                 continue;
             }
-            match self.b.flush_dns_conntrack(f, &nets) {
-                Ok(()) => done.push((f, iface)),
-                Err(e) => {
-                    tracing::warn!(
-                        interface = %iface,
-                        family = f.label(),
-                        error = %e,
-                        "failed to flush port-53 conntrack entries after DNS redirect change; retrying"
-                    );
-                    pending.push(format!("conntrack{}:{iface}:{}", f.digit(), e.code()));
+            let mut left = PendingConntrack {
+                subnets_at: now,
+                ..entry
+            };
+            if entry
+                .stuck
+                .is_none_or(|s| now.saturating_sub(s.tried) >= CONNTRACK_FLUSH_SLOW_RETRY)
+            {
+                let answering = own_v6_addrs(addrs, f, &iface);
+                let flushed = if hung {
+                    Err(ExecError::Timeout)
+                } else {
+                    self.b.flush_dns_conntrack(f, &nets, &answering)
+                };
+                hung = matches!(flushed, Err(ExecError::Timeout));
+                match flushed {
+                    Ok(()) => {
+                        done.push((f, iface));
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            interface = %iface,
+                            family = f.label(),
+                            error = %e,
+                            "failed to flush port-53 conntrack entries after DNS redirect change; retrying"
+                        );
+                        pending.push(format!("conntrack{}:{iface}:{}", f.digit(), e.code()));
+                        left.stuck =
+                            (now.saturating_sub(entry.since) >= CONNTRACK_FLUSH_RETRY).then(|| StuckFlush {
+                                tried: now,
+                                code: e.code(),
+                            });
+                    }
                 }
             }
+            waiting.push(((f, iface), left));
         }
+        self.pending_conntrack_flushes.extend(waiting);
         for key in done {
             self.pending_conntrack_flushes.remove(&key);
         }
@@ -1564,14 +1621,28 @@ impl<B: Backend> Engine<B> {
                         Ok(None) => ("missing", None),
                         Err(e) => ("missing", Some(e.clone())),
                     };
-                    let conntrack_pending =
-                        redirect && self.pending_conntrack_flushes.contains_key(&(f, iface.clone()));
+                    let flush = self
+                        .pending_conntrack_flushes
+                        .get(&(f, iface.clone()))
+                        .filter(|_| redirect);
+                    let conntrack_pending = flush.is_some();
+                    let redirected = matches!(coverage, "redirect" | AFTER_SIGN_IN);
+                    let stuck = flush.and_then(|e| e.stuck).filter(|_| redirected).map(|s| {
+                        format!(
+                            "DNS connections from before the redirect last changed can't be removed \
+                             (conntrack: {}), so some clients may not reach Picket; it keeps trying",
+                            s.code
+                        )
+                    });
+                    let reason = match (reason, stuck) {
+                        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+                        (a, b) => a.or(b),
+                    };
                     c.dns_coverage.push(DnsCoverage {
                         interface: iface.clone(),
                         family: f.label().into(),
                         coverage: coverage.into(),
-                        listener: matches!(coverage, "redirect" | AFTER_SIGN_IN)
-                            .then_some(ListenerTarget { port: r.port }),
+                        listener: redirected.then_some(ListenerTarget { port: r.port }),
                         conntrack_pending,
                         reason,
                     });
@@ -1913,7 +1984,8 @@ impl<B: Backend> Engine<B> {
             && !self.persist_due
             && !self.bypass_unsettled
             && self.removed_redirects.is_empty()
-            && self.pending_conntrack_flushes.is_empty();
+            // One tried only now and then doesn't keep the short interval.
+            && self.pending_conntrack_flushes.values().all(|e| e.stuck.is_some());
         let cond = self.conditions();
         rep.conditions = cond.clone();
         self.publish_pass(mode, &rep, cond, timed_status);
@@ -2312,6 +2384,20 @@ impl<B: Backend> Engine<B> {
         }
         self.shared.beat(self.b.mono().as_secs());
     }
+}
+
+/// The gateway's IPv6 addresses on `iface` that no other interface holds. Every interface's
+/// clients share the link-local prefix, so which of them a flow came from shows only in the
+/// address that answers it.
+fn own_v6_addrs(addrs: &[IfAddr], f: Family, iface: &str) -> Vec<IpAddr> {
+    let (own, other): (Vec<&IfAddr>, Vec<&IfAddr>) = addrs
+        .iter()
+        .filter(|a| f == Family::V6 && a.addr.is_ipv6())
+        .partition(|a| a.ifname == iface);
+    own.iter()
+        .map(|a| a.addr)
+        .filter(|a| !other.iter().any(|o| o.addr == *a))
+        .collect()
 }
 
 fn is_link_local(n: &IpNet) -> bool {

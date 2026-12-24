@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -74,8 +75,14 @@ pub trait Backend: Send + Sync + 'static {
     fn restore(&self, family: Family, text: &str) -> Result<(), ExecError>;
     fn addresses(&self) -> Result<Vec<IfAddr>, ExecError>;
     /// Flushes UDP/TCP port-53 conntrack flows originating from `src_nets` in `family` after a
-    /// DNS redirect rule is added, removed, moved, or bypassed.
-    fn flush_dns_conntrack(&self, family: Family, src_nets: &[IpNet]) -> Result<(), ExecError>;
+    /// DNS redirect rule is added, removed, moved, or bypassed, and those from link-local sources
+    /// that one of `answering` answers.
+    fn flush_dns_conntrack(
+        &self,
+        family: Family,
+        src_nets: &[IpNet],
+        answering: &[IpAddr],
+    ) -> Result<(), ExecError>;
 
     // clocks
     /// Wall clock, Unix milliseconds.
@@ -250,8 +257,13 @@ impl Backend for RealBackend {
         exec::parse_ip_addr_json(&out.stdout)
     }
 
-    fn flush_dns_conntrack(&self, family: Family, src_nets: &[IpNet]) -> Result<(), ExecError> {
-        exec::flush_dns_conntrack(family, src_nets)
+    fn flush_dns_conntrack(
+        &self,
+        family: Family,
+        src_nets: &[IpNet],
+        answering: &[IpAddr],
+    ) -> Result<(), ExecError> {
+        exec::flush_dns_conntrack(family, src_nets, answering)
     }
 
     #[expect(
