@@ -122,7 +122,7 @@ async fn open_window_past_log_retention_stays_pinned_and_accepts_fresh_queries()
                 [&a2],
             )?;
             c.execute(
-                "UPDATE bundle_versions SET published_at = ?1, superseded_at = ?1, last_used_at = NULL",
+                "UPDATE bundle_versions SET published_at = ?1, last_used_at = NULL",
                 [&a2],
             )?;
             Ok::<_, anyhow::Error>(())

@@ -1024,7 +1024,7 @@ async fn failed_revert_keeps_open_after_degraded_classifies_mixed_state_and_pins
                 [&a2],
             )?;
             c.execute(
-                "UPDATE bundle_versions SET published_at = ?1, superseded_at = ?1, last_used_at = NULL",
+                "UPDATE bundle_versions SET published_at = ?1, last_used_at = NULL",
                 [&a2],
             )?;
             c.execute(

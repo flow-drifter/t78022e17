@@ -4,8 +4,8 @@
 //! A version is **in use** while it is a bundle's current head, pinned (`edge_pins`: core served
 //! an edge an object naming it), named in an edge's current config object, or listed by an edge
 //! as active or previous (`edge_status`, short ids, any part of a head). Each run stamps the
-//! versions in use with `last_used_at`; a version not in use goes once `last_used_at` (or, for one
-//! no edge ran, the time it stopped being current) is older than `retention.short_term`.
+//! versions in use with `last_used_at`, which starts at the version's publication; a version not in
+//! use goes once `last_used_at` is older than `retention.short_term`.
 //! Its `bundle_version_blobs` rows go with it, and a bundle blob nothing names
 //! (`crate::blobs::unreferenced`: no retained version, nor a row of another kind) is deleted
 //! (its row, then its file) once it is an hour old and no build in progress names it
@@ -212,7 +212,7 @@ impl RetentionHook for BundleRetention {
                     let mut gone: Vec<(String, String)> = {
                         let mut st = tx.prepare(
                             "SELECT bundle_id, head_id FROM bundle_versions
-                             WHERE coalesce(last_used_at, superseded_at, published_at) < ?1
+                             WHERE coalesce(last_used_at, published_at) < ?1
                                AND NOT EXISTS (SELECT 1 FROM bundle_builds b WHERE b.bundle_id = bundle_versions.bundle_id
                                                  AND b.head_id = bundle_versions.head_id)
                                AND NOT EXISTS (SELECT 1 FROM edge_pins p WHERE p.kind = 'bundle'

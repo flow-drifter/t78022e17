@@ -478,6 +478,16 @@ impl Compiler {
         }
     }
 
+    /// Drops what is kept for bundles `model` no longer has.
+    fn forget_deleted(&self, model: &crate::config::Model) {
+        if let Ok(mut m) = self.admissions.lock() {
+            m.retain(|id, _| model.bundles.contains_key(id));
+        }
+        if let Ok(mut m) = self.names.lock() {
+            m.retain(|id, _| model.bundles.contains_key(id));
+        }
+    }
+
     pub(crate) fn remember_admission(&self, bundle: &str, digest: String, a: assemble::CostedAdmission) {
         if let Ok(mut m) = self.admissions.lock() {
             m.insert(bundle.to_string(), (digest, a));
@@ -1086,6 +1096,7 @@ fn spawn_config_watch(
             // A changed safety-check setting, feed category/unassigned state, or allow/block pairing
             // re-checks affected warnings.
             if let Ok(model) = cx.config.model().await {
+                cx.compiler.forget_deleted(&model);
                 let d = warn::pairing_digest(&model);
                 let changed = cx
                     .compiler
