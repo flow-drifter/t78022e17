@@ -159,6 +159,8 @@ async fn session_hello_welcome_heartbeats_and_changed() {
     let d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
     let id = core.set_config(&config_doc(8, None, json!({})));
+    // Heartbeats can reach Core before the first config. Exercise that ordering every time.
+    let held = core.step_config_fetches();
     let r = start(&d, tuning(&d), |_| {}).await;
     let edge = Arc::clone(&r.edge);
 
@@ -183,13 +185,24 @@ async fn session_hello_welcome_heartbeats_and_changed() {
     // Welcome: connected, starts reset, the config object fetched without If-None-Match.
     assert!(wait_until(T, || edge.session.load().state == CoreState::Connected).await);
     assert!(wait_until(T, || edge.state.get().starts == 0).await);
+    assert!(wait_until(T, || core.with(|s| s.heartbeats.len() >= 2)).await);
+    core.resume_config_fetches();
+    drop(held);
     assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
     assert_eq!(core.with(|s| s.fetches[0].clone()), None);
     assert_eq!(edge.session.load().core_version.as_deref(), Some("0.1.0"));
 
-    // Heartbeats with running totals and the versions block.
-    assert!(wait_until(T, || core.with(|s| s.heartbeats.len() >= 2)).await);
-    let hb = core.with(|s| s.heartbeats.last().unwrap().clone());
+    // Check the first heartbeat reporting that the config's listener is bound.
+    let ready = || {
+        core.with(|s| {
+            s.heartbeats
+                .iter()
+                .find(|h| h.ready_version.as_deref() == Some(picket_api::VERSION))
+                .cloned()
+        })
+    };
+    assert!(wait_until(T, || ready().is_some()).await, "ready heartbeat");
+    let hb = ready().unwrap();
     assert_eq!(hb.boot, edge.boot);
     // The config is reported by its own id, not the manifest's (decision record 0131).
     let config_id = core.config_id();
@@ -200,15 +213,6 @@ async fn session_hello_welcome_heartbeats_and_changed() {
     );
     assert_eq!(hb.have.config, vec![config_id.clone()]);
     assert_eq!(hb.have.fetched.as_deref(), Some(id.as_str()));
-    // ready_version is set once the config's listener is bound (edge.md §3 step 6, §14).
-    assert!(
-        wait_until(T, || core.with(|s| {
-            s.heartbeats
-                .last()
-                .is_some_and(|h| h.ready_version.as_deref() == Some(picket_api::VERSION))
-        }))
-        .await
-    );
     assert!(hb.rss.is_some() && hb.cpu_ms.edge.is_some());
     assert!(hb.disk.data_dir.is_some() && hb.disk.ssd_dir.is_none());
     assert!(hb.cpu_ms.helper.is_none() && hb.fw.is_none(), "no helper");
@@ -218,16 +222,22 @@ async fn session_hello_welcome_heartbeats_and_changed() {
     // Running totals: never reset by a heartbeat.
     edge.metrics.count_decision(Decision::Block);
     edge.metrics.count_decision(Decision::Allow);
-    let before = core.with(|s| s.heartbeats.len());
-    assert!(wait_until(T, || core.with(|s| s.heartbeats.len() >= before + 2)).await);
-    let (a, b) = core.with(|s| {
-        let n = s.heartbeats.len();
-        (
-            s.heartbeats[n - 2].metrics.queries,
-            s.heartbeats[n - 1].metrics.queries,
-        )
-    });
-    assert_eq!((a, b), (2, 2), "the totals stay; a lost heartbeat loses nothing");
+    // A report already in flight can predate either decision. Check the very next
+    // heartbeat after the first one that includes both.
+    let next_total = || {
+        core.with(|s| {
+            s.heartbeats
+                .windows(2)
+                .find(|pair| pair[0].metrics.queries == 2)
+                .map(|pair| pair[1].metrics.queries)
+        })
+    };
+    assert!(wait_until(T, || next_total().is_some()).await, "two reports");
+    assert_eq!(
+        next_total(),
+        Some(2),
+        "the totals stay; a lost heartbeat loses nothing"
+    );
 
     // `changed` → a fetch with If-None-Match (304).
     let n = core.with(|s| s.fetches.len());
