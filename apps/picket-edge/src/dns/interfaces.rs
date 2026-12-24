@@ -16,8 +16,9 @@
 //! **Serving.** A read holds for [`MAX_MAPPING_AGE`], and while a refresh runs only until that
 //! refresh's deadline, so a blocked syscall can't keep old mappings alive. Once it is over, or a
 //! refresh fails, no client's network is known and queries are refused until a refresh succeeds.
-//! The last table is kept for what must stay excluded (`is_local`, `is_local_broadcast`). More than [`MAX_ENTRIES`] local addresses leave it uncertain whether
-//! an address is local ([`LocalMembership::Uncertain`]); temporary allows are then refused.
+//! The last table is kept for what must stay excluded (`is_local`, `is_local_broadcast`).
+//! More than [`MAX_ENTRIES`] local addresses leave it uncertain whether an address is local
+//! ([`LocalMembership::Uncertain`]); temporary allows are then refused.
 //! Everything is in one `RwLock<State>`, and the clock is always read while it is held: a reader
 //! that saw the deadline pass is never followed by that refresh's publication.
 //!
