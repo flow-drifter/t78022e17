@@ -1859,11 +1859,13 @@ async fn segments(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     let mut blobs = Vec::new();
     let (patterns_id, patterns_mem, patterns_cost) = if reuse {
         let id = ctx.state.patterns_blob.clone().unwrap_or_default();
-        // The previous head's hint when it names the same segment; else from its bytes.
+        // The previous head's hint when it names the same segment under the same budget; else from
+        // its bytes. The reader picks its shortcut index by the budget, so the same bytes can take
+        // more or less memory under another one.
         let prev = ctx
             .prev
             .as_ref()
-            .filter(|p| p.head.segment(PATTERNS) == Some(id.as_str()))
+            .filter(|p| p.head.segment(PATTERNS) == Some(id.as_str()) && p.head.pattern_budget == budget)
             .and_then(|p| p.head.segment_hints.get(PATTERNS).copied());
         let cost = match prev {
             Some(h) => Cost {
@@ -2223,8 +2225,8 @@ async fn manifest_files(cx: &BuildCx, manifests: Vec<String>) -> Result<Vec<Stri
         .await
 }
 
-/// Sizes on the edge (edge.md §17): every part's `ram`, overlays included (#153 §5.1), and the
-/// overlays' bytes.
+/// Sizes on the edge: every part's `ram`, overlays included, and the overlays' share of it, which
+/// has a budget of its own.
 fn edge_sizes(head: &Head, a: &Assembly) -> (u64, u64) {
     let mut mem = head
         .segment_hints

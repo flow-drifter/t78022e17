@@ -1455,6 +1455,44 @@ async fn pattern_budget_tracks_builds_and_old_heads() {
         .unwrap();
 }
 
+/// The reader picks its shortcut index by the pattern budget, so the same `patterns.bin` takes
+/// another amount of memory once the budget changes: the head says what it takes under its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_pattern_budget_corrects_the_memory_hint() {
+    use picket_bundle::head::PATTERNS;
+    let c = core().await;
+    manual_feed(&c, "patterns", json!({})).await;
+    // Shortcuts whose faster index fits beside the regexes in the larger budget only.
+    let letter = |b: &u8| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[usize::from(*b) % 36]);
+    let mut lines: Vec<String> = (0..88)
+        .map(|i| {
+            let hash = blake3::hash(format!("shortcut {i}").as_bytes());
+            let shortcut: String = hash.as_bytes().iter().map(letter).collect();
+            format!("||w{shortcut}*x.example^")
+        })
+        .collect();
+    lines.extend((0..3).map(|i| format!("/(?:\\w|-){{300}}x{i}/")));
+    save(&c, "patterns", &lines.join("\n")).await;
+    let feeds = json!([{"feed": "patterns"}]);
+    let def = |budget: u32| json!({"id": "pb", "name": "pb", "pattern_budget_mib": budget, "feeds": feeds});
+    let mut seen = Vec::new();
+    for budget in [1, 2, 1] {
+        put_entity(&c, "bundles", "pb", def(budget)).await;
+        let id = settle(&c, "pb").await.unwrap();
+        let (b, _, head) = load(&c, &id);
+        assert_eq!(head.pattern_budget, (budget as usize) << 20);
+        assert_eq!(b.patterns().patterns.len(), lines.len());
+        check_hints(&c, &id);
+        seen.push((
+            head.segment(PATTERNS).unwrap().to_owned(),
+            head.segment_hint(PATTERNS).ram,
+        ));
+    }
+    assert_eq!(seen[0].0, seen[1].0, "the same file");
+    assert!(seen[1].1 > seen[0].1 + seen[0].1 / 50, "{seen:?}");
+    assert_eq!(seen[2], seen[0]);
+}
+
 /// Text rules and regexes share one budget, in one order: the build, an edge, the reference matcher and
 /// a replay hold the same rules of a list that doesn't fit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
