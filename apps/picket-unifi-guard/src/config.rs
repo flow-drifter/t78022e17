@@ -1451,6 +1451,19 @@ pub fn load_config(path: &Path) -> Result<GuardConfig> {
     Ok(cfg)
 }
 
+/// Fails if the configuration at `path` is no longer `cfg`. A command that hung on the way must not
+/// put an older configuration in place of the one another command applied meanwhile: what is loaded
+/// stays, and the next run uses the new one.
+pub fn ensure_config_unchanged(path: &Path, cfg: &GuardConfig) -> Result<()> {
+    if load_config(path)? != *cfg {
+        bail!(
+            "{} changed since this command read it; run it again, or leave it to the next check",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 pub fn lookup_system_user(name: &str) -> Result<Option<(u32, u32)>> {
     let db = PasswdDb::load_system()?;
     Ok(db.lookup_user(name))
@@ -1553,6 +1566,26 @@ pub fn resolve_uids(cfg: &GuardConfig) -> Result<ResolvedUids> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_or_unreadable_config_stops_a_command_that_read_it_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("egress.json");
+        fs::write(&path, r#"{"mode": "monitor"}"#).unwrap();
+        let cfg = load_config(&path).unwrap();
+        ensure_config_unchanged(&path, &cfg).unwrap();
+
+        fs::write(&path, r#"{"mode": "enforce"}"#).unwrap();
+        let err = ensure_config_unchanged(&path, &cfg).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed since this command read it"),
+            "{err:#}"
+        );
+        fs::write(&path, "{").unwrap();
+        ensure_config_unchanged(&path, &cfg).unwrap_err();
+        fs::remove_file(&path).unwrap();
+        ensure_config_unchanged(&path, &cfg).unwrap_err();
+    }
 
     #[test]
     fn example_config_parses_cleanly() {

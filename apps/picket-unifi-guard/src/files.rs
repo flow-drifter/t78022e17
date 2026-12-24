@@ -22,6 +22,7 @@ use crate::command::system_command;
 use crate::config::{
     ConsoleBadgeConfig, ConsoleCspConfig, DEFAULT_CONSOLE_BADGE_JS_PATH, DEFAULT_PUBLIC_STATUS_FILE,
     DEFAULT_SYSTEMD_DIR, DEFAULT_UNIFI_UIDB_SEED_PATH, GuardConfig, UidbLoopbackConfig,
+    ensure_config_unchanged,
 };
 use crate::csp::{
     CspPaths, MANAGED_HEADER, MIN_NGINX_VERSION, NginxControl, SystemNginx, atomic_write_0644,
@@ -32,6 +33,7 @@ use crate::install::{ApConversion, unfinished_ap_conversion};
 use crate::iptables::{GuardChainScan, scan_guard_chains};
 use crate::state::{
     StateFileLock, acquire_state_file_lock, load_ledger, load_ledger_unlocked, save_ledger_unlocked,
+    state_path_for,
 };
 
 pub const UI_NGINX_FILENAME: &str = "shared-runnable-picket-ui.conf";
@@ -255,6 +257,8 @@ pub struct ManagedFilePaths<'a> {
     pub bluetooth: BluetoothPaths<'a>,
     pub systemd_dir: Option<&'a Path>,
     pub state_path: &'a Path,
+    /// Where the configuration being applied was read, to stop if it changed since.
+    pub config_path: Option<&'a Path>,
 }
 
 impl<'a> ManagedFilePaths<'a> {
@@ -270,6 +274,7 @@ impl<'a> ManagedFilePaths<'a> {
             bluetooth: BluetoothPaths::default(),
             systemd_dir: Some(Path::new(DEFAULT_SYSTEMD_DIR)),
             state_path,
+            config_path: None,
         }
     }
 }
@@ -2033,6 +2038,14 @@ fn apply_managed_files_inner(
         }
     }
 
+    let config_unchanged = || {
+        paths
+            .config_path
+            .map_or(Ok(()), |path| ensure_config_unchanged(path, cfg))
+    };
+    // A check reaches this only after its repairs of the chains and the backstop.
+    config_unchanged()?;
+
     let mut summary = ApplyFilesSummary::default();
     let mut errors: Vec<String> = Vec::new();
     let uidb_active = resolve_uidb_active(cfg, paths, opts, &mut summary, &mut errors);
@@ -2069,13 +2082,16 @@ fn apply_managed_files_inner(
             &mut errors,
         );
 
-        if let Err(err) = reconcile_bluetooth_block(
-            cfg.bluetooth_block.enabled,
-            paths,
-            controls,
-            opts.reload,
-            &mut summary,
-        ) {
+        // Again, as the steps before may have hung: an older configuration could lift the block.
+        if let Err(err) = config_unchanged().and_then(|()| {
+            reconcile_bluetooth_block(
+                cfg.bluetooth_block.enabled,
+                paths,
+                controls,
+                opts.reload,
+                &mut summary,
+            )
+        }) {
             errors.push(format!("{err:#}"));
         }
     }
@@ -2110,12 +2126,15 @@ pub fn with_system_controls<T>(f: impl FnOnce(&ManagedFileControls<'_>) -> T) ->
 
 pub fn apply_managed_files(
     cfg: &GuardConfig,
-    state_path: &Path,
+    config_path: &Path,
     opts: ApplyFilesOptions,
 ) -> Result<ApplyFilesSummary> {
-    with_system_controls(|controls| {
-        apply_managed_files_with(cfg, ManagedFilePaths::for_state(state_path), controls, opts)
-    })
+    let state_path = state_path_for(config_path);
+    let paths = ManagedFilePaths {
+        config_path: Some(config_path),
+        ..ManagedFilePaths::for_state(&state_path)
+    };
+    with_system_controls(|controls| apply_managed_files_with(cfg, paths, controls, opts))
 }
 
 pub fn remove_managed_files_with(
@@ -3464,6 +3483,7 @@ mod tests {
                 },
                 systemd_dir: None,
                 state_path: &self.state_path,
+                config_path: None,
             }
         }
 
@@ -4940,6 +4960,63 @@ mod tests {
         assert_eq!(removed.len(), 1);
         assert!(tracked_unit.try_exists().unwrap(), "tracked unit must remain");
         assert!(!orphan_unit.try_exists().unwrap(), "orphan unit must be removed");
+    }
+
+    #[test]
+    fn an_older_config_does_not_lift_the_bluetooth_block() {
+        let env = TestEnv::new();
+        env.enable_bluetooth_host_dirs();
+        let config_path = env.http_dir.join("egress.json");
+        let read = |block: bool| {
+            let json = format!(
+                r#"{{"bluetooth_block": {{"enabled": {block}}}, "uidb_loopback": {{"enabled": false}}}}"#
+            );
+            fs::write(&config_path, json).unwrap();
+            crate::config::load_config(&config_path).unwrap()
+        };
+        let nginx = FakeNginx::healthy(true);
+        let systemd = FakeSystemd::healthy(257);
+        let syslog_ng = FakeSyslogNg::healthy(true);
+        let bluetooth = FakeBluetooth::new();
+        let controls = ManagedFileControls {
+            nginx: &nginx,
+            systemd: &systemd,
+            syslog_ng: &syslog_ng,
+            bluetooth: &bluetooth,
+            guard_chains: &GuardChainScan::default,
+        };
+        let paths = ManagedFilePaths {
+            config_path: Some(&config_path),
+            ..env.paths()
+        };
+        let opts = ApplyFilesOptions {
+            dry_run: false,
+            reload: true,
+            http_only: false,
+        };
+        let rules = udev_bluetooth_path(&env.udev_rules_dir);
+
+        // Another command applies the new configuration while this one hangs with the old one.
+        let old = read(false);
+        let new = read(true);
+        apply_managed_files_with(&new, paths, &controls, opts).unwrap();
+        assert!(rules.try_exists().unwrap());
+
+        let err = apply_managed_files_with(&old, paths, &controls, opts).unwrap_err();
+        assert!(format!("{err:#}").contains("changed since"), "{err:#}");
+        let mut state = ManagedFileCheckState::default();
+        check_and_repair_managed_files_with(&old, true, paths, &controls, &mut state);
+        assert!(!state.repaired);
+        assert!(
+            state.rule_failures.iter().any(|f| f.contains("changed since")),
+            "{:?}",
+            state.rule_failures
+        );
+        assert!(rules.try_exists().unwrap());
+
+        let old = read(false);
+        apply_managed_files_with(&old, paths, &controls, opts).unwrap();
+        assert!(!rules.try_exists().unwrap());
     }
 
     #[test]

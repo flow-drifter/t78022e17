@@ -10,7 +10,7 @@ use ipnet::{IpNet, Ipv4Net};
 use picket_unifi::ledger::{ResourceKind, StateLedger};
 
 use crate::command::system_command;
-use crate::config::{GuardConfig, Mode, Proto, ResolvedUids, iface_pattern_matches};
+use crate::config::{GuardConfig, Mode, Proto, ResolvedUids, ensure_config_unchanged, iface_pattern_matches};
 use crate::fail_fast::{self, FailFast};
 use crate::state::{
     ControllerLock, acquire_controller_lock, forget_snat_targets, load_ledger, try_acquire_controller_lock,
@@ -1281,12 +1281,14 @@ pub fn backstop_snat_gaps(
     gaps
 }
 
+/// `config_unchanged` is asked directly before each load, since every step before may have hung.
 fn apply_table_atomic(
     family: Family,
     table: &str,
     parent_chain: &str,
     target: &str,
     base_rules: &str,
+    config_unchanged: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     let ipt = family.iptables_bin();
     let restore = family.restore_bin();
@@ -1296,6 +1298,7 @@ fn apply_table_atomic(
         let out = run_checked(ipt, &["-w", "10", "-t", table, "-S", parent_chain], None)?;
         let existing_rules = parse_chain_rules(&out, parent_chain);
         let payload = build_atomic_restore(base_rules, parent_chain, target, &existing_rules)?;
+        config_unchanged()?;
         match run_checked(restore, &["--noflush", "-w", "10"], Some(&payload)) {
             Ok(_) => return Ok(()),
             Err(err) => last_err = Some(err),
@@ -1429,7 +1432,13 @@ fn sync_fail_fast(cfg: &GuardConfig, uids: &ResolvedUids, errors: &mut Vec<Strin
     }
 }
 
-pub fn apply_rules(cfg: &GuardConfig, uids: &ResolvedUids, state_path: &Path, dry_run: bool) -> Result<()> {
+pub fn apply_rules(
+    cfg: &GuardConfig,
+    uids: &ResolvedUids,
+    config_path: &Path,
+    state_path: &Path,
+    dry_run: bool,
+) -> Result<()> {
     let raw_v4 = render_raw_rules(cfg, uids, Family::V4);
     let raw_v6 = render_raw_rules(cfg, uids, Family::V6);
     let nat_rules = render_nat_exemption(cfg, uids);
@@ -1444,23 +1453,35 @@ pub fn apply_rules(cfg: &GuardConfig, uids: &ResolvedUids, state_path: &Path, dr
     }
 
     modprobe_best_effort();
+    let config_unchanged = || ensure_config_unchanged(config_path, cfg);
 
     // Attempt IPv4 *raw, IPv6 *raw, and IPv4 *nat independently so one failure does not leave
     // the other family completely unguarded.
     let mut errors = Vec::new();
     for (family, rules) in [(Family::V4, &raw_v4), (Family::V6, &raw_v6)] {
-        if let Err(err) = apply_table_atomic(family, "raw", "OUTPUT", RAW_CHAINS[0], rules) {
+        if let Err(err) = apply_table_atomic(family, "raw", "OUTPUT", RAW_CHAINS[0], rules, &config_unchanged)
+        {
             errors.push(format!("{} *raw: {err:#}", family.label()));
         }
     }
     // Only now, so that nothing holds up the chains.
     sync_fail_fast(cfg, uids, &mut errors);
 
-    let mut nat_kept_for_snat = false;
-    if cfg.backstop.enabled {
-        if let Err(err) = apply_table_atomic(Family::V4, "nat", "POSTROUTING", NAT_CHAIN, &nat_rules) {
+    let load_nat = |errors: &mut Vec<String>| {
+        if let Err(err) = apply_table_atomic(
+            Family::V4,
+            "nat",
+            "POSTROUTING",
+            NAT_CHAIN,
+            &nat_rules,
+            &config_unchanged,
+        ) {
             errors.push(format!("IPv4 *nat: {err:#}"));
         }
+    };
+    let mut nat_kept_for_snat = false;
+    if cfg.backstop.enabled {
+        load_nat(&mut errors);
     } else {
         // Decide and remove under the controller lock, so no provisioning run can add UniFi SNAT
         // rules between the two. Without the lock, keep the exemption: don't wait for a command
@@ -1486,13 +1507,13 @@ pub fn apply_rules(cfg: &GuardConfig, uids: &ResolvedUids, state_path: &Path, dr
                      blackholed; run 'provision-unifi' or 'unprovision-unifi' first, then re-run 'apply'.",
                     format_ip_set(&active)
                 );
-                if let Err(err) = apply_table_atomic(Family::V4, "nat", "POSTROUTING", NAT_CHAIN, &nat_rules)
-                {
-                    errors.push(format!("IPv4 *nat: {err:#}"));
-                }
+                load_nat(&mut errors);
             }
             DisabledBackstopNat::Remove(targets) => {
-                let removal_errors = remove_hooks_and_chains(Family::V4, "nat", "POSTROUTING", &[NAT_CHAIN]);
+                let removal_errors = match config_unchanged() {
+                    Ok(()) => remove_hooks_and_chains(Family::V4, "nat", "POSTROUTING", &[NAT_CHAIN]),
+                    Err(err) => vec![format!("IPv4 *nat: {err:#}")],
+                };
                 // Kernel *nat no longer SNATs to these targets, so their recorded evidence can go
                 // (kept while the ledger still tracks a UniFi SNAT rule).
                 if removal_errors.is_empty()
@@ -1509,10 +1530,7 @@ pub fn apply_rules(cfg: &GuardConfig, uids: &ResolvedUids, state_path: &Path, dr
                     "WARNING: backstop.enabled is false, but another command holds the UniFi controller \
                      lock. Keeping {NAT_CHAIN} active; re-run 'apply' once it has finished."
                 );
-                if let Err(err) = apply_table_atomic(Family::V4, "nat", "POSTROUTING", NAT_CHAIN, &nat_rules)
-                {
-                    errors.push(format!("IPv4 *nat: {err:#}"));
-                }
+                load_nat(&mut errors);
             }
             DisabledBackstopNat::KeepUnverified(err) => {
                 // Fail closed: install or refresh PICKET-EGRESS-NAT if we cannot verify whether
@@ -1520,10 +1538,7 @@ pub fn apply_rules(cfg: &GuardConfig, uids: &ResolvedUids, state_path: &Path, dr
                 errors.push(format!(
                     "IPv4 *nat: could not inspect existing SNAT rules, so keeping {NAT_CHAIN} active: {err}"
                 ));
-                if let Err(err) = apply_table_atomic(Family::V4, "nat", "POSTROUTING", NAT_CHAIN, &nat_rules)
-                {
-                    errors.push(format!("IPv4 *nat: {err:#}"));
-                }
+                load_nat(&mut errors);
             }
         }
     }

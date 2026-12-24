@@ -1274,6 +1274,7 @@ fn check_and_repair_chains(
     cfg: &GuardConfig,
     uids: &ResolvedUids,
     repair: bool,
+    config_path: &Path,
     state_path: &Path,
 ) -> Result<ChainCheckResult> {
     let initial = verify_applied_rules_with_nat(cfg, uids, state_path);
@@ -1295,7 +1296,7 @@ fn check_and_repair_chains(
         eprintln!("  drift: {issue}");
     }
     let repaired_issues = rule_failures.clone();
-    if let Err(err) = apply_rules(cfg, uids, state_path, false) {
+    if let Err(err) = apply_rules(cfg, uids, config_path, state_path, false) {
         let msg = format!("repair apply failed: {err:#}");
         rule_failures.push(msg.clone());
         persist_status_best_effort(cfg, false, &[], &rule_failures, &[]);
@@ -1698,6 +1699,7 @@ pub(crate) fn check_and_repair_managed_files_with(
 fn check_and_repair_managed_files(
     cfg: &GuardConfig,
     repair: bool,
+    config_path: &Path,
     state_path: &Path,
     state: &mut ManagedFileCheckState,
 ) {
@@ -1705,7 +1707,10 @@ fn check_and_repair_managed_files(
         check_and_repair_managed_files_with(
             cfg,
             repair,
-            ManagedFilePaths::for_state(state_path),
+            ManagedFilePaths {
+                config_path: Some(config_path),
+                ..ManagedFilePaths::for_state(state_path)
+            },
             controls,
             state,
         );
@@ -1962,14 +1967,14 @@ fn run_probe_suite(
     (targets, outcomes)
 }
 
-pub fn run_check_ap(cfg: &GuardConfig, repair: bool, state_path: &Path) -> Result<bool> {
+pub fn run_check_ap(cfg: &GuardConfig, repair: bool, config_path: &Path, state_path: &Path) -> Result<bool> {
     let mut file_state = ManagedFileCheckState {
         rule_failures: Vec::new(),
         warnings: Vec::new(),
         repaired: false,
         repaired_issues: Vec::new(),
     };
-    check_and_repair_managed_files(cfg, repair, state_path, &mut file_state);
+    check_and_repair_managed_files(cfg, repair, config_path, state_path, &mut file_state);
     let ManagedFileCheckState {
         rule_failures: failures,
         warnings,
@@ -2016,7 +2021,7 @@ pub fn run_check(
     firewall: Option<fs::File>,
 ) -> Result<bool> {
     let (probe_uid, probe_gid) = resolve_probe_user(cfg, uids)?;
-    let mut chains = check_and_repair_chains(cfg, uids, repair, state_path)?;
+    let mut chains = check_and_repair_chains(cfg, uids, repair, config_path, state_path)?;
     let raw_drops = |family: Family| {
         let label = format!("{} *raw", family.label());
         !chains.rule_failures.iter().any(|f| f.starts_with(&label))
@@ -2039,7 +2044,7 @@ pub fn run_check(
         repaired,
         repaired_issues,
     };
-    check_and_repair_managed_files(cfg, repair, state_path, &mut file_state);
+    check_and_repair_managed_files(cfg, repair, config_path, state_path, &mut file_state);
     let ManagedFileCheckState {
         rule_failures,
         mut warnings,
@@ -2503,6 +2508,7 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
             },
             systemd_dir: None,
             state_path: &state_path,
+            config_path: None,
         };
         let cfg = crate::config::parse_config_str(&format!(
             r#"{{"uidb_loopback":{{"source_path":"{}"}}}}"#,
@@ -3512,6 +3518,7 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
             },
             systemd_dir: Some(&etc_systemd_dir),
             state_path: &state_path,
+            config_path: None,
         };
 
         let nginx = MockNginx;
