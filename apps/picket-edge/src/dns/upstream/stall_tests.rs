@@ -44,6 +44,7 @@ async fn dot_server(delay: fn(usize) -> Option<Duration>) -> Server {
                         return;
                     }
                     let Some(wait) = wait else { continue };
+                    // flaky-ok: the server's response time, which these tests are about
                     tokio::time::sleep(wait).await;
                     let a = answer(&q);
                     let mut framed = u16::try_from(a.len()).unwrap().to_be_bytes().to_vec();
@@ -104,12 +105,12 @@ fn attempt(upstream: &str, role: &str, outcome: &str) -> (String, String, String
 }
 
 /// (a) A `fastest` group of a cold upstream that never answers and a measured one that answers
-/// in 40 ms. Because an unsampled upstream starts at the neutral default hedge delay (`125 ms`)
-/// rather than `1 ms`, once `answering` has a 40 ms RTT it stays the primary for subsequent
-/// queries with no hedge delay.
+/// in 10 ms, well before the shortest hedge delay (50 ms). Because an unsampled upstream starts at
+/// the neutral default hedge delay (`125 ms`) rather than `1 ms`, once `answering` has an RTT it
+/// stays the primary for subsequent queries with no hedge delay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_measured_fast_upstream_stays_primary_over_a_cold_silent_one() {
-    let answering = dot_server(|_| Some(Duration::from_millis(40))).await;
+    let answering = dot_server(|_| Some(Duration::from_millis(10))).await;
     let silent = dot_server(|_| None).await;
     let pool = pool();
     let cfg = edge_config(
@@ -183,6 +184,7 @@ async fn a_silent_failover_primary_opens_its_breaker_even_when_hedges_answer() {
                 Instant::now() < deadline,
                 "detached attempt {i} did not record timeout"
             );
+            // flaky-ok: polls for the recorded failure, with a deadline
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -231,6 +233,7 @@ async fn a_slow_primary_does_not_open_its_breaker_when_hedged_out() {
     let deadline = Instant::now() + Duration::from_secs(2);
     while slow_member.rtt.ewma_us.load(SeqCst) == 0 {
         assert!(Instant::now() < deadline, "detached slow attempt never completed");
+        // flaky-ok: polls for the recorded RTT, with a deadline
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
     assert!(slow_member.healthy(), "slow primary must stay healthy");

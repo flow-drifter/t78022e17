@@ -66,6 +66,19 @@ class Patterns(unittest.TestCase):
         self.assertEqual(lines("rust-sleep", "sleep(d); // flaky-ok: paces\nsleep(d);"), [2])
 
 
+class Files(unittest.TestCase):
+    def test_every_rust_test_module_is_searched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = "apps/picket-edge/src/dns"
+            tests = ["tests.rs", "route_tests.rs", "tests/cache.rs"]
+            for name in (*tests, "pipeline.rs"):
+                path = root / src / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("sleep(d);\n")
+            self.assertEqual(set(check.scan(root)["rust-sleep"]), {f"{src}/{name}" for name in tests})
+
+
 class Baseline(unittest.TestCase):
     def test_a_count_may_fall_but_not_rise(self):
         with tempfile.TemporaryDirectory() as tmp:
