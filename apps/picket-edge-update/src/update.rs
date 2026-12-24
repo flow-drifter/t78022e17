@@ -793,7 +793,8 @@ impl Run<'_> {
             }
             crate::bail!("still restoring from {}: {e}", snapshot::NAME);
         }
-        if recorded.is_some() {
+        if let Some(r) = recorded {
+            self.settle_interruptions(r);
             return self.finish_recorded(snap);
         }
         if self.interrupted_too_often(&m.version) {
