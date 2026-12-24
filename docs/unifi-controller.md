@@ -253,10 +253,10 @@ Neither response changes membership or confirms policy activation.
 ## Preview and replay
 
 Use **Networks** to preview a change against the controller’s reported
-memberships. When using the API, send the preview's `read_id` as a query
-parameter when creating, updating or removing a binding. If the inventory
+memberships. When using the API, send the `token` of the edge's preview as a
+query parameter when creating, updating or removing a binding. If the inventory
 changes, preview again before saving. A removal with no current snapshot of
-the edge's controller uses `read_id=` to confirm that absence.
+the edge's controller needs the preview's `token` too.
 
 A query preview with a source address alone cannot prove
 which interface or device sent a request. It then reports

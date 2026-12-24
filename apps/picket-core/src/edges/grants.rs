@@ -363,12 +363,13 @@ pub async fn create(state: &AppState, edge: &str, body: GrantBody) -> CoreResult
             }
             let now = clock.now();
             let now_s = crate::util::ts(&now);
-            let expires = crate::util::ts(
-                &(now + jiff::SignedDuration::from_secs(crate::util::sat_i64(duration_s))),
-            );
             let raw = crate::unifi::store::load_inputs_from(&tx)?;
             let inputs = crate::unifi::inputs_from_raw(raw, now);
             authorize_grant_create(&model, &inputs, &edge_s, &rec, duration_s)?;
+            // Only after the check above: a duration without a limit overflows the timestamp.
+            let expires = crate::util::ts(
+                &(now + jiff::SignedDuration::from_secs(crate::util::sat_i64(duration_s))),
+            );
             // One live grant per record: waiting, or made and not yet expired under its effective
             // expiry (matching `row()`).
             let live: Option<String> = tx
