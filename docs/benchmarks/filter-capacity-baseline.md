@@ -232,7 +232,7 @@ Left for the final validation, on development machines or hosted runners:
 - Warnings, lookup scopes and historical attribution in Core.
 - Cold storage opt-in and opt-out, and drive failure.
 
-Only a Cloud Gateway Fiber can prove these. They are unverified:
+Only a Cloud Gateway Fiber can prove these. They were measured later ([results](cloud-gateway-fiber.md)):
 
 - Peak service memory and available gateway memory with normal UniFi services running.
 - Memory pressure and DNS p99 on the device during first load and updates.

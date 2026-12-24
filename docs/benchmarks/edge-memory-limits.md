@@ -133,5 +133,5 @@ pattern budget took it to 788 MiB. No run here tested Core under either limit.
 - Not tested: real DNS traffic, large DNS caches, lookup providers and
   verdict sets. The two-bundle and single-bundle shard replacements were repeated 3 to 11 times on
   `cd45e38e`. Other cases ran once or twice.
-- Still unverified, because only a gateway can show them: memory pressure and DNS latency on the device,
-  with UniFi services running.
+- Memory pressure and DNS latency on a gateway with UniFi services running. They were measured later
+  ([results](cloud-gateway-fiber.md)).
