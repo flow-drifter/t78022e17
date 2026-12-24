@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use super::super::store::{parse_part, part_text};
 use super::CommitPlan;
-use super::{BuildKeys, KeySet, KeyState, Op, Scanned, Seed, ShardOps};
+use super::{BuildKeys, ChangedPage, KeySet, KeyState, Op, Scanned, Seed, ShardOps};
 
 /// The oracle's head tables; the work tables are the work file's ([`super::scratch`]).
 pub(crate) const TABLES: &str = r#"
@@ -391,8 +391,8 @@ impl BuildKeys for SqlKeys<'_> {
         Ok(n)
     }
 
-    fn seed(&self, what: Seed) -> Result<usize> {
-        Ok(match what {
+    fn seed(&self, what: Seed) -> Result<()> {
+        match what {
             Seed::All => self.c.execute(
                 "INSERT OR IGNORE INTO bundle_build_keys(bundle_id, key) SELECT bundle_id, key FROM bundle_keys WHERE bundle_id = ?1",
                 [self.bundle],
@@ -409,19 +409,21 @@ impl BuildKeys for SqlKeys<'_> {
                  WHERE h.bundle_id = ?1 AND k.part = 'cold' AND h.stored_seq > ?2",
                 params![self.bundle, since],
             )?,
-        })
+        };
+        Ok(())
     }
 
-    fn changed_after(&self, after: &str, limit: usize) -> Result<Vec<String>> {
+    fn changed_after(&self, after: &str, limit: usize) -> Result<ChangedPage> {
         let mut st = self.c.prepare_cached(
             "SELECT key FROM bundle_build_keys WHERE bundle_id = ?1 AND key > ?2 ORDER BY key LIMIT ?3",
         )?;
-        let keys = st
+        let keys: Vec<String> = st
             .query_map(params![self.bundle, after, crate::util::sat_i64(limit)], |r| {
                 r.get(0)
             })?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(keys)
+        let next = keys.last().filter(|_| keys.len() == limit).cloned();
+        Ok(ChangedPage { keys, next })
     }
 
     fn is_changed(&self, key: &str) -> Result<bool> {

@@ -1484,7 +1484,7 @@ fn tiered_compaction_scan_counts_and_safety_guards() {
         let mut stepped = Vec::new();
         loop {
             let batch = kv.changed_after(&cursor, 1).unwrap();
-            let Some(k) = batch.into_iter().next() else {
+            let Some(k) = batch.keys.into_iter().next() else {
                 break;
             };
             cursor = k.clone();
@@ -1493,7 +1493,7 @@ fn tiered_compaction_scan_counts_and_safety_guards() {
         assert_eq!(stepped, all_keys);
         // Empty-string edge case: changed_after("", 1) must skip "" if ever stored.
         kv.add_changed(&[String::new()]).unwrap();
-        assert_eq!(kv.changed_after("", 1).unwrap(), vec![all_keys[0].clone()]);
+        assert_eq!(kv.changed_after("", 1).unwrap().keys, vec![all_keys[0].clone()]);
 
         let (changed_compacted, _, _, _) = keys.scratch.work_of(B).test_counters();
         assert!(changed_compacted > 0, "expected tiered compaction to run");
@@ -1941,7 +1941,7 @@ fn a_build_that_changes_most_keys_writes_one_work_file_and_one_base() {
     let stage = |core: &rusqlite::Connection| {
         let kv = keys.build(core, B, false);
         kv.seed(Seed::All).unwrap();
-        assert_eq!(kv.changed_after("", 1000).unwrap(), names[..200]);
+        assert_eq!(kv.changed_after("", 1000).unwrap().keys, names[..200]);
         assert!(
             work_files("keyset-scratch-keys").is_empty(),
             "the head's keys stay there"
@@ -2147,8 +2147,8 @@ fn changed_keys_repeated_across_overlapping_runs_match_the_tables() {
                     }
                     let got = kv.changed_after(&after, page).unwrap();
                     assert_eq!(got, oracle.changed_after(&after, page).unwrap());
-                    let Some(last) = got.last() else { break };
-                    after.clone_from(last);
+                    let Some(next) = got.next else { break };
+                    after = next;
                 }
             };
             for l in 0..lists {
@@ -2160,7 +2160,7 @@ fn changed_keys_repeated_across_overlapping_runs_match_the_tables() {
             }
             assert_eq!(
                 keys.work_rows(B, "bundle_build_keys").unwrap(),
-                oracle.changed_after("", 10_000).unwrap().len() as i64
+                oracle.changed_after("", 10_000).unwrap().keys.len() as i64
             );
 
             let probe = |k: &String| {
@@ -2182,7 +2182,7 @@ fn changed_keys_repeated_across_overlapping_runs_match_the_tables() {
             // New keys and spilled ones, enough to spill while the pages are read.
             let more: Vec<String> = all.iter().chain(&absent).cloned().collect();
             read(7, &more);
-            assert_eq!(kv.changed_after("", 10_000).unwrap(), sorted(more));
+            assert_eq!(kv.changed_after("", 10_000).unwrap().keys, sorted(more));
 
             // The head's keys join, and a key is added between two pages.
             oracle.add_changed(&head).unwrap();
@@ -2197,4 +2197,97 @@ fn changed_keys_repeated_across_overlapping_runs_match_the_tables() {
             keys.end_build(B);
         }
     }
+}
+
+/// A re-rank's seed reads the head's auto keys in place: nothing is copied to a work file, the keys of
+/// other tiers are no changed keys, and a page stops within a long stretch of them, to go on in the
+/// next one. Keys added beside the seed come in order, and seeding every key takes in the others.
+#[test]
+fn a_seed_of_the_auto_keys_reads_them_in_place() {
+    use super::work::HEAD_SKIP_MAX;
+
+    let mem = MemFs::new();
+    mem.create_dir_all(Path::new("/d/staging")).unwrap();
+    let fs: FsRef = Arc::new(mem.clone());
+    let work_dir = tempfile::tempdir().unwrap();
+    let mut core = crate::store::control::tests::db();
+    let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")), work_dir.path());
+    // Room for the three keys added below, but not for a copy of the auto ones.
+    keys.set_spill_limits(small(200, 8));
+    let names: Vec<String> = (0..2 * HEAD_SKIP_MAX + 100)
+        .map(|i| format!("com.k{i:06}"))
+        .collect();
+    let autos: Vec<usize> = (3..13).chain([2 * HEAD_SKIP_MAX + 50]).collect();
+    let ops: Vec<Op> = names
+        .iter()
+        .enumerate()
+        .map(|(i, k)| Op {
+            key: k.clone(),
+            hash128: KeyHash::of(bundle_hash_seed(B), k.as_bytes()).0.to_be_bytes(),
+            old: None,
+            new: Some((Part::Hot, 0, 1)),
+            tier: match i {
+                _ if autos.contains(&i) => Some(IT.into()),
+                _ if i % 2 == 0 => Some("hot".into()),
+                _ => None,
+            },
+            rank_at: None,
+        })
+        .collect();
+    keys.build(&core, B, true).write(&ops).unwrap();
+    let plan = CommitPlan {
+        bundle: B.into(),
+        fresh: true,
+        assembled: Some(Assembled::default()),
+    };
+    let prepared = prepare_on(&keys, &mut core, plan).unwrap();
+    publish(&mut core, Vec::new(), |tx, swaps| {
+        prepared.commit(tx)?.into_swaps(swaps);
+        Ok(Decision::Publish(()))
+    })
+    .unwrap();
+    keys.end_build(B);
+
+    let kv = keys.build(&core, B, false);
+    // One key of the head that isn't auto, one that is, and one the head lacks.
+    let added = [&names[20], &names[4], &format!("{}.new", names[30])].map(Clone::clone);
+    kv.add_changed(&added).unwrap();
+    kv.seed(Seed::Auto).unwrap();
+    let auto_names = autos.iter().map(|i| names[*i].clone());
+    let want = sorted(auto_names.chain([added[0].clone(), added[2].clone()]).collect());
+    for limit in [1, 2, 1000] {
+        let (mut got, mut after, mut empty) = (Vec::new(), Some(String::new()), 0);
+        while let Some(at) = after {
+            let page = kv.changed_after(&at, limit).unwrap();
+            assert!(page.keys.len() <= limit);
+            if let Some(next) = &page.next {
+                let walked = names.iter().filter(|k| **k > at && *k <= next).count();
+                assert!(walked <= HEAD_SKIP_MAX + limit, "{walked} keys in one page");
+            }
+            empty += usize::from(page.keys.is_empty());
+            got.extend(page.keys);
+            after = page.next;
+        }
+        assert_eq!(got, want, "pages of {limit}");
+        assert!(empty > 0, "a page without a changed key isn't the last one");
+    }
+    for k in [&names[3], &names[4], &names[20], &added[2]] {
+        assert!(kv.is_changed(k).unwrap(), "{k}");
+    }
+    for k in [&names[0], &names[13], &format!("{}.new", names[3])] {
+        assert!(!kv.is_changed(k).unwrap(), "{k}");
+    }
+    assert_eq!(keys.work_rows(B, "bundle_build_keys").unwrap(), want.len() as i64);
+
+    for seed in [Seed::All, Seed::Auto] {
+        kv.seed(seed).unwrap();
+        assert!(kv.is_changed(&names[0]).unwrap());
+        assert_eq!(
+            keys.work_rows(B, "bundle_build_keys").unwrap(),
+            names.len() as i64 + 1
+        );
+    }
+    assert!(mem.files().iter().all(|p| !p.starts_with("/d/staging")));
+    drop(kv);
+    keys.end_build(B);
 }

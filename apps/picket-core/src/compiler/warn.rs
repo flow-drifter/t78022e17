@@ -65,7 +65,7 @@ use serde_json::json;
 
 use super::BuildCx;
 use super::compile::LeftOutRules;
-use super::keyset::BuildKeys;
+use super::keyset::{BuildKeys, ChangedPage};
 use super::source::{LocalByFeed, Row, View, badfilter_effects};
 use super::spec::{self, Member, Runs, Spec};
 use super::warn_names::{Count, Names};
@@ -1018,7 +1018,7 @@ async fn check_keys_step(
         .db
         .read(move |c| {
             let view = View::new(&entries, &spec, &runs);
-            let keys = keyset
+            let ChangedPage { keys, next } = keyset
                 .build(c, &bundle, fresh)
                 .changed_after(&cursor, KEYS_PER_STEP)?;
             let mut ops = Vec::new();
@@ -1032,10 +1032,7 @@ async fn check_keys_step(
                     check_key_ordered(c, ord, &view, &compiled, &matchers, &warn, &open, k, &mut ops)?;
                 }
             }
-            let last = (keys.len() >= KEYS_PER_STEP)
-                .then(|| keys.last().cloned())
-                .flatten();
-            Ok::<_, anyhow::Error>((ops, last, ordered))
+            Ok::<_, anyhow::Error>((ops, next, ordered))
         })
         .await?;
     apply_ops(cx, ops).await?;
