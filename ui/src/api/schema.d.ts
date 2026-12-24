@@ -1232,7 +1232,8 @@ export type BundleDef = {
     description?: string;
     feeds?: Array<BundleFeed>;
     /**
-     * Block bundles only: the hot part's cap for `auto` feeds; null = no cap.
+     * Block bundles only: the hot part's cap for `auto` feeds; null = no cap. When their names
+     * don't all fit, they fill 95 % of it, which leaves room for new ones.
      */
     hot_max_mib?: number | null;
     id?: string;

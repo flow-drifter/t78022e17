@@ -49,7 +49,7 @@ use picket_rules::{Flags, RuleType};
 use super::BuildCx;
 use super::compile::{self, Action, BundleWide, CompileCounts};
 use super::guard::Findings;
-use super::keyset::{BuildKeys, KeySet, KeyState, Keys, Op, Seed};
+use super::keyset::{BuildKeys, KeySet, Keys, Op, Seed};
 use super::rich_cut;
 use super::source::{self, View};
 use super::spec::{self, Runs, Spec};
@@ -2077,7 +2077,7 @@ fn key_pass(
         };
         let hash = KeyHash::of(p.seed, key.as_bytes());
         let new = placer
-            .place(&key, old.as_ref(), hash, ordered, ancestor_cache, &mut out)?
+            .place(&key, hash, ordered, ancestor_cache, &mut out)?
             .map(|k| {
                 let value = if k.kv.rich.is_empty() {
                     picket_bundle::Value::flags_only(k.kv.flags)
@@ -2161,7 +2161,6 @@ impl<'a, B: BuildKeys> Placer<'a, B> {
     fn place(
         &self,
         key: &str,
-        old: Option<&KeyState>,
         hash: KeyHash,
         ordered: &mut OrderedEntries,
         ancestor_cache: &mut HashMap<String, Option<(Part, Flags)>>,
@@ -2180,7 +2179,6 @@ impl<'a, B: BuildKeys> Placer<'a, B> {
                 &rows,
                 &self.tiers,
                 p.wide.local.as_deref(),
-                old,
                 hash,
             )?;
             // Ancestors' kept state (bundles.md §2 subsumption pruning).
@@ -2241,7 +2239,7 @@ fn above_pass(
         let old = head.get(&key)?;
         let hash = KeyHash::of(p.seed, key.as_bytes());
         let new = placer
-            .place(&key, old.as_ref(), hash, ordered, &mut HashMap::new(), &mut out)?
+            .place(&key, hash, ordered, &mut HashMap::new(), &mut out)?
             .map(|k| (k.part, k.kv.flags));
         let was = old.map(|o| (o.part, picket_bundle::Value::from_stored(o.value).flags()));
         if covers(was) != covers(new) {

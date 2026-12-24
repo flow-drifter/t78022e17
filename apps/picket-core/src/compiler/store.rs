@@ -46,9 +46,8 @@ pub struct BuildState {
     pub patterns_digest: Option<String>,
     pub patterns_blob: Option<String>,
     pub patterns_edge_memory: u64,
-    /// Intelligent-tiering cutoffs (bundles.md §2 Tiering): a key enters the hot part when its
-    /// rank is at or above `enter`, and stays while at or above `stay`. `None`: not ranked yet
-    /// (every auto key hot).
+    /// Intelligent-tiering cutoffs: an auto key is hot when its rank is at or above `last_hot`. `None`: not
+    /// ranked yet (every auto key hot).
     pub tier: Option<TierCutoffs>,
     /// When the build that set the cutoffs ran (hit promotions after it join the next build).
     pub last_build_at: Option<String>,
@@ -91,9 +90,8 @@ pub struct TierCutoffs {
     /// The feeds' tiers the ranked keys had. Empty when the keys have got others since, or when
     /// they aren't known to be those of the definition ranked for.
     pub tiers: BTreeMap<String, Tier>,
-    /// `None`: nothing fits (every auto key cold).
-    pub enter: Option<Rank>,
-    pub stay: Option<Rank>,
+    /// The lowest rank that is hot. `None`: nothing fits (every auto key cold).
+    pub last_hot: Option<Rank>,
     /// The hot-tier keys alone exceed `hot_max_mib` (`bundle_over_budget`).
     #[serde(default)]
     pub hot_tier_over: bool,

@@ -336,12 +336,13 @@ impl KeySet for SqlKeys<'_> {
         Ok(out)
     }
 
-    fn fixed_hot(&self) -> Result<i64> {
+    fn fixed_hot_and_auto(&self) -> Result<(i64, i64)> {
         Ok(self.c.query_row(
-            "SELECT count(*) FROM bundle_keys WHERE bundle_id = ?1 AND part = 'hot'
-               AND coalesce(tier, 'hot') <> 'auto'",
+            "SELECT count(*) FILTER (WHERE part = 'hot' AND coalesce(tier, 'hot') <> 'auto'),
+                    count(*) FILTER (WHERE tier = 'auto')
+             FROM bundle_keys WHERE bundle_id = ?1",
             [self.bundle],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
     }
 

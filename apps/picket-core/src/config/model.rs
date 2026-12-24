@@ -1337,7 +1337,8 @@ pub struct BundleDef {
     pub feeds: Vec<BundleFeed>,
     /// Keys per shard; 0 = one shard.
     pub max_shard_keys: u64,
-    /// Block bundles only: the hot part's cap for `auto` feeds; null = no cap.
+    /// Block bundles only: the hot part's cap for `auto` feeds; null = no cap. When their names
+    /// don't all fit, they fill 95 % of it, which leaves room for new ones.
     #[schemars(extend("x-picket" = {"applies_when": {"purpose": ["block"]}}))]
     pub hot_max_mib: Option<u32>,
     /// Pattern matching budget including cache reserve, in MiB. Independent of gateway memory limits.

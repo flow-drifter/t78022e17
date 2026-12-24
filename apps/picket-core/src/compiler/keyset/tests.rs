@@ -460,7 +460,10 @@ impl World {
                 "scan after {after}"
             );
         }
-        assert_eq!(oracle.fixed_hot().unwrap(), kv.fixed_hot().unwrap());
+        assert_eq!(
+            oracle.fixed_hot_and_auto().unwrap(),
+            kv.fixed_hot_and_auto().unwrap()
+        );
         let its = oracle
             .scan("", 100_000)
             .unwrap()

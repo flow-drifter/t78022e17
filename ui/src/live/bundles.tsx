@@ -1239,7 +1239,8 @@ function BundleSettingsPanel({
             />
             <small>
               Governs <strong>Auto</strong> feeds. Feeds set to <strong>Hot</strong> (default) always stay in memory,
-              and <strong>Cold</strong> feeds always stay on disk.
+              and <strong>Cold</strong> feeds always stay on disk. When the names don’t all fit, Auto feeds fill 95% of
+              the cap, which leaves room for new names.
             </small>
           </label>
         )}

@@ -196,11 +196,12 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
     let cold_capable = ctx.spec.cold_capable();
     let hot_over = st.tier.as_ref().is_some_and(|t| t.hot_tier_over);
+    let all_cold = st.tier.as_ref().is_some_and(|t| t.last_hot.is_none());
     let hot_max = ctx.spec.hot_max_mib;
     let stale_cutoffs = st.tier.as_ref().is_some_and(|t| !t.hold_for(&ctx.spec));
-    // A re-rank goes by the version before the build. One in an incremental build is the last (no
-    // loop); one in a build that placed every key anew can miss what that changed.
-    let reranked = ctx.request.rerank && mode == Mode::Incremental;
+    // A re-rank goes by the version before the build. It is the last one (no loop) unless the build
+    // placed every key anew or took new feed runs: it can miss what those changed.
+    let reranked = ctx.request.rerank && mode == Mode::Incremental && ctx.runs == ctx.old_runs;
     let touched_browser = ctx.touched.browser;
     let touched_ip = ctx.touched.ip;
     let changed_keys =
@@ -510,20 +511,22 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
         );
     }
     // A build that pushed the hot part past hot_max_mib re-ranks, and so does one that placed its
-    // keys by cutoffs worked out for another limit or other feed tiers.
-    if let Some(mib) = hot_max
+    // keys by cutoffs worked out for another limit or other feed tiers. While the keys that are
+    // always hot leave no room, every auto key is cold: a re-rank waits until one can come back, so
+    // hot feeds right at the limit don't ask for one after every build.
+    let hot_bytes = |keys: u64| keys.saturating_mul(super::tier::HOT_BYTES_PER_KEY);
+    if let Some((max, fill)) = hot_max.map(super::tier::hot_budget)
         && cold_capable
         && (stale_cutoffs
             || !reranked
-                && !hot_over
-                && hot_keys.saturating_mul(super::tier::HOT_BYTES_PER_KEY)
-                    > u64::from(mib).saturating_mul(1024 * 1024))
+                && (!hot_over && hot_bytes(hot_keys) > max
+                    || all_cold && hot_bytes(hot_keys.saturating_add(1)) <= fill))
     {
         cx.compiler.request(
             cx,
             bundle,
             super::build::Request {
-                reasons: ["hot part past hot_max_mib, or a changed limit or tier".to_string()].into(),
+                reasons: ["the split no longer fits hot_max_mib or the feeds' tiers".to_string()].into(),
                 rerank: true,
                 ..super::build::Request::default()
             },
