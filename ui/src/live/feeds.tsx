@@ -1136,6 +1136,7 @@ function buildFeedDetailRows(feed: FeedDef & { id: string }, status: FeedStatus 
     : [
         ...(feed.file ? [{ label: "Provider file", value: escapeControl(feed.file) }] : []),
         { label: "Last check", value: status?.last_check ? relativeTime(status.last_check) : "—" },
+        ...(status?.last_error ? [{ label: "Last error", value: escapeControl(status.last_error) }] : []),
         { label: "Last download", value: status?.last_download ? timestamp(status.last_download) : "—" },
         { label: "Next check", value: status?.next_check ? timestamp(status.next_check) : "—" },
       ];

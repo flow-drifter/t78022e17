@@ -554,6 +554,37 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     });
   });
 
+  it("shows why a provider feed's last check failed", async () => {
+    const error = "the list is over the 256 MiB download limit; raise feeds.max_download_mib";
+    const feed: FeedDef = {
+      id: "big",
+      name: "Big",
+      provider: "gh-lists",
+      file: "big.txt",
+      format: "plain",
+      category: "privacy",
+      enabled: true,
+    };
+    mockApi([
+      { method: "GET", path: "/feeds", pure: true, body: () => ({ items: [feed], next_cursor: null }) },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feeds/big/status",
+        body: baseFeedStatus({ feed: "big", name: "Big", file: "big.txt", failures: 1, last_error: error }),
+      },
+      { method: "GET", path: "/feeds/big/resolved", pure: true, body: () => makeResolvedView(feed, feed) },
+      { method: "GET", path: "/feeds/big/summaries", body: [] },
+      { method: "GET", path: "/feeds/big/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/feeds/big");
+    expect(await screen.findByText("Last error")).toBeInTheDocument();
+    expect(screen.getByText(error)).toBeInTheDocument();
+  });
+
   it("keeps manual-only overview and settings separate and saves manual thresholds without adding rule_policy or provider gates", async () => {
     let manualStored: FeedDef = {
       id: "manual-plain",

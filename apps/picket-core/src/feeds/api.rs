@@ -107,6 +107,8 @@ pub struct FeedStatus {
     /// Consecutive failed checks.
     pub failures: u32,
     pub failing_since: Option<String>,
+    /// Why the last check failed (null when it succeeded).
+    pub last_error: Option<String>,
     /// The rate-limit pause of the provider's scope (a server cooldown: `github`'s rate limit,
     /// or an `http` origin's `Retry-After`): no check, "Check now" included, starts before it.
     pub paused_until: Option<String>,
@@ -179,11 +181,16 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
     let week = crate::util::ts(&(now - jiff::SignedDuration::from_hours(24 * 7)));
     let f = id.clone();
     let manual = def.is_manual();
-    let (st, latest, change, counts, delays, file, inexact, active_store, orig_sigs) = s
+    let (st, last_error, latest, change, counts, delays, file, inexact, active_store, orig_sigs) = s
         .db
         .read(move |c| {
             let file = if manual { store::manual_file(c, &f)? } else { None };
             let st = store::load_state(c, &f)?;
+            let last_error = if st.failures > 0 {
+                store::last_check_error(c, &f)?
+            } else {
+                None
+            };
             let latest = c
                 .query_row(
                     &format!("SELECT {} FROM feed_runs WHERE feed_id = ?1 ORDER BY id DESC LIMIT 1", store::RUN_COLUMNS),
@@ -221,7 +228,7 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
                     Some((b - a).as_millis() as f64 / 1000.0)
                 })
                 .collect();
-            Ok::<_, anyhow::Error>((st, latest, change, counts, delays, file, inexact, active_store, orig_sigs))
+            Ok::<_, anyhow::Error>((st, last_error, latest, change, counts, delays, file, inexact, active_store, orig_sigs))
         })
         .await?;
     let mut delays = delays;
@@ -270,6 +277,7 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
         last_ok: st.last_ok_at.map(|t| crate::util::ts(&t)),
         failures: st.failures,
         failing_since: st.failing_since.map(|t| crate::util::ts(&t)),
+        last_error,
         paused_until: pdef
             .as_ref()
             .and_then(|p| s.feeds.provider_paused_until(p))
@@ -2063,8 +2071,7 @@ pub struct ProviderStatus {
     pub next_check: Option<String>,
     pub last_check: Option<String>,
     pub last_ok: Option<String>,
-    /// The current streak of checks that failed as a whole or in every file. It starts again with
-    /// each check whose files were all over the download limit: their feeds have alerts of their own.
+    /// The current streak of checks that failed as a whole or in every file.
     pub failing_since: Option<String>,
     /// The rate-limit pause of the provider's scope (a server cooldown: `github`'s rate limit,
     /// or an `http` origin's `Retry-After`): no check, "Check now" included, starts before it.

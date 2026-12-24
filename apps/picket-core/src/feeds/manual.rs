@@ -100,7 +100,7 @@ pub enum SaveError {
     #[error(transparent)]
     TooLarge(OverDownloadLimit),
     /// A line over a fixed limit, which no setting raises.
-    #[error("an entry's raw line is longer than {0} bytes")]
+    #[error("a line is longer than {0} bytes")]
     LineTooLong(usize),
     #[error("Content-Encoding {0:?} isn't supported (gzip or none)")]
     Encoding(String),
@@ -423,7 +423,9 @@ pub(crate) fn stage_text(
 pub(crate) fn body_err(e: BodyError, max: u64) -> SaveError {
     match e {
         BodyError::TooLarge => SaveError::TooLarge(OverDownloadLimit(max)),
-        BodyError::LineTooLong(max) => SaveError::LineTooLong(max),
+        // A line that alone is over the download limit is that limit's.
+        BodyError::LineTooLong(line) if (line as u64) < max => SaveError::LineTooLong(line),
+        BodyError::LineTooLong(_) => SaveError::TooLarge(OverDownloadLimit(max)),
         BodyError::Invalid(m) => SaveError::Invalid(m),
         BodyError::Syntax(m) => SaveError::Syntax(m),
         BodyError::Io(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {

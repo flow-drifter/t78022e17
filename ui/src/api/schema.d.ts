@@ -4437,6 +4437,10 @@ export type FeedStatus = {
      * The last download (a run's source).
      */
     last_download?: string | null;
+    /**
+     * Why the last check failed (null when it succeeded).
+     */
+    last_error?: string | null;
     last_ok?: string | null;
     latest_run?: RunRow | null;
     manual: boolean;
@@ -8486,8 +8490,7 @@ export type ProviderStatus = {
     checks_24h: number;
     enabled: boolean;
     /**
-     * The current streak of checks that failed as a whole or in every file. It starts again with
-     * each check whose files were all over the download limit: their feeds have alerts of their own.
+     * The current streak of checks that failed as a whole or in every file.
      */
     failing_since?: string | null;
     failures_24h: number;
