@@ -219,8 +219,9 @@ impl Invalid {
     /// [`Self::BadSvcb`], an SVCB/HTTPS record whose parameters RFC 9460 forbids, or
     /// [`Self::OpaqueCompressible`], a record of a type such as RP or AFSDB that a domain may
     /// publish but that the edge can't decode. Both are reached only once the header and question
-    /// matched; counting them would let any client that asks for such a record open a resolver-wide breaker. Undecodable answers, identity and protocol
-    /// errors stay health signals. The match lists every reason, so a new one needs a decision.
+    /// matched; counting them would let any client that asks for such a record open a
+    /// resolver-wide breaker. Undecodable answers, identity and protocol errors stay health
+    /// signals. The match lists every reason, so a new one needs a decision.
     pub fn leaves_upstream_unjudged(&self) -> bool {
         match self {
             Self::TooManyRecords | Self::RrsetTooLarge | Self::BadSvcb | Self::OpaqueCompressible => true,

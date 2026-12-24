@@ -363,10 +363,10 @@ mod tests {
     }
 
     /// Runs a `dynamic` provider of `github` feeds over recorded change times as core would:
-    /// created at `created` (each feed warm-starts from the history before it, §6), then checked
+    /// created at `created` (each feed warm-starts from the history before it), then checked
     /// at its feeds' earliest ask until `end`, each feed's ask spaced from its own last check
     /// ([`respace`]), every check reporting each feed's commit times since the previous one as
-    /// exact changes (providers.md §3). Once a day, a provider whose `k` is unset or a week old
+    /// exact changes. Once a day, a provider whose `k` is unset or a week old
     /// picks it again: each feed replays its last 28 days alone, from no earlier than its own
     /// checks, with each `k` in {1, 2, 3, 5}, and the provider takes the most aggressive feed
     /// choice ([`k_replay_starts`], [`provider_k_choice`]). Measures changes and checks from

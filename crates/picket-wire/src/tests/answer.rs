@@ -1694,9 +1694,8 @@ fn svcb_malformations_cannot_cancel_out() {
     );
 }
 
-/// W9: more than 8 EDE options is well-formed (README "Health": only malformed answers count
-/// against an upstream). Only the first 8 are kept in the facts; an
-/// EDE 3 among the rest still marks the answer stale.
+/// More than 8 EDE options is well-formed, and only malformed answers count against an upstream.
+/// Only the first 8 are kept in the facts; an EDE 3 among the rest still marks the answer stale.
 #[test]
 fn many_ede_options_kept_bounded_and_scanned() {
     let mut opts: Vec<(u16, &[u8])> = (0..9).map(|_| (edns_code::EDE, &b"\x00\x0f"[..])).collect();
