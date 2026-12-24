@@ -3748,8 +3748,8 @@ mod tests {
             w.same(&format!("identity_at {feed} {run} {ident:?}"), |s| {
                 (
                     s.identity_at((feed, run), &ident).unwrap(),
-                    s.identities_at(&[((feed, HEAD), ident), (("b", run), ident)])
-                        .unwrap(),
+                    s.identity_at((feed, HEAD), &ident).unwrap(),
+                    s.identity_at(("b", run), &ident).unwrap(),
                 )
             });
             w.same(&format!("raw_of {}", r.id), |s| {

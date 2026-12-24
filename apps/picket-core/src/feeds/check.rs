@@ -2390,7 +2390,6 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
             downloaded_at: now,
             state: c.state,
             source_gen: sgen,
-            trigger_cron: matches!(fc.pdef.trigger, Trigger::Cron { .. }),
         }),
     );
     Ok(true)

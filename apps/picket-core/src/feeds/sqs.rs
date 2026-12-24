@@ -765,6 +765,15 @@ impl Pending {
             .collect()
     }
 
+    /// How long a paused loop waits before it looks again: [`PAUSE_TICK`], or less when a retry is
+    /// due sooner. A retry time that has passed leaves only deletes that can't succeed before
+    /// their messages come back, so nothing is due.
+    fn pause_tick(&self, now: tokio::time::Instant) -> Duration {
+        self.next_try
+            .filter(|t| *t > now)
+            .map_or(PAUSE_TICK, |t| (t - now).min(PAUSE_TICK))
+    }
+
     /// A received message whose delete is pending takes the fresh receipt handle it came back
     /// with and stays for the pending backoff; true when it was pending.
     fn refresh(&mut self, m: &MessageIds) -> bool {
@@ -940,9 +949,7 @@ pub async fn poll_loop<H: PollHooks>(
         let (seen, snapshot) = match hooks.prepare().await {
             PollReady::Stop => return true,
             PollReady::Paused => {
-                let tick = pending.next_try.map_or(PAUSE_TICK, |t| {
-                    t.saturating_duration_since(clock.instant()).min(PAUSE_TICK)
-                });
+                let tick = pending.pause_tick(clock.instant());
                 tokio::select! {
                     () = cancel.cancelled() => return false,
                     () = &mut wake_checked => {}
@@ -1901,11 +1908,6 @@ async fn queue_left(state: &SharedState, queue: &str, by: &'static str) -> bool 
     }
 }
 
-/// The time a nudge was recorded, if one is pending (tests).
-pub fn nudged(state: &super::store::ProviderState) -> Option<Timestamp> {
-    state.nudged_at
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2095,6 +2097,11 @@ mod tests {
             p.due(t0 + MAX_BACKOFF).is_empty(),
             "no retry with a handle that can't succeed"
         );
+        let soon = Duration::from_millis(100);
+        assert_eq!(p.pause_tick(t0), PAUSE_TICK);
+        assert_eq!(p.pause_tick(t0 + backoff(1) - soon), soon, "until the retry");
+        assert_eq!(p.pause_tick(t0 + backoff(1)), PAUSE_TICK, "nothing is due");
+        assert_eq!(p.pause_tick(t0 + MAX_BACKOFF), PAUSE_TICK);
         assert!(p.refresh(&m("c", "rc2")), "it came back");
         assert!(!p.refresh(&m("d", "rd1")), "not pending");
         let due = p.due(t0 + backoff(1));

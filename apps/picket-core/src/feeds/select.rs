@@ -856,6 +856,20 @@ pub async fn announce(state: &SharedState) {
                 .feed_provider(p.clone());
                 alerts.raise_in(&tx, &spec, &mut ch)?;
             }
+            // A deleted provider has no state left to say that nothing is skipped.
+            let gone: Vec<String> = {
+                let mut st = tx.prepare(
+                    "SELECT dedupe_key FROM alerts WHERE kind = 'feed_added'
+                       AND (state = 'open' OR resolved_by_hand = 1)
+                       AND dedupe_key LIKE 'feed_added:provider:%'
+                       AND substr(dedupe_key, length('feed_added:provider:') + 1)
+                         NOT IN (SELECT provider_id FROM feed_provider_state)",
+                )?;
+                st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+            };
+            for key in gone {
+                alerts.resolve_in(&tx, &key, Some(&json!({"by": "feed provider deleted"})), &mut ch)?;
+            }
             capacity_alerts(&alerts, &tx, &mut ch)?;
             tx.commit()?;
             alerts.committed(&ch);
