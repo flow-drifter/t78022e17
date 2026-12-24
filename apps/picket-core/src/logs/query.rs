@@ -2988,8 +2988,9 @@ fn trial_results_capped(
             .query_row(&format!("SELECT count(*){filter}"), args.as_slice(), |r| r.get(0))?;
         total += in_hour;
         row_cap |= in_hour > caps.rows;
+        // Ordered: the first row of a name gives its stage, whichever index SQLite reads by.
         let sql = format!(
-            "SELECT e.qname, coalesce(e.device, e.client_ip), w.stage, w.matches_json{filter} LIMIT {}",
+            "SELECT e.qname, coalesce(e.device, e.client_ip), w.stage, w.matches_json{filter} ORDER BY e.rowid LIMIT {}",
             caps.rows
         );
         let mut st = p.conn.prepare(&sql)?;
@@ -3681,6 +3682,46 @@ mod trial_tests {
         assert_eq!(rules.len(), TRIAL_RULES_PER_NAME);
         add_trial_rules(&mut rules, Some(&row(60..70)));
         assert_eq!(rules.len(), TRIAL_RULES_PER_NAME);
+    }
+
+    /// A name shows the stage of its first would-block stored, with and without the indexes a
+    /// partition gets at its hour's close.
+    #[test]
+    fn trial_results_show_the_first_stage_whatever_the_indexes() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let now = Timestamp::now();
+        let p = store.open(&hour_start(&now), true).unwrap().unwrap();
+        // Stored in the other order than their keys'.
+        for (boot, stage) in [("b2", "cname"), ("b1", "query")] {
+            p.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, profile, qname, device) VALUES ('e', ?1, 1, ?2, 'p', 'a.example', 'd1')",
+                    params![boot, crate::util::ts(&now)],
+                )
+                .unwrap();
+            p.conn
+                .execute(
+                    "INSERT INTO would_blocks(edge_id, boot, seq, bundle_id, head_id, stage) VALUES ('e', ?1, 1, 't', 'h', ?2)",
+                    [boot, stage],
+                )
+                .unwrap();
+        }
+        let scope = Scope {
+            from: now - SignedDuration::from_mins(5),
+            to: now + SignedDuration::from_mins(5),
+            step_s: 60,
+            edge: Some("e".into()),
+        };
+        let stage = || {
+            let r = trial_results(&store, "p", "t", &scope, Some("d1"), None).unwrap();
+            r.names[0].stage.clone()
+        };
+        assert_eq!(stage().as_deref(), Some("cname"));
+        for sql in crate::logs::partition::CLOSED_INDEXES {
+            p.conn.execute_batch(sql).unwrap();
+        }
+        assert_eq!(stage().as_deref(), Some("cname"));
     }
 
     /// #128: `total` counts every would-block; a part cut short by a cap says so (`partial`,

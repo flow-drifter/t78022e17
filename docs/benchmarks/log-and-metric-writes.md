@@ -10,6 +10,8 @@ indexes to the WAL, and each checkpoint writes them again.
 - **Log partitions keep 4 KiB pages.** At 2 KiB they write 36 % less, but counting an hour's
   queries takes 14 to 19 % longer; at 1 KiB they write 56 % less, but an hour takes about 40 % more
   space and counting it about twice as long. Many records no longer fit a page.
+- **Three log indexes wait for the hour's close.** Those on the name, the address and the device take
+  58 % of what an hour's records write. Built two minutes after the hour, they cost 1 %.
 - **The checkpoint interval is counted in pages.** With 1 KiB pages and SQLite's 1,000 pages,
   `metrics.db` writes 17 % more than with the interval kept at 4 MB.
 
@@ -29,6 +31,49 @@ heartbeat: each log batch counts itself in a `metrics.db` transaction of its own
 adds one for the batches it takes together.
 
 A batch of five was acknowledged in 1.1 ms (p50) and 2.1 ms (p95) with either page size, in memory.
+
+## Log indexes
+
+The same 20,000 queries, in partitions of 4 KiB pages. MiB written to the partition, and what each
+index adds in a model of the same schema:
+
+| | MiB |
+|---|---:|
+| all indexes from the start | 582 |
+| without those on name, address and device | 247 |
+| without those on decision and bundle too | 198 |
+| the index on device, name, address, decision, bundle alone | 122, 118, 112, 42, 12 |
+
+The indexes on decision and bundle stay: they cost little, and searches for refused queries and the
+tiering dry run need them. Every index is used by some query, so none is dropped.
+
+**Searches in the open hour,** p50 in ms, over the API:
+
+| | with all indexes | without the three |
+|---|---:|---:|
+| exact name | 1.6 | 8.9 |
+| address with matches | 4.9 | 6.2 |
+| totals of one exact name | 1.4 | 7.3 |
+| newest records, a name with its subdomains, text, block, refused, bundle, totals | | the same |
+
+A device or address with no match reads the hour as an exact name does. A closed hour is searched as
+before, so a search over 72 hours takes the same 7 to 10 ms more in all.
+With ten times the queries, an exact name in the open hour took 43 ms.
+
+The one automatic search for an exact name, for earlier answers when a lookup provider returns a new
+Block, takes 4.5 ms for such an hour.
+
+**While the hour closes,** batches kept arriving, every fourth with late records of the closing hour.
+Longest acknowledgement in ms while the three indexes were built:
+
+| | each index | open hour | late records |
+|---|---:|---:|---:|
+| 20,000 queries, in memory | 9 to 10 | 1 | 2 |
+| 200,000 queries, in memory | 68 to 106 | 1 | 56 |
+| 20,000 queries, on a busy disk | 96 to 150 | 124 | 169 |
+
+On that disk other acknowledgements took 39 ms (p50) and up to 3.4 s. Without the breaks between the
+indexes, a late record waited 437 ms in the hour of 200,000.
 
 ## A model of a day
 
