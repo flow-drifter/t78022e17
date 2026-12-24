@@ -44,6 +44,10 @@ use super::{Result, StoreError, corrupt, io_lost, misuse};
 
 /// Default memory budget of [`Gate`]'s shared block & ID-chunk cache.
 pub const BLOCK_CACHE_BYTES: usize = 32 << 20;
+/// Reads (ticks of the [`Gate`]'s clock) a key filter must go unused before another may take its
+/// place, unless that one is smaller. A pass over many keys asks every segment for each key: were
+/// a filter dropped as soon as another needs room, each key would read whole filters again.
+const FILTER_IDLE_TICKS: u64 = 1 << 16;
 /// Cache tag distinguishing ID-index chunks from section data blocks (`0..=3`).
 const ID_CHUNK_TAG: u8 = 0xff;
 /// Cap retained capacity of thread-local read scratch buffers.
@@ -732,11 +736,15 @@ impl BlockCache {
 /// What the open segments of a process share (decision 0003, Views and readers): the memory
 /// their key filters may take, the file handles they may keep open while nothing reads
 /// them, and a bounded shared cache of inflated data blocks and ID chunks. The least recently
-/// used filter or idle handle goes first; both come back on demand.
+/// used idle handle goes first and comes back on demand. A filter that doesn't fit isn't loaded:
+/// it only saves reads, so its segment is searched without it until filters nobody uses any more
+/// ([`FILTER_IDLE_TICKS`]), or larger ones, make room.
 pub struct Gate {
     filter_cap: usize,
     handle_cap: usize,
     tick: AtomicU64,
+    /// Held while a filter is loaded, so that two loads don't both take the last room.
+    loading: Mutex<()>,
     segs: Mutex<Vec<Weak<Segment>>>,
     blocks: Mutex<BlockCache>,
 }
@@ -752,6 +760,7 @@ impl Gate {
             filter_cap,
             handle_cap,
             tick: AtomicU64::new(1),
+            loading: Mutex::new(()),
             segs: Mutex::new(Vec::new()),
             blocks: Mutex::new(BlockCache::new(block_cache_bytes)),
         })
@@ -814,17 +823,33 @@ impl Gate {
         found
     }
 
-    /// Makes room for the filter of `me`: other segments' filters go until it fits the cap.
-    fn make_room(&self, me: &Segment) {
+    /// Makes room for the filter of `me`, dropping other segments' filters: those idle at tick
+    /// `now`, the least recently used first, then larger ones than its own, the largest first. So
+    /// it is the few largest segments that go without, however many small ones there are. False,
+    /// with none dropped, when that isn't enough.
+    fn make_room(&self, me: &Segment, now: u64) -> bool {
         let loaded = self.others(me, Segment::filter_loaded);
         let mut total: usize = loaded.iter().map(|s| s.filter_bytes()).sum();
-        for s in loaded {
+        let (idle, mut larger): (Vec<_>, Vec<_>) = loaded
+            .into_iter()
+            .partition(|s| now.saturating_sub(s.used.load(Atomic::Relaxed)) >= FILTER_IDLE_TICKS);
+        larger.retain(|s| s.filter_bytes() > me.filter_bytes());
+        larger.sort_by_key(|s| std::cmp::Reverse(s.filter_bytes()));
+        let mut dropped = Vec::new();
+        for s in idle.into_iter().chain(larger) {
             if total.saturating_add(me.filter_bytes()) <= self.filter_cap {
                 break;
             }
-            s.drop_filter();
             total = total.saturating_sub(s.filter_bytes());
+            dropped.push(s);
         }
+        if total.saturating_add(me.filter_bytes()) > self.filter_cap {
+            return false;
+        }
+        for s in dropped {
+            s.drop_filter();
+        }
+        true
     }
 
     /// Makes room for the handle of `me`: other segments' idle handles close until it fits.
@@ -874,6 +899,8 @@ pub struct Segment {
     gate: Option<Arc<Gate>>,
     /// The gate's tick at the last read.
     used: AtomicU64,
+    /// The gate's tick from which to try to load the filter again, after it didn't fit.
+    filter_retry: AtomicU64,
     /// Set once a publication replaced the file: it is unlinked with its last reader.
     doomed: AtomicBool,
 }
@@ -1148,6 +1175,7 @@ impl Segment {
             filter: Mutex::new(None),
             gate: gate.cloned(),
             used: AtomicU64::new(0),
+            filter_retry: AtomicU64::new(0),
             doomed: AtomicBool::new(false),
         });
         if let Some(g) = gate {
@@ -1238,17 +1266,30 @@ impl Segment {
         blocks + self.chunks.len() * size_of::<ChunkRef>()
     }
 
-    /// The key filter, loaded and checked on first use and kept until [`Self::drop_filter`].
-    pub fn filter(&self) -> Result<Arc<Filter>> {
-        if let Some(g) = &self.gate {
-            self.used.store(g.touch(), Atomic::Relaxed);
-        }
+    /// The key filter, loaded and checked on first use and kept until [`Self::drop_filter`];
+    /// `None` while the gate has no room for it: any key may then be in the segment.
+    pub fn filter(&self) -> Result<Option<Arc<Filter>>> {
+        let now = self.gate.as_ref().map_or(0, |g| g.touch());
+        self.used.store(now, Atomic::Relaxed);
         if let Some(f) = lock(&self.filter).as_ref() {
-            return Ok(f.clone());
+            return Ok(Some(f.clone()));
         }
         // No lock of this segment is held while the gate drops other segments' filters.
+        let mut _loading = None;
         if let Some(g) = &self.gate {
-            g.make_room(self);
+            // Looking for room goes through every open segment, so not for each lookup.
+            if now < self.filter_retry.load(Atomic::Relaxed) {
+                return Ok(None);
+            }
+            _loading = Some(lock(&g.loading));
+            if let Some(f) = lock(&self.filter).as_ref() {
+                return Ok(Some(f.clone()));
+            }
+            if !g.make_room(self, now) {
+                self.filter_retry
+                    .store(now.saturating_add(FILTER_IDLE_TICKS), Atomic::Relaxed);
+                return Ok(None);
+            }
         }
         let (mut raw, mut part) = (Vec::new(), Vec::new());
         read_part(
@@ -1261,7 +1302,7 @@ impl Segment {
         let Some(f) = Filter::from_bytes(part) else {
             return corrupt("key filter is not whole blocks");
         };
-        Ok(lock(&self.filter).get_or_insert(Arc::new(f)).clone())
+        Ok(Some(lock(&self.filter).get_or_insert(Arc::new(f)).clone()))
     }
 
     /// Bytes of the key filter when it is loaded.
@@ -1598,6 +1639,31 @@ impl SeekCache {
         cursor.from_cache = false;
         cursor.seek(target)?;
         Ok(())
+    }
+
+    /// True when the decoder saved for section `sect` of `seg` shows that no record is at
+    /// `target`: the last lookup was before it, and the next record is after it. The decoder
+    /// stays where it is.
+    pub(crate) fn lacks(&mut self, seg: &Segment, sect: Sect, target: &[u8]) -> bool {
+        let key = SeekKey {
+            seg_id: seg.id(),
+            sect,
+            features: 0,
+        };
+        let Some(slot) = self.index.get(&key).and_then(|&i| self.slots.get_mut(i)) else {
+            return false;
+        };
+        let c = &slot.cursor;
+        let past = c.rec().map_or(c.ended, |r| Cursor::lead(sect, r) > target);
+        if !past || slot.through.as_slice() >= target {
+            return false;
+        }
+        slot.referenced = true;
+        #[cfg(feature = "testkit")]
+        {
+            self.hits += 1;
+        }
+        true
     }
 
     /// The caller consumed records through at most this key. The lookahead, if any, is
@@ -2314,7 +2380,7 @@ pub(crate) mod tests {
 
         // The filter holds the keys of the two keyed sections and the first addresses of the
         // address section; browser rules are not looked up by key.
-        let f = seg.filter().unwrap();
+        let f = seg.filter().unwrap().unwrap();
         for r in &recs {
             match r.sect() {
                 Sect::Plain | Sect::Other => assert!(f.may_contain(filter::key_hash(r.key.as_bytes()))),
@@ -2348,7 +2414,7 @@ pub(crate) mod tests {
             assert!(!seg.cursor(s).advance().unwrap());
         }
         assert_eq!(seg.by_id(1).unwrap(), None);
-        assert!(!seg.filter().unwrap().may_contain(1));
+        assert!(!seg.filter().unwrap().unwrap().may_contain(1));
     }
 
     /// A block holding no record is damage: the writer never cuts one, and each would cost a
@@ -2831,7 +2897,7 @@ pub(crate) mod tests {
         for r in &want {
             assert_eq!(seg.by_id(r.id).unwrap().as_ref(), Some(r));
         }
-        let f = seg.filter().unwrap();
+        let f = seg.filter().unwrap().unwrap();
         assert!(f.may_contain(filter::key_hash(b"com.example.ads")));
         let ten = picket_rules::ip::IpRange::parse("10.0.0.0/8").unwrap();
         assert!(f.may_contain(filter::key_hash(&ten.first_bytes())));

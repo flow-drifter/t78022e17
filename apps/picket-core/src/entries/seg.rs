@@ -4283,6 +4283,135 @@ mod tests {
     }
 
     #[test]
+    fn a_filter_that_does_not_fit_costs_no_reads_per_key() {
+        use crate::store::fs::Op;
+        use crate::store::record::tests::{cidr, name};
+        use crate::store::segment::Gate;
+        use crate::store::segment::tests::write;
+
+        const FEEDS: u64 = 4;
+        let w = World::new();
+        let (fs, mem) = mem();
+        let mut keys = BTreeSet::new();
+        // Feeds of names and addresses, some of them in several, each larger than a block.
+        for f in 0..FEEDS {
+            let mut recs: Vec<Rec> = (0..4000u64)
+                .filter(|i| i % FEEDS == f || i % 7 == f)
+                .map(|i| name(i + 1, &format!("n{i:05}.example"), 4))
+                .collect();
+            // Three digits each: the order of the texts is that of the addresses.
+            recs.extend((100..250u64).map(|i| cidr(i + 5000, &format!("10.{f}.{i}.0/24"), 4)));
+            keys.extend(recs.iter().map(|r| r.key.clone()));
+            write(&fs, &format!("/d/staging/{f}.seg"), recs);
+        }
+        let names: Vec<String> = (0..FEEDS).map(|f| format!("f{f}")).collect();
+        let feeds: Vec<FeedRun<'_>> = names.iter().map(|n| (n.as_str(), HEAD)).collect();
+        // Reads every key in order, the filters under `cap` bytes: what is there, and the reads.
+        // Without a block cache, a lookup that doesn't go on from the last one reads its block again.
+        let pass = |cap: usize| {
+            let gate = Gate::with_block_cache(cap, 64, 0);
+            let reg = Registry::new(fs.clone(), Path::new("/d"));
+            for (f, feed) in names.iter().enumerate() {
+                let path = format!("/d/staging/{f}.seg");
+                let seg = Segment::open_with(&fs, Path::new(&path), None, Some(&gate)).unwrap();
+                let row = control::ensure_store(&w.c, feed).unwrap();
+                reg.install(row.view(vec![seg]));
+            }
+            let mut ordered = OrderedEntries::open(reg, &feeds, true).unwrap();
+            mem.count_only(&[Op::Read]);
+            let before = mem.calls();
+            let mut found = Vec::new();
+            for key in &keys {
+                ordered
+                    .at_key(key, false, &mut |i, e| {
+                        found.push((i, e.id, e.key));
+                        ControlFlow::Continue(())
+                    })
+                    .unwrap();
+            }
+            (found, mem.calls() - before, gate.filter_bytes())
+        };
+        let (all, reads, _) = pass(1 << 20);
+        assert!(all.len() > keys.len());
+        // Room for none, and for one or two of the four.
+        for cap in [0, 2 << 10, 4 << 10] {
+            let (found, without, filters) = pass(cap);
+            assert_eq!(found, all, "cap {cap}");
+            assert!(
+                without <= reads,
+                "cap {cap}: {without} reads, {reads} with every filter"
+            );
+            assert!(filters <= cap, "cap {cap}: {filters} bytes of filters");
+        }
+    }
+
+    /// Jobs side by side share the filters: together they stay under the limit, and none makes
+    /// another read a filter again and again.
+    #[test]
+    fn jobs_side_by_side_share_the_filters_within_the_limit() {
+        use crate::store::fs::Op;
+        use crate::store::record::tests::name;
+        use crate::store::segment::Gate;
+        use crate::store::segment::tests::write;
+
+        const FEEDS: u64 = 6;
+        const JOBS: u64 = 3;
+        const CAP: usize = 4 << 10;
+        let w = World::new();
+        let (fs, mem) = mem();
+        let gate = Gate::with_block_cache(CAP, 64, 0);
+        let reg = Registry::new(fs.clone(), Path::new("/d"));
+        // Feeds of different sizes, with room for a few of their filters.
+        for f in 0..FEEDS {
+            let recs = (0..3000u64)
+                .filter(|i| i % (f + 2) == 0)
+                .map(|i| name(i + 1, &format!("n{i:05}.example"), 4));
+            let path = format!("/d/staging/{f}.seg");
+            write(&fs, &path, recs.collect());
+            let seg = Segment::open_with(&fs, Path::new(&path), None, Some(&gate)).unwrap();
+            let row = control::ensure_store(&w.c, &format!("f{f}")).unwrap();
+            reg.install(row.view(vec![seg]));
+        }
+        let names: Vec<String> = (0..FEEDS).map(|f| format!("f{f}")).collect();
+        // Looks up every name in order, in every feed.
+        let job = || {
+            let feeds: Vec<FeedRun<'_>> = names.iter().map(|n| (n.as_str(), HEAD)).collect();
+            let mut ordered = OrderedEntries::open(reg.clone(), &feeds, true).unwrap();
+            let mut found = 0u64;
+            for i in 0..3000u64 {
+                let key = reverse_dotted(&format!("n{i:05}.example"));
+                ordered
+                    .at_key(&key, false, &mut |_, _| {
+                        found += 1;
+                        ControlFlow::Continue(())
+                    })
+                    .unwrap();
+                assert!(gate.filter_bytes() <= CAP);
+            }
+            found
+        };
+        mem.count_only(&[Op::Read]);
+        let before = mem.calls();
+        let found = job();
+        let alone = mem.calls() - before;
+        assert_eq!(found, (2..FEEDS + 2).map(|n| 3000u64.div_ceil(n)).sum::<u64>());
+        assert!(gate.filter_bytes() > 0);
+
+        let before = mem.calls();
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..JOBS).map(|_| s.spawn(job)).collect();
+            for j in jobs {
+                assert_eq!(j.join().unwrap(), found);
+            }
+        });
+        let reads = mem.calls() - before;
+        assert!(
+            reads <= JOBS * alone,
+            "{reads} reads for {JOBS} jobs, {alone} for one alone"
+        );
+    }
+
+    #[test]
     fn ordered_entries_weak_filters_release_under_gate_make_room() {
         use crate::store::record::tests::name;
         use crate::store::segment::Gate;
@@ -4290,9 +4419,8 @@ mod tests {
 
         let w = World::new();
         let (fs, _m) = mem();
-        // Tiny filter cap forces `Gate::make_room` to drop earlier segments' filters as soon as
-        // another segment loads its filter.
-        let gate = Gate::new(1, 64);
+        // Room for one of the two one-block filters.
+        let gate = Gate::new(64 + 5, 64);
         let reg = Registry::new(fs.clone(), Path::new("/d"));
 
         let r1 = name(1, "one.example", 1);
@@ -4316,17 +4444,17 @@ mod tests {
         assert_eq!(hits, 1);
         assert_eq!(ordered.live_weak_filters(), 1);
 
-        // Loading `seg2`'s filter under the same `Gate` (filter_cap = 1) triggers `make_room`,
-        // dropping `seg1`'s filter; because `OrderedEntries` only holds `Weak<Filter>`, it pins
-        // zero bytes and `live_weak_filters()` drops to 0.
-        seg2.filter().unwrap();
+        // Reading `seg2` alone for long makes `seg1`'s filter idle, and `make_room` drops it;
+        // because `OrderedEntries` only holds `Weak<Filter>`, it pins zero bytes and
+        // `live_weak_filters()` drops to 0.
+        assert!((0..1_000_000).any(|_| seg2.filter().unwrap().is_some()));
         assert_eq!(
             ordered.live_weak_filters(),
             0,
             "OrderedEntries must not strongly pin evicted filters"
         );
 
-        // Subsequent lookups still succeed cleanly by reloading on demand.
+        // Subsequent lookups still succeed, without a filter.
         let mut hits2 = 0usize;
         ordered
             .at_key(&r1.key, false, &mut |_, _| {

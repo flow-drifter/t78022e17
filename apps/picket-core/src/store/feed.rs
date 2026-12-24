@@ -808,19 +808,50 @@ mod tests {
             segs.push(Segment::open_with(&fs, Path::new(&path), None, Some(&gate)).unwrap());
         }
         assert_eq!(gate.open_handles(), 2);
-        for s in &segs {
+        for (i, s) in segs.iter().enumerate() {
             let key = s.by_id(s.meta().min_id).unwrap().unwrap().key;
-            assert!(
-                s.filter()
-                    .unwrap()
-                    .may_contain(super::super::filter::key_hash(key.as_bytes()))
-            );
+            // The first two fit; the others don't push them out while they are in use.
+            let f = s.filter().unwrap();
+            assert_eq!(f.is_some(), i < 2);
+            assert!(f.is_none_or(|f| f.may_contain(super::super::filter::key_hash(key.as_bytes()))));
             assert!(gate.filter_bytes() <= 2 * 64 + 10);
             assert!(gate.open_handles() <= 2);
         }
-        // The two used last keep theirs; an older one loads again on demand.
-        assert!(segs[4].filter_loaded() && segs[3].filter_loaded() && !segs[0].filter_loaded());
-        segs[0].filter().unwrap();
-        assert!(segs[0].filter_loaded() && segs[4].filter_loaded() && !segs[3].filter_loaded());
+        // The one that is not used for long makes room for one that is.
+        let lookups = (0..1_000_000)
+            .find(|_| {
+                assert!(segs[1].filter().unwrap().is_some());
+                segs[4].filter().unwrap().is_some()
+            })
+            .unwrap();
+        assert!(lookups > 10_000, "dropped after {lookups} lookups");
+        assert!(!segs[0].filter_loaded() && segs[1].filter_loaded() && segs[4].filter_loaded());
+        assert!(gate.filter_bytes() <= 2 * 64 + 10);
+    }
+
+    /// Many small segments don't go without their filters for a few large ones.
+    #[test]
+    fn a_smaller_filter_takes_the_place_of_a_larger_one_but_not_the_other_way_round() {
+        let (fs, _m) = mem();
+        fs.create_dir_all(Path::new("/d/x")).unwrap();
+        // Two filters of 20 blocks and more, and four of one.
+        let gate = Gate::new(2 * 21 * 64, 64);
+        let open = |i: u64, names: u64| {
+            let path = format!("/d/x/{i}.seg");
+            let recs = (0..names).map(|n| name(n + 1, &format!("h{n}.example"), 4));
+            write(&fs, &path, recs.collect());
+            Segment::open_with(&fs, Path::new(&path), None, Some(&gate)).unwrap()
+        };
+        let large = [open(0, 1000), open(1, 1050)];
+        assert!(large.iter().all(|s| s.filter().unwrap().is_some()));
+        let small: Vec<_> = (2..6).map(|i| open(i, 1)).collect();
+        assert!(small.iter().all(|s| s.filter().unwrap().is_some()));
+        // The larger of the two went, and stays out.
+        assert!(large[0].filter_loaded() && !large[1].filter_loaded());
+        for _ in 0..100 {
+            assert!(small.iter().all(|s| s.filter().unwrap().is_some()));
+            assert!(large[0].filter().unwrap().is_some());
+            assert!(large[1].filter().unwrap().is_none());
+        }
     }
 }
