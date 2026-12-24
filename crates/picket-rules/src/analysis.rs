@@ -11,6 +11,9 @@
 
 use regex_automata::dfa::{Automaton, StartKind, dense};
 use regex_automata::hybrid::{self, LazyStateID};
+use regex_automata::nfa::thompson::State;
+use regex_automata::util::look::Look;
+use regex_automata::util::primitives::StateID;
 use regex_automata::util::start;
 use regex_automata::{Anchored, nfa::thompson, util::syntax};
 
@@ -47,11 +50,7 @@ pub fn can_match(regex: &str, alphabet: &[u8]) -> Option<bool> {
 
 /// Can `regex` match some string `prefix` + (bytes of `alphabet`)*?
 pub fn can_match_after(regex: &str, prefix: &[u8], alphabet: &[u8]) -> Option<bool> {
-    let nfa = thompson::Compiler::new()
-        .syntax(syntax_config())
-        .configure(thompson::Config::new().nfa_size_limit(Some(NFA_SIZE_LIMIT)))
-        .build(regex)
-        .ok()?;
+    let nfa = build_nfa(regex, NFA_SIZE_LIMIT)?;
     if !nfa_reachable(&nfa, prefix, alphabet) {
         return Some(false);
     }
@@ -228,6 +227,127 @@ fn dfa_can_match_after(regex: &str, prefix: &[u8], alphabet: &[u8]) -> Option<bo
     Some(false)
 }
 
+/// The kinds of what can come next in a text: a byte of a word, another byte, or its end.
+const WORD: u8 = 1;
+const OTHER: u8 = 2;
+const END: u8 = 4;
+
+fn kind(b: u8) -> u8 {
+    if b.is_ascii_alphanumeric() || b == b'_' {
+        WORD
+    } else {
+        OTHER
+    }
+}
+
+/// Where a walk over an NFA is: at a state, after some text.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Place {
+    state: StateID,
+    /// Bytes read of the prefix, and one more once a byte of the alphabet was read.
+    read: usize,
+    /// The kind of the last byte, `END` at the start of the text.
+    before: u8,
+    /// What can still come next: the assertions passed here rule out some.
+    after: u8,
+}
+
+/// The kinds of `after` that an assertion leaves open, after a byte of the kind `before`. `None` for one
+/// that Go's syntax doesn't have.
+fn kinds_past(look: Look, before: u8, after: u8) -> Option<u8> {
+    let boundary = if before == WORD { OTHER | END } else { WORD };
+    Some(match look {
+        Look::Start | Look::StartLF if before == END => after,
+        Look::Start | Look::StartLF => 0,
+        Look::End | Look::EndLF => after & END,
+        Look::WordAscii => after & boundary,
+        Look::WordAsciiNegate => after & !boundary,
+        _ => return None,
+    })
+}
+
+/// Can `nfa` match some text of `prefix` and one or more bytes of `alphabet`? Exact, without building
+/// a DFA: each way through the NFA spells a text, so it is enough to visit each state once for each
+/// kind of byte beside it. A unit of the budget is a place visited. No text may hold a `\n`. `None`
+/// for an assertion that Go's syntax doesn't have.
+pub(crate) fn can_match_text(
+    nfa: &thompson::NFA,
+    prefix: &[u8],
+    alphabet: &[u8],
+    budget: &mut Budget,
+) -> Result<Option<bool>, Exhausted> {
+    // The bytes that can follow a place, and the kinds these leave open.
+    let bytes = |read: usize| prefix.get(read).map_or(alphabet, std::slice::from_ref);
+    let kinds = |read: usize| {
+        let end = if read > prefix.len() { END } else { 0 };
+        bytes(read).iter().fold(end, |kinds, b| kinds | kind(*b))
+    };
+    let mut stack = vec![Place {
+        state: nfa.start_unanchored(),
+        read: 0,
+        before: END,
+        after: kinds(0),
+    }];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(at) = stack.pop() {
+        if at.after == 0 || !seen.insert(at) {
+            continue;
+        }
+        budget.spend(1)?;
+        let to = |state: StateID| Place { state, ..at };
+        // The places after a byte from `start` to `end`: one of each kind stands for all.
+        let mut step = |start: u8, end: u8, state: StateID| {
+            for next in [WORD, OTHER] {
+                let mut bytes = bytes(at.read).iter();
+                if at.after & next != 0 && bytes.any(|b| (start..=end).contains(b) && kind(*b) == next) {
+                    let read = at.read.saturating_add(1).min(prefix.len().saturating_add(1));
+                    stack.push(Place {
+                        state,
+                        read,
+                        before: next,
+                        after: kinds(read),
+                    });
+                }
+            }
+        };
+        match nfa.state(at.state) {
+            State::ByteRange { trans: t } => step(t.start, t.end, t.next),
+            State::Sparse(sparse) => sparse
+                .transitions
+                .iter()
+                .for_each(|t| step(t.start, t.end, t.next)),
+            State::Dense(dense) => {
+                for (b, next) in (0..=u8::MAX).zip(&dense.transitions) {
+                    if *next != StateID::ZERO {
+                        step(b, b, *next);
+                    }
+                }
+            }
+            State::Look { look, next } => {
+                let Some(after) = kinds_past(*look, at.before, at.after) else {
+                    return Ok(None);
+                };
+                stack.push(Place { after, ..to(*next) });
+            }
+            State::Capture { next, .. } => stack.push(to(*next)),
+            State::Union { alternates } => stack.extend(alternates.iter().map(|s| to(*s))),
+            State::BinaryUnion { alt1, alt2 } => stack.extend([to(*alt1), to(*alt2)]),
+            State::Fail => {}
+            State::Match { .. } => return Ok(Some(true)),
+        }
+    }
+    Ok(Some(false))
+}
+
+/// Builds the NFA of `regex` within `nfa_limit` bytes.
+pub(crate) fn build_nfa(regex: &str, nfa_limit: usize) -> Option<thompson::NFA> {
+    thompson::Compiler::new()
+        .syntax(syntax_config())
+        .configure(thompson::Config::new().nfa_size_limit(Some(nfa_limit)))
+        .build(regex)
+        .ok()
+}
+
 /// Bounds for one overlap proof (states explored); past them the proof answers "overlaps".
 const OVERLAP_STATE_LIMIT: usize = 200_000;
 
@@ -343,7 +463,7 @@ fn eoi(p: &mut LazyPattern, s: LazyStateID, budget: &mut Budget) -> Result<Optio
     }
 }
 
-fn prefix_of(target: MatchTarget) -> &'static [u8] {
+pub(crate) fn prefix_of(target: MatchTarget) -> &'static [u8] {
     match target {
         MatchTarget::Host => b"",
         MatchTarget::HttpHost => URL_PREFIX.as_bytes(),
@@ -369,11 +489,7 @@ impl Overlap {
         let Some(re) = spec.regex() else {
             return Ok(Overlap::Never);
         };
-        let Ok(nfa) = thompson::Compiler::new()
-            .syntax(syntax_config())
-            .configure(thompson::Config::new().nfa_size_limit(Some(NFA_SIZE_LIMIT)))
-            .build(&re)
-        else {
+        let Some(nfa) = build_nfa(&re, NFA_SIZE_LIMIT) else {
             return Ok(Overlap::Always);
         };
         let nfa_states = u64::try_from(nfa.states().len()).unwrap_or(u64::MAX);
@@ -770,11 +886,19 @@ pub fn patterns_overlap(a: &mut Overlap, b: &mut Overlap, budget: &mut Budget) -
 pub fn build_regex(
     regex: &str,
 ) -> Result<regex_automata::meta::Regex, Box<regex_automata::meta::BuildError>> {
+    build_regex_within(regex, NFA_SIZE_LIMIT)
+}
+
+/// [`build_regex`] with another NFA limit.
+pub(crate) fn build_regex_within(
+    regex: &str,
+    nfa_limit: usize,
+) -> Result<regex_automata::meta::Regex, Box<regex_automata::meta::BuildError>> {
     regex_automata::meta::Regex::builder()
         .syntax(syntax_config())
         .configure(
             regex_automata::meta::Config::new()
-                .nfa_size_limit(Some(NFA_SIZE_LIMIT))
+                .nfa_size_limit(Some(nfa_limit))
                 .hybrid_cache_capacity(2 * 1024 * 1024),
         )
         .build(regex)
@@ -794,6 +918,45 @@ mod tests {
 
     fn cm(go_pattern: &str, alphabet: &[u8]) -> Option<bool> {
         can_match(&pattern_rust_regex(go_pattern).unwrap(), alphabet)
+    }
+
+    /// The walk over an NFA says what the proof on its DFA says.
+    #[test]
+    fn walks_say_what_automata_say() {
+        let looks = [
+            "", "^", "$", r"\b", r"\B", "(?m)^", "(?m)$", r"\b\B", "$^", r"\B$",
+        ];
+        let parts = [
+            "", "a", r"\.", "[a.]", "a?", r"\W*", "http:", "//a", "/", "(a|/|)",
+        ];
+        let alphabets: [&[u8]; 4] = [b"a.", b"a", b".", ORDINARY_ALPHABET];
+        let mut matched = [0; 2];
+        for (first, last) in looks.iter().flat_map(|a| looks.iter().map(move |b| (a, b))) {
+            for (part, end) in parts.iter().flat_map(|a| parts.iter().map(move |b| (a, b))) {
+                let source = format!("/{first}{part}{last}{end}/");
+                let regex = pattern_rust_regex(&source).unwrap();
+                let nfa = build_nfa(&regex, NFA_SIZE_LIMIT).unwrap();
+                for target in [MatchTarget::Host, MatchTarget::HttpHost] {
+                    let spec = PatternSpec {
+                        form: PatternForm::Regex(regex.clone()),
+                        target,
+                        source: source.clone(),
+                        shortcut: None,
+                        flags: crate::Flags::B_EXACT,
+                        rich: None,
+                    };
+                    let mut budget = Budget::new(u64::MAX);
+                    let mut automaton = Overlap::of(&spec, &mut budget).unwrap();
+                    for alphabet in alphabets {
+                        let want = automaton.can_match_over(alphabet, &mut budget).unwrap();
+                        let got = can_match_text(&nfa, prefix_of(target), alphabet, &mut budget);
+                        assert_eq!(got, Ok(Some(want)), "{source} {target:?} {alphabet:?}");
+                        matched[usize::from(want)] += 1;
+                    }
+                }
+            }
+        }
+        assert!(matched.iter().all(|n| *n > 1000), "{matched:?}");
     }
 
     #[test]
