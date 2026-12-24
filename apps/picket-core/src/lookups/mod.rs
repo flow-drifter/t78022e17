@@ -27,6 +27,7 @@ pub mod api;
 pub mod clients;
 pub mod ingest;
 pub mod queue;
+#[cfg(feature = "testkit")]
 pub mod receipts;
 pub mod scope;
 pub mod selftest;
@@ -412,15 +413,18 @@ impl Lookups {
         if self.http.set_routes(provider_routes(state, &model).await) {
             tracing::info!("lookup providers' connections follow their routes' change");
         }
-        let lookups = state.lookups.clone();
-        state
-            .db
-            .write(move |c| {
-                let receipts = &lookups.queue.receipts;
-                receipts.supersede(receipts.obsolete(c, None)?);
-                Ok::<_, anyhow::Error>(())
-            })
-            .await?;
+        #[cfg(feature = "testkit")]
+        {
+            let lookups = state.lookups.clone();
+            state
+                .db
+                .write(move |c| {
+                    let receipts = &lookups.queue.receipts;
+                    receipts.supersede(receipts.obsolete(c, None)?);
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await?;
+        }
         let registry = self.registry.load_full();
         let mut opts = ClientOptions::new(Role::Core, registry, clients::factory(self.http.clone()));
         // Calls wait for a synchronised clock (README §2 Clocks; clients::WallClock).
