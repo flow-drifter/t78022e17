@@ -32,7 +32,7 @@ use picket_bundle::runs::{IpRuleInput, diff_runs};
 use picket_rules::Flags;
 use picket_rules::exclusion::next_left;
 use picket_rules::ip::IpRange;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::BuildCx;
 use super::build::{Ctx, MAX_IP_RULES, Mode};
@@ -428,7 +428,7 @@ pub fn read_groups(
         .query_row(params![bundle, cur.0, cur.1, cur.2, cur.3], |r| {
             Ok((r.get::<_, i64>(0)?, u128_of(&r.get::<_, Vec<u8>>(1)?)))
         })
-        .ok();
+        .optional()?;
     for g in groups.iter_mut() {
         g.sort_by(|a, b| a.order.cmp(&b.order));
     }
@@ -740,6 +740,25 @@ mod tests {
             }
         }
         out.into()
+    }
+
+    /// A next row that can't be read is an error, not the end of the rules: a build that took it for
+    /// the end would leave out every rule from there on.
+    #[test]
+    fn a_failed_read_of_the_next_row_is_not_the_end_of_the_rules() {
+        let c = Connection::open_in_memory().unwrap();
+        // The work file's columns, without its type checks: a text address can't be read.
+        c.execute_batch(
+            r#"CREATE TABLE bundle_build_ip_rules(bundle_id, fam, "first", "last", entry_id, feed_id, position,
+                 line_no, rule_type, kind, key, flags, value_json, first_seen_at);
+               INSERT INTO bundle_build_ip_rules(bundle_id, fam, "first", "last", entry_id)
+                 VALUES ('b', 1, 'text', x'00', 1);"#,
+        )
+        .unwrap();
+        let read = |c: &Connection| read_groups(c, "b", &fam_start(0), 10, &mut 0);
+        assert!(read(&c).is_err(), "the failed read ended the rules");
+        c.execute("DELETE FROM bundle_build_ip_rules", []).unwrap();
+        assert_eq!(read(&c).unwrap().2, None, "no row is the end");
     }
 
     /// The sweep, fed in pages with small work budgets, gives fold_runs' runs and rich sets, also of
