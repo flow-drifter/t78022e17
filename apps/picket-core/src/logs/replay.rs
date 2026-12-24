@@ -78,8 +78,9 @@ pub const PATTERN_RUNS: usize = 4096;
 pub const PATTERN_ROW_BYTES: usize = 64 * 1024 * 1024;
 /// Versions whose feeds' own exceptions the cache keeps.
 const LOCAL_ENTRIES: usize = 32;
-/// Memory of the feed runs' own exceptions kept ([`ReplayCaches::local_at`]).
-const RUN_LOCAL_BYTES: usize = 128 * 1024 * 1024;
+/// Memory of the feeds' own exceptions kept, once for versions ([`ReplayCaches::local`]) and once
+/// for feed runs ([`ReplayCaches::local_at`]).
+const LOCAL_BYTES: usize = 128 * 1024 * 1024;
 /// Memory of the versions' rewrite orders kept ([`ReplayCaches::rewrite_orders`]).
 const REWRITE_ORDER_BYTES: usize = 16 * 1024 * 1024;
 /// Published configs and versions kept; re-read after [`META_TTL`] so retention is seen.
@@ -149,6 +150,12 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Lru<K, V> {
             }
         }
         true
+    }
+
+    /// [`Self::insert`], but an entry heavier than `max_weight` on its own is kept too, alone: for
+    /// values that would otherwise be built again for every use, and are bounded elsewhere.
+    fn insert_any(&mut self, k: K, v: V, weight: usize) {
+        self.insert(k, v, weight.min(self.max_weight));
     }
 
     /// The entries with their last use (larger is more recent), in no order.
@@ -1045,8 +1052,8 @@ impl ReplayCaches {
             budget: Arc::new(PatternBudget::new(budget)),
             candidates: Mutex::new(Lru::new(CANDIDATE_ENTRIES, CANDIDATE_BYTES)),
             admissions: Mutex::new(Lru::new(META_ENTRIES, ADMISSION_BYTES)),
-            locals: Mutex::new(Lru::new(LOCAL_ENTRIES, usize::MAX)),
-            run_locals: Mutex::new(Lru::new(LOCAL_ENTRIES, RUN_LOCAL_BYTES)),
+            locals: Mutex::new(Lru::new(LOCAL_ENTRIES, LOCAL_BYTES)),
+            run_locals: Mutex::new(Lru::new(LOCAL_ENTRIES, LOCAL_BYTES)),
             limits: Mutex::new(Lru::new(META_ENTRIES, usize::MAX)),
             orders: Mutex::new(Lru::new(META_ENTRIES, REWRITE_ORDER_BYTES)),
             costs: Mutex::new(Lru::new(COST_ENTRIES, COST_BYTES)),
@@ -1109,7 +1116,7 @@ impl ReplayCaches {
             .local_exceptions(c, &mut 0)?
             .map(|(l, _)| Arc::new(l));
         if let Ok(mut m) = self.locals.lock() {
-            m.insert(k, l.clone(), 1);
+            m.insert_any(k, l.clone(), l.as_ref().map_or(0, |l| l.bytes()));
         }
         Ok(l)
     }
@@ -1135,11 +1142,8 @@ impl ReplayCaches {
             .map(|(l, _)| l)
             .unwrap_or_default();
         let l = Arc::new(l);
-        let bytes = l.feeds().map(|(_, e)| e.bytes()).sum::<usize>();
         if let Ok(mut m) = self.run_locals.lock() {
-            // One larger than that is kept too, alone: it would be built again for every value
-            // otherwise. The limit on a feed's exceptions bounds it.
-            m.insert(k, l.clone(), bytes.min(RUN_LOCAL_BYTES));
+            m.insert_any(k, l.clone(), l.bytes());
         }
         Ok(l)
     }
@@ -2587,6 +2591,42 @@ mod tests {
                 .unwrap(),
             picket_rules::classify::Line::Skipped => panic!("{line} skipped"),
         }
+    }
+
+    /// The versions' exceptions are kept by their size, and an index past the limit alone.
+    #[test]
+    fn version_exceptions_are_kept_by_size() {
+        use crate::feeds::testkit;
+        let c = crate::store::control::tests::db();
+        let entries = testkit::memory(&c).unwrap();
+        let first = crate::store::record::tests::run(1);
+        for (feed, n) in [("f", 50), ("big", 500)] {
+            let recs = (0..n)
+                .map(|i| {
+                    let line = format!("@@||n{i}.example^");
+                    testkit::rule(i + 1, &rule(&line), &line, first)
+                })
+                .collect();
+            testkit::seed(&c, entries.registry(), feed, Some(1), recs).unwrap();
+        }
+        let mut caches = ReplayCaches::new(entries);
+        let local = |caches: &ReplayCaches, feed: &str, head: &str| {
+            let v = version_at("b", head, feed, 1);
+            caches.local(&c, v.as_ref().as_ref().unwrap()).unwrap().unwrap()
+        };
+        let one = local(&caches, "f", "h0").bytes();
+        assert!(one > 0);
+        caches.locals = Mutex::new(Lru::new(LOCAL_ENTRIES, 3 * one));
+        let kept = |caches: &ReplayCaches| caches.locals.lock().unwrap().len();
+        for i in 0..5 {
+            local(&caches, "f", &format!("h{i}"));
+        }
+        assert_eq!(kept(&caches), 3);
+        let big = local(&caches, "big", "h9");
+        assert!(big.bytes() > 3 * one);
+        assert_eq!(kept(&caches), 1);
+        let again = local(&caches, "big", "h9");
+        assert!(Arc::ptr_eq(&big, &again), "kept, not built again");
     }
 
     #[test]

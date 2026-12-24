@@ -981,6 +981,11 @@ impl LocalByFeed {
         self.feeds.iter().map(|(f, e)| (f.as_str(), e))
     }
 
+    /// The bytes the exceptions take, approximately.
+    pub fn bytes(&self) -> usize {
+        self.feeds.values().map(LocalExceptions::bytes).sum()
+    }
+
     /// What the exceptions of its feed leave of `row`, a rule at `key` with conditions `rich`
     /// ([`LocalExceptions::apply`]). Past [`Self::rich_cut`] a block that would carry exclusions keeps
     /// whole, with an empty cut.
