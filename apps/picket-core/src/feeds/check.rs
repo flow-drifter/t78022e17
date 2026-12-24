@@ -1132,12 +1132,18 @@ async fn finish_feeds(
     // 1. The provider's record, state, listing and alerts.
     // A file over the download limit doesn't shrink by trying again, so its alert doesn't wait:
     // each feed's own (`on_failure`), or the provider's while it has no feed to raise one for.
-    let no_feeds = feeds.is_empty() && left_out.is_empty();
-    let over_limit_no_feed = no_feeds && whole.as_ref().is_some_and(|w| w.over_limit);
-    let feeds_over_limit = !results.is_empty()
-        && results
-            .iter()
-            .all(|r| matches!(r, Err(CheckError::OverDownloadLimit(_))));
+    let over_limit = match &whole {
+        Some(w) => w.over_limit,
+        None => {
+            !results.is_empty()
+                && results
+                    .iter()
+                    .all(|r| matches!(r, Err(CheckError::OverDownloadLimit(_))))
+        }
+    };
+    let has_feed = state.feeds.provider_feeds(&provider).iter().any(|f| f.enabled);
+    let over_limit_no_feed = over_limit && !has_feed;
+    let feeds_over_limit = over_limit && has_feed;
     let threshold = if over_limit_no_feed {
         Duration::ZERO
     } else {
@@ -1309,7 +1315,13 @@ async fn finish_feeds(
                     |r| r.get(0),
                 )?;
                 let since = if all_failed {
-                    let s = since.as_deref().and_then(crate::util::parse_ts).unwrap_or(now);
+                    // A check the feeds' own alerts cover restarts the streak, so another failure
+                    // after it waits for the whole threshold.
+                    let s = since
+                        .as_deref()
+                        .and_then(crate::util::parse_ts)
+                        .filter(|_| !feeds_over_limit)
+                        .unwrap_or(now);
                     tx.execute(
                         "UPDATE feed_provider_state SET failing_since = ?2 WHERE provider_id = ?1",
                         rusqlite::params![p, crate::util::ts(&s)],

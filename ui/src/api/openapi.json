@@ -18301,7 +18301,7 @@
             "type": "boolean"
           },
           "failing_since": {
-            "description": "The current streak of checks that failed as a whole or in every file.",
+            "description": "The current streak of checks that failed as a whole or in every file. It starts again with\neach check whose files were all over the download limit: their feeds have alerts of their own.",
             "type": [
               "string",
               "null"

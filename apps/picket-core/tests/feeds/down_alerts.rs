@@ -324,22 +324,21 @@ async fn a_feed_over_the_limit_alerts_at_once_and_loads_once_it_is_raised() {
     }
     over_limit(&c, "big").await;
 
-    // The next check is due only after the backoff, until the limit is raised. A "check now" that
-    // came while the scheduler's own check ran is still to be done first.
-    let mut due = None;
-    for _ in 0..5 {
-        check_after(&c, &time, Duration::ZERO, "big").await;
-        c.state.feeds.clear_last_check("big");
-        due = c.state.feeds.next_due("big");
-        if due.unwrap() > c.state.clock.now() + jiff::SignedDuration::from_mins(10) {
-            break;
-        }
-    }
-    let now = c.state.clock.now();
-    assert!(
-        due.unwrap() > now + jiff::SignedDuration::from_mins(10),
-        "{due:?} at {now}"
-    );
+    // Those checks don't count towards the provider's threshold for another failure.
+    status.store(503, Ordering::SeqCst);
+    check_after(&c, &time, 5 * MINUTE, "big").await;
+    assert!(alert(&c, "feed_provider_down:big").await.is_none());
+    status.store(200, Ordering::SeqCst);
+
+    // Once a "check now" that came while the scheduler's own check ran is done, the next check is
+    // due only after the backoff, until the limit is raised.
+    time.advance(3 * MINUTE);
+    wait_until("only the backoff's check to be due", || async {
+        let later = c.state.clock.now() + jiff::SignedDuration::from_mins(10);
+        free().await && c.state.feeds.next_due("big").is_some_and(|d| d > later)
+    })
+    .await;
+    c.state.feeds.clear_last_check("big");
     let before = checks(&c, "big").await;
     set_limit(&c, 2).await;
     wait_until("the check the raised limit starts", || async {

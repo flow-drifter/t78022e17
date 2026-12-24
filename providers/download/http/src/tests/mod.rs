@@ -296,6 +296,11 @@ async fn failed_checks() {
         let r = check1(&Module, &ctx(opts.clone(), d.path(), None), &cfg, None).await;
         if path == "/404" {
             assert!(matches!(r, Err(CheckError::Missing)), "{path}: {r:?}");
+        } else if path == "/big" {
+            assert!(
+                matches!(r, Err(CheckError::OverDownloadLimit(_))),
+                "{path}: {r:?}"
+            );
         } else {
             assert!(matches!(r, Err(CheckError::Failed(_))), "{path}: {r:?}");
         }

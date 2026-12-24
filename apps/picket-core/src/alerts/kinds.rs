@@ -146,7 +146,8 @@ delayed_kinds! {
         "How long a feed's checks must keep failing, counted from the first failure, before the alert is raised. A file over \
          feeds.max_download_mib raises it at the first failed check.";
     FEED_PROVIDER_DOWN = "feed_provider_down", 3600,
-        "How long a feed provider's checks must keep failing, counted from the first failure, before the alert is raised.";
+        "How long a feed provider's checks must keep failing, counted from the first failure, before the alert is raised. With no \
+         feed yet, a file over feeds.max_download_mib raises it at the first failed check.";
     SQS_QUEUE_DOWN = "sqs_queue_down", 3600,
         "How long an SQS queue's receives or deletes must keep failing, counted from the first failure, before the alert is \
          raised.";

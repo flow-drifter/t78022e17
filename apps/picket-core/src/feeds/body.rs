@@ -41,6 +41,9 @@ pub enum BodyError {
     /// Well-formed but unusable: a missing member, a line break in a line (422).
     #[error("{0}")]
     Invalid(String),
+    /// An export's entry whose `raw` line is over this many bytes (413).
+    #[error("an entry's raw line is longer than {0} bytes")]
+    LineTooLong(usize),
     /// Past a size cap (413).
     #[error("the body is too large")]
     TooLarge,
@@ -672,7 +675,7 @@ pub fn parse_export<R: Read>(
                                             ));
                                         }
                                         if v.len().saturating_add(b.len()) > max_line {
-                                            return Err(BodyError::TooLarge);
+                                            return Err(BodyError::LineTooLong(max_line));
                                         }
                                         v.extend_from_slice(b);
                                         Ok(())
@@ -1012,6 +1015,14 @@ mod tests {
                 String::from_utf8_lossy(bad)
             );
         }
+    }
+
+    /// The line's own limit isn't the download limit, so its error doesn't ask for a higher one.
+    #[test]
+    fn an_exports_long_line_is_not_a_large_body() {
+        let body = &br#"{"picket_feed_export": 1, "feed": {}, "entries": [{"raw": "abcde"}]}"#[..];
+        let e = parse_export(body, 4, &mut |_| Ok(()), &mut |_| Ok(())).unwrap_err();
+        assert_eq!(e.to_string(), "an entry's raw line is longer than 4 bytes");
     }
 
     /// feeds.md §4: a directive's value is an RFC 3339 date or date-time, or `none`.
