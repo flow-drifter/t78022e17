@@ -1727,3 +1727,73 @@ async fn sqs_payload_delivery_attributes_restart_failure_backoff_and_zero_min_in
     }
     assert!(q.lock().unwrap().bad_auth.is_empty());
 }
+
+/// A server's cooldown holds after a restart without SQS too: `--every` waits for its end, a
+/// single run sends no check, and a new location starts without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cooldown_holds_across_restarts_without_sqs() {
+    let limited = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let limit = limited.clone();
+    let srv = TestServer::start(&[LISTS_HOST], move |_: &Seen| {
+        if limit.load(Ordering::SeqCst) {
+            Reply::status(429).header("retry-after", "3600")
+        } else {
+            Reply::ok("a.example\n")
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("x.sqlite");
+    let cfg = |path: &str| {
+        write_json(
+            dir.path(),
+            "cfg.json",
+            &json!({
+                "config": {"url": format!("https://{LISTS_HOST}/{path}")},
+                "files": [{"file": "response", "format": "plain"}]
+            }),
+        )
+    };
+    let file = cfg("list.txt");
+    let once = [
+        "collect",
+        "--module",
+        "http",
+        "--config",
+        s(&file),
+        "--db",
+        s(&db),
+    ];
+    let time = ManualTime::new();
+    let runner = || runner_with_time(&srv, modules(), &[], time.clone());
+    let out = run(&runner(), &once).await.unwrap();
+    assert!(out.contains("response: rate-limited"), "{out}");
+    limited.store(false, Ordering::SeqCst);
+    srv.clear();
+
+    let out = run(&runner(), &once).await.unwrap();
+    assert!(
+        out.contains("no check: the server's cooldown lasts until"),
+        "{out}"
+    );
+    assert_eq!((srv.seen().len(), run_count(&db)), (0, 1));
+
+    let every = [&once[..], &["--every", "10m"]].concat();
+    let proc = spawn_collect(runner(), &every);
+    wait_until("the pause to be announced", || {
+        proc.out.text().contains("next check: ")
+    })
+    .await;
+    assert_eq!(srv.seen().len(), 0);
+    time.advance(Duration::from_secs(3601));
+    wait_until("the check after the pause", || run_count(&db) == 2).await;
+    proc.stop().await;
+
+    limited.store(true, Ordering::SeqCst);
+    time.advance(Duration::from_secs(600));
+    run(&runner(), &once).await.unwrap();
+    limited.store(false, Ordering::SeqCst);
+    cfg("other.txt");
+    let out = run(&runner(), &once).await.unwrap();
+    assert!(out.contains("response: changed"), "{out}");
+}

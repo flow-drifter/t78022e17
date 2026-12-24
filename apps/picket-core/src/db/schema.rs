@@ -243,9 +243,10 @@ pub struct Schema {
 /// Version 98: `feed_provider_state.down_since`, the streak the provider's alert waits on.
 /// Version 99: why and since when a file's format can't be detected
 /// (`feed_provider_file_formats.error`, `failed_since`, `over_limit`).
+/// Version 100: `feed_provider_state.failures`, for the backoff of a provider without feeds.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 99,
+    version: 100,
     sql: CORE_SQL,
 };
 
@@ -1931,7 +1932,7 @@ CREATE INDEX alerts_unsettled ON alerts(kind, edge_id) WHERE state = 'open' OR r
 -- last_nudge_at and last_nudge_message: the last SQS nudge and the id of the message that made
 -- it; k: the aggressiveness; source_gen as for
 -- feeds; last_check_at (min_interval), last_ok_at; failing_since: the current streak of checks
--- that failed as a whole or in every file; down_since: that streak without the checks whose
+-- that failed as a whole or in every file, and failures: how many; down_since: that streak without the checks whose
 -- feeds have alerts of their own, their files being over the download limit
 -- (feed_provider_down); check_started_at: the running
 -- check's start (a nudge after it makes the provider due again); skipped_json: selected files
@@ -1958,6 +1959,7 @@ CREATE TABLE feed_provider_state (
     last_ok_at TEXT,
     failing_since TEXT,
     down_since TEXT,
+    failures INTEGER NOT NULL DEFAULT 0,
     check_started_at TEXT,
     skipped_json TEXT,
     capacity_skipped_json TEXT,

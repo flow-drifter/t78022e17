@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 
 use super::*;
+use picket_provider_sdk::download::CooldownGate;
 use picket_provider_sdk::download::LastRun;
 use picket_provider_sdk::testkit::{Reply, Seen, Staging, TestClient, TestServer};
 
@@ -615,6 +616,11 @@ async fn a_truncated_tree_that_cant_be_walked() {
         vec!["changed", "missing"]
     );
     assert!(srv.seen().iter().any(|s| s.path.contains("/contents/")));
+    assert_eq!(
+        pc.state.get("missing"),
+        None,
+        "a walk that didn't finish and a 404 prove no absence"
+    );
 }
 
 /// Q2 (README §2 Bounded; providers.md §3): a walk keeps each file's full path, so it charges
@@ -994,6 +1000,7 @@ fn a_selection_edit_ends_a_failed_walks_wait_unless_the_listing_is_for_that_head
         serde_json::to_value(ProviderState {
             listed_head: listed.map(str::to_string),
             walk_failed: failed.map(|h| WalkFailed { head: h.into(), at }),
+            ..Default::default()
         })
         .unwrap()
     };
@@ -1006,4 +1013,78 @@ fn a_selection_edit_ends_a_failed_walks_wait_unless_the_listing_is_for_that_head
     assert!(m.state_for_selection_edit(&state(Some("b"), Some("b"))).is_none());
     assert!(m.state_for_selection_edit(&state(Some("a"), None)).is_none());
     assert!(m.state_for_selection_edit(&state(None, Some("b"))).is_some());
+}
+
+/// A file a complete tree doesn't hold costs no API request again until the head moves.
+#[tokio::test]
+async fn a_missing_file_is_asked_for_once_per_head() {
+    let (srv, repo) = fake().await;
+    let d = Staging::new();
+    let opts = srv.client();
+    let feeds = [fc("gone.txt", None)];
+    let mut state = None;
+    let mut check = async || {
+        let c = ctx(&opts, d.path(), None);
+        srv.clear();
+        let pc = Module
+            .check(&c, &cfg(), state.as_ref(), &feeds, &[])
+            .await
+            .unwrap();
+        state = Some(pc.state);
+        let api = srv.seen().iter().filter(|s| s.host != "github.com").count();
+        (kind(&pc.files[0].1), api)
+    };
+    set(&repo, H1, &[("a.txt", "a\n")]);
+    assert_eq!(check().await, ("missing", 1));
+    assert_eq!(check().await, ("missing", 0));
+    set(&repo, H2, &[("b.txt", "b\n")]);
+    assert_eq!(check().await, ("missing", 1));
+    set(&repo, H3, &[("gone.txt", "back\n")]);
+    assert_eq!(check().await.0, "changed");
+}
+
+/// So does a file whose directory is gone, once the walk of a truncated tree finished.
+#[tokio::test]
+async fn a_finished_walk_proves_a_file_missing() {
+    let (srv, repo) = fake().await;
+    let d = Staging::new();
+    let opts = srv.client();
+    let feeds = [fc("lists/old/gone.txt", None)];
+    set(&repo, H1, &[("lists/new/a.txt", "a\n")]);
+    repo.lock().unwrap().truncated = true;
+    let mut state = None;
+    for want in [3, 0] {
+        srv.clear();
+        let c = ctx(&opts, d.path(), None);
+        let pc = Module
+            .check(&c, &cfg(), state.as_ref(), &feeds, &[])
+            .await
+            .unwrap();
+        assert_eq!(kind(&pc.files[0].1), "missing");
+        let api = srv.seen().iter().filter(|s| s.host != "github.com").count();
+        assert_eq!(api, want, "the truncated tree, the root and lists");
+        state = Some(pc.state);
+    }
+}
+
+/// A pause that starts while a check runs stops its next request.
+#[tokio::test]
+async fn a_running_check_sends_nothing_during_a_pause() {
+    let (srv, repo) = fake().await;
+    let d = Staging::new();
+    let opts = srv.client();
+    set(&repo, H1, &[("a.txt", "a\n")]);
+    let until = Timestamp::now() + jiff::SignedDuration::from_hours(1);
+    let seen = Arc::new(srv);
+    let sent = seen.clone();
+    let c = ctx(&opts, d.path(), None).with_cooldown_gate(CooldownGate {
+        held: Arc::new(move || (!sent.seen().is_empty()).then_some(until)),
+        pause: Arc::new(|_| {}),
+    });
+    let out = Module.check(&c, &cfg(), None, &[fc("a.txt", None)], &[]).await;
+    assert!(
+        matches!(out, Err(CheckError::RateLimited { until: u }) if u == until),
+        "{out:?}"
+    );
+    assert_eq!(seen.seen().len(), 1, "only ls-refs went out");
 }

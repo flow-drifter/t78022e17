@@ -392,6 +392,8 @@ pub struct ProviderState {
     pub last_check_at: Option<Timestamp>,
     pub last_ok_at: Option<Timestamp>,
     pub failing_since: Option<Timestamp>,
+    /// Consecutive checks that failed as a whole or in every file.
+    pub failures: u32,
     pub check_started_at: Option<Timestamp>,
     pub schedule_dirty: bool,
     pub nudge_seq: i64,
@@ -412,7 +414,7 @@ pub fn load_provider_state(c: &Connection, provider: &str) -> rusqlite::Result<P
     Ok(c.query_row(
         "SELECT state_json, listing_json, next_check_at, due_cause, nudged_at, k, last_nudge_at, source_gen,
                 last_check_at, last_ok_at, failing_since, check_started_at, schedule_dirty, last_nudge_message,
-                nudge_seq, sqs_overflow_seq, sqs_failures, sqs_retry_at, creation_gen, coalesce(proxy_gen, 0)
+                nudge_seq, sqs_overflow_seq, sqs_failures, sqs_retry_at, creation_gen, coalesce(proxy_gen, 0), failures
          FROM feed_provider_state WHERE provider_id = ?1",
         [provider],
         |r| {
@@ -433,6 +435,7 @@ pub fn load_provider_state(c: &Connection, provider: &str) -> rusqlite::Result<P
                 last_check_at: t(r.get(8)?),
                 last_ok_at: t(r.get(9)?),
                 failing_since: t(r.get(10)?),
+                failures: u32::try_from(r.get::<_, i64>(20)?.max(0)).unwrap_or(u32::MAX),
                 check_started_at: t(r.get(11)?),
                 schedule_dirty: r.get::<_, i64>(12)? != 0,
                 nudge_seq: r.get(14)?,

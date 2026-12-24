@@ -16,10 +16,10 @@ use sha2::Digest;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
-use super::OverDownloadLimit;
-use super::http::{HttpClient, HttpError, Resp};
+use super::http::{self, HttpClient, HttpError, Req, Resp};
 use super::sqs::{SqsDelivery, SqsMessage};
 use super::store::{NoStore, Store};
+use super::{CheckError, OverDownloadLimit};
 
 /// A blob in the store, with what `manual_files` records for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,6 +180,40 @@ impl Ctx {
         let noted = self.cooldown.lock().ok().and_then(|g| *g);
         let held = self.gate.as_ref().and_then(|g| (g.held)());
         noted.into_iter().chain(held).filter(|u| *u > now).max()
+    }
+
+    /// Sends one request of a check behind the server's cooldown: none goes out while the
+    /// provider's scope cools down ([`Ctx::cooldown`]), and a `429` or `503` with a valid
+    /// `Retry-After` ([`http::cooldown_of`]) is [`CheckError::RateLimited`], noted so that no
+    /// later request of the check goes out either.
+    pub async fn send(&self, req: Req) -> Result<Resp, CheckError> {
+        self.send_with(req, http::cooldown_of).await
+    }
+
+    /// [`Ctx::send`] for a server with its own rate-limit answers: `cooldown` gives the deadline
+    /// an answer received at the given time asks for.
+    pub async fn send_with(
+        &self,
+        req: Req,
+        cooldown: fn(&Resp, Timestamp) -> Option<Timestamp>,
+    ) -> Result<Resp, CheckError> {
+        if let Some(until) = self.cooldown() {
+            return Err(CheckError::RateLimited { until });
+        }
+        let resp = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(HttpError::Cancelled.into()),
+            response = self.http.send(req) => response?,
+        };
+        // The answer's own time: a `Retry-After` in seconds counts from it, not from the check's
+        // start.
+        let now = Timestamp::now().max(self.now);
+        if let Some(until) = cooldown(&resp, now) {
+            resp.discard();
+            self.note_cooldown(until);
+            return Err(CheckError::RateLimited { until });
+        }
+        Ok(resp)
     }
 
     /// A module's listing walk couldn't finish (`why` says how far it got): the check gives no

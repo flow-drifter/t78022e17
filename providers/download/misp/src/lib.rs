@@ -20,6 +20,9 @@
 //!   timestamp less than [`SETTLE_SECS`] before the server's answer (its `Date`) isn't kept: an
 //!   edit stamped then may not be committed yet and wouldn't move it, so the next check fetches
 //!   the event again.
+//! - **Server cooldowns:** a `429` or `503` with a valid `Retry-After` stops the check's requests
+//!   ([`Ctx::send`]) and pauses the providers on the same server ([`origin_scope`]). The events
+//!   read before it, and those that need no request, keep their results.
 //! - `version` = the SHA-256 of the converted list (an event change that leaves the values and
 //!   their dates alone is `Unchanged`); `updated_at` = the event's timestamp.
 
@@ -42,7 +45,9 @@ use serde_json::Value;
 use url::Url;
 
 use event::{Counts, Event, Filter};
-use picket_provider_sdk::download::http::{HEAD_COST, HttpError, Req, Resp, bad_status, check_url, url_key};
+use picket_provider_sdk::download::http::{
+    HEAD_COST, HttpError, Req, Resp, bad_status, check_url, origin_scope, url_key,
+};
 use picket_provider_sdk::download::{
     ChangeTime, CheckError, CheckOutcome, Ctx, DownloadModule, FeedFormat, FileCheck, LITERAL_HEADERS,
     LastRun, Listing, Normalized, ProviderCheck, config_of, dates, glob, parse_config, schema_of,
@@ -212,7 +217,7 @@ impl Module {
     /// answer refused), then read off the async threads.
     async fn index(&self, ctx: &Ctx, c: &Config, base: &Url) -> Result<Vec<Event>, CheckError> {
         let url = base.join("events/index").map_err(failed)?;
-        let resp = ctx.http.send(get(url, &c.headers)?).await?;
+        let resp = ctx.send(get(url, &c.headers)?).await?;
         if resp.status != http::StatusCode::OK {
             return Err(status_error(ctx, resp, &c.headers).await);
         }
@@ -255,7 +260,7 @@ impl Module {
         }
         // `ev.uuid` passed `is_uuid`: nothing in it can leave the path.
         let url = base.join(&format!("events/view/{}", ev.uuid)).map_err(failed)?;
-        let resp = ctx.http.send(get(url, &c.headers)?).await?;
+        let resp = ctx.send(get(url, &c.headers)?).await?;
         if resp.status == http::StatusCode::NOT_FOUND {
             return Err(CheckError::Missing);
         }
@@ -352,6 +357,10 @@ impl DownloadModule for Module {
             ));
         }
         Ok(())
+    }
+
+    fn pause_scope(&self, cfg: &Value) -> String {
+        origin_scope(cfg.get("url").and_then(Value::as_str).unwrap_or_default())
     }
 
     /// It writes `plain` lists.

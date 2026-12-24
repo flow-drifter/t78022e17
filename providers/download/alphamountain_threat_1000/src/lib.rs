@@ -10,6 +10,8 @@
 //!   a `plain` file with one `hostname` per line for rows with `risk_score ≥ min_risk_score`; a
 //!   cell holding CR or LF is rejected and counted. The feed's format must be `plain`, whose
 //!   parser rejects and counts any line that isn't a name, IP or CIDR.
+//! - **Server cooldowns:** a `429` or `503` with a valid `Retry-After` pauses the providers on the
+//!   same server ([`origin_scope`]).
 //! - `version` = the ETag, else the CSV's SHA-256; `updated_at` = `Last-Modified`, else the
 //!   download time.
 //! - Recommended modes: `dns: aggregate` (a rolling top 1,000), `ip: drop`, `browser: drop`.
@@ -31,7 +33,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use picket_provider_sdk::download::http::{HEAD_COST, Req, bad_status, check_url, etag_of, last_modified_of};
+use picket_provider_sdk::download::http::{
+    HEAD_COST, Req, bad_status, check_url, etag_of, last_modified_of, origin_scope,
+};
 use picket_provider_sdk::download::{
     ChangeTime, CheckError, CheckOutcome, Ctx, DownloadModule, FileCheck, LastRun, Normalized, ProviderCheck,
 };
@@ -112,7 +116,7 @@ impl Module {
                 req = req.header("if-modified-since", lm)?;
             }
         }
-        let resp = ctx.http.send(req).await?;
+        let resp = ctx.send(req).await?;
         if resp.status == http::StatusCode::NOT_MODIFIED && last.is_some() && same_min {
             return Ok(CheckOutcome::Unchanged {
                 state: None,
@@ -204,6 +208,10 @@ impl DownloadModule for Module {
 
     fn check_file(&self, _cfg: &Value, file: &str, _pattern: bool) -> Result<(), String> {
         if file == FILE { Ok(()) } else { Err(one_file()) }
+    }
+
+    fn pause_scope(&self, cfg: &Value) -> String {
+        origin_scope(cfg.get("url").and_then(Value::as_str).unwrap_or(DEFAULT_URL))
     }
 
     fn default_files(&self) -> Vec<(String, Value)> {

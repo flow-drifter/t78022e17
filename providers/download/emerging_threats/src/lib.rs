@@ -33,12 +33,12 @@ use url::Url;
 
 use picket_provider_sdk::download::archive::{self, Format, Limits};
 use picket_provider_sdk::download::http::{
-    HEAD_COST, HttpError, Req, Resp, bad_status, check_url, etag_of, last_modified_of, url_key,
-    url_key_digest,
+    self as sdk_http, HEAD_COST, HttpError, Req, Resp, bad_status, check_url, etag_of, last_modified_of,
+    origin_scope, url_key, url_key_digest,
 };
 use picket_provider_sdk::download::{
     CheckError, CheckOutcome, Ctx, DownloadModule, FeedFormat, FileCheck, Listing, Normalized, ProviderCheck,
-    config_of, dates, parse_config, schema_of,
+    config_of, parse_config, schema_of,
 };
 
 /// Proofpoint's published ET Open rules host.
@@ -212,22 +212,11 @@ pub fn parse_md5(text: &str) -> Result<String, String> {
 /// Computes the cooldown deadline for a `429` or `503` response: honours a valid `Retry-After`,
 /// and defaults to ET's 30-minute cooldown when `429` arrives without one.
 pub fn cooldown_from(status: u16, retry_after: Option<&str>, now: Timestamp) -> Option<Timestamp> {
-    if !matches!(status, 429 | 503) {
-        return None;
-    }
-    if let Some(until) = retry_after
-        .and_then(|v| dates::retry_after(v, now))
-        .and_then(|u| dates::bound_cooldown(u, now))
-    {
-        return Some(until);
-    }
-    if status == 429 {
-        return now
-            .checked_add(RATE_LIMIT_COOLDOWN)
-            .ok()
-            .and_then(|u| dates::bound_cooldown(u, now));
-    }
-    None
+    sdk_http::cooldown_from(status, retry_after, now).or_else(|| {
+        (status == 429)
+            .then(|| now.checked_add(RATE_LIMIT_COOLDOWN).ok())
+            .flatten()
+    })
 }
 
 fn urls_for(cfg: &Config) -> Result<(Url, Url, Url), String> {
@@ -248,21 +237,10 @@ pub struct Module;
 
 impl Module {
     async fn send(&self, ctx: &Ctx, req: Req) -> Result<Resp, CheckError> {
-        if let Some(until) = ctx.cooldown() {
-            return Err(CheckError::RateLimited { until });
-        }
-        let resp = tokio::select! {
-            biased;
-            _ = ctx.cancel.cancelled() => return Err(HttpError::Cancelled.into()),
-            response = ctx.http.send(req) => response?,
-        };
-        let now = Timestamp::now().max(ctx.now);
-        if let Some(until) = cooldown_from(resp.status.as_u16(), resp.header("retry-after"), now) {
-            resp.discard();
-            ctx.note_cooldown(until);
-            return Err(CheckError::RateLimited { until });
-        }
-        Ok(resp)
+        ctx.send_with(req, |resp, now| {
+            cooldown_from(resp.status.as_u16(), resp.header("retry-after"), now)
+        })
+        .await
     }
 
     async fn read_limited(ctx: &Ctx, resp: Resp, limit: usize) -> Result<Vec<u8>, CheckError> {
@@ -407,13 +385,10 @@ impl DownloadModule for Module {
     }
 
     fn pause_scope(&self, cfg: &Value) -> String {
-        let base = cfg
-            .get("base_url")
-            .and_then(Value::as_str)
-            .unwrap_or(DEFAULT_BASE_URL);
-        Url::parse(base).map_or_else(
-            |_| self.id().to_string(),
-            |u| format!("http:{}", u.origin().ascii_serialization()),
+        origin_scope(
+            cfg.get("base_url")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_BASE_URL),
         )
     }
 
