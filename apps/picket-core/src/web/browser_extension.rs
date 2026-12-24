@@ -253,10 +253,9 @@ pub async fn download(State(s): State<SharedState>, AxPath(name): AxPath<String>
     let Ok(f) = tokio::fs::File::open(path).await else {
         return not_found();
     };
-    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
-        tokio::io::AsyncReadExt::take(f, b.size),
-        64 * 1024,
-    ));
+    let Ok((body, _)) = super::download::file_body(f.into_std().await, Some(b.size)) else {
+        return not_found();
+    };
     let ct = if b.browser == "firefox" {
         "application/x-xpinstall"
     } else {
