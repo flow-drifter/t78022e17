@@ -424,53 +424,7 @@ async fn blocked(addr: std::net::SocketAddr, name: &str) -> bool {
 
 /// Starts the real edge in `d` against `c` and approves it. Returns it with its id.
 async fn approved(c: &common::Core, d: &Dirs) -> (service::Running, String) {
-    std::fs::create_dir_all(d.config.parent().unwrap()).unwrap();
-    std::fs::write(
-        &d.config,
-        serde_json::to_vec_pretty(&json!({
-            "core_url": format!("https://127.0.0.1:{}", c.info.edge.port()),
-            "core_key": c.info.fingerprint,
-            "updates_enabled": false,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let r = service::start(
-        Options {
-            config: Some(d.config.clone()),
-            data_dir: Some(d.data.clone()),
-            runtime_dir: d.run.clone(),
-        },
-        tuning(d),
-        |_| {},
-    )
-    .await
-    .unwrap();
-    let edge = Arc::clone(&r.edge);
-    let fp = edge.identity.fingerprint.clone();
-    assert!(
-        eventually(|| async {
-            picket_core::edges::list_pending(&c.state.db)
-                .await
-                .unwrap()
-                .iter()
-                .any(|p| p.key == fp)
-        })
-        .await
-    );
-    let id = picket_core::edges::approve_pending(
-        &c.state.config,
-        &fp,
-        picket_core::config::model::EdgeDef {
-            name: "ucg".into(),
-            ..Default::default()
-        },
-        Actor::cli(),
-    )
-    .await
-    .unwrap()
-    .id;
-    (r, id)
+    common::edge::start_real(c, &d.config, &d.data, &d.run, tuning(d)).await
 }
 
 /// Bundles end to end (build-and-test.md §5 "Bundles"; bundles.md §7, edge.md §13): core builds

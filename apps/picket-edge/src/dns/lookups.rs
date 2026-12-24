@@ -477,8 +477,8 @@ impl Lookups {
                 add_counters(e, &m);
             }
         }
-        drop(retired);
         self.clients.store(Arc::new(next));
+        drop(retired);
         *self.specs.lock().unwrap_or_else(PoisonError::into_inner) = specs;
         // `old` still holds every dropped provider's client, and through it its HTTP client.
         drop(old);
@@ -538,54 +538,80 @@ impl Lookups {
 
     /// The heartbeat's `lookups` (api.md §3): running totals per provider.
     pub fn metrics(&self) -> BTreeMap<String, LookupMetrics> {
-        let mut out: BTreeMap<String, LookupMetrics> = BTreeMap::new();
+        // Held to the end: `configure` moves a client from one map to the other under it.
         let retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
-        for (id, m) in retired.iter() {
-            out.insert(id.clone(), m.clone());
-        }
-        drop(retired);
+        let mut out: BTreeMap<String, LookupMetrics> =
+            retired.iter().map(|(id, m)| (id.clone(), m.clone())).collect();
         for (id, c) in self.clients.load().iter() {
-            let m = c.metrics();
-            let e = out.entry(id.clone()).or_default();
-            add_counters(e, &m);
-            // Gauges are the live client's.
-            e.breaker_open = m.breaker_open;
-            e.entries = m.entries;
-            e.bytes = m.bytes;
-            e.inflight = m.inflight;
+            // The live client's own metrics, so its state and gauges are what it reports now.
+            let mut m = c.metrics();
+            if let Some(earlier) = out.get(id) {
+                add_counters(&mut m, earlier);
+            }
+            out.insert(id.clone(), m);
         }
         out
     }
 }
 
 fn add_hist(a: &mut Histogram, b: &Histogram) {
-    if a.buckets.len() < b.buckets.len() {
-        a.buckets.resize(b.buckets.len(), 0);
+    let Histogram { buckets, sum, count } = b;
+    if a.buckets.len() < buckets.len() {
+        a.buckets.resize(buckets.len(), 0);
     }
-    for (x, y) in a.buckets.iter_mut().zip(&b.buckets) {
+    for (x, y) in a.buckets.iter_mut().zip(buckets) {
         *x = x.saturating_add(*y);
     }
-    a.sum = a.sum.saturating_add(b.sum);
-    a.count = a.count.saturating_add(b.count);
+    a.sum = a.sum.saturating_add(*sum);
+    a.count = a.count.saturating_add(*count);
 }
 
+/// Adds `b`'s running totals to `a`'s; `a` keeps its own gauges and state.
+///
+/// Destructures without `..`, so a new field fails to compile until it is sorted into one or
+/// the other here.
 fn add_counters(a: &mut LookupMetrics, b: &LookupMetrics) {
-    a.calls = a.calls.saturating_add(b.calls);
-    add_hist(&mut a.call_ms, &b.call_ms);
-    a.timeouts = a.timeouts.saturating_add(b.timeouts);
-    a.late = a.late.saturating_add(b.late);
-    a.errors = a.errors.saturating_add(b.errors);
-    a.rejected = a.rejected.saturating_add(b.rejected);
-    a.paused = a.paused.saturating_add(b.paused);
-    a.cache_hits = a.cache_hits.saturating_add(b.cache_hits);
-    a.set_hits = a.set_hits.saturating_add(b.set_hits);
-    a.cache_misses = a.cache_misses.saturating_add(b.cache_misses);
-    a.evictions = a.evictions.saturating_add(b.evictions);
+    let LookupMetrics {
+        calls,
+        call_ms,
+        timeouts,
+        late,
+        errors,
+        rejected,
+        refused,
+        auth_errors,
+        paused,
+        cache_hits,
+        set_hits,
+        cache_misses,
+        evictions,
+        breaker_open: _,
+        entries: _,
+        bytes: _,
+        inflight: _,
+        state: _,
+        retry_after_s: _,
+        cache_generation: _,
+    } = b;
+    add_hist(&mut a.call_ms, call_ms);
+    a.calls = a.calls.saturating_add(*calls);
+    a.timeouts = a.timeouts.saturating_add(*timeouts);
+    a.late = a.late.saturating_add(*late);
+    a.errors = a.errors.saturating_add(*errors);
+    a.rejected = a.rejected.saturating_add(*rejected);
+    a.refused = a.refused.saturating_add(*refused);
+    a.auth_errors = a.auth_errors.saturating_add(*auth_errors);
+    a.paused = a.paused.saturating_add(*paused);
+    a.cache_hits = a.cache_hits.saturating_add(*cache_hits);
+    a.set_hits = a.set_hits.saturating_add(*set_hits);
+    a.cache_misses = a.cache_misses.saturating_add(*cache_misses);
+    a.evictions = a.evictions.saturating_add(*evictions);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use picket_api::session::LookupClientState;
 
     /// #66: a `dns` provider's server with a proxy the config doesn't define fails its query:
     /// it is never asked directly.
@@ -618,22 +644,111 @@ mod tests {
     }
 
     #[test]
-    fn retired_totals_are_added() {
-        let mut a = LookupMetrics {
-            calls: 2,
-            ..Default::default()
-        };
-        let mut b = LookupMetrics {
-            calls: 3,
+    fn every_running_total_is_added_and_no_gauge() {
+        let earlier = LookupMetrics {
+            calls: 1,
+            call_ms: Histogram {
+                buckets: vec![1, 2],
+                sum: 9,
+                count: 3,
+            },
+            timeouts: 2,
+            late: 3,
+            errors: 4,
+            rejected: 5,
+            refused: 6,
+            auth_errors: 7,
             breaker_open: 1,
-            ..Default::default()
+            paused: 8,
+            cache_hits: 9,
+            set_hits: 10,
+            cache_misses: 11,
+            evictions: 12,
+            entries: 13,
+            bytes: 14,
+            inflight: Some(15),
+            state: LookupClientState::Refused,
+            retry_after_s: Some(16),
+            cache_generation: Some("0123456789abcdef".into()),
         };
-        b.call_ms.buckets = vec![1, 2];
-        b.call_ms.count = 3;
-        add_counters(&mut a, &b);
-        assert_eq!(a.calls, 5);
-        assert_eq!(a.call_ms.count, 3);
-        assert_eq!(a.breaker_open, 0, "gauges aren't summed");
+        let mut a = LookupMetrics::default();
+        add_counters(&mut a, &earlier);
+        let once = LookupMetrics {
+            breaker_open: 0,
+            entries: 0,
+            bytes: 0,
+            inflight: None,
+            state: LookupClientState::Active,
+            retry_after_s: None,
+            cache_generation: None,
+            ..earlier.clone()
+        };
+        assert_eq!(a, once);
+        add_counters(&mut a, &earlier);
+        assert_eq!((a.calls, a.refused, a.auth_errors), (2, 12, 14));
+        assert_eq!(a.call_ms.buckets, [2, 4]);
+    }
+
+    /// The heartbeat's entry is the live client's own metrics. A client that is dropped leaves its
+    /// totals, not its state, retry time or generation; a new one adds to those totals.
+    #[tokio::test(start_paused = true)]
+    async fn the_heartbeat_holds_all_of_a_clients_metrics_and_a_dropped_ones_totals() {
+        use picket_lookup::testkit::ScriptedModule;
+        use picket_lookup::{Answer, LookupError, Verdict};
+        let module = ScriptedModule::new("http_json", |_, _, n| {
+            Box::pin(async move {
+                match n {
+                    1 => Err(LookupError::Refused {
+                        retry_after: None,
+                        message: "no".into(),
+                    }),
+                    2 => Err(LookupError::InvalidCredentials(anyhow::anyhow!("no"))),
+                    _ => Ok(Answer {
+                        verdict: Verdict::Clean,
+                        detail: None,
+                    }),
+                }
+            })
+        });
+        let mut registry = picket_lookup::Registry::empty();
+        registry.insert(module);
+        let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
+        let lk = Lookups::with_registry(Weak::new(), logs, Arc::new(registry), None);
+        let with_generation = |generation: &str| {
+            let mut p = provider("http_json", serde_json::json!({}));
+            p["cache_generation"] = generation.into();
+            serde_json::json!({"q9": p})
+        };
+        lk.configure(&cfg(with_generation("0123456789abcdef"), &["q9"]));
+        for name in ["a.example", "b.example", "c.example"] {
+            look_up(&lk, "q9", name).await;
+        }
+
+        let own = lk.get("q9").unwrap().metrics();
+        assert_eq!((own.calls, own.refused, own.auth_errors), (3, 1, 1));
+        assert_eq!(own.state, LookupClientState::InvalidCredentials);
+        assert!(own.retry_after_s.is_some());
+        assert_eq!(own.cache_generation.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(lk.metrics()["q9"], own);
+
+        lk.configure(&cfg(serde_json::json!({}), &[]));
+        let totals = LookupMetrics {
+            entries: 0,
+            bytes: 0,
+            inflight: None,
+            state: LookupClientState::Active,
+            retry_after_s: None,
+            cache_generation: None,
+            ..own
+        };
+        assert_eq!(lk.metrics()["q9"], totals, "only the totals stay");
+
+        lk.configure(&cfg(with_generation("fedcba9876543210"), &["q9"]));
+        look_up(&lk, "q9", "a.example").await;
+        let m = lk.metrics().remove("q9").unwrap();
+        assert_eq!((m.calls, m.refused, m.auth_errors), (4, 1, 1));
+        assert_eq!(m.state, LookupClientState::Active);
+        assert_eq!(m.cache_generation.as_deref(), Some("fedcba9876543210"));
     }
 
     fn cfg(providers: serde_json::Value, attach: &[&str]) -> EdgeConfig {
@@ -658,11 +773,15 @@ mod tests {
     }
 
     async fn look(l: &Lookups, id: &str) {
+        look_up(l, id, "a.example").await;
+    }
+
+    async fn look_up(l: &Lookups, id: &str, name: &str) {
         let _ = l
             .get(id)
             .unwrap()
             .lookup_sync(picket_lookup::SyncRequest {
-                name: "a.example",
+                name,
                 deadline: tokio::time::Instant::now() + Duration::from_millis(300),
                 call: true,
                 tag: None,

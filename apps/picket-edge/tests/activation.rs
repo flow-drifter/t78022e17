@@ -4723,6 +4723,19 @@ async fn only_sync_attached_providers_run_and_the_last_one_releases_its_module()
     assert_eq!(counters.get(), (2, 1));
     assert_eq!(edge.dns.lookups.ids(), ["vp"]);
     assert!(blocked_by("vp").await);
+
+    // An activation under way has moved the client on, but queries still run the old publication:
+    // the heartbeat names the generation they run, so core doesn't take a flush as confirmed yet.
+    let mut flushed = cfg_with(&["vp"]);
+    flushed["lookup_providers"]["vp"]["cache_generation"] = "fedcba9876543210".into();
+    edge.dns
+        .lookups
+        .configure(&serde_json::from_value(flushed).unwrap());
+    let client = edge.dns.lookups.get("vp").unwrap();
+    assert_eq!(&*client.generation(), "fedcba9876543210");
+    let beat = picket_edge::report::heartbeat(&edge, &mut Default::default()).await;
+    let reported = beat.metrics.lookups["vp"].cache_generation.as_deref();
+    assert_eq!(reported, Some(generation));
     r.shutdown().await;
 }
 

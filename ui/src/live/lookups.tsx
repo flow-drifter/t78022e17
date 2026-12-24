@@ -109,6 +109,8 @@ function comparableLookupStored(raw: unknown): Record<string, unknown> {
 
 function degradedMessage(status: LookupProviderStatus): { severity: "critical" | "warning"; title: string; body: ReactNode } {
   const retryPart = status.retry_at ? <> Next retry at {timestamp(status.retry_at)}.</> : null;
+  // The state outlasts the pause: it stays until the provider answers a call.
+  const pauseEnded = " The pause has ended, but the provider hasn’t answered a lookup since.";
   switch (status.state) {
     case "invalid_credentials":
       return {
@@ -120,13 +122,13 @@ function degradedMessage(status: LookupProviderStatus): { severity: "critical" |
       return {
         severity: "warning",
         title: "Rate limited",
-        body: <>Requests are backed off after rate limiting.{retryPart} Cached verdicts remain available.</>,
+        body: <>The provider rate limited requests.{retryPart ?? pauseEnded} Cached verdicts remain available.</>,
       };
     case "refused":
       return {
         severity: "warning",
         title: "Provider refusing requests",
-        body: <>Requests are paused after repeated access refusals.{retryPart} Cached verdicts remain available.</>,
+        body: <>The provider repeatedly refused requests.{retryPart ?? pauseEnded} Cached verdicts remain available.</>,
       };
     case "breaker_open":
       return {

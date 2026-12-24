@@ -909,7 +909,6 @@ describe("lookup alerts, recovery actions, and provider attribution (#1189)", ()
       title: "Threat API refusing requests",
       details: {
         provider: "prov-http",
-        state: "refused",
         breaker_open_on_core: false,
         breaker_open_on_edges: [],
         paused_on_core: false,

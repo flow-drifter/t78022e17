@@ -14,7 +14,7 @@ use picket_bundle::verdict::VerdictKind;
 use picket_core::config::model::EntityKind;
 use picket_core::config::{Actor, Op};
 use picket_core::lookups::store::{Incoming, ProviderView};
-use picket_edge::service::{self, Options, Tuning};
+use picket_edge::service::{self, Tuning};
 use picket_lookup::{Source, StoredVerdict, SyncRequest, SyncResult};
 use serde_json::json;
 
@@ -58,6 +58,11 @@ fn tuning(d: &Dirs) -> Tuning {
     t.shipper.retry_max = Duration::from_millis(100);
     t.supervisor.min = Duration::from_millis(20);
     t
+}
+
+/// Starts the real edge in `d` against `c` and approves it. Returns it with its id.
+async fn start_edge(c: &common::Core, d: &Dirs, tuning: Tuning) -> (service::Running, String) {
+    common::edge::start_real(c, &d.config, &d.data, &d.run, tuning).await
 }
 
 /// Records a verdict straight into core's store, as a log batch would.
@@ -178,52 +183,8 @@ async fn the_real_edge_activates_a_published_verdict_set_and_answers_from_it() {
     .await;
 
     let d = dirs();
-    std::fs::create_dir_all(d.config.parent().unwrap()).unwrap();
-    std::fs::write(
-        &d.config,
-        serde_json::to_vec_pretty(&json!({
-            "core_url": format!("https://127.0.0.1:{}", c.info.edge.port()),
-            "core_key": c.info.fingerprint,
-            "updates_enabled": false,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let r = service::start(
-        Options {
-            config: Some(d.config.clone()),
-            data_dir: Some(d.data.clone()),
-            runtime_dir: d.run.clone(),
-        },
-        tuning(&d),
-        |_| {},
-    )
-    .await
-    .unwrap();
+    let (r, id) = start_edge(&c, &d, tuning(&d)).await;
     let edge = Arc::clone(&r.edge);
-    let fp = edge.identity.fingerprint.clone();
-    assert!(
-        eventually(|| async {
-            picket_core::edges::list_pending(&c.state.db)
-                .await
-                .unwrap()
-                .iter()
-                .any(|p| p.key == fp)
-        })
-        .await
-    );
-    let out = picket_core::edges::approve_pending(
-        &c.state.config,
-        &fp,
-        picket_core::config::model::EdgeDef {
-            name: "ucg".into(),
-            ..Default::default()
-        },
-        Actor::cli(),
-    )
-    .await
-    .unwrap();
-    let id = out.id.clone();
 
     // The edge activates the head its config names (core's current one), and reports it in `have`.
     let current = || {
@@ -482,52 +443,8 @@ async fn a_txt_query_first_never_holds_back_the_lookup_of_the_a() {
     put_entity(&c, "profiles", "default", p).await;
 
     let d = dirs();
-    std::fs::create_dir_all(d.config.parent().unwrap()).unwrap();
-    std::fs::write(
-        &d.config,
-        serde_json::to_vec_pretty(&json!({
-            "core_url": format!("https://127.0.0.1:{}", c.info.edge.port()),
-            "core_key": c.info.fingerprint,
-            "updates_enabled": false,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let r = service::start(
-        Options {
-            config: Some(d.config.clone()),
-            data_dir: Some(d.data.clone()),
-            runtime_dir: d.run.clone(),
-        },
-        tuning(&d),
-        |_| {},
-    )
-    .await
-    .unwrap();
+    let (r, id) = start_edge(&c, &d, tuning(&d)).await;
     let edge = Arc::clone(&r.edge);
-    let fp = edge.identity.fingerprint.clone();
-    assert!(
-        eventually(|| async {
-            picket_core::edges::list_pending(&c.state.db)
-                .await
-                .unwrap()
-                .iter()
-                .any(|p| p.key == fp)
-        })
-        .await
-    );
-    let id = picket_core::edges::approve_pending(
-        &c.state.config,
-        &fp,
-        picket_core::config::model::EdgeDef {
-            name: "ucg".into(),
-            ..Default::default()
-        },
-        Actor::cli(),
-    )
-    .await
-    .unwrap()
-    .id;
     assert!(
         eventually(|| async {
             let a = edge.active();
@@ -576,5 +493,93 @@ async fn a_txt_query_first_never_holds_back_the_lookup_of_the_a() {
     );
     assert_eq!(verdicts().await, 1, "one verdict is stored");
     assert_eq!(module.calls(), 1);
+    r.shutdown().await;
+}
+
+/// What the real edge reports of its lookup client reaches the provider's status: a flush is
+/// pending until the edge runs the new generation, and rejected credentials show as such and raise
+/// their own alert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_real_edge_confirms_a_flush_and_reports_rejected_credentials() {
+    use common::bundles::{get, ui};
+    use picket_lookup::testkit::ScriptedModule;
+    use picket_lookup::{LookupError, Registry};
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    c.state.clock.pin(true);
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    for (kind, body) in [
+        (
+            EntityKind::LookupProvider,
+            json!({"id": "q9", "name": "Q9", "module": "http_json",
+                "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+                "recheck": {"enabled": false}}),
+        ),
+        (
+            EntityKind::Profile,
+            json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        ),
+    ] {
+        c.state
+            .config
+            .apply(kind, Op::Create(body), Actor::cli(), None)
+            .await
+            .unwrap();
+    }
+    let mut registry = Registry::empty();
+    registry.insert(ScriptedModule::new("http_json", |_, _, _| {
+        Box::pin(async { Err(LookupError::InvalidCredentials(anyhow::anyhow!("rejected"))) })
+    }));
+    let d = dirs();
+    let mut t = tuning(&d);
+    t.lookup_registry = Some(Arc::new(registry));
+    let (r, id) = start_edge(&c, &d, t).await;
+
+    // The status, and the edge's part of it (null before its first report).
+    let status = || async {
+        let (st, status) = get(&c, "/lookup-providers/q9/status").await;
+        assert_eq!(st, 200, "{status}");
+        let instances = status["instances"].as_array().unwrap();
+        let on_edge = instances.iter().find(|i| i["where"] == id.as_str()).cloned();
+        (status, on_edge.unwrap_or_default())
+    };
+    common::wait::poll("the edge to run the provider's generation", || async {
+        status().await.1["flush_state"] == "confirmed"
+    })
+    .await;
+
+    let flushed = ui(&c, reqwest::Method::POST, "/lookup-providers/q9/flush")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(flushed.status(), 200);
+    let flushed: serde_json::Value = flushed.json().await.unwrap();
+    assert_eq!(flushed["confirmed"], false, "{flushed}");
+    assert_eq!(flushed["pending_edges"], json!([id]), "{flushed}");
+    common::wait::poll("the edge to confirm the flush", || async {
+        let (status, on_edge) = status().await;
+        status["flush_state"] == "confirmed" && on_edge["cache_generation"] == flushed["cache_generation"]
+    })
+    .await;
+    let (before, on_edge) = status().await;
+    assert_eq!(before["flush_history"][0]["confirmed"], true, "{before}");
+    assert_eq!(on_edge["state"], "active", "{on_edge}");
+
+    assert!(matches!(
+        lookup(&r.edge, "a.example.org", true).await,
+        SyncResult::Error { .. }
+    ));
+    common::wait::poll("the edge to report the rejected credentials", || async {
+        status().await.1["state"] == "invalid_credentials"
+    })
+    .await;
+    picket_core::lookups::sample_once(&c.state).await.unwrap();
+    let (after, on_edge) = status().await;
+    assert_eq!(after["state"], "invalid_credentials", "{after}");
+    assert_eq!(on_edge["auth_errors"], 1, "{on_edge}");
+    assert!(on_edge["retry_at"].is_string(), "{on_edge}");
+    let alerts = after["open_alerts"].as_array().unwrap();
+    assert_eq!(alerts.len(), 1, "{after}");
+    assert_eq!(alerts[0]["kind"], "lookup_provider_auth_failed", "{after}");
     r.shutdown().await;
 }
