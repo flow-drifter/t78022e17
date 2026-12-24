@@ -268,6 +268,21 @@ fn structural() -> Vec<String> {
         tall = format!("(?:{tall})*b");
     }
     v.push(tall);
+    // Around Go's height limit: each element the branches share is a level.
+    for n in 996..=1001 {
+        for element in [".", "[ab]"] {
+            let d = element.repeat(n);
+            v.extend([
+                format!("(?i){d}a|{d}b"),
+                format!("(?i)^https?:\\/\\/({d}a|{d}b)"),
+                format!("(?i)(?:{d}a|{d}b)*"),
+                format!("(?i){d}|{d}"),
+                format!("(?i){d}|{d}b|{d}c+"),
+            ]);
+        }
+        let d = "a.".repeat(n / 2);
+        v.push(format!("(?i){d}a|{d}b"));
+    }
     let alts: Vec<String> = (1..400).map(|i| "x".repeat(i)).collect();
     v.push(alts.join("|"));
     v
