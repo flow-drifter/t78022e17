@@ -88,7 +88,8 @@ export function findBundleConflictFields(
 
 export interface BundleStorageMetrics {
   hasShards: boolean;
-  totalMemBytes: number;
+  /** What an edge holds for the published version, as Core counts it; null when there is none. */
+  totalMemBytes: number | null;
   hotMemBytes: number;
   coldDiskBytes: number;
   hotKeys: number;
@@ -101,10 +102,8 @@ export function computeBundleStorage(detail: BundleDetail | undefined): BundleSt
   const ipShards = Array.isArray(detail.ip_shards) ? detail.ip_shards : [];
   const hasShards = shards.length > 0 || ipShards.length > 0;
   let hotMemBytes = 0;
-  let totalMemBytes = 0;
   let coldDiskBytes = 0;
   for (const s of shards) {
-    totalMemBytes += s.mem_bytes;
     if (s.part === "cold") {
       coldDiskBytes += s.disk_bytes;
     } else {
@@ -112,12 +111,12 @@ export function computeBundleStorage(detail: BundleDetail | undefined): BundleSt
     }
   }
   for (const ip of ipShards) {
-    totalMemBytes += ip.mem_bytes;
     hotMemBytes += ip.mem_bytes;
   }
+  const { edge_mem_bytes } = (detail.stats ?? {}) as { edge_mem_bytes?: number };
   return {
     hasShards,
-    totalMemBytes,
+    totalMemBytes: detail.head ? (edge_mem_bytes ?? null) : null,
     hotMemBytes,
     coldDiskBytes,
     hotKeys: detail.compiled_totals.hot_keys,
@@ -355,6 +354,9 @@ export function formatStorageLine(metrics: BundleStorageMetrics): string {
   } else {
     parts.push("0 cold");
   }
+  // Cold shards' filters, overlays of recent changes, patterns and conditions.
+  const otherMemBytes = (metrics.totalMemBytes ?? 0) - metrics.hotMemBytes;
+  if (otherMemBytes > 0) parts.push(`${formatBytes(otherMemBytes)} other RAM`);
   return parts.join(" · ");
 }
 

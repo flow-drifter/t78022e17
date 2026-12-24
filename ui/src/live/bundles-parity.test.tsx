@@ -41,6 +41,7 @@ function baseBundleDetail(overrides: Partial<BundleDetail> = {}): BundleDetail {
       { part: "cold", shard: 0, keys: 400, deltas: 0, overlay_entries: 0, mem_bytes: 64 * 1024, disk_bytes: 4 * 1024 * 1024 },
     ],
     ip_shards: [{ ip_shard: "v4", runs: 15, deltas: 0, overlay_entries: 0, mem_bytes: 32 * 1024 }],
+    stats: { edge_mem_bytes: 5 * 1024 * 1024 },
     safety_checks: [],
     dry_run: {
       status: "done",
@@ -143,6 +144,26 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     expect(puts().at(-1)?.body).toMatchObject({ name: "Renamed", feeds: [{ feed: "ads" }] });
   });
 
+  it.each([
+    ["a block bundle not built yet", "block", { status: "never", built_at: null, stats: null }],
+    ["a built reference bundle, which edges don't hold", "reference", { stats: { edge_mem_bytes: 0 } }],
+  ])("shows no memory figure for %s (#2009)", async (_, purpose, build) => {
+    const bundle = { id: "blk-1", name: "Main Block", purpose, revision: "rev-1", feeds: [] };
+    const detail = baseBundleDetail({ purpose, head: null, shards: [], ip_shards: [], ...build });
+    mockApi([
+      { method: "GET", path: "/bundles", body: { items: [bundle], next_cursor: null } },
+      { method: "GET", path: "/bundles/blk-1", body: bundle },
+      { method: "GET", path: "/bundle-status", body: [detail] },
+      { method: "GET", path: "/bundles/blk-1/status", body: detail },
+      { method: "GET", path: "/bundles/blk-1/safety-findings", body: { counts: { warn: 0, allow: 0 }, alerts: [], items: [], next_cursor: null } },
+    ]);
+    renderLive("/bundles/blk-1");
+    // Only the bundle's own status has the dry run and the sizes: wait for it.
+    expect(await screen.findByText("Tiering dry run complete")).toBeInTheDocument();
+    expect(screen.queryByText("Memory per gateway")).not.toBeInTheDocument();
+    expect(screen.queryByText(/RAM/)).not.toBeInTheDocument();
+  });
+
   it("supports per-feed storage tiers, preserves options on reselect, and renders Overview memory/storage/dry-run (#1322)", async () => {
     let savedBundle: BundleDef = {
       id: "blk-1",
@@ -186,8 +207,9 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
 
     // 1. Overview surfaces memory per gateway, storage breakdown, memory cap, and dry run (no shard table).
     const ov = renderLive("/bundles/blk-1");
-    expect(await screen.findByText("Memory per gateway")).toBeInTheDocument();
-    expect(screen.getByText(/800 hot \(2\.0 MiB RAM\) · 400 cold \(4\.0 MiB disk\)/i)).toBeInTheDocument();
+    // The memory is Core's figure for the build, which counts more than the shards' own; the breakdown adds up to it.
+    expect((await screen.findByText("Memory per gateway")).parentElement).toHaveTextContent("5.0 MiB");
+    expect(screen.getByText("800 hot (2.0 MiB RAM) · 400 cold (4.0 MiB disk) · 3.0 MiB other RAM")).toBeInTheDocument();
     expect(screen.getByText("Tiering dry run complete")).toBeInTheDocument();
     expect(screen.getByText(/12 of 100 recent blocked queries/i)).toBeInTheDocument();
     ov.unmount();

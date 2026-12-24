@@ -1341,7 +1341,7 @@ function buildBundleDetailRows(
   if (effectiveStatus?.failed_at) {
     rows.push({ label: "Last failed", value: timestamp(effectiveStatus.failed_at) });
   }
-  if (storage?.hasShards) {
+  if (storage?.totalMemBytes != null) {
     rows.push({ label: "Memory per gateway", value: formatBytes(storage.totalMemBytes) });
   }
   if (isBlock && storage) {
