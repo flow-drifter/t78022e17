@@ -86,6 +86,8 @@ function describeApiBackupError(error: ApiError): string {
   }
   if (error.status === 507) return formatNoSpaceMessage(error.message);
   if (error.code === "aborted") return INTERRUPTED_BACKUP_MESSAGE;
+  // The response had started, so it couldn't say why Core ended it (a damaged file, for one).
+  if (error.code === "interrupted") return `${error.message} If it fails again, Core's log says why.`;
   return error.message;
 }
 

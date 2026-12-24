@@ -216,6 +216,47 @@ pub struct Source {
     pub rel: String,
     pub path: PathBuf,
     pub size: u64,
+    /// What a recovery compares the file with: checked as the file is written. `None` writes it
+    /// unchecked.
+    pub want: Option<Want>,
+}
+
+/// What a file holds by the row that names it: the size and BLAKE3 a recovery
+/// finds ([`Unpacked`]), so for [`Kind::BlobGz`] its text's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Want {
+    pub size: u64,
+    pub blake3: [u8; 32],
+}
+
+/// A file of the instance that a recovery would refuse: missing bytes, unreadable, or not the
+/// file its row names.
+#[derive(Debug, thiserror::Error)]
+#[error("{why}")]
+pub struct Damaged {
+    /// Under `data/`.
+    pub rel: String,
+    /// Names the file.
+    pub why: String,
+}
+
+impl Damaged {
+    pub fn new(rel: &str, why: String) -> Self {
+        Self {
+            rel: rel.to_string(),
+            why,
+        }
+    }
+}
+
+/// A failed read of file `rel`: [`Damaged`] when its bytes are lost, else the moment's failure.
+fn read_failure(rel: &str, e: io::Error) -> anyhow::Error {
+    let why = format!("{rel} can't be read: {e}");
+    if crate::store::io_lost(&e) {
+        Damaged::new(rel, why).into()
+    } else {
+        anyhow::anyhow!(why)
+    }
 }
 
 /// The tar stream of an archive, produced as it is read (no copy of it is ever written): the
@@ -223,19 +264,60 @@ pub struct Source {
 ///
 /// [`compress`]'s encoder treats a read error as a panic, so this never returns one: it records
 /// the error, ends the stream early and [`compress`] reports it. A source that is shorter or
-/// longer than its size, or changes size while it is read, is such an error.
+/// longer than its size, changes size while it is read, or isn't what it should be
+/// ([`Source::want`]) is such an error.
 struct TarStream {
     sources: std::vec::IntoIter<Source>,
     queue: std::collections::VecDeque<Piece>,
     ended: bool,
-    error: Option<io::Error>,
+    error: Option<anyhow::Error>,
     stop: Arc<AtomicBool>,
 }
 
 enum Piece {
     Bytes(io::Cursor<Vec<u8>>),
-    File { f: fs::File, left: u64 },
+    File(Box<Reading>),
     Zeros(usize),
+}
+
+/// A source being written.
+struct Reading {
+    rel: String,
+    f: fs::File,
+    left: u64,
+    check: Option<(Check, Want)>,
+}
+
+impl Reading {
+    /// The file's next bytes; 0 once it ended where its size says and holds what it should.
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let rel = &self.rel;
+        if self.left == 0 {
+            let mut one = [0u8; 1];
+            if self.f.read(&mut one).map_err(|e| read_failure(rel, e))? != 0 {
+                anyhow::bail!("{rel} grew while it was archived");
+            }
+            if let Some((check, want)) = self.check.take() {
+                let (size, blake3) = check.finish().map_err(|e| Damaged::new(rel, e.to_string()))?;
+                if (Want { size, blake3 }) != want {
+                    return Err(Damaged::new(rel, format!("{rel} isn't the file its row names")).into());
+                }
+            }
+            return Ok(0);
+        }
+        let most = usize::try_from(self.left).unwrap_or(usize::MAX).min(buf.len());
+        let n = self.f.read(&mut buf[..most]).map_err(|e| read_failure(rel, e))?;
+        if n == 0 {
+            anyhow::bail!("{rel} shrank while it was archived");
+        }
+        if let Some((check, _)) = &mut self.check {
+            check
+                .update(&buf[..n])
+                .map_err(|e| Damaged::new(rel, e.to_string()))?;
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
 }
 
 const USTAR_MAGIC: &[u8; 6] = b"ustar\0";
@@ -433,7 +515,7 @@ impl TarStream {
     }
 
     /// Queues the next source's pieces, or the end-of-archive blocks after the last.
-    fn refill(&mut self) -> io::Result<()> {
+    fn refill(&mut self) -> Result<()> {
         let Some(s) = self.sources.next() else {
             if !self.ended {
                 self.ended = true;
@@ -441,31 +523,44 @@ impl TarStream {
             }
             return Ok(());
         };
-        let f = fs::File::open(&s.path)?;
+        let f = fs::File::open(&s.path).map_err(|e| read_failure(&s.rel, e))?;
         let len = f.metadata()?.len();
         if len != s.size {
-            return Err(io::Error::other(format!(
+            anyhow::bail!(
                 "{} is {len} bytes, not the {} its snapshot recorded",
-                s.path.display(),
+                s.rel,
                 s.size
-            )));
+            );
         }
+        let check = match (s.want, classify(&s.rel)) {
+            (Some(want), Some(kind)) => {
+                let check = Check::new(&s.rel, &kind, s.size, Limits::default().entry)
+                    .map_err(|e| Damaged::new(&s.rel, e.to_string()))?;
+                Some((check, want))
+            }
+            _ => None,
+        };
         self.queue.push_back(Piece::Bytes(io::Cursor::new(header(
             &format!("{DATA}/{}", s.rel),
             s.size,
         )?)));
-        self.queue.push_back(Piece::File { f, left: s.size });
+        self.queue.push_back(Piece::File(Box::new(Reading {
+            rel: s.rel,
+            f,
+            left: s.size,
+            check,
+        })));
         self.queue.push_back(Piece::Zeros(padding(s.size)));
         Ok(())
     }
 
-    fn read_inner(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn read_inner(&mut self, buf: &mut [u8]) -> Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
         loop {
             if self.stop.load(Ordering::Relaxed) {
-                return Err(io::Error::other("the archive's destination failed"));
+                anyhow::bail!("the archive's destination failed");
             }
             if self.queue.is_empty() {
                 self.refill()?;
@@ -484,24 +579,7 @@ impl TarStream {
                     *left -= n;
                     n
                 }
-                Piece::File { f, left } => {
-                    if *left == 0 {
-                        // It must end where its size says.
-                        let mut one = [0u8; 1];
-                        if f.read(&mut one)? != 0 {
-                            return Err(io::Error::other("a file grew while it was archived"));
-                        }
-                        0
-                    } else {
-                        let want = usize::try_from(*left).unwrap_or(usize::MAX).min(buf.len());
-                        let n = f.read(&mut buf[..want])?;
-                        if n == 0 {
-                            return Err(io::Error::other("a file shrank while it was archived"));
-                        }
-                        *left -= n as u64;
-                        n
-                    }
-                }
+                Piece::File(r) => r.read(buf)?,
             };
             if n == 0 {
                 self.queue.pop_front();
@@ -663,7 +741,7 @@ pub fn compress<W: Write>(manifest: &Manifest, sources: Vec<Source>, out: W) -> 
         return Err(e).context("write the archive");
     }
     if let Some(e) = tar.error {
-        return Err(e).context("read the instance's files");
+        return Err(e.context("read the instance's files"));
     }
     Ok(drain.written)
 }
@@ -1113,9 +1191,94 @@ struct DataEntry<'a> {
     size: u64,
 }
 
-/// Copies an entry's bytes to `f`, hashing them as they go: its size and BLAKE3 (a feed file's
-/// gzip form's of its text, which unpacks to at most `text_cap`), checked against what its name
-/// or its own trailing hash says.
+/// The check of a file under `data/` as its bytes go by, the same for the writer and the reader
+/// of an archive: its size and BLAKE3 as [`Unpacked`] has them, compared with what its name or its
+/// own trailing hash says.
+struct Check {
+    name: String,
+    /// The hash a blob's name says.
+    named: Option<String>,
+    size: u64,
+    /// Bytes still to be hashed; what comes after them is the trailer.
+    body: u64,
+    self_hashed: bool,
+    trailer: Vec<u8>,
+    hasher: blake3::Hasher,
+    /// A feed file's gzip form is checked by its text (bounded like any entry).
+    text: Option<Box<flate2::write::GzDecoder<HashCount>>>,
+    text_cap: u64,
+}
+
+impl Check {
+    /// Of a file of `size` bytes, called `name` in a refusal; a gzip form may unpack to at most
+    /// `text_cap`.
+    fn new(name: &str, kind: &Kind, size: u64, text_cap: u64) -> Result<Self, Refusal> {
+        let text = matches!(kind, Kind::BlobGz(_)).then(|| {
+            Box::new(flate2::write::GzDecoder::new(HashCount {
+                hasher: blake3::Hasher::new(),
+                n: 0,
+                cap: text_cap,
+            }))
+        });
+        // A store file ends with the hash of its body: hashed up to there, the rest kept.
+        let self_hashed = matches!(kind, Kind::Segment(..) | Kind::KeySetFile(..));
+        if self_hashed && size < 32 {
+            return Err(invalid(format!("{name} is too short to be a store file")));
+        }
+        Ok(Self {
+            name: name.to_string(),
+            named: match kind {
+                Kind::Blob(b3) | Kind::BlobGz(b3) => Some(b3.clone()),
+                _ => None,
+            },
+            size,
+            body: if self_hashed { size - 32 } else { size },
+            self_hashed,
+            trailer: Vec::new(),
+            hasher: blake3::Hasher::new(),
+            text,
+            text_cap,
+        })
+    }
+
+    /// The file's next bytes.
+    fn update(&mut self, bytes: &[u8]) -> Result<(), Refusal> {
+        if let Some(t) = self.text.as_mut() {
+            return t
+                .write_all(bytes)
+                .map_err(|e| gz_refusal(&self.name, &e, self.text_cap));
+        }
+        let in_body = usize::try_from(self.body).unwrap_or(usize::MAX).min(bytes.len());
+        self.hasher.update(&bytes[..in_body]);
+        self.trailer.extend_from_slice(&bytes[in_body..]);
+        self.body -= in_body as u64;
+        Ok(())
+    }
+
+    /// The size and BLAKE3, after the file's last bytes.
+    fn finish(self) -> Result<(u64, [u8; 32]), Refusal> {
+        let name = &self.name;
+        let (size, blake3) = match self.text {
+            Some(t) => {
+                let h = t.finish().map_err(|e| gz_refusal(name, &e, self.text_cap))?;
+                (h.n, *h.hasher.finalize().as_bytes())
+            }
+            None => (self.size, *self.hasher.finalize().as_bytes()),
+        };
+        if self.self_hashed && self.trailer.as_slice() != blake3.as_slice() {
+            return Err(invalid(format!(
+                "{name} is damaged: it doesn't match its own hash"
+            )));
+        }
+        if self.named.is_some_and(|b3| hex::encode(blake3) != b3) {
+            return Err(invalid(format!("{name} doesn't match its hash")));
+        }
+        Ok((size, blake3))
+    }
+}
+
+/// Copies an entry's bytes to `f`, checking them as they go ([`Check`]; a feed file's gzip form
+/// unpacks to at most `text_cap`).
 fn copy_entry<R: Read>(
     src: &mut R,
     mut f: fs::File,
@@ -1129,22 +1292,7 @@ fn copy_entry<R: Read>(
         kind,
         size,
     } = e;
-    let mut hasher = blake3::Hasher::new();
-    // A feed file's gzip form is checked by its text (bounded like any entry).
-    let mut text = matches!(kind, Kind::BlobGz(_)).then(|| {
-        flate2::write::GzDecoder::new(HashCount {
-            hasher: blake3::Hasher::new(),
-            n: 0,
-            cap: text_cap,
-        })
-    });
-    // A store file ends with the hash of its body: hashed up to there, the rest kept.
-    let self_hashed = matches!(kind, Kind::Segment(..) | Kind::KeySetFile(..));
-    if self_hashed && size < 32 {
-        return Err(invalid(format!("{name} is too short to be a store file")));
-    }
-    let body = if self_hashed { size - 32 } else { size };
-    let mut trailer = Vec::with_capacity(32);
+    let mut check = Check::new(name, &kind, size, text_cap)?;
     let mut at = 0u64;
     while at < size {
         let want = usize::try_from(size - at).unwrap_or(usize::MAX).min(buf.len());
@@ -1152,36 +1300,12 @@ fn copy_entry<R: Read>(
         if n == 0 {
             return Err(invalid(format!("{name} is cut off")));
         }
-        let in_body = usize::try_from(body.saturating_sub(at))
-            .unwrap_or(usize::MAX)
-            .min(n);
-        hasher.update(&buf[..in_body]);
-        trailer.extend_from_slice(&buf[in_body..n]);
         at += n as u64;
-        if let Some(t) = text.as_mut() {
-            t.write_all(&buf[..n])
-                .map_err(|e| gz_refusal(name, &e, text_cap))?;
-        }
+        check.update(&buf[..n])?;
         f.write_all(&buf[..n])?;
     }
     f.sync_all()?;
-    let (size, blake3) = match text {
-        Some(t) => {
-            let h = t.finish().map_err(|e| gz_refusal(name, &e, text_cap))?;
-            (h.n, *h.hasher.finalize().as_bytes())
-        }
-        None => (size, *hasher.finalize().as_bytes()),
-    };
-    if self_hashed && trailer.as_slice() != blake3.as_slice() {
-        return Err(invalid(format!(
-            "{name} is damaged: it doesn't match its own hash"
-        )));
-    }
-    if let Kind::Blob(b3) | Kind::BlobGz(b3) = &kind
-        && hex::encode(blake3) != *b3
-    {
-        return Err(invalid(format!("{name} doesn't match its hash")));
-    }
+    let (size, blake3) = check.finish()?;
     Ok(Unpacked {
         rel: rel.to_string(),
         kind,
@@ -1315,6 +1439,7 @@ mod tests {
                     rel: (*rel).into(),
                     path: p,
                     size: bytes.len() as u64,
+                    want: None,
                 }
             })
             .collect()

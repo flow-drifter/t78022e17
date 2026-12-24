@@ -77,6 +77,20 @@ unless a later change has already removed the file. In that case the whole snaps
 streamed from them, and they go when the download ends. The LAN CA's files are copied while the
 rotation lock is held, and the web certificate's while its own lock is held.
 
+Each bulk file is checked as it is streamed, by the same code as in a recovery: against its own hash
+and the size and BLAKE3 its row records (a feed file's gzip form by its text). A damaged file fails the
+backup, which names it and says what to do: `picket-core backup` prints it and removes the partial
+archive, and a download from a running core ends as a broken one, with the reason in core's log. A
+backup that succeeded without the file would be refused whole by a recovery.
+
+- **A feed store or key set** is marked damaged, so core rebuilds it (`picket-core backup` marks it
+  for the next start), and a backup taken after that is whole. Nothing rebuilds a deleted feed's
+  store, kept for the bundle versions that read it: the next backup leaves it out.
+- **A blob** has no other copy in core, so backups fail until an intact one is back or retention
+  removes its row. The error says how to get there for that file.
+
+A file that is missing at every attempt is handled the same way.
+
 So a backup doesn't stop core. Only one runs at a time, and it needs free space for its copy of
 `core.db` and its write-ahead log plus a margin (`507` otherwise). A download that takes no data
 for 60 s is ended. The offline `picket-core backup --output FILE` writes the same archive while

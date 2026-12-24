@@ -10,6 +10,11 @@
 //! blob retention). Then the snapshot is taken again ([`MAX_ATTEMPTS`]). The links cost no space
 //! until core removes the originals; the archive is streamed from them and they go when it ends.
 //!
+//! **Damaged files.** Each file is checked as it is streamed, as a recovery checks it: a backup
+//! with a file that isn't what its row says fails, and names it ([`report_damage`]). A damaged feed
+//! store or key set is marked so, and core builds it again. Nothing rebuilds a deleted feed's
+//! store: once marked, the snapshot leaves it out, so it doesn't block the next backup.
+//!
 //! The LAN CA's files are copied while the caller holds the rotation lock (a rotation's commit
 //! and its files change together), and the managed web certificate's under its own lock.
 
@@ -17,6 +22,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
+use rusqlite::OptionalExtension;
 
 use super::archive::{self, FileSum, Manifest, Source};
 use super::ensure_private_dir;
@@ -86,6 +92,7 @@ pub struct Snapshot {
     pub dir: PathBuf,
     pub manifest: Manifest,
     pub sources: Vec<Source>,
+    from: Origin,
 }
 
 impl Drop for Snapshot {
@@ -97,9 +104,10 @@ impl Drop for Snapshot {
 }
 
 impl Snapshot {
-    /// The archive's bytes, written to `out`: the compressed size.
+    /// The archive's bytes, written to `out`: the compressed size. Fails at the first damaged file
+    /// (module docs).
     pub fn write<W: std::io::Write>(&self, out: W) -> Result<u64> {
-        archive::compress(&self.manifest, self.sources.clone(), out)
+        archive::compress(&self.manifest, self.sources.clone(), out).map_err(|e| report_damage(&self.from, e))
     }
 }
 
@@ -115,16 +123,125 @@ pub fn snapshot(from: &Origin) -> Result<Snapshot> {
     for _ in 0..MAX_ATTEMPTS {
         match snapshot_once(from) {
             Ok(s) => return Ok(s),
-            Err(e) if e.downcast_ref::<Gone>().is_some() => {
-                tracing::info!(error = %format!("{e:#}"), "a file of the backup's snapshot went away; taking it again");
-                last = Some(e);
-            }
-            Err(e) => return Err(e),
+            Err(e) => match e.downcast::<Gone>() {
+                Ok(gone) => {
+                    tracing::info!(error = %gone, "a file of the backup's snapshot went away; taking it again");
+                    last = Some(gone);
+                }
+                Err(e) => return Err(report_damage(from, e)),
+            },
         }
     }
-    Err(last
-        .unwrap_or_else(|| anyhow!("no attempt"))
-        .context("the instance kept changing while the backup was taken; try again"))
+    // Missing at every attempt: more likely lost than replaced each time.
+    Err(match last {
+        Some(Gone(rel)) => {
+            let why = format!("{rel} is missing, or the instance kept changing while the backup was taken");
+            report_damage(from, archive::Damaged::new(&rel, why).into())
+        }
+        None => anyhow!("no attempt"),
+    })
+}
+
+/// Adds to a backup's failure over a damaged file what the administrator can do. A damaged feed
+/// store or key set is marked first: a running core rebuilds it at once, a stopped one at its next
+/// start. The rebuild of a feed's store reads what its files still hold, so its administrator is
+/// told to wait for it rather than back up without the store.
+fn report_damage(from: &Origin, e: anyhow::Error) -> anyhow::Error {
+    let Some(d) = e.downcast_ref::<archive::Damaged>() else {
+        return e;
+    };
+    match remedy(from, d) {
+        Ok(Some(what)) => anyhow!("{e:#}. {what}"),
+        Ok(None) => e,
+        Err(why) => {
+            tracing::warn!(file = %d.rel, error = %format!("{why:#}"), "cannot handle a damaged file a backup found");
+            e
+        }
+    }
+}
+
+fn remedy(from: &Origin, d: &archive::Damaged) -> Result<Option<String>> {
+    use archive::Kind;
+    let again = Some(if from.core.is_some() {
+        "It is marked as damaged and core rebuilds it if it is still in use: take the backup again once \
+         that is done"
+            .to_string()
+    } else {
+        "It is marked as damaged and core rebuilds it if it is still in use: start core, and take the \
+         backup again once that is done"
+            .to_string()
+    });
+    let open = || crate::db::open_connection(&crate::db::DbOptions::core(&from.data_dir), 2048);
+    match archive::classify(&d.rel) {
+        Some(Kind::Segment(dir, file)) => {
+            if let Some(core) = &from.core {
+                let reg = core.entries.registry();
+                let path = from.store_root.join(&d.rel);
+                let seg = reg
+                    .view(dir)
+                    .and_then(|v| v.segs.iter().find(|s| s.path() == path).cloned());
+                if let Some(seg) = seg {
+                    reg.found_damage_in(dir, &[seg], &format!("{file}: {}", d.why));
+                }
+            } else {
+                crate::store::control::set_damaged(&open()?, dir, Some(&d.why))?;
+            }
+            Ok(again)
+        }
+        Some(Kind::KeySetFile(dir, _)) => {
+            let c = open()?;
+            let bundle: Option<String> = c
+                .query_row(
+                    "SELECT bundle_id FROM bundle_store WHERE dir = ?1",
+                    [crate::util::sat_i64(dir)],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(b) = bundle {
+                if let Some(core) = &from.core {
+                    core.keys.registry().found_damage_in(
+                        &b,
+                        &from.store_root.join(&d.rel),
+                        &crate::store::StoreError::Corrupt(d.why.clone()),
+                    );
+                } else {
+                    crate::store::keys::set_damaged(&c, &b, Some(&d.why))?;
+                }
+            }
+            Ok(again)
+        }
+        Some(Kind::Blob(b3) | Kind::BlobGz(b3)) => blob_remedy(&open()?, &from.data_dir.join(&d.rel), &b3),
+        _ => Ok(None),
+    }
+}
+
+/// What the administrator can do about the damaged blob `b3` at `path`: core has no other copy.
+fn blob_remedy(c: &rusqlite::Connection, path: &Path, b3: &str) -> Result<Option<String>> {
+    let user = |sql: &str| c.query_row(sql, [b3], |r| r.get::<_, String>(0)).optional();
+    let otherwise = if let Some(feed) = user("SELECT feed_id FROM manual_files WHERE blob = ?1")? {
+        format!("delete the file and save the list of the manual feed {feed} again")
+    } else if let Some(feed) = user("SELECT feed_id FROM feed_runs WHERE blob = ?1 ORDER BY id DESC LIMIT 1")?
+    {
+        format!(
+            "core removes it after the short-term retention once the feed {feed} has newer files, unless a \
+             rebuild of the feed would still read it; deleting the feed removes it too"
+        )
+    } else if let Some(bundle) =
+        user("SELECT bundle_id FROM bundle_version_blobs WHERE blake3 = ?1 ORDER BY head_id LIMIT 1")?
+    {
+        format!(
+            "delete the file and build the bundle {bundle} again; an older version's file goes once no edge \
+             uses that version and the short-term retention has passed"
+        )
+    } else {
+        "restart core, which copies its own edge release in again; core removes other files some time after \
+         their last use"
+            .into()
+    };
+    Ok(Some(format!(
+        "Put an intact copy back at {}, for example from an earlier backup. Without one: {otherwise}",
+        path.display()
+    )))
 }
 
 fn snapshot_once(from: &Origin) -> Result<Snapshot> {
@@ -137,6 +254,7 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
         dir,
         manifest: Manifest::default(),
         sources: Vec::new(),
+        from: from.clone(),
     };
     let db = data.join("core.db");
     {
@@ -145,26 +263,28 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
         c.execute("VACUUM INTO ?1", [db.to_string_lossy()])
             .context("snapshot core.db")?;
     }
-    let (blob_files, mut links) = named_files(&db, &from.store_root)?;
+    let (blob_files, mut links) = named_files(&db, from)?;
     // Each file as a recovery bounds it (`archive::Sized`): a blob's gzip form also at its
     // text's size (the row's `size`).
-    let mut sized: Vec<archive::Sized> = links.iter().map(|l| archive::Sized::plain(&l.0, l.2)).collect();
+    let mut sized: Vec<archive::Sized> = links
+        .iter()
+        .map(|l| archive::Sized::plain(&l.rel, l.size))
+        .collect();
     // A blob is in the store as its plain file, a feed file's gzip form, or both (`blobs`
     // module docs): each form that is there goes, and one must be.
-    for (b3, text) in blob_files {
-        for form in blob_forms(&from.data_dir, &b3)? {
-            let text = form.0.ends_with(".gz").then_some(text);
+    for (b3, text, feed_file) in blob_files {
+        for form in blob_forms(&from.data_dir, &b3, text, feed_file)? {
             sized.push(archive::Sized {
-                rel: form.0.clone(),
-                size: form.2,
-                text,
+                rel: form.rel.clone(),
+                size: form.size,
+                text: form.rel.ends_with(".gz").then_some(text),
             });
             links.push(form);
         }
     }
     linkable(&sized, &archive::Limits::default())?;
     let (mut blobs, mut segments, mut key_files) = (0u64, 0u64, 0u64);
-    for (rel, src, size) in links {
+    for Link { rel, src, size, want } in links {
         let dst = data.join(&rel);
         if let Some(p) = dst.parent() {
             ensure_private_dir(p)?;
@@ -172,14 +292,20 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
         link_or_copy(&src, &dst, &rel)?;
         let got = fs::metadata(&dst)?.len();
         if got != size {
-            return Err(anyhow!("{rel} is {got} bytes; its row says {size}"));
+            let why = format!("{rel} is {got} bytes; its row says {size}");
+            return Err(archive::Damaged::new(&rel, why).into());
         }
         match rel.split('/').next() {
             Some("blobs") => blobs += 1,
             Some("feeds") => segments += 1,
             _ => key_files += 1,
         }
-        snap.sources.push(Source { rel, path: dst, size });
+        snap.sources.push(Source {
+            rel,
+            path: dst,
+            size,
+            want: Some(want),
+        });
     }
     // The listed files: the marker and the key material.
     let mut listed = vec!["core.db".to_string()];
@@ -212,6 +338,7 @@ fn snapshot_once(from: &Origin) -> Result<Snapshot> {
             rel: rel.clone(),
             path: p,
             size,
+            want: None,
         });
     }
     sized.extend(files.iter().map(|f| archive::Sized::plain(&f.path, f.size)));
@@ -279,15 +406,26 @@ fn same_lanca_root(db: &Path, fingerprint: &str) -> Result<()> {
     Ok(())
 }
 
-/// A file the snapshot names: its path in the backup, where it is, and the size its row records.
-type Link = (String, PathBuf, u64);
+/// A file the snapshot names.
+struct Link {
+    /// Its path in the backup.
+    rel: String,
+    /// Where it is.
+    src: PathBuf,
+    /// The size its row records (a blob's form: the size it has).
+    size: u64,
+    /// What it holds by its row.
+    want: archive::Want,
+}
 
-/// A blob the snapshot names: its hash and its row's size (a feed file's text's).
-type BlobRow = (String, u64);
+/// A blob the snapshot names: its hash, its row's size (a feed file's text's), and whether it is a
+/// feed file, whose gzip form is enough.
+type BlobRow = (String, u64, bool);
 
 /// Clears the snapshot's progress tables ([`CLEARED`], [`RESET`]) and reads what it names: its blobs, and
 /// the files of its feed and key-set stores that aren't damaged.
-fn named_files(db: &Path, store_root: &Path) -> Result<(Vec<BlobRow>, Vec<Link>)> {
+fn named_files(db: &Path, from: &Origin) -> Result<(Vec<BlobRow>, Vec<Link>)> {
+    let store_root = &from.store_root;
     let c = rusqlite::Connection::open(db)?;
     for t in CLEARED {
         c.execute(&format!("DELETE FROM \"{t}\""), [])
@@ -296,6 +434,18 @@ fn named_files(db: &Path, store_root: &Path) -> Result<(Vec<BlobRow>, Vec<Link>)
     for sql in RESET {
         c.execute(sql, [])
             .with_context(|| format!("reset in the snapshot: {sql}"))?;
+    }
+    // A deleted feed's store that the running core found damaged: nothing rebuilds it, and its row
+    // doesn't say so. Any other store's row does once its rebuild starts.
+    if let Some(core) = &from.core {
+        let reg = core.entries.registry();
+        for dir in reg.damaged() {
+            if let Some(why) = reg.damage(dir)
+                && crate::store::control::store(&c, dir)?.is_some_and(|s| s.closed_run.is_some())
+            {
+                crate::store::control::set_damaged(&c, dir, Some(&why))?;
+            }
+        }
     }
     // Blobs no row names: a build's pending ones (registered before their files are written, so
     // a file may not be there yet) and what retention would collect. A recovered instance needs
@@ -328,19 +478,31 @@ fn named_files(db: &Path, store_root: &Path) -> Result<(Vec<BlobRow>, Vec<Link>)
         ));
     }
     let blobs = c
-        .prepare("SELECT blake3, size FROM blobs")?
-        .query_map([], |r| Ok((r.get(0)?, crate::util::nonneg(r.get(1)?))))?
+        .prepare("SELECT blake3, size, kind FROM blobs")?
+        .query_map([], |r| {
+            let feed_file = crate::blobs::is_text_kind(&r.get::<_, String>(2)?);
+            Ok((r.get(0)?, crate::util::nonneg(r.get(1)?), feed_file))
+        })?
         .collect::<rusqlite::Result<Vec<BlobRow>>>()?;
     // A damaged store's files may be missing: its row makes the recovered instance rebuild
     // it, as this one does.
     let mut links = c
         .prepare(
-            "SELECT s.dir, s.file, s.bytes FROM feed_segments s JOIN feed_store f ON f.dir = s.dir
+            "SELECT s.dir, s.file, s.bytes, s.blake3 FROM feed_segments s JOIN feed_store f ON f.dir = s.dir
              WHERE f.damaged IS NULL",
         )?
         .query_map([], |r| {
             let rel = format!("feeds/{}/{}", r.get::<_, i64>(0)?, r.get::<_, String>(1)?);
-            Ok((rel.clone(), store_root.join(&rel), crate::util::nonneg(r.get(2)?)))
+            let size = crate::util::nonneg(r.get(2)?);
+            Ok(Link {
+                src: store_root.join(&rel),
+                rel,
+                size,
+                want: archive::Want {
+                    size,
+                    blake3: r.get(3)?,
+                },
+            })
         })?
         .collect::<rusqlite::Result<Vec<Link>>>()?;
     let mut st = c.prepare("SELECT dir, files_json FROM bundle_store WHERE damaged IS NULL")?;
@@ -351,14 +513,33 @@ fn named_files(db: &Path, store_root: &Path) -> Result<(Vec<BlobRow>, Vec<Link>)
             serde_json::from_str(&r.get::<_, String>(1)?).context("a bundle_store row's files")?;
         for f in files {
             let rel = format!("bundles/{dir}/{}", f.file);
-            links.push((rel.clone(), store_root.join(&rel), f.bytes));
+            links.push(Link {
+                src: store_root.join(&rel),
+                size: f.bytes,
+                want: archive::Want {
+                    size: f.bytes,
+                    blake3: digest(&f.blake3).with_context(|| format!("{rel}'s hash in its row"))?,
+                },
+                rel,
+            });
         }
     }
     Ok((blobs, links))
 }
 
-/// The forms of blob `b3` in the store: its plain file, its gzip form, or both; at least one.
-fn blob_forms(data_dir: &Path, b3: &str) -> Result<Vec<Link>> {
+/// A BLAKE3 in hex.
+fn digest(hex: &str) -> Result<[u8; 32]> {
+    Ok(*blake3::Hash::from_hex(hex)?.as_bytes())
+}
+
+/// The forms of blob `b3`, whose row's size is `size`, in the store: its plain file, its gzip form,
+/// or both. At least one for a feed file; any other blob needs its plain file, which edges are
+/// served.
+fn blob_forms(data_dir: &Path, b3: &str, size: u64, feed_file: bool) -> Result<Vec<Link>> {
+    let want = archive::Want {
+        size,
+        blake3: digest(b3)?,
+    };
     let rel = format!("{}/{}/{b3}", crate::blobs::BLOBS_DIR, b3.get(..2).unwrap_or("xx"));
     let mut found = Vec::new();
     for (rel, p) in [
@@ -366,13 +547,21 @@ fn blob_forms(data_dir: &Path, b3: &str) -> Result<Vec<Link>> {
         (format!("{rel}.gz"), crate::blobs::gz_path(data_dir, b3)?),
     ] {
         match fs::symlink_metadata(&p) {
-            Ok(m) if m.is_file() => found.push((rel, p, m.len())),
+            Ok(m) if m.is_file() => found.push(Link {
+                rel,
+                src: p,
+                size: m.len(),
+                want,
+            }),
             Ok(_) => return Err(anyhow!("{} isn't a file", p.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("stat {}", p.display())),
         }
     }
-    if found.is_empty() {
+    if feed_file && found.is_empty() {
+        return Err(Gone(format!("{rel}.gz")).into());
+    }
+    if !feed_file && !found.iter().any(|f| f.rel == rel) {
         return Err(Gone(rel).into());
     }
     Ok(found)

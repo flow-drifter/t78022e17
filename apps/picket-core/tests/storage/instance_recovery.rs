@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use common::Core;
-use common::bundles::{manual_feed, put_entity, save};
+use common::bundles::{build, manual_feed, put_entity, save};
 use common::edge::FakeEdge;
 use common::feeds::{ui, wait_until};
 use picket_core::recovery::{self, archive};
@@ -699,7 +699,12 @@ fn repack(dir: &Path, m: &archive::Manifest, edit: impl FnOnce(&mut archive::Man
     for e in walkdir(&data) {
         let rel = e.strip_prefix(&data).unwrap().to_string_lossy().into_owned();
         let size = std::fs::metadata(&e).unwrap().len();
-        sources.push(archive::Source { rel, path: e, size });
+        sources.push(archive::Source {
+            rel,
+            path: e,
+            size,
+            want: None,
+        });
     }
     for f in &mut m.files {
         let (size, b3) = recovery::backup::hash_file(&data.join(&f.path)).unwrap();
@@ -1774,7 +1779,7 @@ async fn proxies_and_route_choices_survive_a_recovery() {
 /// recovery reads it from the recovered entries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_recovered_feed_keeps_the_order_of_its_rewrites() {
-    use common::bundles::{Q, build, decide, load};
+    use common::bundles::{Q, decide, load};
     let srv = server().await;
     let c = core_with(&srv).await;
     let refused = "||home.example^$dnsrewrite=REFUSED;;\n";
@@ -2540,4 +2545,172 @@ async fn recovery_keeps_gateway_and_external_health_from_same_report() {
         .await
         .unwrap();
     assert!(rv3.external_health.is_empty());
+}
+
+/// [`populated`] with its bundle built, so each store holds files.
+async fn populated_and_built(srv: &TestServer) -> (Core, FakeEdge) {
+    let (c, edge) = populated(srv).await;
+    build(&c, "b1").await.expect("built");
+    (c, edge)
+}
+
+/// Changes the file at `p` in place, as a damaged disk would: its length stays.
+fn flip_a_byte(p: &Path) {
+    let mut b = std::fs::read(p).unwrap();
+    let mid = b.len() / 2;
+    b[mid] ^= 1;
+    std::fs::write(p, b).unwrap();
+}
+
+fn lose(p: &Path) {
+    std::fs::remove_file(p).unwrap();
+}
+
+/// Puts another file that passes its own checks at `p`, of the same length where it can be: a
+/// store file's body changes with its trailing hash, a gzip form holds another text.
+fn swap_for_another_valid_file(p: &Path) {
+    let mut b = std::fs::read(p).unwrap();
+    if p.extension().is_some_and(|e| e == "gz") {
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(b"another.example\n").unwrap();
+        b = gz.finish().unwrap();
+    } else {
+        let body = b.len() - 32;
+        b[body / 2] ^= 1;
+        let h = blake3::hash(&b[..body]);
+        b[body..].copy_from_slice(h.as_bytes());
+    }
+    std::fs::write(p, b).unwrap();
+}
+
+/// An offline backup of `dir`: the archive, or why it failed.
+fn offline_backup(dir: &Path) -> Result<Vec<u8>, String> {
+    let origin = recovery::backup::Origin {
+        data_dir: dir.to_owned(),
+        store_root: dir.to_owned(),
+        core: None,
+    };
+    let mut bytes = Vec::new();
+    recovery::backup::snapshot(&origin)
+        .and_then(|s| s.write(&mut bytes))
+        .map(|_| bytes)
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// #2022: a backup checks each file as a recovery does. One with a damaged or missing file, or with
+/// another valid file in its place, fails and names it. A damaged store is marked, so the next
+/// backup recovers; a damaged blob blocks backups until an intact copy is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_with_a_damaged_file_fails_and_names_it() {
+    let srv = server().await;
+    let (c, _edge) = populated_and_built(&srv).await;
+    let whole = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), whole.path());
+    let files: Vec<String> = {
+        let bytes = offline_backup(whole.path()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("b.tar.zst");
+        std::fs::write(&file, bytes).unwrap();
+        let (_, seen) = unpacked(&file, &tmp.path().join("x"));
+        let first = |of: fn(&archive::Kind) -> bool| seen.iter().find(|u| of(&u.kind)).unwrap().rel.clone();
+        vec![
+            first(|k| matches!(k, archive::Kind::Blob(_))),
+            first(|k| matches!(k, archive::Kind::BlobGz(_))),
+            first(|k| matches!(k, archive::Kind::Segment(..))),
+            first(|k| matches!(k, archive::Kind::KeySetFile(..))),
+        ]
+    };
+    for rel in &files {
+        let dir = tempfile::tempdir().unwrap();
+        for damage in [flip_a_byte, swap_for_another_valid_file, lose] {
+            // A new copy each time: a backup marks the store it found damaged.
+            std::fs::remove_dir_all(dir.path()).unwrap();
+            std::fs::create_dir(dir.path()).unwrap();
+            common::snapshot_dir(whole.path(), dir.path());
+            let p = dir.path().join(rel);
+            let intact = std::fs::read(&p).unwrap();
+            damage(&p);
+            let e = offline_backup(dir.path()).unwrap_err();
+            assert!(e.contains(rel.as_str()), "{rel}: {e}");
+            if rel.starts_with("blobs/") {
+                let put_back = format!("Put an intact copy back at {},", p.display());
+                assert!(e.contains(&put_back), "{rel}: {e}");
+                std::fs::write(&p, intact).unwrap();
+            } else {
+                assert!(e.contains("take the backup again once"), "{rel}: {e}");
+            }
+        }
+        let bytes = offline_backup(dir.path()).unwrap();
+        let (target, _, _, _) = common::init_dir();
+        let out = recover_dir(target.path(), &bytes);
+        assert!(
+            out.status.success(),
+            "{rel}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// #2022: a damaged file ends the download of a running core's backup as a broken one. It doesn't
+/// block the next: a live feed's store is rebuilt, and a deleted feed's, which nothing rebuilds,
+/// is left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_store_breaks_one_download_and_not_the_next() {
+    let srv = server().await;
+    let (c, _edge) = populated_and_built(&srv).await;
+    // The deleted feed's store stays: the bundle's version read it.
+    put_entity(
+        &c,
+        "bundles",
+        "b1",
+        json!({"id": "b1", "name": "b1", "feeds": [{"feed": "p"}]}),
+    )
+    .await;
+    let r = ui(&c, Method::DELETE, "/feeds/m1").send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    wait_until("the deleted feed's closed store", || async {
+        q_i64(&c, "SELECT count(*) FROM feed_store WHERE closed_run IS NOT NULL").await == 1
+    })
+    .await;
+    // A build that still read a store could find its damage before the backup does.
+    common::bundles::settle(&c, "b1").await;
+    const LIVE: &str = "f.feed_id = 'p'";
+    for which in ["f.closed_run IS NOT NULL", LIVE] {
+        let rel = q_text(
+            &c,
+            &format!(
+                "SELECT 'feeds/' || s.dir || '/' || s.file FROM feed_segments s
+                 JOIN feed_store f ON f.dir = s.dir WHERE {which} LIMIT 1"
+            ),
+        )
+        .await
+        .unwrap();
+        flip_a_byte(&c.dir.path().join(&rel));
+        // The backup is small: it may fail before the response's head is sent.
+        if let Ok(r) = ui(&c, Method::GET, "/instance/backup").send().await {
+            assert_eq!(r.status(), StatusCode::OK);
+            assert!(r.bytes().await.is_err(), "{rel}: a broken download");
+        }
+        if which == LIVE {
+            wait_until("the live feed's rebuild", || async {
+                q_i64(
+                    &c,
+                    "SELECT count(*) FROM feed_runs
+                     WHERE feed_id = 'p' AND kind = 'rebuild' AND status = 'accepted'",
+                )
+                .await
+                    == 1
+            })
+            .await;
+        }
+        let bytes = backup_bytes(&c).await;
+        let (target, _, _, _) = common::init_dir();
+        let out = recover_dir(target.path(), &bytes);
+        assert!(
+            out.status.success(),
+            "{rel}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

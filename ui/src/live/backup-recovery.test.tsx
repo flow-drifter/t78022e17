@@ -668,7 +668,7 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
     // 3. Mid-stream interruption shows an error (never "cancelled") and does not save a partial file.
     attempt = "interrupted";
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByText(/The download was interrupted before it finished/i)).toBeInTheDocument();
+    expect(await screen.findByText(/The download was interrupted before it finished.*If it fails again, Core's log says why/i)).toBeInTheDocument();
     expect(screen.queryByText("Backup download cancelled.")).not.toBeInTheDocument();
     expect(saved).toHaveLength(0);
 
