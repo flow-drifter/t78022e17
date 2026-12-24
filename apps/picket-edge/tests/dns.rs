@@ -176,6 +176,15 @@ async fn start(cfg: Value, tweak: impl FnOnce(&mut Tuning)) -> Env {
     start_with_core(MockCore::start().await, cfg, tweak).await
 }
 
+/// The start date of a certificate that isn't due for renewal: the edge goes by the real clock, and
+/// one from a fixed date would be 265 days later. The tests' TLS clients go by a fixed time and
+/// refuse it.
+fn yesterday() -> (i32, u8, u8) {
+    let now = Timestamp::now(); // flaky-ok: one to two days old at any time of day, far from due
+    let day = jiff::tz::Offset::UTC.to_datetime(now).date().yesterday().unwrap();
+    (i32::from(day.year()), day.month() as u8, day.day() as u8)
+}
+
 /// [`start`] with a core that signs certificates for `dns.home.arpa`: also returns its CA, once
 /// `listener` serves one.
 async fn start_tls(cfg: Value, listener: &str, tweak: impl FnOnce(&mut Tuning)) -> (Env, String) {
@@ -2333,16 +2342,11 @@ async fn a_certificate_error_leaves_the_status_when_no_new_one_is_needed() {
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
         {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
     ]);
-    // From yesterday: the edge goes by the real clock, and a fixed date would be due for renewal
-    // 265 days later.
-    let now = Timestamp::now(); // flaky-ok: a day old and good for 264 more, at any time of day
-    let day = jiff::tz::Offset::UTC.to_datetime(now).date().yesterday().unwrap();
-    let from = (i32::from(day.year()), day.month() as u8, day.day() as u8);
     let core = MockCore::start().await;
     core.with(|s| {
         s.csr_signer = Some(support::CsrSigner::new(
             &["dns.home.arpa", "*.dns.home.arpa"],
-            from,
+            yesterday(),
         ));
     });
     let env = start_with_core(core, cfg.clone(), |_| {}).await;
@@ -2413,18 +2417,18 @@ async fn managed_certificates_renew_and_survive_restarts() {
         "an expired certificate is still served"
     );
     // A current leaf ends the renewals.
+    let from = yesterday();
+    let start = format!("{:04}-{:02}-{:02}T00:00:00+00:00", from.0, from.1, from.2);
     env.core.with(|s| {
         s.csr_signer = Some(support::CsrSigner::new(
             &["dns.home.arpa", "*.dns.home.arpa"],
-            (2026, 11, 1),
+            from,
         ))
     });
     assert!(
         wait_until(T, || {
             let i = edge.dns.certs.slot("lan-dot").unwrap().info();
-            i.not_before
-                .as_deref()
-                .is_some_and(|t| t.starts_with("2026-11-01"))
+            i.not_before.as_deref() == Some(&*start)
         })
         .await
     );
@@ -2432,7 +2436,7 @@ async fn managed_certificates_renew_and_survive_restarts() {
     let status = picket_edge::commands::status(&edge);
     let tls = &status["listeners"][1]["tls"];
     assert_eq!(tls["has_cert"], true, "{tls}");
-    assert_eq!(tls["not_before"], "2026-11-01T00:00:00+00:00", "{tls}");
+    assert_eq!(tls["not_before"], start, "{tls}");
     assert!(status["listeners"][0].get("tls").is_none(), "plain DNS has none");
     let n = env.core.with(|s| s.csrs.len());
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -2476,12 +2480,8 @@ async fn managed_certificates_follow_the_lanca_root() {
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
         {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
     ]);
-    let signer = |d| support::CsrSigner::new(&["dns.home.arpa", "*.dns.home.arpa"], d);
-    let (a, b, c) = (
-        signer((2026, 11, 1)),
-        signer((2026, 11, 1)),
-        signer((2026, 11, 1)),
-    );
+    let signer = || support::CsrSigner::new(&["dns.home.arpa", "*.dns.home.arpa"], yesterday());
+    let (a, b, c) = (signer(), signer(), signer());
     let mut cfg = one_upstream(&up, "udp");
     cfg["listeners"] = listeners.clone();
     cfg["lanca_root"] = json!(root_fp(&a));
@@ -4431,7 +4431,11 @@ async fn a_torn_certificate_store_still_serves_dot_after_a_restart_without_core(
     let first = signer("dns.home.arpa");
     let ca = first.ca_cert_pem.clone();
     core.with(|s| s.csr_signer = Some(first));
-    let env = start_with_core(core, cfg.clone(), |_| {}).await;
+    // Without a synchronised clock, no leaf is due by its age: a renewal would replace the pair kept.
+    let env = start_with_core(core, cfg.clone(), |t| {
+        t.clock = Some(picket_edge::clock::Clock::fixed(false));
+    })
+    .await;
     let edge = Arc::clone(env.edge());
     assert!(wait_until(T, || edge.dns.certs.slot("lan-dot").is_some_and(|s| s.has_cert())).await);
     // The listener's name changes: a second leaf replaces the first, which is kept.
