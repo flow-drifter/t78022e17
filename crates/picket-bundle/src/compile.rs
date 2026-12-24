@@ -630,7 +630,7 @@ impl<'a> BuildOptions<'a> {
 pub struct BuiltBundle {
     pub head: Head,
     pub head_blob: Blob,
-    /// Every blob by id (manifests, FSTs, filters, page files, `ips.bin`, segments).
+    /// Every blob by id (manifests, tables of names, filters, page files, `ips.bin`, segments).
     pub blobs: BTreeMap<String, Vec<u8>>,
     /// The keys by part after pruning (reversed name → value).
     pub hot_keys: BTreeMap<String, Value>,
@@ -987,9 +987,9 @@ pub fn load_bundle(
     for s in &head.shards {
         let manifest = need(store, &s.base)?;
         let m = crate::head::Manifest::from_bytes(&manifest)?;
-        let fst = need(
+        let names = need(
             store,
-            &m.file(crate::head::DOMAINS_FST)
+            &m.file(crate::head::DOMAINS_NAMES)
                 .map(|f| f.blake3.clone())
                 .unwrap_or_default(),
         )?;
@@ -1007,7 +1007,7 @@ pub fn load_bundle(
             HotBaseBlobs {
                 base_id: &s.base,
                 manifest: &manifest,
-                fst,
+                names,
                 bf8: &bf8,
             },
             rich.clone(),

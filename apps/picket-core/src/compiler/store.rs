@@ -499,7 +499,7 @@ pub fn current_heads(c: &Connection) -> rusqlite::Result<BTreeMap<String, String
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeadSize {
     /// What the edge holds for the version, against `bundle_budget_mib`: the hot part (filters,
-    /// FSTs, IP shards, segments), cold filters and separator directories, overlays included.
+    /// names, IP shards, segments), cold filters and separator directories, overlays included.
     pub mem_bytes: u64,
     /// The overlays' share of `mem_bytes`, which `overlay_budget_mib` limits as well.
     pub overlay_bytes: u64,

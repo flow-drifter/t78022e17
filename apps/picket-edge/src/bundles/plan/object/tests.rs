@@ -1931,7 +1931,7 @@ fn plan_object_classifies_several_and_staged_for_counts() {
 #[test]
 fn planned_frees_never_subtract_shared_entity_trie_still_held_by_another_bundle() {
     use picket_bundle::alloc::Allowance;
-    use picket_bundle::head::{DOMAINS_BF8, DOMAINS_FST, Manifest, PATTERNS, RICH};
+    use picket_bundle::head::{DOMAINS_BF8, DOMAINS_NAMES, Manifest, PATTERNS, RICH};
     use picket_bundle::matcher::{Cold, LoadedParts};
     use picket_bundle::reader::{HotBaseBlobs, HotShard, PatternsPart, load_rich_within_cached};
     use picket_bundle::rich::{EntityCache, RichSegment};
@@ -1962,7 +1962,7 @@ fn planned_frees_never_subtract_shared_entity_trie_still_held_by_another_bundle(
             let manifest = built.blobs[&s.base].as_slice();
             let m = Manifest::from_bytes(manifest).unwrap();
             let bf8 = built.blobs[&m.files[DOMAINS_BF8].blake3].as_slice();
-            let fst = built.blobs[&m.files[DOMAINS_FST].blake3].clone();
+            let names = built.blobs[&m.files[DOMAINS_NAMES].blake3].clone();
             let shard = HotShard::load_within(
                 name,
                 Arc::clone(&head_id),
@@ -1971,7 +1971,7 @@ fn planned_frees_never_subtract_shared_entity_trie_still_held_by_another_bundle(
                 HotBaseBlobs {
                     base_id: &s.base,
                     manifest,
-                    fst,
+                    names,
                     bf8,
                 },
                 Arc::clone(&rich),
@@ -2123,7 +2123,7 @@ fn planned_frees_never_subtract_shared_entity_trie_still_held_by_another_bundle(
 fn cold_settle_unchanged_rich_frees_full_cold_and_keeps_rich_live() {
     use picket_bundle::alloc::Allowance;
     use picket_bundle::head::{
-        COLD_BF8, COLD_IDX, COLD_PAGES, DOMAINS_BF8, DOMAINS_FST, Manifest, PATTERNS, RICH,
+        COLD_BF8, COLD_IDX, COLD_PAGES, DOMAINS_BF8, DOMAINS_NAMES, Manifest, PATTERNS, RICH,
     };
     use picket_bundle::matcher::{Cold, ColdPart, LoadedParts};
     use picket_bundle::page::PAGE_SIZE;
@@ -2164,7 +2164,7 @@ fn cold_settle_unchanged_rich_frees_full_cold_and_keeps_rich_live() {
             let manifest = built.blobs[&s.base].as_slice();
             let m = Manifest::from_bytes(manifest).unwrap();
             let bf8 = built.blobs[&m.files[DOMAINS_BF8].blake3].as_slice();
-            let fst = built.blobs[&m.files[DOMAINS_FST].blake3].clone();
+            let names = built.blobs[&m.files[DOMAINS_NAMES].blake3].clone();
             hot.push(Arc::new(
                 HotShard::load_within(
                     name,
@@ -2174,7 +2174,7 @@ fn cold_settle_unchanged_rich_frees_full_cold_and_keeps_rich_live() {
                     HotBaseBlobs {
                         base_id: &s.base,
                         manifest,
-                        fst,
+                        names,
                         bf8,
                     },
                     Arc::clone(&rich),
@@ -2316,7 +2316,7 @@ fn cold_settle_unchanged_rich_frees_full_cold_and_keeps_rich_live() {
 #[test]
 fn drop_layers_after_cold_settle_rich_replace_frees_full_pre_existing_layer() {
     use picket_bundle::alloc::Allowance;
-    use picket_bundle::head::{DOMAINS_BF8, DOMAINS_FST, Manifest, PATTERNS, RICH};
+    use picket_bundle::head::{DOMAINS_BF8, DOMAINS_NAMES, Manifest, PATTERNS, RICH};
     use picket_bundle::matcher::{Cold, LoadedParts};
     use picket_bundle::overrides::{OverridesBuilder, OverridesPart};
     use picket_bundle::reader::{HotBaseBlobs, HotShard, PatternsPart, load_rich_within_cached};
@@ -2345,7 +2345,7 @@ fn drop_layers_after_cold_settle_rich_replace_frees_full_pre_existing_layer() {
             let manifest = built.blobs[&s.base].as_slice();
             let m = Manifest::from_bytes(manifest).unwrap();
             let bf8 = built.blobs[&m.files[DOMAINS_BF8].blake3].as_slice();
-            let fst = built.blobs[&m.files[DOMAINS_FST].blake3].clone();
+            let names = built.blobs[&m.files[DOMAINS_NAMES].blake3].clone();
             hot.push(Arc::new(
                 HotShard::load_within(
                     name,
@@ -2355,7 +2355,7 @@ fn drop_layers_after_cold_settle_rich_replace_frees_full_pre_existing_layer() {
                     HotBaseBlobs {
                         base_id: &s.base,
                         manifest,
-                        fst,
+                        names,
                         bf8,
                     },
                     Arc::clone(&rich),

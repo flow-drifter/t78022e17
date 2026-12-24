@@ -1214,7 +1214,7 @@ async fn build_now_writes_a_lost_bundle_file_again() {
             "shard" => {
                 let base = &head.shards.last().unwrap().base;
                 let m = Manifest::from_bytes(&blobs.blob(base).unwrap()).unwrap();
-                m.files[picket_bundle::head::DOMAINS_FST].blake3.clone()
+                m.files[picket_bundle::head::DOMAINS_NAMES].blake3.clone()
             }
             "rich.json" => head.segment(picket_bundle::head::RICH).unwrap().to_owned(),
             "side index" => c

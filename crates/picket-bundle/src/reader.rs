@@ -3,7 +3,7 @@
 //!
 //! The edge downloads and verifies each blob (BLAKE3: [`crate::head::verify_blob`]), reads it into
 //! a `Vec<u8>` (or streams `patterns.bin`: [`PatternsPart::load_streamed`]) and builds one part at a
-//! time off the hot path: a hot shard (filter, FST, overlay), a cold shard (cold filter, overlay; its
+//! time off the hot path: a hot shard (filter, names, overlay), a cold shard (cold filter, overlay; its
 //! page file stays on the SSD), an IP shard (base and range overlay), or a segment. A part is immutable; applying a delta returns a new part sharing the
 //! base (`Arc`), so the edge swaps it in with `ArcSwap` and the old one is freed when the last
 //! in-flight query drops it. Every part records the head it came from and reads rich rules from
@@ -34,11 +34,11 @@ use crate::alloc::{Allowance, AllowanceError};
 use crate::bytes::ByteReader;
 use crate::checksum::SetChecksum;
 use crate::delta::{DeltaError, DeltaInput, DeltaSource, KeyDelta, read_key_input, read_range_input};
-use crate::domains::{DomainsFst, FstError};
+use crate::domains::{DomainTable, DomainsError};
 use crate::filter::{FilterError, KeyFilter};
 use crate::hash::KeyHash;
 use crate::head::{
-    COLD_BF8, COLD_IDX, COLD_PAGES, DOMAINS_BF8, DOMAINS_FST, HeadError, Manifest, PartKind, verify_blob,
+    COLD_BF8, COLD_IDX, COLD_PAGES, DOMAINS_BF8, DOMAINS_NAMES, HeadError, Manifest, PartKind, verify_blob,
 };
 use crate::ips::{IpBase, IpShardId, IpsError};
 use crate::overlay::{Addr, Entry, HashOverlay, KeyStage, OverlayError, Phase, RangeOverlay, RangeStage};
@@ -53,7 +53,7 @@ pub enum LoadError {
     #[error(transparent)]
     Head(#[from] HeadError),
     #[error(transparent)]
-    Fst(#[from] FstError),
+    Domains(#[from] DomainsError),
     #[error(transparent)]
     Filter(#[from] FilterError),
     #[error(transparent)]
@@ -208,7 +208,7 @@ fn check_header(
     Ok(())
 }
 
-/// A hot domain shard: filter, FST and overlay.
+/// A hot domain shard: filter, names and overlay.
 #[derive(Clone, Debug)]
 pub struct HotShard {
     pub number: u32,
@@ -217,7 +217,7 @@ pub struct HotShard {
     bundle: Arc<str>,
     base_id: Arc<str>,
     filter: Option<Arc<KeyFilter>>,
-    fst: Arc<DomainsFst>,
+    names: Arc<DomainTable>,
     overlay: Arc<HashOverlay<u64>>,
     checksum: SetChecksum,
     seq: u64,
@@ -241,7 +241,7 @@ pub struct HotBaseBlobs<'a> {
     /// The base id (BLAKE3 of the manifest).
     pub base_id: &'a str,
     pub manifest: &'a [u8],
-    pub fst: Vec<u8>,
+    pub names: Vec<u8>,
     pub bf8: &'a [u8],
 }
 
@@ -267,8 +267,8 @@ impl HotShard {
     }
 
     /// [`HotShard::load`] within a step's allowance (#153 §5.3): the filter it builds is charged
-    /// before it is allocated. The caller charges the files it passes (the FST file becomes the
-    /// FST).
+    /// before it is allocated. The caller charges the files it passes (the file of names
+    /// stays, as the table).
     pub fn load_within(
         bundle: &str,
         head: Arc<str>,
@@ -283,7 +283,7 @@ impl HotShard {
         if m.part != PartKind::Hot || m.bundle != bundle {
             return Err(LoadError::Mismatch("manifest is for another part".into()));
         }
-        for (name, bytes) in [(DOMAINS_FST, blobs.fst.as_slice()), (DOMAINS_BF8, blobs.bf8)] {
+        for (name, bytes) in [(DOMAINS_NAMES, blobs.names.as_slice()), (DOMAINS_BF8, blobs.bf8)] {
             let f = m
                 .file(name)
                 .ok_or_else(|| LoadError::Mismatch(format!("no {name}")))?;
@@ -291,8 +291,9 @@ impl HotShard {
         }
         allowance.charge(crate::alloc::filter_bytes(to_u64(blobs.bf8.len())), "the filter")?;
         let filter = KeyFilter::from_bytes(blobs.bf8)?;
-        let fst = DomainsFst::from_bytes(blobs.fst, m.keys)?;
-        let max_rich = fst.max_rich_idx();
+        allowance.charge(crate::alloc::names_bytes(0), "the table of names")?;
+        let names = DomainTable::from_bytes(blobs.names, m.keys)?;
+        let max_rich = names.max_rich_idx();
         check_rich_idx(max_rich, &rich).map_err(LoadError::Mismatch)?;
         Ok(HotShard {
             number: m.shard,
@@ -300,7 +301,7 @@ impl HotShard {
             bundle: bundle.into(),
             base_id: blobs.base_id.into(),
             filter: Some(Arc::new(filter)),
-            fst: Arc::new(fst),
+            names: Arc::new(names),
             overlay: Arc::new(HashOverlay::new(hash_seed)),
             checksum: m.checksum,
             seq: base_seq,
@@ -346,8 +347,7 @@ impl HotShard {
         rich: Arc<RichSegment>,
         allowance: &Allowance,
     ) -> Result<HotShard, LoadError> {
-        let fst = self.fst.clone();
-        let mut base = |k: &[u8], _h: KeyHash| -> Result<Option<Value>, PageError> { Ok(fst.get(k)) };
+        let mut base = |k: &[u8], h: KeyHash| -> Result<Option<Value>, PageError> { Ok(self.base(k, h)) };
         let mut seq = self.seq;
         let mut max_rich = self.max_rich;
         let (overlay, checksum) =
@@ -390,19 +390,23 @@ impl HotShard {
         })
     }
 
-    /// A key's value: overlay (a tombstone skips the base), then filter, then FST.
+    /// A key's value: overlay (a tombstone skips the base), then filter, then names.
     pub fn get(&self, key: &[u8], h: KeyHash) -> Option<Value> {
         match self.overlay.get_hashed(key, h) {
-            Some(Entry::Upsert(v)) => return Some(Value(*v)),
-            Some(Entry::Tombstone) => return None,
-            None => {}
+            Some(Entry::Upsert(v)) => Some(Value(*v)),
+            Some(Entry::Tombstone) => None,
+            None => self.base(key, h),
         }
+    }
+
+    /// A key's value in the base. Most keys it lacks end at the filter, the cheaper of the two.
+    fn base(&self, key: &[u8], h: KeyHash) -> Option<Value> {
         if let Some(f) = &self.filter
             && !f.contains(h.low64())
         {
             return None;
         }
-        self.fst.get(key)
+        self.names.get(key)
     }
 
     /// The rich rules this part reads.
@@ -431,16 +435,16 @@ impl HotShard {
         self.overlay.memory_usage()
     }
 
-    /// Bytes held: filter, FST and overlay.
+    /// Bytes held: filter, names and overlay.
     pub fn memory_usage(&self) -> usize {
         self.filter
             .as_ref()
             .map_or(0, |f| f.memory_usage())
-            .saturating_add(self.fst.memory_usage())
+            .saturating_add(self.names.memory_usage())
             .saturating_add(self.overlay_bytes())
     }
 
-    /// Adds this shard's filter, FST, overlay and rich-segment allocations to `seen` by pointer
+    /// Adds this shard's filter, names, overlay and rich-segment allocations to `seen` by pointer
     /// address so shared allocations (including entity tries) count once.
     pub fn allocations(&self, seen: &mut std::collections::HashMap<*const (), usize>) {
         for (id, bytes) in self.resident_allocations() {
@@ -449,7 +453,7 @@ impl HotShard {
         self.rich.allocations(seen);
     }
 
-    /// Its filter, FST and overlay by address, with their bytes: a delta shares the first two
+    /// Its filter, names and overlay by address, with their bytes: a delta shares the first two
     /// with the shard it applied to, a head move all three (#153 §5.2, counted once).
     pub(crate) fn resident_allocations(&self) -> impl Iterator<Item = (*const (), usize)> + '_ {
         self.filter
@@ -457,7 +461,7 @@ impl HotShard {
             .map(|f| (Arc::as_ptr(f).cast(), f.memory_usage()))
             .into_iter()
             .chain([
-                (Arc::as_ptr(&self.fst).cast(), self.fst.memory_usage()),
+                (Arc::as_ptr(&self.names).cast(), self.names.memory_usage()),
                 (Arc::as_ptr(&self.overlay).cast(), self.overlay_bytes()),
             ])
     }

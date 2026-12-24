@@ -12,7 +12,7 @@
 //! - [`hash`], [`value`], [`checksum`]: key hashing and `hash_seed`, the 64-bit key value
 //!   `{flags | rich_idx}`, set checksums.
 //! - [`shard_dir`]: extendible-hashing shard directories, splits and merges.
-//! - [`filter`], [`domains`], [`page`]: `domains.bf8` / `cold.bf8`, `domains.fst`, the page file
+//! - [`filter`], [`domains`], [`page`]: `domains.bf8` / `cold.bf8`, `domains.names`, the page file
 //!   (cold shards and verdict sets).
 //! - [`rich`], [`patterns`]: the `rich.json` and `patterns.bin` segments.
 //! - [`ips`], [`runs`]: `ips.bin` IP shard bases; folding IP rules into runs.
@@ -86,4 +86,4 @@ pub use value::Value;
 /// The schema version of bundle heads, manifests and verdict heads, and of the rule that picks a
 /// key's shard ([`hash`]). A format change rebuilds every shard; a reader refuses a version it
 /// doesn't know.
-pub const FORMAT: u32 = 10;
+pub const FORMAT: u32 = 11;

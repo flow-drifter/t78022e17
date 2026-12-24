@@ -157,7 +157,7 @@ fn split_swaps_in_as_one_step() {
             HotBaseBlobs {
                 base_id: base.id(),
                 manifest: &base.manifest.bytes,
-                fst: base.file("domains.fst").unwrap().bytes.clone(),
+                names: base.file("domains.names").unwrap().bytes.clone(),
                 bf8: &base.file("domains.bf8").unwrap().bytes,
             },
             rich.clone(),
@@ -236,8 +236,8 @@ fn planner_keeps_every_shard_within_the_reader_cap() {
 /// … and the writer refuses a hot shard base past it, instead of publishing one the edge refuses.
 #[test]
 fn writer_refuses_a_hot_shard_past_the_reader_cap() {
-    use picket_bundle::domains::{FstWriter, MAX_SHARD_KEYS};
-    let mut w = FstWriter::new();
+    use picket_bundle::domains::{DomainTableWriter, MAX_SHARD_KEYS};
+    let mut w = DomainTableWriter::new();
     let v = Value::flags_only(Flags::B_EXACT);
     let key = |i: u64| format!("a{i:08}");
     for i in 0..MAX_SHARD_KEYS {

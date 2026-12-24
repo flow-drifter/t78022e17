@@ -510,10 +510,10 @@ impl Rule {
         })
     }
 
-    /// The key this rule folds into, for the domain FST (bundles.md §2 "folding rule forms into
-    /// flags"): the reversed name and the flags it adds there. A rule with conditions or an
-    /// answer adds only `HAS_RICH` and its [`RichRule`] goes to `rich.json`. `None` for patterns,
-    /// IP ranges, browser rules and `$badfilter` rules (which the compiler resolves with
+    /// The key this rule folds into, in a bundle's names: the reversed name and the flags it adds
+    /// there. A rule with conditions or an answer adds only `HAS_RICH` and its [`RichRule`] goes to
+    /// `rich.json`. `None` for patterns, IP ranges, browser rules and `$badfilter` rules (which the
+    /// compiler resolves with
     /// [`crate::badfilter::resolve`]), except that a `$badfilter` rule carrying `$dnsrewrite` still
     /// rewrites, as in AdGuard.
     pub fn fold(&self) -> Option<Folded> {

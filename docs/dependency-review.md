@@ -80,7 +80,6 @@ rationale (`Cargo.lock` net change: `438 -> 401` packages).
 | `ruzstd` | `picket-core` (shipped) | **Keep / monitor** | Pure-Rust zstd compression/decompression for `.tar.zst` instance backups (`docs/decisions/0240-instance-backup-and-restart-recovery.md`), bounded memory and zero C FFI. Revisit if measured backup throughput on real multi-GB deployments bottlenecks. |
 | `base64`, `hex` | Workspace encoding crates (shipped & dev) | **Keep / trim consumers (done)** | Standard Base64 and hex codecs; splitting `picket-provider-sdk` into `lookup`/`download` removed `hex` from `picket-edge`. |
 | `bytes`, `smallvec` | Workspace buffer/wire/bundle crates (shipped) | **Keep** | Zero-copy byte buffers and stack-allocated small vectors on hot DNS/bundle paths. |
-| `fst` | `picket-bundle` (shipped) | **Keep** | Compact finite-state transducers for compiled domain block/allow bundles (`[quiet]` accepted). |
 | `xorf`, `xxhash-rust` | `picket-bundle` (shipped) | **Keep** | Binary fuse filters (`xorf`) and fast non-cryptographic hashing (`xxhash-rust`) for O(1) edge bundle lookups. |
 | `aho-corasick`, `regex`, `regex-automata`, `regex-syntax` | `picket-rules`, `picket-bundle`, `picket-provider-sdk`, `providers/download/http` (shipped) | **Keep** | Linear-time multi-pattern and regex rule compilation/matching with bounded DFA budgets (`crates/picket-rules/PARITY.md`). |
 | `idna`, `icu_properties` | `picket-rules` (shipped) | **Keep** | UTS #46 IDNA punycode normalization and Unicode property checks for DNS/rule parity. |

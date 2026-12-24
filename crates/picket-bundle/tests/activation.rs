@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::common::*;
 use picket_bundle::compile::{BuildOptions, BuiltBundle, CompileOptions, build, compile_rules};
-use picket_bundle::head::{DOMAINS_BF8, DOMAINS_FST, Manifest, PATTERNS, RICH};
+use picket_bundle::head::{DOMAINS_BF8, DOMAINS_NAMES, Manifest, PATTERNS, RICH};
 use picket_bundle::matcher::{Bundle, Cold};
 use picket_bundle::patterns::DEFAULT_BUDGET;
 use picket_bundle::reader::{HotBaseBlobs, HotShard, PatternsPart, load_rich};
@@ -45,7 +45,7 @@ fn hot_shard(b: &BuiltBundle, n: u32) -> Arc<HotShard> {
             HotBaseBlobs {
                 base_id: &s.base,
                 manifest,
-                fst: b.blobs[&m.file(DOMAINS_FST).unwrap().blake3].clone(),
+                names: b.blobs[&m.file(DOMAINS_NAMES).unwrap().blake3].clone(),
                 bf8: &b.blobs[&m.file(DOMAINS_BF8).unwrap().blake3],
             },
             rich,

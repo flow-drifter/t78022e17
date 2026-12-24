@@ -140,7 +140,6 @@ hickory-resolver = { version = "0.26", default-features = false, features = ["to
 hickory-net = { version = "0.26", features = ["dnssec-aws-lc-rs"] }
 
 # filtering data
-fst = "0.4.7"
 # xorf without its default `uniform-random` feature, which fills unused filter slots from thread_rng
 # and so breaks byte-identical bundle builds (bundles.md §2 "Determinism")
 xorf = { version = "0.13", default-features = false, features = ["binary-fuse"] }

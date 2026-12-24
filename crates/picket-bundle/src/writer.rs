@@ -2,10 +2,10 @@
 //! `bundle_shards`, `bundle_ip_ranges`, `bundle_ip_shards`, `bundle_versions`, storage.md §3) and
 //! the blob store; this module turns rows into blobs.
 //!
-//! - Hot shard base ([`HotBaseWriter`]): stream a shard's keys sorted by reversed name → the FST
-//!   (streaming) and the filter from the shard's hashes (the only part held in RAM) → the set
+//! - Hot shard base ([`HotBaseWriter`]): stream a shard's keys sorted by reversed name → the
+//!   table of names and the filter, both held in RAM until the last key → the set
 //!   checksum → `manifest.json`. Base id = BLAKE3 of the manifest.
-//! - Cold shard base ([`ColdBaseWriter`]): the same with the page file in place of the FST.
+//! - Cold shard base ([`ColdBaseWriter`]): the same with the page file in place of the names.
 //! - IP shard base ([`ip_base`]) from its runs (`bundle_ip_ranges`). Base id = BLAKE3 of the file.
 //! - Deltas ([`key_delta`], [`ip_delta`]) from per-key or per-run changes, with the checksums
 //!   computed in O(delta) from the old values core holds in `bundle_keys` / `bundle_ip_ranges`.
@@ -15,10 +15,10 @@
 
 use crate::checksum::SetChecksum;
 use crate::delta::{DeltaHeader, KeyOp, RangeOp, write_key_delta, write_range_delta};
-use crate::domains::{FstError, FstWriter};
+use crate::domains::{DomainTableWriter, DomainsError};
 use crate::filter::{self, FilterError};
 use crate::hash::KeyHash;
-use crate::head::{COLD_BF8, COLD_IDX, COLD_PAGES, DOMAINS_BF8, DOMAINS_FST, FileRef, Manifest, PartKind};
+use crate::head::{COLD_BF8, COLD_IDX, COLD_PAGES, DOMAINS_BF8, DOMAINS_NAMES, FileRef, Manifest, PartKind};
 use crate::ips::{self, IpShardId, IpsError, Run};
 use crate::page::{self, PageWriteError};
 use crate::patterns::{self, BuiltPatterns, PatternInput};
@@ -31,7 +31,7 @@ use crate::{FORMAT, bytes::object_id};
 #[derive(Debug, thiserror::Error)]
 pub enum WriteError {
     #[error(transparent)]
-    Fst(#[from] FstError),
+    Domains(#[from] DomainsError),
     #[error(transparent)]
     Filter(#[from] FilterError),
     #[error(transparent)]
@@ -116,12 +116,12 @@ pub fn shard_of(dir: &ShardDir, hash_seed: u64, key: &[u8]) -> u32 {
     dir.shard_of(KeyHash::of(hash_seed, key))
 }
 
-/// Streams a hot shard's sorted keys into its base.
+/// Collects a hot shard's sorted keys into its base.
 pub struct HotBaseWriter {
     bundle: String,
     shard: u32,
     hash_seed: u64,
-    fst: FstWriter,
+    names: DomainTableWriter,
     hashes: Vec<u64>,
     checksum: SetChecksum,
 }
@@ -132,7 +132,7 @@ impl HotBaseWriter {
             bundle: bundle.to_string(),
             shard,
             hash_seed,
-            fst: FstWriter::new(),
+            names: DomainTableWriter::new(),
             hashes: Vec::new(),
             checksum: SetChecksum::ZERO,
         }
@@ -140,15 +140,15 @@ impl HotBaseWriter {
 
     /// Adds the next key (reversed name, strictly increasing).
     pub fn insert(&mut self, key: &[u8], value: Value) -> Result<(), WriteError> {
-        self.fst.insert(key, value)?;
+        self.names.insert(key, value)?;
         self.hashes.push(KeyHash::of(self.hash_seed, key).low64());
         self.checksum = self.checksum.add_domain(key, value.0);
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<ShardBase, WriteError> {
-        let keys = self.fst.count();
-        let fst = Blob::new(self.fst.finish()?);
+        let keys = self.names.count();
+        let names = Blob::new(self.names.finish()?);
         let bf8 = Blob::new(filter::build(&mut self.hashes)?);
         let manifest = Manifest {
             format: FORMAT,
@@ -158,7 +158,7 @@ impl HotBaseWriter {
             keys,
             checksum: self.checksum,
             files: [
-                (DOMAINS_FST.to_string(), file_ref(&fst)),
+                (DOMAINS_NAMES.to_string(), file_ref(&names)),
                 (DOMAINS_BF8.to_string(), file_ref(&bf8)),
             ]
             .into_iter()
@@ -168,7 +168,7 @@ impl HotBaseWriter {
         let (mb, _) = manifest.to_blob();
         Ok(ShardBase {
             manifest: Blob::new(mb),
-            files: vec![(DOMAINS_FST.to_string(), fst), (DOMAINS_BF8.to_string(), bf8)],
+            files: vec![(DOMAINS_NAMES.to_string(), names), (DOMAINS_BF8.to_string(), bf8)],
             checksum: self.checksum,
             keys,
         })
@@ -211,7 +211,7 @@ impl ColdBaseWriter {
             return Err(WriteError::NotPlain);
         }
         if !crate::delta::valid_key(key) {
-            return Err(WriteError::Fst(FstError::Key));
+            return Err(WriteError::Domains(DomainsError::Key));
         }
         let h = KeyHash::of(self.hash_seed, key);
         self.pages

@@ -1,4 +1,4 @@
-//! A whole bundle (head, manifests, FST, filters, cold page file, ips.bin, segments, deltas) with
+//! A whole bundle (head, manifests, table of names, filters, cold page file, ips.bin, segments, deltas) with
 //! one blob replaced by fuzz input: loading never panics, and whatever loads answers lookups.
 #![no_main]
 
