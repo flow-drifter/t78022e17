@@ -39,7 +39,6 @@ pub const CLEARED: &[&str] = &[
     "trial_pending",
     "metric_outbox",
     "log_clamped",
-    "dnssec_admitted",
     "cold_share_state",
     "activation_query_bounds",
     "activation_windows",

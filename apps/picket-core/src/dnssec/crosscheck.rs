@@ -721,6 +721,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     // Items older than the retention window are dropped and counted (once the wall clock is
     // synchronised: a drop can't be undone, README §2 Clocks), as is everything queued while the
     // cross-check is off (nothing is sent then).
+    let moved = state.metrics.outbox.clone();
     let clock = state.clock.clone();
     let coalesced = state.events.coalesced().clone();
     let dropped: Vec<String> = state
@@ -751,7 +752,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
                 let reason = if cc.enabled && cc.group.is_some() { DropReason::TooOld } else { DropReason::NoLongerApplies };
                 counts.push(reason.metric("crosscheck", now, f64::from(u32::try_from(rows.len())?)));
             }
-            crate::metrics::outbox::queue_in(&tx, &counts, &clock)?;
+            crate::metrics::outbox::queue_in(&tx, &counts, &clock, &moved)?;
             tx.commit()?;
             // On the writer, right after the commit (`web::events` module docs).
             coalesced.dnssec_queued(&crate::web::events::DnssecQueuedEvent {
@@ -1036,7 +1037,7 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked, AskedBy)>) -> any
                 }
             }
             // The counts commit with the results (README §2 Restarts).
-            crate::metrics::outbox::queue_in(&tx, &counts, &st.clock)?;
+            crate::metrics::outbox::queue_in(&tx, &counts, &st.clock, &st.metrics.outbox)?;
             tx.commit()?;
             alerts.committed(&ch);
             // On the writer, right after the commit (`web::events` module docs).

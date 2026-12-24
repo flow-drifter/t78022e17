@@ -56,7 +56,7 @@ impl Setup {
             Some(t) => common::start_core_at(Some(patch), t).await,
             None => common::start_core(Some(patch)).await,
         };
-        c.state.analysis.set_paused(true);
+        common::wait::park_analysis(&c).await;
         c.state.dnssec.set_paused(true);
         // Validation waits for a synchronised clock (README §2 Clocks).
         c.state.clock.pin(true);
@@ -2196,46 +2196,105 @@ async fn a_later_client_joins_a_known_bogus_alert() {
     );
 }
 
-/// core.md §8: each record counts once; a batch admitted again (its partition write failed, or a
-/// stop came between) counts, queues and joins nothing twice.
+/// Each record is admitted once, with the analysis progress past it: a batch stopped before that
+/// commit, or whose effects fail in the middle, admits nothing, and one stopped after it isn't
+/// admitted again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_batch_admitted_again_counts_once() {
+async fn a_batch_analysed_again_is_admitted_once() {
+    use picket_core::logs::analysis::{self, FailPoint, MAX_ATTEMPTS};
     let s = Setup::new(None).await;
-    let up = serde_json::from_str::<Value>(UPSTREAM).unwrap().to_string();
-    let recs: Vec<picket_core::logs::record::Rec> = (0..3)
-        .map(|i| picket_core::logs::record::Rec {
-            edge: s.edge.id.clone(),
-            boot: BOOT.into(),
-            seq: 100 + i,
-            ts: ts(Timestamp::now()),
-            qname: "www.test".into(),
-            qtype: "A".into(),
-            rcode: "NOERROR".into(),
-            decision: "allow".into(),
-            client_ip: "192.168.1.140".into(),
-            profile: Some("default".into()),
-            upstream_json: Some(up.clone()),
-            truncated: true,
-            answers: vec!["192.0.2.1".into()],
-            ..Default::default()
-        })
-        .collect();
-    let first = picket_core::dnssec::admit(&s.c.state, &recs).await.unwrap();
-    let again = picket_core::dnssec::admit(&s.c.state, &recs).await.unwrap();
-    // The counts wait in the metric outbox for the analysis's flush.
-    picket_core::metrics::outbox::flush(&s.c.state).await.unwrap();
-    assert_eq!(
-        s.metric("dnssec_answers", &[]).await,
-        3.0,
-        "each record counts once"
-    );
-    let ctx: Value =
-        serde_json::from_str(&s.sql::<String>("SELECT context_json FROM dnssec_queue").await).unwrap();
+    // One time, so the records share a partition.
+    let at = ts(Timestamp::now());
+    let rec = |qname: &str| {
+        let extra = json!({"truncated": true, "ts": at});
+        s.q(qname, "A", "NOERROR", "allow", None, &["192.0.2.1"], extra)
+    };
+    s.post(vec![
+        rec("www.test"),
+        rec("www.test"),
+        rec("www.test"),
+        rec("mail.test"),
+    ])
+    .await;
+    let an = &s.c.state.analysis;
+    let nothing = async |when: &str| {
+        for t in ["dnssec_queue", "metric_outbox", "log_progress"] {
+            let n = s.sql::<i64>(&format!("SELECT count(*) FROM {t}")).await;
+            assert_eq!(n, 0, "{t} {when}");
+        }
+    };
+    an.fail_at(FailPoint::AnalysisBeforeEffects);
+    assert!(analysis::drain(&s.c.state).await.is_err());
+    nothing("before the effects").await;
+    // The last record's effects fail until their attempts are used; then it is skipped alone.
+    an.poison_in("effects", Some("mail.test"));
+    for _ in 1..MAX_ATTEMPTS {
+        assert!(analysis::drain(&s.c.state).await.is_err());
+        nothing("while a record's effects fail").await;
+    }
+    an.fail_at(FailPoint::AnalysisAfterEffects);
+    assert!(analysis::drain(&s.c.state).await.is_err());
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM metric_outbox").await, 1);
+    assert_eq!(analysis::drain(&s.c.state).await.unwrap(), 0);
+    assert_eq!(s.metric("dnssec_answers", &[]).await, 4.0);
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM dnssec_queue").await, 2);
+    let ctx = s
+        .sql::<String>("SELECT context_json FROM dnssec_queue WHERE qname = 'www.test'")
+        .await;
+    let ctx: Value = serde_json::from_str(&ctx).unwrap();
     assert_eq!(ctx["n"], json!(3), "{ctx}");
-    // Once the analysis is done with them, their keys go.
-    picket_core::dnssec::admitted(&s.c.state, first).await;
-    picket_core::dnssec::admitted(&s.c.state, again).await;
-    assert_eq!(s.sql::<i64>("SELECT count(*) FROM dnssec_admitted").await, 0);
+}
+
+/// A record that takes a known Bogus result raises its alert in its batch's own commit, and the
+/// alert's evidence then holds the batch's records under the zone, the earlier ones too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_known_bogus_result_takes_evidence_from_its_own_batch() {
+    use picket_core::logs::analysis::{self, FailPoint};
+    let s = Setup::new(None).await;
+    let wire = s.world.answer(&name("www.expired.test."), RecordType::A);
+    let (a, id) = s.answer(&wire);
+    let at = Timestamp::now();
+    let known = |answer: Option<(&str, Timestamp)>| {
+        let ips = &["192.0.2.4"];
+        s.q(
+            "www.expired.test",
+            "A",
+            "NOERROR",
+            "allow",
+            answer,
+            ips,
+            json!({"ts": ts(at)}),
+        )
+    };
+    s.post(vec![a.clone(), known(Some((&id, at)))]).await;
+    s.run().await;
+    let alert: i64 = s.sql("SELECT id FROM alerts WHERE kind = 'dnssec_bogus'").await;
+    s.c.state.alerts.delete(vec![alert]).await.unwrap();
+
+    let blocked = json!({"ts": ts(at), "decision": "block", "reason": {"step": 3, "bundle": "b1", "key": "expired.test", "kind": "subs", "stage": "query"}});
+    let earlier = s.q("mail.expired.test", "A", "NOERROR", "block", None, &[], blocked);
+    let taking = known(Some((&id, at)));
+    let seqs = format!("{}, {}", earlier["seq"], taking["seq"]);
+    s.post(vec![earlier, a, taking]).await;
+    let an = &s.c.state.analysis;
+    let alerts = "SELECT count(*) FROM alerts WHERE kind = 'dnssec_bogus'";
+    an.fail_at(FailPoint::AnalysisBeforeEffects);
+    assert!(analysis::drain(&s.c.state).await.is_err());
+    assert_eq!(s.sql::<i64>(alerts).await, 0);
+    an.fail_at(FailPoint::AnalysisAfterEffects);
+    assert!(analysis::drain(&s.c.state).await.is_err());
+    assert_eq!(s.sql::<i64>(alerts).await, 1);
+    let copied = format!(
+        "SELECT count(*) FROM alert_evidence e JOIN alerts a ON a.id = e.alert_id
+         WHERE a.kind = 'dnssec_bogus' AND e.seq IN ({seqs})"
+    );
+    assert_eq!(s.sql::<i64>(&copied).await, 2);
+    assert_eq!(analysis::drain(&s.c.state).await.unwrap(), 0);
+    assert_eq!(
+        s.sql::<i64>("SELECT count FROM alerts WHERE kind = 'dnssec_bogus'")
+            .await,
+        1
+    );
 }
 
 /// The `lookup-exclude` bundle's feed is ingested at start; the sinkhole check needs it.
@@ -2291,28 +2350,23 @@ async fn validator_evidence_is_charged_to_the_shared_budget() {
 // ---------------------------------------------------------------------------------------------
 // Review round 2
 
-/// core.md §8, §10, README §2 Restarts: admission's and validation's counts go through the
-/// metric outbox in the transactions that admit and store, so a failed metrics write (or a stop
-/// between the two databases) loses none, and a batch admitted again adds none.
+/// Admission's and validation's counts go through the metric outbox in the transactions that admit
+/// and store, so a failed metrics write (or a stop between the two databases) loses none, and the
+/// next analysis adds none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dnssec_counts_survive_a_failed_metrics_write() {
     let s = Setup::new(None).await;
-    let rec = picket_core::logs::record::Rec {
-        edge: s.edge.id.clone(),
-        boot: BOOT.into(),
-        seq: 1_000_000,
-        ts: ts(Timestamp::now()),
-        qname: "www.test".into(),
-        qtype: "A".into(),
-        rcode: "NOERROR".into(),
-        decision: "allow".into(),
-        client_ip: "192.168.1.140".into(),
-        profile: Some("default".into()),
-        upstream_json: Some(UPSTREAM.to_string()),
-        truncated: true,
-        answers: vec!["192.0.2.1".into()],
-        ..Default::default()
-    };
+    let extra = json!({"truncated": true});
+    s.post(vec![s.q(
+        "www.test",
+        "A",
+        "NOERROR",
+        "allow",
+        None,
+        &["192.0.2.1"],
+        extra,
+    )])
+    .await;
     s.c.state
         .metrics_db
         .write(|db| {
@@ -2323,10 +2377,10 @@ async fn dnssec_counts_survive_a_failed_metrics_write() {
         })
         .await
         .unwrap();
-    let first = picket_core::dnssec::admit(&s.c.state, std::slice::from_ref(&rec))
-        .await
-        .unwrap();
-    assert_eq!(s.sql::<i64>("SELECT count(*) FROM dnssec_admitted").await, 1);
+    assert!(
+        picket_core::logs::analysis::drain(&s.c.state).await.is_err(),
+        "its metrics can't move"
+    );
     picket_core::dnssec::drain(&s.c.state).await.unwrap();
     assert_eq!(s.outcome("www.test").await, "secure");
     s.c.state
@@ -2337,8 +2391,7 @@ async fn dnssec_counts_survive_a_failed_metrics_write() {
         })
         .await
         .unwrap();
-    let again = picket_core::dnssec::admit(&s.c.state, &[rec]).await.unwrap();
-    picket_core::metrics::outbox::flush(&s.c.state).await.unwrap();
+    assert_eq!(picket_core::logs::analysis::drain(&s.c.state).await.unwrap(), 0);
     assert_eq!(
         s.metric("dnssec_answers", &[]).await,
         1.0,
@@ -2354,8 +2407,6 @@ async fn dnssec_counts_survive_a_failed_metrics_write() {
         1.0,
         "its coverage counted"
     );
-    picket_core::dnssec::admitted(&s.c.state, first).await;
-    picket_core::dnssec::admitted(&s.c.state, again).await;
 }
 
 /// core.md §9 Dedupe: a record that takes a known Bogus result after its `dnssec_bogus` alert

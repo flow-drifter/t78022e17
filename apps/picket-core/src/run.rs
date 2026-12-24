@@ -301,6 +301,11 @@ async fn open_after_recovery(
         ));
     }
     let metrics = Arc::new(crate::metrics::Metrics::default());
+    metrics
+        .outbox
+        .load(&metrics_db)
+        .await
+        .map_err(|e| failed(format!("cannot read metrics.db: {e:#}")))?;
     let mut feed_http = opts.feed_http.clone();
     feed_http.routes = Some(Arc::clone(&routes));
     if feed_http.resolver_observer.is_none() {

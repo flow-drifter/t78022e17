@@ -117,7 +117,7 @@ async fn outbox_rows(s: &Setup) -> i64 {
 }
 
 /// A stop at each point of a batch (before its core.db effects, after them, and between the
-/// metrics.db commit and the outbox's cleanup): every alert raise and metric increment counts
+/// metrics.db commit and core's note of it): every alert raise and metric increment counts
 /// exactly once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_mid_batch_repeats_and_loses_nothing() {
@@ -149,7 +149,7 @@ async fn a_restart_mid_batch_repeats_and_loses_nothing() {
     assert_eq!(s.alert(&key).await.unwrap()["count"], 2);
     assert!(outbox_rows(&s).await >= 1, "the increments wait in the outbox");
 
-    // Cut off between metrics.db's commit and the outbox's cleanup.
+    // Cut off between metrics.db's commit and core's note of it.
     an.fail_at(FailPoint::OutboxAfterMetrics);
     assert!(analysis::drain(&s.c.state).await.is_err());
     let after_metrics = s.metric_total("feed_hits", "\"feed\":\"f-sec\"").await;
@@ -158,9 +158,76 @@ async fn a_restart_mid_batch_repeats_and_loses_nothing() {
     // The next pass: nothing repeated.
     assert_eq!(analysis::drain(&s.c.state).await.unwrap(), 0);
     assert_eq!(s.metric_total("feed_hits", "\"feed\":\"f-sec\"").await, 2.0);
-    assert_eq!(outbox_rows(&s).await, 0);
     assert_eq!(s.alert(&key).await.unwrap()["count"], 2);
-    assert_eq!(s.part::<i64>(now, "SELECT count(*) FROM attribution"), 2);
+    // The moved rows go with the next batch's commit, which queues one row of its own.
+    s.post(vec![s.block("b-1", 3, now, "ads.example", "ads.example")])
+        .await;
+    assert_eq!(analysis::drain(&s.c.state).await.unwrap(), 1);
+    assert_eq!(s.metric_total("feed_hits", "\"feed\":\"f-sec\"").await, 3.0);
+    assert_eq!(outbox_rows(&s).await, 1);
+    // An idle core clears what is left.
+    picket_core::metrics::outbox::clear_moved(&s.c.state)
+        .await
+        .unwrap();
+    assert_eq!(outbox_rows(&s).await, 0);
+    assert_eq!(s.part::<i64>(now, "SELECT count(*) FROM attribution"), 3);
+}
+
+/// Core knows at start which outbox rows it had moved before it stopped, however long ago: they are
+/// neither moved again nor counted as dropped, and they go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moved_metrics_are_left_alone_by_a_later_start() {
+    let s = Setup::new(None).await;
+    // flaky-ok: one read, for a record inside the retention window.
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    s.post(vec![s.block("b-1", 1, now, "ads.example", "ads.example")])
+        .await;
+    s.drain().await;
+    let last = s.scalar_core::<i64>("SELECT max(id) FROM metric_outbox").await;
+    s.c.stop.cancel();
+    let dir = tempfile::tempdir().unwrap();
+    crate::common::snapshot_dir(s.c.dir.path(), dir.path());
+    rusqlite::Connection::open(dir.path().join("core.db"))
+        .unwrap()
+        .execute("UPDATE metric_outbox SET queued_at = 1", [])
+        .unwrap();
+    let c = crate::common::start_core_in_unsettled(dir, s.c.init.clone(), Default::default()).await;
+    assert!(
+        c.state.metrics.outbox.get() >= last,
+        "known before anything is queued"
+    );
+    let rows = |sql: &'static str| {
+        let st = c.state.clone();
+        async move {
+            st.db
+                .read(move |db| Ok::<_, anyhow::Error>(db.query_row(sql, [], |r| r.get::<_, i64>(0))?))
+                .await
+                .unwrap()
+        }
+    };
+    common::wait::poll("the moved rows to go", || async {
+        rows("SELECT count(*) FROM metric_outbox WHERE queued_at = 1").await == 0
+    })
+    .await;
+    picket_core::metrics::outbox::flush(&c.state).await.unwrap();
+    let total = |name: &'static str| {
+        let st = c.state.clone();
+        async move {
+            st.metrics_db
+                .read(move |db| {
+                    Ok::<_, anyhow::Error>(db.query_row(
+                        "SELECT coalesce(sum(p.value), 0) FROM points p JOIN series s ON s.id = p.series_id
+                         WHERE s.name = ?1",
+                        [name],
+                        |r| r.get::<_, f64>(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(total("analysis_skipped").await, 0.0);
+    assert_eq!(total("feed_hits").await, s.metric_total("feed_hits", "").await);
 }
 
 /// Retro-match in small steps (durable cursors, bounded pages): a stop before a step's
@@ -692,6 +759,7 @@ async fn a_paused_analysis_loop_waits_with_work_ready() {
     // An increment in the outbox, so the turn's metrics flush writes metrics.db, where the test
     // holds it.
     let clock = st.clock.clone();
+    let moved = st.metrics.outbox.clone();
     st.db
         .write(move |c| {
             let tx = c.transaction()?;
@@ -703,6 +771,7 @@ async fn a_paused_analysis_loop_waits_with_work_ready() {
                     clock.now(),
                 )],
                 &clock,
+                &moved,
             )?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())

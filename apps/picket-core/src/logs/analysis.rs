@@ -13,7 +13,8 @@
 //!   itself (core.md §9). First the records' results (`attribution`, `would_blocks`) and markers
 //!   (`wire_check`, `trial_check`, `cold_check`) go into the partition, idempotently (a repeat
 //!   rewrites the same rows; a record already trial-checked keeps its result, core.md §6 "checked
-//!   once"). Then one `core.db` transaction holds the batch's every effect (alert raises,
+//!   once"). Then one `core.db` transaction holds the batch's every effect (the records'
+//!   admission to the DNSSEC checks, [`crate::dnssec`], alert raises,
 //!   `bundle_key_hits`, wire examples, evidence copies, trial records awaiting a head, the metric
 //!   increments as an outbox, [`crate::metrics::outbox`]) and moves the progress past the batch.
 //!   A stop before that commit repeats the batch with no effect applied yet; a stop after it
@@ -117,7 +118,7 @@ pub enum FailPoint {
     AnalysisAfterEffects,
     /// Retro-match: before the `core.db` commit of a step with matches.
     RetroBeforeEffects,
-    /// Inside the metrics flush, after `metrics.db` committed and before the outbox rows go.
+    /// Inside the metrics flush, after `metrics.db` committed and before core knows the rows moved.
     OutboxAfterMetrics,
 }
 
@@ -658,6 +659,7 @@ pub fn start(state: &SharedState) {
         if let Err(e) = outbox::flush(&st).await {
             tracing::warn!(error = %format!("{e:#}"), "cannot move queued metrics");
         }
+        clear_moved(&st).await;
         if let Err(e) = prune_progress(&st.db, &st.settings(), st.logs.writer().store(), st.clock.now()).await
         {
             tracing::warn!(error = %format!("{e:#}"), "cannot prune log progress");
@@ -697,7 +699,9 @@ pub fn start(state: &SharedState) {
             // The ingest seam keeps only the latest hours it stored in: every partition is
             // queued at start and every RESCAN_EVERY, the current and previous hour every turn,
             // so no record waits for analysis longer than that (README §2 Restarts).
-            if last_rescan.is_none_or(|t| st.clock.instant().saturating_duration_since(t) >= RESCAN_EVERY) {
+            let rescan =
+                last_rescan.is_none_or(|t| st.clock.instant().saturating_duration_since(t) >= RESCAN_EVERY);
+            if rescan {
                 last_rescan = Some(st.clock.instant());
                 let store = st.logs.writer().store().clone();
                 if let Ok(Ok(list)) = tokio::task::spawn_blocking(move || store.list()).await {
@@ -725,6 +729,9 @@ pub fn start(state: &SharedState) {
             }
             if let Err(e) = outbox::flush(&st).await {
                 tracing::warn!(error = %format!("{e:#}"), "cannot move queued metrics");
+            }
+            if rescan {
+                clear_moved(&st).await;
             }
             let retro_due = retro_due
                 || last_retro.is_none_or(|t| st.clock.instant().saturating_duration_since(t) >= TICK);
@@ -774,6 +781,12 @@ pub fn start(state: &SharedState) {
             }
         }
     });
+}
+
+async fn clear_moved(state: &AppState) {
+    if let Err(e) = outbox::clear_moved(state).await {
+        tracing::warn!(error = %format!("{e:#}"), "cannot delete moved metrics from the outbox");
+    }
 }
 
 /// The backstop of the tiering dry runs (bundles.md §2 Tiering; the compiler submits them as soon
@@ -1239,13 +1252,12 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
     if an.failing(FailPoint::AnalysisBeforeEffects) {
         anyhow::bail!("stopped before the effects (test)");
     }
-    // 2. DNSSEC and cross-check candidates (core.md §8), once per record.
-    let plain: Vec<Rec> = rows
+    // 2. DNSSEC and cross-check candidates, classified before the writer is taken.
+    let plain = rows
         .iter()
         .filter(|(r, x)| !x.skipped && !r.trial_only)
-        .map(|(r, _)| r.clone())
-        .collect();
-    let admission = crate::dnssec::admit(state, &plain).await?;
+        .map(|(r, _)| r);
+    let candidates = crate::dnssec::classify(state, plain).await?;
     // 3. core.db: every effect and the progress, in one transaction.
     let settings = state.settings();
     let per_alert = settings.alerts.evidence_per_alert;
@@ -1261,6 +1273,8 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
         .collect();
     let alerts = state.alerts.clone();
     let clock = state.clock.clone();
+    let coalesced = state.events.coalesced().clone();
+    let moved = state.metrics.outbox.clone();
     let committed = {
         let an = an.clone();
         let model = model.clone();
@@ -1277,6 +1291,9 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                 }
                 // The budget is recounted before anything is admitted after a start (core.md §9).
                 an.capture.ensure_counted(&tx)?;
+                // The records' DNSSEC admission, before their other effects: a known Bogus result
+                // raises its alert first, and its rule takes this batch's records as evidence.
+                let mut admitted = candidates.admit_in(&tx)?;
                 // Room for records awaiting a trial head, counted once per batch.
                 let mut room = if rows.iter().any(|(_, x)| !x.trial.pending.is_empty()) {
                     trial::pending_room(&tx)?
@@ -1285,7 +1302,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                 };
                 let mut ch = Changes::default();
                 let mut new: Vec<(i64, EvidenceRule)> = Vec::new();
-                let mut metrics: Vec<Item> = Vec::new();
+                let mut metrics: Vec<Item> = std::mem::take(&mut admitted.counts);
                 let mut freed = 0u64;
                 let mut skipped = skipped;
                 // Each record's effects on their own (a savepoint): one whose writes keep failing
@@ -1339,7 +1356,15 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                                 )?;
                             }
                             if !res.trial.pending.is_empty() {
-                                trial::pend_in(&tx, &hk, r.rowid, &res.trial.pending, &mut one_room, &clock)?;
+                                trial::pend_in(
+                                    &tx,
+                                    &hk,
+                                    r.rowid,
+                                    &res.trial.pending,
+                                    &mut one_room,
+                                    &clock,
+                                    &moved,
+                                )?;
                             }
                             Ok(())
                         },
@@ -1419,22 +1444,23 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                 if uncaptured > 0 {
                     metrics.push(skipped_item("evidence", uncaptured, clock.now()));
                 }
-                outbox::queue_in(&tx, &metrics, &clock)?;
+                outbox::queue_in(&tx, &metrics, &clock, &moved)?;
                 progress_set(&tx, &hk, PROGRESS, upto)?;
                 tx.commit()?;
                 // What the copies evicted is gone for good only now (core.md §9).
                 an.capture.release(freed);
+                admitted.committed(&alerts, &coalesced);
                 alerts.committed(&ch);
                 alerts.evidence_changed(c, &touched);
-                Ok::<_, anyhow::Error>(Some((ch, new)))
+                Ok::<_, anyhow::Error>(Some((admitted, ch, new)))
             })
             .await
     };
-    let Some((ch, new_security)) = committed? else {
+    let Some((admitted, ch, new_security)) = committed? else {
         return Ok((0, true));
     };
+    admitted.start(state);
     state.alerts.announce(ch);
-    crate::dnssec::admitted(state, admission).await;
     let n = rows.len();
     an.forget_attempts(hour, upto);
     #[cfg(feature = "testkit")]

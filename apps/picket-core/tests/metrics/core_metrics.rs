@@ -171,7 +171,12 @@ async fn queue_registry_reports_live_gates_and_windowed_drops() {
         .db
         .write(move |db| {
             let tx = db.transaction()?;
-            picket_core::metrics::outbox::queue_in(&tx, &[reason.metric("lookup", now, 4.0)], &clock)?;
+            picket_core::metrics::outbox::queue_in(
+                &tx,
+                &[reason.metric("lookup", now, 4.0)],
+                &clock,
+                &Default::default(),
+            )?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
         })

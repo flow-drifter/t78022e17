@@ -328,7 +328,7 @@ fn the_metric_outbox_is_bounded() {
     };
     for i in 0..MAX_ROWS + 50 {
         let tx = db.transaction().unwrap();
-        queue_in(&tx, &[item(i)], &synced()).unwrap();
+        queue_in(&tx, &[item(i)], &synced(), &Default::default()).unwrap();
         tx.commit().unwrap();
     }
     let n: i64 = db
@@ -346,7 +346,7 @@ fn the_metric_outbox_is_bounded() {
     // Rows older than the age bound go too.
     db.execute("UPDATE metric_outbox SET queued_at = 1", []).unwrap();
     let tx = db.transaction().unwrap();
-    queue_in(&tx, &[item(1)], &synced()).unwrap();
+    queue_in(&tx, &[item(1)], &synced(), &Default::default()).unwrap();
     tx.commit().unwrap();
     let n: i64 = db
         .query_row("SELECT count(*) FROM metric_outbox", [], |r| r.get(0))

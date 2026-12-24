@@ -8,6 +8,7 @@ mod closed_indexes;
 mod evidence;
 mod evidence_capture;
 mod integrated_replay;
+mod killed;
 mod overblock;
 mod progress;
 mod query_preview;
