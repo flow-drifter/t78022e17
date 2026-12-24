@@ -32,8 +32,9 @@ use crate::exclusion::{address_text, carries, is_below, is_local_exception, miss
 use crate::flags::{Flags, Level};
 use crate::ip::{IpRange, go_ip_string};
 use crate::matcher::IpIndex;
-use crate::modifiers::{ClientCond, TagCond};
+use crate::modifiers::{ClientCond, DnsTypeCond, TagCond};
 use crate::rewrite::{RewriteCandidate, exception_cancels};
+use crate::rrtype::TypeSet;
 use crate::rule::{Kind, PatternSpec, Rule, SourceOption, Suppressor};
 
 /// What `$badfilter` does to one rule. The lists are shared by every target of one identity
@@ -674,6 +675,37 @@ struct Pairs<'a, F> {
 }
 
 impl<F: PartialEq> Pairs<'_, F> {
+    /// The query types of a rule, where they decide whether a pair [`Self::counts`]. A rule without
+    /// `$dnstype` meets every condition, even one that no type does (`$dnstype=A|~A`).
+    fn types_of(&self, r: &Rule) -> TypeSet {
+        let types = r.spec.dnstype.as_ref().map(DnsTypeCond::types);
+        match self.relation {
+            Relation::OtherFeeds => TypeSet::MAX,
+            Relation::LeftOut | Relation::Rewrites(_) => types.unwrap_or(TypeSet::MAX),
+        }
+    }
+
+    /// The kind and level of a rule.
+    fn sort(&self, i: usize) -> Option<(Kind, Option<Level>)> {
+        self.rules.get(i).map(|r| (r.kind, r.level()))
+    }
+
+    /// True for blocks of one feed, kind and level.
+    fn are_alike(&self, a: usize, b: usize) -> bool {
+        self.sort(a) == self.sort(b) && self.feeds.get(a) == self.feeds.get(b)
+    }
+
+    /// True when a pair of these two rules can count by their feeds ([`Self::counts`]).
+    fn feeds_count(&self, a: usize, b: usize) -> bool {
+        (self.feeds.get(a) == self.feeds.get(b)) == matches!(self.relation, Relation::LeftOut)
+    }
+
+    /// True when exception `e` cancelling block `b`, of a lower level, counts.
+    fn meets(&self, e: usize, b: usize) -> bool {
+        let level = |i: usize| self.rules.get(i).and_then(Rule::level);
+        level(e).zip(level(b)).is_some_and(|(e, b)| b > e) && self.counts(e, b, false)
+    }
+
     /// True when `a`, an exception or a `$badfilter` rule, cancelling `b` counts; `by_address`: `b`
     /// is met as an address range.
     fn counts(&self, a: usize, b: usize, by_address: bool) -> bool {
@@ -779,22 +811,40 @@ fn own_name(r: &Rule) -> Option<(crate::name::RuleName, Flags, bool)> {
     }
 }
 
-/// The blocks of one name with their forms, and which of them block the names below it.
-#[derive(Default)]
-struct Named {
-    all: Vec<(usize, Flags)>,
-    subs: Vec<usize>,
+fn types_meet(a: TypeSet, b: TypeSet) -> bool {
+    a == TypeSet::MAX || b == TypeSet::MAX || a & b != 0
+}
+
+/// How a block with a name matches: that name, the names below it, and whether a key stands for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Form {
+    exact: bool,
+    subs: bool,
+    keyed: bool,
+}
+
+/// Blocks at one place that are alike in feed, kind, level and [`Form`]. Whether an exception meets one of
+/// them there depends on its query types alone, but for a pattern exception, which doesn't meet the block
+/// of its own text. Patterns of one form that a key stands for have one text; the others are met again by
+/// [`own_name_patterns`].
+struct Alike {
+    form: Form,
+    /// The query types of all of them.
+    types: TypeSet,
+    /// Those that add a type to the ones before them: no more than there are types, however many blocks
+    /// there are.
+    kept: Vec<(usize, TypeSet)>,
 }
 
 /// The blocks of a scan, as [`own_names`] looks them up.
-#[derive(Default)]
-struct BlocksByName {
+struct BlocksByName<'a, F> {
+    pairs: &'a Pairs<'a, F>,
     /// Those with a name ([`own_name`]), by reversed name.
-    named: BTreeMap<String, Named>,
+    named: BTreeMap<String, Vec<Alike>>,
     patterns: Vec<usize>,
 }
 
-impl BlocksByName {
+impl<F: PartialEq> BlocksByName<'_, F> {
     fn add(&mut self, i: usize, r: &Rule) {
         let name = own_name(r);
         if !name.as_ref().is_some_and(|n| n.2) {
@@ -803,52 +853,105 @@ impl BlocksByName {
             }
             self.patterns.push(i);
         }
-        if let Some((name, flags, _)) = name {
+        if let Some((name, flags, keyed)) = name {
+            let form = Form {
+                exact: flags.intersects(Flags::ALL_EXACT),
+                subs: flags.intersects(Flags::ALL_SUBS),
+                keyed,
+            };
             let at = self.named.entry(name.reversed()).or_default();
-            at.all.push((i, flags));
-            if flags.intersects(Flags::ALL_SUBS) {
-                at.subs.push(i);
-            }
+            keep(self.pairs, at, i, form);
         }
     }
 
-    /// The blocks named as an exception's name `key` with `flags`, or above it.
-    fn at<'a>(&'a self, key: &'a str, flags: Flags) -> impl Iterator<Item = usize> + 'a {
+    /// A block that exception `e` meets at its name `key` with `flags`, above it or below it. `below`: the
+    /// name asked for last and the blocks below it, so that exceptions of one name share them.
+    fn met(&self, e: usize, key: String, flags: Flags, below: &mut (String, Vec<Alike>)) -> Option<usize> {
         let exact = flags.intersects(Flags::ALL_EXACT);
         let subs = flags.intersects(Flags::ALL_SUBS);
-        let same = self.named.get(key).into_iter().flat_map(|n| &n.all);
-        let same = same.filter(move |(_, f)| {
-            exact && f.intersects(Flags::ALL_EXACT) || subs && f.intersects(Flags::ALL_SUBS)
-        });
-        let above = names_above(key)
-            .filter_map(|k| self.named.get(k))
-            .flat_map(|n| &n.subs);
-        same.map(|(b, _)| b).chain(above).copied()
+        let named = |k: &str| self.named.get(k).into_iter().flatten();
+        let mut same = named(&key).filter(|a| exact && a.form.exact || subs && a.form.subs);
+        let above = names_above(&key).flat_map(named).filter(|a| a.form.subs);
+        let found = same
+            .find_map(|a| self.met_among(e, a))
+            .or_else(|| self.met_elsewhere(e, above));
+        if found.is_some() || !subs {
+            return found;
+        }
+        if below.0 != key {
+            *below = (key.clone(), self.below(&key));
+        }
+        self.met_elsewhere(e, below.1.iter())
     }
 
-    /// The blocks named below `key`, one of each `sort` and feed.
-    fn below<K: Eq + std::hash::Hash>(
-        &self,
-        key: &str,
-        sort: impl Fn(usize) -> K,
-        same_feed: impl Fn(usize, usize) -> bool,
-    ) -> Vec<usize> {
-        let prefix = format!("{key}.");
-        let mut found: Vec<usize> = Vec::new();
-        let mut sorts: HashMap<K, Vec<usize>> = HashMap::new();
-        for (name, at) in self.named.range(prefix.clone()..) {
-            if !name.starts_with(&prefix) {
-                break;
+    /// [`Self::met_among`] for the blocks of names above the exception's, or below it: what one block
+    /// answers there, all of its kind and level do whose feed and query types can count.
+    fn met_elsewhere<'b>(&self, e: usize, mut places: impl Iterator<Item = &'b Alike>) -> Option<usize> {
+        let types = self.pairs.types_of(self.pairs.rules.get(e)?);
+        let mut unmet = Vec::new();
+        places.find_map(|a| {
+            let (first, _) = *a.kept.first()?;
+            let sort = self.pairs.sort(first);
+            if !self.pairs.feeds_count(e, first) || !types_meet(types, a.types) || unmet.contains(&sort) {
+                return None;
             }
-            for (b, _) in &at.all {
-                let feeds = sorts.entry(sort(*b)).or_default();
-                if !feeds.iter().any(|&f| same_feed(f, *b)) {
-                    feeds.push(*b);
-                    found.push(*b);
-                }
+            let found = self.met_among(e, a);
+            if found.is_none() {
+                unmet.push(sort);
+            }
+            found
+        })
+    }
+
+    /// One of these blocks that exception `e` meets.
+    fn met_among(&self, e: usize, alike: &Alike) -> Option<usize> {
+        let types = self.pairs.types_of(self.pairs.rules.get(e)?);
+        if !types_meet(types, alike.types) {
+            return None;
+        }
+        let (b, _) = *alike.kept.iter().find(|(_, t)| types_meet(types, *t))?;
+        self.pairs.meets(e, b).then_some(b)
+    }
+
+    /// The blocks named below `key`, whatever their forms.
+    fn below(&self, key: &str) -> Vec<Alike> {
+        let prefix = format!("{key}.");
+        let mut found = Vec::new();
+        let anyhow = Form {
+            exact: true,
+            subs: true,
+            keyed: true,
+        };
+        let names = self.named.range(prefix.clone()..);
+        for (_, at) in names.take_while(|(name, _)| name.starts_with(&prefix)) {
+            for &(b, _) in at.iter().flat_map(|a| &a.kept) {
+                keep(self.pairs, &mut found, b, anyhow);
             }
         }
         found
+    }
+}
+
+/// Adds block `b` to those of its place, unless one kept there does for it.
+fn keep<F: PartialEq>(pairs: &Pairs<'_, F>, place: &mut Vec<Alike>, b: usize, form: Form) {
+    let Some(types) = pairs.rules.get(b).map(|r| pairs.types_of(r)) else {
+        return;
+    };
+    let is_alike = |a: &Alike| a.kept.first().is_some_and(|&(f, _)| pairs.are_alike(f, b));
+    let alike = place.iter_mut().find(|a| a.form == form && is_alike(a));
+    let Some(alike) = alike else {
+        // Most names have one block: no room for more.
+        place.reserve_exact(1);
+        place.push(Alike {
+            form,
+            types,
+            kept: vec![(b, types)],
+        });
+        return;
+    };
+    if types & !alike.types != 0 {
+        alike.types |= types;
+        alike.kept.push((b, types));
     }
 }
 
@@ -860,7 +963,11 @@ impl BlocksByName {
 fn own_names<F: PartialEq>(pairs: &Pairs<'_, F>, c: &mut Collector) {
     let rules = pairs.rules;
     let mut exceptions: Vec<usize> = Vec::new();
-    let mut blocks = BlocksByName::default();
+    let mut blocks = BlocksByName {
+        pairs,
+        named: BTreeMap::new(),
+        patterns: Vec::new(),
+    };
     for (i, r) in rules.iter().enumerate() {
         if r.is_badfilter() || r.is_rewrite() || r.kind.is_browser() {
             continue;
@@ -871,15 +978,10 @@ fn own_names<F: PartialEq>(pairs: &Pairs<'_, F>, c: &mut Collector) {
             exceptions.push(i);
         }
     }
-    let meets = |e: usize, b: usize| {
-        let wins = |e: &Rule, b: &Rule| e.level().zip(b.level()).is_some_and(|(el, bl)| bl > el);
-        rules.get(e).zip(rules.get(b)).is_some_and(|(e, b)| wins(e, b)) && pairs.counts(e, b, false)
-    };
-    // Below an exception's name, all that `meets` looks at in a block besides its feed. Many exceptions
-    // can have one name and many blocks be below it, so each name's are gone through once.
-    let sort = |b: usize| rules.get(b).map(|b| (b.kind, b.level(), &b.spec.dnstype));
-    let same_feed = |a: usize, b: usize| pairs.feeds.get(a) == pairs.feeds.get(b);
-    let mut below: HashMap<String, Vec<usize>> = HashMap::new();
+    // Many exceptions can have one name, and many blocks be below it. Those of one name come together.
+    let name_of = |e: &usize| rules.get(*e).and_then(own_name).map(|n| n.0.reversed());
+    exceptions.sort_by_cached_key(name_of);
+    let mut below = (String::new(), Vec::new());
     // The exceptions that no key or spelled-out name blocks, for the patterns.
     let mut left: Vec<Unmet> = Vec::new();
     for e in exceptions {
@@ -893,15 +995,7 @@ fn own_names<F: PartialEq>(pairs: &Pairs<'_, F>, c: &mut Collector) {
             }));
             continue;
         };
-        let key = name.reversed();
-        let mut found = blocks.at(&key, flags).find(|&b| meets(e, b));
-        if found.is_none() && flags.intersects(Flags::ALL_SUBS) {
-            let below = below
-                .entry(key)
-                .or_insert_with_key(|k| blocks.below(k, sort, same_feed));
-            found = below.iter().copied().find(|&b| meets(e, b));
-        }
-        match found {
+        match blocks.met(e, name.reversed(), flags, &mut below) {
             Some(b) => c.add(CancelKind::Exception, e, b, true),
             None if flags.intersects(Flags::ALL_EXACT) => left.push(Unmet {
                 exception: e,
@@ -911,6 +1005,7 @@ fn own_names<F: PartialEq>(pairs: &Pairs<'_, F>, c: &mut Collector) {
             None => {}
         }
     }
+    let meets = |e: usize, b: usize| pairs.meets(e, b);
     own_name_patterns(rules, blocks.patterns, left, meets, c);
 }
 
@@ -2864,13 +2959,13 @@ mod tests {
         assert_eq!(c.get(3).unwrap().sample, [2]);
         let c = report(&[lines[0], lines[4], "@@||corp.lan^"], 0);
         assert_eq!(c.get(2).unwrap().sample, [1]);
-        let r = rules(&["||a.corp.lan^", "||b.corp.lan^", "@@||corp.lan^"]);
+        let r = rules(&["||a.corp.lan^", "||b.corp.lan^", "||c.corp.lan^", "@@||corp.lan^"]);
         let limits = ScanLimits {
             work: 0,
             ..ScanLimits::default()
         };
-        let c = cross_feed_cancellations_within(&r, &[1, 2, 1], limits);
-        assert_eq!(c.get(2).unwrap().sample, [1]);
+        let c = cross_feed_cancellations_within(&r, &[1, 1, 2, 1], limits);
+        assert_eq!(c.get(3).unwrap().sample, [2]);
         // A pattern that is too long matches nothing.
         let long = format!("||a.example{}", "^".repeat(crate::wildcard::MAX_TEXT_PATTERN));
         for exception in ["@@|a.example", "@@||a.example^"] {
@@ -2908,6 +3003,136 @@ mod tests {
                 "{block} {exception}"
             );
         }
+    }
+
+    /// Of alike blocks at a name only a few are kept, and an exception meets one of them exactly where it
+    /// meets one of all.
+    #[test]
+    fn the_blocks_kept_at_a_name_stand_for_all() {
+        let blocks = [
+            "||a.corp.lan^|",
+            "|a.corp.lan^|",
+            "||a.corp.lan",
+            "|a.corp.lan",
+            "||a.example.com^",
+            "*.a.example.com^",
+            "|a.example.com^",
+            "||x.a.corp.lan^|",
+            "||corp.lan^|",
+            "||example.com^",
+        ];
+        let block_options = [
+            "",
+            "$dnstype=A",
+            "$dnstype=~A",
+            "$dnstype=A|AAAA",
+            "$dnstype=~A|~MX",
+            "$dnstype=A|~A",
+            "$important",
+            "$important,dnstype=MX",
+        ];
+        let exceptions = [
+            "@@||a.corp.lan^|",
+            "@@||a.corp.lan^",
+            "@@|a.corp.lan",
+            "@@||a.example.com^",
+            "@@*.a.example.com^",
+            "@@|a.example.com^",
+            "@@||corp.lan^|",
+        ];
+        let exception_options = [
+            "",
+            "$client=kid",
+            "$dnstype=A",
+            "$dnstype=~A",
+            "$dnstype=MX|AAAA",
+            "$dnstype=A|~A",
+            "$important",
+        ];
+        let all = |texts: &[&str], options: &[&str]| -> Vec<Rule> {
+            let lines = texts
+                .iter()
+                .flat_map(|t| options.iter().map(move |o| format!("{t}{o}")));
+            let lines: Vec<String> = lines.collect();
+            let r = rules(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+            assert_eq!(r.len(), lines.len());
+            r
+        };
+        let blocks = all(&blocks, &block_options);
+        let exceptions = all(&exceptions, &exception_options);
+        // Whether each exception, of feed 0, is met at an own name by one of these blocks, of three feeds:
+        // by those of its feed or, for `other`, of the others.
+        let own = |some: &[usize], other: bool, work: u64| -> Vec<bool> {
+            let of_blocks = some.iter().map(|&b| (blocks[b].clone(), b % 3));
+            let all = of_blocks.chain(exceptions.iter().map(|e| (e.clone(), 0)));
+            let (r, feeds): (Vec<Rule>, Vec<usize>) = all.unzip();
+            let limits = ScanLimits {
+                work,
+                ..ScanLimits::default()
+            };
+            let c = if other {
+                cross_feed_cancellations_within(&r, &feeds, limits)
+            } else {
+                left_out_exceptions_within(&r, &feeds, limits)
+            };
+            let of = |e: usize| c.get(some.len() + e).is_some_and(|c| c.own_name);
+            (0..exceptions.len()).map(of).collect()
+        };
+        for other in [false, true] {
+            // The full scan says what each block does alone.
+            let alone: Vec<Vec<bool>> = (0..blocks.len())
+                .map(|b| own(&[b], other, DEFAULT_SCAN_WORK))
+                .collect();
+            let check = |some: &[usize]| {
+                let want: Vec<bool> = (0..exceptions.len())
+                    .map(|e| some.iter().any(|&b| alone[b][e]))
+                    .collect();
+                assert_eq!(own(some, other, 0), want, "{other} {some:?}");
+            };
+            for a in 0..blocks.len() {
+                for b in 0..blocks.len() {
+                    check(&[a, b]);
+                }
+            }
+            for step in 1..6 {
+                let some: Vec<usize> = (0..blocks.len()).step_by(step).collect();
+                check(&some);
+                check(&some.into_iter().rev().collect::<Vec<_>>());
+            }
+        }
+    }
+
+    /// However many blocks one name has, an exception is compared with a few.
+    #[test]
+    fn few_blocks_are_kept_at_a_name() {
+        let names = ["A", "NS", "MX", "TXT", "AAAA", "SRV", "SOA", "PTR", "CAA", "DS"];
+        let lines: Vec<String> = (1..1u32 << names.len())
+            .map(|set| {
+                let of: Vec<&str> = (0..names.len())
+                    .filter(|i| set >> i & 1 == 1)
+                    .map(|i| names[i])
+                    .collect();
+                format!("||a.example.com^$dnstype={}", of.join("|"))
+            })
+            .collect();
+        let r = rules(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        let feeds = vec![(); r.len()];
+        let pairs = Pairs {
+            rules: &r,
+            feeds: &feeds,
+            relation: Relation::LeftOut,
+        };
+        let mut place = Vec::new();
+        let form = Form {
+            exact: true,
+            subs: true,
+            keyed: true,
+        };
+        for i in 0..r.len() {
+            keep(&pairs, &mut place, i, form);
+        }
+        assert_eq!(place.len(), 1);
+        assert_eq!(place[0].kept.len(), names.len());
     }
 
     #[test]

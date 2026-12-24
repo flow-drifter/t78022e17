@@ -9,7 +9,7 @@ use crate::adguard::split_escaped;
 use crate::entity::EntityExpansion;
 use crate::ip::{IpRange, canonical_ip, is_go_ip_string, parse_go_ip};
 use crate::name::{RuleName, is_adguard_host_name, labels_within, text_within};
-use crate::rrtype::parse_rr_type;
+use crate::rrtype::{ALL_TYPES, TypeSet, parse_rr_type, type_set};
 
 /// The query a rule is evaluated for: its type and the client (rules.md §4, core.md §6 step 2).
 #[derive(Clone, Copy, Debug, Default)]
@@ -68,6 +68,16 @@ impl DnsTypeCond {
             return false;
         }
         self.permitted.is_empty() || self.permitted.contains(&qtype)
+    }
+
+    /// The query types that meet the condition.
+    pub(crate) fn types(&self) -> TypeSet {
+        let permitted = if self.permitted.is_empty() {
+            ALL_TYPES
+        } else {
+            type_set(&self.permitted)
+        };
+        permitted & !type_set(&self.restricted)
     }
 
     /// True when some query type meets both conditions.
@@ -423,6 +433,21 @@ pub fn denyallow_permits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sets_of_types_overlap_as_their_conditions() {
+        let conditions = [
+            "A", "~A", "A|AAAA", "~A|~AAAA", "A|~A", "AAAA|MX", "~MX", "A|MX|~MX", "HTTPS", "TA|DLV",
+        ];
+        let conditions = conditions.map(|c| DnsTypeCond::parse(c).unwrap());
+        for a in &conditions {
+            for b in &conditions {
+                assert_eq!(a.types() & b.types() != 0, a.overlaps(b), "{a:?} {b:?}");
+            }
+        }
+        assert_eq!(DnsTypeCond::default().types(), ALL_TYPES);
+        const { assert!(ALL_TYPES < TypeSet::MAX) };
+    }
 
     #[test]
     fn dnstype() {
