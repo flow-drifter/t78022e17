@@ -1,5 +1,6 @@
 #!/bin/bash
-# Retry transient artifact-service failures without reusing partially extracted files.
+# Retry transient artifact-service failures, a hung download included, without reusing partially
+# extracted files.
 set -euo pipefail
 : "${RUN_ID:?RUN_ID must identify the package assembly run}"
 mkdir -p target
@@ -7,7 +8,8 @@ staging=$(mktemp -d target/packages-download.XXXXXX)
 trap 'rm -rf "$staging"' EXIT
 for attempt in 1 2 3; do
     mkdir "$staging/packages"
-    if gh run download "$RUN_ID" --name packages --dir "$staging/packages"; then
+    # The slowest normal download took 22 s.
+    if timeout --kill-after=10s 3m gh run download "$RUN_ID" --name packages --dir "$staging/packages"; then
         # Refuse to mix this run's packages with an existing destination.
         if [[ -e target/packages ]]; then
             echo 'target/packages already exists' >&2
