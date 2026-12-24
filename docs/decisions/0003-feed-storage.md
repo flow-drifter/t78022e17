@@ -793,7 +793,8 @@ What `bundle_keys` holds today, and like it only for the bundle's head: the comp
 every key, sorted by key, in 8 KiB blocks (the same framing and checksums), with a block index
 and a key filter. An incremental build writes a delta file of changed and deleted keys; a view
 is base plus deltas, newest wins. Deltas are merged into a new base when there are more than
-eight or they reach a quarter of the base. A build publishes the head's new list of files, and
+eight or they reach a quarter of the base; a build that changes at least half of the keys writes the
+new base directly. A build publishes the head's new list of files, and
 the files it replaced are unlinked: retained older versions are explained from the feeds'
 segments, not from key sets. (The prototype keeps key-set files per retained version.)
 

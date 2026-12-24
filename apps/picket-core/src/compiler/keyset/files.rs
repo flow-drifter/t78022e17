@@ -315,7 +315,11 @@ impl BuildKeys for KvBuild<'_> {
 
     fn seed(&self, what: Seed) -> Result<usize> {
         match what {
-            Seed::All => self.seed_where(|_| true),
+            Seed::All => {
+                self.work().add_changed_head(self.view.clone());
+                let c = &self.view.counts;
+                Ok(usize::try_from(c.hot + c.cold).unwrap_or(usize::MAX))
+            }
             Seed::Auto => self.seed_where(|r| r.tier.as_deref() == Some(IT)),
             Seed::ColdHitAfter(since) => {
                 let (mut n, mut batch) = (0usize, Vec::with_capacity(SEED_BATCH));
@@ -336,11 +340,13 @@ impl BuildKeys for KvBuild<'_> {
     }
 
     fn changed_after(&self, after: &str, limit: usize) -> Result<Vec<String>> {
-        self.work().changed_after(after, limit)
+        self.work()
+            .changed_after(after, limit, &|e| store_err(&self.keys.reg, &self.view, e))
     }
 
     fn is_changed(&self, key: &str) -> Result<bool> {
-        self.work().is_changed(key)
+        self.work()
+            .is_changed(key, &|e| store_err(&self.keys.reg, &self.view, e))
     }
 
     fn release_changed(&self) {
@@ -700,6 +706,68 @@ fn write_base(
     Ok((meta.records > 0).then_some((f, meta)))
 }
 
+/// True when the ops are at least half as many as the head's keys, as after most changes of the
+/// bundle's definition. Their delta would be merged into a new base at once, being more than a
+/// quarter of the base: the commit writes the base alone.
+fn rewrites_most(view: &KeySetView, work: &BuildWork) -> bool {
+    let ops = work.op_count();
+    ops > 0 && ops.saturating_mul(2) >= view.counts.hot + view.counts.cold
+}
+
+/// Writes a base of the head's keys with the ops applied, and counts it.
+fn base_of_ops(
+    reg: &KeyRegistry,
+    view: &Arc<KeySetView>,
+    work: &BuildWork,
+    drop_cold: bool,
+) -> Result<(Option<(NewFile, KvMeta)>, Counts)> {
+    let r = |e| store_err(reg, view, e);
+    let after = |part: Part, before: u64| {
+        let sum = |v: Vec<(u32, i64)>| v.iter().map(|(_, n)| n.unsigned_abs()).sum::<u64>();
+        let ops = work.op_counts(part);
+        (before + sum(ops.added) + sum(ops.moved_in)).saturating_sub(sum(ops.left))
+    };
+    let mut expected = after(Part::Hot, view.counts.hot);
+    if !drop_cold {
+        expected += after(Part::Cold, view.counts.cold);
+    }
+    let mut counts = Counts {
+        ip_rich: view.counts.ip_rich.clone(),
+        ..Counts::default()
+    };
+    let mut walk = view.walk("").map_err(r)?;
+    let mut ops = work.op_cursor()?;
+    let mut head = walk.pull().map_err(r)?;
+    let mut op = ops.next()?;
+    let base = write_base(reg, drop_cold, Some(expected), &mut counts, &mut || {
+        loop {
+            // The head's key comes first, unless an op is on it or before it.
+            if let Some((hk, _)) = &head
+                && op.as_ref().is_none_or(|(ok, _)| hk < ok)
+            {
+                return Ok(std::mem::replace(&mut head, walk.pull().map_err(r)?));
+            }
+            let Some((key, o)) = op.take() else {
+                return Ok(None);
+            };
+            op = ops.next()?;
+            if head.as_ref().is_some_and(|(hk, _)| *hk == key) {
+                head = walk.pull().map_err(r)?;
+            }
+            if let Some((part, _, value)) = o.new {
+                let rec = KeyRec {
+                    part,
+                    value,
+                    tier: o.tier,
+                    rank_at: o.rank_at,
+                };
+                return Ok(Some((key, rec)));
+            }
+        }
+    })?;
+    Ok((base, counts))
+}
+
 /// Writes a commit's files under `staging/`, places them in the key set's directory, and makes
 /// its row and view (module docs of [`super`]).
 fn write_commit(
@@ -746,6 +814,12 @@ fn write_commit(
         counts = fresh_counts;
         if let Some((tmp, meta)) = base {
             new_keys.push(out.place_temp(reg, dir, tmp, &meta, KvKind::Base.file_name(seq))?);
+        }
+    } else if rewrites_most(&view, &work) {
+        let (base, base_counts) = base_of_ops(reg, &view, &work, drop_cold)?;
+        counts = base_counts;
+        if let Some((f, meta)) = base {
+            new_keys.push(out.place(reg, dir, f, &meta, KvKind::Base.file_name(seq))?);
         }
     } else {
         // The delta: every op's key, its new record or a tombstone.

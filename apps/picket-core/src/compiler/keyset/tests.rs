@@ -321,7 +321,16 @@ impl World {
             ("oracle", &oracle as &dyn BuildKeys),
             ("files", &kv as &dyn BuildKeys),
         ] {
-            side.add_changed(&changed)
+            // A full build adds the feeds' keys and seeds the head's: here some are in both.
+            let feeds: Vec<String> = if kind == Kind::Full {
+                let head = self.sql_head();
+                let listed = |(i, k): &(usize, &String)| i % 3 == 0 || !head.has(k).unwrap();
+                let v = changed.iter().enumerate().filter(listed);
+                v.map(|(_, k)| k.clone()).collect()
+            } else {
+                changed.clone()
+            };
+            side.add_changed(&feeds)
                 .unwrap_or_else(|e| panic!("{name}: {e:#}"));
             side.write(&ops).unwrap();
             side.stage_ip_runs(&staged).unwrap();
@@ -1595,6 +1604,118 @@ fn stage3_fresh_dup_after_flush_verify_and_rich_overflow() {
         assert_eq!(kv.new_ip_rich_values().unwrap(), expected_ip);
     }
     keys.end_build(B);
+}
+
+/// A full build whose ops change most of the head: they go to one unsynced work file, and its commit
+/// writes the new base without a delta before it. The base holds what the ops leave. A damaged work
+/// file and a full disk fail the commit and leave the head as it was, not marked damaged.
+#[test]
+fn a_build_that_changes_most_keys_writes_one_work_file_and_one_base() {
+    use crate::store::fs::Op as FsOp;
+
+    let mem = MemFs::new();
+    mem.create_dir_all(Path::new("/d/staging")).unwrap();
+    let fs: FsRef = Arc::new(mem.clone());
+    let work_dir = tempfile::tempdir().unwrap();
+    let mut core = crate::store::control::tests::db();
+    let reg = KeyRegistry::new(fs, Path::new("/d"));
+    let keys = Keys::new(reg.clone(), work_dir.path());
+    keys.set_spill_limits(small(512, 8));
+    let names: Vec<String> = (0..300).map(|i| format!("com.k{i:04}")).collect();
+    let head: Vec<(&str, u64)> = names[..200].iter().map(|k| (k.as_str(), 1)).collect();
+    keys.put_head(B, &head).unwrap();
+    let before = keys.head_rows(B).unwrap();
+    let plan = CommitPlan {
+        bundle: B.into(),
+        fresh: false,
+        assembled: Some(Assembled::default()),
+    };
+    // Every second key of the head goes or changes, and 100 keys are new.
+    let ops: Vec<Op> = names
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i >= 200 || i % 2 == 0)
+        .map(|(i, k)| Op {
+            key: k.clone(),
+            hash128: KeyHash::of(bundle_hash_seed(B), k.as_bytes()).0.to_be_bytes(),
+            old: (i < 200).then_some((Part::Hot, 0, 1)),
+            new: (i >= 200 || i % 4 == 0).then_some((Part::Hot, 0, 2)),
+            tier: None,
+            rank_at: None,
+        })
+        .collect();
+    let work_files = |tag: &str| -> Vec<std::path::PathBuf> {
+        let named = |p: &std::path::PathBuf| p.to_string_lossy().contains(tag);
+        mem.files().into_iter().filter(named).collect()
+    };
+    let stage = |core: &rusqlite::Connection| {
+        let kv = keys.build(core, B, false);
+        kv.seed(Seed::All).unwrap();
+        assert_eq!(kv.changed_after("", 1000).unwrap(), names[..200]);
+        assert!(
+            work_files("keyset-scratch-keys").is_empty(),
+            "the head's keys stay there"
+        );
+        for chunk in ops.chunks(7) {
+            kv.write(chunk).unwrap();
+        }
+        assert_eq!(work_files("keyset-scratch-ops").len(), 1);
+        assert_eq!(kv.op_counts(Part::Hot).unwrap().written.len(), 1);
+    };
+
+    stage(&core);
+    // A read ends the file, which is then damaged.
+    let mut seen = 0;
+    let work = keys.scratch.work_of(B);
+    work.for_each_op(|_, _| {
+        seen += 1;
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(seen, ops.len());
+    drop(work);
+    let file = work_files("keyset-scratch-ops").remove(0);
+    let mut bytes = mem.read(&file).unwrap();
+    bytes[64] ^= 0xff;
+    mem.overwrite(&file, &bytes);
+    assert!(prepare_on(&keys, &mut core, plan.clone()).is_err());
+    keys.end_build(B);
+
+    stage(&core);
+    mem.set_quota(Some(mem.used_bytes() + 64));
+    assert!(prepare_on(&keys, &mut core, plan.clone()).is_err());
+    mem.set_quota(None);
+    keys.end_build(B);
+    assert!(!reg.is_damaged(B));
+    assert_eq!(keys.head_rows(B).unwrap(), before);
+    assert!(work_files("keyset-scratch").is_empty());
+
+    stage(&core);
+    mem.count_only(&[FsOp::Create]);
+    let creates = mem.calls();
+    let prepared = prepare_on(&keys, &mut core, plan).unwrap();
+    assert_eq!(mem.calls() - creates, 1, "the base alone");
+    publish(&mut core, Vec::new(), |tx, swaps| {
+        prepared.commit(tx)?.into_swaps(swaps);
+        Ok(Decision::Publish(()))
+    })
+    .unwrap();
+    keys.end_build(B);
+    let want: Vec<(String, u64)> = names
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i >= 200 || i % 2 == 1 || i % 4 == 0)
+        .map(|(i, k)| (k.clone(), if i < 200 && i % 2 == 1 { 1 } else { 2 }))
+        .collect();
+    let got: Vec<(String, u64)> = keys
+        .head_rows(B)
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.0, r.2))
+        .collect();
+    assert_eq!(got, want);
+    let view = reg.view(B);
+    assert_eq!(view.counts, super::files::walked_counts(&view));
 }
 
 /// Verifies spilled-run key-range pruning and bounded resident Bloom filter RAM:
