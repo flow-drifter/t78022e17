@@ -21,7 +21,7 @@
 # Core logs to stderr at `info`. Docker's default json-file driver never rotates, so the run above
 # caps the container's log at 5 × 50 MiB; `--log-driver journald` hands it to the host's journal
 # instead. A daemon-wide default in /etc/docker/daemon.json ("log-driver", "log-opts") works too.
-FROM docker.io/library/debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM docker.io/library/debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 ARG DEB=picket-core.deb
 # A fixed UID/GID, so the data directory's owner is the same across rebuilds.

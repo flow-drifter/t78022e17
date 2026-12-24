@@ -17,13 +17,13 @@ case "$tool:$platform" in
         url="https://github.com/EmbarkStudios/cargo-deny/releases/download/$tag/cargo-deny-$tag-x86_64-unknown-linux-musl.tar.gz"
         ;;
     cargo-zigbuild:Linux-x86_64)
-        tag=v0.25.0
-        checksum=f9cc0d0a3d055ff276f097bf5fe0c879c674f27f1bd815fced4bdb0937264cb8
+        tag=v0.25.1
+        checksum=20a4b392889ff06823585df5df214db0ba10d083763efe2aa52f097f3fbb6715
         url="https://github.com/rust-cross/cargo-zigbuild/releases/download/$tag/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"
         ;;
     cargo-zigbuild:Linux-aarch64)
-        tag=v0.25.0
-        checksum=2ac02979554f9ef6ca8506e200294d5cc4eef9c641b56ea0826dd115d5b635f0
+        tag=v0.25.1
+        checksum=87ebabb438bd71cc31c1a8602dd9e1d7c227f84aa120f85d57b3477d3bab9c38
         url="https://github.com/rust-cross/cargo-zigbuild/releases/download/$tag/cargo-zigbuild-aarch64-unknown-linux-gnu.tar.xz"
         ;;
     cargo-nextest:Linux-x86_64)
@@ -67,8 +67,8 @@ case "$tool:$platform" in
         url="https://github.com/rhysd/actionlint/releases/download/$tag/actionlint_${tag#v}_linux_amd64.tar.gz"
         ;;
     osv-scanner:Linux-x86_64)
-        tag=v2.8.0
-        checksum=8ef2f8645e489d8801cfa658c6e7baca2a51e8972170a09e80bedd4ccb768494
+        tag=v2.8.1
+        checksum=57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f
         url="https://github.com/google/osv-scanner/releases/download/$tag/osv-scanner_linux_amd64"
         ;;
     cargo-auditable:Linux-x86_64)
@@ -82,8 +82,8 @@ case "$tool:$platform" in
         url="https://github.com/rust-secure-code/cargo-auditable/releases/download/$tag/cargo-auditable-aarch64-unknown-linux-gnu.tar.xz"
         ;;
     hadolint:Linux-x86_64)
-        tag=v2.16.1
-        checksum=a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244
+        tag=v2.17.0
+        checksum=f6b18723466c74b16396a3d9a7018a7822592978a7246ddb6f4e2de1357706b3
         url="https://github.com/hadolint/hadolint/releases/download/$tag/hadolint-linux-x86_64"
         ;;
     ruff:Linux-x86_64)
@@ -92,8 +92,8 @@ case "$tool:$platform" in
         url="https://github.com/astral-sh/ruff/releases/download/$tag/ruff-x86_64-unknown-linux-musl.tar.gz"
         ;;
     uv:Linux-x86_64)
-        tag=0.13.17
-        checksum=aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c
+        tag=0.14.0
+        checksum=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
         url="https://github.com/astral-sh/uv/releases/download/$tag/uv-x86_64-unknown-linux-gnu.tar.gz"
         ;;
     cargo-machete:* | cargo-deny:* | cargo-zigbuild:* | cargo-nextest:* | cargo-llvm-cov:* | cargo-auditable:* | typos:* | zizmor:* | shellcheck:* | actionlint:* | hadolint:* | osv-scanner:* | ruff:* | uv:*)
