@@ -915,7 +915,7 @@ pub struct LancaView {
 fn running_web_tls(state: &AppState, settings: &crate::settings::Settings) -> crate::settings::WebTls {
     if state.web_cert.get().is_some() {
         crate::settings::WebTls::Managed
-    } else if state.web_file_names.get().is_some() {
+    } else if state.web_file_cert.get().is_some() {
         crate::settings::WebTls::File
     } else if state.services.get().is_some_and(|svc| !svc.tls) {
         crate::settings::WebTls::Off
