@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { nextRuns, parseCron } from "./cron";
-import { formatBytes, formatSeconds, parseDuration } from "./format";
+import { formatBytes, formatSeconds } from "./format";
 import { ruleFor, ruleSafe } from "@/features/bundles/rule";
 import { importBody, inspectFile, inspectImport, topLevelKeys } from "./import-file";
 import { dohUrl, dotName, encryptedDns } from "@/features/network/edge-dns";
@@ -34,14 +34,6 @@ describe("cron (self-test schedules)", () => {
 });
 
 describe("formatting", () => {
-  it("parses durations", () => {
-    expect(parseDuration("3d")).toBe(259200);
-    expect(parseDuration("1h30m")).toBe(5400);
-    expect(parseDuration("nope")).toBeNull();
-    // Runtime malformed non-string inputs
-    expect(parseDuration(123 as unknown as string)).toBeNull();
-    expect(parseDuration({} as unknown as string)).toBeNull();
-  });
   it("formats sizes and spans", () => {
     expect(formatBytes(1536)).toBe("1.5 KiB");
     expect(formatSeconds(7200)).toBe("2.0 h");

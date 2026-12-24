@@ -4,7 +4,7 @@ import { timestamp, relativeTime } from "./time";
 import { EndpointHealth, Failover, ServerList } from "./upstreams";
 import { validateConnection, ProxyHealth, QueueHealth } from "./connections";
 import { ProviderFiles, ProviderOverview } from "./providers";
-import { parseDuration } from "../src/lib/format";
+import { parseCoreDuration } from "../src/lib/duration";
 import { parseCron } from "../src/lib/cron";
 import { Schedule } from "./schedule";
 import { hasTransport, groupServers, presetsFor, presetLabel, supportsPresets } from "./layers";
@@ -305,8 +305,8 @@ function validateFieldFormat(field: Field, value: unknown, data: DetailProps["da
     throw new Error("Use 1 to 64 letters, digits, dots, underscores or hyphens for DNS provider.");
   }
   if (field.key === "blockTTL" || field.key === "cleanTTL") {
-    const seconds = parseDuration(String(value));
-    if (seconds === null || !Number.isInteger(seconds) || seconds > MAX_TTL_S) {
+    const seconds = parseCoreDuration(String(value));
+    if (seconds === null || seconds > MAX_TTL_S) {
       throw new Error(field.label + " must be a whole number of seconds from 0s to 30d, e.g. 6h.");
     }
   }

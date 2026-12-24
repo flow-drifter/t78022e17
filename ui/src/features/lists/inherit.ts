@@ -107,6 +107,8 @@ export interface Layers {
    * `modes.dns`). An edit inside one sets it all here; Inherit brings it all back.
    */
   leaves?: readonly string[];
+  /** Overrides that fit one preset only: `overIntent` keeps them with the preset they were set for. */
+  ofPreset?: readonly string[];
 }
 
 /**
@@ -131,6 +133,27 @@ export const FEED_LAYERS: Layers = {
   managed: ["id", "name", "category", "enabled", "provider", "file", "format", "system"],
   sent: ["id", "name", "category", "enabled", "format"],
   leaves: ["modes.dns", "modes.ip", "modes.browser", "modes.suricata"],
+};
+
+/** An upstream's. Its address, protocol and certificate name are those of its preset's resolver. */
+export const UPSTREAM_LAYERS: Layers = {
+  managed: ["id", "name", "preset", "owner"],
+  sent: ["id", "name", "preset"],
+  ofPreset: ["operator", "protocol", "ip", "port", "tls_host", "path", "trust_store", "block_page_ips"],
+};
+
+/** An upstream group's. `exclude` names members of its preset. */
+export const UPSTREAM_GROUP_LAYERS: Layers = {
+  managed: ["id", "name", "preset", "members", "system"],
+  sent: ["id", "name", "preset"],
+  ofPreset: ["exclude"],
+};
+
+/** A lookup provider's. Its rules read the answers of its preset's service. */
+export const LOOKUP_PROVIDER_LAYERS: Layers = {
+  managed: ["id", "name", "module", "preset", "cache_generation", "last_self_test"],
+  sent: ["id", "name", "module", "preset"],
+  ofPreset: ["config.rules"],
 };
 
 /** A stored intent without what core sets on its own (a self-test's result, the cache generation): what a save's check compares. */
@@ -206,6 +229,17 @@ export function mergeIntents(base: unknown, mine: unknown, theirs: unknown, laye
     for (const [p, v] of Object.entries(take)) if (v) out = put(out, p, copy(v[0]));
   }
   return out;
+}
+
+/**
+ * `mergeIntents` for a form whose preset can be switched. Once either side switched it, the preset
+ * and the overrides that fit only that preset are one choice, so one service's address never ends
+ * up on another's preset.
+ */
+export function overIntent(base: unknown, mine: unknown, theirs: unknown, layers: Layers): Record<string, unknown> {
+  const preset = at(base, "preset.id");
+  const switched = [mine, theirs].some((side) => at(side, "preset.id") !== preset);
+  return mergeIntents(base, mine, theirs, switched ? { ...layers, together: ["preset", ...(layers.ofPreset ?? [])] } : layers);
 }
 
 /**

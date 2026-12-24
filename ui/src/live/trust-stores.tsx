@@ -7,6 +7,7 @@ import { useReferences } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import type { Alert, CertificateSummary, Issue, Outcome, TrustStoreDef } from "@/api/types";
 import { isSlug, slugFromName } from "@/lib/ids";
+import { merge3 } from "@/lib/merge";
 import { pemProblem } from "@/lib/pem";
 import { escapeControl } from "@/lib/text";
 import {
@@ -443,11 +444,13 @@ function TrustStoreForm({
       if (validated.fieldErrors) setFieldErrors(validated.fieldErrors);
       throw new Error(validated.message);
     }
+    const mine = validated.body;
     try {
       const outcome = await saveStore.mutateAsync({
         id: existing?.id,
-        body: validated.body,
-        base: overwrite ? undefined : baseStore,
+        body: mine,
+        base: baseStore,
+        over: overwrite ? (current) => merge3(baseStore ?? current, mine, current) : undefined,
       });
       const warnings = trustStoreSaveWarnings(outcome, validated.body.id);
       setEdits(null);

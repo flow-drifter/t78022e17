@@ -186,7 +186,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
     // Overwrite saves cleanly.
     fireEvent.click(within(inspector).getByRole("button", { name: "Save mine over it" }));
     expect(await screen.findByText("Forward zone saved")).toBeInTheDocument();
-    expect(zones.find((z) => z.id === "home-arpa")?.fallback).toBe("default");
+    expect(zones.find((z) => z.id === "home-arpa")).toMatchObject({ fallback: "default", zone: "lan.home.arpa" });
 
     // Delete unused forward zone succeeds and returns to /zones.
     fireEvent.click(within(inspector).getByRole("tab", { name: "Overview" }));

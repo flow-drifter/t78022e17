@@ -28,9 +28,9 @@ import type {
   UpstreamPathHealth,
   UpstreamPresetInfo,
 } from "@/api/types";
+import { UPSTREAM_GROUP_LAYERS, UPSTREAM_LAYERS, overIntent, sameJson } from "@/features/lists/inherit";
 import { groupTransport } from "@/features/network/references";
 import { isSlug } from "@/lib/ids";
-import { deepEqual } from "@/lib/merge";
 import { escapeControl } from "@/lib/text";
 import {
   Choice,
@@ -986,7 +986,8 @@ function UpstreamSettingsForm({
     [upstream, upstreamId, resolved],
   );
   const [draftOverride, setDraftOverride] = useState<UpstreamDraftState | null>(null);
-  const [editBaseStored, setEditBaseStored] = useState<Record<string, unknown> | null>(null);
+  /** What editing began from: the stored intent, and the body that saves the form unchanged. */
+  const [editBase, setEditBase] = useState<{ stored: Record<string, unknown>; body: Record<string, unknown> } | null>(null);
   const [previewOverride, setPreviewOverride] = useState<Record<string, unknown> | null>(null);
   const [presetProblemOverride, setPresetProblemOverride] = useState<string | null | undefined>(undefined);
   const [previewError, setPreviewError] = useState("");
@@ -1000,8 +1001,8 @@ function UpstreamSettingsForm({
   const dirty = draftOverride !== null;
 
   function snapshotBaseIfClean() {
-    if (editBaseStored === null) {
-      setEditBaseStored(comparableUpstreamStored(resolved.stored));
+    if (editBase === null) {
+      setEditBase({ stored: comparableUpstreamStored(resolved.stored), body: buildUpstreamPayload(upstreamId, initialDraft) });
     }
   }
 
@@ -1083,7 +1084,7 @@ function UpstreamSettingsForm({
   function resetForm() {
     previewTask.cancel();
     setDraftOverride(null);
-    setEditBaseStored(null);
+    setEditBase(null);
     setPreviewOverride(null);
     setPresetProblemOverride(undefined);
     setPreviewError("");
@@ -1119,27 +1120,28 @@ function UpstreamSettingsForm({
       return;
     }
     const body = buildUpstreamPayload(upstreamId, draft) as unknown as UpstreamDef;
-    const baseStored = editBaseStored;
+    const base = editBase;
     try {
       const outcome = await saveUpstream.mutateAsync({
         id: upstreamId,
         body,
         check:
-          !overwrite && baseStored !== null
+          !overwrite && base !== null
             ? async () => {
                 const current = await unwrap(
                   client.GET("/api/ui/v1/upstreams/{id}/resolved", { params: { path: { id: upstreamId } } }),
                 );
-                if (!deepEqual(comparableUpstreamStored(current.stored), baseStored)) {
+                if (!sameJson(comparableUpstreamStored(current.stored), base.stored)) {
                   throw new StaleEntity(current);
                 }
               }
             : undefined,
+        over: overwrite ? (current) => overIntent(base?.body, body, current, UPSTREAM_LAYERS) : undefined,
       });
       const warnings = outcomeWarningMessages(outcome);
       previewTask.cancel();
       setDraftOverride(null);
-      setEditBaseStored(null);
+      setEditBase(null);
       setPreviewOverride(null);
       setPresetProblemOverride(undefined);
       setPreviewError("");
@@ -2538,7 +2540,8 @@ function GroupSettingsForm({
 
   const initialPresetKey = JSON.stringify(initialDraft.preset);
   const [draftOverride, setDraftOverride] = useState<GroupDraftState | null>(null);
-  const [editBaseStored, setEditBaseStored] = useState<Record<string, unknown> | null>(null);
+  /** What editing began from: the stored intent, and the body that saves the form unchanged. */
+  const [editBase, setEditBase] = useState<{ stored: Record<string, unknown>; body: Record<string, unknown> } | null>(null);
   const [effectiveOverride, setEffectiveOverride] = useState<Record<string, unknown> | null>(null);
   const [resolvedPresetKey, setResolvedPresetKey] = useState<string>(initialPresetKey);
   const [presetProblemOverride, setPresetProblemOverride] = useState<string | null | undefined>(undefined);
@@ -2554,8 +2557,8 @@ function GroupSettingsForm({
   const dirty = draftOverride !== null;
 
   function snapshotBaseIfClean() {
-    if (editBaseStored === null) {
-      setEditBaseStored(comparableGroupStored(resolved.stored));
+    if (editBase === null) {
+      setEditBase({ stored: comparableGroupStored(resolved.stored), body: buildGroupPayload(groupId, initialDraft) });
     }
   }
 
@@ -2616,7 +2619,7 @@ function GroupSettingsForm({
   function resetForm() {
     previewTask.cancel();
     setDraftOverride(null);
-    setEditBaseStored(null);
+    setEditBase(null);
     setEffectiveOverride(null);
     setResolvedPresetKey(initialPresetKey);
     setPresetProblemOverride(undefined);
@@ -2701,27 +2704,28 @@ function GroupSettingsForm({
     }
 
     const body = buildGroupPayload(groupId, finalDraft) as unknown as UpstreamGroupDef;
-    const baseStored = editBaseStored;
+    const base = editBase;
     try {
       const outcome = await saveGroup.mutateAsync({
         id: groupId,
         body,
         check:
-          !overwrite && baseStored !== null
+          !overwrite && base !== null
             ? async () => {
                 const current = await unwrap(
                   client.GET("/api/ui/v1/upstream-groups/{id}/resolved", { params: { path: { id: groupId } } }),
                 );
-                if (!deepEqual(comparableGroupStored(current.stored), baseStored)) {
+                if (!sameJson(comparableGroupStored(current.stored), base.stored)) {
                   throw new StaleEntity(current);
                 }
               }
             : undefined,
+        over: overwrite ? (current) => overIntent(base?.body, body, current, UPSTREAM_GROUP_LAYERS) : undefined,
       });
       const warnings = outcomeWarningMessages(outcome);
       previewTask.cancel();
       setDraftOverride(null);
-      setEditBaseStored(null);
+      setEditBase(null);
       setEffectiveOverride(null);
       setPresetProblemOverride(undefined);
       setPreviewError("");

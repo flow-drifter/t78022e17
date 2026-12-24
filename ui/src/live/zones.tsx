@@ -7,6 +7,7 @@ import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entit
 import type { ForwardZoneDef, ProfileDef, UpstreamGroupDef } from "@/api/types";
 import { zoneUsers } from "@/features/network/references";
 import { isSlug, slugFromName } from "@/lib/ids";
+import { merge3 } from "@/lib/merge";
 import { ZONE_FALLBACK, label as termLabel, options as termOptions } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
@@ -415,7 +416,8 @@ function ForwardZoneForm({
       const outcome = await saveZone.mutateAsync({
         id: existing?.id,
         body,
-        base: overwrite ? undefined : baseZone,
+        base: baseZone,
+        over: overwrite ? (current) => merge3(baseZone ?? current, body, current) : undefined,
       });
       const warnings = outcomeWarningMessages(outcome);
       setEdits(null);

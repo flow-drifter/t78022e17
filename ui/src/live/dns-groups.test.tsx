@@ -1503,14 +1503,14 @@ describe("live #1333 upstreams and upstream groups parity", () => {
     await waitFor(() => expect(upName).toHaveValue("Custom DoT"));
     fireEvent.change(upName, { target: { value: "My Local Rename" } });
     // Mutate stored upstream behind the form's back.
-    store.upstreams = store.upstreams.map((u) => (u.id === "u-custom" ? { ...u, name: "Edited Elsewhere" } : u));
+    store.upstreams = store.upstreams.map((u) => (u.id === "u-custom" ? { ...u, name: "Edited Elsewhere", port: 8853 } : u));
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Upstream changed elsewhere")).toBeInTheDocument();
     expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("My Local Rename");
     expect(upstreamPuts).toHaveLength(0);
     fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
     await waitFor(() => expect(upstreamPuts).toHaveLength(1));
-    expect(upstreamPuts[0]?.name).toBe("My Local Rename");
+    expect(upstreamPuts[0]).toMatchObject({ name: "My Local Rename", port: 8853 });
 
     // 3. Group concurrent edit detection -> Conflict banner Reload resets to fresh state.
     act(() => navigateLive("/groups/g-edit/settings"));
@@ -1524,6 +1524,15 @@ describe("live #1333 upstreams and upstream groups parity", () => {
     expect(groupPuts).toHaveLength(0);
     fireEvent.click(screen.getByRole("button", { name: "Reload" }));
     await waitFor(() => expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("Server Group Rename"));
+
+    // Saving over a later edit keeps what it set: here an explicit "no proxy", which is not the same as inheriting one.
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "My Group Draft" } });
+    store.groups = store.groups.map((g) => (g.id === "g-edit" ? { ...g, strategy: "failover", proxy: null } : g));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(groupPuts).toHaveLength(1));
+    expect(groupPuts[0]).toMatchObject({ name: "My Group Draft", strategy: "failover", proxy: null });
+    await waitFor(() => expect(screen.queryByText("Upstream group changed elsewhere")).not.toBeInTheDocument());
 
     // 4. Core /references lifecycle on Overview: pending -> error -> retry (direct lookup dep link) -> confirmed unused -> delete.
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));

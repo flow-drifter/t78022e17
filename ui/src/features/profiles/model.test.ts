@@ -140,6 +140,9 @@ describe("the form's own checks", () => {
     expect(validateProfile(base({ temporary_allows: { self_service: false, max_duration: "10s" } }), ctx)).toEqual({});
     expect(validateProfile(base({ temporary_allows: { self_service: true, max_duration: "0s" } }), ctx)).toEqual({});
     expect(validateProfile(base({ temporary_allows: { self_service: true, max_duration: "72h" } }), ctx)).toEqual({});
+    // As core parses it: a plain number is seconds, and there are no fractions.
+    expect(validateProfile(base({ temporary_allows: { self_service: true, max_duration: "5400" } }), ctx)).toEqual({});
+    expect(validateProfile(base({ temporary_allows: { self_service: true, max_duration: "1.5h" } }), ctx)["temporary_allows.max_duration"]).toBe("0s to deny, or from 1 minute to 72 hours.");
     expect(validateProfile(base({ temporary_allows: { self_service: true, max_duration: "10s" } }), ctx)["temporary_allows.max_duration"]).toBe("0s to deny, or from 1 minute to 72 hours.");
     expect(validateProfile(base({ temporary_allows: { self_service: true, max_duration: "73h" } }), ctx)["temporary_allows.max_duration"]).toBe("0s to deny, or from 1 minute to 72 hours.");
     expect(validateProfile(base({ ttl: { min: 600, max: 300 } }), ctx)["ttl.max"]).toMatch(/cannot be shorter/);

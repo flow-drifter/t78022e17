@@ -862,7 +862,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
     fireEvent.change(nameInput, { target: { value: "My Name" } });
 
     // Another operator modifies the queue remotely before save.
-    remoteQueue = { ...remoteQueue, name: "Someone Else's Name" };
+    remoteQueue = { ...remoteQueue, name: "Someone Else's Name", access_key_id: "AKIAI44QH8DHBEXAMPLE" };
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
 
     expect(await screen.findByText("SQS queue changed elsewhere")).toBeInTheDocument();
@@ -870,7 +870,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
 
     fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
     expect(await screen.findByText("SQS queue saved")).toBeInTheDocument();
-    expect(remoteQueue.name).toBe("My Name");
+    expect(remoteQueue).toMatchObject({ name: "My Name", access_key_id: "AKIAI44QH8DHBEXAMPLE" });
   });
 
   it("ignores delayed standalone New SQS queue and Settings edit replies after leaving or replacing the editor while keeping created queues discoverable and ordinary create intact (#1421)", async () => {
