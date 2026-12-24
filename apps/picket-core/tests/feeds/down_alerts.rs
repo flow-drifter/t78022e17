@@ -581,12 +581,16 @@ async fn undetected(c: &Core, module: &str, config: serde_json::Value, pattern: 
 /// Waits until the provider was checked, with each feed that check added, and nothing runs.
 async fn settled(c: &Core) {
     wait_until("the provider and its feeds to be checked", || async {
+        if provider_checks(c, "p").await == 0 || c.state.feeds.is_checking("p") {
+            return false;
+        }
+        // The feeds that check added: each has its first check still to come.
         for f in c.state.feeds.provider_feeds("p") {
             if checks(c, &f.id).await == 0 || c.state.feeds.is_busy(&f.id) {
                 return false;
             }
         }
-        provider_checks(c, "p").await >= 1 && !c.state.feeds.is_checking("p")
+        !c.state.feeds.is_checking("p")
     })
     .await;
 }
@@ -793,4 +797,39 @@ async fn an_undetected_file_that_is_gone_resolves_the_alert_while_the_provider_f
     assert_eq!(files.state, AlertState::Resolved);
     let provider = alert(&c, "feed_provider_down:p").await.unwrap();
     assert_eq!(provider.state, AlertState::Open);
+}
+
+/// An unreadable file that is excluded resolves the alert, also while the provider can't be reached.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undetected_file_that_is_excluded_resolves_the_alert_during_an_outage() {
+    let (srv, repo) = common::github::fake().await;
+    let list = big_list();
+    repo.lock()
+        .unwrap()
+        .set(1, &[("big.txt", list.as_str()), ("ok.txt", "b.example\n")]);
+    let time = ManualTime::new();
+    let c = core_set(&srv, &time, json!({"feeds": {"max_download_mib": 1}})).await;
+    let config = json!({"owner": "o", "repo": "r"});
+    undetected(&c, "github", config.clone(), "*.txt").await;
+    let state = || async { alert(&c, "feed_files_failing:p").await.unwrap().state };
+    assert_eq!(state().await, AlertState::Open);
+
+    repo.lock().unwrap().down = true;
+    check_provider_after(&c, &time, 5 * MINUTE, "p").await;
+    assert_eq!(state().await, AlertState::Open);
+
+    c.state.feeds.clear_last_check("p");
+    let r = ui(&c, Method::PUT, "/feed-providers/p")
+        .json(
+            &json!({"name": "P", "module": "github", "config": config, "files": [{"match": "*.txt"}],
+                      "exclude": ["big.txt"]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    wait_until("the edit's check to resolve the alert", || async {
+        state().await == AlertState::Resolved
+    })
+    .await;
 }
