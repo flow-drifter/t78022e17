@@ -1714,20 +1714,30 @@ offer() (
 	fi
 )
 
-wait_result() { # request id, seconds -> the result JSON on stdout
+# E1 needs the oneshot to finish: it writes the result before removing
+# pending.json and the rollback snapshot. E2 checks DNS at result time.
+can_use_update_result() {
+	[ "$stage" != edge-update ] ||
+		[ "$(systemctl is-active picket-edge-update.service || true)" = inactive ]
+}
+
+wait_result() ( # request id, seconds -> the result JSON on stdout
+	request_id=$1
+	wait_secs=$2
 	i=0
-	while [ "$i" -lt "$2" ]; do
+	while [ "$i" -lt "$wait_secs" ]; do
 		r=$(as_root cat /data/picket/bin/update-result.json 2>/dev/null || true)
-		if [ -n "$r" ] && [ "$(field "$r" request_id 2>/dev/null || true)" = "$1" ]; then
+		if [ -n "$r" ] && [ "$(field "$r" request_id 2>/dev/null || true)" = "$request_id" ] &&
+			can_use_update_result; then
 			printf '%s' "$r"
 			return 0
 		fi
 		i=$((i + 2))
 		sleep 2
 	done
-	say "no result for $1 within $2 s"
+	say "update for $request_id did not finish within $wait_secs s"
 	return 1
-}
+)
 
 field() { # json, key
 	printf '%s' "$1" | python3 -c "import json, sys; print(json.load(sys.stdin).get('$2', ''))"

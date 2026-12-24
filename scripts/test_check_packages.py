@@ -198,6 +198,37 @@ class CheckPackagesTests(unittest.TestCase):
         """)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_update_result_can_precede_cleanup(self) -> None:
+        unit = "picket-edge-update.service"
+        self._set_states("0", {unit: "activating"})
+        self._set_states("default", {unit: "inactive"})
+        result = """
+            as_root() { echo '{"request_id":"update"}'; }
+            wait_result update 4
+        """
+
+        # E2 checks DNS as soon as the result appears, even during cleanup.
+        offline = self._run_helper("stage=core-offline\n" + result)
+        self.assertEqual(offline.returncode, 0, offline.stderr)
+        self.assertFalse(self.poll_file.exists())
+
+        # E1 checks for removed files and can then offer another update.
+        rollback = self._run_helper("stage=edge-update\n" + result)
+        self.assertEqual(rollback.returncode, 0, rollback.stderr)
+        self.assertEqual(json.loads(rollback.stdout), {"request_id": "update"})
+        self.assertTrue(self.poll_file.exists(), "returned before the updater finished")
+        self.assertEqual(self.poll_file.read_text().strip(), "1")
+
+    def test_edge_update_times_out_if_cleanup_never_finishes(self) -> None:
+        self._set_states("default", {"picket-edge-update.service": "activating"})
+        result = self._run_helper("""
+            stage=edge-update
+            as_root() { echo '{"request_id":"update"}'; }
+            wait_result update 4
+        """)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.poll_file.read_text().strip(), "2")
+
     def test_all_active_and_wait_active_require_every_unit_in_same_poll(self) -> None:
         units = "picket-edge-helper.service picket-edge.service picket-edge-update.path"
         self._set_states(
