@@ -1,8 +1,6 @@
 //! The UI API of instance backup and recovery history (decision record 0240):
 //! `GET instance/backup` and `GET instance/recovery`.
 
-use std::sync::Arc;
-
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use schemars::JsonSchema;
@@ -11,6 +9,7 @@ use serde::Serialize;
 use super::Operation;
 use crate::error::CoreError;
 use crate::state::SharedState;
+use crate::web::download::BodyWriter;
 use crate::web::error::ApiError;
 
 /// The media types a backup is sent as.
@@ -42,7 +41,8 @@ fn backup_filename(instance_id: &str, now: &picket_api::time::Timestamp) -> Stri
 /// `GET instance/backup`: a backup of the instance, streamed as it is written (module docs of
 /// [`super::backup`]). `409` while another one is downloaded; `507` without room on the data
 /// disk for the snapshot's copy of `core.db` and the margin. A download that takes no chunk for
-/// [`super::STREAM_IDLE`] is ended, and the response then fails rather than ending short.
+/// [`super::STREAM_IDLE`], or is slower than 64 kbit/s on average, is ended, and the response then
+/// fails rather than ending short.
 pub async fn get_backup(
     axum::extract::State(s): axum::extract::State<SharedState>,
 ) -> Result<axum::response::Response, ApiError> {
@@ -100,64 +100,38 @@ pub async fn get_backup(
 
 /// The compressed archive as a response body: written on a blocking thread into a channel of
 /// chunks. The thread ends when the archive is written, when the response is gone, or when the
-/// response takes no chunk for `idle`; the snapshot and the slot go with it. A failure sends an
-/// error, so the client sees a failed download, never a short archive.
+/// client takes the chunks too slowly ([`BodyWriter::send`]); the snapshot and the slot go with it.
+/// After a failure the client sees a failed download, never a short archive.
 fn stream(snap: super::backup::Snapshot, slot: super::Slot, idle: std::time::Duration) -> axum::body::Body {
-    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(4);
-    let handle = tokio::runtime::Handle::current();
-    // Why the download ended early, beside the data: set without waiting for room in a channel a
-    // client may not be draining, so the worker always ends (and frees the slot), and the body
-    // then fails rather than ending as if complete.
-    let failed: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
-    let failed_w = failed.clone();
+    let (body, response) = crate::web::download::body(4);
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        let w = ChannelWriter {
-            tx,
-            handle: handle.clone(),
+        let mut w = ChannelWriter {
+            body,
             idle,
             buf: Vec::with_capacity(CHUNK),
         };
-        let mut w = std::io::BufWriter::with_capacity(CHUNK, w);
         let r = snap.write(&mut w).and_then(|n| {
             use std::io::Write;
             w.flush()?;
             Ok(n)
         });
-        // The outcome is stored while `w` still holds the channel open: the body reads the slot
-        // only once the channel closed, so it never ends clean after a failure.
-        match &r {
-            Ok(n) => tracing::info!(bytes = n, "a backup was downloaded"),
-            Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "a backup's download ended early");
-                *failed_w.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("{e:#}"));
+        match r {
+            Ok(n) => {
+                tracing::info!(bytes = n, "a backup was downloaded");
+                w.body.finish();
             }
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), "a backup's download ended early"),
         }
-        drop(w);
         drop(snap);
     });
-    let chunks = futures_util::stream::unfold(Some(rx), move |rx| {
-        let failed = failed.clone();
-        async move {
-            let mut rx = rx?;
-            match rx.recv().await {
-                Some(c) => Some((c, Some(rx))),
-                None => failed
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                    .map(|e| (Err(std::io::Error::other(e)), None)),
-            }
-        }
-    });
-    axum::body::Body::from_stream(chunks)
+    response
 }
 
 const CHUNK: usize = 256 * 1024;
 
 struct ChannelWriter {
-    tx: tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>,
-    handle: tokio::runtime::Handle,
+    body: BodyWriter,
     idle: std::time::Duration,
     buf: Vec<u8>,
 }
@@ -175,18 +149,8 @@ impl std::io::Write for ChannelWriter {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let chunk = bytes::Bytes::from(std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK)));
-        match self
-            .handle
-            .block_on(tokio::time::timeout(self.idle, self.tx.send(Ok(chunk))))
-        {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err(std::io::Error::other("the download's client went away")),
-            Err(_) => Err(std::io::Error::other(format!(
-                "the download took no data for {} s",
-                self.idle.as_secs()
-            ))),
-        }
+        let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK));
+        self.body.send_blocking(chunk, self.idle)
     }
 }
 

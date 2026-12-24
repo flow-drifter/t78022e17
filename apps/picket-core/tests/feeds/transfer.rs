@@ -66,6 +66,38 @@ async fn a_stalled_export_gives_up_its_slot_and_fails() {
     assert!(ended.iter().any(Result::is_err));
 }
 
+/// More stalled file views than core has blocking threads (512): those past the limit are told to
+/// come back, and the rest of the API still answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_file_views_leave_core_answering() {
+    let c = core_with(None).await;
+    create_feed(&c, json!({"id": "src", "name": "Long list", "format": "plain"})).await;
+    // Well past the 64 KiB chunks and the queue a response could hide in.
+    let pad = "x".repeat(60);
+    let text: String = (0..20_000).map(|n| format!("{pad}.n{n}.example\n")).collect();
+    save(&c, "src", &text).await;
+    let url = common::feeds::url(&c, "/feeds/src/file");
+    let held = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            let slow = common::stalling_client();
+            let all = (0..128).map(|_| slow.get(&url).header("cookie", c.cookie()).send());
+            held.extend(futures_util::future::try_join_all(all).await.unwrap());
+        }
+        held
+    })
+    .await
+    .expect("every request is answered");
+    let (viewed, refused): (Vec<_>, Vec<_>) = held.iter().partition(|r| r.status() == StatusCode::OK);
+    assert!(viewed.len() >= picket_core::feeds::FILE_VIEWS);
+    assert!(!refused.is_empty());
+    for r in refused {
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(r.headers().contains_key("retry-after"));
+    }
+    assert_eq!(get(&c, "/feeds").await.status(), StatusCode::OK);
+}
+
 async fn get(c: &Core, path: &str) -> reqwest::Response {
     client()
         .get(common::feeds::url(c, path))
