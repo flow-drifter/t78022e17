@@ -30,7 +30,7 @@ use crate::store::keys::{
     encode_rec, run_key, run_value,
 };
 use crate::store::kv::{KvFile, KvKind, KvMeta, KvWriter};
-use crate::store::sort::{Sorter, temp_name};
+use crate::store::sort::temp_name;
 
 /// Deltas after a base before a commit merges them into a new base (decision 0003).
 pub const MAX_DELTAS: usize = 8;
@@ -38,9 +38,6 @@ pub const MAX_DELTAS: usize = 8;
 const IT: &str = "auto";
 /// Keys a seed adds to the work file at a time.
 const SEED_BATCH: usize = 10_000;
-/// Memory of the rank sort.
-const RANK_SORT_BYTES: usize = 8 << 20;
-
 /// A store error of a read of `view`: damage marks the bundle (its next build is a full one)
 /// when `view` is still its current one.
 fn store_err(reg: &KeyRegistry, view: &Arc<KeySetView>, e: StoreError) -> anyhow::Error {
@@ -55,26 +52,6 @@ fn rank_text(hit: Option<String>, rank_at: Option<&str>) -> String {
     let hit = hit.unwrap_or_default();
     let at = rank_at.unwrap_or("");
     if hit.as_str() >= at { hit } else { at.to_string() }
-}
-
-/// A rank time as a key that sorts most recent first (as the re-rank's `rank_key`), then the
-/// key's hash.
-fn rank_record(r: &str, hash: KeyHash) -> Vec<u8> {
-    let mut v: Vec<u8> = r.bytes().map(|b| !b).collect();
-    v.push(0xFF);
-    v.extend_from_slice(&hash.0.to_be_bytes());
-    v
-}
-
-fn rank_cmp(a: &[u8], b: &[u8]) -> Ordering {
-    a.cmp(b)
-}
-
-/// The rank time and hash of a [`rank_record`].
-fn from_rank_record(rec: &[u8]) -> Option<(String, Vec<u8>)> {
-    let at = rec.len().checked_sub(17)?;
-    let r: Vec<u8> = rec.get(..at)?.iter().map(|b| !b).collect();
-    Some((String::from_utf8(r).ok()?, rec.get(at + 1..)?.to_vec()))
 }
 
 // --- head --------------------------------------------------------------------------------------
@@ -139,15 +116,15 @@ impl<'c> KvHead<'c> {
         }
     }
 
-    /// The key's last hit, when it is before `before` (`None`: any).
-    fn hit(&self, hash: KeyHash, before: Option<&str>) -> Result<Option<String>> {
+    /// The key's last hit.
+    fn hit(&self, hash: KeyHash) -> Result<Option<String>> {
         let mut st = self.c.prepare_cached(
             "SELECT last_hit_at FROM bundle_key_hits WHERE bundle_id = ?1 AND hash128 = ?2",
         )?;
         let at: Option<String> = st
             .query_row(params![self.view.bundle, &hash.0.to_be_bytes()[..]], |r| r.get(0))
             .optional()?;
-        Ok(at.filter(|a| before.is_none_or(|b| a.as_str() < b)))
+        Ok(at)
     }
 
     /// Calls `f` with every cold auto key hit after `since`, until it says stop.
@@ -225,7 +202,7 @@ impl KeySet for KvHead<'_> {
                 continue;
             }
             let hash = self.view.hash(k.as_bytes());
-            let rank = rank_text(self.hit(hash, None)?, rec.rank_at.as_deref());
+            let rank = rank_text(self.hit(hash)?, rec.rank_at.as_deref());
             out.push(Scanned {
                 key: k,
                 part: rec.part,
@@ -237,58 +214,18 @@ impl KeySet for KvHead<'_> {
         Ok(out)
     }
 
-    fn fixed_hot_and_auto(&self) -> Result<(i64, i64)> {
-        let (mut fixed, mut auto) = (0i64, 0i64);
-        let mut w = self.r(self.view.walk(""))?;
-        while let Some((_, rec)) = self.r(w.pull())? {
-            if rec.tier.as_deref() == Some(IT) {
-                auto += 1;
-            } else if rec.part == Part::Hot {
-                fixed += 1;
-            }
-        }
-        Ok((fixed, auto))
-    }
-
-    fn ranked_at(&self, before: &str, offset: i64) -> Result<Option<(String, Vec<u8>)>> {
-        let mut sorter = Sorter::new(
-            self.reg.fs(),
-            &self.reg.staging(),
-            "keyrank",
-            RANK_SORT_BYTES,
-            rank_cmp,
-        );
-        let mut w = self.r(self.view.walk(""))?;
-        while let Some((k, rec)) = self.r(w.pull())? {
-            if rec.tier.as_deref() != Some(IT) {
+    fn hashes(&self, after: &str, limit: usize) -> Result<Vec<(String, KeyHash)>> {
+        let mut out = Vec::new();
+        let mut w = self.r(self.view.walk(after))?;
+        while out.len() < limit {
+            let Some((k, _)) = self.r(w.pull())? else { break };
+            if k.as_str() == after && !after.is_empty() {
                 continue;
             }
             let hash = self.view.hash(k.as_bytes());
-            let r = rank_text(self.hit(hash, Some(before))?, rec.rank_at.as_deref());
-            self.r(sorter.push(&rank_record(&r, hash)))?;
+            out.push((k, hash));
         }
-        let mut sorted = self.r(sorter.finish())?;
-        let mut left = u64::try_from(offset.max(0)).unwrap_or(0);
-        while let Some(rec) = self.r(sorted.pull())? {
-            if left == 0 {
-                return from_rank_record(rec)
-                    .map(Some)
-                    .ok_or_else(|| anyhow!("a rank record does not decode"));
-            }
-            left -= 1;
-        }
-        Ok(None)
-    }
-
-    fn rank_of(&self, key: &str, before: &str) -> Result<Option<String>> {
-        let Some(rec) = self.lookup_rec(key)? else {
-            return Ok(None);
-        };
-        let hash = self.view.hash(key.as_bytes());
-        Ok(Some(rank_text(
-            self.hit(hash, Some(before))?,
-            rec.rank_at.as_deref(),
-        )))
+        Ok(out)
     }
 
     fn cold_hit_after(&self, since: &str) -> Result<bool> {

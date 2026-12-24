@@ -3434,8 +3434,9 @@ async fn resize(c: &Core, feed: &str, n: usize) -> (Vec<bool>, (usize, usize), u
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn auto_keys_come_back_when_the_hot_feeds_shrink() {
     let c = limited(70_000, 5).await;
-    for n in [69_906, 69_900, 69_910] {
-        assert_eq!(resize(&c, "h", n).await, (vec![true], (n, 5), 1), "{n}");
+    // The alert follows whether the hot feeds fit.
+    for (n, alerts) in [(69_906, 1), (69_900, 0), (69_910, 1)] {
+        assert_eq!(resize(&c, "h", n).await, (vec![true], (n, 5), alerts), "{n}");
     }
     assert_eq!(resize(&c, "h", 60_000).await, (vec![true, true], (60_005, 0), 0));
 }
@@ -3447,6 +3448,43 @@ async fn auto_keys_come_back_when_nearly_full_hot_feeds_shrink() {
     assert_eq!(hot_cold(&c, "lim2"), (69_902, 5));
     assert_eq!(resize(&c, "h", 69_903).await, (vec![true], (69_903, 5), 0));
     assert_eq!(resize(&c, "h", 60_000).await, (vec![true, true], (60_005, 0), 0));
+}
+
+/// Room that opens while some auto keys are hot brings the cold ones back too, once it is more than
+/// 5 % of the limit. Smaller changes ask for no re-rank, nor does a shrink while every key fits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_auto_keys_come_back_when_some_room_opens() {
+    let c = limited(66_000, 10_000).await;
+    assert_eq!(hot_cold(&c, "lim2"), (66_409, 9_591));
+    assert_eq!(resize(&c, "h", 65_000).await, (vec![true], (65_409, 9_591), 0));
+    assert_eq!(
+        resize(&c, "h", 60_000).await,
+        (vec![true, true], (66_409, 3_591), 0)
+    );
+    assert_eq!(resize(&c, "h", 40_000).await, (vec![true, true], (50_000, 0), 0));
+    assert_eq!(resize(&c, "h", 30_000).await, (vec![true], (40_000, 0), 0));
+}
+
+/// So does room that opens in the build that re-ranks: it ranks the keys there were before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_auto_keys_come_back_when_the_re_rank_takes_a_shrunk_feed() {
+    let c = limited(66_000, 10_000).await;
+    common::idle(&c).await;
+    save_only(&c, "h", &block_rules("h", 40_000), &["lim2"]).await;
+    let mut events = c.state.compiler.events();
+    c.state.compiler.request(
+        &picket_core::compiler::BuildCx::of(&c.state),
+        "lim2",
+        picket_core::compiler::Request {
+            rerank: true,
+            ..Default::default()
+        },
+        picket_core::scheduler::Priority::P0,
+    );
+    settle(&c, "lim2").await;
+    common::idle(&c).await;
+    assert_eq!(hot_cold(&c, "lim2"), (50_000, 0));
+    assert_eq!(builds(&mut events, "lim2"), [true, true]);
 }
 
 /// A bundle at its limit has room for new names after a re-rank: small updates don't rank every key

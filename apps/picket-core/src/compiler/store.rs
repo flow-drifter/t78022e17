@@ -92,9 +92,10 @@ pub struct TierCutoffs {
     pub tiers: BTreeMap<String, Tier>,
     /// The lowest rank that is hot. `None`: nothing fits (every auto key cold).
     pub last_hot: Option<Rank>,
-    /// The hot-tier keys alone exceed `hot_max_mib` (`bundle_over_budget`).
-    #[serde(default)]
-    pub hot_tier_over: bool,
+    /// Every ranked key fit within the limit.
+    pub all_fit: bool,
+    /// The hot keys the build that applied them left.
+    pub hot_keys: Option<u64>,
 }
 
 impl TierCutoffs {

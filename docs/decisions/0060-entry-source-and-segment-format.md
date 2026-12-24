@@ -96,11 +96,10 @@ As built (`compiler/keyset.rs`), with today's statements behind all three:
 - A `Keys` handle on `AppState` (`state.keys`), like `Entries`: `head(c, bundle)` gives the
   `KeySet`, `build(c, bundle, fresh)` the `BuildKeys`, `prepare(plan)` the `Prepared`, and
   `retire(tx, bundle)` drops a deleted bundle's key set.
-- `KeySet` also carries the reads that rank keys (`fixed_hot`, `ranked_at`, `rank_of`,
-  `cold_hit_after`), and `scan` returns each key with its rank. They join the head with
+- `KeySet` also carries `cold_hit_after`, and `scan` returns each key with its rank. They join the head with
   `bundle_key_hits` and run outside a build's work (the dry run, the check for pending
-  promotions, the re-rank), so they are not `BuildKeys`'. `scan` takes no filter: its one
-  caller, the re-rank, reads every key. `has(key)` answers retention's question about a hit's
+  promotions, the re-rank), so they are not `BuildKeys`'. `scan` takes no filter: its
+  callers, the re-rank and the dry run, read every key. `has(key)` answers retention's question about a hit's
   key. `ip_rich_values()` gives each value with its shard, so a build leaves out the shards it
   replaces.
 - `BuildKeys` has the changed keys (`add_changed`, `seed`, `changed_after`, `is_changed`), the

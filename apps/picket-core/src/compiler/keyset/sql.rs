@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use picket_bundle::Value;
-use picket_bundle::hash::{KeyHash, bundle_hash_seed};
+use picket_bundle::hash::KeyHash;
 use picket_bundle::ips::{IpShardId, Run};
 use picket_bundle::writer::KeyChange;
 use picket_rules::compile::Part;
@@ -336,45 +336,14 @@ impl KeySet for SqlKeys<'_> {
         Ok(out)
     }
 
-    fn fixed_hot_and_auto(&self) -> Result<(i64, i64)> {
-        Ok(self.c.query_row(
-            "SELECT count(*) FILTER (WHERE part = 'hot' AND coalesce(tier, 'hot') <> 'auto'),
-                    count(*) FILTER (WHERE tier = 'auto')
-             FROM bundle_keys WHERE bundle_id = ?1",
-            [self.bundle],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?)
-    }
-
-    fn ranked_at(&self, before: &str, offset: i64) -> Result<Option<(String, Vec<u8>)>> {
-        Ok(self
-            .c
-            .query_row(
-                "SELECT max(coalesce(CASE WHEN h.last_hit_at < ?2 THEN h.last_hit_at END, ''), coalesce(k.rank_at, '')) AS r,
-                        k.hash128
-                 FROM bundle_keys k LEFT JOIN bundle_key_hits h ON h.bundle_id = k.bundle_id AND h.hash128 = k.hash128
-                 WHERE k.bundle_id = ?1 AND k.tier = 'auto'
-                 GROUP BY k.hash128
-                 ORDER BY r DESC, k.hash128 LIMIT 1 OFFSET ?3",
-                params![self.bundle, before, offset],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?)
-    }
-
-    fn rank_of(&self, key: &str, before: &str) -> Result<Option<String>> {
-        let hash = KeyHash::of(bundle_hash_seed(self.bundle), key.as_bytes());
-        Ok(self
-            .c
-            .query_row(
-                "SELECT max(coalesce(CASE WHEN h.last_hit_at < ?3 THEN h.last_hit_at END, ''), coalesce(k.rank_at, ''))
-                 FROM bundle_keys k LEFT JOIN bundle_key_hits h ON h.bundle_id = k.bundle_id AND h.hash128 = k.hash128
-                 WHERE k.bundle_id = ?1 AND k.hash128 = ?2",
-                params![self.bundle, &hash.0.to_be_bytes()[..], before],
-                |r| r.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten())
+    fn hashes(&self, after: &str, limit: usize) -> Result<Vec<(String, KeyHash)>> {
+        let mut st = self.c.prepare(
+            "SELECT key, hash128 FROM bundle_keys WHERE bundle_id = ?1 AND key > ?2 ORDER BY key LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![self.bundle, after, crate::util::sat_i64(limit)], |r| {
+            Ok((r.get(0)?, KeyHash(u128::from_be_bytes(r.get(1)?))))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     fn cold_hit_after(&self, since: &str) -> Result<bool> {
