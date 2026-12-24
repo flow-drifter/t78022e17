@@ -206,12 +206,12 @@ pub fn size(v: &FeedView) -> store::Result<(u64, u64)> {
     Ok((entries, chars))
 }
 
-/// True when the feed has the `dns` or `ip` rule `rule` as an open entry of `v`.
-pub fn has_rule(v: &FeedView, rule: &picket_rules::Rule) -> store::Result<bool> {
+/// The open entry of `v` for the `dns` or `ip` rule `rule`.
+pub fn entry_of(v: &FeedView, rule: &picket_rules::Rule) -> store::Result<Option<Rec>> {
     let mut at = Vec::new();
     view::at_key(&v.segs, rule.key.as_bytes(), &mut at)?;
     let value = rule.value_json();
-    Ok(at.iter().any(|r| {
+    Ok(at.into_iter().find(|r| {
         r.is_open()
             && (r.rule_type, r.kind, r.flags) == (rule.rule_type, rule.kind, rule.flags.0)
             && r.value_json == value
@@ -246,6 +246,9 @@ fn place_key(r: &Rec) -> Vec<u8> {
     out
 }
 
+/// Where an export lists an entry among those of its first-seen date: by line, then id.
+pub type Position = (u64, u64);
+
 /// The accepted entries of a view in the order an export lists them: first seen, then line,
 /// then id. The `$dnsrewrite` rules among them stand in the feed's order, as that decides which
 /// answers. The sorted lines are kept in a spool under `staging/`, so an export that writes
@@ -257,11 +260,12 @@ pub struct Exported {
 }
 
 impl Exported {
-    /// Reads and sorts the open entries of `v` but those `leave_out` names.
+    /// Reads and sorts the open entries of `v`, each where `place_of` says; `None` leaves
+    /// it out.
     pub fn read(
         reg: &Registry,
         v: &FeedView,
-        leave_out: &dyn Fn(&Rec) -> store::Result<bool>,
+        place_of: &dyn Fn(&Rec) -> store::Result<Option<Position>>,
     ) -> store::Result<Exported> {
         let (fs, staging) = (reg.fs(), reg.staging());
         let mut sorter = Sorter::new(fs, &staging, "export", EXPORT_SORT_BYTES, bytes_cmp);
@@ -274,16 +278,16 @@ impl Exported {
                 if !r.is_open() {
                     continue;
                 }
-                if leave_out(&r)? {
+                let Some((line, id)) = place_of(&r)? else {
                     left_out = left_out.saturating_add(1);
                     continue;
-                }
+                };
                 buf.clear();
                 // The sort key: big-endian, a time with its sign bit flipped, so bytes order as
-                // the values do. The id makes it unique.
+                // the values do. The id and the rule type make it unique.
                 buf.extend_from_slice(&(r.first_seen_us() ^ i64::MIN).to_be_bytes());
-                buf.extend_from_slice(&r.line_no.unwrap_or(0).to_be_bytes());
-                buf.extend_from_slice(&r.id.to_be_bytes());
+                buf.extend_from_slice(&line.to_be_bytes());
+                buf.extend_from_slice(&id.to_be_bytes());
                 buf.push(type_code(r.rule_type));
                 buf.push(kind_code(r.kind));
                 buf.extend_from_slice(&v.last_seen(&r).at.to_le_bytes());

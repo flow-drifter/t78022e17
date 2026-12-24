@@ -565,7 +565,8 @@ async fn conditional_browser_rules_stay_out_of_both_exports_imports() {
         &c,
         "src",
         "@@||both.example/\n!#if adguard\n@@||example.com/\n||block.example^\n@@||twice.example/\n\
-         _300x250.\n||gone.example^$all\n!#endif\n_728x60.\n||page.example^$all\n\
+         _300x250.\n||gone.example^$all\n@@||apart.example/\n!#endif\n_728x60.\n||page.example^$all\n\
+         @@||apart.example/\n\
          ! picket-first-seen: 2021-06-01\n@@||twice.example/\n@@||old.example/\n",
     )
     .await;
@@ -577,16 +578,24 @@ async fn conditional_browser_rules_stay_out_of_both_exports_imports() {
     assert_eq!(types(&src, "@@||example.com/"), ["dns"]);
     assert_eq!(types(&src, "@@||both.example/"), ["browser", "dns"], "{src:?}");
     assert_eq!(types(&src, "@@||twice.example/"), ["browser", "dns"]);
+    assert_eq!(types(&src, "@@||apart.example/"), ["browser", "dns"]);
     // So with text that names and URLs can both hold. A `$all` line gives nothing under a condition.
     assert_eq!(types(&src, "_300x250."), ["dns"]);
     assert_eq!(types(&src, "_728x60."), ["browser", "dns"]);
     assert_eq!(types(&src, "||page.example^$all"), ["browser"]);
     assert_eq!(types(&src, "||gone.example^$all"), [""; 0]);
-    assert_eq!(src.len(), 12, "{src:?}");
+    assert_eq!(src.len(), 14, "{src:?}");
 
     for (form, query) in [("file", "?as=file"), ("json", "")] {
         let r = get(&c, &format!("/feeds/src/export{query}")).await;
         let export = r.bytes().await.unwrap().to_vec();
+        if form == "file" {
+            // A line that gives two rules stands once.
+            let text = String::from_utf8(export.clone()).unwrap();
+            for line in src.iter().map(|e| e.1.as_str()) {
+                assert_eq!(text.lines().filter(|l| *l == line).count(), 1, "{line}:\n{text}");
+            }
+        }
         let copy = format!("copy-{form}");
         let (st, v) = import(&c, &format!("/feeds/import?id={copy}"), export.clone()).await;
         assert_eq!(st, StatusCode::CREATED, "{v}");
@@ -628,6 +637,27 @@ async fn conditional_browser_rules_stay_out_of_both_exports_imports() {
             assert_eq!(types(&appended, raw), ["browser", "dns"], "{form}: {raw}");
         }
     }
+
+    // Nor does a line stand twice where another one has the number it had in an earlier save.
+    create_feed(&c, feed("resaved")).await;
+    let date = "! picket-first-seen: 2021-01-01\n";
+    save(
+        &c,
+        "resaved",
+        &format!("{date}!#if adguard\n@@||a.example/\n!#endif\n"),
+    )
+    .await;
+    runs_done(&c, "resaved", 1).await;
+    save(&c, "resaved", &format!("{date}@@||a.example/\n||b.example^\n")).await;
+    runs_done(&c, "resaved", 2).await;
+    let r = get(&c, "/feeds/resaved/export?as=file").await;
+    let text = r.text().await.unwrap();
+    assert_eq!(
+        types(&entries(&c, "resaved"), "@@||a.example/"),
+        ["browser", "dns"]
+    );
+    assert_eq!(text.matches("@@||a.example/").count(), 1, "{text}");
+    assert!(!text.contains("!#if"), "{text}");
 
     // As the parser, the check for repeated lines sees an `!#if` behind a byte-order mark.
     create_feed(&c, feed("marked")).await;
@@ -998,22 +1028,45 @@ async fn a_hosts_line_with_several_names_round_trips_through_both_exports() {
     }
 }
 
-/// A Suricata rule with several addresses is one short rule per address in both exports: each
-/// holds its own address and no other, and importing one gives the same entries.
+/// (gid:sid, text, first_seen_at) of each original signature of a feed.
+async fn signatures(c: &Core, feed: &str) -> Vec<(String, String, String)> {
+    let f = feed.to_string();
+    c.state
+        .db
+        .read(move |db| {
+            let mut st = db.prepare(
+                "SELECT gid || ':' || sid, raw, first_seen_at FROM feed_suricata_signatures
+                 WHERE feed_id = ?1 ORDER BY gid, sid",
+            )?;
+            let rows = st.query_map([f], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok::<_, anyhow::Error>(rows.collect::<Result<_, _>>()?)
+        })
+        .await
+        .unwrap()
+}
+
+/// A Suricata rule with several addresses is one short rule per address in both exports, and the
+/// rule as written once after them: an import gives the same entries, with their dates, and the same
+/// signature, also where two rules share an id and a revision.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_suricata_rule_with_several_addresses_round_trips_through_both_exports() {
     let c = core_with(None).await;
-    create_feed(
-        &c,
-        json!({"id": "src", "name": "ET", "format": "suricata", "category": "security"}),
-    )
-    .await;
+    let suricata = |id: &str| json!({"id": id, "name": "ET", "format": "suricata", "category": "security"});
+    create_feed(&c, suricata("src")).await;
     let msg = "x".repeat(2048);
+    let shared = format!(
+        "alert tcp [203.0.113.8,203.0.113.9] any -> any 443 (msg:\"later {msg}\"; sid:2024001; rev:2;)"
+    );
+    let payload = "alert http any any -> any any (msg:\"p\"; http.uri; content:\"/p\"; sid:8; rev:1;)";
     save(
         &c,
         "src",
         &format!(
-            "alert ip [192.0.2.1,192.0.2.2] any -> [192.0.2.2,198.51.100.0/24] any (msg:\"{msg}\"; sid:2024001; rev:2;)\n\
+            "# picket-first-seen: 2021-01-01\n\
+             alert ip [192.0.2.1,192.0.2.2] any -> [192.0.2.2,198.51.100.0/24] any (msg:\"{msg}\"; sid:2024001; rev:2;)\n\
+             {payload}\n\
+             # picket-first-seen: 2022-01-01\n\
+             {shared}\n\
              alert ip $HOME_NET any -> 203.0.113.5 any (msg:\"one\"; sid:7; rev:1;)\n"
         ),
     )
@@ -1027,20 +1080,75 @@ async fn a_suricata_rule_with_several_addresses_round_trips_through_both_exports
             "alert ip $HOME_NET any -> 203.0.113.5 any (msg:\"one\"; sid:7; rev:1;)",
             "alert ip 192.0.2.1 any -> any any (sid:2024001; rev:2;)",
             "alert ip 192.0.2.2 any -> any any (sid:2024001; rev:2;)",
+            "alert ip 203.0.113.8 any -> any any (sid:2024001; rev:2;)",
+            "alert ip 203.0.113.9 any -> any any (sid:2024001; rev:2;)",
             "alert ip any any -> 198.51.100.0/24 any (sid:2024001; rev:2;)",
         ]
     );
+    let sigs = signatures(&c, "src").await;
+    assert_eq!(sigs.len(), 3, "{sigs:?}");
+    assert_eq!(sigs[2].1, shared);
     for (id, export) in [
         ("json", "/feeds/src/export"),
         ("file", "/feeds/src/export?as=file"),
     ] {
         let body = get(&c, export).await.bytes().await.unwrap().to_vec();
-        assert!(body.len() < 2048, "{export}: {} bytes", body.len());
-        let (st, v) = import(&c, &format!("/feeds/import?id={id}"), body).await;
+        assert!(body.len() < 2 * 2048, "{export}: {} bytes", body.len());
+        let (st, v) = import(&c, &format!("/feeds/import?id={id}"), body.clone()).await;
         assert_eq!(st, StatusCode::CREATED, "{v}");
         runs_done(&c, id, 1).await;
         assert_eq!(entries(&c, id), src, "{export}");
+        assert_eq!(signatures(&c, id).await, sigs, "{export}");
+
+        // Merged into a feed that has the signature, it keeps the text.
+        let into = format!("into-{id}");
+        create_feed(&c, suricata(&into)).await;
+        save(&c, &into, &format!("{shared}\n")).await;
+        runs_done(&c, &into, 1).await;
+        let base = get_json(&c, &format!("/feeds/{into}/file")).await["version"].clone();
+        let path = format!(
+            "/feeds/{into}/import?mode=merge&base_version={}",
+            base.as_str().unwrap()
+        );
+        let (st, v) = import(&c, &path, body).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        runs_done(&c, &into, 2).await;
+        assert_eq!(entries(&c, &into), src, "{export}");
+        assert_eq!(signatures(&c, &into).await, sigs, "{export}");
     }
+}
+
+/// A feed that adds to its signatures but replaces its IP rules can keep the text of a rule whose
+/// addresses it lost in part: with a short line of the rule in the export, the text stays out, since
+/// an import would block those addresses again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_original_signature_never_brings_back_an_address_the_feed_lost() {
+    let rule = |addresses: &str, rev: u32| {
+        format!("alert ip {addresses} any -> any any (msg:\"m\"; sid:1; rev:{rev};)\n")
+    };
+    let body = std::sync::Arc::new(std::sync::Mutex::new(rule("[192.0.2.1,192.0.2.2]", 2)));
+    let b = body.clone();
+    let srv = TestServer::start(&[HOST], move |_s: &Seen| Reply::ok(b.lock().unwrap().clone())).await;
+    let c = core_with(Some(&srv)).await;
+    create_feed(
+        &c,
+        json!({"id": "src", "name": "src", "provider": "http", "format": "suricata",
+               "provider_config": {"url": format!("https://{HOST}/src.rules")},
+               "modes": {"dns": {"mode": "replace"}, "ip": {"mode": "replace"}, "suricata": {"mode": "aggregate"}},
+               "update_gates": {"max_change_ratio": 1.0, "min_change_allowance": 1000, "reject_drop_ratio": null}}),
+    )
+    .await;
+    runs_done(&c, "src", 1).await;
+    let original = signatures(&c, "src").await;
+    assert_eq!(entries(&c, "src").len(), 2);
+    // An older revision with fewer addresses.
+    *body.lock().unwrap() = rule("192.0.2.1", 1);
+    common::feeds::check_now(&c, "src").await;
+    runs_done(&c, "src", 2).await;
+    assert_eq!(signatures(&c, "src").await, original);
+    let src = rules(&entries(&c, "src"));
+    assert_eq!(src.len(), 1, "{src:?}");
+    assert_eq!(copied(&c, "src").await, (src, Value::Null));
 }
 
 /// A MISP warninglist: both exports imported with their `misp_type` and `picket_first_seen`

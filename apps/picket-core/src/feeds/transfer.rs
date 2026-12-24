@@ -11,6 +11,8 @@
 //!   read connection, never held in RAM. A line like `@@||host/`, which gives a DNS rule and a
 //!   browser rule but between `!#if` and `!#endif` only the first, is marked `conditional` in the
 //!   first and stands between them in the second when the feed doesn't have the browser rule.
+//!   A file has such a line once. A Suricata rule with several addresses is one short line per
+//!   address in both, followed by the rule as written, which an import keeps as the signature.
 //! - **Import** takes a JSON export (`Content-Type: application/json`, first key
 //!   `picket_feed_export`) or a file as it is (`text/plain` or `application/octet-stream`: a file
 //!   export, a MISP list or MISP export, or a plain list; read as a manual save reads its body,
@@ -35,6 +37,7 @@
 //!   import past either is `503`. Nothing changes on a refusal.
 
 use std::borrow::Cow;
+use std::hash::BuildHasher;
 use std::io::{BufRead, Read};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -200,8 +203,17 @@ fn condition(open: &mut bool, conditional: bool) -> &'static str {
 
 /// The rules `line` of an `adblock` file gives, between `!#if` and `!#endif` when `conditional`.
 fn rules_of(line: &str, read: picket_rules::formats::ReadOptions, conditional: bool) -> Vec<Rule> {
+    rules_in(picket_rules::formats::Format::Adblock, line, read, conditional)
+}
+
+/// The rules `line` of a file in `format` gives.
+fn rules_in(
+    format: picket_rules::formats::Format,
+    line: &str,
+    read: picket_rules::formats::ReadOptions,
+    conditional: bool,
+) -> Vec<Rule> {
     use picket_rules::classify::{Item, Line};
-    let format = picket_rules::formats::Format::Adblock;
     match picket_rules::formats::parse_line_with(format, read, line, conditional) {
         Line::Items(items) => items
             .into_iter()
@@ -257,6 +269,37 @@ fn without_rules(
             .map_err(|e| manual::body_err(BodyError::from(e), max))?;
     }
     Ok((out.finish().map_err(anyhow::Error::from)?, left_out))
+}
+
+/// Takes an entry of an export, whether its line is conditional, and whether it is the first entry
+/// of its line.
+type OnLine<'a> = &'a mut dyn FnMut(super::browse::Line, bool, bool) -> Result<(), ()>;
+/// Takes an original signature of an export, with its first-seen and last-seen times.
+type OnOriginal<'a> = &'a mut dyn FnMut(&str, &str, &str) -> Result<(), ()>;
+
+/// The last line an export wrote for each Suricata signature, by `(gid, sid)`. An import keeps the
+/// last line of a signature's highest revision as its text. Texts are kept as hashes: a feed can
+/// have millions.
+#[derive(Default)]
+struct LastLines {
+    hasher: std::hash::RandomState,
+    of: std::collections::HashMap<(u32, u32), u64>,
+}
+
+impl LastLines {
+    fn note(&mut self, line: &str) {
+        if let Some(sig) = picket_rules::suricata::parse_original_signature(line) {
+            self.of
+                .insert((sig.gid, sig.sid), self.hasher.hash_one(sig.raw.as_str()));
+        }
+    }
+
+    /// Whether the last line of a signature is `raw`; `None` when it has none.
+    fn is(&self, gid: u32, sid: u32, raw: &str) -> Option<bool> {
+        self.of
+            .get(&(gid, sid))
+            .map(|last| *last == self.hasher.hash_one(raw))
+    }
 }
 
 /// What an export sends: its content type, file name and body.
@@ -346,31 +389,38 @@ pub async fn export(
             // the new feed drops its type, and such an exception lets a name through for every device.
             let read = settings.format_options.read(false);
             let dropped = settings.dropped();
-            let brings_back = |v: &crate::store::feed::FeedView, r: &crate::store::record::Rec| {
+            // Otherwise it stands with the entries of that rule from the same line, which may have been
+            // read first where a condition dropped the browser rule.
+            let place_of = |v: &crate::store::feed::FeedView, r: &crate::store::record::Rec| {
+                let mut place = (r.line_no.unwrap_or(0), r.id);
                 if format != FeedFormat::Adblock || r.rule_type != RuleType::Browser {
-                    return Ok(false);
+                    return Ok(Some(place));
                 }
                 for rule in rules_of(&r.raw, read, false) {
-                    if rule.rule_type != RuleType::Browser
-                        && !dropped.contains(&rule.rule_type)
-                        && !super::browse::has_rule(v, &rule)?
-                    {
-                        return Ok(true);
+                    if rule.rule_type == RuleType::Browser {
+                        continue;
+                    }
+                    match super::browse::entry_of(v, &rule)? {
+                        Some(e) if (&e.raw, e.first_seen_us()) == (&r.raw, r.first_seen_us()) => {
+                            place = (e.line_no.unwrap_or(0), e.id);
+                        }
+                        None if !dropped.contains(&rule.rule_type) => return Ok(None),
+                        _ => {}
                     }
                 }
-                Ok(false)
+                Ok(Some(place))
             };
             let listed = match &view {
-                Some(v) => Some(super::browse::Exported::read(&reg, v, &|r| brings_back(v, r)).map_err(|e| {
+                Some(v) => Some(super::browse::Exported::read(&reg, v, &|r| place_of(v, r)).map_err(|e| {
                     let e = super::browse::failed(&reg, v, e);
                     tracing::warn!(feed = %feed, error = %format!("{e:#}"), "cannot read a feed for its export");
                 })?),
                 None => None,
             };
             settings.left_out = listed.as_ref().map(|l| l.left_out).filter(|&n| n > 0);
-            // `f` takes each entry, and whether its line is conditional: read by itself it would
-            // also give a browser rule, which the feed doesn't have with it and a condition drops.
-            let each = |f: &mut dyn FnMut(super::browse::Line, bool) -> Result<(), ()>| -> Result<(), ()> {
+            // `f` takes each entry. A line is conditional when read by itself it would also give a
+            // browser rule, which the feed doesn't have with it and a condition drops.
+            let each = |f: OnLine<'_>| -> Result<(), ()> {
                 let Some(listed) = &listed else { return Ok(()) };
                 let mut lines = listed.lines().map_err(|_| ())?;
                 let mut lines = std::iter::from_fn(|| lines.pull().transpose()).peekable();
@@ -391,7 +441,7 @@ pub async fn export(
                         && of_line
                             .first()
                             .is_some_and(|l| condition_drops_browser_rule(&l.raw, read));
-                    for mut line in of_line {
+                    for (i, mut line) in of_line.into_iter().enumerate() {
                         // The file may become a manual feed, which reads some rows differently.
                         if !def.is_manual()
                             && matches!(format, FeedFormat::Adblock | FeedFormat::Hosts)
@@ -404,22 +454,22 @@ pub async fn export(
                         if format != FeedFormat::MispWarninglist && line.raw.starts_with('\u{feff}') {
                             line.raw.insert(0, ' ');
                         }
-                        f(line, conditional)?;
+                        f(line, conditional, i == 0)?;
                     }
                 }
                 Ok(())
             };
             let ts_us = crate::entries::seg::ts_us;
-            let each_extra_suricata = |seen: &std::collections::HashSet<(u32, u32, u32)>,
-                                       f: &mut dyn FnMut(&str, &str, &str) -> Result<(), ()>|
-             -> Result<(), ()> {
+            // The original signatures `last` doesn't end with, after the lines of the entries: those
+            // of a rule with several addresses are one short line per address.
+            let each_original = |last: &LastLines, f: OnOriginal<'_>| -> Result<(), ()> {
                 // None that a run stored since: the settings above say there are none.
                 if format != FeedFormat::Suricata || !signatures {
                     return Ok(());
                 }
                 let mut st = conn
                     .prepare(
-                        "SELECT gid, sid, rev, raw, first_seen_at, last_seen_at
+                        "SELECT gid, sid, raw, first_seen_at, last_seen_at
                              FROM feed_suricata_signatures
                              WHERE feed_id = ?1
                              ORDER BY first_seen_at ASC, gid ASC, sid ASC",
@@ -429,13 +479,29 @@ pub async fn export(
                 while let Some(r) = rows.next().map_err(|_| ())? {
                     let gid = u32::try_from(r.get::<_, i64>(0).map_err(|_| ())?).unwrap_or(1);
                     let sid = u32::try_from(r.get::<_, i64>(1).map_err(|_| ())?).unwrap_or(0);
-                    let rev = u32::try_from(r.get::<_, i64>(2).map_err(|_| ())?).unwrap_or(0);
-                    if seen.contains(&(gid, sid, rev)) {
+                    let raw: String = r.get(2).map_err(|_| ())?;
+                    let written = last.is(gid, sid, &raw);
+                    if written == Some(true) {
                         continue;
                     }
-                    let raw: String = r.get(3).map_err(|_| ())?;
-                    let first_seen_at: String = r.get(4).map_err(|_| ())?;
-                    let last_seen_at: String = r.get(5).map_err(|_| ())?;
+                    // An import gives an entry the earliest date of its lines, so the original is
+                    // dated no earlier than the entries it gives.
+                    let mut first_seen_at: String = r.get(3).map_err(|_| ())?;
+                    let mut lost = false;
+                    if let Some(v) = &view {
+                        let suricata = picket_rules::formats::Format::Suricata;
+                        for rule in rules_in(suricata, &raw, read, false) {
+                            match super::browse::entry_of(v, &rule).map_err(|_| ())? {
+                                Some(e) => first_seen_at = first_seen_at.max(ts_us(e.first_seen_us())),
+                                None => lost |= !dropped.contains(&rule.rule_type),
+                            }
+                        }
+                    }
+                    // It would bring back a rule the feed lost: its short lines stand for it.
+                    if lost && written.is_some() {
+                        continue;
+                    }
+                    let last_seen_at: String = r.get(4).map_err(|_| ())?;
                     f(&raw, &first_seen_at, &last_seen_at)?;
                 }
                 Ok(())
@@ -449,12 +515,10 @@ pub async fn export(
                 );
                 out.put(h.as_bytes())?;
                 let mut first = true;
-                let mut seen_sigs = std::collections::HashSet::new();
-                each(&mut |l, conditional| {
-                    if format == FeedFormat::Suricata
-                        && let Some(sig) = picket_rules::suricata::parse_original_signature(&l.raw)
-                    {
-                        seen_sigs.insert((sig.gid, sig.sid, sig.rev));
+                let mut last = LastLines::default();
+                each(&mut |l, conditional, _| {
+                    if format == FeedFormat::Suricata {
+                        last.note(&l.raw);
                     }
                     let mut e = json!({
                         "raw": l.raw,
@@ -472,7 +536,7 @@ pub async fn export(
                     first = false;
                     out.put(e.to_string().as_bytes())
                 })?;
-                each_extra_suricata(&seen_sigs, &mut |raw, first_seen_at, last_seen_at| {
+                each_original(&last, &mut |raw, first_seen_at, last_seen_at| {
                     let e = json!({
                         "raw": raw,
                         "rule_type": "suricata",
@@ -496,7 +560,7 @@ pub async fn export(
                 );
                 out.put(head.as_bytes())?;
                 let mut first = true;
-                each(&mut |l, _| {
+                each(&mut |l, _, _| {
                     if !first {
                         out.put(b",")?;
                     }
@@ -505,7 +569,7 @@ pub async fn export(
                 })?;
                 out.put(b"],\"picket_first_seen\":{")?;
                 first = true;
-                each(&mut |l, _| {
+                each(&mut |l, _, _| {
                     if !first {
                         out.put(b",")?;
                     }
@@ -520,12 +584,14 @@ pub async fn export(
                 out.put(header.as_bytes())?;
                 let mut current: Option<String> = None;
                 let mut in_condition = false;
-                let mut seen_sigs = std::collections::HashSet::new();
-                each(&mut |l, conditional| {
-                    if format == FeedFormat::Suricata
-                        && let Some(sig) = picket_rules::suricata::parse_original_signature(&l.raw)
-                    {
-                        seen_sigs.insert((sig.gid, sig.sid, sig.rev));
+                let mut last = LastLines::default();
+                each(&mut |l, conditional, first| {
+                    // A line stands once, whatever it gives.
+                    if !first {
+                        return Ok(());
+                    }
+                    if format == FeedFormat::Suricata {
+                        last.note(&l.raw);
                     }
                     let fs = ts_us(l.first_seen);
                     if current.as_deref() != Some(fs.as_str()) {
@@ -536,7 +602,7 @@ pub async fn export(
                     out.put(l.raw.as_bytes())?;
                     out.put(b"\n")
                 })?;
-                each_extra_suricata(&seen_sigs, &mut |raw, first_seen_at, _last_seen_at| {
+                each_original(&last, &mut |raw, first_seen_at, _last_seen_at| {
                     if current.as_deref() != Some(first_seen_at) {
                         out.put(format!("{c} picket-first-seen: {first_seen_at}\n").as_bytes())?;
                         current = Some(first_seen_at.to_string());
