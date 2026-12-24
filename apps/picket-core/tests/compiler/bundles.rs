@@ -3478,29 +3478,43 @@ async fn cold_auto_keys_come_back_when_the_re_rank_takes_a_shrunk_feed() {
 }
 
 /// The version leaves out a cold name below a cold parent, which covers it. When a re-rank gives such a
-/// name room and its parent stays cold, the name is back, hot.
+/// name room and its parent stays cold, the name is back, hot. The names are long, so that some 10,000 of
+/// them fill the smallest limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_name_left_out_below_a_cold_parent_comes_back_hot() {
     let c = core().await;
-    let below = |i: usize| format!("sub.{}", random_name("p", i));
+    let name = |feed: &str, i: usize| -> String {
+        let labels: Vec<String> = (0..6)
+            .map(|l| random_name(&format!("{feed}{l}"), i).replace(".example", ""))
+            .collect();
+        format!("{}.example", labels.join("."))
+    };
+    let below = |i: usize| format!("sub.{}", name("p", i));
+    let rules =
+        |feed: &str, n: usize| -> String { (0..n).map(|i| format!("||{}^\n", name(feed, i))).collect() };
     // The parents are the oldest names, so they go cold first, and the names below them the newest.
-    for (feed, rules) in [
-        ("h", block_rules("h", 58_800)),
-        ("p", block_rules("p", 50)),
-        ("a", block_rules("a", 15_000)),
+    for (feed, text) in [
+        ("h", rules("h", 12_000)),
+        ("p", rules("p", 50)),
+        ("a", rules("a", 6_000)),
         ("n", (0..50).map(|i| format!("||{}^\n", below(i))).collect()),
     ] {
         manual_feed(&c, feed, json!({})).await;
-        save(&c, feed, &rules).await;
+        save_only(&c, feed, &text, &[]).await;
     }
     let def = json!({"id": "lim2", "name": "lim2", "hot_max_mib": 1, "feeds": [
         {"feed": "h", "tier": "hot"}, {"feed": "p", "tier": "auto"},
         {"feed": "a", "tier": "auto"}, {"feed": "n", "tier": "auto"}]});
     resplit(&c, "lim2", def).await;
-    assert_eq!(hot_cold(&c, "lim2"), (58_800, 15_050), "no room for auto names");
+    assert_eq!(hot_cold(&c, "lim2"), (12_000, 6_050), "no room for auto names");
 
     // The hot feed shrinks, and the re-rank after that finds room for a part of the auto names.
-    assert_eq!(resize(&c, "h", 45_000).await.0, [true, true]);
+    let mut events = c.state.compiler.events();
+    save_only(&c, "h", &rules("h", 6_000), &["lim2"]).await;
+    build(&c, "lim2").await;
+    common::idle(&c).await;
+    assert_eq!(builds(&mut events, "lim2"), [true, true]);
+    full(&c, "lim2").await;
     let parts: std::collections::HashMap<String, picket_rules::compile::Part> = c
         .state
         .keys
@@ -3512,7 +3526,7 @@ async fn a_name_left_out_below_a_cold_parent_comes_back_hot() {
     let part = |name: String| parts.get(&picket_rules::name::reverse_dotted(&name)).copied();
     for i in 0..50 {
         use picket_rules::compile::Part;
-        assert_eq!(part(random_name("p", i)), Some(Part::Cold), "parent {i}");
+        assert_eq!(part(name("p", i)), Some(Part::Cold), "parent {i}");
         assert_eq!(part(below(i)), Some(Part::Hot), "name {i}");
     }
 }
