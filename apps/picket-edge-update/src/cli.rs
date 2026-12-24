@@ -4,12 +4,14 @@
 //! picket-edge-update [--data-dir <dir>]   apply the pending release (the service only)
 //! picket-edge-update install [--force]
 //! picket-edge-update uninstall [--yes]
-//! picket-edge-update units
+//! picket-edge-update units [--data-dir <dir>]
 //! ```
 //!
 //! `picket-edge-update.service` passes the `data_dir` its units were written for. A run that took
 //! it from an `edge.json` it can't read (it falls back to the default) or that changed since
 //! `install` would find no `pending.json`, so the path unit would start it again and again.
+//! The run passes the same directory to the new release's `units`, or the new edge would start in
+//! another one.
 
 use std::io::Write;
 use std::path::Path;
@@ -27,7 +29,7 @@ pub enum Command {
     Update { data_dir: Option<String> },
     Install { force: bool },
     Uninstall(UninstallOptions),
-    Units,
+    Units { data_dir: Option<String> },
     Help,
     Version,
 }
@@ -42,6 +44,7 @@ usage:
       --ignore-ap-errors                  go on when an access point can't be cleaned
       --ignore-gateway-guard              go on although picket-unifi-guard stays on this gateway
   picket-edge-update units                print the unit files this version writes, as JSON; changes nothing
+      --data-dir <dir>                    write them for this directory instead of edge.json's data_dir
 ";
 
 /// Parses the arguments after the program name.
@@ -58,9 +61,10 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Command, String> {
     let mut un = UninstallOptions::default();
     let mut it = rest.iter();
     while let Some(&a) = it.next() {
-        let dir = if sub.is_none() && a == "--data-dir" {
+        let takes_dir = matches!(sub, None | Some("units"));
+        let dir = if takes_dir && a == "--data-dir" {
             Some(*it.next().ok_or("--data-dir needs a directory")?)
-        } else if sub.is_none() {
+        } else if takes_dir {
             a.strip_prefix("--data-dir=")
         } else {
             None
@@ -92,7 +96,7 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Command, String> {
     Ok(match sub {
         Some("install") => Command::Install { force },
         Some("uninstall") => Command::Uninstall(un),
-        Some("units") => Command::Units,
+        Some("units") => Command::Units { data_dir },
         _ => Command::Update { data_dir },
     })
 }
@@ -125,8 +129,9 @@ pub fn run<S: AsRef<str>>(
             let _ = writeln!(out, "picket-edge-update {}", crate::release_version());
             0
         }
-        Command::Units => {
-            let printed = load_settings(root, &LAYOUT, sys, Purpose::Units).and_then(|settings| {
+        Command::Units { data_dir } => {
+            let settings = load_settings(root, &LAYOUT, sys, Purpose::Units, data_dir.as_deref());
+            let printed = settings.and_then(|settings| {
                 let json = serde_json::to_string(&units::units_output(&settings))
                     .map_err(|e| crate::error::Error::msg(e.to_string()))?;
                 writeln!(out, "{json}")?;
@@ -244,7 +249,14 @@ mod tests {
             parse(&["uninstall", "--yes", "--ignore-ap-errors"]),
             un(true, true)
         );
-        assert_eq!(parse(&["units"]), Ok(Command::Units));
+        let units = |d: Option<&str>| {
+            Ok(Command::Units {
+                data_dir: d.map(Into::into),
+            })
+        };
+        assert_eq!(parse(&["units"]), units(None));
+        assert_eq!(parse(&["units", "--data-dir", "/mnt/x"]), units(Some("/mnt/x")));
+        assert_eq!(parse(&["units", "--data-dir=/mnt/x"]), units(Some("/mnt/x")));
         assert_eq!(parse(&["--help"]), Ok(Command::Help));
         assert_eq!(parse(&["--version"]), Ok(Command::Version));
         for bad in [
@@ -257,7 +269,8 @@ mod tests {
             &["--data-dir"],
             &["--data-dir", "/a", "--data-dir", "/b"],
             &["install", "--data-dir", "/a"],
-            &["units", "--data-dir=/a"],
+            &["uninstall", "--data-dir=/a"],
+            &["units", "--data-dir"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }

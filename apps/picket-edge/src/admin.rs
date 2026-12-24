@@ -33,6 +33,9 @@ const IDLE: Duration = Duration::from_secs(30);
 const WRITE: Duration = Duration::from_secs(10);
 /// How long one command may run before it is cut off.
 pub const HANDLER_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the client waits for a reply: a little longer than the edge takes at most, so the
+/// edge's own answer arrives, also for a command it cut off.
+const REPLY_TIMEOUT: Duration = HANDLER_TIMEOUT.saturating_add(WRITE);
 /// Longest socket path the kernel takes (`sun_path` holds 108 bytes with its NUL).
 const MAX_SUN_PATH: usize = 107;
 
@@ -406,7 +409,7 @@ pub async fn call(socket: &Path, cmd: &str, args: serde_json::Value) -> Result<s
     let mut reader = BufReader::new(r);
     let mut line = Vec::new();
     tokio::time::timeout(
-        Duration::from_secs(60),
+        REPLY_TIMEOUT,
         read_line_bounded(&mut reader, &mut line, MAX_REPLY),
     )
     .await
@@ -488,6 +491,29 @@ mod tests {
         let outside = PathBuf::from("/").join("y".repeat(120)).join("edge.sock");
         let e = sun_path(&outside).unwrap_err();
         assert!(e.to_string().contains("--runtime-dir"), "{e}");
+    }
+
+    /// The client is still there for a reply that takes the edge's whole limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_outlasts_the_edges_own_limit() {
+        let d = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
+        let p = d.path().join("edge.sock");
+        let l = bind(&p, false).unwrap();
+        let edge = async {
+            let (stream, _) = l.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut line = vec![];
+            read_line_bounded(&mut BufReader::new(r), &mut line, MAX_REQUEST)
+                .await
+                .unwrap();
+            // flaky-ok: the paused clock
+            tokio::time::sleep(HANDLER_TIMEOUT).await;
+            w.write_all(b"{\"ok\": true, \"data\": \"late\"}\n")
+                .await
+                .unwrap();
+        };
+        let (reply, ()) = tokio::join!(call(&p, "update", serde_json::Value::Null), edge);
+        assert_eq!(reply.unwrap(), "late");
     }
 
     #[tokio::test]

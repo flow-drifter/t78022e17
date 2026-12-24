@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use picket_api::edge_config::BlockResponseType;
 use picket_api::logs::Refusal;
-use picket_rules::matcher::Outcome;
+use picket_rules::matcher::{Outcome, host_mapping_rewrites};
 use picket_wire::QName;
 use picket_wire::types::rtype;
 
@@ -257,6 +258,7 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
     };
     let mut steps = vec![];
     let mut decided: Option<Value> = None;
+    let mut blocked = false;
     if let Some(h) = edge.dns.temp_allows(&edge).find(dkey, &profile.id, n) {
         let s = json!({"step": 1, "temporary_allow": h.allow_id});
         decided.get_or_insert_with(|| s.clone());
@@ -320,11 +322,22 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
             "reason": d.reason.as_ref().map(|r| reason_json(b, r, &labels)),
             "cold": if cold.is_null() { json!(format!("{:?}", d.cold)) } else { cold },
         });
-        if matches!(
-            d.outcome,
-            Outcome::Block | Outcome::Rewrite(_) | Outcome::HostMapping(_)
-        ) {
-            decided.get_or_insert_with(|| s.clone());
+        if decided.is_none()
+            && matches!(
+                d.outcome,
+                Outcome::Block | Outcome::Rewrite(_) | Outcome::HostMapping(_)
+            )
+        {
+            blocked = match &d.outcome {
+                Outcome::Block => true,
+                // Any other answer than the mapping's addresses is a block, as in the pipeline.
+                Outcome::HostMapping(ips) => {
+                    let null_ip = profile.cfg.block_response.kind == BlockResponseType::NullIp;
+                    !host_mapping_rewrites(qtype, ips, null_ip)
+                }
+                _ => false,
+            };
+            decided = Some(s.clone());
         }
         steps.push(s);
     }
@@ -361,10 +374,8 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
     out["lookups"] = json!(looks);
     out["decision"] = match &decided {
         Some(d) if d["step"] == 1 || d["step"] == 2 => json!("allow"),
-        Some(d) => match &d["outcome"] {
-            Value::String(s) if s == "block" => json!("block"),
-            _ => json!("rewrite"),
-        },
+        Some(_) if blocked => json!("block"),
+        Some(_) => json!("rewrite"),
         None => json!("resolve"),
     };
     out["decided_by"] = decided.unwrap_or(Value::Null);

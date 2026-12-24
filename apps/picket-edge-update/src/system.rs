@@ -67,9 +67,9 @@ pub trait System {
     fn analyze_verify(&self, units: &[PathBuf]) -> io::Result<CmdOutput>;
     /// `ubnt-device-info model` (edge-unifi.md §1).
     fn device_model(&self) -> io::Result<String>;
-    /// Runs `<exe> units` as root: 10 s timeout, 1 MiB output cap (edge.md §14
-    /// step 3). Returns stdout of a successful run.
-    fn run_units(&self, exe: &Path) -> Result<Vec<u8>, RunError>;
+    /// Runs `<exe> units --data-dir <data_dir>` as root: 10 s timeout, 1 MiB output cap. Returns
+    /// stdout of a successful run.
+    fn run_units(&self, exe: &Path, data_dir: &str) -> Result<Vec<u8>, RunError>;
     /// Runs `program`, as `user` (a UID and GID, with no other group) if given: one of the
     /// release's own programs, or a system tool. `Err` only if it couldn't run or timed out.
     fn run(&self, program: &Path, args: &[&str], user: Option<(u32, u32)>) -> io::Result<CmdOutput>;
@@ -210,9 +210,9 @@ impl System for RealSystem {
         Ok(out.stdout.trim().to_string())
     }
 
-    fn run_units(&self, exe: &Path) -> Result<Vec<u8>, RunError> {
+    fn run_units(&self, exe: &Path, data_dir: &str) -> Result<Vec<u8>, RunError> {
         let mut cmd = tool(&exe.to_string_lossy());
-        cmd.arg("units");
+        cmd.args(["units", "--data-dir", data_dir]);
         let out = run_bounded(cmd, self.units_timeout, self.units_cap)?;
         if !out.status.success() {
             return Err(RunError::Io(io::Error::other(format!(
@@ -643,20 +643,20 @@ mod tests {
         impl Retrying {
             fn run_units(&self, exe: &Path) -> Result<Vec<u8>, RunError> {
                 for _ in 0..100 {
-                    match self.0.run_units(exe) {
+                    match self.0.run_units(exe, "/data/x") {
                         Err(RunError::Spawn(e)) if e.raw_os_error() == Some(26) => {
                             thread::sleep(Duration::from_millis(10));
                         }
                         r => return r,
                     }
                 }
-                self.0.run_units(exe)
+                self.0.run_units(exe, "/data/x")
             }
         }
         let sys = Retrying(real);
         let ok = write(
             "ok",
-            "#!/bin/sh\n[ \"$*\" = \"units\" ] || exit 9\nprintf '{\"format\":1,\"units\":{}}'\n",
+            "#!/bin/sh\n[ \"$*\" = \"units --data-dir /data/x\" ] || exit 9\nprintf '{\"format\":1,\"units\":{}}'\n",
         );
         assert_eq!(sys.run_units(&ok).unwrap(), br#"{"format":1,"units":{}}"#);
         let big = write("big", "#!/bin/sh\nhead -c 4096 /dev/zero\n");

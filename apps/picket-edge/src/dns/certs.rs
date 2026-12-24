@@ -88,6 +88,13 @@ struct Retry {
     delay: Duration,
 }
 
+impl Retry {
+    fn clear(&mut self) {
+        self.next = None;
+        self.delay = Duration::ZERO;
+    }
+}
+
 /// One TLS listener's certificate, swapped in place.
 pub struct CertSlot {
     pub listener: Arc<str>,
@@ -465,6 +472,8 @@ async fn check(edge: &Edge, core: Option<&Arc<CoreClient>>, s: &Arc<CertSlot>) {
         edge.clock.synced(),
         now,
     ) {
+        // A retry planned while one was needed would otherwise keep [`run`] polling once it is due.
+        s.retry.lock().unwrap_or_else(PoisonError::into_inner).clear();
         return;
     }
     let Some(core) = core else {
@@ -496,9 +505,7 @@ async fn check(edge: &Edge, core: Option<&Arc<CoreClient>>, s: &Arc<CertSlot>) {
     });
     match outcome {
         Ok(()) => {
-            let mut r = s.retry.lock().unwrap_or_else(PoisonError::into_inner);
-            r.next = None;
-            r.delay = Duration::ZERO;
+            s.retry.lock().unwrap_or_else(PoisonError::into_inner).clear();
         }
         Err(e) => {
             tracing::warn!(
@@ -506,7 +513,6 @@ async fn check(edge: &Edge, core: Option<&Arc<CoreClient>>, s: &Arc<CertSlot>) {
                 s.listener,
                 crate::diag::cap_chain(&e)
             );
-            s.set_error(crate::diag::cap_chain(&e));
             let (min, max) = edge.dns.tuning.csr_backoff;
             let mut r = s.retry.lock().unwrap_or_else(PoisonError::into_inner);
             r.delay = if r.delay.is_zero() {
@@ -516,6 +522,8 @@ async fn check(edge: &Edge, core: Option<&Arc<CoreClient>>, s: &Arc<CertSlot>) {
             };
             let jitter = 0.8 + rand::random::<f64>() * 0.4;
             r.next = Some(Instant::now() + r.delay.mul_f64(jitter));
+            drop(r);
+            s.set_error(crate::diag::cap_chain(&e));
         }
     }
 }

@@ -70,7 +70,7 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
     // Read before the lock, which lives in bin/ (created below if missing), so a bad edge.json
     // is refused before anything changes. Nothing writes edge.json under the lock, so reading it
     // first races with no update or install.
-    let mut settings = load_settings(root, &layout, sys, Purpose::Install)?;
+    let mut settings = load_settings(root, &layout, sys, Purpose::Install, None)?;
     let mut rep = InstallReport {
         version: opts.version.clone(),
         ..Default::default()

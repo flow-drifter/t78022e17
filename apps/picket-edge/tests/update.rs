@@ -1134,7 +1134,11 @@ impl picket_edge_update::system::System for MockUpdaterSys {
         Ok("UniFi Cloud Gateway Fiber".into())
     }
 
-    fn run_units(&self, _: &std::path::Path) -> Result<Vec<u8>, picket_edge_update::system::RunError> {
+    fn run_units(
+        &self,
+        _: &std::path::Path,
+        _: &str,
+    ) -> Result<Vec<u8>, picket_edge_update::system::RunError> {
         Ok(self.st.lock().unwrap().units_json.clone())
     }
 

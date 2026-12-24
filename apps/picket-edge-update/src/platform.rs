@@ -392,10 +392,17 @@ pub fn check_ssd_dir(layout: &Layout, ssd_dir: &str, data_dir: &str) -> Result<(
 }
 
 /// Reads the settings. `Install` and `Units` refuse a bad `edge.json`; `Update` falls back to the
-/// defaults and notes why.
-pub fn load_settings(root: &Root, layout: &Layout, sys: &dyn System, purpose: Purpose) -> Result<Settings> {
+/// defaults and notes why. `data_dir`, if given, takes the place of the file's: an update keeps the
+/// directory it runs in, whatever `edge.json` says since.
+pub fn load_settings(
+    root: &Root,
+    layout: &Layout,
+    sys: &dyn System,
+    purpose: Purpose,
+    data_dir: Option<&str>,
+) -> Result<Settings> {
     let mut s = Settings::defaults(layout);
-    let parsed = match read_edge_json(root, layout) {
+    let mut parsed = match read_edge_json(root, layout) {
         Ok(None) => EdgeJson::default(),
         Ok(Some(bytes)) if purpose != Purpose::Update => {
             parse_edge_json(&bytes).with_context(|| format!("{} is invalid", layout.edge_json))?
@@ -416,6 +423,9 @@ pub fn load_settings(root: &Root, layout: &Layout, sys: &dyn System, purpose: Pu
             return Ok(s);
         }
     };
+    if let Some(d) = data_dir {
+        parsed.data_dir = Some(d.to_string());
+    }
     let ssd_dir = parsed.ssd_dir.as_ref().filter(|v| *v != SSD_NONE);
     for (field, value) in [("data_dir", parsed.data_dir.as_ref()), ("ssd_dir", ssd_dir)] {
         if let Some(v) = value {
@@ -439,28 +449,7 @@ pub fn load_settings(root: &Root, layout: &Layout, sys: &dyn System, purpose: Pu
         s.notes.push(format!("{e}; using the default"));
         s.data_dir = layout.default_data_dir.to_string();
     }
-    if let Some(ssd) = s.ssd_dir.clone() {
-        if let Err(e) = check_ssd_dir(layout, &ssd, &s.data_dir) {
-            if purpose != Purpose::Update {
-                return Err(e);
-            }
-            s.notes.push(format!("{e}; ignoring it"));
-            s.ssd_dir = None;
-        } else if purpose == Purpose::Units {
-            s.ssd_mount = resolve_ssd_mount(root, layout, sys, &ssd, false, &s.data_dir);
-        }
-    }
-    // An update renders no units of its own, so it needs no SSD.
-    if parsed.ssd_dir.is_none() && purpose != Purpose::Update {
-        if purpose == Purpose::Install {
-            s.ssd_dir = Some(AUTO_SSD_DIR.into());
-            s.ssd_auto = true;
-        } else if ssd_recorded(root, &s.data_dir) {
-            s.ssd_dir = Some(AUTO_SSD_DIR.into());
-            s.ssd_auto = true;
-            s.ssd_mount = resolve_ssd_mount(root, layout, sys, AUTO_SSD_DIR, true, &s.data_dir);
-        }
-    }
+    load_ssd(root, layout, sys, purpose, parsed.ssd_dir.is_none(), &mut s)?;
     if let Some(mut keys) = parsed.release_keys {
         if keys.len() > MAX_KEYS {
             // Trusting none is safer than falling back: verification then fails, visibly.
@@ -482,6 +471,41 @@ pub fn load_settings(root: &Root, layout: &Layout, sys: &dyn System, purpose: Pu
         }
     }
     Ok(s)
+}
+
+/// The SSD part of [`load_settings`]: checks `s.ssd_dir` against `s.data_dir`, and finds the drive
+/// an `edge.json` without an `ssd_dir` (`unset`) uses.
+fn load_ssd(
+    root: &Root,
+    layout: &Layout,
+    sys: &dyn System,
+    purpose: Purpose,
+    unset: bool,
+    s: &mut Settings,
+) -> Result<()> {
+    if let Some(ssd) = s.ssd_dir.clone() {
+        if let Err(e) = check_ssd_dir(layout, &ssd, &s.data_dir) {
+            if purpose != Purpose::Update {
+                return Err(e);
+            }
+            s.notes.push(format!("{e}; ignoring it"));
+            s.ssd_dir = None;
+        } else if purpose == Purpose::Units {
+            s.ssd_mount = resolve_ssd_mount(root, layout, sys, &ssd, false, &s.data_dir);
+        }
+    }
+    // An update renders no units of its own, so it needs no SSD.
+    if unset && purpose != Purpose::Update {
+        if purpose == Purpose::Install {
+            s.ssd_dir = Some(AUTO_SSD_DIR.into());
+            s.ssd_auto = true;
+        } else if ssd_recorded(root, &s.data_dir) {
+            s.ssd_dir = Some(AUTO_SSD_DIR.into());
+            s.ssd_auto = true;
+            s.ssd_mount = resolve_ssd_mount(root, layout, sys, AUTO_SSD_DIR, true, &s.data_dir);
+        }
+    }
+    Ok(())
 }
 
 fn parse_edge_json(bytes: &[u8]) -> serde_json::Result<EdgeJson> {
@@ -632,10 +656,12 @@ mod tests {
         .unwrap();
         let sys = crate::system::RealSystem::default();
         for p in [Purpose::Install, Purpose::Units] {
-            let e = load_settings(&root, &layout, &sys, p).unwrap_err().to_string();
+            let e = load_settings(&root, &layout, &sys, p, None)
+                .unwrap_err()
+                .to_string();
             assert!(e.contains("overlaps /data/picket/helper"), "{e}");
         }
-        let s = load_settings(&root, &layout, &sys, Purpose::Update).unwrap();
+        let s = load_settings(&root, &layout, &sys, Purpose::Update, None).unwrap();
         assert_eq!(s.data_dir, "/data/picket/var");
         assert_eq!(s.ssd_dir, None);
         assert_eq!(s.notes.len(), 2, "{:?}", s.notes);

@@ -35,6 +35,28 @@ fn units_prints_what_install_writes_and_changes_nothing() {
     assert!(printed.units[crate::units::EDGE].contains("ReadWritePaths=-/volume1\n"));
 }
 
+/// `--data-dir` takes the place of `edge.json`'s `data_dir` in the units and in what the SSD is
+/// checked against, even when the file's own isn't usable.
+#[test]
+fn units_for_another_data_dir_than_edge_jsons() {
+    let w = World::new();
+    w.write_edge_json(Some("/volume1/.picket"));
+    let (_, want) = run(&w, None, &["units"]);
+    let json = w.real("/data/picket/etc/edge.json");
+    let text = std::fs::read_to_string(&json).unwrap();
+    for other in ["/data/elsewhere", "/volume1/.picket/var", "/data/picket/bin"] {
+        std::fs::write(&json, text.replace("/data/picket/var", other)).unwrap();
+        let (code, out) = run(&w, None, &["units", "--data-dir", "/data/picket/var"]);
+        assert_eq!((code, &out), (0, &want), "edge.json has {other}");
+    }
+    // The SSD may not overlap the directory given.
+    std::fs::write(&json, &text).unwrap();
+    for bad in ["/volume1/.picket/var", "/data/picket/bin", "relative"] {
+        let (code, out) = run(&w, None, &["units", "--data-dir", bad]);
+        assert_eq!((code, out.as_str()), (1, ""), "{bad}");
+    }
+}
+
 #[test]
 fn units_refuses_a_bad_edge_json() {
     let w = World::new();

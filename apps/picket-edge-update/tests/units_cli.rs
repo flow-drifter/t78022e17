@@ -14,16 +14,17 @@
 use std::path::Path;
 
 use picket_edge_update::system::{RealSystem, System};
-use picket_edge_update::units::{HELPER, UPDATE_PATH, UPDATE_SERVICE, parse_units_output};
+use picket_edge_update::units::{EDGE, HELPER, UPDATE_PATH, UPDATE_SERVICE, parse_units_output};
 
 #[test]
 fn units_from_the_real_binary_pass_the_updaters_check() {
     let exe = Path::new(env!("CARGO_BIN_EXE_picket-edge-update"));
     let sys = RealSystem::default();
-    let out = sys.run_units(exe).expect("units ran");
+    let out = sys.run_units(exe, "/data/other/var").expect("units ran");
     let units = parse_units_output(&out).expect("units accepted");
     assert!(units.contains_key(UPDATE_PATH));
-    assert!(units[UPDATE_SERVICE].contains("picket-edge-update --data-dir "));
+    assert!(units[UPDATE_SERVICE].contains("picket-edge-update --data-dir /data/other/var"));
+    assert!(units[EDGE].contains("--data-dir /data/other/var"));
     assert!(units[HELPER].contains("picket-edge-helper run --state-dir "));
 }
 

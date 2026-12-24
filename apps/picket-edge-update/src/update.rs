@@ -146,7 +146,7 @@ pub fn run(env: &Env) -> Result<RunEnd> {
     // Only the lock owner can end a request. A contender must never
     // overwrite the success that lets the serving trial resume normal work.
     let _lock = lock::acquire(&bin, env.sys, LOCK_WAIT).context("can't take the lock")?;
-    let mut settings = load_settings(env.root, &layout, env.sys, Purpose::Update)?;
+    let mut settings = load_settings(env.root, &layout, env.sys, Purpose::Update, None)?;
     if let Some(d) = &env.data_dir {
         match check_dir_setting("data_dir", d).and_then(|()| check_data_dir(&layout, d)) {
             Ok(()) => settings.data_dir = d.clone(),
@@ -329,7 +329,7 @@ impl Run<'_> {
         );
         let new_units = match self
             .sys
-            .run_units(&exe)
+            .run_units(&exe, &self.settings.data_dir)
             .map_err(|e| format!("{version}'s `units`: {e}"))
             .and_then(|raw| units::parse_units_output(&raw).map_err(|e| format!("{version}'s `units`: {e}")))
         {
