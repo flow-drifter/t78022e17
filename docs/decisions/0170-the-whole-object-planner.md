@@ -122,7 +122,8 @@ a layer:
 - Each batch has a journal entry: the replaced parts with whether each is still in memory, the
   parts built, what is attached and dropped (layers, unions, cold previous halves, the
   transitional runtime, detached directories), and the bundles whose `active.json` entry it
-  rewrites.
+  rewrites. The lists of parts replaced and built and of what is dropped are the tests' (the
+  `testkit` feature): a release build keeps only whether a step builds anything.
 - `batch::replan` cuts the batches after the first `k` again, from that batch's end plus the
   bytes still held past `wait_freed`. A step that no longer fits returns the refusal the attempt
   fails with.

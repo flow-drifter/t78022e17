@@ -46,7 +46,9 @@ Done:
   config, below).
 
 - **The executed record and its test** (the owner's addition). `BundleManager` keeps the attempt's
-  record (`bundles::executed::Executed`, testkit accessor `BundleManager::executed`): the batches
+  record (`bundles::executed::Executed`, with the `testkit` feature only since #2037; a release
+  build counts the publications and still reports an unexplained step; testkit accessor
+  `BundleManager::executed`): the batches
   the preflight approved as their steps' names (phase, bundle, part; phase 1 as `begin`, then
   ` unions=…` and ` layers=…`, a step only when it attaches something; a head step with
   `layer=kept` or `no layer`; the
@@ -82,7 +84,8 @@ Done:
   entry is named after its steps (`name_next`). Phase 3 drops it; a pending revert keeps it, and
   an attempt from the leftover appends to it, so its revert goes on towards O (§3.7).
 
-- **The revert** (`reverted`, `revert`, `undo`, `rebuild`; on by default, `BundleTuning::revert`).
+- **The revert** (`reverted`, `revert`, `undo`, `rebuild`; always on; the testkit's
+  `BundleTuning::revert` turns it off).
   A failure before phase 3 (a bundle step, a re-plan that no longer fits, a verdict set, the set
   budget, the firewall) undoes the journal's publications in reverse order, each republishing
   the state before it: every bundle it changed is rebuilt from the version serving now with the
@@ -1139,7 +1142,8 @@ Tests:
     budget, unattached), which the bundle's facts read where they matched `"budget"` and
     `"no record"` in the reason. Kept: each step's `replaced`, `built`, `attaches` and `drops`.
     The step's costs are summed over them (`undo` over `replaced`, `builds` over `built`), the
-    planner's tests check those costs through them, and `attaches` names phase 1. Phase 1 is a
+    planner's tests check those costs through them, and `attaches` names phase 1. (Since #2037
+    only `attaches` is in a release build; the other three need the `testkit` feature.) Phase 1 is a
     step only when it attaches something (item 20), so an empty one no longer costs a
     publication, and the at-once check counts every step. Not changed: `at_once`'s `parts <= 1`
     isn't dead. It holds when the staged step is the only step, as when only the config changes

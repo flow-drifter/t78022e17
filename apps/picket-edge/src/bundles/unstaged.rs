@@ -81,7 +81,7 @@ pub struct Fallback {
 }
 
 impl Fallback {
-    /// The executed record's note of it ([`super::executed::Executed::divergences`]).
+    /// The executed record's note of it (`super::executed::Executed::divergences`).
     pub fn divergence(&self, bundle: &str) -> String {
         let serves = self.serves.as_deref().map_or_else(
             || "left out".to_owned(),
