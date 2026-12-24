@@ -63,7 +63,7 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
 use picket_rules::badfilter::{
-    BadfilterEffect, CANCELLATION_SAMPLE, CrossFeedReport, ScanLimits, cancels,
+    BadfilterEffect, CANCELLATION_SAMPLE, CrossFeedReport, DEFAULT_OWN_NAMES, ScanLimits, cancels,
     cross_feed_cancellations_within, is_pattern_exception, keyed_equivalent_key, left_out_exceptions_within,
     meets_ip_ranges, rewrite_cancellations_within, spelled_key,
 };
@@ -230,13 +230,19 @@ pub fn unsupported_key(bundle: &str, feed: &str) -> String {
     format!("bundle_guardrail:{bundle}:unsupported_exception:{feed}")
 }
 
+/// The limits of a scan with this much work, whose blocks all have a name: the look at own names takes no
+/// step for those. Only the pages of block patterns get some ([`Page::own_names`]).
+fn within(work: u64) -> ScanLimits {
+    ScanLimits {
+        work,
+        own_names: 0,
+        ..ScanLimits::default()
+    }
+}
+
 /// The scan of a bundle's exceptions: in one that isolates its feeds, for those left out within
 /// their feed; else for cancellations across feeds.
-fn scan(isolated: bool, rules: &[Rule], feeds: &[&str], work: u64) -> CrossFeedReport {
-    let limits = ScanLimits {
-        work,
-        ..ScanLimits::default()
-    };
+fn scan(isolated: bool, rules: &[Rule], feeds: &[&str], limits: ScanLimits) -> CrossFeedReport {
     if isolated {
         left_out_exceptions_within(rules, feeds, limits)
     } else {
@@ -671,6 +677,8 @@ pub struct CancelScan {
     cancellers: Vec<Row>,
     next: usize,
     work_left: u64,
+    /// The steps left of [`ScanLimits::own_names`], which all pages share.
+    own_names_left: u64,
     /// The exceptions of the chunks scanned: what they were found to cancel so far, completed by the
     /// block patterns and, for an exception pattern ([`is_pattern_exception`]), the key sweep.
     pending: Vec<Pending>,
@@ -938,6 +946,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
                     cancellers,
                     next: 0,
                     work_left: SCAN_WORK,
+                    own_names_left: DEFAULT_OWN_NAMES,
                     pending: Vec::new(),
                     pages: Some(Page::FIRST),
                     sweep: None,
@@ -1133,7 +1142,8 @@ async fn blocks_step(cx: &BuildCx, ctx: &Ctx, scan: &mut CancelScan) -> Result<(
     let spent_all = scan.work_left == 0;
     let work = scan.work_left.min(SCAN_WORK_PER_STEP);
     let page = if spent_all { page.rest() } else { page };
-    let who = page.exceptions(scan.pending.len());
+    let exceptions = scan.pending.len();
+    let who = page.exceptions(exceptions);
     let asked: Vec<Asked> = scan
         .pending
         .get(who.clone())
@@ -1143,6 +1153,7 @@ async fn blocks_step(cx: &BuildCx, ctx: &Ctx, scan: &mut CancelScan) -> Result<(
         .collect();
     let (spec, runs, entries) = (scan.spec.clone(), ctx.runs.clone(), cx.entries.clone());
     let mut patterns = scan.patterns.take();
+    let (own_names, work_after) = (scan.own_names_left, scan.work_left.saturating_sub(work));
     let (met, patterns) = cx
         .db
         .read(move |c| {
@@ -1150,7 +1161,11 @@ async fn blocks_step(cx: &BuildCx, ctx: &Ctx, scan: &mut CancelScan) -> Result<(
             let met = match patterns_of(c, &view, &mut patterns)? {
                 Some(all) => {
                     let blocks = all.get(page.patterns(all.len())).unwrap_or(&[]);
-                    Some((meet(c, &view, &asked, blocks, work)?, all.len()))
+                    let limits = ScanLimits {
+                        own_names: page.own_names(own_names, work_after, exceptions, all.len()),
+                        ..within(work)
+                    };
+                    Some((meet(c, &view, &asked, blocks, limits)?, all.len()))
                 }
                 None => None,
             };
@@ -1164,6 +1179,7 @@ async fn blocks_step(cx: &BuildCx, ctx: &Ctx, scan: &mut CancelScan) -> Result<(
         return Ok(());
     };
     scan.work_left = scan.work_left.saturating_sub(met.spent);
+    scan.own_names_left = scan.own_names_left.saturating_sub(met.own_names_steps);
     if met.capped && scan.work_left > 0 {
         scan.pages = page.smaller(scan.pending.len(), total);
         if scan.pages.is_some() {
@@ -1225,6 +1241,16 @@ impl Page {
             patterns: usize::MAX,
             exception: 0,
             exceptions: usize::MAX,
+        }
+    }
+
+    /// The steps of the `left` ones that the look at own names may take for this page: none where the page
+    /// is taken again in smaller ones if its work runs out, since the scan has `work_after` it.
+    fn own_names(self, left: u64, work_after: u64, exceptions: usize, patterns: usize) -> u64 {
+        if work_after > 0 && self.smaller(exceptions, patterns).is_some() {
+            0
+        } else {
+            left
         }
     }
 
@@ -1659,7 +1685,7 @@ fn report_chunk(
     }
     let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
     let feeds: Vec<&str> = rows.iter().map(|r| r.feed.as_str()).collect();
-    let report = scan(isolated, &rules, &feeds, work.saturating_sub(out.spent));
+    let report = scan(isolated, &rules, &feeds, within(work.saturating_sub(out.spent)));
     out.spent = out.spent.saturating_add(report.work);
     if report.capped {
         out.gaps.insert(gap::WORK);
@@ -1723,21 +1749,24 @@ struct Met {
     /// The work ran out in it.
     capped: bool,
     spent: u64,
+    /// [`CrossFeedReport::own_names_steps`].
+    own_names_steps: u64,
 }
 
-/// Meets `exceptions` with `blocks` within `work`.
+/// Meets `exceptions` with `blocks` within `limits`.
 fn meet(
     c: &rusqlite::Connection,
     view: &View<'_>,
     exceptions: &[Asked],
     blocks: &[Row],
-    work: u64,
+    limits: ScanLimits,
 ) -> Result<Met> {
     let n = exceptions.len();
     let mut met = Met {
         hits: vec![(0u64, false, Vec::new()); n],
         capped: false,
         spent: 0,
+        own_names_steps: 0,
     };
     if blocks.is_empty() {
         return Ok(met);
@@ -1749,8 +1778,9 @@ fn meet(
         .chain(of_blocks)
         .map(|(rule, feed)| (rule.clone(), feed))
         .unzip();
-    let report = scan(view.spec.isolates_feeds(), &rules, &feeds, work);
+    let report = scan(view.spec.isolates_feeds(), &rules, &feeds, limits);
     (met.capped, met.spent) = (report.capped, report.work);
+    met.own_names_steps = report.own_names_steps;
     for rep in &report.cancellers {
         let (Some(h), Some(e)) = (met.hits.get_mut(rep.canceller), exceptions.get(rep.canceller)) else {
             continue;
@@ -1792,7 +1822,7 @@ fn own_keys(c: &rusqlite::Connection, view: &View<'_>, pending: &mut [Pending]) 
     let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
     let feeds: Vec<&str> = rows.iter().map(|r| r.feed.as_str()).collect();
     // With no work the scan looks at own names alone.
-    let report = scan(isolated, &rules, &feeds, 0);
+    let report = scan(isolated, &rules, &feeds, within(0));
     let found: Vec<Option<String>> = (0..pending.len())
         .map(|i| {
             let first = report
@@ -1942,7 +1972,9 @@ fn sweep_step(
             blocks.retain(is_keyed_block);
         }
     }
-    let Met { hits, capped, spent } = meet(c, view, pats, &blocks, work)?;
+    let Met {
+        hits, capped, spent, ..
+    } = meet(c, view, pats, &blocks, within(work))?;
     // A smaller read of a page that held fewer than the page asked for must hold fewer still.
     if capped && fetched > SWEEP_KEYS_MIN {
         return Ok(SweepOut {
@@ -3005,6 +3037,37 @@ mod tests {
         .rest();
         assert_eq!((rest.exceptions(9), rest.patterns(8)), (0..9, 5..8));
         assert_eq!(rest.next(9, 8, true), None);
+        // Only a page that isn't taken again spends steps on own names.
+        assert_eq!(rest.own_names(7, 0, 9, 8), 7);
+        assert_eq!(Page::FIRST.own_names(7, 0, 9, 8), 7);
+        assert_eq!(Page::FIRST.own_names(7, 1, 9, 8), 0);
+        assert_eq!(Page::FIRST.own_names(7, 1, 1, 1), 7);
+    }
+
+    /// Past the limit of the look at own names a build goes on: it finds what the scan can say without it and
+    /// lists the other exceptions as unchecked.
+    #[test]
+    fn exceptions_whose_names_were_not_looked_at_are_unchecked() {
+        let mut rules: Vec<Rule> = (0..20).map(|i| rule(&format!("||a{i}*.example.com^"))).collect();
+        rules.push(rule("||own.lan^|"));
+        rules.extend((0..10).map(|i| rule(&format!("@@||a{i}x.example.com^"))));
+        rules.push(rule("@@||a.own.lan^"));
+        let feeds = vec!["f"; rules.len()];
+        let own = |own_names| {
+            let limits = ScanLimits {
+                work: 0,
+                own_names,
+                ..ScanLimits::default()
+            };
+            let report = scan(true, &rules, &feeds, limits);
+            assert!(report.capped, "the warning on an incomplete scan is raised");
+            assert_eq!(report.cancellers.len(), 11, "each exception is listed");
+            assert!(report.cancellers.iter().all(|c| c.proven == c.own_name));
+            let own = report.cancellers.iter().filter(|c| c.own_name).count();
+            (own, report.own_names_cut.is_some())
+        };
+        assert_eq!(own(10_000), (11, false));
+        assert_eq!(own(0), (1, true));
     }
 
     #[test]

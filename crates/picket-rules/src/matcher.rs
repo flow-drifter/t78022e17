@@ -696,6 +696,15 @@ impl RegexCache {
     }
 }
 
+/// The regexes of a [`BundleMatcher`]: how many it built, how many were too large to, and the bytes of
+/// those it keeps.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Built {
+    pub regexes: usize,
+    pub too_large: usize,
+    pub bytes: usize,
+}
+
 /// The reference matcher over one bundle's rules.
 pub struct BundleMatcher {
     purpose: BundlePurpose,
@@ -1293,6 +1302,50 @@ impl BundleMatcher {
         }
     }
 
+    /// The patterns that may match `text`, by what the index tells of its `url`: the start of their
+    /// shortcuts, for those that have one.
+    fn indexed_patterns(&self, url: &str) -> Vec<usize> {
+        let mut todo: HashSet<usize> = self.unshortcut.iter().copied().collect();
+        if let Some(ac) = &self.ac {
+            // One can occur many times, and have many patterns.
+            let found: HashSet<usize> = ac
+                .find_overlapping_iter(url)
+                .map(|m| m.pattern().as_usize())
+                .collect();
+            let targets = found.into_iter().filter_map(|m| self.ac_targets.get(m));
+            todo.extend(targets.flatten());
+        }
+        let mut todo: Vec<usize> = todo.into_iter().collect();
+        todo.sort_unstable();
+        todo
+    }
+
+    /// The rules whose patterns a match of the name or address `text` looks at.
+    pub(crate) fn looked_at(&self, text: &str) -> impl Iterator<Item = usize> + '_ {
+        let patterns = self.indexed_patterns(&format!("{URL_PREFIX}{text}"));
+        patterns
+            .into_iter()
+            .filter_map(|pi| self.patterns.get(pi).map(|p| p.rule))
+    }
+
+    /// What its regexes took to build.
+    pub(crate) fn built(&self) -> Built {
+        let Ok(mut c) = self.regexes.lock() else {
+            return Built::default();
+        };
+        c.admit(&self.patterns);
+        let bytes = c.entries.values().map(|e| e.heap.saturating_add(e.fresh));
+        let is_regex = |pi: &&usize| {
+            let form = self.patterns.get(**pi).map(|p| &p.spec.form);
+            matches!(form, Some(PatternForm::Regex(_)))
+        };
+        Built {
+            regexes: usize::try_from(c.builds).unwrap_or(usize::MAX),
+            too_large: c.failed.iter().filter(|pi| is_regex(pi)).count(),
+            bytes: bytes.fold(0, usize::saturating_add),
+        }
+    }
+
     fn pattern_cands(&self, text: &str, out: &mut Vec<Cand>) {
         if self.patterns.is_empty() {
             return;
@@ -1300,17 +1353,7 @@ impl BundleMatcher {
         let mut url = String::with_capacity(URL_PREFIX.len().saturating_add(text.len()));
         url.push_str(URL_PREFIX);
         url.push_str(text);
-        let mut todo: HashSet<usize> = self.unshortcut.iter().copied().collect();
-        if let Some(ac) = &self.ac {
-            for m in ac.find_overlapping_iter(url.as_str()) {
-                if let Some(t) = self.ac_targets.get(m.pattern().as_usize()) {
-                    todo.extend(t.iter().copied());
-                }
-            }
-        }
-        let mut todo: Vec<usize> = todo.into_iter().collect();
-        todo.sort_unstable();
-        for pi in todo {
+        for pi in self.indexed_patterns(&url) {
             let Some(p) = self.patterns.get(pi) else { continue };
             if !shortcut_present(p.spec.shortcut.as_deref(), text) || self.left_out.contains(&p.rule) {
                 continue;
