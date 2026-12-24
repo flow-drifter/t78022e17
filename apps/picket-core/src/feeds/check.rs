@@ -1362,15 +1362,15 @@ async fn finish_feeds(
                 if provider_down {
                     alerts.refresh_open_in(tx, &spec, &mut ch)?;
                 }
-                if selection_ok && !whole_failed {
+                if selection_ok {
                     let spec = files_failing_spec(tx, &pdef2, module2.as_deref(), files_delay)?;
                     let key = format!("feed_files_failing:{p}");
                     match spec {
                         Some(spec) if crate::alerts::Alerts::is_open_in(tx, &key)? => {
                             alerts.refresh_open_in(tx, &spec, &mut ch)?;
                         }
-                        // The provider's own alert covers a new failure.
-                        Some(_) if provider_down => {}
+                        // The provider's own alert covers this.
+                        Some(_) if provider_down || whole_failed => {}
                         Some(spec) => {
                             alerts.raise_in(tx, &spec, &mut ch)?;
                         }
@@ -2164,9 +2164,11 @@ async fn classify_probed_file(
 ) -> Result<(FileFormatProbe, bool)> {
     match outcome {
         Some(Ok(outcome)) => Ok((classify_outcome(pdef, file, &outcome, module, now).await?, true)),
-        Some(Err(CheckError::RouteUnavailable(why))) => {
-            Ok((FileFormatProbe::failed(file, redact_text(&why), false), false))
-        }
+        // Neither says anything of the file, which may not even have been asked for.
+        Some(Err(e @ (CheckError::RouteUnavailable(_) | CheckError::RateLimited { .. }))) => Ok((
+            FileFormatProbe::failed(file, redact_text(&e.to_string()), false),
+            false,
+        )),
         Some(Err(e)) => {
             let over_limit = matches!(e, CheckError::OverDownloadLimit(_));
             let probe = FileFormatProbe::failed(file, redact_text(&e.to_string()), over_limit);
