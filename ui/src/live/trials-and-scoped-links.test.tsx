@@ -520,11 +520,11 @@ describe("trial match links and matched trial rules (#1247)", () => {
     // Both retained matches show resolved feed names, lines, roles, by, stages, rule types, defanged values, and raw rules.
     expect(within(trialSection).getByText("Matched trial rules (2)")).toBeInTheDocument();
     expect(
-      within(trialSection).getByText(/Social Media List · line 42 · would_block · cname · dns · track\[\.\]evil\[\.\]example/),
+      within(trialSection).getByText(/Social Media List · line 42 · Would have blocked · cname · dns · track\[\.\]evil\[\.\]example/),
     ).toBeInTheDocument();
     expect(within(trialSection).getByText("||evil.example^")).toBeInTheDocument();
     expect(
-      within(trialSection).getByText(/Social Exceptions · line 9 · overridden \(by exception\) · query · dns · ok\[\.\]evil\[\.\]example/),
+      within(trialSection).getByText(/Social Exceptions · line 9 · Overridden by an exception · query · dns · ok\[\.\]evil\[\.\]example/),
     ).toBeInTheDocument();
     expect(within(trialSection).getByText("@@||ok.evil.example^")).toBeInTheDocument();
 
@@ -547,7 +547,7 @@ describe("trial match links and matched trial rules (#1247)", () => {
     ).closest("section")!;
     expect(within(restrictedSection).getByText("stopped-trial")).toBeInTheDocument();
     expect(restrictedSection.querySelector('a[href="/bundles/stopped-trial"]')).toBeNull();
-    expect(within(restrictedSection).getByText(/raw-feed-id · would_block · query · dns · tracker\.example/)).toBeInTheDocument();
+    expect(within(restrictedSection).getByText(/raw-feed-id · Would have blocked · query · dns · tracker\.example/)).toBeInTheDocument();
     expect(within(restrictedSection).getByText("0.0.0.0 tracker.example")).toBeInTheDocument();
     restrictedView.unmount();
   });

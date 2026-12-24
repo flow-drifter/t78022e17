@@ -96,6 +96,8 @@ describe("wording rules", () => {
   it("says what a matching rule did, and what overrode it", () => {
     expect(T.matchRoleLabel("decisive")).toBe("Decided");
     expect(T.matchRoleLabel({ overridden: "badfilter" })).toBe("Overridden by a $badfilter rule");
+    expect(T.matchRoleLabel("overridden", "exception")).toBe("Overridden by an exception");
+    expect(T.matchRoleLabel("would_block", null)).toBe("Would have blocked");
   });
 
   it("says whether a lookup can change the reply", () => {
