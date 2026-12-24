@@ -77,7 +77,7 @@ use serde_json::{Value, json};
 
 use super::BuildCx;
 use super::build::Ctx;
-use super::keyset::BuildKeys;
+use super::keyset::{BuildKeys, ChangedPage};
 use super::source::{KeyCursor, LocalByFeed, OrderKey, Row, View, badfilter_effects, domain_key};
 use super::spec::{Member, Runs, Spec, isolates_feeds};
 use crate::alerts::{Changes, RaiseSpec, Severity};
@@ -1912,7 +1912,7 @@ fn sweep_step(
     let mut bad = 0u64;
     let (blocks, next, fetched): (Vec<Row>, Option<SweepAt>, usize) = match &sweep.at {
         SweepAt::Changed(after) => {
-            let keys = build.changed_after(after, sweep.page)?;
+            let ChangedPage { keys, next } = build.changed_after(after, sweep.page)?;
             let mut blocks = Vec::new();
             if !keys.is_empty() {
                 let ord = match ordered {
@@ -1927,10 +1927,7 @@ fn sweep_step(
                     );
                 }
             }
-            let next = (keys.len() >= sweep.page)
-                .then(|| keys.last().cloned().map(SweepAt::Changed))
-                .flatten();
-            (blocks, next, keys.len())
+            (blocks, next.map(SweepAt::Changed), keys.len())
         }
         SweepAt::All {
             feed,

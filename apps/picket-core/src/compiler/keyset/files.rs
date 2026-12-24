@@ -21,7 +21,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::work::BuildWork;
 use super::{
-    Assembled, BuildKeys, CommitPlan, KeySet, KeyState, Keys, Op, Prepared, Scanned, Seed, ShardOps,
+    Assembled, BuildKeys, ChangedPage, CommitPlan, KeySet, KeyState, Keys, Op, Prepared, Scanned, Seed,
+    ShardOps,
 };
 use crate::store::StoreError;
 use crate::store::control::{self, Placed, Temp};
@@ -35,7 +36,7 @@ use crate::store::sort::temp_name;
 /// Deltas after a base before a commit merges them into one (decision 0003).
 pub const MAX_DELTAS: usize = 8;
 /// The auto tier's name.
-const IT: &str = "auto";
+pub(super) const IT: &str = "auto";
 /// Keys a seed adds to the work file at a time.
 const SEED_BATCH: usize = 10_000;
 /// A store error of a read of `view`: damage marks the bundle (its next build is a full one)
@@ -286,26 +287,6 @@ impl<'c> KvBuild<'c> {
     fn work(&self) -> Arc<BuildWork> {
         self.keys.scratch.work_of(self.bundle)
     }
-
-    /// Adds the keys of the head that `keep` takes to the changed keys, in one pass.
-    fn seed_where(&self, keep: impl Fn(&KeyRec) -> bool) -> Result<usize> {
-        let mut n = 0usize;
-        let mut batch = Vec::with_capacity(SEED_BATCH);
-        let mut w = self.r(self.view.walk(""))?;
-        while let Some((k, rec)) = self.r(w.pull())? {
-            if keep(&rec) {
-                batch.push(k);
-            }
-            if batch.len() >= SEED_BATCH {
-                n += self.add_changed(&batch)?;
-                batch.clear();
-            }
-        }
-        if !batch.is_empty() {
-            n += self.add_changed(&batch)?;
-        }
-        Ok(n)
-    }
 }
 
 impl BuildKeys for KvBuild<'_> {
@@ -313,33 +294,27 @@ impl BuildKeys for KvBuild<'_> {
         self.work().add_changed(keys)
     }
 
-    fn seed(&self, what: Seed) -> Result<usize> {
+    fn seed(&self, what: Seed) -> Result<()> {
         match what {
-            Seed::All => {
-                self.work().add_changed_head(self.view.clone());
-                let c = &self.view.counts;
-                Ok(usize::try_from(c.hot + c.cold).unwrap_or(usize::MAX))
-            }
-            Seed::Auto => self.seed_where(|r| r.tier.as_deref() == Some(IT)),
+            Seed::All => self.work().add_changed_head(self.view.clone(), false),
+            Seed::Auto => self.work().add_changed_head(self.view.clone(), true),
             Seed::ColdHitAfter(since) => {
-                let (mut n, mut batch) = (0usize, Vec::with_capacity(SEED_BATCH));
+                let mut batch = Vec::with_capacity(SEED_BATCH);
                 self.head().cold_hits(since, &mut |k| {
                     batch.push(k.to_string());
                     if batch.len() >= SEED_BATCH {
-                        n += self.add_changed(&batch)?;
+                        self.add_changed(&batch)?;
                         batch.clear();
                     }
                     Ok(true)
                 })?;
-                if !batch.is_empty() {
-                    n += self.add_changed(&batch)?;
-                }
-                Ok(n)
+                self.add_changed(&batch)?;
             }
         }
+        Ok(())
     }
 
-    fn changed_after(&self, after: &str, limit: usize) -> Result<Vec<String>> {
+    fn changed_after(&self, after: &str, limit: usize) -> Result<ChangedPage> {
         self.work()
             .changed_after(after, limit, &|e| store_err(&self.keys.reg, &self.view, e))
     }

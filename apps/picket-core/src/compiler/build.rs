@@ -1475,9 +1475,13 @@ impl BuildJob {
             let added = self
                 .cx
                 .db
-                .read(move |c| keyset.build(c, &bundle, false).seed(Seed::All))
+                .read(move |c| {
+                    keyset.build(c, &bundle, false).seed(Seed::All)?;
+                    let counts = &keyset.registry().view(&bundle).counts;
+                    Ok::<_, anyhow::Error>(counts.hot + counts.cold)
+                })
                 .await?;
-            self.ctx()?.stats.changed_keys += added as u64;
+            self.ctx()?.stats.changed_keys += added;
         }
         if self.ctx()?.above.names.is_empty() {
             return Ok(Phase::Expand(ExpandAt::default()));
@@ -1677,29 +1681,6 @@ fn ancestor_covered(
     Ok(false)
 }
 
-fn refill_expand_batch(
-    cursor: &str,
-    roots_left: usize,
-    build: &impl BuildKeys,
-    batch: &mut VecDeque<String>,
-    changed_cache: &mut HashMap<String, bool>,
-    exhausted: &mut bool,
-) -> Result<()> {
-    if !batch.is_empty() || *exhausted {
-        return Ok(());
-    }
-    let take = roots_left.min(EXPAND_BATCH);
-    let fetched = build.changed_after(cursor, take)?;
-    if fetched.len() < take {
-        *exhausted = true;
-    }
-    for k in &fetched {
-        changed_cache.insert(k.clone(), true);
-    }
-    batch.extend(fetched);
-    Ok(())
-}
-
 /// One expand step: returns where to go on (`None`: done) and the descendants found.
 fn expand_step(
     src: &mut OrderedEntries,
@@ -1711,7 +1692,8 @@ fn expand_step(
     let mut found: BTreeSet<String> = BTreeSet::new();
     let mut changed_cache: HashMap<String, bool> = HashMap::new();
     let mut batch: VecDeque<String> = VecDeque::new();
-    let mut exhausted = false;
+    let mut next_page = Some(at.cursor.clone());
+    let mut cut_short = false;
     let mut rows_left = DESCENDANT_ROWS_PER_STEP;
     let mut roots_left = DESCENDANTS_PER_STEP;
     while rows_left > 0 {
@@ -1721,17 +1703,23 @@ fn expand_step(
                 if roots_left == 0 {
                     break;
                 }
-                refill_expand_batch(
-                    &at.cursor,
-                    roots_left,
-                    build,
-                    &mut batch,
-                    &mut changed_cache,
-                    &mut exhausted,
-                )?;
-                let Some(k) = batch.pop_front() else {
-                    return Ok((None, found.into_iter().collect()));
-                };
+                if batch.is_empty() {
+                    let Some(from) = next_page.take() else {
+                        return Ok((None, found.into_iter().collect()));
+                    };
+                    at.cursor = from;
+                    // A page that ended early walked far in the head: that is enough for a step.
+                    if cut_short {
+                        break;
+                    }
+                    let take = roots_left.min(EXPAND_BATCH);
+                    let page = build.changed_after(&at.cursor, take)?;
+                    cut_short = page.keys.len() < take;
+                    next_page = page.next;
+                    changed_cache.extend(page.keys.iter().map(|k| (k.clone(), true)));
+                    batch.extend(page.keys);
+                }
+                let Some(k) = batch.pop_front() else { continue };
                 at.cursor = k.clone();
                 roots_left -= 1;
                 // Below a changed key (or a descendant just added): covered by that key's scan.
@@ -2093,7 +2081,7 @@ struct KeyPass {
 #[derive(Default)]
 struct KeyPassOut {
     ops: Vec<Op>,
-    /// The last key of the chunk (`None`: the pass is done).
+    /// The key the next chunk starts after (`None`: the pass is done).
     last: Option<String>,
     /// Kept `(part, flags)` computed for this chunk's keys: their descendants later in the chunk
     /// read them here. Merged into `Ctx::ancestor_cache` only after `build.write(&ops)` succeeds.
@@ -2116,15 +2104,11 @@ fn key_pass(
 ) -> Result<KeyPassOut> {
     let build = p.keyset.build(c, &p.bundle, p.mode == Mode::Fresh);
     let head = p.keyset.head(c, &p.bundle);
-    let keys = build.changed_after(cursor, KEYS_PER_STEP)?;
+    let page = build.changed_after(cursor, KEYS_PER_STEP)?;
     let placer = Placer::new(c, p, &build);
     let mut out = KeyPassOut {
         ops: Vec::new(),
-        last: if keys.len() >= KEYS_PER_STEP {
-            keys.last().cloned()
-        } else {
-            None
-        },
+        last: page.next,
         local: HashMap::new(),
         counts: CompileCounts {
             suppressors: p.suppressors,
@@ -2133,7 +2117,7 @@ fn key_pass(
         bad: 0,
         pruned: 0,
     };
-    for key in keys {
+    for key in page.keys {
         if !picket_bundle::delta::valid_key(key.as_bytes()) {
             out.bad += 1;
             continue;

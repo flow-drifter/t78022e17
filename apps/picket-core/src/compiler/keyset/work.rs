@@ -31,8 +31,9 @@ use picket_bundle::writer::KeyChange;
 use picket_rules::compile::Part;
 
 use super::super::build::PROVISIONAL;
+use super::files::IT;
 use super::scratch::WorkDb;
-use super::{Op, ShardOps, TouchedKeys};
+use super::{ChangedPage, Op, ShardOps, TouchedKeys};
 use crate::store::codec::{Reader, put_bytes, put_var, unzigzag, zigzag};
 use crate::store::control::Temp;
 use crate::store::fs::FsRef;
@@ -68,6 +69,8 @@ impl Default for SpillLimits {
         }
     }
 }
+/// Keys of the head a page of changed keys passes over at most before it ends.
+pub(super) const HEAD_SKIP_MAX: usize = 50_000;
 /// Minimum equal-tier tail length before contiguous size-tiered compaction merges runs.
 const TIER_MERGE_MIN: usize = 4;
 /// Hard ceiling on unmerged runs; irregular sizes above this merge their smallest adjacent pair.
@@ -314,29 +317,47 @@ struct ChangedScan {
     head: Option<HeadScan>,
 }
 
-/// A walk over the head's keys and the next key it gives.
+/// The head's keys that are changed keys: they are read from it, not copied.
+struct HeadSeed {
+    view: Arc<KeySetView>,
+    /// Only its auto keys.
+    auto_only: bool,
+}
+
+impl HeadSeed {
+    fn takes(&self, rec: &KeyRec) -> bool {
+        !self.auto_only || rec.tier.as_deref() == Some(IT)
+    }
+}
+
+/// A walk over the head's keys, and the next one with whether it is a changed key.
 struct HeadScan {
     walk: KeyWalk,
-    next: Option<String>,
+    next: Option<(String, bool)>,
 }
 
 impl HeadScan {
-    /// The keys of `view` after `after`.
-    fn after(view: &KeySetView, after: &str) -> crate::store::Result<HeadScan> {
+    /// The keys of `seed`'s head after `after`.
+    fn after(seed: &HeadSeed, after: &str) -> crate::store::Result<HeadScan> {
         let mut scan = HeadScan {
-            walk: view.walk(after)?,
+            walk: seed.view.walk(after)?,
             next: None,
         };
-        scan.advance()?;
-        if scan.next.as_deref() == Some(after) {
-            scan.advance()?;
+        scan.advance(seed)?;
+        if scan.key() == Some(after) {
+            scan.advance(seed)?;
         }
         Ok(scan)
     }
 
-    fn advance(&mut self) -> crate::store::Result<()> {
-        self.next = self.walk.pull()?.map(|(k, _)| k);
-        Ok(())
+    fn key(&self) -> Option<&str> {
+        self.next.as_ref().map(|(k, _)| k.as_str())
+    }
+
+    /// Goes past the next key; returns whether it was a changed one.
+    fn advance(&mut self, seed: &HeadSeed) -> crate::store::Result<bool> {
+        let next = self.walk.pull()?.map(|(k, rec)| (k, seed.takes(&rec)));
+        Ok(std::mem::replace(&mut self.next, next).is_some_and(|(_, changed)| changed))
     }
 }
 
@@ -347,8 +368,7 @@ type HeadErr<'a> = &'a dyn Fn(StoreError) -> anyhow::Error;
 /// (zero disk for routine builds) and spills sorted runs to compressed `KvFile`s for large builds.
 /// A key can be in several runs, and in memory again: merges and ordered reads give it once.
 struct ChangedKeys {
-    /// The head, when all its keys are changed keys: they are read from it, not copied.
-    head: Option<Arc<KeySetView>>,
+    head: Option<HeadSeed>,
     mem: BTreeSet<String>,
     mem_bytes: usize,
     mem_limit: usize,
@@ -374,10 +394,12 @@ impl ChangedKeys {
         }
     }
 
-    /// Makes every key of `head` a changed key.
-    fn add_head(&mut self, head: Arc<KeySetView>) {
+    /// Makes every key of `view` a changed key, or (`auto_only`) every auto key.
+    fn add_head(&mut self, view: Arc<KeySetView>, auto_only: bool) {
         self.scan_cache = None;
-        self.head = Some(head);
+        // A re-rank can come to compare every key: that takes in the auto ones.
+        let auto_only = auto_only && self.head.as_ref().is_none_or(|h| h.auto_only);
+        self.head = Some(HeadSeed { view, auto_only });
     }
 
     fn in_runs(&self, key: &str) -> Result<bool> {
@@ -488,7 +510,11 @@ impl ChangedKeys {
             return Ok(true);
         }
         match &self.head {
-            Some(head) => Ok(head.get(key).map_err(head_err)?.is_some()),
+            Some(head) => Ok(head
+                .view
+                .get(key)
+                .map_err(head_err)?
+                .is_some_and(|rec| head.takes(&rec))),
             None => Ok(false),
         }
     }
@@ -509,22 +535,21 @@ impl ChangedKeys {
         Ok(cursors)
     }
 
-    fn changed_after(&mut self, after: &str, limit: usize, head_err: HeadErr<'_>) -> Result<Vec<String>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
+    fn changed_after(&mut self, after: &str, limit: usize, head_err: HeadErr<'_>) -> Result<ChangedPage> {
         if self.runs.is_empty() && self.head.is_none() {
-            return Ok(self
+            let keys: Vec<String> = self
                 .mem
                 .range::<str, _>((Bound::Excluded(after), Bound::Unbounded))
                 .take(limit)
                 .cloned()
-                .collect());
+                .collect();
+            let next = keys.last().filter(|_| keys.len() == limit).cloned();
+            return Ok(ChangedPage { keys, next });
         }
         let (mut cursors, mut head) = match self.scan_cache.take() {
             Some(sc) if sc.last_after == after => (sc.cursors, sc.head),
             _ => {
-                let head = self.head.as_ref().map(|view| HeadScan::after(view, after));
+                let head = self.head.as_ref().map(|seed| HeadScan::after(seed, after));
                 (
                     self.open_cursors_after(after)?,
                     head.transpose().map_err(head_err)?,
@@ -535,30 +560,40 @@ impl ChangedKeys {
             .mem
             .range::<str, _>((Bound::Excluded(after), Bound::Unbounded))
             .peekable();
-        let mut out = Vec::with_capacity(limit.min(4096));
-        while out.len() < limit {
+        let mut keys = Vec::with_capacity(limit.min(4096));
+        let mut skipped = 0usize;
+        let next = loop {
             let disk_k = min_cursor(&cursors).and_then(|i| cursors[i].key());
             let mem_k = mem_it.peek().map(|k| k.as_bytes());
-            let head_k = head.as_ref().and_then(|h| h.next.as_deref()).map(str::as_bytes);
+            let head_k = head.as_ref().and_then(HeadScan::key).map(str::as_bytes);
             let Some(min) = [disk_k, mem_k, head_k].into_iter().flatten().min() else {
-                break;
+                break None;
             };
             let key = utf8_key(min)?;
-            advance_matching(&mut cursors, key.as_bytes())?;
-            mem_it.next_if(|k| **k == key);
-            if let Some(h) = head.as_mut().filter(|h| h.next.as_ref() == Some(&key)) {
-                h.advance().map_err(head_err)?;
+            let mut changed = advance_matching(&mut cursors, key.as_bytes())?;
+            changed |= mem_it.next_if(|k| **k == key).is_some();
+            if let (Some(h), Some(seed)) = (&mut head, &self.head)
+                && h.key() == Some(&key)
+            {
+                changed |= h.advance(seed).map_err(head_err)?;
             }
-            out.push(key);
-        }
-        if let Some(last) = out.last() {
+            if changed {
+                keys.push(key.clone());
+            } else {
+                skipped += 1;
+            }
+            if keys.len() >= limit || skipped >= HEAD_SKIP_MAX {
+                break Some(key);
+            }
+        };
+        if let Some(next) = &next {
             self.scan_cache = Some(ChangedScan {
-                last_after: last.clone(),
+                last_after: next.clone(),
                 cursors,
                 head,
             });
         }
-        Ok(out)
+        Ok(ChangedPage { keys, next })
     }
 
     fn release(&mut self) {
@@ -570,16 +605,20 @@ impl ChangedKeys {
     }
 }
 
-fn advance_matching(cursors: &mut Vec<KvCursor>, key: &[u8]) -> Result<()> {
-    let mut i = 0;
+/// Advances the cursors at `key`; returns whether there was one.
+fn advance_matching(cursors: &mut Vec<KvCursor>, key: &[u8]) -> Result<bool> {
+    let (mut i, mut any) = (0, false);
     while i < cursors.len() {
-        if cursors[i].key() == Some(key) && !cursors[i].advance()? {
-            cursors.swap_remove(i);
-            continue;
+        if cursors[i].key() == Some(key) {
+            any = true;
+            if !cursors[i].advance()? {
+                cursors.swap_remove(i);
+                continue;
+            }
         }
         i += 1;
     }
-    Ok(())
+    Ok(any)
 }
 
 fn min_cursor(cursors: &[KvCursor]) -> Option<usize> {
@@ -2705,9 +2744,9 @@ impl BuildWork {
         lock(&self.inner).changed.add(&self.fs, &self.staging, keys)
     }
 
-    /// Makes every key of `head` a changed key.
-    pub(crate) fn add_changed_head(&self, head: Arc<KeySetView>) {
-        lock(&self.inner).changed.add_head(head);
+    /// Makes every key of `head` a changed key, or (`auto_only`) every auto key.
+    pub(crate) fn add_changed_head(&self, head: Arc<KeySetView>, auto_only: bool) {
+        lock(&self.inner).changed.add_head(head, auto_only);
     }
 
     pub(crate) fn changed_after(
@@ -2715,7 +2754,7 @@ impl BuildWork {
         after: &str,
         limit: usize,
         head_err: HeadErr<'_>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<ChangedPage> {
         lock(&self.inner).changed.changed_after(after, limit, head_err)
     }
 
@@ -2922,11 +2961,15 @@ impl BuildWork {
     pub(crate) fn table_rows(&self, bundle: &str, table: &str) -> Result<i64> {
         let mut g = lock(&self.inner);
         match table {
-            "bundle_build_keys" => Ok(crate::util::sat_i64(
-                g.changed
-                    .changed_after("", usize::MAX, &anyhow::Error::new)?
-                    .len(),
-            )),
+            "bundle_build_keys" => {
+                let (mut n, mut at) = (0, Some(String::new()));
+                while let Some(after) = at {
+                    let page = g.changed.changed_after(&after, usize::MAX, &anyhow::Error::new)?;
+                    n += page.keys.len();
+                    at = page.next;
+                }
+                Ok(crate::util::sat_i64(n))
+            }
             "bundle_build_fresh" => Ok(crate::util::sat_i64(
                 usize::try_from(g.fresh.total_rows).unwrap_or(usize::MAX),
             )),

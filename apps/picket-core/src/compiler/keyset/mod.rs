@@ -113,6 +113,16 @@ pub enum Seed {
     ColdHitAfter(u64),
 }
 
+/// A page of a build's changed keys ([`BuildKeys::changed_after`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangedPage {
+    /// The changed keys, in key order.
+    pub keys: Vec<String>,
+    /// The key to ask for the next page after, which need not be a changed one; `None` when no
+    /// changed key is left.
+    pub next: Option<String>,
+}
+
 /// One op of a build: a key whose compiled (part, shard, value), tier or rank changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Op {
@@ -154,11 +164,12 @@ pub trait BuildKeys {
     /// it had already been spilled to disk.
     fn add_changed(&self, keys: &[String]) -> Result<usize>;
 
-    /// Adds keys of the head to the changed keys; returns as [`BuildKeys::add_changed`].
-    fn seed(&self, what: Seed) -> Result<usize>;
+    /// Adds keys of the head to the changed keys.
+    fn seed(&self, what: Seed) -> Result<()>;
 
-    /// Up to `limit` changed keys after `after`, in key order.
-    fn changed_after(&self, after: &str, limit: usize) -> Result<Vec<String>>;
+    /// Up to `limit` changed keys after `after`. A page can hold fewer, or none, before the last
+    /// one: it ends early in a long stretch of the head's keys that are no changed keys.
+    fn changed_after(&self, after: &str, limit: usize) -> Result<ChangedPage>;
 
     /// True when `key` is a changed key.
     fn is_changed(&self, key: &str) -> Result<bool>;
