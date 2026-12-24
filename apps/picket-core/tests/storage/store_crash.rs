@@ -832,7 +832,7 @@ async fn a_spilled_build_keeps_old_readers_and_cleans_up_on_quota_exhaustion() {
     //    specifically on spilled build scratch writes.
     let used_now = s.mem.used_bytes();
     let qf_before = s.mem.quota_failures().len();
-    s.mem.set_quota(Some(used_now + 256));
+    s.mem.set_quota(Some(used_now + 64));
     assert!(
         !perform_build(&s, Build::Routine, false).await,
         "build under tight quota must fail"
