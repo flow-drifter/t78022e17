@@ -308,6 +308,31 @@ fn files_are_bound_to_their_name_and_release_and_checked_through_eof() {
 }
 
 #[test]
+fn a_file_whose_digest_matches_but_not_its_signed_size_is_rejected() {
+    let keys = keypair();
+    let trusted = [keys.pk.to_base64()];
+    let [edge, guard] = kinds();
+    let one_longer = |kind: &Kind| {
+        let mut doc: Value = serde_json::from_slice(&kind.doc).unwrap();
+        for (entry, _) in kind.files {
+            let size = &mut doc.pointer_mut(entry).unwrap()["size"];
+            *size = json!(size.as_u64().unwrap() + 1);
+        }
+        let doc = serde_json::to_vec(&doc).unwrap();
+        let sig = sign(&keys, &doc, kind.comment);
+        (doc, sig)
+    };
+    let (doc, sig) = one_longer(&edge);
+    let manifest = Manifest::verify(&doc[..], sig.as_bytes(), &trusted, VERSION, ARCH).unwrap();
+    for name in BINARIES {
+        assert!(!manifest.matches(name, payload(name).unwrap()).unwrap());
+    }
+    let (doc, sig) = one_longer(&guard);
+    let manifest = GuardManifest::verify(&doc[..], sig.as_bytes(), &trusted, VERSION, ARCH).unwrap();
+    assert!(!manifest.matches(payload(GUARD_BINARY).unwrap()).unwrap());
+}
+
+#[test]
 fn metadata_reads_stop_at_the_limit_and_packaging_refuses_invalid_inputs() {
     for limit in [MAX_SIGNATURE, MAX_MANIFEST] {
         let mut input = io::repeat(1).take(limit * 2);
