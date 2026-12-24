@@ -136,6 +136,8 @@ picket-bundle = { workspace = true, features = ["testkit"] }
 # Compile the publication observer for integration tests.
 picket-edge = { path = ".", features = ["testkit"] }
 tempfile.workspace = true
+# the paused clock (`start_paused`)
+tokio = { workspace = true, features = ["test-util"] }
 # scripted lookup modules and mock clients for the pipeline tests
 picket-lookup = { workspace = true, features = ["testkit"] }
 # hot-path allocation checks (build-and-test.md §4): a counting global allocator
