@@ -280,3 +280,168 @@ async fn mixed_rewrites_are_ordered_as_the_bundle_does() {
         check(&c, "mb", &head, &values, true).await;
     }
 }
+
+/// Saves `text` as the file of a manual feed, or serves it as a downloaded one's.
+async fn give(c: &Core, lists: &Lists, feed: &str, text: &str) {
+    match feed {
+        "manual" => save(c, feed, text).await,
+        _ => lists.set(c, feed, text).await,
+    }
+}
+
+/// The first matching rewrite of a list answers wherever its line was before: in the next build, a
+/// fresh one, Explain and replay. An earlier version keeps its own order.
+async fn follows_the_lines_of_its_file(feed: &'static str) {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let refused = "||home.example^$dnsrewrite=REFUSED;;\n";
+    let nxdomain = "||home.example^$dnsrewrite=NXDOMAIN;;\n";
+    let servfail = "||home.ex*^$dnsrewrite=SERVFAIL;;\n";
+    let blocks = "||one.example^\n||two.example^\n";
+    match feed {
+        "manual" => manual_feed(&c, feed, json!({})).await,
+        _ => lists.set(&c, feed, blocks).await,
+    }
+    put_entity(
+        &c,
+        "bundles",
+        feed,
+        json!({"id": feed, "name": feed, "feeds": [{"feed": feed}]}),
+    )
+    .await;
+    let mut old: Option<String> = None;
+    for (n, (text, code)) in [
+        (format!("{refused}{nxdomain}{blocks}"), 5),
+        // Swapped.
+        (format!("{nxdomain}{refused}{blocks}"), 3),
+        // Inserted above.
+        (
+            format!("||home.example^$dnsrewrite=SERVFAIL;;\n{nxdomain}{refused}{blocks}"),
+            2,
+        ),
+        // Moved to the top, over other lines.
+        (format!("{refused}{blocks}{nxdomain}{servfail}"), 5),
+        // A pattern among them.
+        (format!("{blocks}{servfail}{nxdomain}{refused}"), 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        give(&c, &lists, feed, &text).await;
+        let head = build(&c, feed).await.unwrap();
+        let values = ["home.example", "www.home.example"];
+        assert_eq!(
+            edge(&c, &head, &values),
+            [format!("rewrite rcode {code}"), format!("rewrite rcode {code}")],
+            "{feed} {n}"
+        );
+        check(&c, feed, &head, &values, true).await;
+        let reference = reference(&c, feed).await;
+        assert_eq!(
+            decide_ref(&reference, &Q::name("home.example")),
+            format!("rewrite rcode {code}")
+        );
+        if let Some(old) = old.replace(head) {
+            check(&c, feed, &old, &values, false).await;
+        }
+        // A fresh build, of this feed and of a new one with the same file.
+        let copy = format!("{feed}{n}");
+        manual_feed(&c, &copy, json!({})).await;
+        save(&c, &copy, &text).await;
+        for from in [feed, &copy] {
+            let id = format!("b-{from}-{n}");
+            put_entity(
+                &c,
+                "bundles",
+                &id,
+                json!({"id": id, "name": id, "feeds": [{"feed": from}]}),
+            )
+            .await;
+            let fresh = build(&c, &id).await.unwrap();
+            assert_eq!(
+                edge(&c, &fresh, &values),
+                edge(&c, old.as_ref().unwrap(), &values),
+                "{id}"
+            );
+        }
+    }
+
+    // An import of the feed's export has its order, not that of the first lines.
+    for (kind, media) in [("", "application/json"), ("?as=file", "text/plain")] {
+        let r = ui(&c, reqwest::Method::GET, &format!("/feeds/{feed}/export{kind}"));
+        let export = r.send().await.unwrap().bytes().await.unwrap();
+        let id = format!("{feed}-{}", media.replace('/', "-"));
+        let r = ui(&c, reqwest::Method::POST, &format!("/feeds/import?id={id}"))
+            .header("content-type", media)
+            .body(export);
+        assert_eq!(r.send().await.unwrap().status(), 201);
+        wait("the import's run", || async {
+            runs(&c, &id).await > 0 && !c.state.feeds.is_busy(&id)
+        })
+        .await;
+        put_entity(
+            &c,
+            "bundles",
+            &id,
+            json!({"id": id, "name": id, "feeds": [{"feed": id}]}),
+        )
+        .await;
+        let head = build(&c, &id).await.unwrap();
+        assert_eq!(edge(&c, &head, &["home.example"]), ["rewrite rcode 2"], "{id}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_manual_feeds_rewrites_follow_its_lines() {
+    follows_the_lines_of_its_file("manual").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_downloaded_lists_rewrites_follow_its_lines() {
+    follows_the_lines_of_its_file("downloaded").await;
+}
+
+/// Lines that change places without a rewrite passing another write no entry and build nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn other_lines_that_move_change_nothing() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    manual_feed(&c, "manual", json!({})).await;
+    lists.set(&c, "downloaded", "||first.example^\n").await;
+    for feed in ["manual", "downloaded"] {
+        give(
+            &c,
+            &lists,
+            feed,
+            &format!("||one.example^\n{PAIR}||two.example^\n@@||three.example^\n"),
+        )
+        .await;
+        put_entity(
+            &c,
+            "bundles",
+            feed,
+            json!({"id": feed, "name": feed, "feeds": [{"feed": feed}]}),
+        )
+        .await;
+        let head = settle(&c, feed).await;
+        let stored = || {
+            let rows = crate::common::feeds::stored(&c, feed);
+            rows.into_iter()
+                .map(|r| (r.id, r.removed_run))
+                .collect::<Vec<_>>()
+        };
+        let entries = stored();
+        let before = runs(&c, feed).await;
+        give(
+            &c,
+            &lists,
+            feed,
+            &format!("@@||three.example^\n||two.example^\n{PAIR}||one.example^\n"),
+        )
+        .await;
+        assert!(runs(&c, feed).await > before);
+        assert_eq!(stored(), entries);
+        assert!(!c.state.feeds.dirty().pending().contains_key(feed));
+        assert_eq!(settle(&c, feed).await, head);
+    }
+}

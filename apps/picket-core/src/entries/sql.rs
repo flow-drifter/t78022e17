@@ -30,6 +30,7 @@ CREATE TABLE feed_entries (
     value_json TEXT NOT NULL DEFAULT '',
     raw TEXT NOT NULL,
     line_no INTEGER,
+    place INTEGER NOT NULL DEFAULT 0,
     first_run INTEGER NOT NULL,
     last_seen_run INTEGER NOT NULL,
     removed_run INTEGER,
@@ -59,7 +60,7 @@ CREATE INDEX feed_entries_allow ON feed_entries(feed_id) WHERE (flags & 204) <> 
 
 /// Columns every entry statement selects, in this order (`raw` follows when asked for).
 const COLS: &str = "id, feed_id, rule_type, kind, key, flags, value_json, line_no, first_seen_at, first_run, \
-                    removed_run, ip_first, ip_last";
+                    removed_run, ip_first, ip_last, place";
 /// The replay predicate for one feed (`?2` its run).
 const LIVE: &str = "first_run <= ?2 AND (removed_run IS NULL OR removed_run > ?2)";
 /// The stored kinds an address rule (or a `$badfilter` targeting one) has.
@@ -116,11 +117,12 @@ fn entry(r: &rusqlite::Row<'_>, with_raw: bool) -> rusqlite::Result<Option<Entry
         flags,
         value_json: r.get(6)?,
         line_no: r.get(7)?,
+        place: r.get(13)?,
         first_seen_at: r.get(8)?,
         first_run: r.get(9)?,
         removed_run: r.get(10)?,
         ip: first.zip(last),
-        raw: if with_raw { Some(r.get(13)?) } else { None },
+        raw: if with_raw { Some(r.get(14)?) } else { None },
     }))
 }
 
@@ -415,11 +417,11 @@ impl EntrySource for SqlEntries<'_> {
     ) -> Result<Page<OrderCursor>> {
         let mut st = self.c.prepare_cached(&format!(
             "SELECT {COLS} FROM feed_entries WHERE feed_id = ?1 AND {LIVE}
-               AND (coalesce(line_no, 0), rule_type, kind, key, flags, value_json, id) > (?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ORDER BY coalesce(line_no, 0), rule_type, kind, key, flags, value_json, id LIMIT ?10"
+               AND (place, rule_type, kind, key, flags, value_json, id) > (?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ORDER BY place, rule_type, kind, key, flags, value_json, id LIMIT ?10"
         ))?;
         let mut at = cursor.cloned().unwrap_or(OrderCursor {
-            line_no: i64::MIN,
+            place: i64::MIN,
             rule_type: String::new(),
             kind: String::new(),
             key: String::new(),
@@ -433,7 +435,7 @@ impl EntrySource for SqlEntries<'_> {
             let mut rows = st.query(params![
                 feed,
                 run,
-                at.line_no,
+                at.place,
                 at.rule_type,
                 at.kind,
                 at.key,
@@ -446,7 +448,7 @@ impl EntrySource for SqlEntries<'_> {
             while let Some(r) = rows.next()? {
                 read += 1;
                 at = OrderCursor {
-                    line_no: r.get::<_, Option<i64>>(7)?.unwrap_or(0),
+                    place: r.get(13)?,
                     rule_type: r.get(2)?,
                     kind: r.get(3)?,
                     key: r.get(4)?,
@@ -499,7 +501,7 @@ impl EntrySource for SqlEntries<'_> {
             let mut read = 0usize;
             while let Some(r) = rows.next()? {
                 read += 1;
-                at = (r.get(13)?, r.get(0)?);
+                at = (r.get(14)?, r.get(0)?);
                 if let Some(e) = entry(r, false)? {
                     entries.push(e);
                 }

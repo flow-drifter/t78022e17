@@ -163,6 +163,7 @@ fn records(data: &[u8]) -> Option<Vec<Rec>> {
             raw,
             key,
             line_no: (b(5) & 0x20 != 0).then_some(u64::from(b(2))),
+            place: (b(5) & 0x40 != 0).then_some(i64::from(b(2)) - 128),
             first_run: run(b(0) >> 2),
             first_seen: (b(5) & 0x40 != 0).then_some(i64::from(b(1)) * 86_400_000_000),
             removed: (b(5) & 0x80 != 0).then(|| run((b(0) >> 2).wrapping_add(1))),

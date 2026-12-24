@@ -21,7 +21,7 @@ use rusqlite::Connection;
 use crate::entries::seg::{Pos, resume};
 use crate::store::codec::{Reader, put_bytes};
 use crate::store::feed::{FeedView, Registry};
-use crate::store::record::{Rec, Sect, kind_code, kind_of, type_code, type_of};
+use crate::store::record::{Rec, Sect, has_dnsrewrite, kind_code, kind_of, type_code, type_of};
 use crate::store::sort::{Sorter, Spool, SpoolReader, SpoolWriter, temp_name};
 use crate::store::view::{self, Merge};
 use crate::store::{self, StoreError};
@@ -233,8 +233,22 @@ fn bytes_cmp(a: &[u8], b: &[u8]) -> Ordering {
     a.cmp(b)
 }
 
+/// The order of [`crate::entries::EntrySource::order_page`], as bytes.
+fn place_key(r: &Rec) -> Vec<u8> {
+    let mut out = (r.place() ^ i64::MIN).to_be_bytes().to_vec();
+    for text in [r.rule_type.as_str(), r.kind.as_str(), &r.key] {
+        out.extend_from_slice(text.as_bytes());
+        out.push(0);
+    }
+    out.extend_from_slice(&r.flags.to_be_bytes());
+    out.extend_from_slice(r.value_json.as_bytes());
+    out.push(0);
+    out
+}
+
 /// The accepted entries of a view in the order an export lists them: first seen, then line,
-/// then id. The sorted lines are kept in a spool under `staging/`, so an export that writes
+/// then id. The `$dnsrewrite` rules among them stand in the feed's order, as that decides which
+/// answers. The sorted lines are kept in a spool under `staging/`, so an export that writes
 /// them twice (a MISP list and its dates) reads them twice; the spool goes with this value.
 pub struct Exported {
     spool: Spool,
@@ -251,6 +265,7 @@ impl Exported {
     ) -> store::Result<Exported> {
         let (fs, staging) = (reg.fs(), reg.staging());
         let mut sorter = Sorter::new(fs, &staging, "export", EXPORT_SORT_BYTES, bytes_cmp);
+        let mut rewrites = Sorter::new(fs, &staging, "exprw", EXPORT_SORT_BYTES, bytes_cmp);
         let mut buf = Vec::new();
         let mut left_out = 0u64;
         for sect in Sect::ALL {
@@ -273,16 +288,23 @@ impl Exported {
                 buf.push(kind_code(r.kind));
                 buf.extend_from_slice(&v.last_seen(&r).at.to_le_bytes());
                 put_bytes(&mut buf, r.raw.as_bytes());
-                sorter.push(&buf)?;
+                let rewrite = r.rule_type != RuleType::Browser && has_dnsrewrite(&r.value_json);
+                buf.push(u8::from(rewrite));
+                sorter.push(&buf).map_err(StoreError::scratch)?;
+                if rewrite {
+                    let mut placed = place_key(&r);
+                    let key =
+                        u32::try_from(placed.len()).or_else(|_| store::misuse("export key too large"))?;
+                    placed.extend_from_slice(&buf);
+                    placed.extend_from_slice(&key.to_le_bytes());
+                    rewrites.push(&placed).map_err(StoreError::scratch)?;
+                }
             }
         }
-        let mut sorted = sorter.finish()?;
-        let mut out = SpoolWriter::create(fs, staging.join(temp_name("exported")), true)?;
-        while let Some(rec) = sorted.pull()? {
-            out.push(rec)?;
-        }
+        let out = SpoolWriter::create(fs, staging.join(temp_name("exported")), true);
+        let spool = out.and_then(|out| in_feed_order(sorter, rewrites, out));
         Ok(Exported {
-            spool: out.finish()?,
+            spool: spool.map_err(StoreError::scratch)?,
             left_out,
         })
     }
@@ -293,6 +315,26 @@ impl Exported {
             rd: self.spool.reader()?,
         })
     }
+}
+
+/// Writes the sorted lines to `out`, each position of a rewrite taken by the next one of `rewrites`.
+fn in_feed_order(lines: Sorter, rewrites: Sorter, mut out: SpoolWriter) -> store::Result<Spool> {
+    let (mut lines, mut rewrites) = (lines.finish()?, rewrites.finish()?);
+    while let Some(line) = lines.pull()? {
+        if line.last() != Some(&1) {
+            out.push(line)?;
+            continue;
+        }
+        let rewrite = rewrites.pull()?.and_then(|r| {
+            let (r, key) = r.split_last_chunk::<4>()?;
+            r.get(usize::try_from(u32::from_le_bytes(*key)).ok()?..)
+        });
+        match rewrite {
+            Some(rewrite) => out.push(rewrite)?,
+            None => return store::corrupt("an export lost a rewrite"),
+        }
+    }
+    out.finish()
 }
 
 /// One pass over an export's lines.

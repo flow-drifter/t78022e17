@@ -1043,7 +1043,7 @@ The compiler's readers of `feed_entries` (`compiler/source.rs`) map onto the fil
 | patterns, rewrites, entity rules, exceptions and `$badfilter` (`patterns`, `rewrites`, `entity_rules`, `cancellers`) | the partial indexes `feed_entries_special`, `_rewrite`, `_entity`, `_allow` | one pass over the member's other-DNS section, filtered on kind, flags and value; held in memory up to today's caps |
 | address rules (`ip_rules`, `ip_page`) | `feed_entries_special` | the member's address section, already in address order |
 | entries added or closed by a range of runs (`changed_page`) | `feed_entries_first_run`, `feed_entries_removed` | the segments whose footer names runs after the one the previous version read |
-| a feed's rules in line order (`order_page`, `for_each_in_order`) | none: SQLite sorts the feed | one pass, sorted externally by line |
+| a feed's rules in line order (`order_page`) | none: SQLite sorts the feed | one pass, sorted externally by line |
 | raw text and line of an entry (`raw_of`) | primary key | they come with the entry (Addressing) |
 
 ### Merging, folding, retention

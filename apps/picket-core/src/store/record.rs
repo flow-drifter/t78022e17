@@ -212,6 +212,8 @@ pub struct Rec {
     /// The line as written.
     pub raw: String,
     pub line_no: Option<u64>,
+    /// Its place among the feed's rules when that isn't its line's ([`super::place`]).
+    pub place: Option<i64>,
     pub first_run: RunRef,
     /// The first-seen time when it is not the adding run's (a feed that dates its entries).
     pub first_seen: Option<i64>,
@@ -223,7 +225,22 @@ pub struct Rec {
     pub addr: Option<Addr>,
 }
 
+/// The place of line `line_no`. Places between two lines are for entries moved there.
+pub const fn line_place(line_no: Option<u64>) -> i64 {
+    const LAST: u64 = 1 << 30;
+    match line_no {
+        Some(n) if n < LAST => n.cast_signed() << 32,
+        Some(_) => LAST.cast_signed() << 32,
+        None => 0,
+    }
+}
+
 impl Rec {
+    /// Where it stands among the feed's rules.
+    pub fn place(&self) -> i64 {
+        self.place.unwrap_or_else(|| line_place(self.line_no))
+    }
+
     pub fn sect(&self) -> Sect {
         Sect::of(
             self.rule_type,
@@ -478,7 +495,8 @@ const M_FIRST_SEEN: u8 = 0x02;
 const M_DROPPED: u8 = 0x04;
 const M_SEEN_SHIFT: u8 = 3;
 const M_SEEN_MASK: u8 = 0x18;
-const M_KNOWN: u8 = M_REMOVED | M_FIRST_SEEN | M_DROPPED | M_SEEN_MASK;
+const M_PLACE: u8 = 0x40;
+const M_KNOWN: u8 = M_REMOVED | M_FIRST_SEEN | M_DROPPED | M_SEEN_MASK | M_PLACE;
 /// In the spool encoding only: the record has an address range.
 const M_ADDR: u8 = 0x20;
 
@@ -570,6 +588,9 @@ pub fn encode(rec: &Rec, sect: Sect, prev: &mut Prev, runs: &mut RunTable, out: 
     if rec.dropped.is_some() {
         mask |= M_DROPPED;
     }
+    if rec.place.is_some() {
+        mask |= M_PLACE;
+    }
     out.push(mask);
     if let Some(r) = rec.removed {
         put_var(out, runs.index(r));
@@ -582,6 +603,9 @@ pub fn encode(rec: &Rec, sect: Sect, prev: &mut Prev, runs: &mut RunTable, out: 
     }
     if let Seen::Run(r) = rec.seen {
         put_var(out, runs.index(r));
+    }
+    if let Some(p) = rec.place {
+        put_var(out, zigzag(p));
     }
 
     let raw_t = raw_template(rec.kind, &rec.key, &rec.raw);
@@ -605,6 +629,13 @@ fn run_at(runs: &[RunRef], r: &mut Reader<'_>) -> Result<RunRef> {
     runs.get(i)
         .copied()
         .map_or_else(|| corrupt("record names a run its file does not list"), Ok)
+}
+
+fn place_of(mask: u8, r: &mut Reader<'_>) -> Result<Option<i64>> {
+    Ok(match mask & M_PLACE {
+        0 => None,
+        _ => Some(unzigzag(r.var()?)),
+    })
 }
 
 /// Reads the next record of a block of section `sect`.
@@ -715,6 +746,7 @@ pub fn decode_if_ge(
         2 => Seen::Run(run_at(runs, r)?),
         _ => return corrupt("unknown last-seen mode"),
     };
+    let place = place_of(mask, r)?;
     let raw_t = r.u8()?;
     if !keep {
         skip_raw_and_value(r, raw_t)?;
@@ -738,6 +770,7 @@ pub fn decode_if_ge(
         value_json,
         raw,
         line_no,
+        place,
         first_run,
         first_seen,
         removed,
@@ -815,6 +848,9 @@ pub fn encode_plain(rec: &Rec, out: &mut Vec<u8>) {
     if rec.dropped.is_some() {
         mask |= M_DROPPED;
     }
+    if rec.place.is_some() {
+        mask |= M_PLACE;
+    }
     if rec.addr.is_some() {
         mask |= M_ADDR;
     }
@@ -830,6 +866,9 @@ pub fn encode_plain(rec: &Rec, out: &mut Vec<u8>) {
     }
     if let Seen::Run(r) = rec.seen {
         put_run(out, r);
+    }
+    if let Some(p) = rec.place {
+        put_var(out, zigzag(p));
     }
     if let Some((first, last)) = rec.addr {
         out.extend_from_slice(&first);
@@ -883,6 +922,7 @@ pub fn decode_plain(r: &mut Reader<'_>) -> Result<Rec> {
         2 => Seen::Run(get_run(r)?),
         _ => return corrupt("unknown last-seen mode"),
     };
+    let place = place_of(mask, r)?;
     let addr = if mask & M_ADDR != 0 {
         Some((r.array::<16>()?, r.array::<16>()?))
     } else {
@@ -897,6 +937,7 @@ pub fn decode_plain(r: &mut Reader<'_>) -> Result<Rec> {
         value_json,
         raw,
         line_no,
+        place,
         first_run,
         first_seen,
         removed,
@@ -929,6 +970,7 @@ pub(crate) mod tests {
             value_json: format!("{{\"pattern\":\"{raw}\"}}"),
             raw,
             line_no: Some(id),
+            place: None,
             first_run: run(first),
             first_seen: None,
             removed: None,
@@ -949,6 +991,7 @@ pub(crate) mod tests {
             value_json: "{}".to_string(),
             raw: text.to_string(),
             line_no: Some(id),
+            place: None,
             first_run: run(first),
             first_seen: None,
             removed: None,

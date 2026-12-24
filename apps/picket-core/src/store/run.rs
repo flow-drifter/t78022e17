@@ -16,6 +16,7 @@
 //! [`Diff`] counts what one staged set has that another lacks: the comparison with a held run.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,6 +25,7 @@ use picket_rules::{Kind, RuleType};
 use super::codec::{Reader, put_bytes, put_var};
 use super::feed::{FeedView, MatchKindCounts, PerType, type_index};
 use super::fs::FsRef;
+use super::place::{self, Key, Listed};
 use super::record::{self, Addr, Ident, Rec, RunRef, Sect, Seen, kind_code, kind_of, type_code, type_of};
 use super::segment::{SegMeta, SegWriter};
 use super::sort::{Sorted, Sorter, Spool, SpoolReader, SpoolWriter, temp_name};
@@ -317,6 +319,7 @@ pub struct Stage {
     dates: Option<Sorter>,
     buf: Vec<u8>,
     seq: u64,
+    rewrites: Listed,
 }
 
 impl Stage {
@@ -333,6 +336,7 @@ impl Stage {
             dates: None,
             buf: Vec::new(),
             seq: 0,
+            rewrites: Listed::default(),
         }
     }
 
@@ -350,6 +354,7 @@ impl Stage {
             seq.copy_from_slice(&self.seq.to_be_bytes());
         }
         self.seq += 1;
+        self.rewrites.note(s);
         self.rows.push(&self.buf)
     }
 
@@ -406,6 +411,7 @@ impl Stage {
             rows: 0,
             bad_dates: 0,
             outside: 0,
+            rewrites: Arc::new(self.rewrites),
             buf: Vec::new(),
         })
     }
@@ -462,6 +468,7 @@ pub struct Collapse {
     rows: u64,
     bad_dates: u64,
     outside: u64,
+    rewrites: Arc<Listed>,
     buf: Vec<u8>,
 }
 
@@ -546,6 +553,7 @@ impl Collapse {
                 head: None,
                 done: false,
                 by_type: [0; 3],
+                rewrites: self.rewrites,
             }),
             _ => Err(Box::new(self)),
         }
@@ -827,6 +835,7 @@ impl Collapse {
             by_type: self.by_type,
             bad_dates: self.bad_dates,
             outside: self.outside,
+            rewrites: self.rewrites.clone(),
         }
     }
 }
@@ -841,6 +850,8 @@ pub struct StagedSet {
     pub bad_dates: u64,
     /// Entries of a parser replay its file does not give ([`Observed::in_file`]).
     pub outside: u64,
+    /// Its `$dnsrewrite` rules, with their lines.
+    rewrites: Arc<Listed>,
 }
 
 impl StagedSet {
@@ -849,6 +860,7 @@ impl StagedSet {
             rd: self.spool.reader()?,
             head: None,
             primed: false,
+            rewrites: self.rewrites.clone(),
         })
     }
 }
@@ -858,6 +870,7 @@ pub struct StagedReader {
     rd: SpoolReader,
     head: Option<Staged>,
     primed: bool,
+    rewrites: Arc<Listed>,
 }
 
 impl StagedReader {
@@ -892,6 +905,7 @@ pub struct CollapseStream {
     head: Option<Staged>,
     done: bool,
     by_type: PerType<u64>,
+    rewrites: Arc<Listed>,
 }
 
 impl CollapseStream {
@@ -991,6 +1005,13 @@ impl StagedInput {
                 rd.head.take()
             }
             StagedInput::Stream(st) => st.pull_ready(),
+        }
+    }
+
+    fn rewrites(&self) -> &Listed {
+        match self {
+            StagedInput::Spool(set, _) => &set.rewrites,
+            StagedInput::Stream(st) => &st.rewrites,
         }
     }
 
@@ -1264,6 +1285,8 @@ pub struct Join {
     new: PerType<Bitmap>,
     /// New redirect rules by (rule type, arrival): the first few are the alert's samples.
     samples: Vec<(usize, u64, String)>,
+    /// Where the file has the rewrites whose places are wrong ([`place::moves`]).
+    moves: HashMap<Key, i64>,
 }
 
 impl Join {
@@ -1309,6 +1332,17 @@ impl Join {
         stage: Option<StagedInput>,
         plan: Plan,
     ) -> Result<Join> {
+        let moves = match (&stage, plan.listing) {
+            (
+                Some(st),
+                Listing::Full { .. }
+                | Listing::Replay(Replay {
+                    observed: Some(_), ..
+                }),
+            ) => place::moves(&view.segs, st.rewrites())?,
+            // An import's lines are those of another file.
+            _ => HashMap::new(),
+        };
         Ok(Join {
             stage,
             sect: 0,
@@ -1324,6 +1358,7 @@ impl Join {
             },
             new: Default::default(),
             samples: Vec::new(),
+            moves,
             plan,
             view,
         })
@@ -1524,7 +1559,7 @@ impl Join {
             }
         }
         let run = self.plan.run;
-        let rec = Rec {
+        let mut rec = Rec {
             id: 0,
             rule_type: s.rule_type,
             kind: s.kind,
@@ -1533,6 +1568,7 @@ impl Join {
             value_json: s.value_json,
             raw: s.raw,
             line_no: s.line_no,
+            place: None,
             first_run: run,
             first_seen: (s.first_seen != run.at).then_some(s.first_seen),
             removed: None,
@@ -1540,8 +1576,37 @@ impl Join {
             dropped: s.observed.and_then(|o| o.dropped),
             addr: s.addr,
         };
+        rec.place = self.moved_to(&rec);
         self.stays(&rec);
         self.write(&rec, Some(s.seq))
+    }
+
+    /// The place the file gives a rewrite, when it isn't the one it has.
+    fn moved_to(&self, rec: &Rec) -> Option<i64> {
+        if self.moves.is_empty() || !record::has_dnsrewrite(&rec.value_json) {
+            return None;
+        }
+        self.moves.get(&place::key_of(&rec.ident())).copied()
+    }
+
+    /// An open entry `rec` that goes to another place, and is otherwise `next` after the run. It is
+    /// closed and added again, so that this run changes the feed and earlier ones keep their order.
+    fn moved(&mut self, rec: Rec, mut next: Rec, place: i64, seq: u64) -> Result<()> {
+        let t = type_index(rec.rule_type);
+        let (run, first_seen) = (self.plan.run, next.first_seen_us());
+        // The entry was last seen when it was before it moved.
+        if next.seen == Seen::First {
+            next.seen = Seen::Run(rec.first_run);
+        }
+        next.id = 0;
+        next.place = Some(place);
+        next.first_run = run;
+        next.first_seen = (first_seen != run.at).then_some(first_seen);
+        self.close(rec)?;
+        self.ch.added[t] += 1;
+        self.new[t].set(seq);
+        self.stays(&next);
+        self.write(&next, Some(seq))
     }
 
     /// An open entry the stage holds too.
@@ -1609,6 +1674,9 @@ impl Join {
         // The earliest first-seen time wins, in every mode that takes the entry.
         if touches && s.first_seen < next.first_seen_us() {
             next.first_seen = (s.first_seen != next.first_run.at).then_some(s.first_seen);
+        }
+        if let Some(place) = self.moved_to(&next) {
+            return self.moved(rec, next, place, s.seq);
         }
         self.stays(&next);
         if next != rec {
@@ -2308,7 +2376,9 @@ mod tests {
         };
         // One rule has several spellings, and a file may give it a date of its own.
         s.raw = format!("{} #{}", s.key, rng.below(3));
-        s.line_no = (rng.below(8) != 0).then(|| rng.below(1000));
+        // The model has no order: `a_run_moves_the_rewrites_its_file_moved`.
+        let ordered = record::has_dnsrewrite(&s.value_json);
+        s.line_no = (!ordered && rng.below(8) != 0).then(|| rng.below(1000));
         if rng.below(4) == 0 {
             s.first_seen = now - DAY * i64::try_from(rng.below(30)).unwrap();
         }
@@ -2368,6 +2438,109 @@ mod tests {
             assert_eq!(got.vs_added, want.vs_added, "gate added, {note}");
             assert_eq!(got.vs_removed, want.vs_removed, "gate removed, {note}");
         }
+    }
+
+    /// Only rewrites whose order changed are written again, and an earlier run keeps its order.
+    #[test]
+    fn a_run_moves_the_rewrites_its_file_moved() {
+        let mut rng = Rng(11);
+        let mut store = Store::new();
+        let mut read = |n: u64, listing: Listing, lines: &[&str]| {
+            let run = at_run(n);
+            let lines = lines.iter().zip(1..).map(|(name, line)| {
+                let mut s = host(name, run.at);
+                if name.starts_with('r') {
+                    s.value_json = "{\"dnsrewrite\":\"192.0.2.1\"}".into();
+                    s.redirect = true;
+                }
+                s.line_no = Some(line);
+                s.observed = match listing {
+                    Listing::Replay(Replay {
+                        observed: Some(seen), ..
+                    }) => Some(Observed {
+                        seen,
+                        dropped: None,
+                        in_file: true,
+                    }),
+                    _ => None,
+                };
+                s
+            });
+            let input = Input {
+                lines: lines.collect(),
+                ..Input::default()
+            };
+            let set = staged_set(&store.fs, &input, &mut rng);
+            let spec = Spec {
+                run,
+                modes: [Mode::Aggregate; 3],
+                listing,
+                policy: 7,
+            };
+            let joined = store.join(Some(&set), &spec, &mut rng);
+            let ch = joined.changes.clone();
+            store.publish(joined, run, &mut rng);
+            let order = |at: u64| {
+                let records = store.records();
+                let mut live: Vec<(i64, String)> = records
+                    .iter()
+                    .filter(|r| r.live_at(at) && record::has_dnsrewrite(&r.value_json))
+                    .map(|r| (r.place(), reverse_dotted(&r.key)))
+                    .collect();
+                live.sort();
+                live.into_iter()
+                    .map(|(_, name)| name)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let counts = (ch.added[0], ch.removed[0], ch.records);
+            assert_eq!(
+                ch.vs_added[0],
+                ch.added[0] - ch.removed[0],
+                "the gates count no move"
+            );
+            assert!(
+                store
+                    .records()
+                    .iter()
+                    .all(|r| n > 9 || r.first_seen_us() == at_run(1).at)
+            );
+            (counts, order(n), order(1))
+        };
+        let full = Listing::Full { replace_all: false };
+        let first = "r1.example r2.example r3.example";
+        let start = ["r1.example", "r2.example", "r3.example", "a.example", "b.example"];
+        assert_eq!(read(1, full, &start), ((5, 0, 5), first.into(), first.into()));
+        let blocks = ["b.example", "r1.example", "a.example", "r2.example", "r3.example"];
+        assert_eq!(read(2, full, &blocks), ((0, 0, 0), first.into(), first.into()));
+        let moved = ["r3.example", "b.example", "r1.example", "r2.example", "a.example"];
+        let order = "r3.example r1.example r2.example";
+        assert_eq!(read(3, full, &moved), ((1, 1, 2), order.into(), first.into()));
+        assert_eq!(read(4, full, &moved), ((0, 0, 0), order.into(), first.into()));
+        // Another file's lines say nothing about this one's.
+        let import = ["r2.example", "r1.example"];
+        assert_eq!(read(5, Listing::Import, &import).1, order);
+        // An entry the file has no more keeps its place; a new one goes above all.
+        let above = ["r4.example", "r3.example", "r2.example", "a.example", "b.example"];
+        let order = "r4.example r3.example r1.example r2.example";
+        assert_eq!(read(10, full, &above).1, order);
+        // Another parser reads one more rewrite in that file.
+        let replay = Listing::Replay(Replay {
+            observed: Some(at_run(10)),
+            was_aggregate: [true; 3],
+            replace_all: false,
+        });
+        let more = [
+            "r4.example",
+            "r3.example",
+            "r5.example",
+            "r2.example",
+            "a.example",
+            "b.example",
+        ];
+        let order = "r4.example r3.example r1.example r5.example r2.example";
+        let (counts, now, _) = read(11, replay, &more);
+        assert_eq!((counts, now), ((1, 0, 1), order.into()));
     }
 
     #[test]

@@ -32,6 +32,7 @@ pub mod fs;
 pub mod keys;
 pub mod kv;
 pub mod maintain;
+mod place;
 pub mod publish;
 pub mod record;
 pub mod run;

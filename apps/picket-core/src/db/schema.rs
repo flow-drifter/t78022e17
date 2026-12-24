@@ -232,9 +232,10 @@ pub struct Schema {
 /// Version 90: a name with conditions is in a segment's section of other rules, not among the plain names.
 /// Version 91: `bundle_cancellers.unsupported` tells a block bundle's exceptions that no block can carry
 /// from its rules that cancel rules of other feeds.
+/// Version 92: a feed's segments store the place of a rewrite whose line moved.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 91,
+    version: 92,
     sql: CORE_SQL,
 };
 

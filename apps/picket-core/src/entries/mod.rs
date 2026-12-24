@@ -80,6 +80,8 @@ pub struct Entry {
     pub flags: u16,
     pub value_json: String,
     pub line_no: Option<i64>,
+    /// Where it stands among the feed's rules ([`crate::store::record::Rec::place`]).
+    pub place: i64,
     /// The storage form of the first-seen time ([`crate::util::ts`]).
     pub first_seen_at: String,
     pub first_run: i64,
@@ -133,7 +135,7 @@ pub struct KeyCursor {
 /// ([`EntrySource::order_page`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderCursor {
-    pub line_no: i64,
+    pub place: i64,
     pub rule_type: String,
     pub kind: String,
     pub key: String,
@@ -349,8 +351,8 @@ pub trait EntrySource {
     /// order.
     fn ip_scan(&self, feed: FeedRun<'_>, cursor: Option<&Cursor>, limit: usize) -> Result<Page<Cursor>>;
 
-    /// One page of a feed's entries of every rule type in line order: by (line number, an absent
-    /// one as 0; rule type and kind as their storage text; key; flags; value; id).
+    /// One page of a feed's entries of every rule type in the feed's order: by ([`Entry::place`];
+    /// rule type and kind as their storage text; key; flags; value; id).
     fn order_page(
         &self,
         feed: FeedRun<'_>,

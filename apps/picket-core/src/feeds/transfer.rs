@@ -3,7 +3,7 @@
 //! - **Export** (`GET feeds/{id}/export`): `<feed id>.json` with the feed's settings (for a
 //!   `misp-warninglist` feed, its list's `type` as `misp_type`), then each open entry as stored
 //!   (`raw`, rule type, match kind, `first_seen_at`, `last_seen_at`), `entries` last, in order of
-//!   `first_seen_at` and then `line_no`. **Export as file** (`?as=file`): the entries as a file
+//!   `first_seen_at` and then `line_no`, but the `$dnsrewrite` rules among them in the feed's order. **Export as file** (`?as=file`): the entries as a file
 //!   in the feed's format: a line format with comment lines naming the feed and its settings,
 //!   a `picket-first-seen` directive before each run of entries that share a date and
 //!   `picket-first-seen: none` at the end; a `misp-warninglist` feed as a MISP list with a

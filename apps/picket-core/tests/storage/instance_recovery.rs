@@ -1770,6 +1770,30 @@ async fn proxies_and_route_choices_survive_a_recovery() {
     assert_eq!(relay.auths().last(), Some(&basic("core", "pw-1")));
 }
 
+/// A feed whose rewrites changed places before the backup keeps their new order: a build after the
+/// recovery reads it from the recovered entries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recovered_feed_keeps_the_order_of_its_rewrites() {
+    use common::bundles::{Q, build, decide, load};
+    let srv = server().await;
+    let c = core_with(&srv).await;
+    let refused = "||home.example^$dnsrewrite=REFUSED;;\n";
+    let nxdomain = "||home.example^$dnsrewrite=NXDOMAIN;;\n";
+    manual_feed(&c, "order", json!({})).await;
+    save(&c, "order", &format!("{refused}{nxdomain}")).await;
+    save(&c, "order", &format!("{nxdomain}{refused}")).await;
+    let bytes = backup_bytes(&c).await;
+    let c = recover_and_restart(c, &bytes, &srv).await;
+    let def = json!({"id": "after", "name": "after", "feeds": [{"feed": "order"}]});
+    put_entity(&c, "bundles", "after", def).await;
+    let head = build(&c, "after").await.unwrap();
+    let (bundle, pages, _) = load(&c, &head);
+    assert_eq!(
+        decide(&bundle, &pages, &Q::name("home.example")),
+        "rewrite rcode 3"
+    );
+}
+
 /// Real backup and offline recovery preserve secret display names, alert `resolved_at`
 /// timestamps, shared short-term / long-term retention settings, and LAN CA identity.
 #[tokio::test(flavor = "multi_thread")]
