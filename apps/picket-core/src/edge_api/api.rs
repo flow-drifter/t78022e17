@@ -142,31 +142,33 @@ pub(crate) fn key_gone() -> Response {
     )
 }
 
+/// `503` with `Retry-After`: the edge tries again after `seconds`.
+pub(super) fn retry_later(seconds: u64, code: &str, message: impl Into<String>) -> Response {
+    let mut r = error(StatusCode::SERVICE_UNAVAILABLE, code, message);
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    r
+}
+
 /// `503`: the edge's registration isn't settled yet (the registry follows a commit a moment after
 /// it, or a refresh failed); the edge retries.
 fn unsettled() -> Response {
-    let mut r = error(
-        StatusCode::SERVICE_UNAVAILABLE,
+    retry_later(
+        1,
         "unavailable",
         "the edge's registration is being updated; retry later",
-    );
-    r.headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-    r
+    )
 }
 
 /// `503` with `Retry-After`: whether the edge's key is still registered can't be told now (the
 /// registry doesn't vouch for it and core.db can't be read, or not in time). Not a refusal: the
 /// edge retries.
 pub(super) fn registration_unknown() -> Response {
-    let mut r = error(
-        StatusCode::SERVICE_UNAVAILABLE,
+    retry_later(
+        5,
         "unavailable",
         "the edge's registration can't be checked now; retry later",
-    );
-    r.headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-    r
+    )
 }
 
 /// What the last check before release found ([`release_check`]).
@@ -295,10 +297,7 @@ fn registration_ended(state: &SharedState, peer: &EdgePeer, incarnation: u64) ->
 /// `503` with `Retry-After`: the edge retries the batch.
 fn unavailable(edge: &str, e: &IngestError) -> Response {
     tracing::warn!(edge = %edge, error = %e, "log batch not stored; the edge retries");
-    let mut r = error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string());
-    r.headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-    r
+    retry_later(5, "unavailable", e.to_string())
 }
 
 /// A body past the cap is still read (and dropped) up to this much, so the edge reads the `413`
@@ -343,14 +342,7 @@ pub(crate) async fn read_capped(mut body: Body, max: usize) -> Result<bytes::Byt
 /// `503` with `Retry-After`: core couldn't answer a CSR within the edge's wait for one (the
 /// database was too slow: [`CSR_RELEASE_WITHIN`]). Nothing was released; the edge retries.
 fn late_answer() -> Response {
-    let mut r = error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "unavailable",
-        "core couldn't answer in time; retry later",
-    );
-    r.headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-    r
+    retry_later(5, "unavailable", "core couldn't answer in time; retry later")
 }
 
 /// `503` while core's wall clock isn't synchronised: nothing is signed.
