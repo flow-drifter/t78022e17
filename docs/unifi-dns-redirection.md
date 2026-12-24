@@ -297,8 +297,10 @@ cleanup.
   listener answering. Once the new port answers over both UDP and TCP at each network's gateway
   address, the edge holds and persists the target before reporting it so a second port change
   before confirmation keeps every reported port available. The helper flushes port-53 UDP and TCP
-  conntrack entries once UniFi moves each DNAT rule, retrying unavailable subnets or flush errors
-  for up to 180 seconds while marking `conntrack_pending`. The edge releases the old port only
+  conntrack entries once UniFi moves each DNAT rule, and marks `conntrack_pending` until that has
+  worked. It retries a failing flush for as long as it fails, once a minute after the first 180
+  seconds, and then says so on the network's DNS status; only an interface that has held no
+  client subnet for 180 seconds is given up. The edge releases the old port only
   after a fresh interface read, listener probes and helper checks prove every redirected family on
   every network reaches the current port with no conntrack flush or rule cleanup pending. Held
   targets and retained listeners are saved in `state.json` so a restart mid-handover rebinds the
@@ -306,6 +308,13 @@ cleanup.
   ports are kept concurrently (confirmed redirect ports and active bind-failure fallbacks are never
   evicted); any long-lived TCP connection still pinned to a closed old port resets and reconnects
   to the new port.
+- **IPv6 link-local clients.** Their prefix is the same on every network, so the helper flushes
+  their entries by the gateway address that answers them, and only by addresses no other
+  interface holds. A redirected query is answered by the network's own gateway address, so those
+  are found. Two limits remain, each for as long as the client keeps the same socket busy: where
+  several networks share the gateway's link-local address, a client that queried UniFi's resolver
+  there before the redirect was added keeps using it; and one redirected to a gateway address the
+  network has since lost keeps being sent there.
 - **Outage.** Core keeps the last target of an edge that stops reporting, so the redirect stays
   and DNS on that network fails closed. A helper that is unavailable makes coverage
   `unavailable`, never a proof.

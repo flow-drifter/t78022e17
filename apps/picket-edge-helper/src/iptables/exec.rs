@@ -295,27 +295,36 @@ fn version_is_legacy(stdout: &[u8]) -> bool {
 
 const CONNTRACK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Every IPv6 client's link-local prefix, the same on each interface.
+const LINK_LOCAL: &str = "fe80::/64";
+
 /// Deletes UDP and TCP port-53 conntrack entries originating from `src_nets` in `family` so
 /// long-lived `[ASSURED]` client DNS sockets immediately pick up added, removed, or moved DNAT
-/// redirect rules.
-pub fn flush_dns_conntrack(family: Family, src_nets: &[IpNet]) -> Result<(), ExecError> {
-    if src_nets.is_empty() {
-        return Ok(());
-    }
+/// redirect rules. Link-local sources say nothing about the network: of theirs, only the entries
+/// answered by one of `answering` go (for a redirected flow, the address the redirect names).
+pub fn flush_dns_conntrack(
+    family: Family,
+    src_nets: &[IpNet],
+    answering: &[IpAddr],
+) -> Result<(), ExecError> {
     let fam = match family {
         Family::V4 => "ipv4",
         Family::V6 => "ipv6",
     };
+    let by_source = src_nets.iter().map(|n| vec!["-s".to_string(), n.to_string()]);
+    let link_local = answering
+        .iter()
+        .map(|a| vec!["-s".to_string(), LINK_LOCAL.into(), "-r".into(), a.to_string()]);
     let mut first_err: Option<ExecError> = None;
-    for net in src_nets {
-        let cidr = net.to_string();
+    for filter in by_source.chain(link_local) {
         for proto in ["udp", "tcp"] {
-            let args = ["-D", "-f", fam, "-p", proto, "--dport", "53", "-s", &cidr];
-            if let Err(e) = run("conntrack", &args, None, CONNTRACK_TIMEOUT, 0)
-                && !is_conntrack_empty(&e)
-                && first_err.is_none()
-            {
-                first_err = Some(e);
+            let mut args = vec!["-D", "-f", fam, "-p", proto, "--dport", "53"];
+            args.extend(filter.iter().map(String::as_str));
+            match run("conntrack", &args, None, CONNTRACK_TIMEOUT, 0) {
+                // It hangs: the rest would hold up the engine thread as long each.
+                Err(ExecError::Timeout) => return Err(ExecError::Timeout),
+                Err(e) if !is_conntrack_empty(&e) && first_err.is_none() => first_err = Some(e),
+                _ => {}
             }
         }
     }
