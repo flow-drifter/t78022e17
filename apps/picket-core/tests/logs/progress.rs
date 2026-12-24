@@ -744,3 +744,62 @@ async fn a_paused_analysis_loop_waits_with_work_ready() {
     // It observes the pause and must then wait.
     settles(&st.analysis, before).await;
 }
+
+/// Lets the analysis loop take `n` turns with the retro steps due, and parks it.
+async fn retro_turns(s: &Setup, time: &picket_core::clock::ManualTime, n: usize) {
+    let an = &s.c.state.analysis;
+    for _ in 0..n {
+        time.advance(std::time::Duration::from_secs(15));
+        an.set_paused(false);
+        // A turn counted from here on sees the time passed, and is over once the next is counted.
+        for _ in 0..2 {
+            let before = an.turns();
+            an.wake([]);
+            common::wait::poll("a turn of the analysis loop", || async { an.turns() > before }).await;
+        }
+        common::wait::park_analysis(&s.c).await;
+    }
+}
+
+/// Retro-match reaches the newest hour with more hourly files than one turn has steps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retro_match_reaches_the_newest_of_many_hours() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    // The feeds' runs come before the hours, so there is only their close to do.
+    analysis::drain_retro(&s.c.state).await.unwrap();
+    time.advance(std::time::Duration::from_secs(70 * 3600));
+    let newest = time.now() - jiff::SignedDuration::from_mins(150);
+    let recs = (0..66u32).map(|h| {
+        let at = newest - jiff::SignedDuration::from_hours(h.into());
+        s.q("b-h", u64::from(h) + 1, at, "later.example", "allow", Value::Null)
+    });
+    s.post(recs.collect()).await;
+    // An hour takes two steps: its close, and one that finds nothing more due.
+    retro_turns(&s, &time, 3).await;
+    let newest = hour_key(&newest);
+    let closed = format!("SELECT count(*) FROM retro_progress WHERE closed AND hour = '{newest}'");
+    assert_eq!(s.scalar_core::<i64>(&closed).await, 1);
+}
+
+/// An hour with more to do than a turn has steps takes turns with the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_hour_leaves_the_others_their_turn() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    // A record a step.
+    s.c.state.analysis.set_retro_steps(1, 1);
+    let newest = time.now() - jiff::SignedDuration::from_mins(150);
+    let oldest = newest - jiff::SignedDuration::from_hours(2);
+    let mut recs: Vec<Value> = (1..=400)
+        .map(|i| s.q("b-h", i, oldest, "busy.example", "allow", Value::Null))
+        .collect();
+    recs.push(s.q("b-h", 401, newest, "later.example", "allow", Value::Null));
+    s.post(recs).await;
+    s.drain().await;
+    retro_turns(&s, &time, 2).await;
+    let closed = s
+        .scalar_core::<String>("SELECT group_concat(hour) FROM retro_progress WHERE closed")
+        .await;
+    assert_eq!(closed, hour_key(&newest), "the busy hour isn't done");
+}
