@@ -22,6 +22,14 @@ use jiff::Timestamp;
 const HOST: &str = "lists.example";
 
 async fn core_with(srv: Option<&TestServer>, patch: Option<Value>) -> Core {
+    core_with_time(srv, patch, None).await
+}
+
+async fn core_with_time(
+    srv: Option<&TestServer>,
+    patch: Option<Value>,
+    time: Option<picket_core::clock::ManualTime>,
+) -> Core {
     let mut p = json!({"web": {"tls": "off"}});
     if let Some(extra) = patch
         && let (Some(a), Some(b)) = (p.as_object_mut(), extra.as_object())
@@ -34,6 +42,7 @@ async fn core_with(srv: Option<&TestServer>, patch: Option<Value>) -> Core {
         Some(p),
         picket_core::run::StartOptions {
             release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            time,
             feed_http: srv
                 .map(picket_download::testkit::http_options)
                 .unwrap_or_default(),
@@ -232,6 +241,17 @@ fn feed_def(id: &str, domains_as: &str) -> Value {
 async fn first_run(c: &Core, feed: &str) {
     wait_until("the first run", || async {
         runs(c, feed).await >= 1 && !c.state.feeds.is_busy(feed)
+    })
+    .await;
+}
+
+/// The feed can be idle between reading the applied file again and judging the held one.
+/// The latter updates its row in place, so the run count alone cannot show it finished.
+async fn wait_for_held_subdomains(c: &Core, feed: &str) {
+    let sql = "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND status = 'held'
+                 AND params_json ->> '$.domains_as' = 'subdomains'";
+    wait_until("the held download to be read with subdomains", || async {
+        q_i64(c, sql, feed).await == 1 && !c.state.feeds.is_busy(feed)
     })
     .await;
 }
