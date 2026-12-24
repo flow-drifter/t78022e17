@@ -440,5 +440,6 @@ mod holds;
 mod hostname_policy;
 mod rebuilds;
 mod replays;
+mod rereads;
 mod retention;
 mod unfinished_runs;

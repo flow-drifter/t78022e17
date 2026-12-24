@@ -185,6 +185,15 @@ async fn a_confirmation_judges_parse_errors_with_the_current_format() {
     check_now(&c, "ab").await;
     let held = newest_run(&c, "ab").await;
     assert_eq!(held["status"], "held");
+    // As if a run with the edit under way had left it held: no re-gate judges it first.
+    exec(
+        &c,
+        &format!(
+            "UPDATE feed_runs SET params_json = json_set(params_json, '$.format', 'plain') WHERE id = {}",
+            held["id"]
+        ),
+    )
+    .await;
     // The format becomes plain: `||…^` lines are parse errors there.
     update_feed(&c, "ab", def("plain")).await;
     wait_until("the re-ingest", || async {

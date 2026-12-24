@@ -3933,6 +3933,21 @@ async fn provider_files_probe_and_atomic_apply_and_format_mismatch() {
         "gate edit must not let a format_mismatch blob replace active data: {st}"
     );
 
+    // 7c. An edit of the format itself ends the mismatch: the file is judged as the new format.
+    let mut rules_def = get_json(&c, "/feeds/gh-lists-hosts").await;
+    rules_def["format"] = json!("suricata");
+    rules_def["format_options"] = json!({});
+    rules_def["update_gates"]["min_change_allowance"] = json!(1000);
+    rules_def["update_gates"]["reject_drop_ratio"] = Value::Null;
+    let (st, v) = put(&c, "/feeds/gh-lists-hosts", rules_def).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    wait_until("the file in its corrected format", || async {
+        let runs = get_json(&c, "/feeds/gh-lists-hosts/runs?limit=1").await;
+        let r = &runs["items"][0];
+        r["status"] == "accepted" && r["resolution"]["by"] == "settings_changed"
+    })
+    .await;
+
     // 8. A valid MISP warninglist larger than 256 KiB detects cleanly and downloads without
     //    false format_mismatch rejections.
     let mut big_misp = String::from("{\"description\":\"Large MISP\",\"list\":[");
@@ -4700,7 +4715,8 @@ async fn an_empty_first_file_leaves_the_choice_to_the_next() {
     let (st, v) = put(&c, "/feeds/ips", def).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     *body.lock().unwrap() = "192.0.2.1\n198.51.100.0/24\n";
-    check_provider(&c, "ips").await;
+    // The edit has the rejected file judged again first.
+    common::feeds::check_now(&c, "ips").await;
     wait_until("the list", || async {
         newest_run(&c, "ips").await["status"] == "accepted" && !c.state.feeds.is_busy("ips")
     })

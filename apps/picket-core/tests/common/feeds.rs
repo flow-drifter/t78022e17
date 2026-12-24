@@ -250,9 +250,13 @@ pub async fn check_now(c: &Core, feed: &str) {
         .def(feed)
         .and_then(|d| d.provider)
         .unwrap_or_else(|| feed.to_string());
-    // A check of the provider or a prior run/discard of the feed may still be finishing.
+    // A check of the provider or a prior run/discard of the feed may still be finishing, and an
+    // edit still to be acted on can queue one: a check that finds the feed busy leaves it out.
+    let edited = c.state.config.subscribe();
     wait_until("the provider and feed to be free", || async {
-        !c.state.feeds.is_checking(&provider) && !c.state.feeds.is_busy(feed)
+        c.state.feeds.config_seen().get() >= *edited.borrow()
+            && !c.state.feeds.is_checking(&provider)
+            && !c.state.feeds.is_busy(feed)
     })
     .await;
     let before = checks(c, feed).await;

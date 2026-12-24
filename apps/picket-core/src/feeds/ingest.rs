@@ -262,7 +262,8 @@ pub enum Work {
         at: Timestamp,
         source_gen: Option<i64>,
     },
-    /// The newest held or rejected run judged again after a `update_gates` edit.
+    /// The newest held or rejected run judged again after an edit of the feed's settings
+    /// ([`super::Feeds::maybe_regate`]).
     Regate { run_id: i64 },
     /// A held run an admin accepted (#126, `POST /feeds/{id}/runs/{run}/accept`): exactly the
     /// reviewed content (`blob`), applied without the change-ratio gate like a confirmation, and
@@ -289,6 +290,14 @@ impl Work {
         }
     }
 
+    /// The waiting run this judges again.
+    fn regates(&self) -> Option<i64> {
+        match self {
+            Self::Regate { run_id } => Some(*run_id),
+            _ => None,
+        }
+    }
+
     /// The source generation of the check this run carries the result of (a download, a
     /// confirmation); `None` for runs that read only stored data.
     fn source_gen(&self) -> Option<Option<i64>> {
@@ -303,6 +312,21 @@ impl Work {
             | Self::Import { .. } => None,
         }
     }
+}
+
+/// False when what a run was queued for has changed: a replay was looked up for other settings than
+/// `def`'s (what an admin approved is not this), or waiting run `regate` can't be judged now.
+fn still_wanted(
+    c: &rusqlite::Connection,
+    def: &FeedDef,
+    looked_up_for: Option<&IngestParams>,
+    regate: Option<i64>,
+) -> Result<bool> {
+    let want = IngestParams::of(def);
+    if looked_up_for.is_some_and(|p| *p != want) {
+        return Ok(false);
+    }
+    regate.map_or(Ok(true), |run| store::can_regate(c, &def.id, run, &want))
 }
 
 /// A download waiting for its run.
@@ -1182,13 +1206,6 @@ impl IngestJob {
             {
                 return Ok(false);
             }
-            Work::Regate { .. }
-                if existing
-                    .as_ref()
-                    .is_none_or(|r| !matches!(r.status, Some(RunStatus::Held | RunStatus::Rejected))) =>
-            {
-                return Ok(false);
-            }
             Work::Expire if !expiry_candidates(&self.state, &self.feed, &params, now).await => {
                 return Ok(false);
             }
@@ -1210,6 +1227,7 @@ impl IngestJob {
         // under settings it wasn't checked against (#136).
         let feed2 = feed.clone();
         let looked_up_for = due.is_some().then(|| params.clone());
+        let regate = self.work.regates();
         let check_gen = import_id
             .map(|(_, source_gen)| source_gen)
             .or_else(|| self.work.source_gen());
@@ -1238,8 +1256,7 @@ impl IngestJob {
                     }
                     return Ok::<_, anyhow::Error>(None);
                 };
-                // Edited since the replay was looked up: what an admin approved is not this.
-                if looked_up_for.is_some_and(|p| p != IngestParams::of(&def)) {
+                if !still_wanted(&tx, &def, looked_up_for.as_ref(), regate)? {
                     return Ok(None);
                 }
                 let (attempts, import) = match import_id {
@@ -1285,8 +1302,11 @@ impl IngestJob {
         let Some((run_id, attempts, dir, def, import, confirmed_fmt, source_gen)) = run_id else {
             tracing::info!(feed = %self.feed, kind = self.work.kind(),
                 "the feed was deleted or edited, or its source changed, since this run was queued; nothing to do");
-            if due.is_some() {
-                self.state.feeds.recheck_when_free(&self.feed);
+            let feeds = &self.state.feeds;
+            match (&due, regate) {
+                (Some(_), _) => feeds.recheck_when_free(&self.feed),
+                (None, Some(_)) => feeds.reingest_later(&self.state, &self.feed, super::REREAD_RETRY),
+                (None, None) => {}
             }
             return Ok(false);
         };
@@ -2287,7 +2307,7 @@ impl IngestJob {
         // How the waiting run ended, recorded on its row (#126).
         let judged_by = match self.work {
             Work::Confirm { .. } => Some("check"),
-            Work::Regate { .. } => Some("gates_changed"),
+            Work::Regate { .. } => Some("settings_changed"),
             Work::Accept { .. } => Some("admin"),
             _ => None,
         };
@@ -2765,7 +2785,7 @@ impl IngestJob {
                 Err(e) if e.downcast_ref::<StaleReplay>().is_some() => {
                     tracing::info!(feed = %self.feed, run = run.run_id,
                         "the feed changed while its file was read with a new parser; it is looked at again");
-                    match replaying {
+                    match replaying || matches!(self.work, Work::Regate { .. }) {
                         true => state.feeds.recheck_when_free(&self.feed),
                         // Its source is asked, or its saved file read, again.
                         false => state.feeds.ask_again(&self.feed),
@@ -3023,6 +3043,11 @@ impl IngestJob {
         let kind = match self.work {
             Work::Replay { .. } => RunKind::Replay,
             Work::Reingest => RunKind::Reingest,
+            Work::Regate { .. } if !self.state.scheduler.heavy.is_closed() => {
+                // Its row says what it waits for, as before.
+                self.state.feeds.reingest_failed(&self.state, &self.feed);
+                return;
+            }
             _ => return,
         };
         let state = &self.state;

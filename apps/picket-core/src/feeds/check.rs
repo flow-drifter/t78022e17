@@ -2503,6 +2503,9 @@ async fn on_unchanged(
             })
             .await?
     };
+    // The file served isn't the one last seen: an edit made in between did not judge it
+    // (`store::run_to_regate`).
+    let look_again = seen.blob.is_some() && seen.blob != before.st.seen_blake3;
     let held = before
         .newest_download
         .as_ref()
@@ -2636,6 +2639,9 @@ async fn on_unchanged(
         tracing::info!(feed = %feed, "the feed was deleted or its source changed during the check; nothing was stored");
         return Ok(false);
     };
+    if look_again {
+        state.feeds.recheck_when_free(&feed);
+    }
     state.alerts.announce(ch);
     state.feeds.set_ask(&feed, ask);
     if let Some(at) = full_at {

@@ -352,7 +352,7 @@ async fn run_inner(state: &SharedState, feed: &str) -> anyhow::Result<bool> {
         .read(move |c| {
             Ok::<_, anyhow::Error>((
                 super::store::manual_file(c, &f)?,
-                super::store::newest_with_blob(c, &f)?.and_then(|r| r.blob),
+                super::store::newest_download(c, &f)?.and_then(|r| r.blob),
                 super::store::source_gen(c, &f)?,
             ))
         })
@@ -361,7 +361,8 @@ async fn run_inner(state: &SharedState, feed: &str) -> anyhow::Result<bool> {
         return Ok(false);
     };
     if newest.as_deref() == Some(blob.as_str()) {
-        // The newest run already read this file (a save identical to it makes no run).
+        // The newest save's run already read this file (a save identical to it makes no run). A
+        // re-read of an older file since doesn't count: a file an admin discarded isn't new.
         return Ok(false);
     }
     state.feeds.submit(
