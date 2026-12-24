@@ -2639,14 +2639,12 @@ async fn full_fold_ip_runs(
         .read(move |db| {
             let snap = spec::snapshot(&entries, &spec);
             let view = View::new(&entries, &spec, &snap.runs);
-            let mut out = Vec::new();
-            let mut bad = 0u64;
-            view.for_each_in_order(db, &mut bad, |r| out.push((r.rule.clone(), r.feed.clone())))?;
-            Ok::<_, anyhow::Error>(out)
+            Ok::<_, anyhow::Error>(rows_in_order(&view, db)?)
         })
         .await
         .unwrap()
         .into_iter()
+        .map(|r| (r.rule, r.feed))
         .unzip();
     let feeds: Vec<&str> = feeds.iter().map(String::as_str).collect();
     let mut opts = CompileOptions::new(action, Some(picket_core::psl::rules_list()));

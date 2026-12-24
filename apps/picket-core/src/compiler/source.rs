@@ -84,7 +84,7 @@ pub struct View<'a> {
     pairs: Vec<FeedRun<'a>>,
 }
 
-/// Rows one page of [`View::for_each_in_order`] reads.
+/// Blocks one page of [`View::cut_below`] reads.
 const ORDER_PAGE: usize = 4096;
 
 /// Stored records [`View::keyed_blocks_page`] examines per row it may return.
@@ -908,9 +908,9 @@ impl<'a> View<'a> {
     /// One page of feed `feed`'s rules in bundle order (its line order, then identity, then entry
     /// id), after `cursor` (`None`: from the start): every entry read, whether the view takes it
     /// or not, moves the cursor, and only taken rows are returned. Returns the rows and the next
-    /// cursor (`None` at the feed's end). [`Self::for_each_in_order`] in bounded pages: each
-    /// page reads the feed's live entries again (nothing orders them by line), sorting only those
-    /// after the cursor (core.md §3: a heavy step is bounded).
+    /// cursor (`None` at the feed's end). Each page reads the feed's live entries again (nothing
+    /// orders them by line), sorting only those after the cursor. A build reads
+    /// [`Self::order_stream`] instead.
     pub fn order_page(
         &self,
         c: &Connection,
@@ -929,30 +929,6 @@ impl<'a> View<'a> {
             .filter_map(|e| self.row(e, bad))
             .collect();
         Ok((rows, page.next))
-    }
-
-    /// Calls `f` for every rule of the bundle in bundle order (every type the bundle takes,
-    /// browser rules included when the view takes them), a page of a feed at a time.
-    pub fn for_each_in_order(
-        &self,
-        c: &Connection,
-        bad: &mut u64,
-        mut f: impl FnMut(&Row),
-    ) -> entries::Result<()> {
-        for (feed, _) in self.feeds() {
-            let mut cursor: Option<OrderCursor> = None;
-            loop {
-                let (rows, next) = self.order_page(c, feed, cursor.as_ref(), ORDER_PAGE, bad)?;
-                for row in &rows {
-                    f(row);
-                }
-                match next {
-                    Some(n) => cursor = Some(n),
-                    None => break,
-                }
-            }
-        }
-        Ok(())
     }
 
     /// The line as written and the line number of `row`'s entry (alert details); `None` when the
