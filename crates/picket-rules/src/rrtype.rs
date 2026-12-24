@@ -145,6 +145,22 @@ const RCODES: &[(&str, u16)] = &[
     ("BADCOOKIE", 23),
 ];
 
+/// A set of query types as bits: one for each type a rule can name, and one for all others.
+pub(crate) type TypeSet = u128;
+
+const OTHER_TYPES: TypeSet = 1 << TYPES.len();
+/// Every type, for a rule that names none.
+pub(crate) const ALL_TYPES: TypeSet = OTHER_TYPES | (OTHER_TYPES - 1);
+
+/// The set of these types.
+pub(crate) fn type_set(types: &[u16]) -> TypeSet {
+    let bit = |t: &u16| match TYPES.iter().position(|(_, n)| n == t) {
+        Some(i) => 1 << i,
+        None => OTHER_TYPES,
+    };
+    types.iter().fold(0, |set, t| set | bit(t))
+}
+
 /// Common rcodes.
 pub mod rcodes {
     pub const NOERROR: u16 = 0;
