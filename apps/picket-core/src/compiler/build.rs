@@ -911,6 +911,7 @@ impl BuildJob {
         ctx.state.rich_cut = cut;
         ctx.order = wide.exact_orders.then(|| OrderPass {
             filer: picket_rules::order::OrderFiler::default(),
+            left: wanted.iter().cloned().collect(),
             wanted,
             orders: HashMap::new(),
             feed: 0,
@@ -1006,7 +1007,7 @@ impl BuildJob {
                 ctx.bad_rows += bad;
                 for row in &rows {
                     let o = pass.filer.push(&row.rule);
-                    if pass.wanted.contains(&row.order)
+                    if pass.left.remove(&row.order)
                         && let Some(o) = o
                     {
                         pass.orders.insert(row.order.clone(), o);
@@ -1758,7 +1759,8 @@ pub struct WidePass {
     past_rich: BTreeMap<String, u64>,
     exact: bool,
     orders: HashMap<source::OrderKey, picket_rules::order::MatchOrder>,
-    wanted: HashSet<source::OrderKey>,
+    /// The rewrites, in bundle order.
+    wanted: Vec<source::OrderKey>,
     /// The domain keys of the entity rules.
     keys: BTreeSet<String>,
     /// The keys they are stored under.
@@ -1780,7 +1782,7 @@ impl WidePass {
             past_rich: BTreeMap::new(),
             exact: false,
             orders: HashMap::new(),
-            wanted: HashSet::new(),
+            wanted: Vec::new(),
             keys: BTreeSet::new(),
             stored: BTreeSet::new(),
             candidates: Vec::new(),
@@ -1793,7 +1795,7 @@ impl WidePass {
         &mut self,
         cx: &BuildCx,
         ctx: &mut Ctx,
-    ) -> Result<Option<(BundleWide, HashSet<source::OrderKey>)>> {
+    ) -> Result<Option<(BundleWide, Vec<source::OrderKey>)>> {
         let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
         let entries = cx.entries.clone();
         match std::mem::replace(&mut self.at, WideAt::Done) {
@@ -1913,7 +1915,7 @@ impl WidePass {
     }
 
     /// The expansion of the candidates' entities within the cap, and the inputs.
-    fn finish(&mut self) -> (BundleWide, HashSet<source::OrderKey>) {
+    fn finish(&mut self) -> (BundleWide, Vec<source::OrderKey>) {
         let mut candidates = std::mem::take(&mut self.candidates);
         let (entities, refused) = compile::expand_entities(crate::psl::rules_list(), &mut candidates);
         (
@@ -1939,14 +1941,13 @@ impl WidePass {
 /// ([`picket_rules::order::ranked`], as picket-bundle's `compile_rules` does), so a block-only
 /// edit above a rewrite leaves its order, and the head's `answers_digest`, unchanged.
 fn ranked_orders(
-    wanted: HashSet<source::OrderKey>,
+    wanted: Vec<source::OrderKey>,
     filed: &HashMap<source::OrderKey, picket_rules::order::MatchOrder>,
 ) -> HashMap<source::OrderKey, picket_rules::order::MatchOrder> {
-    let mut keys: Vec<source::OrderKey> = wanted.into_iter().collect();
-    keys.sort();
     let orders: Vec<Option<picket_rules::order::MatchOrder>> =
-        keys.iter().map(|k| filed.get(k).copied()).collect();
-    keys.into_iter()
+        wanted.iter().map(|k| filed.get(k).copied()).collect();
+    wanted
+        .into_iter()
         .zip(picket_rules::order::ranked(&orders))
         .collect()
 }
@@ -1967,7 +1968,10 @@ fn wide_digest(w: &BundleWide) -> String {
 /// pass over the whole bundle.
 pub struct OrderPass {
     filer: picket_rules::order::OrderFiler,
-    wanted: HashSet<source::OrderKey>,
+    /// The rewrites, in bundle order.
+    wanted: Vec<source::OrderKey>,
+    /// Those not yet filed.
+    left: HashSet<source::OrderKey>,
     orders: HashMap<source::OrderKey, picket_rules::order::MatchOrder>,
     /// The member feed being read (index into the view's feeds) and its active stream.
     feed: usize,

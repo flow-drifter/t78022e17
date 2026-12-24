@@ -182,7 +182,13 @@ impl Review {
             let same_key = self.group.first().is_some_and(|(r, _)| {
                 (type_code(r.rule_type), r.kind, &r.key) == (type_code(rec.rule_type), rec.kind, &rec.key)
             });
-            if !same_key || self.group.len() >= GROUP {
+            // A rewrite that moved is closed and added again: the two count as no change.
+            let moved = added
+                && self
+                    .group
+                    .last()
+                    .is_some_and(|(r, a)| !a && r.ident() == rec.ident());
+            if !same_key || (self.group.len() >= GROUP && !moved) {
                 self.flush();
             }
             self.group.push((rec, added));

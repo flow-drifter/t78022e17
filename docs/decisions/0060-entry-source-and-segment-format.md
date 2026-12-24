@@ -43,7 +43,8 @@ contract, as reviewed:
   them in (first address, last address, key, id) order: a segment keeps address rules in address
   order, and both callers that scan `ip` entries (the guard sweep, the key pass of a full build)
   only enumerate. The cursor is the place of the last entry in full (address range, key, id), so
-  no source looks an entry up to resume. `order_page` is line order with a seven-column cursor;
+  no source looks an entry up to resume. `order_page` is line order, or a moved rewrite's place (§3),
+  with a seven-column cursor;
   over segments each page is one pass with a bounded heap, as SQLite sorts the feed per page
   today. `ip_scan` and `changed_page` are in the source's own order with an opaque cursor.
 - **Lookups by key yield `dns` and `ip` entries only.** No caller asks for browser rules by key,
@@ -162,7 +163,40 @@ golden bytes.
 **The order of a section** is (key, rule type, kind, flags, value, id), and the address section
 orders by first and last address before that. Rule type and kind compare by their store codes,
 not their storage text. `order_page` is the one read whose order uses the storage text, and it
-sorts on that text itself.
+sorts on that text itself, after the entry's place.
+
+**A rewrite's place.** An entry that stays in a feed keeps the line number of the run that added it.
+For `$dnsrewrite` rules that isn't enough: the first that matches in the file answers, so a swap of
+two lines has to change the answer (#2003). A record therefore has an optional *place*, the
+entry's order among the feed's rules where that isn't its line's (`store/place.rs`):
+
+- A run of the feed's file, or a parser replay of it, compares the order of the file's rewrites with
+  their stored places, and moves the fewest that put them right. Any two rewrites count, whether or
+  not they can match one name: patterns and parent names overlap in ways that are costly to tell.
+  Of a longer file, its first 100,000 rewrites are compared: no build reads more.
+- A moved entry is closed and added again under a new id, with its first-seen time. So the run
+  counts as a change and starts a build, and a reader of an earlier run, as Explain of an older
+  version is, still finds the earlier order. The gates and the alert for new redirects don't count it.
+- Places have room between two lines. Once a spot is full, after some thirty insertions there, every
+  rewrite takes its current line.
+- An entry the file doesn't list (an `aggregate` feed keeps it, or an import added it) keeps its place.
+- Only the order of rewrites uses the place: `order_page`, `order_stream` and the ranks in `rich.json`.
+  The line number stays as it was, so which patterns fit a budget and where rules with conditions
+  are cut don't change.
+- An export has the rewrites in the order of their places, as an import reads their order from the lines.
+  They share the positions they have by first-seen time and line, so no other rule moves.
+
+Other designs, for one line inserted at the top of a list of 5 million names:
+
+| Design | Entries written |
+|---|---|
+| A new line number for every line that moved | 5 million, on every such run |
+| Order keys with gaps for every entry | the new one, but each run sorts the whole list once more, and lines of blocks that change places are written although no answer depends on them |
+| A new line number on moved rewrites | the new one, but a bundle past its pattern budget could block other names |
+| Places for rewrites (chosen) | the new one, and two records for each rewrite that has to move |
+
+`docs/benchmarks/rewrite-places.md` has the measurement. What this leaves out is in
+`crates/picket-rules/PARITY.md`, under the order of rewrites.
 
 ### 4. Last seen, per rule type
 

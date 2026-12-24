@@ -433,6 +433,13 @@ FireHOL level 1 2,465 queries).
   `||abc.com^$dnsrewrite=NXDOMAIN;;` and `||abc.com^$dnsrewrite=REFUSED;;`, Picket answers `abc.com` with
   the first and AdGuard with the second. It takes two different answers for one name, and such a rule
   whose text begins like theirs.
+- Core keeps the order of a feed's rewrites as its file has it now, but the other rules keep the lines they were
+  first read on. A rule that moved from below two rewrites to above them still counts as below. It matters
+  only where rules have taken every five-byte slice of a name's text, so mostly for short names: with
+  `||nas.lan^$dnsrewrite=NXDOMAIN;;`, `||nas.lan^$dnsrewrite=REFUSED;;` and then `||nas.lan^$ctag=user_child`,
+  the first answers `nas.lan`. With the last rule on top AdGuard answers with the second. Core does too in
+  a new feed, but not in one where the rule was moved there. Knowing the current order of every rule would
+  take a write for each line that moved.
 - `@@…$dnsrewrite=…` with an MX, SRV or HTTPS/SVCB value cancels nothing (Go compares pointers).
 - `$denyallow` rules never match IP text; entities follow `matchWildcard` (public suffix from
   `x/net/publicsuffix`, ICANN only, and its text test); `||1.2.3.4^` also decides the name `1.2.3.4`

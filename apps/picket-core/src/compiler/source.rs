@@ -390,11 +390,29 @@ impl<'a> View<'a> {
         bad: &mut u64,
         keep: impl Fn(&Row) -> bool,
     ) -> entries::Result<Result<Vec<Row>, usize>> {
+        let placed = self.select_placed(c, sel, cap, bad, keep)?;
+        Ok(placed.map(|v| {
+            let mut out: Vec<Row> = v.into_iter().map(|(_, row)| row).collect();
+            out.sort_by(|a, b| a.order.cmp(&b.order));
+            out
+        }))
+    }
+
+    /// The rows of [`Self::select`], each with its place in its feed ([`Entry::place`]), unsorted.
+    fn select_placed(
+        &self,
+        c: &Connection,
+        sel: Special,
+        cap: usize,
+        bad: &mut u64,
+        keep: impl Fn(&Row) -> bool,
+    ) -> entries::Result<Result<Vec<(i64, Row)>, usize>> {
         let src = self.entries.open(c);
         let mut out = Vec::new();
         for &feed in &self.pairs {
             let mut over = false;
             src.special(feed, sel, &mut |e| {
+                let place = e.place;
                 if let Some(row) = self.row(e, bad)
                     && keep(&row)
                 {
@@ -402,7 +420,7 @@ impl<'a> View<'a> {
                         over = true;
                         return ControlFlow::Break(());
                     }
-                    out.push(row);
+                    out.push((place, row));
                 }
                 ControlFlow::Continue(())
             })?;
@@ -410,7 +428,6 @@ impl<'a> View<'a> {
                 return Ok(Err(cap));
             }
         }
-        out.sort_by(|a, b| a.order.cmp(&b.order));
         Ok(Ok(out))
     }
 
@@ -546,7 +563,8 @@ impl<'a> View<'a> {
     }
 
     /// Every `$dnsrewrite` rule (rewrites, `@@…$dnsrewrite` and `$badfilter` rules carrying one)
-    /// before `cut`, where the build starts leaving out rules with conditions.
+    /// before `cut`, where the build starts leaving out rules with conditions. They come in the order
+    /// their feeds' files have them now ([`Entry::place`]), as [`Self::order_page`] has it.
     pub fn rewrites(
         &self,
         c: &Connection,
@@ -554,9 +572,20 @@ impl<'a> View<'a> {
         cap: usize,
         bad: &mut u64,
     ) -> entries::Result<Result<Vec<Row>, usize>> {
-        self.select(c, Special::Rewrites, cap, bad, |r| {
+        let placed = self.select_placed(c, Special::Rewrites, cap, bad, |r| {
             r.rule.is_rewrite() && cut.is_none_or(|cut| r.order < *cut)
-        })
+        })?;
+        Ok(placed.map(|mut v| {
+            v.sort_by(|(p, a), (q, b)| {
+                let at = |place: &i64, o: &OrderKey| (o.position, *place, o.rule_type, o.kind);
+                at(p, &a.order)
+                    .cmp(&at(q, &b.order))
+                    .then_with(|| a.order.key.cmp(&b.order.key))
+                    .then(a.order.flags.cmp(&b.order.flags))
+                    .then_with(|| a.order.value_json.cmp(&b.order.value_json))
+            });
+            v.into_iter().map(|(_, row)| row).collect()
+        }))
     }
 
     /// Calls `f` with every rule naming a `$denyallow` entity (`$badfilter` rules too, whose
@@ -905,8 +934,8 @@ impl<'a> View<'a> {
         Ok((rows, page.next))
     }
 
-    /// One page of feed `feed`'s rules in bundle order (its line order, then identity, then entry
-    /// id), after `cursor` (`None`: from the start): every entry read, whether the view takes it
+    /// One page of feed `feed`'s rules in bundle order (its places ([`Entry::place`]), then identity,
+    /// then entry id), after `cursor` (`None`: from the start): every entry read, whether the view takes it
     /// or not, moves the cursor, and only taken rows are returned. Returns the rows and the next
     /// cursor (`None` at the feed's end). Each page reads the feed's live entries again (nothing
     /// orders them by line), sorting only those after the cursor. A build reads

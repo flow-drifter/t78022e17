@@ -1044,6 +1044,7 @@ fn entry_ref(v: &FeedView, r: &Rec, with_raw: bool, ts: &mut TsCache) -> Entry {
         kind: r.kind,
         flags: r.flags,
         line_no: r.line_no.map(signed),
+        place: r.place(),
         first_seen_at: ts.format(r.first_seen_us()),
         first_run: signed(r.first_run.id),
         removed_run: r.removed.map(|x| x.id).or(v.closed_run).map(signed),
@@ -1064,6 +1065,7 @@ fn entry(v: &FeedView, r: Rec, with_raw: bool) -> Entry {
         kind: r.kind,
         flags: r.flags,
         line_no: r.line_no.map(signed),
+        place: r.place(),
         first_seen_at: ts_us(r.first_seen_us()),
         first_run: signed(r.first_run.id),
         removed_run: r.removed.map(|x| x.id).or(v.closed_run).map(signed),
@@ -1307,7 +1309,7 @@ impl Keyed {
 /// The sort key of [`EntrySource::order_page`].
 fn order_key(e: &Entry) -> (i64, &'static str, &'static str, &str, i64, &str, i64) {
     (
-        e.line_no.unwrap_or(0),
+        e.place,
         e.rule_type.as_str(),
         e.kind.as_str(),
         &e.key,
@@ -1587,7 +1589,7 @@ impl EntrySource for SegEntries<'_> {
         };
         let after = cursor.map(|c| {
             (
-                c.line_no,
+                c.place,
                 c.rule_type.as_str(),
                 c.kind.as_str(),
                 c.key.as_str(),
@@ -1620,7 +1622,7 @@ impl EntrySource for SegEntries<'_> {
         best.truncate(limit);
         let next = match best.last() {
             Some(e) if best.len() >= limit => Some(OrderCursor {
-                line_no: e.line_no.unwrap_or(0),
+                place: e.place,
                 rule_type: e.rule_type.as_str().to_string(),
                 kind: e.kind.as_str().to_string(),
                 key: e.key.clone(),
@@ -2828,17 +2830,16 @@ enum OrderState {
 }
 
 /// Fixed header length of an [`OrderStream`] sort record:
-/// `line_no_sort(8) + rule_type(1) + kind(1) + flags(2) + id(8) + key_len(4) + val_len(4)`.
+/// `place(8) + rule_type(1) + kind(1) + flags(2) + id(8) + key_len(4) + val_len(4)`.
 const ORDER_REC_HEAD: usize = 28;
 
 fn encode_order_rec(v: &FeedView, r: &Rec, out: &mut Vec<u8>) -> store::Result<()> {
     out.clear();
-    let line_no_sort = r.line_no.map(signed).unwrap_or(0);
     let key_b = r.key.as_bytes();
     let val_b = r.value_json.as_bytes();
     let key_len = u32::try_from(key_b.len()).or_else(|_| store::misuse("order key too large"))?;
     let val_len = u32::try_from(val_b.len()).or_else(|_| store::misuse("order value too large"))?;
-    out.extend_from_slice(&line_no_sort.to_le_bytes());
+    out.extend_from_slice(&r.place().to_le_bytes());
     out.push(type_code(r.rule_type));
     out.push(kind_code(r.kind));
     out.extend_from_slice(&r.flags.to_le_bytes());
@@ -2847,7 +2848,13 @@ fn encode_order_rec(v: &FeedView, r: &Rec, out: &mut Vec<u8>) -> store::Result<(
     out.extend_from_slice(&val_len.to_le_bytes());
     out.extend_from_slice(key_b);
     out.extend_from_slice(val_b);
-    out.push(u8::from(r.line_no.is_some()));
+    match r.line_no.map(signed) {
+        Some(line) => {
+            out.push(1);
+            out.extend_from_slice(&line.to_le_bytes());
+        }
+        None => out.push(0),
+    }
     out.extend_from_slice(&r.first_seen_us().to_le_bytes());
     out.extend_from_slice(&signed(r.first_run.id).to_le_bytes());
     match r.removed.map(|x| x.id).or(v.closed_run).map(signed) {
@@ -2876,7 +2883,7 @@ fn parse_order_key(buf: &[u8]) -> Option<(i64, &'static str, &'static str, &[u8]
     if buf.len() < ORDER_REC_HEAD {
         return None;
     }
-    let line_no = i64::from_le_bytes(buf[0..8].try_into().ok()?);
+    let place = i64::from_le_bytes(buf[0..8].try_into().ok()?);
     let rt = type_of(buf[8])?.as_str();
     let kind = kind_of(buf[9])?.as_str();
     let flags = u16::from_le_bytes(buf[10..12].try_into().ok()?);
@@ -2887,7 +2894,7 @@ fn parse_order_key(buf: &[u8]) -> Option<(i64, &'static str, &'static str, &[u8]
     let val_end = key_end.checked_add(val_len)?;
     let key = buf.get(ORDER_REC_HEAD..key_end)?;
     let val = buf.get(key_end..val_end)?;
-    Some((line_no, rt, kind, key, flags, val, id))
+    Some((place, rt, kind, key, flags, val, id))
 }
 
 /// Exact 7-tuple [`order_key`] comparator on records produced by [`encode_order_rec`].
@@ -2900,7 +2907,7 @@ fn order_rec_cmp(a: &[u8], b: &[u8]) -> Ordering {
 
 fn decode_order_rec(buf: &[u8], v: &FeedView, ts: &mut TsCache) -> store::Result<Entry> {
     let mut r = Reader::new(buf);
-    let line_no_val = r.i64_le()?;
+    let place = r.i64_le()?;
     let rule_type = type_of(r.u8()?).ok_or_else(|| StoreError::Corrupt("order record rule type".into()))?;
     let kind = kind_of(r.u8()?).ok_or_else(|| StoreError::Corrupt("order record kind".into()))?;
     let flags = u16::from_le_bytes(r.array()?);
@@ -2913,7 +2920,11 @@ fn decode_order_rec(buf: &[u8], v: &FeedView, ts: &mut TsCache) -> store::Result
     let value_json = std::str::from_utf8(r.bytes(val_len)?)
         .or_else(|_| store::corrupt("order record value utf-8"))?
         .to_owned();
-    let has_line = r.u8()? != 0;
+    let line_no = match r.u8()? {
+        0 => None,
+        1 => Some(r.i64_le()?),
+        _ => return store::corrupt("order record line flag"),
+    };
     let first_seen_us = r.i64_le()?;
     let first_run = r.i64_le()?;
     let removed_run = match r.u8()? {
@@ -2937,7 +2948,8 @@ fn decode_order_rec(buf: &[u8], v: &FeedView, ts: &mut TsCache) -> store::Result
         key,
         flags,
         value_json,
-        line_no: has_line.then_some(line_no_val),
+        line_no,
+        place,
         first_seen_at: ts.format(first_seen_us),
         first_run,
         removed_run,
@@ -3313,6 +3325,7 @@ mod tests {
             flags,
             value_json: value.to_string(),
             line_no: (rng.below(6) != 0).then(|| rng.below(40)),
+            place: (rng.below(6) == 0).then(|| signed(rng.below(40 << 32)) - (4 << 32)),
             first_run: run,
             first_seen: (rng.below(3) == 0).then(|| run.at - DAY * i64::try_from(rng.below(9)).unwrap()),
             removed: None,
@@ -3350,9 +3363,9 @@ mod tests {
         fn sql_insert(&self, feed: &str, r: &Rec) {
             self.c
                 .execute(
-                    "INSERT INTO feed_entries(id, feed_id, rule_type, key, kind, flags, value_json, raw, line_no,
+                    "INSERT INTO feed_entries(id, feed_id, rule_type, key, kind, flags, value_json, raw, line_no, place,
                         first_run, last_seen_run, last_seen_at, first_seen_at, ip_first, ip_last)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?11, ?12, ?13)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?12, ?13, ?14)",
                     params![
                         signed(r.id),
                         feed,
@@ -3363,6 +3376,7 @@ mod tests {
                         r.value_json,
                         r.raw,
                         r.line_no.map(signed),
+                        r.place(),
                         signed(r.first_run.id),
                         ts_us(r.first_seen_us()),
                         r.addr.map(|a| a.0.to_vec()),
