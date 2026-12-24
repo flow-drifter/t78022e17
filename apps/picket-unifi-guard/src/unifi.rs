@@ -1223,8 +1223,9 @@ fn reconcile_firewall_group(
         Err(err) if is_firewall_group_exists(&err) => {
             bail!(
                 "untracked UniFi Firewall Group named '{group_name}' already exists on the controller \
-                 (not tracked in unifi-state.json); inspect and run \
-                 'picket-unifi-guard cleanup-orphans --yes' before re-running 'provision-unifi'"
+                 (not tracked in unifi-state.json); inspect it, then rename it in UniFi if a NAT rule of \
+                 yours uses it, or else run 'picket-unifi-guard cleanup-orphans --yes', before re-running \
+                 'provision-unifi'"
             );
         }
         Err(err) => return Err(err),
@@ -1407,6 +1408,20 @@ fn delete_obsolete_nat_and_groups(
         }
     }
     Ok(())
+}
+
+/// The firewall groups that the rules in `nat_list` other than the `deleted` ones name, as source or
+/// destination. UniFi lets a group be deleted while a rule names it, and the rule then points at
+/// nothing.
+fn groups_in_use(nat_list: &[Value], deleted: impl Fn(&str) -> bool) -> BTreeSet<String> {
+    nat_list
+        .iter()
+        .filter(|rule| !rule.get("_id").and_then(Value::as_str).is_some_and(&deleted))
+        .flat_map(|rule| [rule.get("source_filter"), rule.get("destination_filter")])
+        .filter_map(|filter| filter?.get("firewall_group_ids")?.as_array())
+        .flatten()
+        .filter_map(|id| id.as_str().map(ToString::to_string))
+        .collect()
 }
 
 /// Whether an enabled NAT rule on the controller translates its source to `target`.
@@ -1641,7 +1656,8 @@ fn reconcile_nat_backstop(
 }
 
 /// Pass 2: read-only scan for live UniFi resources matching this guard's prefix that are absent
-/// from `ledger`. Never modifies controller state.
+/// from `ledger`, except firewall groups that a rule not listed itself still names: those have to
+/// stay. Never modifies controller state.
 pub fn scan_untracked_unifi_resources(
     cfg: &GuardConfig,
     client: &mut dyn UnifiTransport,
@@ -1715,6 +1731,13 @@ pub fn scan_untracked_unifi_resources(
             });
         }
     }
+    let untracked_nat: BTreeSet<&str> = untracked
+        .iter()
+        .filter(|u| u.kind == ResourceKind::NatRule)
+        .map(|u| u.unifi_id.as_str())
+        .collect();
+    let in_use = groups_in_use(nat_list, |id| untracked_nat.contains(id));
+    untracked.retain(|u| u.kind != ResourceKind::FirewallGroup || !in_use.contains(&u.unifi_id));
     untracked.sort_by(|a, b| {
         a.kind
             .delete_priority()
@@ -1936,6 +1959,8 @@ pub fn provision_unifi(
 struct UnprovisionSnapshot {
     nat_names: BTreeMap<String, Option<String>>,
     group_names: BTreeMap<String, String>,
+    /// Firewall groups that a rule left on the controller names.
+    groups_in_use: BTreeSet<String>,
     slas: Vec<WanSla>,
     networks: Vec<WNetwork>,
 }
@@ -1981,6 +2006,12 @@ fn unprovision_one_resource(
             {
                 eprintln!(
                     "WARNING: skipping tracked Firewall Group {} because it was renamed externally to {live_name:?}",
+                    res.unifi_id
+                );
+            } else if snap.groups_in_use.contains(&res.unifi_id) {
+                eprintln!(
+                    "WARNING: keeping UniFi Firewall Group '{label}' ({}) because a remaining NAT rule uses it; \
+                     rename it in UniFi before provisioning again, or delete it once no rule uses it",
                     res.unifi_id
                 );
             } else if delete_firewall_group_by_id(client, site, &res.unifi_id)? {
@@ -2033,12 +2064,13 @@ pub fn unprovision_unifi(
     let has_groups = to_delete.iter().any(|r| r.kind == ResourceKind::FirewallGroup);
     let has_slas = to_delete.iter().any(|r| r.kind == ResourceKind::WanSla);
 
-    // Recorded targets need the list too: a rule to one may be left that the ledger never tracked.
-    let nat_names: BTreeMap<String, Option<String>> = if has_nat || !ledger.backstop_snat_targets.is_empty() {
+    // Recorded targets and groups need the list too: a rule that uses one may be left that the
+    // ledger does not track.
+    let (nat_names, groups_in_use) = if has_nat || has_groups || !ledger.backstop_snat_targets.is_empty() {
         let ep = nat_path(site, None);
         let resp = client.request("GET", &ep, None)?;
         let nat_list = expect_json_array(&resp, &ep)?;
-        let nat_names = nat_list
+        let nat_names: BTreeMap<String, Option<String>> = nat_list
             .iter()
             .filter_map(|r| {
                 Some((
@@ -2050,19 +2082,20 @@ pub fn unprovision_unifi(
                 ))
             })
             .collect();
+        let deleted: BTreeSet<&str> = to_delete
+            .iter()
+            .filter(|r| r.kind == ResourceKind::NatRule)
+            .filter(|r| nat_rule_renamed_to(&nat_names, r, cfg).is_none())
+            .map(|r| r.unifi_id.as_str())
+            .collect();
         // Before the ledger stops tracking anything, which is what held the exemption until now.
         if let Some(path) = state_path {
-            let deleted: BTreeSet<&str> = to_delete
-                .iter()
-                .filter(|r| r.kind == ResourceKind::NatRule)
-                .filter(|r| nat_rule_renamed_to(&nat_names, r, cfg).is_none())
-                .map(|r| r.unifi_id.as_str())
-                .collect();
             note_untracked_snat_rules(cfg, path, nat_list, |id| deleted.contains(id))?;
         }
-        nat_names
+        let in_use = groups_in_use(nat_list, |id| deleted.contains(id));
+        (nat_names, in_use)
     } else {
-        BTreeMap::new()
+        (BTreeMap::new(), BTreeSet::new())
     };
     let group_names: BTreeMap<String, String> = if has_groups {
         list_firewall_groups(site, client)?
@@ -2083,6 +2116,7 @@ pub fn unprovision_unifi(
     let snap = UnprovisionSnapshot {
         nat_names,
         group_names,
+        groups_in_use,
         slas,
         networks,
     };
@@ -2346,6 +2380,13 @@ mod tests {
             .collect()
     }
 
+    fn group_names(fake: &FakeUnifi) -> Vec<&str> {
+        fake.firewall_groups
+            .iter()
+            .map(|g| g["name"].as_str().unwrap())
+            .collect()
+    }
+
     #[test]
     fn nat_removal_keeps_exemption_when_a_nat_create_reply_is_lost() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2394,12 +2435,11 @@ mod tests {
         assert_eq!(untracked_rules(&fake, &state_path), lost);
         assert_eq!(recorded(), BTreeSet::from([target_a, target_b]));
 
-        // Unprovisioning removes everything tracked, the firewall groups the rule to B names
-        // included. A is forgotten once the kernel drops it. B is not, whether or not the kernel
-        // has its rule by then.
+        // Unprovisioning removes everything tracked but the firewall group the rule to B names. A is
+        // forgotten once the kernel drops it. B is not, whether or not the kernel has its rule by then.
         unprovision_unifi(&cfg_a, &mut fake, true, Some(&state_path)).unwrap();
         assert!(load_ledger(&state_path).unwrap().resources.is_empty());
-        assert!(fake.firewall_groups.is_empty());
+        assert_eq!(group_names(&fake), ["PicketGuard:Gateway IPs"]);
         assert_eq!(fake.nat_rules(), lost);
         let both = BTreeSet::from([target_a, target_b]);
         forget_converged_snat_targets(&lock, &state_path, &both, &kernel_nat(&[]), None).unwrap();
@@ -2428,7 +2468,8 @@ mod tests {
         // The operator cleans up. The kernel rule alone holds the exemption until it is gone too.
         let ledger = load_ledger(&state_path).unwrap();
         let cleaned = cleanup_untracked_unifi_resources(&cfg_a, &mut fake, &ledger, false).unwrap();
-        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned.len(), 2);
+        assert!(fake.firewall_groups.is_empty());
         refresh_untracked_snat_targets(&cfg_a, &mut fake, &ledger, &state_path).unwrap();
         assert!(fake.nat_rules().is_empty());
         assert_eq!(kept_for(&[target_b]), BTreeSet::from([target_b]));
@@ -2452,7 +2493,8 @@ mod tests {
         };
         provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
 
-        // Unprovisioning leaves a renamed rule on the controller and stops tracking it.
+        // Unprovisioning leaves a renamed rule on the controller with the group it names, and stops
+        // tracking both. The other groups go.
         for rule in fake.nat.as_mut().unwrap() {
             if rule["type"] == "SNAT" {
                 rule["description"] = json!("Administrator's rule");
@@ -2460,13 +2502,73 @@ mod tests {
         }
         unprovision_unifi(&cfg, &mut fake, true, Some(&state_path)).unwrap();
         assert_eq!(fake.nat_rules().len(), 1);
+        assert_eq!(group_names(&fake), ["PicketGuard:Gateway IPs"]);
+        assert!(load_ledger(&state_path).unwrap().resources.is_empty());
         assert_eq!(forget(), BTreeSet::from([target]));
+        // The orphan clean-up leaves the group alone too while the rule names it.
+        let ledger = load_ledger(&state_path).unwrap();
+        assert!(
+            cleanup_untracked_unifi_resources(&cfg, &mut fake, &ledger, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(group_names(&fake), ["PicketGuard:Gateway IPs"]);
 
         // Disabled, it translates nothing. The next run sees that, though it has nothing to delete.
         fake.nat.as_mut().unwrap()[0]["enabled"] = json!(false);
         unprovision_unifi(&cfg, &mut fake, true, Some(&state_path)).unwrap();
         assert_eq!(fake.nat_rules().len(), 1);
         assert!(forget().is_empty());
+
+        // Provisioning again needs the group's name, which the administrator can free by renaming it.
+        let provision =
+            |fake: &mut FakeUnifi| provision_unifi(&cfg, fake, ready_opts(), &local_ips, Some(&state_path));
+        let err = provision(&mut fake).unwrap_err();
+        assert!(format!("{err:#}").contains("rename it in UniFi"), "{err:#}");
+        fake.firewall_groups[0]["name"] = json!("Administrator's group");
+        provision(&mut fake).unwrap();
+        unprovision_unifi(&cfg, &mut fake, true, Some(&state_path)).unwrap();
+        assert_eq!(group_names(&fake), ["Administrator's group"]);
+
+        // Once no rule names it, the clean-up takes a group with the guard's name.
+        fake.firewall_groups[0]["name"] = json!("PicketGuard:Gateway IPs");
+        fake.nat.as_mut().unwrap().clear();
+        let ledger = load_ledger(&state_path).unwrap();
+        cleanup_untracked_unifi_resources(&cfg, &mut fake, &ledger, false).unwrap();
+        assert!(fake.firewall_groups.is_empty());
+    }
+
+    /// A run that failed after the NAT rules left only groups in the ledger. The next run still
+    /// has to see which of them a rule names, as its source or its destination.
+    #[test]
+    fn unprovision_with_only_groups_tracked_keeps_the_ones_a_rule_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+        let cfg = parse_config_str("{}").unwrap();
+        let (mut fake, local_ips) = backstop_fixture();
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
+        crate::state::update_ledger(&state_path, |ledger| {
+            ledger.resources.retain(|r| r.kind == ResourceKind::FirewallGroup);
+            ledger.backstop_snat_targets.clear();
+            Ok(())
+        })
+        .unwrap();
+        let group = fake
+            .firewall_groups
+            .iter()
+            .find(|g| g["name"] == "PicketGuard:NTP Servers")
+            .unwrap()["_id"]
+            .clone();
+        *fake.nat.as_mut().unwrap() = vec![json!({
+            "_id": "admin-rule",
+            "description": "Administrator's rule",
+            "source_filter": {"filter_type": "NONE"},
+            "destination_filter": {"filter_type": "FIREWALL_GROUPS", "firewall_group_ids": [group]},
+        })];
+
+        unprovision_unifi(&cfg, &mut fake, false, Some(&state_path)).unwrap();
+        assert_eq!(group_names(&fake), ["PicketGuard:NTP Servers"]);
+        assert_eq!(fake.nat_rules().len(), 1);
     }
 
     #[test]
