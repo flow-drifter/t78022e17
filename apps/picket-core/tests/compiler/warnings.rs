@@ -561,7 +561,7 @@ async fn names_looked_up_match_as_the_rules_in_memory_do() {
                 let view = View::new(&entries, &spec, &snap.runs);
                 let past = picket_core::compiler::compile::LeftOutRules::of(&view, db, None)?;
                 let mut held = HeldNames::new();
-                view.for_each_in_order(db, &mut 0, |r| {
+                for r in &rows_in_order(&view, db)? {
                     if matches!(r.rule.kind, Kind::Name | Kind::HostMapping)
                         && past.left_out(spec.purpose, std::slice::from_ref(r)).is_empty()
                     {
@@ -569,7 +569,7 @@ async fn names_looked_up_match_as_the_rules_in_memory_do() {
                         let at = held.entry(r.rule.key.clone()).or_insert(none);
                         at.0 = at.0.union(r.rule.flags.and(Flags::ALL_LEVELS));
                     }
-                })?;
+                }
                 assert_eq!(matcher.count(), held.len() as u64, "{id}");
                 assert!(held.len() > 2_100, "{}", held.len());
                 let feeds: Vec<(String, i64)> = view.feeds().map(|(f, run)| (f.to_string(), run)).collect();
