@@ -234,6 +234,59 @@ struct Parser {
     height_tracked: bool,
 }
 
+/// An alternation while [`Parser::factor`] looks for branches that share a prefix.
+struct Factoring {
+    id: usize,
+    /// The branches of this round, and those of the next.
+    sub: Vec<usize>,
+    out: Vec<usize>,
+    /// Go's `start` and `i`: the run of branches that share a prefix so far.
+    start: usize,
+    i: usize,
+    /// What the run shares: in round 1 a string and its flags, in round 2 a regexp.
+    strings_done: bool,
+    string: Vec<char>,
+    flags: u16,
+    first: Option<usize>,
+    /// The prefix of the run whose rest is being factored.
+    prefix: usize,
+}
+
+impl Factoring {
+    fn new(id: usize, sub: Vec<usize>) -> Factoring {
+        Factoring {
+            id,
+            out: Vec::with_capacity(sub.len()),
+            sub,
+            start: 0,
+            i: 0,
+            strings_done: false,
+            string: Vec::new(),
+            flags: 0,
+            first: None,
+            prefix: 0,
+        }
+    }
+
+    /// Ends the run before branch `i`, which starts the next. A single branch stays as it is.
+    fn end_run(&mut self) -> Option<Vec<usize>> {
+        let run = self.sub.get(self.start..self.i).unwrap_or(&[]).to_vec();
+        self.start = self.i;
+        self.i = self.i.saturating_add(1);
+        if run.len() < 2 {
+            self.out.extend(run);
+            return None;
+        }
+        Some(run)
+    }
+
+    fn next_round(&mut self) {
+        self.sub = std::mem::take(&mut self.out);
+        self.start = 0;
+        self.i = 0;
+    }
+}
+
 type PResult<T> = Result<T, GoRegexError>;
 
 impl Parser {
@@ -818,6 +871,16 @@ impl Parser {
             return Ok(subs.first().copied().unwrap_or(0));
         }
         let id = self.new_node(op);
+        let all = self.flatten(subs, op);
+        if op == Op::Alternate {
+            return self.factor(id, all);
+        }
+        self.set_subs(id, all);
+        Ok(id)
+    }
+
+    /// `subs`, with the subs of those that are `op` themselves in their place.
+    fn flatten(&mut self, subs: Vec<usize>, op: Op) -> Vec<usize> {
         let mut all = Vec::with_capacity(subs.len());
         for s in subs {
             if self.op(s) == op {
@@ -827,132 +890,147 @@ impl Parser {
                 all.push(s);
             }
         }
-        if op == Op::Alternate {
-            all = self.factor(all)?;
-            if all.len() == 1 {
-                self.reuse(id);
-                return Ok(all.first().copied().unwrap_or(0));
-            }
-        }
+        all
+    }
+
+    fn set_subs(&mut self, id: usize, subs: Vec<usize>) {
         if let Some(n) = self.nm(id) {
-            n.sub = all;
+            n.sub = subs;
         }
         self.calc_size(id);
         self.calc_height(id);
-        Ok(id)
     }
 
-    /// Go `factor`: common literal prefixes, common leading classes, runs of single runes and
-    /// classes into one class, runs of empty matches.
-    fn factor(&mut self, sub: Vec<usize>) -> PResult<Vec<usize>> {
-        if sub.len() < 2 {
-            return Ok(sub);
+    /// Go `factor`, which takes common literal prefixes, then common leading classes out of the
+    /// branches `sub` of the alternation `id`, and the end of its `collapse`: the factored alternation,
+    /// or its only branch.
+    ///
+    /// What is left of the branches that shared a prefix is an alternation to factor too. Go recurses
+    /// there, once for each element they share, on a stack that grows. Here the alternations around the
+    /// current one wait in a list, and the steps and their order are Go's.
+    fn factor(&mut self, id: usize, sub: Vec<usize>) -> PResult<usize> {
+        let mut current = Factoring::new(id, sub);
+        let mut around: Vec<Factoring> = Vec::new();
+        loop {
+            if let Some((prefix, rest)) = self.next_shared(&mut current)? {
+                current.prefix = prefix;
+                around.push(current);
+                // Each makes the tree higher by one, so the whole is already higher than Go allows.
+                if around.len() >= MAX_HEIGHT {
+                    return Err(GoRegexError::NestingDepth);
+                }
+                let id = self.new_node(Op::Alternate);
+                let rest = self.flatten(rest, Op::Alternate);
+                current = Factoring::new(id, rest);
+                continue;
+            }
+            let all = self.merge_branches(current.sub);
+            let done = if let [only] = all.as_slice() {
+                self.reuse(current.id);
+                *only
+            } else {
+                self.set_subs(current.id, all);
+                current.id
+            };
+            let Some(outer) = around.pop() else {
+                return Ok(done);
+            };
+            current = outer;
+            let re = self.new_node(Op::Concat);
+            self.set_subs(re, vec![current.prefix, done]);
+            current.out.push(re);
         }
-        // Round 1: common literal prefixes.
-        let mut sub = sub;
-        let mut out: Vec<usize> = Vec::with_capacity(sub.len());
-        let mut start = 0usize;
-        let mut str_: Vec<char> = Vec::new();
-        let mut strflags: u16 = 0;
-        let mut i = 0usize;
-        while i <= sub.len() {
+    }
+
+    /// The next prefix that neighbouring branches share, and what is left of them without it. `None`
+    /// once both of Go's first two rounds are over; `f.sub` then holds the branches.
+    fn next_shared(&mut self, f: &mut Factoring) -> PResult<Option<(usize, Vec<usize>)>> {
+        if !f.strings_done {
+            let shared = self.next_shared_string(f)?;
+            if shared.is_some() {
+                return Ok(shared);
+            }
+            f.strings_done = true;
+            f.next_round();
+        }
+        let shared = self.next_shared_regexp(f)?;
+        if shared.is_none() {
+            f.next_round();
+        }
+        Ok(shared)
+    }
+
+    /// Round 1: common literal prefixes.
+    fn next_shared_string(&mut self, f: &mut Factoring) -> PResult<Option<(usize, Vec<usize>)>> {
+        while f.i <= f.sub.len() {
             let mut istr: Vec<char> = Vec::new();
             let mut iflags: u16 = 0;
-            if let Some(&si) = sub.get(i) {
+            if let Some(&si) = f.sub.get(f.i) {
                 (istr, iflags) = self.leading_string(si);
-                if iflags == strflags {
-                    let same = str_.iter().zip(&istr).take_while(|(a, b)| a == b).count();
+                if iflags == f.flags {
+                    let same = f.string.iter().zip(&istr).take_while(|(a, b)| a == b).count();
                     if same > 0 {
-                        str_.truncate(same);
-                        i = i.saturating_add(1);
+                        f.string.truncate(same);
+                        f.i = f.i.saturating_add(1);
                         continue;
                     }
                 }
             }
-            if i == start {
-            } else if i == start.saturating_add(1) {
-                out.extend(sub.get(start).copied());
-            } else {
-                let prefix = self.new_node(Op::Literal);
-                if let Some(n) = self.nm(prefix) {
-                    n.flags = strflags;
-                    n.runes = str_.clone();
-                }
-                self.calc_size(prefix);
-                for j in start..i {
-                    if let Some(&sj) = sub.get(j) {
-                        let r = self.remove_leading_string(sj, str_.len());
-                        if let Some(slot) = sub.get_mut(j) {
-                            *slot = r;
-                        }
-                        self.check_limits(r)?;
-                    }
-                }
-                let suffix = self.collapse(sub.get(start..i).unwrap_or(&[]).to_vec(), Op::Alternate)?;
-                let re = self.new_node(Op::Concat);
-                if let Some(n) = self.nm(re) {
-                    n.sub = vec![prefix, suffix];
-                }
-                self.calc_size(re);
-                self.calc_height(re);
-                out.push(re);
+            let string = std::mem::replace(&mut f.string, istr);
+            let flags = std::mem::replace(&mut f.flags, iflags);
+            let Some(mut run) = f.end_run() else {
+                continue;
+            };
+            let n = string.len();
+            let prefix = self.new_node(Op::Literal);
+            if let Some(node) = self.nm(prefix) {
+                node.flags = flags;
+                node.runes = string;
             }
-            start = i;
-            str_ = istr;
-            strflags = iflags;
-            i = i.saturating_add(1);
+            self.calc_size(prefix);
+            for branch in &mut run {
+                *branch = self.remove_leading_string(*branch, n);
+                self.check_limits(*branch)?;
+            }
+            return Ok(Some((prefix, run)));
         }
-        sub = out;
+        Ok(None)
+    }
 
-        // Round 2: common leading single-rune regexps (a class, or a fixed repeat of one).
-        let mut out: Vec<usize> = Vec::with_capacity(sub.len());
-        let mut start = 0usize;
-        let mut first: Option<usize> = None;
-        let mut i = 0usize;
-        while i <= sub.len() {
+    /// Round 2: common leading single-rune regexps (a class, or a fixed repeat of one).
+    fn next_shared_regexp(&mut self, f: &mut Factoring) -> PResult<Option<(usize, Vec<usize>)>> {
+        while f.i <= f.sub.len() {
             let mut ifirst: Option<usize> = None;
-            if let Some(&si) = sub.get(i) {
+            if let Some(&si) = f.sub.get(f.i) {
                 ifirst = self.leading_regexp(si);
-                if let (Some(f), Some(fi)) = (first, ifirst)
-                    && self.equal(f, fi)
-                    && (self.is_char_class(f)
-                        || (self.op(f) == Op::Repeat
-                            && self.n(f).min == self.n(f).max
-                            && self.n(f).sub.first().is_some_and(|&s| self.is_char_class(s))))
+                if let (Some(first), Some(fi)) = (f.first, ifirst)
+                    && self.equal(first, fi)
+                    && (self.is_char_class(first)
+                        || (self.op(first) == Op::Repeat
+                            && self.n(first).min == self.n(first).max
+                            && self.n(first).sub.first().is_some_and(|&s| self.is_char_class(s))))
                 {
-                    i = i.saturating_add(1);
+                    f.i = f.i.saturating_add(1);
                     continue;
                 }
             }
-            if i == start {
-            } else if i == start.saturating_add(1) {
-                out.extend(sub.get(start).copied());
-            } else if let Some(prefix) = first {
-                for j in start..i {
-                    let reuse = j != start;
-                    if let Some(&sj) = sub.get(j) {
-                        let r = self.remove_leading_regexp(sj, reuse);
-                        if let Some(slot) = sub.get_mut(j) {
-                            *slot = r;
-                        }
-                        self.check_limits(r)?;
-                    }
-                }
-                let suffix = self.collapse(sub.get(start..i).unwrap_or(&[]).to_vec(), Op::Alternate)?;
-                let re = self.new_node(Op::Concat);
-                if let Some(n) = self.nm(re) {
-                    n.sub = vec![prefix, suffix];
-                }
-                self.calc_size(re);
-                self.calc_height(re);
-                out.push(re);
+            let first = std::mem::replace(&mut f.first, ifirst);
+            let (Some(mut run), Some(prefix)) = (f.end_run(), first) else {
+                continue;
+            };
+            for (j, branch) in run.iter_mut().enumerate() {
+                *branch = self.remove_leading_regexp(*branch, j != 0);
+                self.check_limits(*branch)?;
             }
-            start = i;
-            first = ifirst;
-            i = i.saturating_add(1);
+            return Ok(Some((prefix, run)));
         }
-        sub = out;
+        Ok(None)
+    }
 
+    /// The rest of Go `factor`: runs of single runes and classes into one class, runs of empty matches
+    /// into one.
+    fn merge_branches(&mut self, sub: Vec<usize>) -> Vec<usize> {
+        let mut sub = sub;
         // Round 3: runs of single runes and classes into one class.
         let mut out: Vec<usize> = Vec::with_capacity(sub.len());
         let mut start = 0usize;
@@ -1008,7 +1086,7 @@ impl Parser {
             }
             out.push(s);
         }
-        Ok(out)
+        out
     }
 
     fn leading_string(&self, id: usize) -> (Vec<char>, u16) {
@@ -2634,6 +2712,37 @@ mod tests {
         // Size over Go's limit once its gate is open.
         let big = format!("(?:{}){{1000}}", "[a-z]x".repeat(1700));
         assert_eq!(translate(&big), Err(GoRegexError::Large));
+    }
+
+    /// Verdicts from Go's `regexp` on both sides of its height limit. Every element that branches
+    /// share makes the tree higher by one, and a list's line holds tens of thousands of them.
+    #[test]
+    fn shared_prefixes_up_to_the_height_go_allows() {
+        type Shape = fn(&str) -> String;
+        let shapes: [(&str, usize, Shape); 6] = [
+            (".", 999, |d| format!("(?i){d}a|{d}b")),
+            (".", 997, |d| format!("(?i)^https?:\\/\\/({d}a|{d}b)")),
+            (".", 998, |d| format!("(?i)(?:{d}a|{d}b)*")),
+            ("a.", 499, |d| format!("(?i){d}a|{d}b")),
+            (".", 999, |d| format!("(?i){d}|{d}")),
+            ("[ab]", 998, |d| format!("(?i){d}x|{d}yz")),
+        ];
+        let read = move || {
+            for (element, most, shape) in shapes {
+                let regex = |n: usize| shape(&element.repeat(n));
+                assert!(translate(&regex(most)).is_ok(), "{most} of {element}");
+                for n in [most + 1, 2 * most] {
+                    let read = translate(&regex(n));
+                    assert_eq!(read, Err(GoRegexError::NestingDepth), "{n} of {element}");
+                }
+            }
+            // As long as a line of a list may be.
+            let long = translate(&shapes[1].2(&".".repeat(30_000)));
+            assert_eq!(long, Err(GoRegexError::NestingDepth));
+        };
+        // The stack of a Rust thread unless it asks for more.
+        let thread = std::thread::Builder::new().stack_size(2 << 20).spawn(read);
+        thread.unwrap().join().unwrap();
     }
 
     #[test]

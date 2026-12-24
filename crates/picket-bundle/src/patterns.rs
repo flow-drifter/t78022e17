@@ -1041,6 +1041,37 @@ mod tests {
         assert_eq!(seg.get(0).unwrap().source(), "||ads*.example^");
     }
 
+    /// Regexes as high as Go allows, read from a list, built and loaded as an edge does. The regex
+    /// compiler recurses into each level, on the 2 MiB stack that a Rust thread has.
+    #[test]
+    fn the_highest_regexes_fit_the_stack_of_a_thread() {
+        // Too many states for a DFA, so the edge compiles the regex itself.
+        let inner = "[ab][^x]{20}c";
+        let nested = |open: &str, close: &str, n| format!("{}{inner}{}", open.repeat(n), close.repeat(n));
+        let optional = |n| format!("{}a{}{inner}", "(?:$b".repeat(n), "|$c)?".repeat(n));
+        let shared = |n| format!("{0}a|{0}b", ".".repeat(n));
+        for (regex, higher) in [
+            (nested("(?:a|b", ")", 499), nested("(?:a|b", ")", 500)),
+            (nested("(?:a|", ")+", 498), nested("(?:a|", ")+", 499)),
+            (nested("(?:a|b", ")*", 332), nested("(?:a|b", ")*", 333)),
+            (shared(999), shared(1_000)),
+            // The deepest found: the compiler takes the shared `$` out as a level of its own.
+            (optional(332), optional(333)),
+        ] {
+            let read = move || {
+                let line = format!("/{regex}/");
+                classify_adblock_line(&line, false);
+                let built = build(&[input(&line)], DEFAULT_BUDGET).unwrap();
+                assert_eq!(built.fates, [PatternFate::Lazy], "{line}");
+                let seg = PatternSegment::from_bytes(&built.bytes, DEFAULT_BUDGET).unwrap();
+                matches(&seg, "ads.example");
+                assert_eq!(spec(&format!("/{higher}/")).form, PatternForm::Nothing);
+            };
+            let thread = std::thread::Builder::new().stack_size(2 << 20).spawn(read);
+            thread.unwrap().join().unwrap();
+        }
+    }
+
     #[test]
     fn big_regex_goes_lazy_and_budget_cuts_in_order() {
         // A DFA far past its cost and the per-rule cap: lazy, with a cache sized from the cost.
