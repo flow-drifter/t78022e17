@@ -572,6 +572,40 @@ pub(crate) mod tests {
         }
     }
 
+    /// Short of memory, a pass over many segments keeps its place in all of them, and reads again
+    /// only the block of the segment that has the key.
+    #[test]
+    fn a_pass_short_of_memory_keeps_every_place() {
+        use super::super::fs::Op;
+
+        const SEGS: u64 = 40;
+        let (fs, m) = mem();
+        let gate = Gate::with_block_cache(0, 64, 0);
+        let host = |n: u64| format!("n{n:05}.example");
+        let segs: Vec<Arc<Segment>> = (0..SEGS)
+            .map(|s| {
+                let path = format!("/d/staging/{s}.seg");
+                let recs = (0..120).map(|i| name(i + 1, &host(i * SEGS + s), 4));
+                write(&fs, &path, recs.collect());
+                Segment::open_with(&fs, Path::new(&path), None, Some(&gate)).unwrap()
+            })
+            .collect();
+        // Room for the places, but not for all the blocks.
+        let mut cache = SeekCache::with_limits(1000, 40 * 1000 + 3 * 9000);
+        m.count_only(&[Op::Read]);
+        let before = m.calls();
+        for n in 0..120 * SEGS {
+            let key = picket_rules::name::reverse_dotted(&host(n));
+            let mut out = Vec::new();
+            at_key_cached(&mut cache, &segs, key.as_bytes(), &mut out).unwrap();
+            assert_eq!(out.len(), 1, "{key}");
+            assert!(cache.bytes() <= 40 * 1000 + 3 * 9000);
+            assert_eq!(cache.len(), usize::try_from(SEGS.min(n + 1)).unwrap(), "at {key}");
+        }
+        let reads = m.calls() - before;
+        assert!(reads <= 2 * 120 * SEGS, "{reads} reads of {} keys", 120 * SEGS);
+    }
+
     #[test]
     fn a_seek_continues_the_merge_from_a_key() {
         let (_fs, segs, model) = build(424_242, 6);

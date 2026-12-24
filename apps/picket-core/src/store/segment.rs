@@ -1527,8 +1527,10 @@ struct SeekSlot {
     referenced: bool,
 }
 
-/// Default maximum cached cursors in a [`SeekCache`].
-const SEEK_CACHE_MAX_SLOTS: usize = 1024;
+/// Default maximum cached cursors in a [`SeekCache`]: one for each section of each segment a pass
+/// looks its keys up in. A pass over more of them than this finds none of its cursors again, so
+/// it is far above what a store has; the bytes are what limits the cache.
+const SEEK_CACHE_MAX_SLOTS: usize = 16 * 1024;
 /// Default maximum retained bytes in a [`SeekCache`].
 const SEEK_CACHE_MAX_BYTES: usize = 16 << 20;
 
@@ -1536,13 +1538,15 @@ const SEEK_CACHE_MAX_BYTES: usize = 16 << 20;
 ///
 /// Indexed by `(segment_id, section, features)` in O(1) with a bounded CLOCK eviction policy
 /// over both slot count and retained memory (including pinned `CachedBlock` payloads and `Rec`
-/// string capacities).
+/// string capacities). Short of memory, blocks go before places.
 pub(crate) struct SeekCache {
     max_slots: usize,
     max_bytes: usize,
     bytes: usize,
     hand: usize,
     slots: Vec<SeekSlot>,
+    /// Slots whose cursor holds a decoded block.
+    with_block: usize,
     index: HashMap<SeekKey, usize>,
     /// Lookups that found a decoder to go on from, and those that didn't.
     #[cfg(feature = "testkit")]
@@ -1565,6 +1569,7 @@ impl SeekCache {
             bytes: 0,
             hand: 0,
             slots: Vec::new(),
+            with_block: 0,
             index: HashMap::new(),
             #[cfg(feature = "testkit")]
             hits: 0,
@@ -1603,6 +1608,7 @@ impl SeekCache {
 
     fn remove_at(&mut self, idx: usize) -> SeekSlot {
         let removed = self.slots.swap_remove(idx);
+        self.with_block -= usize::from(removed.cursor.holds_block());
         self.index.remove(&removed.key);
         self.bytes = self.bytes.saturating_sub(removed.bytes);
         if idx < self.slots.len() {
@@ -1679,7 +1685,7 @@ impl SeekCache {
         if self.max_slots == 0 || self.max_bytes == 0 || through.len() > BLOCK_BYTES {
             return;
         }
-        let entry_bytes = cursor.estimated_bytes().saturating_add(through.len());
+        let mut entry_bytes = cursor.estimated_bytes().saturating_add(through.len());
         if entry_bytes > self.max_bytes {
             return;
         }
@@ -1691,24 +1697,37 @@ impl SeekCache {
             if self.hand >= self.slots.len() {
                 self.hand = 0;
             }
-            if self.slots[self.hand].referenced {
-                self.slots[self.hand].referenced = false;
-                self.hand = (self.hand + 1) % self.slots.len();
+            // Too many bytes are no reason to lose a place while a block can go instead: a pass
+            // over many segments asks each place about every key, but needs its block again only
+            // to go beyond the record it stands on.
+            let short_of_bytes = self.slots.len() < self.max_slots;
+            if short_of_bytes && self.with_block == 0 && cursor.holds_block() {
+                cursor.park();
+                entry_bytes = cursor.estimated_bytes().saturating_add(through.len());
+                continue;
+            }
+            let keep_places = short_of_bytes && self.with_block > 0;
+            let slot = &mut self.slots[self.hand];
+            if slot.referenced {
+                slot.referenced = false;
+            } else if keep_places {
+                if slot.cursor.holds_block() {
+                    slot.cursor.park();
+                    let parked = slot.cursor.estimated_bytes().saturating_add(slot.through.len());
+                    self.bytes = self.bytes.saturating_sub(slot.bytes.saturating_sub(parked));
+                    slot.bytes = parked;
+                    self.with_block -= 1;
+                }
             } else {
-                let evicted = self.slots.swap_remove(self.hand);
-                self.index.remove(&evicted.key);
-                self.bytes = self.bytes.saturating_sub(evicted.bytes);
-                if self.slots.is_empty() {
-                    self.hand = 0;
-                } else if self.hand < self.slots.len() {
-                    let moved_key = self.slots[self.hand].key;
-                    self.index.insert(moved_key, self.hand);
-                    self.hand = (self.hand + 1) % self.slots.len();
-                } else {
-                    self.hand = 0;
+                let at = self.hand;
+                self.remove_at(at);
+                if at >= self.slots.len() {
+                    continue;
                 }
             }
+            self.hand = (self.hand + 1) % self.slots.len();
         }
+        self.with_block += usize::from(cursor.holds_block());
         let idx = self.slots.len();
         self.slots.push(SeekSlot {
             key,
@@ -1792,8 +1811,7 @@ impl Cursor {
         self.block = None;
     }
 
-    /// True while the cursor holds a decoded block (tests).
-    #[cfg(test)]
+    /// True while the cursor holds a decoded block.
     pub(crate) fn holds_block(&self) -> bool {
         self.block.is_some()
     }
@@ -3074,6 +3092,22 @@ pub(crate) mod tests {
             "enlarged replacement bytes {} exceeded cap {tight_cap}",
             bcache.bytes()
         );
+
+        // Room for the blocks of three cursors, and for the places of all.
+        let room = big_bytes * 3;
+        let mut pcache = SeekCache::with_limits(8, room);
+        for pass in [10u64, 20, 30] {
+            for (i, seg) in segs.iter().enumerate() {
+                let mut c = seg.cursor(Sect::Plain);
+                let target = format!("example.s{i}k{pass:04}");
+                pcache.seek(&mut c, target.as_bytes()).unwrap();
+                assert_eq!(c.from_cache, pass > 10, "seg {i} at {pass}");
+                assert_eq!(c.rec().unwrap().key, target);
+                pcache.save(c, target.as_bytes());
+            }
+            assert!(pcache.bytes() <= room);
+        }
+        assert!(pcache.slots.iter().any(|s| !s.cursor.holds_block()));
 
         // 3. EOF block release reduces `estimated_bytes()`.
         let mut ceof = segs[0].cursor(Sect::Plain);

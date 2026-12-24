@@ -28,9 +28,11 @@ the page cache.
   change of the rules only the update files differed, by a few bytes, as between two runs of `main`.
 - **CPU per key.** 17 µs at 20 million names, where every filter fits, and 19 µs at 50 million, where
   they don't.
-- **Full replacement of 20 million names.** On `main` it was not done after 90 minutes. With the fix it
-  is still being measured: the bundle is built again after each feed, and the builds for the first 6 of
-  12 feeds took 4.5 to 6.5 minutes each, with a peak of 311 MiB so far.
+- **Full replacement of 20 million names.** On `main` it was not done after 90 minutes. With the fix the 12
+  feeds and the build after each of them took 4,247 s and 2,978 s of CPU, with a peak of 355 MiB and
+  45.5 GB read. A second bundle built from nothing from the same feeds had the same number of names
+  (20,257,749), patterns, rules with conditions and address ranges, and explained 184 of 184 sampled names
+  and addresses the same way.
 
 ## Lookups that are not in order
 
@@ -61,7 +63,14 @@ takes up to 16 MiB.
 The lookup figures and those at 1 million names were measured before a smaller filter could take the
 place of a larger one. The 20 and 50 million names were built with the final version.
 
-## Not covered
+## Very many segments
 
-With more than 1,024 sections in segments without a filter, blocks are read again for nearly every key
-(#2205). That takes more than 500 feeds and far more names than the limit holds filters for.
+A pass finds its place again in up to 16,384 sections of segments (#2205). Before, it kept 1,024 places:
+with more sections than that in segments without a filter, it read a block for nearly every one of them
+again for each key. Scaled test without a block cache, 3,000 keys in order, two sections a feed:
+
+| feeds | reads a key, 1,024 places |
+|---:|---:|
+| 500 | 0.33 |
+| 530 | 694 |
+| 1,200 | 1,265 |
