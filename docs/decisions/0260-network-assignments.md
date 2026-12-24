@@ -57,6 +57,12 @@ its ID), while UniFi groups and tags, network bindings, `$ctag` and browser list
 immutable internal ID. Changing `dns_name` therefore does not rename UniFi groups or tags, and
 clients still using the previous DoH URL or DoT name are refused once edges apply the change.
 
+A device's first plain DNS query from a new address, such as a rotated IPv6 privacy address, can
+come before the gateway knows the address's MAC. When only that is missing, and the source is an
+address of the network the query came in on, the edge has the kernel resolve it, waits up to 250 ms
+and chooses once more (#2175). A source still without a MAC is refused, as is one past the limit of
+32 addresses resolved at once or 8 queries waiting for one address: a UDP source can be forged.
+
 Additional network profiles require
 an ordinary network profile. A named request must never fall back to an ordinary
 profile. Selection refusal returns REFUSED on DNS and DoT and HTTP 403 on named DoH.

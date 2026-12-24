@@ -168,6 +168,8 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 
 # linux
 netlink-sys = "0.9"
+# Sends on a named link (`IP_PKTINFO`) without `unsafe`; rtnetlink uses it too.
+nix = { version = "0.31", default-features = false, features = ["net", "socket", "uio"] }
 netlink-packet-core = "0.9"
 netlink-packet-route = "0.34"
 rtnetlink = "0.24"

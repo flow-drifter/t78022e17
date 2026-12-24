@@ -713,16 +713,27 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
     let dns = &edge.dns;
     let src = inb.client.ip().to_canonical();
     let origin = origin_of(edge, &inb).await;
-    let resolved = super::assigned::resolve_arrived_in(
-        edge,
-        &active,
-        &rt,
-        active.config_version.as_deref(),
-        src,
-        inb.ingress,
-        inb.named_profile,
-        Some(origin),
-    );
+    let choose = || {
+        super::assigned::resolve_arrived_in(
+            edge,
+            &active,
+            &rt,
+            active.config_version.as_deref(),
+            src,
+            inb.ingress,
+            inb.named_profile,
+            Some(origin),
+        )
+    };
+    let mut resolved = choose();
+    // The first query from a device's new address: the kernel may not know its MAC yet (#2175). A
+    // stream's handshake has resolved it already.
+    if inb.proto == Proto::Udp
+        && let Some(link) = resolved.unresolved_on()
+    {
+        crate::neighbour_resolve::resolve(&edge.neighbours, link, src).await;
+        resolved = choose();
+    }
     let (device, dkey) = (&resolved.device, &resolved.key);
     let _slot = match inb.admitted {
         Admitted::Here => match dns.limiter.admit(

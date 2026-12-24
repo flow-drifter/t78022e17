@@ -49,6 +49,7 @@ pub mod local_config;
 pub mod logs;
 pub mod metrics;
 pub mod modules;
+pub mod neighbour_resolve;
 pub mod neighbours;
 pub mod network_dns;
 pub mod oom;
