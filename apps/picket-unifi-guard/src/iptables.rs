@@ -1409,6 +1409,26 @@ fn remove_hooks_and_chains(family: Family, table: &str, parent_chain: &str, chai
     errors
 }
 
+/// Brings the routing rules in line with the `*raw` chains, of which `errors` names those that
+/// couldn't be loaded.
+fn sync_fail_fast(cfg: &GuardConfig, uids: &ResolvedUids, errors: &mut Vec<String>) {
+    for family in [Family::V4, Family::V6] {
+        let raw = format!("{} *raw", family.label());
+        let raw_drops = !errors.iter().any(|e| e.starts_with(&raw));
+        match fail_fast::sync(cfg, uids, family, raw_drops, true) {
+            FailFast::On | FailFast::Off(_) => {}
+            FailFast::Failed(why) => eprintln!(
+                "WARNING: UniFi's blocked {} connections don't fail at once: {why}",
+                family.label()
+            ),
+            FailFast::Left(why) => errors.push(format!(
+                "{} routing rule that refuses UniFi's connections is still loaded: {why}",
+                family.label()
+            )),
+        }
+    }
+}
+
 pub fn apply_rules(cfg: &GuardConfig, uids: &ResolvedUids, state_path: &Path, dry_run: bool) -> Result<()> {
     let raw_v4 = render_raw_rules(cfg, uids, Family::V4);
     let raw_v6 = render_raw_rules(cfg, uids, Family::V6);
@@ -1434,21 +1454,7 @@ pub fn apply_rules(cfg: &GuardConfig, uids: &ResolvedUids, state_path: &Path, dr
         }
     }
     // Only now, so that nothing holds up the chains.
-    for family in [Family::V4, Family::V6] {
-        let raw = format!("{} *raw", family.label());
-        let raw_drops = !errors.iter().any(|e| e.starts_with(&raw));
-        match fail_fast::sync(cfg, uids, family, raw_drops, true) {
-            FailFast::On | FailFast::Off(_) => {}
-            FailFast::Failed(why) => eprintln!(
-                "WARNING: UniFi's blocked {} connections don't fail at once: {why}",
-                family.label()
-            ),
-            FailFast::Left(why) => errors.push(format!(
-                "{} routing rule that refuses UniFi's connections is still loaded: {why}",
-                family.label()
-            )),
-        }
-    }
+    sync_fail_fast(cfg, uids, &mut errors);
 
     let mut nat_kept_for_snat = false;
     if cfg.backstop.enabled {
