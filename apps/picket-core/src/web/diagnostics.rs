@@ -591,7 +591,7 @@ fn export_body<S: Send + 'static>(text: String, slot: S, idle: std::time::Durati
     let (mut writer, body) = super::download::body(1);
     tokio::spawn(async move {
         // Bound after the slot, so the text drops first: the slot frees only once it's gone.
-        let _slot = slot;
+        let slot = slot;
         let text = text;
         for chunk in text.as_bytes().chunks(EXPORT_CHUNK) {
             let chunk = bytes::Bytes::copy_from_slice(chunk);
@@ -599,6 +599,9 @@ fn export_body<S: Send + 'static>(text: String, slot: S, idle: std::time::Durati
                 return;
             }
         }
+        // Before the response ends: its client may ask for another export at once.
+        drop(text);
+        drop(slot);
         writer.finish();
     });
     body
