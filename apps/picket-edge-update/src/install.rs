@@ -167,12 +167,9 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
         // Only the current and previous versions are kept; with no valid previous link there
         // is no previous version to tell apart, so nothing is deleted.
         if let Some(c) = &current {
-            for pruned in prune(&bin, &[opts.version.as_str(), c]).unwrap_or_default() {
-                match pruned {
-                    Ok(done) => rep.actions.push(done),
-                    Err(e) => rep.warnings.push(e),
-                }
-            }
+            let (deleted, failed) = prune(&bin, &[opts.version.as_str(), c]);
+            rep.actions.extend(deleted);
+            rep.warnings.extend(failed);
         }
     }
 
@@ -416,23 +413,27 @@ fn copy_binaries(
     Ok(())
 }
 
-/// Deletes every `bin/<version>/` directory but those in `keep`. Each entry is what was deleted, or
-/// why it couldn't be.
-pub(crate) fn prune(bin: &Dir, keep: &[&str]) -> std::io::Result<Vec<Result<String, String>>> {
-    let mut done = Vec::new();
-    for name in bin.names(10_000)? {
+/// Deletes every `bin/<version>/` directory but those in `keep`. Returns what it deleted and what
+/// went wrong, a line each.
+pub(crate) fn prune(bin: &Dir, keep: &[&str]) -> (Vec<String>, Vec<String>) {
+    let (mut deleted, mut failed) = (Vec::new(), Vec::new());
+    let names = bin.names(10_000).unwrap_or_else(|e| {
+        failed.push(format!("can't list bin: {e}"));
+        Vec::new()
+    });
+    for name in names {
         if !is_release_version(&name)
             || keep.contains(&name.as_str())
             || !matches!(bin.lstat(&name), Ok(Some(m)) if m.file_type().is_dir())
         {
             continue;
         }
-        done.push(match bin.remove(&name) {
-            Ok(_) => Ok(format!("deleted bin/{name}")),
-            Err(e) => Err(format!("can't delete bin/{name}: {e}")),
-        });
+        match bin.remove(&name) {
+            Ok(_) => deleted.push(format!("deleted bin/{name}")),
+            Err(e) => failed.push(format!("can't delete bin/{name}: {e}")),
+        }
     }
-    Ok(done)
+    (deleted, failed)
 }
 
 /// Step 5: write the units as files, retire unlisted `picket-edge*` units, delete a leftover
