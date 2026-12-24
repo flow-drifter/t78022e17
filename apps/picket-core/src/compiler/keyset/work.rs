@@ -9,6 +9,9 @@
 //!   per-part shard histogram and a bounded [`AncestorWindow`] (≤ 254 entries) in RAM. Shard
 //!   planning updates an in-RAM 256-entry provisional map with zero disk I/O, and commit adopts
 //!   the sealed file directly via atomic rename when the cold part is not dropped.
+//! - A full build reads the head's keys from the head itself, beside the feeds' keys in the work
+//!   files ([`ChangedKeys`]).
+//! - Ops that come in key order go to one file, however many there are ([`OpStage`]).
 //! - Full and dense incremental builds keep ops in compact binary form without `bundle_id` or
 //!   redundant `hash128`, maintaining exact shard/touch/rich aggregates in RAM.
 //! - Every temporary file uses the `keyset-scratch` prefix under `reg.staging()` so start-up
@@ -33,7 +36,7 @@ use super::{Op, ShardOps, TouchedKeys};
 use crate::store::codec::{Reader, put_bytes, put_var, unzigzag, zigzag};
 use crate::store::control::Temp;
 use crate::store::fs::FsRef;
-use crate::store::keys::{Counts, KeyRec, KeySetView, RICH, decode_rec, encode_rec};
+use crate::store::keys::{Counts, KeyRec, KeySetView, KeyWalk, RICH, decode_rec, encode_rec};
 use crate::store::kv::{KvCursor, KvFile, KvKind, KvMeta, KvWriter};
 use crate::store::sort::{Sorted, Sorter, Spool, SpoolReader, SpoolWriter, temp_name};
 use crate::store::{StoreError, corrupt};
@@ -308,12 +311,44 @@ fn scratch_temp(fs: &FsRef, staging: &Path, sub: &str) -> Result<Temp> {
 struct ChangedScan {
     last_after: String,
     cursors: Vec<KvCursor>,
+    head: Option<HeadScan>,
 }
+
+/// A walk over the head's keys and the next key it gives.
+struct HeadScan {
+    walk: KeyWalk,
+    next: Option<String>,
+}
+
+impl HeadScan {
+    /// The keys of `view` after `after`.
+    fn after(view: &KeySetView, after: &str) -> crate::store::Result<HeadScan> {
+        let mut scan = HeadScan {
+            walk: view.walk(after)?,
+            next: None,
+        };
+        scan.advance()?;
+        if scan.next.as_deref() == Some(after) {
+            scan.advance()?;
+        }
+        Ok(scan)
+    }
+
+    fn advance(&mut self) -> crate::store::Result<()> {
+        self.next = self.walk.pull()?.map(|(k, _)| k);
+        Ok(())
+    }
+}
+
+/// Makes a failed read of the head's files the build's error ([`super::files`]).
+type HeadErr<'a> = &'a dyn Fn(StoreError) -> anyhow::Error;
 
 /// Compact replacement for `bundle_build_keys`: holds up to `mem_limit` bytes in a `BTreeSet`
 /// (zero disk for routine builds) and spills sorted runs to compressed `KvFile`s for large builds.
 /// A key can be in several runs, and in memory again: merges and ordered reads give it once.
 struct ChangedKeys {
+    /// The head, when all its keys are changed keys: they are read from it, not copied.
+    head: Option<Arc<KeySetView>>,
     mem: BTreeSet<String>,
     mem_bytes: usize,
     mem_limit: usize,
@@ -327,6 +362,7 @@ struct ChangedKeys {
 impl ChangedKeys {
     fn new(mem_limit: usize) -> ChangedKeys {
         ChangedKeys {
+            head: None,
             mem: BTreeSet::new(),
             mem_bytes: 0,
             mem_limit,
@@ -336,6 +372,12 @@ impl ChangedKeys {
             #[cfg(test)]
             compacted_bytes: 0,
         }
+    }
+
+    /// Makes every key of `head` a changed key.
+    fn add_head(&mut self, head: Arc<KeySetView>) {
+        self.scan_cache = None;
+        self.head = Some(head);
     }
 
     fn in_runs(&self, key: &str) -> Result<bool> {
@@ -377,7 +419,7 @@ impl ChangedKeys {
             .first()
             .zip(self.mem.last())
             .map(|(lo, hi)| (lo.as_bytes().to_vec(), hi.as_bytes().to_vec()));
-        let meta = w.finish()?;
+        let meta = w.finish_scratch()?;
         let run = TempKv::open(fs, tmp, meta, bounds)?;
         self.mem.clear();
         self.mem_bytes = 0;
@@ -430,7 +472,7 @@ impl ChangedKeys {
             }
         }
         drop(cursors);
-        let meta = w.finish()?;
+        let meta = w.finish_scratch()?;
         #[cfg(test)]
         {
             self.compacted_bytes = self.compacted_bytes.saturating_add(meta.bytes);
@@ -441,8 +483,14 @@ impl ChangedKeys {
         Ok(())
     }
 
-    fn is_changed(&self, key: &str) -> Result<bool> {
-        Ok(self.mem.contains(key) || self.in_runs(key)?)
+    fn is_changed(&self, key: &str, head_err: HeadErr<'_>) -> Result<bool> {
+        if self.mem.contains(key) || self.in_runs(key)? {
+            return Ok(true);
+        }
+        match &self.head {
+            Some(head) => Ok(head.get(key).map_err(head_err)?.is_some()),
+            None => Ok(false),
+        }
     }
 
     fn open_cursors_after(&self, after: &str) -> Result<Vec<KvCursor>> {
@@ -461,11 +509,11 @@ impl ChangedKeys {
         Ok(cursors)
     }
 
-    fn changed_after(&mut self, after: &str, limit: usize) -> Result<Vec<String>> {
+    fn changed_after(&mut self, after: &str, limit: usize, head_err: HeadErr<'_>) -> Result<Vec<String>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        if self.runs.is_empty() {
+        if self.runs.is_empty() && self.head.is_none() {
             return Ok(self
                 .mem
                 .range::<str, _>((Bound::Excluded(after), Bound::Unbounded))
@@ -473,9 +521,15 @@ impl ChangedKeys {
                 .cloned()
                 .collect());
         }
-        let mut cursors = match self.scan_cache.take() {
-            Some(sc) if sc.last_after == after => sc.cursors,
-            _ => self.open_cursors_after(after)?,
+        let (mut cursors, mut head) = match self.scan_cache.take() {
+            Some(sc) if sc.last_after == after => (sc.cursors, sc.head),
+            _ => {
+                let head = self.head.as_ref().map(|view| HeadScan::after(view, after));
+                (
+                    self.open_cursors_after(after)?,
+                    head.transpose().map_err(head_err)?,
+                )
+            }
         };
         let mut mem_it = self
             .mem
@@ -483,48 +537,32 @@ impl ChangedKeys {
             .peekable();
         let mut out = Vec::with_capacity(limit.min(4096));
         while out.len() < limit {
-            let disk_min = min_cursor(&cursors).and_then(|i| cursors[i].key());
-            let mem_k = mem_it.peek().copied();
-            match (disk_min, mem_k) {
-                (None, None) => break,
-                (Some(dk), None) => {
-                    let key = utf8_key(dk)?;
-                    advance_matching(&mut cursors, key.as_bytes())?;
-                    out.push(key);
-                }
-                (None, Some(mk)) => {
-                    out.push(mk.clone());
-                    mem_it.next();
-                }
-                (Some(dk), Some(mk)) => match dk.cmp(mk.as_bytes()) {
-                    Ordering::Less => {
-                        let key = utf8_key(dk)?;
-                        advance_matching(&mut cursors, key.as_bytes())?;
-                        out.push(key);
-                    }
-                    Ordering::Greater => {
-                        out.push(mk.clone());
-                        mem_it.next();
-                    }
-                    Ordering::Equal => {
-                        let key = mk.clone();
-                        mem_it.next();
-                        advance_matching(&mut cursors, key.as_bytes())?;
-                        out.push(key);
-                    }
-                },
+            let disk_k = min_cursor(&cursors).and_then(|i| cursors[i].key());
+            let mem_k = mem_it.peek().map(|k| k.as_bytes());
+            let head_k = head.as_ref().and_then(|h| h.next.as_deref()).map(str::as_bytes);
+            let Some(min) = [disk_k, mem_k, head_k].into_iter().flatten().min() else {
+                break;
+            };
+            let key = utf8_key(min)?;
+            advance_matching(&mut cursors, key.as_bytes())?;
+            mem_it.next_if(|k| **k == key);
+            if let Some(h) = head.as_mut().filter(|h| h.next.as_ref() == Some(&key)) {
+                h.advance().map_err(head_err)?;
             }
+            out.push(key);
         }
         if let Some(last) = out.last() {
             self.scan_cache = Some(ChangedScan {
                 last_after: last.clone(),
                 cursors,
+                head,
             });
         }
         Ok(out)
     }
 
     fn release(&mut self) {
+        self.head = None;
         self.scan_cache = None;
         self.mem.clear();
         self.mem_bytes = 0;
@@ -1241,15 +1279,27 @@ fn adjust_touched(map: &mut HashMap<(Part, u32), TouchedKeys>, key: (Part, u32),
     }
 }
 
+/// The run [`OpStage`] is writing, with its first and last key.
+struct OpWriter {
+    w: KvWriter,
+    tmp: Temp,
+    first: Vec<u8>,
+    last: Vec<u8>,
+}
+
 /// Compact replacement for `bundle_build_ops` and its two secondary indexes. Keeps up to
 /// `mem_limit` bytes in RAM (zero disk on routine incremental builds) and spills to compressed
 /// `KvFile` runs on large full/dense builds, maintaining exact shard/touch/rich aggregates in RAM.
+/// The key pass writes its ops in key order, so each spill goes on in the file of the one before
+/// it (`writer`); a read that needs the file, or an op before its end, ends it.
 struct OpStage {
     mem: BTreeMap<String, CompactOp>,
     mem_bytes: usize,
     mem_limit: usize,
     filter_budget: u64,
     runs: Vec<TempKv>,
+    /// The run being written; the reads that need it end it first ([`Self::seal`]).
+    writer: Option<OpWriter>,
     window: AncestorWindow<Option<(Part, u64)>>,
     total_rows: u64,
     written: [BTreeMap<u32, i64>; 2],
@@ -1276,6 +1326,7 @@ impl OpStage {
             mem_limit,
             filter_budget: DEFAULT_SCRATCH_FILTER_BUDGET,
             runs: Vec::new(),
+            writer: None,
             window: AncestorWindow::new(),
             total_rows: 0,
             written: [BTreeMap::new(), BTreeMap::new()],
@@ -1349,7 +1400,23 @@ impl OpStage {
         }
     }
 
-    fn lookup_runs(&self, key: &str) -> Result<Option<CompactOp>> {
+    /// True when no op was spilled.
+    fn in_memory(&self) -> bool {
+        self.runs.is_empty() && self.writer.is_none()
+    }
+
+    /// Ends the run being written, so that it can be read.
+    fn seal(&mut self, fs: &FsRef, staging: &Path) -> Result<()> {
+        if let Some(OpWriter { tmp, w, first, last }) = self.writer.take() {
+            let meta = w.finish_scratch()?;
+            self.runs.push(TempKv::open(fs, tmp, meta, Some((first, last)))?);
+            self.maybe_compact(fs, staging)?;
+        }
+        Ok(())
+    }
+
+    fn lookup_runs(&mut self, fs: &FsRef, staging: &Path, key: &str) -> Result<Option<CompactOp>> {
+        self.seal(fs, staging)?;
         if let Some(Some(val)) = probe_runs(&self.runs, key.as_bytes(), self.filter_budget, true)? {
             return Ok(Some(decode_op(&val)?));
         }
@@ -1367,14 +1434,14 @@ impl OpStage {
                 tier: o.tier.clone(),
                 rank_at: o.rank_at.clone(),
             };
-            let existing = if self.runs.is_empty() {
+            let existing = if self.in_memory() {
                 self.mem.get(&o.key).cloned()
             } else if self.window.is_strictly_after_last(&o.key) {
                 None
             } else if let Some(prev) = self.mem.get(&o.key) {
                 Some(prev.clone())
             } else {
-                self.lookup_runs(&o.key)?
+                self.lookup_runs(fs, staging, &o.key)?
             };
             if let Some(prev) = existing {
                 self.apply_aggregates(&o.key, &prev, false);
@@ -1408,29 +1475,35 @@ impl OpStage {
     }
 
     fn flush_mem(&mut self, fs: &FsRef, staging: &Path) -> Result<()> {
-        if self.mem.is_empty() {
+        let (Some((lo, _)), Some((hi, _))) = (self.mem.first_key_value(), self.mem.last_key_value()) else {
             return Ok(());
+        };
+        let (lo, hi) = (lo.as_bytes().to_vec(), hi.as_bytes().to_vec());
+        if self.writer.as_ref().is_some_and(|w| lo <= w.last) {
+            self.seal(fs, staging)?;
         }
-        let tmp = scratch_temp(fs, staging, "ops")?;
-        let mut w =
-            KvWriter::create_with_hint(fs, tmp.path(), staging, KvKind::Base, Some(self.mem.len() as u64))?;
+        let out = match &mut self.writer {
+            Some(out) => out,
+            None => {
+                let tmp = scratch_temp(fs, staging, "ops")?;
+                let w = KvWriter::create(fs, tmp.path(), staging, KvKind::Base)?;
+                self.writer.insert(OpWriter {
+                    tmp,
+                    w,
+                    first: lo,
+                    last: Vec::new(),
+                })
+            }
+        };
         let mut buf = Vec::with_capacity(64);
         for (k, op) in &self.mem {
             buf.clear();
             encode_op(op, &mut buf);
-            w.add(k.as_bytes(), Some(&buf))?;
+            out.w.add(k.as_bytes(), Some(&buf))?;
         }
-        let bounds = self
-            .mem
-            .first_key_value()
-            .zip(self.mem.last_key_value())
-            .map(|((lo, _), (hi, _))| (lo.as_bytes().to_vec(), hi.as_bytes().to_vec()));
-        let meta = w.finish()?;
-        let run = TempKv::open(fs, tmp, meta, bounds)?;
+        out.last = hi;
         self.mem.clear();
         self.mem_bytes = 0;
-        self.runs.push(run);
-        self.maybe_compact(fs, staging)?;
         Ok(())
     }
 
@@ -1474,7 +1547,7 @@ impl OpStage {
             last = key;
         }
         drop(cursors);
-        let meta = w.finish()?;
+        let meta = w.finish_scratch()?;
         #[cfg(test)]
         {
             self.compacted_bytes = self.compacted_bytes.saturating_add(meta.bytes);
@@ -1486,8 +1559,8 @@ impl OpStage {
     }
 
     /// Returns `Some(op.new)` when an op exists for `key`, else `None` (caller falls back to head).
-    fn op_new(&self, key: &str) -> Result<Option<Option<(Part, u64)>>> {
-        if self.runs.is_empty() {
+    fn op_new(&mut self, fs: &FsRef, staging: &Path, key: &str) -> Result<Option<Option<(Part, u64)>>> {
+        if self.in_memory() {
             return Ok(self.mem.get(key).map(|o| o.new.map(|(p, _, v)| (p, v))));
         }
         match self.window.lookup(key) {
@@ -1498,7 +1571,9 @@ impl OpStage {
         if let Some(op) = self.mem.get(key) {
             return Ok(Some(op.new.map(|(p, _, v)| (p, v))));
         }
-        Ok(self.lookup_runs(key)?.map(|o| o.new.map(|(p, _, v)| (p, v))))
+        Ok(self
+            .lookup_runs(fs, staging, key)?
+            .map(|o| o.new.map(|(p, _, v)| (p, v))))
     }
 
     fn op_counts(&self, part: Part) -> ShardOps {
@@ -1538,7 +1613,7 @@ impl OpStage {
         let tag = format!("{PREFIX}-rich");
         let mut sorter = Sorter::new(fs, staging, &tag, RICH_SORT_BYTES, <[u8]>::cmp);
         let mut rec = [0u8; 9];
-        self.for_each(|_, op| {
+        self.for_each(fs, staging, |_, op| {
             if let Some((_, _, ov)) = op.old
                 && ov & RICH != 0
             {
@@ -1607,7 +1682,13 @@ impl OpStage {
 
     /// Visits every distinct op in ascending key order, k-way merging spilled runs and in-memory
     /// ops without forcing compaction.
-    fn for_each(&mut self, mut f: impl FnMut(&str, &CompactOp) -> Result<bool>) -> Result<()> {
+    fn for_each(
+        &mut self,
+        fs: &FsRef,
+        staging: &Path,
+        mut f: impl FnMut(&str, &CompactOp) -> Result<bool>,
+    ) -> Result<()> {
+        self.seal(fs, staging)?;
         #[cfg(test)]
         {
             self.op_scans += 1;
@@ -1672,7 +1753,8 @@ impl OpStage {
         Ok(())
     }
 
-    fn cursor(&self) -> Result<OpCursor> {
+    fn cursor(&mut self, fs: &FsRef, staging: &Path) -> Result<OpCursor> {
+        self.seal(fs, staging)?;
         let mut cursors = Vec::with_capacity(self.runs.len());
         for (i, run) in self.runs.iter().enumerate() {
             let mut c = run.file()?.cursor();
@@ -1687,9 +1769,15 @@ impl OpStage {
         })
     }
 
-    fn shard_changes_direct(&mut self, part: Part, shard: u32) -> Result<Vec<KeyChange>> {
+    fn shard_changes_direct(
+        &mut self,
+        fs: &FsRef,
+        staging: &Path,
+        part: Part,
+        shard: u32,
+    ) -> Result<Vec<KeyChange>> {
         let mut out = Vec::new();
-        self.for_each(|k, op| {
+        self.for_each(fs, staging, |k, op| {
             let side = |st: Option<(Part, u32, u64)>| {
                 st.filter(|(p, s, _)| *p == part && *s == shard)
                     .map(|(_, _, v)| Value::from_stored(v))
@@ -1735,7 +1823,7 @@ impl OpStage {
             writers.insert(s, (sw, Vec::new()));
         }
         let mut buf = Vec::with_capacity(128);
-        self.for_each(|k, op| {
+        self.for_each(fs, staging, |k, op| {
             write_op_shard_change(&mut writers, &mut buf, k.as_bytes(), part, op)?;
             Ok(true)
         })?;
@@ -1759,8 +1847,8 @@ impl OpStage {
             return Ok(Vec::new());
         }
         // Fast path for small in-RAM builds or a single touched shard: zero spool disk.
-        if (self.runs.is_empty() && self.total_rows < OP_SHARD_SPOOL_MIN_ROWS) || touched.len() <= 1 {
-            return self.shard_changes_direct(part, shard);
+        if (self.in_memory() && self.total_rows < OP_SHARD_SPOOL_MIN_ROWS) || touched.len() <= 1 {
+            return self.shard_changes_direct(fs, staging, part, shard);
         }
         if !self.change_spools[pi].contains_key(&shard) {
             self.populate_change_spools(fs, staging, part, shard, &touched)?;
@@ -2617,12 +2705,22 @@ impl BuildWork {
         lock(&self.inner).changed.add(&self.fs, &self.staging, keys)
     }
 
-    pub(crate) fn changed_after(&self, after: &str, limit: usize) -> Result<Vec<String>> {
-        lock(&self.inner).changed.changed_after(after, limit)
+    /// Makes every key of `head` a changed key.
+    pub(crate) fn add_changed_head(&self, head: Arc<KeySetView>) {
+        lock(&self.inner).changed.add_head(head);
     }
 
-    pub(crate) fn is_changed(&self, key: &str) -> Result<bool> {
-        lock(&self.inner).changed.is_changed(key)
+    pub(crate) fn changed_after(
+        &self,
+        after: &str,
+        limit: usize,
+        head_err: HeadErr<'_>,
+    ) -> Result<Vec<String>> {
+        lock(&self.inner).changed.changed_after(after, limit, head_err)
+    }
+
+    pub(crate) fn is_changed(&self, key: &str, head_err: HeadErr<'_>) -> Result<bool> {
+        lock(&self.inner).changed.is_changed(key, head_err)
     }
 
     pub(crate) fn release_changed(&self) {
@@ -2643,7 +2741,7 @@ impl BuildWork {
     }
 
     pub(crate) fn op_new(&self, key: &str) -> Result<Option<Option<(Part, u64)>>> {
-        lock(&self.inner).ops.op_new(key)
+        lock(&self.inner).ops.op_new(&self.fs, &self.staging, key)
     }
 
     pub(crate) fn changed_values(&self, limit: usize) -> Result<Vec<String>> {
@@ -2651,7 +2749,7 @@ impl BuildWork {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        lock(&self.inner).ops.for_each(|k, op| {
+        lock(&self.inner).ops.for_each(&self.fs, &self.staging, |k, op| {
             let old_pv = op.old.map(|(p, _, v)| (p, v));
             let new_pv = op.new.map(|(p, _, v)| (p, v));
             if old_pv != new_pv {
@@ -2682,7 +2780,7 @@ impl BuildWork {
     }
 
     pub(crate) fn op_cursor(&self) -> Result<OpCursor> {
-        lock(&self.inner).ops.cursor()
+        lock(&self.inner).ops.cursor(&self.fs, &self.staging)
     }
 
     pub(crate) fn prefetch_bases(
@@ -2722,8 +2820,8 @@ impl BuildWork {
             return Ok(());
         }
         let want: BTreeSet<u32> = sources.iter().copied().collect();
-        let g = lock(&self.inner);
-        let mut ops = g.ops.cursor()?;
+        let mut g = lock(&self.inner);
+        let mut ops = g.ops.cursor(&self.fs, &self.staging)?;
         if g.bases.has_all(part, &want) {
             let pi = part_idx(part);
             let sp_refs: Vec<&Spool> = want.iter().filter_map(|s| g.bases.spools[pi].get(s)).collect();
@@ -2795,7 +2893,7 @@ impl BuildWork {
             return g.fresh.masked_changes(&self.fs, &self.staging, mask);
         }
         let mut out = Vec::new();
-        g.ops.for_each(|k, op| {
+        g.ops.for_each(&self.fs, &self.staging, |k, op| {
             let old_hit = op.old.is_some_and(|(_, _, v)| v & mask != 0);
             let new_val = op.new.map(|(_, _, v)| v).filter(|v| v & mask != 0);
             if old_hit || new_val.is_some() {
@@ -2817,7 +2915,7 @@ impl BuildWork {
     }
 
     pub(crate) fn for_each_op(&self, f: impl FnMut(&str, &CompactOp) -> Result<bool>) -> Result<()> {
-        lock(&self.inner).ops.for_each(f)
+        lock(&self.inner).ops.for_each(&self.fs, &self.staging, f)
     }
 
     #[cfg(any(test, feature = "testkit"))]
@@ -2825,7 +2923,9 @@ impl BuildWork {
         let mut g = lock(&self.inner);
         match table {
             "bundle_build_keys" => Ok(crate::util::sat_i64(
-                g.changed.changed_after("", usize::MAX)?.len(),
+                g.changed
+                    .changed_after("", usize::MAX, &anyhow::Error::new)?
+                    .len(),
             )),
             "bundle_build_fresh" => Ok(crate::util::sat_i64(
                 usize::try_from(g.fresh.total_rows).unwrap_or(usize::MAX),

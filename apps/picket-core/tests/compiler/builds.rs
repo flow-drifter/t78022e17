@@ -1544,6 +1544,108 @@ async fn last_build(c: &Core, bundle: &str) -> (String, String) {
     (head, mode)
 }
 
+/// A changed definition builds the same keys, values, tiers, address runs and answers over the
+/// version before it as from nothing, also when its work files spill (#2219): one feed leaves, one
+/// joins, then the names of a third move to the cold part. The build after it changes nothing and
+/// keeps the version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_definition_builds_what_a_fresh_build_does() {
+    for spill in [false, true] {
+        let c = core().await;
+        if spill {
+            c.state.keys.set_spill_limits(SpillLimits {
+                changed_bytes: 2048,
+                ops_bytes: 2048,
+                ip_runs: 4,
+            });
+        }
+        common::wait::park_analysis(&c).await;
+        let _test_builds_only = c.state.feeds.dirty().suppress_dispatch();
+        let names = |p: &str, r: std::ops::Range<usize>| -> String {
+            r.map(|i| format!("||{p}{i}.def.example^\n||{p}-{i}.site{}.example^\n", i % 7))
+                .collect()
+        };
+        let stay = format!(
+            "{}||parent.example^\n||rw.example^$dnsrewrite=192.0.2.9\n@@||a3.def.example^\n||198.51.100.7^\n",
+            names("a", 0..400)
+        );
+        let leave = format!("{}||parent.example^$client=192.0.2.1\n", names("b", 0..100));
+        let join = format!("{}||sub.parent.example^\n||10.1.0.0/16^\n", names("c", 0..150));
+        // Names of two feeds: some keep their key when one of them leaves.
+        let shared = names("b", 50..120);
+        for (feed, text) in [
+            ("stay", stay),
+            ("leave", leave),
+            ("join", join),
+            ("shared", shared),
+        ] {
+            manual_feed(&c, feed, json!({})).await;
+            save(&c, feed, &text).await;
+        }
+        let def = |feeds: Value| json!({"id": "def", "name": "def", "feeds": feeds});
+        let first = json!([{"feed": "stay"}, {"feed": "leave"}, {"feed": "shared"}]);
+        put_entity(&c, "bundles", "def", def(first)).await;
+        let old = build_tiered(&c, "def").await.unwrap();
+        let old_keys: Vec<String> = key_names(&c, "def");
+
+        let second = json!([{"feed": "stay"}, {"feed": "join"}, {"feed": "shared"}]);
+        put_entity(&c, "bundles", "def", def(second)).await;
+        let full = build_tiered(&c, "def").await.unwrap();
+        assert_ne!(old, full);
+        assert_eq!(last_build(&c, "def").await.1, "full");
+        let new_keys = key_names(&c, "def");
+        let count = |a: &[String], b: &[String]| {
+            let b: std::collections::BTreeSet<&String> = b.iter().collect();
+            a.iter().filter(|k| !b.contains(k)).count()
+        };
+        let stats: String = q(
+            &c,
+            &format!("SELECT stats_json FROM bundle_versions WHERE bundle_id = 'def' AND head_id = '{full}'"),
+        )
+        .await;
+        let stats: Value = serde_json::from_str(&stats).unwrap();
+        assert_eq!(stats["keys_added"], count(&new_keys, &old_keys));
+        assert_eq!(stats["keys_deleted"], count(&old_keys, &new_keys));
+
+        let third = json!([{"feed": "stay", "tier": "cold"}, {"feed": "join"}, {"feed": "shared"}]);
+        put_entity(&c, "bundles", "def", def(third)).await;
+        let full = build_tiered(&c, "def").await.unwrap();
+        assert_eq!(last_build(&c, "def").await.1, "full");
+        let over_the_old = canonical_bundle_state(&c, "def", &full);
+
+        // Nothing changed: the build that compares every key again keeps the version.
+        c.state
+            .db
+            .write(|db| {
+                db.execute(
+                    "UPDATE bundle_builds SET definition_hash = 'stale' WHERE bundle_id = 'def'",
+                    [],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(build(&c, "def").await.unwrap(), full);
+
+        retire(&c, "def").await;
+        let fresh = build_tiered(&c, "def").await.unwrap();
+        assert_eq!(last_build(&c, "def").await.1, "fresh");
+        assert_eq!(over_the_old, canonical_bundle_state(&c, "def", &fresh));
+        assert!(
+            over_the_old
+                .0
+                .iter()
+                .any(|k| k.1 == picket_rules::compile::Part::Cold)
+        );
+    }
+}
+
+/// The keys of `bundle`'s version.
+fn key_names(c: &Core, bundle: &str) -> Vec<String> {
+    let rows = c.state.keys.head_rows(bundle).unwrap();
+    rows.into_iter().map(|r| r.0).collect()
+}
+
 /// Interleaving (docs/decisions/0003-feed-storage.md, Tests): a fold of a member's store
 /// between the steps of a build. The build keeps the segments it started with and the runs it
 /// reads at, so it builds what an undisturbed build does; the next build reads the folded

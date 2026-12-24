@@ -364,7 +364,16 @@ impl KvWriter {
 
     /// Writes the rest of the file and syncs it. The file is complete at its path; it is not yet
     /// part of any key set.
-    pub fn finish(mut self) -> Result<KvMeta> {
+    pub fn finish(self) -> Result<KvMeta> {
+        self.end(true)
+    }
+
+    /// [`Self::finish`] without the sync, for a work file: it never outlives its build.
+    pub fn finish_scratch(self) -> Result<KvMeta> {
+        self.end(false)
+    }
+
+    fn end(mut self, sync: bool) -> Result<KvMeta> {
         self.cut()?;
         let index_off = self.pos;
         let mut part = Vec::new();
@@ -423,7 +432,11 @@ impl KvWriter {
         let hash = *self.hasher.finalize().as_bytes();
         if let Some(out) = self.out.as_mut() {
             out.write_all(&hash)?;
-            out.sync()?;
+            if sync {
+                out.sync()?;
+            } else {
+                out.flush()?;
+            }
         }
         self.out = None;
         Ok(KvMeta {
