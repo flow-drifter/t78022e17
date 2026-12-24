@@ -423,14 +423,13 @@ fn assert_ip_decisions(c: &Core, head_id: &str, expected: &[(&str, &str)]) {
     }
 }
 
-/// Issue #128: IP shard bases age on the build's own clock with the same `MAX_BASE_AGE_DAYS`
-/// cutoff as domain shards. Untouched expired IP shards with existing delta chains rebase on daily
-/// compaction with no feed edit, changed expired IP shards rebase on edit, and untouched shards
-/// within the age limit keep their base and delta chain.
+/// Issue #128: IP shard bases age on the build's own clock, as domain shards do. Untouched old IP
+/// shards with delta chains rebase on daily compaction with no feed edit, one after the other when
+/// they are as old, a changed one rebases on edit, and younger shards keep their base and chain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ip_shard_bases_rebuild_by_age_on_the_builds_own_clock() {
     use picket_bundle::ips::IpShardId;
-    use picket_core::compiler::assemble::MAX_BASE_AGE_DAYS;
+    use picket_core::compiler::assemble::{AGED_DAYS, MAX_BASE_AGE_DAYS};
 
     let c = core().await;
     let base_ts = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * (MAX_BASE_AGE_DAYS + 60));
@@ -469,7 +468,7 @@ async fn ip_shard_bases_rebuild_by_age_on_the_builds_own_clock() {
     assert_eq!(ip_shard_meta(&c, "ip-age-b", "v4/20").await.0, t0);
     assert_eq!(ip_shard_meta(&c, "ip-age-b", "v6").await.0, t0);
 
-    // Day 2 & 3: create v4/10 (our changed-old shard: expires at day 33, still young at day 31).
+    // Day 2 & 3: create v4/10 (our changed-old shard: old at day 27, still young at day 22).
     let t2 = pin(2);
     rules.push_str("10.0.0.0/24\n");
     save(&c, "ip-age", &rules).await;
@@ -479,20 +478,20 @@ async fn ip_shard_bases_rebuild_by_age_on_the_builds_own_clock() {
     save(&c, "ip-age", &rules).await;
     let _ = build(&c, "ip-age-b").await.unwrap();
 
-    // Day 15 & 16: create v4/30 (our untouched-young shard: still within 30 days at day 31 & 33).
-    let t15 = pin(15);
+    // Day 12 & 13: create v4/30 (our untouched-young shard: young until the end).
+    let t12 = pin(12);
     rules.push_str("30.0.0.0/24\n");
     save(&c, "ip-age", &rules).await;
     let _ = build(&c, "ip-age-b").await.unwrap();
-    pin(16);
+    pin(13);
     rules.push_str("30.0.1.0/24\n");
     save(&c, "ip-age", &rules).await;
-    let h_d16 = build(&c, "ip-age-b").await.unwrap();
-    let (_, _, head_d16) = load(&c, &h_d16);
-    let old_v20_before = head_d16.ip_shard(IpShardId::V4(20)).unwrap().clone();
-    let old_v6_before = head_d16.ip_shard(IpShardId::V6).unwrap().clone();
-    let old_v10_before = head_d16.ip_shard(IpShardId::V4(10)).unwrap().clone();
-    let young_v30_before = head_d16.ip_shard(IpShardId::V4(30)).unwrap().clone();
+    let h_d13 = build(&c, "ip-age-b").await.unwrap();
+    let (_, _, head_d13) = load(&c, &h_d13);
+    let old_v20_before = head_d13.ip_shard(IpShardId::V4(20)).unwrap().clone();
+    let old_v6_before = head_d13.ip_shard(IpShardId::V6).unwrap().clone();
+    let old_v10_before = head_d13.ip_shard(IpShardId::V4(10)).unwrap().clone();
+    let young_v30_before = head_d13.ip_shard(IpShardId::V4(30)).unwrap().clone();
     let v10_meta_before = ip_shard_meta(&c, "ip-age-b", "v4/10").await;
     let v30_meta_before = ip_shard_meta(&c, "ip-age-b", "v4/30").await;
     assert_eq!(old_v20_before.deltas.len(), 1);
@@ -501,33 +500,34 @@ async fn ip_shard_bases_rebuild_by_age_on_the_builds_own_clock() {
     assert_eq!(young_v30_before.deltas.len(), 1);
     assert_eq!(v10_meta_before.0, t2);
     assert_eq!(v10_meta_before.1, 1);
-    assert_eq!(v30_meta_before.0, t15);
+    assert_eq!(v30_meta_before.0, t12);
     assert_eq!(v30_meta_before.1, 1);
     assert!(v30_meta_before.2 > 0);
 
-    // Day 30 (exact cutoff for t0): created_at == old_cutoff is within limit -> nothing rebases.
-    pin(MAX_BASE_AGE_DAYS);
-    let h_d30 = run_daily_compaction(&c, "ip-age-b").await;
-    assert_eq!(
-        h_d30, h_d16,
-        "exact age-limit boundary keeps existing bases and chains"
-    );
+    // Four address parts, so the oldest base may be 24 days old, the next one 19 and the third one 14.
+    // Day 16: v4/10, the third one, is just that old.
+    pin(AGED_DAYS - 8);
+    let again = run_daily_compaction(&c, "ip-age-b").await;
+    assert_eq!(again, h_d13, "exact age boundary keeps existing bases and chains");
 
-    // Day 31: daily compaction with no feed edit rebases untouched expired v4/20 & v6 while
-    // keeping untouched young v4/10 (29d) and v4/30 (16d) intact.
-    let t31 = pin(MAX_BASE_AGE_DAYS + 1);
-    let h_d31 = run_daily_compaction(&c, "ip-age-b").await;
-    assert_ne!(
-        h_d31, h_d16,
-        "daily compaction publishes a new head for expired IP bases"
-    );
-    let (_, _, head_d31) = load(&c, &h_d31);
-
-    for (id, name, before) in [
-        (IpShardId::V4(20), "v4/20", &old_v20_before),
-        (IpShardId::V6, "v6", &old_v6_before),
+    // Day 17: a daily compaction without a feed edit gives the oldest a new base, which is one of the
+    // two of day 0. The other one, now the oldest, waits until v4/10 is over 19 days old, on day 22.
+    // v4/10 and v4/30 keep theirs.
+    let mut head_before = head_d13;
+    let mut h_d22 = h_d13;
+    for (day, id, name) in [
+        (AGED_DAYS - 7, IpShardId::V4(20), "v4/20"),
+        (AGED_DAYS - 2, IpShardId::V6, "v6"),
     ] {
-        let after = head_d31.ip_shard(id).unwrap();
+        let at = pin(day);
+        h_d22 = run_daily_compaction(&c, "ip-age-b").await;
+        let (_, _, head) = load(&c, &h_d22);
+        for r in &head_before.ip_shards {
+            if r.ip_shard != id {
+                assert_eq!(head.ip_shard(r.ip_shard).unwrap(), r, "day {day}");
+            }
+        }
+        let (before, after) = (head_before.ip_shard(id).unwrap(), head.ip_shard(id).unwrap());
         assert!(
             after.deltas.is_empty(),
             "{name}: delta chain must clear on rebase"
@@ -543,22 +543,22 @@ async fn ip_shard_bases_rebuild_by_age_on_the_builds_own_clock() {
         assert_eq!(after.checksum, before.checksum, "{name}: checksum preserved");
         assert_eq!(
             ip_shard_meta(&c, "ip-age-b", name).await,
-            (t31.clone(), 0, 0),
+            (at, 0, 0),
             "{name}: fresh base timestamp and cleared bookkeeping"
         );
+        head_before = head;
     }
-    assert_eq!(head_d31.ip_shard(IpShardId::V4(10)).unwrap(), &old_v10_before);
-    assert_eq!(head_d31.ip_shard(IpShardId::V4(30)).unwrap(), &young_v30_before);
+    let head_d22 = head_before;
     assert_eq!(ip_shard_meta(&c, "ip-age-b", "v4/10").await, v10_meta_before);
     assert_eq!(ip_shard_meta(&c, "ip-age-b", "v4/30").await, v30_meta_before);
     assert_eq!(
-        runs_by_shard(canonical_bundle_state(&c, "ip-age-b", &h_d31).1),
+        runs_by_shard(canonical_bundle_state(&c, "ip-age-b", &h_d22).1),
         full_fold_ip_runs(&c, "ip-age-b").await,
         "daily compaction preserves complete IP coverage"
     );
     assert_ip_decisions(
         &c,
-        &h_d31,
+        &h_d22,
         &[
             ("20.0.0.1", "block"),
             ("20.0.1.1", "block"),
@@ -571,37 +571,37 @@ async fn ip_shard_bases_rebuild_by_age_on_the_builds_own_clock() {
         ],
     );
 
-    // Day 33: small edit to expired v4/10 (age 31d) rebases it instead of appending another delta;
-    // untouched young v4/30 (age 18d) keeps its base and chain, and freshly rebased v4/20 & v6 stay put.
-    let v20_at_d31 = head_d31.ip_shard(IpShardId::V4(20)).unwrap().clone();
-    let v6_at_d31 = head_d31.ip_shard(IpShardId::V6).unwrap().clone();
-    let t33 = pin(MAX_BASE_AGE_DAYS + 3);
+    // Day 27: a small edit to v4/10 (25 days) rebases it instead of appending another delta;
+    // untouched young v4/30 (15 days) keeps its base and chain, and the new v4/20 & v6 stay put.
+    let v20_at_d22 = head_d22.ip_shard(IpShardId::V4(20)).unwrap().clone();
+    let v6_at_d22 = head_d22.ip_shard(IpShardId::V6).unwrap().clone();
+    let t27 = pin(AGED_DAYS + 3);
     rules.push_str("10.0.2.0/24\n");
     save(&c, "ip-age", &rules).await;
-    let h_d33 = build(&c, "ip-age-b").await.unwrap();
-    let (_, _, head_d33) = load(&c, &h_d33);
+    let h_d27 = build(&c, "ip-age-b").await.unwrap();
+    let (_, _, head_d27) = load(&c, &h_d27);
 
-    let v10_after = head_d33.ip_shard(IpShardId::V4(10)).unwrap();
+    let v10_after = head_d27.ip_shard(IpShardId::V4(10)).unwrap();
     assert!(
         v10_after.deltas.is_empty(),
         "changed old v4/10 must rebase, not append delta"
     );
     assert_eq!(v10_after.base_seq, v10_after.seq);
     assert_ne!(v10_after.base, old_v10_before.base);
-    assert_eq!(ip_shard_meta(&c, "ip-age-b", "v4/10").await, (t33, 0, 0));
+    assert_eq!(ip_shard_meta(&c, "ip-age-b", "v4/10").await, (t27, 0, 0));
 
-    assert_eq!(head_d33.ip_shard(IpShardId::V4(30)).unwrap(), &young_v30_before);
+    assert_eq!(head_d27.ip_shard(IpShardId::V4(30)).unwrap(), &young_v30_before);
     assert_eq!(ip_shard_meta(&c, "ip-age-b", "v4/30").await, v30_meta_before);
-    assert_eq!(head_d33.ip_shard(IpShardId::V4(20)).unwrap(), &v20_at_d31);
-    assert_eq!(head_d33.ip_shard(IpShardId::V6).unwrap(), &v6_at_d31);
+    assert_eq!(head_d27.ip_shard(IpShardId::V4(20)).unwrap(), &v20_at_d22);
+    assert_eq!(head_d27.ip_shard(IpShardId::V6).unwrap(), &v6_at_d22);
     assert_eq!(
-        runs_by_shard(canonical_bundle_state(&c, "ip-age-b", &h_d33).1),
+        runs_by_shard(canonical_bundle_state(&c, "ip-age-b", &h_d27).1),
         full_fold_ip_runs(&c, "ip-age-b").await,
         "changed old IP shard rebase preserves complete IP coverage"
     );
     assert_ip_decisions(
         &c,
-        &h_d33,
+        &h_d27,
         &[
             ("10.0.0.1", "block"),
             ("10.0.1.1", "block"),

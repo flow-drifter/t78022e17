@@ -16,8 +16,9 @@
 //!   with the largest overlay is rebuilt first ([`overlay_compaction`]: this bundle's parts in the
 //!   build, another bundle's as its compaction build, `Request::compact`). While the head would name
 //!   more deltas than fit in the size a reader accepts, or its longest chains would all reach their
-//!   limit together, the parts with the longest ones are rebuilt ([`head_compaction`]); a head that is too large all the same fails the build. The daily compaction
-//!   build applies the base-age backstop to untouched shards.
+//!   limit together, the parts with the longest ones are rebuilt ([`head_compaction`]); a head that
+//!   is too large all the same fails the build. The rebuilds by age are spread too, a share in
+//!   one build a day ([`age_compaction`]); the daily compaction build sees that there is one.
 //! - **Bases** (stage `Base`, one per step): streamed from the shard's state, sorted by reversed
 //!   name: the materialised rows merged with the build's ops, or a fresh build's staged keys
 //!   (bundles.md §2 "Full shard build"). Its files go to the blob store in the same step; only
@@ -70,6 +71,11 @@ use super::tier::HotCost;
 pub const MAX_CHAIN_DELTAS: u64 = 1000;
 /// A base this old is rebuilt (bundles.md §5).
 pub const MAX_BASE_AGE_DAYS: i64 = 30;
+/// The age at which the oldest base is rebuilt while builds run every day. The days up to
+/// [`MAX_BASE_AGE_DAYS`] are for daily compactions that are missed, up to four in a row.
+pub const AGED_DAYS: i64 = 24;
+/// The days over which the rebuilds of bases of one age are spread ([`age_compaction`]).
+pub const AGE_SPREAD_DAYS: i64 = 20;
 /// The most bytes a delta reference takes in a head, with its comma.
 const DELTA_REF_BYTES: usize = 144;
 /// Bytes a head keeps for all but its delta references and feed runs: its parts' bases (at most 769,
@@ -905,6 +911,7 @@ async fn plan_parts(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
         hot_limit_compaction(cx, ctx, &mut a).await?;
         if let Some(head) = &prev_head {
             head_compaction(&mut a, &ip, head, max_head_deltas(&ctx.runs));
+            age_compaction(&mut a, &ip, head, now);
         }
     }
     queue_tasks(&mut a);
@@ -1453,8 +1460,85 @@ fn max_head_deltas(runs: &super::spec::Runs) -> u64 {
 /// build. So the longest one is rebuilt early when the chains no longer leave room to take them one
 /// per build: one as long as [`MAX_CHAIN_DELTAS`], one a delta shorter, and so on.
 fn head_compaction(a: &mut Assembly, ip: &IpOutcome, prev_head: &Head, max: u64) {
-    // The parts that keep their base: the references each would have, its size, the part.
-    let mut chains: Vec<(u64, u64, PartId)> = Vec::new();
+    let mut kept = kept_bases(a, ip, prev_head);
+    let mut total = kept.iter().fold(0u64, |n, k| n.saturating_add(k.deltas));
+    kept.sort_by_key(|k| (std::cmp::Reverse(k.deltas), k.size));
+    let due = (0u64..)
+        .zip(&kept)
+        .map(|(i, k)| k.deltas.saturating_add(i).saturating_sub(MAX_CHAIN_DELTAS))
+        .max()
+        .unwrap_or(0);
+    for (i, k) in (0u64..).zip(kept) {
+        if total <= max && i >= due {
+            break;
+        }
+        rebuild_part(a, &k.id);
+        total = total.saturating_sub(k.deltas);
+    }
+}
+
+/// Spreads the rebuilds by age. Bases made in one build would all pass [`MAX_BASE_AGE_DAYS`] in one
+/// build too, which would write every name again and have each edge download the parts that changed
+/// since. A base made for any other reason counts by its new age. The hot, cold and address parts each
+/// have their own turns, since a part of names costs far more than one of a few addresses.
+fn age_compaction(a: &mut Assembly, ip: &IpOutcome, prev_head: &Head, now: jiff::Timestamp) {
+    let new = |pp: &Option<PartPlan>| pp.as_ref().map_or(0, |pp| pp.bases.len());
+    // The new head's hot, cold and address parts: those with a new base, then the others.
+    let mut parts = [new(&a.hot), new(&a.cold), a.ip_bases.len()];
+    let mut kinds: [Vec<(i64, PartId)>; 3] = Default::default();
+    for k in kept_bases(a, ip, prev_head) {
+        let kind = match k.id {
+            PartId::Shard(Part::Hot, _) => 0,
+            PartId::Shard(Part::Cold, _) => 1,
+            PartId::Ip(_) => 2,
+        };
+        parts[kind] += 1;
+        if let Some(made) = crate::util::parse_ts(&k.created_at) {
+            kinds[kind].push((now.duration_since(made).as_secs(), k.id));
+        }
+    }
+    for (mut kept, parts) in kinds.into_iter().zip(parts) {
+        kept.sort_by_key(|(age, _)| std::cmp::Reverse(*age));
+        let ages: Vec<i64> = kept.iter().map(|(age, _)| *age).collect();
+        for (_, id) in kept.iter().take(aged_bases(&ages, parts)) {
+            rebuild_part(a, id);
+        }
+    }
+}
+
+/// How many of the oldest bases to rebuild now, by their ages in seconds, oldest first. The others of
+/// the `parts` parts of their kind get a new base anyway. The oldest may
+/// be [`AGED_DAYS`] old, the next one an even share of [`AGE_SPREAD_DAYS`] less, and so on. When one is
+/// past that, those that would be within a day are rebuilt too: building a base reads every name of the
+/// bundle, and one pass serves several, so the next pass is a day away however many builds there are.
+fn aged_bases(ages: &[i64], parts: usize) -> usize {
+    const DAY: i64 = 24 * 3600;
+    let share = (AGE_SPREAD_DAYS * DAY / crate::util::sat_i64(parts).max(1)).max(1);
+    // Once the `n` oldest are new, each of the others may be `n` shares older than before.
+    let due_after = |wait: i64| {
+        let due = (0i64..).zip(ages).map(|(i, age)| {
+            let over = age.saturating_add(wait + i * share) - AGED_DAYS * DAY;
+            ((over.max(0) + share - 1) / share).min(i + 1)
+        });
+        crate::util::nonneg_usize(due.max().unwrap_or(0))
+    };
+    if due_after(0) == 0 { 0 } else { due_after(DAY) }
+}
+
+/// A part that keeps its base in this build.
+struct KeptBase {
+    id: PartId,
+    /// The deltas its chain has after the build.
+    deltas: u64,
+    /// Its names or address runs.
+    size: u64,
+    /// When its base was made.
+    created_at: String,
+}
+
+/// The parts of the new head that keep their base, by the plan so far.
+fn kept_bases(a: &Assembly, ip: &IpOutcome, prev_head: &Head) -> Vec<KeptBase> {
+    let mut kept = Vec::new();
     for pp in [a.hot.as_ref(), a.cold.as_ref()].into_iter().flatten() {
         for e in pp
             .dir
@@ -1462,10 +1546,13 @@ fn head_compaction(a: &mut Assembly, ip: &IpOutcome, prev_head: &Head, max: u64)
             .iter()
             .filter(|e| !pp.bases.contains_key(&e.shard))
         {
-            let row = a.prev_rows.get(&(pp.part, e.shard));
-            let (deltas, keys) = row.map_or((0, 0), |r| (r.deltas, r.keys));
-            let refs = deltas.saturating_add(u64::from(pp.deltas.contains(&e.shard)));
-            chains.push((refs, keys, PartId::Shard(pp.part, e.shard)));
+            let row = a.prev_rows.get(&(pp.part, e.shard)).cloned().unwrap_or_default();
+            kept.push(KeptBase {
+                id: PartId::Shard(pp.part, e.shard),
+                deltas: row.deltas.saturating_add(u64::from(pp.deltas.contains(&e.shard))),
+                size: row.keys,
+                created_at: row.created_at,
+            });
         }
     }
     for id in prev_head.ip_shards.iter().map(|r| r.ip_shard) {
@@ -1473,24 +1560,15 @@ fn head_compaction(a: &mut Assembly, ip: &IpOutcome, prev_head: &Head, max: u64)
         if a.ip_bases.contains(&id) || changed == Some(&0) {
             continue;
         }
-        let (deltas, runs) = a.prev_ip_rows.get(&id).map_or((0, 0), |r| (r.deltas, r.runs));
-        let refs = deltas.saturating_add(u64::from(changed.is_some()));
-        chains.push((refs, runs, PartId::Ip(id)));
+        let row = a.prev_ip_rows.get(&id).cloned().unwrap_or_default();
+        kept.push(KeptBase {
+            id: PartId::Ip(id),
+            deltas: row.deltas.saturating_add(u64::from(changed.is_some())),
+            size: row.runs,
+            created_at: row.created_at,
+        });
     }
-    let mut total = chains.iter().fold(0u64, |n, (refs, ..)| n.saturating_add(*refs));
-    chains.sort_by_key(|(refs, size, _)| (std::cmp::Reverse(*refs), *size));
-    let due = (0u64..)
-        .zip(&chains)
-        .map(|(i, (refs, ..))| refs.saturating_add(i).saturating_sub(MAX_CHAIN_DELTAS))
-        .max()
-        .unwrap_or(0);
-    for (i, (refs, _, id)) in (0u64..).zip(chains) {
-        if total <= max && i >= due {
-            break;
-        }
-        rebuild_part(a, &id);
-        total = total.saturating_sub(refs);
-    }
+    kept
 }
 
 /// The head's blob. A head larger than a reader accepts is an error: published, no edge would take it
@@ -2452,6 +2530,8 @@ async fn live_sets(
 
 #[cfg(test)]
 mod tests {
+    use picket_bundle::shard_dir::ShardEntry;
+
     use super::*;
 
     #[test]
@@ -2634,6 +2714,155 @@ mod tests {
         assert_eq!(a.ip_bases, expected);
     }
 
+    /// A directory of as many shards as there can be, numbered from `from`.
+    fn full_dir(from: u32) -> ShardDir {
+        let entries = (0u32..256)
+            .map(|i| ShardEntry {
+                prefix: i,
+                prefix_bits: 8,
+                shard: from + i,
+            })
+            .collect();
+        ShardDir::new(entries).unwrap()
+    }
+
+    /// The plan of a part with that directory, whose shards all get a delta when `touched`.
+    fn full_part(part: Part, from: u32, touched: bool) -> PartPlan {
+        PartPlan {
+            part,
+            dir: full_dir(from),
+            next: from + 256,
+            bases: BTreeMap::new(),
+            deltas: if touched {
+                (from..from + 256).collect()
+            } else {
+                BTreeSet::new()
+            },
+            counts: BTreeMap::new(),
+            cant_split: Vec::new(),
+            renumber: Vec::new(),
+        }
+    }
+
+    /// Bases of about one age are rebuilt about a day's share at a time, in builds at least a day apart,
+    /// and none gets to the age limit, also with four daily compactions missed in a row or when parts go.
+    #[test]
+    fn bases_of_one_age_are_not_rebuilt_together() {
+        const HOUR: i64 = 3600;
+        for (parts, per_day) in [1usize, 5, 64, 220, 257]
+            .iter()
+            .flat_map(|n| [(*n, 1i64), (*n, 24)])
+        {
+            // Days without a build, and the day a quarter of the parts goes.
+            for (missed, gone) in [(0, 0), (3, 0), (21, 0), (40, 0), (0, 20)] {
+                // Made within the first day.
+                let mut made: Vec<i64> = (0..parts as i64).map(|i| i % 24 * HOUR).collect();
+                let share = parts.div_ceil(AGE_SPREAD_DAYS as usize);
+                let (mut all, mut last, mut pass) = (0, 24 * HOUR, 0);
+                for build in per_day + 1..=120 * per_day {
+                    let (now, day) = (build * 24 / per_day * HOUR, build / per_day);
+                    if missed > 0 && (missed..missed + 4).contains(&day) {
+                        continue;
+                    }
+                    if gone == day {
+                        made.truncate(parts - parts / 4);
+                    }
+                    made.sort_unstable();
+                    let ages: Vec<i64> = made.iter().map(|m| now - m).collect();
+                    assert!(
+                        ages[0] < MAX_BASE_AGE_DAYS * 24 * HOUR,
+                        "{parts} parts, day {day}"
+                    );
+                    let n = aged_bases(&ages, ages.len());
+                    // The shares of the days since the last build, of the day ahead and of a started day,
+                    // and one more when parts went, as the ages of the rest were spread for more parts.
+                    let days = usize::try_from((now - last) / (24 * HOUR)).unwrap().max(1);
+                    let most = share * (days + 2 + usize::from(gone > 0));
+                    assert!(n <= most, "{n} of {parts} parts on day {day}");
+                    last = now;
+                    if n > 0 {
+                        assert!(gone > 0 || now - pass >= 24 * HOUR, "{parts} parts, day {day}");
+                        pass = now;
+                    }
+                    made[..n].fill(now);
+                    all += n;
+                }
+                assert!(all <= parts * 7, "{all} bases for {parts} parts");
+            }
+        }
+    }
+
+    /// Many new parts beside an old one don't get another base with it.
+    #[test]
+    fn new_bases_are_not_rebuilt_with_an_old_one() {
+        const DAY: i64 = 24 * 3600;
+        let mut ages = vec![3600; 256];
+        ages[0] = AGED_DAYS * DAY;
+        assert_eq!(aged_bases(&ages, 256), 0);
+        ages[0] += 3600;
+        assert_eq!(aged_bases(&ages, 256), 1);
+    }
+
+    /// Bases that the build makes anyway count, as new ones: without them the others would seem too close
+    /// in age. Here address parts that come back in this build, and parts another compaction rebuilds.
+    #[test]
+    fn bases_made_for_another_reason_count_as_new() {
+        let now: jiff::Timestamp = "2026-02-01T00:00:00Z".parse().unwrap();
+        // 32 parts as old as they may be among 64, one after the other.
+        let made = |i: i64| {
+            let age = AGED_DAYS * 24 * 3600 - i * AGE_SPREAD_DAYS * 24 * 3600 / 64;
+            crate::util::ts(&(now - jiff::SignedDuration::from_secs(age)))
+        };
+        let ids: Vec<IpShardId> = (0..64).map(IpShardId::V4).collect();
+        let rows = (0i64..)
+            .zip(&ids[..32])
+            .map(|(i, id)| (*id, ip_row(&made(i), 0)))
+            .collect();
+        for before in [&ids[..32], &ids[..]] {
+            let mut a = Assembly {
+                prev_ip_rows: BTreeMap::clone(&rows),
+                ip_bases: ids[32..].iter().copied().collect(),
+                ..Assembly::default()
+            };
+            age_compaction(&mut a, &IpOutcome::default(), &prev_head_with(before), now);
+            assert_eq!(a.ip_bases.len(), 32, "{} parts before", before.len());
+        }
+    }
+
+    /// The hot, cold and address parts each have their own turns, and a base that is made anyway or has
+    /// no date is left alone.
+    #[test]
+    fn each_kind_of_part_ages_on_its_own() {
+        let now: jiff::Timestamp = "2026-02-01T00:00:00Z".parse().unwrap();
+        let days_old = |d: i64| crate::util::ts(&(now - jiff::SignedDuration::from_hours(24 * d)));
+        let ids: Vec<IpShardId> = (1..=40).map(IpShardId::V4).collect();
+        let row = |d| ShardRow {
+            created_at: days_old(d),
+            ..ShardRow::default()
+        };
+        let mut a = Assembly {
+            hot: Some(full_part(Part::Hot, 0, true)),
+            cold: Some(full_part(Part::Cold, 1_000, true)),
+            prev_rows: (0..256)
+                .flat_map(|s| [((Part::Hot, s), row(1)), ((Part::Cold, 1_000 + s), row(5))])
+                .collect(),
+            prev_ip_rows: ids.iter().map(|id| (*id, ip_row(&days_old(26), 0))).collect(),
+            ..Assembly::default()
+        };
+        a.ip_bases.insert(ids[0]);
+        a.prev_ip_rows.insert(ids[1], ip_row("", 0));
+        age_compaction(&mut a, &IpOutcome::default(), &prev_head_with(&ids), now);
+        let (hot, cold) = (a.hot.unwrap(), a.cold.unwrap());
+        assert_eq!(hot.bases.len(), 0);
+        // 5 days old when the last one may be 4: what came due since, and what does within a day.
+        assert_eq!((cold.bases.len(), cold.deltas.len()), (25, 231));
+        assert!(!a.ip_bases.contains(&ids[1]));
+        assert!(
+            a.ip_bases.len() >= 38,
+            "26 days old together, all but a few are past their turn"
+        );
+    }
+
     /// Parts that every update changes get their new bases one after the other, not all in the build in
     /// which their chains reach the limit, whether or not the head's size limits them too.
     #[test]
@@ -2685,7 +2914,6 @@ mod tests {
     /// one that touches a single part never more than one.
     #[test]
     fn a_head_of_many_long_chains_stays_readable() {
-        use picket_bundle::shard_dir::ShardEntry;
         let delta = |seq: u64| DeltaRef {
             seq: u64::from(u32::MAX) + seq,
             blake3: "a".repeat(64),
@@ -2698,41 +2926,17 @@ mod tests {
         let runs: super::super::spec::Runs = (0..200).map(|i| (format!("feed-{i}"), i64::MAX)).collect();
         let max = max_head_deltas(&runs);
 
-        let dir = |from: u32| {
-            let entries = (0u32..256)
-                .map(|i| ShardEntry {
-                    prefix: i,
-                    prefix_bits: 8,
-                    shard: from + i,
-                })
-                .collect();
-            ShardDir::new(entries).unwrap()
-        };
         let ids: Vec<IpShardId> = (0..=255).map(IpShardId::V4).chain([IpShardId::V6]).collect();
         let ip_of = |changed: &[IpShardId]| IpOutcome {
             changed: changed.iter().map(|id| (*id, 1)).collect(),
             ..IpOutcome::default()
         };
-        let part = |part: Part, from: u32, touched: bool| PartPlan {
-            part,
-            dir: dir(from),
-            next: from + 256,
-            bases: BTreeMap::new(),
-            deltas: if touched {
-                (from..from + 256).collect()
-            } else {
-                BTreeSet::new()
-            },
-            counts: BTreeMap::new(),
-            cant_split: Vec::new(),
-            renumber: Vec::new(),
-        };
         let prev = prev_head_with(&ids);
         let (mut rows, mut ip_rows) = (HashMap::new(), BTreeMap::new());
         let mut plan = |touched: bool, ip: &IpOutcome| {
             let mut a = Assembly {
-                hot: Some(part(Part::Hot, 1_000_000, touched)),
-                cold: Some(part(Part::Cold, 2_000_000, touched)),
+                hot: Some(full_part(Part::Hot, 1_000_000, touched)),
+                cold: Some(full_part(Part::Cold, 2_000_000, touched)),
                 prev_rows: std::mem::take(&mut rows),
                 prev_ip_rows: std::mem::take(&mut ip_rows),
                 ..Assembly::default()
@@ -2801,9 +3005,9 @@ mod tests {
                 .collect()
         };
         let mut head = Head {
-            shard_dir: dir(1_000_000).entries().to_vec(),
+            shard_dir: full_dir(1_000_000).entries().to_vec(),
             shards: shards(Part::Hot, 1_000_000),
-            cold_shard_dir: dir(2_000_000).entries().to_vec(),
+            cold_shard_dir: full_dir(2_000_000).entries().to_vec(),
             cold_shards: shards(Part::Cold, 2_000_000),
             feed_runs: runs.keys().map(|f| (f.clone(), u64::MAX)).collect(),
             answers_digest: "c".repeat(64),

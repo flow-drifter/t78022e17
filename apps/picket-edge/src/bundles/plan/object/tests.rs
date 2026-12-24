@@ -220,6 +220,50 @@ fn a_routine_update_is_one_batch() {
     assert_eq!(p.batches[0].end, p.steady);
 }
 
+/// Core gives old parts their new bases a few at a time. With parts of one size and no overlays, a
+/// version with one new base peaks no higher on the edge than one with new bases for all parts, whether
+/// they swap one by one or, for a changed profile, are staged beside the running ones.
+#[test]
+fn one_new_base_peaks_no_higher_than_all_of_them() {
+    let names: Vec<String> = (0..400).map(|i| format!("||n{i}.test^")).collect();
+    let lines: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut w = World::default();
+    let running = hinted(sharded("ads", &lines, 100), 8, 2);
+    w.run(&running);
+    let before = profile(&[], &["ads"]);
+    w.config(&policy(&[("home", before.clone())], 384));
+    // The same names in other bases, as when their chains are folded in.
+    let peak = |w: &mut World, new_bases: usize, staged: bool| {
+        let mut t = running.clone();
+        for s in t.head.shards.iter_mut().take(new_bases) {
+            s.base = "f".repeat(64);
+            s.seq += 1;
+            s.base_seq = s.seq;
+        }
+        let id = t.head.to_blob().1;
+        w.know(&t, &id);
+        let mut home = before.clone();
+        home.before_answer_budget_ms += u32::from(staged);
+        let p = w.plan(&target(&policy(&[("home", home)], 384), &[("ads", &id)]));
+        assert_eq!(p.outcome, Outcome::Normal);
+        assert_eq!(
+            p.steps.iter().any(|s| s.phase == Phase::Staged && s.builds > 0),
+            staged
+        );
+        peak_of(p.start, &p.steps)
+    };
+    let shards = running.head.shards.len();
+    assert!(shards >= 4, "{shards} shards");
+    for staged in [false, true] {
+        let (one, all) = (peak(&mut w, 1, staged), peak(&mut w, shards, staged));
+        assert!(one <= all, "staged {staged}: {one} bytes for one, {all} for all");
+        assert!(
+            !staged || one < all,
+            "all of them are held beside the running ones"
+        );
+    }
+}
+
 /// Taint and closure (§3.4): a profile field change taints the profile, which stages its
 /// changing ladder bundles and the unit of the provider it attaches before_answer, whose changing
 /// scope bundle stages with it. The staged step holds their parts; nothing else does.
