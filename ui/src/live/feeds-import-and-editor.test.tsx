@@ -1344,6 +1344,32 @@ describe("live manual file editor for new feeds, load errors, and version confli
     });
   });
 
+  it.each([
+    ["an open line with changes", () => {
+      fireEvent.click(screen.getByRole("button", { name: "Edit line 1" }));
+      fireEvent.change(screen.getByLabelText("Line 1 text"), { target: { value: "||a-edited.example^" } });
+    }, "||a-edited.example^"],
+    ["a new line that wasn't added", () => {
+      fireEvent.change(screen.getByLabelText("New rule or comment"), { target: { value: "||new.example^" } });
+    }, "||new.example^"],
+    ["an open line without changes", () => {
+      fireEvent.click(screen.getByRole("button", { name: "Edit line 1" }));
+    }, null],
+  ])("asks before leaving the line view only when text would be lost: %s (#2002)", async (_, act, text) => {
+    const asks = text !== null;
+    await openLines("manual-leave", "||a.example^\n||b.example^\n");
+    await screen.findByText("||a.example^");
+    act();
+    // What the console's own prompts on leaving the page go by.
+    expect(document.querySelector("[data-unsaved]") !== null).toBe(asks);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    fireEvent.click(screen.getByRole("button", { name: "Accepted records" }));
+    expect(confirm).toHaveBeenCalledTimes(asks ? 1 : 0);
+    expect(screen.queryByRole("table", { name: "Manual source lines" }) !== null).toBe(asks);
+    if (asks) expect(screen.getByDisplayValue(text)).toBeInTheDocument();
+    confirm.mockRestore();
+  });
+
   it("says before importing which rule types an export leaves out (#1844)", async () => {
     const exported = (as: "json" | "file") => {
       const modes = { dns: { mode: "drop" }, ip: { mode: "replace" }, browser: { mode: "replace" } };
