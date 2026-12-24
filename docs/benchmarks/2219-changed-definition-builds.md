@@ -28,6 +28,9 @@ Where the time goes after the change from `hot` to `auto`:
 | Write the shards | 4.3 s | none change | none change |
 | Commit | 0.1 s | 5.3 s | 3.6 s |
 
+On a much busier machine, with 2 million names, the first build took 32.0 s before and 30.5 s now, and the one
+after the change from `hot` to `auto` 60.9 s before and 38.6 s now.
+
 - **Same output.** The version ids after all five steps, and every key with its part, value and tier, are the
   same before and now.
 - **Collecting** copied every key of the last version into the temporary files, in a single step of 4.4 s that
@@ -50,6 +53,6 @@ Where the time goes after the change from `hot` to `auto`:
 
 ## Limits
 
-- "Now" ran once, "before" twice.
+- "Now" ran once with 4 million names, "before" twice.
 - The re-rank after such a build is not part of these times. It took about as long again.
 - Rules with conditions, patterns and IP rules were not in the workload.

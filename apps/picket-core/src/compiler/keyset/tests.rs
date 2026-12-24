@@ -1606,7 +1606,7 @@ fn stage3_fresh_dup_after_flush_verify_and_rich_overflow() {
     keys.end_build(B);
 }
 
-/// A full build whose ops change most of the head: they go to one unsynced work file, and its commit
+/// A full build whose ops change most of the head: they go to one work file, and its commit
 /// writes the new base without a delta before it. The base holds what the ops leave. A damaged work
 /// file and a full disk fail the commit and leave the head as it was, not marked damaged.
 #[test]
@@ -1681,9 +1681,18 @@ fn a_build_that_changes_most_keys_writes_one_work_file_and_one_base() {
     assert!(prepare_on(&keys, &mut core, plan.clone()).is_err());
     keys.end_build(B);
 
+    // The disk is full once the work file is written: the base stops at its first block.
     stage(&core);
+    keys.scratch.work_of(B).for_each_op(|_, _| Ok(false)).unwrap();
     mem.set_quota(Some(mem.used_bytes() + 64));
     assert!(prepare_on(&keys, &mut core, plan.clone()).is_err());
+    let full: Vec<String> = mem
+        .quota_failures()
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    assert!(full.iter().any(|p| p.starts_with("/d/staging/kv-")), "{full:?}");
+    assert!(work_files("/staging/kv-").is_empty());
     mem.set_quota(None);
     keys.end_build(B);
     assert!(!reg.is_damaged(B));
@@ -1821,6 +1830,19 @@ fn changed_keys_repeated_across_overlapping_runs_match_the_tables() {
             work.set_filter_budget(budget);
             let oracle_conn = sql::oracle_db();
             let oracle = SqlKeys::new(&oracle_conn, B, false);
+            // The head shares every third key with the lists and has keys of its own.
+            let head: Vec<String> = all
+                .iter()
+                .enumerate()
+                .flat_map(|(i, k)| {
+                    (i % 3 == 0)
+                        .then(|| k.clone())
+                        .into_iter()
+                        .chain([format!("{k}_")])
+                })
+                .collect();
+            let recs: Vec<(&str, u64)> = head.iter().map(|k| (k.as_str(), 1)).collect();
+            keys.put_head(B, &recs).unwrap();
             let kv = keys.build(&core, B, false);
             let add = |new: &[String]| {
                 oracle.add_changed(new).unwrap();
@@ -1871,6 +1893,16 @@ fn changed_keys_repeated_across_overlapping_runs_match_the_tables() {
             let more: Vec<String> = all.iter().chain(&absent).cloned().collect();
             read(7, &more);
             assert_eq!(kv.changed_after("", 10_000).unwrap(), sorted(more));
+
+            // The head's keys join, and a key is added between two pages.
+            oracle.add_changed(&head).unwrap();
+            kv.seed(Seed::All).unwrap();
+            for page in [1, 7, 10_000] {
+                read(page, &[format!("com.over.0500.{page}")]);
+            }
+            for k in all.iter().chain(&absent).chain(&head) {
+                assert_eq!(kv.is_changed(k).unwrap(), oracle.is_changed(k).unwrap(), "{k}");
+            }
             drop(kv);
             keys.end_build(B);
         }
