@@ -3913,8 +3913,8 @@ async fn a_deleted_providers_cap_alert_resolves() {
     .await;
 }
 
-/// Removing many feeds in one edit writes the provider's `exclude` to the change journal once, with
-/// every excluded file, not once per feed. A file really named `a*.txt` takes only its own `files`
+/// Removing many feeds in one edit writes the provider's `exclude`, and the feeds of their bundle,
+/// to the change journal once, not once per feed. A file really named `a*.txt` takes only its own `files`
 /// entry with it, not the pattern `a*.txt`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bulk_removal_journals_exclude_once_and_keeps_the_pattern() {
@@ -3944,12 +3944,14 @@ async fn a_bulk_removal_journals_exclude_once_and_keeps_the_pattern() {
     })
     .await;
     settle(&c, "hz").await;
-    let newest = q_i64(
-        &c,
-        "SELECT max(id) FROM config_changes WHERE entity = ?1",
-        "feed_provider",
-    )
-    .await;
+    let mut bundle = get_json(&c, "/bundles/block-common").await;
+    let own = bundle["feeds"].clone();
+    let members = bundle["feeds"].as_array_mut().unwrap();
+    members.extend(feed_ids(&c).iter().map(|f| json!({"feed": f})));
+    let (st, v) = put(&c, "/bundles/block-common", bundle).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let held = get_json(&c, "/bundles/block-common").await["feeds"].clone();
+    let newest = q_i64(&c, "SELECT max(id) FROM config_changes WHERE entity <> ?1", "").await;
 
     let (st, v) = post(
         &c,
@@ -3960,31 +3962,93 @@ async fn a_bulk_removal_journals_exclude_once_and_keeps_the_pattern() {
     assert_eq!(st, StatusCode::OK, "{v}");
     let provider = get_json(&c, "/feed-providers/hz").await;
     assert_eq!(provider["files"], json!([patterns[0]]));
-    let rows: Vec<String> = c
-        .state
-        .db
-        .read(move |db| {
-            let mut st = db.prepare(
-                "SELECT diff_json FROM config_changes WHERE entity = 'feed_provider' AND id > ?1 ORDER BY id",
-            )?;
-            let rows = st.query_map([newest], |r| r.get(0))?.collect::<Result<_, _>>()?;
-            Ok::<_, anyhow::Error>(rows)
-        })
-        .await
-        .unwrap();
-    let excludes: Vec<Value> = rows
-        .iter()
-        .map(|r| serde_json::from_str::<Value>(r).unwrap()["changes"]["exclude"].clone())
-        .filter(|x| !x.is_null())
-        .collect();
-    let bytes: usize = rows.iter().map(String::len).sum();
-    assert_eq!(excludes.len(), 1, "{} rows, {bytes} bytes", rows.len());
-    assert_eq!(excludes[0]["before"], json!(exclude));
-    assert_eq!(excludes[0]["after"], provider["exclude"]);
+    let journaled = async |entity: &'static str, field: &str| {
+        let rows: Vec<String> = c
+            .state
+            .db
+            .read(move |db| {
+                let mut st = db.prepare(
+                    "SELECT diff_json FROM config_changes WHERE entity = ?1 AND id > ?2 ORDER BY id",
+                )?;
+                let rows = st
+                    .query_map(rusqlite::params![entity, newest], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                Ok::<_, anyhow::Error>(rows)
+            })
+            .await
+            .unwrap();
+        let mut changes: Vec<Value> = rows
+            .iter()
+            .map(|r| serde_json::from_str::<Value>(r).unwrap()["changes"][field].clone())
+            .filter(|x| !x.is_null())
+            .collect();
+        let bytes: usize = rows.iter().map(String::len).sum();
+        assert_eq!(changes.len(), 1, "{entity}: {} rows, {bytes} bytes", rows.len());
+        changes.remove(0)
+    };
+    let feeds = journaled("bundle", "feeds").await;
+    assert_eq!((&feeds["before"], &feeds["after"]), (&held, &own));
+    let excluded = journaled("feed_provider", "exclude").await;
+    assert_eq!(excluded["before"], json!(exclude));
+    assert_eq!(excluded["after"], provider["exclude"]);
     assert_eq!(
         provider["exclude"].as_array().unwrap().len(),
         exclude.len() + files.len()
     );
+}
+
+/// Adding a file really named `a*.txt` drops only its own `exclude` entry: the pattern `a*.txt`
+/// stays, and keeps the file out like any other it matches. A bulk edit is refused for that, as it
+/// is for the others, and changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_a_file_named_like_a_pattern_keeps_the_exclude_pattern() {
+    let (srv, repo) = github::fake().await;
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(1, &[("a*.txt", "||a.example^\n"), ("a1.txt", "||b.example^\n")]);
+        r.commits = vec![commit("2026-01-01T00:00:00Z", false)];
+    }
+    let c = core_with(Some(&srv), None).await;
+    let add = json!({"file": "a*.txt", "feed": {"format": "adblock"}});
+    let both = json!(["a*.txt", "a\\*.txt"]);
+    for (id, path, body, status, exclude) in [
+        (
+            "one",
+            "/feed-providers/one/files",
+            add.clone(),
+            StatusCode::OK,
+            json!(["a*.txt"]),
+        ),
+        (
+            "many",
+            "/feed-providers/many/files/apply",
+            json!({"add": [add]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            both.clone(),
+        ),
+    ] {
+        let (st, v) = post(
+            &c,
+            "/feed-providers",
+            json!({"id": id, "name": id, "module": "github", "config": {"owner": "o", "repo": "r"},
+                   "files": [{"match": "z.txt", "feed": {"format": "adblock"}}],
+                   "exclude": both}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        // Without a listing no file could be added, whatever `exclude` holds.
+        wait_until("the listing", || async {
+            let listing = get_json(&c, &format!("/feed-providers/{id}/listing")).await;
+            let items = listing["items"].as_array().unwrap().clone();
+            items.iter().any(|x| x["file"] == "a*.txt")
+        })
+        .await;
+        settle(&c, id).await;
+        let (st, v) = post(&c, path, body).await;
+        assert_eq!(st, status, "{path}: {v}");
+        let provider = get_json(&c, &format!("/feed-providers/{id}")).await;
+        assert_eq!(provider["exclude"], exclude, "{path}");
+    }
 }
 
 /// Content-based format detection, atomic `files/apply` validation (ambiguous requires manual
