@@ -721,7 +721,11 @@ fn failing_rollback_step_is_retried_then_kept_and_recovered_before_the_duplicate
     // back from the snapshot first, then drops the duplicate, leaving the result.
     w.sys.clear_calls();
     w.pending("1.5.0", Some("req-1"), false);
+    // Nor had it cleared the interruptions that the result settles.
+    let count = w.real("/data/picket/bin/.update-interrupted.json");
+    std::fs::write(&count, r#"{"version": "1.5.0", "runs": ["a", "b"]}"#).unwrap();
     assert_eq!(w.update(), RunEnd::Duplicate);
+    assert!(!count.exists());
     let calls = w.sys.calls();
     assert!(
         calls.contains(&"systemctl reenable picket-edge.service".to_string()),
