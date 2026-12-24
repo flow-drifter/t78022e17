@@ -561,31 +561,36 @@ impl Spool {
             }
         };
         let before = f.metadata()?;
-        let written = self.write_member(&mut f, &m.bytes).and_then(|()| f.sync_data());
-        if let Err(e) = written {
-            // A failed append may have left part of the member (ENOSPC, EIO, the drive pulled):
-            // cut the file back to its last complete member, and append no more to it either
-            // way, so nothing is ever written behind damage that would end its read-back
-            // (edge.md §11; edge-unifi.md §1: no spool record is lost). The entries stay with
-            // the caller, which writes them again to a new segment.
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort truncate rollback on partial spool write"
-            )]
-            let _ = f.set_len(before.len()).and_then(|()| f.sync_data());
-            let now = f.metadata().ok();
-            drop(f);
-            if let (Some(meta), Some(now)) = (self.segs.get_mut(&key), now) {
-                let alloc = fsutil::allocated_bytes(&now);
-                env.disk_delta(loc, fsutil::byte_delta(alloc, meta.alloc));
-                meta.len = now.len();
-                meta.alloc = alloc;
+        let written = self
+            .write_member(&mut f, &m.bytes)
+            .and_then(|()| f.sync_data())
+            .and_then(|()| f.metadata());
+        let after_meta = match written {
+            Ok(m) => m,
+            Err(e) => {
+                // A failed append may have left part of the member (ENOSPC, EIO, the drive pulled):
+                // cut the file back to its last complete member, and append no more to it either
+                // way, so nothing is ever written behind damage that would end its read-back
+                // (no spool record is lost). The entries stay with
+                // the caller, which writes them again to a new segment.
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort truncate rollback on partial spool write"
+                )]
+                let _ = f.set_len(before.len()).and_then(|()| f.sync_data());
+                let now = f.metadata().ok();
+                drop(f);
+                if let (Some(meta), Some(now)) = (self.segs.get_mut(&key), now) {
+                    let alloc = fsutil::allocated_bytes(&now);
+                    env.disk_delta(loc, fsutil::byte_delta(alloc, meta.alloc));
+                    meta.len = now.len();
+                    meta.alloc = alloc;
+                }
+                self.seal(key);
+                self.discard_if_empty(key, env);
+                return Err(e);
             }
-            self.seal(key);
-            self.discard_if_empty(key, env);
-            return Err(e);
-        }
-        let after_meta = f.metadata()?;
+        };
         drop(f);
         let alloc_before = fsutil::allocated_bytes(&before);
         let alloc_after = fsutil::allocated_bytes(&after_meta);
