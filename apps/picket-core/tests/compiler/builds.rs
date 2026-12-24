@@ -649,6 +649,33 @@ async fn the_largest_overlay_on_the_edge_is_rebuilt_first() {
     )
     .await;
     assert_eq!(usize::try_from(charged).unwrap(), loaded.overlay_bytes());
+    // The bundle budget counts what the edge holds, its overlays once.
+    let (held, overlay) = (loaded.memory_usage() as u64, loaded.overlay_bytes() as u64);
+    assert!(overlay > held / 2, "{overlay} of {held}");
+    let version = ha.clone();
+    c.state
+        .db
+        .read(move |db| {
+            use picket_core::compiler::{budget, store};
+            let sizes = store::head_sizes(db, &[("ba".into(), version.clone())])?;
+            let heads = BTreeMap::from([("ba".to_string(), version)]);
+            let budgets = |bundle| budget::Budgets {
+                bundle,
+                overlay,
+                ..Default::default()
+            };
+            let resolve = |bundle| {
+                let needed = ["ba".to_string()].into();
+                budget::resolve(&budgets(bundle), &needed, &heads, None, &sizes, &BTreeMap::new())
+            };
+            let fits = resolve(held);
+            assert_eq!((fits.total, fits.overlay), (held, overlay));
+            assert_eq!(fits.heads, heads);
+            assert!(resolve(held - 1).heads.is_empty());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     assert!(!head_a.shards[0].deltas.is_empty(), "ba's change is a delta");
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
     assert_eq!(
