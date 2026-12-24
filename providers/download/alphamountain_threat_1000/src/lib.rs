@@ -158,7 +158,7 @@ impl Module {
         })
         .await
         .map_err(|e| CheckError::Failed(anyhow::anyhow!("the conversion failed: {e}")))?
-        .map_err(|e| CheckError::Failed(anyhow::anyhow!("cannot convert the CSV: {e}")))?;
+        .map_err(|e| anyhow::Error::new(e).context("cannot convert the CSV"))?;
         drop(csv_file);
         if stats.rejected_cells > 0 || stats.bad_rows > 0 {
             tracing::info!(provider = %ctx.provider_id, rejected_cells = stats.rejected_cells, bad_rows = stats.bad_rows, "alphaMountain CSV rows rejected");

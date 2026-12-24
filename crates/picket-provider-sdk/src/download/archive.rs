@@ -1119,6 +1119,37 @@ mod tests {
         assert!(format!("{:#}", result.unwrap_err()).contains("archive check cancelled"));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
+    #[test]
+    fn only_the_hosts_download_limit_is_reported_as_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |limits: &Limits, cap: u64| {
+            let mut source = stage_sync_in(dir.path(), "source", 1 << 20).unwrap();
+            source.write(&tar(&[(b"list", 0, &[b'x'; 4096])])).unwrap();
+            let needed = BTreeSet::from(["list".to_owned()]);
+            let source = source.finish().unwrap();
+            let e = extract_sync(source, Format::Tar, limits, &needed, "member", cap, || Ok(())).unwrap_err();
+            CheckError::from(e.context("cannot read the archive"))
+        };
+        let e = run(&Limits::default(), 4095);
+        assert!(
+            matches!(&e, CheckError::OverDownloadLimit(o) if o.0 == 4095),
+            "{e}"
+        );
+        for limits in [
+            Limits {
+                member_bytes: 4095,
+                ..Limits::default()
+            },
+            Limits {
+                expanded_bytes: 4095,
+                ..Limits::default()
+            },
+        ] {
+            let e = run(&limits, 1 << 20);
+            assert!(matches!(&e, CheckError::Failed(_)), "{e}");
+            assert!(!e.to_string().contains("max_download_mib"), "{e}");
+        }
+    }
     fn extract(bytes: &[u8], limits: &Limits) -> Result<Vec<(String, Vec<u8>)>> {
         extract_as(bytes, Format::Auto, limits)
     }

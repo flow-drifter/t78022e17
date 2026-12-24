@@ -143,7 +143,8 @@ delayed_kinds! {
         "How long an edge's heartbeats must keep showing more than 1 % of its upstream answers invalid, counted from the first \
          such heartbeat, before the alert is raised.";
     FEED_DOWN = "feed_down", 3600,
-        "How long a feed's checks must keep failing, counted from the first failure, before the alert is raised.";
+        "How long a feed's checks must keep failing, counted from the first failure, before the alert is raised. A file over \
+         feeds.max_download_mib raises it at the first failed check.";
     FEED_PROVIDER_DOWN = "feed_provider_down", 3600,
         "How long a feed provider's checks must keep failing, counted from the first failure, before the alert is raised.";
     SQS_QUEUE_DOWN = "sqs_queue_down", 3600,
@@ -1008,7 +1009,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "Feed failing",
-        "A feed's checks keep failing; its last good content stays in use.",
+        "A feed's checks keep failing, or its file is over the download limit; its last good content stays in use.",
         Waits(delayed::FEED_DOWN),
         Condition(
             None,

@@ -1,12 +1,14 @@
 //! `feed_provider_down` and `feed_down` (#1553) on a manual clock: each is raised once every
 //! check has failed for the delay in `alerts.delays`, or the default when none is set, and not
 //! before. Its title names no duration, so it is right whatever the delay. While checks keep
-//! failing it stays one alert, and the next good check resolves it.
+//! failing it stays one alert, and the next good check resolves it. A file over the download limit
+//! raises `feed_down` at the first failed check instead, for each such feed and not once more for
+//! the provider.
 
 use crate::common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::Core;
@@ -23,12 +25,18 @@ const MINUTE: Duration = Duration::from_secs(60);
 /// A core on `time` whose feeds download from `srv`, with `kind`'s delay set to `delay` (the
 /// default when `None`). Sessions last while the clock moves an hour between requests.
 async fn core_at(srv: &TestServer, time: &ManualTime, kind: &str, delay: Option<&str>) -> Core {
-    let mut patch = json!({"web": {"tls": "off", "session_idle": "12h"}});
+    let mut settings = json!({});
     if let Some(d) = delay {
         let mut delays = serde_json::Map::new();
         delays.insert(kind.to_string(), json!(d));
-        patch["alerts"] = json!({"delays": delays});
+        settings["alerts"] = json!({"delays": delays});
     }
+    core_set(srv, time, settings).await
+}
+
+/// [`core_at`] with these settings.
+async fn core_set(srv: &TestServer, time: &ManualTime, mut patch: serde_json::Value) -> Core {
+    patch["web"] = json!({"tls": "off", "session_idle": "12h"});
     common::start_core_with(
         Some(patch),
         picket_core::run::StartOptions {
@@ -222,4 +230,242 @@ async fn feed_down_follows_a_set_delay() {
 async fn feed_down_follows_the_default_delay() {
     let wait = Duration::from_secs(delayed::FEED_DOWN.default_s());
     feed_down(None, wait).await;
+}
+
+const OVER: &str = "the list is over the 1 MiB download limit; raise feeds.max_download_mib";
+
+/// A plain list over 1 MiB, and under 2.
+fn big_list() -> String {
+    let mut s = String::new();
+    while s.len() <= 1 << 20 {
+        s.push_str(&format!("host-{}.example\n", s.len()));
+    }
+    s
+}
+
+fn gzip(b: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(b).unwrap();
+    gz.finish().unwrap()
+}
+
+async fn set_limit(c: &Core, mib: u32) {
+    let r = ui(c, Method::PUT, "/settings")
+        .json(&json!({"feeds": {"max_download_mib": mib}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+}
+
+/// The feed's alert is open for a file over the limit, raised once, and its provider has none.
+async fn over_limit(c: &Core, feed: &str) {
+    let name = c.state.feeds.def(feed).unwrap().name;
+    let provider = c.state.feeds.def(feed).and_then(|d| d.provider).unwrap();
+    let a = alert(c, &format!("feed_down:{feed}")).await.expect(feed);
+    assert_eq!((a.state, a.count), (AlertState::Open, 1), "{feed}");
+    assert_eq!(
+        a.title,
+        format!("Feed {name}: the list is over the download limit")
+    );
+    assert_eq!(a.details["last_error"], OVER, "{feed}");
+    assert!(
+        alert(c, &format!("feed_provider_down:{provider}"))
+            .await
+            .is_none(),
+        "{feed}"
+    );
+}
+
+/// The only file of a provider is over the limit: its feed's alert comes with the first failed
+/// check and the provider's never does. It gives a later failure's own cause. Raising the limit
+/// checks the feed before its backoff ends, and the file loads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_feed_over_the_limit_alerts_at_once_and_loads_once_it_is_raised() {
+    let status = Arc::new(AtomicUsize::new(200));
+    let (st, list) = (status.clone(), big_list());
+    let srv = TestServer::start(&[HOST], move |_: &Seen| match st.load(Ordering::SeqCst) {
+        200 => Reply::ok(list.clone()),
+        _ => Reply::status(503),
+    })
+    .await;
+    let time = ManualTime::new();
+    let c = core_set(&srv, &time, json!({"feeds": {"max_download_mib": 1}})).await;
+    create_feed(
+        &c,
+        json!({"id": "big", "name": "Big", "provider": "http", "provider_config": {"url": format!("https://{HOST}/big.txt")}}),
+    )
+    .await;
+    let free = || async { !c.state.feeds.is_busy("big") && !c.state.feeds.is_checking("big") };
+    wait_until("the first failed check", || async {
+        checks(&c, "big").await >= 1 && free().await
+    })
+    .await;
+    over_limit(&c, "big").await;
+
+    // Another failure waits for the provider's threshold, and the open alert says what it is.
+    status.store(503, Ordering::SeqCst);
+    check_after(&c, &time, MINUTE, "big").await;
+    let a = alert(&c, "feed_down:big").await.unwrap();
+    assert_eq!(a.state, AlertState::Open);
+    assert_eq!(a.title, "Feed Big: every check is failing");
+    assert!(
+        a.details["last_error"].as_str().unwrap().contains("503"),
+        "{}",
+        a.details
+    );
+    assert!(alert(&c, "feed_provider_down:big").await.is_none());
+
+    // Past the provider's threshold it is still the feed's alert alone.
+    status.store(200, Ordering::SeqCst);
+    for _ in 0..4 {
+        check_after(&c, &time, 30 * MINUTE, "big").await;
+    }
+    over_limit(&c, "big").await;
+
+    // The next check is due only after the backoff, until the limit is raised. A "check now" that
+    // came while the scheduler's own check ran is still to be done first.
+    let mut due = None;
+    for _ in 0..5 {
+        check_after(&c, &time, Duration::ZERO, "big").await;
+        c.state.feeds.clear_last_check("big");
+        due = c.state.feeds.next_due("big");
+        if due.unwrap() > c.state.clock.now() + jiff::SignedDuration::from_mins(10) {
+            break;
+        }
+    }
+    let now = c.state.clock.now();
+    assert!(
+        due.unwrap() > now + jiff::SignedDuration::from_mins(10),
+        "{due:?} at {now}"
+    );
+    let before = checks(&c, "big").await;
+    set_limit(&c, 2).await;
+    wait_until("the check the raised limit starts", || async {
+        checks(&c, "big").await > before && free().await
+    })
+    .await;
+    assert_eq!(
+        alert(&c, "feed_down:big").await.unwrap().state,
+        AlertState::Resolved
+    );
+}
+
+/// The limit counts what a file decompresses to: sent with a content encoding, as a gzip file and
+/// as a member of an archive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compressed_feed_over_the_limit_alerts_at_once() {
+    let list = big_list();
+    let packed = gzip(list.as_bytes());
+    let tar = gzip(&picket_provider_sdk::testkit::tar(&[(
+        b"lists/big",
+        b'0',
+        list.as_bytes(),
+    )]));
+    assert!(packed.len().max(tar.len()) < 1 << 20);
+    let srv = TestServer::start(&[HOST], move |s: &Seen| match s.path.as_str() {
+        "/encoded" => Reply::ok(list.clone()).gzip(),
+        "/list.gz" => Reply::ok(packed.clone()),
+        _ => Reply::ok(tar.clone()),
+    })
+    .await;
+    let time = ManualTime::new();
+    let c = core_set(&srv, &time, json!({"feeds": {"max_download_mib": 1}})).await;
+    for (id, path) in [("encoded", "encoded"), ("gz", "list.gz")] {
+        create_feed(
+            &c,
+            json!({"id": id, "name": id, "provider": "http", "provider_config": {"url": format!("https://{HOST}/{path}")}}),
+        )
+        .await;
+    }
+    let r = ui(&c, Method::POST, "/feed-providers")
+        .json(
+            &json!({"id": "tar", "name": "Tar", "module": "http", "config": {"url": format!("https://{HOST}/lists.tar.gz"), "archive": "tar"},
+                      "files": [{"match": "lists/*", "feed": {"format": "plain"}}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    for id in ["encoded", "gz", "tar-lists-big"] {
+        wait_until(id, || async {
+            checks(&c, id).await >= 1 && !c.state.feeds.is_busy(id)
+        })
+        .await;
+        over_limit(&c, id).await;
+    }
+}
+
+/// One file of a provider is over the limit: one alert, for that feed. When every file is, each
+/// feed has its own and the provider none.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_feed_over_the_limit_has_its_own_alert() {
+    let (srv, repo) = common::github::fake().await;
+    let list = big_list();
+    repo.lock()
+        .unwrap()
+        .set(1, &[("a.txt", list.as_str()), ("b.txt", "b.example\n")]);
+    let time = ManualTime::new();
+    let c = core_set(&srv, &time, json!({"feeds": {"max_download_mib": 1}})).await;
+    let r = ui(&c, Method::POST, "/feed-providers")
+        .json(
+            &json!({"id": "two", "name": "Two", "module": "github", "config": {"owner": "o", "repo": "r"},
+                      "files": [{"match": "*.txt", "feed": {"format": "plain"}}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    wait_until("both feeds' first checks", || async {
+        checks(&c, "two-a").await >= 1
+            && checks(&c, "two-b").await >= 1
+            && !c.state.feeds.is_checking("two")
+            && !c.state.feeds.is_busy("two-b")
+    })
+    .await;
+    over_limit(&c, "two-a").await;
+    assert!(alert(&c, "feed_down:two-b").await.is_none());
+
+    repo.lock()
+        .unwrap()
+        .set(2, &[("a.txt", list.as_str()), ("b.txt", list.as_str())]);
+    check_after(&c, &time, 5 * MINUTE, "two-b").await;
+    over_limit(&c, "two-a").await;
+    over_limit(&c, "two-b").await;
+}
+
+/// A new provider whose one file's format is still to be detected has no feed yet: its own alert
+/// comes at once, and the raised limit gives it its feed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_provider_over_the_limit_alerts_at_once_without_a_feed() {
+    let list = big_list();
+    let srv = TestServer::start(&[HOST], move |_: &Seen| Reply::ok(list.clone())).await;
+    let time = ManualTime::new();
+    let c = core_set(&srv, &time, json!({"feeds": {"max_download_mib": 1}})).await;
+    let r = ui(&c, Method::POST, "/feed-providers")
+        .json(&json!({"id": "new", "name": "New", "module": "http", "config": {"url": format!("https://{HOST}/n.txt")}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
+    wait_until("the provider's alert", || async {
+        alert(&c, "feed_provider_down:new").await.is_some() && !c.state.feeds.is_checking("new")
+    })
+    .await;
+    let a = alert(&c, "feed_provider_down:new").await.unwrap();
+    assert_eq!(a.title, "Feed provider New: the list is over the download limit");
+    assert_eq!(a.details["last_error"], OVER);
+    assert!(c.state.feeds.provider_feeds("new").is_empty());
+
+    c.state.feeds.clear_last_check("new");
+    set_limit(&c, 2).await;
+    wait_until("the feed and its first file", || async {
+        !c.state.feeds.provider_feeds("new").is_empty() && checks(&c, "new").await >= 1
+    })
+    .await;
+    assert_eq!(
+        alert(&c, "feed_provider_down:new").await.unwrap().state,
+        AlertState::Resolved
+    );
 }

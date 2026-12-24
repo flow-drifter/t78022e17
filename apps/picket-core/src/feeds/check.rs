@@ -15,7 +15,10 @@
 //! 3. **The provider:** the check is recorded (`feed_provider_checks`, with its cause); the
 //!    module's provider state and listing are kept. A check that failed as a whole, or in every
 //!    file, starts or continues the provider's failing streak (`feed_provider_down` after its
-//!    threshold, 1 h); any file that succeeds ends it. A walk the module couldn't finish raises
+//!    threshold, 1 h); any file that succeeds ends it. A check whose feeds all failed only
+//!    because their files are over the download limit raises no provider alert: each feed has its
+//!    own (step 4), or the provider's comes at once while it has no feed. A walk the module
+//!    couldn't finish raises
 //!    `feed_provider_listing_incomplete` for a provider whose `files` holds globs, until a
 //!    listing succeeds. A listing adds feeds for newly selected files ([`super::select`]). The
 //!    first check of a provider of one file whose format is to be detected asks for that file:
@@ -26,7 +29,8 @@
 //!    to the newest run's: unchanged, the file's state still kept) and the run goes to the heavy
 //!    lane; an error (`Missing` included) → recorded, the feed's error backoff, and `feed_down`
 //!    once every check of the feed has failed for its threshold while the provider's other
-//!    checks work. After `RateLimited` (a rate limit, or a server cooldown such as an `http`
+//!    checks work. A file over the download limit raises it at once.
+//!    After `RateLimited` (a rate limit, or a server cooldown such as an `http`
 //!    `Retry-After`, also one a module noted on a request whose check it kept:
 //!    [`Ctx::note_cooldown`]), no check of a provider in the same pause scope
 //!    ([`Registry::pause_scope`](crate::modules::download::Registry::pause_scope)) starts until `until`, scheduled or "Check now", however long past
@@ -921,14 +925,18 @@ async fn finish(
             };
             let results = feeds
                 .iter()
-                .map(|_| match rl {
-                    Some(until) => Err(CheckError::RateLimited { until }),
-                    None => Err(CheckError::Failed(anyhow!("{msg}"))),
+                .map(|_| {
+                    Err(match &e {
+                        CheckError::RateLimited { until } => CheckError::RateLimited { until: *until },
+                        CheckError::OverDownloadLimit(over) => CheckError::OverDownloadLimit(*over),
+                        _ => CheckError::Failed(anyhow!("{msg}")),
+                    })
                 })
                 .collect();
             let whole = WholeFailure {
                 msg,
                 rate_limited: rl,
+                over_limit: matches!(e, CheckError::OverDownloadLimit(_)),
             };
             return finish_feeds(
                 state,
@@ -1038,6 +1046,8 @@ struct Gens {
 struct WholeFailure {
     msg: String,
     rate_limited: Option<Timestamp>,
+    /// The file it asked for is over the download limit.
+    over_limit: bool,
 }
 
 #[expect(
@@ -1113,15 +1123,29 @@ async fn finish_feeds(
         (Some(w), ..) => Some(crate::util::sanitize_for_message(&w.msg, MAX_ERROR)),
         (None, true, _) => results
             .iter()
-            .find_map(|r| r.as_ref().err())
+            .filter_map(|r| r.as_ref().err())
+            // The provider's alert is for a failure other than the limit, which each feed's names.
+            .min_by_key(|e| matches!(e, CheckError::OverDownloadLimit(_)))
             .map(|e| crate::util::sanitize_for_message(&format!("every file failed: {e}"), MAX_ERROR)),
         _ => None,
     };
     // 1. The provider's record, state, listing and alerts.
-    let threshold = state
-        .settings()
-        .alerts
-        .threshold(crate::alerts::delayed::FEED_PROVIDER_DOWN);
+    // A file over the download limit doesn't shrink by trying again, so its alert doesn't wait:
+    // each feed's own (`on_failure`), or the provider's while it has no feed to raise one for.
+    let no_feeds = feeds.is_empty() && left_out.is_empty();
+    let over_limit_no_feed = no_feeds && whole.as_ref().is_some_and(|w| w.over_limit);
+    let feeds_over_limit = !results.is_empty()
+        && results
+            .iter()
+            .all(|r| matches!(r, Err(CheckError::OverDownloadLimit(_))));
+    let threshold = if over_limit_no_feed {
+        Duration::ZERO
+    } else {
+        state
+            .settings()
+            .alerts
+            .threshold(crate::alerts::delayed::FEED_PROVIDER_DOWN)
+    };
     let has_globs = pdef.has_globs();
     let module = state.feeds.registry().get(&pdef.module);
     let receives_sqs_messages = module.as_ref().is_some_and(|m| m.receives_sqs_messages());
@@ -1303,11 +1327,16 @@ async fn finish_feeds(
                     "feed_provider_down",
                     Severity::Warning,
                     format!("feed_provider_down:{p}"),
-                    format!("Feed provider {pname}: every check is failing"),
+                    if over_limit_no_feed {
+                        format!("Feed provider {pname}: the list is over the download limit")
+                    } else {
+                        format!("Feed provider {pname}: every check is failing")
+                    },
                     json!({"since": since.map(|s| crate::util::ts(&s)), "last_error": error_text}),
                 )
                 .feed_provider(p.clone());
-                let provider_down = alerts.condition_in(tx, &spec, since, threshold, now, &mut ch)?;
+                let down_since = since.filter(|_| !feeds_over_limit);
+                let provider_down = alerts.condition_in(tx, &spec, down_since, threshold, now, &mut ch)?;
                 if provider_down {
                     alerts.refresh_open_in(tx, &spec, &mut ch)?;
                 }
@@ -2680,14 +2709,19 @@ fn feed_down_spec(
     def: &FeedDef,
     provider: &str,
     error: &str,
-    missing: bool,
+    cause: &CheckError,
     since: Timestamp,
 ) -> RaiseSpec {
+    let missing = matches!(cause, CheckError::Missing);
+    let what = match cause {
+        CheckError::OverDownloadLimit(_) => "the list is over the download limit",
+        _ => "every check is failing",
+    };
     RaiseSpec::new(
         "feed_down",
         Severity::Warning,
         format!("feed_down:{feed}"),
-        format!("Feed {}: every check is failing", def.name),
+        format!("Feed {}: {what}", def.name),
         json!({"since": crate::util::ts(&since), "last_error": error, "file_gone": missing, "provider": provider}),
     )
     .feed(feed.to_string())
@@ -2695,7 +2729,9 @@ fn feed_down_spec(
 }
 
 /// A failed check of a feed: recorded, its error backoff, and `feed_down` once every check of
-/// it has failed for its threshold, unless the provider is failing as a whole (core.md §9).
+/// it has failed for its threshold, unless the provider is failing as a whole. A file over the
+/// download limit raises `feed_down` at once, also when the provider's every file is: it doesn't
+/// shrink by trying again.
 async fn on_failure(fc: &FeedCtx<'_>, e: CheckError, suppress_down: bool) -> Result<()> {
     let state = fc.state;
     let feed = fc.feed().to_string();
@@ -2703,7 +2739,7 @@ async fn on_failure(fc: &FeedCtx<'_>, e: CheckError, suppress_down: bool) -> Res
     let before = fc.before;
     let failures = before.st.failures.saturating_add(1);
     let since = before.st.failing_since.unwrap_or(now);
-    let missing = matches!(e, CheckError::Missing);
+    let over_limit = matches!(e, CheckError::OverDownloadLimit(_));
     let error = match &e {
         CheckError::RateLimited { until } => {
             let max = picket_api::time::saturating_add(now, crate::modules::download::dates::MAX_COOLDOWN);
@@ -2712,6 +2748,7 @@ async fn on_failure(fc: &FeedCtx<'_>, e: CheckError, suppress_down: bool) -> Res
         }
         CheckError::Missing => "the provider no longer has this file".to_string(),
         CheckError::RouteUnavailable(why) => crate::util::sanitize_for_message(why, MAX_ERROR),
+        CheckError::OverDownloadLimit(over) => over.to_string(),
         CheckError::Failed(err) => crate::util::sanitize_for_message(&format!("{err:#}"), MAX_ERROR),
     };
     // Failed checks never train the model (feed-scheduling.md §4); the ask is the backoff.
@@ -2732,11 +2769,15 @@ async fn on_failure(fc: &FeedCtx<'_>, e: CheckError, suppress_down: bool) -> Res
         provider_check_id: fc.provider_check_id,
     };
     let f = feed.clone();
-    let spec = feed_down_spec(&feed, fc.def, &fc.pdef.id, &error, missing, since);
-    let threshold = state
-        .settings()
-        .alerts
-        .threshold(crate::alerts::delayed::FEED_DOWN);
+    let spec = feed_down_spec(&feed, fc.def, &fc.pdef.id, &error, &e, since);
+    let threshold = if over_limit {
+        Duration::ZERO
+    } else {
+        state
+            .settings()
+            .alerts
+            .threshold(crate::alerts::delayed::FEED_DOWN)
+    };
     let alerts = state.alerts.clone();
     let sgen = fc.source_gen;
     let ask = tr.ask;
@@ -2750,7 +2791,14 @@ async fn on_failure(fc: &FeedCtx<'_>, e: CheckError, suppress_down: bool) -> Res
             store::record_check(&tx, &rec)?;
             store::set_ask(&tx, &f, ask)?;
             let mut ch = AlertChanges::default();
-            if !suppress_down && alerts.condition_in(&tx, &spec, Some(since), threshold, now, &mut ch)? {
+            let open = if suppress_down && !over_limit {
+                // The provider's alert covers this failure, but one already open must not keep
+                // giving an earlier cause (a limit raised since).
+                crate::alerts::Alerts::is_open_in(&tx, &spec.dedupe_key)?
+            } else {
+                alerts.condition_in(&tx, &spec, Some(since), threshold, now, &mut ch)?
+            };
+            if open {
                 alerts.refresh_open_in(&tx, &spec, &mut ch)?;
             }
             tx.commit()?;

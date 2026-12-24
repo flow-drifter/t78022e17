@@ -557,6 +557,8 @@ struct Inner {
     /// Process-wide monotonic counter for schedule persistence generations, so removing and
     /// recreating a provider with the same ID can never reuse an earlier retry's generation.
     next_schedule_gen: u64,
+    /// `feeds.max_download_mib` as last reloaded: a raise makes the failing providers due.
+    max_download_mib: Option<u32>,
     /// Process-wide monotonic counter for in-flight schedule retry claims, so a failed attempt's
     /// fallback can never release or advance a newer attempt's claim.
     next_retry_claim: u64,
@@ -2427,6 +2429,17 @@ impl Feeds {
                 tracing::warn!(error = %format!("{e:#}"), "cannot close the deleted feeds' stores yet");
             }
         }
+        // A raised download limit: what failed is checked again now, not after its backoff.
+        let limit = state.settings().feeds.max_download_mib;
+        let raised = self.with(|i| i.max_download_mib.replace(limit).is_some_and(|old| limit > old));
+        let failing = if raised == Some(true) {
+            state.db.read(store::failing_providers).await.unwrap_or_else(|e| {
+                tracing::warn!(error = %format!("{e:#}"), "cannot read the failing feed providers; each is checked again after its backoff");
+                vec![]
+            })
+        } else {
+            vec![]
+        };
         let mut start_purges = Vec::new();
         let mut reingest = Vec::new();
         let mut start_manual = Vec::new();
@@ -2560,6 +2573,11 @@ impl Feeds {
                     }
                 }
                 touched.push(id.clone());
+            }
+            for id in &failing {
+                if let Some(p) = i.providers.get_mut(id) {
+                    p.edited();
+                }
             }
             // Feeds.
             removed = i

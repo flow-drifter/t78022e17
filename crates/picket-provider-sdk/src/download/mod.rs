@@ -138,6 +138,41 @@ pub enum CheckOutcome {
     },
 }
 
+/// The largest value of the `feeds.max_download_mib` setting.
+pub const MAX_DOWNLOAD_MIB: u32 = 4096;
+
+/// A file over the download limit, given in bytes ([`Ctx::max_download`]). Its text names the
+/// setting to raise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverDownloadLimit(pub u64);
+
+impl std::fmt::Display for OverDownloadLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mib = self.0 >> 20;
+        write!(f, "the list is over the {mib} MiB download limit; ")?;
+        if mib < u64::from(MAX_DOWNLOAD_MIB) {
+            f.write_str("raise feeds.max_download_mib")
+        } else {
+            f.write_str("feeds.max_download_mib is already at its maximum")
+        }
+    }
+}
+
+impl std::error::Error for OverDownloadLimit {}
+
+impl OverDownloadLimit {
+    /// The limit error in `e`'s chain, also inside an I/O error ([`SyncStageWriter::write`]),
+    /// which doesn't give what it wraps as its source.
+    fn in_chain(e: &anyhow::Error) -> Option<Self> {
+        e.chain().find_map(|c| {
+            c.downcast_ref::<Self>().copied().or_else(|| {
+                let inner = c.downcast_ref::<std::io::Error>()?.get_ref()?;
+                inner.downcast_ref::<Self>().copied()
+            })
+        })
+    }
+}
+
 /// Why a check (of the provider, or of one file) failed.
 #[derive(Debug, thiserror::Error)]
 pub enum CheckError {
@@ -153,13 +188,20 @@ pub enum CheckError {
     /// Sender has no kernel route or allowed proxy path to reach this destination.
     #[error("{0}")]
     RouteUnavailable(String),
+    /// The file is over the download limit: it fails again until the limit is raised or the file
+    /// shrinks.
+    #[error(transparent)]
+    OverDownloadLimit(OverDownloadLimit),
     #[error("{0:#}")]
     Failed(anyhow::Error),
 }
 
 impl From<anyhow::Error> for CheckError {
     fn from(e: anyhow::Error) -> Self {
-        Self::Failed(e)
+        match OverDownloadLimit::in_chain(&e) {
+            Some(over) => Self::OverDownloadLimit(over),
+            None => Self::Failed(e),
+        }
     }
 }
 
@@ -167,6 +209,7 @@ impl From<http::HttpError> for CheckError {
     fn from(e: http::HttpError) -> Self {
         match e {
             http::HttpError::RouteUnavailable(reason) => Self::RouteUnavailable(reason),
+            http::HttpError::OverDownloadLimit(over) => Self::OverDownloadLimit(over),
             other => Self::Failed(anyhow::Error::new(other)),
         }
     }
@@ -329,4 +372,21 @@ pub fn is_full_download(method: &str) -> bool {
 pub fn config_of<T: serde::de::DeserializeOwned>(cfg: &Value) -> Result<T, CheckError> {
     serde_json::from_value(cfg.clone())
         .map_err(|e| CheckError::Failed(anyhow::anyhow!("invalid config: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_limit_error_names_the_setting_unless_it_is_at_its_maximum() {
+        assert_eq!(
+            OverDownloadLimit(256 << 20).to_string(),
+            "the list is over the 256 MiB download limit; raise feeds.max_download_mib"
+        );
+        assert_eq!(
+            OverDownloadLimit(u64::from(MAX_DOWNLOAD_MIB) << 20).to_string(),
+            "the list is over the 4096 MiB download limit; feeds.max_download_mib is already at its maximum"
+        );
+    }
 }

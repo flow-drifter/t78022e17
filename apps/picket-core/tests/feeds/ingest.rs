@@ -2021,14 +2021,20 @@ async fn a_file_save_is_the_file_as_it_is() {
             "UTF-8",
         ),
         (None, None, b"x.example\n".to_vec(), 415, "text/plain"),
-        (Some("text/plain"), None, vec![b'x'; cap + 1], 413, "cap"),
+        (
+            Some("text/plain"),
+            None,
+            vec![b'x'; cap + 1],
+            413,
+            "over the 1 MiB download limit; raise feeds.max_download_mib",
+        ),
         // Small on the wire, past the cap decompressed.
         (
             Some("text/plain"),
             Some("gzip"),
             gzip(&vec![b'a'; 2 * cap]),
             413,
-            "cap",
+            "raise feeds.max_download_mib",
         ),
         (Some("text/plain"), Some("br"), b"x".to_vec(), 415, "br"),
     ] {

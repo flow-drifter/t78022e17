@@ -56,6 +56,7 @@ use serde::Serialize;
 use super::body::{self, BodyError};
 use super::ingest::{DownloadInput, Work};
 use crate::config::Actor;
+use crate::modules::download::OverDownloadLimit;
 use crate::modules::download::StagedFile;
 use crate::modules::download::ctx::stage_sync_in;
 use crate::state::SharedState;
@@ -96,8 +97,8 @@ pub enum SaveError {
          again (if the feed is being read again, wait for that)"
     )]
     EditWaits,
-    #[error("the file would be larger than the download size cap ({0} bytes)")]
-    TooLarge(u64),
+    #[error(transparent)]
+    TooLarge(OverDownloadLimit),
     #[error("Content-Encoding {0:?} isn't supported (gzip or none)")]
     Encoding(String),
     /// The body didn't arrive in time.
@@ -418,10 +419,12 @@ pub(crate) fn stage_text(
 
 pub(crate) fn body_err(e: BodyError, max: u64) -> SaveError {
     match e {
-        BodyError::TooLarge => SaveError::TooLarge(max),
+        BodyError::TooLarge => SaveError::TooLarge(OverDownloadLimit(max)),
         BodyError::Invalid(m) => SaveError::Invalid(m),
         BodyError::Syntax(m) => SaveError::Syntax(m),
-        BodyError::Io(e) if e.kind() == std::io::ErrorKind::FileTooLarge => SaveError::TooLarge(max),
+        BodyError::Io(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+            SaveError::TooLarge(OverDownloadLimit(max))
+        }
         BodyError::Io(e) => SaveError::Syntax(format!("cannot read the body: {e}")),
     }
 }
@@ -561,7 +564,9 @@ pub(crate) async fn spool_body(
                     ));
                 }
                 w.write(&chunk).await.map_err(|e| match e {
-                    crate::modules::download::client::HttpError::TooLarge(_) => SaveError::TooLarge(max),
+                    crate::modules::download::client::HttpError::OverDownloadLimit(_) => {
+                        SaveError::TooLarge(OverDownloadLimit(max))
+                    }
                     e => SaveError::Other(anyhow::Error::new(e)),
                 })?
             }
