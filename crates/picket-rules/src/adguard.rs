@@ -36,7 +36,8 @@ pub struct NetworkText {
     pub exception: bool,
     /// The pattern, before the `/*` → `^` normalisation.
     pub pattern: String,
-    /// The options text after the last unescaped `$`, with `\$` unescaped; empty when none.
+    /// The options text after the last unescaped `$`; empty when none. [`split_network`] unescapes
+    /// its `\$`, [`split_network_as_written`] keeps them.
     pub options: String,
     /// True when a `$` delimiter was found.
     pub has_options: bool,
@@ -45,6 +46,14 @@ pub struct NetworkText {
 /// Splits network rule text into exception marker, pattern and options (urlfilter
 /// `parseRuleText`). `None` for `""` and `"@@"`.
 pub fn split_network(text: &str) -> Option<NetworkText> {
+    let mut split = split_network_as_written(text)?;
+    split.options = split.options.replace("\\$", "$");
+    Some(split)
+}
+
+/// [`split_network`] with the options as written: in a browser rule's regex `$` ends the text and
+/// `\$` is a dollar sign.
+pub(crate) fn split_network_as_written(text: &str) -> Option<NetworkText> {
     if text.is_empty() || text == "@@" {
         return None;
     }
@@ -62,7 +71,7 @@ pub fn split_network(text: &str) -> Option<NetworkText> {
         return Some(NetworkText {
             exception,
             pattern: pattern.to_string(),
-            options: options.replace("\\$", "$"),
+            options: options.to_string(),
             has_options: true,
         });
     }
@@ -76,7 +85,6 @@ pub fn split_network(text: &str) -> Option<NetworkText> {
         });
     }
     let bytes = rest.as_bytes();
-    let mut has_escaped = false;
     let mut idx = None;
     let mut i = bytes.len();
     while i > 0 {
@@ -85,7 +93,6 @@ pub fn split_network(text: &str) -> Option<NetworkText> {
             continue;
         }
         if i > 0 && bytes.get(i.saturating_sub(1)) == Some(&b'\\') {
-            has_escaped = true;
             continue;
         }
         idx = Some(i);
@@ -100,10 +107,7 @@ pub fn split_network(text: &str) -> Option<NetworkText> {
         }),
         Some(i) => {
             let pattern = rest.get(..i).unwrap_or("").to_string();
-            let mut options = rest.get(i.saturating_add(1)..).unwrap_or("").to_string();
-            if has_escaped {
-                options = options.replace("\\$", "$");
-            }
+            let options = rest.get(i.saturating_add(1)..).unwrap_or("").to_string();
             Some(NetworkText {
                 exception,
                 pattern,

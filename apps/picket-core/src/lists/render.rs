@@ -896,6 +896,40 @@ mod tests {
         assert_eq!(out.full.len(), 2);
     }
 
+    /// `$` ends the text in a regex and `\$` is a dollar sign: an allow cancels only the block with
+    /// its own spelling, and every rule keeps the one it has.
+    #[test]
+    fn a_dollar_in_a_regex_stays_as_written() {
+        let (end, sign) = (r"domain=/^a\.example$/", r"domain=/^a\.example\$/");
+        for (allowed, other) in [(end, sign), (sign, end)] {
+            let rule = |d: &str| format!("||good.example/ads.js$script,{d}");
+            let allow = [src("allow-common", "ma", &rule(allowed))];
+            let block = [
+                src("block-common", "bl", &rule(allowed)),
+                src("block-common", "bl", &rule(other)),
+                src(
+                    "block-common",
+                    "bl",
+                    &format!("||tracker.example^$redirect-rule=noopjs,{allowed}"),
+                ),
+            ];
+            let mut dns = Fake {
+                blocked: vec!["tracker.example"],
+                exact_only: vec![],
+            };
+            let out = profile_lists(&allow, &block, &mut dns);
+            assert_eq!(out.cancelled, 1, "{allowed}");
+            assert_eq!(
+                out.pruned,
+                [
+                    format!("@@||good.example/ads.js$script,{allowed}"),
+                    rule(other),
+                    format!("||tracker.example^$redirect=noopjs,{allowed}"),
+                ]
+            );
+        }
+    }
+
     #[test]
     fn an_allow_dns_defeats_warns() {
         let allow = [src("allow-common", "ma", "||blocked.example/a.js")];
