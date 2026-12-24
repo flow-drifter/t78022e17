@@ -898,24 +898,7 @@ pub async fn flush(
                     "no such lookup provider".into(),
                 ));
             };
-            let mut is_sync = false;
-            {
-                let mut st = tx.prepare("SELECT body_json FROM profiles")?;
-                let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-                for row in rows {
-                    let body = row?;
-                    if let Ok(p) = serde_json::from_str::<crate::config::model::ProfileDef>(&body)
-                        && p.edge.lookup_providers.iter().any(|a| {
-                            a.provider == id
-                                && a.timing == picket_api::edge_config::LookupTiming::BeforeAnswer
-                        })
-                    {
-                        is_sync = true;
-                        break;
-                    }
-                }
-            }
-            let pending_edges: Vec<String> = if is_sync {
+            let pending_edges: Vec<String> = if load_sync_provider_ids(tx)?.contains(&id) {
                 let mut st = tx.prepare("SELECT id FROM edges ORDER BY id")?;
                 st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
             } else {
