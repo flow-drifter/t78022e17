@@ -658,6 +658,297 @@ async fn the_first_query_from_a_new_address_waits_for_its_mac() {
     );
 }
 
+/// What a connection to `name` from `from` counts as: `not_blocked`, `<profile>/<bundle>/<key>` for
+/// a block, or why it can't be judged.
+async fn reached(env: &Env, from: &str, server: Option<&str>, name: &str) -> String {
+    use picket_edge::dns::reached::{Reached, reached};
+    env.edge().dns.interfaces.set(table());
+    let name = picket_wire::QName::from_text(name).unwrap();
+    let server = server.map(|s| s.parse().unwrap());
+    match reached(env.edge(), from.parse().unwrap(), None, server, &name).await {
+        Reached::NotBlocked => "not_blocked".into(),
+        Reached::Blocked { profile, hit } => format!("{profile}/{}/{}", hit.bundle, hit.key()),
+        Reached::Uncertain(why) => why.as_str().into(),
+    }
+}
+
+/// kids sends blocked names to a page of its own and asks the allow bundle `ok` first.
+fn reached_config(up: &FakeUpstream) -> Value {
+    let mut cfg = config(up, None);
+    cfg["profiles"]["kids"]["allow"] = json!(["ok"]);
+    cfg["profiles"]["kids"]["block_response"] =
+        json!({"type": "custom_ip", "ipv4": "93.184.216.99", "ipv6": "::ffff:93.184.216.98"});
+    cfg
+}
+
+fn reached_bundles(edge: &Edge) {
+    let of = |id: &str, purpose, rules: &[&str]| bundle(id, purpose, rules);
+    let client = format!("||client.example^$client='{}'", mac_text(1));
+    set_bundles(
+        edge,
+        vec![
+            ("ok", of("ok", BundlePurpose::Allow, &["||let.blocked.example^"])),
+            (
+                "b",
+                of(
+                    "b",
+                    BundlePurpose::Block,
+                    &[
+                        "||blocked.example^",
+                        "@@||fine.blocked.example^",
+                        "||typed.example^$dnstype=A",
+                        "||hinted.example^$dnstype=A|AAAA",
+                        "||rewritten.example^$dnsrewrite=93.184.216.35",
+                    ],
+                ),
+            ),
+            (
+                "tags",
+                of(
+                    "tags",
+                    BundlePurpose::Block,
+                    &["||tagged.example^$ctag=picket_kids", "||both.example^", &client],
+                ),
+            ),
+        ],
+    );
+}
+
+/// A sensor's question and a DNS query for the same client and name agree: a name counts as
+/// blocked when every address query for it is, and as not blocked only when one is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_client_reached_is_judged_as_its_queries_are() {
+    let env = start().await;
+    env.assign_with(&assignment(), 3600, reached_config(&env.up))
+        .await;
+    reached_bundles(env.edge());
+    let kid = "192.168.10.5";
+    for (name, expected) in [
+        ("plain.example", "not_blocked"),
+        ("blocked.example", "kids/b/blocked.example"),
+        ("www.blocked.example", "kids/b/blocked.example"),
+        ("fine.blocked.example", "not_blocked"),
+        ("let.blocked.example", "not_blocked"),
+        ("tagged.example", "kids/tags/tagged.example"),
+        ("client.example", "kids/tags/client.example"),
+        ("typed.example", "query_type"),
+        ("hinted.example", "query_type"),
+        ("rewritten.example", "rewrite"),
+        ("localhost", "local_name"),
+    ] {
+        assert_eq!(reached(&env, kid, None, name).await, expected, "{name}");
+        let client = SocketAddr::new(kid.parse().unwrap(), 53_000);
+        let mut heard = vec![];
+        for qtype in [1, 28, 65] {
+            heard.push(
+                env.ask_typed(client, None, Some(LAN), Proto::Udp, None, name, qtype)
+                    .await,
+            );
+        }
+        let all_blocked = heard.iter().all(|h| *h == Heard::Blocked);
+        assert_eq!(all_blocked, expected.starts_with("kids/"), "{name}: {heard:?}");
+        assert!(
+            all_blocked || heard.contains(&Heard::Answered),
+            "{name}: {heard:?}"
+        );
+    }
+    env.r.shutdown().await;
+}
+
+/// A name a hosts file maps to an address counts as blocked only where DNS blocks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_client_reached_by_a_mapped_name_is_blocked_where_dns_blocks_it() {
+    let env = start().await;
+    env.assign_with(&assignment(), 3600, reached_config(&env.up))
+        .await;
+    let hosts = bundle_fmt(
+        "tags",
+        BundlePurpose::Block,
+        &["93.184.216.35 mapped.example"],
+        picket_rules::formats::Format::Hosts,
+    );
+    set_bundles(env.edge(), vec![("tags", hosts)]);
+    // kids answers with its block page, home with the mapped address.
+    for (from, dns, expected) in [
+        ("192.168.10.5", Heard::Blocked, "kids/tags/mapped.example"),
+        ("192.168.10.6", Heard::Answered, "rewrite"),
+    ] {
+        assert_eq!(env.ask(from, None, Proto::Doh, None, "mapped.example").await, dns);
+        assert_eq!(reached(&env, from, None, "mapped.example").await, expected);
+    }
+    env.r.shutdown().await;
+}
+
+/// A client that may name another profile over DoH is judged by the laxest one it may use, and one
+/// with several addresses by all of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_client_reached_is_judged_by_the_laxest_profile_it_may_use() {
+    let env = start().await;
+    env.assign_with(&assignment(), 3600, reached_config(&env.up))
+        .await;
+    reached_bundles(env.edge());
+    let name = "both.example";
+    // Its network's profile blocks it; the additional one, adults, doesn't.
+    let lax = "192.168.10.8";
+    assert_eq!(env.ask(lax, None, Proto::Doh, None, name).await, Heard::Blocked);
+    assert_eq!(
+        env.ask(lax, None, Proto::Doh, Some("adults"), name).await,
+        Heard::Answered
+    );
+    assert_eq!(reached(&env, lax, None, name).await, "other_way");
+    // home and kids, which it may name, both do.
+    let strict = "192.168.10.6";
+    assert_eq!(
+        env.ask(strict, None, Proto::Doh, Some("kids"), name).await,
+        Heard::Blocked
+    );
+    assert_eq!(reached(&env, strict, None, name).await, "home/tags/both.example");
+
+    // It may have asked from its other address, which a rule lets through.
+    set_bundles(
+        env.edge(),
+        vec![(
+            "tags",
+            bundle(
+                "tags",
+                BundlePurpose::Block,
+                &["||both.example^", "@@||both.example^$client=192.168.10.60"],
+            ),
+        )],
+    );
+    assert_eq!(reached(&env, strict, None, name).await, "home/tags/both.example");
+    let holds = |ip: &str, m: u8, link: u32| {
+        let (ip, mac) = (ip.parse().unwrap(), mac(m));
+        env.edge()
+            .neighbours
+            .apply_on(&[(Change::Upsert { ip, mac }, link)]);
+    };
+    holds("192.168.10.60", 2, LAN);
+    assert_eq!(
+        env.ask("192.168.10.60", None, Proto::Doh, None, name).await,
+        Heard::Answered
+    );
+    assert_eq!(reached(&env, strict, None, name).await, "other_way");
+
+    // A link-local address, which every link's subnet holds.
+    let linked = "@@||both.example^$client=fe80::1";
+    let tags = bundle("tags", BundlePurpose::Block, &["||both.example^", linked]);
+    set_bundles(env.edge(), vec![("tags", tags)]);
+    let kid = "192.168.10.5";
+    assert_eq!(reached(&env, kid, None, name).await, "kids/tags/both.example");
+    holds("fe80::1", 1, LAN);
+    assert_eq!(
+        env.ask("fe80::1", Some(LAN), Proto::Udp, None, name).await,
+        Heard::Answered
+    );
+    assert_eq!(reached(&env, kid, None, name).await, "other_way");
+
+    // An address on a network that answers only queries naming a profile.
+    let mut a = assignment();
+    a.networks[0].additional.clear();
+    a.networks[1] = net("iot", "192.168.20.1/24", Some("none"), &["adults"]);
+    env.assign_with(&a, 3600, reached_config(&env.up)).await;
+    reached_bundles(env.edge());
+    assert_eq!(reached(&env, lax, None, name).await, "home/tags/both.example");
+    let there = "192.168.20.50";
+    holds(there, 50, IOT);
+    assert_eq!(env.ask(there, None, Proto::Doh, None, name).await, Heard::Refused);
+    assert_eq!(
+        env.ask(there, None, Proto::Doh, Some("adults"), name).await,
+        Heard::Answered
+    );
+    assert_eq!(reached(&env, lax, None, name).await, "other_way");
+    env.r.shutdown().await;
+}
+
+/// No block is claimed for a client or server the edge can't place, and none past a temporary
+/// allow or an unread part. Asking leaves no record and raises nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_client_reached_is_uncertain_without_a_verified_client_and_a_public_server() {
+    let env = start().await;
+    let kid = "192.168.10.5";
+    assert_eq!(reached(&env, kid, None, "blocked.example").await, "client");
+    env.assign_with(&assignment(), 3600, reached_config(&env.up))
+        .await;
+    reached_bundles(env.edge());
+    for (from, server, expected) in [
+        (kid, Some("93.184.216.34"), "kids/b/blocked.example"),
+        (kid, Some("192.168.10.30"), "private_server"),
+        (kid, Some("93.184.216.99"), "block_page"),
+        (kid, Some("93.184.216.98"), "block_page"),
+        // No MAC; behind a route; in two default groups; on a network without a profile; the
+        // gateway.
+        ("192.168.10.99", None, "client"),
+        ("10.50.0.9", None, "client"),
+        ("192.168.10.7", None, "client"),
+        ("192.168.20.8", None, "client"),
+        ("192.168.10.1", None, "client"),
+    ] {
+        assert_eq!(
+            reached(&env, from, server, "blocked.example").await,
+            expected,
+            "{from} {server:?}"
+        );
+    }
+    let conflict = format!("group:{}", mac_text(3));
+    assert!(!env.edge().conditions.is_set(CONFLICT, Some(&conflict)));
+
+    let explained = picket_edge::dns::explain::explain(
+        Arc::clone(env.edge()),
+        json!({"name": "www.blocked.example", "client": kid}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(explained["connection"]["result"], "blocked", "{explained}");
+    assert_eq!(explained["connection"]["key"], "blocked.example", "{explained}");
+
+    // The only record of the name is the query's own. Records arrive in order, so all are here once
+    // the later query's is.
+    let block = env
+        .block(kid, Some(LAN), Proto::Udp, None, "blocked.example")
+        .await;
+    env.ask(kid, Some(LAN), Proto::Udp, None, "later.example").await;
+    env.record("q", "later.example").await;
+    let of_name = env.records("q").into_iter();
+    assert_eq!(of_name.filter(|r| r["qname"] == "blocked.example").count(), 1);
+
+    env.lift(1, kid, Some(LAN), &block).await.unwrap();
+    assert_eq!(reached(&env, kid, None, "blocked.example").await, "not_blocked");
+    assert_eq!(
+        reached(&env, kid, None, "www.blocked.example").await,
+        "kids/b/blocked.example",
+        "the allow is for the one name"
+    );
+
+    // A cold part no reader is there for.
+    let cold = crate::bundlekit::cold_if(&["cold"]);
+    let built = crate::bundlekit::build_bundle("b", &["||cold.example^", "||hot.example^"], Some(&cold));
+    let loaded = picket_bundle::compile::load_bundle(
+        &built.head_blob.bytes,
+        &built.blobs,
+        None,
+        picket_bundle::patterns::DEFAULT_BUDGET,
+    )
+    .unwrap();
+    set_bundles(env.edge(), vec![("b", Arc::new(loaded))]);
+    assert_eq!(reached(&env, kid, None, "cold.example").await, "unread");
+    assert!(!env.edge().conditions.is_set("cold_unchecked", Some("b")));
+    assert_eq!(
+        reached(&env, kid, None, "hot.example").await,
+        "kids/b/hot.example"
+    );
+
+    // The interfaces can't be read: queries are refused.
+    env.edge().dns.interfaces.mark_unavailable();
+    let name = picket_wire::QName::from_text("hot.example").unwrap();
+    let out = picket_edge::dns::reached::reached(env.edge(), kid.parse().unwrap(), None, None, &name).await;
+    assert!(
+        matches!(&out, picket_edge::dns::reached::Reached::Uncertain(why) if why.as_str() == "not_ready"),
+        "{out:?}"
+    );
+    env.r.shutdown().await;
+}
+
 /// Every row of the assignment matrix through the pipeline, with its record: network and group
 /// profiles, conflicts with their alert, infrastructure by tags, named requests over DoT and DoH,
 /// unknown and unresolved sources (always refused), per-link identity for an address on two links, `$client`/`$ctag`, and the cache
