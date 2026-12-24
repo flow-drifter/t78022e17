@@ -142,9 +142,11 @@ impl EvidenceRule {
         self.answers || !self.ips.is_empty()
     }
 
-    /// The device, profile and decision filters.
+    /// The device, profile and decision filters. A record kept only for a trial is never evidence:
+    /// the profile's query log leaves it out, and a copy would outlive the log.
     fn filters(&self, r: &Rec) -> bool {
-        self.device.as_ref().is_none_or(|d| *d == group_of(r))
+        !r.trial_only
+            && self.device.as_ref().is_none_or(|d| *d == group_of(r))
             && self.edge.as_ref().is_none_or(|e| *e == r.edge)
             && (self.profiles.is_empty() || r.profile.as_ref().is_some_and(|p| self.profiles.contains(p)))
             && (self.decisions.is_empty() || self.decisions.contains(&r.decision))

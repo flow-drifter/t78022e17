@@ -53,7 +53,7 @@
 //!   registrable domain) for profiles whose
 //!   `traffic_alerts.feed_categories` include the feed's category: a step's matches are grouped
 //!   by alert key and each key is raised once with their count. A feed the profile only trials
-//!   never counts.
+//!   never counts, nor does a record kept only for a trial (`trial_only`).
 //!
 //! Work on one partition holds that partition's retro lock, so a close, a run's match and a late
 //! record never race.
@@ -1032,6 +1032,11 @@ fn match_records(
     Ok((last, false, skipped))
 }
 
+/// Whether retro-match takes `r`: an answered record that isn't kept only for a trial.
+fn counts(r: &Rec) -> bool {
+    !r.trial_only && r.answered()
+}
+
 /// Distinct (value, profile) rows.
 pub type Answered = BTreeSet<(String, String)>;
 
@@ -1040,7 +1045,7 @@ pub fn answered_rows(recs: &[Rec]) -> (Answered, Answered) {
     let mut names = BTreeSet::new();
     let mut ips = BTreeSet::new();
     for r in recs {
-        if r.trial_only || !r.answered() {
+        if !counts(r) {
             continue;
         }
         let p = r.profile.clone().unwrap_or_default();
@@ -1215,13 +1220,13 @@ pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyho
         }
         let mut commit = Commit::default();
         let mut stopped_at: Option<i64> = None;
-        if prog.closed && recs.iter().any(Rec::answered) {
+        if prog.closed && recs.iter().any(counts) {
             // Late records: matched against the runs already matched here (and the one in
             // progress) that came after them.
             let an2 = an.clone();
             let model2 = model.clone();
             let in_progress = prog.phase.is_some();
-            let answered: Vec<Arc<Rec>> = recs.into_iter().filter(Rec::answered).map(Arc::new).collect();
+            let answered: Vec<Arc<Rec>> = recs.into_iter().filter(counts).map(Arc::new).collect();
             let run_limit = prog.run;
             // Only runs seen after the earliest of these answers can follow one of them.
             let since = answered
@@ -1708,8 +1713,7 @@ async fn run_step(
                     let recs: Vec<Arc<Rec>> = recs
                         .into_iter()
                         .filter(|r| {
-                            r.answered()
-                                && (all || wanted.contains_key(&r.profile.clone().unwrap_or_default()))
+                            counts(r) && (all || wanted.contains_key(&r.profile.clone().unwrap_or_default()))
                         })
                         .map(Arc::new)
                         .collect();
