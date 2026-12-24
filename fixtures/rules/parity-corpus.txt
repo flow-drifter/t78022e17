@@ -1,5 +1,5 @@
 # Picket AdGuard-parity corpus (crates/picket-rules/PARITY.md §2): hand-written rule groups with
-# the decision urlfilter v0.23 and AdGuard Home v1.0.0's matchHost / processDNSRewrites give,
+# the decision urlfilter v0.23 and AdGuard Home v1.0.3's matchHost / processDNSRewrites give,
 # from urlfilter's DNS engine tests and rule docs. Each group is one bundle (one filter list).
 # tests/parity_corpus.rs checks Picket against every line without Go; the differential test
 # (tests/urlfilter_parity.rs) runs every group through the urlfilter oracle and fails if a written

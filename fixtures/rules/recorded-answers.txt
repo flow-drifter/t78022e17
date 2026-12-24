@@ -1,5 +1,5 @@
 # Recorded upstream answers for the response-phase parity test (crates/picket-rules/tests/
-# response_parity.rs, PARITY.md): AdGuard Home v1.0.0's filterDNSResponse vs Picket's response
+# response_parity.rs, PARITY.md): AdGuard Home v1.0.3's filterDNSResponse vs Picket's response
 # checks (rules.md §5 step 5, §6) on the same answer.
 #
 #   <qname> <qtype>\t<rr>; <rr>; ...
