@@ -920,10 +920,6 @@ pub enum RecheckSkip {
 }
 
 /// Decides whether a due re-check calls (module docs).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one re-check: the stores it reads, its provider, its item and the day"
-)]
 pub fn recheck_decision(
     c: &rusqlite::Connection,
     entries: &crate::entries::Entries,
@@ -932,7 +928,6 @@ pub fn recheck_decision(
     p: &LookupProviderDef,
     name: &str,
     ctx: &ItemCtx,
-    today: &str,
 ) -> crate::entries::Result<Option<RecheckSkip>> {
     // Blocked by the provider (its current generation) since it was answered.
     if let Some(at) = &ctx.answered_at {
@@ -983,7 +978,6 @@ pub fn recheck_decision(
     if !any {
         return Ok(Some(RecheckSkip::Skipped(why)));
     }
-    let _ = today;
     Ok(None)
 }
 
@@ -1568,20 +1562,17 @@ async fn prepare(
     }
     if re_due {
         let today = crate::util::day_key(&now);
-        let (m2, pid, nm, c2, p2, t2) = (
+        let (m2, pid, nm, c2, p2) = (
             model.clone(),
             provider.to_string(),
             name.to_string(),
             ctx.clone(),
             p.clone(),
-            today.clone(),
         );
         let entries = state.entries.clone();
         let skip = state
             .db
-            .read(move |c| {
-                Ok::<_, anyhow::Error>(recheck_decision(c, &entries, &m2, &pid, &p2, &nm, &c2, &t2)?)
-            })
+            .read(move |c| Ok::<_, anyhow::Error>(recheck_decision(c, &entries, &m2, &pid, &p2, &nm, &c2)?))
             .await?;
         let skip = match skip {
             Some(s) => s,

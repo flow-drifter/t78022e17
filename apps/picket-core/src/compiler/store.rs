@@ -289,10 +289,9 @@ pub fn clear_work(c: &Connection, bundle: &str) -> rusqlite::Result<i64> {
     Ok((free()? - before).max(0))
 }
 
-/// Registers blobs a build is about to write (`kind` bundle, no reference yet) and marks them as
-/// the build's, before their files move into the store: a file is never in the store without a
-/// row retention can collect, and retention never collects a blob a build in progress names
-/// (storage.md §4; README §2 Restarts).
+/// Registers blobs a build is about to write (`kind` bundle) and marks them as the build's, before
+/// their files move into the store: a file is never in the store without a row retention can
+/// collect, and retention never collects a blob a build in progress names.
 pub fn pending_blobs(
     tx: &Transaction<'_>,
     bundle: &str,
@@ -300,7 +299,7 @@ pub fn pending_blobs(
     now: &str,
 ) -> rusqlite::Result<()> {
     let mut reg = tx.prepare_cached(
-        "INSERT INTO blobs(blake3, kind, size, created_at, refcount) VALUES (?1, 'bundle', ?2, ?3, 0)
+        "INSERT INTO blobs(blake3, kind, size, created_at) VALUES (?1, 'bundle', ?2, ?3)
          ON CONFLICT(blake3) DO NOTHING",
     )?;
     let mut mark =

@@ -96,13 +96,6 @@ impl ApiError {
     pub fn unprocessable(m: impl Into<String>) -> Self {
         Self::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", m)
     }
-    pub fn not_implemented(what: &str) -> Self {
-        Self::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "not_implemented",
-            format!("not implemented yet: {what}"),
-        )
-    }
 }
 
 impl IntoResponse for ApiError {
@@ -132,7 +125,6 @@ impl From<CoreError> for ApiError {
                 Self::new(StatusCode::CONFLICT, "subdomains_review", e.to_string()).with_details(details)
             }
             CoreError::Unavailable(m) => Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m),
-            CoreError::NotImplemented(w) => Self::not_implemented(w),
             CoreError::Validation(issues) => {
                 let message = CoreError::Validation(issues.clone()).to_string();
                 Self {

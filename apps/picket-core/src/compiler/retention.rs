@@ -317,14 +317,9 @@ fn stamp_in_use(
     Ok(())
 }
 
-/// Deletes versions `gone`, releasing their blobs' references.
+/// Deletes versions `gone`, with the rows that name their blobs.
 fn drop_versions(tx: &rusqlite::Transaction<'_>, gone: &[(String, String)]) -> Result<()> {
     for (b, h) in gone {
-        tx.execute(
-            "UPDATE blobs SET refcount = max(refcount - 1, 0) WHERE blake3 IN
-               (SELECT blake3 FROM bundle_version_blobs WHERE bundle_id = ?1 AND head_id = ?2)",
-            params![b, h],
-        )?;
         tx.execute(
             "DELETE FROM bundle_version_blobs WHERE bundle_id = ?1 AND head_id = ?2",
             params![b, h],

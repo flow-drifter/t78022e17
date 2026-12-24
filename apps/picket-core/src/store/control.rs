@@ -429,7 +429,6 @@ pub struct Head {
 }
 
 fn write_head(c: &Connection, dir: u64, h: &Head, rebuilt: bool) -> Result<()> {
-    let open_total = h.open.iter().fold(0u64, |a, b| a.saturating_add(*b));
     let listed = h.listed.map(|l| l.map(|r| (r.id, r.at)));
     let last_changed = if rebuilt || h.changed {
         ", last_changed_run = ?2"
@@ -447,16 +446,15 @@ fn write_head(c: &Connection, dir: u64, h: &Head, rebuilt: bool) -> Result<()> {
     c.execute(
         &format!(
             "UPDATE feed_store SET head_run = ?2, first_run = CASE first_run WHEN 0 THEN ?2 ELSE first_run END,
-                 open_entries = ?3, open_by_type = ?4, listed_json = ?5, dropped_min_json = ?6,
-                 dns_exact = ?7, dns_subdomains = ?8, dns_pattern = ?9, dns_regex = ?10,
-                 dns_rewrite = ?11, dns_exception = ?12, ip_literal = ?13, ip_range = ?14,
-                 browser_network = ?15, browser_cosmetic = ?16, browser_other = ?17{last_changed}{rebuild}
+                 open_by_type = ?3, listed_json = ?4, dropped_min_json = ?5,
+                 dns_exact = ?6, dns_subdomains = ?7, dns_pattern = ?8, dns_regex = ?9,
+                 dns_rewrite = ?10, dns_exception = ?11, ip_literal = ?12, ip_range = ?13,
+                 browser_network = ?14, browser_cosmetic = ?15, browser_other = ?16{last_changed}{rebuild}
              WHERE dir = ?1"
         ),
         params![
             int(dir)?,
             int(h.run)?,
-            int(open_total)?,
             to_json(h.open)?,
             to_json(listed)?,
             to_json(h.dropped_min)?,

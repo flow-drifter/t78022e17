@@ -77,8 +77,6 @@ pub enum CoreError {
     /// README §2 Clocks): `503`.
     #[error("{0}")]
     Unavailable(String),
-    #[error("not implemented: {0}")]
-    NotImplemented(&'static str),
     #[error(transparent)]
     Db(#[from] rusqlite::Error),
     #[error(transparent)]

@@ -1,5 +1,5 @@
-//! The content-addressed blob store `blobs/<b3[0:2]>/<blake3>` (storage.md §1–§3): immutable,
-//! deduplicated by hash, registered in the `blobs` table with a kind and a refcount.
+//! The content-addressed blob store `blobs/<b3[0:2]>/<blake3>`: immutable,
+//! deduplicated by hash, registered in the `blobs` table with a kind.
 //!
 //! **Feed files are stored gzip** (docs/decisions/0003-feed-storage.md, Raw downloads): a
 //! `download` or `manual_file` blob is the file `<blake3>.gz`, where `<blake3>` names its text
@@ -333,7 +333,7 @@ pub fn place_text(data_dir: &Path, b3: &str, gz: &Path) -> Result<()> {
     place(data_dir, b3, gz, &gz_path(data_dir, b3)?)
 }
 
-/// Stores `bytes` (if new), registers it and adds one reference. Returns its BLAKE3.
+/// Stores `bytes` and registers it, both if new. Returns its BLAKE3.
 pub fn put(
     tx: &Transaction<'_>,
     now: jiff::Timestamp,
@@ -368,8 +368,8 @@ pub fn put(
         }
     }
     tx.execute(
-        "INSERT INTO blobs(blake3, kind, size, created_at, refcount) VALUES (?1, ?2, ?3, ?4, 1)
-         ON CONFLICT(blake3) DO UPDATE SET refcount = refcount + 1",
+        "INSERT INTO blobs(blake3, kind, size, created_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(blake3) DO NOTHING",
         rusqlite::params![b3, kind, bytes.len(), crate::util::ts(&now)],
     )?;
     Ok(b3)
@@ -395,8 +395,8 @@ pub fn write_file(data_dir: &Path, bytes: &[u8]) -> Result<String> {
     Ok(b3)
 }
 
-/// Registers a blob [`write_file`] wrote, as `kind`, and adds one reference (one per version that
-/// names it). A new row's `created_at` is `now`, core's time.
+/// Registers a blob [`write_file`] wrote, as `kind`, if it is new. A new row's `created_at` is
+/// `now`, core's time.
 pub fn register_named(tx: &Transaction<'_>, b3: &str, kind: &str, size: u64, now: &str) -> Result<()> {
     register(tx, b3, kind, size, now)
 }
@@ -519,12 +519,12 @@ pub fn copy_in(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<
     result
 }
 
-/// Registers a blob already in the store (from [`copy_in`]) and adds one reference. A new row's
+/// Registers a blob already in the store (from [`copy_in`]), if it is new. A new row's
 /// `created_at` is `now`, core's time: retention compares it with core's clock.
 pub fn register(tx: &Transaction<'_>, b3: &str, kind: &str, size: u64, now: &str) -> Result<()> {
     tx.execute(
-        "INSERT INTO blobs(blake3, kind, size, created_at, refcount) VALUES (?1, ?2, ?3, ?4, 1)
-         ON CONFLICT(blake3) DO UPDATE SET refcount = refcount + 1",
+        "INSERT INTO blobs(blake3, kind, size, created_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(blake3) DO NOTHING",
         rusqlite::params![b3, kind, size, now],
     )?;
     Ok(())

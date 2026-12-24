@@ -377,32 +377,6 @@ pub fn resolve_with(
     }
 }
 
-/// `full` less what `inherited` already gives: the overrides a full object amounts to, for a
-/// caller that sends every field. Not used to store a save (a sent field is an override even
-/// when it equals the inherited value); used where a full object must be told apart from its
-/// defaults, such as the materialised rows of an earlier release.
-pub fn difference(inherited: &Value, full: &Value) -> Option<Value> {
-    match (inherited, full) {
-        (Value::Object(i), Value::Object(f)) => {
-            let mut out = Map::new();
-            for (k, v) in f {
-                match i.get(k) {
-                    Some(iv) => {
-                        if let Some(d) = difference(iv, v) {
-                            out.insert(k.clone(), d);
-                        }
-                    }
-                    None => {
-                        out.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-            (!out.is_empty()).then_some(Value::Object(out))
-        }
-        (i, f) => (i != f).then(|| f.clone()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,16 +544,6 @@ mod tests {
         assert_eq!(
             at(&r.effective, "config.headers.X~1Api~1Key"),
             Some(&json!("${secret:k}"))
-        );
-    }
-
-    #[test]
-    fn difference_is_what_differs() {
-        let inherited = json!({"a": 1, "b": {"c": 2, "d": [1]}});
-        assert_eq!(difference(&inherited, &inherited), None);
-        assert_eq!(
-            difference(&inherited, &json!({"a": 1, "b": {"c": 3, "d": [1]}, "e": null})),
-            Some(json!({"b": {"c": 3}, "e": null}))
         );
     }
 }

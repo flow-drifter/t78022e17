@@ -162,11 +162,6 @@ impl Runtime {
     pub fn wake(&self) {
         self.claims.wake.notify_one();
     }
-
-    /// Waits for [`Runtime::wake`].
-    pub async fn notified(&self) {
-        self.claims.wake.notified().await
-    }
 }
 
 /// Records how a member did in the shared client, for a query sent at `asking`: one that

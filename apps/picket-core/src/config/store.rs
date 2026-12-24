@@ -1209,29 +1209,6 @@ pub fn apply_settings_from(
     Ok(new)
 }
 
-/// Sets a secret's value (write-only). The journal records that it changed, never the value.
-pub fn set_secret(
-    tx: &Transaction<'_>,
-    now: jiff::Timestamp,
-    key: Option<&SecretsKey>,
-    name: &str,
-    value: &str,
-    actor: &Actor,
-) -> CoreResult<()> {
-    update_secret(
-        tx,
-        now,
-        key,
-        name,
-        SecretUpdate {
-            value: Some(value),
-            ..Default::default()
-        },
-        actor,
-    )?;
-    Ok(())
-}
-
 /// Payload and concurrency preconditions checked inside the [`update_secret`] transaction.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SecretUpdate<'a> {
