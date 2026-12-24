@@ -5685,10 +5685,7 @@ async fn cleanup_tells_core_which_nat_rules_are_gone() {
     StateStore::load(&layout.state_json())
         .unwrap()
         .update(|s| {
-            s.configs = vec![StoredConfig {
-                hash,
-                ..Default::default()
-            }];
+            s.configs = vec![StoredConfig { hash }];
             s.applied.controller_nat_rules = BTreeMap::from([
                 rule(DELETED, Some("nat_deleted"), "gen1"),
                 rule(CHANGED, Some("nat_changed"), "gen1"),

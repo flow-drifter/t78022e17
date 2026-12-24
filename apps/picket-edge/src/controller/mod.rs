@@ -915,14 +915,17 @@ impl Worker {
         );
         if out.read_ok {
             if !self.edge.state.is_trial() {
-                self.sync_unifi_state_ledger(&cfg, ctx.site.as_deref(), &out.rules, &out.live_descriptions)
+                self.sync_nat_ledger(&cfg, ctx.site.as_deref(), &out.rules, &out.live_descriptions)
                     .await;
             }
-            let ledger_ids = self.load_matching_ledger_nat_ids(&cfg, ctx.site.as_deref()).await;
+            // Released rules Core has dismissed too: the ledger still accounts for them.
+            let recorded = self
+                .load_ledger(&cfg, ctx.site.as_deref(), ResourceKind::NatRule)
+                .await;
             self.nat_untracked = out
                 .untracked
                 .into_iter()
-                .filter(|u| !ledger_ids.contains(&u.unifi_id))
+                .filter(|u| !recorded.iter().any(|r| r.unifi_id == u.unifi_id))
                 .collect();
         }
         self.set_nat_condition(&out.results, &out.rules);
@@ -1012,7 +1015,7 @@ impl Worker {
             return;
         };
         let existing = self
-            .load_matching_ledger_firewall_policies(&cfg, Some(&site.name))
+            .load_ledger(&cfg, Some(&site.name), ResourceKind::FirewallPolicy)
             .await;
         let gate = DnsFirewallGate(Arc::clone(&self.edge), cfg.clone());
         let out = dns_firewall::reconcile(&client, &site.name, &existing, &redirects, &gate).await;
@@ -1027,8 +1030,14 @@ impl Worker {
             .set_unifi_dot_managed(out.read_ok && out.external_dot_armed);
         if out.read_ok {
             if !self.edge.state.is_trial() {
-                self.sync_dns_firewall_ledger(&cfg, Some(&site.name), &out.tracked, &out.live_names)
-                    .await;
+                self.sync_ledger(
+                    &cfg,
+                    Some(&site.name),
+                    ResourceKind::FirewallPolicy,
+                    out.tracked,
+                    &out.live_names,
+                )
+                .await;
             }
             self.dns_fw_untracked = out.untracked;
         }
@@ -1080,63 +1089,57 @@ impl Worker {
         }
     }
 
-    /// Loads tracked/released `FirewallPolicy` entries from `unifi-state.json` when the ledger
-    /// matches `cfg`'s controller origin and `site`.
-    async fn load_matching_ledger_firewall_policies(
+    /// The tracked and released entries of `kind` in `unifi-state.json`, if the ledger belongs to
+    /// `cfg`'s controller and `site`.
+    async fn load_ledger(
         &self,
         cfg: &ControllerConfig,
         site: Option<&str>,
+        kind: ResourceKind,
     ) -> Vec<TrackedResource> {
         let path = self.edge.layout.unifi_state_json();
-        let expected_origin = picket_unifi::client::Origin::parse(&cfg.url).ok();
-        let expected_site = site.map(str::to_owned);
+        let url = cfg.url.clone();
+        let site = site.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
             let Ok(ledger) = StateLedger::load(&path, ManagedOwner::Edge) else {
                 return Vec::new();
             };
-            if let (Some(want), Some(have)) = (
-                expected_origin.as_ref(),
-                ledger
-                    .controller_url
-                    .as_deref()
-                    .and_then(|u| picket_unifi::client::Origin::parse(u).ok()),
-            ) && want != &have
-            {
+            if !ledger_matches_controller(&ledger, &url, site.as_deref()) {
                 return Vec::new();
             }
-            if expected_site.is_some() && ledger.site.is_some() && ledger.site != expected_site {
-                return Vec::new();
-            }
-            ledger
-                .resources
-                .into_iter()
-                .filter(|r| r.kind == ResourceKind::FirewallPolicy)
-                .collect()
+            ledger.resources.into_iter().filter(|r| r.kind == kind).collect()
         })
         .await
         .unwrap_or_default()
     }
 
-    /// Persists the edge's tracked and released UniFi DNS firewall policies to
-    /// `data_dir/unifi-state.json` atomically without clobbering `NatRule` or other entries.
-    async fn sync_dns_firewall_ledger(
+    /// Persists the edge's tracked and released resources of `kind` to `unifi-state.json`
+    /// atomically: `tracked`, and those recorded before that `live_names` still shows on the
+    /// controller, so a wiped Core DB or a dismissed released rule never drops an ID that cleanup
+    /// needs. Keeps every other kind and each entry's `extra` fields.
+    ///
+    /// Called only after the live list was read and outside an unconfirmed update trial, so an
+    /// outage or a rollback never wipes tracked IDs.
+    async fn sync_ledger(
         &self,
         cfg: &ControllerConfig,
         site: Option<&str>,
-        desired_policies: &[TrackedResource],
+        kind: ResourceKind,
+        tracked: Vec<TrackedResource>,
         live_names: &BTreeMap<String, String>,
     ) {
         let path = self.edge.layout.unifi_state_json();
         let url = cfg.url.clone();
         let generation = cfg.generation.clone();
         let site = site.map(str::to_owned);
-        let desired_policies = desired_policies.to_vec();
         let live_names = live_names.clone();
 
         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let mut ledger = match StateLedger::load(&path, ManagedOwner::Edge) {
                 Ok(l) => l,
                 Err(e) => {
+                    // Never clobber a newer-format or damaged ledger (e.g. after rollback to an
+                    // older release). Keep the on-disk file intact for inspection or re-upgrade.
                     tracing::warn!(
                         "preserving {}: refusing to overwrite unreadable/unsupported ledger ({e})",
                         path.display()
@@ -1151,39 +1154,10 @@ impl Worker {
                 );
                 return Ok(());
             }
-            let existing_extras: HashMap<(String, Option<String>), BTreeMap<String, serde_json::Value>> =
-                ledger
-                    .resources
-                    .iter()
-                    .filter(|r| r.kind == ResourceKind::FirewallPolicy)
-                    .map(|r| ((r.unifi_id.clone(), r.site.clone()), r.extra.clone()))
-                    .collect();
-            let desired_ids: HashSet<String> = desired_policies.iter().map(|r| r.unifi_id.clone()).collect();
-            let mut merged: Vec<TrackedResource> = ledger
-                .resources
-                .into_iter()
-                .filter_map(|mut r| {
-                    if r.kind != ResourceKind::FirewallPolicy {
-                        return Some(r);
-                    }
-                    if desired_ids.contains(&r.unifi_id) {
-                        return None;
-                    }
-                    let name = live_names.get(&r.unifi_id)?;
-                    r.name = Some(name.clone());
-                    Some(r)
-                })
-                .collect();
-            for mut entry in desired_policies {
-                if let Some(extra) = existing_extras.get(&(entry.unifi_id.clone(), entry.site.clone())) {
-                    entry.extra = extra.clone();
-                }
-                merged.push(entry);
-            }
+            merge_ledger(&mut ledger.resources, kind, tracked, &live_names);
             ledger.controller_url = Some(url);
             ledger.controller_generation = Some(generation);
             ledger.site = site;
-            ledger.resources = merged;
             ledger.sort_entries();
             ledger.save_or_remove_atomic(&path, 0o640)?;
             Ok(())
@@ -1293,45 +1267,6 @@ impl Worker {
             self.dns_fw_held.insert(k.to_owned());
         }
         changed
-    }
-
-    /// Loads tracked/released NAT rule `_id`s from `unifi-state.json` when the ledger belongs to
-    /// the same controller origin and site, so Pass 2 orphan detection never falsely flags entries
-    /// (such as released rules already dismissed by Core) that the ledger still accounts for.
-    async fn load_matching_ledger_nat_ids(
-        &self,
-        cfg: &ControllerConfig,
-        site: Option<&str>,
-    ) -> HashSet<String> {
-        let path = self.edge.layout.unifi_state_json();
-        let expected_origin = picket_unifi::client::Origin::parse(&cfg.url).ok();
-        let expected_site = site.map(str::to_owned);
-        tokio::task::spawn_blocking(move || {
-            let Ok(ledger) = StateLedger::load(&path, ManagedOwner::Edge) else {
-                return HashSet::new();
-            };
-            if let (Some(want), Some(have)) = (
-                expected_origin.as_ref(),
-                ledger
-                    .controller_url
-                    .as_deref()
-                    .and_then(|u| picket_unifi::client::Origin::parse(u).ok()),
-            ) && want != &have
-            {
-                return HashSet::new();
-            }
-            if expected_site.is_some() && ledger.site.is_some() && ledger.site != expected_site {
-                return HashSet::new();
-            }
-            ledger
-                .resources
-                .into_iter()
-                .filter(|r| r.kind == ResourceKind::NatRule)
-                .map(|r| r.unifi_id)
-                .collect()
-        })
-        .await
-        .unwrap_or_default()
     }
 
     /// Takes up the unrepaired gap that `state.json` holds for `key`, unless one is tracked already
@@ -1590,24 +1525,15 @@ impl Worker {
         next_persisted
     }
 
-    /// Persists the edge's owned UniFi NAT rules to `data_dir/unifi-state.json` atomically.
-    ///
-    /// Called only after a live controller NAT read succeeded and outside an unconfirmed update
-    /// trial, so transient outages or rollbacks never wipe tracked IDs needed for cleanup.
-    /// Preserves non-`NatRule` resources, per-entry additive `extra` fields, live previously
-    /// tracked or released NAT rules, and refuses to overwrite an unreadable or newer-format ledger.
-    async fn sync_unifi_state_ledger(
+    /// [`Self::sync_ledger`] for the edge's owned UniFi NAT rules.
+    async fn sync_nat_ledger(
         &self,
         cfg: &ControllerConfig,
         site: Option<&str>,
         rules: &BTreeMap<String, NatRule>,
         live_descriptions: &BTreeMap<String, String>,
     ) {
-        let path = self.edge.layout.unifi_state_json();
-        let url = cfg.url.clone();
-        let generation = cfg.generation.clone();
-        let site = site.map(str::to_owned);
-        let desired_nat: Vec<TrackedResource> = rules
+        let tracked = rules
             .values()
             .filter(|r| {
                 matches!(
@@ -1634,88 +1560,15 @@ impl Worker {
                     kind: ResourceKind::NatRule,
                     unifi_id: id.clone(),
                     name: Some(name),
-                    site: site.clone(),
+                    site: site.map(str::to_owned),
                     marker: Some(r.marker.clone()),
                     released: r.state == RuleState::Released,
                     extra,
                 })
             })
             .collect();
-        let live_descriptions = live_descriptions.clone();
-
-        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let mut ledger = match StateLedger::load(&path, ManagedOwner::Edge) {
-                Ok(l) => l,
-                Err(e) => {
-                    // Never clobber a newer-format or damaged ledger (e.g. after rollback to an
-                    // older release). Keep the on-disk file intact for inspection or re-upgrade.
-                    tracing::warn!(
-                        "preserving {}: refusing to overwrite unreadable/unsupported ledger ({e})",
-                        path.display()
-                    );
-                    return Ok(());
-                }
-            };
-            if !ledger_matches_controller(&ledger, &url, site.as_deref()) {
-                tracing::warn!(
-                    "preserving {}: recorded controller/site differs from active controller; run cleanup-unifi against the previous controller first",
-                    path.display()
-                );
-                return Ok(());
-            }
-            let existing_nat_extras: HashMap<(String, Option<String>), BTreeMap<String, serde_json::Value>> =
-                ledger
-                    .resources
-                    .iter()
-                    .filter(|r| r.kind == ResourceKind::NatRule)
-                    .map(|r| ((r.unifi_id.clone(), r.site.clone()), r.extra.clone()))
-                    .collect();
-            let desired_ids: HashSet<String> = desired_nat.iter().map(|r| r.unifi_id.clone()).collect();
-            // Preserve all non-NAT resources (e.g. additive kinds from newer releases) and any
-            // previously tracked or released NAT rule that is still live on the controller, so a
-            // wiped Core DB or dismissed released rule never drops IDs needed for cleanup/Pass 2.
-            // Rules confirmed absent from the live controller list are pruned automatically.
-            let mut merged: Vec<TrackedResource> = ledger
-                .resources
-                .into_iter()
-                .filter_map(|mut r| {
-                    if r.kind != ResourceKind::NatRule {
-                        return Some(r);
-                    }
-                    if desired_ids.contains(&r.unifi_id) {
-                        return None;
-                    }
-                    let desc = live_descriptions.get(&r.unifi_id)?;
-                    r.name = Some(desc.clone());
-                    Some(r)
-                })
-                .collect();
-            for mut entry in desired_nat {
-                if let Some(existing) = existing_nat_extras.get(&(entry.unifi_id.clone(), entry.site.clone())) {
-                    let mut merged_extra = existing.clone();
-                    merged_extra.extend(entry.extra);
-                    entry.extra = merged_extra;
-                }
-                merged.push(entry);
-            }
-            ledger.controller_url = Some(url);
-            ledger.controller_generation = Some(generation);
-            ledger.site = site;
-            ledger.resources = merged;
-            ledger.sort_entries();
-            ledger.save_or_remove_atomic(&path, 0o640)?;
-            Ok(())
-        })
-        .await;
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                tracing::warn!("writing unifi-state.json: {}", crate::diag::cap_chain(&e));
-            }
-            Err(e) => {
-                tracing::warn!("unifi-state.json task failed: {e}");
-            }
-        }
+        self.sync_ledger(cfg, site, ResourceKind::NatRule, tracked, live_descriptions)
+            .await;
     }
 
     /// `unifi_nat`, keyed by each state that needs attention, naming its intent keys or rule
@@ -2054,13 +1907,13 @@ impl Worker {
                 .iter()
                 .map(|r| (r.id.clone(), r.description().to_owned()))
                 .collect();
-            self.sync_unifi_state_ledger(cfg, site_name, &BTreeMap::new(), &live_descriptions)
+            self.sync_nat_ledger(cfg, site_name, &BTreeMap::new(), &live_descriptions)
                 .await;
         }
-        let ledger_ids = self.load_matching_ledger_nat_ids(cfg, site_name).await;
+        let recorded = self.load_ledger(cfg, site_name, ResourceKind::NatRule).await;
         self.nat_untracked = nat::find_untracked(nat_rules, &known, site_name)
             .into_iter()
-            .filter(|u| !ledger_ids.contains(&u.unifi_id))
+            .filter(|u| !recorded.iter().any(|r| r.unifi_id == u.unifi_id))
             .collect();
         self.set_nat_condition(&st.applied.controller_nat, &st.applied.controller_nat_rules);
     }
@@ -2444,8 +2297,46 @@ impl nat::Store for StateStore<'_> {
     }
 }
 
-/// Whether `ledger` can be updated for `(url, site)` without clobbering resources tracked on a
-/// different controller origin or site. Empty ledgers always match.
+/// Replaces the entries of `kind` in `resources` with `tracked` and those of the rest that
+/// `live_names` holds, under their live names.
+fn merge_ledger(
+    resources: &mut Vec<TrackedResource>,
+    kind: ResourceKind,
+    tracked: Vec<TrackedResource>,
+    live_names: &BTreeMap<String, String>,
+) {
+    let (old, mut merged): (Vec<_>, Vec<_>) = std::mem::take(resources)
+        .into_iter()
+        .partition(|r| r.kind == kind);
+    let mut stored = HashMap::new();
+    for r in &old {
+        stored.insert((r.unifi_id.clone(), r.site.clone()), r.extra.clone());
+    }
+    let ids: HashSet<&str> = tracked.iter().map(|r| r.unifi_id.as_str()).collect();
+    for mut r in old {
+        if !ids.contains(r.unifi_id.as_str())
+            && let Some(name) = live_names.get(&r.unifi_id)
+        {
+            r.name = Some(name.clone());
+            merged.push(r);
+        }
+    }
+    for mut entry in tracked {
+        if let Some(mut extra) = stored.get(&(entry.unifi_id.clone(), entry.site.clone())).cloned() {
+            // A NAT rule's own fields (its target) are newer than the stored ones; a firewall
+            // policy has none of its own.
+            if kind == ResourceKind::NatRule {
+                extra.extend(entry.extra);
+            }
+            entry.extra = extra;
+        }
+        merged.push(entry);
+    }
+    *resources = merged;
+}
+
+/// Whether `ledger` belongs to `(url, site)`: its entries may be used there, and it may be updated
+/// without clobbering resources tracked on a different controller origin or site. Empty ledgers always match.
 fn ledger_matches_controller(ledger: &StateLedger, url: &str, site: Option<&str>) -> bool {
     if ledger.resources.is_empty() {
         return true;
@@ -2534,6 +2425,74 @@ fn unexpected_nat_gap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tracked(kind: ResourceKind, id: &str, extra: &[(&str, &str)]) -> TrackedResource {
+        TrackedResource {
+            logical_key: format!("key:{id}"),
+            kind,
+            unifi_id: id.into(),
+            name: Some("recorded".into()),
+            site: Some("default".into()),
+            marker: None,
+            released: false,
+            extra: extra.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
+        }
+    }
+
+    /// Only entries of the kind written change: of the recorded ones, those still live stay under
+    /// their live name and the rest go. A NAT rule's own `extra` fields win over the stored ones;
+    /// a firewall policy keeps the stored ones.
+    #[test]
+    fn a_ledger_merge_keeps_other_kinds_live_entries_and_extra_fields() {
+        use ResourceKind::{DnsRecord, FirewallPolicy, NatRule};
+        let live = BTreeMap::from([("live".to_owned(), "renamed".to_owned())]);
+        let stored = [("target", "old"), ("later", "kept")];
+        for (kind, other, target) in [(NatRule, FirewallPolicy, "new"), (FirewallPolicy, NatRule, "old")] {
+            let mut all = vec![
+                tracked(kind, "mine", &stored),
+                tracked(kind, "live", &[]),
+                tracked(kind, "gone", &[]),
+                tracked(other, "gone", &[]),
+                tracked(DnsRecord, "gone", &[]),
+            ];
+            merge_ledger(
+                &mut all,
+                kind,
+                vec![tracked(kind, "mine", &[("target", "new")])],
+                &live,
+            );
+            let mut renamed = tracked(kind, "live", &[]);
+            renamed.name = Some("renamed".into());
+            let want = [
+                tracked(other, "gone", &[]),
+                tracked(DnsRecord, "gone", &[]),
+                renamed,
+                tracked(kind, "mine", &[("target", target), ("later", "kept")]),
+            ];
+            assert_eq!(all, want, "{kind:?}");
+        }
+    }
+
+    /// A recorded address that can't be parsed belongs to no controller, whether the ledger is
+    /// read or written.
+    #[test]
+    fn a_ledger_matches_only_its_own_controller_and_site() {
+        let url = "https://192.0.2.1";
+        let mut l = StateLedger::new(ManagedOwner::Edge);
+        l.controller_url = Some("not an address".into());
+        assert!(ledger_matches_controller(&l, url, None), "nothing is recorded");
+        l.resources.push(tracked(ResourceKind::NatRule, "a", &[]));
+        l.site = Some("default".into());
+        assert!(!ledger_matches_controller(&l, url, Some("default")));
+        l.controller_url = Some("https://192.0.2.1:443/".into());
+        assert!(ledger_matches_controller(&l, url, Some("default")));
+        assert!(!ledger_matches_controller(&l, url, Some("other")));
+        assert!(!ledger_matches_controller(
+            &l,
+            "https://192.0.2.2",
+            Some("default")
+        ));
+    }
 
     const TARGET: &str = "192.0.2.1:5353";
 

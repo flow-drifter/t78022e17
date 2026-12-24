@@ -203,7 +203,7 @@ fn check_restart(edge: &Edge, active: &ActiveState, state: &State) -> Result<()>
             .map_err(|why| anyhow::anyhow!("active UniFi assignment is not usable ({why})"))?;
         let stored = crate::assignment::Assignments::load(&edge.layout, state);
         let disk_held = stored
-            .usable(Some(generation), Some(&selected_sc.object), synced, now)
+            .usable(Some(generation), Some(&selected_sc.hash), synced, now)
             .map_err(|why| anyhow::anyhow!("stored UniFi assignment is not usable offline ({why})"))?;
         ensure!(
             disk_held.lease == live.lease,

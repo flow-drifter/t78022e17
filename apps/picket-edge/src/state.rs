@@ -248,13 +248,12 @@ impl State {
 }
 
 /// One stored config: its id (the BLAKE3 of the bytes core served, which the file holds as they
-/// came; decision record 0131) in both fields, which `have` and `versions` report (core keeps
-/// that config for replay, storage.md §3).
+/// came; decision record 0131), which `have` and `versions` report (core keeps that config for
+/// replay).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StoredConfig {
     pub hash: String,
-    pub object: String,
 }
 
 /// Firmware bookkeeping (edge-unifi.md §1).

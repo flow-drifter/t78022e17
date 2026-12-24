@@ -644,7 +644,6 @@ pub(crate) fn push_config(s: &mut State, hash: &str) {
         0,
         StoredConfig {
             hash: hash.to_owned(),
-            object: hash.to_owned(),
         },
     );
     s.configs.truncate(KEEP_CONFIGS);
@@ -815,8 +814,8 @@ pub async fn start_from_disk(edge: &Edge) -> Option<String> {
     'select: loop {
         for (sc, cfg, _) in &stored {
             let target = ActivationTarget {
-                object_id: sc.object.clone(),
-                config_version: sc.object.clone(),
+                object_id: sc.hash.clone(),
+                config_version: sc.hash.clone(),
                 config_hash: sc.hash.clone(),
                 config: Arc::clone(cfg),
                 config_changed: true,
@@ -830,7 +829,7 @@ pub async fn start_from_disk(edge: &Edge) -> Option<String> {
                     if newest.as_deref() != Some(sc.hash.as_str()) {
                         tracing::warn!(
                             "running an older stored config ({}): the newest can't run",
-                            picket_api::ids::short_id(&sc.object)
+                            picket_api::ids::short_id(&sc.hash)
                         );
                     }
                     return Some(sc.hash.clone());
@@ -846,7 +845,7 @@ pub async fn start_from_disk(edge: &Edge) -> Option<String> {
                     }
                     tracing::warn!(
                         "stored config {} deferred while interface inventory is unavailable: {reason}",
-                        picket_api::ids::short_id(&sc.object)
+                        picket_api::ids::short_id(&sc.hash)
                     );
                     return None;
                 }
@@ -859,7 +858,7 @@ pub async fn start_from_disk(edge: &Edge) -> Option<String> {
                     }
                     tracing::warn!(
                         "stored config {} can't run: {reason}",
-                        picket_api::ids::short_id(&sc.object)
+                        picket_api::ids::short_id(&sc.hash)
                     );
                 }
             }
@@ -2156,8 +2155,8 @@ pub fn have_configs(active: &ActiveState, state: &State) -> Vec<String> {
         out.push(v.clone());
     }
     for c in &state.configs {
-        if !out.contains(&c.object) {
-            out.push(c.object.clone());
+        if !out.contains(&c.hash) {
+            out.push(c.hash.clone());
         }
     }
     out
