@@ -69,7 +69,9 @@ fn socket(addr: SocketAddr) -> std::io::Result<Socket> {
     if matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unspecified()) {
         s.set_only_v6(false)?;
     }
-    s.set_reuse_address(true)?;
+    // Never SO_REUSEADDR: with it, the bind also succeeds on a port whose other holder set it (mDNS
+    // services on 5353), and that program can get the queries (#1976). SO_REUSEPORT alone shares the
+    // port only among sockets of one user that all set it: the edge's own.
     s.set_reuse_port(true)?;
     #[expect(clippy::let_underscore_must_use, reason = "best-effort socket tuning")]
     let _ = s.set_recv_buffer_size(SOCKET_BUFFER);
@@ -481,6 +483,36 @@ mod tests {
         ifs.set(recovered);
         assert_eq!(admit(at("192.168.1.255:53000"), client, &ifs), Some(false));
         assert_eq!(admit(at("192.168.2.255:53000"), client, &ifs), None);
+    }
+
+    /// A port another program holds with `SO_REUSEADDR` can't be bound, whichever of its addresses
+    /// is asked for (#1976).
+    #[test]
+    fn a_port_shared_by_another_program_is_in_use() {
+        let other = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        other.set_reuse_address(true).unwrap();
+        other.bind(&at("0.0.0.0:0").into()).unwrap();
+        let port = other.local_addr().unwrap().as_socket().unwrap().port();
+        for ip in ["[::]", "0.0.0.0", "127.0.0.1"] {
+            let e = socket(at(&format!("{ip}:{port}"))).expect_err(ip);
+            assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{ip}: {e}");
+        }
+    }
+
+    /// The edge's own sockets share a port: one per worker, a listener bound again while a query
+    /// still holds the old socket, a wildcard next to a specific address, and IPv4 next to
+    /// dual-stack IPv6.
+    #[test]
+    fn the_edges_own_sockets_share_a_port() {
+        for first in ["[::]", "0.0.0.0", "127.0.0.1"] {
+            let (old, local) = bind(at(&format!("{first}:0")), 4).unwrap();
+            assert_eq!(old.len(), 4);
+            for second in ["[::]", "0.0.0.0", "127.0.0.1"] {
+                let to = at(&format!("{second}:{}", local.port()));
+                let (new, _) = bind(to, 4).unwrap_or_else(|e| panic!("{second} next to {first}: {e:#}"));
+                assert_eq!(new.len(), 4);
+            }
+        }
     }
 
     /// The receive loop's one poll (#155): a ready future's output, a waiting one left to move

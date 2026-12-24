@@ -287,10 +287,10 @@ pub struct ListenerManager {
     pub shares: Arc<share::SourceShares>,
     /// The rate limit of `tls_version_refused` events ([`handshake`]).
     pub tls_refusals: handshake::TlsRefusals,
-    /// Every bound or retained listener task's liveness mark, by listener (read by the watchdog's test).
+    /// Every bound or retained listener task's liveness mark, by listener and address (read by the watchdog's test).
     lives: ArcSwap<Vec<(Arc<str>, Arc<Live>)>>,
-    /// The first `dns` listener's UDP address (the watchdog's test query goes there).
-    primary_udp: ArcSwap<Option<SocketAddr>>,
+    /// The first `dns` listener and its UDP address (the watchdog's test query goes there).
+    primary_udp: ArcSwap<Option<(Arc<str>, SocketAddr)>>,
     /// The source port and address of the test query in flight; port 0: none. The port is read
     /// for every datagram, the address only on a match.
     self_test_port: AtomicU16,
@@ -567,8 +567,8 @@ impl ListenerManager {
         self.udp_backlog.load(Relaxed)
     }
 
-    /// The first listener whose receive or accept loop hasn't stamped its mark within
-    /// `max_age` (edge.md §16: a stalled or ended loop).
+    /// The id and address of the first listener whose receive or accept loop hasn't stamped its mark within
+    /// `max_age` (a stalled or ended loop).
     pub fn stale_listener(&self, max_age: Duration) -> Option<Arc<str>> {
         self.lives
             .load()
@@ -577,16 +577,17 @@ impl ListenerManager {
             .map(|(id, _)| Arc::clone(id))
     }
 
-    /// Where the watchdog's test query goes: the first `dns` listener's UDP address, a wildcard
-    /// bind reached over IPv4 loopback (an IPv6 wildcard socket is dual-stack).
-    pub fn self_test_target(&self) -> Option<SocketAddr> {
-        let a = (**self.primary_udp.load())?;
+    /// Where the watchdog's test query goes: the first `dns` listener and its UDP address, a
+    /// wildcard bind reached over IPv4 loopback (an IPv6 wildcard socket is dual-stack).
+    pub fn self_test_target(&self) -> Option<(Arc<str>, SocketAddr)> {
+        let (id, a) = (**self.primary_udp.load()).clone()?;
         let ip = a.ip().to_canonical();
-        Some(if picket_api::is_unspecified(ip) {
+        let to = if picket_api::is_unspecified(ip) {
             SocketAddr::from((Ipv4Addr::LOCALHOST, a.port()))
         } else {
             SocketAddr::new(ip, a.port())
-        })
+        };
+        Some((id, to))
     }
 
     /// Registers `src` as the test query's source until the mark drops.
@@ -1193,21 +1194,31 @@ fn publish_liveness(
     desired: &[Arc<ListenerSpec>],
     bound: &HashMap<Arc<str>, Bound>,
 ) -> usize {
+    // A retained listener has the id of the one replacing it: the address tells them apart.
+    let marks = |id: &Arc<str>, b: &Bound| {
+        let name: Arc<str> = match b.local.first() {
+            Some(at) => format!("{id} at {at}").into(),
+            None => Arc::clone(id),
+        };
+        b.lives
+            .iter()
+            .map(|l| (Arc::clone(&name), Arc::clone(l)))
+            .collect::<Vec<_>>()
+    };
     let ret = mgr.lock_retained();
     let lives: Vec<(Arc<str>, Arc<Live>)> = bound
         .iter()
-        .flat_map(|(id, b)| b.lives.iter().map(|l| (Arc::clone(id), Arc::clone(l))))
-        .chain(
-            ret.live
-                .iter()
-                .flat_map(|e| e.bound.lives.iter().map(|l| (Arc::clone(&e.id), Arc::clone(l)))),
-        )
+        .flat_map(|(id, b)| marks(id, b))
+        .chain(ret.live.iter().flat_map(|e| marks(&e.id, &e.bound)))
         .collect();
     let primary = desired
         .iter()
         .filter(|s| s.proto == ListenerProto::Dns)
-        .find_map(|s| bound.get(&s.id).and_then(|b| b.local.first().copied()))
-        .or_else(|| ret.live.first().map(|e| e.local));
+        .find_map(|s| {
+            let local = bound.get(&s.id)?.local.first()?;
+            Some((Arc::clone(&s.id), *local))
+        })
+        .or_else(|| ret.live.first().map(|e| (Arc::clone(&e.id), e.local)));
     let n_serving = bound.len() + ret.live.len();
     mgr.lives.store(Arc::new(lives));
     mgr.primary_udp.store(Arc::new(primary));

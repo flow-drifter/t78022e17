@@ -2380,49 +2380,91 @@ pub async fn watchdog_loop(edge: Arc<Edge>) -> anyhow::Result<()> {
     let every = edge.dns.tuning.watchdog_every;
     let mut t = tokio::time::interval(every);
     t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut warned = SelfTestWarnings::default();
     loop {
         t.tick().await;
         if !edge.watchdog.in_pipeline_mode() {
             continue;
         }
-        if self_test(&edge).await {
-            edge.watchdog.pipeline_passed();
+        match self_test(&edge).await {
+            Ok(()) => edge.watchdog.pipeline_passed(),
+            Err(why) if warned.due(&why, Instant::now()) => {
+                tracing::warn!(
+                    "the edge's own test query failed, systemd restarts it if this goes on: {why}"
+                );
+            }
+            Err(_) => {}
         }
+    }
+}
+
+/// The last failed test query logged, and when: a failure that repeats is logged once a minute.
+#[derive(Default)]
+struct SelfTestWarnings(Option<(String, Instant)>);
+
+impl SelfTestWarnings {
+    const EVERY: Duration = Duration::from_secs(60);
+
+    /// Whether to log the failure `why` at `now`.
+    fn due(&mut self, why: &str, now: Instant) -> bool {
+        if let Some((last, at)) = &self.0
+            && last == why
+            && now.saturating_duration_since(*at) < Self::EVERY
+        {
+            return false;
+        }
+        self.0 = Some((why.to_owned(), now));
+        true
     }
 }
 
 /// The longest one test query may take.
 const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Runs one internal test query (edge.md §16); true when it was answered, at most
-/// [`SELF_TEST_TIMEOUT`] later. It passes only while every listener's receive and accept loops
+/// Runs one internal test query; an error, at most [`SELF_TEST_TIMEOUT`] later, says which
+/// listener didn't answer. It passes only while every listener's receive and accept loops
 /// stamp their liveness marks, and goes through the first `dns` listener's UDP socket as a
 /// loopback datagram (then the limiter, the profile choice and the internal answer), so a
 /// stalled loop, socket or pipeline stops the watchdog. Without a `dns` listener (DoT or DoH
 /// only), or when its address can't be used from here, the query enters the pipeline in
-/// process. A reading of edge.md §16, flagged for the owner.
-pub async fn self_test(edge: &Edge) -> bool {
+/// process.
+pub async fn self_test(edge: &Edge) -> Result<(), String> {
     let mgr = &edge.dns.listeners;
     if let Some(id) = mgr.stale_listener(edge.dns.tuning.listener_stale) {
-        tracing::debug!("watchdog test: listener {id}'s loop has stopped");
-        return false;
+        return Err(format!("listener {id} has stopped receiving"));
     }
     let Some((buf, n, id)) = test_query(edge) else {
-        return false;
+        return Err("the query can't be built".into());
     };
+    let mut target = mgr.self_test_target();
     let run = async {
-        let udp = match mgr.self_test_target() {
-            Some(to) => udp_self_test(edge, to, &buf[..n], id).await,
+        let udp = match &target {
+            Some((_, to)) => udp_self_test(edge, *to, &buf[..n], id).await,
             None => None,
         };
         match udp {
             Some(passed) => passed,
-            None => in_process_self_test(edge, &buf[..n]).await,
+            None => {
+                target = None;
+                in_process_self_test(edge, &buf[..n]).await
+            }
         }
     };
-    tokio::time::timeout(SELF_TEST_TIMEOUT, run)
-        .await
-        .unwrap_or(false)
+    let result = tokio::time::timeout(SELF_TEST_TIMEOUT, run).await;
+    if result == Ok(true) {
+        return Ok(());
+    }
+    let asked = match target {
+        Some((id, to)) => format!("listener {id} at {to}"),
+        None => "the DNS pipeline".into(),
+    };
+    Err(match result {
+        Ok(_) => format!("the query to {asked} failed"),
+        Err(_) => format!(
+            "the query to {asked} timed out after {} s",
+            SELF_TEST_TIMEOUT.as_secs()
+        ),
+    })
 }
 
 /// The internal test query: its bytes, length and id.
@@ -2630,6 +2672,21 @@ mod tests {
         }
         assert!(crate::dns::listeners::out_of_resources(&e(Errno::MFILE)));
         assert!(!crate::dns::listeners::out_of_resources(&e(Errno::CONNABORTED)));
+    }
+
+    /// A test query that keeps failing is logged at once, then once a minute; another failure (a
+    /// different listener) is logged at once too.
+    #[test]
+    fn a_failing_test_query_is_logged_once_a_minute() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut w = SelfTestWarnings::default();
+        assert!(w.due("listener a", at(0)));
+        assert!(!w.due("listener a", at(5)));
+        assert!(!w.due("listener a", at(59)));
+        assert!(w.due("listener a", at(60)));
+        assert!(!w.due("listener a", at(65)));
+        assert!(w.due("listener b", at(66)));
     }
 
     #[test]
