@@ -457,7 +457,7 @@ pub(super) fn file_options(
 ) -> FormatOptions {
     let start = starting_options(m, format, Some(addresses_only));
     let own = glob::escape(file);
-    let excluded = |x: &String| x != file && *x != own && glob::matches(x, file);
+    let excluded = |x: &String| *x != own && glob::matches(x, file);
     if p.exclude.iter().any(excluded) {
         return start;
     }

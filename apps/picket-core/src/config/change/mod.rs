@@ -105,8 +105,8 @@ pub struct SaveOpts {
     /// feed deletion leaves to the caller, which does each once.
     /// - `retry_capacity_in`, so another provider cannot take a freed global slot before the
     ///   batch's own additions run.
-    /// - Journaling the provider (`journal_provider`): each deletion adds one name to its
-    ///   `exclude`, and the journal records the whole list.
+    /// - Journaling the provider and the bundles it rewrites (`journal_batch`): each deletion
+    ///   changes one name in a list, and the journal records the whole list.
     pub batch: bool,
     /// Feeds that read names with their subdomains may let those through where the change puts
     /// them ([`crate::feeds::attach`]); refused unless this names those feeds and places.
@@ -578,19 +578,25 @@ fn journal_diff(
     journal(tx, now, actor, kind, id, &diff)
 }
 
-/// Journals what a batch's feed deletions changed in their provider ([`SaveOpts::batch`]).
-pub(crate) fn journal_provider(
+/// Journals what a batch's feed deletions changed in their provider and in the bundles that held
+/// the feeds ([`SaveOpts::batch`]).
+pub(crate) fn journal_batch(
     tx: &Transaction<'_>,
     now: jiff::Timestamp,
     actor: &Actor,
     before: &Model,
     after: &Model,
-    id: &str,
+    provider: &str,
 ) -> Result<()> {
-    if before.feed_providers.get(id) == after.feed_providers.get(id) {
-        return Ok(());
+    for (id, bundle) in &after.bundles {
+        if before.bundles.get(id) != Some(bundle) {
+            journal_diff(tx, now, actor, before, after, EntityKind::Bundle, id)?;
+        }
     }
-    journal_diff(tx, now, actor, before, after, EntityKind::FeedProvider, id)
+    if before.feed_providers.get(provider) != after.feed_providers.get(provider) {
+        journal_diff(tx, now, actor, before, after, EntityKind::FeedProvider, provider)?;
+    }
+    Ok(())
 }
 
 /// What the change journal records of one entity: its serialised form and, for a kind that
@@ -718,7 +724,7 @@ fn apply_kind<H: Handler>(
     }
     for (k, other) in &cascade.rewritten {
         write(tx, *k, &after, other)?;
-        if !(opts.batch && *k == EntityKind::FeedProvider) {
+        if !opts.batch {
             journal_diff(tx, now, actor, &before, &after, *k, other)?;
         }
     }

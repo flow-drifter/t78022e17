@@ -2672,8 +2672,9 @@ fn select_file(model: &crate::config::Model, p: &mut FeedProviderDef, file: &str
     p.files.retain(|f| f.pattern != pattern);
     p.files
         .insert(at, crate::config::model::FileSelect::new(pattern, Some(template)));
-    // A file `exclude` holds comes back once added explicitly.
-    p.exclude.retain(|x| x != file && *x != glob);
+    // A file excluded by its name comes back once added explicitly. Only its own entry goes: the
+    // path as written can be a pattern.
+    p.exclude.retain(|x| *x != glob);
 }
 
 async fn add_file_to(
@@ -3258,7 +3259,7 @@ fn apply_prospective_add(
     item: &ResolvedApplyAdd,
 ) {
     let glob_escaped = crate::modules::download::glob::escape(&item.file);
-    p_next.exclude.retain(|x| x != &item.file && *x != glob_escaped);
+    p_next.exclude.retain(|x| *x != glob_escaped);
     if let Some(existing_fmt) = item.existing_feed {
         let changes_format = item.explicit_format.is_some_and(|f| f != existing_fmt);
         let has_custom_fields = item
@@ -3632,7 +3633,7 @@ fn apply_provider_files_tx(
     if !remove_ids.is_empty() {
         let deleted = crate::config::store::load_selected(tx, None, ctx.modules)
             .map_err(crate::error::CoreError::Other)?;
-        crate::config::change::journal_provider(tx, ctx.now, ctx.actor, &before, &deleted, ctx.pid)
+        crate::config::change::journal_batch(tx, ctx.now, ctx.actor, &before, &deleted, ctx.pid)
             .map_err(crate::error::CoreError::Other)?;
     }
     for item in &resolved_adds {
