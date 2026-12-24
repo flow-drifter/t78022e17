@@ -230,8 +230,8 @@ pub fn unsupported_key(bundle: &str, feed: &str) -> String {
     format!("bundle_guardrail:{bundle}:unsupported_exception:{feed}")
 }
 
-/// The limits of a scan with this much work, whose blocks all have a name: the look at own names takes no
-/// step for those. Only the pages of block patterns get some ([`Page::own_names`]).
+/// The limits of a scan with this much work that takes no step for own names: its blocks all have one, or
+/// it is taken again ([`Page::own_names`]).
 fn within(work: u64) -> ScanLimits {
     ScanLimits {
         work,
@@ -970,19 +970,21 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         let (spec, runs) = (scan.spec.clone(), ctx.runs.clone());
         let entries = cx.entries.clone();
         let work = scan.work_left.min(SCAN_WORK_PER_STEP);
+        let own_names = scan.own_names_left;
         let mut ordered = scan.ordered.take();
         let mut ip_rules = scan.ip_rules.take();
         let (out, ordered_back, ip_rules_back) = cx
             .db
             .read(move |c| {
                 let view = View::new(&entries, &spec, &runs);
-                let out = scan_chunk(c, &view, &mut ordered, &mut ip_rules, chunk, work)?;
+                let out = scan_chunk(c, &view, &mut ordered, &mut ip_rules, chunk, work, own_names)?;
                 Ok::<_, anyhow::Error>((out, ordered, ip_rules))
             })
             .await?;
         scan.ordered = ordered_back;
         scan.ip_rules = ip_rules_back;
         scan.work_left = scan.work_left.saturating_sub(out.spent);
+        scan.own_names_left = out.own_names_left;
         scan.gaps.extend(out.gaps);
         let (exceptions, others): (Vec<Pending>, Vec<Pending>) =
             out.met.into_iter().partition(|p| !p.row.rule.is_badfilter());
@@ -1490,6 +1492,8 @@ struct ChunkOut {
     met: Vec<Pending>,
     gaps: BTreeSet<&'static str>,
     spent: u64,
+    /// [`CancelScan::own_names_left`].
+    own_names_left: u64,
 }
 
 /// The bundle's block patterns, or `None` past the cap: of a bundle that isolates its feeds, those no
@@ -1539,13 +1543,17 @@ fn scan_chunk(
     ip_rules: &mut Option<Option<Arc<Vec<Row>>>>,
     cancellers: Vec<Row>,
     work: u64,
+    own_names_left: u64,
 ) -> Result<ChunkOut> {
     let (own_key, exceptions): (Vec<Row>, Vec<Row>) =
         cancellers.into_iter().partition(|r| r.rule.is_badfilter());
     let (patterns, keyed): (Vec<Row>, Vec<Row>) = exceptions
         .into_iter()
         .partition(|r| is_pattern_exception(&r.rule));
-    let mut out = ChunkOut::default();
+    let mut out = ChunkOut {
+        own_names_left,
+        ..ChunkOut::default()
+    };
     scan_own_keys(c, view, own_key, work, &mut out)?;
     scan_keyed(c, view, ordered, ip_rules, keyed, work, &mut out)?;
     scan_ranges(c, view, ip_rules, patterns, work, &mut out)?;
@@ -1685,8 +1693,14 @@ fn report_chunk(
     }
     let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
     let feeds: Vec<&str> = rows.iter().map(|r| r.feed.as_str()).collect();
-    let report = scan(isolated, &rules, &feeds, within(work.saturating_sub(out.spent)));
+    // For the address ranges: the block patterns are met later.
+    let limits = ScanLimits {
+        own_names: out.own_names_left,
+        ..within(work.saturating_sub(out.spent))
+    };
+    let report = scan(isolated, &rules, &feeds, limits);
     out.spent = out.spent.saturating_add(report.work);
+    out.own_names_left = out.own_names_left.saturating_sub(report.own_names_steps);
     if report.capped {
         out.gaps.insert(gap::WORK);
     }

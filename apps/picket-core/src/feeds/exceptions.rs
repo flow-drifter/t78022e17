@@ -207,8 +207,8 @@ fn find(rules: Vec<Rule>, lines: &[(u64, String)], limits: ScanLimits) -> Result
     }
     if let Some(cut) = report.own_names_cut.filter(|_| out.is_empty()) {
         return Err(format!(
-            "the file has {} exceptions and {} blocks with a wildcard, a regular expression or an open end, too many to check them against each other. Split the file, or use fewer of either",
-            cut.exceptions, cut.patterns
+            "the file has {} exceptions and {} blocks with a wildcard, a regular expression, an open end or a range of addresses, too many to check them against each other. Split the file, or use fewer of either",
+            cut.exceptions, cut.blocks
         ));
     }
     out.sort_by_key(|l| l.line);
@@ -415,6 +415,10 @@ mod tests {
             ),
             (
                 "||ads.example.com^\n@@||example.com^$client=kid\n",
+                Some(Unsupported::Conditional),
+            ),
+            (
+                "192.0.2.0/24\n@@||192.0.2.1^$dnstype=A\n",
                 Some(Unsupported::Conditional),
             ),
         ] {
