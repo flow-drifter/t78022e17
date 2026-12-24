@@ -127,7 +127,7 @@ impl QueueReport for Queue {
                     let max = jobs.waiting.iter().map(|j| j.wait_ms).max();
                     Counts {
                         ready: as_count(jobs.waiting.len()),
-                        in_flight: u64::from(jobs.running.is_some()),
+                        in_flight: as_count(jobs.running_total),
                         oldest_ready: max.map(|ms| {
                             now - jiff::SignedDuration::from_millis(i64::try_from(ms).unwrap_or(i64::MAX))
                         }),

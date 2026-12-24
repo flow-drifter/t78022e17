@@ -10,7 +10,7 @@ use picket_rules::Outcome;
 use serde_json::{Value, json};
 
 use crate::common::bundles::*;
-use crate::common::{Core, start_core};
+use crate::common::{Core, idle, start_core};
 
 /// Two rules for one name: which answers depends on the rules before them.
 const PAIR: &str = "||abc.com^$dnsrewrite=NXDOMAIN\n||abc.com^$dnsrewrite=REFUSED\n";
@@ -28,6 +28,8 @@ async fn block_bundle(c: &Core, id: &str, feeds: &[&str]) {
     }
     let feeds: Vec<Value> = feeds.iter().map(|f| json!({"feed": f})).collect();
     put_entity(c, "bundles", id, json!({"id": id, "name": id, "feeds": feeds})).await;
+    // The new bundle's own build, which would take in a file saved before it runs.
+    idle(c).await;
 }
 
 /// What an edge answers for each value.

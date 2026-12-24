@@ -4,10 +4,14 @@
 //! |---|---|
 //! | realtime | not queued: plain `tokio::spawn` (sessions, ingest, UI, alerts) |
 //! | [`LightLane`] | 8 in total, plus per-key (per-provider) limits |
-//! | [`HeavyLane`] | 1 at a time; priority queue P0–P3 |
+//! | [`HeavyLane`] | 1 at a time, and small jobs beside a long build's step; priority queue P0–P3 |
 //!
 //! Heavy jobs run in **steps** ([`HeavyJob::step`]) and the lane re-checks the queue between
-//! steps, so a P0 delta runs between two shards of a P2 rebuild. A queued job of the same kind
+//! steps, so a P0 delta runs between two shards of a P2 rebuild. A job that finds only
+//! once it runs that it is a large one goes on at a lower priority ([`HeavyJob::large`]). Some
+//! steps of a build take longer the larger its bundle is, so P0 jobs that allow it run **beside**
+//! a build that takes long ([`HeavyJob::lets_small_jobs_in`], [`HeavyJob::runs_beside`]): how long
+//! a saved rule waits doesn't depend on the size of a bundle. A queued job of the same kind
 //! for the same target is **replaced** (coalesced), not duplicated. A job that has started is
 //! not queued: a newer one of its kind and target waits behind it and it keeps its progress,
 //! unless it says a newer one makes its remaining steps useless ([`HeavyJob::supersedable`]).
@@ -41,7 +45,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Heavy-lane priorities; P0 runs first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum Priority {
-    /// Incremental bundle deltas, verdict-set deltas, browser-list rewrites.
+    /// Incremental bundle deltas, saved manual lists, verdict-set deltas, browser-list rewrites. A
+    /// job that turns out large goes on at a lower priority ([`HeavyJob::large`]).
     P0 = 0,
     /// Feed parse, ingest and diff.
     P1 = 1,
@@ -67,6 +72,22 @@ pub trait HeavyJob: Send + 'static {
     /// Current phase, when the job can name the work in its next bounded step.
     fn phase(&self) -> Option<&str> {
         None
+    }
+
+    /// The priority a P0 job goes on at once it knows that it is no small change; `None` until
+    /// then. As P2 it goes before the jobs queued at P2, and it runs beside no other.
+    fn large(&self) -> Option<Priority> {
+        None
+    }
+    /// True when small jobs may run beside the next step, should the job take long: everything it
+    /// reads that they could change is pinned.
+    fn lets_small_jobs_in(&self) -> bool {
+        false
+    }
+    /// True when the job may run beside a step of another one that takes long
+    /// ([`HeavyJob::lets_small_jobs_in`]), while it is P0.
+    fn runs_beside(&self) -> bool {
+        false
     }
 
     /// Runs one bounded step (one shard, one chunk).
@@ -140,6 +161,10 @@ struct Entry {
     wait_start: Instant,
     /// Time spent waiting before the current wait: aging counts waiting only (core.md §3).
     waited: Duration,
+    /// Time spent running its steps.
+    ran: Duration,
+    /// Queued at P0, and [large](HeavyJob::large).
+    was_p0: bool,
     /// It has run a step: no longer replaced by a newer submission.
     started: bool,
     /// When its first step began (a job run's duration, [`JobRun::ms`]).
@@ -150,6 +175,13 @@ struct Entry {
 }
 
 impl Entry {
+    /// The order at `priority`, its own now: the time queued, after the large jobs that were P0
+    /// among those that are P2.
+    fn order(&self, priority: u8) -> (u8, bool, Instant, u64) {
+        let first = self.was_p0 && priority == Priority::P2 as u8;
+        (priority, !first, self.enqueued, self.seq)
+    }
+
     fn key(&self) -> (String, String) {
         (self.job.kind().to_string(), self.job.target().to_string())
     }
@@ -202,6 +234,9 @@ pub struct HeavyQueue {
     pub waiting: Vec<QueueJob>,
     /// Every waiting job, including those past the listed ones.
     pub waiting_total: u64,
+    /// Every running job: `running`, and those it runs beside.
+    #[serde(skip)]
+    pub running_total: usize,
 }
 
 /// Largest `snapshot_seq` emitted within one [`JobsSnapshot::epoch`] before rotating the epoch:
@@ -274,10 +309,30 @@ pub struct HeavyStats {
     pub steps: u64,
     pub completed: u64,
     pub failed: u64,
-    /// The job running now, as `kind:target`.
+    /// The job running now, as `kind:target`; with a small job beside a long step, the small one.
     pub running: Option<String>,
+    /// The jobs running now by their run's id: one, or a long step's job and those beside it.
     #[serde(skip)]
-    active: Option<QueueJob>,
+    active: Vec<(u64, QueueJob)>,
+}
+
+impl HeavyStats {
+    fn start(&mut self, run: u64, job: QueueJob) {
+        self.active.push((run, job));
+        self.name_running();
+    }
+
+    fn stop(&mut self, run: u64) {
+        self.active.retain(|(r, _)| *r != run);
+        self.name_running();
+    }
+
+    fn name_running(&mut self) {
+        self.running = self
+            .active
+            .last()
+            .map(|(_, j)| format!("{}:{}", j.kind, j.target));
+    }
 }
 
 /// Last observed wait and run durations. A queue with no completed work has no sample.
@@ -305,7 +360,7 @@ struct HeavyInner {
     activity: tokio::sync::watch::Sender<u64>,
 }
 
-tokio::task_local! { static RUNNING_HEAVY: HeavyLane; }
+tokio::task_local! { static RUNNING_HEAVY: (HeavyLane, u64); }
 
 /// A job can enter several phases inside a single step. Only the running worker updates its view.
 pub(crate) fn report_phase(phase: &str) {
@@ -313,9 +368,9 @@ pub(crate) fn report_phase(phase: &str) {
         clippy::let_underscore_must_use,
         reason = "task-local may not be set outside scoped task"
     )]
-    let _ = RUNNING_HEAVY.try_with(|lane| {
+    let _ = RUNNING_HEAVY.try_with(|(lane, run)| {
         lane.bump(|stats| {
-            if let Some(active) = &mut stats.active {
+            if let Some((_, active)) = stats.active.iter_mut().find(|(r, _)| r == run) {
                 active.phase = Some(phase.to_owned());
             }
         })
@@ -337,6 +392,13 @@ impl HeavyLane {
     pub const RESERVE: usize = 256;
     /// One priority level per 10 minutes of waiting (core.md §3).
     pub const AGING_STEP: Duration = Duration::from_secs(600);
+    /// Small jobs may run beside the steps of a job that has run this long
+    /// ([`HeavyJob::lets_small_jobs_in`]).
+    pub const LONG: Duration = Duration::from_secs(5);
+    /// The most jobs that run at once: a large build, a small one that takes long as well (it can
+    /// rewrite its bundle's whole key set), and one beside both. Each may hold one of core's four
+    /// database readers.
+    const AT_ONCE: usize = 3;
 
     pub fn new(cap: usize, aging_step: Duration) -> Self {
         Self::with_snapshot(cap, aging_step, Arc::new(Mutex::new(JobsSnapshot::new())))
@@ -438,6 +500,8 @@ impl HeavyLane {
                 enqueued: now,
                 wait_start: now,
                 waited: Duration::ZERO,
+                ran: Duration::ZERO,
+                was_p0: false,
                 started: false,
                 first_step: None,
                 completed_steps: 0,
@@ -499,7 +563,7 @@ impl HeavyLane {
     pub fn active_depth(&self) -> usize {
         let q = self.inner.queue.lock().unwrap_or_else(PoisonError::into_inner);
         let s = self.inner.stats.lock().unwrap_or_else(PoisonError::into_inner);
-        q.len().saturating_add(usize::from(s.running.is_some()))
+        q.len().saturating_add(s.active.len())
     }
 
     /// True when no job is queued or running. Reads both under `queue -> stats`, the order
@@ -556,14 +620,19 @@ impl HeavyLane {
         let mut jobs: Vec<_> = q
             .iter()
             .filter(|e| kind.is_none_or(|k| k == e.job.kind()))
-            .map(|e| (self.queue_job(e, now), e.enqueued, e.seq))
+            .map(|e| {
+                let job = self.queue_job(e, now);
+                (e.order(job.priority), job)
+            })
             .collect();
-        jobs.sort_by_key(|(j, enqueued, seq)| (j.priority, *enqueued, *seq));
-        let running = self.stats().active.filter(|j| kind.is_none_or(|k| k == j.kind));
+        jobs.sort_by_key(|(order, _)| *order);
+        let mut active = self.stats().active;
+        active.retain(|(_, j)| kind.is_none_or(|k| k == j.kind));
         HeavyQueue {
-            running,
+            running_total: active.len(),
+            running: active.pop().map(|(_, j)| j),
             waiting_total: u64::try_from(jobs.len()).unwrap_or(u64::MAX),
-            waiting: jobs.into_iter().map(|(job, _, _)| job).collect(),
+            waiting: jobs.into_iter().map(|(_, job)| job).collect(),
         }
     }
 
@@ -635,27 +704,27 @@ impl HeavyLane {
         b.saturating_sub(levels).max(1)
     }
 
-    fn pick(&self) -> Option<Entry> {
+    /// The next job to run a step of; with `beside`, only one that may run beside a long step.
+    fn pick(&self, beside: bool) -> Option<Entry> {
         let mut q = self.inner.queue.lock().ok()?;
         let now = Instant::now();
         let best = q
             .iter()
             .enumerate()
+            .filter(|(_, e)| !beside || e.base == Priority::P0 && e.job.runs_beside())
             .min_by_key(|(_, e)| {
                 let waited = e.waited + now.saturating_duration_since(e.wait_start);
-                (self.effective(e.base, waited), e.enqueued, e.seq)
+                e.order(self.effective(e.base, waited))
             })
             .map(|(i, _)| i)?;
         // Marked running and dequeued atomically under queue -> stats -> snapshot: at every
         // instant the job is queued or running, never neither and never double-counted in depth.
-        let label = format!("{}:{}", q[best].job.kind(), q[best].job.target());
         let active = self.queue_job(&q[best], now);
         let mut e = q.swap_remove(best);
         e.waited += now.saturating_duration_since(e.wait_start);
         let len = q.len();
         self.update_stats(|s| {
-            s.running = Some(label);
-            s.active = Some(active);
+            s.start(e.seq, active);
             s.queued = len;
         });
         drop(q);
@@ -672,13 +741,13 @@ impl HeavyLane {
     /// dropped after releasing `queue` and before clearing `running` (so any `Drop` follow-up
     /// finishes without deadlocking and before the lane can report idle).
     fn requeue(&self, mut e: Entry) -> bool {
+        let run = e.seq;
         let drop_entry = {
             let Ok(mut q) = self.inner.queue.lock() else {
                 drop(e);
                 self.bump(|s| {
                     s.steps += 1;
-                    s.running = None;
-                    s.active = None;
+                    s.stop(run);
                 });
                 return false;
             };
@@ -689,14 +758,19 @@ impl HeavyLane {
                 Some(e)
             } else {
                 e.started = true;
+                if e.base == Priority::P0
+                    && let Some(p) = e.job.large()
+                {
+                    e.base = p;
+                    e.was_p0 = true;
+                }
                 e.wait_start = Instant::now();
                 q.push(e);
                 let len = q.len();
                 self.update_stats(|s| {
                     s.steps += 1;
                     s.queued = len;
-                    s.running = None;
-                    s.active = None;
+                    s.stop(run);
                 });
                 drop(q);
                 None
@@ -706,8 +780,7 @@ impl HeavyLane {
             drop(e);
             self.bump(|s| {
                 s.steps += 1;
-                s.running = None;
-                s.active = None;
+                s.stop(run);
             });
             false
         } else {
@@ -720,25 +793,42 @@ impl HeavyLane {
     /// Spawn it once.
     pub async fn run(self, shutdown: CancellationToken) {
         loop {
-            let entry = loop {
-                // A stop that came as a step ended starts no other job.
-                if shutdown.is_cancelled() {
-                    self.close();
-                    return;
-                }
-                if let Some(e) = self.pick() {
-                    break e;
-                }
+            // A stop that came as a step ended starts no other job.
+            if shutdown.is_cancelled() {
+                self.close();
+                return;
+            }
+            let Some(entry) = self.pick(false) else {
                 tokio::select! {
                     biased;
-                    _ = shutdown.cancelled() => {
-                        self.close();
-                        return;
-                    }
+                    _ = shutdown.cancelled() => {}
                     _ = self.inner.notify.notified() => {}
                 }
+                continue;
             };
-            let mut entry = entry;
+            let stopped = async {
+                shutdown.cancelled().await;
+                // Closed before the running jobs drop, so their drop queues nothing.
+                self.close();
+            };
+            tokio::select! {
+                biased;
+                _ = stopped => {
+                    self.bump(|s| {
+                        s.active.clear();
+                        s.running = None;
+                    });
+                    return;
+                }
+                _ = self.take_step(entry, 1) => {}
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Runs one step of a picked job, then puts it back or ends it. With it `at_once` jobs run.
+    fn take_step(&self, mut entry: Entry, at_once: usize) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
             let (kind, target) = (entry.job.kind().to_string(), entry.job.target().to_string());
             let label = format!("{kind}:{target}");
             // One entry is one run: a submission replaces only an entry that hasn't started.
@@ -751,26 +841,18 @@ impl HeavyLane {
                 self.report(run, &label, &kind, &target, None, None);
             }
             let since = entry.first_step.unwrap_or(started);
-            // A panicking step costs its job, never the lane (README §2: a bad item never stalls
-            // the receiver).
-            let r = tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => None,
-                r = AssertUnwindSafe(RUNNING_HEAVY.scope(self.clone(), entry.job.step())).catch_unwind() => Some(match r {
-                    Ok(r) => r,
-                    Err(_) => Err(anyhow::anyhow!("the job panicked")),
-                }),
+            let lets_in = at_once < Self::AT_ONCE && entry.job.lets_small_jobs_in();
+            let long_at = started + Self::LONG.saturating_sub(entry.ran);
+            // A panicking step costs its job, never the lane.
+            let step =
+                AssertUnwindSafe(RUNNING_HEAVY.scope((self.clone(), run), entry.job.step())).catch_unwind();
+            let r = if lets_in {
+                self.with_small_jobs(step, long_at, at_once).await
+            } else {
+                step.await
             };
-            let Some(r) = r else {
-                // Stopped mid-step: closed first, so the running job's drop queues nothing.
-                self.close();
-                drop(entry);
-                self.bump(|s| {
-                    s.running = None;
-                    s.active = None;
-                });
-                return;
-            };
+            let r = r.unwrap_or_else(|_| Err(anyhow::anyhow!("the job panicked")));
+            entry.ran += started.elapsed();
             entry.completed_steps += 1;
             let ms = || Some(picket_api::duration::as_millis_u64(since.elapsed()));
             let wait_ms = picket_api::duration::as_millis_u64(entry.waited);
@@ -784,8 +866,7 @@ impl HeavyLane {
                     self.bump(|s| {
                         s.steps += 1;
                         s.completed += 1;
-                        s.running = None;
-                        s.active = None;
+                        s.stop(run);
                     });
                     tracing::debug!(job = %label, ms = picket_api::duration::as_millis_u64(started.elapsed()), "heavy job done");
                     Some("ok")
@@ -795,8 +876,7 @@ impl HeavyLane {
                     self.bump(|s| {
                         s.steps += 1;
                         s.failed += 1;
-                        s.running = None;
-                        s.active = None;
+                        s.stop(run);
                     });
                     tracing::warn!(job = %label, error = %format!("{e:#}"), "heavy job failed");
                     Some("failed")
@@ -813,7 +893,40 @@ impl HeavyLane {
                 );
                 self.report(run, &label, &kind, &target, Some(outcome), run_ms);
             }
-            tokio::task::yield_now().await;
+        })
+    }
+
+    /// Awaits `step`; from `long_at` on, steps of small jobs run beside it, one at a time. One that
+    /// takes long as well lets another in beside its own step.
+    async fn with_small_jobs<T>(&self, step: impl Future<Output = T>, long_at: Instant, at_once: usize) -> T {
+        let mut step = std::pin::pin!(step);
+        if let Ok(r) = tokio::time::timeout_at(long_at, &mut step).await {
+            return r;
+        }
+        loop {
+            let small = async {
+                loop {
+                    if let Some(e) = self.pick(true) {
+                        return e;
+                    }
+                    self.inner.notify.notified().await;
+                }
+            };
+            let entry = tokio::select! {
+                biased;
+                r = &mut step => return r,
+                e = small => e,
+            };
+            // Both go on together: the long step may hold what the small one waits for.
+            let mut beside = self.take_step(entry, at_once + 1);
+            tokio::select! {
+                biased;
+                r = &mut step => {
+                    beside.await;
+                    return r;
+                }
+                () = &mut beside => {}
+            }
         }
     }
 }
@@ -1592,6 +1705,227 @@ mod tests {
         let last = log.iter().position(|s| s == "rebuild:b1#3").unwrap();
         assert!(delta < last, "{log:?}");
         assert_eq!(log.len(), 4);
+    }
+
+    /// Steps of `step` each; it logs as [`Logged`] does, at a step's end.
+    struct Timed {
+        inner: Logged,
+        step: Duration,
+        lets_in: bool,
+        beside: bool,
+        /// It says that it is large after its first step.
+        large: bool,
+    }
+
+    impl HeavyJob for Timed {
+        fn kind(&self) -> &str {
+            self.inner.kind()
+        }
+        fn target(&self) -> &str {
+            self.inner.target()
+        }
+        fn large(&self) -> Option<Priority> {
+            (self.large && self.inner.done > 0).then_some(Priority::P2)
+        }
+        fn lets_small_jobs_in(&self) -> bool {
+            self.lets_in
+        }
+        fn runs_beside(&self) -> bool {
+            self.beside
+        }
+        fn step(&mut self) -> BoxFuture<'_, anyhow::Result<Step>> {
+            Box::pin(async move {
+                tokio::time::sleep(self.step).await;
+                self.inner.step().await
+            })
+        }
+    }
+
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    /// A build as the compiler queues it: P0, whatever its size.
+    fn build(target: &str, steps: usize, secs: u64, log: &Log) -> Box<Timed> {
+        Box::new(Timed {
+            inner: Logged {
+                kind: "build".into(),
+                target: target.into(),
+                steps,
+                done: 0,
+                log: log.clone(),
+            },
+            step: Duration::from_secs(secs),
+            lets_in: true,
+            beside: true,
+            large: false,
+        })
+    }
+
+    fn large(target: &str, steps: usize, secs: u64, log: &Log) -> Box<Timed> {
+        let mut b = build(target, steps, secs, log);
+        b.large = true;
+        b
+    }
+
+    /// Runs a lane of `submit`'s jobs to its end on a paused clock; what they logged.
+    async fn logged<F: Future<Output = ()>>(submit: impl FnOnce(HeavyLane, Log) -> F) -> Vec<String> {
+        let lane = HeavyLane::new(100, HeavyLane::AGING_STEP);
+        let log = Log::default();
+        let stop = CancellationToken::new();
+        let worker = tokio::spawn(lane.clone().run(stop.clone()));
+        submit(lane.clone(), log.clone()).await;
+        let mut activity = lane.activity();
+        while !lane.idle() {
+            activity.changed().await.unwrap();
+        }
+        stop.cancel();
+        worker.await.unwrap();
+        log.lock().unwrap().clone()
+    }
+
+    /// #2127: a build is queued at P0 before anyone knows that it is a large one. Once it knows,
+    /// feeds and small builds queued after it go first, and it still goes before a P2 job.
+    #[tokio::test(start_paused = true)]
+    async fn a_p0_job_that_is_large_gives_way() {
+        let log = logged(|lane, log| async move {
+            lane.submit(Priority::P2, job("rerank", "x", 1, &log));
+            lane.submit(Priority::P0, large("large", 4, 2, &log));
+            lane.submit(Priority::P0, large("second", 2, 2, &log));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            lane.submit(Priority::P1, job("ingest", "f", 1, &log));
+            lane.submit(Priority::P0, build("small", 2, 1, &log));
+        })
+        .await;
+        assert_eq!(
+            log,
+            [
+                "build:large#1",
+                "build:second#1",
+                "build:small#1",
+                "build:small#2",
+                "ingest:f#1",
+                "build:large#2",
+                "build:large#3",
+                "build:large#4",
+                "build:second#2",
+                "rerank:x#1",
+            ],
+            "and one large job after the other"
+        );
+    }
+
+    /// A large build that aged up to P1 while it waited still lets P0 jobs past.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_job_that_aged_still_gives_way_to_p0() {
+        let log = logged(|lane, log| async move {
+            lane.submit(Priority::P0, large("large", 4, 1, &log));
+            lane.submit(Priority::P1, build("import", 1, 1300, &log));
+            lane.submit(Priority::P0, large("second", 2, 1, &log));
+            // During the build's second step, after the import: the build is P1 by then.
+            tokio::time::sleep(Duration::from_millis(1_302_500)).await;
+            lane.submit(Priority::P1, job("ingest", "f", 1, &log));
+            lane.submit(Priority::P0, job("delta", "x", 1, &log));
+        })
+        .await;
+        assert_eq!(
+            log,
+            [
+                "build:large#1",
+                "build:second#1",
+                "build:import#1",
+                "build:large#2",
+                "delta:x#1",
+                "build:large#3",
+                "build:large#4",
+                "build:second#2",
+                "ingest:f#1",
+            ],
+            "and at P1 the order is that of the queue"
+        );
+    }
+
+    /// #2127: a build's step can take as long as its bundle is large. P0 jobs that allow it run
+    /// beside it to their end, however long that takes, and every other job waits.
+    #[tokio::test(start_paused = true)]
+    async fn small_jobs_run_beside_a_long_step() {
+        let log = logged(|lane, log| async move {
+            lane.submit(Priority::P0, large("large", 2, 100, &log));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            lane.submit(Priority::P0, job("verdicts", "p", 1, &log));
+            lane.submit(Priority::P1, build("feed", 1, 1, &log));
+            lane.submit(Priority::P0, build("a", 5, 4, &log));
+            lane.submit(Priority::P0, large("b", 2, 1, &log));
+            assert_eq!(lane.active_depth(), 5);
+            tokio::time::sleep(Duration::from_millis(4500)).await;
+            let q = lane.queue_view(None);
+            assert_eq!(q.running.unwrap().target, "a", "the small job is the one shown");
+            assert_eq!((q.running_total, lane.active_depth()), (2, 5), "both count");
+            tokio::time::sleep(Duration::from_secs(25)).await;
+            assert_eq!(lane.stats().running.as_deref(), Some("build:large"));
+            assert_eq!(log.lock().unwrap().len(), 6);
+        })
+        .await;
+        assert_eq!(
+            log,
+            [
+                "build:a#1",
+                "build:b#1", // beside `a`, which takes long by now
+                "build:a#2",
+                "build:a#3",
+                "build:a#4",
+                "build:a#5",
+                "build:large#1",
+                "verdicts:p#1",
+                "build:feed#1",
+                "build:large#2",
+                "build:b#2",
+            ]
+        );
+    }
+
+    /// A step that doesn't allow it has nothing run beside it; one beside another does, and there
+    /// it ends.
+    #[tokio::test(start_paused = true)]
+    async fn at_most_three_jobs_run_at_once() {
+        let log = logged(|lane, log| async move {
+            let mut setup = build("setup", 1, 100, &log);
+            setup.lets_in = false;
+            lane.submit(Priority::P0, setup);
+            for (target, secs) in [("a", 100), ("b", 60), ("c", 20), ("d", 1)] {
+                lane.submit(Priority::P0, build(target, 1, secs, &log));
+            }
+            tokio::time::sleep(Duration::from_secs(116)).await;
+            assert_eq!(lane.queue_view(None).running_total, 3);
+        })
+        .await;
+        assert_eq!(
+            log,
+            [
+                "build:setup#1",
+                "build:c#1",
+                "build:d#1",
+                "build:b#1",
+                "build:a#1"
+            ]
+        );
+    }
+
+    /// A stop during a long step ends the job beside it too, and what either's drop queues is
+    /// refused.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_drops_both_running_jobs() {
+        let lane = HeavyLane::new(100, HeavyLane::AGING_STEP);
+        let log = Log::default();
+        let stop = CancellationToken::new();
+        let worker = tokio::spawn(lane.clone().run(stop.clone()));
+        lane.submit(Priority::P0, build("large", 1, 100, &log));
+        lane.submit(Priority::P0, build("small", 1, 50, &log));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(lane.active_depth(), 2);
+        stop.cancel();
+        worker.await.unwrap();
+        assert!(lane.idle() && lane.is_closed());
+        assert!(lane.stats().running.is_none());
+        assert_eq!(Arc::strong_count(&log), 1, "both jobs are gone");
     }
 
     /// System → Queues names a job by its kind's registry entry, and counts every waiting job.

@@ -195,6 +195,8 @@ pub async fn save_ran(c: &Core, feed: &str, before: i64) {
 /// Saves `feed` with automatic debounced dispatch suspended, then clears pending dirty marks for
 /// `bundles` before restoring the sink, so the test's own job is their only build.
 pub async fn save_only(c: &Core, feed: &str, text: &str, bundles: &[&str]) {
+    // A build that a new bundle or a changed one still waits for would take the file in.
+    super::idle(c).await;
     let _suppress = c.state.feeds.dirty().suppress_dispatch();
     save(c, feed, text).await;
     super::idle(c).await;
