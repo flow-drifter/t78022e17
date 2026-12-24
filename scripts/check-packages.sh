@@ -2491,7 +2491,9 @@ boot_reboot_guest() { # boot_number
 }
 
 poweroff_reboot_guest() {
-	as_root systemctl -M "$machine" poweroff || return 1
+	# Ask the host to signal guest init. The guest can stop its own D-Bus
+	# before systemctl -M receives the poweroff reply.
+	as_root machinectl poweroff "$machine" || return 1
 	i=0
 	while [ "$i" -lt 60 ]; do
 		if ! as_root systemctl is-active --quiet "$guest_unit.service"; then
