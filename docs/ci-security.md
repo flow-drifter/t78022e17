@@ -84,7 +84,7 @@ elevated access only where needed (unselected jobs skip before allocating a runn
   and the token can act on other runs in the repository too.
 - `code-quality: write` (nothing else): `coverage.yml` `publish`, which uploads the coverage reports
   and runs no code from the repository.
-- `contents: read` only: all remaining jobs (`ci.yml` `changes`, `packages.yml` `assemble` and
+- `contents: read` only: all remaining jobs (`ci.yml` `changes` and `schemathesis`, `packages.yml` `assemble` and
   `edge-arm64`, `fuzz.yml` `workspaces` and `shard`, `activation-gates.yml` `gates`,
   `live-parity.yml` `parity`, `sonar-sarif.yml` `test`, and `coverage.yml`'s other jobs).
 
@@ -146,8 +146,8 @@ Bugs, and Code Smells) into **Security → Code scanning** under the `SonarQube 
   (dependabot/dependabot-core#15936) fails the whole Cargo job there. The daily advisories workflow
   still checks its lockfile.
 - The npm manifests and lockfiles in `ui`, `browser-extension` and `tools/dependency-health`.
-- The Python `uv` environment in `pyproject.toml` / `uv.lock` (currently `Pillow` for
-  `scripts/unifi-icons.py`).
+- The Python `uv` environments: `pyproject.toml` / `uv.lock` at the root (currently `Pillow` for
+  `scripts/unifi-icons.py`) and in `tools/schemathesis`.
 - The base images (pinned by `@sha256` digest) in `packaging/docker/Dockerfile`,
   `packaging/docker/provider-run/Dockerfile`, and `packaging/docker/provider-run/compose.proxy-test.yml`.
   The second one's Rust image follows `rust-toolchain.toml`: change both in the same PR.
@@ -209,7 +209,8 @@ so it also reports optional dependencies that no build uses. It knows only repor
 cooldown above, `npm ci --ignore-scripts` and pinned versions cover the time before a report.
 
 Picket's repository scripts are stdlib-only except `scripts/unifi-icons.py`, which uses `Pillow`
-declared in `pyproject.toml` and locked in `uv.lock`. To keep every Python dependency visible to
+declared in `pyproject.toml` and locked in `uv.lock`, and `tools/schemathesis`, which has its own
+`pyproject.toml` and `uv.lock`. To keep every Python dependency visible to
 OSV-Scanner and Dependabot, `scripts/check-python-deps.py` runs on every PR and fails on:
 - install commands that bypass or mutate a lockfile (`pip install`, `uv pip sync`, `uvx`, `pipx`,
   `uv tool`, `uv sync` or `uv run` without `--locked`/`--frozen`, or `uv run --with`/`-w` before
@@ -229,6 +230,32 @@ Debian hasn't fixed. Both Dockerfiles install Debian's security updates when the
 means a fix the build couldn't install, such as one that hasn't reached the Debian mirror yet. An
 image built earlier doesn't get later fixes: rebuild it with `docker build --pull --no-cache`, because
 a plain rebuild can reuse the cached upgrade.
+
+## Generated API requests
+
+The weekly `ci` run includes `Schemathesis (Core API)`, which sends generated requests to a real Core
+and compares the answers with `ui/src/api/openapi.json`. It fails on a server error, on an answer whose
+content doesn't match the document, and when too few operations ever succeed. An undocumented status
+below 500 passes, because every operation documents a `default` response. To run it by hand:
+
+```sh
+gh workflow run ci.yml --ref main -f jobs=schemathesis
+```
+
+`tools/schemathesis/run.py` fills Core with sample data and connects `picket-test-edge` to it. All of
+them run in a network namespace with nothing but loopback and an empty `/run`, so no request leaves
+the machine. The job's artifact holds the JUnit reports, Core's log and the operations that
+succeeded. The log prints the seed. Repeat a run with its seed; timing can still change which
+objects a request finds:
+
+```sh
+cargo build --profile ci --locked -p picket-core --bin picket-core
+cargo build --profile ci --locked -p picket-edge --features testkit --bin picket-test-edge
+SCHEMATHESIS_SEED=... uv run --locked --no-build --project tools/schemathesis tools/schemathesis/run.py
+```
+
+When a new operation needs something that exists first, add it to `sample_data.py`, and its path
+values or body to `hooks.py`.
 
 ## Dependency health
 

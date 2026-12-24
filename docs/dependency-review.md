@@ -133,9 +133,10 @@ build and test dependencies. Review the final live bundle under #1006.
 
 - `github.com/AdguardTeam/urlfilter` `v0.23.4`, `github.com/AdguardTeam/golibs` `v0.35.22`, `github.com/miekg/dns` `v1.1.74` (plus indirect `c2h5oh/datasize` accepted `[quiet]` and `golang.org/x/{exp,net,sys,text}`) — **keep** as offline reference oracle for `crates/picket-rules/PARITY.md`.
 
-### Python (`pyproject.toml` + `uv.lock`)
+### Python (`pyproject.toml` + `uv.lock`, at the root and in `tools/schemathesis`)
 
 - `pillow` `13.0.0` (0 transitive Python dependencies) — **locked (done)** for `scripts/unifi-icons.py`. Scanned by OSV-Scanner, updated by Dependabot (`uv`), and exercised unconditionally in CI via `uv run --locked --no-build`. `CVE-2026-137940` (`PIL.ImageMath` integer divide/modulo on crafted mode-I TIFFs, `NO_FIX` in latest `13.0.0`) is unreachable because `scripts/unifi-icons.py` is an offline script that restricts `Image.open` to `formats=("JPEG", "PNG")` and never uses `ImageMath`. Drop `pyproject.toml` and `uv.lock` if `scripts/unifi-icons.py` is retired.
+- `schemathesis` `4.36.5` and `requests` `2.34.2` (`tools/schemathesis`, 30 locked packages in an environment of their own) — **keep** for the weekly API test in `ci.yml`; test-only, never shipped. Scanned by OSV-Scanner and updated by Dependabot (`uv`). All are under MIT, BSD, Apache-2.0 or PSF-2.0 except `hypothesis` and the bundle of root certificates (MPL-2.0).
 
 ## 4. Toolchains, CI Tools, GitHub Actions, and Container Images
 

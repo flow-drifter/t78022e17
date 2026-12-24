@@ -1,0 +1,8 @@
+# 503 is Core's documented answer to a temporary allow for an edge without a current UniFi assignment.
+# Allow it for that operation only: every operation has a `default` response, so
+# status_code_conformance accepts any status.
+[[operations]]
+include-operation-id = "grantAllow"
+
+[operations.checks.not_a_server_error]
+expected-statuses = ["2xx", "3xx", "4xx", "503"]
