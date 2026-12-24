@@ -773,6 +773,9 @@ mod tests {
             ("tracker", "a!b.tracker.co.uk", true),
             ("tracker", "a!b.tracker.blogspot.com", false),
             ("a.b.tracker", "x!.com", false),
+            ("a!b", "a!b.com", true),
+            ("a!b", "x.a!b.com", true),
+            ("a!b", "a!c.com", false),
         ] {
             let labels: Vec<&[u8]> = name.split('.').map(str::as_bytes).collect();
             let got = entity_covers(prefix, &labels, name, NameSemantics::Labels, &l);

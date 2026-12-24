@@ -174,6 +174,21 @@ fn ip_fast_path_waits_for_the_parts_that_carried_the_exception() {
     assert_eq!(bundle_decision(&step, &pages, &ip).outcome, Outcome::Block);
 }
 
+/// A regex exception that ends with an address keeps the block of that address alone from deciding.
+#[test]
+fn a_regex_exception_that_ends_with_an_address_allows_it() {
+    let ip = Query::ip("192.0.2.1".parse().unwrap());
+    for exception in [r"@@/^192\.0\.2\.1$/", r"@@/^[.-z~]+$/"] {
+        let b = built(&["||192.0.2.1^", exception], None);
+        let (bundle, pages) = load(&b.head, &b.blobs);
+        assert_eq!(
+            bundle_decision(&bundle, &pages, &ip).outcome,
+            Outcome::Exception,
+            "{exception}"
+        );
+    }
+}
+
 /// Review round 1, B8 (b): mid-activation, hot shards and the patterns part can read different
 /// heads' `rich.json`; the bundle's memory counts each segment held, once.
 #[test]

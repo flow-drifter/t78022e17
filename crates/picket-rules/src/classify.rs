@@ -1945,6 +1945,8 @@ mod tests {
                 "/ads$replace=/a/b/",
             ),
             ("/ads/foo#bar # see a/b", "/ads/foo#bar"),
+            ("/banner-ad. # on a.example/ and b.example/", "/banner-ad."),
+            ("/banner-ad. # on a.example/#top", "/banner-ad."),
             ("/ads[0-9]$script # https://example.com/help", "/ads[0-9]$script"),
             (
                 "/ads[unclosed$script # https://example.com/help",
@@ -1979,6 +1981,13 @@ mod tests {
             ("/^foo\\/ #bar|x/", "/^foo\\/ #bar|x/"),
             ("/^[a/b] #bar|x/", "/^[a/b] #bar|x/"),
             ("/^[[:space:]/] #bar|x/", "/^[[:space:]/] #bar|x/"),
+            // Whatever other classes and groups it has.
+            (r"/^[ab]ds[ #x]\.example$/", r"/^[ab]ds[ #x]\.example$/"),
+            (
+                r"/^[ #x][[:alpha:]]ds\.example$/",
+                r"/^[ #x][[:alpha:]]ds\.example$/",
+            ),
+            (r"/^(x|[ab/])ds[ #x]\.example$/", r"/^(x|[ab/])ds[ #x]\.example$/"),
             // Ambiguous case: a comment whose first `/` ends the line is indistinguishable from a
             // `/…/` regex holding ` #`, and urlfilter itself reads it as a regex.
             ("/ads$script # see a|b/", "/ads$script # see a|b/"),
@@ -2429,10 +2438,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(back, r);
-        assert!(matches!(
-            one("0.0.0.0 a*b.example"),
-            Item::Error(ErrorReason::BadName)
-        ));
+        for name in ["a*b.example", "a!\u{e9}.example", "a!..example"] {
+            assert_eq!(
+                one(&format!("0.0.0.0 {name}")),
+                Item::Error(ErrorReason::BadName),
+                "{name}"
+            );
+        }
     }
 
     #[test]

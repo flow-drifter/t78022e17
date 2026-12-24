@@ -765,6 +765,15 @@ mod tests {
                 "# Format: hosts\n0.0.0.0 a.example\nb.example\n",
                 Some(Format::Hosts),
             ),
+            // No line is in the format the header names, or over half of them are.
+            (
+                "# Format: hosts\na.example\nb.example\nc.example\nsome words here\nand more words\n",
+                None,
+            ),
+            (
+                "# Format: domains\na.example\nb.example\nc.example\nsome words here\nand more words\n",
+                Some(Format::Plain),
+            ),
             // Who it is for is not what it is.
             (
                 "# Format: AdGuard Home / AdGuard DNS blocklist\na.example\n",
@@ -1105,6 +1114,9 @@ mod tests {
             "images/ads",
             "/adtech;",
             "/ads/banner.gif # https://example.com/help",
+            "||ads.example^$csp=script-src 'none'",
+            "@@||ads.example^$csp=script-src 'none'",
+            "example.com##div[title=\"ad box\"]",
         ] {
             let file = format!("{PROSE}{list}\n");
             assert_eq!(
@@ -1140,6 +1152,15 @@ mod tests {
             (Format::Hosts, "0 ads.example\n0 tracker.example\n"),
             (Format::Hosts, "0.0.0.0 ads.example # a note;\n"),
             (Format::Plain, "ads.example ; Tracking;\n"),
+            (
+                Format::Plain,
+                "Names of the example project\nads.example ; Tracking;\ntrk.example ; Tracking;\n\
+                 a.example ; Ads;\nb.example ; Ads;\nc.example ; Ads;\n",
+            ),
+            (
+                Format::Suricata,
+                "alert dns any any -> any any (msg:\"Example\"; dns.query; content:\"bad.example\"; sid:1; rev:1;)\n",
+            ),
             (
                 Format::Plain,
                 "ads.example # {\"category\":\"ads\"}\nb.example # {\"category\":\"ads\"}\n",

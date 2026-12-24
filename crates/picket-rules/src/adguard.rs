@@ -524,6 +524,25 @@ mod tests {
         assert_eq!(split_escaped("a,,b\\,c", ',', '\\'), vec!["a", "b,c"]);
     }
 
+    /// Each `$` tried as the start of the options costs a read of the rest of the line, so only
+    /// sixteen from each end are: without that limit a line of 65 KB takes seconds.
+    #[test]
+    fn sixteen_option_starts_are_tried() {
+        let pattern_of = |rule: &str| split_network(rule).unwrap().pattern;
+        // The first and the last sixteen of a pattern that starts with `/`.
+        let options = |inner: usize| format!("$image,ipaddress={}", "$b".repeat(inner));
+        for (before, inner, found) in [(15, 16, true), (16, 15, true), (16, 16, false)] {
+            let pattern = format!("/x{}/", "/$a".repeat(before));
+            let rule = format!("{pattern}{}", options(inner));
+            assert_eq!(pattern_of(&rule) == pattern, found, "{rule}");
+        }
+        // The last sixteen of any other.
+        for (inner, found) in [(15, true), (16, false)] {
+            let rule = format!("||x.com^{}", options(inner));
+            assert_eq!(pattern_of(&rule) == "||x.com^", found, "{rule}");
+        }
+    }
+
     #[test]
     fn regexes() {
         assert_eq!(
@@ -573,6 +592,11 @@ mod tests {
         assert_eq!(shortcut("/x[a-zA-Z]yz/").as_deref(), None.or(Some("yz")));
         assert_eq!(shortcut("||example.org^*ads").as_deref(), Some("example.org"));
         assert_eq!(shortcut("http://ads.").as_deref(), Some("http://ads."));
+        assert_eq!(
+            shortcut("ads-one*two-xyz").as_deref(),
+            Some("ads-one"),
+            "the first of two as long"
+        );
         assert_eq!(shortcut("/a{2}b{3}/"), None, "a one-byte shortcut is none");
         assert_eq!(shortcut("/\\101/").as_deref(), Some("101"));
         assert!(shortcut_present(Some("://ex"), "example.org"));
