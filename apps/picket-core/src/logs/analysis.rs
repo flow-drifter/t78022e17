@@ -106,7 +106,8 @@ enum Work {
 /// A record (its partition's hour, its rowid) and one of its works.
 type Attempt = (Timestamp, i64, Work);
 
-/// A point where tests stop a pass as a crash would ([`Analysis::fail_at`]).
+/// A point where tests stop a pass as a crash would (`Analysis::fail_at`).
+#[cfg(feature = "testkit")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FailPoint {
@@ -155,8 +156,10 @@ pub struct Analysis {
     pub(crate) trial_backoff: Backoff,
     /// Retro-match's compiled view of the run in progress (see [`super::retro`]).
     pub(crate) retro_run: Mutex<Option<Arc<super::retro::RunMatcher>>>,
+    #[cfg(feature = "testkit")]
     fail: Mutex<Option<FailPoint>>,
-    /// Tests: records with this query name fail their analysis.
+    /// Records with this query name fail their analysis.
+    #[cfg(feature = "testkit")]
     poison: Mutex<Option<String>>,
     /// Tests: retro-match's step sizes (records, values) in place of its defaults.
     retro_steps: Mutex<Option<(usize, usize)>>,
@@ -166,8 +169,9 @@ pub struct Analysis {
     /// (`r:<rowid>`), an alert key's raise (`k:<key>`) or a record awaiting a trial head
     /// (`t:<rowid>`).
     item_attempts: Mutex<HashMap<(Timestamp, String), u32>>,
-    /// Tests: records with this query name fail in the named work (`retro`, `retro_effects`,
-    /// `effects`, `evidence`, `trial`).
+    /// Records with this query name fail in the named work (`retro`, `retro_effects`, `effects`,
+    /// `evidence`, `trial`).
+    #[cfg(feature = "testkit")]
     poison_in: Mutex<Vec<(String, String)>>,
 }
 
@@ -206,11 +210,14 @@ impl Default for Analysis {
             backoff: Backoff::default(),
             trial_backoff: Backoff::default(),
             retro_run: Mutex::new(None),
+            #[cfg(feature = "testkit")]
             fail: Mutex::new(None),
+            #[cfg(feature = "testkit")]
             poison: Mutex::new(None),
             retro_steps: Mutex::new(None),
             retro_work: Mutex::new(None),
             item_attempts: Mutex::new(HashMap::new()),
+            #[cfg(feature = "testkit")]
             poison_in: Mutex::new(Vec::new()),
         }
     }
@@ -308,6 +315,7 @@ impl Analysis {
     }
 
     /// Tests: the next pass that reaches `point` fails there, as a stop would cut it off.
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn fail_at(&self, point: FailPoint) {
         if let Ok(mut f) = self.fail.lock() {
@@ -316,6 +324,7 @@ impl Analysis {
     }
 
     /// Tests: records whose query name is `qname` fail their analysis (None: none do).
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn poison_qname(&self, qname: Option<&str>) {
         if let Ok(mut p) = self.poison.lock() {
@@ -323,6 +332,7 @@ impl Analysis {
         }
     }
 
+    #[cfg(feature = "testkit")]
     fn poisoned(&self, qname: &str) -> bool {
         self.poison
             .lock()
@@ -359,6 +369,7 @@ impl Analysis {
     /// matching; `retro_effects`: raising their `category_answered`; `effects`: the analysis's
     /// `core.db` effects; `evidence`: their evidence capture; `trial`: the retry of their trial
     /// check once a waiting bundle has a head). None: none do.
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn poison_in(&self, work: &str, qname: Option<&str>) {
         if let Ok(mut p) = self.poison_in.lock() {
@@ -369,6 +380,7 @@ impl Analysis {
     }
 
     /// Tests: [`Analysis::poison_in`], keeping the poisons already set.
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn poison_also(&self, work: &str, qname: &str) {
         if let Ok(mut p) = self.poison_in.lock() {
@@ -376,6 +388,7 @@ impl Analysis {
         }
     }
 
+    #[cfg(feature = "testkit")]
     pub(crate) fn poisoned_in(&self, work: &str, qname: &str) -> bool {
         self.poison_in
             .lock()
@@ -395,6 +408,7 @@ impl Analysis {
     }
 
     /// True (once) when a test asked to fail at `point`.
+    #[cfg(feature = "testkit")]
     pub(crate) fn failing(&self, point: FailPoint) -> bool {
         self.fail
             .lock()
@@ -1133,6 +1147,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                 let mut out = Vec::with_capacity(recs.len());
                 for r in &recs {
                     let one = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        #[cfg(feature = "testkit")]
                         if an.poisoned(&r.qname) {
                             anyhow::bail!("a poisoned record (test)");
                         }
@@ -1192,6 +1207,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
             .with_partition(hour, move |p| write_results(p, &rows, &now))
             .await?;
     }
+    #[cfg(feature = "testkit")]
     if an.failing(FailPoint::AnalysisBeforeEffects) {
         anyhow::bail!("stopped before the effects (test)");
     }
@@ -1256,6 +1272,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                         &tx,
                         || an.failed_attempt(hour, r.rowid, Work::Effects),
                         || {
+                            #[cfg(feature = "testkit")]
                             if an.poisoned_in("effects", &r.qname) {
                                 anyhow::bail!("a poisoned record (test)");
                             }
@@ -1340,6 +1357,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                         &tx,
                         || an.failed_attempt(hour, r.rowid, Work::Evidence),
                         || {
+                            #[cfg(feature = "testkit")]
                             if an.poisoned_in("evidence", &r.qname) {
                                 anyhow::bail!("a poisoned record (test)");
                             }
@@ -1383,6 +1401,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
     let n = rows.len();
     an.analysed.fetch_add(n as u64, Ordering::Relaxed);
     an.forget_attempts(hour, upto);
+    #[cfg(feature = "testkit")]
     if an.failing(FailPoint::AnalysisAfterEffects) {
         anyhow::bail!("stopped after the effects (test)");
     }

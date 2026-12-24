@@ -208,6 +208,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     let incarnation = ctx.incarnation;
     // Tests: a change that commits here, after the step read its state, is caught by the checks
     // inside the write.
+    #[cfg(feature = "testkit")]
     if let Some(pause) = cx.compiler.take_commit_pause() {
         pause.await;
     }

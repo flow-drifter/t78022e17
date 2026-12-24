@@ -260,9 +260,11 @@ pub struct Compiler {
     dry_run_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Awaited inside the next build's commit, right before its write (tests: a bundle deleted
     /// after the build's step read it).
+    #[cfg(feature = "testkit")]
     commit_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
     /// Awaited by the next [`tier::submit_dry_runs`] right before it registers a due proposal
     /// (tests: a pause set while it is suspended there).
+    #[cfg(feature = "testkit")]
     dry_run_register_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
     /// Per bundle, an error its next build fails with right after it starts (tests).
     inject_failure: Mutex<HashMap<String, String>>,
@@ -382,11 +384,13 @@ impl Compiler {
     }
 
     /// Awaits `pause` inside the next build's commit, right before its write (tests).
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn pause_next_commit(&self, pause: futures_util::future::BoxFuture<'static, ()>) {
         *self.commit_pause.lock().unwrap_or_else(PoisonError::into_inner) = Some(pause);
     }
 
+    #[cfg(feature = "testkit")]
     pub(crate) fn take_commit_pause(&self) -> Option<futures_util::future::BoxFuture<'static, ()>> {
         self.commit_pause
             .lock()
@@ -396,6 +400,7 @@ impl Compiler {
 
     /// Awaits `pause` in the next [`tier::submit_dry_runs`], right before it registers a due
     /// proposal (tests).
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn pause_next_dry_run_register(&self, pause: futures_util::future::BoxFuture<'static, ()>) {
         *self
@@ -404,6 +409,7 @@ impl Compiler {
             .unwrap_or_else(PoisonError::into_inner) = Some(pause);
     }
 
+    #[cfg(feature = "testkit")]
     pub(crate) fn take_dry_run_register_pause(&self) -> Option<futures_util::future::BoxFuture<'static, ()>> {
         self.dry_run_register_pause
             .lock()

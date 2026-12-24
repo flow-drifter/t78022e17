@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "testkit")]
 use std::sync::atomic::{AtomicU64, Ordering as Atomic};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
@@ -424,6 +425,8 @@ pub struct KeySetView {
     hot_dir: Option<ShardDir>,
     cold_dir: Option<ShardDir>,
     seed: u64,
+    /// The walks from the start ([`Self::walk`]).
+    #[cfg(feature = "testkit")]
     passes: Arc<AtomicU64>,
 }
 
@@ -436,7 +439,6 @@ impl KeySetView {
         runs: Option<Arc<KvFile>>,
         dirs: Option<Dirs>,
         counts: Counts,
-        passes: Arc<AtomicU64>,
     ) -> Result<KeySetView> {
         let make = |e: &[ShardEntry]| {
             ShardDir::new(e.to_vec())
@@ -458,12 +460,13 @@ impl KeySetView {
             hot_dir,
             cold_dir,
             seed: bundle_hash_seed(bundle),
-            passes,
+            #[cfg(feature = "testkit")]
+            passes: Arc::default(),
         })
     }
 
     /// A key set without files.
-    pub fn empty(bundle: &str, passes: Arc<AtomicU64>) -> KeySetView {
+    pub fn empty(bundle: &str) -> KeySetView {
         KeySetView {
             bundle: bundle.to_string(),
             dir: None,
@@ -474,7 +477,17 @@ impl KeySetView {
             hot_dir: None,
             cold_dir: None,
             seed: bundle_hash_seed(bundle),
-            passes,
+            #[cfg(feature = "testkit")]
+            passes: Arc::default(),
+        }
+    }
+
+    /// The view, its passes counted in `passes`.
+    #[cfg(feature = "testkit")]
+    fn counted_in(self, passes: &Arc<AtomicU64>) -> KeySetView {
+        KeySetView {
+            passes: passes.clone(),
+            ..self
         }
     }
 
@@ -530,9 +543,10 @@ impl KeySetView {
     }
 
     /// The keys from `from` on, newest record first per key, without tombstones. A walk from
-    /// the start counts as a pass over the head ([`KeyRegistry::passes`]). Its files are first
-    /// read by its first [`KeyWalk::pull`].
+    /// the start is a pass over the head, which tests count (`KeyRegistry::passes`). Its files
+    /// are first read by its first [`KeyWalk::pull`].
     pub fn walk(&self, from: &str) -> Result<KeyWalk> {
+        #[cfg(feature = "testkit")]
         if from.is_empty() {
             self.passes.fetch_add(1, Atomic::Relaxed);
         }
@@ -839,6 +853,7 @@ struct RegInner {
     views: RwLock<HashMap<String, Arc<KeySetView>>>,
     damaged: Mutex<BTreeMap<String, String>>,
     on_damage: Mutex<Option<OnDamage>>,
+    #[cfg(feature = "testkit")]
     passes: Arc<AtomicU64>,
 }
 
@@ -867,7 +882,8 @@ impl KeyRegistry {
                 views: RwLock::new(HashMap::new()),
                 damaged: Mutex::new(BTreeMap::new()),
                 on_damage: Mutex::new(None),
-                passes: Arc::new(AtomicU64::new(0)),
+                #[cfg(feature = "testkit")]
+                passes: Arc::default(),
             }),
         }
     }
@@ -889,6 +905,8 @@ impl KeyRegistry {
     }
 
     /// Passes over a head's keys since the start (tests: a routine build makes few).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn passes(&self) -> u64 {
         self.inner.passes.load(Atomic::Relaxed)
     }
@@ -931,28 +949,19 @@ impl KeyRegistry {
                 KvKind::Base | KvKind::Delta => keys.push(file),
             }
         }
-        KeySetView::new(
+        self.assemble(
             &row.bundle,
             Some(row.dir),
             keys,
             runs,
             row.dirs.clone(),
             row.counts.clone(),
-            self.inner.passes.clone(),
         )
     }
 
     /// A view of `files` (key files, oldest first) alone: what a merge walks.
     pub fn view_of_files(&self, bundle: &str, files: Vec<Arc<KvFile>>) -> Result<KeySetView> {
-        KeySetView::new(
-            bundle,
-            None,
-            files,
-            None,
-            None,
-            Counts::default(),
-            self.inner.passes.clone(),
-        )
+        self.assemble(bundle, None, files, None, None, Counts::default())
     }
 
     /// A view of opened files, not installed: a commit's, until its transaction committed.
@@ -965,7 +974,10 @@ impl KeyRegistry {
         dirs: Option<Dirs>,
         counts: Counts,
     ) -> Result<KeySetView> {
-        KeySetView::new(bundle, dir, keys, runs, dirs, counts, self.inner.passes.clone())
+        let view = KeySetView::new(bundle, dir, keys, runs, dirs, counts)?;
+        #[cfg(feature = "testkit")]
+        let view = view.counted_in(&self.inner.passes);
+        Ok(view)
     }
 
     /// The current view of `bundle`'s key set (one without files when it has none).
@@ -977,7 +989,12 @@ impl KeyRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match views.get(bundle) {
             Some(v) => v.clone(),
-            None => Arc::new(KeySetView::empty(bundle, self.inner.passes.clone())),
+            None => {
+                let view = KeySetView::empty(bundle);
+                #[cfg(feature = "testkit")]
+                let view = view.counted_in(&self.inner.passes);
+                Arc::new(view)
+            }
         }
     }
 
@@ -1299,9 +1316,9 @@ pub(crate) mod tests {
             None,
             None,
             Counts::default(),
-            passes.clone(),
         )
-        .unwrap();
+        .unwrap()
+        .counted_in(&passes);
         assert_eq!(view.get("b").unwrap(), None);
         assert_eq!(view.get("d").unwrap().unwrap().value, 4);
         let mut w = view.walk("").unwrap();
@@ -1322,9 +1339,9 @@ pub(crate) mod tests {
             None,
             None,
             Counts::default(),
-            passes.clone(),
         )
-        .unwrap();
+        .unwrap()
+        .counted_in(&passes);
         let mut w = view.walk("b").unwrap();
         let mut got = Vec::new();
         while let Some((k, r)) = w.pull().unwrap() {
@@ -1476,7 +1493,6 @@ pub(crate) mod tests {
         write_keys(&fs, "/d/staging/kl-delta.kv", KvKind::Delta, &delta_refs);
 
         let open = |p: &str| KvFile::open(&fs, Path::new(p), None).unwrap();
-        let passes = Arc::new(AtomicU64::new(0));
         let base = open("/d/staging/kl-base.kv");
         let delta = open("/d/staging/kl-delta.kv");
         assert!(base.block_count() > 2, "expected multi-block base kv");
@@ -1491,7 +1507,6 @@ pub(crate) mod tests {
                 None,
                 None,
                 Counts::default(),
-                passes,
             )
             .unwrap(),
         );

@@ -102,20 +102,22 @@ fn reqwest_text(e: reqwest::Error) -> String {
     crate::util::sanitize_for_message(&msg, 400)
 }
 
-/// The wall clock core's lookups read (README §2 Clocks): the clients stamp `obtained_at` with
-/// it and the queue's deadlines come from it ([`super::Lookups::now`]). It is the system clock,
-/// plus an offset only tests set, to simulate a boot clock that is wrong until NTP corrects it
-/// ([`super::Lookups::simulate_clock_offset`]). It counts as synchronised only while core's
-/// [`crate::clock::Clock`] says so (not before it is linked), so a client makes no call on an
-/// unsynchronised clock, even one that lost its synchronisation while the lookup waited for a
-/// token ([`picket_lookup::Clock::synced`]).
+/// The wall clock core's lookups read: the clients stamp `obtained_at` with it and the queue's
+/// deadlines come from it ([`super::Lookups::now`]). It is the system clock. It counts as
+/// synchronised only while core's [`crate::clock::Clock`] says so (not before it is linked), so a
+/// client makes no call on an unsynchronised clock, even one that lost its synchronisation while
+/// the lookup waited for a token ([`picket_lookup::Clock::synced`]).
 #[derive(Debug, Default)]
 pub struct WallClock {
+    /// What tests add to the system clock (`super::Lookups::simulate_clock_offset`).
+    #[cfg(feature = "testkit")]
     offset_ms: std::sync::atomic::AtomicI64,
     sync: std::sync::OnceLock<Arc<crate::clock::Clock>>,
 }
 
 impl WallClock {
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn set_offset(&self, offset: jiff::SignedDuration) {
         let ms = i64::try_from(offset.as_millis()).unwrap_or(if offset.is_negative() {
             i64::MIN
@@ -134,12 +136,16 @@ impl WallClock {
 
 impl picket_lookup::Clock for WallClock {
     fn now(&self) -> jiff::Timestamp {
-        let ms = self.offset_ms.load(std::sync::atomic::Ordering::SeqCst);
         let now = self
             .sync
             .get()
             .map_or_else(crate::clock::host_now, |clock| clock.now());
-        picket_api::time::saturating_add(now, jiff::SignedDuration::from_millis(ms))
+        #[cfg(feature = "testkit")]
+        let now = picket_api::time::saturating_add(
+            now,
+            jiff::SignedDuration::from_millis(self.offset_ms.load(std::sync::atomic::Ordering::SeqCst)),
+        );
+        now
     }
 
     fn synced(&self) -> bool {

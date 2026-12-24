@@ -588,6 +588,7 @@ impl AuthState {
     }
 
     /// Counts a failed sign-in at a given time (tests replay spread-out failures with it).
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn record_failure_at(&self, ip: IpAddr, at: Instant) -> FailOutcome {
         self.inner
