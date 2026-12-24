@@ -611,10 +611,12 @@ fn content_items(m: &Matcher, rule: &Options, strict: bool) -> Line {
         },
         Buffer::Subject => match text.strip_prefix("cn=") {
             Some(cn) => subject_content(cn, *end, strict),
-            None if is_domain(text.trim_start_matches('.')) => match text.strip_prefix('.') {
-                Some(base) => exact(&format!("*.{base}"), DomainsAs::Exact, strict),
-                None => exact(&text, DomainsAs::Subdomains, strict),
-            },
+            None if is_domain(without_wildcard(&text).trim_start_matches('.')) => {
+                match text.strip_prefix('.') {
+                    Some(base) => exact(&format!("*.{base}"), DomainsAs::Exact, strict),
+                    None => exact(&text, DomainsAs::Subdomains, strict),
+                }
+            }
             None => unconverted(),
         },
         Buffer::Payload => unconverted(),
@@ -664,7 +666,7 @@ fn name_content(text: &str, start: bool, end: bool, dotprefix: bool, strict: boo
 /// A `CN=` content's name: exact (or a wildcard's subdomains) when nothing can follow it,
 /// else the names it starts.
 fn subject_content(cn: &str, end: bool, strict: bool) -> Line {
-    if !is_name_text(cn) {
+    if !is_name_text(without_wildcard(cn)) {
         return unconverted();
     }
     match (end, cn.starts_with("*.")) {
@@ -674,17 +676,23 @@ fn subject_content(cn: &str, end: bool, strict: bool) -> Line {
     }
 }
 
-/// True for text a name's labels can hold (a leading `*.` aside).
+/// A certificate's name without the `*.` that makes it one for the names below it.
+fn without_wildcard(name: &str) -> &str {
+    name.strip_prefix("*.").unwrap_or(name)
+}
+
+/// True for text a name's labels can hold. A star isn't: Suricata has no wildcards in a content, so
+/// it looks for that character in the query, and no ordinary name has one.
 fn is_name_text(text: &str) -> bool {
-    let t = text.strip_prefix("*.").unwrap_or(text);
-    t.contains(|c: char| c.is_ascii_alphanumeric())
-        && t.bytes()
+    text.contains(|c: char| c.is_ascii_alphanumeric())
+        && text
+            .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 /// A name rule: the exact name, or the name and its subdomains; `*.name` its subdomains only.
 fn exact(name: &str, domains_as: DomainsAs, strict: bool) -> Line {
-    let bare = name.strip_prefix("*.").unwrap_or(name);
+    let bare = without_wildcard(name);
     if bare.is_empty() || bare.parse::<IpAddr>().is_ok() {
         return unconverted();
     }
@@ -1285,6 +1293,41 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    /// Suricata reads a `*` in a content as that character, so such a signature says nothing about the
+    /// names below. Only a certificate has names with one.
+    #[test]
+    fn a_star_is_a_wildcard_only_in_a_certificates_name() {
+        for opts in [
+            r#"dns.query; content:"*.bad.example"; bsize:13;"#,
+            // The domain in a longer name.
+            r#"dns.query; content:"*.bad.example"; bsize:20;"#,
+            // As a regex, `^*` would match at every place.
+            r#"dns.query; content:"*.bad.example"; startswith;"#,
+            r#"dns.query; content:"*.bad.example";"#,
+            r#"dns.query; dotprefix; content:"*.bad.example"; endswith;"#,
+            r#"tls.sni; content:"*.bad.example"; startswith; endswith;"#,
+            r#"tls.sni; content:"|2a|.bad.example"; endswith;"#,
+            r#"content:"*.bad.example"; http_host; depth:13; isdataat:!1,relative;"#,
+            // As for `.example`: without `CN=`, a word isn't a domain.
+            r#"tls.cert_subject; content:"*.example"; endswith;"#,
+        ] {
+            not_converted(&rule(TLS, opts));
+        }
+        for opts in [
+            r#"tls.cert_subject; content:"CN=*.bad.example"; endswith;"#,
+            r#"tls.cert_subject; content:"*.bad.example"; endswith;"#,
+        ] {
+            assert_eq!(
+                name(&rule(TLS, opts)),
+                ("example.bad".into(), Flags::B_SUBS),
+                "{opts}"
+            );
+        }
+        // In a pcre a star is one only when escaped, as in the rule.
+        let literal = r#"dns.query; pcre:"/^\*\.bad\.example$/";"#;
+        assert_eq!(regex(&rule(DNS, literal)), r"/^\*\.bad\.example$/");
     }
 
     /// A condition that a name rule or the regex can't hold leaves the rule out.
