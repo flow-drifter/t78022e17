@@ -145,9 +145,13 @@ fn ip(family: Family) -> impl FnMut(&str) -> Result<String> {
     }
 }
 
-/// The kernel's rules, in their order.
+/// The kernel's rules, in their order. None if it has no policy routing for the family.
 fn list(ip: Ip<'_>) -> Result<Vec<Value>> {
-    serde_json::from_str(&ip("-j rule show")?).context("cannot read `ip -j rule show`")
+    let out = match ip("-j rule show") {
+        Err(err) if format!("{err:#}").contains("not supported") => return Ok(Vec::new()),
+        out => out?,
+    };
+    serde_json::from_str(&out).context("cannot read `ip -j rule show`")
 }
 
 /// Loads the rule for `uid` in its place, and removes the guard's others.
@@ -204,8 +208,7 @@ fn sync_with(ip: Ip<'_>, wanted: std::result::Result<u32, FailFast>, change: boo
     let rules = match (list(ip), &wanted) {
         (Ok(rules), _) => rules,
         (Err(err), Ok(_)) => return FailFast::Failed(format!("{err:#}")),
-        // Without a list the guard never adds a rule.
-        (Err(_), Err(_)) => Vec::new(),
+        (Err(err), Err(_)) => return FailFast::Left(format!("cannot tell: {err:#}")),
     };
     let have: Vec<IpRule> = rules.iter().filter_map(IpRule::parse).collect();
     match wanted {
@@ -228,14 +231,8 @@ pub fn remove(family: Family) -> Result<()> {
 }
 
 fn remove_with(ip: Ip<'_>) -> Result<()> {
-    match list(ip) {
-        Ok(rules) => load(ip, &rules, None),
-        // Without a list the guard never adds a rule, so this must not stop an uninstall.
-        Err(err) => {
-            eprintln!("WARNING: cannot look for the guard's routing rule: {err:#}");
-            Ok(())
-        }
-    }
+    let rules = list(ip)?;
+    load(ip, &rules, None)
 }
 
 /// Held while the `*raw` chains and the rule are changed together, so that two runs of the guard
@@ -272,6 +269,7 @@ mod tests {
         /// Ignores ports and users, as before Linux 4.17.
         old: bool,
         fail: Option<&'static str>,
+        error: &'static str,
     }
 
     /// UniFi's order: the main table, then one table for each WAN.
@@ -296,6 +294,7 @@ mod tests {
                 rules: unifi(),
                 old: false,
                 fail: None,
+                error: "No buffer space available",
             }
         }
 
@@ -309,7 +308,7 @@ mod tests {
 
         fn run(&mut self, args: &str) -> Result<String> {
             if self.fail.is_some_and(|f| args.starts_with(f)) {
-                bail!("Operation not supported");
+                bail!("RTNETLINK answers: {}", self.error);
             }
             if args == "-j rule show" {
                 return Ok(Value::from(self.rules.clone()).to_string());
@@ -419,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gateway_without_support_keeps_no_rule_and_can_be_uninstalled() {
+    fn a_kernel_without_support_keeps_no_rule_and_an_unreadable_list_is_an_error() {
         let mut k = Kernel::new();
         k.old = true;
         let FailFast::Failed(why) = k.sync(Ok(114), true) else {
@@ -428,9 +427,14 @@ mod tests {
         assert!(why.contains("doesn't support"), "{why}");
         assert_eq!(k.rules, unifi());
         k.fail = Some("-j rule show");
+        k.error = "Operation not supported";
         assert!(matches!(k.sync(Ok(114), true), FailFast::Failed(_)));
         assert_eq!(k.sync(off(), true), FailFast::Off("monitor".into()));
         remove_with(&mut |args| k.run(args)).unwrap();
+        // A rule may be loaded, so nothing goes on as if there were none.
+        k.error = "No buffer space available";
+        assert!(matches!(k.sync(off(), true), FailFast::Left(_)));
+        remove_with(&mut |args| k.run(args)).unwrap_err();
         assert_eq!(k.rules, unifi());
     }
 
