@@ -50,7 +50,7 @@ pub(crate) fn oracle_db() -> Connection {
         .unwrap_or_else(|e| panic!("{e}"));
     c.execute_batch(
         "CREATE TABLE bundle_key_hits (bundle_id TEXT NOT NULL, hash128 BLOB NOT NULL, last_hit_at TEXT NOT NULL,
-           key TEXT, PRIMARY KEY (bundle_id, hash128)) STRICT, WITHOUT ROWID;",
+           stored_seq INTEGER NOT NULL, key TEXT, PRIMARY KEY (bundle_id, hash128)) STRICT, WITHOUT ROWID;",
     )
     .unwrap_or_else(|e| panic!("{e}"));
     c
@@ -346,13 +346,13 @@ impl KeySet for SqlKeys<'_> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    fn cold_hit_after(&self, since: &str) -> Result<bool> {
+    fn cold_hit_after(&self, since: u64) -> Result<bool> {
         Ok(self
             .c
             .query_row(
                 "SELECT 1 FROM bundle_key_hits h JOIN bundle_keys k
                    ON k.bundle_id = h.bundle_id AND k.hash128 = h.hash128 AND k.tier = 'auto'
-                 WHERE h.bundle_id = ?1 AND k.part = 'cold' AND h.last_hit_at > ?2 LIMIT 1",
+                 WHERE h.bundle_id = ?1 AND k.part = 'cold' AND h.stored_seq > ?2 LIMIT 1",
                 params![self.bundle, since],
                 |_| Ok(()),
             )
@@ -391,7 +391,7 @@ impl BuildKeys for SqlKeys<'_> {
         Ok(n)
     }
 
-    fn seed(&self, what: Seed<'_>) -> Result<usize> {
+    fn seed(&self, what: Seed) -> Result<usize> {
         Ok(match what {
             Seed::All => self.c.execute(
                 "INSERT OR IGNORE INTO bundle_build_keys(bundle_id, key) SELECT bundle_id, key FROM bundle_keys WHERE bundle_id = ?1",
@@ -406,7 +406,7 @@ impl BuildKeys for SqlKeys<'_> {
                 "INSERT OR IGNORE INTO bundle_build_keys(bundle_id, key)
                  SELECT k.bundle_id, k.key FROM bundle_key_hits h JOIN bundle_keys k
                    ON k.bundle_id = h.bundle_id AND k.hash128 = h.hash128 AND k.tier = 'auto'
-                 WHERE h.bundle_id = ?1 AND k.part = 'cold' AND h.last_hit_at > ?2",
+                 WHERE h.bundle_id = ?1 AND k.part = 'cold' AND h.stored_seq > ?2",
                 params![self.bundle, since],
             )?,
         })

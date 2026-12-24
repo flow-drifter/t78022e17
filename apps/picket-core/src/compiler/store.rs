@@ -49,8 +49,6 @@ pub struct BuildState {
     /// Intelligent-tiering cutoffs: an auto key is hot when its rank is at or above `last_hot`. `None`: not
     /// ranked yet (every auto key hot).
     pub tier: Option<TierCutoffs>,
-    /// When the build that set the cutoffs ran (hit promotions after it join the next build).
-    pub last_build_at: Option<String>,
     /// The feeds none of whose exceptions apply, for their number
     /// ([`super::source::LeftOutExceptions::feeds`]).
     pub exceptions_left_out: Vec<String>,
@@ -131,13 +129,16 @@ pub struct BuildRow {
     pub error: Option<String>,
     pub failed_at: Option<String>,
     pub stats: Option<serde_json::Value>,
+    /// The hits the last successful build saw: those with a higher `bundle_key_hits.stored_seq` join
+    /// the next build.
+    pub hits_read: u64,
     pub state: BuildState,
 }
 
 pub fn build_row(c: &Connection, bundle: &str) -> rusqlite::Result<Option<BuildRow>> {
     c.query_row(
         "SELECT feed_runs_json, definition_hash, head_id, built_at, status, error, stats_json, state_json,
-                incarnation, attempt, failed_at
+                incarnation, attempt, failed_at, hits_read
          FROM bundle_builds WHERE bundle_id = ?1",
         [bundle],
         |r| {
@@ -145,6 +146,7 @@ pub fn build_row(c: &Connection, bundle: &str) -> rusqlite::Result<Option<BuildR
                 incarnation: r.get(8)?,
                 attempt: r.get(9)?,
                 failed_at: r.get(10)?,
+                hits_read: crate::util::nonneg(r.get(11)?),
                 feed_runs: super::spec::parse_runs(&r.get::<_, String>(0)?),
                 definition_hash: r.get(1)?,
                 head_id: r.get(2)?,

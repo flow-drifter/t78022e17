@@ -98,7 +98,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     let (purpose, wide) = (ctx.spec.purpose, ctx.wide.clone());
     let ips = ctx.ips.clone().unwrap_or_default();
     let mut st = ctx.state.clone();
-    st.last_build_at = Some(now.clone());
+    let hits_read = ctx.hits_read;
     let mut assembly = ctx.assembly;
     let compact_requests = assembly
         .as_mut()
@@ -406,12 +406,12 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             store::claim_row(tx, &b, incarnation)?;
             tx.execute(
                 "INSERT INTO bundle_builds(bundle_id, incarnation, attempt, feed_runs_json, definition_hash, head_id,
-                    built_at, status, error, failed_at, stats_json, state_json)
-                 VALUES (?1, ?8, 1, ?2, ?3, ?4, ?5, 'ok', NULL, NULL, ?6, ?7)
+                    built_at, status, error, failed_at, stats_json, state_json, hits_read)
+                 VALUES (?1, ?8, 1, ?2, ?3, ?4, ?5, 'ok', NULL, NULL, ?6, ?7, ?9)
                  ON CONFLICT(bundle_id) DO UPDATE SET attempt = attempt + 1, feed_runs_json = ?2,
                     definition_hash = ?3, head_id = ?4, built_at = ?5, status = 'ok', error = NULL,
-                    failed_at = NULL, stats_json = ?6, state_json = ?7",
-                params![b, runs_json, def_hash, head_id2, now, stats_s, state_s, incarnation],
+                    failed_at = NULL, stats_json = ?6, state_json = ?7, hits_read = ?9",
+                params![b, runs_json, def_hash, head_id2, now, stats_s, state_s, incarnation, hits_read],
             )?;
             // Alerts.
             let view = super::source::View::new(&entries, &spec, &runs);

@@ -94,6 +94,19 @@ pub fn reserve_ids(c: &Connection, n: u64) -> Result<u64> {
     take(c, "entry_ids", n)
 }
 
+/// The next hit number (`bundle_key_hits.stored_seq`).
+pub fn next_hit(c: &Connection) -> Result<u64> {
+    take(c, "key_hit_seq", 1)
+}
+
+/// The number of the last hit stored (0: none yet).
+pub fn last_hit(c: &Connection) -> Result<u64> {
+    let next: Option<i64> = c
+        .query_row("SELECT next FROM key_hit_seq", [], |r| r.get(0))
+        .optional()?;
+    nat(next.map_or(0, |n| n - 1))
+}
+
 /// What a segment file is to its store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegKind {

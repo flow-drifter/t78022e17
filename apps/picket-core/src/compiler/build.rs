@@ -233,6 +233,8 @@ pub struct Ctx {
     pub wide_changed: bool,
     pub rich: Option<RichBuilder>,
     pub state: BuildState,
+    /// The last hit this build saw (the last build's until this one collects its keys).
+    pub hits_read: u64,
     pub touched: Touched,
     pub request: Request,
     /// The hot and cold directories keys are placed with during the key pass, and the counters
@@ -700,6 +702,7 @@ impl BuildJob {
             .map(|r| r.definition_hash.clone())
             .unwrap_or_default();
         let state = row.as_ref().map(|r| r.state.clone()).unwrap_or_default();
+        let hits_read = row.as_ref().map_or(0, |r| r.hits_read);
         // A damaged key set (decision 0003, Start-up): the build compiles every key again and
         // writes every shard as a new base, which edges take as any new version. Nothing on its
         // way reads the damaged files, which stay the view until its commit when a read or the
@@ -748,7 +751,7 @@ impl BuildJob {
             && request.compact.is_empty()
             && row.as_ref().is_some_and(|r| r.status == "ok")
             && !(spec.can_promote()
-                && super::tier::pending_promotions(&self.cx, &self.bundle, &state).await?)
+                && super::tier::pending_promotions(&self.cx, &self.bundle, hits_read).await?)
         {
             tracing::debug!(bundle = %self.bundle, "bundle up to date");
             self.cx.compiler.announce(super::BuildEvent::UpToDate {
@@ -856,6 +859,7 @@ impl BuildJob {
             wide_changed: true,
             rich: Some(rich),
             state,
+            hits_read,
             touched,
             request,
             hot_dir,
@@ -1077,29 +1081,33 @@ impl BuildJob {
             let mode = ctx.mode;
             let promotions = ctx.spec.can_promote();
             let rerank = ctx.request.rerank && ctx.spec.cold_capable();
-            let last = ctx.state.last_build_at.clone();
+            let last = ctx.hits_read;
             // The work file takes the keys; `core.db` is only read (the hits), so this holds no
             // writer while a full build walks the whole head.
-            self.cx
+            let hits_read = self
+                .cx
                 .db
                 .read(move |c| {
+                    // Before any key is placed: a hit stored from here on is the next build's.
+                    let hits_read = crate::store::control::last_hit(c)?;
                     let build = keyset.build(c, &bundle, mode == Mode::Fresh);
                     build.add_changed(&keys)?;
                     if mode == Mode::Full {
                         build.seed(Seed::All)?;
                     }
-                    // Cold auto keys hit since the last build (promotions).
+                    // Cold auto keys with a hit the last build didn't see (promotions).
                     if promotions && mode == Mode::Incremental {
-                        build.seed(Seed::ColdHitAfter(last.as_deref().unwrap_or("")))?;
+                        build.seed(Seed::ColdHitAfter(last))?;
                     }
                     // New cutoffs: every auto key may change part (its
                     // descendants follow in the expand phase).
                     if rerank && mode == Mode::Incremental {
                         build.seed(Seed::Auto)?;
                     }
-                    Ok::<_, anyhow::Error>(())
+                    Ok::<_, anyhow::Error>(hits_read)
                 })
                 .await?;
+            self.ctx()?.hits_read = hits_read;
             at.extras = true;
             return Ok(Phase::Collect(at));
         }

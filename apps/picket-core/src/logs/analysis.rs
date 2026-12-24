@@ -1607,15 +1607,16 @@ pub(crate) fn skipped_item(work: &str, n: usize, at: Timestamp) -> Item {
 }
 
 /// `bundle_key_hits`: the later of the stored and `at` (bundles.md §2 Tiering), with the key, so
-/// retention finds hits whose key left the bundle (`compiler::retention::KeyHitRetention`).
-fn key_hit_in(tx: &rusqlite::Transaction<'_>, bundle: &str, key: &str, at: &str) -> rusqlite::Result<()> {
+/// retention finds hits whose key left the bundle (`compiler::retention::KeyHitRetention`), and
+/// its number in the order core stored them, by which a build tells the hits it hasn't seen.
+fn key_hit_in(tx: &rusqlite::Transaction<'_>, bundle: &str, key: &str, at: &str) -> anyhow::Result<()> {
     let seed = picket_bundle::hash::bundle_hash_seed(bundle);
     let h = picket_bundle::hash::KeyHash::of(seed, key.as_bytes());
     tx.execute(
-        "INSERT INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key) VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key, stored_seq) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(bundle_id, hash128) DO UPDATE SET last_hit_at = max(last_hit_at, excluded.last_hit_at),
-            key = excluded.key",
-        params![bundle, &h.0.to_be_bytes()[..], at, key],
+            key = excluded.key, stored_seq = excluded.stored_seq",
+        params![bundle, &h.0.to_be_bytes()[..], at, key, crate::store::control::next_hit(tx)?],
     )?;
     Ok(())
 }
