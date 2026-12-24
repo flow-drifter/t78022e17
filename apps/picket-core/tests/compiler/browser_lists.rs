@@ -736,6 +736,17 @@ async fn suricata_rules_file() {
     let r = fetch(&c, "/lists/sb.rules", &[("If-None-Match", &etag)]).await;
     assert_eq!(r.status(), StatusCode::OK);
     assert!(r.text().await.unwrap().contains("v2.example"));
+    // Only the newest version's file is kept.
+    let kept = || {
+        std::fs::read_dir(c.state.data_dir.join("staging"))
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("feed-sb-")
+            })
+            .count()
+    };
+    assert_eq!(kept(), 1);
     // No Suricata feed, no file.
     put_entity(
         &c,
@@ -748,6 +759,7 @@ async fn suricata_rules_file() {
         fetch(&c, "/lists/sb.rules", &[]).await.status(),
         StatusCode::NOT_FOUND
     );
+    assert_eq!(kept(), 0);
     assert_eq!(
         fetch(&c, "/lists/nope.rules", &[]).await.status(),
         StatusCode::NOT_FOUND
