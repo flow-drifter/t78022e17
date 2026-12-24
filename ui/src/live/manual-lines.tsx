@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { Check, FileCode2, MessageSquare, Pencil, Plus, Trash2 } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { useSettings } from "@/api/queries/core";
@@ -290,6 +290,7 @@ export function ManualFileEditorPanel({
           rows={14}
           aria-label={isMisp ? "MISP warning list JSON" : "Manual feed rules"}
           disabled={blocked}
+          readOnly={saveFile.isPending}
           value={effectiveText}
           onChange={(e) => setDraft(e.target.value)}
         />
@@ -300,12 +301,25 @@ export function ManualFileEditorPanel({
   );
 }
 
+function UnappliedNote({ text }: Readonly<{ text: string }>) {
+  return (
+    <div role="alert">
+      <Note severity="warning" title="Unapplied changes">
+        <p>{text}</p>
+      </Note>
+    </div>
+  );
+}
+
 interface LineRowItemProps {
   index: number;
   row: SourceRow;
   isEditing: boolean;
   editText: string;
   editComment: boolean;
+  /** Why the open line holds something up; "" when it doesn't. */
+  unapplied: string;
+  inputRef: RefObject<HTMLInputElement | null>;
   onStartEdit: () => void;
   onEditTextChange: (next: string) => void;
   onEditCommentChange: (next: boolean) => void;
@@ -321,6 +335,8 @@ function ManualLineRow({
   isEditing,
   editText,
   editComment,
+  unapplied,
+  inputRef,
   onStartEdit,
   onEditTextChange,
   onEditCommentChange,
@@ -335,7 +351,9 @@ function ManualLineRow({
       <tr>
         <td colSpan={3}>
           <div className="field">
+            {unapplied && <UnappliedNote text={unapplied} />}
             <input
+              ref={inputRef}
               aria-label={`Line ${lineNumber} text`}
               value={editText}
               onChange={(e) => onEditTextChange(e.target.value)}
@@ -437,11 +455,14 @@ export function ManualLinesEditor({
 
   const [editedRows, setEditedRows] = useState<SourceRow[] | null>(null);
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  const [openedRow, setOpenedRow] = useState<SourceRow | null>(null);
   const [editText, setEditText] = useState("");
   const [editComment, setEditComment] = useState(false);
   const [newText, setNewText] = useState("");
   const [newIsComment, setNewIsComment] = useState(false);
   const [saveError, setSaveError] = useState("");
+  const [unapplied, setUnapplied] = useState<{ at: "line" | "new"; text: string } | null>(null);
+  const openInput = useRef<HTMLInputElement>(null);
 
   const maxMib = settingsQuery.data?.settings.feeds?.max_download_mib ?? DEFAULT_DOWNLOAD_MIB;
   const content = session.snapshot?.content ?? "";
@@ -466,18 +487,30 @@ export function ManualLinesEditor({
     () =>
       rows
         .map((row, index) => ({ row, index }))
-        .filter(({ row }) => !needle || row.text.toLowerCase().includes(needle)),
-    [needle, rows],
+        .filter(({ row, index }) => !needle || index === editingIndex || row.text.toLowerCase().includes(needle)),
+    [editingIndex, needle, rows],
   );
+
+  /** Whether an open line has changes that aren't applied. If so, says so beside it and focuses it: a long list may have it out of view. */
+  function refuseForOpenLine(): boolean {
+    if (editingIndex === null || !openedRow) return false;
+    if (editText === openedRow.text && editComment === Boolean(openedRow.comment)) return false;
+    const line = rows[editingIndex]?.lineNo ?? editingIndex + 1;
+    setUnapplied({ at: "line", text: `Line ${line} has changes that aren't applied. Apply or cancel them first.` });
+    openInput.current?.focus();
+    return true;
+  }
 
   function resetDraft() {
     setEditedRows(null);
     setEditingIndex(null);
     setSaveError("");
+    setUnapplied(null);
   }
 
   function mutateRows(updater: (current: SourceRow[]) => SourceRow[]) {
     setSaveError("");
+    setUnapplied(null);
     setEditedRows((prev) => updater([...(prev ?? parsed.rows)]));
   }
 
@@ -489,6 +522,14 @@ export function ManualLinesEditor({
       { text: trimmed, comment: newIsComment, tail: parsed.eol },
     ]);
     setNewText("");
+  }
+
+  function handleStartEdit(index: number, row: SourceRow) {
+    if (refuseForOpenLine()) return;
+    setEditingIndex(index);
+    setOpenedRow(row);
+    setEditText(row.text);
+    setEditComment(Boolean(row.comment));
   }
 
   function handleApplyEdit() {
@@ -506,6 +547,11 @@ export function ManualLinesEditor({
   async function handleSave() {
     if (!session.snapshot || !editedRows) return;
     setSaveError("");
+    if (refuseForOpenLine()) return;
+    if (newText.trim()) {
+      setUnapplied({ at: "new", text: "The new line hasn't been added. Add it or clear the field first." });
+      return;
+    }
     const serialized = writeSource(editedRows, format, parsed);
     const serializedBytes = new TextEncoder().encode(serialized).byteLength;
     if (serializedBytes > maxMib * MIB) {
@@ -572,8 +618,14 @@ export function ManualLinesEditor({
     );
   }
 
+  // Disabled while saving: a finished save closes the draft, so nothing may be typed into it meanwhile.
   return (
-    <div className="manual-lines-editor" data-unsaved={dirty || undefined}>
+    <fieldset
+      className="manual-lines-editor"
+      data-unsaved={dirty || undefined}
+      disabled={saveFile.isPending}
+      onChange={() => setUnapplied(null)}
+    >
       {session.backgroundLoadError && (
         <Note
           severity="warning"
@@ -604,6 +656,7 @@ export function ManualLinesEditor({
           </Note>
         </div>
       )}
+      {unapplied?.at === "new" && <UnappliedNote text={unapplied.text} />}
       <BroadReviewNote review={review} feedName={() => feed.name || feed.id} />
 
       <div className="record-tools">
@@ -664,15 +717,16 @@ export function ManualLinesEditor({
                 isEditing={editingIndex === index}
                 editText={editText}
                 editComment={editComment}
-                onStartEdit={() => {
-                  setEditingIndex(index);
-                  setEditText(row.text);
-                  setEditComment(Boolean(row.comment));
-                }}
+                unapplied={unapplied?.at === "line" ? unapplied.text : ""}
+                inputRef={openInput}
+                onStartEdit={() => handleStartEdit(index, row)}
                 onEditTextChange={setEditText}
                 onEditCommentChange={setEditComment}
                 onApplyEdit={handleApplyEdit}
-                onCancelEdit={() => setEditingIndex(null)}
+                onCancelEdit={() => {
+                  setEditingIndex(null);
+                  setUnapplied(null);
+                }}
                 onToggleComment={() =>
                   mutateRows((list) =>
                     list.map((item, idx) => (idx === index ? { ...item, comment: !item.comment } : item)),
@@ -694,6 +748,6 @@ export function ManualLinesEditor({
           </p>
         )}
       </div>
-    </div>
+    </fieldset>
   );
 }

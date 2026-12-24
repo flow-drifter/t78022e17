@@ -1147,39 +1147,40 @@ describe("live manual file editor for new feeds, load errors, and version confli
     expect(screen.queryByText("File changed elsewhere")).not.toBeInTheDocument();
   });
 
+  async function openLines(id: string, content: string, first: Route[] = []) {
+    const core = manualCore(id, { content });
+    const api = mockApi([
+      ...first,
+      {
+        method: "GET",
+        path: "/feeds",
+        body: { items: [{ id, name: "Manual lines", format: "adblock", category: "mixed", enabled: true }], next_cursor: null },
+      },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      { method: "GET", path: `/feeds/${id}/entries`, body: { items: [], next_cursor: null } },
+      { method: "GET", path: `/feeds/${id}/summaries`, body: [] },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      ...core.routes,
+    ]);
+    renderLive(`/feeds/${id}/records`);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit rules & comments" }));
+    await screen.findByRole("table", { name: "Manual source lines" });
+    return api;
+  }
+
+  async function savedBody(api: ReturnType<typeof mockApi>, id: string) {
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    let body: unknown;
+    await waitFor(() => {
+      const put = api.calls.find((c) => c.method === "PUT" && c.path === `/feeds/${id}/file`);
+      expect(put).toBeDefined();
+      body = put?.body;
+    });
+    return body;
+  }
+
   describe("removing a line while another line is open in the editor (#1507)", () => {
-    async function openLines(id: string, content: string) {
-      const core = manualCore(id, { content });
-      const api = mockApi([
-        {
-          method: "GET",
-          path: "/feeds",
-          body: { items: [{ id, name: "Manual lines", format: "adblock", category: "mixed", enabled: true }], next_cursor: null },
-        },
-        { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
-        { method: "GET", path: `/feeds/${id}/entries`, body: { items: [], next_cursor: null } },
-        { method: "GET", path: `/feeds/${id}/summaries`, body: [] },
-        { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
-        { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
-        ...core.routes,
-      ]);
-      renderLive(`/feeds/${id}/records`);
-      fireEvent.click(await screen.findByRole("button", { name: "Edit rules & comments" }));
-      await screen.findByRole("table", { name: "Manual source lines" });
-      return api;
-    }
-
-    async function savedBody(api: ReturnType<typeof mockApi>, id: string) {
-      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
-      let body: unknown;
-      await waitFor(() => {
-        const put = api.calls.find((c) => c.method === "PUT" && c.path === `/feeds/${id}/file`);
-        expect(put).toBeDefined();
-        body = put?.body;
-      });
-      return body;
-    }
-
     it("applies the edit to its own row after a row above it is removed", async () => {
       const api = await openLines("manual-shift", "||a.example^\n||b.example^\n||c.example^\n||d.example^\n");
       expect(await screen.findByText("||c.example^")).toBeInTheDocument();
@@ -1241,6 +1242,105 @@ describe("live manual file editor for new feeds, load errors, and version confli
       const cells = Array.from(table.querySelectorAll("code"), (el) => el.textContent);
       expect(cells).toEqual(["||b.example^", "||c-edited.example^", "||c.example^"]);
       expect(await savedBody(api, "manual-last")).toBe("||b.example^\n||c-edited.example^\n||c.example^\n");
+    });
+  });
+
+  describe("saving while something isn't applied yet (#1996)", () => {
+    const puts = (api: ReturnType<typeof mockApi>) => api.calls.filter((c) => c.method === "PUT");
+    const field = (name: string) => screen.getByLabelText<HTMLInputElement>(name);
+    const type = (name: string, value: string) => fireEvent.change(screen.getByLabelText(name), { target: { value } });
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+
+    async function applyLine1(id: string, first: Route[] = []) {
+      const api = await openLines(id, "||a.example^\n||b.example^\n||c.example^\n", first);
+      await screen.findByText("||a.example^");
+      click("Edit line 1");
+      type("Line 1 text", "||a-edited.example^");
+      click("Apply line");
+      return api;
+    }
+
+    it("refuses the save while an open line has changes, and saves once they are applied", async () => {
+      const api = await applyLine1("manual-open");
+      click("Edit line 2");
+      type("Line 2 text", "||b-edited.example^");
+      click("Save changes");
+      expect(await screen.findByRole("alert")).toHaveTextContent(/Line 2 has changes that aren't applied/);
+      expect(field("Line 2 text").value).toBe("||b-edited.example^");
+      expect(puts(api)).toHaveLength(0);
+
+      click("Apply line");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(await savedBody(api, "manual-open")).toBe("||a-edited.example^\n||b-edited.example^\n||c.example^\n");
+    });
+
+    it("keeps an open line with changes when another line's Edit is selected, and in view under a search", async () => {
+      await applyLine1("manual-switch");
+      click("Edit line 2");
+      fireEvent.click(screen.getByRole("checkbox", { name: "Comment" }));
+      click("Edit line 3");
+      expect(await screen.findByRole("alert")).toHaveTextContent(/Line 2 has changes that aren't applied/);
+      expect(field("Line 2 text").value).toBe("||b.example^");
+      expect(field("Line 2 text")).toHaveFocus();
+      expect(field("Line 2 text").closest("tr")).toContainElement(screen.getByRole("alert"));
+      expect(screen.queryByLabelText("Line 3 text")).not.toBeInTheDocument();
+
+      fireEvent.change(screen.getByLabelText(/Search records/i), { target: { value: "c.example" } });
+      await waitFor(() => expect(screen.queryByText("||a-edited.example^")).not.toBeInTheDocument());
+      expect(screen.getByLabelText("Line 2 text")).toBeInTheDocument();
+      click("Cancel edit");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      click("Edit line 3");
+      expect(screen.getByLabelText("Line 3 text")).toBeInTheDocument();
+    });
+
+    it("refuses the save while the new-line field holds text that wasn't added", async () => {
+      const api = await applyLine1("manual-new");
+      type("New rule or comment", "||new.example^");
+      click("Save changes");
+      expect(await screen.findByRole("alert")).toHaveTextContent(/new line hasn't been added/);
+      expect(field("New rule or comment").value).toBe("||new.example^");
+      expect(puts(api)).toHaveLength(0);
+
+      click("Add line");
+      expect(await savedBody(api, "manual-new")).toBe("||a-edited.example^\n||b.example^\n||c.example^\n||new.example^\n");
+    });
+
+    it("lets an open line without changes be saved over and switched away from", async () => {
+      const api = await applyLine1("manual-clean");
+      click("Edit line 2");
+      click("Edit line 3");
+      expect(screen.queryByLabelText("Line 2 text")).not.toBeInTheDocument();
+      expect(screen.getByLabelText("Line 3 text")).toBeInTheDocument();
+      expect(await savedBody(api, "manual-clean")).toBe("||a-edited.example^\n||b.example^\n||c.example^\n");
+    });
+
+    it("takes no edits in the line view or the whole-file editor while a save is under way", async () => {
+      let answer!: (value: unknown) => void;
+      const slow = (id: string): Route => ({
+        method: "PUT",
+        path: `/feeds/${id}/file`,
+        body: () => new Promise((resolve) => { answer = resolve; }),
+      });
+      const refused = reply(500, { error: { code: "internal", message: "disk full" } });
+
+      const api = await applyLine1("manual-slow", [slow("manual-slow")]);
+      click("Save changes");
+      await waitFor(() => expect(puts(api)).toHaveLength(1));
+      expect(screen.getByRole("button", { name: "Edit line 2" })).toBeDisabled();
+      expect(field("New rule or comment")).toBeDisabled();
+      answer(refused);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Edit line 2" })).toBeEnabled());
+
+      click("Edit file");
+      await waitFor(() => expect(field("Manual feed rules")).toBeEnabled());
+      type("Manual feed rules", "||whole.example^\n");
+      click("Save file");
+      await waitFor(() => expect(puts(api)).toHaveLength(2));
+      expect(field("Manual feed rules")).toHaveAttribute("readonly");
+      answer(refused);
+      await waitFor(() => expect(field("Manual feed rules")).not.toHaveAttribute("readonly"));
+      expect(field("Manual feed rules").value).toBe("||whole.example^\n");
     });
   });
 
