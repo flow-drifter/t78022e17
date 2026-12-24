@@ -677,6 +677,20 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       expect(screen.getByRole("button", { name: "Apply assignment" })).toBeDisabled();
     });
 
+    it("adds the old default as an additional profile beside a new default", async () => {
+      const { preview } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
+      await selectChoice("Default profile", "Kids Strict");
+      fireEvent.click(screen.getByRole("checkbox", { name: /Home Safe/ }));
+      expect(screen.getByRole("checkbox", { name: /Home Safe/ })).toBeChecked();
+      expect(await preview()).toEqual({
+        upsert: [
+          { id: "b1", generation: "g1", edge: "e1", object: "lan", profile: "kids", additional: false },
+          { id: null, generation: "g1", edge: "e1", object: "lan", profile: "home", additional: true },
+        ],
+        delete: [],
+      });
+    });
+
     it("has nothing left to save once a profile added here became the default elsewhere", async () => {
       const { saveElsewhere } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
       fireEvent.click(screen.getByRole("checkbox", { name: /Work DNS/ }));

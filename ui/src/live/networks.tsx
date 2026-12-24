@@ -1276,14 +1276,12 @@ function assignmentOver(draft: AssignmentDraft | null, saved: Assignment): Assig
   if (draft === null) return saved;
   const { base } = draft;
   const kept = saved.additional.filter((p) => draft.additional.includes(p) || !base.additional.includes(p));
+  const primary = draft.primary === base.primary ? saved.primary : draft.primary;
   // One made the default elsewhere needs no adding.
   const added = draft.additional.filter(
-    (p) => !base.additional.includes(p) && !saved.additional.includes(p) && p !== saved.primary,
+    (p) => !base.additional.includes(p) && !saved.additional.includes(p) && !(p === primary && p === saved.primary),
   );
-  return {
-    primary: draft.primary === base.primary ? saved.primary : draft.primary,
-    additional: [...kept, ...added],
-  };
+  return { primary, additional: [...kept, ...added] };
 }
 
 function NetworkAssignmentEditor({
