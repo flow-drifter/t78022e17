@@ -4599,6 +4599,7 @@ async fn doh_bodies_are_read_after_admission_and_within_the_source_budget() {
     cfg["limits"] = json!({"client_qps": 100000, "client_inflight": 2});
     let (env, c) = start_tls(cfg.clone(), "lan-doh", |_| {}).await;
     let edge = Arc::clone(env.edge());
+    let _no_self_test = hold_off_self_tests(&edge).await;
     let addr = env.addr("lan-doh");
     let q = Q::new("www.example.com", 1).bytes();
     // Two bodies still arriving hold the device's two in-flight slots...
@@ -5186,6 +5187,7 @@ async fn doh_posts_over_the_device_limits_are_refused_without_reading_the_body()
     cfg["limits"] = json!({"client_qps": 100000, "client_inflight": 1});
     let (env, c) = start_tls(cfg, "lan-doh", |_| {}).await;
     let edge = Arc::clone(env.edge());
+    let _no_self_test = hold_off_self_tests(&edge).await;
     let mut s = doh_conn(env.addr("lan-doh"), &c).await;
     // The first stalled POST holds the device's only in-flight slot and charges its body.
     let p1 = tokio::spawn(s.send_request(doh_post(Some(100), stalled())));
@@ -5862,6 +5864,12 @@ async fn cname_rewrites_of_stale_targets_carry_ede_3() {
     assert_eq!(m.ede(), vec![(3, "cause=optimistic".to_owned())]);
     assert_eq!(m.ttls()[1], 30, "the target's records at stale_ttl");
     env.shutdown().await;
+}
+
+/// Keeps the edge's own test queries from running while the guard lives. They come from loopback, as
+/// a test's clients do, so they take in-flight slots of the same device.
+async fn hold_off_self_tests(edge: &picket_edge::edge::Edge) -> tokio::sync::MutexGuard<'_, ()> {
+    edge.dns.listeners.self_test_lock.lock().await
 }
 
 /// Runs the watchdog's test query until it gives `want`, for at most `within`.
