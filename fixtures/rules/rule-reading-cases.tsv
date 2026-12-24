@@ -109,6 +109,7 @@
 9 keep	||x.com^$~popup	browser
 9 keep	||188.42.84.160^$popup	browser
 9 keep	||188.42.84.160.^$popup	browser
+9 keep	||1^$document	browser
 9 keep	||x*.com^$popup	browser
 9 keep	@@||x.com^$document	browser
 9 keep	@@||x.com^$popup,all	browser
