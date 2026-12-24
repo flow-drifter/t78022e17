@@ -272,10 +272,10 @@ cleanup.
 - **Administrators' rules.** Picket never changes them. One on the same traffic is a conflict:
   Picket then writes nothing for that network and family. The result names rules that carry
   Picket's label without being proven Picket's.
-- **Removal** happens only when core asks for a rule by marker: no intent wants it any more,
-  or it is a second rule for the same intent. The rule must still be the recorded redirect,
-  target included. A missing intent removes nothing, so a manifest cut short or out of date
-  can't.
+- **Removal** happens only when core asks for a rule by marker, as no intent wants it any more,
+  or when the edge finds a second rule for the same intent and has verified the one it keeps.
+  The rule must still be the recorded redirect, target included. A missing intent removes
+  nothing, so a manifest cut short or out of date can't.
 
 ## Lifecycle
 
@@ -339,7 +339,7 @@ cleanup.
   then `picket-edge cleanup-unifi --yes` to delete tracked firewall policies and NAT rules from
   `<data_dir>/unifi-state.json` that are still Picket's (firewall policies are removed before NAT
   rules): a policy with its prefix and marker, a NAT rule with its prefix, network, family and
-  target. Released resources and those changed outside Picket are skipped;
+  target. Released resources and those that fail these checks are skipped;
   `--include-profile-objects` and `--include-untracked` are opt-in. Cleanup verifies the
   controller origin and site against `unifi-state.json` before acting and preserves tracked
   entries if the firewall policy or NAT endpoint is unavailable. The preview and `--yes` exit
@@ -351,10 +351,11 @@ cleanup.
   forgets a rule only if it is the edge's own, was proven under the controller generation in force,
   and the site is the one the edge's last stored read is of. If Core can't be told, the cleanup still
   succeeds, and the rules stay listed until a person dismisses them.
-- **A new controller generation.** Each rule recorded under the old generation is `unproven`, even
-  if one with its id is listed: the new generation may reach another controller. Picket neither
-  changes nor removes it, and while it still redirects a network's DNS it is a conflict there. It
-  stays listed until a person removes it in UniFi and dismisses it.
+- **A new controller generation.** Each rule recorded under the old generation is `unproven`,
+  even if one with its id is listed: the new generation may reach another controller. The
+  running edge neither changes nor removes it (`cleanup-unifi` still can, on the console and
+  site it was recorded on), and while it still redirects a network's DNS it is a conflict there.
+  It stays listed until a person removes it in UniFi and dismisses it.
 - **A rule changed outside Picket.** One that lost its prefix, or is for another network or family,
   is `released`: Picket leaves it to the administrator. It stays listed until the edge reads it
   back as gone or a person dismisses it. Core keeps a tombstone of each rule it forgot, so an

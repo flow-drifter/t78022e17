@@ -391,7 +391,8 @@ pub fn is_marker(s: &str) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum RuleState {
     /// Listed under its recorded id with Picket's description prefix and the recorded network and
-    /// family, under the generation in force: Picket may change or remove it.
+    /// family, under the generation in force: Picket may change or remove it. Right after a write
+    /// the id and prefix are enough, until the next pass.
     #[default]
     Owned,
     /// A create was sent (or is about to be) and no rule that matches it is listed yet.
@@ -399,9 +400,9 @@ pub enum RuleState {
     /// Gone: removed by Picket, or by someone else, and read back as gone under the generation
     /// it was proven in. Core forgets it.
     Removed,
-    /// Recorded under another controller generation, so it may be on another controller, or a
-    /// create without an id that several rules match. Picket can't tell which rule is its own and
-    /// removes none; a person must.
+    /// Recorded under another controller generation, so it may be on another controller, a create
+    /// without an id that several rules match, or a rule to remove whose target isn't known. Picket
+    /// can't prove it safe to remove; a person must do it.
     Unproven,
     /// Listed under its id, but changed outside Picket: without the prefix, for another network or
     /// family or, when it was to be removed, with another filter or target. Picket leaves it to

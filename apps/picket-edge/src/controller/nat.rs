@@ -37,12 +37,12 @@
 //!   says which of them carry Picket's label without being proven Picket's.
 //! - **Update in place:** a rule Picket owns that differs from what is wanted (a new listener,
 //!   a drift) is put back with `PUT` under the same id, every other field as read.
-//! - **Removal** happens only when core asks for it by marker ([`NatRule::remove`]): a missing
-//!   intent removes nothing, so a manifest cut short or out of date can't. The rule must still be
-//!   the recorded redirect, filters and target included, or it is released. The deletion counts
-//!   once a read-back no longer lists the rule. An intent without a target (no proven listener)
-//!   leaves an owned rule as it is, so the edge's outage keeps the redirect and its queries fail
-//!   closed.
+//! - **Removal** happens only when core asks for it by marker ([`NatRule::remove`]), or for a
+//!   second rule of an intent whose kept rule is verified: a missing intent removes nothing, so a
+//!   manifest cut short or out of date can't. The rule must still be the recorded redirect, filters
+//!   and target included, or it is released. The deletion counts once a read-back no longer lists
+//!   the rule. An intent without a target (no proven listener) leaves an owned rule as it is, so
+//!   the edge's outage keeps the redirect and its queries fail closed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;

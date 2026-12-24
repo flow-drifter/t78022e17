@@ -37,7 +37,8 @@
 //!   state. A pass runs after each complete read, when the intents or the rules core lists
 //!   change, and soon again after a failure; each intent's result goes to
 //!   `applied.controller_nat`, each rule Picket created to `applied.controller_nat_rules`. A
-//!   rule is removed only when core asks for it by marker, and only once proven Picket's.
+//!   rule is removed only when core asks for it by marker or it is a duplicate, and only
+//!   once proven Picket's.
 //! - **Conditions:** `unifi_controller`, keyed by the last read's error code, until a complete
 //!   read; `unifi_nat`, keyed by each NAT state that needs attention.
 
