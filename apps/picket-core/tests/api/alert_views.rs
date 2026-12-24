@@ -232,7 +232,8 @@ async fn alert_kinds_say_which_delays_apply_and_settings_refuse_the_rest() {
     assert!(disk["value"].as_f64().unwrap() >= 2.0 * 1024.0 * 1024.0 * 1024.0);
     assert_eq!(
         by("alert_evidence_full")["boundary"]["value"],
-        128.0 * 1024.0 * 1024.0
+        (128.0 * 1024.0 * 1024.0 * 0.8_f64).ceil(),
+        "where the alert is raised, 80 % of the limit"
     );
     assert!(by("feed_down")["boundary"].is_null());
 
@@ -837,10 +838,10 @@ async fn evidence_export_returns_atomic_snapshot_across_pages_expiry_concurrency
                 .db
                 .write(move |db| {
                     let tx = db.transaction()?;
-                    let copied = st
-                        .analysis
-                        .capture
-                        .copy_in(&tx, cap_alert, &rec, 10, 64 * 1024 * 1024)?;
+                    let copied =
+                        st.analysis
+                            .capture
+                            .copy_in(&tx, cap_alert, &rec, 10, 64 * 1024 * 1024, &mut 0)?;
                     tx.commit()?;
                     st.analysis.capture.release(copied.freed);
                     Ok::<_, anyhow::Error>(())

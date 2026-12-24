@@ -37,7 +37,7 @@
 //! batches and [`TURN_RETRO_STEPS`] retro steps before it looks at the clock and shutdown again.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -134,6 +134,9 @@ pub struct Analysis {
     pub(crate) verdict_sets: super::transition_check::SetCache,
     /// The partition retro-match last worked on: the next turn starts after it.
     retro_at: Mutex<Option<Timestamp>>,
+    /// Partitions retro-match still visits before it waits for the tick: all of them after a step
+    /// that did something, one fewer after each with nothing due.
+    retro_left: AtomicUsize,
     retro_locks: Mutex<HashMap<Timestamp, Arc<tokio::sync::Mutex<()>>>>,
     batch_locks: Mutex<HashMap<Timestamp, Arc<tokio::sync::Mutex<()>>>>,
     model: Mutex<Option<(u64, Arc<Model>)>>,
@@ -151,6 +154,8 @@ pub struct Analysis {
     attempts: Mutex<HashMap<Attempt, u32>>,
     /// Partitions whose analysis failed as a whole.
     backoff: Backoff,
+    /// Partitions whose retro-match failed as a whole.
+    retro_backoff: Backoff,
     /// Partitions whose retry of records awaiting a trial head failed as a whole
     /// ([`super::trial::retry_pending`]).
     pub(crate) trial_backoff: Backoff,
@@ -199,6 +204,7 @@ impl Default for Analysis {
             capture: Capture::default(),
             verdict_sets: super::transition_check::SetCache::default(),
             retro_at: Mutex::new(None),
+            retro_left: AtomicUsize::new(0),
             retro_locks: Mutex::new(HashMap::new()),
             batch_locks: Mutex::new(HashMap::new()),
             model: Mutex::new(None),
@@ -211,6 +217,7 @@ impl Default for Analysis {
             paused: std::sync::atomic::AtomicBool::new(false),
             attempts: Mutex::new(HashMap::new()),
             backoff: Backoff::default(),
+            retro_backoff: Backoff::default(),
             trial_backoff: Backoff::default(),
             retro_run: Mutex::new(None),
             #[cfg(feature = "testkit")]
@@ -469,22 +476,8 @@ impl Analysis {
     #[doc(hidden)]
     pub fn end_backoffs(&self) {
         self.backoff.clear();
+        self.retro_backoff.clear();
         self.trial_backoff.clear();
-    }
-
-    /// True while `hour` backs off after failing as a whole.
-    pub(crate) fn backing_off(&self, hour: Timestamp) -> bool {
-        self.backoff.active(hour)
-    }
-
-    /// Records that work on `hour` failed as a whole: it backs off ([`Backoff`]) while the other
-    /// partitions go on.
-    pub(crate) fn partition_failed(&self, hour: Timestamp) {
-        self.backoff.failed(hour);
-    }
-
-    pub(crate) fn partition_ok(&self, hour: Timestamp) {
-        self.backoff.ok(hour);
     }
 }
 
@@ -670,9 +663,10 @@ pub fn start(state: &SharedState) {
             tracing::warn!(error = %format!("{e:#}"), "cannot prune log progress");
         }
         // A turn that left work ready (a partition with more records, or more pending hours than
-        // one turn's batches) starts the next turn at once; otherwise the loop waits for a wake,
-        // a feed run or the tick.
+        // one turn's batches, or more retro-match) starts the next turn at once; otherwise the
+        // loop waits for a wake, a feed run or the tick.
         let mut again = false;
+        let mut retro_again = false;
         loop {
             let retro_due = loop {
                 tokio::select! {
@@ -732,12 +726,20 @@ pub fn start(state: &SharedState) {
             if let Err(e) = outbox::flush(&st).await {
                 tracing::warn!(error = %format!("{e:#}"), "cannot move queued metrics");
             }
-            if retro_due || last_retro.is_none_or(|t| st.clock.instant().saturating_duration_since(t) >= TICK)
-            {
+            let retro_due = retro_due
+                || last_retro.is_none_or(|t| st.clock.instant().saturating_duration_since(t) >= TICK);
+            if retro_due || retro_again {
+                retro_again = match retro_turn(&st, false).await {
+                    Ok((_, more)) => more,
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "retro-match failed");
+                        false
+                    }
+                };
+                again |= retro_again;
+            }
+            if retro_due {
                 last_retro = Some(st.clock.instant());
-                if let Err(e) = retro_turn(&st, false).await {
-                    tracing::warn!(error = %format!("{e:#}"), "retro-match failed");
-                }
                 if let Err(e) = trial::retry_pending(&st).await {
                     tracing::warn!(error = %format!("{e:#}"), "trial checks awaiting a head failed");
                 }
@@ -806,7 +808,7 @@ pub async fn batches(state: &SharedState) -> anyhow::Result<bool> {
         let next = an.pending.lock().ok().and_then(|p| {
             p.iter()
                 .rev()
-                .find(|h| !tried.contains(*h) && !an.backing_off(**h))
+                .find(|h| !tried.contains(*h) && !an.backoff.active(**h))
                 .copied()
         });
         let Some(hour) = next else { break };
@@ -819,19 +821,19 @@ pub async fn batches(state: &SharedState) -> anyhow::Result<bool> {
         ran += 1;
         match job.await {
             Ok(Ok((_, more))) => {
-                an.partition_ok(hour);
+                an.backoff.ok(hour);
                 if !more && let Ok(mut p) = an.pending.lock() {
                     p.remove(&hour);
                 }
             }
             Ok(Err(e)) => {
                 tracing::warn!(error = %format!("{e:#}"), hour = %hour, "log analysis of a partition failed; it backs off");
-                an.partition_failed(hour);
+                an.backoff.failed(hour);
                 tried.insert(hour);
             }
             Err(e) => {
                 tracing::warn!(error = %e, hour = %hour, "log analysis of a partition panicked; it backs off");
-                an.partition_failed(hour);
+                an.backoff.failed(hour);
                 tried.insert(hour);
             }
         }
@@ -841,7 +843,7 @@ pub async fn batches(state: &SharedState) -> anyhow::Result<bool> {
     let ready = an
         .pending
         .lock()
-        .map(|p| p.iter().any(|h| !tried.contains(h) && !an.backing_off(*h)))
+        .map(|p| p.iter().any(|h| !tried.contains(h) && !an.backoff.active(*h)))
         .unwrap_or(false);
     Ok(ready)
 }
@@ -959,7 +961,7 @@ async fn read_scan_counts(state: &AppState) -> anyhow::Result<[crate::queues::re
         .await?;
     let store = state.logs.writer().store().clone();
     let now = state.clock.now();
-    let waiting = state.analysis.backoff.waiting();
+    let waiting = [&state.analysis.backoff, &state.analysis.retro_backoff].map(Backoff::waiting);
     let (_, retro_running) = state.analysis.retro_claims.running_keys();
     let counts = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let mut counts = [Counts::default(), Counts::default()];
@@ -989,7 +991,7 @@ async fn read_scan_counts(state: &AppState) -> anyhow::Result<[crate::queues::re
                     continue;
                 }
                 let c = &mut counts[i];
-                if let Some(delay) = waiting.get(&hour) {
+                if let Some(delay) = waiting[i].get(&hour) {
                     let retry = crate::util::ts(&(now + jiff::SignedDuration::try_from(*delay)?));
                     if c.next_retry.as_ref().is_none_or(|at| retry < *at) {
                         c.next_retry = Some(retry);
@@ -1388,14 +1390,23 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                                 anyhow::bail!("a poisoned record (test)");
                             }
                             let mut one = evidence::Touched::default();
-                            let (_, f) =
-                                capturing.record(&an.capture, &tx, r, per_alert, total_bytes, &mut one)?;
-                            Ok((f, one))
+                            // A savepoint rolled back brings back what it evicted, and took.
+                            let mut left = freed;
+                            capturing.record(
+                                &an.capture,
+                                &tx,
+                                r,
+                                per_alert,
+                                total_bytes,
+                                &mut left,
+                                &mut one,
+                            )?;
+                            Ok((left, one))
                         },
                     )?;
                     match captured {
-                        Some((f, one)) => {
-                            freed = freed.saturating_add(f);
+                        Some((left, one)) => {
+                            freed = left;
                             touched.extend(one);
                         }
                         None => {
@@ -2042,10 +2053,12 @@ fn wire_mismatch_in(
 }
 
 /// One retro turn: new runs, then the due steps on the partitions in the window, from the one after
-/// the last turn's on, oldest first, and around; returns (hits, more work left). It ends after
-/// [`TURN_RETRO_STEPS`], so each partition gets its turn however many there are and however much
-/// is due on one. A partition whose step fails backs off and the others go on; `strict` (tests)
-/// ignores back-offs, returns the first failure and runs every step due.
+/// the last turn's on, oldest first, and around; returns (hits, whether to go on at once). It ends
+/// after [`TURN_RETRO_STEPS`], so each partition gets its turn however many there are and however
+/// much is due on one. After a step that did something, the turns go on until every partition had
+/// nothing due; a turn that only found that out leaves the rest to the next tick, so an idle core
+/// rests. A partition whose step fails backs off and the others go on; `strict` (tests) ignores
+/// back-offs, returns the first failure and runs every step due.
 async fn retro_turn(state: &SharedState, strict: bool) -> anyhow::Result<(usize, bool)> {
     let clock = state.clock.clone();
     state
@@ -2061,13 +2074,17 @@ async fn retro_turn(state: &SharedState, strict: bool) -> anyhow::Result<(usize,
     list.rotate_left(from);
     let mut steps = 0;
     let mut hits_total = 0;
+    let hours = list.len();
+    let mut left = an.retro_left.load(Ordering::Relaxed).min(hours);
     for (hour, _) in list {
-        if !strict && an.backing_off(hour) {
-            continue;
-        }
         loop {
             if !strict && steps >= TURN_RETRO_STEPS {
-                return Ok((hits_total, true));
+                an.retro_left.store(left, Ordering::Relaxed);
+                return Ok((hits_total, left > 0));
+            }
+            // Checked after the turn's end, so the next turn doesn't pass this hour again.
+            if !strict && an.retro_backoff.active(hour) {
+                break;
             }
             steps += 1;
             *an.retro_at.lock().unwrap_or_else(PoisonError::into_inner) = Some(hour);
@@ -2079,31 +2096,36 @@ async fn retro_turn(state: &SharedState, strict: bool) -> anyhow::Result<(usize,
                 (hour, model.clone()),
             );
             let Some(job) = job else {
-                return Ok((hits_total, true));
+                // The light lane is full: the loop goes on at the next tick, a drain at once.
+                an.retro_left.store(left, Ordering::Relaxed);
+                return Ok((hits_total, strict));
             };
             let result = job.await;
             match result {
                 Ok(Ok(out)) => {
-                    an.partition_ok(hour);
+                    an.retro_backoff.ok(hour);
                     hits_total += out.hits;
                     if !out.more {
                         break;
                     }
+                    left = hours;
                 }
                 Ok(Err(e)) if strict => return Err(e),
                 Ok(Err(e)) => {
                     tracing::warn!(error = %format!("{e:#}"), hour = %hour, "retro-match of a partition failed; it backs off");
-                    an.partition_failed(hour);
+                    an.retro_backoff.failed(hour);
                     break;
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, hour = %hour, "retro-match of a partition panicked; it backs off");
-                    an.partition_failed(hour);
+                    an.retro_backoff.failed(hour);
                     break;
                 }
             }
         }
+        left = left.saturating_sub(1);
     }
+    an.retro_left.store(0, Ordering::Relaxed);
     Ok((hits_total, false))
 }
 

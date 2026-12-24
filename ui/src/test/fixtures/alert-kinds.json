@@ -2392,7 +2392,7 @@
  {
   "kind": "alert_evidence_full",
   "title": "Alert evidence storage full",
-  "description": "Alert evidence reached its storage limit; new evidence isn't kept.",
+  "description": "Alert evidence uses 80 % of its storage limit. Critical once new evidence didn't fit and wasn't kept.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -2409,7 +2409,7 @@
    "series": "evidence_bytes",
    "measures": "the bytes alert evidence uses",
    "direction": "above",
-   "value": 134217728,
+   "value": 107374183,
    "unit": "bytes",
    "recovers_at": null,
    "source": "settings.alerts.evidence_total_mib"
@@ -2417,7 +2417,7 @@
   "resolves": {
    "how": "condition",
    "condition": null,
-   "when": "Resolved when alert evidence uses less than 80 % of its limit."
+   "when": "Resolved when alert evidence uses less than 80 % of its limit and what didn't fit would."
   },
   "from_query_records": false,
   "keeps_evidence": false

@@ -626,7 +626,7 @@ export function withSystem(inner: Inner): Inner {
               if (entry.kind === "core_disk_low" && boundary) {
                 boundary = { ...boundary, value: DEMO_CORE_DISK_LOW };
               } else if (entry.kind === "alert_evidence_full" && boundary) {
-                boundary = { ...boundary, value: evidenceMib * MIB };
+                boundary = { ...boundary, value: Math.ceil(evidenceMib * MIB * 0.8) };
               }
               return {
                 ...entry,

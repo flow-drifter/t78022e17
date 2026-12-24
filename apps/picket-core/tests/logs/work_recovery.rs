@@ -281,7 +281,7 @@ fn evidence_budget_still_holds_after_an_eviction_is_rolled_back() {
     };
     for r in [rec(1, 0), rec(2, 10_000)] {
         let tx = db.transaction().unwrap();
-        let c = cap.copy_in(&tx, 1, &r, 2, total).unwrap();
+        let c = cap.copy_in(&tx, 1, &r, 2, total, &mut 0).unwrap();
         assert!(c.copied);
         tx.commit().unwrap();
         cap.release(c.freed);
@@ -289,7 +289,7 @@ fn evidence_budget_still_holds_after_an_eviction_is_rolled_back() {
     {
         // A failed transaction restores the large second copy it evicted.
         let tx = db.transaction().unwrap();
-        let c = cap.copy_in(&tx, 1, &rec(3, 0), 2, total).unwrap();
+        let c = cap.copy_in(&tx, 1, &rec(3, 0), 2, total, &mut 0).unwrap();
         assert!(c.copied);
         assert!(c.freed > 10_000, "the large copy was evicted: {c:?}");
         tx.rollback().unwrap();
@@ -301,7 +301,7 @@ fn evidence_budget_still_holds_after_an_eviction_is_rolled_back() {
         cap.used()
     );
     let tx = db.transaction().unwrap();
-    let c = cap.copy_in(&tx, 2, &rec(4, 14_000), 2, total).unwrap();
+    let c = cap.copy_in(&tx, 2, &rec(4, 14_000), 2, total, &mut 0).unwrap();
     tx.commit().unwrap();
     cap.release(c.freed);
     let actual = Capture::default().recount(&db).unwrap();
