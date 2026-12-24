@@ -241,6 +241,18 @@ describe("edge facts and release wording", () => {
       "NAT rules",
     ]);
   });
+
+  it("names a guest network UniFi answers before sign-in in the deletion summary", () => {
+    const guest = {
+      edge: "e1",
+      network: "guest",
+      redirect: true,
+      policy: { network: "guest" },
+      nat: [{ family: "ipv4", state: "verified" }],
+      status: { network: "guest", families: [{ family: "ipv4", dns: "redirect_after_sign_in" }] },
+    } as unknown as PolicyRow;
+    expect(summarizeEdgePoliciesForDelete([guest]).redirected[0]?.familySummary).toBe("IPV4 verified after sign-in");
+  });
 });
 
 describe("feed state precedence, import mismatches, lookup scope refusals, and nested path writes", () => {

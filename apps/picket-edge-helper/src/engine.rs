@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 use ipnet::IpNet;
 use picket_helper_api::FwMode;
 use picket_helper_api::helper::{
-    ApplyRequest, ApplyResponse, CatchAllFinding, Conditions, DnsCoverage, FwNetwork, HelperError, IfName,
-    ListenerTarget, LocalDst, MAX_LOCAL_DST_NETS, MAX_LOCAL_DST_TOTAL, RedirectCheck, RulesRepaired,
-    SetStatus, error_code, sets,
+    AFTER_SIGN_IN, ApplyRequest, ApplyResponse, CatchAllFinding, Conditions, DnsCoverage, FwNetwork,
+    HelperError, IfName, ListenerTarget, LocalDst, MAX_LOCAL_DST_NETS, MAX_LOCAL_DST_TOTAL, RedirectCheck,
+    RulesRepaired, SetStatus, error_code, sets,
 };
 use tokio::sync::oneshot;
 
@@ -25,8 +25,9 @@ use crate::backend::{Backend, kernel_set};
 use crate::ipset::{CreateSpec, SetFamily, SetHeader, SetType};
 use crate::iptables::layout::{self, CatchAll, DNS6, FWD, MON, OUR_CHAINS, Scopes};
 use crate::iptables::model::{Rule, Table};
-use crate::iptables::nat::{IfAddr, redirect_coverage};
+use crate::iptables::nat::{Coverage, IfAddr, redirect_coverage};
 use crate::iptables::plan::{self, IfFinding, Obj, ObjState, Want};
+use crate::iptables::portal::{BRIDGE_TABLES, BridgeTable, Marks, uses_portal_mark};
 use crate::iptables::{Family, TableName};
 use crate::rules::{Desired, RULES_FILE, RULES_MAX, RulesFile};
 use crate::shared::{Shared, WAKE_FAST, WAKE_LOCK, WAKE_STATE, WAKE_WATCH_EVENT};
@@ -199,13 +200,13 @@ pub struct Engine<B: Backend> {
     /// in place: an object that still holds them was changed on request, not by something else.
     last_rules: HashMap<(Family, Obj), Vec<String>>,
     counter_last: HashMap<(Family, &'static str), u64>,
-    /// Per family checked: each redirect interface and whether its redirect is proven, or why
+    /// Per family checked: each redirect interface and what is proven of its redirect, or why
     /// nothing can be proven (its nat table or the gateway's addresses can't be read). A failed
     /// read never keeps an earlier result: the redirect or its listener may have changed since.
-    redirect_cov: BTreeMap<Family, Result<BTreeMap<String, bool>, String>>,
-    /// Last verified redirect port per `(family, interface)` (`Some(port)` when redirecting,
-    /// `None` when missing), used to detect bind/unbind/port-move transitions for conntrack flush.
-    redirect_seen: BTreeMap<(Family, String), Option<u16>>,
+    redirect_cov: BTreeMap<Family, Result<BTreeMap<String, Coverage>, String>>,
+    /// Last verified redirect per `(family, interface)` (`Some` when redirecting,
+    /// `None` when missing), used to detect bind/unbind/port-move/portal transitions for conntrack flush.
+    redirect_seen: BTreeMap<(Family, String), Option<SeenRedirect>>,
     /// Recently-unbound interfaces that were previously redirected to `port`, watched in `nat`
     /// until UniFi removes the DNAT rule (or `REMOVED_REDIRECT_WATCH` elapses) so conntrack is
     /// flushed after rule removal rather than before.
@@ -920,10 +921,11 @@ impl<B: Backend> Engine<B> {
         self.last_nat_check = Some(now);
         let mut nat = self.read_nat_tables(pending);
         let desired_keys = desired_redirect_keys(&checks);
+        let marks = self.read_marks(&nat.tables, &desired_keys);
         self.track_removed_redirects(&desired_keys, now);
         self.queue_bypass_flushes(&nat.bypass_changed, &desired_keys, now);
         if addresses_read {
-            self.check_removed_redirects(&nat.tables, now);
+            self.check_removed_redirects(&nat.tables, &marks, now);
         }
         if checks.is_empty() {
             self.redirect_cov.clear();
@@ -933,7 +935,7 @@ impl<B: Backend> Engine<B> {
         // A positive result can retire a working listener. Never use the
         // filter cache to prove a wildcard DNAT target is still local.
         let mut cov = if addresses_read {
-            self.redirect_check(&nat.tables, &checks, now)
+            self.redirect_check(&nat.tables, &checks, &marks, now)
         } else {
             BTreeMap::new()
         };
@@ -957,6 +959,76 @@ impl<B: Backend> Engine<B> {
         }
         self.flush_pending_conntrack(now, pending);
         nat.restored
+    }
+
+    /// The tables that show who carries the hotspot portal's mark, for each checked family whose nat
+    /// table matches it: without a UniFi guest network nothing more is read.
+    fn read_marks(
+        &self,
+        tables: &[(Family, Table)],
+        desired_keys: &BTreeMap<(Family, String), u16>,
+    ) -> BTreeMap<Family, Result<Marks, String>> {
+        let mut bridge = None;
+        let mut out = BTreeMap::new();
+        for (f, t) in tables {
+            let checked = desired_keys
+                .keys()
+                .chain(self.redirect_seen.keys())
+                .chain(self.removed_redirects.keys())
+                .any(|(k, _)| k == f);
+            if !checked || !uses_portal_mark(t) {
+                continue;
+            }
+            let bridge = bridge.get_or_insert_with(|| self.read_bridge_tables().map(Arc::new));
+            let marks = bridge.clone().and_then(|bridge| {
+                Ok(Marks {
+                    bridge,
+                    raw: self.read_mark_table(*f, TableName::Raw)?,
+                    mangle: self.read_mark_table(*f, TableName::Mangle)?,
+                })
+            });
+            out.insert(*f, marks);
+        }
+        out
+    }
+
+    /// One iptables table that may set marks; `None` if the kernel doesn't have it.
+    fn read_mark_table(&self, f: Family, name: TableName) -> Result<Option<Table>, String> {
+        let why = match self.b.save(f, name) {
+            Ok(text) => match Table::parse(&text) {
+                Ok(t) if t.has_chain("PREROUTING") => return Ok(Some(t)),
+                // iptables-nft-save succeeds without a chain for a table whose rules it can't show.
+                Ok(_) => "its built-in chain is missing".to_string(),
+                Err(e) => e.to_string(),
+            },
+            Err(e) if e.no_such_table() => return Ok(None),
+            Err(e) => e.code().to_string(),
+        };
+        Err(format!(
+            "the {} {} table can't be read ({why})",
+            f.label(),
+            name.as_str()
+        ))
+    }
+
+    fn read_bridge_tables(&self) -> Result<Vec<BridgeTable>, String> {
+        let mut out = Vec::with_capacity(BRIDGE_TABLES.len());
+        let mut missing = false;
+        for (name, entry) in BRIDGE_TABLES {
+            match self.b.bridge_table(name) {
+                Ok(text) => out.push(
+                    BridgeTable::parse(&text, entry)
+                        .map_err(|e| format!("the ebtables {name} table can't be read ({e})"))?,
+                ),
+                // Told apart from a refused read by another table that can be read.
+                Err(e) if e.no_such_table() => missing = true,
+                Err(e) => return Err(format!("the ebtables {name} table can't be read ({})", e.code())),
+            }
+        }
+        if missing && out.is_empty() {
+            return Err("the ebtables tables can't be read".into());
+        }
+        Ok(out)
     }
 
     fn read_nat_tables(&mut self, pending: &mut Vec<String>) -> NatRead {
@@ -1014,7 +1086,7 @@ impl<B: Backend> Engine<B> {
             .redirect_seen
             .iter()
             .filter(|(k, _)| !desired_keys.contains_key(*k))
-            .map(|(k, v)| (k.clone(), *v))
+            .map(|(k, v)| (k.clone(), v.map(|r| r.port)))
             .collect();
         for (key, prev) in gone {
             self.redirect_seen.remove(&key);
@@ -1073,13 +1145,28 @@ impl<B: Backend> Engine<B> {
     fn note_redirect_coverage(
         &mut self,
         f: Family,
-        m: &BTreeMap<String, bool>,
+        m: &BTreeMap<String, Coverage>,
         desired_keys: &BTreeMap<(Family, String), u16>,
         now: Duration,
     ) {
-        for (iface, &proven) in m {
+        for (iface, coverage) in m {
             let key = (f, iface.clone());
-            let next = proven.then(|| desired_keys.get(&key).copied()).flatten();
+            if matches!(coverage, Coverage::Missing(Some(_))) {
+                // The redirect last seen may still be there, or queries may go elsewhere.
+                if let Some(Some(seen)) = self.redirect_seen.get_mut(&key) {
+                    seen.undecided = true;
+                }
+                continue;
+            }
+            let proven = *coverage != Coverage::Missing(None);
+            let next = desired_keys
+                .get(&key)
+                .filter(|_| proven)
+                .map(|&port| SeenRedirect {
+                    port,
+                    after_sign_in: *coverage == Coverage::AfterSignIn,
+                    undecided: false,
+                });
             let prev = self.redirect_seen.insert(key.clone(), next);
             if prev != Some(next) && (next.is_some() || matches!(prev, Some(Some(_)))) {
                 self.queue_conntrack_flush(key, now, true);
@@ -1096,6 +1183,17 @@ impl<B: Backend> Engine<B> {
             ),
         }
     }
+}
+
+/// A redirect as last verified. Flows older than a change of any field may still go where they
+/// went before it, so a change flushes them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SeenRedirect {
+    port: u16,
+    /// UniFi answers guests who haven't signed in.
+    after_sign_in: bool,
+    /// A later pass couldn't tell who carries the portal's mark.
+    undecided: bool,
 }
 
 struct NatRead {
@@ -1202,13 +1300,19 @@ fn desired_redirect_keys(checks: &[RedirectCheck]) -> BTreeMap<(Family, String),
 }
 
 impl<B: Backend> Engine<B> {
-    fn check_removed_redirects(&mut self, tables: &[(Family, Table)], now: Duration) {
+    fn check_removed_redirects(
+        &mut self,
+        tables: &[(Family, Table)],
+        marks: &BTreeMap<Family, Result<Marks, String>>,
+        now: Duration,
+    ) {
         if self.removed_redirects.is_empty() {
             return;
         }
         let Some((_, addrs)) = self.addrs.as_ref().filter(|(at, _)| *at == now) else {
             return;
         };
+        let none = Ok(Marks::default());
         let mut done = Vec::new();
         let mut flush = Vec::new();
         for ((f, iface), &(port, since)) in &self.removed_redirects {
@@ -1219,8 +1323,10 @@ impl<B: Backend> Engine<B> {
             let Some((_, table)) = tables.iter().find(|(tf, _)| tf == f) else {
                 continue;
             };
-            let cov = redirect_coverage(table, *f, std::slice::from_ref(iface), port, addrs);
-            if !cov.iter().any(|(i, ok)| i == iface && *ok) {
+            let marks = marks.get(f).unwrap_or(&none);
+            let cov = redirect_coverage(table, *f, std::slice::from_ref(iface), port, addrs, marks);
+            // Undecided (the hotspot portal's mark) isn't gone: it is looked at again.
+            if cov.iter().all(|(_, c)| *c == Coverage::Missing(None)) {
                 flush.push((*f, iface.clone()));
                 done.push((*f, iface.clone()));
             }
@@ -1299,17 +1405,25 @@ impl<B: Backend> Engine<B> {
         &self,
         tables: &[(Family, Table)],
         checks: &[RedirectCheck],
+        marks: &BTreeMap<Family, Result<Marks, String>>,
         now: Duration,
-    ) -> BTreeMap<Family, BTreeMap<String, bool>> {
+    ) -> BTreeMap<Family, BTreeMap<String, Coverage>> {
         let Some((_, addrs)) = self.addrs.as_ref().filter(|(at, _)| *at == now) else {
             return BTreeMap::new();
         };
-        let mut out: BTreeMap<Family, BTreeMap<String, bool>> = BTreeMap::new();
+        let none = Ok(Marks::default());
+        let mut out: BTreeMap<Family, BTreeMap<String, Coverage>> = BTreeMap::new();
         for (f, t) in tables {
+            let marks = marks.get(f).unwrap_or(&none);
             for r in checks.iter().filter(|r| *f == Family::V4 || r.ipv6) {
-                out.entry(*f)
-                    .or_default()
-                    .extend(redirect_coverage(t, *f, &r.interfaces, r.port, addrs));
+                out.entry(*f).or_default().extend(redirect_coverage(
+                    t,
+                    *f,
+                    &r.interfaces,
+                    r.port,
+                    addrs,
+                    marks,
+                ));
             }
         }
         out
@@ -1404,18 +1518,31 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    /// What the last pass proved of `iface`'s port-53 traffic ([`DnsCoverage::coverage`]), if
+    /// anything, or why it couldn't tell. `redirect`: a redirect is wanted, else IPv6's reject.
+    fn interception(&self, f: Family, redirect: bool, iface: &str) -> Result<Option<&'static str>, &String> {
+        if !redirect {
+            // No IPv6 redirect asked for: only a verified reject counts.
+            let reached = self.dns6_reached.as_ref()?;
+            return Ok((reached.get(iface) == Some(&true)).then_some("reject"));
+        }
+        let Some(cov) = self.redirect_cov.get(&f) else {
+            return Ok(None);
+        };
+        match cov.as_ref()?.get(iface) {
+            Some(Coverage::Redirect) => Ok(Some("redirect")),
+            Some(Coverage::AfterSignIn) => Ok(Some(AFTER_SIGN_IN)),
+            Some(Coverage::Missing(Some(why))) => Err(why),
+            Some(Coverage::Missing(None)) | None => Ok(None),
+        }
+    }
+
     fn dns_conditions(&self, c: &mut Conditions) {
-        static NONE_PROVEN: BTreeMap<String, bool> = BTreeMap::new();
         for f in Family::BOTH {
             for r in &self.desired.redirect {
                 for iface in &r.interfaces {
-                    let (proven, kind) = if f == Family::V6 && !r.ipv6 {
-                        // No IPv6 redirect asked for: only a verified reject counts.
-                        (self.dns6_reached.as_ref(), "reject")
-                    } else {
-                        let cov = self.redirect_cov.get(&f).map(Result::as_ref);
-                        (cov.unwrap_or(Ok(&NONE_PROVEN)), "redirect")
-                    };
+                    let redirect = f == Family::V4 || r.ipv6;
+                    let proven = self.interception(f, redirect, iface);
                     // While the bypass is wanted neither redirect nor IPv6 reject coverage counts,
                     // even if read back in place (insertion may have failed): recovery promises
                     // none is reported while bypass is active.
@@ -1426,17 +1553,25 @@ impl<B: Backend> Engine<B> {
                                 "the local DNS bypass is on (picket-edge-helper dns-bypass off)".to_string(),
                             ),
                         ),
-                        Ok(m) if m.get(iface) == Some(&true) => (kind, None),
-                        Ok(_) => ("missing", None),
+                        Ok(Some(AFTER_SIGN_IN)) => (
+                            AFTER_SIGN_IN,
+                            Some(
+                                "UniFi's own resolver answers guests who haven't signed in at the hotspot portal"
+                                    .to_string(),
+                            ),
+                        ),
+                        Ok(Some(kind)) => (kind, None),
+                        Ok(None) => ("missing", None),
                         Err(e) => ("missing", Some(e.clone())),
                     };
-                    let conntrack_pending = kind == "redirect"
-                        && self.pending_conntrack_flushes.contains_key(&(f, iface.clone()));
+                    let conntrack_pending =
+                        redirect && self.pending_conntrack_flushes.contains_key(&(f, iface.clone()));
                     c.dns_coverage.push(DnsCoverage {
                         interface: iface.clone(),
                         family: f.label().into(),
                         coverage: coverage.into(),
-                        listener: (coverage == "redirect").then_some(ListenerTarget { port: r.port }),
+                        listener: matches!(coverage, "redirect" | AFTER_SIGN_IN)
+                            .then_some(ListenerTarget { port: r.port }),
                         conntrack_pending,
                         reason,
                     });

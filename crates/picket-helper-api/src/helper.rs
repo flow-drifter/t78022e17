@@ -420,6 +420,10 @@ pub struct FwNetwork {
     pub reason: Option<String>,
 }
 
+/// [`DnsCoverage::coverage`]: every query reaches the listener, but for guests who haven't signed
+/// in at UniFi's hotspot portal. UniFi's own resolver answers those; none reaches Picket.
+pub const AFTER_SIGN_IN: &str = "redirect_after_sign_in";
+
 /// How one network's port-53 traffic is intercepted in one family.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -428,9 +432,10 @@ pub struct DnsCoverage {
     /// `ipv4` or `ipv6`.
     pub family: String,
     /// `redirect`: every query is proven to reach the listener; `reject`: every IPv6 query is
-    /// proven to meet Picket's reject; `missing`: neither (a family whose read failed included).
+    /// proven to meet Picket's reject; [`AFTER_SIGN_IN`]: as `redirect`, except for guests who
+    /// haven't signed in at UniFi's hotspot portal (`reason`); `missing`: none of these (a family whose read failed included).
     pub coverage: String,
-    /// With `redirect`: the listener the redirect was proven to reach, so a proof of an earlier
+    /// With `redirect` or [`AFTER_SIGN_IN`]: the listener the redirect was proven to reach, so a proof of an earlier
     /// check is never taken for the current one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listener: Option<ListenerTarget>,
@@ -440,7 +445,7 @@ pub struct DnsCoverage {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub conntrack_pending: bool,
     /// Why coverage can't be checked at all (a table or the gateway's addresses can't be read),
-    /// when that is why it is `missing`.
+    /// when that is why it is `missing`, or whose queries don't reach Picket.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

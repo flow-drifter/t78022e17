@@ -7,6 +7,7 @@ pub mod layout;
 pub mod model;
 pub mod nat;
 pub mod plan;
+pub mod portal;
 
 pub use plan::Family;
 
@@ -15,6 +16,8 @@ pub use plan::Family;
 pub enum TableName {
     Filter,
     Nat,
+    Raw,
+    Mangle,
 }
 
 impl TableName {
@@ -22,6 +25,8 @@ impl TableName {
         match self {
             TableName::Filter => "filter",
             TableName::Nat => "nat",
+            TableName::Raw => "raw",
+            TableName::Mangle => "mangle",
         }
     }
 }
@@ -53,6 +58,13 @@ pub enum ExecError {
 }
 
 impl ExecError {
+    /// iptables or ebtables says the kernel doesn't have the table. ebtables says the same of one
+    /// it isn't allowed to read.
+    pub fn no_such_table(&self) -> bool {
+        matches!(self, ExecError::Failed { stderr, .. }
+            if stderr.contains("does not exist") || stderr.contains("The kernel doesn't support the ebtables '"))
+    }
+
     /// The code reported to the edge (`pending`, `HelperError.code`).
     pub fn code(&self) -> &'static str {
         match self {

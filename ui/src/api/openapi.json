@@ -5233,13 +5233,18 @@
             "type": "string"
           },
           {
+            "const": "redirect_after_sign_in",
+            "description": "As `redirect`, except for guests who haven't signed in at UniFi's hotspot portal: UniFi's\nown resolver answers them (`reason`).",
+            "type": "string"
+          },
+          {
             "const": "reject",
             "description": "Every IPv6 port-53 query is proven to meet Picket's reject.",
             "type": "string"
           },
           {
             "const": "missing",
-            "description": "Neither is proven (a missing or wrong rule, or a table or address read that failed:\n`reason`).",
+            "description": "None of these is proven (a missing or wrong rule, or a table or address read that failed:\n`reason`).",
             "type": "string"
           },
           {

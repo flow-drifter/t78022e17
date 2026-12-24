@@ -232,6 +232,11 @@ pub fn restore_bytes(text: &str) -> Vec<u8> {
 struct IpLink {
     #[serde(default)]
     ifname: String,
+    /// The device under this one (a VLAN's), or its index in another network namespace.
+    #[serde(default)]
+    link: Option<String>,
+    #[serde(default)]
+    link_index: Option<u32>,
     #[serde(default)]
     addr_info: Vec<IpAddrInfo>,
 }
@@ -266,6 +271,7 @@ pub fn parse_ip_addr_json(out: &[u8]) -> Result<Vec<IfAddr>, ExecError> {
                     ifname: l.ifname.clone(),
                     addr,
                     prefix,
+                    stacked: l.link.is_some() || l.link_index.is_some(),
                 });
             }
         }
@@ -448,9 +454,12 @@ mod tests {
             IfAddr {
                 ifname: "br0".into(),
                 addr: "192.168.1.1".parse().unwrap(),
-                prefix: 24
+                prefix: 24,
+                stacked: false,
             }
         );
+        let vlan = br#"[{"ifindex":3,"link":"br0","ifname":"br0.10","addr_info":[{"local":"192.0.2.1","prefixlen":24}]}]"#;
+        assert!(parse_ip_addr_json(vlan).unwrap()[0].stacked);
         assert!(parse_ip_addr_json(b"{").is_err());
     }
 

@@ -159,7 +159,7 @@ redirect without a verified address reports incomplete coverage.
 
 ## Status
 
-Each family reports DNS interception (`redirect`, `reject`, `missing` or `unavailable`) and
+Each family reports DNS interception (`redirect`, `redirect_after_sign_in`, `reject`, `missing` or `unavailable`) and
 destination access (`active`, `no_block`, `partial` or `unavailable`) with a reason. Redirect
 proofs require a fresh NAT table and gateway address read on the helper's current pass: any
 failed NAT table or address read immediately withholds redirect proof. Filter scopes
@@ -168,6 +168,30 @@ failed NAT table or address read immediately withholds redirect proof. Filter sc
 (inclusive) after a failed refresh while reporting the address failure as pending; once the cache
 exceeds 180 seconds, filter scopes also become unverified. A failed filter table read always
 leaves the family unverified. A missing helper makes every family unavailable.
+
+### Guest networks
+
+With a guest network, UniFi puts a rule ahead of its NAT rules that sends port 53 to its own
+resolver for packets with the firewall mark `0x80000000`. `ebtables` sets that mark on guests who
+haven't signed in at the hotspot portal.
+
+- **Other networks** stay `redirect` as long as the helper can show that their packets can't carry
+  the mark. While the rule is there, each pass also reads `ebtables` (`broute`, `nat`, `filter`)
+  and iptables (`raw`, `mangle`). Every rule that could set the bit must be limited to other
+  bridges, and the `ebtables` rule that sets it must be found. If a table can't be read, or some
+  other rule may set the bit, the network is `missing` and the reason names the table or rule.
+  The same goes for an interface that sits on another device, such as a VLAN on a bridge.
+- **The guest network**, with a profile, reports `redirect_after_sign_in`: UniFi answers guests
+  who haven't signed in, Picket everyone else. The helper checks that the marked queries go to the
+  gateway's port 53. It can't check that UniFi marks only guests who haven't signed in. The state
+  raises no alert, because it is how UniFi's portal works and stays for as long as the network has
+  one. It doesn't delay a port change either: the marked queries never reach a Picket port. If the
+  network's own redirect is missing, it is `missing` and raises the usual alert.
+- Any other mark, or the same one with another mask, isn't understood: a rule that matches one and
+  sends port 53 elsewhere leaves the networks it applies to `missing`.
+
+The rules were taken from one report. The complete `ebtables` and `mangle` tables of a gateway with
+a guest network haven't been checked.
 
 The edge reports each NAT intent separately (`verified`, `accepted`, `missing`,
 `conflict`, `unsupported`, `no_target`, `failed`) and each rule

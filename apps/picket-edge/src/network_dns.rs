@@ -38,7 +38,9 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use picket_api::edge_config::{EdgeConfig, FwMode, Listener, ListenerProto};
-use picket_api::helper::{Conditions as HelperConditions, DnsCoverage, InterfaceMode, RedirectCheck};
+use picket_api::helper::{
+    AFTER_SIGN_IN, Conditions as HelperConditions, DnsCoverage, InterfaceMode, RedirectCheck,
+};
 use picket_api::unifi::Assignment;
 use picket_api::unifi_nat::{
     AppliedNetwork, DestinationState, DnsState, Family, FamilyStatus, Ipv6Dns, NetworkStatus,
@@ -179,11 +181,17 @@ fn coverage<'a>(helper: &'a HelperConditions, iface: &str, family: Family) -> Op
         .find(|d| d.interface == iface && d.family == family.as_str())
 }
 
+/// Whether `d` is a redirect: of every query, or of all but those of guests who haven't signed in
+/// at UniFi's hotspot portal. UniFi answers the latter, so they never need a listener here.
+fn is_redirect(d: &DnsCoverage) -> bool {
+    matches!(d.coverage.as_str(), "redirect" | AFTER_SIGN_IN)
+}
+
 /// Whether `d` proves a redirect reaching the port the config names now (a proof of an earlier
 /// check names another).
 fn redirect_proven(cfg: &EdgeConfig, d: &DnsCoverage) -> bool {
     let port = dns_listener(cfg).map(|(_, port)| port);
-    d.coverage == "redirect" && port.is_some() && d.listener.map(|l| l.port) == port
+    is_redirect(d) && port.is_some() && d.listener.map(|l| l.port) == port
 }
 
 /// What the helper applies for the config's networks: interface modes and redirect checks.
@@ -336,7 +344,8 @@ fn dns_status(
         Some(d) => {
             fs.dns = match d.coverage.as_str() {
                 "redirect" if redirected && redirect_proven(cfg, d) => DnsState::Redirect,
-                "redirect" => {
+                AFTER_SIGN_IN if redirected && redirect_proven(cfg, d) => DnsState::RedirectAfterSignIn,
+                "redirect" | AFTER_SIGN_IN => {
                     fs.dns_reason =
                         Some("the redirect isn't proven to reach the current listener yet".into());
                     DnsState::Missing
@@ -360,7 +369,7 @@ fn dns_status(
     if redirected {
         let bound = target(cfg, listeners, l, f);
         fs.target = bound.filter(|t| proven.contains(t));
-        if fs.target.is_none() && fs.dns_reason.is_none() && fs.dns != DnsState::Redirect {
+        if fs.target.is_none() && fs.dns_reason.is_none() && !fs.dns.redirected() {
             fs.dns_reason = Some(match (bound, f) {
                 (Some(t), _) => format!("the listener at {t} hasn't answered a probe yet"),
                 (None, Family::Ipv6) => "no bound listener or IPv6 gateway address to redirect to".into(),
@@ -691,7 +700,7 @@ fn active_redirect_networks<'a>(
                 helper_conditions
                     .dns_coverage
                     .iter()
-                    .any(|d| d.interface == l.interface && d.coverage == "redirect")
+                    .any(|d| d.interface == l.interface && is_redirect(d))
             });
             let nat_redirect = state
                 .applied
@@ -1317,6 +1326,31 @@ mod tests {
             proven_redirects(&c, &ing, &both, &l, &probed),
             (probed.clone(), true)
         );
+
+        // A guest network where UniFi answers guests who haven't signed in has moved too: those
+        // queries reach no Picket port, old or new.
+        let guest = |port| {
+            helper(vec![
+                DnsCoverage {
+                    coverage: AFTER_SIGN_IN.into(),
+                    ..cov("br10", "ipv4", Some(port))
+                },
+                cov("br10", "ipv6", Some(5353)),
+            ])
+        };
+        assert_eq!(
+            proven_redirects(&c, &ing, &guest(5353), &l, &probed),
+            (probed.clone(), true)
+        );
+        assert_eq!(
+            proven_redirects(&c, &ing, &guest(53), &l, &probed),
+            (BTreeSet::from([t6]), false)
+        );
+        let s = status(&c, &ing, &guest(5353), None, &l, &probed);
+        assert_eq!(s[0].families[0].dns, DnsState::RedirectAfterSignIn);
+        assert_eq!(s[0].families[0].target, Some(t4));
+        let s = status(&c, &ing, &guest(53), None, &l, &probed);
+        assert_eq!(s[0].families[0].dns, DnsState::Missing);
 
         // Cleanup pending for a removed network holds release until cleared.
         let mut pending = c.clone();

@@ -665,6 +665,53 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     expect(await screen.findByText("Showing last loaded network policies")).toBeInTheDocument();
   });
 
+  it("shows a guest network UniFi answers before sign-in as verified after sign-in", async () => {
+    mockApi(
+      baseRoutes({
+        policies: () => [
+          {
+            edge: "e1",
+            network: "guest",
+            name: "Guest LAN",
+            generation: "g1",
+            policy: {
+              network: "guest",
+              ipv6: "reject",
+              destination: "off",
+              add_entries: true,
+              granularity: "per_device",
+              on_full: "reply_anyway",
+              confirm_before_answer: false,
+            },
+            redirect: true,
+            status: {
+              network: "guest",
+              interface: "br20",
+              families: [
+                {
+                  family: "ipv4",
+                  dns: "redirect_after_sign_in",
+                  dns_reason: "UniFi's own resolver answers guests who haven't signed in at the hotspot portal",
+                  destination: "off",
+                },
+                { family: "ipv6", dns: "reject", destination: "off" },
+              ],
+            },
+            status_at: "2026-12-19T12:00:00Z",
+            nat: [{ key: "e1:guest:ipv4", generation: "g1", family: "ipv4", state: "verified", at: 1_766_145_600 }],
+            editable: true,
+            off_only: false,
+          },
+        ],
+      }),
+    );
+    renderLive("/networks");
+    const row = (await screen.findByText(/Guest LAN/)).closest("tr") as HTMLElement;
+    expect(within(row).getByText("Verified after sign-in")).toBeInTheDocument();
+    fireEvent.click(within(row).getByRole("link", { name: /Guest LAN/i }));
+    expect(await screen.findByText(/Redirected to Picket after sign-in · UniFi's own resolver/)).toBeInTheDocument();
+  });
+
   it("never reports Network not found when initial inventory read fails (#1172)", async () => {
     mockApi(
       baseRoutes({
