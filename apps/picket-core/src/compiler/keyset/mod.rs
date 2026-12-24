@@ -19,10 +19,11 @@
 //! `core.db`): they need no build, so they are [`KeySet`]'s and read through the connection of
 //! the step that asks.
 //!
-//! [`Keys::prepare`] writes a commit's files before its transaction: a delta of the ops (or a
-//! fresh build's base, or a base merged from the files and the ops once the deltas are more than
-//! [`files::MAX_DELTAS`] or a quarter of the base, or the ops at least half of the head's keys), and the address runs when a shard of them
-//! changed. [`Prepared::commit`] names them in the transaction, and [`Staged::into_swaps`] hands
+//! [`Keys::prepare`] writes a commit's files before its transaction: a delta of the ops, and the
+//! address runs when a shard of them changed. More than [`files::MAX_DELTAS`] deltas are merged
+//! into one, deletions included. A new base is written by a fresh build, once the deltas are a
+//! quarter of the base, when the ops are at least half of the head's keys, and when the cold part
+//! goes. [`Prepared::commit`] names them in the transaction, and [`Staged::into_swaps`] hands
 //! the publication the view to swap once it committed.
 
 mod files;

@@ -68,6 +68,10 @@ struct World {
     next_shard: u32,
     seed: u64,
     universe: Vec<String>,
+    /// Names only the builds of every key have, for a base much larger than a small build's delta.
+    rest: Vec<String>,
+    /// Commits that merged the deltas and kept the base.
+    merges: usize,
     /// The hits stored so far.
     hits: u64,
     built: bool,
@@ -78,6 +82,8 @@ struct World {
 enum Kind {
     Fresh,
     Incremental,
+    /// A few keys.
+    Small,
     /// Every key compiled again (a definition change): the head's keys seeded.
     Full,
     /// Every cold key leaves the cold part.
@@ -148,6 +154,8 @@ impl World {
             next_shard: 2,
             seed: bundle_hash_seed(B),
             universe,
+            rest: Vec::new(),
+            merges: 0,
             hits: 0,
             built: false,
         }
@@ -218,7 +226,10 @@ impl World {
         }
         // The changed keys and their ops, as the key pass makes them.
         let changed: Vec<String> = match kind {
-            Kind::Fresh | Kind::Full => self.universe.clone(),
+            Kind::Fresh | Kind::Full => {
+                let all: BTreeSet<&String> = self.universe.iter().chain(&self.rest).collect();
+                all.into_iter().cloned().collect()
+            }
             Kind::DropCold => {
                 let all = self.sql_head().scan("", 100_000).unwrap();
                 all.into_iter()
@@ -226,8 +237,8 @@ impl World {
                     .map(|s| s.key)
                     .collect()
             }
-            Kind::Incremental => {
-                let n = 1 + self.rng.below(25);
+            Kind::Incremental | Kind::Small => {
+                let n = 1 + self.rng.below(if kind == Kind::Small { 3 } else { 25 });
                 let mut v: BTreeSet<String> = BTreeSet::new();
                 for _ in 0..n {
                     v.insert(self.rng.pick(&self.universe).clone());
@@ -418,12 +429,20 @@ impl World {
                 .unwrap();
         }
         tx.commit().unwrap();
+        let before = self.keys.registry().view(B);
         let prepared = prepare_on(&self.keys, &mut self.core, plan).unwrap();
         publish(&mut self.core, Vec::new(), |tx, swaps| {
             prepared.commit(tx)?.into_swaps(swaps);
             Ok(Decision::Publish(()))
         })
         .unwrap();
+        let after = self.keys.registry().view(B);
+        let base = |v: &KeySetView| v.keys.first().map(|f| f.path().to_path_buf());
+        if base(&before) == base(&after) && after.keys.len() < before.keys.len() {
+            assert_eq!((before.keys.len(), after.keys.len()), (files::MAX_DELTAS + 1, 2));
+            self.merges += 1;
+        }
+        drop((before, after));
         assert!(
             self.keys.scratch.existing_work(B).is_none_or(|w| !w.has_sql_db()),
             "routine domain/IP builds must not open a SQLite WorkDb"
@@ -592,6 +611,230 @@ fn compare_build(
             assert_eq!(keys_of(oracle, &all), keys_of(kv, &dup_all));
         }
     }
+}
+
+/// Many small builds over a large base: their deltas are merged and the base stays, and every read
+/// gives what the tables give, for deleted names too, also from the files opened again.
+#[test]
+fn small_builds_merge_their_deltas_and_keep_the_base() {
+    for seed in [11u64, 4_242] {
+        let mut w = World::new(seed);
+        w.rest = (0..1500u64)
+            .map(|i| format!("net.{:x}", i.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+            .collect();
+        for i in 0..60 {
+            w.build(match i {
+                30 => Kind::DropCold,
+                45 => Kind::Full,
+                _ => Kind::Small,
+            });
+            let opened = KeyRegistry::new(w.keys.registry().fs().clone(), Path::new("/d"));
+            assert!(crate::store::keys::load(&opened, &w.core).unwrap().is_empty());
+            let opened = Keys::new(opened, w._tmp.path());
+            assert_eq!(opened.head_rows(B).unwrap(), w.keys.head_rows(B).unwrap());
+        }
+        assert!(w.merges >= 4, "seed {seed}: {} merges", w.merges);
+    }
+}
+
+/// A name deleted in one of the small deltas stays deleted once they are merged, can come back, and
+/// can go again; hot and cold names, read from the files as they are and as a start opens them. A
+/// merge that fails at any call leaves the files as they were. A build that drops the cold names,
+/// and one of many changes, write a new base.
+#[test]
+fn a_merged_delta_keeps_its_deletions() {
+    use crate::store::fs::Fault;
+
+    let mem = MemFs::new();
+    mem.create_dir_all(Path::new("/d/staging")).unwrap();
+    let fs: FsRef = Arc::new(mem.clone());
+    let work_dir = tempfile::tempdir().unwrap();
+    let mut core = crate::store::control::tests::db();
+    let keys = Keys::new(KeyRegistry::new(fs.clone(), Path::new("/d")), work_dir.path());
+    let seed = bundle_hash_seed(B);
+    let mut model: BTreeMap<String, (Part, u64)> = BTreeMap::new();
+    let plan = |fresh: bool, drop_cold: bool| CommitPlan {
+        bundle: B.into(),
+        fresh,
+        assembled: Some(Assembled {
+            renumber: vec![
+                (Part::Hot, ShardDir::single(0), Vec::new()),
+                (Part::Cold, ShardDir::single(1), Vec::new()),
+            ],
+            drop_cold,
+            ip_changed: Vec::new(),
+        }),
+    };
+    let shard = |p: Part| u32::from(p == Part::Cold);
+    // Stages the changes, for a commit to follow.
+    let stage = |core: &Connection,
+                 model: &mut BTreeMap<String, (Part, u64)>,
+                 fresh: bool,
+                 changes: &[(String, Option<(Part, u64)>)]| {
+        let mut ops = Vec::new();
+        for (key, new) in changes {
+            let h = KeyHash::of(seed, key.as_bytes());
+            let old = match new {
+                Some(n) => model.insert(key.clone(), *n),
+                None => model.remove(key),
+            };
+            let place = |(p, v): (Part, u64)| {
+                (
+                    p,
+                    if fresh {
+                        PROVISIONAL + u32::from(h.dir_index())
+                    } else {
+                        shard(p)
+                    },
+                    v,
+                )
+            };
+            ops.push(Op {
+                key: key.clone(),
+                hash128: h.0.to_be_bytes(),
+                old: old.map(place),
+                new: new.map(place),
+                tier: Some("auto".into()),
+                rank_at: None,
+            });
+        }
+        ops.sort_by(|a, b| a.key.cmp(&b.key));
+        keys.build(core, B, fresh).write(&ops).unwrap();
+    };
+    let commit = |core: &mut Connection, plan: CommitPlan| {
+        let prepared = prepare_on(&keys, core, plan).unwrap();
+        publish(core, Vec::new(), |tx, swaps| {
+            prepared.commit(tx)?.into_swaps(swaps);
+            Ok(Decision::Publish(()))
+        })
+        .unwrap();
+        keys.end_build(B);
+    };
+    let check = |core: &Connection, model: &BTreeMap<String, (Part, u64)>, names: &[&str]| {
+        let opened = KeyRegistry::new(fs.clone(), Path::new("/d"));
+        assert!(crate::store::keys::load(&opened, core).unwrap().is_empty());
+        for reg in [keys.registry().clone(), opened] {
+            let view = reg.view(B);
+            let k = Keys::new(reg, work_dir.path());
+            let rows: Vec<(String, (Part, u64))> = k
+                .head_rows(B)
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.0, (r.1, r.2)))
+                .collect();
+            let want: Vec<(String, (Part, u64))> = model.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            assert_eq!(rows, want);
+            assert_eq!(view.counts, walked_counts(&view));
+            let mut lookup = view.lookup();
+            for n in names {
+                let want = model.get(*n).copied();
+                assert_eq!(view.get(n).unwrap().map(|r| (r.part, r.value)), want, "{n}");
+                assert_eq!(lookup.get(n).unwrap().map(|r| (r.part, r.value)), want, "{n}");
+            }
+        }
+    };
+    let names = ["com.cold", "com.hot", "com.late"];
+    let all: Vec<(String, Option<(Part, u64)>)> = (0..3000u64)
+        .map(|i| {
+            let part = if i % 3 == 0 { Part::Cold } else { Part::Hot };
+            (
+                format!("net.{:x}", i.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                Some((part, 1)),
+            )
+        })
+        .chain([
+            ("com.cold".into(), Some((Part::Cold, 1))),
+            ("com.hot".into(), Some((Part::Hot, 1))),
+        ])
+        .collect();
+    stage(&core, &mut model, true, &all);
+    let kv = keys.build(&core, B, true);
+    for (part, to) in [(Part::Hot, 0), (Part::Cold, 1)] {
+        kv.renumber_staged(part, i64::from(PROVISIONAL), i64::from(PROVISIONAL) + 256, to)
+            .unwrap();
+    }
+    drop(kv);
+    commit(&mut core, plan(true, false));
+    let base = keys.registry().view(B).keys[0].path().to_path_buf();
+
+    // The small builds: `com.late` isn't in the base. Every other build changes one more name.
+    let there = |p: Part, v: u64| Some((p, v));
+    let steps: BTreeMap<usize, [Option<(Part, u64)>; 3]> = [
+        (0, [None, None, there(Part::Hot, 7)]),
+        (3, [None, None, None]),
+        // After the first merge they come back, and change part.
+        (
+            10,
+            [there(Part::Cold, 2), there(Part::Cold, 3), there(Part::Hot, 8)],
+        ),
+        (12, [None, None, None]),
+        // Two merges after they went, and the last time.
+        (
+            30,
+            [there(Part::Hot, 4), there(Part::Hot, 5), there(Part::Cold, 6)],
+        ),
+        (33, [None, None, None]),
+    ]
+    .into();
+    let mut merges = 0;
+    for i in 0..44 {
+        let mut changes = vec![(format!("org.n{i:02}"), there(Part::Hot, 1))];
+        for (name, new) in names.iter().zip(steps.get(&i).into_iter().flatten()) {
+            if new.is_some() || model.contains_key(*name) {
+                changes.push(((*name).to_string(), *new));
+            }
+        }
+        let files = keys.registry().view(B).keys.len();
+        stage(&core, &mut model, false, &changes);
+        if files == files::MAX_DELTAS + 1 && merges == 0 {
+            let on_disk = mem.files();
+            for n in 0.. {
+                mem.fail_at(n, Fault::Error);
+                let failed = prepare_on(&keys, &mut core, plan(false, false))
+                    .map(drop)
+                    .is_err();
+                mem.heal();
+                if !failed {
+                    // Also when the call was the removal of a temporary file, which a start sweeps.
+                    assert!(n > 5, "{n} calls");
+                    break;
+                }
+                let kept = |p: &&std::path::PathBuf| !p.to_string_lossy().contains("keyset-scratch");
+                let files = mem.files();
+                assert!(
+                    files.iter().filter(kept).eq(on_disk.iter().filter(kept)),
+                    "call {n}: {files:?}"
+                );
+            }
+        }
+        commit(&mut core, plan(false, false));
+        let view = keys.registry().view(B);
+        assert_eq!(view.keys[0].path(), base, "build {i}: the base stays");
+        if view.keys.len() < files {
+            assert_eq!(view.keys.len(), 2);
+            // In the fourth merge the names are back.
+            assert_eq!(view.keys[1].meta().tombstones >= 2, merges != 3, "build {i}");
+            merges += 1;
+        }
+        check(&core, &model, &names);
+    }
+    assert_eq!(merges, 5);
+
+    model.retain(|_, (p, _)| *p == Part::Hot);
+    stage(&core, &mut model, false, &[("org.n00".into(), None)]);
+    commit(&mut core, plan(false, true));
+    let view = keys.registry().view(B);
+    assert!(view.keys.len() == 1 && view.keys[0].path() != base);
+    check(&core, &model, &names);
+
+    let many = all.iter().filter(|a| a.1 == there(Part::Hot, 1)).take(800);
+    let many: Vec<_> = many.map(|(k, _)| (k.clone(), there(Part::Hot, 2))).collect();
+    let base = view.keys[0].path().to_path_buf();
+    stage(&core, &mut model, false, &many);
+    commit(&mut core, plan(false, false));
+    let view = keys.registry().view(B);
+    assert!(view.keys.len() == 1 && view.keys[0].path() != base);
+    check(&core, &model, &names);
 }
 
 /// The same random builds read the same from the files as from the tables, and the head ids the

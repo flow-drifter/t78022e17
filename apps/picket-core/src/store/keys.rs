@@ -742,6 +742,17 @@ impl KeyWalk {
 
     /// The next key and its record.
     pub fn pull(&mut self) -> Result<Option<(String, KeyRec)>> {
+        while let Some((key, rec)) = self.pull_any()? {
+            if let Some(rec) = rec {
+                return Ok(Some((key, rec)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The next key and its record, or `None` for a key that was deleted: a walk over deltas alone
+    /// says so of a key the base may still have.
+    pub fn pull_any(&mut self) -> Result<Option<(String, Option<KeyRec>)>> {
         let r = self.next();
         if let Err((i, _)) = &r {
             self.failed = self.curs.get(*i).map(|c| c.path().to_path_buf());
@@ -749,8 +760,9 @@ impl KeyWalk {
         r.map_err(|(_, e)| e)
     }
 
-    /// [`Self::pull`], an error with the index of the cursor whose file it is in.
-    fn next(&mut self) -> std::result::Result<Option<(String, KeyRec)>, (usize, StoreError)> {
+    /// [`Self::pull_any`], an error with the index of the cursor whose file it is in.
+    #[expect(clippy::type_complexity, reason = "the result of a pull, and where it failed")]
+    fn next(&mut self) -> std::result::Result<Option<(String, Option<KeyRec>)>, (usize, StoreError)> {
         if let Some(from) = self.from.take() {
             for (i, c) in self.curs.iter_mut().enumerate() {
                 let r = if from.is_empty() {
@@ -761,33 +773,29 @@ impl KeyWalk {
                 r.map_err(|e| (i, e))?;
             }
         }
-        loop {
-            let mut min: Option<(usize, &[u8])> = None;
-            for (i, c) in self.curs.iter().enumerate() {
-                if let Some(k) = c.key()
-                    && min.is_none_or(|(_, m)| k <= m)
-                {
-                    min = Some((i, k));
-                }
-            }
-            let Some((win, key)) = min else {
-                return Ok(None);
-            };
-            let key = key.to_vec();
-            let value = self.curs[win].value().map(<[u8]>::to_vec);
-            for (i, c) in self.curs.iter_mut().enumerate() {
-                if c.key() == Some(&key[..]) {
-                    c.advance().map_err(|e| (i, e))?;
-                }
-            }
-            if let Some(v) = value {
-                let Ok(key) = String::from_utf8(key) else {
-                    return Err((win, StoreError::Corrupt("key-set key is not UTF-8".into())));
-                };
-                let rec = decode_rec(&v).map_err(|e| (win, e))?;
-                return Ok(Some((key, rec)));
+        let mut min: Option<(usize, &[u8])> = None;
+        for (i, c) in self.curs.iter().enumerate() {
+            if let Some(k) = c.key()
+                && min.is_none_or(|(_, m)| k <= m)
+            {
+                min = Some((i, k));
             }
         }
+        let Some((win, key)) = min else {
+            return Ok(None);
+        };
+        let key = key.to_vec();
+        let value = self.curs[win].value().map(<[u8]>::to_vec);
+        for (i, c) in self.curs.iter_mut().enumerate() {
+            if c.key() == Some(&key[..]) {
+                c.advance().map_err(|e| (i, e))?;
+            }
+        }
+        let Ok(key) = String::from_utf8(key) else {
+            return Err((win, StoreError::Corrupt("key-set key is not UTF-8".into())));
+        };
+        let rec = value.map(|v| decode_rec(&v)).transpose().map_err(|e| (win, e))?;
+        Ok(Some((key, rec)))
     }
 }
 

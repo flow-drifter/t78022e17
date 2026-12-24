@@ -26,13 +26,13 @@ use super::{
 use crate::store::StoreError;
 use crate::store::control::{self, Placed, Temp};
 use crate::store::keys::{
-    self, Counts, Dirs, FileRow, KeyLookup, KeyRec, KeyRegistry, KeySetView, RICH, StoreRow, decode_run,
-    encode_rec, run_key, run_value,
+    self, Counts, Dirs, FileRow, KeyLookup, KeyRec, KeyRegistry, KeySetView, KeyWalk, RICH, StoreRow,
+    decode_run, encode_rec, run_key, run_value,
 };
 use crate::store::kv::{KvFile, KvKind, KvMeta, KvWriter};
 use crate::store::sort::temp_name;
 
-/// Deltas after a base before a commit merges them into a new base (decision 0003).
+/// Deltas after a base before a commit merges them into one (decision 0003).
 pub const MAX_DELTAS: usize = 8;
 /// The auto tier's name.
 const IT: &str = "auto";
@@ -852,43 +852,54 @@ fn write_commit(
         let deltas = view.keys.len().saturating_sub(1) + usize::from(delta_meta.records > 0);
         let delta_bytes: u64 =
             view.keys.iter().skip(1).map(|f| f.meta().bytes).sum::<u64>() + delta_meta.bytes;
-        let merge = (delta_meta.records > 0
-            && (deltas > MAX_DELTAS || delta_bytes.saturating_mul(4) >= base_bytes))
+        let rebase = (delta_meta.records > 0 && delta_bytes.saturating_mul(4) >= base_bytes)
             || (drop_cold && counts.cold > 0);
-        if merge {
-            // A base of the files and the delta, newest record first; tombstones go. A read of
-            // the delta that fails is the commit's own: only the head's files are the head's
-            // damage.
+        if rebase || deltas > MAX_DELTAS {
+            // The files (for a merged delta: without the base) and the delta, newest record first.
+            // A read of the delta that fails is the commit's own: only the head's files are the
+            // head's damage.
             let mut files = view.keys.clone();
+            if !rebase {
+                kept_keys.extend(files.drain(..1));
+            }
             let delta_path = delta.tmp.path().to_path_buf();
             if delta_meta.records > 0 {
                 files.push(KvFile::open(reg.fs(), &delta_path, None).context("a commit's new delta")?);
             }
             let merged = reg.view_of_files(&plan.bundle, files)?;
             let mut walk = merged.walk("")?;
-            let expected = counts.hot + if drop_cold { 0 } else { counts.cold };
-            let mut fresh_counts = Counts {
-                ip_rich: counts.ip_rich.clone(),
-                ..Counts::default()
+            let read_err = |walk: &KeyWalk, e: StoreError| match walk.failed_in() {
+                Some(p) if p == delta_path => anyhow::Error::new(e).context("a commit's new delta"),
+                _ => r(e),
             };
-            let base = write_base(
-                reg,
-                drop_cold,
-                Some(expected),
-                &mut fresh_counts,
-                &mut || match walk.pull() {
-                    Ok(next) => Ok(next),
-                    Err(e) if walk.failed_in() == Some(delta_path.as_path()) => {
-                        Err(anyhow::Error::new(e).context("a commit's new delta"))
-                    }
-                    Err(e) => Err(r(e)),
-                },
-            )?;
-            counts = fresh_counts;
-            drop(delta);
-            if let Some((f, meta)) = base {
-                new_keys.push(out.place(reg, dir, f, &meta, KvKind::Base.file_name(seq + 1))?);
+            if rebase {
+                let expected = counts.hot + if drop_cold { 0 } else { counts.cold };
+                let mut fresh_counts = Counts {
+                    ip_rich: counts.ip_rich.clone(),
+                    ..Counts::default()
+                };
+                let base = write_base(reg, drop_cold, Some(expected), &mut fresh_counts, &mut || {
+                    walk.pull().map_err(|e| read_err(&walk, e))
+                })?;
+                counts = fresh_counts;
+                if let Some((f, meta)) = base {
+                    new_keys.push(out.place(reg, dir, f, &meta, KvKind::Base.file_name(seq + 1))?);
+                }
+            } else {
+                let mut f = NewFile::create(reg, KvKind::Delta)?;
+                // A key's deletion stays: the base may still have the key.
+                while let Some((key, rec)) = walk.pull_any().map_err(|e| read_err(&walk, e))? {
+                    let value = rec.map(|rec| {
+                        buf.clear();
+                        encode_rec(&rec, &mut buf);
+                        &buf[..]
+                    });
+                    f.add(key.as_bytes(), value)?;
+                }
+                let meta = f.finish()?;
+                new_keys.push(out.place(reg, dir, f, &meta, KvKind::Delta.file_name(seq + 1))?);
             }
+            drop(delta);
         } else {
             kept_keys = view.keys.clone();
             if delta_meta.records > 0 {
