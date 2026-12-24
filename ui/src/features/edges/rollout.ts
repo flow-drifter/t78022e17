@@ -170,7 +170,7 @@ function describeReleaseNextSteps(
     return {
       unsupportedRelease: false,
       guidanceTitle: "Offered release blocked on this gateway",
-      guidanceDetail: `An update to ${rel.offered ?? "the offered release"} failed, so the gateway won’t try it again. It installs the next release Core offers. To install this one anyway, install it directly on the device.`,
+      guidanceDetail: `An update to ${rel.offered ?? "the offered release"} failed, so it is blocked on this gateway until Core offers another release. To install it anyway, install it directly on the device.`,
     };
   }
   if (!rel.offered && rel.running) {

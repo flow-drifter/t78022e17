@@ -166,7 +166,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
 
     renderLive("/unifi/e1");
     expect(await screen.findByText("Offered release blocked on this gateway")).toBeInTheDocument();
-    expect(screen.getByText(/An update to 1\.2\.1 failed/)).toHaveTextContent("To install this one anyway, install it directly on the device.");
+    expect(screen.getByText(/An update to 1\.2\.1 failed/)).toHaveTextContent("To install it anyway, install it directly on the device.");
     expect(screen.getByText(/was interrupted twice/)).toHaveTextContent("Version 1.2.1 was interrupted twice");
   });
 

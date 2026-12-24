@@ -1437,6 +1437,10 @@ async fn rollback_result_survives_a_later_staging_failure_and_edge_restart() {
 
     // 9.9.1 stays blocked and REQ1 is already settled; no handoff occurs for 9.9.1.
     assert_eq!(edge.state.get().rollback_from.as_deref(), Some("9.9.1"));
+    assert_eq!(
+        picket_edge::report::hello(&edge).blocked_release.as_deref(),
+        Some("9.9.1")
+    );
     assert_eq!(edge.state.get().applied.install_now.as_deref(), Some(REQ1));
     let cli = picket_edge::release::update_command(&edge, false).await.unwrap();
     assert_eq!(cli["installable"], false, "{cli}");

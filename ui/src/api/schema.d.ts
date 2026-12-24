@@ -4960,6 +4960,11 @@ export type HelloInfo = {
      * When core received the hello.
      */
     at?: string;
+    /**
+     * The release the edge won't install (`picket_api::session::Hello::blocked_release`), as last
+     * reported: a heartbeat updates it.
+     */
+    blocked_release?: string | null;
     boot?: string;
     edge_version?: string;
     firmware?: string | null;

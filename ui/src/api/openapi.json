@@ -9728,6 +9728,14 @@
             "description": "When core received the hello.",
             "type": "string"
           },
+          "blocked_release": {
+            "default": null,
+            "description": "The release the edge won't install (`picket_api::session::Hello::blocked_release`), as last\nreported: a heartbeat updates it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "boot": {
             "default": "",
             "type": "string"
@@ -19939,7 +19947,7 @@
           },
           {
             "const": "blocked",
-            "description": "The edge's last update failed on the offered release in a way that blocks it: the edge\nwaits for another release, unless this one is installed on the device.",
+            "description": "An update to the offered release failed in a way that blocks it on this edge, until core\noffers another release or this one is installed on the device.",
             "type": "string"
           }
         ]

@@ -99,6 +99,9 @@ pub struct Hello {
     pub conditions: Vec<Condition>,
     pub applied: Applied,
     pub update: Option<UpdateOutcome>,
+    /// The release this edge won't install, because an update to it failed in a way that blocks it.
+    /// Another offered release clears it.
+    pub blocked_release: Option<String>,
     /// For each managed TLS listener that holds a certificate: the `SHA256:` fingerprint
     /// ([`crate::ids::cert_fingerprint`]) of the LAN CA root that signed the certificate it
     /// serves now. Core shows each TLS listener as on the current root, on another,
@@ -462,6 +465,9 @@ pub struct Heartbeat {
     pub conditions: Vec<Condition>,
     pub applied: Applied,
     pub update: Option<UpdateOutcome>,
+    /// The release this edge won't install, because an update to it failed in a way that blocks it.
+    /// Another offered release clears it.
+    pub blocked_release: Option<String>,
     /// As in [`Hello::cert_roots`], at the time of the heartbeat.
     pub cert_roots: BTreeMap<String, String>,
     /// The interface report, only when it changed since the edge last sent it on this session

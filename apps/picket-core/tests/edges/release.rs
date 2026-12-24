@@ -109,6 +109,26 @@ async fn a_signed_release_is_offered_per_edge_and_served() {
         json!({"core_version": VERSION, "offered": VERSION, "running": "999.0.0",
                "relation": "edge_newer", "next": "downgrade"})
     );
+    // An edge that reports the offered release as blocked is said to block it, until a heartbeat
+    // says otherwise.
+    use picket_core::edges::status::ReleaseNext;
+    let blocking = FakeEdge::registered(&c, "blocking").await;
+    let next = async || {
+        picket_core::edges::status::view(&c.state, &blocking.id)
+            .await
+            .unwrap()
+            .release_state
+            .next
+    };
+    let mut h = hello("b3");
+    h["edge_version"] = json!("999.0.0");
+    h["updates_enabled"] = json!(true);
+    h["blocked_release"] = json!(VERSION);
+    let (mut ws3, _) = blocking.session(h).await;
+    assert!(eventually(|| async { next().await == ReleaseNext::Blocked }).await);
+    let hb = heartbeat("b3", c.state.clock.now(), 1000, 0);
+    send(&mut ws3, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(eventually(|| async { next().await == ReleaseNext::Downgrade }).await);
     // Update alone doesn't downgrade: it is refused, and nothing is requested.
     let e = picket_core::edges::requests::install_now(&c.state, &newer.id, false)
         .await

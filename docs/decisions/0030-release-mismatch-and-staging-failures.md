@@ -153,9 +153,9 @@ running.
   switch took place.
 - A successful update, an install by hand, a result that blocks the release and a result for
   another release clear the count. A retryable failure keeps it.
-- Core shows the block on the edge's page and in the `edge_update_failed` alert. As with other
-  blocked releases, the edge installs the next release core offers, and an operator can install the
-  blocked one on the device with `picket-edge-update install`.
+- The edge reports the release it blocks. Core shows it on the edge's page and in the
+  `edge_update_failed` alert. As with every blocked release, another offered release ends the block,
+  and an operator can install the blocked one on the device with `picket-edge-update install`.
 
 ## 3. Offline readiness (#684)
 

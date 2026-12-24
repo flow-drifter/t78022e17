@@ -185,6 +185,9 @@ pub struct HelloInfo {
     /// Lookup module IDs available to synchronous providers, as the hello listed them.
     pub lookup_modules: Vec<String>,
     pub updates_enabled: bool,
+    /// The release the edge won't install (`picket_api::session::Hello::blocked_release`), as last
+    /// reported: a heartbeat updates it.
+    pub blocked_release: Option<String>,
     pub boot: String,
     pub starts: u32,
     /// When core received the hello.
@@ -209,6 +212,7 @@ impl HelloInfo {
             mem_total: h.mem_total,
             lookup_modules: h.lookup_modules.clone(),
             updates_enabled: h.updates_enabled,
+            blocked_release: h.blocked_release.clone(),
             boot: h.boot.clone(),
             starts: h.starts,
             at: now.to_string(),
