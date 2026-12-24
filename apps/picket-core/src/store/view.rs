@@ -186,6 +186,9 @@ fn collect_at(
     if seg.meta().by_sect[sect.index()] == 0 || !seg.may_hold_lead(sect, lead) {
         return Ok(());
     }
+    if cache.lacks(seg, sect, lead) {
+        return Ok(());
+    }
     let mut c = seg.cursor(sect);
     cache.seek(&mut c, lead)?;
     while let Some(r) = c.rec() {
@@ -231,7 +234,8 @@ pub(crate) fn key_address(key: &[u8]) -> Option<[u8; 16]> {
 /// The `dns` and `ip` entries stored under exactly `key` in `segs` (oldest first), each in its
 /// newest state, appended to `out` in no particular order: names, patterns and the like at
 /// their key, and an address rule whose key is this text at the address the text parses to. A
-/// segment whose key filter says neither is there is not read.
+/// segment whose key filter says neither is there is not read; one whose filter there is no room
+/// for ([`super::segment::Gate`]) is.
 pub fn at_key(segs: &[Arc<Segment>], key: &[u8], out: &mut Vec<Rec>) -> Result<()> {
     at_key_cached(&mut SeekCache::default(), segs, key, out)
 }
@@ -251,16 +255,16 @@ fn load_segment_filter(
     seg: &Segment,
     filters: &mut Option<&mut [Option<Weak<Filter>>]>,
     idx: usize,
-) -> Result<Arc<Filter>> {
+) -> Result<Option<Arc<Filter>>> {
     let Some(slot) = filters.as_deref_mut().and_then(|slots| slots.get_mut(idx)) else {
         return seg.filter();
     };
     if let Some(f) = slot.as_ref().and_then(Weak::upgrade) {
         seg.touch_used();
-        return Ok(f);
+        return Ok(Some(f));
     }
     let f = seg.filter()?;
-    *slot = Some(Arc::downgrade(&f));
+    *slot = f.as_ref().map(Arc::downgrade);
     Ok(f)
 }
 
@@ -289,7 +293,8 @@ fn probe_segment_key(
         return Ok(());
     }
     let f = load_segment_filter(seg, filters, idx)?;
-    if keyed && f.may_contain(probe.hash) {
+    let may_contain = |hash| f.as_ref().is_none_or(|f| f.may_contain(hash));
+    if keyed && may_contain(probe.hash) {
         if plain {
             collect_at(cache, seg, Sect::Plain, probe.key, None, found)?;
         }
@@ -298,7 +303,7 @@ fn probe_segment_key(
         }
     }
     if let Some((first, first_hash)) = addressed
-        && f.may_contain(first_hash)
+        && may_contain(first_hash)
     {
         collect_at(cache, seg, Sect::Addr, &first, Some(probe.key), found)?;
     }
@@ -332,7 +337,8 @@ pub fn at_addr(segs: &[Arc<Segment>], first: &[u8; 16], out: &mut Vec<Rec>) -> R
     let hash = filter::key_hash(first);
     let mut found: Vec<Rec> = Vec::new();
     for seg in segs.iter().rev() {
-        if seg.meta().by_sect[Sect::Addr.index()] == 0 || !seg.filter()?.may_contain(hash) {
+        if seg.meta().by_sect[Sect::Addr.index()] == 0 || seg.filter()?.is_some_and(|f| !f.may_contain(hash))
+        {
             continue;
         }
         collect_at(
@@ -413,6 +419,7 @@ pub(crate) mod tests {
 
     use super::super::record::Seen;
     use super::super::record::tests::{cidr, name, run};
+    use super::super::segment::Gate;
     use super::super::segment::tests::{file_order, mem, write};
     use super::*;
 
@@ -511,7 +518,15 @@ pub(crate) mod tests {
     #[test]
     fn lookups_agree_with_the_model() {
         for seed in 1..=6u64 {
-            let (_fs, segs, model) = build(seed * 104_729, 5);
+            let (fs, mut segs, model) = build(seed * 104_729, 5);
+            if seed % 2 == 0 {
+                // No room for a filter: every lookup goes without.
+                let gate = Gate::new(0, 64);
+                for s in &mut segs {
+                    *s = Segment::open_with(&fs, s.path(), None, Some(&gate)).unwrap();
+                    assert!(s.filter().unwrap().is_none());
+                }
+            }
             for (id, want) in &model {
                 assert_eq!(by_id(&segs, *id).unwrap().as_ref(), Some(want));
             }

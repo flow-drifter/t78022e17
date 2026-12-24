@@ -913,11 +913,14 @@ A reader asked about a run below the view's floor, or about a run older than a r
 store, answers "unavailable", which every caller keeps apart from "no match".
 
 The registry of views also holds, per open segment, its block index and, while memory allows,
-its key filter: at most 64 MiB of filters, the least recently used dropped first. A segment
-whose filter is not loaded is searched through its block index until the filter is loaded
-again; there is no direct probe of the file. The registry caches bundle versions by head, as
+its key filter: at most 64 MiB of filters. A filter that doesn't fit is not loaded, and its
+segment is searched through its block index; there is no direct probe of the file. Filters
+that went unused for 65,536 reads make room for another, the least recently used first, and so do
+larger ones for a smaller one: only the few largest segments go without. Dropping one that is still
+in use for another of its size would have a build, which asks every segment for each key, read
+whole filters again for every key. The registry caches bundle versions by head, as
 `logs/replay.rs` does today, so an explanation touches the control store for nothing and a
-file only where a filter says the key may be there.
+file only where a filter says the key may be there, or where the filter didn't fit.
 
 The registry's gate also keeps a cache, shared by every reader, of the data blocks it has
 inflated and the id chunks it has decoded: at most 32 MiB in all (`BLOCK_CACHE_BYTES`). A
@@ -931,7 +934,7 @@ closes idle handles beyond 512, least recently used first, and reopens them on d
 
 | read | how |
 |---|---|
-| explanation of a name at a version | for the name and each parent: the key filter of each segment of each member feed, a block read where the filter says maybe, records live at the run that version read |
+| explanation of a name at a version | for the name and each parent: the key filter of each segment of each member feed, a block read where the filter says maybe or didn't fit, records live at the run that version read |
 | explanation of an address | the address section's block index of each segment that has address rules, one probe per prefix length |
 | entries added by a run (retroactive attribution) | the run's id range, through the id index |
 | browse a feed | by id, as today: the id indexes give the next ids, each read from the newest segment holding it. Key order would read one or two blocks per page instead of up to a hundred; it replaces id order only if it measures better after the build |
