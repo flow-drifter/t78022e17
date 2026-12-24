@@ -21,6 +21,7 @@ import {
 import { escapeControl } from "@/lib/text";
 import { Action, Choice, FactList, InlineEdit, Note, Section, SettingInput, State } from "../../console/primitives";
 import { relativeTime } from "../../console/time";
+import { sameStringList } from "./helpers";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
@@ -422,10 +423,6 @@ export function UnifiWriteHistorySection({
       )}
     </Section>
   );
-}
-
-function sameStringList(a: readonly string[], b: readonly string[]): boolean {
-  return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
 function isReceiptSuppressing(kind: ClassifiedUnifiWrite["kind"]): boolean {

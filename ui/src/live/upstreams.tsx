@@ -31,6 +31,7 @@ import type {
 import { UPSTREAM_GROUP_LAYERS, UPSTREAM_LAYERS, overIntent, sameJson } from "@/features/lists/inherit";
 import { groupTransport } from "@/features/network/references";
 import { isSlug } from "@/lib/ids";
+import { GROUP_STRATEGY, label, options, UPSTREAM_PROTOCOL } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
   Choice,
@@ -137,15 +138,6 @@ function knownOperators(upstreams: UpstreamDef[]): string[] {
   return [...seen].sort((a, b) => a.localeCompare(b));
 }
 
-function protocolOptions() {
-  return [
-    { value: "dot", label: "DNS over TLS (DoT)" },
-    { value: "doh", label: "DNS over HTTPS (DoH)" },
-    { value: "udp", label: "Plain DNS (UDP)" },
-    { value: "tcp", label: "Plain DNS (TCP)" },
-  ];
-}
-
 function clearErrorKeys(prev: Record<string, string>, keys: readonly string[]): Record<string, string> {
   let next = prev;
   for (const key of keys) {
@@ -180,8 +172,7 @@ function comparableGroupStored(stored: unknown): Record<string, unknown> {
 }
 
 function strategyLabel(strategy: string | undefined): string {
-  if (strategy === "failover") return "Failover";
-  return "Fastest";
+  return label(GROUP_STRATEGY, strategy ?? "fastest");
 }
 
 function UpstreamPathCard({ path }: Readonly<{ path: UpstreamPathHealth }>) {
@@ -885,7 +876,7 @@ function UpstreamFields({
         <Choice
           label="Protocol"
           value={protocol}
-          options={protocolOptions()}
+          options={options(UPSTREAM_PROTOCOL)}
           edited={isOverridden("protocol")}
           onChange={handleProtocolChange}
         />
@@ -2311,10 +2302,7 @@ function GroupEditorFields({
           label="Selection strategy"
           value={effStrategy}
           edited={draft.strategy !== undefined}
-          options={[
-            { value: "fastest", label: "Fastest" },
-            { value: "failover", label: "Failover (in order)" },
-          ]}
+          options={options(GROUP_STRATEGY)}
           onChange={(v) => onChange({ strategy: v as GroupStrategy })}
         />
       </InheritedField>

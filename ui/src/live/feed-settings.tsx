@@ -18,7 +18,7 @@ import type {
   UpdateGates,
 } from "@/api/types";
 import { FEED_FORMATS, type FormatOptionKey, formatOptionKeys, formatsNote, moduleFormats } from "@/lib/feed-formats";
-import { BARE_IPS, CATEGORY, DOMAINS_AS, FEED_MODE, RULE_TYPE } from "@/lib/terms";
+import { BARE_IPS, CATEGORY, DOMAINS_AS, FEED_MODE, label, options, POLICY_OPTION, RULE_TYPE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { parseCoreDuration } from "@/lib/duration";
 import {
@@ -51,6 +51,7 @@ import {
   type IntentConflict,
 } from "./intent-conflict";
 import { FeedUsesSummary } from "./feed-uses";
+import { FieldError } from "./field-error";
 import { confirmDiscardLineEdits } from "./manual-file";
 import { useLiveSession } from "./provider";
 import { EntityConflictBanner } from "./references";
@@ -244,15 +245,8 @@ const RULE_POLICY_SPECS: readonly RulePolicySpec[] = [
   },
 ];
 
-const POLICY_OPTIONS: { value: PolicyOption; label: string }[] = [
-  { value: "keep", label: "Keep" },
-  { value: "drop", label: "Drop" },
-];
+const POLICY_OPTIONS = options(POLICY_OPTION);
 
-const POLICY_LABEL: Record<PolicyOption, string> = {
-  keep: "Keep",
-  drop: "Drop",
-};
 export function ratioToPercentString(ratio: number | null | undefined): string {
   if (ratio == null || !Number.isFinite(ratio)) return "";
   return String(Number((ratio * 100).toFixed(8)));
@@ -872,15 +866,6 @@ export function isFeedSettingsDirty(
   );
 }
 
-function FieldError({ message }: Readonly<{ message?: string }>) {
-  if (!message) return null;
-  return (
-    <span className="field-error" role="alert">
-      {message}
-    </span>
-  );
-}
-
 function fieldIsOverridden(draftValue: unknown, storedOverride: boolean, edited: boolean): boolean {
   if (draftValue === RESET_FIELD) return false;
   return storedOverride || edited;
@@ -1104,7 +1089,7 @@ function FeedRulePolicyGroup({
       const inherited = layers.inherited.rule_policy?.[spec.key] ?? fallback;
       const eff = layers.effective.rule_policy?.[spec.key] ?? inherited;
       const val = resolveFieldValue(draftPolicy?.[spec.key], eff, inherited);
-      return `${spec.label}: ${POLICY_LABEL[val]}`;
+      return `${spec.label}: ${label(POLICY_OPTION, val)}`;
     });
 
   return (
@@ -1143,7 +1128,7 @@ function FeedRulePolicyGroup({
             key={spec.key}
             label={spec.label}
             help={spec.help}
-            baseline={POLICY_LABEL[inherited]}
+            baseline={label(POLICY_OPTION, inherited)}
             reset={
               overridden
                 ? () => {

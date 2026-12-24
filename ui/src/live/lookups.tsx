@@ -43,6 +43,7 @@ import { LOOKUP_PROVIDER_LAYERS, overIntent, sameJson } from "@/features/lists/i
 import { asReason, reasonWords } from "@/features/queries/reason";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { generateEntityId } from "@/lib/ids";
+import { label, SELF_TEST_RESULT } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { useShellOverlay } from "../../console/overlay-context";
 import {
@@ -68,6 +69,7 @@ import { lookupDnsRuleIds } from "./finder-index";
 import {
   asRecord,
   asString,
+  decisionTone,
   liveListCount,
   lookupStateLabel,
   lookupStateTone,
@@ -390,7 +392,7 @@ function buildSelfTestRows(
   const result = asString(latest.result);
   if (!result) return rows;
   rows.push(
-    { label: "Last result", value: <State tone={selfTestResultTone(result)}>{escapeControl(result)}</State> },
+    { label: "Last result", value: <State tone={selfTestResultTone(result)}>{escapeControl(label(SELF_TEST_RESULT, result))}</State> },
     { label: "Observed verdict", value: escapeControl(asString(latest.verdict) || "—") },
   );
   const reason = asString(latest.reason);
@@ -646,13 +648,6 @@ function lookupVerdictPresentation(lookup: LookupView): { label: string; tone: s
     default:
       return { label: escapeControl(lookup.verdict), tone: "gray" };
   }
-}
-
-function decisionTone(decision: string): string {
-  if (decision === "block") return "red";
-  if (decision === "allow") return "green";
-  if (decision === "rewrite") return "blue";
-  return "amber";
 }
 
 function queryOutcomeDetail(
@@ -1548,7 +1543,7 @@ function renderProviderSelfTestCell(
   }
   const result = asString(asRecord(summary.last_self_test).result);
   if (!result) return "Not run";
-  return <State tone={selfTestResultTone(result)}>{escapeControl(result)}</State>;
+  return <State tone={selfTestResultTone(result)}>{escapeControl(label(SELF_TEST_RESULT, result))}</State>;
 }
 
 function renderProviderActivityCell(
@@ -1778,7 +1773,7 @@ export function LiveLookupInspector({
     try {
       const res = await testMutation.mutateAsync(providerId);
       setLastTest(res);
-      notify(`Self-test finished: ${res.result}`);
+      notify(`Self-test finished: ${label(SELF_TEST_RESULT, res.result).toLowerCase()}`);
     } catch (e) {
       setTestReloading(isResourceConflict(e));
       setTestError(mapWriteError(e).message);

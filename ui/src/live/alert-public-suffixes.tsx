@@ -12,6 +12,7 @@ import { displayText } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { FactList, Note, Section, State, type FactRow } from "../../console/primitives";
 import { fmt } from "../../console/routes";
+import { strField } from "./helpers";
 
 const SUFFIXES_PAGE = 50;
 const RULES_PAGE = 50;
@@ -20,11 +21,6 @@ function asDetails(details: unknown): Record<string, unknown> {
   return details && typeof details === "object" && !Array.isArray(details)
     ? (details as Record<string, unknown>)
     : {};
-}
-
-function strVal(obj: Record<string, unknown>, key: string): string | undefined {
-  const v = obj[key];
-  return typeof v === "string" && v.length > 0 ? v : undefined;
 }
 
 function numVal(obj: Record<string, unknown>, key: string): number | undefined {
@@ -278,8 +274,8 @@ export function PublicSuffixGuardrail({
 }>) {
   const d = asDetails(alert.details);
   const section = resolvePslSection(d);
-  const bundleId = alert.bundle ?? strVal(d, "bundle") ?? "";
-  const feedId = alert.feed ?? strVal(d, "feed") ?? "";
+  const bundleId = alert.bundle ?? strField(d, "bundle") ?? "";
+  const feedId = alert.feed ?? strField(d, "feed") ?? "";
   const recordedSuffixes = numVal(d, "suffixes");
   const recordedRules = numVal(d, "rules");
   const preview = strList(d, "preview");

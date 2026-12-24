@@ -16,11 +16,6 @@ export interface Term {
   mode?: Mode;
 }
 
-export const MODE: Record<Mode, Term> = {
-  enforcing: { label: "Enforcing", help: "Can change the reply a device gets." },
-  observing: { label: "Observing", help: "Never changes a reply. Produces findings, results or alerts for review." },
-};
-
 type Terms = Record<string, Term>;
 
 export const QUEUE_WAIT = {
@@ -83,11 +78,11 @@ export const RULE_TYPE: Terms = {
   browser: { label: "Browser", help: "Published in browser lists for a content blocker; the edge does not use them." },
 };
 
-/** Where a block bundle's entries live on an edge (`BundleFeed.tier`). Block bundles only. */
+/** Where a block bundle's entries live on an edge. */
 export const TIER: Terms = {
-  hot: { label: "In memory", help: "Checked for every query without a disk read." },
-  cold: { label: "On disk", help: "Checked from the edge's disk when needed; uses little memory." },
-  "auto": { label: "Automatic by use", help: "Entries that are hit stay in memory; the rest go to disk, within the bundle's memory cap." },
+  hot: { label: "In memory" },
+  auto: { label: "Automatic by use" },
+  cold: { label: "On disk" },
 };
 
 /** When an attached lookup provider is asked (`LookupAttachment.timing`). */
@@ -265,7 +260,7 @@ export const BUILD_STATE: Terms = {
  * What a failed build leaves (`BundleStatus.previous`, and `previous` in `bundle_build_failed`'s
  * details). Core knows whether an earlier build is retained, not whether edges run it.
  */
-export const PREVIOUS_BUILD = {
+const PREVIOUS_BUILD = {
   version: "The previous build is retained",
   build: "The previous build is retained",
   none: "No build has succeeded yet",
@@ -277,18 +272,16 @@ export function failedBuildEffect(previous: unknown): string {
   return [left && `${left}.`, "Newer feed content is not delivered."].filter(Boolean).join(" ");
 }
 
-/** What a lookup provider's failure means for a query asked before answering (`FailMode`). */
 export const LOOKUP_FAIL_MODE: Terms = {
-  open: { label: "Answer anyway", help: "When the provider fails or is too slow, the query is answered without its verdict." },
-  closed: { label: "Block", help: "When the provider fails or is too slow, the query is blocked." },
+  open: { label: "Fail open (allow and recheck in background)" },
+  closed: { label: "Fail closed (use profile block response)" },
 };
 
-/** A lookup provider's self-test (`SelfTestView.result`). */
 export const SELF_TEST_RESULT: Terms = {
-  pass: { label: "Passed", help: "The provider gave the verdict expected for the test name." },
-  wrong: { label: "Wrong verdict", help: "The provider answered with a different verdict from the one the test name should get." },
-  error: { label: "Error", help: "The provider call failed or timed out." },
-  inconclusive: { label: "No verdict", help: "The test had no answer to judge, for example because of a rate limit, a pause or an open circuit breaker." },
+  pass: { label: "Passed" },
+  wrong: { label: "Wrong verdict" },
+  error: { label: "Error" },
+  inconclusive: { label: "No verdict" },
 };
 
 /**
@@ -302,19 +295,18 @@ export const BROWSER_LIST_VARIANTS = [
 
 export const BROWSER_LIST_NOTE = "Names Picket blocks only by DNS are in neither list.";
 
-/** What the edge did with a query (`LogRecord.decision`). */
 export const DECISION: Terms = {
-  allow: { label: "Allowed", help: "Answered normally." },
-  block: { label: "Blocked", help: "Answered with the profile's block response." },
-  rewrite: { label: "Rewritten", help: "Answered with a different record than the upstream gave." },
-  refused: { label: "Refused", help: "Not answered: the source or the query was not admitted." },
-  servfail: { label: "Failed", help: "No answer could be produced (SERVFAIL)." },
+  allow: { label: "Allowed" },
+  block: { label: "Blocked" },
+  rewrite: { label: "Rewritten" },
+  refused: { label: "Refused" },
+  servfail: { label: "Failed" },
 };
 
 export const SEVERITY: Terms = {
-  info: { label: "Info" },
-  warning: { label: "Warning" },
   critical: { label: "Critical" },
+  warning: { label: "Warning" },
+  info: { label: "Info" },
 };
 
 export const ALERT_STATE: Terms = {
@@ -327,54 +319,29 @@ export const ALERT_TYPE: Terms = {
   operational: { label: "Operational" },
 };
 
-/** A temporary allow's state (`AllowState`). */
 export const ALLOW_STATE: Terms = {
-  active: { label: "Active", help: "In force on its edge." },
-  revoked: { label: "Revoked", help: "The edge confirmed the revoke; its log has not reported the end yet." },
-  ended: { label: "Ended", help: "The edge logged its end." },
-  expired: { label: "Expired", help: "Past its reported expiry with no later news from the edge." },
+  active: { label: "Active" },
+  revoked: { label: "Revoked" },
+  ended: { label: "Ended" },
+  expired: { label: "Expired" },
 };
 
-/** Whose addresses a firewall grant covers (`FwGranularity`). */
+/** Whom an address admitted to the destination firewall is opened for. */
 export const FW_GRANULARITY: Terms = {
-  per_device: {
-    label: "Per device (its known addresses)",
-    help: "The device that asked, plus its other addresses when its MAC is known; otherwise only the address that asked.",
-  },
-  global: { label: "Everyone on the edge", help: "Any device may reach an address once one device resolved it." },
+  per_device: { label: "Per device (its known addresses)" },
+  global: { label: "Everyone on the gateway" },
 };
 
 export const FW_MODE: Terms = {
-  enforce: { label: "Enforce", help: "Connections to addresses no device resolved are not let through by Picket's chain.", mode: "enforcing" },
-  monitor: { label: "Monitor", help: "Counts what enforcement would not have let through; blocks nothing.", mode: "observing" },
   off: { label: "Off" },
+  monitor: { label: "Monitor" },
+  enforce: { label: "Enforce" },
 };
 
-/** What a profile does when the firewall set is full (`OnFull`). */
 export const FW_ON_FULL: Terms = {
-  reply_anyway: { label: "Answer anyway", help: "The device gets its answer; the connection may not be let through." },
-  servfail: { label: "Fail the query", help: "The device gets SERVFAIL rather than an answer it cannot use." },
+  reply_anyway: { label: "Reply anyway" },
+  servfail: { label: "Return SERVFAIL" },
 };
-
-/**
- * Whether a network's answers wait for the edge's firewall (`NetworkPolicy.confirm_before_answer`).
- * Enforcing: on, a device gets a failed query in place of an answer it could not use.
- */
-export const FW_CONFIRM = {
-  true: {
-    label: "Wait for the firewall",
-    help: "An answer leaves only once the edge's firewall is confirmed open for every address in it; otherwise the query fails.",
-    mode: "enforcing",
-  },
-  false: { label: "Answer without waiting", help: "An answer leaves after the edge's short wait, whether or not the firewall is confirmed open." },
-} satisfies Terms;
-
-/**
- * What confirming does not cover (issue #133's scope): said wherever the setting is offered, so
- * it is not taken for more than it is.
- */
-export const FW_CONFIRM_LIMITS =
-  "This confirms the firewall entry, not that the connection will work, and not which name or app uses the address afterwards: an address opened for one name is open for anything else at it. It does not stop DNS sent another way, such as encrypted DNS straight to a resolver's address. Where an edge's firewall only monitors or is off, nothing is confirmed and nothing is blocked.";
 
 /** Why the edge's firewall failed a query in place of its answer (`fw.servfail` on a query record; `cause` of `fw_servfail`). */
 export const FW_SERVFAIL: Terms = {
@@ -393,10 +360,9 @@ export const BLOCK_RESPONSE: Terms = {
   custom_ip: { label: "Custom address", help: "The addresses set here for address queries, no records for other types." },
 };
 
-/** Which rules beyond plain blocks a feed keeps (`PolicyOption`). */
 export const POLICY_OPTION: Terms = {
-  drop: { label: "Drop" },
   keep: { label: "Keep" },
+  drop: { label: "Drop" },
 };
 
 export const PRIVATE_REVERSE: Terms = {
@@ -409,32 +375,16 @@ export const RESPONSE_CHECKS: Terms = {
   all: { label: "Check every answer" },
 };
 
-export const PROTO: Terms = {
-  udp: { label: "DNS (UDP)" },
-  tcp: { label: "DNS (TCP)" },
-  dot: { label: "DNS over TLS" },
-  doh: { label: "DNS over HTTPS" },
-};
-
-/** What an edge answers on, by the id it reports (`ListenerCertView.listener`, `listener_failed`'s key). */
-export const EDGE_LISTENER: Terms = {
-  dns: { label: "DNS (UDP and TCP)", help: "Plain DNS. What every device speaks; queries are not encrypted on the way to the edge." },
-  dot: { label: "DNS over TLS", help: "Encrypted DNS, usually on port 853. The device checks the edge's certificate." },
-  doh: { label: "DNS over HTTPS", help: "Encrypted DNS over HTTPS, used by browsers. It also serves temporary allows." },
-};
-
-/** How an edge reaches an upstream (`UpstreamDef.protocol`). */
 export const UPSTREAM_PROTOCOL: Terms = {
-  dot: { label: "DNS over TLS", help: "Encrypted. The edge checks the upstream's certificate against its TLS name." },
-  doh: { label: "DNS over HTTPS", help: "Encrypted. The edge checks the upstream's certificate against its TLS name." },
-  udp: { label: "Plain DNS (UDP)", help: "Not encrypted: only for a resolver on your own network." },
-  tcp: { label: "Plain DNS (TCP)", help: "Not encrypted: only for a resolver on your own network." },
+  dot: { label: "DNS over TLS (DoT)" },
+  doh: { label: "DNS over HTTPS (DoH)" },
+  udp: { label: "Plain DNS (UDP)" },
+  tcp: { label: "Plain DNS (TCP)" },
 };
 
-/** How an upstream group picks an upstream for a query (`GroupStrategy`). */
 export const GROUP_STRATEGY: Terms = {
-  fastest: { label: "Fastest", help: "Each query goes to the upstream that has been answering faster; one that fails is left out until it answers again." },
-  failover: { label: "In order", help: "Queries go to the first upstream in the list while it answers, and to the next one when it fails." },
+  fastest: { label: "Fastest" },
+  failover: { label: "Failover (in order)" },
 };
 
 /** What a forward zone does while its upstream group is down (`ZoneFallback`). */
@@ -524,21 +474,6 @@ export const EDGE_EVENT: Terms = {
   unifi_redirect_stop: { label: "Stopped a UniFi redirect", help: "The edge stopped or tore down a managed UniFi port-53 redirect." },
 };
 
-/** Something core asked an edge to do (`RequestView.kind`). */
-export const EDGE_REQUEST: Terms = {
-  flush_dns: { label: "Flush the answer cache" },
-  flush_lookups: { label: "Flush a lookup provider's cached verdicts" },
-  install_now: { label: "Install the software update" },
-  revoked_allows: { label: "Revoke temporary allows" },
-};
-
-/** Where a request to an edge stands (`RequestState`). */
-export const REQUEST_STATE: Terms = {
-  pending: { label: "Waiting for the edge", help: "Core sends it until the edge reports it done." },
-  applied: { label: "Done", help: "The edge reported it done." },
-  retired: { label: "No longer applies", help: "It stopped applying before the edge did it, so core no longer sends it." },
-};
-
 /** Why a request stopped applying before the edge did it (`RequestView.retired_reason`). */
 export const REQUEST_RETIRED: Terms = {
   provider_not_on_edge: {
@@ -560,34 +495,23 @@ export const SECRET_DELIVERY: Terms = {
   no_value: { label: "No value", help: "The secret has no value, so what needs it on this edge cannot sign in to its service." },
 };
 
-/** How a rule took part in a decision (`Match.role`). */
+/** A matching rule's part in a decision (`Role`). */
 export const MATCH_ROLE: Terms = {
-  decisive: { label: "Decided", help: "This rule decided the reply." },
-  also_matched: { label: "Also matched", help: "Matched too, but another rule had already decided." },
-  overridden: { label: "Overridden", help: "Matched, but an exception cancelled it." },
-  would_block: { label: "Would have blocked", help: "A rule of a bundle on trial. It did not change the reply.", mode: "observing" },
+  decisive: { label: "Decided" },
+  also_matched: { label: "Also matched" },
+  overridden: { label: "Overridden" },
 };
+
+/** The words for a match's role as core sends it: a name, or an object keyed by one. */
+export function matchRoleLabel(role: unknown): string {
+  if (role !== null && typeof role === "object") return label(MATCH_ROLE, Object.keys(role)[0]);
+  return typeof role === "string" ? label(MATCH_ROLE, role) : "Matched";
+}
 
 /**
  * Why a request got its profile: the edge's way (`selected` on a query record, `Observed.selected`,
  * `Reach.by_reason`) and core's for a plain request (`Configured.reason`), API-NEEDS A-4.
  */
-/** Where an effective setting value comes from (DESIGN §6.3). */
-export const PROVENANCE: Terms = {
-  override: { label: "Overridden", help: "This value is set on this object." },
-  preset: { label: "Inherited from", help: "This value comes from the preset the object was made from." },
-  default: { label: "Picket default", help: "Nothing is overridden here; Picket's default applies." },
-  managed: { label: "Managed by Picket", help: "Picket computes or protects this value; it cannot be changed here." },
-};
-
-/** The stages of delivery to edges (terminology §4). "Applied" is reserved for edges. */
-export const ROLLOUT_STAGE: Terms = {
-  saved: { label: "Saved", help: "Core stored the change." },
-  built: { label: "Built", help: "The bundle compiled with the current feed content." },
-  published: { label: "Published", help: "Core serves this version to edges." },
-  applied: { label: "Applied", help: "An edge reports it is running this version." },
-};
-
 /** Why a version core published is not applied on an edge (`RolloutItem.reason`, API-NEEDS A-3). `help` is what happens next. */
 export const ROLLOUT_REASON: Terms = {
   offline: { label: "Offline", help: "Core has not heard from the edge since it published this version. It applies it when it reconnects." },
@@ -606,24 +530,19 @@ export const ROLLOUT_REASON: Terms = {
   unknown: { label: "Not reported", help: "The edge is online and does not run it, and its release does not say why." },
 };
 
-/** What an edge's DoT or DoH serves, as the edge reports it now (`ListenerCertState`, #160). `help` is what happens next. */
+/** Whose certificate a TLS listener serves (`ListenerCertState`). */
 export const LISTENER_CERT_STATE: Terms = {
-  current: { label: "Current root", help: "Its certificate comes from the current root." },
-  other_root: {
-    label: "Another root",
-    help: "Its certificate comes from another root: the one before a zones change until its edge re-issues, which an online edge does within moments, or one core never made. Devices that trust the current root refuse it meanwhile.",
-  },
-  none: { label: "No certificate yet", help: "Its edge reports no certificate for it yet. An online edge asks core for one by itself." },
-  offline: { label: "Edge offline", help: "Not known: its edge has no connection to core. When the edge reconnects it gets a certificate from the root that is current at that time." },
+  current: { label: "Current root" },
+  other_root: { label: "Previous root" },
+  none: { label: "No certificate" },
+  offline: { label: "Offline" },
 };
 
-/** The areas alerts are filed under (core's `Area`): each has a tab on Alerts. */
-export type AlertArea = "traffic" | "lists" | "health";
-
-export const ALERT_AREA: Record<AlertArea, Term> = {
-  traffic: { label: "Traffic", help: "A device made a request: something was blocked, or an answered name was found bad." },
-  lists: { label: "Lists", help: "Rule quality: safety findings, broad rules, dropped rules, held updates, new feeds." },
-  health: { label: "System health", help: "Edges, core, providers and storage." },
+/** The area an alert is filed under (`Area`). */
+export const ALERT_AREA: Terms = {
+  health: { label: "System health" },
+  lists: { label: "Lists" },
+  traffic: { label: "Traffic" },
 };
 
 /**
@@ -776,35 +695,6 @@ export const ARCHIVE_REFUSAL: Terms = {
   timed_out: { label: "Archive time limit reached", help: "Reading the archive took longer than the provider's time limit." },
 };
 
-/** Offline query preview results and policy inputs. */
-export const QUERY_PREVIEW_OUTCOME: Terms = {
-  answer: { label: "Answer" }, block_response: { label: "Block response" },
-  servfail: { label: "Resolution failed" }, refused: { label: "Refused" }, unknown: { label: "Outcome depends on unknown state" },
-};
-export const QUERY_PREVIEW_POLICY: Terms = {
-  serving: { label: "Serving policy" }, proposed: { label: "Proposed policy" },
-  historical_bundle: { label: "Retained bundle with serving configuration" },
-};
-
-export const QUERY_PREVIEW_CONFIRMATION: Terms = {
-  confirmed: { label: "Edge confirmed" }, unconfirmed: { label: "Edge unconfirmed" },
-};
-export const QUERY_PREVIEW_ADDRESS_FROM: Terms = {
-  request: { label: "entered address" }, device_key: { label: "device key" },
-  last_seen: { label: "last seen on this edge" }, unknown: { label: "unknown" },
-};
-export const QUERY_PREVIEW_MAC_FROM: Terms = {
-  device_key: { label: "device key" }, controller: { label: "UniFi inventory" }, unknown: { label: "unknown" },
-};
-export const QUERY_PREVIEW_STAGE: Terms = {
-  query: { label: "Query name" }, cname: { label: "CNAME target" },
-  answer_ip: { label: "Answer address" }, provider_scope: { label: "Provider scope" },
-};
-export const QUERY_PREVIEW_MATCH: Terms = {
-  none: { label: "No matching rule" }, exception: { label: "Exception" },
-  block: { label: "Block" }, allow: { label: "Allow" }, in_scope: { label: "In scope" },
-  rewrite: { label: "DNS rewrite" }, host_mapping: { label: "Host mapping" },
-};
 /** HTTP feed archive modes accepted by this build. */
 export const ARCHIVE_FORMATS = [
   { value: "auto", label: "Detect from file contents" },

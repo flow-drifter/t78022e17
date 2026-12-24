@@ -784,7 +784,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
 
     // Live self-test
     fireEvent.click(screen.getByRole("button", { name: /Test now/i }));
-    expect(await screen.findByText("Self-test finished: pass")).toBeInTheDocument();
+    expect(await screen.findByText("Self-test finished: passed")).toBeInTheDocument();
 
     // Live cache flush requires confirmation and separates requested/pending from confirmed
     fireEvent.click(screen.getByRole("button", { name: /Clear cache/i }));
@@ -3058,7 +3058,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     fireEvent.click(within(inspector).getByRole("button", { name: /Test now/i }));
     expect(await within(inspector).findByText("Provider is reloading")).toBeInTheDocument();
     fireEvent.click(within(inspector).getByRole("button", { name: "Retry test" }));
-    expect(await screen.findByText("Self-test finished: pass")).toBeInTheDocument();
+    expect(await screen.findByText("Self-test finished: passed")).toBeInTheDocument();
     expect(within(inspector).queryByText("Provider is reloading")).not.toBeInTheDocument();
 
     // 3. Switch to Settings: a background last_self_test / cache_generation update does NOT cause a false conflict.

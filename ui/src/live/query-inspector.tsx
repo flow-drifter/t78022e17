@@ -33,6 +33,7 @@ import { asReason, reasonWords } from "@/features/queries/reason";
 import { comparisonCause, comparisonOutcome } from "@/features/queries/comparison";
 import { resolverRaces, rowOutcome, words, type Span } from "@/features/queries/waterfall-outcomes";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
+import { matchRoleLabel } from "@/lib/terms";
 import { displayValue, escapeControl } from "@/lib/text";
 import { DeviceArt } from "../../console/art";
 import {
@@ -662,7 +663,7 @@ function ExplainResultView({ data }: Readonly<{ data: Explanation }>) {
         <div key={`${m.feed}:${m.line ?? "none"}:${i}`}>
           <small>
             {escapeControl(m.feed)}
-            {m.line != null ? ` · line ${fmt(m.line)}` : ""} ({formatOutcome(m.role)})
+            {m.line != null ? ` · line ${fmt(m.line)}` : ""} ({matchRoleLabel(m.role)})
           </small>
           <code className="rule">{escapeControl(m.rule)}</code>
         </div>
@@ -768,7 +769,7 @@ function QueryAttributionBlock({ attr }: Readonly<{ attr: NonNullable<LogDetail[
             <div key={`${m.feed}:${m.line ?? "none"}:${i}`}>
               <small>
                 {escapeControl(m.feed)}
-                {m.line != null ? ` · line ${fmt(m.line)}` : ""} ({escapeControl(m.role)})
+                {m.line != null ? ` · line ${fmt(m.line)}` : ""} ({matchRoleLabel(m.role)})
               </small>
               <code className="rule">{escapeControl(m.text)}</code>
             </div>

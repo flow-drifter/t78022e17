@@ -32,6 +32,7 @@ import {
   SavingFields,
 } from "../../console/primitives";
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { FieldError } from "./field-error";
 import { probeLabel, probeTone } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
@@ -516,15 +517,6 @@ function formatProxySaveNotice(warnings: readonly Issue[], isNew: boolean, isNes
     return `Proxy created with warning${warnings.length === 1 ? "" : "s"}: ${summary}`;
   }
   return isNew ? "Proxy created with warnings" : "Proxy saved with warnings";
-}
-
-function FieldError({ message }: Readonly<{ message?: string }>) {
-  if (!message) return null;
-  return (
-    <span className="field-error" role="alert">
-      {message}
-    </span>
-  );
 }
 
 function ProxyGatewayAccessFields({

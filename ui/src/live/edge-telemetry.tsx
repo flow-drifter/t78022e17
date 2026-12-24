@@ -12,6 +12,7 @@ import {
   metricsRangeParams,
 } from "@/features/status/metrics";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
+import { DECISION, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal, decisionColours } from "../../console/chart-filters";
 import { ChartBars, type ChartPart, type ChartPoint } from "../../console/charts";
@@ -24,11 +25,11 @@ import { buildQueryWindowFilters } from "./queries";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 
 const DECISION_ORDER = [
-  { key: "allow", label: "Allowed", colour: "blue", bar: "blue-fill" },
-  { key: "block", label: "Blocked", colour: "red", bar: "coral" },
-  { key: "refused", label: "Refused", colour: "amber", bar: "gold" },
-  { key: "servfail", label: "Failed", colour: "violet", bar: "violet" },
-  { key: "rewrite", label: "Rewritten", colour: "teal", bar: "teal" },
+  { key: "allow", label: label(DECISION, "allow"), colour: "blue", bar: "blue-fill" },
+  { key: "block", label: label(DECISION, "block"), colour: "red", bar: "coral" },
+  { key: "refused", label: label(DECISION, "refused"), colour: "amber", bar: "gold" },
+  { key: "servfail", label: label(DECISION, "servfail"), colour: "violet", bar: "violet" },
+  { key: "rewrite", label: label(DECISION, "rewrite"), colour: "teal", bar: "teal" },
 ] as const;
 
 function recordLinePoints(

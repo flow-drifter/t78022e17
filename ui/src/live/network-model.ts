@@ -6,6 +6,7 @@ import type {
   ProfileDef,
   UnifiEdgeStatus,
 } from "@/api/types";
+import { FW_GRANULARITY, FW_MODE, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 
 export const NONE_PROFILE = "none";
@@ -165,13 +166,11 @@ export function formatIpv6Policy(ipv6: NetworkPolicy["ipv6"] | undefined): strin
 }
 
 export function formatFirewallMode(dest: NetworkPolicy["destination"] | undefined): string {
-  if (dest === "enforce") return "Enforce";
-  if (dest === "monitor") return "Monitor";
-  return "Off";
+  return label(FW_MODE, dest ?? "off");
 }
 
 export function formatFirewallGranularity(granularity: NetworkPolicy["granularity"] | undefined): string {
-  return granularity === "global" ? "All devices on this gateway" : "Requesting device";
+  return label(FW_GRANULARITY, granularity ?? "per_device");
 }
 
 export function formatFirewallSummary(policy: NetworkPolicy | undefined): string {

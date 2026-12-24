@@ -1,10 +1,7 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, FlaskConical } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
-import { client, unwrap } from "@/api/http";
-import { useEntities } from "@/api/queries/entities";
-import { qk } from "@/api/queries/keys";
+import { useEntities, useProfileResolved } from "@/api/queries/entities";
 import {
   useKeepProfileTrial,
   usePromoteProfileTrial,
@@ -26,15 +23,6 @@ import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 import { isResourceConflict, mapWriteError } from "./write-feedback";
 
 export const TRIAL_BUNDLE_LIMIT = 64;
-
-function useProfileResolvedRevision(profileId: string | undefined, enabled = true) {
-  return useQuery({
-    queryKey: [...qk.entity("profiles", profileId ?? ""), "resolved"] as const,
-    queryFn: ({ signal }) =>
-      unwrap(client.GET("/api/ui/v1/profiles/{id}/resolved", { params: { path: { id: profileId ?? "" } }, signal })),
-    enabled: Boolean(profileId) && enabled,
-  });
-}
 
 function trialWriteError(e: unknown): Error {
   if (e instanceof ApiError && e.status === 409 && (e.code === "intent_changed" || e.code === "bundle_changed")) {
@@ -78,7 +66,7 @@ export function LiveStartTrial({
   const [pinnedRevision, setPinnedRevision] = useState<string | undefined>(undefined);
   const [pinnedProfile, setPinnedProfile] = useState<string>("");
 
-  const resolvedQuery = useProfileResolvedRevision(profileId || undefined, Boolean(profileId));
+  const resolvedQuery = useProfileResolved(profileId || undefined);
   // Pin the revision that was loaded for the selected profile when the operator reviewed it,
   // waiting for any in-flight refetch to settle so 409 reloads never re-pin stale cached data.
   if (profileId && !resolvedQuery.isFetching && resolvedQuery.data && pinnedProfile !== profileId) {
@@ -559,7 +547,7 @@ export function LiveBundleTrialCard({
   const [window, setWindow] = useState<TrialWindow>("24h");
   const queryRange: TrialResultsRange = range ? trialRangeForSpan(range) : window;
   const resultsQuery = useTrialResults(profile.id, bundle.id, queryRange);
-  const resolvedQuery = useProfileResolvedRevision(profile.id, true);
+  const resolvedQuery = useProfileResolved(profile.id);
   const bundlesQuery = useEntities("bundles");
   // Capture the profile and bundle revisions seen when the trial card loaded so concurrent edits
   // fail safely with 409 instead of being silently overwritten.

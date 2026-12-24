@@ -243,3 +243,21 @@ export function useLatestAsync() {
 
   return useMemo(() => ({ run, cancel }), [run, cancel]);
 }
+
+/** The colour of a DNS decision (`LogDecision`). */
+export function decisionTone(decision: string): string {
+  if (decision === "block") return "red";
+  if (decision === "allow") return "green";
+  if (decision === "rewrite") return "blue";
+  return "amber";
+}
+
+export function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+/** A field that holds text, as it is; undefined when it is empty or something else. */
+export function strField(obj: Record<string, unknown>, key: string): string | undefined {
+  const v = obj[key];
+  return typeof v === "string" && v.length > 0 ? v : undefined;
+}

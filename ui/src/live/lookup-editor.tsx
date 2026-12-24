@@ -14,6 +14,7 @@ import type {
 } from "@/api/types";
 import { scopeRefusal } from "@/features/lookup-providers/policy";
 import { matchesPattern } from "@/lib/schema";
+import { LOOKUP_FAIL_MODE, options } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
   Choice,
@@ -2414,10 +2415,7 @@ function LookupPolicySections({
             label="Failure mode"
             value={failMode}
             edited={hasNested(draft.stored, ["fail_mode"])}
-            options={[
-              { value: "open", label: "Fail open (allow and recheck in background)" },
-              { value: "closed", label: "Fail closed (use profile block response)" },
-            ]}
+            options={options(LOOKUP_FAIL_MODE)}
             onChange={(v) => onSetStored(["fail_mode"], v)}
           />
         </InheritedField>

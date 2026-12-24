@@ -2,8 +2,6 @@ import type { QueryStatus, UseQueryResult } from "@tanstack/react-query";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
-  ArrowDown,
-  ArrowUp,
   MonitorSmartphone,
   Network,
   Router,
@@ -40,6 +38,7 @@ import type {
 } from "@/api/types";
 import { sameJson } from "@/features/lists/inherit";
 import { assignmentReason } from "@/features/unifi/reasons";
+import { FW_GRANULARITY, FW_MODE, FW_ON_FULL, options } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
   Action,
@@ -102,6 +101,7 @@ import {
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
 import { EntityConflictBanner } from "./references";
+import { sortAriaValue, SortIcon } from "./sorting";
 import { unifiClientRowId } from "./unifi-identity";
 import { mapWriteError } from "./write-feedback";
 
@@ -166,16 +166,6 @@ function bindingChangesFingerprint(
     .map((u) => [u.id ?? "", u.generation, u.edge, u.object, u.profile, Boolean(u.additional)] as const)
     .toSorted((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
   return JSON.stringify({ generation, saved, del, upsert });
-}
-
-function sortAriaValue(active: boolean, desc: boolean): "ascending" | "descending" | "none" {
-  if (!active) return "none";
-  return desc ? "descending" : "ascending";
-}
-
-function SortIcon({ active, desc }: Readonly<{ active: boolean; desc: boolean }>) {
-  if (!active) return null;
-  return desc ? <ArrowDown size={13} aria-hidden /> : <ArrowUp size={13} aria-hidden />;
 }
 
 function SortableHeader({
@@ -1920,11 +1910,7 @@ function NetworkPolicyEditor({
               label="Destination firewall"
               value={destination}
               disabled={!canFullEdit}
-              options={[
-                { value: "off", label: "Off" },
-                { value: "monitor", label: "Monitor" },
-                { value: "enforce", label: "Enforce" },
-              ]}
+              options={options(FW_MODE)}
               onChange={(v) =>
                 patchDraft({
                   destination: v === "enforce" || v === "monitor" ? v : "off",
@@ -1950,10 +1936,7 @@ function NetworkPolicyEditor({
                       label="Firewall scope"
                       value={granularity}
                       disabled={!canFullEdit}
-                      options={[
-                        { value: "per_device", label: "Requesting device" },
-                        { value: "global", label: "All devices on this gateway" },
-                      ]}
+                      options={options(FW_GRANULARITY)}
                       onChange={(v) => patchDraft({ granularity: v === "global" ? "global" : "per_device" })}
                     />
                     <small>
@@ -1978,10 +1961,7 @@ function NetworkPolicyEditor({
                             label="When set is full"
                             value={onFull}
                             disabled={!canFullEdit}
-                            options={[
-                              { value: "reply_anyway", label: "Reply anyway" },
-                              { value: "servfail", label: "Return SERVFAIL" },
-                            ]}
+                            options={options(FW_ON_FULL)}
                             onChange={(v) => patchDraft({ on_full: v === "servfail" ? "servfail" : "reply_anyway" })}
                           />
                         </div>

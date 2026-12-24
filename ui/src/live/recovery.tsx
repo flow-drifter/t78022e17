@@ -23,6 +23,7 @@ import type { ListenerCertState, ListenerCertView, SettingsView } from "@/api/ty
 import { isDnsLabel } from "@/lib/ids";
 import { isIpAddress } from "@/lib/ip";
 import { derFingerprint, rootCertificate, type RootCertificate } from "@/lib/pem";
+import { LISTENER_CERT_STATE, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
 import { Note, SavingFields, SettingsGroup, State } from "../../console/primitives";
@@ -97,18 +98,12 @@ function validateZonesDraft(proposed: readonly string[], view: SettingsView): st
   return "";
 }
 
-function listenerStateBadge(state: ListenerCertState): { label: string; tone: string } {
-  switch (state) {
-    case "current":
-      return { label: "Current root", tone: "green" };
-    case "other_root":
-      return { label: "Previous root", tone: "amber" };
-    case "none":
-      return { label: "No certificate", tone: "amber" };
-    case "offline":
-      return { label: "Offline", tone: "gray" };
-  }
-}
+const LISTENER_CERT_TONE: Record<ListenerCertState, string> = {
+  current: "green",
+  other_root: "amber",
+  none: "amber",
+  offline: "gray",
+};
 
 function groupListenersByEdge(listeners: readonly ListenerCertView[]) {
   const byEdge = new Map<string, { edgeId: string; edgeName: string; items: ListenerCertView[] }>();
@@ -779,10 +774,9 @@ function LanCaGatewaySection({
           <span>{escapeControl(group.edgeName || group.edgeId)}</span>
           <span className="row">
             {group.items.map((item) => {
-              const badge = listenerStateBadge(item.state);
               return (
-                <State key={item.listener} tone={badge.tone}>
-                  {item.listener.toUpperCase()}: {badge.label}
+                <State key={item.listener} tone={LISTENER_CERT_TONE[item.state]}>
+                  {item.listener.toUpperCase()}: {label(LISTENER_CERT_STATE, item.state)}
                 </State>
               );
             })}

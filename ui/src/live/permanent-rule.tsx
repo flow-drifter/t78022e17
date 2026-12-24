@@ -14,6 +14,7 @@ import { hostMappingRewrites, outcomeName, PARTIAL_EXPLANATION, underZone } from
 import { escapeControl } from "@/lib/text";
 import { Choice, FactList, Note, PanelAction, UnavailableAction } from "../../console/primitives";
 import { timestamp } from "../../console/time";
+import { sameStringList } from "./helpers";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
@@ -496,10 +497,6 @@ function useRewritePrecedence(
 
 function profileListText(profiles: readonly ProfileDef[]): string {
   return profiles.map((p) => escapeControl(p.name || p.id || "")).join(", ");
-}
-
-function sameStringList(a: readonly string[], b: readonly string[]): boolean {
-  return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
 function RuleReachSummary({

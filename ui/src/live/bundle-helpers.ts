@@ -7,18 +7,6 @@ import { fmt } from "../../console/routes";
 
 export type BundleTier = Tier;
 
-export const BUNDLE_TIER_OPTIONS: { value: BundleTier; label: string }[] = [
-  { value: "hot", label: "Hot (memory)" },
-  { value: "auto", label: "Auto (under cap)" },
-  { value: "cold", label: "Cold (disk)" },
-];
-
-export const BUNDLE_TIER_LABEL: Record<BundleTier, string> = {
-  hot: "Hot",
-  auto: "Auto",
-  cold: "Cold",
-};
-
 export function memberTier(member: Pick<BundleFeed, "tier">): BundleTier {
   if (member.tier === "cold" || member.tier === "auto" || member.tier === "hot") return member.tier;
   return "hot";

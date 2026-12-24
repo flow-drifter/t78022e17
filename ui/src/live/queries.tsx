@@ -18,6 +18,7 @@ import type {
   ProfileDef,
 } from "@/api/types";
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
+import { DECISION, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { ChartBars, type ChartPart, type ChartPoint } from "../../console/charts";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
@@ -34,15 +35,15 @@ import {
   tickTime,
   type TimeSpan,
 } from "../../console/time-span";
-import { shouldSelectLiveRow } from "./helpers";
+import { decisionTone, shouldSelectLiveRow } from "./helpers";
 import { useLiveSession } from "./provider";
 
 const DECISION_ITEMS = [
-  { id: "allow", label: "Allowed", colour: "blue", barColour: "blue-fill" },
-  { id: "block", label: "Blocked", colour: "red", barColour: "coral" },
-  { id: "refused", label: "Refused", colour: "amber", barColour: "gold" },
-  { id: "servfail", label: "Failed", colour: "violet", barColour: "violet" },
-  { id: "rewrite", label: "Rewritten", colour: "teal", barColour: "teal" },
+  { id: "allow", label: label(DECISION, "allow"), colour: "blue", barColour: "blue-fill" },
+  { id: "block", label: label(DECISION, "block"), colour: "red", barColour: "coral" },
+  { id: "refused", label: label(DECISION, "refused"), colour: "amber", barColour: "gold" },
+  { id: "servfail", label: label(DECISION, "servfail"), colour: "violet", barColour: "violet" },
+  { id: "rewrite", label: label(DECISION, "rewrite"), colour: "teal", barColour: "teal" },
 ] as const;
 
 type DecisionValue = (typeof DECISION_ITEMS)[number]["id"];
@@ -299,13 +300,6 @@ function serializeDecisionList(selected: readonly string[]): string | undefined 
   const ordered = DECISION_IDS.filter((id) => chosen.has(id));
   if (ordered.length === 0 || ordered.length === DECISION_IDS.length) return undefined;
   return ordered.join(",");
-}
-
-function decisionTone(decision: string): string {
-  if (decision === "block") return "red";
-  if (decision === "allow") return "green";
-  if (decision === "rewrite") return "blue";
-  return "amber";
 }
 
 function parseMatchParam(raw: string | undefined): MatchMode {

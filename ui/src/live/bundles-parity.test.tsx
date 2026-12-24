@@ -229,11 +229,11 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     expect(adsCheck.checked).toBe(false);
     fireEvent.click(adsCheck);
     expect(adsCheck.checked).toBe(true);
-    expect(screen.getByRole("combobox", { name: "Ads Feed: storage tier" })).toHaveTextContent("Cold (disk)");
+    expect(screen.getByRole("combobox", { name: "Ads Feed: storage tier" })).toHaveTextContent("On disk");
 
     // Switch tier from cold -> auto (tier-only edit enables Apply Changes).
     fireEvent.click(screen.getByRole("combobox", { name: "Ads Feed: storage tier" }));
-    const autoOpt = await screen.findByRole("option", { name: "Auto (under cap)" });
+    const autoOpt = await screen.findByRole("option", { name: "Automatic by use" });
     fireEvent.pointerDown(autoOpt);
     fireEvent.mouseUp(autoOpt);
     fireEvent.click(autoOpt);
