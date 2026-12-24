@@ -2013,9 +2013,9 @@ pub fn run_check(
     repair: bool,
     config_path: &Path,
     state_path: &Path,
+    firewall: Option<fs::File>,
 ) -> Result<bool> {
     let (probe_uid, probe_gid) = resolve_probe_user(cfg, uids)?;
-    let firewall = fail_fast::lock(state_path);
     let mut chains = check_and_repair_chains(cfg, uids, repair, state_path)?;
     let raw_drops = |family: Family| {
         let label = format!("{} *raw", family.label());

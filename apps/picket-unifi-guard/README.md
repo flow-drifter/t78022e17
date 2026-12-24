@@ -51,7 +51,8 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
        minutes after the start or ten minutes later.
      - `check` says whether it is loaded and in its place, and warns if there is no such place or the
        kernel or `ip` doesn't support it. `check --repair` puts it back.
-     - `remove` and `uninstall` delete it before the chains, and stop if that fails. A reboot clears it.
+     - `remove` and `uninstall` delete it before the chains, and stop if that fails or
+       `ip` can't list the rules. A reboot clears it.
        Its `protocol` value is 88, and only a rule that is the same in every part is deleted.
      - An address in a WAN's own subnet, or a default route in `main`, isn't covered: those connections
        are still dropped without an answer.

@@ -229,6 +229,8 @@ fn record_failure_if_enabled(status_file: Option<&str>, write_public: bool, mode
 }
 
 fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
+    // Before the configuration is read, so that a run that waited doesn't load an older one.
+    let _firewall = fail_fast::lock(&state_path_for(config_path));
     let cfg = match load_config(config_path) {
         Ok(c) => c,
         Err(err) => {
@@ -261,7 +263,6 @@ fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
             return Err(err);
         }
     };
-    let _firewall = fail_fast::lock(&state_path_for(config_path));
     if let Err(err) = apply_rules(&cfg, &uids, &state_path_for(config_path), dry_run) {
         if !dry_run {
             record_failure_if_enabled(
@@ -495,6 +496,7 @@ fn cmd_console_ui(config_path: &Path, enabled: bool, target: ConsoleUiTarget) ->
 }
 
 fn cmd_check(config_path: &Path, repair: bool, allow_untested_model: bool) -> Result<bool> {
+    let firewall = fail_fast::lock(&state_path_for(config_path));
     let cfg = match load_config(config_path) {
         Ok(c) => c,
         Err(err) => {
@@ -535,7 +537,7 @@ fn cmd_check(config_path: &Path, repair: bool, allow_untested_model: bool) -> Re
             return Err(err);
         }
     };
-    run_check(&cfg, &uids, repair, config_path, &state_path)
+    run_check(&cfg, &uids, repair, config_path, &state_path, firewall)
 }
 
 fn write_status(
