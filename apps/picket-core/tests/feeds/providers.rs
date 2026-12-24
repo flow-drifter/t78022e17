@@ -3816,6 +3816,13 @@ async fn provider_files_probe_and_atomic_apply_and_format_mismatch() {
     )
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let (st, v) = post(
+        &c,
+        "/feed-providers/gh/files/apply",
+        json!({"add": [{"file": "lists/ab.txt", "feed": {"update_gates": {"max_change_ratio": 2.0}}}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
 
     // 4. More than one inclusion glob pattern is refused (`too_many_globs`).
     let mut bad_p = get_json(&c, "/feed-providers/gh").await;

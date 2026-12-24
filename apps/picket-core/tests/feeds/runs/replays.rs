@@ -101,7 +101,7 @@ async fn unreprocessed(c: &Core, feed: &str) -> i64 {
 fn aggregate(id: &str) -> Value {
     json!({"id": id, "name": id, "provider": "http",
            "provider_config": {"url": format!("https://{HOST}/{id}.txt")}, "format": "plain",
-           "modes": {"dns": {"mode": "aggregate"}}, "update_gates": {"max_change_ratio": 100.0}})
+           "modes": {"dns": {"mode": "aggregate"}}, "update_gates": {"max_change_ratio": 1.0, "min_change_allowance": 1000}})
 }
 
 async fn merge(c: &Core, feed: &str, body: &'static str) {
@@ -1313,7 +1313,8 @@ async fn a_settings_edit_that_allows_more_waits_for_approval() {
     let c = core_with(Some(&srv), None).await;
     let def = |id: &str, domains_as: &str| {
         let mut f = feed_def(id, domains_as);
-        f["update_gates"] = json!({"max_change_ratio": 100.0, "confirm_after": "1s"});
+        f["update_gates"] =
+            json!({"max_change_ratio": 1.0, "min_change_allowance": 1000, "confirm_after": "1s"});
         f
     };
     *body.lock().unwrap() = "one.example.com\ntwo.example.com\ngithub.io\n".into();
@@ -2287,7 +2288,8 @@ async fn a_download_cannot_pass_a_waiting_approval() {
     let (srv, body) = list_server().await;
     let c = core_with(Some(&srv), None).await;
     let mut def = feed_def("f", "exact");
-    def["update_gates"] = json!({"max_change_ratio": 100.0, "confirm_after": "1s"});
+    def["update_gates"] =
+        json!({"max_change_ratio": 1.0, "min_change_allowance": 1000, "confirm_after": "1s"});
     *body.lock().unwrap() = "once-ignored.example\nkept.example\n".into();
     create_feed(&c, def).await;
     first_run(&c, "f").await;

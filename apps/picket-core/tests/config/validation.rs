@@ -1671,6 +1671,76 @@ fn feed_provider_configs() {
     }
 }
 
+/// A `files` entry's feed settings are checked as a save of the feed checks them: with a new
+/// provider, for a file added later and for a glob whose files are listed later. A stored entry
+/// that isn't valid blocks no other edit, but adds no feed.
+#[test]
+fn a_files_entrys_feed_settings_are_checked_as_a_feeds() {
+    let mut c = Cfg::new();
+    let bad = [
+        json!({"update_gates": {"max_change_ratio": 100.0}}),
+        json!({"update_gates": {"max_parse_error_ratio": 1.5}}),
+        json!({"update_gates": {"reject_drop_ratio": 0.0}}),
+        json!({"update_gates": {"min_entries": 5, "max_entries": 4}}),
+        json!({"update_gates": {"confirm_after": "8d"}}),
+        json!({"modes": {"dns": {"mode": "replace", "expire_after": "1d"}}}),
+        json!({"modes": {"dns": {"mode": "aggregate", "expire_after": "1m"}}}),
+        json!({"format": "suricata", "format_options": {"domains_as": "exact"}}),
+    ];
+    let lists = |files: Value| {
+        let mut p = fp("lists", "github", json!({"owner": "o", "repo": "r"}));
+        p["files"] = files;
+        p
+    };
+    c.ok(EntityKind::FeedProvider, lists(json!([])));
+    stored_listing(&c, "lists", &["x.txt"]);
+    for (i, settings) in bad.iter().enumerate() {
+        let mut feed = settings.clone();
+        if feed.get("format").is_none() {
+            feed["format"] = json!("plain");
+        }
+        // The same settings are refused in a feed of its own.
+        let mut own = feed.clone();
+        own["id"] = json!(format!("own{i}"));
+        own["name"] = json!("Own");
+        assert!(c.create(EntityKind::Feed, own).is_err(), "{settings}");
+        let mut new = fp(
+            &format!("new{i}"),
+            "http",
+            json!({"url": "https://x.example/l.txt"}),
+        );
+        new["files"] = json!([{"match": "response", "feed": feed}]);
+        refused(c.create(EntityKind::FeedProvider, new), "bad_feed");
+        for file in ["x.txt", "*.csv"] {
+            let p = lists(json!([{"match": file, "feed": settings}]));
+            refused(c.update(EntityKind::FeedProvider, "lists", p), "bad_feed");
+        }
+    }
+    // The name a feed gets from its file fits too.
+    let long = format!("{}.txt", "x".repeat(200));
+    stored_listing(&c, "lists", &["x.txt", &long]);
+    let p = lists(json!([{"match": long, "feed": {"format": "plain"}}]));
+    let out = c.update(EntityKind::FeedProvider, "lists", p).unwrap();
+    assert_eq!(out.feeds_added.len(), 1);
+    assert!(c.issues().iter().all(|i| i.severity != Severity::Error));
+    let entry =
+        |gates: Value| json!([{"match": "x.txt", "feed": {"format": "plain", "update_gates": gates}}]);
+    let stored = entry(json!({"max_change_ratio": 2.0, "confirm_after": "8d"}));
+    c.conn
+        .execute(
+            "UPDATE feed_providers SET files_json = ?1 WHERE id = 'lists'",
+            [stored.to_string()],
+        )
+        .unwrap();
+    // One of its two errors can be corrected without the other.
+    for files in [stored, entry(json!({"confirm_after": "8d"}))] {
+        let mut p = lists(files);
+        p["name"] = json!("Renamed");
+        let out = c.update(EntityKind::FeedProvider, "lists", p).unwrap();
+        assert!(out.feeds_added.is_empty(), "{:?}", out.feeds_added);
+    }
+}
+
 #[test]
 fn feed_provider_rules() {
     // providers.md §2–§3, feeds.md §1, feed-scheduling.md §7.

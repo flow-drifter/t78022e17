@@ -32,7 +32,7 @@ fn download(id: &str, format: &str) -> Value {
     json!({"id": id, "name": id, "provider": "http",
            "provider_config": {"url": format!("https://{HOST}/{id}.txt")}, "format": format,
            "modes": {"dns": {"mode": "aggregate"}, "browser": {"mode": "aggregate"}},
-           "update_gates": {"max_change_ratio": 100.0, "max_parse_error_ratio": 1.0}})
+           "update_gates": {"max_change_ratio": 1.0, "min_change_allowance": 1000, "max_parse_error_ratio": 1.0}})
 }
 
 /// Imports `feed`'s export as the new manual feed `copy`.

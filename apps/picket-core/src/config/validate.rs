@@ -2882,7 +2882,8 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
             {
                 o.err(e, id, Some(&field), "bad_file", msg);
             }
-            if let Err(msg) = crate::feeds::select::check_template(f.feed.as_ref()) {
+            let template = crate::feeds::select::check_template(f.feed.as_ref());
+            for msg in template.err().unwrap_or_default() {
                 o.err(e, id, Some(&format!("{field}.feed")), "bad_feed", msg);
             }
             // providers.md §3: a module may write its files in some formats only
