@@ -784,6 +784,11 @@ fn a_merged_delta_keeps_its_deletions() {
         (33, [None, None, None]),
     ]
     .into();
+    // The base keeps its row, with the time the scrub read it.
+    let base_row = |core: &Connection| crate::store::keys::row(core, B).unwrap().unwrap().files[0].clone();
+    crate::store::keys::scrubbed(&core, B, &base_row(&core).file, 1_234).unwrap();
+    let scrubbed = base_row(&core);
+    assert_eq!(scrubbed.checked_at, Some(1_234));
     let mut merges = 0;
     for i in 0..44 {
         let mut changes = vec![(format!("org.n{i:02}"), there(Part::Hot, 1))];
@@ -814,10 +819,17 @@ fn a_merged_delta_keeps_its_deletions() {
                     "call {n}: {files:?}"
                 );
             }
+            // A merge written whole whose commit never comes goes too.
+            let before = mem.files();
+            drop(prepare_on(&keys, &mut core, plan(false, false)).unwrap());
+            assert_eq!(mem.files(), before);
+            let placed = |p: &&std::path::PathBuf| p.starts_with("/d/bundles");
+            assert!(before.iter().filter(placed).eq(on_disk.iter().filter(placed)));
         }
         commit(&mut core, plan(false, false));
         let view = keys.registry().view(B);
         assert_eq!(view.keys[0].path(), base, "build {i}: the base stays");
+        assert_eq!(base_row(&core), scrubbed, "build {i}");
         if view.keys.len() < files {
             assert_eq!(view.keys.len(), 2);
             // In the fourth merge the names are back.
