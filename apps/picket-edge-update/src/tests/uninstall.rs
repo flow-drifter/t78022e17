@@ -228,6 +228,36 @@ fn only_the_matching_flag_goes_on_without_unifi_or_an_access_point() {
     }
 }
 
+/// The bypass is all that keeps DNS working while a redirect to the stopped edge is loaded.
+#[test]
+fn the_bypass_stays_while_a_redirect_is_loaded_unless_told_otherwise() {
+    let (w, before) = installed();
+    w.sys.fail("picket-edge-helper wait-redirects-gone", 2);
+    let unifi = UninstallOptions {
+        ignore_unifi_errors: true,
+        ignore_ap_errors: true,
+        ..yes()
+    };
+    let (r, _) = run(&w, unifi);
+    let e = r.unwrap_err();
+    assert!(e.contains("run the same command again"), "{e}");
+    assert!(!e.contains("--ignore-unifi-errors"), "{e}");
+    assert_eq!(w.sys.state(HELPER), "active", "it holds the bypass");
+    let calls = w.sys.calls();
+    assert!(!calls.iter().any(|c| c.starts_with("picket-edge-helper remove")));
+
+    let (r, text) = run(
+        &w,
+        UninstallOptions {
+            ignore_redirects: true,
+            ..yes()
+        },
+    );
+    r.unwrap();
+    assert!(text.contains("WARNING"), "{text}");
+    assert_eq!(tree(&w), before);
+}
+
 #[test]
 fn the_gateways_own_guard_keeps_the_account_it_exempts() {
     let (w, _) = installed();

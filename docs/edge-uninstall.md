@@ -38,7 +38,11 @@ server first and add `--ignore-gateway-guard`, or remove the guard as
    it stays off until the access point is restarted; uninstalling restarts nothing. An access point
    that needed the guard once, and that the edge couldn't clean since, is named here too.
 5. `picket-edge-helper wait-redirects-gone`: UniFi takes deleted redirects out of the kernel a little
-   later. If one is still there after 30 seconds, it stops, with the bypass in place.
+   later: usually within seconds, but after several minutes when a firewall, such as
+   `picket-unifi-guard`, drops what UniFi asks its cloud first. If a redirect is still there after
+   4 minutes, uninstalling stops, with the bypass in place. Run it again later to finish.
+   `--ignore-unifi-errors` doesn't skip this step, because without the bypass DNS would stop on a
+   network whose redirect still points to the edge.
    Then `picket-edge-helper remove`: Picket's firewall rules, chains and ipsets, the bypass included.
 6. The `picket-edge*` units, and the owner and mode of `/run/xtables.lock`.
 7. Picket's directory on the SSD, `/data/picket`, and the accounts `picket` and `picket-helper`.
@@ -69,6 +73,7 @@ units are gone it can also be run from an unpacked release.
 |---|---|
 | UniFi doesn't answer | Try again later. If the stored API key no longer works, run `picket-edge cleanup-unifi --yes --include-profile-objects --api-key-file <file>` by hand, then uninstall with `--ignore-unifi-errors`. A `PicketEdge:` NAT rule left in UniFi stops DNS on its network until it is deleted there. Access points need the key too: clean them by hand as below, then add `--ignore-ap-errors` |
 | Core can't be told which NAT rules are gone, or still lists some | Uninstalling goes on, and Core keeps those rows under outstanding cleanup. Check in UniFi that the rules are gone, delete the edge in Core, then dismiss the rows on Core's Networks page |
+| UniFi hasn't dropped a redirect yet | Wait a few minutes and run the same command again. If the rule stays, delete the `PicketEdge:` NAT rule in UniFi. If it belongs to another DNS server on this gateway, go on with `--ignore-redirects` |
 | The edge's data directory can't be opened | Mount its drive. If the data is gone, check UniFi and the access points by hand and give both flags, `--ignore-unifi-errors --ignore-ap-errors` |
 | A NAT rule or firewall policy stays that Picket won't delete | Look at it in UniFi, by the name in the message. Delete it if it sends DNS to this edge or blocks DNS; if it only looks like Picket's, go on with `--ignore-unifi-errors` |
 | An access point can't be cleaned | Connect it and try again, or go on with `--ignore-ap-errors` and clean it by hand |
