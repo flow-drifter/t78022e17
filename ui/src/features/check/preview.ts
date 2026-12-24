@@ -394,36 +394,3 @@ export function previewFromLists(input: PreviewInput, lookups: LookupScope[] = [
   could.push("Edges match the bundle versions they have applied, and skip a bundle they do not hold yet. Each bundle's page shows what every edge runs.");
   return { policy, steps, decision, could_change: could };
 }
-
-/** The decision as one statement about the profile's lists, never as what a device got. */
-export function headline(p: Preview, name: string, profileName: string): string {
-  const lists = `the lists of profile ${profileName}`;
-  const d = p.decision;
-  const first = (bundle: string) => {
-    const m = p.steps.find((s) => s.id === bundle && s.result === "decides")?.matches?.[0];
-    if (!m) return "";
-    const line = m.line !== null && m.line !== undefined ? `, line ${m.line}` : "";
-    return ` (feed ${m.feed}, rule ${m.rule}${line})`;
-  };
-  switch (d.kind) {
-    case "local":
-      if (p.could_change.length) return `The default answer for ${name} is ${d.answer}.`;
-      return `The edge answers ${name} itself with ${d.answer}.`;
-    case "forward":
-      return `Profile ${profileName} sends ${name} to the forward zone ${d.zone} unless it is the edge's own name or core's.`;
-    case "allow":
-      return `With today's list content, ${lists} allow ${name}: ${d.bundle} matches${first(d.bundle)}, and allow bundles are checked before block bundles.`;
-    case "block":
-      return `With today's list content, ${lists} block ${name}: ${d.bundle} matches first${first(d.bundle)}.`;
-    case "replace":
-      return d.records
-        ? `With today's list content, ${lists} answer ${name} with a replaced answer: a rule of ${d.bundle} matches first${first(d.bundle)}.`
-        : `With today's list content, ${lists} refuse ${name}: a rule of ${d.bundle} matches first and answers with an error or an empty answer${first(d.bundle)}.`;
-    case "none":
-      return d.exception
-        ? `With today's list content, ${lists} have no rule that blocks ${name}: an exception in ${d.exception} cancelled its own feed's block, and nothing else blocks it.`
-        : `With today's list content, ${lists} have no rule for ${name}.`;
-    case "unknown":
-      return `What ${lists} say about ${name} is not known: ${d.bundle} could not be checked, and it comes before any bundle that matches.`;
-  }
-}

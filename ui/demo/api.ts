@@ -3,20 +3,19 @@ import { required } from "./required";
 // state, applies the changes the validated journeys make (profiles, a bundle's
 // feeds) and lets them travel to the edges over a few seconds, the way a real save is
 // built, published and applied. Everything else is answered from core's captured fixtures.
-import type { BundleDef, LogRecord } from "../src/api/types";
-import type { components, Protection } from "../src/api/schema";
+import type { BundleDef } from "../src/api/types";
+import type { components } from "../src/api/schema";
 import { diagnostics } from "./diagnostics";
 import { withInvestigate } from "./investigate";
 import { edgeMetrics } from "./edge-metrics";
 import { withNetwork } from "./network";
 import { lists, safetyChecks } from "./lists";
-import { protect, wouldBlocks } from "./protect";
+import { protect } from "./protect";
 import { withSession } from "./session";
 import { demoRetentionH, withRevisions, withSettingsVersion, withSystem } from "./system";
-import { APPLY_MS, LISTED, PUBLISH_MS, feedRuns, hex, iso, lastSeenOf, publishConfig, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
+import { APPLY_MS, PUBLISH_MS, feedRuns, hex, iso, lastSeenOf, publishConfig, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
-import { lookupsOf, traceOf } from "./trace";
-import { deviceIdOf, deviceMacOf, gatewayOf, uniFi } from "./unifi";
+import { gatewayOf, uniFi } from "./unifi";
 import { presetLayerOf, resolveLayers } from "../src/test/layers";
 import { intents } from "./intents";
 import { rangeOf, type ResolvedRange } from "./window";
@@ -182,91 +181,6 @@ function edgeView(e: DemoState["edges"][number], s: DemoState) {
   return { ...e.def, logging: { ...e.def.logging, retention_h: demoRetentionH(s) }, status: { conditions: [], edge: e.def.id, last_seen: lastSeenOf(e), online: e.online }, gateway_id: gatewayOf(s, e.def.id) };
 }
 
-function responseRecords(r: LogRecord): string[] {
-  const question = `;${r.qname} IN ${r.qtype}`;
-  if (r.decision === "allow") return [question, `${r.qname} 120 IN A 203.0.113.10`];
-  if (r.decision === "block") return [question, `${r.qname} 10 IN A 0.0.0.0`];
-  return [question];
-}
-
-function detailOf(s: DemoState, r: LogRecord) {
-  const listed = LISTED[r.qname];
-  const blocked = r.decision === "block" && listed;
-  // The same trials the trial pages count the record under (demo/protect.ts).
-  const trials = wouldBlocks(s, r);
-  return {
-    ...r,
-    device_context: s.unifi.contexts.get(r.id),
-    device_id: deviceIdOf(s, r.device),
-    answer: null,
-    attribution: blocked
-      ? {
-          state: "complete",
-          decisive: [3, listed.bundle],
-          self_check: "ok",
-          unavailable: [],
-          comparisons: [],
-          matches: [{ bundle: listed.bundle, feed: listed.feed, text: listed.rule, line: listed.line, format: "adblock", role: "decisive", rule_type: "dns", stage: "query", value: r.qname, entry: 1 }],
-        }
-      : null,
-    lookups: lookupsOf(r),
-    trace: traceOf(r),
-    response: {
-      source: r.decision === "allow" ? "answer" : "response",
-      incomplete: false,
-      wire: null,
-      records: responseRecords(r),
-      rcode: r.rcode,
-      tc: false,
-    },
-    versions: { bundles: { "block-common": hex("bundle:block-common:1").slice(0, 16) }, config: hex("config:1").slice(0, 16) },
-    would_blocks: trials.map((t) => ({
-      bundle: t.bundle,
-      head: hex(`bundle:${t.bundle}:1`),
-      key: r.qname,
-      stage: "query",
-      status: "complete",
-      matches: [{ bundle: t.bundle, feed: t.feed, text: t.rule, line: t.line, format: "adblock", role: "would_block", rule_type: "dns", stage: "query", value: r.qname, entry: 2 }],
-    })),
-  };
-}
-
-function inRange(s: DemoState, q: URLSearchParams, range: ResolvedRange): LogRecord[] {
-  const edge = q.get("edge");
-  return s.logs.filter((r) => {
-    const t = Date.parse(r.ts);
-    return t >= range.from && t < range.to && (!edge || edge === "all" || r.edge === edge);
-  });
-}
-
-/** A device's protection: the profiles its retained queries got, and how the edge chose each. */
-function protectionOf(s: DemoState, device: string, q: URLSearchParams, range: ResolvedRange): Protection {
-  const observed: Protection["observed"] = [];
-  for (const r of inRange(s, q, range)) {
-    if (r.device !== device) continue;
-    const row = observed.find((o) => o.edge === r.edge && o.listener === r.listener && o.profile === r.profile && o.selected === r.selected);
-    if (row) row.queries++;
-    else observed.push({ edge: r.edge, listener: r.listener, profile: r.profile, selected: r.selected, queries: 1, last_seen: r.ts });
-  }
-  return {
-    device,
-    observed,
-    complete: true,
-    range: {
-      from: iso(range.from),
-      to: iso(range.to),
-      step_s: range.stepS,
-      retained_from: iso(range.retainedFrom),
-      clipped: range.clipped,
-      complete: true,
-      incomplete_reason: null,
-    },
-  };
-}
-
-/** The seen devices, each last seen at its newest record. */
-const devicesOf = (s: DemoState) => s.devices.map((d) => ({ ...d, last_seen: s.logs.reduce<string | null>((last, r) => ((r.device ?? r.source_addr) === d.key && (!last || r.ts > last) ? r.ts : last), null) ?? d.last_seen }));
-
 function offlineCutoffOf(edgeEntry: DemoState["edges"][number] | undefined): number | null {
   if (!edgeEntry || edgeEntry.online) return null;
   const lastSeen = lastSeenOf(edgeEntry);
@@ -424,20 +338,8 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       const p = s.profiles.find((x) => x.id === seg[1]);
       return p ? ok(p) : notFound("profile");
     }
-    if (seg[0] === "devices" && seg.length === 2) {
-      const mac = deviceMacOf(s, seg[1] ?? "");
-      if (!mac) return notFound("device");
-      const seen = devicesOf(s).find((x) => x.key === mac) ?? { key: mac, mac, macs: [mac], addresses: [], queries: 0, blocked: 0 };
-      return ok({ ...seen, id: seg[1] });
-    }
     // The endpoints that take a chart window or [from, to) range refuse ones core does not know.
     const parsedRange = () => rangeOf(q, now);
-    if (seg[0] === "devices" && seg[2] === "protection") {
-      const mac = deviceMacOf(s, seg[1] ?? "");
-      if (!mac) return notFound("device");
-      const r = parsedRange();
-      return r.ok ? ok(protectionOf(s, mac, q, r.range)) : r.answer;
-    }
     if (path === "/feeds") return ok(page(s.feeds));
     if (seg[0] === "feeds" && seg.length === 2) {
       const f = s.feeds.find((x) => x.id === seg[1]);
@@ -452,10 +354,6 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       if (seg.length === 2) return ok(b.def);
       if (seg[2] === "status") return ok(bundleStatus(s, b, now, true));
       if (seg[2] === "safety-findings") return ok({ alerts: [], counts: { warn: 0, allow: 0, complete: true }, findings: page([]) });
-    }
-    if (seg[0] === "logs" && seg.length === 2) {
-      const r = s.logs.find((x) => x.id === seg[1]);
-      return r ? ok(detailOf(s, r)) : notFound("record");
     }
     if (path === "/alerts") {
       const state = q.get("state");

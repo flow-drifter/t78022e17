@@ -19,14 +19,12 @@ function demo() {
 }
 
 describe("a chart window", () => {
-  const { state, request } = demo();
-  const device = state.unifi.stations[0]!.id;
+  const { request } = demo();
   const endpoints = [
     "/trial-results?profile=kids&bundle=block-common",
     "/metrics?series=trial_would_block",
     "/metrics?series=decisions",
     "/metrics?series=core_rss",
-    `/devices/${device}/protection`,
     "/queues",
   ];
   const at = (path: string, window: string) => `${path}${path.includes("?") ? "&" : "?"}window=${window}`;

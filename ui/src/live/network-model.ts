@@ -124,10 +124,6 @@ export function cleanupOwnershipKind(
   return "automatic";
 }
 
-export function isManuallyDismissibleCleanup(nat: Pick<NatRuleView, "state" | "marker" | "error">): boolean {
-  return cleanupOwnershipKind(nat) === "manual_dismissible";
-}
-
 export function alertNetworkId(details: unknown): string | undefined {
   if (!details || typeof details !== "object" || Array.isArray(details)) return undefined;
   const network = (details as Record<string, unknown>).network;

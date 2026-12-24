@@ -5,8 +5,7 @@ import { describe, expect, it } from "vitest";
 import core from "../src/test/fixtures/core.json";
 import wave5 from "../src/test/fixtures/w5.json";
 import { handle } from "./api";
-import { EMMA, seed } from "./seed";
-import { deviceIdOf } from "./unifi";
+import { seed } from "./seed";
 
 type Rec = Record<string, unknown>;
 type View = { stored: Rec; effective: Rec; provenance: Record<string, { source: string }> };
@@ -180,20 +179,5 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(read()).toEqual(inherited);
     expect(put(pinned.version, { crosscheck: { max_per_minute: 60 } }).status).toBe(409);
     expect(read()).toEqual(inherited);
-  });
-});
-
-describe("the demo's devices", () => {
-  it("read by their controller's ID, with the profiles their queries got", () => {
-    const now = Date.now();
-    const state = seed({ ...wave5, ...core }, now);
-    const get = (path: string) => handle(state, "GET", path, new URLSearchParams(), undefined, now);
-    const emma = deviceIdOf(state, EMMA)!;
-    expect(get(`/devices/${emma}/protection`).body).toMatchObject({ observed: [{ profile: "kids", selected: "group_profile" }] });
-    for (const device of state.devices) {
-      const id = deviceIdOf(state, device.mac);
-      if (id) expect(get(`/devices/${id}`).body).toEqual({ ...device, id, last_seen: expect.any(String) });
-    }
-    for (const path of ["/devices/nope", `/devices/${EMMA}`]) expect(get(path).status).toBe(404);
   });
 });

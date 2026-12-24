@@ -4,7 +4,6 @@ import {
   buildCoreResources,
   buildEdgePerformance,
   buildOverviewDnsMetrics,
-  buildOverviewRecordChanges,
   buildOverviewRecordChangesSummary,
   chartIntervals,
   filesystemUsedGib,
@@ -680,7 +679,7 @@ describe("CPU, memory, disk normalisation and breakdown rules", () => {
         },
       },
     );
-    const changes = buildOverviewRecordChanges(changeChart, undefined, { now: (t2 + 300) * 1000 });
+    const changes = buildOverviewRecordChangesSummary(changeChart, undefined, { now: (t2 + 300) * 1000 }).points;
     expect(changes[0]).toMatchObject({ added: 15, removed: 2, changes: 17 });
     expect("total" in changes[0]!).toBe(false);
     expect(changes[1]).toMatchObject({ added: null, removed: null, changes: null });

@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, type MouseEvent as ReactMouseE
 import type {
   EdgeView,
   LookupClientState,
-  ProxyDef,
   ProxyProbeState,
   UpstreamHealthState,
 } from "@/api/types";
@@ -155,19 +154,6 @@ export function lookupStateLabel(state: LookupClientState): string {
     case "invalid_credentials":
       return "Invalid credentials";
   }
-}
-
-export function proxyReachSummary(proxy: ProxyDef, edges: EdgeView[]): string {
-  const parts: string[] = [];
-  if (proxy.reachable_from?.core !== false) parts.push("Core");
-  const edgeSet = proxy.reachable_from?.edges;
-  if (edgeSet === "all") {
-    parts.push("All gateways");
-  } else if (Array.isArray(edgeSet) && edgeSet.length > 0) {
-    const names = edgeSet.map((id) => edges.find((e) => e.id === id)?.name || id);
-    parts.push(names.length <= 2 ? names.map(escapeControl).join(", ") : `${names.length} gateways`);
-  }
-  return parts.length > 0 ? parts.join(" · ") : "None";
 }
 
 export function generateRuleUuidHex(): string {

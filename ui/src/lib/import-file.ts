@@ -517,14 +517,6 @@ export class HeaderReader {
   }
 }
 
-/** A whole text's header (`HeaderReader`). */
-export function readHeader(s: string): DeclaredSettings | null {
-  const r = new HeaderReader();
-  r.push(s);
-  r.end();
-  return r.result();
-}
-
 function inspectJsonImport(
   json: NonNullable<ReturnType<typeof topLevelKeys>>,
   whole: boolean,

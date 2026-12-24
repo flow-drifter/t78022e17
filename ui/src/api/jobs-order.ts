@@ -276,17 +276,6 @@ export function subscribeJobsConfirmation(qc: QueryClient, listener: () => void)
   };
 }
 
-/**
- * Replaces a stalled post-replacement confirmation `GET /jobs`: advances the resync fence so any
- * non-aborting prior transport is ignored and excluded from coverage, cancels the in-flight query,
- * and starts a fresh `GET /jobs`.
- */
-export function retryJobsConfirmation(qc: QueryClient): Promise<void> {
-  advanceJobsResyncFence(qc);
-  void qc.cancelQueries({ queryKey: qk.jobs, exact: true }, { silent: true });
-  return qc.refetchQueries({ queryKey: qk.jobs, exact: true }, { cancelRefetch: true });
-}
-
 /** Records the start of a `GET /api/ui/v1/jobs` HTTP request and returns its `readAt` order. */
 export function beginJobsHttpRead(qc: QueryClient): number {
   const track = jobsTrack(qc);

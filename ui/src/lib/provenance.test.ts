@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import built from "virtual:schema-defaults";
 import { openapiRoot } from "./openapi";
-import type { FieldPath, SchemaProvenance as Provenance } from "./provenance";
-import { defaultAt, isSchemaDefault, schemaDefault, schemaProvenance } from "./provenance";
+import type { FieldPath } from "./provenance";
+import { defaultAt, schemaDefault } from "./provenance";
 import { classify, type JSONSchema } from "./schema";
 
 /** The default the whole document states, for a component the build leaves out. */
@@ -68,32 +68,9 @@ describe("a field's default, from core's document", () => {
   });
 });
 
-describe("Default or Set here", () => {
-  it("is Default when the value equals the stated default, a key left out counting as its default", () => {
-    expect(isSchemaDefault("ProfileDef", "query_log", "all")).toBe(true);
-    expect(isSchemaDefault("ProfileDef", "query_log", "blocked_and_problems")).toBe(false);
-    expect(isSchemaDefault("ProfileDef", "block_response", { type: "null_ip", ttl: 10 })).toBe(true);
-    expect(isSchemaDefault("ProfileDef", "block_response", { ttl: 10, ipv6: null, type: "null_ip", ipv4: null })).toBe(true);
-    expect(isSchemaDefault("ProfileDef", "block_response", { type: "null_ip", ttl: 60 })).toBe(false);
-    // A list is one choice: its order counts.
-    expect(isSchemaDefault("ProfileDef", "traffic_alerts.feed_categories", ["security", "ads"])).toBe(false);
-    expect(isSchemaDefault("ProfileDef", "traffic_alerts.feed_categories", ["security"])).toBe(true);
-    expect(isSchemaDefault("ProfileDef", "traffic_alerts.lookup_providers", null)).toBe(true);
-    expect(isSchemaDefault("ProfileDef", "traffic_alerts.lookup_providers", [])).toBe(false);
-  });
-
-  it("gives SettingField its provenance, with the default in words for a value set here", () => {
-    const def: Provenance | null = schemaProvenance("ProfileDef", "block_response.ttl", 10);
-    expect(def).toEqual({ source: "default" });
-    const set: Provenance | null = schemaProvenance("ProfileDef", "block_response.ttl", 30, (s) => `${String(s)} seconds`);
-    expect(set).toEqual({ source: "override", inherited: "10 seconds" });
-    expect(schemaProvenance("ProfileDef", "block_response.ttl", 30)).toEqual({ source: "override" });
-  });
-
-  it("claims nothing where the document states no default", () => {
+describe("a component or field with no default", () => {
+  it("gives none", () => {
     expect(documentDefault("BindingBody", "object")).toBeUndefined();
     expect(schemaDefault("Duration")).toBeUndefined();
-    expect(schemaProvenance("Duration", [], "1h")).toBeNull();
-    expect(isSchemaDefault("Duration", [], "1h")).toBe(false);
   });
 });

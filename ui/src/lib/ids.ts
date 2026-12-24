@@ -26,11 +26,6 @@ export function profileIdFromName(name: string): string {
   return id === "none" ? "" : id;
 }
 
-/** The id an entity of this kind would get from its name ("" when the name gives none). */
-export function idFromName(kind: string, name: string): string {
-  return kind === "profiles" ? profileIdFromName(name) : slugFromName(name);
-}
-
 /** core's check for slug ids (config/validate.rs `is_slug`). */
 export function isSlug(id: string): boolean {
   return /^[a-z0-9][a-z0-9_-]{0,63}$/.test(id);

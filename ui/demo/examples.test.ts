@@ -5,7 +5,8 @@ import type { components } from "../src/api/schema";
 import core from "../src/test/fixtures/core.json";
 import wave5 from "../src/test/fixtures/w5.json";
 import { handle } from "./api";
-import { seed } from "./seed";
+import { EMMA, seed } from "./seed";
+import { lookupsOf, traceOf } from "./trace";
 
 type Schemas = components["schemas"];
 
@@ -22,31 +23,35 @@ function demo() {
 
 describe("the demo's example data", () => {
   it("has queries for every client and device, each with the profile it got or why it got none", () => {
-    const { state, get } = demo();
-    for (const { id, name, edge, mac } of state.unifi.stations) {
+    const { state } = demo();
+    for (const { name, edge, mac, ips } of state.unifi.stations) {
       const age = (r: { ts: string }) => state.startedAt - Date.parse(r.ts);
       const lastDay = state.logs.filter((r) => r.device === mac && r.edge === edge && age(r) > 0 && age(r) <= 86_400_000);
       expect(lastDay.some((r) => r.qname), name).toBe(true);
-      expect(get<{ queries: number; addresses: string[] }>(`/devices/${id}`), name).toMatchObject({ queries: expect.any(Number), addresses: [expect.any(String)] });
+      expect(ips, name).toEqual([expect.any(String)]);
       for (const r of state.logs.filter((r) => r.device === mac)) {
         expect(!!r.selected, name).toBe(r.decision !== "refused");
         expect(!!r.refusal, name).toBe(r.decision === "refused");
       }
     }
+    // Emma's tablet gets the Kids profile from its group.
+    const emma = state.logs.filter((r) => r.device === EMMA);
+    expect([...new Set(emma.map((r) => `${r.profile} by ${r.selected}`))]).toEqual(["kids by group_profile"]);
     const refused = (name: string) => state.logs.find((r) => r.device === state.unifi.stations.find((d) => d.name === name)!.mac)?.refusal;
     expect(["Lab sensor", "Family laptop", "New access point"].map(refused)).toEqual(["network_unassigned", "group_conflict", "pending_adoption"]);
   });
 
   it("times every query's steps within its own time, the Kids profile's lookups among them", () => {
-    const { state, get } = demo();
+    const { state } = demo();
     let lookups = 0;
     for (const r of state.logs) {
-      const d = get<Schemas["LogDetail"]>(`/logs/${r.id}`);
-      const total = (d.us as { total: number }).total;
-      expect(d.trace!.spans.length, r.id).toBeGreaterThan(1);
-      for (const s of d.trace!.spans) expect(s.start_us + s.duration_us, `${r.id} ${s.operation}`).toBeLessThanOrEqual(total);
-      expect(d.trace!.spans.filter((s) => s.operation === "provider")).toHaveLength(d.lookups.length);
-      lookups += d.lookups.length;
+      const { spans } = traceOf(r);
+      const asked = lookupsOf(r).length;
+      const total = (r.us as { total: number }).total;
+      expect(spans.length, r.id).toBeGreaterThan(1);
+      for (const s of spans) expect(s.start_us + s.duration_us, `${r.id} ${s.operation}`).toBeLessThanOrEqual(total);
+      expect(spans.filter((s) => s.operation === "provider")).toHaveLength(asked);
+      lookups += asked;
     }
     expect(lookups).toBeGreaterThan(0);
   });

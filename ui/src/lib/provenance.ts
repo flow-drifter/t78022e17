@@ -1,19 +1,9 @@
-// Where a setting's value comes from, as far as core's document tells it (DESIGN §6.3,
-// terminology §4 "Setting provenance"). Core does not yet report which fields were set by the
-// admin (API-NEEDS A-11), and stores a default the same way as a value typed in. So "Default"
-// here means "the same as the default the OpenAPI document states", and "Changed" means "differs
-// from it": honest about the value in effect, and all the document can tell. The managed and
-// preset sources are an object's own rules and stay with its feature, as does leaving out a field
-// whose default is a reference to another object rather than a setting.
+// The defaults core's OpenAPI document states, by component and field.
 import defaultsRoot from "virtual:schema-defaults";
-import { deepEqual } from "./merge";
 import { classify, clone, resolveRef, type JSONSchema, type SchemaRoot } from "./schema";
 
 /** A field inside a schema: `"log"`, `"block_response.ttl"`, or its keys as a list. */
 export type FieldPath = string | readonly string[];
-
-/** "Default" or "Changed", in the shape `SettingField` takes as `provenance`. */
-export type SchemaProvenance = { source: "default" } | { source: "override"; /** The default, in words. */ inherited?: string };
 
 const MAX_DEPTH = 32;
 
@@ -95,27 +85,4 @@ export function schemaDefault(component: string, path: FieldPath = []): unknown 
     cache.set(id, defaultAt({ $ref: ref }, defaultsRoot, path));
   }
   return clone(cache.get(id));
-}
-
-/**
- * Whether a value is what core would use had nothing been set: equal to the stated default, a
- * key the value leaves out counting as its default (core fills those in). False when the document
- * states no default.
- */
-export function isSchemaDefault(component: string, path: FieldPath, value: unknown): boolean {
-  const def = schemaDefault(component, path);
-  if (def === undefined) return false;
-  return deepEqual(overlay(def, value), def);
-}
-
-/**
- * The provenance of a field's value for `SettingField`: Default when it equals the document's
- * default, else Changed, with the default in words (`say`). Null
- * when the document states no default: then nothing is claimed, and the field shows no tag.
- */
-export function schemaProvenance(component: string, path: FieldPath, value: unknown, say?: (def: unknown) => string): SchemaProvenance | null {
-  const def = schemaDefault(component, path);
-  if (def === undefined) return null;
-  if (deepEqual(overlay(def, value), def)) return { source: "default" };
-  return say ? { source: "override", inherited: say(def) } : { source: "override" };
 }

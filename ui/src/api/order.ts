@@ -1,13 +1,11 @@
-// The page's order of `job` reports and status reads (api.md §7 JobEvent). A report can be missed
-// (a reconnect, `lagged`, an event's `dropped`), so a view that holds one checks it against the
-// job's status, but only against a read sent after the report arrived: a read sent before it says
-// nothing about the job it reports. Times can't tell (a read sent before a report can be answered
-// after it), so each report and each status read takes the next number here when it arrives or
-// is sent.
+// The page's order of status reads and the answers to its own requests. A view that asked for a job
+// (Build now) checks the job's status only against a read sent after core answered the request: a
+// read sent before it says nothing about that job. Times can't tell (a read sent before the answer
+// can be answered after it), so each takes the next number here as it is sent or arrives.
 
 let last = 0;
 
-/** The next point in the page's order of reports and reads: later than every earlier one. */
+/** The next point in the page's order: later than every earlier one. */
 export function nextOrder(): number {
   return ++last;
 }

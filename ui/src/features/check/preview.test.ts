@@ -3,7 +3,7 @@
 // pipeline.rs); core's query preview (API-NEEDS A-16, #183) is to answer the same table.
 import { describe, expect, it } from "vitest";
 import type { Explanation, ForwardZoneDef, ProfileDef } from "@/api/types";
-import { answersWithRecords, bundlesToExplain, headline, isAddress, isLocalZone, outcomeName, previewFromLists, underZone, validateBundleCheckInput, validateDomainInput, validateRecordedName, wireName, type Built, type LookupScope, type Preview } from "./preview";
+import { answersWithRecords, bundlesToExplain, isAddress, isLocalZone, outcomeName, previewFromLists, underZone, validateBundleCheckInput, validateDomainInput, validateRecordedName, wireName, type Built, type LookupScope, type Preview } from "./preview";
 
 const explained = (
   outcome: unknown,
@@ -33,11 +33,11 @@ describe("the order the edge consults a profile's lists in", () => {
     const p = run({ allow: ["a1", "a2"], block: ["b1"], trial_bundles: ["t1"] }, { a1: none, a2: allow, b1: block, t1: block }, { lookups: [{ provider: "q9", skips: [], onlyIn: [] }] });
     expect(p.decision).toEqual({ kind: "allow", bundle: "a2" });
     expect(results(p)).toEqual(["allow_bundle:a1=passes", "allow_bundle:a2=decides", "block_bundle:b1=skipped", "trial_bundle:t1=skipped", "lookup:q9=skipped"]);
+    expect(p.steps[1]!.matches).toEqual([{ feed: "manual-allow", rule: "ads.example", line: 3 }]);
     expect(p.steps[2]!.note).toBe("Allow bundles are checked before block bundles.");
     // A trial counts only requests the profile answers through its block bundles (core logs/trial.rs).
     expect(p.steps[3]!.note).toMatch(/^Not counted: an allow bundle/);
     expect(p.steps[4]!.note).toBe("Lookup providers are not asked after an allow bundle.");
-    expect(headline(p, "ads.example", "Kids")).toBe("With today's list content, the lists of profile Kids allow ads.example: a2 matches (feed manual-allow, rule ads.example, line 3), and allow bundles are checked before block bundles.");
   });
 
   it("an allow bundle's block rule does not allow: only its allow outcome counts", () => {
@@ -50,7 +50,7 @@ describe("the order the edge consults a profile's lists in", () => {
     const p = run({ block: ["b1", "b2", "b3"] }, { b1: none, b2: block, b3: block });
     expect(p.decision).toEqual({ kind: "block", bundle: "b2" });
     expect(results(p)).toEqual(["block_bundle:b1=passes", "block_bundle:b2=decides", "block_bundle:b3=skipped"]);
-    expect(headline(p, "ads.example", "Kids")).toBe("With today's list content, the lists of profile Kids block ads.example: b2 matches first (feed ads, rule ||ads.example^, line 12).");
+    expect(p.steps[1]!.matches).toEqual([{ feed: "ads", rule: "||ads.example^", line: 12 }]);
   });
 
   it("a rewrite or a host mapping decides too, as a replaced answer, never as a block", () => {
@@ -58,7 +58,6 @@ describe("the order the edge consults a profile's lists in", () => {
       const p = run({ block: ["b1", "b2"] }, { b1: e, b2: block });
       expect(p.decision).toEqual({ kind: "replace", bundle: "b1", records: true });
       expect(results(p)).toEqual(["block_bundle:b1=decides", "block_bundle:b2=skipped"]);
-      expect(headline(p, "ads.example", "Kids")).toMatch(/^With today's list content, the lists of profile Kids answer ads\.example with a replaced answer: a rule of b1 matches first/);
     }
   });
 
@@ -72,13 +71,11 @@ describe("the order the edge consults a profile's lists in", () => {
   it("an exception with no later match is 'no rule that blocks', named with the bundle of the exception", () => {
     const p = run({ block: ["b1", "b2"] }, { b1: exception, b2: none });
     expect(p.decision).toEqual({ kind: "none", exception: "b1" });
-    expect(headline(p, "ads.example", "Kids")).toBe("With today's list content, the lists of profile Kids have no rule that blocks ads.example: an exception in b1 cancelled its own feed's block, and nothing else blocks it.");
   });
 
   it("no match anywhere is 'no rule', with the caveats that keep it from reading as 'allowed'", () => {
     const p = run({ allow: ["a1"], block: ["b1"] }, { a1: none, b1: inScope });
     expect(p.decision).toEqual({ kind: "none", exception: null });
-    expect(headline(p, "ads.example", "Kids")).toBe("With today's list content, the lists of profile Kids have no rule for ads.example.");
     expect(p.could_change.join("\n")).toMatch(/200,000 pattern rules/);
     expect(p.could_change.join("\n")).toMatch(/The answer is checked too/);
     expect(p.could_change.join("\n")).toMatch(/temporary allow/);
@@ -89,7 +86,6 @@ describe("the order the edge consults a profile's lists in", () => {
     const p = run({ allow: ["a1"], block: ["b1", "b2"], trial_bundles: ["t1"] }, { a1: none, b1: undefined, b2: block, t1: block }, { lookups: [{ provider: "q9", skips: [], onlyIn: [] }] });
     expect(p.decision).toEqual({ kind: "unknown", bundle: "b1" });
     expect(results(p)).toEqual(["allow_bundle:a1=passes", "block_bundle:b1=unknown", "block_bundle:b2=skipped", "trial_bundle:t1=skipped", "lookup:q9=unknown"]);
-    expect(headline(p, "ads.example", "Kids")).toMatch(/is not known: b1 could not be checked/);
     // A block found before the unreadable bundle still decides.
     expect(run({ block: ["b0", "b1"] }, { b0: block, b1: undefined }).decision).toEqual({ kind: "block", bundle: "b0" });
   });
@@ -108,7 +104,6 @@ describe("names no list is read for", () => {
     expect(p.decision).toEqual({ kind: "forward", zone: "deep", group: "inside" });
     expect(results(p)).toEqual(["forward_zone:deep=decides", "allow_bundle:a1=skipped", "block_bundle:b1=skipped", "lookup:q9=skipped"]);
     expect(p.could_change.join(" ")).toContain("The edge answers its own name");
-    expect(headline(p, "p1.printers.lan.example", "Kids")).toContain("forward zone deep unless it is the edge's own name or core's");
     // A zone the profile does not use is not consulted, and a zone matches by whole labels.
     expect(run({ forward_zones: ["lan"], block: ["b1"] }, { b1: block }, { name: "x.example", zones }).decision.kind).toBe("block");
     expect(run({ forward_zones: ["lan"], block: ["b1"] }, { b1: block }, { name: "wlan.example", zones }).decision.kind).toBe("block");
@@ -124,11 +119,10 @@ describe("names no list is read for", () => {
     }
     const local = run(profile, {}, { name: "other.test", zones });
     expect(local.decision.kind).toBe("local");
-    expect(headline(local, "other.test", "Kids")).toContain("default answer");
     expect(local.could_change.join(" ")).toContain("The edge answers its own name and its direct children");
     expect(run(profile, {}, { name: "a.lab.test", zones }).decision).toEqual({ kind: "forward", zone: "lab", group: "internal" });
     const v6 = run(profile, {}, { name: "APP.LOCALHOST", qtype: "AAAA", zones });
-    expect(headline(v6, "app.localhost", "Kids")).toContain("::1");
+    expect(v6.decision).toHaveProperty("answer", expect.stringContaining("::1"));
     expect(run(profile, {}, { name: "notlocalhost", zones }).decision.kind).toBe("none");
   });
 
@@ -136,7 +130,7 @@ describe("names no list is read for", () => {
     const p = run({ block: ["b1"] }, { b1: block }, { name: "printer.local", zones });
     expect(p.decision.kind).toBe("local");
     expect(results(p)).toEqual(["special_name:printer.local=decides", "block_bundle:b1=skipped"]);
-    expect(headline(p, "printer.local", "Kids")).toMatch(/^The default answer for printer\.local is “no such name”/);
+    expect(p.decision).toHaveProperty("answer", expect.stringContaining("no such name"));
     expect(run({ forward_zones: ["home"], block: ["b1"] }, { b1: block }, { name: "nas.home.arpa", zones }).decision).toEqual({ kind: "forward", zone: "home", group: "inside" });
     expect(isLocalZone("local")).toBe(true);
     expect(isLocalZone("notlocal")).toBe(false);
@@ -170,9 +164,9 @@ describe("bundles on trial, lookups and the checks of the answer", () => {
     expect(answersWithRecords("block")).toBe(false);
   });
 
-  it("a rewrite to an error is said as refusing the name, not as a replaced answer", () => {
+  it("a rewrite to an error decides without records, so it is no replaced answer", () => {
     const p = run({ block: ["b1"] }, { b1: explained({ rewrite: { rcode: 3 } }) });
-    expect(headline(p, "ads.example", "Kids")).toBe("With today's list content, the lists of profile Kids refuse ads.example: a rule of b1 matches first and answers with an error or an empty answer.");
+    expect(p.decision).toEqual({ kind: "replace", bundle: "b1", records: false });
   });
 
   it("a trial bundle's match is 'would block' only for a name the profile's own lists answer", () => {

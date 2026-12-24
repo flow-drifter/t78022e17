@@ -18,8 +18,8 @@ import {
   classifyLiveDnsGroups,
   encryptedGroupUnavailableReason,
   groupConsumerRequirements,
-  isProxyReachableFromCore,
   lookupGroupUnavailableReason,
+  proxyReachabilityProblem,
 } from "./dns-groups";
 
 function renderLive(path: string) {
@@ -362,10 +362,10 @@ describe("live DNS group eligibility helper", () => {
   const zones: ForwardZoneDef[] = [];
 
   it("explains unavailable, missing, lookup, and independent group choices", () => {
-    expect(isProxyReachableFromCore(null, proxies)).toBe(true);
-    expect(isProxyReachableFromCore("px-core", proxies)).toBe(true);
-    expect(isProxyReachableFromCore("px-edge", proxies)).toBe(false);
-    expect(isProxyReachableFromCore("px-missing", proxies)).toBe(false);
+    expect(proxyReachabilityProblem(null, proxies, { core: true })).toBeNull();
+    expect(proxyReachabilityProblem("px-core", proxies, { core: true })).toBeNull();
+    expect(proxyReachabilityProblem("px-edge", proxies, { core: true })).toBe("Proxy unavailable to Core");
+    expect(proxyReachabilityProblem("px-missing", proxies, { core: true })).toMatch(/^Missing proxy/);
 
     expect(encryptedGroupUnavailableReason({ upstreams: ["q9-1"], proxy: "px-core" }, upstreams, proxies)).toBeNull();
     expect(encryptedGroupUnavailableReason({ upstreams: ["udp-1"] }, upstreams, proxies)).toBe("Requires DoH or DoT");

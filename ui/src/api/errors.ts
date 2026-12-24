@@ -151,11 +151,6 @@ export function errorMessage(e: unknown): string {
   return "Something went wrong.";
 }
 
-/** True for a refusal that names its problems (`422` with issues, e.g. code `validation`). */
-export function hasIssues(e: unknown): e is ApiError {
-  return e instanceof ApiError && e.status === 422 && e.issues.length > 0;
-}
-
 /** True when core refused a time range because it ends before retained history (`422 range_not_retained`). */
 export function isRangeNotRetained(e: unknown): e is ApiError {
   return e instanceof ApiError && e.status === 422 && e.code === "range_not_retained";
