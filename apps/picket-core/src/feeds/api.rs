@@ -1046,7 +1046,7 @@ async fn schedule_view(
         pattern: l.as_ref().map(|l| l.describe(now)),
         period_s: l
             .as_ref()
-            .and_then(|l| l.candidates().get(l.best).and_then(|c| c.period)),
+            .and_then(|l| l.candidates().get(l.best).and_then(|c| c.period())),
         k: l.as_ref().map(|l| l.k),
         k_chosen_at: l
             .as_ref()

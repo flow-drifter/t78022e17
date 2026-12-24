@@ -275,7 +275,7 @@ fn learner_summary(l: &super::Learner, now: Timestamp) -> Value {
     json!({
         "k": l.k,
         "k_chosen_at": l.k_chosen_at,
-        "period": l.candidates().get(l.best).and_then(|c| c.period),
+        "period": l.candidates().get(l.best).and_then(|c| c.period()),
         "pattern": l.describe(schedule::to_secs(now)),
     })
 }

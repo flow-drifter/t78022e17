@@ -92,18 +92,12 @@ fn age_edges(cap: Option<f64>) -> Vec<f64> {
     e
 }
 
-/// One candidate model.
+/// One candidate model: its rates, the tables they are fitted from and its score.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Candidate {
-    pub period: Option<u64>,
-    phase_w: u64,
-    n_phase: usize,
-    /// Lower edges of the age bins (the last bin is open-ended).
-    edges: Vec<f64>,
+    model: Frozen,
     expo: Vec<f64>,
     events: Vec<f64>,
-    r: Vec<f64>,
-    s: Vec<f64>,
     pub score: f64,
     score_t: f64,
 }
@@ -120,64 +114,27 @@ impl Candidate {
         let edges = age_edges(period.map(|p| p as f64 / 2.0));
         let n_age = edges.len();
         Self {
-            period,
-            phase_w,
-            n_phase,
+            model: Frozen {
+                period,
+                phase_w,
+                n_phase,
+                r: vec![PRIOR_RATE; n_age],
+                s: vec![1.0; n_phase],
+                edges,
+            },
             expo: vec![0.0; n_age * n_phase],
             events: vec![0.0; n_age * n_phase],
-            r: vec![PRIOR_RATE; n_age],
-            s: vec![1.0; n_phase],
-            edges,
             score: 0.0,
             score_t: 0.0,
         }
     }
 
-    fn n_age(&self) -> usize {
-        self.edges.len()
-    }
-
-    fn age_bin(&self, age: f64) -> usize {
-        let a = age.max(0.0);
-        self.edges.iter().rposition(|e| *e <= a).unwrap_or(0)
-    }
-
-    fn phase_bin(&self, t: f64) -> usize {
-        match self.period {
-            Some(p) => {
-                crate::f64_to_usize(t.rem_euclid(p as f64) / self.phase_w as f64).min(self.n_phase - 1)
-            }
-            None => 0,
-        }
-    }
-
-    /// The end of the constant-rate segment starting at `t`.
-    fn segment_end(&self, t: f64, b: f64, lc: Option<f64>) -> f64 {
-        let mut end = b;
-        if let Some(l) = lc {
-            let ab = self.age_bin(t - l);
-            if let Some(next) = self.edges.get(ab + 1) {
-                end = end.min(l + next);
-            }
-        }
-        if self.period.is_some() {
-            let w = self.phase_w as f64;
-            end = end.min(((t / w).floor() + 1.0) * w);
-        }
-        if end <= t { b.min(t + 1.0) } else { end }
-    }
-
-    fn age_of(&self, t: f64, lc: Option<f64>) -> f64 {
-        match lc {
-            Some(l) => t - l,
-            None => f64::MAX / 4.0,
-        }
+    pub fn period(&self) -> Option<u64> {
+        self.model.period
     }
 
     pub fn rate(&self, t: f64, lc: Option<f64>) -> f64 {
-        let a = self.age_bin(self.age_of(t, lc));
-        let p = self.phase_bin(t);
-        self.r.get(a).copied().unwrap_or(PRIOR_RATE) * self.s.get(p).copied().unwrap_or(1.0)
+        self.model.rate(t, lc)
     }
 
     /// Expected changes over `(a, b]` with the last change at `lc` and no change inside.
@@ -185,7 +142,7 @@ impl Candidate {
         let mut t = a;
         let mut e = 0.0;
         while t < b {
-            let end = self.segment_end(t, b, lc);
+            let end = self.model.segment_end(t, b, lc);
             e += (end - t) * self.rate((t + end) / 2.0, lc);
             t = end;
         }
@@ -197,7 +154,7 @@ impl Candidate {
         let (mut num, mut den) = (0.0, 0.0);
         let mut t = a;
         while t < b {
-            let end = self.segment_end(t, b, lc);
+            let end = self.model.segment_end(t, b, lc);
             let m = (t + end) / 2.0;
             let w = (end - t) * self.rate(m, lc);
             num += m * w;
@@ -214,11 +171,11 @@ impl Candidate {
     fn add_exposure(&mut self, a: f64, b: f64, lc: Option<f64>, w: &dyn Fn(f64) -> f64) {
         let mut t = a;
         while t < b {
-            let end = self.segment_end(t, b, lc);
+            let end = self.model.segment_end(t, b, lc);
             let m = (t + end) / 2.0;
-            let ab = self.age_bin(self.age_of(m, lc));
-            let pb = self.phase_bin(m);
-            if let Some(x) = self.expo.get_mut(ab * self.n_phase + pb) {
+            let ab = self.model.age_bin(m, lc);
+            let pb = self.model.phase_bin(m);
+            if let Some(x) = self.expo.get_mut(ab * self.model.n_phase + pb) {
                 *x += (end - t) * w(m);
             }
             t = end;
@@ -226,9 +183,9 @@ impl Candidate {
     }
 
     fn add_event(&mut self, c: f64, lc: Option<f64>, w: f64) {
-        let ab = self.age_bin(self.age_of(c, lc));
-        let pb = self.phase_bin(c);
-        if let Some(x) = self.events.get_mut(ab * self.n_phase + pb) {
+        let ab = self.model.age_bin(c, lc);
+        let pb = self.model.phase_bin(c);
+        if let Some(x) = self.events.get_mut(ab * self.model.n_phase + pb) {
             *x += w;
         }
     }
@@ -240,8 +197,8 @@ impl Candidate {
 
     /// Fits `r` and `s` from the decayed tables (`decay` = 1 / current weight).
     fn fit(&mut self, decay: f64) {
-        let na = self.n_age();
-        let np = self.n_phase;
+        let na = self.model.edges.len();
+        let np = self.model.n_phase;
         if np == 0 || self.expo.len() != na * np || self.events.len() != na * np {
             return;
         }
@@ -296,8 +253,8 @@ impl Candidate {
             }
         }
         if r.iter().chain(s.iter()).all(|x| x.is_finite() && *x >= 0.0) {
-            self.r = r;
-            self.s = s;
+            self.model.r = r;
+            self.model.s = s;
         }
     }
 
@@ -310,29 +267,32 @@ impl Candidate {
 
     /// The phase bin with the highest `s`, and that `s`.
     fn peak(&self) -> (usize, f64) {
-        self.s
+        self.model
+            .s
             .iter()
             .enumerate()
             .fold((0, 0.0), |acc, (i, v)| if *v > acc.1 { (i, *v) } else { acc })
     }
 }
 
-/// A candidate's fitted model without its tables: what `feed_stale` freezes at each change
-/// (feed-scheduling.md §8). Small (the age and phase rates), serialisable, and never trained.
+/// A candidate's fitted model without its tables: the rates by age and phase, what a
+/// [`Candidate`] fits and `feed_stale` freezes at each change. Small and serialisable.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Frozen {
     pub period: Option<u64>,
     phase_w: u64,
     n_phase: usize,
+    /// Lower edges of the age bins (the last bin is open-ended).
     edges: Vec<f64>,
     r: Vec<f64>,
     s: Vec<f64>,
 }
 
 impl Frozen {
-    fn age_bin(&self, age: f64) -> usize {
-        let a = age.max(0.0);
-        self.edges.iter().rposition(|e| *e <= a).unwrap_or(0)
+    /// The age bin of `t` with the last change at `lc`: the last one for a feed that never changed.
+    fn age_bin(&self, t: f64, lc: Option<f64>) -> usize {
+        let age = lc.map_or(f64::MAX / 4.0, |l| t - l).max(0.0);
+        self.edges.iter().rposition(|e| *e <= age).unwrap_or(0)
     }
 
     fn phase_bin(&self, t: f64) -> usize {
@@ -344,17 +304,19 @@ impl Frozen {
         }
     }
 
-    fn rate(&self, t: f64, lc: f64) -> f64 {
-        let a = self.age_bin(t - lc);
+    fn rate(&self, t: f64, lc: Option<f64>) -> f64 {
+        let a = self.age_bin(t, lc);
         let p = self.phase_bin(t);
         self.r.get(a).copied().unwrap_or(PRIOR_RATE) * self.s.get(p).copied().unwrap_or(1.0)
     }
 
-    fn segment_end(&self, t: f64, b: f64, lc: f64) -> f64 {
+    /// The end of the constant-rate segment starting at `t`.
+    fn segment_end(&self, t: f64, b: f64, lc: Option<f64>) -> f64 {
         let mut end = b;
-        let ab = self.age_bin(t - lc);
-        if let Some(next) = self.edges.get(ab + 1) {
-            end = end.min(lc + next);
+        if let Some(l) = lc
+            && let Some(next) = self.edges.get(self.age_bin(t, lc) + 1)
+        {
+            end = end.min(l + next);
         }
         if self.period.is_some() && self.phase_w > 0 {
             let w = self.phase_w as f64;
@@ -364,20 +326,20 @@ impl Frozen {
     }
 
     /// The changes this model expects over `(lc, t]` with the last change at `lc` and none
-    /// since: `E` of feed-scheduling.md §8. Bounded: at most 100,000 segments.
+    /// since. Bounded: at most 100,000 segments.
     pub fn expected_since(&self, lc: f64, t: f64) -> f64 {
         let mut x = lc;
         let mut e = 0.0;
         let mut steps = 0usize;
         while x < t && steps < 100_000 {
-            let end = self.segment_end(x, t, lc);
-            e += (end - x) * self.rate((x + end) / 2.0, lc);
+            let end = self.segment_end(x, t, Some(lc));
+            e += (end - x) * self.rate((x + end) / 2.0, Some(lc));
             x = end;
             steps += 1;
         }
         if x < t {
             // Past the bound: the rest at the last rate.
-            e += (t - x) * self.rate(t, lc);
+            e += (t - x) * self.rate(t, Some(lc));
         }
         e
     }
@@ -503,15 +465,7 @@ impl Learner {
 
     /// The driving candidate's fitted model, frozen (feed-scheduling.md §8).
     pub fn frozen(&self) -> Frozen {
-        let c = &self.cands[self.best];
-        Frozen {
-            period: c.period,
-            phase_w: c.phase_w,
-            n_phase: c.n_phase,
-            edges: c.edges.clone(),
-            r: c.r.clone(),
-            s: c.s.clone(),
-        }
+        self.cands[self.best].model.clone()
     }
 
     /// Fits every candidate as of `now`.
@@ -748,19 +702,19 @@ impl Learner {
             "no change in the last week".to_string()
         };
         let c = &self.cands[self.best];
-        match c.period {
+        match c.period() {
             None => format!("no regular pattern; {freq}"),
             Some(_) => {
                 // A daily pattern that repeats every hour reads as hourly: the shortest period
                 // the phase profile repeats at.
                 let p = self.shortest_repeat(c);
-                let folded = self.cands.iter().find(|x| x.period == Some(p)).unwrap_or(c);
-                let c = if folded.n_phase > 1 { folded } else { c };
+                let folded = self.cands.iter().find(|x| x.period() == Some(p)).unwrap_or(c);
+                let c = if folded.model.n_phase > 1 { folded } else { c };
                 let (bin, peak) = c.peak();
                 if peak < 1.5 {
                     return format!("no clear time in a {}-cycle; {freq}", period_words(p));
                 }
-                let off = bin as u64 * c.phase_w;
+                let off = bin as u64 * c.model.phase_w;
                 let when = match p {
                     604_800 => {
                         let day = [
@@ -794,18 +748,18 @@ impl Learner {
     /// The shortest candidate period whose cycle `c`'s phase profile repeats (within 35 % of
     /// its peak), so equivalent longer periods aren't reported.
     fn shortest_repeat(&self, c: &Candidate) -> u64 {
-        let Some(p) = c.period else { return 0 };
-        let peak = c.s.iter().copied().fold(0.0, f64::max);
+        let Some(p) = c.period() else { return 0 };
+        let peak = c.model.s.iter().copied().fold(0.0, f64::max);
         if peak <= 0.0 {
             return p;
         }
         for q in PERIODS {
-            if q >= p || p % q != 0 || q % c.phase_w != 0 {
+            if q >= p || p % q != 0 || q % c.model.phase_w != 0 {
                 continue;
             }
-            let shift = usize::try_from(q / c.phase_w).unwrap_or(usize::MAX);
-            let n = c.n_phase;
-            let repeats = (0..n).all(|i| (c.s[i] - c.s[(i + shift) % n]).abs() <= 0.35 * peak);
+            let shift = usize::try_from(q / c.model.phase_w).unwrap_or(usize::MAX);
+            let n = c.model.n_phase;
+            let repeats = (0..n).all(|i| (c.model.s[i] - c.model.s[(i + shift) % n]).abs() <= 0.35 * peak);
             if repeats {
                 return q;
             }
@@ -1199,7 +1153,7 @@ mod tests {
         let l = Learner::replay(&obs);
         assert!(
             l.candidates()[l.best]
-                .period
+                .period()
                 .is_some_and(|p| p % 3_600 == 0 && p <= 86_400),
             "{:?}",
             l.describe(t)
@@ -1726,7 +1680,7 @@ mod tests {
             let changes = history(&mut g);
             let now = changes[changes.len() - 1] + 600.0;
             let l = warm(&changes, now);
-            if wrong(l.candidates()[l.best].period) {
+            if wrong(l.candidates()[l.best].period()) {
                 bad += 1;
             }
         }
@@ -1748,7 +1702,7 @@ mod tests {
         let now = changes[WARM - 1] + 6.0 * H;
         let l = warm(&changes, now);
         let words = l.describe(now);
-        assert_eq!(l.candidates()[l.best].period, Some(86_400), "{words}");
+        assert_eq!(l.candidates()[l.best].period(), Some(86_400), "{words}");
         assert!(words.starts_with("daily at 03:0"), "{words}");
         // Checks spread out away from 03:00 and close in on it: from 09:00 the next check is
         // further off than from 02:55, which lands by 03:05.
