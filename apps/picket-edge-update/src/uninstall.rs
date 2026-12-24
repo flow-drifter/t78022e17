@@ -208,7 +208,7 @@ impl Found {
     }
 
     fn read_dirs(&mut self, root: &Root, sys: &dyn System) -> Result<()> {
-        let settings = load_settings(root, &LAYOUT, sys, Purpose::Units)?;
+        let settings = load_settings(root, &LAYOUT, sys, Purpose::Units, None)?;
         let mounts = hostinfo::parse_mountinfo(&sys.mountinfo().context("can't read the mount table")?);
         let mut tree = |path: &Path, uid: u32| -> Result<Option<Tree>> {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))

@@ -1437,6 +1437,7 @@ mod ssd {
             &crate::platform::LAYOUT,
             &w.sys,
             crate::platform::Purpose::Update,
+            None,
         )
         .unwrap();
         assert_eq!(s.ssd_dir.as_deref(), Some(format!("{VOL}/.srv/picket").as_str()));
@@ -1982,7 +1983,7 @@ mod auto_ssd {
         let w = world(VOL, &mounted(VOL, "ext4", "/dev/md3"));
         w.install("1.4.0", false).unwrap();
         w.sys.st.borrow_mut().fail_mountinfo = true;
-        let s = load_settings(&w.root, &w.layout, &w.sys, Purpose::Update).unwrap();
+        let s = load_settings(&w.root, &w.layout, &w.sys, Purpose::Update, None).unwrap();
         assert_eq!((s.ssd_dir, s.ssd_mount), (None, SsdMount::FallbackParent));
     }
 }

@@ -596,13 +596,16 @@ impl System for FakeSystem {
             .ok_or_else(|| io::Error::other("ubnt-device-info: not found"))
     }
 
-    fn run_units(&self, exe: &Path) -> Result<Vec<u8>, RunError> {
+    fn run_units(&self, exe: &Path, data_dir: &str) -> Result<Vec<u8>, RunError> {
         let version = exe
             .parent()
             .and_then(Path::file_name)
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.st.borrow_mut().calls.push(format!("units {version}"));
+        self.st
+            .borrow_mut()
+            .calls
+            .push(format!("units {version} --data-dir {data_dir}"));
         if !exe.is_file() {
             return Err(RunError::Spawn(io::Error::other("no such file")));
         }
@@ -908,7 +911,7 @@ impl World {
 
     /// The units this version writes for the current `edge.json`.
     pub fn units(&self) -> BTreeMap<String, String> {
-        let s = load_settings(&self.root, &self.layout, &self.sys, Purpose::Units).unwrap();
+        let s = load_settings(&self.root, &self.layout, &self.sys, Purpose::Units, None).unwrap();
         units::render(&s)
     }
 

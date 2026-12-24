@@ -1055,6 +1055,18 @@ async fn host_mappings_answer_as_core_attributes_them() {
                     .q_record_where(name, |r| r["qtype"] == text && r["profile"] == profile)
                     .await;
                 let what = format!("{profile} {name} {text}");
+                let explained = picket_edge::dns::explain::explain(
+                    Arc::clone(env.edge()),
+                    json!({"name": name, "type": text}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(explained["decision"], rec["decision"], "{what}: {explained}");
+                assert_eq!(
+                    explained["decided_by"]["outcome"]["host_mapping"],
+                    json!(ips),
+                    "{what}: the mapping stays visible"
+                );
                 if host_mapping_rewrites(qtype, &ips, profile == "default") {
                     let family: Vec<IpAddr> = ips
                         .iter()
@@ -2260,6 +2272,54 @@ async fn old_hellos_are_reported_and_refusals_key_on_the_device() {
     assert_eq!(device[0]["offered"], "tls12");
     assert_eq!(device[0]["sni"], "dns.home.arpa", "read by rustls past the hello");
     assert_eq!(refusals.len(), 4, "{refusals:?}");
+    env.shutdown().await;
+}
+
+/// A certificate that starts in the future plans a retry. Once no new certificate is needed, the
+/// retry is dropped: left in place, it would be overdue and keep the certificate
+/// task awake. Seen from outside, the next need is then served at once, not an hour later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_planned_certificate_retry_ends_when_none_is_needed() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
+        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
+    ]);
+    let core = MockCore::start().await;
+    core.with(|s| {
+        s.csr_signer = Some(support::CsrSigner::new(
+            &["dns.home.arpa", "*.dns.home.arpa"],
+            (2999, 1, 1),
+        ));
+    });
+    let env = start_with_core(core, cfg, |t| {
+        t.dns.csr_backoff = (Duration::from_secs(3600), Duration::from_secs(3600));
+    })
+    .await;
+    let edge = Arc::clone(env.edge());
+    let slot = edge.dns.certs.slot("lan-dot").unwrap();
+    assert!(
+        wait_until(T, || slot
+            .info()
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("starts in the future")))
+        .await,
+        "{:?}",
+        slot.info()
+    );
+    let asked = env.core.with(|s| s.csrs.len());
+    assert_eq!(asked, 1, "the retry is an hour away");
+    // Without a synchronised clock, the certificate's start says nothing: none is needed.
+    edge.clock.set(false);
+    edge.dns.certs.check_all(&edge, None).await;
+    edge.clock.set(true);
+    edge.dns.certs.wake.notify_one();
+    assert!(
+        wait_until(T, || env.core.with(|s| s.csrs.len()) > asked).await,
+        "the dropped retry still holds the next request back"
+    );
     env.shutdown().await;
 }
 

@@ -86,7 +86,11 @@ fn success() {
     }
     assert!(!w.snapshot_exists());
     assert!(!w.pending_path().exists());
-    assert!(w.sys.calls().contains(&"units 1.5.0".to_string()));
+    assert!(
+        w.sys
+            .calls()
+            .contains(&"units 1.5.0 --data-dir /data/picket/var".to_string())
+    );
     // Unit files unchanged: the helper, then the edge.
     assert_eq!(
         mutating(&w.sys.calls()),
@@ -108,6 +112,31 @@ fn success() {
     w.pending("1.6.0", None, false);
     assert_eq!(result(w.update()).outcome, Outcome::Ok);
     assert_eq!(w.version_dirs(), ["1.5.0", "1.6.0"]);
+}
+
+/// `data_dir` edited in `edge.json` without running `install` again: the new release is asked for
+/// units for the directory this edge runs in, which the update service passes.
+#[test]
+fn an_update_keeps_the_data_dir_the_units_were_written_for() {
+    let w = installed();
+    w.release("1.5.0", None);
+    w.pending("1.5.0", Some("req-1"), false);
+    let json = w.real("/data/picket/etc/edge.json");
+    let edited = std::fs::read_to_string(&json)
+        .unwrap()
+        .replace("/data/picket/var", "/data/elsewhere");
+    std::fs::write(&json, edited).unwrap();
+    let end = crate::update::run(&crate::update::Env {
+        root: &w.root,
+        sys: &w.sys,
+        data_dir: Some("/data/picket/var".into()),
+    });
+    assert_eq!(result(end.unwrap()).outcome, Outcome::Ok);
+    let calls = w.sys.calls();
+    assert!(
+        calls.contains(&"units 1.5.0 --data-dir /data/picket/var".to_string()),
+        "{calls:?}"
+    );
 }
 
 #[test]

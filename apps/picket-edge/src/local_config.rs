@@ -645,6 +645,7 @@ mod tests {
                     &layout,
                     &RealSystem::default(),
                     platform::Purpose::Install,
+                    None,
                 );
                 let cfg = LocalConfig {
                     data_dir: data_dir.map(Into::into),
