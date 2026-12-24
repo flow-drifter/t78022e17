@@ -80,7 +80,8 @@ export interface ExtGlobal {
 export interface Surface {
   /** Runs `fn(arg)` in the page; arguments and results go through JSON. */
   run<A, R>(fn: (arg: A) => R | Promise<R>, arg: A): Promise<R>;
-  click(selector: string): Promise<void>;
+  /** Use mayClose only for a control that closes its own page. Check its effect from another tab. */
+  click(selector: string, options?: { mayClose: boolean }): Promise<void>;
   /** Sets an input's value and fires `input` and `change`. */
   fill(selector: string, value: string): Promise<void>;
   select(selector: string, value: string): Promise<void>;
@@ -275,8 +276,16 @@ class PlaywrightSurface implements Surface {
     return this.page.evaluate<R, A>(fn as never, arg);
   }
   // The first match, as `querySelector` (the Firefox side) takes it.
-  async click(selector: string): Promise<void> {
-    await this.page.locator(selector).first().click();
+  async click(selector: string, options?: { mayClose: boolean }): Promise<void> {
+    // Chromium can close the popup before Playwright acknowledges the mouse click.
+    const mayClose = options?.mayClose === true && !this.page.isClosed();
+    try {
+      await this.page.locator(selector).first().click();
+    } catch (error) {
+      if (!mayClose || !this.page.isClosed()) {
+        throw error;
+      }
+    }
   }
   async fill(selector: string, value: string): Promise<void> {
     await this.page.locator(selector).first().fill(value);
