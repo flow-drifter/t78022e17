@@ -22,8 +22,8 @@ const DEFAULTS = (W5["POST /lookup-providers/resolve (dns)"] as { body: { inheri
 const QUAD9 = presetLayerOf((W5["POST /lookup-providers/resolve (quad9)"] as { body: Parameters<typeof presetLayerOf>[0] }).body);
 
 /** Fields core manages: never inherited, never an override. `trust_store` names a shared trust store: a relationship. */
-const MANAGED = ["id", "name", "module", "preset", "cache_generation", "last_self_test", "trust_store"];
-const isManaged = (k: string) => MANAGED.includes(k);
+const MANAGED = new Set(["id", "name", "module", "preset", "cache_generation", "last_self_test", "trust_store"]);
+const isManaged = (k: string) => MANAGED.has(k);
 
 /** The preset layer a reference gives, or why it gives none. */
 function presetOf(ref: unknown): { layer: Rec | null; problem: string | null; id: string | null } {
