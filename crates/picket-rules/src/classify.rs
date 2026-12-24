@@ -31,7 +31,8 @@ pub enum WarnReason {
     Conditional,
     /// A DNS modifier with a value AdGuard refuses (`$dnstype=`, `$ctag=Bad`, …).
     InvalidModifierValue,
-    /// A value Picket can't express: a host-IP mapping whose name isn't a key name.
+    /// A value Picket can't express: a host-IP mapping whose name isn't a key name, or a MISP `regex`
+    /// with a flag or syntax that Go's regexes don't have.
     UnsupportedValue,
     /// A Suricata rule with conditions a name or address rule can't express: it stays in the
     /// bundle's rules file only ([`crate::suricata`]).

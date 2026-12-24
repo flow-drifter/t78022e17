@@ -10,7 +10,7 @@ use picket_api::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::bare::{self, Glob};
-use crate::classify::{self, ErrorReason, Item, Line, NoticeReason};
+use crate::classify::{self, ErrorReason, Item, Line, NoticeReason, WarnReason};
 use crate::flags::Flags;
 use crate::ip::IpRange;
 use crate::misp;
@@ -26,6 +26,8 @@ pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 pub const PARSER_VERSION: i64 = 12;
 /// How many parse errors a run keeps as samples.
 pub const MAX_ERROR_SAMPLES: usize = 20;
+/// How many parse warnings a run keeps as samples ([`ParseStats::warning_samples`]).
+pub const MAX_WARNING_SAMPLES: usize = 5;
 /// The notices kept as samples per run ([`ParseStats::notice_samples`]).
 pub const MAX_NOTICE_SAMPLES: usize = 5;
 /// The longest `! Expires:` interval a list may ask for (30 days); longer values are clamped.
@@ -175,6 +177,9 @@ pub struct ParseStats {
     /// `Conditional`, `InvalidModifierValue`, `UnsupportedValue`, `Unconverted`, `BareIp`,
     /// `BareRegex`, `InvalidPunycode`, `LocalName`).
     pub warning_reasons: std::collections::BTreeMap<String, u64>,
+    /// The first [`MAX_WARNING_SAMPLES`] of those rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warning_samples: Vec<ErrorSample>,
     /// Entries emitted, per type (before modes and `rule_policy`).
     pub entries: TypeCounts,
     /// The first parse errors.
@@ -290,6 +295,23 @@ impl ParseStats {
             self.error_samples
                 .push(sample(line_no, format!("{reason:?}"), text));
         }
+    }
+
+    /// Counts a rule dropped on purpose, and samples its line while there is room.
+    pub(crate) fn warning(
+        &mut self,
+        line_no: u64,
+        rule_type: Option<RuleType>,
+        reason: WarnReason,
+        text: &str,
+    ) {
+        self.warnings.add(rule_type);
+        let reason = format!("{reason:?}");
+        if self.warning_samples.len() < MAX_WARNING_SAMPLES {
+            self.warning_samples.push(sample(line_no, reason.clone(), text));
+        }
+        let n = self.warning_reasons.entry(reason).or_insert(0);
+        *n = n.saturating_add(1);
     }
 
     /// Counts a notice (and samples its line while there is room): the parser's for each line
@@ -478,9 +500,7 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
                     });
                 }
                 Item::Warning { rule_type, reason } => {
-                    stats.warnings.add(rule_type);
-                    let n = stats.warning_reasons.entry(format!("{reason:?}")).or_insert(0);
-                    *n = n.saturating_add(1);
+                    stats.warning(line_no, rule_type, reason, text);
                 }
                 Item::BrowserOnly(rule) => stats.all_rules.add(&rule),
                 Item::Error(e) => line_error = line_error.or(Some(e)),
