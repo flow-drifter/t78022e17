@@ -105,7 +105,7 @@ pub async fn get_backup(
 fn stream(snap: super::backup::Snapshot, slot: super::Slot, idle: std::time::Duration) -> axum::body::Body {
     let (body, response) = crate::web::download::body(4);
     tokio::task::spawn_blocking(move || {
-        let _slot = slot;
+        let slot = slot;
         let mut w = ChannelWriter {
             body,
             idle,
@@ -116,6 +116,9 @@ fn stream(snap: super::backup::Snapshot, slot: super::Slot, idle: std::time::Dur
             w.flush()?;
             Ok(n)
         });
+        // Before the response ends: its client may ask for another backup at once.
+        drop(snap);
+        drop(slot);
         match r {
             Ok(n) => {
                 tracing::info!(bytes = n, "a backup was downloaded");
@@ -123,7 +126,6 @@ fn stream(snap: super::backup::Snapshot, slot: super::Slot, idle: std::time::Dur
             }
             Err(e) => tracing::warn!(error = %format!("{e:#}"), "a backup's download ended early"),
         }
-        drop(snap);
     });
     response
 }
