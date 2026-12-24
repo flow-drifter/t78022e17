@@ -140,7 +140,9 @@ pub async fn run(layout: &DataLayout, cfg: &ApGuardConfig, yes: bool) -> Result<
     }
     let access = async {
         let client = crate::controller::cleanup::build_cleanup_client(layout, &Default::default())?;
-        let site = crate::controller::cleanup::resolve_single_site(&client).await?;
+        let site = crate::controller::cleanup::resolve_single_site(&client)
+            .await?
+            .name;
         let auth = ssh_auth(cfg, read_mgmt(&client, &site)).await?;
         Ok((read_devices(&client, &site).await?, auth))
     };

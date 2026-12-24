@@ -2295,28 +2295,7 @@ async fn dismiss_cleanup(
                 }
             };
             let mut ch = crate::alerts::Changes::default();
-            let remaining_failures: i64 = tx.query_row(
-                "SELECT count(*) FROM unifi_nat_rules
-                 WHERE owner_edge = ?1 AND network_id = ?2 AND family = ?3
-                   AND state NOT IN ('removed', 'dismissed')
-                   AND error_code IS NOT NULL",
-                rusqlite::params![dismissed.owner_edge, dismissed.network, dismissed.family.as_str()],
-                |r| r.get(0),
-            )?;
-            if remaining_failures == 0 {
-                let key = format!(
-                    "network_cleanup_failed:{}:{}:{}",
-                    dismissed.owner_edge,
-                    dismissed.network,
-                    dismissed.family.as_str()
-                );
-                alerts.resolve_in(
-                    &tx,
-                    &key,
-                    Some(&serde_json::json!({ "dismissed": true, "marker": marker })),
-                    &mut ch,
-                )?;
-            }
+            super::nat::resolve_cleanup_alert(&tx, &alerts, &dismissed, "dismissed", &mut ch)?;
             tx.commit()?;
             alerts.committed(&ch);
             Ok::<_, CoreError>((dismissed.owner_edge, ch))

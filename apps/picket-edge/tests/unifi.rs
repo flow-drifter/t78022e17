@@ -5627,3 +5627,147 @@ mod nat_rules {
         r.shutdown().await;
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// `cleanup-unifi`
+
+/// After `cleanup-unifi --yes` core is told which rules UniFi no longer lists, and of which site.
+/// None through another address or trust, and never one still listed, of another controller
+/// generation, or whose id was never known. Core not answering doesn't fail the cleanup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_tells_core_which_nat_rules_are_gone() {
+    use picket_api::unifi_nat::{NatRule, RuleState};
+    use picket_edge::controller::cleanup::{self, CleanupOptions, ClientOverrides};
+    use picket_edge::paths::DataLayout;
+    use picket_edge::state::{StateStore, StoredConfig};
+
+    const DELETED: &str = "00000000000000aa";
+    const CHANGED: &str = "00000000000000bb";
+    const ABSENT: &str = "00000000000000cc";
+    let live = |id: &str, description: &str| {
+        json!({"_id": id, "type": "DNAT", "description": description, "in_interface": "lan1",
+            "ip_version": "IPV4", "protocol": "tcp_udp", "ip_address": "192.0.2.1", "port": "5353",
+            "destination_filter": {"port": "53"}, "rule_index": 1})
+    };
+    let mut s = site("s1", "default", "admin");
+    s.nat = Some(vec![
+        live("nat_deleted", "PicketEdge:DNS:LAN1:IPv4"),
+        live("nat_changed", "Somebody's rule"),
+    ]);
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let core = MockCore::start().await;
+    core.with(|s| s.nat_left = 2);
+
+    // What the stopped edge left on disk.
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let layout = DataLayout::new(d.data.clone());
+    service::ensure_data_dir(&layout.root).unwrap();
+    let id = picket_edge::identity::load_or_create(&layout).unwrap();
+    let hash = "a".repeat(64);
+    std::fs::create_dir_all(layout.config_dir()).unwrap();
+    std::fs::write(
+        layout.config_dir().join(format!("{hash}.json")),
+        json!({"unifi": {"controller": f.config()}}).to_string(),
+    )
+    .unwrap();
+    let rule = |marker: &str, id: Option<&str>, generation: &str| {
+        let r = NatRule {
+            marker: marker.into(),
+            generation: generation.into(),
+            edge: "e1".into(),
+            network: "lan1".into(),
+            rule_id: id.map(Into::into),
+            ..Default::default()
+        };
+        (marker.to_owned(), r)
+    };
+    StateStore::load(&layout.state_json())
+        .unwrap()
+        .update(|s| {
+            s.configs = vec![StoredConfig {
+                hash,
+                ..Default::default()
+            }];
+            s.applied.controller_nat_rules = BTreeMap::from([
+                rule(DELETED, Some("nat_deleted"), "gen1"),
+                rule(CHANGED, Some("nat_changed"), "gen1"),
+                rule(ABSENT, Some("nat_absent"), "gen1"),
+                rule("00000000000000dd", Some("nat_elsewhere"), "gen0"),
+                rule("00000000000000ee", None, "gen1"),
+            ]);
+        })
+        .unwrap();
+    let tracked = |id: &str, marker: &str| {
+        json!({"logical_key": "nat:lan1:ipv4", "kind": "nat_rule", "unifi_id": id, "site": "default",
+            "marker": marker, "target": "192.0.2.1:5353"})
+    };
+    std::fs::write(
+        layout.unifi_state_json(),
+        json!({"format": 1, "owner": "edge", "controller_url": f.url(), "site": "default",
+            "resources": [tracked("nat_deleted", DELETED), tracked("nat_changed", CHANGED)]})
+        .to_string(),
+    )
+    .unwrap();
+    let key_file = d.config.with_file_name("api-key");
+    std::fs::write(&key_file, KEY).unwrap();
+    let run = async || {
+        let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_picket-edge"));
+        c.args(["cleanup-unifi", "--yes", "--config"]).arg(&d.config);
+        c.arg("--data-dir").arg(&d.data).arg("--runtime-dir").arg(&d.run);
+        let out = c.arg("--api-key-file").arg(&key_file).output().await.unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (out.status.success(), text(&out.stdout), text(&out.stderr))
+    };
+    let told = || {
+        core.with(|s| {
+            let gone = s.nat_gone.pop().expect("a report");
+            assert!(
+                gone.rules
+                    .values()
+                    .all(|r| r.state == RuleState::Removed && r.edge == "e1")
+            );
+            assert_eq!(gone.site, "s1");
+            gone.rules.into_keys().collect::<Vec<_>>()
+        })
+    };
+
+    // The changed rule fails the cleanup, and core is told all the same.
+    let (ok, out, err) = run().await;
+    assert!(!ok && err.contains("Somebody's rule"), "{out}{err}");
+    assert!(out.contains("Core still lists 2 NAT rule(s)"), "{out}{err}");
+    assert_eq!(told(), [DELETED, ABSENT]);
+    core.with(|s| assert_eq!(s.client_fps.last(), Some(&id.fingerprint)));
+
+    // Another trust proves nothing.
+    let unifi = client(&f.config());
+    let yes = CleanupOptions {
+        yes: true,
+        ..Default::default()
+    };
+    let report = cleanup::run_cleanup(&unifi, &layout.unifi_state_json(), &Default::default(), yes)
+        .await
+        .unwrap();
+    let to_core = || {
+        let key = &core.id.fingerprint;
+        picket_edge::core_client::CoreClient::new(
+            picket_edge::local_config::CoreUrl::parse(&core.url()).unwrap(),
+            &id,
+            key,
+        )
+    };
+    let elsewhere = ClientOverrides {
+        pin_sha256: f.config().pin_sha256,
+        ..Default::default()
+    };
+    let left = cleanup::tell_core(&unifi, &layout, &elsewhere, &report, to_core).await;
+    assert_eq!(left.unwrap(), Some(2));
+    assert!(told().is_empty());
+
+    // Core is gone: a warning, and the cleanup succeeds.
+    f.with(|s| s.sites[0].nat = Some(vec![]));
+    drop(core);
+    let (ok, out, err) = run().await;
+    assert!(ok, "{out}{err}");
+    assert!(err.contains("couldn't tell Core"), "{out}{err}");
+}

@@ -341,6 +341,12 @@ unconfirmed update trial, the edge also mirrors its tracked and released NAT rul
   firewall policy or NAT endpoint is unavailable. The preview and `--yes` exit with an error if such
   an endpoint hides tracked entries, or if a NAT rule or firewall policy stays that may still send
   DNS to the edge or block it (released, modified or untracked).
+  After `--yes` it reads the NAT rules again and tells Core (`POST /v1/unifi/nat-gone`, over the
+  edge's own connection) which of the edge's rules are no longer listed. With `--controller-url`,
+  `--pin-sha256` or `--insecure-tls` it names none, since it may have reached another console. Core
+  forgets a rule only if it is the edge's own, was proven under the controller generation in force,
+  and the site is the one the edge's last stored read is of. If Core can't be told, the cleanup still
+  succeeds, and the rules stay listed until a person dismisses them.
 - **A new controller generation.** The edge proves each listed rule again. One
   not found under the new generation is `unproven`: it may still be on the controller the old
   generation reached. One whose marker was removed is `released`, an administrator's rule from
@@ -356,5 +362,5 @@ unconfirmed update trial, the edge also mirrors its tracked and released NAT rul
 - On a live gateway, UniFi's default policies dropped redirected DNS of a `Hotspot` and a `Dmz`
   network, and a policy made by hand that allows TCP/UDP 5335 from `Hotspot` to `Gateway` brought it
   back. The policy Picket makes itself, with its network filter, was not tried on one yet.
-- A rule proven gone is forgotten only once its edge reports it; tombstones are kept
-  without bound.
+- A rule proven gone is forgotten only once its edge or that edge's `cleanup-unifi` reports it;
+  tombstones are kept without bound.

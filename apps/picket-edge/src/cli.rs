@@ -12,6 +12,7 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 
 use crate::admin::{self, CallError};
+use crate::core_client::CoreClient;
 use crate::local_config::{self, CoreUrl, SsdSetting};
 use crate::paths::{self, DataLayout};
 use crate::service::{self, Options, Tuning};
@@ -631,6 +632,9 @@ fn print_cleanup_applied(
     );
 }
 
+const DISMISS_IN_CORE: &str = "Check in UniFi that they are gone, delete this edge in Core, then dismiss \
+     them on Core's Networks page.";
+
 async fn cleanup_unifi(
     common: &Common,
     opts: crate::controller::cleanup::CleanupOptions,
@@ -639,7 +643,7 @@ async fn cleanup_unifi(
     if opts.yes {
         refuse_while_running(common, "cleanup-unifi --yes").await?;
     }
-    let (_, _, layout) = layout_for(common)?;
+    let (_, local, layout) = layout_for(common)?;
     if overrides.controller_url.is_none() && crate::controller::cleanup::nothing_to_clean(&layout)? {
         println!("This edge has no UniFi controller and tracks nothing in UniFi.");
         return Ok(());
@@ -664,6 +668,30 @@ async fn cleanup_unifi(
     }
     if opts.yes {
         print_cleanup_applied(&report, opts);
+        let core = || {
+            let url = local.core_url.clone().context("this edge has no core_url")?;
+            let key = local.core_key.clone().context("this edge has no core_key")?;
+            CoreClient::new(url, &identity::load_existing(&layout)?, &key)
+        };
+        // Core only keeps rules listed that are gone: no reason to stop an uninstall.
+        let told = crate::controller::cleanup::tell_core(&client, &layout, &overrides, &report, core).await;
+        match told {
+            Ok(None)
+                if report.tracked_nat_to_delete.is_empty() && report.tracked_nat_already_gone.is_empty() => {}
+            Ok(None) => println!(
+                "This edge lost its record of the rules it reported to Core, so Core may go on listing them \
+                 as cleanup. {DISMISS_IN_CORE}"
+            ),
+            Ok(Some(0)) => println!("Told Core that this edge's NAT rules are gone."),
+            Ok(Some(n)) => println!(
+                "Core still lists {n} NAT rule(s) of this edge that weren't proven gone. {DISMISS_IN_CORE}"
+            ),
+            Err(e) => eprintln!(
+                "WARNING: couldn't tell Core which NAT rules are gone: {}. Core goes on listing them as \
+                 cleanup. {DISMISS_IN_CORE}",
+                diag::cap_chain(&e)
+            ),
+        }
     } else {
         print_cleanup_dry_run(&report, opts);
     }

@@ -16,6 +16,9 @@ pub mod paths {
     /// The edge's timestamped topology changes (#729): gzip JSON `unifi::Topology`,
     /// sent separately from the inventory.
     pub const UNIFI_TOPOLOGY: &str = "/v1/unifi/topology";
+    /// The NAT rules a stopped edge's `cleanup-unifi` proved gone: gzip JSON
+    /// `unifi_nat::GoneRules`.
+    pub const UNIFI_NAT_GONE: &str = "/v1/unifi/nat-gone";
     /// Prefix of the path-style S3 bucket `objects`.
     pub const OBJECTS: &str = "/objects/";
 }

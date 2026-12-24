@@ -178,6 +178,10 @@ pub struct MockState {
     pub csr_fail: u32,
     /// `diag_reply` messages received.
     pub diag_replies: Vec<picket_api::diag::Reply>,
+    /// What `cleanup-unifi` said is gone (`POST /v1/unifi/nat-gone`).
+    pub nat_gone: Vec<picket_api::unifi_nat::GoneRules>,
+    /// How many rules the answer to it says core still lists.
+    pub nat_left: u32,
     /// Controller reads the edge sent (`POST /v1/unifi/inventory`, #729).
     pub inventories: Vec<picket_api::unifi::Inventory>,
     /// Answer the next complete reads as not stored (core kept the snapshot it had).
@@ -708,6 +712,7 @@ async fn handle(
     }
     if path == picket_api::edge_api::paths::UNIFI_INVENTORY
         || path == picket_api::edge_api::paths::UNIFI_TOPOLOGY
+        || path == picket_api::edge_api::paths::UNIFI_NAT_GONE
     {
         if req.method() != http::Method::POST {
             return Ok(resp(405, ""));
@@ -746,6 +751,14 @@ async fn handle(
         }
         if raw.len() > picket_api::unifi::MAX_INVENTORY_BYTES {
             return Ok(resp(413, ""));
+        }
+        if path == picket_api::edge_api::paths::UNIFI_NAT_GONE {
+            let Ok(gone) = serde_json::from_slice(&raw) else {
+                return Ok(resp(400, ""));
+            };
+            let mut s = st.lock().unwrap();
+            s.nat_gone.push(gone);
+            return Ok(resp(200, serde_json::json!({"left": s.nat_left}).to_string()));
         }
         if path == picket_api::edge_api::paths::UNIFI_INVENTORY {
             let Ok(inv) = serde_json::from_slice::<picket_api::unifi::Inventory>(&raw) else {
