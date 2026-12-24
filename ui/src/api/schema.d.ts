@@ -4438,7 +4438,7 @@ export type FeedStatus = {
      */
     last_download?: string | null;
     /**
-     * Why the last check failed (null when it succeeded).
+     * Why the last check failed; null when it succeeded or its record is no longer kept.
      */
     last_error?: string | null;
     last_ok?: string | null;

@@ -476,3 +476,64 @@ async fn a_new_provider_over_the_limit_alerts_at_once_without_a_feed() {
         AlertState::Resolved
     );
 }
+
+/// A list's `! Expires:` spaces a cron feed's downloads, but a raised limit doesn't wait for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cron_feed_over_the_limit_is_checked_before_its_list_expires() {
+    let big = Arc::new(AtomicBool::new(false));
+    let (b, list) = (big.clone(), big_list());
+    let srv = TestServer::start(&[HOST], move |_: &Seen| {
+        if b.load(Ordering::SeqCst) {
+            Reply::ok(list.clone())
+        } else {
+            Reply::ok("! Expires: 1 day\n||a.example^\n")
+        }
+    })
+    .await;
+    let time = ManualTime::new();
+    let c = core_set(&srv, &time, json!({"feeds": {"max_download_mib": 1}})).await;
+    let r = ui(&c, Method::POST, "/feed-providers")
+        .json(
+            &json!({"id": "cron", "name": "Cron", "module": "http", "config": {"url": format!("https://{HOST}/c.txt")},
+                      "trigger": {"kind": "cron", "cron": "0 0 1 1 *"},
+                      "files": [{"match": "response", "feed": {"format": "adblock"}}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
+    let free = || async { !c.state.feeds.is_busy("cron") && !c.state.feeds.is_checking("cron") };
+    wait_until("the first download", || async {
+        checks(&c, "cron").await >= 1 && free().await
+    })
+    .await;
+    let expires: Option<i64> = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT expires_s FROM feed_state WHERE feed_id = 'cron'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(expires, Some(86_400));
+
+    big.store(true, Ordering::SeqCst);
+    check_after(&c, &time, Duration::ZERO, "cron").await;
+    over_limit(&c, "cron").await;
+
+    c.state.feeds.clear_last_check("cron");
+    let before = checks(&c, "cron").await;
+    set_limit(&c, 2).await;
+    wait_until("the check the raised limit starts", || async {
+        checks(&c, "cron").await > before && free().await
+    })
+    .await;
+    assert_eq!(
+        alert(&c, "feed_down:cron").await.unwrap().state,
+        AlertState::Resolved
+    );
+}

@@ -532,13 +532,14 @@ impl ProviderRt {
     /// An edit of the provider's source (`module`, `config`, `files`, `exclude`, enabling it)
     /// makes it due at once. During a check, the edit's check follows it (the running check's
     /// end would otherwise drop the cause) and replaces the retry the check leaves: a voided
-    /// check's wait is for this edit (#45).
-    fn edited(&mut self) {
+    /// check's wait is for this edit (#45). `cause` is `Edit`, or `CheckNow` for one that must not
+    /// wait for a cron feed's `! Expires:` floor.
+    fn edited(&mut self, cause: Cause) {
         if self.checking {
-            self.queued = Some(Cause::merge(self.queued, Cause::Edit));
+            self.queued = Some(Cause::merge(self.queued, cause));
             self.edited_during = true;
         } else {
-            self.cause = Some(Cause::merge(self.cause, Cause::Edit));
+            self.cause = Some(Cause::merge(self.cause, cause));
             self.force = true;
             self.retry_at = None;
         }
@@ -2557,7 +2558,7 @@ impl Feeds {
                             providers_disabled.push(id.clone());
                         }
                         if edit {
-                            p.edited();
+                            p.edited(Cause::Edit);
                             // Source, selection, or re-enable edits supersede any failed
                             // `provider_next` retry from an earlier check.
                             let generation = next_nonzero_u64(&mut i.next_schedule_gen);
@@ -2576,7 +2577,7 @@ impl Feeds {
             }
             for id in &failing {
                 if let Some(p) = i.providers.get_mut(id) {
-                    p.edited();
+                    p.edited(Cause::CheckNow);
                 }
             }
             // Feeds.
@@ -3808,7 +3809,7 @@ mod lifecycle_tests {
         let f = feeds_with(0);
         let now = Timestamp::now();
         claimed(&f, now);
-        rt(&f, ProviderRt::edited);
+        rt(&f, |p| p.edited(Cause::Edit));
         f.retry_at(P, now + secs(5));
         assert_eq!(f.complete(P, now), None);
         assert_eq!(rt(&f, |p| p.retry_at), None);
@@ -3824,7 +3825,7 @@ mod lifecycle_tests {
         f.retry_at(P, now + secs(5));
         f.complete(P, now);
         assert!(tick(&f, now).is_empty(), "waiting for the reload");
-        rt(&f, ProviderRt::edited);
+        rt(&f, |p| p.edited(Cause::Edit));
         f.recompute_due(P);
         assert_eq!(tick(&f, now + secs(1)), vec![Cause::Edit]);
     }

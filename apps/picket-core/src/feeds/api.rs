@@ -107,7 +107,7 @@ pub struct FeedStatus {
     /// Consecutive failed checks.
     pub failures: u32,
     pub failing_since: Option<String>,
-    /// Why the last check failed (null when it succeeded).
+    /// Why the last check failed; null when it succeeded or its record is no longer kept.
     pub last_error: Option<String>,
     /// The rate-limit pause of the provider's scope (a server cooldown: `github`'s rate limit,
     /// or an `http` origin's `Retry-After`): no check, "Check now" included, starts before it.

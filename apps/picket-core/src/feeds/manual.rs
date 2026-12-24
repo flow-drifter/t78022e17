@@ -420,11 +420,16 @@ pub(crate) fn stage_text(
     Ok(file)
 }
 
+/// The longest line an append takes.
+const MAX_APPEND_LINE: u64 = 64 * 1024 * 1024;
+
 pub(crate) fn body_err(e: BodyError, max: u64) -> SaveError {
     match e {
         BodyError::TooLarge => SaveError::TooLarge(OverDownloadLimit(max)),
-        // A line that alone is over the download limit is that limit's.
-        BodyError::LineTooLong(line) if (line as u64) < max => SaveError::LineTooLong(line),
+        // A line cut off at the download limit is that limit's, unless its own is the same.
+        BodyError::LineTooLong(line) if (line as u64) < max || line as u64 == MAX_APPEND_LINE => {
+            SaveError::LineTooLong(line)
+        }
         BodyError::LineTooLong(_) => SaveError::TooLarge(OverDownloadLimit(max)),
         BodyError::Invalid(m) => SaveError::Invalid(m),
         BodyError::Syntax(m) => SaveError::Syntax(m),
@@ -1140,7 +1145,7 @@ fn stage_deduped_batch(
     let mut candidate_hashes = std::collections::HashSet::new();
     let mut max_candidate_len = 0usize;
     let mut depth = 0usize;
-    let n = body::parse_lines(reader, max.min(64 * 1024 * 1024) as usize, &mut |mut l| {
+    let n = body::parse_lines(reader, max.min(MAX_APPEND_LINE) as usize, &mut |mut l| {
         // The parser drops a byte-order mark at the start of a line. Without it, this check and that
         // of a later append see the same line.
         while let Some(rest) = l.strip_prefix(body::BOM) {

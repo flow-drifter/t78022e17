@@ -8669,7 +8669,7 @@
             ]
           },
           "last_error": {
-            "description": "Why the last check failed (null when it succeeded).",
+            "description": "Why the last check failed; null when it succeeded or its record is no longer kept.",
             "type": [
               "string",
               "null"
