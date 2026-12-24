@@ -26,6 +26,15 @@ case "$1" in
         touch "$3/container-smoke"
         ;;
     retry-upgrade|recover) ;;
+    passwd)
+        read -r line
+        case "$line" in
+            new-password) ;;
+            # Survives, and exits 1, if the entrypoint left SIGINT ignored.
+            interrupt) kill -INT "$$"; exit 1 ;;
+            *) echo "passwd read '$line'" >&2; exit 1 ;;
+        esac
+        ;;
     *) exit 1 ;;
 esac
 exit "${PROBE_STATUS:-0}"
@@ -52,4 +61,19 @@ check_exit 42 42 run --data-dir /var/lib/picket-core
 check_exit 78 78 retry-upgrade
 check_exit 78 78 recover
 check_exit 42 42 recover
+
+# An offline command reads the container's input, and Ctrl-C stops it. check-packages.sh
+# core-container changes a real core's password this way and signs in with it.
+check_passwd() {
+    input=$1
+    expected=$2
+    actual=0
+    printf '%s\n' "$input" | docker run --rm -i --read-only "$image" passwd || actual=$?
+    if [ "$actual" -ne "$expected" ]; then
+        echo "Expected passwd to return $expected for the input '$input', got $actual" >&2
+        exit 1
+    fi
+}
+check_passwd new-password 0
+check_passwd interrupt 130
 scripts/check-image.sh "$image"
