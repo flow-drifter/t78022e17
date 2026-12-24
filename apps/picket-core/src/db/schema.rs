@@ -233,9 +233,11 @@ pub struct Schema {
 /// Version 91: `bundle_cancellers.unsupported` tells a block bundle's exceptions that no block can carry
 /// from its rules that cancel rules of other feeds.
 /// Version 92: a feed's segments store the place of a rewrite whose line moved.
+/// Version 93: columns nothing read are gone (`blobs.refcount` with its index, `feed_store.open_entries`,
+/// `bundle_versions.browser_list_blake3`, `edge_status.session_addr`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 92,
+    version: 93,
     sql: CORE_SQL,
 };
 
@@ -979,7 +981,6 @@ CREATE TABLE feed_store (
     last_changed_run INTEGER NOT NULL DEFAULT 0,
     floor_run INTEGER NOT NULL DEFAULT 0,
     closed_run INTEGER,
-    open_entries INTEGER NOT NULL DEFAULT 0,
     open_by_type TEXT NOT NULL DEFAULT '{}',
     dns_exact INTEGER NOT NULL DEFAULT 0,
     dns_subdomains INTEGER NOT NULL DEFAULT 0,
@@ -1255,7 +1256,6 @@ CREATE TABLE bundle_versions (
     definition_hash TEXT NOT NULL,
     published_at TEXT NOT NULL,
     stats_json TEXT,
-    browser_list_blake3 TEXT,
     -- definition_json: the members of the definition a version was built from, in bundle order,
     -- with the rule types and tier taken from each, so replay reads each feed as that version took
     -- it.
@@ -1278,10 +1278,8 @@ CREATE TABLE blobs (
     blake3 TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
     size INTEGER NOT NULL,
-    created_at TEXT NOT NULL,
-    refcount INTEGER NOT NULL DEFAULT 0
+    created_at TEXT NOT NULL
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX blobs_unreferenced ON blobs(refcount, created_at);
 
 -- Edges, logs, work -------------------------------------------------------------------------
 CREATE TABLE edge_status (
@@ -1293,7 +1291,6 @@ CREATE TABLE edge_status (
     heartbeat_json TEXT,
     heartbeat_at TEXT,
     applied_json TEXT,
-    session_addr TEXT,
     update_result_json TEXT,
     -- hello_json: the last hello's release, architecture, firmware (and when it last changed),
     -- and boot, so a restarted core renders the release offer before the edge's next

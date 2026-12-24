@@ -1487,11 +1487,6 @@ impl crate::retention::RetentionHook for SetRetention {
                     gone.retain(|ph| !pinned.verdict_sets.contains(ph));
                     for (p, h) in &gone {
                         tx.execute(
-                            "UPDATE blobs SET refcount = max(refcount - 1, 0) WHERE blake3 IN
-                               (SELECT blake3 FROM verdict_set_blobs WHERE provider_id = ?1 AND head_id = ?2)",
-                            params![p, h],
-                        )?;
-                        tx.execute(
                             "DELETE FROM verdict_set_blobs WHERE provider_id = ?1 AND head_id = ?2",
                             params![p, h],
                         )?;

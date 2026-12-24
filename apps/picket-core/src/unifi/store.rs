@@ -18,8 +18,6 @@ pub struct SnapshotRow {
     /// The edge whose controller it was read from.
     pub edge: String,
     pub site: String,
-    pub name: String,
-    pub desc: String,
     pub read_id: String,
     pub observed_at: Timestamp,
     pub adoption: bool,
@@ -208,21 +206,19 @@ pub fn generation(c: &Connection, edge: &str) -> rusqlite::Result<Option<String>
 
 pub(super) fn snapshots(c: &Connection) -> rusqlite::Result<Vec<SnapshotRow>> {
     let mut st = c.prepare(
-        "SELECT s.site_id, s.name, s.descr, s.read_id, s.observed_at, coalesce(r.cap_adoption, 0), s.body_json,
-            s.max_age_s, s.edge_id
+        "SELECT s.site_id, s.read_id, s.observed_at, coalesce(r.cap_adoption, 0), s.body_json, s.max_age_s,
+            s.edge_id
          FROM unifi_sites s LEFT JOIN unifi_reads r ON r.read_id = s.read_id ORDER BY s.edge_id",
     )?;
     st.query_map([], |r| {
         Ok(SnapshotRow {
-            edge: r.get(8)?,
+            edge: r.get(6)?,
             site: r.get(0)?,
-            name: r.get(1)?,
-            desc: r.get(2)?,
-            read_id: r.get(3)?,
-            observed_at: crate::util::parse_ts(&r.get::<_, String>(4)?).unwrap_or_default(),
-            adoption: r.get(5)?,
-            body: r.get(6)?,
-            max_age_s: r.get::<_, i64>(7)?.try_into().unwrap_or(0),
+            read_id: r.get(1)?,
+            observed_at: crate::util::parse_ts(&r.get::<_, String>(2)?).unwrap_or_default(),
+            adoption: r.get(3)?,
+            body: r.get(4)?,
+            max_age_s: r.get::<_, i64>(5)?.try_into().unwrap_or(0),
         })
     })?
     .collect()

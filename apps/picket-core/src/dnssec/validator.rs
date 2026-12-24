@@ -2124,15 +2124,6 @@ fn question_in(qname: &Name, qtype: RecordType, class: DNSClass) -> Query {
     q
 }
 
-/// RRSIG times as seen, for tests.
-pub fn rrsig_window(sig: &RRSIG) -> (u64, u64) {
-    let i = sig.input();
-    (
-        u64::from(i.sig_inception.get()),
-        u64::from(i.sig_expiration.get()),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

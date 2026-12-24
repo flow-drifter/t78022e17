@@ -773,12 +773,6 @@ impl ConfigStore {
         }
     }
 
-    pub async fn set_secret(&self, name: String, value: String, actor: Actor) -> CoreResult<()> {
-        self.update_secret(name, Some(value), None, false, None, actor)
-            .await?;
-        Ok(())
-    }
-
     pub async fn update_secret(
         &self,
         name: String,

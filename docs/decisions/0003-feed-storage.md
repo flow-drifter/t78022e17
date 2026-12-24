@@ -850,7 +850,6 @@ CREATE TABLE feed_store (
     origin_id TEXT NOT NULL,          -- the id it had while it lived: what versions recorded
     first_run INTEGER NOT NULL DEFAULT 0,
     head_run INTEGER NOT NULL DEFAULT 0,
-    open_entries INTEGER NOT NULL DEFAULT 0,
     open_by_type TEXT NOT NULL DEFAULT '{}',
     floor_run INTEGER NOT NULL DEFAULT 0,   -- a version that recorded an older run is unavailable
     closed_run INTEGER                -- set when the feed is deleted: nothing is live from it on

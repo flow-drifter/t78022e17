@@ -1451,7 +1451,6 @@ pub async fn on_hello(
             let hello_json = stored.to_string();
             let conditions = serde_json::to_string(&h.conditions).unwrap_or_default();
             let applied_json = serde_json::to_string(&h.applied).unwrap_or_default();
-            let addr = inf.addr.clone();
             let interfaces_json = interfaces.as_deref().and_then(|r| serde_json::to_string(r).ok());
             upsert_status(
                 &tx,
@@ -1462,7 +1461,6 @@ pub async fn on_hello(
                     ("edge_version", &h.edge_version),
                     ("conditions_json", &conditions),
                     ("applied_json", &applied_json),
-                    ("session_addr", &addr),
                     ("interfaces_json", &interfaces_json),
                 ],
             )?;

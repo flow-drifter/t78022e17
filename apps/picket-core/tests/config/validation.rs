@@ -809,12 +809,15 @@ fn system_objects_and_journal() {
         .unwrap();
     // Secrets never reach the journal; credential-looking config fields are masked.
     store::with_tx(&mut c.conn, |tx| {
-        store::set_secret(
+        store::update_secret(
             tx,
             jiff::Timestamp::now(),
             None,
             "am_rt",
-            "VERY-SECRET",
+            store::SecretUpdate {
+                value: Some("VERY-SECRET"),
+                ..Default::default()
+            },
             &Actor::cli(),
         )
     })
@@ -2213,7 +2216,17 @@ fn feed_providers_reference_secrets_like_lookup_providers() {
     let mut c = Cfg::new();
     for n in ["gh", "unused", "aws_id"] {
         store::with_tx(&mut c.conn, |tx| {
-            store::set_secret(tx, jiff::Timestamp::now(), None, n, "v", &Actor::cli())
+            store::update_secret(
+                tx,
+                jiff::Timestamp::now(),
+                None,
+                n,
+                store::SecretUpdate {
+                    value: Some("v"),
+                    ..Default::default()
+                },
+                &Actor::cli(),
+            )
         })
         .unwrap();
     }

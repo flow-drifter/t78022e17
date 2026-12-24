@@ -624,7 +624,7 @@ async fn the_offline_backup_writes_a_complete_archive() {
         let c = rusqlite::Connection::open(dir.path().join("core.db")).unwrap();
         let b3 = "ab".repeat(32);
         c.execute(
-            "INSERT INTO blobs(blake3, kind, size, created_at, refcount) VALUES (?1, 'bundle', 1, '2026-12-01T00:00:00.000000Z', 0)",
+            "INSERT INTO blobs(blake3, kind, size, created_at) VALUES (?1, 'bundle', 1, '2026-12-01T00:00:00.000000Z')",
             [&b3],
         )
         .unwrap();
