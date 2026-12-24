@@ -3876,6 +3876,80 @@ async fn a_deleted_providers_cap_alert_resolves() {
     .await;
 }
 
+/// Removing many feeds in one edit writes the provider's `exclude` to the change journal once, with
+/// every excluded file, not once per feed. A file really named `a*.txt` takes only its own `files`
+/// entry with it, not the pattern `a*.txt`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bulk_removal_journals_exclude_once_and_keeps_the_pattern() {
+    let (srv, repo) = github::fake().await;
+    let mut files: Vec<String> = (0..40).map(|i| format!("a{i:02}.txt")).collect();
+    files.push("a*.txt".into());
+    {
+        let mut r = repo.lock().unwrap();
+        let tree: Vec<(&str, &str)> = files.iter().map(|f| (f.as_str(), "||a.example^\n")).collect();
+        r.set(1, &tree);
+        r.commits = vec![commit("2026-01-01T00:00:00Z", false)];
+    }
+    let c = core_with(Some(&srv), None).await;
+    let exclude: Vec<String> = (0..1000).map(|i| format!("old/{i:0>60}.txt")).collect();
+    let patterns = json!([{"match": "a*.txt", "feed": {"format": "adblock"}},
+                          {"match": "a\\*.txt", "feed": {"format": "adblock"}}]);
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({"id": "hz", "name": "HZ", "module": "github", "config": {"owner": "o", "repo": "r"},
+               "files": patterns, "exclude": exclude}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_until("the listing's feeds", || async {
+        feed_ids(&c).len() == files.len()
+    })
+    .await;
+    settle(&c, "hz").await;
+    let newest = q_i64(
+        &c,
+        "SELECT max(id) FROM config_changes WHERE entity = ?1",
+        "feed_provider",
+    )
+    .await;
+
+    let (st, v) = post(
+        &c,
+        "/feed-providers/hz/files/apply",
+        json!({"remove": feed_ids(&c)}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let provider = get_json(&c, "/feed-providers/hz").await;
+    assert_eq!(provider["files"], json!([patterns[0]]));
+    let rows: Vec<String> = c
+        .state
+        .db
+        .read(move |db| {
+            let mut st = db.prepare(
+                "SELECT diff_json FROM config_changes WHERE entity = 'feed_provider' AND id > ?1 ORDER BY id",
+            )?;
+            let rows = st.query_map([newest], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            Ok::<_, anyhow::Error>(rows)
+        })
+        .await
+        .unwrap();
+    let excludes: Vec<Value> = rows
+        .iter()
+        .map(|r| serde_json::from_str::<Value>(r).unwrap()["changes"]["exclude"].clone())
+        .filter(|x| !x.is_null())
+        .collect();
+    let bytes: usize = rows.iter().map(String::len).sum();
+    assert_eq!(excludes.len(), 1, "{} rows, {bytes} bytes", rows.len());
+    assert_eq!(excludes[0]["before"], json!(exclude));
+    assert_eq!(excludes[0]["after"], provider["exclude"]);
+    assert_eq!(
+        provider["exclude"].as_array().unwrap().len(),
+        exclude.len() + files.len()
+    );
+}
+
 /// Content-based format detection, atomic `files/apply` validation (ambiguous requires manual
 /// choice, bundle compatibility enforced, single glob pattern limit), prospective pattern edits,
 /// and confirmed-format guard rejecting incompatible later downloads without replacing active data.

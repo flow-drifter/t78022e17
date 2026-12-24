@@ -101,10 +101,13 @@ pub struct SaveOpts {
     /// Profiles: the specific bundle revision an explicit trial action is ending. Direct
     /// profile changes can only retire the original generated definition.
     pub trial_end_revision: Option<[u8; 16]>,
-    /// Multi-step atomic batch edits (`feeds::api::apply_provider_files`): skip running
-    /// `retry_capacity_in` on intermediate feed deletions so another provider cannot take a freed
-    /// global slot before the batch's own additions run; the caller runs it once at the end.
-    pub defer_capacity_retry: bool,
+    /// Multi-step atomic batch edits (`feeds::api::apply_provider_files`): what an intermediate
+    /// feed deletion leaves to the caller, which does each once.
+    /// - `retry_capacity_in`, so another provider cannot take a freed global slot before the
+    ///   batch's own additions run.
+    /// - Journaling the provider (`journal_provider`): each deletion adds one name to its
+    ///   `exclude`, and the journal records the whole list.
+    pub batch: bool,
     /// Feeds that read names with their subdomains may let those through where the change puts
     /// them ([`crate::feeds::attach`]); refused unless this names those feeds and places.
     pub accept_subdomains: crate::feeds::attach::Accept,
@@ -575,6 +578,21 @@ fn journal_diff(
     journal(tx, now, actor, kind, id, &diff)
 }
 
+/// Journals what a batch's feed deletions changed in their provider ([`SaveOpts::batch`]).
+pub(crate) fn journal_provider(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    actor: &Actor,
+    before: &Model,
+    after: &Model,
+    id: &str,
+) -> Result<()> {
+    if before.feed_providers.get(id) == after.feed_providers.get(id) {
+        return Ok(());
+    }
+    journal_diff(tx, now, actor, before, after, EntityKind::FeedProvider, id)
+}
+
 /// What the change journal records of one entity: its serialised form and, for a kind that
 /// keeps an intent (decision record 0220), that intent as `intent`, so pinning a setting to its
 /// current default, or unpinning it, is recorded although nothing that runs changes.
@@ -700,7 +718,9 @@ fn apply_kind<H: Handler>(
     }
     for (k, other) in &cascade.rewritten {
         write(tx, *k, &after, other)?;
-        journal_diff(tx, now, actor, &before, &after, *k, other)?;
+        if !(opts.batch && *k == EntityKind::FeedProvider) {
+            journal_diff(tx, now, actor, &before, &after, *k, other)?;
+        }
     }
     for (k, other) in &cascade.deleted {
         delete_rows(tx, now, *k, other)?;
@@ -715,7 +735,7 @@ fn apply_kind<H: Handler>(
     };
     // A change that left fewer feeds makes room for files skipped for lack of it, unless an
     // atomic multi-step batch deferred the retry until after its own additions complete.
-    let retried = if opts.defer_capacity_retry {
+    let retried = if opts.batch {
         Vec::new()
     } else {
         crate::feeds::select::retry_capacity_in(tx, now, &mut after, before.count(EntityKind::Feed))

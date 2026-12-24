@@ -3310,8 +3310,9 @@ fn build_prospective_apply(
             && let Some(file) = removed.file.as_deref()
         {
             let esc = crate::modules::download::glob::escape(file);
-            let lit = if input.lists { esc.as_str() } else { file };
-            p_next.files.retain(|f| f.pattern != file && f.pattern != lit);
+            // Its own entry only: where entries are patterns, the path as written can be one.
+            let own = if input.lists { esc.as_str() } else { file };
+            p_next.files.retain(|f| f.pattern != own);
             if !p_next
                 .exclude
                 .iter()
@@ -3611,10 +3612,7 @@ fn apply_provider_files_tx(
     }
 
     let opts = crate::config::store::SaveOpts::default();
-    let delete_opts = crate::config::store::SaveOpts {
-        defer_capacity_retry: true,
-        ..opts
-    };
+    let delete_opts = crate::config::store::SaveOpts { batch: true, ..opts };
     let mut del_warnings = Vec::new();
     let mut del_set_off = Vec::new();
     for fid in &remove_ids {
@@ -3629,6 +3627,12 @@ fn apply_provider_files_tx(
         )?;
         del_warnings.extend(del_out.warnings);
         del_set_off.extend(del_out.set_off);
+    }
+    if !remove_ids.is_empty() {
+        let deleted = crate::config::store::load_selected(tx, None, ctx.modules)
+            .map_err(crate::error::CoreError::Other)?;
+        crate::config::change::journal_provider(tx, ctx.now, ctx.actor, &before, &deleted, ctx.pid)
+            .map_err(crate::error::CoreError::Other)?;
     }
     for item in &resolved_adds {
         if !prospective.remaining_provider_files.contains(&item.file) {
