@@ -1,9 +1,8 @@
 // Redesigned console model defaults, feed imports/exports, safety rules, DNS group validation,
-// proxy/SQS connection checks, MAC handling, and delivery telemetry gaps.
+// proxy/SQS connection checks, and MAC handling.
 import { describe, expect, it } from "vitest";
 import schema from "../src/api/openapi.json";
 import { validateConnection, proxyAllows } from "./connections";
-import { delivery } from "./delivery";
 import { dnsGroups, groupSettings, validateDnsGroups } from "./dns-groups";
 import { acceptsFeed, appendSource, importedSource, parseList, ruleValue, sourceRows, writeSource } from "./feed-files";
 import { canDuplicate, presetLabel, supportsPresets } from "./layers";
@@ -193,7 +192,7 @@ describe("feed file parsing, exports, and lossless editing", () => {
   });
 });
 
-describe("safety checks, DNS group validation, connections, presets, and delivery gaps", () => {
+describe("safety checks, DNS group validation, connections, and presets", () => {
   it("applies category safety checks to blocking and unassigned feeds while exempting disabled, allow-only, and self-references", () => {
     expect(usesReference(defaultSafety, "warn-common")).toBe(true);
     expect(usesReference(defaultSafety, "other")).toBe(false);
@@ -270,94 +269,5 @@ describe("safety checks, DNS group validation, connections, presets, and deliver
     expect(canDuplicate("profiles")).toBe(true);
     expect(canDuplicate("alerts")).toBe(false);
     expect(presetLabel("upstreams", {})).toBe("Picket defaults");
-  });
-
-  it("distinguishes missing, stale, incomplete, and complete 24h query log delivery readings", () => {
-    const step = 3600;
-    const end = Date.parse("2026-12-19T12:00:00Z");
-    const times = Array.from({ length: 24 }, (_, i) => (end - 86_400_000) / 1000 + i * step);
-
-    expect(delivery({ step_s: step, series: [] }, end).gap).toBe("Data unavailable");
-
-    const complete = delivery(
-      {
-        step_s: step,
-        series: [
-          { name: "log_dropped", edge: null, labels: {}, points: times.map((t) => [t, 1] as [number, number]) },
-          { name: "logs.dropped", edge: "e-home", labels: {}, points: times.map((t) => [t, 2] as [number, number]) },
-        ],
-      },
-      end,
-    );
-    expect(complete.gap).toBeUndefined();
-    expect(complete.lost).toBe(72);
-
-    const incomplete = delivery(
-      {
-        step_s: step,
-        series: [
-          { name: "log_dropped", edge: null, labels: {}, points: times.filter((_, i) => i !== 5).map((t) => [t, 0] as [number, number]) },
-          { name: "logs.dropped", edge: "e-home", labels: {}, points: times.map((t) => [t, 0] as [number, number]) },
-        ],
-      },
-      end,
-    );
-    expect(incomplete.gap).toBe("Incomplete data");
-    expect(incomplete.lost).toBeNull();
-
-    const stale = delivery(
-      {
-        step_s: step,
-        series: [
-          { name: "log_dropped", edge: null, labels: {}, points: times.slice(0, 23).map((t) => [t, 0] as [number, number]) },
-          { name: "logs.dropped", edge: "e-home", labels: {}, points: times.slice(0, 23).map((t) => [t, 0] as [number, number]) },
-        ],
-      },
-      end,
-    );
-    expect(stale.gap).toBe("Stale data");
-    expect(stale.lost).toBeNull();
-
-    // Crossing a 15-minute boundary at render time must judge completeness against the request
-    // cutoff (`chart.range.to`) without raising a false stale warning, while preserving genuine gaps.
-    const step15 = 900;
-    const cutoffBeforeBoundary = Date.parse("2026-12-19T08:59:50Z");
-    const renderAfterBoundary = Date.parse("2026-12-19T09:00:10Z");
-    const end0845 = Date.parse("2026-12-19T08:45:00Z");
-    const dayTimes = Array.from({ length: 96 }, (_, i) => (end0845 - 86_400_000) / 1000 + i * step15);
-    const crossBoundary = delivery(
-      {
-        step_s: step15,
-        range: {
-          from: new Date(cutoffBeforeBoundary - 86_400_000).toISOString(),
-          to: new Date(cutoffBeforeBoundary).toISOString(),
-        },
-        series: [
-          { name: "log_dropped", edge: null, labels: {}, points: dayTimes.map((t) => [t, 0] as [number, number]) },
-          { name: "logs.dropped", edge: "e-home", labels: {}, points: dayTimes.map((t) => [t, 0] as [number, number]) },
-        ],
-      },
-      renderAfterBoundary,
-    );
-    expect(crossBoundary.gap).toBeUndefined();
-    expect(crossBoundary.lost).toBe(0);
-
-    // Genuine gap before the request cutoff (missing 08:30-08:45) is still flagged as Stale data.
-    const genuineStale = delivery(
-      {
-        step_s: step15,
-        range: {
-          from: new Date(cutoffBeforeBoundary - 86_400_000).toISOString(),
-          to: new Date(cutoffBeforeBoundary).toISOString(),
-        },
-        series: [
-          { name: "log_dropped", edge: null, labels: {}, points: dayTimes.slice(0, -1).map((t) => [t, 0] as [number, number]) },
-          { name: "logs.dropped", edge: "e-home", labels: {}, points: dayTimes.slice(0, -1).map((t) => [t, 0] as [number, number]) },
-        ],
-      },
-      renderAfterBoundary,
-    );
-    expect(genuineStale.gap).toBe("Stale data");
-    expect(genuineStale.lost).toBeNull();
   });
 });

@@ -6,18 +6,20 @@ import wave5 from "../src/test/fixtures/w5.json";
 import type { Alert, LogRecord } from "../src/api/types";
 import { handle } from "./api";
 import { deleteAlertEvidence, demoEvidenceBookkeeping, ingestDemoLogs } from "./investigate";
-import { EMMA, KIDS, compareKeyDesc, iso, logCursorKey, seed, type DemoState } from "./seed";
+import { EMMA, KIDS, compareKeyDesc, iso, logCursorKey, pageByKey, seed, type DemoState } from "./seed";
 
 function makeDemo(now = Date.now()) {
   const state = seed({ ...wave5, ...core }, now);
   const get = (path: string, params: Record<string, string> = {}) =>
     handle(state, "GET", path, new URLSearchParams(params), undefined, now);
-  return { state, get, now };
+  // The newest records first, a page at a time, by the key the demo sorts them with.
+  const logs = (params: Record<string, string>) => pageByKey(state.logs, new URLSearchParams(params), logCursorKey);
+  return { state, get, logs, now };
 }
 
 describe("demo keyset pagination stability", () => {
   it("orders equal log timestamps by edge, boot, then numeric sequence across pages", () => {
-    const { state, get } = makeDemo();
+    const { state, get, logs } = makeDemo();
     get("/alerts");
     const template = state.logs[0];
     const row = (edge: string, boot: string, seq: number): LogRecord => ({
@@ -33,10 +35,7 @@ describe("demo keyset pagination stability", () => {
     const otherEdge = row("e-office", "b-demo", 1);
     state.logs = [older, otherEdge, newer, otherBoot];
 
-    const page = (cursor?: string) => get("/logs", cursor ? { limit: "3", cursor } : { limit: "3" }).body as {
-      items: LogRecord[];
-      next_cursor: string | null;
-    };
+    const page = (cursor?: string) => logs(cursor ? { limit: "3", cursor } : { limit: "3" });
     const first = page();
     expect(first.items.map((r) => r.id)).toEqual([otherEdge.id, otherBoot.id, newer.id]);
     expect(first.next_cursor).toBeTruthy();
@@ -46,9 +45,9 @@ describe("demo keyset pagination stability", () => {
     expect(next.next_cursor).toBeNull();
   });
 
-  it("keeps GET /logs cursors stable when newer records arrive or the cursor record is removed", () => {
-    const { state, get } = makeDemo();
-    const p1 = get("/logs", { limit: "5" }).body as { items: LogRecord[]; next_cursor: string | null };
+  it("keeps log cursors stable when newer records arrive or the cursor record is removed", () => {
+    const { state, logs } = makeDemo();
+    const p1 = logs({ limit: "5" });
     expect(p1.items).toHaveLength(5);
     expect(p1.next_cursor).toBeTruthy();
 
@@ -66,7 +65,7 @@ describe("demo keyset pagination stability", () => {
     state.logs.push(...added);
     state.logs.sort((a, b) => compareKeyDesc(logCursorKey(a), logCursorKey(b)));
 
-    const p2 = get("/logs", { limit: "5", cursor: p1.next_cursor! }).body as { items: LogRecord[]; next_cursor: string | null };
+    const p2 = logs({ limit: "5", cursor: p1.next_cursor! });
     expect(p2.items.map((r) => r.id)).toEqual(expectedNext);
     const combined = [...p1.items.map((r) => r.id), ...p2.items.map((r) => r.id)];
     expect(new Set(combined).size).toBe(combined.length);
@@ -75,7 +74,7 @@ describe("demo keyset pagination stability", () => {
     const cursorRowId = p2.items.at(-1)!.id;
     const expectedAfterRemoved = state.logs[state.logs.findIndex((r) => r.id === cursorRowId) + 1].id;
     state.logs = state.logs.filter((r) => r.id !== cursorRowId);
-    const p3 = get("/logs", { limit: "3", cursor: p2.next_cursor! }).body as { items: LogRecord[]; next_cursor: string | null };
+    const p3 = logs({ limit: "3", cursor: p2.next_cursor! });
     expect(p3.items[0].id).toBe(expectedAfterRemoved);
     expect(p3.items.some((r) => combined.includes(r.id))).toBe(false);
   });
@@ -249,13 +248,13 @@ describe("demo keyset pagination stability", () => {
     expect(noGet.headIds).toEqual(withGet.headIds);
     expect(noGet.total).toBe(withGet.total);
 
-    // Expiring ALL source logs from state.logs empties GET /logs while preserving independently stored evidence copies.
+    // Expiring ALL source logs from state.logs empties them while preserving independently stored evidence copies.
     const { state, get, blocked, answered, ev } = noGet;
     const beforeExpiry = ev(blocked.id, { limit: "20" });
     const otherBeforeExpiry = ev(answered.id, { limit: "20" });
     state.logs = [];
-    expect((get("/logs", { limit: "10" }).body as { items: LogRecord[] }).items).toEqual([]);
     const afterExpiry = ev(blocked.id, { limit: "20" });
+    expect(state.logs).toEqual([]);
     expect(afterExpiry.items.map((r) => r.id)).toEqual(beforeExpiry.items.map((r) => r.id));
     expect(afterExpiry.total).toBe(beforeExpiry.total);
     expect(ev(answered.id, { limit: "20" }).items.map((r) => r.id)).toEqual(otherBeforeExpiry.items.map((r) => r.id));
@@ -304,7 +303,7 @@ describe("demo keyset pagination stability", () => {
     // Expire ALL source logs before any GET has ever been issued!
     s1.logs = [];
     expect(() => get1("/alerts")).not.toThrow();
-    expect((get1("/logs").body as { items: LogRecord[] }).items).toEqual([]);
+    expect(s1.logs).toEqual([]);
     const preGetEv = get1(`/alerts/${blocked1.id}/evidence`, { limit: "20" }).body as { items: LogRecord[]; total: number };
     expect(preGetEv.items[0]?.id).toBe("pre-get-inserted-then-expired");
     expect(preGetEv.total).toBeGreaterThanOrEqual(5);
@@ -313,7 +312,7 @@ describe("demo keyset pagination stability", () => {
     const { state: sEmpty, get: getEmpty } = makeDemo(fixedNow);
     sEmpty.logs = [];
     expect(getEmpty("/alerts").status).toBe(200);
-    expect((getEmpty("/logs").body as { items: LogRecord[] }).items).toEqual([]);
+    expect(sEmpty.logs).toEqual([]);
 
     // 3. Synthetic uninitialized base DemoState with empty logs and no investigation alerts passed directly to handle()
     //    never throws on template.edge and uses device-specific fallback templates so kids-console backfills both generated records.
@@ -492,7 +491,8 @@ describe("demo keyset pagination stability", () => {
     }));
     state.logs.push(...unrelated);
     state.logs = [];
-    expect((get("/logs").body as { items: LogRecord[] }).items).toEqual([]);
+    expect(get("/alerts").status).toBe(200);
+    expect(state.logs).toEqual([]);
     const stats = demoEvidenceBookkeeping(state);
     expect(stats.maxRowsPerAlert).toBeLessThanOrEqual(1_000);
     expect(stats.maxStoredIdsPerAlert).toBe(stats.maxRowsPerAlert);

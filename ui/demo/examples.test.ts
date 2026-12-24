@@ -24,9 +24,9 @@ describe("the demo's example data", () => {
   it("has queries for every client and device, each with the profile it got or why it got none", () => {
     const { state, get } = demo();
     for (const { id, name, edge, mac } of state.unifi.stations) {
-      const summary = get<{ queries: number; top: unknown[] }>(`/query-summary?device=${id}&edge=${edge}&window=24h`);
-      expect(summary.queries, name).toBeGreaterThan(0);
-      expect(summary.top, name).not.toEqual([]);
+      const age = (r: { ts: string }) => state.startedAt - Date.parse(r.ts);
+      const lastDay = state.logs.filter((r) => r.device === mac && r.edge === edge && age(r) > 0 && age(r) <= 86_400_000);
+      expect(lastDay.some((r) => r.qname), name).toBe(true);
       expect(get<{ queries: number; addresses: string[] }>(`/devices/${id}`), name).toMatchObject({ queries: expect.any(Number), addresses: [expect.any(String)] });
       for (const r of state.logs.filter((r) => r.device === mac)) {
         expect(!!r.selected, name).toBe(r.decision !== "refused");

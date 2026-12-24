@@ -4,7 +4,7 @@ import { required } from "./required";
 // feeds) and lets them travel to the edges over a few seconds, the way a real save is
 // built, published and applied. Everything else is answered from core's captured fixtures.
 import type { BundleDef, LogRecord } from "../src/api/types";
-import type { components, LogTotals, Protection, Reach } from "../src/api/schema";
+import type { components, Protection } from "../src/api/schema";
 import { diagnostics } from "./diagnostics";
 import { withInvestigate } from "./investigate";
 import { edgeMetrics } from "./edge-metrics";
@@ -13,7 +13,7 @@ import { lists, safetyChecks } from "./lists";
 import { protect, wouldBlocks } from "./protect";
 import { withSession } from "./session";
 import { demoRetentionH, withRevisions, withSettingsVersion, withSystem } from "./system";
-import { APPLY_MS, LISTED, PUBLISH_MS, feedRuns, hex, iso, lastSeenOf, logCursorKey, pageByKey, publishConfig, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
+import { APPLY_MS, LISTED, PUBLISH_MS, feedRuns, hex, iso, lastSeenOf, publishConfig, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { lookupsOf, traceOf } from "./trace";
 import { deviceIdOf, deviceMacOf, gatewayOf, uniFi } from "./unifi";
@@ -239,119 +239,6 @@ function inRange(s: DemoState, q: URLSearchParams, range: ResolvedRange): LogRec
   });
 }
 
-function top(records: LogRecord[], key: (r: LogRecord) => string | null | undefined, n = 10) {
-  const counts = new Map<string, { count: number; bundle?: string }>();
-  for (const r of records) {
-    const k = key(r);
-    if (!k) continue;
-    const c = counts.get(k) ?? { count: 0 };
-    c.count += 1;
-    const b = (r.reason as { bundle?: string } | null)?.bundle;
-    if (b) c.bundle = b;
-    counts.set(k, c);
-  }
-  return [...counts.entries()]
-    .sort((a, b) => b[1].count - a[1].count)
-    .slice(0, n)
-    .map(([k, v]) => ({ key: k, count: v.count, ...(v.bundle ? { bundle: v.bundle } : {}) }));
-}
-
-function decisionStepSeconds(span: number): number {
-  if (span <= 3600) return 60;
-  if (span <= 21_600) return 300;
-  if (span <= 86_400) return 900;
-  return 3600;
-}
-
-function decisionLines(records: LogRecord[], span: number, now: number) {
-  const step = decisionStepSeconds(span);
-  const start = Math.floor((now / 1000 - span) / step) * step;
-  const buckets = Math.ceil(span / step);
-  return {
-    step,
-    lines: ["allow", "block", "rewrite", "refused", "servfail"].map((d) => {
-      const points: [number, number][] = Array.from({ length: buckets }, (_, i) => [start + i * step, 0]);
-      for (const r of records) {
-        if (r.decision !== d) continue;
-        const i = Math.floor((Date.parse(r.ts) / 1000 - start) / step);
-        const point = points[i];
-        if (point) point[1] += 1;
-      }
-      return { name: "decisions", labels: { decision: d }, edge: null, points };
-    }),
-  };
-}
-
-function qnameMatches(name: string, qname: string, match: string): boolean {
-  if (match === "exact") return name === qname;
-  if (match === "suffix") return name === qname || name.endsWith(`.${qname}`);
-  return name.includes(qname);
-}
-
-function matching(s: DemoState, q: URLSearchParams) {
-  const from = q.get("from");
-  const to = q.get("to");
-  const qname = q.get("qname")?.toLowerCase().replace(/\.$/, "");
-  const match = q.get("match") ?? "suffix";
-  const mac = deviceMacOf(s, q.get("device"));
-  const excludeMac = deviceMacOf(s, q.get("exclude_device"));
-  return s.logs.filter((r) => {
-    if (from && r.ts < from) return false;
-    if (to && r.ts >= to) return false;
-    if (q.get("edge") && q.get("edge") !== "all" && r.edge !== q.get("edge")) return false;
-    if (q.get("source_addr") && r.source_addr !== q.get("source_addr")) return false;
-    if (mac && r.device !== mac) return false;
-    if (excludeMac && r.device === excludeMac) return false;
-    if (q.get("decision") && r.decision !== q.get("decision")) return false;
-    if (q.get("profile") && r.profile !== q.get("profile")) return false;
-    if (q.get("bundle") && (r.reason as { bundle?: string } | null)?.bundle !== q.get("bundle")) return false;
-    if (qname && !qnameMatches(r.qname.toLowerCase(), qname, match)) return false;
-    return true;
-  });
-}
-
-const searchLogs = (s: DemoState, q: URLSearchParams) => pageByKey(matching(s, q), q, logCursorKey);
-
-/** `GET logs/totals`: the same records, counted by decision, over time and (asked for) by name and device. */
-function totalsOf(s: DemoState, q: URLSearchParams, now: number): LogTotals {
-  const records = matching(s, q);
-  const from = Date.parse(q.get("from") ?? iso(now - 3 * DAY));
-  const to = Date.parse(q.get("to") ?? iso(now));
-  const step_s = [60, 120, 300, 600, 900, 1800, 3600].find((x) => x * 100_000 >= to - from) ?? 3600;
-  const at = (ms: number) => Math.floor(ms / 1000 / step_s);
-  const by_decision: LogTotals["by_decision"] = {};
-  const over_time = ["allow", "block", "refused", "rewrite", "servfail"].map((decision) => {
-    const mine = records.filter((r) => r.decision === decision);
-    by_decision[decision] = mine.length;
-    const points: [number, number][] = Array.from({ length: at(to) - at(from) + 1 }, (_, i) => [(at(from) + i) * step_s, 0]);
-    for (const r of mine) {
-      const point = points[at(Date.parse(r.ts)) - at(from)];
-      if (point) point[1] += 1;
-    }
-    return { name: "decisions", labels: { decision }, edge: null, points };
-  });
-  const most = q.get("most") === "true" ? {
-    names: top(records, (r) => r.qname),
-    blocked_names: top(records.filter((r) => r.decision === "block"), (r) => r.qname),
-    devices: top(records, (r) => r.device ?? r.source_addr).map((t) => ({ ...t, id: deviceIdOf(s, t.key) })),
-    profiles: top(records.filter((r) => Boolean(r.profile)), (r) => r.profile ?? ""),
-  } : null;
-  return {
-    total: records.length,
-    traced: records.filter((r) => r.has_trace).length,
-    by_decision,
-    complete: true,
-    from: iso(from),
-    to: iso(to),
-    over_time,
-    step_s,
-    most,
-  };
-}
-
-const DAY = 86_400_000;
-const lastDay = (now: number) => ({ from: iso(now - DAY), to: iso(now), step_s: 3600, retained_from: null, clipped: false, complete: true, incomplete_reason: null });
-
 /** A device's protection: the profiles its retained queries got, and how the edge chose each. */
 function protectionOf(s: DemoState, device: string, q: URLSearchParams, range: ResolvedRange): Protection {
   const observed: Protection["observed"] = [];
@@ -379,22 +266,6 @@ function protectionOf(s: DemoState, device: string, q: URLSearchParams, range: R
 
 /** The seen devices, each last seen at its newest record. */
 const devicesOf = (s: DemoState) => s.devices.map((d) => ({ ...d, last_seen: s.logs.reduce<string | null>((last, r) => ((r.device ?? r.source_addr) === d.key && (!last || r.ts > last) ? r.ts : last), null) ?? d.last_seen }));
-
-/** A profile's reach: the devices whose retained queries got it, by how the edge chose it. */
-function reachOf(s: DemoState, profile: string, now: number): Reach {
-  const devices: Reach["devices"] = [];
-  for (const r of s.logs) {
-    if (r.profile !== profile || Date.parse(r.ts) < now - DAY) continue;
-    const device = r.device ?? r.source_addr;
-    const row = devices.find((d) => d.device === device && d.selected === r.selected);
-    if (row) row.queries++;
-    else devices.push({ device, selected: r.selected, queries: 1, last_seen: r.ts });
-  }
-  devices.sort((a, b) => b.queries - a.queries || a.device.localeCompare(b.device));
-  const by_reason: Record<string, number> = {};
-  for (const d of devices) by_reason[d.selected ?? "not_recorded"] = (by_reason[d.selected ?? "not_recorded"] ?? 0) + 1;
-  return { profile, devices, by_reason, devices_total: new Set(devices.map((d) => d.device)).size, complete: true, range: lastDay(now) };
-}
 
 function offlineCutoffOf(edgeEntry: DemoState["edges"][number] | undefined): number | null {
   if (!edgeEntry || edgeEntry.online) return null;
@@ -553,12 +424,6 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       const p = s.profiles.find((x) => x.id === seg[1]);
       return p ? ok(p) : notFound("profile");
     }
-    const named = q.get("device");
-    const excluded = q.get("exclude_device");
-    if (named && excluded) return { status: 400, body: { error: { code: "bad_request", message: "send either device or exclude_device, not both" } } };
-    if (named && !deviceMacOf(s, named)) return { status: 400, body: { error: { code: "bad_request", message: "device: no edge's UniFi controller lists a device with this ID" } } };
-    if (excluded && !deviceMacOf(s, excluded)) return { status: 400, body: { error: { code: "bad_request", message: "exclude_device: no edge's UniFi controller lists a device with this ID" } } };
-    if (path === "/devices") return ok({ items: devicesOf(s).map((d) => ({ ...d, id: deviceIdOf(s, d.mac) })), total: s.devices.length, complete: true, next_cursor: null });
     if (seg[0] === "devices" && seg.length === 2) {
       const mac = deviceMacOf(s, seg[1] ?? "");
       if (!mac) return notFound("device");
@@ -573,7 +438,6 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       const r = parsedRange();
       return r.ok ? ok(protectionOf(s, mac, q, r.range)) : r.answer;
     }
-    if (seg[0] === "profiles" && seg[2] === "reach") return ok(reachOf(s, seg[1] ?? "", now));
     if (path === "/feeds") return ok(page(s.feeds));
     if (seg[0] === "feeds" && seg.length === 2) {
       const f = s.feeds.find((x) => x.id === seg[1]);
@@ -589,8 +453,6 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       if (seg[2] === "status") return ok(bundleStatus(s, b, now, true));
       if (seg[2] === "safety-findings") return ok({ alerts: [], counts: { warn: 0, allow: 0, complete: true }, findings: page([]) });
     }
-    if (path === "/logs") return ok(searchLogs(s, q));
-    if (path === "/logs/totals") return ok(totalsOf(s, q, now));
     if (seg[0] === "logs" && seg.length === 2) {
       const r = s.logs.find((x) => x.id === seg[1]);
       return r ? ok(detailOf(s, r)) : notFound("record");
@@ -599,40 +461,6 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       const state = q.get("state");
       const area = q.get("area");
       return ok(page(s.alerts.filter((a) => (!state || a.state === state) && (!area || a.area === area))));
-    }
-    if (path === "/top") {
-      const r = parsedRange();
-      if (!r.ok) return r.answer;
-      const records = inRange(s, q, r.range);
-      const kind = q.get("kind");
-      if (kind === "clients") return ok({ items: top(records, (rec) => rec.device).map((t) => ({ ...t, id: deviceIdOf(s, t.key) })) });
-      return ok({ items: top(records.filter((rec) => (kind === "blocked" ? rec.decision === "block" : rec.decision === "allow")), (rec) => rec.qname) });
-    }
-    if (path === "/query-summary") {
-      const r = parsedRange();
-      if (!r.ok) return r.answer;
-      const device = deviceMacOf(s, q.get("device"));
-      const profile = q.get("profile");
-      const records = inRange(s, q, r.range).filter((rec) => (device ? rec.device === device : !profile || rec.profile === profile));
-      const d = decisionLines(records, r.range.spanS, r.range.to);
-      const devices = new Map<string, { key: string; queries: number; blocked: number }>();
-      for (const rec of records) {
-        const k = rec.device ?? rec.source_addr;
-        const c = devices.get(k) ?? { key: k, queries: 0, blocked: 0 };
-        c.queries += 1;
-        if (rec.decision === "block") c.blocked += 1;
-        devices.set(k, c);
-      }
-      return ok({
-        queries: records.length,
-        blocked: records.filter((rec) => rec.decision === "block").length,
-        decisions: d.lines,
-        step_s: d.step,
-        devices: [...devices.values()].sort((a, b) => b.queries - a.queries).map((dev) => ({ ...dev, id: deviceIdOf(s, dev.key) })),
-        top: top(records, (rec) => rec.qname),
-        top_blocked: top(records.filter((rec) => rec.decision === "block"), (rec) => rec.qname),
-        temporary_allows: [],
-      });
     }
     if (path === "/metrics") {
       const r = parsedRange();

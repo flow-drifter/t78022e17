@@ -385,8 +385,7 @@ function line(name: string, labels: Record<string, string>, q: URLSearchParams, 
 }
 
 // An edge-filtered chart represents just that gateway's readings, with null gaps when offline.
-function dnsMetric(name: string, q: URLSearchParams, now: number, s: DemoState, base: number, shape: (i: number, n: number) => number) {
-  const edge = q.get("edge");
+function dnsMetric(name: string, q: URLSearchParams, now: number, s: DemoState, base: number, shape: (i: number, n: number) => number, edge = q.get("edge")) {
   if (!edge || edge === "all") return line(name, {}, q, now, base, shape);
   const phase = edgePhase(edge);
   const cutoff = offlineCutoffOf(s.edges.find((e) => e.def.id === edge));
@@ -453,7 +452,8 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
   dnssec_coverage: (q, now) => AUDITED.map(([cls, outcome, base]) => perEdge("dnssec_coverage", "e-home", q, now, base, flat(0.3), { class: cls, outcome })),
   // Cabin's spool filled while it was away, and some of Office's records came without their answer.
   log_dropped: (q, now) => [perEdge("log_dropped", "e-home", q, now, 0, flat(0), { reason: "store_failed" })],
-  "logs.dropped": (q, now) => [perEdge("logs.dropped", "e-cabin", q, now, 40, seldom(20), { reason: "evicted" })],
+  "logs.dropped": (q, now, s) =>
+    s.edges.filter((e) => e.def.id === "e-cabin").map(() => perEdge("logs.dropped", "e-cabin", q, now, 40, seldom(20), { reason: "evicted" })),
   log_answer_missing: (q, now) => [perEdge("log_answer_missing", "e-office", q, now, 1, seldom(25))],
   wire_mismatch: (q, now) => ["cname", "answers", "targets"].map((kind) => perEdge("wire_mismatch", "e-office", q, now, 1, (i, n) => (n - i === 28 ? 1 : 0), { kind })),
   evidence_bytes: (q, now) => [line("evidence_bytes", {}, q, now, 44 * MIB, growing(0.12))],
@@ -490,7 +490,10 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
   "job_ms.p50": (q, now) => ["feed_ingest", "bundle_build"].map((kind, k) => line("job_ms.p50", { kind }, q, now, [900, 2_400][k] ?? 0, flat(0.2, k))),
   "job_ms.p99": (q, now) => ["feed_ingest", "bundle_build"].map((kind, k) => line("job_ms.p99", { kind }, q, now, [3_800, 9_500][k] ?? 0, flat(0.3, k))),
   // The totals Overview computes, in proportion to each other.
-  queries: (q, now) => [line("queries", {}, q, now, 82, flat(0.3))],
+  queries: (q, now, s) =>
+    q.get("edge") === "each"
+      ? s.edges.filter((e) => e.online || e.lastSeen).map((e) => dnsMetric("queries", q, now, s, 27, flat(0.3), e.def.id))
+      : [line("queries", {}, q, now, 82, flat(0.3))],
   cache_hits: (q, now, s) => [dnsMetric("cache_hits", q, now, s, 51, flat(0.3))],
   cache_misses: (q, now, s) => [dnsMetric("cache_misses", q, now, s, 24, flat(0.3, 1))],
   "by_decision.block": (q, now) => [line("by_decision.block", {}, q, now, 11, flat(0.4, 2))],

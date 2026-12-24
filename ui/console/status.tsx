@@ -8,14 +8,15 @@ import { diskAlertSummary, type DiskAlertSummary } from "../src/features/status/
 import {
   buildCoreResources,
   chartIntervals,
+  summarizeLogDelivery,
   type CoreResourceSummary,
+  type LogDeliverySummary,
 } from "../src/features/status/metrics";
 import {
   summarizeBackgroundQueues,
   type BackgroundQueuesSummary,
 } from "../src/features/status/queues";
 import { fmt, preset, rangeLabel, tickTime, type Data, type Go, type Session, type TimeSpan } from "./model";
-import { delivery } from "./delivery";
 import { CorePerformance } from "./performance";
 import { AlertLink, ChartBars, FactList, Note, SettingLabel, State, type FactRow } from "./shared";
 import {
@@ -35,11 +36,11 @@ function DeliveryStatusRow({
   data,
   range,
 }: Readonly<{
-  deliveryResult: ReturnType<typeof delivery>;
+  deliveryResult: LogDeliverySummary;
   data: Data;
   range: TimeSpan;
 }>) {
-  const { points, lines, last, gap, lost } = deliveryResult;
+  const { points, lines, last, gap, lost, missingEdgeIds } = deliveryResult;
   const suffix = rangeSpanSuffix(range);
   const windowText = rangeLabel(range);
   const tick = tickTime(range);
@@ -65,6 +66,11 @@ function DeliveryStatusRow({
           ) : (
             "No complete readings in this time range."
           )}
+        </p>
+      )}
+      {missingEdgeIds.length > 0 && (
+        <p className="amber">
+          Missing heartbeat readings from: {missingEdgeIds.map((id) => data.edges.find((e) => e.id === id)?.name ?? id).join(", ")}.
         </p>
       )}
       <FactList
@@ -271,8 +277,13 @@ export function SystemStatus({
     [chart, range],
   );
   const deliveryResult = useMemo(
-    () => delivery(chart, range.to, intervals),
-    [chart, range.to, intervals],
+    () =>
+      summarizeLogDelivery(
+        chart,
+        intervals,
+        data.edges.flatMap((e) => (e.lastSeen ? [{ id: e.id, createdAt: e.created_at }] : [])),
+      ),
+    [chart, intervals, data.edges],
   );
   const coreResources = useMemo(
     () => buildCoreResources(chart, intervals),
