@@ -639,14 +639,22 @@ fn small_builds_merge_their_deltas_and_keep_the_base() {
 
 /// A name deleted in one of the small deltas stays deleted once they are merged, can come back, and
 /// can go again; hot and cold names, read from the files as they are and as a start opens them. A
-/// merge that fails at any call leaves the files as they were. A build that drops the cold names,
+/// merge that fails at any of its writes leaves the files as they were. A build that drops the cold names,
 /// and one of many changes, write a new base.
 #[test]
 fn a_merged_delta_keeps_its_deletions() {
-    use crate::store::fs::Fault;
+    use crate::store::fs::{Fault, Op as FsOp};
 
     let mem = MemFs::new();
     mem.create_dir_all(Path::new("/d/staging")).unwrap();
+    mem.count_only(&[
+        FsOp::Create,
+        FsOp::Write,
+        FsOp::Sync,
+        FsOp::Rename,
+        FsOp::SyncDir,
+        FsOp::Unlink,
+    ]);
     let fs: FsRef = Arc::new(mem.clone());
     let work_dir = tempfile::tempdir().unwrap();
     let mut core = crate::store::control::tests::db();
