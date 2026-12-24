@@ -1724,7 +1724,7 @@ jobs:
             --partition "$PARTITION" \
             --archive-file "$RUNNER_TEMP/rust-tests/rust-tests.tar.zst" \
             --extract-to "$GITHUB_WORKSPACE" \
-            -E 'not (test(=compiler::bundles::parity_corpus_end_to_end) | test(/^storage::store_crash::.*_interrupted_anywhere_/) | test(=compiler::bundles::allow_keys_past_the_overlay_cap_publish_with_the_large_overrides_warning))'
+            -E 'not (test(=compiler::bundles::parity_corpus_end_to_end) | test(/^storage::store_crash::.*_interrupted_anywhere_/))'
 
       - name: Upload stress JUnit report
         if: always()

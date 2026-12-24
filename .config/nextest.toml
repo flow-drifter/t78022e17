@@ -23,7 +23,6 @@ store-failure-output = true
 [[profile.ci.overrides]]
 filter = """
 binary_id(=picket-core::integration) & (
-  test(=compiler::bundles::allow_keys_past_the_overlay_cap_publish_with_the_large_overrides_warning) |
   test(=compiler::bundles::fresh_builds_continue_the_shard_numbering) |
   test(=compiler::bundles::parity_corpus_end_to_end) |
   test(=compiler::builds::ip_overlays_count_against_the_overlay_budget) |
@@ -50,14 +49,8 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 filter = 'test(/^storage::store_crash::.*_interrupted_anywhere_/)'
 slow-timeout = { period = "120s", terminate-after = 5 }
 
-# A block bundle with more than a million allow keys, built through core's whole pipeline (#153
-# step 5 review, 2): over a minute on a CI runner. Twice the limit.
-[[profile.default.overrides]]
-filter = 'test(=compiler::bundles::allow_keys_past_the_overlay_cap_publish_with_the_large_overrides_warning)'
-slow-timeout = { period = "120s", terminate-after = 5 }
-
-# A list of half a million rules, the least that `rich.json` can't hold for its combinations: about three
-# minutes on a CI runner. Twice the limit.
+# A list of 330,000 rules, whose combinations are more than `rich.json` holds: about a minute on a CI
+# runner. Twice the limit, for a slow one.
 [[profile.default.overrides]]
 filter = 'test(=compiler::rich_limit::combinations_with_exclusions_are_cut_as_the_reference_does)'
 slow-timeout = { period = "120s", terminate-after = 5 }

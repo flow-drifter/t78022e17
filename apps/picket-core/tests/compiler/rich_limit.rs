@@ -6,7 +6,7 @@ use std::fmt::Write;
 
 use picket_api::logs::BundleVersion;
 use picket_bundle::compile::{CompileOptions, compile_rules};
-use picket_core::compiler::source::{Row, View};
+use picket_core::compiler::source::View;
 use picket_core::compiler::spec::{self, Spec};
 use picket_core::logs::replay::{BundleAt, CandKey, ClientCtx, ReplayCaches, Value as Name, candidates};
 use picket_rules::Rule;
@@ -393,9 +393,15 @@ async fn an_edit_that_changes_most_rules_builds_afresh() {
 /// Blocks that are rules only for their exclusions make combinations too, with rules with conditions and
 /// alone. This list fits without either kind. Core and the reference compile, which
 /// `picket-bundle`'s tests write, leave out the same rules of it.
+///
+/// `rich.json` holds 262,144 combinations. Most here are of two conditions on an address: one for its
+/// name and one for its range, so those two rules make two. They stand around the blocks beside rules with
+/// conditions, so that the limit is reached among those.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn combinations_with_exclusions_are_cut_as_the_reference_does() {
-    const SIDE: usize = 490;
+    const SIDE: usize = 170;
+    const ADDRESSES: usize = 107_000;
+    const BEFORE: usize = 45_000;
     let lists = Lists::start().await;
     let c = lists.core().await;
     let mut big = "@@||ad*.p.test^$important\n".to_string();
@@ -412,6 +418,12 @@ async fn combinations_with_exclusions_are_cut_as_the_reference_does() {
             }
         }
     }
+    let address = |i: usize| {
+        let ip = format!("10.{}.{}.{}", i >> 16, i >> 8 & 255, i & 255);
+        let (a, b) = (i / 330, i % 330);
+        format!("||{ip}^$denyallow=e{a}.aa\n||{ip}^$denyallow=f{b}.aa\n")
+    };
+    big.extend((0..BEFORE).map(address));
     for j in 0..SIDE {
         writeln!(big, "@@||d{j}.test^|").unwrap();
     }
@@ -422,6 +434,7 @@ async fn combinations_with_exclusions_are_cut_as_the_reference_does() {
         )
         .unwrap();
     }
+    big.extend((BEFORE..ADDRESSES).map(address));
     set(&lists, &c, "big", &big).await;
     // Not saved, so nothing builds it.
     let def = serde_json::from_value(json!({"id": "rb", "name": "rb", "feeds": [{"feed": "big"}]})).unwrap();
@@ -435,9 +448,7 @@ async fn combinations_with_exclusions_are_cut_as_the_reference_does() {
             let snapshot = spec::snapshot(&entries, &spec);
             let view = View::new(&entries, &spec, &snapshot.runs);
             let cut = view.local_exceptions(db, &mut 0)?.unwrap().0.rich_cut;
-            let mut rows: Vec<Row> = Vec::new();
-            view.for_each_in_order(db, &mut 0, |r| rows.push(r.clone()))?;
-            Ok::<_, anyhow::Error>((cut, rows))
+            Ok::<_, anyhow::Error>((cut, rows_in_order(&view, db)?))
         })
         .await
         .unwrap();
@@ -450,6 +461,7 @@ async fn combinations_with_exclusions_are_cut_as_the_reference_does() {
     opts.feeds = Some(&feeds);
     let compiled = compile_rules(&rules, &opts);
     let whole = compiled.cuts.iter().filter(|(_, cut)| cut.is_empty());
-    let first = whole.map(|(i, _)| *i).chain(compiled.past_rich).min().unwrap();
+    let whole = whole.map(|(i, _)| *i).min().expect("a block keeps whole");
+    let first = compiled.past_rich.into_iter().fold(whole, usize::min);
     assert_eq!(cut.as_ref(), Some(&rows[first].order));
 }

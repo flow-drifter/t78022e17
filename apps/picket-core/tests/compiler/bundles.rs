@@ -709,12 +709,12 @@ async fn badfilter_rewrite_orders_follow_incremental_builds() {
     assert_eq!(layer_fields(&h5), layer_fields(&h4));
 }
 
-/// #153 step 5 review, 2: a scope bundle with more allow keys than an overlay holds (1 Mi, the cap
-/// `overrides.bin`'s reader no longer applies) still builds. Its head is published with an
-/// `overrides.bin` that an edge's layer loads within its allowance (`check_hints`), and the build
-/// raises the `large_overrides` guardrail (§6.7) instead of failing.
+/// A scope bundle whose exceptions take an edge more than 16 MiB still builds. Its head is published
+/// with an `overrides.bin` that an edge's layer loads within its allowance (`check_hints`), and the build
+/// raises the `large_overrides` guardrail instead of failing. That the file has no cap on its number of
+/// keys is tested in `picket-bundle` (`a_file_past_the_overlay_entry_cap_builds_and_loads`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn allow_keys_past_the_overlay_cap_publish_with_the_large_overrides_warning() {
+async fn a_large_overrides_file_is_published_with_a_warning() {
     use std::fmt::Write as _;
     let c = core().await;
     manual_feed(&c, "manyallow", json!({})).await;
@@ -725,14 +725,14 @@ async fn allow_keys_past_the_overlay_cap_publish_with_the_large_overrides_warnin
         json!({"id": "many", "name": "many", "purpose": "lookup_scope", "feeds": [{"feed": "manyallow"}]}),
     )
     .await;
-    let n = (1usize << 20) + 1;
-    let mut text = String::with_capacity(n * 24 + 32);
-    text.push_str("||many.example^\n");
+    // Names of 227 bytes, so that few rules pass the 16 MiB.
+    let n = 75_000;
+    let long = ["x"; 3].map(|x| x.repeat(63)).join(".");
+    let mut text = String::from("||many.example^\n");
     for i in 0..n {
-        writeln!(text, "@@||a{i}.many.example^").unwrap();
+        writeln!(text, "@@||a{i:021}.{long}.many.example^").unwrap();
     }
     save(&c, "manyallow", &text).await;
-    drop(text);
     let h = build(&c, "many").await.expect("the head is published");
     let head = {
         use picket_bundle::compile::BlobSource;
