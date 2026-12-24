@@ -1476,6 +1476,49 @@ mod interrupted {
     }
 
     #[test]
+    fn a_crash_after_recording_the_block_keeps_that_result() {
+        for request in [None, Some("req")] {
+            let w = installed();
+            w.release("1.5.0", None);
+            w.pending("1.5.0", request, false);
+            cut_off_after_the_switch(&w);
+            cut_off_after_the_switch(&w);
+            w.sys.st.borrow_mut().checkpoint_hits.clear();
+            // The first snapshot delete is the recovery's, after the result.
+            w.update_crashing("snapshot-delete", 1);
+            let r = w.result().unwrap();
+            assert_eq!(r.stage.as_deref(), Some(stage::INTERRUPTED));
+            w.sys.reboot();
+            w.update();
+            assert_eq!(w.result(), Some(r));
+            assert!(!w.pending_path().exists());
+            assert!(!w.snapshot_exists());
+            assert_eq!(w.current().as_deref(), Some("1.4.0"));
+        }
+    }
+
+    #[test]
+    fn a_block_that_cannot_be_written_is_recorded_without_another_rollback() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        cut_off_after_the_switch(&w);
+        cut_off_after_the_switch(&w);
+        let path = w.real("/data/picket/bin/update-result.json");
+        std::fs::create_dir(&path).unwrap();
+        match w.update() {
+            RunEnd::Unrecorded(r) => assert_eq!(r.stage.as_deref(), Some(stage::INTERRUPTED)),
+            other => panic!("{other:?}"),
+        }
+        assert!(w.pending_path().exists());
+        std::fs::remove_dir(&path).unwrap();
+        w.sys.clear_calls();
+        let r = failed(&w, stage::INTERRUPTED);
+        assert_eq!(r.request_id.as_deref(), Some("req"));
+        assert!(mutating(&w.sys.calls()).is_empty(), "{:?}", w.sys.calls());
+    }
+
+    #[test]
     fn a_blocked_release_can_be_installed_by_hand() {
         let w = installed();
         w.release("1.5.0", None);

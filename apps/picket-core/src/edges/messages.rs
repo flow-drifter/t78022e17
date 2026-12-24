@@ -656,6 +656,7 @@ pub fn sanitize_hello(h: &mut Hello) -> Result<(), MessageError> {
         external_health,
         applied,
         update,
+        blocked_release,
         cert_roots,
         interfaces,
     } = h;
@@ -673,6 +674,7 @@ pub fn sanitize_hello(h: &mut Hello) -> Result<(), MessageError> {
     sanitize_external_health(external_health);
     sanitize_applied(applied);
     sanitize_update(update);
+    cut_opt(blocked_release, 64);
     sanitize_cert_roots(cert_roots);
     if let Some(r) = interfaces {
         crate::edges::interfaces::sanitize(r);
@@ -703,6 +705,7 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
         external_health,
         applied,
         update,
+        blocked_release,
         cert_roots,
         interfaces,
         host: _,
@@ -758,6 +761,7 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
     sanitize_external_health(external_health);
     sanitize_applied(applied);
     sanitize_update(update);
+    cut_opt(blocked_release, 64);
     sanitize_cert_roots(cert_roots);
     if let Some(r) = interfaces {
         crate::edges::interfaces::sanitize(r);

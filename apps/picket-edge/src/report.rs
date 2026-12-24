@@ -89,6 +89,7 @@ pub(crate) fn hello_stamped(edge: &Edge) -> (Hello, ReportStamp) {
         external_health: edge.external_health.snapshot(),
         applied: state.applied.clone(),
         update: state.update.clone(),
+        blocked_release: state.rollback_from.clone(),
         cert_roots: edge.dns.certs.served_roots(),
         interfaces,
     };
@@ -177,6 +178,7 @@ pub async fn heartbeat(edge: &Edge, helper_cpu: &mut HelperCpu) -> Heartbeat {
         external_health: edge.external_health.snapshot(),
         applied: state.applied.clone(),
         update: state.update.clone(),
+        blocked_release: state.rollback_from.clone(),
         cert_roots: edge.dns.certs.served_roots(),
         // The session adds the interface report when it changed ([`crate::session`]).
         interfaces: None,

@@ -280,11 +280,11 @@ async fn a_release_blocked_after_interruptions_says_how_to_install_it() {
     let key = format!("edge_update_failed:{}", a.id);
     assert!(eventually(|| alert_open(&c, &key)).await);
     let alert = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
-    assert!(alert.message.contains("interrupted twice"), "{}", alert.message);
+    assert!(alert.title.contains("interrupted twice"), "{}", alert.title);
     assert!(
-        alert.message.contains("install it directly on the device"),
+        alert.title.contains("install it directly on the device"),
         "{}",
-        alert.message
+        alert.title
     );
 }
 

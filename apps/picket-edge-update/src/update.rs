@@ -317,6 +317,7 @@ impl Run<'_> {
                 version.clone(),
             )
         };
+        // Recovery couldn't record the block.
         if self.interrupted_too_often(&version) {
             return fail(
                 stage::INTERRUPTED,
@@ -760,6 +761,7 @@ impl Run<'_> {
                 snapshot::NAME,
                 r.result_id
             ));
+            self.settle_interruptions(r);
             return self.finish_recorded(snap);
         }
         let same_boot = self.sys.boot_id().map(|b| b == m.boot_id).unwrap_or(false);
@@ -794,12 +796,28 @@ impl Run<'_> {
         if recorded.is_some() {
             return self.finish_recorded(snap);
         }
+        if self.interrupted_too_often(&m.version) {
+            // Under the interrupted run's ID, so a crash from here on finds that run finished.
+            let r = self.write_result(
+                &m.result_id,
+                Outcome::Failed,
+                Some(stage::INTERRUPTED),
+                m.request_id.clone(),
+                nonzero_transfer(m.transfer_id),
+                m.version.clone(),
+            );
+            if self.unrecorded.get() {
+                // The count and the request stay, so the next run blocks the release without
+                // another rollback.
+                self.forget_snapshot(snap)?;
+                return Ok(Some(RunEnd::Result(r)));
+            }
+            return Ok(self.finish_recorded(snap)?.map(|_| RunEnd::Result(r)));
+        }
         // Return the interrupted run's own directory to staging. A retry
-        // can reuse its files without leaving a damaged release published. A
-        // release that is now blocked gets no retry and is deleted below.
+        // can reuse its files without leaving a damaged release published.
         if m.created_version_dir
             && is_release_version(&m.version)
-            && !self.interrupted_too_often(&m.version)
             && self.read_current().as_deref() != Some(m.version.as_str())
             && self.open_data().is_some_and(|data| {
                 matches!(read_pending(&data).state, PendingState::Valid(p)
