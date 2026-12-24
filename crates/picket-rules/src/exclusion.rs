@@ -249,7 +249,10 @@ impl Reach {
             return Ok(None);
         }
         if rule.kind == Kind::Regex {
-            return Err(Unsupported::Regex);
+            return Err(match rule.spec.glob {
+                Some(_) => Unsupported::Wildcard,
+                None => Unsupported::Regex,
+            });
         }
         if rule.spec.has_restriction() {
             return Err(Unsupported::Conditional);
@@ -377,9 +380,7 @@ pub fn exempt_addresses(rule: &Rule) -> Option<IpRange> {
 
 /// True for the exceptions that can cancel a wildcard or regular expression of the same text.
 fn is_pattern_exception(rule: &Rule) -> bool {
-    matches!(rule.kind, Kind::Pattern | Kind::Regex)
-        && is_local_exception(rule)
-        && !rule.spec.has_restriction()
+    rule.kind.is_pattern() && is_local_exception(rule) && !rule.spec.has_restriction()
 }
 
 /// True when exception `e` has the text of `b`, a wildcard or regular expression: one matches
@@ -813,6 +814,7 @@ fn narrow(reach: &Reach, same: bool, key: &str, flags: &mut Flags, kept: &mut Ve
 mod tests {
     use super::*;
     use crate::classify::{Item, Line, classify_adblock_line};
+    use crate::formats::{DomainsAs, Format, ParseConfig, parse_lines};
     use crate::matcher::{BundleMatcher, BundlePurpose, Outcome};
     use crate::modifiers::QueryCtx;
 
@@ -1277,6 +1279,40 @@ mod tests {
                     cancels,
                     "@@{text}{exception} {text}{block}"
                 );
+            }
+        }
+    }
+
+    /// An exception written like a hostname glob lifts it, whatever its case and script. The regex written
+    /// out lifts it too.
+    #[test]
+    fn an_exception_cancels_a_hostname_glob_of_its_text() {
+        for domains_as in [DomainsAs::Exact, DomainsAs::Subdomains] {
+            let read = |line: &str| {
+                let cfg = ParseConfig::new(Format::Adblock, domains_as, jiff::Timestamp::UNIX_EPOCH);
+                let mut rules = Vec::new();
+                parse_lines(line.as_bytes(), &cfg, |e| rules.push(e.rule)).unwrap();
+                rules.swap_remove(0)
+            };
+            let exact = domains_as == DomainsAs::Exact;
+            for (block, exception, want) in [
+                ("ads*.example.com", "@@ads*.example.com", true),
+                ("Ads*.Example.com", "@@ads*.example.COM", true),
+                ("ads*.bücher.de", "@@ads*.bücher.de", true),
+                ("ads*.bücher.de", "@@ads*.xn--bcher-kva.de", true),
+                ("a.*.example.com", "@@a.*.example.com", true),
+                (r"/^ads[^\\.]*\.example\.com$/", "@@ads*.example.com", exact),
+                ("ads*.example.com", r"@@/^ads[^\\.]*\.example\.com$/", exact),
+                ("ads*.example.com", "@@ad*.example.com", false),
+                ("ads*.example.com", "@@||ads*.example.com^", false),
+                ("||ads*.example.com^", "@@ads*.example.com", false),
+                ("ads*.example.com", "@@ads*.example.com$dnstype=A", false),
+                ("ads*.example.com", "@@ads*.example.com$badfilter", false),
+            ] {
+                let (b, e) = (read(block), read(exception));
+                let index = LocalExceptions::of([(&e, &BadfilterEffect::Kept)]);
+                assert_eq!(index.cancels_pattern(&b), want, "{block} {exception}");
+                assert_eq!(same_pattern(&e, &b), want, "{block} {exception}");
             }
         }
     }

@@ -258,6 +258,8 @@ impl PatternAdmission {
 struct PatternIdentity<'a> {
     kind: Kind,
     source: &'a str,
+    /// A hostname glob's may differ from that of its regex written out.
+    shortcut: Option<String>,
     matches_nothing: bool,
     flags: Flags,
     conditions: Option<RichRule>,
@@ -289,6 +291,7 @@ pub fn pattern_copies<'a>(
         let id = PatternIdentity {
             kind: r.kind,
             source: &r.key,
+            shortcut: r.shortcut(),
             matches_nothing: r.spec.matches_nothing,
             flags: r.flags.exact().union(r.flags.subs_as_exact()),
             conditions: r.rich(),
@@ -370,7 +373,7 @@ pub fn is_pattern(purpose: BundlePurpose, by_feed: bool, r: &Rule) -> bool {
         && r.rule_type != RuleType::Browser
         && (purpose != BundlePurpose::LookupScope || r.rule_type == RuleType::Dns)
         && (!r.is_badfilter() || r.is_rewrite())
-        && matches!(r.key_kind(), Kind::Pattern | Kind::Regex)
+        && r.key_kind().is_pattern()
         && !(by_feed && is_local_exception(r))
 }
 

@@ -23,7 +23,7 @@ pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 /// and what core's feed ingest adds to them. Core then reads each feed's accepted file again. A
 /// change of what a bundle makes of stored rules bumps the compiler version instead. A new Public
 /// Suffix List is such a change too: it decides which bare names cover their subdomains.
-pub const PARSER_VERSION: i64 = 10;
+pub const PARSER_VERSION: i64 = 11;
 /// How many parse errors a run keeps as samples.
 pub const MAX_ERROR_SAMPLES: usize = 20;
 /// The notices kept as samples per run ([`ParseStats::notice_samples`]).
@@ -589,7 +589,7 @@ fn is_bare_ip(format: Format, text: &str) -> bool {
 fn bare_name(format: Format, text: &str, rule: &Rule) -> Option<(String, bool)> {
     match (format, rule.kind) {
         (Format::Plain | Format::Adblock, Kind::Regex) => {
-            let glob = Glob::parse(text.split_whitespace().next()?, false)?;
+            let glob = Glob::parse(rule.spec.glob.as_deref()?, false)?;
             Some((glob.text(), glob.covers_subdomains()))
         }
         // `*.name` gains the name, unless that is a public suffix: then the setting does nothing.
@@ -847,7 +847,7 @@ mod tests {
         let list = crate::psl::BUNDLED_TEXT
             .lines()
             .find_map(|l| l.strip_prefix("// VERSION: "));
-        assert_eq!((PARSER_VERSION, list), (10, Some("2026-11-19_08-30-20_UTC")));
+        assert_eq!((PARSER_VERSION, list), (11, Some("2026-11-19_08-30-20_UTC")));
     }
 
     fn downloaded() -> ReadOptions {
@@ -1544,6 +1544,23 @@ mod tests {
             "*-ad.sm.cn*\nlurkmore.*\n10.10.34.*\n.histats.*.js\n",
         );
         assert_eq!((s.errors, s.rule_lines), (4, 4));
+    }
+
+    #[test]
+    fn an_exception_of_a_glob_is_one_for_dns_and_browsers() {
+        let line = "@@ads*.bücher.de";
+        for (text, kinds) in [
+            (line.to_string(), &[Kind::Regex, Kind::Network][..]),
+            (format!("!#if env_firefox\n{line}\n!#endif\n"), &[Kind::Regex]),
+            (format!("{line}$badfilter"), &[Kind::Badfilter, Kind::Network]),
+        ] {
+            let (e, s) = run(Format::Adblock, DomainsAs::Subdomains, &text);
+            assert_eq!(e.iter().map(|e| e.rule.kind).collect::<Vec<_>>(), kinds, "{text}");
+            assert!(e[0].rule.is_exception(), "{text}");
+            assert_eq!(e[0].rule.spec.glob.as_deref(), Some("ads*.xn--bcher-kva.de"));
+            // `domains_as` applies to it as to the glob.
+            assert_eq!(s.bare_names.names, u64::from(kinds[0] == Kind::Regex), "{text}");
+        }
     }
 
     #[test]

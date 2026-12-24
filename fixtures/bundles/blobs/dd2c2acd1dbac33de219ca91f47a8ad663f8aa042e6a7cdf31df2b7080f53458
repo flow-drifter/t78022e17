@@ -1,0 +1,1 @@
+{"format":10,"bundle":"golden","part":"hot","shard":2,"keys":6,"checksum":"2b6a012996334d126282caaba7b21c4b","files":{"domains.bf8":{"blake3":"11bd8a2f095d680943764a02cadd0e3ea31ae83f8b8a83b5c4221ec7c69866be","size":60},"domains.fst":{"blake3":"711d5296636b1f01df70005f573b4efe52ca0b3a688701accd41a72a03b318eb","size":109}}}

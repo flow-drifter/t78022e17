@@ -302,7 +302,7 @@ impl<'a> View<'a> {
                     *work_left -= 1;
                     if let Some(row) = self.row(e, bad)
                         && match sel {
-                            Special::Patterns => matches!(row.rule.key_kind(), Kind::Pattern | Kind::Regex),
+                            Special::Patterns => row.rule.key_kind().is_pattern(),
                             Special::IpRules => {
                                 matches!(row.rule.key_kind(), Kind::IpLiteral | Kind::IpRange)
                             }
@@ -442,7 +442,7 @@ impl<'a> View<'a> {
         bad: &mut u64,
     ) -> entries::Result<Result<Vec<Row>, usize>> {
         let rows = self.select(c, Special::Patterns, cap.max(MAX_PATTERN_ROWS), bad, |r| {
-            matches!(r.rule.key_kind(), Kind::Pattern | Kind::Regex) && !self.is_carried(r)
+            r.rule.key_kind().is_pattern() && !self.is_carried(r)
         })?;
         Ok(rows.ok().filter(|rows| self.are_within(rows, cap)).ok_or(cap))
     }
@@ -484,7 +484,7 @@ impl<'a> View<'a> {
                 let Some(row) = self.row(e, bad) else {
                     return ControlFlow::Continue(());
                 };
-                if !matches!(row.rule.key_kind(), Kind::Pattern | Kind::Regex) {
+                if !row.rule.key_kind().is_pattern() {
                     return ControlFlow::Continue(());
                 }
                 if self.is_carried(&row) {
@@ -521,7 +521,7 @@ impl<'a> View<'a> {
     pub fn is_carried(&self, row: &Row) -> bool {
         let r = &row.rule;
         self.spec.isolates_feeds()
-            && matches!(r.key_kind(), Kind::Pattern | Kind::Regex)
+            && r.key_kind().is_pattern()
             && (is_local_exception(r) || r.is_badfilter() && r.is_exception() && !r.is_rewrite())
     }
 

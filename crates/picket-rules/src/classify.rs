@@ -269,6 +269,11 @@ pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, read: Read
     if let Some(item) = bare_form_item(line, read) {
         return Line::Items(vec![item]);
     }
+    // An exception of a wildcard hostname, which browsers read as AdGuard's wildcard.
+    if let Some(rule) = glob_exception(line, read) {
+        let browser = (!in_conditional).then(|| browser_rule(Kind::Network, line));
+        return Line::Items(std::iter::once(rule).chain(browser).map(Item::Rule).collect());
+    }
     // 5. Network rule, without an end-of-line comment.
     let mut more = None;
     let item = classify_network_inner(line, in_conditional, false, read, &mut more);
@@ -512,6 +517,18 @@ fn bare_form_item(line: &str, read: ReadOptions) -> Option<Item> {
         rule.kind = Kind::Badfilter;
     }
     Some(Item::Rule(rule))
+}
+
+/// The DNS rule of `@@ads*.example.com`, with `$badfilter` or not: an exception of that glob, which lifts
+/// the block written like it.
+fn glob_exception(line: &str, read: ReadOptions) -> Option<Rule> {
+    match bare_form_item(line.strip_prefix("@@")?, read)? {
+        Item::Rule(mut rule) if rule.spec.glob.is_some() => {
+            rule.flags = rule.flags.as_exception();
+            Some(rule)
+        }
+        _ => None,
+    }
 }
 
 /// urlfilter `NewHostRule`. `None` when the line isn't a host rule. `rows`: how the blocked names
@@ -1469,6 +1486,11 @@ enum Form {
     NoRule,
 }
 
+/// True for up to three labels of digits (`10.10.34`).
+fn starts_address(name: &RuleName) -> bool {
+    name.label_count() < 4 && name.as_str().bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
 fn analyse_pattern(p: &str, exception: bool, allow_paths: bool, read: ReadOptions) -> Form {
     // `/regex/` rules run on the name's text form; one that can't match any is a browser rule
     // ([`read_by_match`]).
@@ -1515,6 +1537,15 @@ fn analyse_pattern(p: &str, exception: bool, allow_paths: bool, read: ReadOption
                     return Form::BadName;
                 }
                 Err(_) => {}
+                // The start of an address (`||10.10.34.^`), not the name `10.10.34`, below which are the
+                // addresses that end so. No address has a separator after a dot.
+                Ok(name) if d.ends_with('.') && starts_address(&name) => {
+                    return if allow_paths {
+                        Form::Pattern { ip: false }
+                    } else {
+                        Form::NotInDns
+                    };
+                }
                 Ok(name) => {
                     return Form::Keyed {
                         name,

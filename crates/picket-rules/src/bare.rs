@@ -55,8 +55,8 @@ impl Glob {
         !crate::psl::bundled().trie().may_hold_suffix(&self.labels)
     }
 
-    /// The rule: a regex, since AdGuard's `*` crosses labels. A backslash starts an escape in a
-    /// name's text form, where `\.` is a dot inside a label and no boundary.
+    /// The rule: a regex, since AdGuard's `*` crosses labels and this one doesn't. A backslash starts an
+    /// escape in a name's text form, where `\.` is a dot inside a label and no boundary.
     pub fn rule(&self, domains_as: DomainsAs) -> Rule {
         let subdomains = domains_as == DomainsAs::Subdomains && self.covers_subdomains();
         let labels: Vec<String> = self
@@ -76,7 +76,10 @@ impl Glob {
                 labels.join(r"\.")
             ),
             flags: Flags::B_EXACT,
-            spec: RuleSpec::default(),
+            spec: RuleSpec {
+                glob: Some(self.text()),
+                ..RuleSpec::default()
+            },
         }
     }
 }
@@ -314,6 +317,40 @@ mod tests {
         assert!(!matches("co*.uk", WIDE, "example.co.uk"));
         assert!(matches("pvt.*.us", WIDE, "pvt.k12.ma.us"));
         assert!(!matches("pvt.*.us", WIDE, "tenant.pvt.k12.ma.us"));
+    }
+
+    /// The text looked for is a glob's own, as names have it, and is in all that the glob matches.
+    #[test]
+    fn a_glob_is_found_by_its_longest_text() {
+        for (glob, text, name) in [
+            ("ad*.bigmir.net", ".bigmir.net", "ad1.bigmir.net"),
+            ("AD*.Bigmir.net", ".bigmir.net", "ad1.bigmir.net"),
+            ("ad*.bücher.de", ".xn--bcher-kva.de", "ad1.xn--bcher-kva.de"),
+            (
+                "safety.apple.com.*.science",
+                "safety.apple.com.",
+                "safety.apple.com.x.science",
+            ),
+            ("a*b*cow.uk", "cow.uk", "a1b2cow.uk"),
+        ] {
+            for read in [LOOSE, WIDE] {
+                let r = rule(glob, read).unwrap();
+                assert_eq!(
+                    r.pattern_spec().unwrap().shortcut.as_deref(),
+                    Some(text),
+                    "{glob}"
+                );
+                assert!(applies(&r, name), "{glob} {name}");
+            }
+            assert!(matches(glob, WIDE, &format!("www.{name}")), "{glob}");
+        }
+        // The same regex written in a list keeps AdGuard's.
+        let written = Rule {
+            spec: RuleSpec::default(),
+            ..rule("ad*.bigmir.net", LOOSE).unwrap()
+        };
+        let shortcut = written.pattern_spec().unwrap().shortcut;
+        assert_eq!(shortcut.as_deref(), Some("bigmir"));
     }
 
     #[test]

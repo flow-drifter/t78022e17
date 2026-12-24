@@ -66,6 +66,23 @@ themselves and about 1.2 million passive DNS names (at most 50,000 for one domai
   since a longer match may be a public suffix (`*.hosting.myjino.ru`). That loses 41 of the names
   (`www.reklama.tomsk.ru`). With `exact`, as that list is read by default, none.
 
+## Looking for a glob's longest text
+
+Since #2017 a glob's regex runs only on names that hold the longest text between its stars
+(`.qualtrics.com` for `homedepot.*.qualtrics.com`), and no longer on all that hold what AdGuard's rule finds
+in the regex (`qualtrics`). The 2,363 patterns of 114 public lists, 127 of them globs, against 403,490 names of
+the Umbrella list and 16,510 made up to look like the globs, on an x86-64 development machine:
+
+| | Before | Now |
+| --- | ---: | ---: |
+| Time a name, median of nine passes, in two runs | 775 and 815 ns | 577 and 416 ns |
+| The fastest pass | 755 ns | 408 ns |
+| `patterns.bin` | 896,024 bytes | 906,092 bytes |
+
+- Every name matches the same patterns.
+- The machine was busy, so read the times as "about half".
+- The file grows by the wider length fields and the longer texts.
+
 ## Not measured
 
 A full Core build and the edge process with this mix. The pattern cost differs by 0.5 MiB, below the

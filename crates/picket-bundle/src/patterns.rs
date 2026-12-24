@@ -5,7 +5,7 @@
 //! then per entry, in bundle order: its length `u32`, then kind `u8` (1 sparse DFA, 2 lazy DFA,
 //! 3 matches every text, 4 a text rule), target `u8` (0 the text form, 1 `http://` + it), flags `u16`, rich set
 //! `u32` (`u32::MAX` none), cost `u32` (the pattern's admission cost, below; 0 for kind 3), the
-//! source (`u16` length + bytes), the shortcut (`u8` present, `u16` length + bytes), the regex
+//! source (`u32` length + bytes), the shortcut (`u8` present, `u32` length + bytes), the regex
 //! (`u32` length + bytes; lazy entries only) and the DFA (`u32` length + bytes; sparse entries
 //! only, `regex-automata`'s little-endian serialisation with `u32` state ids).
 //!
@@ -72,7 +72,7 @@ use regex_automata::dfa::{Automaton, StartKind, dense, sparse};
 use regex_automata::nfa::thompson;
 use regex_automata::{Input, hybrid};
 
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 use crate::alloc::{Allowance, AllowanceError};
 use crate::bytes::ByteReader;
 use crate::reader::{Growing, to_u64};
@@ -344,25 +344,22 @@ pub fn build(inputs: &[PatternInput], budget: usize) -> Result<BuiltPatterns, Pa
         e.extend_from_slice(&rich.to_le_bytes());
         e.extend_from_slice(&cost.to_le_bytes());
         let src = p.spec.source.as_bytes();
-        let src = src.get(..src.len().min(usize::from(u16::MAX))).unwrap_or(&[]);
-        e.extend_from_slice(&u16::try_from(src.len()).unwrap_or(0).to_le_bytes());
+        e.extend_from_slice(&length(src)?);
         e.extend_from_slice(src);
         match &p.spec.shortcut {
             Some(s) => {
                 e.push(1);
-                let s = s.as_bytes();
-                let s = s.get(..s.len().min(usize::from(u16::MAX))).unwrap_or(&[]);
-                e.extend_from_slice(&u16::try_from(s.len()).unwrap_or(0).to_le_bytes());
-                e.extend_from_slice(s);
+                e.extend_from_slice(&length(s.as_bytes())?);
+                e.extend_from_slice(s.as_bytes());
             }
             None => {
                 e.push(0);
-                e.extend_from_slice(&0u16.to_le_bytes());
+                e.extend_from_slice(&length(&[])?);
             }
         }
-        e.extend_from_slice(&u32::try_from(regex.len()).unwrap_or(0).to_le_bytes());
+        e.extend_from_slice(&length(regex.as_bytes())?);
         e.extend_from_slice(regex.as_bytes());
-        e.extend_from_slice(&u32::try_from(dfa.len()).unwrap_or(0).to_le_bytes());
+        e.extend_from_slice(&length(&dfa)?);
         e.extend_from_slice(&dfa);
         entries.push(e);
         fates.push(fate);
@@ -375,7 +372,7 @@ pub fn build(inputs: &[PatternInput], budget: usize) -> Result<BuiltPatterns, Pa
     out.extend_from_slice(&FORMAT.to_le_bytes());
     out.extend_from_slice(&u32::try_from(entries.len()).unwrap_or(0).to_le_bytes());
     for e in &entries {
-        out.extend_from_slice(&u32::try_from(e.len()).unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(&length(e)?);
         out.extend_from_slice(e);
     }
     Ok(BuiltPatterns {
@@ -383,6 +380,12 @@ pub fn build(inputs: &[PatternInput], budget: usize) -> Result<BuiltPatterns, Pa
         fates,
         edge_memory,
     })
+}
+
+/// The length field of `bytes`.
+fn length(bytes: &[u8]) -> Result<[u8; 4], PatternsError> {
+    let n = u32::try_from(bytes.len()).map_err(|_| PatternsError::Limits)?;
+    Ok(n.to_le_bytes())
 }
 
 struct LazyDfa {
@@ -887,12 +890,12 @@ fn parse_entry(i: usize, body: &[u8]) -> Result<Pattern, PatternsError> {
     {
         return Err(e("flags"));
     }
-    let slen = usize::from(r.u16().map_err(|_| e("source"))?);
+    let slen = usize::try_from(r.u32().map_err(|_| e("source"))?).map_err(|_| e("source"))?;
     let source = std::str::from_utf8(r.bytes(slen).map_err(|_| e("source"))?)
         .map_err(|_| e("source"))?
         .to_string();
     let has_sc = r.u8().map_err(|_| e("shortcut"))?;
-    let sclen = usize::from(r.u16().map_err(|_| e("shortcut"))?);
+    let sclen = usize::try_from(r.u32().map_err(|_| e("shortcut"))?).map_err(|_| e("shortcut"))?;
     let sc = r.bytes(sclen).map_err(|_| e("shortcut"))?;
     let shortcut = match has_sc {
         0 if sclen == 0 => None,
@@ -906,10 +909,8 @@ fn parse_entry(i: usize, body: &[u8]) -> Result<Pattern, PatternsError> {
     if r.remaining() != 0 {
         return Err(e("trailing bytes"));
     }
-    // Only a regex rule needs an automaton. The writer cuts a source that is longer than its length
-    // field can say.
-    let has_regex = is_regex_pattern(&source) || slen == usize::from(u16::MAX);
-    if matches!(kind, KIND_DFA | KIND_LAZY) && (!has_regex || PatternForm::is_all(&source)) {
+    // Only a regex rule needs an automaton.
+    if matches!(kind, KIND_DFA | KIND_LAZY) && (!is_regex_pattern(&source) || PatternForm::is_all(&source)) {
         return Err(e("source"));
     }
     let (automaton, automaton_bytes, cost) = match kind {
@@ -1089,6 +1090,20 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// The source of a rule as long as the longest line of a list is kept whole.
+    #[test]
+    fn a_long_source_is_kept_whole() {
+        for len in [65_535, 65_536, 65_537] {
+            let line = format!("/^[{}]\\./", "a".repeat(len - 7));
+            assert_eq!(line.len(), len);
+            let built = build(&[input(&line)], DEFAULT_BUDGET).unwrap();
+            let seg = PatternSegment::from_bytes(&built.bytes, DEFAULT_BUDGET).unwrap();
+            let p = seg.get(0).unwrap();
+            assert_eq!(p.source(), line);
+            assert_eq!(matches(&seg, "a.example"), [0]);
+        }
     }
 
     /// A text rule is matched from its source, so what an entry says beside it has to follow from it.

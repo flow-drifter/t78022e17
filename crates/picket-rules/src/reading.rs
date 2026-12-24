@@ -77,11 +77,12 @@ fn may_need_proof(pattern: &str) -> bool {
 }
 
 /// True for text that is no rule: whitespace, quotes, markup, other scripts, or a comma in text
-/// that is no part of a URL (`a.example,b.example`).
+/// that is no part of a URL (`a.example,b.example`). What follows a `^` is one (`||example.com^*,`).
 pub(crate) fn is_no_rule(pattern: &str) -> bool {
+    let host = pattern.split('^').next().unwrap_or(pattern);
     !pattern.is_ascii()
         || pattern.contains(|c: char| c.is_ascii_whitespace() || matches!(c, '<' | '>' | '"'))
-        || (pattern.contains(',') && !pattern.contains(['?', '&', '=', '/', '%']))
+        || (host.contains(',') && !pattern.contains(['?', '&', '=', '/', '%']))
 }
 
 /// `/^https?:\/\/host/` as `/^host/`, when what is left names particular hosts. Names have no scheme,

@@ -97,7 +97,10 @@ and are no parse errors, however many there are.
   `ad*.bigmir.net$important` are the patterns they were. `ad*.bigmir.net$badfilter` cancels
   `ad*.bigmir.net`, and one with other options the pattern with those options.
 - Such a rule is stored and matched as an anchored regex, so it counts against a bundle's pattern
-  budget. Rules past the budget are reported there, not as parse errors.
+  budget. Rules past the budget are reported there, not as parse errors. The regex runs only on names that
+  hold the longest text between the stars (`.bigmir.net`). A regex written in a list keeps AdGuard's shortcut.
+- `@@ad*.bigmir.net` is an exception of that wildcard, and lifts `ad*.bigmir.net` of the same list. For
+  browsers it stays AdGuard's wildcard.
 
 **A regex for a domain** (`(^|\.)gvgmall\.com$`) is that name and everything below it, like
 `||gvgmall.com^`. `(?:^|\.)`, `(\.|^)`, `^(.*\.)?` and `^(.+\.)?` at the start mean the same. Every dot
@@ -148,7 +151,7 @@ rows are those of the cases in `fixtures/rules/rule-reading-cases.tsv`, which ar
 
 | Row | Line | Read as |
 |---|---|---|
-| 1 | Text that no hostname and no address can hold: `&ad=`, `\|\|example.com^*?ad` | browser rule |
+| 1 | Text that no hostname and no address can hold: `&ad=`, `\|\|example.com^*?ad`, `\|\|10.10.34.^` | browser rule |
 | 3, 4 | A regex, or options, that hold a `$` themselves: `/^x\.js$/$script,header=etag:/^W/` | split where all options are known ones |
 | 5 | A regex that no hostname and no address matches: `/^https:\/\/x\.com\/ads/` | browser rule |
 | 6 | A regex that starts with `^http://`, `^https://` or `^https?://` and names particular hosts | DNS rule without the scheme |
@@ -160,7 +163,7 @@ rows are those of the cases in `fixtures/rules/rule-reading-cases.tsv`, which ar
 | 13 | `192.0.2.1$network`, with or without a port | IP rule |
 | 14 | `[2001:db8::1]` alone, `\|\|[2001:db8::1]^` | bare address, IP rule |
 | 15 | `\|http://example.com^`, `http://example.com/` | that name exactly, as with `https` |
-| 16 | Whitespace, quotes, other scripts, or a comma in text that is no URL | no rule: each run counts it as `Unusable` |
+| 16 | Whitespace, quotes, other scripts, or a comma before any `^` in text that is no URL | no rule: each run counts it as `Unusable` |
 | 17 | `## Heading`, `### note` | comment |
 
 - **The text decides, not the options.** A rule, its exception and its `$badfilter` are read alike, and a
