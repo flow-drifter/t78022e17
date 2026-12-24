@@ -2705,6 +2705,7 @@ async function exerciseControllerAndSafeDelete(page, adminUrl, edgePort, approve
   await apiJson(page, "PUT", `${adminUrl}/api/ui/v1/unifi/network-policies`, {
     edge: approvedEdgeId,
     generation: activeCtl.generation,
+    base: { network: "net-lan-1" },
     policy: { network: "net-lan-1", destination: "monitor", add_entries: true, ipv6: "reject" },
   });
   await page.reload();

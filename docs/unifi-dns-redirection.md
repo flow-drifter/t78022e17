@@ -125,7 +125,9 @@ Networks, including those whose settings did not change.
   per rule still to clean up), `generation`, `editable`, `off_only`, `suspended` and
   `reason`. A suspended row gives the reason for suspension. Status is shown only
   for a report under the applicable policy and controller generation.
-- `PUT /api/ui/v1/unifi/network-policies` takes `{edge, generation, policy}` from a row.
+- `PUT /api/ui/v1/unifi/network-policies` takes `{edge, generation, base, policy}`, where `base` is the
+  row's `policy` that the change started from. If another policy is stored by now, Core refuses the
+  save with `409 intent_changed`.
   Core checks the edge's controller generation is still that one, the network is in the edge's
   latest read,
   enabled and not routed. It then saves the edge with that one policy changed, through the edge's

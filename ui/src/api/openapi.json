@@ -15326,6 +15326,10 @@
         "additionalProperties": false,
         "description": "`PUT unifi/network-policies`: one network's policy on one edge, composed from a\n`GET unifi/network-policies` row.",
         "properties": {
+          "base": {
+            "$ref": "#/components/schemas/NetworkPolicy",
+            "description": "The policy the change started from, as the row gave it. A save is refused with\n`intent_changed` when another one is stored by now."
+          },
           "edge": {
             "type": "string"
           },
@@ -15341,6 +15345,7 @@
         "required": [
           "edge",
           "generation",
+          "base",
           "policy"
         ],
         "type": "object"
@@ -41800,7 +41805,7 @@
                 }
               }
             },
-            "description": "`no_controller`, `controller_changed` (read again), `no_snapshot` (only the default policy is taken before the first complete read), `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`no_controller`, `controller_changed` (read again), `no_snapshot` (only the default policy is taken before the first complete read), `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`, `intent_changed` (the stored policy isn't `base` any more: read it again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {
@@ -41836,7 +41841,7 @@
             "ui": []
           }
         ],
-        "summary": "Change one network's policy on one edge, as read from GET unifi/network-policies (its controller generation): checked against the edge's latest read and its controller, then saved as an edge change with the usual config checks. The default policy (IPv6 DNS rejected, destination access off) removes it. Any other policy is confirmed by this request under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation, stays suspended (the row's suspended says why) until it is sent here again",
+        "summary": "Change one network's policy on one edge, as read from GET unifi/network-policies (its controller generation, and its policy as `base`): checked against the edge's latest read, its controller and the policy stored now, then saved as an edge change with the usual config checks. The default policy (IPv6 DNS rejected, destination access off) removes it. Any other policy is confirmed by this request under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation, stays suspended (the row's suspended says why) until it is sent here again",
         "tags": [
           "unifi"
         ]

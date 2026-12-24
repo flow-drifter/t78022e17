@@ -2303,18 +2303,34 @@ fn row<'a>(rows: &'a [Value], edge: &str, network: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no row {edge}/{network}: {rows:?}"))
 }
 
-/// `PUT unifi/network-policies` as a test sends it.
+/// `PUT unifi/network-policies` of a change that started from the policy stored now.
 async fn send_policy_put(
     c: &common::Core,
     edge: &str,
     generation: &str,
     policy: Value,
 ) -> (StatusCode, Value) {
+    let base = policies(c, &format!("?edge={edge}"))
+        .await
+        .into_iter()
+        .find(|r| r["network"] == policy["network"])
+        .map_or_else(|| json!({"network": policy["network"]}), |r| r["policy"].clone());
+    send_policy_from(c, edge, generation, base, policy).await
+}
+
+/// `PUT unifi/network-policies` of a change that started from `base`.
+async fn send_policy_from(
+    c: &common::Core,
+    edge: &str,
+    generation: &str,
+    base: Value,
+    policy: Value,
+) -> (StatusCode, Value) {
     send_ui(
         c,
         Method::PUT,
         "/unifi/network-policies",
-        Some(json!({"edge": edge, "generation": generation, "policy": policy})),
+        Some(json!({"edge": edge, "generation": generation, "base": base, "policy": policy})),
     )
     .await
 }
@@ -5112,6 +5128,59 @@ async fn profile_usage_members_include_controller_ids_across_gateways_with_overl
         find(&e2.id, "device_tag", "ee:00:00:00:00:02")["id"],
         json!("ap-shared")
     );
+}
+
+/// A policy save names the policy it started from: one that started from a policy stored no more
+/// is refused and changes nothing, whether another save set, changed or removed it. What the edge
+/// reports of the network, and a policy of another network, are no conflict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_network_policy_save_from_an_outdated_base_is_refused() {
+    let time = picket_core::clock::ManualTime::new();
+    let (c, e1, _) = setup_at(json!({}), &time).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    post_read(&c, &e1, &read("r1", time.now(), true, "Home")).await;
+    let (id, g) = (e1.id.clone(), generation(&c, &e1).await);
+    let stored = async |network: &str| {
+        row(&policies(&c, &format!("?edge={id}")).await, &id, network)["policy"].clone()
+    };
+    let refused = async |base: &Value, policy: Value| {
+        let before = stored("lan").await;
+        assert_error(
+            send_policy_from(&c, &id, &g, base.clone(), policy).await,
+            StatusCode::CONFLICT,
+            "intent_changed",
+        );
+        assert_eq!(stored("lan").await, before);
+    };
+
+    // Both tabs start without a policy; the second one enforces and saves first.
+    let unset = stored("lan").await;
+    let enforce = json!({"network": "lan", "destination": "enforce"});
+    let (st, v) = send_policy_from(&c, &id, &g, unset.clone(), enforce).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    refused(&unset, json!({"network": "lan", "ipv6": "redirect"})).await;
+    refused(&unset, json!({"network": "lan"})).await;
+
+    // Another network's policy and the edge's report leave the row's policy as a valid base.
+    let enforced = stored("lan").await;
+    put_policy(&c, &id, &g, json!({"network": "iot", "destination": "monitor"})).await;
+    let (mut ws, _) = e1.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", time.now(), 1000, 0);
+    hb["unifi_networks"] = json!([{"network": "lan", "generation": g, "redirect": false,
+        "destination": "enforce", "interface": "br0",
+        "families": [{"family": "ipv4", "dns": "off", "destination": "off"}]}]);
+    stored_heartbeat(&c, &e1, &mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    let rows = policies(&c, &format!("?edge={id}")).await;
+    assert!(row(&rows, &id, "lan")["status"].is_object(), "{rows:?}");
+    let both = json!({"network": "lan", "ipv6": "redirect", "destination": "enforce"});
+    let (st, v) = send_policy_from(&c, &id, &g, enforced.clone(), both).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    refused(&enforced, json!({"network": "lan", "destination": "monitor"})).await;
+
+    // Turned off meanwhile.
+    let set = stored("lan").await;
+    put_policy(&c, &id, &g, json!({"network": "lan"})).await;
+    refused(&set, json!({"network": "lan", "destination": "monitor"})).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

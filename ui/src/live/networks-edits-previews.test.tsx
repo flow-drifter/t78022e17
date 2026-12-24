@@ -551,6 +551,269 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     expect((saveCall?.body as { delete: string[] }).delete).toEqual(["b2", "b1"]);
   });
 
+  it("keeps additional profiles and their edits when Unmanaged is undone (#2032)", async () => {
+    const bindings = [
+      makeBinding({ id: "b1", profile: "home" }),
+      makeBinding({ id: "b2", profile: "kids", additional: true }),
+    ];
+    mockApi(baseNetworkRoutes({ bindings: () => [...bindings] }));
+    const { qc } = renderLive("/networks/e1%3Alan/settings");
+    expect(await screen.findByRole("checkbox", { name: /Kids Strict/ })).toBeChecked();
+
+    // There and back leaves nothing to save.
+    await selectChoice("Default profile", "Unmanaged (no network profile)");
+    expect(screen.getByRole("button", { name: "Preview changes" })).toBeEnabled();
+    await selectChoice("Default profile", "Home Safe");
+    expect(screen.getByRole("checkbox", { name: /Kids Strict/ })).toBeChecked();
+    expect(document.querySelector("[data-unsaved]")).toBeNull();
+    expect(screen.getByRole("button", { name: "Preview changes" })).toBeDisabled();
+
+    // Nothing is left of the draft: a profile removed elsewhere is not offered for adding again.
+    const extra = bindings.pop()!;
+    await qc.refetchQueries({ queryKey: ["unifi"] });
+    await waitFor(() => expect(screen.getByRole("checkbox", { name: /Kids Strict/ })).not.toBeChecked());
+    expect(document.querySelector("[data-unsaved]")).toBeNull();
+    bindings.push(extra);
+    await qc.refetchQueries({ queryKey: ["unifi"] });
+    await waitFor(() => expect(screen.getByRole("checkbox", { name: /Kids Strict/ })).toBeChecked());
+
+    // Boxes changed before the detour stay as the user left them.
+    fireEvent.click(screen.getByRole("checkbox", { name: /Kids Strict/ }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /Work DNS/ }));
+    await selectChoice("Default profile", "Unmanaged (no network profile)");
+    await selectChoice("Default profile", "Home Safe");
+    expect(screen.getByRole("checkbox", { name: /Kids Strict/ })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: /Work DNS/ })).toBeChecked();
+  });
+
+  describe("a network policy saved elsewhere (#2032)", () => {
+    const off = {
+      network: "lan",
+      ipv6: "reject",
+      destination: "off",
+      add_entries: true,
+      granularity: "per_device",
+      on_full: "reply_anyway",
+      confirm_before_answer: false,
+    };
+    const enforced = { ...off, destination: "enforce", granularity: "global" };
+
+    /** Core with one policy, refusing a save whose `base` isn't the stored one. */
+    function policyCore(extra: Record<string, unknown> = {}) {
+      const core = { stored: off as Record<string, unknown>, readFails: false, read: undefined as Promise<undefined> | undefined };
+      const view = () => ({
+        edge: "e1",
+        network: "lan",
+        name: "Home LAN",
+        generation: "g1",
+        policy: core.stored,
+        redirect: true,
+        nat: [],
+        editable: true,
+        off_only: false,
+        ...extra,
+      });
+      const api = mockApi(
+        baseNetworkRoutes({
+          policies: async () => {
+            await core.read;
+            return core.readFails ? reply(503, { error: { code: "unavailable", message: "Unavailable" } }) : [view()];
+          },
+          extra: [
+            {
+              method: "PUT",
+              path: "/unifi/network-policies",
+              body: (c: Call) => {
+                const body = c.body as { base: unknown; policy: Record<string, unknown> };
+                if (JSON.stringify(body.base) !== JSON.stringify(core.stored)) {
+                  return reply(409, { error: { code: "intent_changed", message: "This network's policy changed." } });
+                }
+                core.stored = body.policy;
+                return view();
+              },
+            },
+          ],
+        }),
+      );
+      const puts = () => api.calls.filter((c) => c.method === "PUT").map((c) => c.body);
+      return { core, puts };
+    }
+
+    async function editIpv6ThenSaveOverEnforce(core: { stored: unknown }, newer: Record<string, unknown> = enforced) {
+      const view = renderLive("/networks/e1%3Alan/settings");
+      await screen.findByRole("combobox", { name: "IPv6 DNS" });
+      await selectChoice("IPv6 DNS", "Redirect IPv6 DNS to Picket");
+      core.stored = newer;
+      // The draft keeps its base through a refresh.
+      await view.qc.refetchQueries({ queryKey: ["unifi"] });
+      fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
+      expect(await screen.findByText("Network policy changed elsewhere")).toBeInTheDocument();
+      return view;
+    }
+
+    it("refuses an outdated draft, keeps it, and saves only its edits over the newer policy", async () => {
+      const { core, puts } = policyCore();
+      await editIpv6ThenSaveOverEnforce(core);
+      expect(core.stored).toEqual(enforced);
+      expect(puts()).toEqual([
+        { edge: "e1", generation: "g1", base: off, policy: { ...off, ipv6: "redirect" } },
+      ]);
+      expect(screen.getByRole("combobox", { name: "IPv6 DNS" })).toHaveTextContent("Redirect IPv6 DNS to Picket");
+      expect(
+        await screen.findByText(
+          /Now saved: IPv6 DNS: Reject; firewall: Enforce · All devices on this gateway\. With your edits over it: IPv6 DNS: Redirect; firewall: Enforce · All devices on this gateway\./,
+        ),
+      ).toBeInTheDocument();
+
+      const overwrite = screen.getByRole("button", { name: "Save mine over it" });
+      await waitFor(() => expect(overwrite).toBeEnabled());
+      fireEvent.click(overwrite);
+      expect(await screen.findByText("Network policy saved")).toBeInTheDocument();
+      expect(core.stored).toEqual({ ...enforced, ipv6: "redirect" });
+      expect(screen.queryByText("Network policy changed elsewhere")).not.toBeInTheDocument();
+      expect(document.querySelector("[data-unsaved]")).toBeNull();
+    });
+
+    it("leaves out a setting the draft no longer uses when it saves over the newer policy", async () => {
+      const { core } = policyCore();
+      renderLive("/networks/e1%3Alan/settings");
+      await screen.findByRole("combobox", { name: "IPv6 DNS" });
+      await selectChoice("Destination firewall", "Enforce");
+      await selectChoice("When set is full", "Return SERVFAIL");
+      await selectChoice("Destination firewall", "Off");
+      await selectChoice("IPv6 DNS", "Redirect IPv6 DNS to Picket");
+      core.stored = enforced;
+      fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
+      const overwrite = await screen.findByRole("button", { name: "Save mine over it" });
+      await waitFor(() => expect(overwrite).toBeEnabled());
+      fireEvent.click(overwrite);
+      expect(await screen.findByText("Network policy saved")).toBeInTheDocument();
+      expect(core.stored).toEqual({ ...enforced, ipv6: "redirect" });
+    });
+
+    it("keeps firewall settings nobody edited as they were saved, and names them", async () => {
+      const { core } = policyCore();
+      const monitored = { ...off, destination: "monitor", on_full: "servfail" };
+      await editIpv6ThenSaveOverEnforce(core, monitored);
+      expect(await screen.findByText(/Now saved: .*Monitor · Requesting device · SERVFAIL when set is full/)).toBeInTheDocument();
+      const overwrite = screen.getByRole("button", { name: "Save mine over it" });
+      await waitFor(() => expect(overwrite).toBeEnabled());
+      fireEvent.click(overwrite);
+      expect(await screen.findByText("Network policy saved")).toBeInTheDocument();
+      expect(core.stored).toEqual({ ...monitored, ipv6: "redirect" });
+    });
+
+    it("saves a scope chosen after DNS entries are turned on, whatever the policy held unseen", async () => {
+      const { core } = policyCore();
+      core.stored = { ...enforced, add_entries: false };
+      renderLive("/networks/e1%3Alan/settings");
+      fireEvent.click(await screen.findByRole("switch", { name: "Admit entries from DNS answers" }));
+      expect(screen.getByRole("combobox", { name: "Firewall scope" })).toHaveTextContent("All devices on this gateway");
+      await selectChoice("Firewall scope", "Requesting device");
+      fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
+      expect(await screen.findByText("Network policy saved")).toBeInTheDocument();
+      expect(core.stored).toEqual({ ...enforced, granularity: "per_device" });
+    });
+
+    it("keeps a firewall setting saved elsewhere next to an edit of another one", async () => {
+      const { core } = policyCore();
+      const monitored = { ...off, destination: "monitor" };
+      core.stored = monitored;
+      renderLive("/networks/e1%3Alan/settings");
+      await screen.findByRole("combobox", { name: "Firewall scope" });
+      await selectChoice("Firewall scope", "All devices on this gateway");
+      core.stored = { ...monitored, on_full: "servfail" };
+      fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
+      const overwrite = await screen.findByRole("button", { name: "Save mine over it" });
+      await waitFor(() => expect(overwrite).toBeEnabled());
+      fireEvent.click(overwrite);
+      expect(await screen.findByText("Network policy saved")).toBeInTheDocument();
+      expect(core.stored).toEqual({ ...monitored, granularity: "global", on_full: "servfail" });
+    });
+
+    it("takes no edit while Reload is reading, as it would be dropped", async () => {
+      const { core } = policyCore();
+      await editIpv6ThenSaveOverEnforce(core);
+      const reload = screen.getByRole("button", { name: "Reload" });
+      await waitFor(() => expect(reload).toBeEnabled());
+      const read = deferred<undefined>();
+      core.read = read.promise;
+      fireEvent.click(reload);
+      await waitFor(() => expect(screen.getByRole("combobox", { name: "Destination firewall" })).toBeDisabled());
+      read.resolve(undefined);
+      await waitFor(() => expect(screen.getByRole("combobox", { name: "Destination firewall" })).toBeEnabled());
+      expect(screen.getByRole("combobox", { name: "IPv6 DNS" })).toHaveTextContent("Reject IPv6 DNS");
+    });
+
+    it("shows the saved policy at once, before the next read", async () => {
+      const { core } = policyCore();
+      renderLive("/networks/e1%3Alan/settings");
+      await screen.findByRole("combobox", { name: "IPv6 DNS" });
+      await selectChoice("IPv6 DNS", "Redirect IPv6 DNS to Picket");
+      core.readFails = true;
+      fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
+      expect(await screen.findByText("Network policy saved")).toBeInTheDocument();
+      expect(screen.getByRole("combobox", { name: "IPv6 DNS" })).toHaveTextContent("Redirect IPv6 DNS to Picket");
+    });
+
+    it("drops the draft on Reload, and only once the newer policy is read", async () => {
+      const { core, puts } = policyCore();
+      await editIpv6ThenSaveOverEnforce(core);
+      const reload = screen.getByRole("button", { name: "Reload" });
+      await waitFor(() => expect(reload).toBeEnabled());
+
+      core.readFails = true;
+      fireEvent.click(reload);
+      expect(await screen.findByText(/Could not reload/)).toBeInTheDocument();
+      expect(screen.getByRole("combobox", { name: "IPv6 DNS" })).toHaveTextContent("Redirect IPv6 DNS to Picket");
+      expect(screen.getByRole("button", { name: "Save mine over it" })).toBeDisabled();
+
+      core.readFails = false;
+      fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+      await waitFor(() => expect(screen.queryByText("Network policy changed elsewhere")).not.toBeInTheDocument());
+      expect(screen.getByRole("combobox", { name: "IPv6 DNS" })).toHaveTextContent("Reject IPv6 DNS");
+      expect(screen.getByRole("combobox", { name: "Destination firewall" })).toHaveTextContent("Enforce");
+      expect(puts()).toHaveLength(1);
+    });
+
+    it("drops a draft that was changed back, so the next edit starts from the policy saved now", async () => {
+      const { core, puts } = policyCore();
+      const { qc } = renderLive("/networks/e1%3Alan/settings");
+      await screen.findByRole("combobox", { name: "IPv6 DNS" });
+      await selectChoice("IPv6 DNS", "Redirect IPv6 DNS to Picket");
+      await selectChoice("IPv6 DNS", "Reject IPv6 DNS");
+      expect(document.querySelector("[data-unsaved]")).toBeNull();
+
+      core.stored = enforced;
+      await qc.refetchQueries({ queryKey: ["unifi"] });
+      await waitFor(() =>
+        expect(screen.getByRole("combobox", { name: "Destination firewall" })).toHaveTextContent("Enforce"),
+      );
+      await selectChoice("IPv6 DNS", "Redirect IPv6 DNS to Picket");
+      fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
+      expect(await screen.findByText("Network policy saved")).toBeInTheDocument();
+      expect(puts()).toEqual([
+        { edge: "e1", generation: "g1", base: enforced, policy: { ...enforced, ipv6: "redirect" } },
+      ]);
+    });
+
+    it("refuses to confirm a suspended policy that is no longer the one shown", async () => {
+      const { core } = policyCore({ suspended: "Confirmed under another controller." });
+      core.stored = enforced;
+      renderLive("/networks/e1%3Alan/settings");
+      const confirm = await screen.findByRole("button", { name: "Confirm policy" });
+      const newer = { ...enforced, ipv6: "redirect" };
+      core.stored = newer;
+      fireEvent.click(confirm);
+      expect(await screen.findByText("This network's policy changed.")).toBeInTheDocument();
+      expect(core.stored).toEqual(newer);
+      expect(screen.queryByText("Network policy changed elsewhere")).not.toBeInTheDocument();
+      await waitFor(() =>
+        expect(screen.getByRole("combobox", { name: "IPv6 DNS" })).toHaveTextContent("Redirect IPv6 DNS to Picket"),
+      );
+    });
+  });
+
   it("ignores delayed preview responses/failures after draft edits, cancellation and controller replacement (#1169)", async () => {
     const firstPreview = deferred<unknown>();
     const secondPreview = deferred<unknown>();
@@ -982,7 +1245,10 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
   });
 
   it("deletes every additional binding when a stale orphan selection meets a saved default profile (#1509)", async () => {
-    let bindings = [makeBinding({ id: "b-orphan", profile: "kids", additional: true, state: "needs_network_profile" })];
+    let bindings = [
+      makeBinding({ id: "b-orphan", profile: "kids", additional: true, state: "needs_network_profile" }),
+      makeBinding({ id: "b-work", profile: "work", additional: true, state: "needs_network_profile" }),
+    ];
     const api = mockApi(
       baseNetworkRoutes({
         bindings: () => bindings,
@@ -995,16 +1261,15 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     );
     const { qc } = renderLive("/networks/e1%3Alan/settings");
 
-    // Uncheck and re-check the orphaned profile, leaving a draft that keeps it.
-    const orphanCheckbox = await screen.findByRole("checkbox", { name: /Kids Strict/i });
-    fireEvent.click(orphanCheckbox);
-    fireEvent.click(orphanCheckbox);
-    expect(orphanCheckbox).toBeChecked();
+    // Uncheck one orphaned profile, leaving a draft that keeps the other.
+    fireEvent.click(await screen.findByRole("checkbox", { name: /Work DNS/i }));
+    expect(screen.getByRole("checkbox", { name: /Kids Strict/i })).toBeChecked();
 
     // A default profile is assigned elsewhere; the draft now removes it.
     bindings = [
       makeBinding({ id: "b1", profile: "home" }),
       makeBinding({ id: "b-orphan", profile: "kids", additional: true }),
+      makeBinding({ id: "b-work", profile: "work", additional: true }),
     ];
     await qc.invalidateQueries({ queryKey: ["unifi"] });
     expect(await screen.findByText("Removing network profile assignment")).toBeInTheDocument();
@@ -1015,7 +1280,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     await screen.findByText(/Preview ready/);
     expect(api.calls.find((c) => c.path === "/unifi/preview")?.body).toEqual({
       upsert: [],
-      delete: ["b-orphan", "b1"],
+      delete: ["b-orphan", "b-work", "b1"],
     });
   });
 
