@@ -16,8 +16,6 @@ pub const PAGE_BYTES: usize = 128 << 10;
 /// listing added (about 14 KB at the default `feeds.max_per_provider`). Only a core line that
 /// names many hundreds of feeds loses the end of its list.
 pub const MAX_LINE: usize = 64 << 10;
-/// The longest text filter, in characters.
-pub const MAX_QUERY_TEXT: usize = 256;
 
 /// How a cut line ends.
 pub(crate) const CUT: &str = "…\n";
@@ -70,7 +68,7 @@ pub struct Query {
     /// Written before this time.
     #[serde(with = "crate::time::micros_opt")]
     pub to: Option<Timestamp>,
-    /// The line holds this, ignoring case (at most [`MAX_QUERY_TEXT`] characters).
+    /// The line holds this, ignoring case.
     pub text: Option<String>,
     /// The `next_cursor` of the previous page.
     pub cursor: Option<String>,

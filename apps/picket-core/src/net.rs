@@ -9,8 +9,6 @@ use ipnet::IpNet;
 pub const LAN_RANGES: [&str; 4] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"];
 /// Link-local addresses: IPv4 (RFC 3927) and IPv6 (`fe80::/10`).
 pub const LINK_LOCAL_RANGES: [&str; 2] = ["169.254.0.0/16", "fe80::/10"];
-/// Carrier-grade NAT's shared address space (RFC 6598).
-pub const CGNAT_RANGE: &str = "100.64.0.0/10";
 
 /// The LAN ranges: RFC 1918 and ULA.
 pub fn lan_ranges() -> Vec<IpNet> {

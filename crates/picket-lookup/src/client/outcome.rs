@@ -29,10 +29,6 @@ impl StoredVerdict {
         }
     }
 
-    pub fn is_block(&self) -> bool {
-        matches!(self, Self::Block { .. })
-    }
-
     fn score(&self) -> Option<f32> {
         match self {
             Self::Block { score, .. } => *score,
