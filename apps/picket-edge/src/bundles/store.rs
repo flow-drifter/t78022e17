@@ -12,10 +12,11 @@
 //! - **Verdict sets:** `<cold root>/verdicts/<provider>/heads/<head>.json` and `…/blobs/<blake3>`.
 //!
 //! Every file is named by its BLAKE3 and verified before use, so a file can come from the SSD,
-//! the eMMC copy or core (edge-unifi.md §1). A local file that fails verification is deleted and
-//! fetched again. Writes are tmp → fsync → rename; the edge never keeps a file open on the SSD
-//! between uses. A write that fails on the SSD asks for an SSD re-check (the bytes stay usable
-//! in memory for the activation at hand); a move to the SSD ([`place`]) reports it instead.
+//! the eMMC copy or core. A local file whose bytes were read and aren't the ones it is named for is
+//! deleted and fetched again; one that can't be read is left alone and the next copy is tried.
+//! Writes are tmp → fsync → rename; the edge never keeps a file open on the SSD between uses. A
+//! write that fails on the SSD asks for an SSD re-check (the bytes stay usable in memory for the
+//! activation at hand); a move to the SSD ([`place`]) reports it instead.
 //!
 //! **RAM:** every object is capped before it is read ([`Caps`]: no
 //! file the edge loads can be larger than its bundle budget, nor a delta larger than its
@@ -105,6 +106,52 @@ impl StepError {
             lost: Some(key.to_owned()),
             ..Self::permanent(stage, format!("{key}: core doesn't have it (404)"))
         }
+    }
+}
+
+/// The local copies of one file that couldn't be read. They may be good (no free file descriptors,
+/// a drive that went away for a moment), so they are left in place and the next copy is tried.
+#[derive(Default)]
+pub(super) struct Unreadable {
+    why: Vec<String>,
+    /// Reading one again may work: not for a file refused for what it is (over the size limit,
+    /// not a regular file).
+    retry: bool,
+}
+
+impl Unreadable {
+    pub(super) fn note(&mut self, e: &io::Error) {
+        if e.kind() == io::ErrorKind::NotFound {
+            return;
+        }
+        self.retry |= !matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput);
+        let e = crate::diag::cap(e);
+        tracing::warn!("a local copy can't be read and is left as it is: {e}");
+        self.why.push(e);
+    }
+
+    /// `e`, which came of trying core instead, with why the local copies didn't do. Retried even
+    /// when core has lost the file, if a local copy may be readable by then.
+    pub(super) fn explain(&self, mut e: StepError) -> StepError {
+        // A copy tried twice is named once.
+        let new: Vec<&str> = self
+            .why
+            .iter()
+            .map(String::as_str)
+            .filter(|w| !e.reason.contains(w))
+            .collect();
+        if !new.is_empty() {
+            e.reason = crate::diag::cap(format_args!(
+                "{}; can't read the local copy: {}",
+                e.reason,
+                new.join("; ")
+            ));
+        }
+        if self.retry {
+            e.permanent = false;
+            e.lost = None;
+        }
+        e
     }
 }
 
@@ -310,23 +357,16 @@ pub async fn fetch_local(
     key: &str,
     max: u64,
 ) -> Result<Local, StepError> {
+    let mut unreadable = Unreadable::default();
     for root in read_roots {
         let p = blob_path(root, tree, scope, id);
-        let (p2, id2) = (p.clone(), id.to_owned());
-        // Hashed as it streams, never read whole.
-        let state = tokio::task::spawn_blocking(move || match std::fs::metadata(&p2) {
-            Ok(m) if m.len() <= max => Some(hash_file(&p2).as_deref() == Some(id2.as_str())),
-            _ => None,
-        })
-        .await
-        .unwrap_or(None);
-        match state {
-            Some(true) => return Ok(Local::Path(p)),
-            Some(false) => {
+        match verifies(&p, id, max).await {
+            Ok(true) => return Ok(Local::Path(p)),
+            Ok(false) => {
                 tracing::warn!("{} fails its BLAKE3 check; fetching it again", p.display());
                 remove(edge, &p, None).await;
             }
-            None => {}
+            Err(e) => unreadable.note(&e),
         }
     }
     if let Some(w) = write_root
@@ -336,9 +376,10 @@ pub async fn fetch_local(
         match download_to(edge, &core, &p, id, key, max).await {
             Ok(()) => return Ok(Local::Path(p)),
             Err(StepError { stage: "store", .. }) => edge.storage.recheck(),
-            Err(e) => return Err(e),
+            Err(e) => return Err(unreadable.explain(e)),
         }
     }
+    // Looks at the local copies again, so its error says why they didn't do.
     fetch_bytes(edge, read_roots, write_root, tree, scope, id, key, max)
         .await
         .map(Local::Bytes)
@@ -383,19 +424,10 @@ pub async fn fetch_bytes(
             blob_path(root, tree, scope, id)
         }
     };
+    let mut unreadable = Unreadable::default();
     for root in read_roots {
         let p = path_for(root);
-        let id2 = id.to_owned();
-        let found = {
-            let p = p.clone();
-            tokio::task::spawn_blocking(move || std::fs::metadata(&p).is_ok())
-                .await
-                .unwrap_or(false)
-        };
-        if !found {
-            continue;
-        }
-        if let Some(b) = read_local(edge, &p, &id2, max).await {
+        if let Some(b) = read_local(edge, &p, id, max, &mut unreadable).await {
             // Copy a verified file to the current write root if it is missing there.
             if let Some(w) = write_root
                 && w != root.as_path()
@@ -408,18 +440,32 @@ pub async fn fetch_bytes(
             return Ok(b);
         }
     }
+    fetch_from_core(edge, write_root.map(path_for), tree, id, key, max, is_head)
+        .await
+        .map_err(|e| unreadable.explain(e))
+}
+
+/// The bytes of object `id` from core, kept at `dest` when there is one.
+async fn fetch_from_core(
+    edge: &Edge,
+    dest: Option<PathBuf>,
+    tree: Tree,
+    id: &str,
+    key: &str,
+    max: u64,
+    is_head: bool,
+) -> Result<Vec<u8>, StepError> {
     let Some(core) = edge.core.load_full() else {
         return Err(StepError::retry(
             "fetch",
-            format!("{key}: no local copy, and no core to fetch it from"),
+            format!("{key}: no usable local copy, and no core to fetch it from"),
         ));
     };
     // Where files are kept: streamed to disk as it arrives (verified), then read back once.
-    if let Some(w) = write_root
+    if let Some(p) = &dest
         && !is_head
     {
-        let p = path_for(w);
-        match download_to(edge, &core, &p, id, key, max).await {
+        match download_to(edge, &core, p, id, key, max).await {
             Ok(()) => {
                 let p2 = p.clone();
                 match tokio::task::spawn_blocking(move || fsutil::read_nofollow_bounded(&p2, max)).await {
@@ -447,8 +493,8 @@ pub async fn fetch_bytes(
         return Err(StepError::retry("verify", format!("{key}: blake3 mismatch")));
     }
     let bytes = Vec::from(bytes);
-    if let Some(w) = write_root {
-        return cache_file(edge, tree, &path_for(w), bytes).await;
+    if let Some(p) = &dest {
+        return cache_file(edge, tree, p, bytes).await;
     }
     Ok(bytes)
 }
@@ -552,20 +598,20 @@ pub(super) async fn copy_or_download(
     is_head: bool,
 ) -> Result<(), StepError> {
     // Hashes and copies stream (64 KiB at a time): a move never holds a file in RAM.
-    let verifies = |p: PathBuf, id: String| async move {
-        tokio::task::spawn_blocking(move || {
-            std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && m.len() <= max)
-                && hash_file(&p).is_some_and(|h| h == id)
-        })
-        .await
-        .unwrap_or(false)
-    };
-    if verifies(dest.to_path_buf(), id.to_owned()).await {
-        return Ok(());
+    let mut unreadable = Unreadable::default();
+    match verifies(dest, id, max).await {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(e) => unreadable.note(&e),
     }
     for src in sources {
-        if !verifies(src.clone(), id.to_owned()).await {
-            continue;
+        match verifies(src, id, max).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                unreadable.note(&e);
+                continue;
+            }
         }
         let charge = charge(edge, dest, None);
         let (src, dst) = (src.clone(), dest.to_owned());
@@ -575,23 +621,40 @@ pub(super) async fn copy_or_download(
         .await
         .unwrap_or_else(|e| Err(io::Error::other(e)));
         match copied {
-            Ok(()) if verifies(dest.to_path_buf(), id.to_owned()).await => return Ok(()),
-            Ok(()) => {
-                remove(edge, dest, None).await;
-                return Err(StepError::retry(
-                    "store",
-                    format!("{}: the copy doesn't verify", dest.display()),
-                ));
-            }
+            Ok(()) => match verifies(dest, id, max).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    remove(edge, dest, None).await;
+                    return Err(StepError::retry(
+                        "store",
+                        format!("{}: the copy doesn't verify", dest.display()),
+                    ));
+                }
+                Err(e) => return Err(StepError::retry("store", format!("reading back the copy: {e}"))),
+            },
             Err(e) => {
                 return Err(StepError::retry("store", format!("{}: {e}", dest.display())));
             }
         }
     }
+    download_copy(edge, dest, id, key, max, is_head)
+        .await
+        .map_err(|e| unreadable.explain(e))
+}
+
+/// Downloads object `id` from core to `dest`.
+async fn download_copy(
+    edge: &Edge,
+    dest: &Path,
+    id: &str,
+    key: &str,
+    max: u64,
+    is_head: bool,
+) -> Result<(), StepError> {
     let Some(core) = edge.core.load_full() else {
         return Err(StepError::retry(
             "fetch",
-            format!("{key}: no local copy, and no core to fetch it from"),
+            format!("{key}: no usable local copy, and no core to fetch it from"),
         ));
     };
     if is_head {
@@ -647,24 +710,44 @@ fn copy_file(src: &Path, dest: &Path) -> std::io::Result<()> {
     r
 }
 
-async fn read_local(edge: &Edge, path: &Path, id: &str, max: u64) -> Option<Vec<u8>> {
-    let p = path.to_path_buf();
-    let id = id.to_owned();
-    let r = tokio::task::spawn_blocking(move || match fsutil::read_nofollow_bounded(&p, max) {
-        Ok(b) if picket_api::ids::object_id(&b) == id => Ok(Some(b)),
-        Ok(_) => Err(()),
-        Err(_) => Ok(None),
+async fn read_local(
+    edge: &Edge,
+    path: &Path,
+    id: &str,
+    max: u64,
+    unreadable: &mut Unreadable,
+) -> Option<Vec<u8>> {
+    let (p, id) = (path.to_path_buf(), id.to_owned());
+    let read = tokio::task::spawn_blocking(move || {
+        let b = fsutil::read_nofollow_bounded(&p, max)?;
+        Ok((picket_api::ids::object_id(&b) == id).then_some(b))
     })
     .await
-    .unwrap_or(Ok(None));
-    match r {
-        Ok(b) => b,
-        Err(()) => {
+    .unwrap_or_else(|e| Err(io::Error::other(e)));
+    match read {
+        Ok(Some(b)) => Some(b),
+        Ok(None) => {
             tracing::warn!("{} fails its BLAKE3 check; fetching it again", path.display());
             remove(edge, path, None).await;
             None
         }
+        Err(e) => {
+            unreadable.note(&e);
+            None
+        }
     }
+}
+
+/// Whether the file at `path` is object `id`, hashed as it streams (never read whole). An error
+/// says nothing about its bytes: it isn't there, can't be read, or is over `max`.
+async fn verifies(path: &Path, id: &str, max: u64) -> io::Result<bool> {
+    let (path, id) = (path.to_owned(), id.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let (f, _) = fsutil::open_nofollow_bounded(&path, max)?;
+        Ok(hash_file(f).map_err(|e| fsutil::annotate(e, &path))? == id)
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 /// Makes sure the page file `id` is at `path` and verified (streaming BLAKE3, never read into
@@ -687,15 +770,31 @@ pub async fn ensure_page_file(
     let local = tokio::task::spawn_blocking(move || page_file_state(&p, &id2, None))
         .await
         .map_err(|e| StepError::retry("verify", crate::diag::cap(e)))?;
+    let mut unreadable = Unreadable::default();
     match local {
         PageFileState::Intact => return Ok(()),
         PageFileState::Corrupt | PageFileState::Short => remove(edge, path, Some(Arc::clone(&install))).await,
-        PageFileState::Missing | PageFileState::Unreadable => {}
+        PageFileState::Missing => {}
+        PageFileState::Unreadable(e) => unreadable.note(&e),
     }
+    fetch_page_file(edge, path, id, key, size, install)
+        .await
+        .map_err(|e| unreadable.explain(e))
+}
+
+/// Downloads the page file `id` to `path`, making its directory.
+async fn fetch_page_file(
+    edge: &Edge,
+    path: &Path,
+    id: &str,
+    key: &str,
+    size: Option<u64>,
+    install: Install,
+) -> Result<(), StepError> {
     let Some(core) = edge.core.load_full() else {
         return Err(StepError::retry(
             "fetch",
-            format!("{key}: no local copy, and no core to fetch it from"),
+            format!("{key}: no usable local copy, and no core to fetch it from"),
         ));
     };
     let dir = path
@@ -759,45 +858,64 @@ async fn download_page_file(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PageFileState {
     Intact,
     Missing,
     Short,
     Corrupt,
-    Unreadable,
+    Unreadable(io::Error),
 }
 
 pub(super) fn page_file_state(path: &Path, id: &str, size: Option<u64>) -> PageFileState {
     match std::fs::metadata(path) {
         Ok(m) if size.is_some_and(|n| m.len() < n) => return PageFileState::Short,
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PageFileState::Missing,
-        Err(_) => return PageFileState::Unreadable,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return PageFileState::Missing,
+        Err(e) => return PageFileState::Unreadable(fsutil::annotate(e, path)),
     }
-    match hash_file(path) {
-        Some(hash) if hash == id => PageFileState::Intact,
-        Some(_) => PageFileState::Corrupt,
-        None => PageFileState::Unreadable,
+    match std::fs::File::open(path).and_then(hash_file) {
+        Ok(hash) if hash == id => PageFileState::Intact,
+        Ok(_) => PageFileState::Corrupt,
+        Err(e) => PageFileState::Unreadable(fsutil::annotate(e, path)),
     }
 }
 
 /// The BLAKE3 of a file, streamed.
-pub fn hash_file(path: &Path) -> Option<String> {
-    let mut f = std::fs::File::open(path).ok()?;
+fn hash_file(mut f: std::fs::File) -> io::Result<String> {
     let mut h = blake3::Hasher::new();
     let mut buf = vec![0u8; 64 << 10];
     loop {
-        let n = f.read(&mut buf).ok()?;
+        let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
         h.update(&buf[..n]);
     }
-    Some(h.finalize().to_hex().to_string())
+    Ok(h.finalize().to_hex().to_string())
 }
 
 /// The objects-bucket key of a blob.
 pub fn blob_key(id: &str) -> String {
     keys::blob(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_core_lost_is_retried_only_while_a_local_copy_may_become_readable() {
+        for (kind, retried) in [
+            (io::ErrorKind::NotFound, false),
+            (io::ErrorKind::InvalidData, false), // over the size limit
+            (io::ErrorKind::PermissionDenied, true),
+            (io::ErrorKind::Other, true),
+        ] {
+            let mut unreadable = Unreadable::default();
+            unreadable.note(&kind.into());
+            let e = unreadable.explain(StepError::lost("fetch", "blobs/x"));
+            assert_eq!(e.permanent, !retried, "{kind:?}");
+            assert_eq!(e.lost.is_none(), retried, "{kind:?}");
+        }
+    }
 }

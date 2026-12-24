@@ -1594,6 +1594,200 @@ impl Ssd {
     }
 }
 
+/// A local copy that can't be read isn't corrupt: it stays and the next copy is used, or, with no
+/// core to ask, the failure says why. One whose bytes were read and are wrong is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_copy_with_wrong_bytes_is_removed() {
+    use picket_edge::bundles::store::{self, Local, Tree};
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = dirs();
+    write_edge_json(&d.config, None, json!({}));
+    let r = start(&d, tuning(&d, true)).await;
+    let bytes = b"a delta";
+    let id = picket_api::ids::object_id(bytes);
+    let roots = [d.data.join("one"), d.data.join("two")];
+    let copies = roots
+        .each_ref()
+        .map(|root| store::blob_path(root, Tree::Hot, "b", &id));
+    for c in &copies {
+        std::fs::create_dir_all(c.parent().unwrap()).unwrap();
+        std::fs::write(c, bytes).unwrap();
+    }
+    let key = store::blob_key(&id);
+    let fetch = || store::fetch_local(&r.edge, &roots, None, Tree::Hot, "b", &id, &key, 1024);
+    let deny = |p: &Path| std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    deny(&copies[0]);
+    if std::fs::File::open(&copies[0]).is_ok() {
+        return; // a privileged runner reads it all the same
+    }
+    assert!(matches!(fetch().await.unwrap(), Local::Path(p) if p == copies[1]));
+    deny(&copies[1]);
+    let e = fetch().await.unwrap_err();
+    assert!(!e.permanent, "{e}");
+    for c in &copies {
+        assert!(c.exists());
+        assert!(e.reason.contains(&c.display().to_string()), "{e}");
+    }
+    assert!(e.reason.contains("Permission denied"), "{e}");
+
+    std::fs::set_permissions(&copies[0], std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::fs::write(&copies[0], b"a dolta").unwrap();
+    fetch().await.unwrap_err();
+    assert!(!copies[0].exists(), "corrupt");
+    assert!(copies[1].exists());
+    r.shutdown().await;
+}
+
+/// The next head needs a delta that is on disk but can't be read while core can't give it: the
+/// running head goes on, the status and the event say why, and the same file is used once it can
+/// be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_delta_leaves_the_running_bundle_and_is_used_later() {
+    unreadable_delta(false).await;
+}
+
+/// The same when core has lost the delta (404): the local copy may be the only one left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_delta_core_has_lost_is_used_later() {
+    unreadable_delta(true).await;
+}
+
+async fn unreadable_delta(lost: bool) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let b1 = build_bundle("b", &["||one.example^"], None);
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    // Its garbage collection would remove a file no head names yet.
+    activation_ended(&r).await;
+
+    let (h2, s2, _, _) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &["||one.example^", "||two.example^"],
+        None,
+        1,
+    );
+    let delta = h2
+        .shards
+        .iter()
+        .find_map(|s| s.deltas.last())
+        .unwrap()
+        .blake3
+        .clone();
+    let id2 = publish(&core, &h2, &s2);
+    let key = format!("blobs/{delta}");
+    core.with(|s| {
+        if lost {
+            s.objects.remove(&key);
+        } else {
+            s.unavailable.insert(key);
+        }
+    });
+    let path = d.data.join(format!("bundles/b/blobs/{delta}"));
+    std::fs::write(&path, &s2[&delta]).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&path).is_ok() {
+        return; // a privileged runner reads it all the same
+    }
+    let inode = std::fs::metadata(&path).unwrap().ino();
+
+    let cfg2 = core.set_config(&config(&up, json!({"b": id2})));
+    core.changed(&cfg2);
+    let why = |reason: &str| reason.contains(path.to_str().unwrap()) && reason.contains("Permission denied");
+    assert!(
+        wait_until(T, || events(&core, "activation_failed")
+            .iter()
+            .any(|e| e["reason"].as_str().is_some_and(why)))
+        .await,
+        "{:#?}",
+        events(&core, "activation_failed")
+    );
+    assert!(
+        wait_until(T, || r.edge.convergence.load().activation.as_ref().is_some_and(
+            |a| a.target.as_deref() == Some(&cfg2)
+                && a.failure
+                    .as_ref()
+                    .is_some_and(|f| why(&f.reason) && f.retry_at.is_some())
+        ))
+        .await,
+        "{:?}",
+        r.edge.convergence.load()
+    );
+    assert_eq!(r.edge.active().object_id.as_deref(), Some(cfg1.as_str()));
+    assert!(blocked(&r, "one.example").await);
+    assert!(!blocked(&r, "two.example").await);
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    wait_live(&r, &cfg2).await;
+    wait_head(&r, "b", &id2).await;
+    assert!(blocked(&r, "two.example").await);
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode, "never replaced");
+    r.shutdown().await;
+}
+
+/// The SSD fails its checks and passes them again while a file is being downloaded to it: the
+/// download keeps its temporary file and finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_survives_the_ssd_passing_again() {
+    use picket_edge::bundles::store::{self, Tree};
+
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let mut t = tuning(&d, true);
+    s.tune(&mut t);
+    let bytes = vec![7u8; 8192];
+    let id = picket_api::ids::object_id(&bytes);
+    let key = store::blob_key(&id);
+    let rest = Arc::new(tokio::sync::Notify::new());
+    core.with(|st| {
+        st.objects.insert(key.clone(), bytes.clone());
+        st.object_stalls.insert(key.clone(), Arc::clone(&rest));
+    });
+    let r = start(&d, t).await;
+    assert!(
+        wait_until(T, || r.edge.storage.ssd_passing()
+            && r.edge.core.load_full().is_some())
+        .await
+    );
+
+    let root = s.root.join("bundles");
+    let path = store::blob_path(&root, Tree::Hot, "b", &id);
+    let download = tokio::spawn({
+        let (edge, id, key) = (Arc::clone(&r.edge), id.clone(), key.clone());
+        async move { store::fetch_bytes(&edge, &[], Some(&root), Tree::Hot, "b", &id, &key, 1 << 20).await }
+    });
+    let unfinished = || {
+        std::fs::read_dir(path.parent().unwrap()).is_ok_and(|mut dir| {
+            dir.any(|e| picket_edge::fsutil::is_tmp_name(e.unwrap().file_name().to_str().unwrap()))
+        })
+    };
+    assert!(wait_until(T, unfinished).await);
+    s.set(false);
+    assert!(wait_until(T, || !r.edge.storage.ssd_passing()).await);
+    s.set(true);
+    assert!(wait_until(T, || r.edge.storage.ssd_passing()).await);
+    assert!(unfinished());
+    rest.notify_one();
+    assert_eq!(download.await.unwrap().unwrap(), bytes);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(core.with(|st| st.object_gets[&key]), 1);
+    r.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_local_bundle_copy_rechecks_the_ssd_and_keeps_the_bytes() {
     use picket_edge::bundles::store::{self, Tree};
@@ -4508,6 +4702,8 @@ async fn before_a_pattern_change(core: &MockCore, up: &FakeUpstream, d: &Dirs, t
     let r = start(d, t).await;
     wait_live(&r, &cfg1).await;
     wait_head(&r, "b", &id1).await;
+    // Its garbage collection would remove a `patterns.bin` a test puts there.
+    activation_ended(&r).await;
     let next = build_bundle("b", &["||one.example^", "||ads*.example^"], None);
     let head = publish(core, &next.head, &next.blobs);
     let patterns = next

@@ -434,13 +434,18 @@ impl Loader<'_> {
                 let bundles = Arc::clone(&self.edge.bundles);
                 let roots = store::hot_read_roots(self.edge);
                 let digest = id.clone();
-                let bytes = blocking(move || {
-                    bundles
-                        .rich_paths(&roots, &digest)
-                        .find_map(|path| store::read_verified(store::Local::Path(path), &digest, max).ok())
+                let (bytes, unreadable) = blocking(move || {
+                    let mut unreadable = store::Unreadable::default();
+                    let bytes = bundles.rich_paths(&roots, &digest).find_map(|path| {
+                        crate::fsutil::read_nofollow_bounded(&path, max)
+                            .inspect_err(|e| unreadable.note(e))
+                            .ok()
+                            .filter(|b| picket_api::ids::object_id(b) == digest)
+                    });
+                    (bytes, unreadable)
                 })
-                .await?
-                .ok_or(e)?;
+                .await?;
+                let bytes = bytes.ok_or_else(|| unreadable.explain(e))?;
                 self.keep_rich(&id).await;
                 bytes
             }
@@ -639,9 +644,10 @@ impl Loader<'_> {
                 }
             }
         }
+        // The local copies again, so that a failure says which of them couldn't be read.
         let fetched = store::fetch_local(
             self.edge,
-            &[],
+            &store::hot_read_roots(self.edge),
             write.as_deref(),
             Tree::Hot,
             self.bundle,
