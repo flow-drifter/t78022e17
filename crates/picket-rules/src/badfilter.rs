@@ -35,7 +35,7 @@ use crate::matcher::IpIndex;
 use crate::modifiers::{ClientCond, DnsTypeCond, TagCond};
 use crate::rewrite::{RewriteCandidate, exception_cancels};
 use crate::rrtype::TypeSet;
-use crate::rule::{Kind, PatternForm, PatternSpec, Rule, SourceOption, Suppressor};
+use crate::rule::{Kind, PatternSpec, Rule, SourceOption, Suppressor};
 
 /// What `$badfilter` does to one rule. The lists are shared by every target of one identity
 /// group, so resolving costs the rules' count, not targets × `$badfilter` rules.
@@ -275,8 +275,8 @@ pub struct ScanLimits {
     pub work: u64,
     /// The steps that look may take for the blocks with a wildcard or a regular expression: one for each
     /// pair of an exception's name and such a block, unless the matcher's index tells that they don't
-    /// match, and for each regular expression built 500 and one for each hundred bytes of it. All else it
-    /// does is in proportion to the rules.
+    /// match, and for each regular expression built 500 and one for each hundred bytes of it. The address
+    /// ranges it meets take steps too ([`Budget`]). All else it does is in proportion to the rules.
     pub own_names: u64,
     /// Bytes of pattern automata (lazy DFAs, each at most its NFA plus
     /// [`crate::analysis::OVERLAP_CACHE_BYTES`]) kept at once; patterns past it are taken in
@@ -321,8 +321,9 @@ pub struct CancellerReport {
 pub struct OwnNamesCut {
     /// The exceptions among the rules.
     pub exceptions: usize,
-    /// The blocks with a wildcard or a regular expression, or a name open at an end.
-    pub patterns: usize,
+    /// The blocks with a wildcard or a regular expression, or a name open at an end, and the address ranges
+    /// if it didn't get past those.
+    pub blocks: usize,
 }
 
 /// What [`cross_feed_cancellations`] found: at most one entry per exception or `$badfilter` rule.
@@ -797,7 +798,7 @@ fn scan_within<F: PartialEq>(
     let mut steps = Budget::new(limits.own_names);
     if capped {
         if !matches!(relation, Relation::Rewrites(_)) {
-            own_names_cut = own_names(&pairs, &mut steps, &mut c).err();
+            own_names_cut = own_names(&pairs, done.ranges, &mut steps, &mut c).err();
         }
         let any_pair = match relation {
             Relation::OtherFeeds | Relation::Rewrites(_) => {
@@ -1006,13 +1007,19 @@ fn keep<F: PartialEq>(pairs: &Pairs<'_, F>, place: &mut Vec<Alike>, b: usize, fo
 /// a pattern that matches its name, or one with a name of its own that the exception covers. A few
 /// lookups for each rule and one pass over the blocks below each exception's name, so it runs in full when
 /// the scan's work runs out. Only what it does for patterns has a limit, `steps`
-/// ([`ScanLimits::own_names`]).
+/// ([`ScanLimits::own_names`]), and for address ranges, which it meets unless `ranges_done`.
 fn own_names<F: PartialEq>(
     pairs: &Pairs<'_, F>,
+    ranges_done: bool,
     steps: &mut Budget,
     c: &mut Collector,
 ) -> Result<(), OwnNamesCut> {
     let rules = pairs.rules;
+    let addresses = if ranges_done {
+        Ok(())
+    } else {
+        own_addresses(pairs, steps, c)
+    };
     let mut exceptions: Vec<usize> = Vec::new();
     let mut blocks = BlocksByName {
         pairs,
@@ -1056,11 +1063,45 @@ fn own_names<F: PartialEq>(
             None => {}
         }
     }
+    let ranges = match addresses {
+        Ok(()) => 0,
+        Err(Exhausted) => rules.iter().filter(|r| is_range_block(r)).count(),
+    };
     let cut = OwnNamesCut {
         exceptions: rules.iter().filter(|r| is_local_exception(r)).count(),
-        patterns: blocks.patterns.len(),
+        blocks: ranges.saturating_add(blocks.patterns.len()),
     };
-    own_name_patterns(pairs, blocks.patterns, left, steps, c).map_err(|Exhausted| cut)
+    own_name_patterns(pairs, blocks.patterns, left, steps, c)
+        .and(addresses)
+        .map_err(|Exhausted| cut)
+}
+
+/// Finds, as [`own_names`], a block for each exception that is met by its address or its last octets:
+/// an address range ([`ip_range_cancellations`]).
+fn own_addresses<F: PartialEq>(
+    pairs: &Pairs<'_, F>,
+    steps: &mut Budget,
+    c: &mut Collector,
+) -> Result<(), Exhausted> {
+    if !pairs.rules.iter().any(is_range_block) || !pairs.rules.iter().any(ip_exception) {
+        return Ok(());
+    }
+    let eff: Vec<_> = pairs.rules.iter().map(keyed_equivalent).collect();
+    // The scan may have found some of them before it stopped.
+    let mut met = Collector::default();
+    let done = ip_range_cancellations(pairs, &eff, &mut met, steps).map(|_| ());
+    for (e, found) in met.by {
+        if let Some(&b) = found.sample.first()
+            && !c.by.get(&e).is_some_and(|e| e.own_name)
+        {
+            c.add(CancelKind::Exception, e, b, true);
+        }
+    }
+    done
+}
+
+fn is_range_block(r: &Rule) -> bool {
+    r.kind == Kind::IpRange && !r.is_exception()
 }
 
 /// An exception [`own_names`] has found no block for, with the name and the address it gives.
@@ -1103,10 +1144,10 @@ fn own_name_patterns<F: PartialEq>(
     let mut patterns: Vec<usize> = kept.map(|(p, _)| p).collect();
     patterns.sort_unstable();
     left.retain(|u| sorts.iter().any(|a| pairs.may_meet(u.exception, a)));
-    // Some hostname globs are matched by a regex too.
     let is_regex = |p: &usize| {
-        let spec = rules.get(*p).and_then(Rule::pattern_spec);
-        spec.is_some_and(|s| matches!(s.form, PatternForm::Regex(_)))
+        rules
+            .get(*p)
+            .is_some_and(|r| crate::adguard::is_regex_pattern(&r.key))
     };
     let (regexes, wildcards): (Vec<usize>, Vec<usize>) = patterns.into_iter().partition(is_regex);
     let groups = wildcards
@@ -1190,6 +1231,7 @@ fn names_above(key: &str) -> impl Iterator<Item = &str> {
 #[derive(Default)]
 struct Done {
     badfilter: bool,
+    ranges: bool,
 }
 
 fn scan<F: PartialEq>(
@@ -1300,7 +1342,9 @@ fn scan<F: PartialEq>(
             }
         }
     }
-    ip_range_cancellations(pairs, &eff, c, budget)?;
+    let left = ip_range_cancellations(pairs, &eff, c, budget)?;
+    done.ranges = true;
+    unproven_patterns(pairs, &left, c, budget)?;
     // Keyed rules against patterns, and patterns against patterns.
     keyed_pattern_cancellations(pairs, &eff, limits, c, budget)
 }
@@ -1405,21 +1449,26 @@ pub fn meets_ip_ranges(r: &Rule) -> bool {
 /// The work [`meets_ip_ranges`] may spend on one pattern's automaton.
 pub const ADDRESS_CHECK_WORK: u64 = 50_000;
 
+/// The IP ranges of a scan, and its exception patterns, which name no address.
+#[derive(Default)]
+struct RangesAndPatterns {
+    ranges: Vec<(usize, IpRange)>,
+    patterns: Vec<usize>,
+}
+
 /// Exceptions against the IP ranges (`Kind::IpRange` blocks: `plain`, MISP and Suricata addresses
 /// and CIDR blocks) of other feeds, which the matcher meets on an answer's address. An exception
 /// with an address ([`exception_addresses`]) cancels the lower-level ranges that hold it, and one
 /// with the last octets of addresses ([`exception_suffix`]) those holding an address ending in
-/// them. An exception pattern that may match an address's text cancels a range for addresses the scan
-/// doesn't enumerate: it is reported unproven when a lower-level range of that address family in
-/// another feed exists. Work: one pass over the rules, one index search per range and one unit
-/// per address found, three searches per IPv4 range for octets and one unit per exception found,
-/// and one automaton per exception pattern with such a range.
+/// them. The exception patterns are left for [`unproven_patterns`]. Work: one pass over the rules, one
+/// index search per range and one unit per address found, three searches per IPv4 range for octets and
+/// one unit per exception found.
 fn ip_range_cancellations<F: PartialEq>(
     pairs: &Pairs<'_, F>,
     eff: &[Option<(crate::name::RuleName, Flags)>],
     c: &mut Collector,
     budget: &mut Budget,
-) -> Result<(), Exhausted> {
+) -> Result<RangesAndPatterns, Exhausted> {
     let rules = pairs.rules;
     let usable = |r: &Rule| !r.is_badfilter() && !r.is_rewrite() && !r.kind.is_browser();
     let ranges: Vec<(usize, IpRange)> = rules
@@ -1429,7 +1478,7 @@ fn ip_range_cancellations<F: PartialEq>(
         .filter_map(|(i, r)| r.ip_range().map(|range| (i, range)))
         .collect();
     if ranges.is_empty() {
-        return Ok(());
+        return Ok(RangesAndPatterns::default());
     }
     budget.spend(u64::try_from(rules.len()).unwrap_or(u64::MAX))?;
     let mut addressed = Vec::new();
@@ -1463,10 +1512,7 @@ fn ip_range_cancellations<F: PartialEq>(
             }
         }
     }
-    if patterns.is_empty() {
-        return Ok(());
-    }
-    unproven_patterns(pairs, &ranges, &patterns, c, budget)
+    Ok(RangesAndPatterns { ranges, patterns })
 }
 
 /// The exceptions of `suffixed` (by the last octets of the addresses they meet,
@@ -1523,14 +1569,17 @@ fn suffix_spans(range: &IpRange, bits: u32) -> Vec<(u32, u32)> {
 }
 
 /// The exception `patterns` that may match an address's text of a family with a lower-level range
-/// in another feed, reported unproven ([`ip_range_cancellations`]).
+/// in another feed, reported unproven: it cancels that range for addresses the scan doesn't enumerate.
+/// Work: one automaton for each.
 fn unproven_patterns<F: PartialEq>(
     pairs: &Pairs<'_, F>,
-    ranges: &[(usize, IpRange)],
-    patterns: &[usize],
+    RangesAndPatterns { ranges, patterns }: &RangesAndPatterns,
     c: &mut Collector,
     budget: &mut Budget,
 ) -> Result<(), Exhausted> {
+    if patterns.is_empty() {
+        return Ok(());
+    }
     let (rules, feeds) = (pairs.rules, pairs.feeds);
     // Per address family and level, one range of each feed that has some.
     let mut feeds_at: BTreeMap<(bool, Level), Vec<usize>> = BTreeMap::new();
@@ -3266,7 +3315,7 @@ mod tests {
         assert!((11 * 200..13 * 200).contains(&steps), "{steps}");
         let cut = OwnNamesCut {
             exceptions: 12,
-            patterns: 200,
+            blocks: 200,
         };
         assert_eq!(own_names_with(&lines, steps), (vec![210, 212], None, steps));
         assert_eq!(own_names_with(&lines, steps - 1).1, Some(cut));
@@ -3383,6 +3432,109 @@ mod tests {
         }
         assert_eq!(place.len(), 1);
         assert_eq!(place[0].kept.len(), names.len());
+    }
+
+    /// So does one that stopped before the address ranges.
+    #[test]
+    fn a_scan_without_work_still_meets_address_ranges() {
+        for (range, exception, own) in [
+            ("192.0.2.0/24", "@@||192.0.2.1^$dnstype=A", true),
+            ("192.0.2.0/24", "@@||192.0.2.1^|$dnstype=A", true),
+            ("192.0.2.1", "@@||192.0.2.1^$client=kid", true),
+            ("192.0.2.0/24", "@@||2.1^", true),
+            ("2001:db8::/32", "@@||2001:db8::1^$client=kid", false),
+            // The compiled bundle exempts the address.
+            ("192.0.2.0/24", "@@||192.0.2.1^", false),
+            ("192.0.2.0/24", "@@||198.51.100.1^$dnstype=A", false),
+            ("192.0.2.0/24", "@@||3.1^", false),
+            // An exception pattern has no address of its own.
+            ("192.0.2.0/24", "@@|192.0.2.1|$dnstype=A", false),
+            ("192.0.2.0/24", r"@@/^192\.0\.2\./", false),
+        ] {
+            let mut r = plain(&[range]);
+            r.extend(rules(&[exception]));
+            assert_eq!(r.len(), 2, "{range} {exception}");
+            for work in [0, DEFAULT_SCAN_WORK] {
+                let limits = ScanLimits {
+                    work,
+                    ..ScanLimits::default()
+                };
+                let c = left_out_exceptions_within(&r, &[(), ()], limits);
+                let c = c.get(1);
+                assert_eq!(c.is_some_and(|c| c.own_name), own, "{work}: {range} {exception}");
+                if own {
+                    assert_eq!(
+                        c.map(|c| (c.count, c.proven)),
+                        Some((1, true)),
+                        "{work}: {range} {exception}"
+                    );
+                }
+            }
+        }
+        // Wherever the scan stops, an exception meets each range once.
+        let mut r = plain(&["192.0.2.0/24", "192.0.0.0/16"]);
+        r.extend(rules(&["@@||192.0.2.1^$dnstype=A", "@@||2.1^$client=kid"]));
+        let scan = |work| {
+            let limits = ScanLimits {
+                work,
+                ..ScanLimits::default()
+            };
+            left_out_exceptions_within(&r, &[(); 4], limits)
+        };
+        let full = scan(DEFAULT_SCAN_WORK);
+        assert!(!full.capped && full.cancellers.iter().all(|c| c.count == 2));
+        for work in 0..full.work {
+            let c = scan(work);
+            assert!(c.capped && c.cancellers.len() == 2, "{work}");
+            assert!(
+                c.cancellers.iter().all(|c| c.own_name && c.count <= 2),
+                "{work}: {c:?}"
+            );
+        }
+        // Ranges that the scan got past are not gone through again.
+        r.extend(rules(&["@@/^example$/"]));
+        let last = |work| {
+            let limits = ScanLimits {
+                work,
+                own_names: 0,
+                ..ScanLimits::default()
+            };
+            left_out_exceptions_within(&r, &[(); 5], limits)
+        };
+        let c = last(last(DEFAULT_SCAN_WORK).work - 1);
+        assert!(c.capped);
+        assert_eq!((c.own_names_cut, c.own_names_steps), (None, 0));
+        // Within the steps of the look at own names.
+        let lines: Vec<String> = (0..50).map(|i| format!("192.0.{i}.0/24")).collect();
+        let mut r = plain(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        r.extend(rules(&["@@||192.0.49.1^$dnstype=A"]));
+        let with = |r: &[Rule], own_names| {
+            let limits = ScanLimits {
+                work: 0,
+                own_names,
+                ..ScanLimits::default()
+            };
+            left_out_exceptions_within(r, &vec![(); r.len()], limits)
+        };
+        let enough = with(&r, DEFAULT_OWN_NAMES);
+        assert_eq!(
+            (enough.own_names_cut, enough.get(50).unwrap().own_name),
+            (None, true)
+        );
+        let cut = OwnNamesCut {
+            exceptions: 1,
+            blocks: 50,
+        };
+        assert_eq!(with(&r, enough.own_names_steps).own_names_cut, None);
+        assert_eq!(with(&r, enough.own_names_steps - 1).own_names_cut, Some(cut));
+        // Ranges that were no trouble are not to blame.
+        r.extend(rules(&["||a*.example.com^", "@@||n.example.com^$client=kid"]));
+        let cut = OwnNamesCut {
+            exceptions: 2,
+            blocks: 1,
+        };
+        let steps = with(&r, DEFAULT_OWN_NAMES).own_names_steps;
+        assert_eq!(with(&r, steps - 1).own_names_cut, Some(cut));
     }
 
     #[test]

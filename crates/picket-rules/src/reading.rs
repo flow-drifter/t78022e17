@@ -34,6 +34,20 @@ pub(crate) fn can_match_dns(pattern: &str) -> bool {
     if texts.is_empty() {
         return false;
     }
+    is_bounded_name(pattern) || is_proven_to_match(pattern, &texts)
+}
+
+/// `||name^|` and `|name^|` with a name of ordinary labels, which match that name.
+fn is_bounded_name(pattern: &str) -> bool {
+    let name = pattern.strip_prefix("||").or_else(|| pattern.strip_prefix('|'));
+    name.and_then(|name| name.strip_suffix("^|")).is_some_and(|name| {
+        name.split('.')
+            .all(|l| !l.is_empty() && picket_api::names::is_ordinary_label(l.as_bytes()))
+    })
+}
+
+/// True unless the automaton of `pattern` matches nothing made of the bytes of one of `texts`.
+fn is_proven_to_match(pattern: &str, texts: &[&[u8]]) -> bool {
     let rule = Rule {
         rule_type: RuleType::Dns,
         kind: Kind::Pattern,
@@ -206,6 +220,58 @@ mod tests {
             "/^https:\\/\\/foo\\//",
         ] {
             assert!(!can_match_dns(text), "{text}");
+        }
+    }
+
+    /// `||name^|` is read without its automaton, and as that would have it.
+    #[test]
+    fn a_bounded_name_needs_no_automaton() {
+        let long = "a".repeat(300);
+        let names = [
+            ("h1.dom1.lan", true),
+            ("lan", true),
+            ("Ads.LAN", true),
+            ("_dmarc.corp-1.lan", true),
+            ("-a-.b_", true),
+            ("192.0.2.1", true),
+            ("xn--999999999999.lan", true),
+            (long.as_str(), true),
+            ("", false),
+            (".lan", false),
+            ("a..lan", false),
+            ("a.lan.", false),
+            ("ads*.lan", false),
+            ("a|b.lan", false),
+            ("a.lan|", false),
+            ("||a.lan", false),
+            ("a^b.lan", false),
+            ("a.lan^", false),
+            ("a!b.lan", false),
+            ("a/b.lan", false),
+            ("a=b.lan", false),
+            ("2001:db8::1", false),
+            ("[2001:db8::1]", false),
+            ("\u{e9}.lan", false),
+        ];
+        for (name, bounded) in names {
+            for pattern in [format!("||{name}^|"), format!("|{name}^|")] {
+                assert_eq!(is_bounded_name(&pattern), bounded, "{pattern}");
+                assert_eq!(
+                    can_match_dns(&pattern),
+                    is_proven_to_match(&pattern, &TEXTS),
+                    "{pattern}"
+                );
+            }
+        }
+        for pattern in [
+            "a.lan^|",
+            "||a.lan^",
+            "||a.lan|",
+            "||a.lan",
+            "|a.lan^",
+            "/^a.lan^|/",
+        ] {
+            assert!(!is_bounded_name(pattern), "{pattern}");
         }
     }
 

@@ -109,19 +109,32 @@ with only the others raises an informational alert.
 The scan has a work limit, 2.5 times what the 114 public lists need together. It takes the exceptions
 to the block patterns a page of patterns at a time, since preparing a pattern costs most of the work.
 Whatever it stops before, it still checks each exception's own name. Only what it does there for blocks
-with a wildcard or a regular expression has a limit, 40 million steps in one scan: which names they match
-can't be known without trying, so a list made to be slow could hold up a build for hours. A step is one
-pair of an exception and such a block, left out where the matcher's index or the rules' levels and query
-types already tell that the pair can't count. Building a regular expression takes 500 steps and one for
-each hundred bytes of it. The 114 public lists would need at most 4 million together: 334 exceptions, and
-1,850 such blocks in the lists that have them. The slowest lists found so far take 11 seconds to reach the
-limit (3 to 11, in a release build), which is also how long a change of a feed or bundle can then hold the
-configuration's lock while it checks a manual file.
+with a wildcard or a regular expression, and for address ranges, has a limit: 40 million steps in one
+scan. Which names a pattern matches can't be known without trying, so a list made to be slow could hold
+up a build for hours. The steps are:
+
+- One for each pair of an exception and a block with a wildcard or a regular expression, but for those
+  that the matcher's index or the rules' levels and query types already rule out.
+- 500 for building a regular expression, and one for each hundred bytes of it.
+- Ten for looking up a name among up to 1,024 blocks with a wildcard, or 32 with a regular expression, and
+  one for each such group.
+- One for each rule, one to four for each address range, and one for each pair found, where exceptions name
+  addresses or their last octets.
+
+The 114 public lists would need at most 4.1 million for the first three together: 334 exceptions, and 1,850
+such blocks in the lists that have them. The slowest lists found so far take 11 seconds to reach the limit
+(3 to 11, in a release build). A change of a feed or bundle can then hold the configuration's lock for as
+long while it checks a manual file.
 
 A build past the limit goes on, lists the exceptions it did not get to as unchecked and warns that the
 scan is incomplete. A manual save past it is refused, with how many exceptions and such blocks the file
 has. So an exception that stays blocked at its own name is marked or listed as unchecked, and a manual
-save with one is always refused.
+save with one is always refused. Two kinds of exceptions are only listed, and a manual save accepts them:
+
+- An address written as a pattern (`@@|192.0.2.1|$dnstype=A`, `@@||2001:db8::1^$dnstype=A`) in a blocked
+  range, which no scan decides.
+- A pattern that meets a block only at the block's name (`@@/^ads\./` and `||ads.example.com^`), if the scan
+  stopped before it. Finding it takes the work the limit is there to bound.
 
 An exception depends on the rules of its own feed alone. An incremental build therefore scans all of
 the exceptions of the feeds that changed, against all of those feeds' rules, and replaces their rows:
