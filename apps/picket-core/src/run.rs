@@ -358,7 +358,7 @@ async fn open_after_recovery(
             lanca_rt: Default::default(),
             core_ips: ArcSwap::from_pointee(crate::net::local_ips()),
             web_cert: std::sync::OnceLock::new(),
-            web_file_names: std::sync::OnceLock::new(),
+            web_file_cert: std::sync::OnceLock::new(),
             services: std::sync::OnceLock::new(),
             edge_api: std::sync::OnceLock::new(),
             clock: clock.clone(),
@@ -589,11 +589,14 @@ async fn start_opened(
     Ok(info)
 }
 
-/// Core's addresses change (DHCP, interfaces): re-read them every minute. Keeps the managed web
-/// certificate in step with `web.names` as soon as a change is saved.
+/// Core's addresses change (DHCP, interfaces), and so do the operator's certificate files when
+/// they are renewed: re-read them every minute. Keeps the managed web certificate in step with
+/// `web.names` as soon as a change is saved.
 fn spawn_ip_refresh(state: SharedState) {
     let mut changes = state.config.subscribe();
     let mut names = state.settings().web_names();
+    // Why the certificate files couldn't be used at the last look: said once, not every minute.
+    let mut files_refused: Option<String> = None;
     tokio::spawn(async move {
         let mut t = tokio::time::interval(Duration::from_secs(60));
         t.tick().await;
@@ -629,6 +632,25 @@ fn spawn_ip_refresh(state: SharedState) {
                 }
                 Err(e) => tracing::warn!(error = %e, "web certificate refresh task failed"),
             }
+            let st = state.clone();
+            let reloaded = tokio::task::spawn_blocking(move || crate::web::reload_file_cert(&st))
+                .await
+                .map_err(anyhow::Error::from)
+                .flatten();
+            let refused = match reloaded {
+                Ok(true) => {
+                    tracing::info!("serving the renewed web certificate from web.cert_file");
+                    None
+                }
+                Ok(false) => None,
+                Err(e) => Some(format!("{e:#}")),
+            };
+            if let Some(error) = &refused
+                && refused != files_refused
+            {
+                tracing::warn!(error = %error, "cannot use the web certificate files as they are now; still serving the last good certificate and looking again every minute");
+            }
+            files_refused = refused;
         }
     });
 }

@@ -83,7 +83,9 @@ digest against the downloaded file (`sha256sum picket-lan-ca.crt` for DER, or
 `openssl x509 -in picket-lan-ca.pem -outform DER | sha256sum` for PEM), then install the root
 and open `https://picket.home.arpa:8443/`. A client that doesn't use an edge for DNS needs a DNS
 record for that name. Opening core by address still works, with a certificate warning;
-verified HTTPS by address needs `web.tls = file` with a certificate that covers it.
+verified HTTPS by address needs `web.tls = file` with a certificate that covers it. Core reads
+those files again every minute, so a renewed certificate needs no restart; until both files belong
+together it keeps serving the one before.
 
 For downloads behind a reverse proxy, set `downloads.public_url` to the public HTTPS origin
 through the settings API. This changes advertised links only. Configure the proxy to send a

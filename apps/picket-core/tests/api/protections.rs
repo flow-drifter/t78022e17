@@ -385,8 +385,11 @@ async fn the_plain_http_port_never_asks_for_the_password() {
     assert_eq!(ca.status(), StatusCode::OK);
 }
 
-/// Whether a TLS handshake with only `version` offered succeeds on `port`.
-async fn handshake(port: u16, version: &'static rustls::SupportedProtocolVersion) -> bool {
+/// A TLS connection to `port` with only `version` offered, or none when the handshake fails.
+async fn handshake(
+    port: u16,
+    version: &'static rustls::SupportedProtocolVersion,
+) -> Option<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
     #[derive(Debug)]
     struct AnyServer(std::sync::Arc<rustls::crypto::CryptoProvider>);
     impl rustls::client::danger::ServerCertVerifier for AnyServer {
@@ -434,7 +437,7 @@ async fn handshake(port: u16, version: &'static rustls::SupportedProtocolVersion
             tcp,
         )
         .await
-        .is_ok()
+        .ok()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -443,8 +446,8 @@ async fn the_web_ports_speak_only_tls_1_3() {
     let c = start_core(Some(json!({"metrics": {"enabled": true}}))).await; // managed TLS
     let w = c.info.web;
     for port in [w.admin.port(), w.downloads.port(), w.metrics.unwrap().port()] {
-        assert!(handshake(port, &rustls::version::TLS13).await, "{port}");
-        assert!(!handshake(port, &rustls::version::TLS12).await, "{port}");
+        assert!(handshake(port, &rustls::version::TLS13).await.is_some(), "{port}");
+        assert!(handshake(port, &rustls::version::TLS12).await.is_none(), "{port}");
     }
 }
 
@@ -2613,4 +2616,117 @@ async fn file_certificate_links_use_the_name_it_covers() {
         urls("core.home.arpa").downloads.as_deref(),
         Some("https://files.example")
     );
+}
+
+/// A self-signed certificate for `name`: its DER, its PEM and its key's PEM.
+fn file_pair(name: &str) -> (Vec<u8>, String, String) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec![name.to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    (cert.der().to_vec(), cert.pem(), key.serialize_pem())
+}
+
+/// The operator's renewed certificate files (`web.tls = file`) are served without a restart, and
+/// the links follow the names they cover. A pair that isn't complete keeps the one before, and an
+/// open connection outlives the change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewed_certificate_file_is_served_without_a_restart() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    type Conn = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+    let (old_der, old_cert, old_key) = file_pair("old.home.arpa");
+    let (new_der, new_cert, new_key) = file_pair("new.home.arpa");
+    let files = tempfile::tempdir().unwrap();
+    let (cert, key) = (files.path().join("web.crt"), files.path().join("web.key"));
+    std::fs::write(&cert, &old_cert).unwrap();
+    std::fs::write(&key, &old_key).unwrap();
+    let c = start_core(Some(json!({
+        "web": {"tls": "file", "cert_file": cert, "key_file": key,
+                "names": ["old.home.arpa", "new.home.arpa"]},
+    })))
+    .await;
+    let port = c.info.web.admin.port();
+    let connect = || async { handshake(port, &rustls::version::TLS13).await.unwrap() };
+    let served = || async {
+        let conn = connect().await;
+        conn.get_ref().1.peer_certificates().unwrap()[0].to_vec()
+    };
+    let downloads = || {
+        let urls = picket_core::web::service_urls(&c.state, Some("127.0.0.1"), true);
+        urls.downloads.unwrap()
+    };
+    // One request on an open connection, its whole answer read.
+    async fn ask(conn: &mut Conn) {
+        conn.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"\r\n\r\nok\n") {
+            assert_ne!(
+                conn.read_buf(&mut answer).await.unwrap(),
+                0,
+                "the connection closed"
+            );
+        }
+    }
+    let reload = || picket_core::web::reload_file_cert(&c.state);
+    let mut open = connect().await;
+    ask(&mut open).await;
+    assert!(!reload().unwrap(), "nothing changed");
+
+    // The new certificate beside the old key (a tool replaces one file, then the other), then
+    // half a file, then no file.
+    std::fs::write(&cert, &new_cert).unwrap();
+    assert!(reload().is_err(), "the key isn't the certificate's");
+    std::fs::write(&key, &new_key[..new_key.len() / 2]).unwrap();
+    assert!(reload().is_err(), "half a key");
+    std::fs::remove_file(&key).unwrap();
+    assert!(reload().is_err(), "no key");
+    std::fs::write(&key, &new_key).unwrap();
+    let damaged = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    std::fs::write(&cert, format!("{new_cert}{damaged}")).unwrap();
+    assert!(reload().is_err(), "a damaged intermediate certificate");
+    assert_eq!(served().await, old_der, "the last good certificate");
+    assert!(
+        downloads().starts_with("https://old.home.arpa:"),
+        "{}",
+        downloads()
+    );
+
+    // Core looks at the files every minute, and when its names change.
+    std::fs::write(&cert, &new_cert).unwrap();
+    let names = json!({"web": {"names": ["old.home.arpa", "new.home.arpa", "ui.home.arpa"]}});
+    let r = ui(&c, reqwest::Method::PUT, "/api/ui/v1/settings").json(&names);
+    assert_eq!(r.send().await.unwrap().status(), StatusCode::OK);
+    common::wait::poll("the new certificate", || async { served().await == new_der }).await;
+    assert!(
+        downloads().starts_with("https://new.home.arpa:"),
+        "{}",
+        downloads()
+    );
+    ask(&mut open).await;
+}
+
+/// A core started between a renewal's two writes, with the new certificate and the old key, serves
+/// the pair once its key is there too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_between_a_renewals_two_files_recovers() {
+    let (_, _, old_key) = file_pair("core.home.arpa");
+    let (_, new_cert, new_key) = file_pair("core.home.arpa");
+    let files = tempfile::tempdir().unwrap();
+    let (cert, key) = (files.path().join("web.crt"), files.path().join("web.key"));
+    std::fs::write(&cert, &new_cert).unwrap();
+    std::fs::write(&key, &old_key).unwrap();
+    let c = start_core(Some(
+        json!({"web": {"tls": "file", "cert_file": cert, "key_file": key}}),
+    ))
+    .await;
+    let port = c.info.web.admin.port();
+    assert!(handshake(port, &rustls::version::TLS13).await.is_none());
+    std::fs::write(&key, &new_key).unwrap();
+    assert!(picket_core::web::reload_file_cert(&c.state).unwrap());
+    assert!(handshake(port, &rustls::version::TLS13).await.is_some());
+    assert!(!picket_core::web::reload_file_cert(&c.state).unwrap());
 }

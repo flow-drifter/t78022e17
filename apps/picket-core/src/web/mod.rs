@@ -13,7 +13,8 @@
 //! `web.tls` applies to every port but the plain-HTTP one: `managed` serves a LAN-CA certificate
 //! for core's names (`lanca/web.{crt,key}`, re-issued when they change, or, on a synchronised
 //! clock, when its root changes, it nears expiry or starts in the future), `file` serves
-//! `web.cert_file`/`web.key_file`, `off` serves plain HTTP.
+//! `web.cert_file`/`web.key_file` (read again every minute, [`reload_file_cert`]), `off` serves
+//! plain HTTP.
 
 pub mod api;
 pub mod assets;
@@ -213,6 +214,58 @@ impl ResolvesServerCert for SwapCert {
     fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         Some(self.0.load_full())
     }
+}
+
+/// The operator's certificate (`web.tls = file`) as this run serves it.
+pub struct FileCert {
+    /// The paths this run started with: changed settings apply at the next start.
+    cert_file: String,
+    key_file: String,
+    served: Arc<SwapCert>,
+}
+
+impl FileCert {
+    /// The DNS names of the certificate served now that a URL can carry ([`dns_names`]).
+    fn names(&self) -> Vec<String> {
+        let served = self.served.0.load();
+        served.cert.first().map(|c| dns_names(c)).unwrap_or_default()
+    }
+}
+
+/// Reads the operator's certificate files again and serves them to new connections when the
+/// certificate changed. A pair that can't be read or parsed, or whose key isn't the certificate's
+/// (a renewal that has replaced only one file so far), is an error and leaves the served pair as
+/// it is. `Ok(false)` when nothing changed, or this run doesn't serve certificate files.
+pub fn reload_file_cert(state: &AppState) -> Result<bool> {
+    let Some(file) = state.web_file_cert.get() else {
+        return Ok(false);
+    };
+    let provider = crate::identity::crypto_provider();
+    let read = read_cert_files(&file.cert_file, &file.key_file, &provider)?;
+    read.keys_match()
+        .with_context(|| format!("{} isn't the key of {}", file.key_file, file.cert_file))?;
+    // `keys_match` reads only the first certificate; clients need the others too.
+    for cert in &read.cert {
+        let whole = x509_parser::parse_x509_certificate(cert).is_ok_and(|(rest, _)| rest.is_empty());
+        anyhow::ensure!(whole, "a certificate in {} is damaged", file.cert_file);
+    }
+    let served = file.served.0.load();
+    // A start between a renewal's two writes serves the new certificate with the old key.
+    if read.cert == served.cert && served.keys_match().is_ok() {
+        return Ok(false);
+    }
+    file.served.0.store(read);
+    Ok(true)
+}
+
+fn read_cert_files(
+    cert_file: &str,
+    key_file: &str,
+    provider: &rustls::crypto::CryptoProvider,
+) -> Result<Arc<CertifiedKey>> {
+    let chain = read_pem_file(cert_file, MAX_PEM)?;
+    let key = read_pem_file(key_file, MAX_PEM)?;
+    certified_key(&chain, &key, provider)
 }
 
 /// The names the managed web certificate covers: core's, sorted.
@@ -426,9 +479,7 @@ pub fn tls_config(state: &SharedState) -> Result<Option<(Arc<rustls::ServerConfi
         WebTls::File => {
             let c = s.web.cert_file.as_deref().context("web.cert_file is not set")?;
             let k = s.web.key_file.as_deref().context("web.key_file is not set")?;
-            let chain = read_pem_file(c, MAX_PEM)?;
-            let key = read_pem_file(k, MAX_PEM)?;
-            certified_key(&chain, &key, &provider)?
+            read_cert_files(c, k, &provider)?
         }
     };
     let swap = Arc::new(SwapCert(ArcSwap::from(key)));
@@ -502,6 +553,10 @@ pub struct ServeLimits {
     pub body_timeout: Duration,
     /// Concurrent streams per HTTP/2 connection.
     pub h2_streams: u32,
+    /// How long an HTTP/2 client may send nothing before it is asked for a sign of life (a PING).
+    pub h2_ping_after: Duration,
+    /// How long it may take to answer, before its connection is closed.
+    pub h2_ping_timeout: Duration,
 }
 
 impl Default for ServeLimits {
@@ -513,9 +568,19 @@ impl Default for ServeLimits {
             header_timeout: Duration::from_secs(30),
             body_timeout: BODY_TIMEOUT,
             h2_streams: 128,
+            h2_ping_after: H2_PING_AFTER,
+            h2_ping_timeout: H2_PING_TIMEOUT,
         }
     }
 }
+
+/// [`ServeLimits::h2_ping_after`]'s default: an open, idle page costs a small exchange a minute.
+const H2_PING_AFTER: Duration = Duration::from_secs(60);
+/// [`ServeLimits::h2_ping_timeout`]'s default. A client reads the PING after everything sent
+/// before it, and a download may be as slow as 8,000 bytes a second ([`download`]): in this time
+/// such a client reads 14 MB. A lost client is closed sooner: its TCP connection fails about 15
+/// minutes after a PING that nothing acknowledges (Linux's default, `tcp_retries2`).
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// [`ServeLimits::body_timeout`]'s default: as long as the headers may take; a whole
 /// [`API_BODY_LIMIT`] body in that time needs ≈ 35 KB/s.
@@ -542,7 +607,9 @@ pub fn conn_builder(limits: &ServeLimits) -> hyper_util::server::conn::auto::Bui
         .keep_alive(true);
     b.http2()
         .timer(TokioTimer::new())
-        .max_concurrent_streams(limits.h2_streams);
+        .max_concurrent_streams(limits.h2_streams)
+        .keep_alive_interval(limits.h2_ping_after)
+        .keep_alive_timeout(limits.h2_ping_timeout);
     b
 }
 
@@ -705,15 +772,12 @@ pub fn bind_services(state: &SharedState, any_port: bool) -> Result<BoundService
             let _ = state.web_cert.set(swap.clone());
         }
         Some((_, swap)) => {
-            let names = swap
-                .0
-                .load()
-                .cert
-                .first()
-                .map(|c| dns_names(c.as_ref()))
-                .unwrap_or_default();
             #[expect(clippy::let_underscore_must_use, reason = "OnceLock: first setter wins")]
-            let _ = state.web_file_names.set(names);
+            let _ = state.web_file_cert.set(FileCert {
+                cert_file: s.web.cert_file.clone().unwrap_or_default(),
+                key_file: s.web.key_file.clone().unwrap_or_default(),
+                served: swap.clone(),
+            });
         }
     }
     let tls = tls.map(|(c, _)| c);
@@ -789,9 +853,9 @@ pub fn service_urls(state: &SharedState, authority: Option<&str>, tls: bool) -> 
             Ok(_) => {
                 let names = state.settings().web_names();
                 state
-                    .web_file_names
+                    .web_file_cert
                     .get()
-                    .and_then(|covered| covered.iter().find(|n| names.contains(n)).cloned())
+                    .and_then(|f| f.names().into_iter().find(|n| names.contains(n)))
             }
         })
         .flatten();
@@ -1026,6 +1090,66 @@ mod tests {
             Ok(Err(_)) => {}
             Err(_) => panic!("the connection was still open after 5 s"),
         }
+        stop.cancel();
+    }
+
+    /// Reads HTTP/2 frames until a PING that isn't an answer, which it answers if `answer`; false
+    /// when the server closed the connection.
+    async fn next_ping(s: &mut tokio::net::TcpStream, answer: bool) -> bool {
+        const PING: u8 = 6;
+        const ACK: u8 = 1;
+        loop {
+            let mut head = [0u8; 9];
+            if s.read_exact(&mut head).await.is_err() {
+                return false;
+            }
+            let len = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+            let mut body = vec![0u8; usize::try_from(len).unwrap()];
+            if s.read_exact(&mut body).await.is_err() {
+                return false;
+            }
+            if head[3] == PING && head[4] & ACK == 0 {
+                if answer {
+                    head[4] |= ACK;
+                    s.write_all(&[head.as_slice(), &body].concat()).await.unwrap();
+                }
+                return true;
+            }
+        }
+    }
+
+    /// A lost HTTP/2 client (a phone that left the network) doesn't keep its place for ever: one
+    /// that stops answering is closed, and one that only answers stays.
+    #[tokio::test]
+    async fn an_http2_client_that_stops_answering_is_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let limits = ServeLimits {
+            h2_ping_after: Duration::from_millis(50),
+            h2_ping_timeout: Duration::from_secs(2),
+            ..ServeLimits::default()
+        };
+        let router = Router::new().route("/", get(|| async { "ok" }));
+        let _h = serve_with(listener, None, router, stop.clone(), limits);
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // The connection preface and an empty SETTINGS frame.
+        s.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+            .await
+            .unwrap();
+        let closed = async {
+            for _ in 0..3 {
+                assert!(next_ping(&mut s, true).await, "an answering client stays");
+            }
+            assert!(next_ping(&mut s, false).await);
+            !next_ping(&mut s, false).await
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(30), closed)
+                .await
+                .expect("closed within the ping timeout"),
+            "a second PING while the first is unanswered"
+        );
         stop.cancel();
     }
 
