@@ -7,16 +7,17 @@
 //! malformed document emits nothing and is one parse error ([`parse_misp`]).
 //!
 //! Types: `hostname` → name and subdomains (`||value^`); `string` → exact name; `substring` →
-//! `*value*`; `regex` → `/value/`, or `/regex/` for a value `/regex/flags` ([`regex_body`]), with
+//! `*value*`; `regex` → `/value/`, or `/regex/` for a value `/regex/flags` ([`regex_item`]), with
 //! `(?:)` before the regex when urlfilter's shortcut isn't sure (`suricata::regex_pattern`);
 //! `cidr` → IP range. A value that doesn't fit its type is a parse error; a missing or unknown type
 //! makes the document unreadable (every value an error, error ratio 1).
 
 use std::io::{self, BufRead};
 
-use crate::classify::{ErrorReason, Item, name_rule};
+use crate::classify::{ErrorReason, Item, WarnReason, name_rule};
 use crate::flags::Flags;
 use crate::formats::{ParseConfig, ParseStats, ip_indicator};
+use crate::goregex::GoRegexError;
 use crate::ip::IpRange;
 use crate::name::RuleName;
 use crate::rule::{Entry, Kind, Rule, RuleSpec, RuleType};
@@ -217,7 +218,7 @@ fn map_value<F: FnMut(Entry)>(
             });
         }
         Item::Error(e) => stats.error(index, e, value),
-        Item::Warning { rule_type, .. } => stats.warnings.add(rule_type),
+        Item::Warning { rule_type, reason } => stats.warning(index, rule_type, reason, value),
         // MISP values map to DNS and IP rules only.
         Item::Notice(_) | Item::BrowserOnly(_) => {}
     }
@@ -260,20 +261,7 @@ pub fn map_item_with(list_type: &str, v: &str, strict: bool) -> Item {
             };
             Item::Rule(rule)
         }
-        "regex" => {
-            let key = regex_body(v).map(crate::suricata::regex_pattern);
-            // A regex Go's syntax refuses would match nothing.
-            match key.filter(|k| crate::adguard::pattern_rust_regex(k).is_ok()) {
-                Some(key) => Item::Rule(Rule {
-                    rule_type: RuleType::Dns,
-                    kind: Kind::Regex,
-                    key,
-                    flags: Flags::B_EXACT,
-                    spec: RuleSpec::default(),
-                }),
-                None => Item::Error(ErrorReason::Syntax),
-            }
-        }
+        "regex" => regex_item(v),
         "cidr" => match IpRange::parse(v) {
             Some(r) => Item::Rule(ip_indicator(r)),
             None => Item::Error(ErrorReason::BadAddress),
@@ -282,25 +270,59 @@ pub fn map_item_with(list_type: &str, v: &str, strict: bool) -> Item {
     }
 }
 
+/// A `regex` value's rule. A regex broken in PHP too is an error; one that Go's syntax may only lack is
+/// a warning, so that it doesn't count towards the ratio that rejects a file.
+fn regex_item(v: &str) -> Item {
+    use GoRegexError::{MissingBracket, MissingParen, TrailingBackslash, UnexpectedParen};
+    let body = match regex_body(v) {
+        Ok(body) => body,
+        Err(item) => return *item,
+    };
+    let key = crate::suricata::regex_pattern(body);
+    match crate::adguard::pattern_rust_regex(&key) {
+        Ok(_) => Item::Rule(Rule {
+            rule_type: RuleType::Dns,
+            kind: Kind::Regex,
+            key,
+            flags: Flags::B_EXACT,
+            spec: RuleSpec::default(),
+        }),
+        Err(MissingBracket | MissingParen | TrailingBackslash | UnexpectedParen) => {
+            Item::Error(ErrorReason::Syntax)
+        }
+        Err(_) => UNSUPPORTED,
+    }
+}
+
+const UNSUPPORTED: Item = Item::Warning {
+    rule_type: Some(RuleType::Dns),
+    reason: WarnReason::UnsupportedValue,
+};
+
 /// The regex of a `regex` value. MISP gives the value to PHP's `preg_match`, so lists write
 /// `/regex/flags`, where the first `/` without a backslash ends the regex. A value that doesn't start
-/// with `/` is the regex itself. `None` for no regex or no end, or for a flag other than those that
-/// change nothing for a name, which is matched in any case and holds no line break or Unicode text.
-fn regex_body(v: &str) -> Option<&str> {
+/// with `/` is the regex itself. Most flags change nothing for a name, which is matched in any case
+/// and holds no line break or Unicode text; `x` and `A` do, and are unsupported like an empty regex.
+fn regex_body(v: &str) -> Result<&str, Box<Item>> {
     let Some(rest) = v.strip_prefix('/') else {
-        return Some(v);
+        return Ok(v);
     };
     let mut escaped = false;
     let end = rest.find(|c| {
         let ends = c == '/' && !escaped;
         escaped = c == '\\' && !escaped;
         ends
-    })?;
-    let (body, flags) = (rest.get(..end)?, rest.get(end.saturating_add(1)..)?);
-    let known = flags
-        .bytes()
-        .all(|f| matches!(f, b'i' | b'm' | b's' | b'u' | b'D' | b'S' | b'U'));
-    (known && !body.is_empty()).then_some(body)
+    });
+    let (body, flags) = end
+        .and_then(|end| Some((rest.get(..end)?, rest.get(end.saturating_add(1)..)?)))
+        .ok_or_else(|| Box::new(Item::Error(ErrorReason::Syntax)))?;
+    if !flags.chars().all(|f| "imsuxnADJSUX".contains(f)) {
+        return Err(Box::new(Item::Error(ErrorReason::Syntax)));
+    }
+    if body.is_empty() || flags.contains(['x', 'A']) {
+        return Err(Box::new(UNSUPPORTED));
+    }
+    Ok(body)
 }
 
 /// Go `regexp.QuoteMeta`.
@@ -739,14 +761,13 @@ mod tests {
     fn regex_values_between_slashes() {
         let key = |v: &str| match map_item_with("regex", v, false) {
             Item::Rule(r) => Ok(r.key),
-            Item::Error(e) => Err(e),
-            o => panic!("{v}: {o:?}"),
+            other => Err(Box::new(other)),
         };
         for (value, want) in [
             // Flags that change nothing for a name, and none.
             (r"/^ads\./i", r"/^ads\./"),
             (r"/^ads\./", r"/^ads\./"),
-            (r"/^ads\./imsuDSU", r"/^ads\./"),
+            (r"/^ads\./imsunDJSUX", r"/^ads\./"),
             // The regex ends at the first slash without a backslash.
             (r"/^ads\/x/i", r"/^ads\/x/"),
             (r"/^ads\\/i", r"/^ads\\/"),
@@ -758,30 +779,52 @@ mod tests {
             assert_eq!(key(value).as_deref(), Ok(want), "{value}");
         }
         for value in [
-            // Flags that change what matches, or that PHP doesn't know.
-            r"/^ads\./x",
-            r"/^ads\./A",
+            // A flag PHP doesn't know, no end, or more after the end.
             r"/^ads\./iq",
-            // No regex (in PHP it would match every name), no end, or more after the end.
             "/",
-            "//",
-            "//i",
             r"/^ads\.",
             r"/^ads\.\/",
             "/ads/x/i",
-            // Go's syntax has no lookahead, so the rule could never match.
+            // Broken in any regex syntax.
+            "/(ads/i",
+            "/ads)/i",
+            "/[ads/i",
+            "(ads",
+            r"ads\",
+        ] {
+            assert_eq!(
+                key(value),
+                Err(Box::new(Item::Error(ErrorReason::Syntax))),
+                "{value}"
+            );
+        }
+        for value in [
+            // PHP reads these, but the flags change what matches and the empty regex is every name.
+            "/^ads # note/x",
+            r"/^ads\./iA",
+            "//",
+            "//i",
+            // Go's syntax has no lookahead, backreference or possessive repeat.
             r"/^(?!www)ads/i",
             r"^(?!www)ads",
+            r"/(a|b)\1/",
+            "/a++b/",
         ] {
-            assert_eq!(key(value), Err(ErrorReason::Syntax), "{value}");
+            assert_eq!(key(value), Err(Box::new(UNSUPPORTED)), "{value}");
         }
     }
 
     #[test]
     fn regex_values_between_slashes_match_names() {
         use crate::matcher::{BundleMatcher, BundlePurpose, Outcome};
-        let (e, s, _) = run(r#"{"type":"regex","list":["/^ads\\./i","/^x/A","^cdn\\."]}"#);
-        assert_eq!((e.len(), s.errors), (2, 1));
+        let (e, s, _) = run(r#"{"type":"regex","list":["/^ads\\./i","/^(?!www)x/","^cdn\\.","/x/q"]}"#);
+        assert_eq!((e.len(), s.errors, s.warnings.dns), (2, 1, 1));
+        assert_eq!(s.warning_reasons["UnsupportedValue"], 1);
+        let sample = &s.warning_samples[0];
+        assert_eq!(
+            (sample.line_no, sample.reason.as_str(), sample.text.as_str()),
+            (2, "UnsupportedValue", "/^(?!www)x/")
+        );
         assert_eq!(e[0].raw, r"/^ads\./i");
         let m = BundleMatcher::new(BundlePurpose::Block, e.into_iter().map(|e| e.rule).collect());
         let ctx = crate::QueryCtx {

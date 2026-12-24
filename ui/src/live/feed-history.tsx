@@ -377,14 +377,16 @@ export function FeedParserNote({
 function ParseDetailsBlock({ parse }: Readonly<{ parse: ParseSummary }>) {
   const rows = parseDetailRows(parse);
   const errorSamples = parse.error_samples ?? [];
+  const warningSamples = parse.warning_samples ?? [];
   const noticeSamples = parse.notice_samples ?? [];
-  if (rows.length === 0 && errorSamples.length === 0 && noticeSamples.length === 0 && !parse.replay) return null;
+  if (rows.length === 0 && errorSamples.length === 0 && warningSamples.length === 0 && noticeSamples.length === 0 && !parse.replay) return null;
 
   return (
     <div className="run-detail-block">
       <strong>Parse summary</strong>
       {rows.length > 0 && <FactList rows={rows} />}
       <SampleList title={`Unreadable line samples (${fmt(errorSamples.length)})`} samples={errorSamples} />
+      <SampleList title={`Skipped rule samples (${fmt(warningSamples.length)})`} samples={warningSamples} />
       <SampleList title={`Parse notice samples (${fmt(noticeSamples.length)})`} samples={noticeSamples} />
       {parse.replay && <ReplayChanges replay={parse.replay} />}
     </div>
@@ -511,6 +513,7 @@ export function FeedPendingUpdateBanner({
   const gateInfo = pending.gate ? UPDATE_GATE[pending.gate] : undefined;
   const when = pending.since ?? pending.downloaded_at;
   const errorSamples = pending.parse?.error_samples ?? [];
+  const warningSamples = pending.parse?.warning_samples ?? [];
   const noticeSamples = pending.parse?.notice_samples ?? [];
 
   return (
@@ -570,6 +573,7 @@ export function FeedPendingUpdateBanner({
         </p>
       )}
       <SampleList title={`Unreadable line samples (${fmt(errorSamples.length)})`} samples={errorSamples} />
+      <SampleList title={`Skipped rule samples (${fmt(warningSamples.length)})`} samples={warningSamples} />
       <SampleList title={`Parse notice samples (${fmt(noticeSamples.length)})`} samples={noticeSamples} />
       {pending.parse?.replay && <ReplayChanges replay={pending.parse.replay} />}
     </Note>

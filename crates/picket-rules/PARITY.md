@@ -416,10 +416,14 @@ FireHOL level 1 2,465 queries).
 - The shortcut is a hard requirement: `/ads|tracker/` needs `tracker`, `/\bads\b/` needs `bads`.
   Suricata `pcre` and MISP `regex` rules aren't AdGuard's: unless the shortcut is a literal
   every match holds, their `/re/` starts `(?:)`, which leaves it none (`suricata::regex_pattern`).
-- A MISP `regex` value is a PHP regex: in `/re/flags` the first `/` without a backslash ends it. The
-  flags `i`, `m`, `s`, `u`, `D`, `S` and `U` change nothing for a name, since case never counts and a name
-  has no line breaks. Any other flag, a value that starts with `/` but has no regex or no end, and a regex
-  Go's syntax refuses are parse errors. A value that doesn't start with `/` is the regex itself.
+- A MISP `regex` value is a PHP regex: in `/re/flags` the first `/` without a backslash ends it. A value
+  that doesn't start with `/` is the regex itself. The flags `i`, `m`, `s`, `u`, `n`, `D`, `J`, `S`, `U` and `X`
+  change nothing for a name, since case never counts and a name has no line breaks.
+  - A value PHP reads and Picket can't express is skipped with a warning (`UnsupportedValue`), unlike in
+    MISP, where it matches: the flags `x` and `A`, an empty regex, and syntax Go doesn't have, such as a
+    lookahead. It doesn't count towards the feed's parse-error limit.
+  - A broken value is a parse error: another flag, a value that starts with `/` and has no end, an
+    unclosed bracket.
 - In a DNS rule's options `\$` is `$`, as in urlfilter. A browser rule keeps both as written, since `$` ends
   the text in a regex and `\$` is a dollar sign: `domain=/^x\.com\$/` doesn't cancel `domain=/^x\.com$/`.
 - A bare `^` pattern matches nothing, whatever its modifiers; `/*` (normalised to `^`) matches all.

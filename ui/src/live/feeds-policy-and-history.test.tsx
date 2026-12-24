@@ -741,6 +741,8 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
           { line_no: 14, reason: "invalid_host", text: "||bad host^.example" },
           { line_no: 27, reason: "bad_modifier", text: "||ads.example^$unknownmod" },
         ],
+        warnings: { UnsupportedValue: 1 },
+        warning_samples: [{ line_no: 33, reason: "UnsupportedValue", text: "/^(?!www)ads/" }],
         notices: { BroadBrowser: 1 },
         notice_samples: [{ line_no: 42, reason: "BroadBrowser", text: "##.banner" }],
         suffix_snapshot: "2026-12-01",
@@ -947,11 +949,12 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     const expiredBadge = screen.getByText("Entries expired");
     expect(expiredBadge.className).toContain("gray");
 
-    // 4. Rejected run (#54) exposes parse error samples, notice samples, and suffix snapshot in History.
+    // 4. Rejected run (#54) exposes parse error, warning and notice samples, and suffix snapshot in History.
     fireEvent.click(screen.getByRole("button", { name: "Details for run #54" }));
     expect(await screen.findByText("Run #54 details")).toBeInTheDocument();
     expect(screen.getByText("||bad host^.example")).toBeInTheDocument();
     expect(screen.getByText("||ads.example^$unknownmod")).toBeInTheDocument();
+    expect(screen.getByText("/^(?!www)ads/")).toBeInTheDocument();
     expect(screen.getByText("##.banner")).toBeInTheDocument();
     expect(screen.getByText("2026-12-01")).toBeInTheDocument();
 

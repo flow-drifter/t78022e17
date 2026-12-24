@@ -553,7 +553,7 @@ fn browser_allow_conversion_rows() {
         assert_eq!(got, want, "{input}");
         n += 1;
     }
-    assert_eq!(n, 13);
+    assert_eq!(n, 15);
     // DNS-blocked names: `$redirect-rule` rewritten as `$redirect`; `$popup` never pruned.
     let picket_rules::browser::BrowserRule::Network(r) =
         parse_browser("||video.example^$redirect-rule=noopjs")

@@ -1120,7 +1120,7 @@ mod tests {
         let (mut closed, mut open) = (0, 0);
         for _ in 0..200_000 {
             let text: String = (0..below(16)).map(|_| parts[below(parts.len())]).collect();
-            for sep in [b',', b'|'] {
+            for sep in *b",|" {
                 let got = split_domain_list(&text, sep);
                 assert_eq!(got, split_searching_each_time(&text, sep), "{text:?}");
                 for d in got {

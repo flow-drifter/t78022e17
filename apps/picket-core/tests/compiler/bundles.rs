@@ -3096,7 +3096,8 @@ async fn explain_tells_a_numeric_name_from_an_address() {
 /// MISP `regex` entries match what their regex matches (#1478): urlfilter's shortcut, which
 /// `adblock` rules keep, would need `bmalware` and `dtrack` here, in the reference matcher and
 /// explain alike. A MISP feed joins only reference bundles, which publish no version; the
-/// compiled matcher is checked in picket-bundle.
+/// compiled matcher is checked in picket-bundle. Values between slashes match too, and one that Go's
+/// syntax can't express is skipped and shown, without rejecting this short list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn misp_regexes_match_without_a_guessed_shortcut() {
     let c = core().await;
@@ -3108,14 +3109,25 @@ async fn misp_regexes_match_without_a_guessed_shortcut() {
         json!({"id": "mb", "name": "mb", "purpose": "reference", "feeds": [{"feed": "mf"}]}),
     )
     .await;
-    let list = json!({"name": "t", "type": "regex", "list": [r"\bmalware\b", r"ads\dtrack"]});
+    let list = json!({"name": "t", "type": "regex", "list": [
+        r"\bmalware\b", r"ads\dtrack", r"/^cdn\./i", "/^(?!www)x/i",
+    ]});
     save(&c, "mf", &list.to_string()).await;
+    let (_, runs) = get(&c, "/feeds/mf/runs").await;
+    let run = &runs["items"][0];
+    assert_eq!(run["status"], "accepted", "{run}");
+    let parse = &run["parse"];
+    assert_eq!((&parse["errors"], &parse["rule_lines"]), (&json!(0), &json!(4)));
+    assert_eq!(parse["warnings"], json!({"UnsupportedValue": 1}));
+    assert_eq!(parse["warning_samples"][0]["text"], "/^(?!www)x/i");
     build(&c, "mb").await;
     let reference = reference(&c, "mb").await;
     for (name, want) in [
         ("malware.example", "block"),
         ("ads1track.example", "block"),
         ("antimalware.example", "none"),
+        ("cdn.example", "block"),
+        ("x.example", "none"),
     ] {
         let q = Q::name(name);
         assert_eq!(decide_ref(&reference, &q), want, "{name}: the reference");
