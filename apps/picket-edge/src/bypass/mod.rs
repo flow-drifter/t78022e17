@@ -105,7 +105,8 @@ pub const MAX_WAITING_PER_DEVICE: usize = 4;
 const TIMEOUT_RETRY_BASE: Duration = Duration::from_secs(2);
 /// Maximum delay between consecutive timeout-driven expansion retries.
 const TIMEOUT_RETRY_MAX: Duration = Duration::from_secs(30);
-/// Maximum consecutive timeout-driven catch-up retries without a real helper readiness transition.
+/// Most timeout-driven retries in one spell of timeouts: from a grant that timed out until a retry
+/// has nothing left to do, or this many have run.
 const MAX_TIMEOUT_RETRIES: u32 = 4;
 
 /// Bounded exponential-backoff retry state for IP allow expansions whose helper ack timed out
@@ -3377,7 +3378,6 @@ impl Bypass {
     /// catch-up, it holds `ops` only to settle and record each allow, never while it awaits the
     /// helper's acks, so a slow helper doesn't hold up other changes (#225).
     async fn retry_timed_out_expansions(&self, edge: &Edge) {
-        let mut any_timeout = false;
         let ids: Vec<String> = edge
             .allows
             .snapshot()
@@ -3387,13 +3387,15 @@ impl Bypass {
             .map(|a| a.allow_id.clone())
             .collect();
         for id in &ids {
-            if !self.retry_allow_expansion(edge, id, &mut any_timeout).await {
-                return;
+            if !self.retry_allow_expansion(edge, id).await {
+                break;
             }
         }
+        // No other retry follows: nothing timed out, or that was the last one allowed. This spell of
+        // timeouts is over, and one that starts later has its own retries. Only here, so that no
+        // retry of this spell starts the next, whatever else the helper answers meanwhile.
         let mut g = self.deferred_timeout_retry();
-        // A re-check that ran meanwhile may have armed another retry: that one stays.
-        if !any_timeout && g.is_some_and(|r| !r.armed) {
+        if g.is_some_and(|r| !r.armed) {
             *g = None;
         }
     }
@@ -3402,7 +3404,7 @@ impl Bypass {
     /// without `ops`, then, holding `ops`, settles them against the allow as stored by then (a
     /// change may have ended, shortened or expanded it meanwhile) and commits. `false` stops the
     /// pass.
-    async fn retry_allow_expansion(&self, edge: &Edge, id: &str, any_timeout: &mut bool) -> bool {
+    async fn retry_allow_expansion(&self, edge: &Edge, id: &str) -> bool {
         let Some(a) = edge
             .allows
             .snapshot()
@@ -3486,7 +3488,7 @@ impl Bypass {
             &mut shortened,
             &mut expanded,
             &mut acc.granted,
-            any_timeout,
+            &mut acc.any_timeout,
         ) {
             SettlementAction::Continue(retained) => {
                 Self::stage_change(&mut acc, &stored_a, n, retained, shortened, expanded);
@@ -8693,6 +8695,111 @@ pub(crate) mod tests {
             rechecks.abort();
             drain.abort();
         }
+    }
+
+    /// Used-up retries end one spell of timeouts, not every later one: a helper that recovers and
+    /// then misses one ack has it asked for again. Within a spell the limit holds, also for a
+    /// helper that answers some requests.
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_after_used_up_retries_is_retried_again() {
+        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:78").unwrap();
+        let dev = "aa:bb:cc:dd:ee:78";
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let (src, src_new, src_later) = (ip("192.168.1.10"), ip("192.168.1.20"), ip("192.168.1.30"));
+        let never = [ip("93.184.216.190"), ip("93.184.216.191")];
+        let sometimes = ip("93.184.216.192");
+        let ids = [
+            ("a-never", never[0]),
+            ("b-never", never[1]),
+            ("c-sometimes", sometimes),
+        ];
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, _rt_on) = build_offline_test_edge_with_fw_tuning(
+            &cfg,
+            crate::firewall::FwTuning {
+                allow_ack: Duration::from_millis(35),
+                ..crate::firewall::FwTuning::default()
+            },
+        );
+        bypass.timeout_retry_base_ms.store(20, Ordering::SeqCst);
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
+            .expect("manual backend available");
+        edge.dns.interfaces.mark_unavailable();
+        edge.neighbours.replace(&[(src, mac), (src_new, mac)]);
+        let now = Timestamp::now();
+        for (id, dst) in ids {
+            edge.allows
+                .upsert(test_ip_allow(id, dev, src, dst, now, 1800))
+                .unwrap();
+        }
+        seed_initial_grants(&edge, &mut backend, dev, src, &ids.map(|(_, dst)| (dst, 1800))).await;
+        edge.neighbours.replace_on(&on_br0(&[(src, mac), (src_new, mac)]));
+
+        // The helper: slow, it answers one request in the spell. Recovered, it misses only the first
+        // request for each entry.
+        let recovered = Arc::new(AtomicBool::new(false));
+        let asked: Arc<Mutex<HashMap<(bool, crate::firewall::shadow::FwKey), u32>>> = Arc::default();
+        let helper = tokio::spawn({
+            let (recovered, asked) = (Arc::clone(&recovered), Arc::clone(&asked));
+            async move {
+                let mut unanswered = Vec::new();
+                while let Some(op) = backend.recv().await {
+                    let well = recovered.load(Ordering::SeqCst);
+                    let n = op.is_ensure().then(|| {
+                        let mut asked = asked.lock().unwrap();
+                        let n = asked.entry((well, op.key())).or_default();
+                        *n += 1;
+                        *n
+                    });
+                    let answer = match n {
+                        None => true,
+                        Some(n) if well => n > 1,
+                        Some(n) => n == 4 && op.key().dst == sometimes,
+                    };
+                    if answer {
+                        op.ack_ok();
+                    } else {
+                        unanswered.push(op);
+                    }
+                }
+            }
+        });
+        let times = |well: bool, src: IpAddr, dst: IpAddr| {
+            let asked = asked.lock().unwrap();
+            asked.get(&(well, v4_pair_key(src, dst))).copied().unwrap_or(0)
+        };
+        let listed = |id: &str, a: IpAddr| {
+            let allows = edge.allows.list();
+            allows
+                .iter()
+                .any(|x| x.allow_id == id && x.addresses.contains(&a.to_string()))
+        };
+        let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+
+        // The spell: the first attempt and every retry. On a paused clock these waits take no time,
+        // and nothing due within them is left out.
+        tokio::time::sleep(Duration::from_secs(10)).await; // flaky-ok: paused clock
+        for dst in never {
+            assert_eq!(times(false, src_new, dst), 1 + MAX_TIMEOUT_RETRIES);
+        }
+        assert_eq!(times(false, src_new, sometimes), 4);
+        assert_eq!(ids.map(|(id, _)| listed(id, src_new)), [false, false, true]);
+
+        // The device gains another address once the helper is well again.
+        recovered.store(true, Ordering::SeqCst);
+        edge.neighbours
+            .replace_on(&on_br0(&[(src, mac), (src_new, mac), (src_later, mac)]));
+        tokio::time::sleep(Duration::from_secs(10)).await; // flaky-ok: paused clock
+        for (id, dst) in ids {
+            assert!(listed(id, src_new) && listed(id, src_later), "{id}");
+            assert_eq!(times(true, src_later, dst), 2, "{id}");
+        }
+        assert_eq!(bypass.catchups_completed_for_test(), 1, "no catch-up helped");
+        rechecks.abort();
+        helper.abort();
     }
 
     /// A timeout-driven expansion retry doesn't hold `ops` while it awaits a slow helper's ack:
