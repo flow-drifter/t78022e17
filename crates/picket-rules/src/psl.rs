@@ -1049,11 +1049,11 @@ impl PublicSuffixList {
 
     /// Whether `name` (normalised, dotted) is itself a public suffix (excluding children matched
     /// only by a private wildcard) and which PSL section owns it: `Some(true)` for ICANN,
-    /// `Some(false)` for an explicit private-section rule, `None` otherwise, also for a name that no
-    /// rule of the list has (`lan`).
+    /// `Some(false)` for an explicit private-section rule or an address, `None` otherwise, also for a
+    /// top-level name that ends no rule of the list (`lan`).
     pub fn public_suffix_section(&self, name: &str) -> Option<bool> {
         let m = self.trie.public_suffix_match(name);
-        if m.suffix != name || !(m.known || m.icann) {
+        if m.suffix != name || !(m.known || m.icann || name.contains('.')) {
             return None;
         }
         if let Some(exact) = self.rules.iter().find(|r| r.rule == name) {
