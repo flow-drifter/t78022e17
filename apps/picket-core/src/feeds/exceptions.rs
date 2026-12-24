@@ -391,6 +391,32 @@ mod tests {
         assert_eq!((l[0].line, l[0].block_line), (2, 1));
     }
 
+    /// A scan that stops decides on an exception with a name as the full one does.
+    #[test]
+    fn a_large_file_is_refused_only_for_what_stays_blocked() {
+        for (text, cause) in [
+            // The inner `|` is a character, so the block matches no name.
+            ("||ads.example.com||\n@@||ads.example.com^\n", None),
+            ("||ads.example.com^\n@@||example.com^\n", None),
+            // The exception covers the block's name, but can't narrow the block.
+            (
+                "||ads.corp.lan^|\n@@||corp.lan^\n",
+                Some(Unsupported::PatternBlock),
+            ),
+            (
+                "||ads.example.com^\n@@||example.com^$client=kid\n",
+                Some(Unsupported::Conditional),
+            ),
+        ] {
+            for work in [0, WORK] {
+                let l = checked_within(text, work).unwrap();
+                let found: Vec<_> = l.iter().map(|l| (l.line, l.block_line, l.cause)).collect();
+                let want: Vec<_> = cause.map(|c| (2, 1, c)).into_iter().collect();
+                assert_eq!(found, want, "{work}: {text}");
+            }
+        }
+    }
+
     #[test]
     fn refuses_more_exceptions_than_a_feed_applies() {
         let mut text = String::from("||example.com^\n@@||ok.example.com^\n");

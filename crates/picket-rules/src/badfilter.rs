@@ -779,59 +779,84 @@ fn own_name(r: &Rule) -> Option<(crate::name::RuleName, Flags, bool)> {
     }
 }
 
+/// The blocks of one name with their forms, and which of them block the names below it.
+#[derive(Default)]
+struct Named {
+    all: Vec<(usize, Flags)>,
+    subs: Vec<usize>,
+}
+
 /// The blocks of a scan, as [`own_names`] looks them up.
 #[derive(Default)]
 struct BlocksByName {
-    /// Keyed blocks with their forms, by reversed name.
-    keyed: HashMap<String, Vec<(usize, Flags)>>,
+    /// Those with a name ([`own_name`]), by reversed name.
+    named: BTreeMap<String, Named>,
     patterns: Vec<usize>,
-    /// Patterns by the name they spell out (true), and by each name above it (false).
-    spelled: HashMap<String, Vec<(usize, bool)>>,
 }
 
 impl BlocksByName {
     fn add(&mut self, i: usize, r: &Rule) {
         let name = own_name(r);
-        if let Some((name, flags, true)) = name {
-            self.keyed.entry(name.reversed()).or_default().push((i, flags));
-            return;
-        }
-        if !r.kind.is_pattern() {
-            return;
-        }
-        self.patterns.push(i);
-        if let Some((name, ..)) = name {
-            let key = name.reversed();
-            for at in names_above(&key) {
-                self.spelled.entry(at.to_string()).or_default().push((i, false));
+        if !name.as_ref().is_some_and(|n| n.2) {
+            if !r.kind.is_pattern() {
+                return;
             }
-            self.spelled.entry(key).or_default().push((i, true));
+            self.patterns.push(i);
+        }
+        if let Some((name, flags, _)) = name {
+            let at = self.named.entry(name.reversed()).or_default();
+            at.all.push((i, flags));
+            if flags.intersects(Flags::ALL_SUBS) {
+                at.subs.push(i);
+            }
         }
     }
 
-    /// The blocks that a key or a spelled-out name puts at an exception's name `key` with `flags`, or
-    /// above it; `by_key`: a key stands for the exception.
-    fn at<'a>(&'a self, key: &'a str, flags: Flags, by_key: bool) -> impl Iterator<Item = usize> + 'a {
+    /// The blocks named as an exception's name `key` with `flags`, or above it.
+    fn at<'a>(&'a self, key: &'a str, flags: Flags) -> impl Iterator<Item = usize> + 'a {
         let exact = flags.intersects(Flags::ALL_EXACT);
         let subs = flags.intersects(Flags::ALL_SUBS);
-        let keyed = |k: &str| self.keyed.get(k).into_iter().flatten();
-        let same = keyed(key).filter(move |(_, f)| {
+        let same = self.named.get(key).into_iter().flat_map(|n| &n.all);
+        let same = same.filter(move |(_, f)| {
             exact && f.intersects(Flags::ALL_EXACT) || subs && f.intersects(Flags::ALL_SUBS)
         });
         let above = names_above(key)
-            .flat_map(keyed)
-            .filter(|(_, f)| f.intersects(Flags::ALL_SUBS));
-        let spelled = self.spelled.get(key).into_iter().flatten();
-        let spelled = spelled.filter(move |(_, same)| by_key && if *same { exact } else { subs });
-        same.chain(above).map(|(b, _)| *b).chain(spelled.map(|(b, _)| *b))
+            .filter_map(|k| self.named.get(k))
+            .flat_map(|n| &n.subs);
+        same.map(|(b, _)| b).chain(above).copied()
+    }
+
+    /// The blocks named below `key`, one of each `sort` and feed.
+    fn below<K: Eq + std::hash::Hash>(
+        &self,
+        key: &str,
+        sort: impl Fn(usize) -> K,
+        same_feed: impl Fn(usize, usize) -> bool,
+    ) -> Vec<usize> {
+        let prefix = format!("{key}.");
+        let mut found: Vec<usize> = Vec::new();
+        let mut sorts: HashMap<K, Vec<usize>> = HashMap::new();
+        for (name, at) in self.named.range(prefix.clone()..) {
+            if !name.starts_with(&prefix) {
+                break;
+            }
+            for (b, _) in &at.all {
+                let feeds = sorts.entry(sort(*b)).or_default();
+                if !feeds.iter().any(|&f| same_feed(f, *b)) {
+                    feeds.push(*b);
+                    found.push(*b);
+                }
+            }
+        }
+        found
     }
 }
 
 /// Finds, for each exception the scan has not met with a block at an own name
 /// ([`CancellerReport::own_name`]), one such block: a keyed one at the exception's name or above it,
-/// a pattern that matches its name, or one that spells out a name the exception covers. A few lookups
-/// for each rule and one pass over the block patterns, so it runs in full when the scan's work runs
-/// out.
+/// a pattern that matches its name, or one with a name of its own that the exception covers. A few
+/// lookups for each rule, one pass over the blocks below each exception's name and one over the block
+/// patterns, so it runs in full when the scan's work runs out.
 fn own_names<F: PartialEq>(pairs: &Pairs<'_, F>, c: &mut Collector) {
     let rules = pairs.rules;
     let mut exceptions: Vec<usize> = Vec::new();
@@ -850,12 +875,17 @@ fn own_names<F: PartialEq>(pairs: &Pairs<'_, F>, c: &mut Collector) {
         let wins = |e: &Rule, b: &Rule| e.level().zip(b.level()).is_some_and(|(el, bl)| bl > el);
         rules.get(e).zip(rules.get(b)).is_some_and(|(e, b)| wins(e, b)) && pairs.counts(e, b, false)
     };
+    // Below an exception's name, all that `meets` looks at in a block besides its feed. Many exceptions
+    // can have one name and many blocks be below it, so each name's are gone through once.
+    let sort = |b: usize| rules.get(b).map(|b| (b.kind, b.level(), &b.spec.dnstype));
+    let same_feed = |a: usize, b: usize| pairs.feeds.get(a) == pairs.feeds.get(b);
+    let mut below: HashMap<String, Vec<usize>> = HashMap::new();
     // The exceptions that no key or spelled-out name blocks, for the patterns.
     let mut left: Vec<Unmet> = Vec::new();
     for e in exceptions {
         let Some(rule) = rules.get(e) else { continue };
         let address = address_text(&rule.key).filter(|_| is_pattern_exception(rule));
-        let Some((name, flags, by_key)) = own_name(rule) else {
+        let Some((name, flags, _)) = own_name(rule) else {
             left.extend(address.map(|_| Unmet {
                 exception: e,
                 name: None,
@@ -863,7 +893,14 @@ fn own_names<F: PartialEq>(pairs: &Pairs<'_, F>, c: &mut Collector) {
             }));
             continue;
         };
-        let found = blocks.at(&name.reversed(), flags, by_key).find(|&b| meets(e, b));
+        let key = name.reversed();
+        let mut found = blocks.at(&key, flags).find(|&b| meets(e, b));
+        if found.is_none() && flags.intersects(Flags::ALL_SUBS) {
+            let below = below
+                .entry(key)
+                .or_insert_with_key(|k| blocks.below(k, sort, same_feed));
+            found = below.iter().copied().find(|&b| meets(e, b));
+        }
         match found {
             Some(b) => c.add(CancelKind::Exception, e, b, true),
             None if flags.intersects(Flags::ALL_EXACT) => left.push(Unmet {
@@ -1391,10 +1428,16 @@ pub fn spelled_key(r: &Rule) -> Option<String> {
 
 /// The name a pattern no key stands for spells out, open at its end: `||name`, `|name`.
 fn spelled_name(r: &Rule) -> Option<crate::name::RuleName> {
-    if r.kind != Kind::Pattern {
+    if r.kind != Kind::Pattern || r.key.len() > crate::wildcard::MAX_TEXT_PATTERN {
         return None;
     }
-    let body = r.key.trim_start_matches('|').trim_end_matches(['|', '^']);
+    // One that is too long matches nothing. Any other `|` is a character, which no name has.
+    let body = r
+        .key
+        .strip_prefix("||")
+        .or_else(|| r.key.strip_prefix('|'))
+        .unwrap_or(&r.key);
+    let body = body.strip_suffix('|').unwrap_or(body).trim_end_matches('^');
     crate::name::RuleName::parse_kept(body)
         .ok()
         .filter(|n| n.as_str() == body)
@@ -2763,6 +2806,18 @@ mod tests {
             // One is for the name alone, the other for those below it.
             ("*.a.example^", "@@|a.example^$dnstype=A", false),
             ("|a.example^", "@@*.a.example^$dnstype=A", false),
+            // Any `|` but one or two at the start and one at the end is a character, so the block matches
+            // no name.
+            ("||a.example||", "@@|a.example", false),
+            ("||a.example||", "@@||a.example^", false),
+            ("|||a.example", "@@||a.example^", false),
+            ("||x.a.example|^", "@@||a.example^", false),
+            // A block below the exception's name, where the exception can't narrow it.
+            ("||ads.corp.lan^|", "@@||corp.lan^", true),
+            ("||ads.other.lan^|", "@@||corp.lan^", false),
+            ("||ads.example.com^", "@@||example.com^$client=kid", true),
+            ("||ads.example.com^", "@@||example.com^", false),
+            ("||ads.example.com^", "@@|example.com^$client=kid", false),
             ("||2001:db8::1^|", "@@||2001:db8::1^", true),
             ("/^2001:/", "@@2001:db8::1", true),
             ("/^2002:/", "@@2001:db8::1", false),
@@ -2791,6 +2846,39 @@ mod tests {
         let m = crate::matcher::BundleMatcher::new(crate::matcher::BundlePurpose::Block, rules(&lines));
         assert!(m.patterns_over_budget().contains(&1_024));
         assert_eq!(report(&lines, 0).get(1_025).unwrap().sample, [1_024]);
+        // Of the blocks below an exception's name, only some may meet it, and others at that name others.
+        let lines = [
+            "||a.corp.lan^",
+            "||b.corp.lan^|$important",
+            "||c.corp.lan^|$dnstype=AAAA",
+            "||d.corp.lan^|$dnstype=A",
+            "||e.corp.lan^|",
+            "@@||corp.lan^",
+            "@@||corp.lan^$dnstype=A",
+            "@@||corp.lan^$important",
+        ];
+        let c = report(&lines, 0);
+        let samples = [5, 6, 7].map(|e| c.get(e).unwrap().sample.clone());
+        assert_eq!(samples, [[2], [0], [1]]);
+        let c = report(&[lines[1], lines[2], lines[4], "@@||corp.lan^$dnstype=A"], 0);
+        assert_eq!(c.get(3).unwrap().sample, [2]);
+        let c = report(&[lines[0], lines[4], "@@||corp.lan^"], 0);
+        assert_eq!(c.get(2).unwrap().sample, [1]);
+        let r = rules(&["||a.corp.lan^", "||b.corp.lan^", "@@||corp.lan^"]);
+        let limits = ScanLimits {
+            work: 0,
+            ..ScanLimits::default()
+        };
+        let c = cross_feed_cancellations_within(&r, &[1, 2, 1], limits);
+        assert_eq!(c.get(2).unwrap().sample, [1]);
+        // A pattern that is too long matches nothing.
+        let long = format!("||a.example{}", "^".repeat(crate::wildcard::MAX_TEXT_PATTERN));
+        for exception in ["@@|a.example", "@@||a.example^"] {
+            for work in [0, DEFAULT_SCAN_WORK] {
+                let c = report(&[&long, exception], work);
+                assert!(c.get(1).is_none_or(|c| !c.own_name), "{work} {exception}");
+            }
+        }
         // One the compiled bundle takes into account leaves nothing whole.
         let c = report(&["||a.example^", "@@||ok.a.example^"], 0);
         assert!(!c.get(1).unwrap().own_name);
