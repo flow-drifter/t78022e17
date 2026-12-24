@@ -96,6 +96,21 @@ fn mounts_for(install_dir: &Path, config_path: &Path) -> Result<String> {
     Ok(mounts.join(" "))
 }
 
+/// Start limits of the oneshot units, which have none by default. A process that hangs in the kernel
+/// can't be killed, but systemd gives up on it after four times `TimeoutStopSec=` and marks the unit
+/// failed: the units ordered after it start, and the timer starts the next check.
+///
+/// The firewall chains, before the network: calls to iptables that wait at most 10 s each for its
+/// lock. `Restart=on-failure` tries again after a timeout.
+const GUARD_TIMEOUTS: &str = "TimeoutStartSec=2min\nTimeoutStopSec=10s\n";
+/// The host files, before UniFi's services. Longer than the 90 s systemd gives a Bluetooth service
+/// that doesn't stop.
+const FILES_TIMEOUTS: &str = "TimeoutStartSec=3min\nTimeoutStopSec=10s\n";
+/// A check, normally done within a minute; one that provisions again over a slow UniFi API takes a
+/// few. As long as the timer's interval, so a report is less than 30 minutes old (when the edge
+/// calls it stale) once the check after a hung one is done.
+const CHECK_TIMEOUTS: &str = "TimeoutStartSec=10min\nTimeoutStopSec=10s\n";
+
 pub fn render_unit_guard(install_dir: &Path, config_path: &Path) -> Result<String> {
     let bin = validate_systemd_path(&install_dir.join(BIN_NAME), "binary path")?;
     let cfg = validate_systemd_path(config_path, "config path")?;
@@ -115,6 +130,7 @@ pub fn render_unit_guard(install_dir: &Path, config_path: &Path) -> Result<Strin
          RestartSec=5\n\
          ExecStart={bin} --config {cfg} apply\n\
          ExecReload={bin} --config {cfg} apply\n\
+         {GUARD_TIMEOUTS}\
          Environment=MALLOC_ARENA_MAX=2\n\
          MemoryHigh=48M\n\
          MemoryMax=64M\n\
@@ -165,6 +181,7 @@ pub fn render_unit_files_service_for_role(
          RemainAfterExit=yes\n\
          ExecStart={bin} --config {cfg} apply-files\n\
          ExecReload={bin} --config {cfg} apply-files\n\
+         {FILES_TIMEOUTS}\
          Environment=MALLOC_ARENA_MAX=2\n\
          MemoryHigh=64M\n\
          MemoryMax=96M\n\
@@ -208,6 +225,7 @@ pub fn render_unit_check_service_for_role(
          [Service]\n\
          Type=oneshot\n\
          ExecStart={bin} --config {cfg} check --repair\n\
+         {CHECK_TIMEOUTS}\
          Environment=MALLOC_ARENA_MAX=2\n\
          MemoryHigh=64M\n\
          MemoryMax=96M\n\
@@ -1213,6 +1231,7 @@ mod tests {
         assert!(guard_unit.contains("MemoryMax=64M"));
         assert!(guard_unit.contains("MemorySwapMax=0"));
         assert!(guard_unit.contains("TasksMax=32"));
+        assert!(guard_unit.contains("\nTimeoutStartSec=2min\nTimeoutStopSec=10s\n"));
         assert!(!guard_unit.contains("ExecStop="));
 
         let files_unit = fs::read_to_string(sysd_dir.join(FILES_UNIT)).unwrap();
@@ -1231,6 +1250,7 @@ mod tests {
         assert!(files_unit.contains("MemoryMax=96M"));
         assert!(files_unit.contains("MemorySwapMax=0"));
         assert!(files_unit.contains("TasksMax=64"));
+        assert!(files_unit.contains("\nTimeoutStartSec=3min\nTimeoutStopSec=10s\n"));
 
         let check_unit = fs::read_to_string(sysd_dir.join(CHECK_UNIT)).unwrap();
         assert!(check_unit.contains("check --repair"));
@@ -1240,6 +1260,7 @@ mod tests {
         assert!(check_unit.contains("MemorySwapMax=0"));
         assert!(check_unit.contains("CPUQuota=50%"));
         assert!(check_unit.contains("TasksMax=64"));
+        assert!(check_unit.contains("\nTimeoutStartSec=10min\nTimeoutStopSec=10s\n"));
 
         let watch_unit = fs::read_to_string(sysd_dir.join(WATCH_UNIT)).unwrap();
         assert!(watch_unit.contains(" watch\n"));

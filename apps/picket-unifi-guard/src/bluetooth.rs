@@ -69,11 +69,25 @@ pub const BLUETOOTH_KERNEL_MODULES: [&str; 16] = [
     "bluetooth",
 ];
 
+/// Before 5.4.274 the kernel hangs for good when one process writes `0` to the `authorized` file of
+/// a USB interface while another one switches off its device: the second holds the device's lock and
+/// waits until nobody uses the files of the interfaces, the first uses one and waits for that lock.
+///
+/// [`enforce_bluetooth_runtime`] switches off a device whose own class is Bluetooth as a whole, so
+/// the rules must do the same from the events of its interfaces and never write to those. Two
+/// writers to the file of the device only wait for each other's turn: nobody removes that file while
+/// holding the lock. On any other device the rules and the guard both write to the interface alone,
+/// which keeps its other interfaces and removes nothing.
+///
+/// When `../bDeviceClass` can't be read, the rules for a single interface still apply.
 const UDEV_BLUETOOTH_RULES: &str = "\
 # Managed by picket-unifi-guard; do not edit manually.
 ACTION==\"add|change\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{bDeviceClass}==\"e0\", ATTR{bDeviceSubClass}==\"01\", ATTR{bDeviceProtocol}==\"01|04\", ATTR{authorized}==\"1\", ATTR{authorized}=\"0\"
+# Never write to an interface of a Bluetooth device: older kernels hang if the device is switched off meanwhile.
+ACTION==\"add|change|bind\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_interface\", ATTR{../bDeviceClass}==\"e0\", ATTR{../bDeviceSubClass}==\"01\", ATTR{../bDeviceProtocol}==\"01|04\", ATTR{../authorized}=\"0\", GOTO=\"picket_bluetooth_usb_end\"
 ACTION==\"add|change\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_interface\", ATTR{bInterfaceClass}==\"e0\", ATTR{bInterfaceSubClass}==\"01\", ATTR{bInterfaceProtocol}==\"01|04\", ATTR{authorized}==\"1\", ATTR{authorized}=\"0\"
 ACTION==\"add|change|bind\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_interface\", DRIVER==\"btusb\", ATTR{authorized}==\"1\", ATTR{authorized}=\"0\"
+LABEL=\"picket_bluetooth_usb_end\"
 ACTION==\"add|change\", SUBSYSTEM==\"rfkill\", ATTR{type}==\"bluetooth\", ATTR{state}!=\"0\", ATTR{state}=\"0\"
 ACTION==\"add|change\", SUBSYSTEM==\"remoteproc\", DRIVERS==\"bt_rproc_driver\", ATTR{state}==\"running\", ATTR{state}=\"stop\"
 ";
@@ -560,6 +574,40 @@ pub fn scan_hci_adapters(sys_class_bluetooth: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// The USB device `name` at `path`, if its own class is Bluetooth.
+fn usb_bluetooth_device(name: &str, path: &Path) -> Option<UsbBluetoothEntry> {
+    let class = read_sysfs_trimmed(&path.join("bDeviceClass"))?;
+    let subclass = read_sysfs_trimmed(&path.join("bDeviceSubClass"))?;
+    let protocol = read_sysfs_trimmed(&path.join("bDeviceProtocol"))?;
+    if !is_usb_bluetooth_class(&class, &subclass, &protocol) {
+        return None;
+    }
+    Some(UsbBluetoothEntry {
+        name: name.to_string(),
+        path: path.to_path_buf(),
+        kind: UsbBluetoothKind::Device,
+        authorized: Some(read_authorized_flag(path)?),
+        bound_to_btusb: false,
+    })
+}
+
+/// What to switch off for the Bluetooth interface `name` at `path`: its device, if that is itself
+/// Bluetooth (one plugged in during the scan is missing from the list of devices), as the udev
+/// rules do. See [`UDEV_BLUETOOTH_RULES`].
+fn usb_bluetooth_interface(name: &str, path: &Path) -> UsbBluetoothEntry {
+    let device = fs::canonicalize(path).ok().and_then(|dir| {
+        let parent = dir.parent()?;
+        usb_bluetooth_device(parent.file_name()?.to_str()?, parent)
+    });
+    device.unwrap_or_else(|| UsbBluetoothEntry {
+        name: name.to_string(),
+        path: path.to_path_buf(),
+        kind: UsbBluetoothKind::Interface,
+        authorized: read_authorized_flag(path),
+        bound_to_btusb: driver_link_name(path).as_deref() == Some("btusb"),
+    })
+}
+
 pub fn scan_usb_bluetooth(
     sys_bus_usb_devices: &Path,
     sys_class_bluetooth: &Path,
@@ -574,25 +622,10 @@ pub fn scan_usb_bluetooth(
         if name.contains(':') {
             continue;
         }
-        let (Some(class), Some(subclass), Some(protocol)) = (
-            read_sysfs_trimmed(&path.join("bDeviceClass")),
-            read_sysfs_trimmed(&path.join("bDeviceSubClass")),
-            read_sysfs_trimmed(&path.join("bDeviceProtocol")),
-        ) else {
-            continue;
-        };
-        if is_usb_bluetooth_class(&class, &subclass, &protocol)
-            && let Some(authorized) = read_authorized_flag(path)
-        {
+        if let Some(device) = usb_bluetooth_device(name, path) {
             pure_bt_devices.insert(name.clone());
             seen_names.insert(name.clone());
-            result.push(UsbBluetoothEntry {
-                name: name.clone(),
-                path: path.clone(),
-                kind: UsbBluetoothKind::Device,
-                authorized: Some(authorized),
-                bound_to_btusb: false,
-            });
+            result.push(device);
         }
     }
 
@@ -614,15 +647,10 @@ pub fn scan_usb_bluetooth(
         );
         let bound_to_btusb = driver_link_name(path).as_deref() == Some("btusb");
         if class_match || bound_to_btusb {
-            let authorized = read_authorized_flag(path);
-            seen_names.insert(name.clone());
-            result.push(UsbBluetoothEntry {
-                name: name.clone(),
-                path: path.clone(),
-                kind: UsbBluetoothKind::Interface,
-                authorized,
-                bound_to_btusb,
-            });
+            let entry = usb_bluetooth_interface(name, path);
+            if seen_names.insert(entry.name.clone()) {
+                result.push(entry);
+            }
         }
     }
 
@@ -639,24 +667,10 @@ pub fn scan_usb_bluetooth(
         let Some(iface_name) = dev_dir.file_name().and_then(std::ffi::OsStr::to_str) else {
             continue;
         };
-        if let Some((parent_dev, _)) = iface_name.split_once(':')
-            && pure_bt_devices.contains(parent_dev)
-        {
-            continue;
+        let entry = usb_bluetooth_interface(iface_name, &dev_dir);
+        if seen_names.insert(entry.name.clone()) {
+            result.push(entry);
         }
-        if seen_names.contains(iface_name) {
-            continue;
-        }
-        let bound_to_btusb = driver_link_name(&dev_dir).as_deref() == Some("btusb");
-        let authorized = read_authorized_flag(&dev_dir);
-        seen_names.insert(iface_name.to_string());
-        result.push(UsbBluetoothEntry {
-            name: iface_name.to_string(),
-            path: dev_dir,
-            kind: UsbBluetoothKind::Interface,
-            authorized,
-            bound_to_btusb,
-        });
     }
 
     Ok(result)
@@ -1494,5 +1508,183 @@ bnep 24000 0 - Live 0x0
         assert!(verify_bluetooth_runtime(paths, false, &fake).is_empty());
         let summary = enforce_bluetooth_runtime(paths, false, &fake).unwrap();
         assert_eq!(summary, BluetoothEnforceSummary::default());
+    }
+
+    /// Applies the rules for the event `action` of the USB device or interface at `dir` to files
+    /// laid out as in sysfs, where an interface's directory is inside its device's. Returns the
+    /// files written. Knows only the keys the USB rules use.
+    fn run_usb_rules(action: &str, dir: &Path) -> Vec<PathBuf> {
+        let devtype = if dir.join("bInterfaceClass").try_exists().unwrap() {
+            "usb_interface"
+        } else {
+            "usb_device"
+        };
+        let mut written = Vec::new();
+        let mut skip_to: Option<String> = None;
+        'rules: for line in render_udev_bluetooth_rules().lines() {
+            if line.starts_with('#') {
+                continue;
+            }
+            let mut goto = None;
+            for token in line.split(", ") {
+                let (rest, value) = token.strip_suffix('"').unwrap().split_once('"').unwrap();
+                if rest == "LABEL=" {
+                    if skip_to.as_deref() == Some(value) {
+                        skip_to = None;
+                    }
+                    continue;
+                }
+                if skip_to.is_some() {
+                    continue 'rules;
+                }
+                let (key, op) = rest.split_at(rest.find(['=', '!']).unwrap());
+                let attr = key.strip_prefix("ATTR{").and_then(|k| k.strip_suffix('}'));
+                let actual = match (key, attr) {
+                    ("GOTO", _) => {
+                        goto = Some(value.to_string());
+                        continue;
+                    }
+                    (_, Some(attr)) if op == "=" => {
+                        let file = dir.join(attr);
+                        fs::write(&file, value).unwrap();
+                        written.push(fs::canonicalize(file).unwrap());
+                        continue;
+                    }
+                    (_, Some(attr)) => read_sysfs_trimmed(&dir.join(attr)),
+                    ("ACTION", _) => Some(action.to_string()),
+                    ("SUBSYSTEM", _) => Some("usb".to_string()),
+                    ("ENV{DEVTYPE}", _) => Some(devtype.to_string()),
+                    ("DRIVER", _) => driver_link_name(dir),
+                    ("DRIVERS", _) => None,
+                    _ => panic!("unknown key in {token}"),
+                };
+                let is_match = actual.is_some_and(|actual| value.split('|').any(|v| v == actual));
+                if is_match != (op == "==") {
+                    continue 'rules;
+                }
+            }
+            skip_to = goto;
+        }
+        assert_eq!(skip_to, None, "GOTO without its LABEL");
+        written
+    }
+
+    fn write_usb_dir(dir: &Path, prefix: &str, class: [&str; 3]) {
+        fs::create_dir_all(dir).unwrap();
+        for (name, value) in ["Class", "SubClass", "Protocol"].iter().zip(class) {
+            fs::write(dir.join(format!("{prefix}{name}")), format!("{value}\n")).unwrap();
+        }
+        fs::write(dir.join("authorized"), "1\n").unwrap();
+    }
+
+    #[test]
+    fn udev_rules_and_guard_write_to_the_same_usb_level() {
+        const BT: [&str; 3] = ["e0", "01", "01"];
+        const VENDOR: [&str; 3] = ["ff", "00", "00"];
+        const COMPOSITE: [&str; 3] = ["ef", "02", "01"];
+
+        // Device class, whether its class can be read, interface class, bound to btusb: what an
+        // event of the interface switches off.
+        for (device, readable, interface, btusb, expected) in [
+            (BT, true, BT, false, Some("1-1")),
+            (BT, true, BT, true, Some("1-1")),
+            (["e0", "01", "04"], true, VENDOR, true, Some("1-1")),
+            (COMPOSITE, true, BT, false, Some("1-1:1.0")),
+            (COMPOSITE, true, VENDOR, true, Some("1-1:1.0")),
+            (COMPOSITE, true, VENDOR, false, None),
+            (["00", "00", "00"], true, BT, false, Some("1-1:1.0")),
+            // Another wireless device (class e0, but no Bluetooth protocol).
+            (["e0", "01", "02"], true, BT, false, Some("1-1:1.0")),
+            // Still blocked when the class of the device can't be read.
+            (BT, false, BT, false, Some("1-1:1.0")),
+        ] {
+            for action in ["add", "change", "bind"] {
+                let case = format!("{action}: {device:?} {readable} {interface:?} {btusb}");
+                let tmp = tempfile::tempdir().unwrap();
+                let root = fs::canonicalize(tmp.path()).unwrap();
+                let dev = root.join("1-1");
+                let iface = dev.join("1-1:1.0");
+                write_usb_dir(&dev, "bDevice", device);
+                write_usb_dir(&iface, "bInterface", interface);
+                if btusb {
+                    symlink("/sys/bus/usb/drivers/btusb", iface.join("driver")).unwrap();
+                }
+                let bus = root.join("bus");
+                fs::create_dir(&bus).unwrap();
+                symlink(&dev, bus.join("1-1")).unwrap();
+                symlink(&iface, bus.join("1-1:1.0")).unwrap();
+                let guard: Vec<String> = scan_usb_bluetooth(&bus, &root.join("no-class"))
+                    .unwrap()
+                    .into_iter()
+                    .map(|entry| entry.name)
+                    .collect();
+                if !readable {
+                    fs::remove_file(dev.join("bDeviceClass")).unwrap();
+                }
+
+                let written: Vec<String> = run_usb_rules(action, &iface)
+                    .iter()
+                    .map(|file| {
+                        assert_eq!(file.file_name().unwrap(), "authorized");
+                        assert_eq!(fs::read_to_string(file).unwrap(), "0");
+                        file.parent()
+                            .unwrap()
+                            .file_name()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect();
+                // The kernel sends "bind" only once a driver is bound.
+                if action == "bind" && !btusb && expected == Some("1-1:1.0") {
+                    assert_eq!(written, Vec::<String>::new(), "{case}");
+                    continue;
+                }
+                let expected: Vec<String> = expected.map(str::to_string).into_iter().collect();
+                assert_eq!(written, expected, "{case}");
+                if readable {
+                    assert_eq!(guard, expected, "{case}");
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dev = tmp.path().join("1-1");
+        write_usb_dir(&dev, "bDevice", BT);
+        assert_eq!(run_usb_rules("add", &dev).len(), 1);
+        write_usb_dir(&dev, "bDevice", COMPOSITE);
+        assert!(run_usb_rules("add", &dev).is_empty());
+    }
+
+    #[test]
+    fn a_bluetooth_device_plugged_in_during_the_scan_is_switched_off_as_a_whole() {
+        // Missing from the list of USB devices, which was read before, but already an adapter.
+        for (device, expected) in [
+            (["e0", "01", "01"], ("1-1", UsbBluetoothKind::Device)),
+            (["ef", "02", "01"], ("1-1:1.0", UsbBluetoothKind::Interface)),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dev = tmp.path().join("1-1");
+            let iface = dev.join("1-1:1.0");
+            write_usb_dir(&dev, "bDevice", device);
+            write_usb_dir(&iface, "bInterface", ["e0", "01", "01"]);
+            let bus = tmp.path().join("bus");
+            fs::create_dir(&bus).unwrap();
+            let class = tmp.path().join("class");
+            for hci in ["hci0", "hci1"] {
+                fs::create_dir_all(class.join(hci)).unwrap();
+                symlink(&iface, class.join(hci).join("device")).unwrap();
+            }
+            let scan = || -> Vec<(String, UsbBluetoothKind)> {
+                let entries = scan_usb_bluetooth(&bus, &class).unwrap();
+                entries.into_iter().map(|e| (e.name, e.kind)).collect()
+            };
+            let expected = vec![(expected.0.to_string(), expected.1)];
+            assert_eq!(scan(), expected);
+            // The list has the interface, but not the device.
+            symlink(&iface, bus.join("1-1:1.0")).unwrap();
+            assert_eq!(scan(), expected);
+        }
     }
 }
