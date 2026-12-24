@@ -437,13 +437,6 @@ impl World {
         for k in &self.universe {
             assert_eq!(oracle.get(k).unwrap(), kv.get(k).unwrap(), "get {k}");
             assert_eq!(oracle.has(k).unwrap(), kv.has(k).unwrap());
-            for before in ["2026-11-03T00:00:00.000000Z", "z"] {
-                assert_eq!(
-                    oracle.rank_of(k, before).unwrap(),
-                    kv.rank_of(k, before).unwrap(),
-                    "rank of {k}"
-                );
-            }
             for mask in [1u64, 256, u64::MAX] {
                 assert_eq!(
                     oracle.any_below(k, mask).unwrap(),
@@ -453,31 +446,18 @@ impl World {
             }
         }
         assert_eq!(oracle.scan("", 100_000).unwrap(), kv.scan("", 100_000).unwrap());
+        for (after, limit) in [("", 100_000), ("com.ex3", 7)] {
+            assert_eq!(
+                oracle.hashes(after, limit).unwrap(),
+                kv.hashes(after, limit).unwrap()
+            );
+        }
         for after in ["com.ex3", "com.ex5.s2", "zzz", "a"] {
             assert_eq!(
                 oracle.scan(after, 7).unwrap(),
                 kv.scan(after, 7).unwrap(),
                 "scan after {after}"
             );
-        }
-        assert_eq!(
-            oracle.fixed_hot_and_auto().unwrap(),
-            kv.fixed_hot_and_auto().unwrap()
-        );
-        let its = oracle
-            .scan("", 100_000)
-            .unwrap()
-            .iter()
-            .filter(|s| s.tier.as_deref() == Some(IT))
-            .count() as i64;
-        for before in ["2026-11-03T00:00:00.000000Z", "z", ""] {
-            for off in 0..=its {
-                assert_eq!(
-                    oracle.ranked_at(before, off).unwrap(),
-                    kv.ranked_at(before, off).unwrap(),
-                    "ranked {off} before {before}"
-                );
-            }
         }
         for since in ["", "2026-11-03T00:00:00.000000Z", "z"] {
             assert_eq!(

@@ -193,15 +193,42 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
         "findings_dropped": findings.dropped,
     });
     let stats_s = stats.to_string();
-    let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
-    let cold_capable = ctx.spec.cold_capable();
-    let hot_over = st.tier.as_ref().is_some_and(|t| t.hot_tier_over);
-    let all_cold = st.tier.as_ref().is_some_and(|t| t.last_hot.is_none());
     let hot_max = ctx.spec.hot_max_mib;
-    let stale_cutoffs = st.tier.as_ref().is_some_and(|t| !t.hold_for(&ctx.spec));
+    let hot_bytes = hot_keys.saturating_mul(super::tier::HOT_BYTES_PER_KEY);
+    let (max, fill) = hot_max.map_or((u64::MAX, u64::MAX), super::tier::hot_budget);
     // A re-rank goes by the version before the build. It is the last one (no loop) unless the build
     // placed every key anew or took new feed runs: it can miss what those changed.
     let reranked = ctx.request.rerank && mode == Mode::Incremental && ctx.runs == ctx.old_runs;
+    if let Some(t) = &mut st.tier {
+        // New cutoffs: what they left. When it wasn't the last re-rank, at least what one fills, so
+        // that room the build itself opened counts.
+        let least = if reranked {
+            0
+        } else {
+            fill / super::tier::HOT_BYTES_PER_KEY
+        };
+        t.hot_keys.get_or_insert(hot_keys.max(least));
+    }
+    let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+    let cold_capable = ctx.spec.cold_capable();
+    // The hot-tier keys leave the auto ones no room, and pass the limit alone.
+    let all_cold = st.tier.as_ref().is_some_and(|t| t.last_hot.is_none());
+    let hot_over = all_cold && hot_bytes > max;
+    // Auto keys that a re-rank left cold could come back: one of them when all are cold, else more
+    // than the share a re-rank keeps free. Counted from what the last re-rank left, as that can be
+    // less than the limit allows, and the next one would leave the same.
+    let room = st.tier.as_ref().is_some_and(|t| {
+        if all_cold {
+            hot_bytes.saturating_add(super::tier::HOT_BYTES_PER_KEY) <= fill
+        } else {
+            let left = t
+                .hot_keys
+                .unwrap_or(0)
+                .saturating_mul(super::tier::HOT_BYTES_PER_KEY);
+            !t.all_fit && hot_bytes.saturating_add(max - fill) < left
+        }
+    });
+    let stale_cutoffs = st.tier.as_ref().is_some_and(|t| !t.hold_for(&ctx.spec));
     let touched_browser = ctx.touched.browser;
     let touched_ip = ctx.touched.ip;
     let changed_keys =
@@ -511,17 +538,12 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             crate::scheduler::Priority::P2,
         );
     }
-    // A build that pushed the hot part past hot_max_mib re-ranks, and so does one that placed its
-    // keys by cutoffs worked out for another limit or other feed tiers. While the keys that are
-    // always hot leave no room, every auto key is cold: a re-rank waits until one can come back, so
-    // hot feeds right at the limit don't ask for one after every build.
-    let hot_bytes = |keys: u64| keys.saturating_mul(super::tier::HOT_BYTES_PER_KEY);
-    if let Some((max, fill)) = hot_max.map(super::tier::hot_budget)
+    // A build that pushed the hot part past hot_max_mib re-ranks. So does one that made room for cold
+    // auto keys, and one that placed its keys by cutoffs worked out for another limit or other feed
+    // tiers. While the hot-tier keys leave no room, there is nothing to rank.
+    if hot_max.is_some()
         && cold_capable
-        && (stale_cutoffs
-            || !reranked
-                && (!hot_over && hot_bytes(hot_keys) > max
-                    || all_cold && hot_bytes(hot_keys.saturating_add(1)) <= fill))
+        && (stale_cutoffs || !reranked && (room || !all_cold && hot_bytes > max))
     {
         cx.compiler.request(
             cx,

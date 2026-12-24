@@ -32,8 +32,8 @@
 //!   only a plain block key may go cold, it takes the hottest proposed tier of the member feeds
 //!   that list it, and an `auto` key is ranked against the proposed `hot_max_mib`
 //!   by the same rank the re-rank uses (most recent first, ties by hash: [`Cutoff`]), as it stood
-//!   when the window began (hits inside the window don't count for the key itself). The keys that
-//!   always stay hot are counted from the bundle's current keys.
+//!   when the window began (hits inside the window don't count for the key itself). The keys are
+//!   the version's, with the tiers the proposal gives them; a large bundle's are sampled.
 //!   - **When:** a proposal is dry run as soon as core sees it (a configuration change, a start;
 //!     the analysis loop re-checks every minute as a backstop), on the heavy lane at P2 in bounded
 //!     steps (a partition's block total, then its logged keys a page at a time, read through the
@@ -121,28 +121,32 @@ pub fn place(
             let Some(cut) = cutoffs else {
                 return Ok((Part::Hot, name, rank_at));
             };
-            if cut.hot_tier_over {
-                return Ok((Part::Cold, name, rank_at));
-            }
-            let hit: Option<String> = c
-                .prepare_cached(
-                    "SELECT last_hit_at FROM bundle_key_hits WHERE bundle_id = ?1 AND hash128 = ?2",
-                )?
-                .query_row(params![bundle, &hash.0.to_be_bytes()[..]], |r| r.get(0))
-                .optional()?;
-            let at = match (rank_at.as_deref(), hit.as_deref()) {
-                (Some(a), Some(b)) => a.max(b).to_string(),
-                (Some(a), None) => a.to_string(),
-                (None, Some(b)) => b.to_string(),
-                (None, None) => String::new(),
+            let hot = match &cut.last_hot {
+                Some(last) => {
+                    let hit = last_hit(c, bundle, hash)?;
+                    rank(rank_at.as_deref(), hit.as_deref(), hash).at_or_above(last)
+                }
+                None => false,
             };
-            let rank = Rank {
-                at,
-                hash: hash_hex(hash),
-            };
-            let hot = cut.last_hot.as_ref().is_some_and(|last| rank.at_or_above(last));
             Ok((if hot { Part::Hot } else { Part::Cold }, name, rank_at))
         }
+    }
+}
+
+/// When the key with `hash` was last hit.
+fn last_hit(c: &Connection, bundle: &str, hash: KeyHash) -> Result<Option<String>> {
+    Ok(
+        c.prepare_cached("SELECT last_hit_at FROM bundle_key_hits WHERE bundle_id = ?1 AND hash128 = ?2")?
+            .query_row(params![bundle, &hash.0.to_be_bytes()[..]], |r| r.get(0))
+            .optional()?,
+    )
+}
+
+/// The rank of an auto key first seen at `first_seen` and last hit at `hit`.
+fn rank(first_seen: Option<&str>, hit: Option<&str>, hash: KeyHash) -> Rank {
+    Rank {
+        at: first_seen.max(hit).unwrap_or_default().to_string(),
+        hash: hash_hex(hash),
     }
 }
 
@@ -214,7 +218,7 @@ fn rank_key(r: &str) -> Vec<u8> {
 
 /// The re-rank's first phase, one step: the head's `auto` keys go to the work file by rank, and
 /// the hot keys that aren't `auto` count toward the budget. `Some(cutoffs)` when those alone
-/// exceed it.
+/// fill it.
 async fn rerank_fill(
     cx: &BuildCx,
     bundle: &str,
@@ -273,7 +277,8 @@ async fn rerank_fill(
                     hot_max_mib: rr.hot_max_mib,
                     tiers: std::mem::take(&mut rr.tiers),
                     last_hot: None,
-                    hot_tier_over: true,
+                    all_fit: false,
+                    hot_keys: None,
                 })));
             }
         }
@@ -347,7 +352,8 @@ pub async fn rerank_step(cx: &BuildCx, bundle: &str, rr: &mut Rerank) -> Result<
         } else {
             rr.fits_to.take()
         },
-        hot_tier_over: false,
+        all_fit: !over,
+        hot_keys: None,
     })))
 }
 
@@ -782,11 +788,6 @@ fn request_split(cx: &BuildCx, spec: &Spec) {
     );
 }
 
-/// The hot keys that fit in `bytes`.
-fn hot_keys_in(bytes: u64) -> i64 {
-    i64::try_from(bytes / HOT_BYTES_PER_KEY).unwrap_or(i64::MAX)
-}
-
 /// Where an auto key goes under a proposed `hot_max_mib`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -801,49 +802,172 @@ pub enum Cutoff {
 }
 
 impl Cutoff {
-    /// True when a key of rank time `at` and hash `hash` goes cold.
-    pub fn cold(&self, at: &str, hash: KeyHash) -> bool {
+    /// True when a key of rank `rank` goes cold.
+    fn cold(&self, rank: &Rank) -> bool {
         match self {
             Cutoff::AllHot => false,
             Cutoff::AllCold => true,
-            Cutoff::Rank(cut) => !Rank {
-                at: at.to_string(),
-                hash: hash_hex(hash),
-            }
-            .at_or_above(cut),
+            Cutoff::Rank(cut) => !rank.at_or_above(cut),
         }
     }
 }
 
-/// The auto cutoff of a bundle (its head's keys, `head`) under `hot_max_mib`, by
-/// rank as of `from` (hits inside the dry run's window don't count for the key itself): after the
-/// keys that always stay hot (the bundle's current hot keys of other tiers), as many keys as a
-/// re-rank makes hot ([`hot_budget`]), in its order (most recent first, ties by hash).
-pub fn it_cutoff(head: &impl KeySet, hot_max_mib: Option<u32>, from: &str) -> Result<Cutoff> {
-    let Some(mib) = hot_max_mib else {
+/// The most keys a dry run looks at to find its cutoff. A bundle with more is sampled evenly by hash,
+/// which puts the cutoff off by well under 1 % of the keys.
+const DRY_RUN_SAMPLE: usize = 50_000;
+
+/// The number of keys in `bundle`'s version, and those whose hash is a multiple of the smallest power
+/// of two that leaves at most [`DRY_RUN_SAMPLE`].
+async fn sample_keys(cx: &BuildCx, bundle: &str) -> Result<(usize, Vec<String>)> {
+    let per_step = cx.compiler.step_rows(RANK_ROWS_PER_STEP);
+    let (mut every, mut total) = (1u128, 0usize);
+    let (mut sample, mut after) = (Vec::new(), String::new());
+    loop {
+        let (b, cursor, keys) = (bundle.to_string(), after, cx.keys.clone());
+        let page = cx
+            .db
+            .read(move |c| keys.head(c, &b).hashes(&cursor, per_step))
+            .await?;
+        let n = page.len();
+        total = total.saturating_add(n);
+        after = page.last().map(|(k, _)| k.clone()).unwrap_or_default();
+        for (key, hash) in page {
+            // The low bits: a rank ties by the high ones.
+            if hash.0.is_multiple_of(every) {
+                sample.push((hash.0, key));
+            }
+            while sample.len() > DRY_RUN_SAMPLE {
+                every = every.saturating_mul(2);
+                sample.retain(|(h, _)| h.is_multiple_of(every));
+            }
+        }
+        if n < per_step {
+            return Ok((total, sample.into_iter().map(|(_, k)| k).collect()));
+        }
+    }
+}
+
+/// Places keys as a proposed definition would.
+struct Placer<'a> {
+    c: &'a Connection,
+    view: super::source::View<'a>,
+    tiers: HashMap<&'a str, Tier>,
+    local: Option<super::source::LocalByFeed>,
+    left_out: super::compile::LeftOutRules,
+    seed: u64,
+    /// Hits from then on don't count.
+    before: &'a str,
+}
+
+impl<'a> Placer<'a> {
+    fn new(
+        c: &'a Connection,
+        entries: &'a crate::entries::Entries,
+        spec: &'a Spec,
+        runs: &'a super::spec::Runs,
+        before: &'a str,
+    ) -> Result<Placer<'a>> {
+        let view = super::source::View::new(entries, spec, runs);
+        let local = view.local_exceptions(c, &mut 0)?.map(|(l, _)| l);
+        let left_out = super::compile::LeftOutRules::of(&view, c, local.as_ref())?;
+        Ok(Placer {
+            c,
+            tiers: spec.members.iter().map(|m| (m.feed.as_str(), m.tier)).collect(),
+            seed: picket_bundle::hash::bundle_hash_seed(&spec.id),
+            view,
+            local,
+            left_out,
+            before,
+        })
+    }
+
+    /// The tier `key` (reversed) takes, and its rank as an `auto` key; `None` when no member feed
+    /// lists it.
+    fn place(&self, key: &str) -> Result<Option<(Tier, Rank)>> {
+        let rows = self.view.key_rules(self.c, key, &mut 0)?;
+        let standing = super::compile::standing(self.local.as_ref(), &rows);
+        // What the build compiles of them: not the rules past the cap on entities, though their
+        // feeds' tiers count.
+        let past = self.left_out.left_out(self.view.spec.purpose, &rows);
+        let kept: Vec<Row> = rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !past.contains(i))
+            .map(|(_, r)| r.clone())
+            .collect();
+        let kept = super::compile::standing(self.local.as_ref(), &kept);
+        if kept.rows.is_empty() {
+            return Ok(None);
+        }
+        let tier_of = |r: &&Row| self.tiers.get(r.feed.as_str()).copied();
+        let hottest = standing
+            .rows
+            .iter()
+            .filter_map(tier_of)
+            .max_by_key(|t| tier_rank(*t));
+        let tier = hottest.filter(|_| kept.plain).unwrap_or(Tier::Hot);
+        let auto = standing.rows.iter().filter(|r| tier_of(r) == Some(Tier::Auto));
+        let first_seen = auto.map(|r| r.first_seen_at.as_str()).min();
+        let hash = KeyHash::of(self.seed, key.as_bytes());
+        // Only an `auto` key goes by its rank.
+        let hit = match tier {
+            Tier::Auto => last_hit(self.c, &self.view.spec.id, hash)?.filter(|h| h.as_str() < self.before),
+            Tier::Hot | Tier::Cold => None,
+        };
+        Ok(Some((tier, rank(first_seen, hit.as_deref(), hash))))
+    }
+}
+
+/// The auto cutoff of the bundle `spec` proposes, under its `hot_max_mib`: the version's keys with the
+/// tiers `spec` gives them, by rank as of `from` (hits inside the dry run's window don't count for the
+/// key itself).
+async fn proposed_cutoff(cx: &BuildCx, spec: &Spec, from: &str) -> Result<Cutoff> {
+    let Some(mib) = spec.hot_max_mib else {
         return Ok(Cutoff::AllHot);
     };
-    let (fixed, auto) = head.fixed_hot_and_auto()?;
+    let (total, sample) = sample_keys(cx, &spec.id).await?;
+    let sampled = sample.len();
+    let (entries, spec, from) = (cx.entries.clone(), spec.clone(), from.to_string());
+    cx.db
+        .read(move |c| {
+            let crate::entries::Snapshot { runs, pin: _pin, .. } = super::spec::snapshot(&entries, &spec);
+            let placer = Placer::new(c, &entries, &spec, &runs, &from)?;
+            let (mut fixed, mut auto) = (0usize, Vec::new());
+            for key in sample {
+                match placer.place(&key)? {
+                    Some((Tier::Hot, _)) => fixed += 1,
+                    Some((Tier::Auto, rank)) => auto.push(rank),
+                    Some((Tier::Cold, _)) | None => {}
+                }
+            }
+            Ok(cutoff_among(fixed, auto, (total, sampled), mib))
+        })
+        .await
+}
+
+/// Where a re-rank under `mib` cuts ([`hot_budget`]), with `fixed` always hot keys and the `auto` ones
+/// among the `sampled` of `total` keys.
+fn cutoff_among(fixed: usize, mut auto: Vec<Rank>, (total, sampled): (usize, usize), mib: u32) -> Cutoff {
+    // The sampled keys that stand for those that fit in `bytes`, rounded up.
+    let fit = |bytes: u64| {
+        let keys = u128::from(bytes / HOT_BYTES_PER_KEY).saturating_mul(sampled as u128);
+        usize::try_from(keys.div_ceil(total.max(1) as u128)).unwrap_or(usize::MAX)
+    };
     let (max, fill) = hot_budget(mib);
-    if fixed.saturating_add(auto) <= hot_keys_in(max) {
-        return Ok(Cutoff::AllHot);
+    // Rounded up, a key too many can seem to fit: compared unrounded.
+    let listed = (fixed.saturating_add(auto.len()) as u128).saturating_mul(total as u128);
+    if listed <= u128::from(max / HOT_BYTES_PER_KEY).saturating_mul(sampled as u128) {
+        return Cutoff::AllHot;
     }
-    let room = hot_keys_in(fill).saturating_sub(fixed);
-    if room <= 0 {
-        return Ok(Cutoff::AllCold);
+    let room = fit(fill).saturating_sub(fixed);
+    if room == 0 {
+        return Cutoff::AllCold;
     }
-    let Some((at, h)) = head.ranked_at(from, room - 1)? else {
-        return Ok(Cutoff::AllHot);
-    };
-    let hash = KeyHash(
-        <[u8; 16]>::try_from(h.as_slice())
-            .map(u128::from_be_bytes)
-            .unwrap_or(0),
-    );
-    Ok(Cutoff::Rank(Rank {
-        at,
-        hash: hash_hex(hash),
-    }))
+    auto.sort_unstable_by(|a, b| b.at.cmp(&a.at).then_with(|| a.hash.cmp(&b.hash)));
+    match auto.into_iter().nth(room - 1) {
+        Some(rank) => Cutoff::Rank(rank),
+        None => Cutoff::AllHot,
+    }
 }
 
 /// A running dry run's position and counts (`tier_dry_runs.progress_json`), so a restart resumes.
@@ -1074,12 +1198,7 @@ async fn start_run(
         .as_duration()
         .min(std::time::Duration::from_secs(72 * 3600));
     let from = crate::util::window_start(now, window);
-    let (id, mib, from_s) = (spec.id.clone(), spec.hot_max_mib, crate::util::ts(&from));
-    let keys = cx.keys.clone();
-    let cutoff = cx
-        .db
-        .read(move |c| it_cutoff(&keys.head(c, &id), mib, &from_s))
-        .await?;
+    let cutoff = proposed_cutoff(cx, spec, &crate::util::ts(&from)).await?;
     let run = DryRun {
         definition_hash: spec.def_hash.clone(),
         proposed: proposed(spec),
@@ -1290,57 +1409,22 @@ async fn replay_chunk(
     // (key, blocks, its proposed tier (none: no member feed lists it now), cold).
     type Placed = Vec<(String, i64, Option<Tier>, bool)>;
     let entries = cx.entries.clone();
-    let keyset = cx.keys.clone();
     let placed: Placed = cx
         .db
         .read(move |c| -> Result<Placed> {
-            let head = keyset.head(c, &spec2.id);
-            let tiers: HashMap<&str, Tier> =
-                spec2.members.iter().map(|m| (m.feed.as_str(), m.tier)).collect();
             let crate::entries::Snapshot { runs, pin: _pin, .. } = super::spec::snapshot(&entries, &spec2);
-            let seed = picket_bundle::hash::bundle_hash_seed(&spec2.id);
-            let view = super::source::View::new(&entries, &spec2, &runs);
-            let local = view.local_exceptions(c, &mut 0)?.map(|(l, _)| l);
-            let left_out = super::compile::LeftOutRules::of(&view, c, local.as_ref())?;
+            let placer = Placer::new(c, &entries, &spec2, &runs, &from_s)?;
             let mut out = Vec::with_capacity(keys.len());
             for (name, n) in keys {
                 let mut labels: Vec<&str> = name.trim_end_matches('.').split('.').collect();
                 labels.reverse();
-                let rev = labels.join(".");
-                let mut bad = 0u64;
-                let rows = view.key_rules(c, &rev, &mut bad)?;
-                let standing = super::compile::standing(local.as_ref(), &rows);
-                // What the build compiles of them: not the rules past the cap on entities, though
-                // their feeds' tiers count.
-                let past = left_out.left_out(spec2.purpose, &rows);
-                let kept: Vec<Row> = rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| !past.contains(i))
-                    .map(|(_, r)| r.clone())
-                    .collect();
-                let kept = super::compile::standing(local.as_ref(), &kept);
-                if kept.rows.is_empty() {
-                    out.push((name, n, None, false));
-                    continue;
-                }
-                let hottest = standing
-                    .rows
-                    .iter()
-                    .filter_map(|r| tiers.get(r.feed.as_str()).copied())
-                    .max_by_key(|t| tier_rank(*t))
-                    .unwrap_or(Tier::Hot);
-                let tier = if kept.plain { hottest } else { Tier::Hot };
-                let is_cold = match tier {
-                    Tier::Hot => false,
-                    Tier::Cold => true,
-                    Tier::Auto => {
-                        let h = KeyHash::of(seed, rev.as_bytes());
-                        let rank = head.rank_of(&rev, &from_s)?.unwrap_or_default();
-                        cutoff.cold(&rank, h)
-                    }
+                let placed = placer.place(&labels.join("."))?;
+                let is_cold = match &placed {
+                    Some((Tier::Cold, _)) => true,
+                    Some((Tier::Auto, rank)) => cutoff.cold(rank),
+                    Some((Tier::Hot, _)) | None => false,
                 };
-                out.push((name, n, Some(tier), is_cold));
+                out.push((name, n, placed.map(|(tier, _)| tier), is_cold));
             }
             Ok(out)
         })
@@ -1404,71 +1488,30 @@ pub fn last_dry_run(c: &Connection, bundle: &str) -> rusqlite::Result<Option<Dry
 mod tests {
     use super::*;
 
-    fn keys_db() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
-        c.execute_batch(
-            "CREATE TABLE bundle_keys(bundle_id TEXT, part TEXT, shard INTEGER, hash128 BLOB, key TEXT, value ANY,
-                                      tier TEXT, rank_at TEXT);
-             CREATE TABLE bundle_key_hits(bundle_id TEXT, hash128 BLOB, last_hit_at TEXT,
-                                          PRIMARY KEY (bundle_id, hash128));",
-        )
-        .unwrap();
-        c
-    }
-
-    /// bundles.md §2 Tiering: ranks tie by key hash. With room for one auto key
-    /// and three of the same rank, only the smallest hash is hot, as the re-rank decides.
+    /// Ranks tie by key hash. With room for one auto key and three of the same rank, only the smallest
+    /// hash is hot, as the re-rank decides.
     #[test]
     fn the_dry_run_cutoff_breaks_rank_ties_by_hash() {
-        let mut c = keys_db();
-        let room_for_one = hot_keys_in(hot_budget(1).1) - 1;
-        let tx = c.transaction().unwrap();
-        for i in 0..room_for_one {
-            tx.execute(
-                "INSERT INTO bundle_keys VALUES ('b', 'hot', 0, ?1, ?2, 1, 'hot', NULL)",
-                params![&(u128::MAX - i as u128).to_be_bytes()[..], format!("h{i}")],
-            )
-            .unwrap();
-        }
         let at = "2026-11-01T00:00:00.000000Z";
-        // Enough older ones that they don't all fit in the limit.
-        let older = (10..5_000u128).map(|h| (h, "2026-10-01T00:00:00.000000Z"));
-        for (h, at) in [3u128, 1, 2].map(|h| (h, at)).into_iter().chain(older) {
-            tx.execute(
-                "INSERT INTO bundle_keys VALUES ('b', 'hot', 0, ?1, ?2, 1, 'auto', ?3)",
-                params![&h.to_be_bytes()[..], format!("it{h}"), at],
-            )
-            .unwrap();
-        }
-        tx.commit().unwrap();
-        // The SQL key set (the oracle the key-set files are compared with) takes any hash.
-        fn head(c: &Connection) -> super::super::keyset::sql::SqlKeys<'_> {
-            super::super::keyset::sql::SqlKeys::new(c, "b", false)
-        }
-        let cut = it_cutoff(&head(&c), Some(1), "2026-11-20T00:00:00Z").unwrap();
-        assert_eq!(
-            cut,
-            Cutoff::Rank(Rank {
-                at: at.into(),
-                hash: hash_hex(KeyHash(1)),
-            })
-        );
-        assert!(!cut.cold(at, KeyHash(1)), "the smallest hash fits");
-        assert!(cut.cold(at, KeyHash(2)), "a tie with a larger hash doesn't");
-        assert!(cut.cold(at, KeyHash(3)));
-        assert!(
-            !cut.cold("2026-11-02T00:00:00.000000Z", KeyHash(9)),
-            "more recent"
-        );
-        assert!(cut.cold("2026-10-31T00:00:00.000000Z", KeyHash(0)), "older");
+        let of = |at: &str, hash: u128| rank(Some(at), None, KeyHash(hash));
+        // Older ones, enough that they don't all fit in the limit.
+        let older = (10..5_000u128).map(|h| of("2026-10-01T00:00:00.000000Z", h));
+        let auto: Vec<Rank> = [3, 1, 2].map(|h| of(at, h)).into_iter().chain(older).collect();
+        let share = usize::try_from(hot_budget(1).1 / HOT_BYTES_PER_KEY).unwrap();
+        let all = (1, 1);
+        let cut = cutoff_among(share - 1, auto.clone(), all, 1);
+        assert_eq!(cut, Cutoff::Rank(of(at, 1)));
+        assert!(!cut.cold(&of(at, 1)), "the smallest hash fits");
+        assert!(cut.cold(&of(at, 2)), "a tie with a larger hash doesn't");
+        assert!(!cut.cold(&of("2026-11-02T00:00:00.000000Z", 9)), "more recent");
+        assert!(cut.cold(&of("2026-10-31T00:00:00.000000Z", 0)), "older");
         // Room for all of them: every one is hot; none at all: every one is cold.
-        assert_eq!(it_cutoff(&head(&c), Some(2), "z").unwrap(), Cutoff::AllHot);
-        assert_eq!(it_cutoff(&head(&c), None, "z").unwrap(), Cutoff::AllHot);
-        c.execute(
-            "INSERT INTO bundle_keys VALUES ('b', 'hot', 0, x'00', 'extra', 1, NULL, NULL)",
-            [],
-        )
-        .unwrap();
-        assert_eq!(it_cutoff(&head(&c), Some(1), "z").unwrap(), Cutoff::AllCold);
+        assert_eq!(cutoff_among(share - 1, auto.clone(), all, 2), Cutoff::AllHot);
+        assert_eq!(cutoff_among(share, auto.clone(), all, 1), Cutoff::AllCold);
+        // A sample stands for the keys there are, not for a round multiple: 34,950 of 70,000 are more
+        // than the 69,905 that fit.
+        let sample: Vec<Rank> = (0..34_950).map(|h| of(at, h)).collect();
+        let cut = cutoff_among(0, sample, (70_000, 34_950), 1);
+        assert_eq!(cut, Cutoff::Rank(of(at, 33_157)));
     }
 }

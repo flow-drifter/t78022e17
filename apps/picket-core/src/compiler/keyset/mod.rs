@@ -88,15 +88,8 @@ pub trait KeySet {
     /// Up to `limit` keys after `after`, in key order.
     fn scan(&self, after: &str, limit: usize) -> Result<Vec<Scanned>>;
 
-    /// The hot keys that aren't auto (they stay hot whatever the cutoffs), and the auto keys.
-    fn fixed_hot_and_auto(&self) -> Result<(i64, i64)>;
-
-    /// The auto key at `offset` in rank order (most recent first, ties by hash),
-    /// by its rank as of `before` (later hits don't count): that rank and the key's hash.
-    fn ranked_at(&self, before: &str, offset: i64) -> Result<Option<(String, Vec<u8>)>>;
-
-    /// The rank as of `before` of `key`; `None` for a key the head doesn't have.
-    fn rank_of(&self, key: &str, before: &str) -> Result<Option<String>>;
+    /// Up to `limit` keys after `after`, in key order, each with its hash.
+    fn hashes(&self, after: &str, limit: usize) -> Result<Vec<(String, KeyHash)>>;
 
     /// True when a cold auto key was hit after `since`.
     fn cold_hit_after(&self, since: &str) -> Result<bool>;

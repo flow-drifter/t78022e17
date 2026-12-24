@@ -1266,6 +1266,68 @@ async fn tiering_dry_run_counts_blocks_from_cold() {
     assert_eq!(d["attribution"]["self_check"], "ok", "{d}");
 }
 
+/// The dry run counts keys by the proposed tiers, not by those the version has: before a first split
+/// no key has one, and a hot feed's keys are all hot until it becomes `auto`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_dry_run_ranks_keys_by_the_proposed_tiers() {
+    use picket_core::compiler::{BuildCx, tier};
+    const NAMES: usize = 75_000;
+    const LOGGED: usize = 60;
+    let s = Setup::new(None).await;
+    s.c.state.compiler.set_dry_runs_paused(true);
+    let names: String = (0..NAMES).map(|i| format!("||n{i}.example^\n")).collect();
+    save(&s.c, "f-sec", &names).await;
+    build(&s.c, "b1").await.unwrap();
+    let now = s.c.state.clock.now() - jiff::SignedDuration::from_secs(30);
+    let logged = (0..LOGGED).map(|i| {
+        let name = format!("n{i}.example");
+        s.block("b-d", i as u64 + 1, now, &name, &name)
+    });
+    s.post(logged.collect()).await;
+
+    // Listed at one time, the names rank by hash, and 95 % of 1 MiB holds 66,409.
+    let seed = picket_bundle::hash::bundle_hash_seed("b1");
+    let hash_of = |key: &str| picket_bundle::hash::KeyHash::of(seed, key.as_bytes()).0;
+    let hash = |i: usize| hash_of(&format!("example.n{i}"));
+    let mut ranked: Vec<u128> = (0..NAMES).map(hash).collect();
+    ranked.sort_unstable();
+    let cold = (0..LOGGED).filter(|i| hash(*i) > ranked[66_408]).count() as i64;
+    assert!(cold > 0);
+
+    let cx = BuildCx::of(&s.c.state);
+    let def = |tier: &str| {
+        json!({"id": "b1", "name": "b1", "hot_max_mib": 1,
+               "feeds": [{"feed": "f-sec", "tier": tier}, {"feed": "f-priv", "tier": "auto"}]})
+    };
+    // A first split; then a hot feed that becomes an `auto` one.
+    for (tier, want) in [("auto", cold), ("hot", 0), ("auto", cold)] {
+        put_entity(&s.c, "bundles", "b1", def(tier)).await;
+        let due = tier::dry_runs_due(&cx).await.unwrap();
+        let r = tier::dry_run(&cx, &due[0], s.c.state.clock.now()).await.unwrap();
+        assert_eq!(
+            (r.blocks, r.cold_blocks),
+            (Some(LOGGED as i64), Some(want)),
+            "{tier}"
+        );
+        build(&s.c, "b1").await.unwrap();
+        common::idle(&s.c).await;
+        // The builds make that split. The logged names were hit, so they are hot in it, and as many
+        // others cold in their place.
+        let rows = s.c.state.keys.head_rows("b1").unwrap();
+        let cold: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.1 == picket_rules::compile::Part::Cold)
+            .map(|r| r.0.as_str())
+            .collect();
+        if tier == "auto" {
+            assert_eq!(rows.len() - cold.len(), 66_409);
+            // The other feed's names are older, so cold whatever their hash.
+            let mut named = cold.iter().filter(|k| k.starts_with("example.n"));
+            assert!(named.all(|k| hash_of(k) > ranked[66_408 - LOGGED]));
+        }
+    }
+}
+
 /// Evidence at its caps (core.md §9): half the first and half the latest copies, exact counts,
 /// and `alert_evidence_full` when the budget fills.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
