@@ -122,6 +122,28 @@ pub struct BlockInfo {
     pub detail: Option<Value>,
 }
 
+impl BlockInfo {
+    /// A Block from a row that starts with `id`, `provider_id`, `name`, `obtained_at`, `source`,
+    /// `score`, `reason` and `detail_json`.
+    fn of_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            provider: r.get(1)?,
+            name: r.get(2)?,
+            obtained_at: r.get(3)?,
+            source: r.get(4)?,
+            score: r
+                .get::<_, Option<f64>>(5)?
+                .map(f64_to_score)
+                .filter(|s| s.is_finite()),
+            reason: r.get(6)?,
+            detail: r
+                .get::<_, Option<String>>(7)?
+                .and_then(|s| serde_json::from_str(&s).ok()),
+        })
+    }
+}
+
 /// One answer a client got, as evidence.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AnswerRef {
@@ -431,23 +453,7 @@ fn newest_block(tx: &Transaction<'_>, provider: &str, name: &str) -> rusqlite::R
          JOIN lookup_providers p ON p.id = b.provider_id AND p.cache_generation = b.generation
          WHERE b.provider_id = ?1 AND b.name = ?2 ORDER BY b.id DESC LIMIT 1",
         params![provider, name],
-        |r| {
-            Ok(BlockInfo {
-                id: r.get(0)?,
-                provider: r.get(1)?,
-                name: r.get(2)?,
-                obtained_at: r.get(3)?,
-                source: r.get(4)?,
-                score: r
-                    .get::<_, Option<f64>>(5)?
-                    .map(f64_to_score)
-                    .filter(|s| s.is_finite()),
-                reason: r.get(6)?,
-                detail: r
-                    .get::<_, Option<String>>(7)?
-                    .and_then(|s| serde_json::from_str(&s).ok()),
-            })
-        },
+        BlockInfo::of_row,
     )
     .optional()
 }
@@ -803,21 +809,7 @@ pub async fn pass(state: &AppState) -> anyhow::Result<bool> {
                 )?;
                 st.query_map([BATCH], |r| {
                     Ok((
-                        BlockInfo {
-                            id: r.get(0)?,
-                            provider: r.get(1)?,
-                            name: r.get(2)?,
-                            obtained_at: r.get(3)?,
-                            source: r.get(4)?,
-                            score: r
-                                .get::<_, Option<f64>>(5)?
-                                .map(f64_to_score)
-                                .filter(|s| s.is_finite()),
-                            reason: r.get(6)?,
-                            detail: r
-                                .get::<_, Option<String>>(7)?
-                                .and_then(|s| serde_json::from_str(&s).ok()),
-                        },
+                        BlockInfo::of_row(r)?,
                         r.get::<_, String>(9)?,
                         r.get::<_, bool>(8)?,
                     ))
@@ -1087,24 +1079,8 @@ pub fn blocks_for_answer(
             ORDER BY n.obtained_at DESC LIMIT 1)
          WHERE p.id IN (SELECT value FROM json_each(?3))",
     )?;
-    st.query_map(params![name, since, ids], |r| {
-        Ok(BlockInfo {
-            id: r.get(0)?,
-            provider: r.get(1)?,
-            name: r.get(2)?,
-            obtained_at: r.get(3)?,
-            source: r.get(4)?,
-            score: r
-                .get::<_, Option<f64>>(5)?
-                .map(f64_to_score)
-                .filter(|s| s.is_finite()),
-            reason: r.get(6)?,
-            detail: r
-                .get::<_, Option<String>>(7)?
-                .and_then(|s| serde_json::from_str(&s).ok()),
-        })
-    })?
-    .collect()
+    st.query_map(params![name, since, ids], BlockInfo::of_row)?
+        .collect()
 }
 
 #[cfg(test)]
