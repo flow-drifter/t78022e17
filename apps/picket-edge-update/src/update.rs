@@ -410,10 +410,8 @@ impl Run<'_> {
         if let Some(c) = &snap.manifest.current {
             keep.push(c);
         }
-        match prune(&self.bin, &keep) {
-            Ok(pruned) => pruned.iter().for_each(|r| log(r.as_ref().unwrap_or_else(|e| e))),
-            Err(e) => log(&format!("can't list bin: {e}")),
-        }
+        let (deleted, failed) = prune(&self.bin, &keep);
+        deleted.iter().chain(&failed).for_each(|line| log(line));
         Ok(RunEnd::Result(r))
     }
 
