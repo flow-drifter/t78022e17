@@ -247,6 +247,9 @@ fn a_glob_and_its_regex_written_out_are_charged_as_they_are_held() {
         assert_eq!(r.patterns_over_budget(), [3]);
         assert_eq!(agreed(&b, &r, com), Outcome::Block);
     }
+    let options = ["ads*.example.com$denyallow=q.example.com", "@@ads*.example.com"].map(String::from);
+    let (b, r, _) = feeds_at_budget([&options, &[]], DEFAULT_BUDGET);
+    assert_eq!(agreed(&b, &r, com), Outcome::None);
     for (feeds, want) in [
         ([&lifted[..], &regex[..]], Outcome::Block),
         ([&regex[..], &lifted[..]], Outcome::Block),

@@ -57,7 +57,7 @@ impl LeftOut {
             }
             Unsupported::Regex => "a regular expression can't be used as an exception to a block",
             Unsupported::Wildcard => {
-                "a wildcard exception must end with a fixed name of at least two labels (@@||ads*.example.com^)"
+                "a wildcard exception to other blocks must be written like @@||ads*.example.com^, with a fixed name of at least two labels at its end"
             }
             Unsupported::PatternBlock => "a wildcard or regular expression block can't have exceptions",
             Unsupported::AddressText => "an exception for part of an address's text can't narrow an IP rule",

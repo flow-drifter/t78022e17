@@ -32,7 +32,9 @@ use crate::adguard::{MatchTarget, URL_PREFIX, shortcut_present};
 use crate::analysis::build_regex;
 use crate::badfilter::{BadfilterEffect, resolve, resolve_by_feed};
 use crate::entity::EntityExpansion;
-use crate::exclusion::{Reach, address_text, carries, exempt_addresses, is_local_exception, same_pattern};
+use crate::exclusion::{
+    Reach, address_text, carries, exempt_addresses, is_local_exception, lifted_patterns, same_pattern,
+};
 use crate::flags::{Flags, Level};
 use crate::ip::{canonical_ip, go_ip_string};
 use crate::modifiers::{NameSemantics, QueryCtx};
@@ -737,7 +739,9 @@ struct Local {
 impl Local {
     /// Takes in rule `i`, the exception pattern `r`.
     fn add_pattern(&mut self, i: usize, r: &Rule) {
-        self.texts.entry((r.kind, r.key.clone())).or_default().push(i);
+        for (kind, key) in lifted_patterns(r) {
+            self.texts.entry((kind, key.to_string())).or_default().push(i);
+        }
         if let Some(ip) = address_text(&r.key) {
             self.addresses.entry(ip).or_default().push(i);
         }
