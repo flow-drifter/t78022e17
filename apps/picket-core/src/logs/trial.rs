@@ -1180,6 +1180,15 @@ mod tests {
             roles(&[to, to_itself], name, Stage::Query),
             ["decisive", "also_matched"]
         );
+        // Listed twice for a name that holds its text twice, the exception still isn't overridden.
+        assert_eq!(
+            roles(
+                &[unrewrite, "||a.x.example^$dnsrewrite=192.0.2.1"],
+                "a.x.example.a.x.example",
+                Stage::Query
+            ),
+            ["let_through", "overridden"]
+        );
         // An exception that cancels only another exception let nothing through.
         assert_eq!(
             roles(

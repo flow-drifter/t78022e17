@@ -1552,11 +1552,17 @@ impl BundleMatcher {
                 })
                 .collect();
             let (left, removed) = apply_rewrite_exceptions_by(&cands);
-            let left_rules: HashSet<usize> = left.iter().filter_map(|&i| rw.get(i)).map(|c| c.rule).collect();
+            // A rule listed twice can be removed once and still answer or, an exception, be applied.
+            let removed_at: HashSet<usize> = removed.iter().map(|r| r.0).collect();
+            let effective: HashSet<usize> = rw
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !removed_at.contains(i))
+                .map(|(_, c)| c.rule)
+                .collect();
             for &(ri, by) in &removed {
                 if let Some(c) = rw.get(ri) {
-                    // A rule listed twice can be removed once and still answer.
-                    if left_rules.contains(&c.rule) || !handled.insert(c.rule) {
+                    if effective.contains(&c.rule) || !handled.insert(c.rule) {
                         continue;
                     }
                     let by = rw.get(by).map(|e| e.rule);
@@ -2008,6 +2014,46 @@ mod tests {
         assert_eq!(t.match_name(&[b"a.b", b"example"], &A).outcome, Outcome::Block);
         let o = OwnedName::from_labels(vec![b"A.B".to_vec(), b"example".to_vec()]);
         assert_eq!(t.match_name(&o.as_labels(), &A).outcome, Outcome::Block);
+    }
+
+    /// urlfilter lists a rule once per occurrence of its slice, so an exception can meet itself.
+    #[test]
+    fn a_rewrite_exception_listed_twice_does_not_override_itself() {
+        let roles = |lines: &[&str], name: &str| -> (Outcome, Vec<(Role, Option<usize>)>) {
+            let res = m(lines).match_dotted(name, &A);
+            let roles = (0..lines.len())
+                .map(|i| {
+                    let of: Vec<_> = res.matches.iter().filter(|m| m.rule == i).collect();
+                    assert_eq!(of.len(), 1, "rule {i} of {lines:?} is reported once");
+                    (of[0].role, of[0].by)
+                })
+                .collect();
+            (res.outcome, roles)
+        };
+        let removed_by = |rule| (Role::Overridden(OverriddenBy::RewriteException), Some(rule));
+        let (all, one) = (
+            "@@||example.com^$dnsrewrite",
+            "@@||example.com^$dnsrewrite=192.0.2.1",
+        );
+        let rewrite = "||example.com^$dnsrewrite=192.0.2.1";
+        for exception in [all, one] {
+            // Once and twice: the slice `example` is in the second name two times.
+            for name in ["example.com", "example.example.com"] {
+                assert_eq!(
+                    roles(&[exception, rewrite], name),
+                    (Outcome::None, vec![(Role::AlsoMatched, None), removed_by(0)]),
+                    "{exception} on {name}"
+                );
+            }
+        }
+        // Another exception really cancels one that hasn't been applied yet.
+        assert_eq!(
+            roles(&[all, one, rewrite], "example.example.com"),
+            (
+                Outcome::None,
+                vec![(Role::AlsoMatched, None), removed_by(0), removed_by(0)]
+            )
+        );
     }
 
     #[test]
