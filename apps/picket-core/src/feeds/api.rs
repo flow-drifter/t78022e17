@@ -34,7 +34,6 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use bytes::Bytes;
 use rusqlite::{OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -1078,7 +1077,8 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
     let info = manual::file_info(&s, &id)
         .await?
         .ok_or_else(|| ApiError::not_found("the feed has no file yet"))?;
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let (writer, body) = crate::web::download::body(4);
+    let idle = s.recovery.stream_idle();
     let prefix = format!(
         "{{\"version\":{},\"saved_at\":{},\"size\":{},\"content\":\"",
         serde_json::to_string(&info.version).unwrap_or_default(),
@@ -1089,72 +1089,35 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
     let format = super::types::IngestParams::of(&def).rules_format();
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
-        if tx.blocking_send(Ok(Bytes::from(prefix))).is_err() {
-            return;
-        }
-        let mut f = match crate::blobs::open_text(&data_dir, &blob) {
-            Ok(f) => f,
-            Err(e) => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort channel send; receiver may have dropped"
-                )]
-                let _ = tx.blocking_send(Err(e));
-                return;
-            }
-        };
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut carry: Vec<u8> = Vec::new();
-        loop {
-            let n = match f.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort channel send; receiver may have dropped"
-                    )]
-                    let _ = tx.blocking_send(Err(e));
-                    return;
+        let send = |part: String| writer.send_blocking(part, idle);
+        let sent = (|| -> std::io::Result<()> {
+            send(prefix)?;
+            let mut f = crate::blobs::open_text(&data_dir, &blob)?;
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut carry: Vec<u8> = Vec::new();
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
                 }
-            };
-            carry.extend_from_slice(&buf[..n]);
-            let (text, rest) = utf8_lossy_prefix(&carry);
-            let out = escape_json(&text);
-            carry = rest;
-            if tx.blocking_send(Ok(Bytes::from(out))).is_err() {
-                return;
+                carry.extend_from_slice(&buf[..n]);
+                let (text, rest) = utf8_lossy_prefix(&carry);
+                carry = rest;
+                send(escape_json(&text))?;
             }
+            let mut tail = escape_json(&String::from_utf8_lossy(&carry));
+            tail.push_str("\",\"comment_lines\":[");
+            send(tail)?;
+            let text = crate::blobs::open_text(&data_dir, &blob)?;
+            comment_lines(text, format, |part| send(part).is_ok())?;
+            send("]}".into())
+        })();
+        // Without this the response fails, rather than ending as if it were whole.
+        if sent.is_ok() {
+            writer.finish();
         }
-        let mut tail = String::new();
-        if !carry.is_empty() {
-            tail.push_str(&escape_json(&String::from_utf8_lossy(&carry)));
-        }
-        tail.push('"');
-        if tx.blocking_send(Ok(Bytes::from(tail))).is_err() {
-            return;
-        }
-        if tx
-            .blocking_send(Ok(Bytes::from_static(b",\"comment_lines\":[")))
-            .is_err()
-        {
-            return;
-        }
-        let end = crate::blobs::open_text(&data_dir, &blob)
-            .and_then(|f| comment_lines(f, format, |part| tx.blocking_send(Ok(Bytes::from(part))).is_ok()))
-            .map(|()| Bytes::from_static(b"]}"));
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "best-effort channel send; receiver may have dropped"
-        )]
-        let _ = tx.blocking_send(end);
     });
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|x| (x, rx)) });
-    Ok((
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        axum::body::Body::from_stream(stream),
-    )
-        .into_response())
+    Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 /// The numbers, from 1, of the lines of `text` that a feed of `format` reads as comments, separated by

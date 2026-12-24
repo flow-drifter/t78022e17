@@ -9,18 +9,18 @@
 //! (including when all Suricata sources are set to Ignore or have expired/empty outputs), the
 //! endpoint returns `404 Not Found` and `BundleStatus.rules_file` is `None`.
 
-use axum::body::Body;
+use std::path::Path;
+
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use bytes::Bytes;
 
 use crate::config::model::{BundleDef, BundlePurpose, FeedFormat, Mode, Model};
+use crate::modules::download::StagedFile;
+use crate::modules::download::ctx::{SyncStageWriter, stage_sync_in};
 use crate::state::SharedState;
 
-/// Signatures fetched per SQLite page while streaming `/lists/<bundle>.rules`.
-const STREAM_PAGE_SIZE: usize = 512;
-/// Response chunk target size before flushing to the HTTP body channel.
-const CHUNK_BYTES: usize = 64 * 1024;
+/// Signatures fetched per SQLite page while writing a bundle's rules file.
+const PAGE_SIZE: usize = 512;
 
 /// The `suricata` member feeds of a bundle that retain original signatures (`modes.suricata != drop`),
 /// in bundle definition order.
@@ -77,48 +77,28 @@ fn load_active_metas(c: &rusqlite::Connection, feeds: &[String]) -> rusqlite::Re
     Ok(active)
 }
 
-struct ChunkWriter {
-    tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
-    buf: Vec<u8>,
+/// A bundle's rules file as last written, kept until its content changes so that any number of
+/// downloads read one copy. Deleted when dropped; a download under way keeps reading it.
+pub struct RulesFile {
+    etag: String,
+    file: StagedFile,
 }
 
-impl ChunkWriter {
-    fn new(tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>) -> Self {
-        Self {
-            tx,
-            buf: Vec::with_capacity(CHUNK_BYTES),
-        }
-    }
-
-    fn flush(&mut self) -> Result<(), ()> {
-        if self.buf.is_empty() {
-            return Ok(());
-        }
-        let chunk = Bytes::from(std::mem::take(&mut self.buf));
-        self.tx.blocking_send(Ok(chunk)).map_err(|_| ())
-    }
-
-    fn push(&mut self, bytes: &[u8]) -> Result<(), ()> {
-        self.buf.extend_from_slice(bytes);
-        if self.buf.len() >= CHUNK_BYTES {
-            self.flush()?;
-        }
-        Ok(())
-    }
-}
+/// Bundle → its rules file. Held while a file is written, so one is written at a time.
+pub type RulesFiles = std::collections::HashMap<String, RulesFile>;
 
 type BestRevMap = std::collections::HashMap<(u32, u32), (u32, usize)>;
 
 fn compute_best_revs(
     conn: &rusqlite::Connection,
     snap_metas: &[(String, String)],
-) -> Result<Option<BestRevMap>, ()> {
+) -> rusqlite::Result<Option<BestRevMap>> {
     if snap_metas.len() <= 1 {
         return Ok(None);
     }
     let mut map: BestRevMap = std::collections::HashMap::new();
     for (fi, (feed, _)) in snap_metas.iter().enumerate() {
-        let sids = crate::feeds::suricata_sigs::feed_sids_revs(conn, feed).map_err(|_| ())?;
+        let sids = crate::feeds::suricata_sigs::feed_sids_revs(conn, feed)?;
         for (gid, sid, rev) in sids {
             map.entry((gid, sid))
                 .and_modify(|e| {
@@ -132,21 +112,17 @@ fn compute_best_revs(
     Ok(Some(map))
 }
 
-fn stream_feed_rules(
+fn write_feed_rules(
     conn: &rusqlite::Connection,
     fi: usize,
     feed: &str,
     best_rev: Option<&BestRevMap>,
-    writer: &mut ChunkWriter,
-) -> Result<(), ()> {
+    out: &mut SyncStageWriter,
+) -> anyhow::Result<()> {
     let mut after: Option<(u32, u32)> = None;
     let mut header_emitted = false;
     loop {
-        let page = crate::feeds::suricata_sigs::feed_signatures_page(conn, feed, after, STREAM_PAGE_SIZE)
-            .map_err(|_| ())?;
-        if page.is_empty() {
-            break;
-        }
+        let page = crate::feeds::suricata_sigs::feed_signatures_page(conn, feed, after, PAGE_SIZE)?;
         let count = page.len();
         for (gid, sid, raw) in page {
             after = Some((gid, sid));
@@ -154,48 +130,55 @@ fn stream_feed_rules(
                 continue;
             }
             if !header_emitted {
-                writer.push(b"# picket feed: ")?;
-                writer.push(feed.as_bytes())?;
-                writer.push(b"\n")?;
+                out.write(format!("# picket feed: {feed}\n").as_bytes())?;
                 header_emitted = true;
             }
-            writer.push(raw.as_bytes())?;
-            writer.push(b"\n")?;
+            out.write(raw.as_bytes())?;
+            out.write(b"\n")?;
         }
-        if count < STREAM_PAGE_SIZE {
-            break;
-        }
-    }
-    Ok(())
-}
-
-fn stream_bundle_rules(
-    conn: &rusqlite::Connection,
-    feeds: &[String],
-    head_tx: tokio::sync::oneshot::Sender<Option<String>>,
-    writer: &mut ChunkWriter,
-) -> Result<(), ()> {
-    // Single SQLite read snapshot so the ETag, SID deduplication, and streamed pages all
-    // reflect one consistent state.
-    let _snap = conn.unchecked_transaction().map_err(|_| ())?;
-    let snap_metas = load_active_metas(conn, feeds).map_err(|_| ())?;
-    if snap_metas.is_empty() {
-        if head_tx.send(None).is_err() {
+        if count < PAGE_SIZE {
             return Ok(());
         }
-        return Ok(());
     }
-    let etag = bundle_rules_etag(&snap_metas);
-    if head_tx.send(Some(etag)).is_err() {
-        return Ok(());
+}
+
+/// The `ETag` and an open handle of `bundle`'s rules file, written first if the one in `files` is
+/// missing or out of date. `None` when no feed has an active signature.
+fn current_file(
+    conn: &rusqlite::Connection,
+    staging: &Path,
+    bundle: &str,
+    feeds: &[String],
+    files: &mut RulesFiles,
+) -> anyhow::Result<Option<(String, std::fs::File)>> {
+    // Single SQLite read snapshot so the ETag, SID deduplication, and pages all reflect one
+    // consistent state.
+    let _snap = conn.unchecked_transaction()?;
+    let metas = load_active_metas(conn, feeds)?;
+    if metas.is_empty() {
+        files.remove(bundle);
+        return Ok(None);
     }
+    let etag = bundle_rules_etag(&metas);
+    if let Some(f) = files.get(bundle).filter(|f| f.etag == etag) {
+        return Ok(Some((etag, std::fs::File::open(f.file.path())?)));
+    }
+    files.remove(bundle);
+    let mut out = stage_sync_in(staging, bundle, u64::MAX)?;
     // When multiple feeds contribute, resolve `(gid, sid)` winners using only integer
     // `(gid, sid, rev)` tuples (never holding raw signature strings in memory).
-    let best_rev = compute_best_revs(conn, &snap_metas)?;
-    for (fi, (feed, _)) in snap_metas.iter().enumerate() {
-        stream_feed_rules(conn, fi, feed, best_rev.as_ref(), writer)?;
+    let best_rev = compute_best_revs(conn, &metas)?;
+    for (fi, (feed, _)) in metas.iter().enumerate() {
+        write_feed_rules(conn, fi, feed, best_rev.as_ref(), &mut out)?;
     }
-    writer.flush()
+    let file = out.finish()?;
+    let open = std::fs::File::open(file.path())?;
+    let saved = RulesFile {
+        etag: etag.clone(),
+        file,
+    };
+    files.insert(bundle.to_string(), saved);
+    Ok(Some((etag, open)))
 }
 
 fn not_modified_if_matched(headers: &HeaderMap, quoted: &str) -> Option<Response> {
@@ -216,8 +199,9 @@ fn not_modified_if_matched(headers: &HeaderMap, quoted: &str) -> Option<Response
 /// `GET /lists/<bundle>.rules`.
 ///
 /// Checks `If-None-Match` against per-feed cached signature digests before reading any signature
-/// rows (O(feeds) memory for `304 Not Modified`), and streams full responses in bounded pages
-/// under a single SQLite read snapshot so concurrent sensor downloads never buffer whole feeds.
+/// rows (O(feeds) memory for `304 Not Modified`). A full response streams the bundle's rules file,
+/// which is written once per version: how fast a client reads never holds a blocking thread, a
+/// database connection or its snapshot.
 pub async fn get(s: &SharedState, bundle: &str, headers: &HeaderMap) -> Response {
     let Ok(model) = s.config.model().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -246,41 +230,44 @@ pub async fn get(s: &SharedState, bundle: &str, headers: &HeaderMap) -> Response
         return r;
     }
 
-    let Ok(conn) = s.db.stream_reader() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
-    let (head_tx, head_rx) = tokio::sync::oneshot::channel::<Option<String>>();
-
-    tokio::task::spawn_blocking(move || {
-        let mut writer = ChunkWriter::new(tx.clone());
-        if stream_bundle_rules(&conn, &feeds, head_tx, &mut writer).is_err() {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort error send; receiver may have dropped"
-            )]
-            let _ = tx.blocking_send(Err(std::io::Error::other("rules stream stopped")));
-        }
+    // Waiting for another file to be written holds no thread or database connection.
+    let mut files = s.lists.rules_files.clone().lock_owned().await;
+    files.retain(|b, _| {
+        model
+            .bundles
+            .get(b)
+            .is_some_and(|def| !rules_feeds(def, &model).is_empty())
     });
-
-    let Ok(snap_etag) = head_rx.await else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let Some(quoted) = snap_etag else {
-        return StatusCode::NOT_FOUND.into_response();
+    let staging = s.data_dir.join("staging");
+    let id = bundle.to_string();
+    // The read owns the lock: a client that goes away can't start a second write beside it.
+    let file =
+        s.db.read(move |c| current_file(c, &staging, &id, &feeds, &mut files))
+            .await;
+    let (quoted, file) = match file {
+        Ok(Some(f)) => f,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::warn!(%bundle, error = %format!("{e:#}"), "cannot write a bundle's rules file");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     };
     if let Some(r) = not_modified_if_matched(headers, &quoted) {
         return r;
     }
     let etag = HeaderValue::from_str(&quoted).ok();
 
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|x| (x, rx)) });
-    let mut r = Response::new(Body::from_stream(stream));
+    let file = tokio::fs::File::from_std(file);
+    let Ok(meta) = file.metadata().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let mut r = Response::new(crate::web::download::file_body(file, meta.len()));
     let hs = r.headers_mut();
     hs.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
+    hs.insert(header::CONTENT_LENGTH, HeaderValue::from(meta.len()));
     hs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     if let Some(v) = etag {
         hs.insert(header::ETAG, v);
