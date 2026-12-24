@@ -600,6 +600,7 @@ jobs:
     permissions: *cancel-run-permissions
     outputs:
       archive: ${{ steps.archive.outputs.artifact-id }}
+      archive-sha256: ${{ steps.archive.outputs.artifact-digest }}
       core: ${{ steps.core.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -673,6 +674,7 @@ jobs:
     permissions: *cancel-run-permissions
     env: &rust-suite
       TEST_ARCHIVE_ID: ${{ needs.rust-test-build.outputs.archive }}
+      TEST_ARCHIVE_SHA256: ${{ needs.rust-test-build.outputs.archive-sha256 }}
     strategy:
       # On a PR, a failing entry cancels its siblings (the job still reports failure to the CI
       # gate). Main runs let every entry finish, to report every failure.
@@ -701,17 +703,26 @@ jobs:
         continue-on-error: true
         timeout-minutes: 6
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: &suite-inputs
+        with:
           artifact-ids: ${{ env.TEST_ARCHIVE_ID }}
           path: ${{ runner.temp }}/rust-tests
 
+      # The action has stalled twice on the same runner (#2156). Fetch the ZIP by ID over
+      # REST on the second attempt and verify the upload digest before extracting it.
       - &retry-suite
         name: Retry the test suite download
         id: retry-fetch
         if: steps.fetch.outcome == 'failure'
         timeout-minutes: 6
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: *suite-inputs
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          : "${TEST_ARCHIVE_SHA256:?Missing test archive digest}"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$TEST_ARCHIVE_ID/zip" > suite.zip
+          echo "$TEST_ARCHIVE_SHA256  suite.zip" | sha256sum --check --strict
+          unzip -oq suite.zip -d rust-tests
+          rm suite.zip
 
       # Core integration tests start the binary at its build-time CARGO_BIN_EXE path.
       - name: Run archived tests
@@ -742,6 +753,7 @@ jobs:
     permissions: *cancel-run-permissions
     outputs:
       archive: ${{ steps.archive.outputs.artifact-id }}
+      archive-sha256: ${{ steps.archive.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -797,6 +809,7 @@ jobs:
     permissions: *cancel-run-permissions
     env: &edge-suite
       TEST_ARCHIVE_ID: ${{ needs.edge-arm64.outputs.archive }}
+      TEST_ARCHIVE_SHA256: ${{ needs.edge-arm64.outputs.archive-sha256 }}
     strategy:
       # On a PR, a failing entry cancels its siblings (the job still reports failure to the CI
       # gate). Main runs let every entry finish, to report every failure.
@@ -1714,6 +1727,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      actions: read  # download the archive by ID if the first transfer fails
     env: *rust-suite
     strategy:
       fail-fast: false
@@ -1758,6 +1772,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      actions: read  # download the archive by ID if the first transfer fails
     env: *edge-suite
     strategy:
       fail-fast: false
