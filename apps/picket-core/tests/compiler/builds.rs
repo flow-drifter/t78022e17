@@ -1252,6 +1252,10 @@ async fn heads_are_those_the_table_store_gave() {
         json!({"id": "o-allow", "name": "o-allow", "purpose": "allow", "feeds": [{"feed": "o-hosts"}]}),
     )
     .await;
+    // The bundles' own first builds, of no names. The compiler asks for one again when it sees the
+    // second bundle while the first one's build runs, and that one would take in only the first of
+    // the files saved below (#2223).
+    common::idle(&c).await;
     let mut got: Vec<(&str, String)> = Vec::new();
 
     // 1. First files: names, a subdomain under a listed name, an exception, options, a pattern,
