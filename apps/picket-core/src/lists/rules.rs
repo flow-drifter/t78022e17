@@ -257,17 +257,16 @@ pub async fn get(s: &SharedState, bundle: &str, headers: &HeaderMap) -> Response
     }
     let etag = HeaderValue::from_str(&quoted).ok();
 
-    let file = tokio::fs::File::from_std(file);
-    let Ok(meta) = file.metadata().await else {
+    let Ok((body, len)) = crate::web::download::file_body(file, None) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let mut r = Response::new(crate::web::download::file_body(file, meta.len()));
+    let mut r = Response::new(body);
     let hs = r.headers_mut();
     hs.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
-    hs.insert(header::CONTENT_LENGTH, HeaderValue::from(meta.len()));
+    hs.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     hs.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     if let Some(v) = etag {
         hs.insert(header::ETAG, v);

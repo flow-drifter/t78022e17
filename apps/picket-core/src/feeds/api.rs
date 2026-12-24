@@ -1109,7 +1109,7 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
             tail.push_str("\",\"comment_lines\":[");
             send(tail)?;
             let text = crate::blobs::open_text(&data_dir, &blob)?;
-            comment_lines(text, format, |part| send(part).is_ok())?;
+            comment_lines(text, format, send)?;
             send("]}".into())
         })();
         // Without this the response fails, rather than ending as if it were whole.
@@ -1121,11 +1121,11 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
 }
 
 /// The numbers, from 1, of the lines of `text` that a feed of `format` reads as comments, separated by
-/// commas and given to `send` a bounded part at a time until it says to stop.
+/// commas and given to `send` a bounded part at a time until it fails.
 fn comment_lines(
     text: impl std::io::Read,
     format: picket_rules::formats::Format,
-    mut send: impl FnMut(String) -> bool,
+    send: impl Fn(String) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     use picket_rules::formats::{DEFAULT_MAX_LINE_LEN, Format, ReadLine, is_comment, read_bounded_line};
     use std::fmt::Write as _;
@@ -1142,7 +1142,7 @@ fn comment_lines(
         match read {
             ReadLine::Eof => {
                 if !part.is_empty() {
-                    send(part);
+                    send(part)?;
                 }
                 return Ok(());
             }
@@ -1153,8 +1153,8 @@ fn comment_lines(
         if is_comment(format, &String::from_utf8_lossy(&line)) {
             write!(part, "{comma}{number}").map_err(std::io::Error::other)?;
             comma = ",";
-            if part.len() >= 64 * 1024 && !send(std::mem::take(&mut part)) {
-                return Ok(());
+            if part.len() >= 64 * 1024 {
+                send(std::mem::take(&mut part))?;
             }
         }
     }

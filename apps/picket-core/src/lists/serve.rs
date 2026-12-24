@@ -51,8 +51,8 @@ fn not_found() -> Response {
 /// The file at `path`, streamed with its `Content-Length`; `None` when it can't be opened.
 async fn file_response(path: &std::path::Path) -> Option<Response> {
     let file = tokio::fs::File::open(path).await.ok()?;
-    let len = file.metadata().await.ok()?.len();
-    let mut r = Response::new(crate::web::download::file_body(file, len));
+    let (body, len) = crate::web::download::file_body(file.into_std().await, None).ok()?;
+    let mut r = Response::new(body);
     r.headers_mut()
         .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     Some(r)
