@@ -3125,7 +3125,25 @@ EOF
 	check "container Core serves the assembled UI" same_body "$base/" "$out/ui/dist/index.html"
 	check "container Core lists and serves both browser extension builds" \
 		verify_served_browser_extensions "$base" "$downloads" "$work/cookies" "$out/extension" "$v"
-	check "container Core stops cleanly" docker stop "$container_name"
+	check "container Core stops cleanly" stop_container_core "$container_name"
+
+	(umask 077 && openssl rand -hex 16 > "$work/new-password") || die "make a password"
+	check "passwd in a container reads the new password from a pipe" container_passwd "$work/new-password"
+	check "start Core again" docker start "$container_name"
+	check "container Core answers after the password change" wait_container_core "$container_name" "$base/healthz" 60
+	check "sign in with the new password" sign_in "$base" "$work/new-password"
+	check "container Core stops cleanly again" stop_container_core "$container_name"
+}
+
+# `docker stop` succeeds even when it has to kill the container.
+stop_container_core() { # container name
+	scc_name=$1
+	docker stop "$scc_name" && [ "$(docker inspect -f '{{.State.ExitCode}}' "$scc_name")" = 0 ]
+}
+
+container_passwd() { # password file
+	cp_password=$1
+	docker run --rm -i -v "$data:/var/lib/picket-core" "$container_image" passwd < "$cp_password"
 }
 
 # --- Pending stages -------------------------------------------------------------------------------
