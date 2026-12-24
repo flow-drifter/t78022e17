@@ -1284,27 +1284,29 @@ fn reconcile_systemd_log_filters(
     Ok(())
 }
 
-fn retire_obsolete_syslog_ng_files(
-    ledger: &StateLedger,
-    target: &Path,
+/// Deletes unchanged tracked files in `scope` at paths other than `known`, which another release
+/// used, and refuses edited ones. On an error the caller rolls back what `batch` already holds.
+fn retire_obsolete_host_files(
+    ledger: Option<&StateLedger>,
+    scope: &str,
+    known: &BTreeSet<String>,
+    label: &'static str,
     batch: &mut ReconcileBatch,
 ) -> Result<()> {
-    let known = BTreeSet::from([target.to_string_lossy().into_owned()]);
-    for entry in ledger.obsolete_host_files(&["syslog_ng:"], &known) {
+    let Some(ledger) = ledger else {
+        return Ok(());
+    };
+    for entry in ledger.obsolete_host_files(&[scope], known) {
         let p = Path::new(&entry.path);
         match check_tracked_host_file(&entry)? {
             TrackedFileStatus::Matches => {
                 let old = read_existing_file(p)?;
-                if let Err(err) = fs::remove_file(p) {
-                    rollback_all(&batch.backups);
-                    return Err(err)
-                        .with_context(|| format!("failed removing retired syslog-ng file {}", p.display()));
-                }
+                fs::remove_file(p).with_context(|| format!("failed removing {label} {}", p.display()))?;
                 if let Some(old_content) = old {
                     batch.backups.push(FileBackup {
                         path: p.to_path_buf(),
                         prev: Some(old_content),
-                        label: "retired syslog-ng filter",
+                        label,
                     });
                 }
                 batch.removed.push(p.to_path_buf());
@@ -1319,6 +1321,24 @@ fn retire_obsolete_syslog_ng_files(
         }
     }
     Ok(())
+}
+
+/// Applies `spec` as the only file in `scope`: files that another release tracked there go. Undone
+/// as a whole on an error.
+fn apply_only_host_file(
+    spec: &HostFileSpec<'_>,
+    scope: &str,
+    retired_label: &'static str,
+    ledger: Option<&StateLedger>,
+    batch: &mut ReconcileBatch,
+) -> Result<()> {
+    let known = BTreeSet::from([spec.target.to_string_lossy().into_owned()]);
+    let result = apply_host_file(spec, ledger, batch)
+        .and_then(|()| retire_obsolete_host_files(ledger, scope, &known, retired_label, batch));
+    if result.is_err() {
+        rollback_all(&batch.backups);
+    }
+    result
 }
 
 fn reconcile_syslog_ng_filter(
@@ -1338,7 +1358,7 @@ fn reconcile_syslog_ng_filter(
     let desired = enabled.then(render_syslog_ng_filter_conf);
 
     let mut batch = ReconcileBatch::new();
-    apply_host_file(
+    apply_only_host_file(
         &HostFileSpec {
             logical_key: KEY_SYSLOG_NG_FILTER,
             target: &target,
@@ -1347,15 +1367,11 @@ fn reconcile_syslog_ng_filter(
             lifecycle: FileLifecycle::Persistent,
             kind: HostFileKind::Plain,
         },
+        "syslog_ng:",
+        "retired syslog-ng filter",
         locked.ledger.as_ref(),
         &mut batch,
     )?;
-    if let Some(ledger) = locked.ledger.as_ref()
-        && let Err(err) = retire_obsolete_syslog_ng_files(ledger, &target, &mut batch)
-    {
-        rollback_all(&batch.backups);
-        return Err(err);
-    }
 
     let disk_changed = !batch.written.is_empty() || !batch.removed.is_empty();
     if disk_changed {
@@ -1402,7 +1418,7 @@ fn reconcile_bluetooth_modprobe(
     let desired = enabled.then(render_modprobe_bluetooth_conf);
 
     let mut batch = ReconcileBatch::new();
-    apply_host_file(
+    apply_only_host_file(
         &HostFileSpec {
             logical_key: KEY_BLUETOOTH_MODPROBE,
             target: &target,
@@ -1411,6 +1427,8 @@ fn reconcile_bluetooth_modprobe(
             lifecycle: FileLifecycle::Persistent,
             kind: HostFileKind::Plain,
         },
+        "bluetooth_modprobe:",
+        "retired Bluetooth modprobe blacklist",
         locked.ledger.as_ref(),
         &mut batch,
     )?;
@@ -1446,7 +1464,7 @@ fn reconcile_bluetooth_udev(
     let desired = enabled.then(render_udev_bluetooth_rules);
 
     let mut batch = ReconcileBatch::new();
-    apply_host_file(
+    apply_only_host_file(
         &HostFileSpec {
             logical_key: KEY_BLUETOOTH_UDEV,
             target: &target,
@@ -1455,6 +1473,8 @@ fn reconcile_bluetooth_udev(
             lifecycle: FileLifecycle::Persistent,
             kind: HostFileKind::Plain,
         },
+        "bluetooth_udev:",
+        "retired Bluetooth udev rules",
         locked.ledger.as_ref(),
         &mut batch,
     )?;
@@ -1498,9 +1518,11 @@ fn reconcile_bluetooth_systemd_dropins(
     let mut locked = lock_and_load_ledger_best_effort(state_path)?;
 
     let mut batch = ReconcileBatch::new();
+    let mut known = BTreeSet::new();
 
     for unit in BLUETOOTH_SYSTEMD_UNITS {
         let target = bluetooth_systemd_dropin_path(&abs_systemd, unit);
+        known.insert(target.to_string_lossy().into_owned());
         let desired = enabled.then(|| render_bluetooth_systemd_dropin(&target));
         let logical_key = bluetooth_systemd_key(unit);
         let spec = HostFileSpec {
@@ -1515,6 +1537,20 @@ fn reconcile_bluetooth_systemd_dropins(
             rollback_systemd_dropins(&batch);
             return Err(err);
         }
+    }
+    let retired_from = batch.removed.len();
+    if let Err(err) = retire_obsolete_host_files(
+        locked.ledger.as_ref(),
+        "bluetooth_systemd:",
+        &known,
+        "retired Bluetooth systemd drop-in",
+        &mut batch,
+    ) {
+        rollback_systemd_dropins(&batch);
+        return Err(err);
+    }
+    for dir in batch.removed[retired_from..].iter().filter_map(|p| p.parent()) {
+        drop(remove_empty_dir_best_effort(dir));
     }
 
     if !batch.backups.is_empty() && reload && path_is_dir(systemd_runtime_dir) {
@@ -5084,6 +5120,95 @@ mod tests {
             );
         }
         assert!(verify_managed_files_with(&cfg, paths, &controls).is_empty());
+    }
+
+    /// Files at paths that only another release used, recorded in the ledger.
+    #[test]
+    fn retired_bluetooth_files_are_removed_unless_edited() {
+        for enabled in [true, false] {
+            let env = TestEnv::new();
+            env.enable_bluetooth_host_dirs();
+            let mut cfg = env.default_cfg();
+            cfg.console_csp.enabled = false;
+            cfg.console_badge.enabled = false;
+            cfg.uidb_loopback.enabled = false;
+            cfg.log_filters.systemd = false;
+            cfg.log_filters.syslog_ng = false;
+            cfg.bluetooth_block.enabled = enabled;
+            let nginx = FakeNginx::healthy(true);
+            let syslog_ng = FakeSyslogNg::healthy(true);
+            let systemd = FakeSystemd::healthy(257);
+            let mut bluetooth = FakeBluetooth::new();
+            let paths = env.paths_with_etc_systemd();
+            let options = ApplyFilesOptions {
+                dry_run: false,
+                reload: true,
+                http_only: false,
+            };
+
+            let unit_dir = env.etc_systemd_dir.join("old-bluetooth.service.d");
+            fs::create_dir_all(&unit_dir).unwrap();
+            let old = [
+                ("bluetooth_modprobe:old", env.modprobe_dir.join("old-name.conf")),
+                ("bluetooth_udev:old", env.udev_rules_dir.join("old-name.rules")),
+                ("bluetooth_systemd:old", unit_dir.join("old-name.conf")),
+            ];
+            let edited = env.modprobe_dir.join("old-edited.conf");
+            fs::write(&edited, "# edited by an admin\n").unwrap();
+            crate::state::update_ledger(&env.state_path, |l| {
+                for (key, path) in &old {
+                    fs::write(path, "# old\n").unwrap();
+                    l.record_host_file(make_tracked_host_file(
+                        *key,
+                        path,
+                        "# old\n",
+                        FileLifecycle::Persistent,
+                    ));
+                }
+                l.record_host_file(make_tracked_host_file(
+                    "bluetooth_modprobe:edited",
+                    &edited,
+                    "# as written\n",
+                    FileLifecycle::Persistent,
+                ));
+                Ok(())
+            })
+            .unwrap();
+
+            // A failed udev reload puts the old rules back.
+            bluetooth.udev_reload_ok = false;
+            let controls = ManagedFileControls {
+                nginx: &nginx,
+                systemd: &systemd,
+                syslog_ng: &syslog_ng,
+                bluetooth: &bluetooth,
+                guard_chains: &GuardChainScan::default,
+            };
+            apply_managed_files_with(&cfg, paths, &controls, options).unwrap_err();
+            assert_eq!(fs::read_to_string(&old[1].1).unwrap(), "# old\n");
+
+            bluetooth.udev_reload_ok = true;
+            let controls = ManagedFileControls {
+                nginx: &nginx,
+                systemd: &systemd,
+                syslog_ng: &syslog_ng,
+                bluetooth: &bluetooth,
+                guard_chains: &GuardChainScan::default,
+            };
+            let err = apply_managed_files_with(&cfg, paths, &controls, options).unwrap_err();
+            assert!(format!("{err:#}").contains("externally modified"), "{err:#}");
+            for (_, path) in &old {
+                assert!(!path.try_exists().unwrap(), "{}", path.display());
+            }
+            assert!(!unit_dir.try_exists().unwrap());
+            assert_eq!(fs::read_to_string(&edited).unwrap(), "# edited by an admin\n");
+            let verify = verify_managed_files_with(&cfg, paths, &controls);
+            assert!(
+                !verify.failures.iter().any(|f| f.contains("stale tracked file")),
+                "{:?}",
+                verify.failures
+            );
+        }
     }
 
     #[test]

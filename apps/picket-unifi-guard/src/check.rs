@@ -2868,7 +2868,7 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
         .unwrap();
         fs::write(
             data_dir.join("state.json"),
-            format!(r#"{{"configs":[{{"hash":"{hash}","object":"{hash}"}}]}}"#),
+            format!(r#"{{"configs":[{{"hash":"{hash}"}}]}}"#),
         )
         .unwrap();
 
@@ -2929,7 +2929,7 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
         // Rejects non-hex path traversal hash in state.json
         fs::write(
             data_dir.join("state.json"),
-            r#"{"configs":[{"hash":"../etc/passwd","object":"x"}]}"#,
+            r#"{"configs":[{"hash":"../etc/passwd"}]}"#,
         )
         .unwrap();
         assert_eq!(detect_picket_edge_ui_url_with(&edge_json, &data_dir), None);
@@ -2942,11 +2942,7 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
         // Rejects symlinked state.json
         use std::os::unix::fs::symlink;
         let real_state = tmp.path().join("real-state.json");
-        fs::write(
-            &real_state,
-            format!(r#"{{"configs":[{{"hash":"{hash}","object":"{hash}"}}]}}"#),
-        )
-        .unwrap();
+        fs::write(&real_state, format!(r#"{{"configs":[{{"hash":"{hash}"}}]}}"#)).unwrap();
         fs::remove_file(data_dir.join("state.json")).unwrap();
         symlink(&real_state, data_dir.join("state.json")).unwrap();
         assert_eq!(detect_picket_edge_ui_url_with(&edge_json, &data_dir), None);
