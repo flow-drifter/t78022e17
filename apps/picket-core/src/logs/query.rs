@@ -2922,6 +2922,26 @@ pub fn trial_results(
     trial_results_capped(store, profile, bundle, scope, device, log, TRIAL_CAPS)
 }
 
+/// Adds the rules of one stored would-block, up to [`TRIAL_RULES_PER_NAME`] in all.
+fn add_trial_rules(rules: &mut std::collections::BTreeSet<TrialRule>, matches_json: Option<&str>) {
+    if rules.len() >= TRIAL_RULES_PER_NAME {
+        return;
+    }
+    let matches: Vec<Match> = matches_json
+        .and_then(|j| serde_json::from_str(j).ok())
+        .unwrap_or_default();
+    for m in matches {
+        if rules.len() == TRIAL_RULES_PER_NAME {
+            break;
+        }
+        rules.insert(TrialRule {
+            feed: m.feed,
+            rule: m.text,
+            role: m.role,
+        });
+    }
+}
+
 fn trial_results_capped(
     store: &LogStore,
     profile: &str,
@@ -2994,19 +3014,7 @@ fn trial_results_capped(
                 .entry(name)
                 .or_insert((0, stage.clone(), Default::default()));
             e.0 += 1;
-            if e.2.len() < TRIAL_RULES_PER_NAME {
-                let ms: Vec<Match> = mj.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
-                for m in ms {
-                    if e.2.len() == TRIAL_RULES_PER_NAME {
-                        break;
-                    }
-                    e.2.insert(TrialRule {
-                        feed: m.feed,
-                        rule: m.text,
-                        role: m.role,
-                    });
-                }
-            }
+            add_trial_rules(&mut e.2, mj.as_deref());
         }
     }
     let mut partial = Vec::new();
@@ -3643,6 +3651,37 @@ mod decode_tests {
 #[cfg(test)]
 mod trial_tests {
     use super::*;
+
+    /// One would-block with more matches than fit stops at the limit too.
+    #[test]
+    fn a_name_keeps_at_most_its_limit_of_rules() {
+        let row = |rules: std::ops::Range<usize>| {
+            let matches: Vec<Match> = rules
+                .map(|i| Match {
+                    bundle: "b".into(),
+                    feed: "f".into(),
+                    text: format!("||r{i}.example^"),
+                    line: None,
+                    format: None,
+                    role: MatchRole::WouldBlock,
+                    by: None,
+                    rule_type: "dns".into(),
+                    stage: "query".into(),
+                    value: "r.example".into(),
+                    entry: 1,
+                })
+                .collect();
+            serde_json::to_string(&matches).unwrap()
+        };
+        let mut rules = std::collections::BTreeSet::new();
+        add_trial_rules(&mut rules, None);
+        add_trial_rules(&mut rules, Some(&row(0..20)));
+        assert_eq!(rules.len(), 20);
+        add_trial_rules(&mut rules, Some(&row(0..60)));
+        assert_eq!(rules.len(), TRIAL_RULES_PER_NAME);
+        add_trial_rules(&mut rules, Some(&row(60..70)));
+        assert_eq!(rules.len(), TRIAL_RULES_PER_NAME);
+    }
 
     /// #128: `total` counts every would-block; a part cut short by a cap says so (`partial`,
     /// `complete`, a `null` distinct total), and a capped name no longer hides its device.
