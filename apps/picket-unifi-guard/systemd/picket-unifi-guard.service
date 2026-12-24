@@ -12,6 +12,8 @@ Restart=on-failure
 RestartSec=5
 ExecStart=/data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json apply
 ExecReload=/data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json apply
+TimeoutStartSec=2min
+TimeoutStopSec=10s
 Environment=MALLOC_ARENA_MAX=2
 MemoryHigh=48M
 MemoryMax=64M

@@ -217,13 +217,14 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
        loadable modules. Qualcomm's `bt_rproc` driver is intentionally **not** blacklisted so
        the kernel keeps its `remoteproc` handle to power off the bootloader-started M0 Bluetooth
        subsystem cleanly on every boot while leaving Wi-Fi `remoteproc` devices untouched.
-     - Writes `/etc/udev/rules.d/90-picket-unifi-guard-bluetooth.rules` to deauthorize USB
-       Bluetooth devices/interfaces (`ATTR{authorized}="0"` on USB-IF class `e0/01/01|04` and
-       `DRIVER=="btusb"`), soft-block Bluetooth `rfkill` switches (`ATTR{state}="0"`), and stop
-       Qualcomm Bluetopia Bluetooth remoteproc devices (`SUBSYSTEM=="remoteproc"`,
-       `DRIVERS=="bt_rproc_driver"`, `ATTR{state}="stop"`), covering UniFi OS kernels with
-       built-in `bluetooth`/`btusb` (such as UCG-Fiber) as well as Qualcomm Bluetopia IPQ5018
-       devices (such as UniFi Express).
+     - Writes `/etc/udev/rules.d/90-picket-unifi-guard-bluetooth.rules` to deauthorize USB Bluetooth
+       devices/interfaces (`ATTR{authorized}="0"` on USB-IF class `e0/01/01|04` and
+       `DRIVER=="btusb"`; a device that is itself class `e0/01/01|04` is switched off as a whole,
+       also from the events of its interfaces), soft-block Bluetooth `rfkill` switches
+       (`ATTR{state}="0"`), and stop Qualcomm Bluetopia Bluetooth remoteproc devices
+       (`SUBSYSTEM=="remoteproc"`, `DRIVERS=="bt_rproc_driver"`, `ATTR{state}="stop"`), covering
+       UniFi OS kernels with built-in `bluetooth`/`btusb` (such as UCG-Fiber) as well as Qualcomm
+       Bluetopia IPQ5018 devices (such as UniFi Express).
      - Writes add-only systemd drop-ins at
        `/etc/systemd/system/{bluetooth,bt,ble-http-transport,bluetooth-controller@,bt_hci}.service.d/picket-unifi-guard-bluetooth.conf`
        (`ConditionPathExists=!<dropin>`) so `systemctl start`/`enable` from OS updates or
@@ -236,6 +237,9 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
        `hci*` adapters, and unloads dynamically loaded Bluetooth modules from `/proc/modules`.
        Set `"bluetooth_block": { "enabled": false }` to disable and remove the managed block
        files.
+   - A guard that hangs keeps neither the gateway from starting nor later checks from running:
+     systemd ends `apply` after 2 minutes, `apply-files` after 3 and a check after 10
+     (`TimeoutStartSec=`), and gives up on a process it can't kill about 40 s later.
    - `apply-files` (and `systemctl reload picket-unifi-guard-files.service`) reconciles all
      managed integration files live (testing nginx and syslog-ng configs with automatic rollback on
      failure), and `check --repair` detects and restores missing or drifted files (and re-blocks

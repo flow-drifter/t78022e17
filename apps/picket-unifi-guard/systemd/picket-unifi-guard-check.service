@@ -6,6 +6,8 @@ RequiresMountsFor=/data/picket-unifi-guard
 [Service]
 Type=oneshot
 ExecStart=/data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json check --repair
+TimeoutStartSec=10min
+TimeoutStopSec=10s
 Environment=MALLOC_ARENA_MAX=2
 MemoryHigh=64M
 MemoryMax=96M
