@@ -2289,12 +2289,13 @@ impl Bypass {
         })))
     }
 
-    /// Makes the allows core grants (module docs) that the edge holds none for yet, in one write
-    /// (`via: core`). Returns what became of each grant acted on: `made` (also for one made
-    /// before: its id is an allow) or a refusal code (`invalid`, `unknown_device`, `bypass_off`,
-    /// `limit`). A grant past its expiry is left out (core stops listing it). An
-    /// `Err` (no synchronised clock, no active config, no usable UniFi assignment, the write
-    /// failed) records nothing: the grants are tried again with the next object.
+    /// Makes the allows core grants (module docs) that the edge holds none for yet (`via: core`),
+    /// in one write, or one at a time when together they don't fit the store. Returns what became
+    /// of each grant acted on: `made` (also for one made before: its id is an allow) or a refusal
+    /// code (`invalid`, `unknown_device`, `bypass_off`, `limit`). A grant past its expiry is left
+    /// out (core stops listing it). An `Err` (no synchronised clock, no active config, no usable
+    /// UniFi assignment, the write failed) reports nothing: the grants are tried again with the
+    /// next object, and one saved already counts as `made` then.
     pub async fn grant(&self, edge: &Edge, grants: &[GrantedAllow]) -> anyhow::Result<Vec<(String, String)>> {
         let _g = self.ops.lock().await;
         if !edge.clock.synced() {
