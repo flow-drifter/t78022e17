@@ -472,15 +472,21 @@ export function ManualLinesEditor({
   const tooLarge = byteSize > MAX_INLINE_FILE_BYTES || parsed.rows.length > MAX_INLINE_ROWS;
   const rows = editedRows ?? parsed.rows;
   const dirty = editedRows !== null;
+  const openLineChanged =
+    editingIndex !== null &&
+    openedRow !== null &&
+    (editText !== openedRow.text || editComment !== Boolean(openedRow.comment));
+  // What leaving the view would lose.
+  const unsaved = dirty || openLineChanged || newText.trim() !== "";
 
   const reviewed = [session.snapshot?.version, editedRows];
   const review = broad.reviewOf(reviewed);
   const saveLabel = review ? "Save anyway" : "Save changes";
 
   useEffect(() => {
-    onDirtyChange?.(dirty);
+    onDirtyChange?.(unsaved);
     return () => onDirtyChange?.(false);
-  }, [dirty, onDirtyChange]);
+  }, [unsaved, onDirtyChange]);
 
   const needle = search.trim().toLowerCase();
   const visibleEntries = useMemo(
@@ -493,8 +499,7 @@ export function ManualLinesEditor({
 
   /** Whether an open line has changes that aren't applied. If so, says so beside it and focuses it: a long list may have it out of view. */
   function refuseForOpenLine(): boolean {
-    if (editingIndex === null || !openedRow) return false;
-    if (editText === openedRow.text && editComment === Boolean(openedRow.comment)) return false;
+    if (editingIndex === null || !openLineChanged) return false;
     const line = rows[editingIndex]?.lineNo ?? editingIndex + 1;
     setUnapplied({ at: "line", text: `Line ${line} has changes that aren't applied. Apply or cancel them first.` });
     openInput.current?.focus();
@@ -622,7 +627,7 @@ export function ManualLinesEditor({
   return (
     <fieldset
       className="manual-lines-editor"
-      data-unsaved={dirty || undefined}
+      data-unsaved={unsaved || undefined}
       disabled={saveFile.isPending}
       onChange={() => setUnapplied(null)}
     >
