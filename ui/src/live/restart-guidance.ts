@@ -128,14 +128,6 @@ export function recordSavedRestartGuidance(
   for (const listener of entry.listeners) listener();
 }
 
-export function clearRecordedRestartGuidance(qc: QueryClient) {
-  const entry = getStore(qc);
-  if (!entry.notice && Object.keys(entry.baselines).length === 0) return;
-  entry.baselines = {};
-  entry.notice = null;
-  for (const listener of entry.listeners) listener();
-}
-
 export function useRecordedRestartGuidance(bootId: string | null | undefined): RecordedRestartNotice | null {
   const qc = useQueryClient();
   const entry = getStore(qc);

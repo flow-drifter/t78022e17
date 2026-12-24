@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -1176,12 +1176,12 @@ function acceptInFlightReason(accept: string | null | undefined): string | null 
   return null;
 }
 
-function checkProviderDisabledReason(feed: FeedDef, status: FeedStatus | undefined): string | undefined {
+function checkProviderDisabledReason(feed: FeedDef, status: FeedStatus | undefined): ReactNode {
   if (feed.enabled === false) {
     return "Enable this feed in Settings before checking its provider.";
   }
   if (status?.paused_until) {
-    return `Provider checks are paused until ${escapeControl(status.paused_until)}.`;
+    return <>Provider checks are paused until {timestamp(status.paused_until, undefined, { inline: true })}.</>;
   }
   return undefined;
 }
@@ -1191,7 +1191,7 @@ function PendingCheckProviderControl({
   pending,
   onCheck,
 }: Readonly<{
-  disabledReason: string | undefined;
+  disabledReason: ReactNode;
   pending: boolean;
   onCheck: () => void;
 }>) {

@@ -114,6 +114,16 @@ function makeClientView(overrides: Record<string, unknown> = {}) {
   };
 }
 
+it("offers Domain matching for the feeds whose format has it", () => {
+  const feeds = (["adblock", "hosts", "plain", "suricata", "misp-warninglist"] as const).map((format) => ({
+    id: `f-${format}`,
+    name: `Feed ${format}`,
+    format,
+  }));
+  const hit = buildFinderResults("domain matching", { feeds }).find((r) => r.setting?.field === "Domain matching");
+  expect(hit?.setting?.targets?.map((t) => t.id)).toEqual(["f-adblock", "f-hosts", "f-plain"]);
+});
+
 async function openFinder(query: string) {
   fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
   const input = await screen.findByLabelText("Search everywhere");

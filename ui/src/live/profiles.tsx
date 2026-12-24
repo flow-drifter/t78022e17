@@ -102,6 +102,8 @@ import {
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
 import {
+  MAX_ALLOW_S,
+  MIN_ALLOW_S,
   SINGLE_SWITCH_ON_POLICY,
   formatAllowDurationCompact,
   formatAllowDurationLabel,
@@ -117,9 +119,6 @@ import {
   type UniqueDeviceResolution,
 } from "./unifi-identity";
 import { mapWriteError } from "./write-feedback";
-
-const MAX_ALLOW_S = 72 * 3600;
-const MIN_ALLOW_S = 60;
 
 const LEAF_ERROR_KEYS: Record<string, readonly string[]> = {
   ttl: ["ttl", "ttl.min", "ttl.max"],

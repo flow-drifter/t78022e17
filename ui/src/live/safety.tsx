@@ -31,7 +31,6 @@ export type SafetyCategory = (typeof CATEGORIES)[number];
 export type SafetyDraft = Partial<Record<SafetyCategory, string[] | null>> & { major_sites?: boolean | null };
 
 const MAJOR_SITES = "safety_checks.major_sites";
-export const SAFETY_SETTING_PATHS: readonly string[] = [...CATEGORIES.map((cat) => `safety_checks.${cat}`), MAJOR_SITES];
 
 const DEFAULT_SAFETY: Record<SafetyCategory, readonly string[]> = {
   security: ["warn-common"],

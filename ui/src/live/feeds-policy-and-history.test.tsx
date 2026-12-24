@@ -6,6 +6,7 @@ import { parseCoreDuration } from "@/lib/duration";
 import { makeQueryClient } from "@/lib/query-client";
 import { manualCore } from "@/test/manual-core";
 import { mockApi, reply, type Call } from "@/test/mock-api";
+import { queryTime } from "../../console/routes";
 import { LiveApp } from "./app";
 import {
   RESET_FIELD,
@@ -2080,6 +2081,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
   });
 
   it("links only matching feed_held alert, pins accept/discard target across newer runs, and respects in-flight accept and actions (#1301)", async () => {
+    let pausedUntil: string | null = null;
     let pending: Record<string, unknown> | null = {
       run: 42,
       status: "held",
@@ -2119,6 +2121,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
           baseFeedStatus({
             feed: "prov-held",
             name: "Held Feed",
+            paused_until: pausedUntil,
             pending_update: pending as FeedStatus["pending_update"],
           }),
       },
@@ -2201,6 +2204,19 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     await waitFor(() => {
       expect(api.calls.some((c) => c.method === "POST" && c.path === "/feed-providers/prov-a/check")).toBe(true);
     });
+
+    // 4. While the provider is paused, the reason the check is off gives the time like other times.
+    pausedUntil = "2099-12-24T06:00:00Z";
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: qk.feed("prov-held", "status") });
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Check provider now" })).toHaveAttribute("aria-disabled", "true");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Check provider now" }));
+    const hint = await screen.findByText(/Provider checks are paused until/);
+    expect(hint).toHaveTextContent(`Provider checks are paused until ${queryTime(pausedUntil)}.`);
+    expect(hint.querySelector("time")).toHaveAttribute("datetime", "2099-12-24T06:00:00.000Z");
   });
 });
 

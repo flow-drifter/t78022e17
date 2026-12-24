@@ -45,6 +45,18 @@ describe("console model, schema-derived defaults, and MAC/query helpers", () => 
     expect(age(now / 1000 - 7200, now)).toBe("2h ago");
     expect(age(now / 1000 - 172800, now)).toBe("2d ago");
 
+    // A time ahead, as Unix seconds and as ISO text; one less than a minute away has no unit to show.
+    for (const at of [(s: number) => now / 1000 + s, (s: number) => new Date(now + s * 1000).toISOString()]) {
+      expect(age(at(59), now)).toBe("Just now");
+      expect(age(at(60), now)).toBe("in 1m");
+      expect(age(at(600), now)).toBe("in 10m");
+      expect(age(at(7200), now)).toBe("in 2h");
+      expect(age(at(259_200), now)).toBe("in 3d");
+      expect(age(at(-59), now)).toBe("Just now");
+      expect(age(at(-60), now)).toBe("1m ago");
+      expect(age(at(-7200), now)).toBe("2h ago");
+    }
+
     expect(memory(0)).toBe("0 MB");
     expect(memory(5000)).toBe("<0.01 MB");
     expect(memory(2_500_000)).toBe("2.50 MB");
