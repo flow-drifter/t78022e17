@@ -2044,6 +2044,39 @@ mod tests {
                 &[0, 0, 0, 0, 1],
                 &[4],
             ),
+            // So it does after a pattern of that feed, but a pattern that cancels the rewrite, or one of
+            // a third feed, changes nothing.
+            (
+                &[
+                    "||x.example^$dnsrewrite=REFUSED",
+                    "||x.example^$dnsrewrite=NXDOMAIN",
+                    "@@||w*.x.example^$dnsrewrite=NXDOMAIN",
+                    "@@||x.example^$dnsrewrite=REFUSED",
+                    "@@||x.example^$dnsrewrite",
+                ],
+                &[0, 0, 0, 0, 1],
+                &[4],
+            ),
+            (
+                &[
+                    nx,
+                    "@@||x.example^$dnsrewrite",
+                    "@@||w*.x.example^$dnsrewrite",
+                    "@@||x.example^$dnsrewrite",
+                ],
+                &[0, 0, 0, 1],
+                &[],
+            ),
+            (
+                &[
+                    nx,
+                    "@@||x.example^$dnsrewrite",
+                    "@@||w*.y.example^$dnsrewrite=REFUSED;;",
+                    "@@||x.example^$dnsrewrite",
+                ],
+                &[0, 0, 2, 1],
+                &[],
+            ),
             // A `$badfilter` rule with a rewrite acts as one.
             (
                 &[
@@ -2147,6 +2180,26 @@ mod tests {
         let c = rewrite_cancellations_within(&one_name, &own, limits);
         assert!(c.capped && c.get(r.len()).is_some());
         assert!(c.cancellers.iter().all(|c| !c.proven));
+
+        // Wherever it stops, it says so, and proves only what it has found.
+        let r = rules(&["||x.example^$dnsrewrite=NXDOMAIN;;", "@@||x.example^$dnsrewrite"]);
+        let scan = |work| {
+            let limits = ScanLimits {
+                work,
+                ..ScanLimits::default()
+            };
+            rewrite_cancellations_within(&r, &[0, 1], limits)
+        };
+        let full = scan(DEFAULT_SCAN_WORK);
+        assert!(!full.capped && full.work > 0);
+        for work in 0..full.work {
+            let c = scan(work);
+            assert!(c.capped, "{work}");
+            assert!(
+                c.cancellers.iter().all(|c| !c.proven || c.count > 0),
+                "{work}: {c:?}"
+            );
+        }
     }
 
     #[test]
@@ -2410,8 +2463,15 @@ mod tests {
             assert!(same.cancellers.is_empty(), "{exception}: {:?}", same.cancellers);
         }
         // Not the exact form alone (no address's text is three octets), a subdomain of a whole
-        // address, or octets no address in the range ends with: the matcher keeps the range.
-        for exception in ["@@|0.2.1^", "@@*.192.0.2.1^", "@@||0.3.1^", "@@||5^"] {
+        // address, octets no address in the range ends with, or a zero before one: the matcher keeps
+        // the range.
+        for exception in [
+            "@@|0.2.1^",
+            "@@*.192.0.2.1^",
+            "@@||0.3.1^",
+            "@@||5^",
+            "@@||0.2.01^",
+        ] {
             let mut r = plain(&["192.0.2.0/30"]);
             r.extend(rules(&[exception]));
             assert_eq!(r.len(), 2, "{exception}");
@@ -2694,11 +2754,15 @@ mod tests {
             ("||a.example^", "@@||a.example^$dnstype=A", true),
             ("||example.com^", "@@|a.example.com^$client=kid", true),
             ("||ads.example.lan", "@@||example.lan^", true),
+            ("||ads.example.lan", "@@||example.lan^|", true),
             ("||ads.example.lan", "@@|example.lan^", false),
             ("/^ads\\./", "@@||ok.example^", false),
             ("/smartpixel.", "@@||smartpixel.tv$important", true),
             ("/smartpixel.$important", "@@||smartpixel.tv", false),
             ("/^b\\.a\\.example/", "@@||a.example", false),
+            // One is for the name alone, the other for those below it.
+            ("*.a.example^", "@@|a.example^$dnstype=A", false),
+            ("|a.example^", "@@*.a.example^$dnstype=A", false),
             ("||2001:db8::1^|", "@@||2001:db8::1^", true),
             ("/^2001:/", "@@2001:db8::1", true),
             ("/^2002:/", "@@2001:db8::1", false),
@@ -2730,6 +2794,32 @@ mod tests {
         // One the compiled bundle takes into account leaves nothing whole.
         let c = report(&["||a.example^", "@@||ok.a.example^"], 0);
         assert!(!c.get(1).unwrap().own_name);
+    }
+
+    /// An exception can meet a block at names that neither of them spells out. One written as a regex is
+    /// refused for that in a manual file.
+    #[test]
+    fn exceptions_meet_only_the_blocks_they_share_a_name_with() {
+        for (block, exception, meets) in [
+            // A match that starts inside the key, of a block for subdomains alone.
+            ("*.tracker.example^", r"@@/tracker\.example$/", true),
+            ("*.q^", "@@/q$/", true),
+            // Two patterns: both must match, and a match of one doesn't end the search for the other's.
+            ("/ads.", r"@@/^ok\./", false),
+            (r"/\.tracker\./", "@@/^ads/", true),
+            // Open at its end, the block also meets names like `ads.lan.ok.example`.
+            ("||ads.lan", "@@||ok.example^", true),
+        ] {
+            let r = rules(&[block, exception]);
+            assert_eq!(r.len(), 2, "{block} {exception}");
+            let c = left_out_exceptions_within(&r, &[(), ()], ScanLimits::default());
+            let want = meets.then_some((true, false));
+            assert_eq!(
+                c.get(1).map(|c| (c.proven, c.own_name)),
+                want,
+                "{block} {exception}"
+            );
+        }
     }
 
     #[test]
