@@ -144,9 +144,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     let regex_patterns = ctx.patterns.as_ref().map_or(0usize, |p| {
         p.inputs
             .iter()
-            .filter(|i| {
-                i.spec.source.len() >= 2 && i.spec.source.starts_with('/') && i.spec.source.ends_with('/')
-            })
+            .filter(|i| picket_rules::adguard::is_regex_pattern(&i.spec.source))
             .count()
     });
     let wildcard_patterns = ctx

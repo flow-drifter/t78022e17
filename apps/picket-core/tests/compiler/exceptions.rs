@@ -535,6 +535,45 @@ async fn an_exception_lifts_the_block_of_its_form() {
     assert_eq!(blocked(&c, "fb", &ask).await, want);
 }
 
+/// An exception written like a hostname glob lifts it in its own list, and an incremental build follows
+/// the exception as a fresh bundle does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exception_lifts_the_hostname_glob_of_its_text() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let options = json!({"format_options": {"domains_as": "subdomains"}});
+    let (block, other) = ("ads*.example.com\nads*.bücher.de\n", "ads*.example.com\n");
+    lists.set_as(&c, "globs", block, options).await;
+    lists.set(&c, "other", "||x.example^\n").await;
+    let feeds = [("globs", "hot"), ("other", "hot")];
+    bundle(&c, "inc", &feeds).await;
+    let names = [
+        "ads1.example.com",
+        "x.ads1.example.com",
+        "ads1.xn--bcher-kva.de",
+        "ad.example.com",
+    ];
+    let lifting = format!("{block}@@ads*.example.com\n");
+    for (step, (list, text, want)) in [
+        ("globs", block, [true, true, true, false]),
+        ("globs", &lifting, [false, false, true, false]),
+        ("other", other, [true, false, true, false]),
+        ("other", "||x.example^\n", [false, false, true, false]),
+        ("globs", block, [true, true, true, false]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        lists.set(&c, list, text).await;
+        let fresh = format!("new{step}");
+        bundle(&c, &fresh, &feeds).await;
+        for id in ["inc", &fresh] {
+            assert_eq!(blocked(&c, id, &names).await, want, "{step}: {id}");
+            assert!(left_out(&c, id).await.is_empty(), "{step}: {id}");
+        }
+    }
+}
+
 /// A list's exceptions for names only `literal_punycode` takes work like others: at the block's own name
 /// and below a block, which then carries the name to the edge.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -459,8 +459,7 @@ pub fn rewrite_cancellations_within<F: PartialEq>(
     let count = |exceptions: bool, patterns: bool| {
         let of = |r: &&(usize, Rule)| {
             r.1.is_exception() == exceptions
-                && (!patterns
-                    || matches!(r.1.kind, Kind::Pattern | Kind::Regex) && keyed_equivalent(&r.1).is_none())
+                && (!patterns || r.1.kind.is_pattern() && keyed_equivalent(&r.1).is_none())
         };
         u64::try_from(plain.iter().filter(of).count()).unwrap_or(u64::MAX)
     };
@@ -797,7 +796,7 @@ impl BlocksByName {
             self.keyed.entry(name.reversed()).or_default().push((i, flags));
             return;
         }
-        if !matches!(r.kind, Kind::Pattern | Kind::Regex) {
+        if !r.kind.is_pattern() {
             return;
         }
         self.patterns.push(i);
@@ -1188,7 +1187,7 @@ fn ip_range_cancellations<F: PartialEq>(
             Some(range) => addressed.push((range, i)),
             None => match exception_suffix(r, e) {
                 Some(suffix) => suffixed.entry(suffix).or_default().push(i),
-                None if e.is_none() && matches!(r.kind, Kind::Pattern | Kind::Regex) => patterns.push(i),
+                None if e.is_none() && r.kind.is_pattern() => patterns.push(i),
                 None => {}
             },
         }
@@ -1316,7 +1315,7 @@ pub fn is_pattern_exception(r: &Rule) -> bool {
         && !r.is_badfilter()
         && !r.is_rewrite()
         && !r.kind.is_browser()
-        && matches!(r.kind, Kind::Pattern | Kind::Regex)
+        && r.kind.is_pattern()
         && keyed_equivalent(r).is_none()
 }
 
@@ -1460,8 +1459,7 @@ fn keyed_pattern_cancellations<F: PartialEq>(
     let is_keyed = |i: usize, r: &Rule| {
         as_key(i).is_some() || matches!(r.kind, Kind::Name | Kind::HostMapping | Kind::IpLiteral)
     };
-    let is_pattern =
-        |i: usize, r: &Rule| as_key(i).is_none() && matches!(r.kind, Kind::Pattern | Kind::Regex);
+    let is_pattern = |i: usize, r: &Rule| as_key(i).is_none() && r.kind.is_pattern();
     // A key's name and forms (a keyed-equivalent pattern's own).
     let key_of = |i: usize| -> Option<(crate::name::RuleName, Flags)> {
         match as_key(i) {
@@ -2461,7 +2459,7 @@ mod tests {
             let mut r = plain(&[range]);
             r.extend(rules(&[exception]));
             assert_eq!(r.len(), 2, "{exception}");
-            assert!(matches!(r[1].kind, Kind::Pattern | Kind::Regex), "{exception}");
+            assert!(r[1].kind.is_pattern(), "{exception}");
             assert!(meets_ip_ranges(&r[1]), "{exception}");
             assert_eq!(ip_outcome(&r, ip), Outcome::Exception, "{exception}");
             let c = cross_feed_cancellations(&r, &[1, 2]);

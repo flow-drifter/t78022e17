@@ -48,7 +48,7 @@ use picket_rules::matcher::{PatternRegex, RegexProvider, is_pattern, pattern_cop
 use picket_rules::name::OwnedName;
 use picket_rules::order::MatchOrder;
 use picket_rules::rule::{PatternForm, PatternSpec};
-use picket_rules::{BundleMatcher, Kind, MatchResult, QueryCtx, Rule, RuleType};
+use picket_rules::{BundleMatcher, MatchResult, QueryCtx, Rule, RuleType};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -1538,7 +1538,7 @@ impl ReplayCaches {
         if !found.over_cap {
             src.special((feed, run), Special::Badfilters, &mut |e| {
                 if let Some(row) = view.row_of(e, &mut bad)
-                    && matches!(row.rule.key_kind(), Kind::Pattern | Kind::Regex)
+                    && row.rule.key_kind().is_pattern()
                     && !(too_many && row.rule.is_exception())
                 {
                     found.bytes = found.bytes.saturating_add(row_bytes(&row));

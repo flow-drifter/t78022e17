@@ -71,6 +71,10 @@ where"). urlfilter reads each as a pattern over the name's text:
 - Text and regexes that no hostname and no address can hold (`&ad=`, `/^https:\/\/x\.com\/ads/`) are browser
   rules. urlfilter blocks names with other bytes by them (`x&ad=1.example.com`), as by path rules.
   Text that is no rule for either (`a.example,b.example`) is dropped and counted as `Unusable`.
+- The start of an address with a dot at its end (`||10.10.34.^`) is a browser rule too. Other names lose that
+  dot (`||example.com.^` is `||example.com^`). urlfilter matches neither.
+- `@@ads*.example.com` is an exception of the hostname with a star, whose star stays inside its label.
+  urlfilter finds the text anywhere in a name.
 - `||name` and `||name^|` with a complete name are `||name^`. urlfilter also blocks `example.com.evil.net` by
   `||example.com`, and by `||example.com^|` no name below with other bytes.
 - `://ads.` is `||ads.`, found at every label. urlfilter finds it where a name starts.

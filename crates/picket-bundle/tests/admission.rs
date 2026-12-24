@@ -203,6 +203,61 @@ fn a_pattern_two_feeds_list_is_charged_once() {
     assert_eq!(m.matches.iter().map(|m| m.rule).collect::<Vec<_>>(), [0, 20]);
 }
 
+/// A hostname glob and its regex written out are two patterns, each at its own cost, where they are looked
+/// for by different texts, and otherwise one. In either order both sides decide the same, and an exception written like the
+/// glob lifts its own feed's only.
+#[test]
+fn a_glob_and_its_regex_written_out_are_charged_as_they_are_held() {
+    let same = ["adserver*.de", r"/^adserver[^\\.]*\.de$/"].map(|l| [l.to_string()]);
+    let (b, _, c) = feeds_at_budget([&same[0], &same[1]], DEFAULT_BUDGET);
+    let admitted = &c.pattern_admission;
+    assert_eq!((admitted.resident.len(), admitted.copies.len()), (1, 1));
+    assert_eq!(b.patterns().patterns.len(), 1);
+
+    let glob = ["ads*.bücher.de".to_string(), "Ads*.Example.com".to_string()];
+    let regex = [
+        r"/^ads[^\\.]*\.xn--bcher-kva\.de$/",
+        r"/^ads[^\\.]*\.example\.com$/",
+    ]
+    .map(String::from);
+    let lifted = [&glob[..], &["@@ads*.example.com".to_string()]].concat();
+    let cost: usize = parse_rules(&[&glob[..], &regex[..]].concat())
+        .iter()
+        .filter_map(|r| picket_rules::matcher::pattern_cost(&r.pattern_spec()?))
+        .sum();
+    // Just enough room for the four, then too little for the last.
+    let budget = cost.div_ceil(3) * 4;
+    let (idn, com) = ("ads1.xn--bcher-kva.de", "ads1.example.com");
+    for feeds in [[&glob[..], &regex[..]], [&regex[..], &glob[..]]] {
+        let (b, r, c) = feeds_at_budget(feeds, budget);
+        assert_eq!(
+            (b.patterns().patterns.len(), c.pattern_admission.copies.len()),
+            (4, 0)
+        );
+        for (name, want) in [
+            (idn, Outcome::Block),
+            (com, Outcome::Block),
+            ("x.ads1.example.com", Outcome::None),
+            ("ads1.example.de", Outcome::None),
+        ] {
+            assert_eq!(agreed(&b, &r, name), want, "{name}");
+        }
+        let (b, r, _) = feeds_at_budget(feeds, budget - 4);
+        assert_eq!(b.patterns().patterns.len(), 3);
+        assert_eq!(r.patterns_over_budget(), [3]);
+        assert_eq!(agreed(&b, &r, com), Outcome::Block);
+    }
+    for (feeds, want) in [
+        ([&lifted[..], &regex[..]], Outcome::Block),
+        ([&regex[..], &lifted[..]], Outcome::Block),
+        ([&lifted[..], &lifted[..]], Outcome::None),
+    ] {
+        let (b, r, _) = feeds_at_budget(feeds, DEFAULT_BUDGET);
+        assert_eq!(agreed(&b, &r, com), want);
+        assert_eq!(agreed(&b, &r, idn), Outcome::Block);
+    }
+}
+
 /// A feed's `$badfilter` rules and exceptions cancel its own copy of a pattern. The other feed's stays,
 /// also where the cancelled one comes first.
 #[test]

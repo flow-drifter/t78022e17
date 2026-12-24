@@ -212,9 +212,7 @@ impl Special {
             return false;
         }
         match self {
-            Special::Patterns => {
-                matches!(e.kind, Kind::Pattern | Kind::Regex) || (e.kind == Kind::Badfilter && e.ip.is_none())
-            }
+            Special::Patterns => e.kind.is_pattern() || (e.kind == Kind::Badfilter && e.ip.is_none()),
             Special::IpRules => e.ip.is_some(),
             Special::Rewrites => e.value_json.contains("\"dnsrewrite\""),
             Special::Entities => e.value_json.contains("\"denyallow_entities\""),
@@ -247,12 +245,9 @@ impl Added {
     pub fn takes(self, e: &Entry) -> bool {
         match self {
             Added::Any => matches!(e.rule_type, RuleType::Dns | RuleType::Ip),
-            Added::Keys => e.rule_type == RuleType::Dns && !matches!(e.kind, Kind::Pattern | Kind::Regex),
+            Added::Keys => e.rule_type == RuleType::Dns && !e.kind.is_pattern(),
             Added::Addresses => e.rule_type == RuleType::Ip && e.ip.is_some(),
-            Added::Patterns => {
-                matches!(e.rule_type, RuleType::Dns | RuleType::Ip)
-                    && matches!(e.kind, Kind::Pattern | Kind::Regex)
-            }
+            Added::Patterns => matches!(e.rule_type, RuleType::Dns | RuleType::Ip) && e.kind.is_pattern(),
         }
     }
 }

@@ -337,6 +337,7 @@ mod tests {
                 Unsupported::PatternBlock,
             ),
             ("/ads1.\n@@||ads1.exam\n", Unsupported::Wildcard),
+            ("ads*.example.com\n@@ad*.example.com\n", Unsupported::Wildcard),
             ("/ads1.\n@@||ads1.example.com\n", Unsupported::PatternBlock),
             (
                 "||example.com^\n@@||ok.example.com^\n@@||ok.example.com^$dnstype=A,badfilter\n",
@@ -366,6 +367,7 @@ mod tests {
             "||example.com^$important\n@@||ok.example.com^$dnstype=A\n",
             "||ads*.example.com^\n@@||other.example.org^\n",
             "||ads*.example.com^\n||ads*.example.com^$badfilter\n@@||ads1.example.com^\n",
+            "ads*.example.com\n||example.org^\n@@ads*.example.com\n",
             "||192.0.2.1^\n@@||192.0.2.1^\n",
             "192.0.2.0/24\n||192.0.2.1^\n||192.0.2.10^\n/ads/\n@@192.0.2.1\n",
             "2001:db8::/32\n||2001:db8::1^\n||192.0.2.1^\n/ads/\n@@||2001:db8::1^\n",

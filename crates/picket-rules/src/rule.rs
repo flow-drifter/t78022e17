@@ -134,6 +134,11 @@ impl Kind {
         })
     }
 
+    /// True for the kinds matched against a name's or address's text: wildcards and regexes.
+    pub fn is_pattern(self) -> bool {
+        matches!(self, Kind::Pattern | Kind::Regex)
+    }
+
     /// True for the browser kinds.
     pub fn is_browser(self) -> bool {
         matches!(
@@ -156,6 +161,10 @@ pub struct RuleSpec {
     /// rules, hosts lines and `plain`/MISP names, which `$badfilter` never touches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
+    /// The hostname glob (`ads*.example.com`) that a [`Kind::Regex`] key was made from, lowercase and
+    /// with IDN labels as A-labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glob: Option<String>,
     /// `badfilter` rules: the kind of the rules they target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<Kind>,
@@ -403,6 +412,9 @@ impl Rule {
         {
             return Err("a host mapping needs its address, and only a mapping has one");
         }
+        if self.spec.glob.is_some() && target != Kind::Regex {
+            return Err("a hostname glob is stored as a regex");
+        }
         Ok(())
     }
 
@@ -453,7 +465,7 @@ impl Rule {
         self.spec
             .pattern
             .as_deref()
-            .or_else(|| matches!(self.kind, Kind::Pattern | Kind::Regex).then_some(self.key.as_str()))
+            .or_else(|| self.kind.is_pattern().then_some(self.key.as_str()))
     }
 
     /// The name of a keyed rule (name, host mapping, IP literal, or a badfilter targeting one).
@@ -532,10 +544,17 @@ impl Rule {
         }
     }
 
+    /// The text a name has to hold for this wildcard or regex to be tried: urlfilter's shortcut, or a
+    /// hostname glob's longest text between its stars. Every match of the glob holds that too, and fewer
+    /// other names do than what urlfilter finds in the regex.
+    pub(crate) fn shortcut(&self) -> Option<String> {
+        adguard::shortcut(self.spec.glob.as_deref().unwrap_or(&self.key))
+    }
+
     /// The `patterns.bin` view of a wildcard or regex rule (bundles.md §4). Patterns use the
     /// `_EXACT` bits. `None` for other kinds, and for a `$badfilter` rule without `$dnsrewrite`.
     pub fn pattern_spec(&self) -> Option<PatternSpec> {
-        if !matches!(self.key_kind(), Kind::Pattern | Kind::Regex) {
+        if !self.key_kind().is_pattern() {
             return None;
         }
         let rich = self.rich();
@@ -552,7 +571,7 @@ impl Rule {
                 PatternForm::of(&source)
             },
             target: adguard::match_target(&source),
-            shortcut: adguard::shortcut(&source),
+            shortcut: self.shortcut(),
             flags: if rich.is_some() { Flags::HAS_RICH } else { exact },
             rich: rich.map(|mut r| {
                 r.flags = exact;
@@ -640,7 +659,8 @@ pub struct PatternSpec {
     pub form: PatternForm,
     /// What it runs against.
     pub target: MatchTarget,
-    /// urlfilter's shortcut: a literal that must occur in `"http://"` + text for the rule to match.
+    /// urlfilter's shortcut: a literal that must occur in `"http://"` + text for the rule to match. Of a
+    /// hostname glob, the longest text between its stars.
     /// It doubles as the Aho-Corasick prefilter literal; a rule without one runs on every query.
     pub shortcut: Option<String>,
     /// `_EXACT` level bits, or `HAS_RICH` alone when `rich` is set.

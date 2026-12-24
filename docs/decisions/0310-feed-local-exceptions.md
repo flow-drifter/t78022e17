@@ -60,7 +60,8 @@ A rule in `rich.json` has a typed field, `except`, with five lists. It came with
   `:`. Those stay blocked, as a bare address blocks no other either. An IP rule left so isn't reported;
   a key or a pattern is, as an odd overlap.
 - **A wildcard or regex block goes when an exception of its feed has the same text**, as one matches
-  whatever the other does. `||2001:db8::1^` is such a block: an IPv6 address has no key.
+  whatever the other does. `||2001:db8::1^` is such a block: an IPv6 address has no key. A hostname glob
+  (`ads*.example.com`) goes with `@@ads*.example.com`, which is read as an exception of the same glob.
 - Host mappings are narrowed like blocks. `$dnsrewrite` rules and `@@…$dnsrewrite` keep acting
   across the bundle, and so do all exceptions in bundles that don't block.
 

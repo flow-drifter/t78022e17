@@ -157,7 +157,7 @@ fn names_for(lines: &[String]) -> Vec<Vec<Vec<u8>>> {
     }
     let patterns: Vec<_> = rules
         .iter()
-        .filter(|r| matches!(r.kind, Kind::Pattern | Kind::Regex))
+        .filter(|r| r.kind.is_pattern())
         .filter_map(|r| r.pattern_spec()?.shortcut)
         .collect();
     let step = (patterns.len() / 1_000).max(1);

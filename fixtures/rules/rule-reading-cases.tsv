@@ -9,6 +9,14 @@
 1	||cdn77.org^*.mp4$badfilter	browser
 1	stun:35.224.227.218^	browser
 1	&ad=$dnstype=A	unusable
+1	||10.10.34.^	browser
+1 keep	||192.0.2.1.^	name 192.0.2.1 and below
+1	://10.10.34.^	browser
+1	||10.10.34.^$dnstype=A	unusable
+1 keep	||10.10.34^	name 10.10.34 and below
+1 keep	||10.10.34.	dns ||10.10.34.
+1 keep	||example.com.^	name example.com and below
+1 keep	||4.example.com.^	name 4.example.com and below
 1	&ad=$badfilter	browser
 1 keep	||example.com^*	dns ||example.com^*
 1 keep	||example.com^^	dns ||example.com^^
@@ -149,6 +157,10 @@
 16	amic.ru партнеров)	unusable
 16	hdfilmcehennemi.nl,pekcazip.com	unusable
 16	||liadm.com^ -- liveintent	unusable
+16	||www,b.example.com^	unusable
+16	||example.com^*,ad$dnstype=A	unusable
+16 keep	||example.com^*,ad	browser
+16 keep	@@||example.com^*,	browser
 16 keep	||bücher.de^	name xn--bcher-kva.de and below
 16 keep	||a.com^$client='Kids tablet'	name a.com and below
 16 keep	=336x280,	browser
