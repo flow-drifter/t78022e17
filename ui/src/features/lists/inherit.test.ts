@@ -30,6 +30,16 @@ describe("saving over a preset switched elsewhere", () => {
     const was = quad9({ transport: "dot", address: "v4a" });
     expect(overIntent(was, quad9({ transport: "dot", address: "v4b" }), quad9({ transport: "doh", address: "v4a" }), UPSTREAM_LAYERS)).toEqual(quad9({ transport: "doh", address: "v4b" }));
   });
+  it("merges keys added by both sides to an empty object", () => {
+    const quad9 = (params: object) => ({ id: "u", name: "Mine", preset: { id: "quad9", params } });
+    expect(overIntent(quad9({}), quad9({ address: "v4b" }), quad9({ transport: "doh" }), UPSTREAM_LAYERS)).toEqual(quad9({ transport: "doh", address: "v4b" }));
+    expect(overIntent(quad9({}), { ...quad9({}), name: "New" }, quad9({}), UPSTREAM_LAYERS)).toEqual({ ...quad9({}), name: "New" });
+  });
+  it("keeps a preset's changed transport with the fields that fit it", () => {
+    const doh = { id: "u", name: "Mine", preset: { id: "quad9", params: { transport: "doh" } } };
+    const dot = { ...doh, preset: { id: "quad9", params: { transport: "dot" } } };
+    expect(overIntent(doh, { ...doh, path: "/mine" }, { ...dot, name: "Theirs" }, UPSTREAM_LAYERS)).toEqual({ ...doh, name: "Theirs", path: "/mine" });
+  });
   it("keeps a changed protocol's fields together", () => {
     const dot = { id: "u", name: "Mine", preset: null, protocol: "dot", ip: "192.0.2.1", port: 853, tls_host: "dns.example" };
     const udp = { id: "u", name: "Mine", preset: null, protocol: "udp", ip: "192.0.2.1", port: 53 };
