@@ -48,6 +48,16 @@ fn not_found() -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
+/// The file at `path`, streamed with its `Content-Length`; `None` when it can't be opened.
+async fn file_response(path: &std::path::Path) -> Option<Response> {
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let len = file.metadata().await.ok()?.len();
+    let mut r = Response::new(crate::web::download::file_body(file, len));
+    r.headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    Some(r)
+}
+
 /// `GET /lists/{*path}`.
 pub async fn get(State(s): State<SharedState>, Path(p): Path<String>, headers: HeaderMap) -> Response {
     if let Some(bundle) = p.strip_suffix(".rules").filter(|b| segment_ok(b)) {
@@ -105,11 +115,9 @@ pub async fn get(State(s): State<SharedState>, Path(p): Path<String>, headers: H
         g.push(".gz");
         file = g.into();
     }
-    let bytes = match tokio::fs::read(&file).await {
-        Ok(b) => b,
-        Err(_) => return not_found(),
+    let Some(mut r) = file_response(&file).await else {
+        return not_found();
     };
-    let mut r = Response::new(Body::from(bytes));
     let h = r.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
@@ -173,21 +181,12 @@ async fn get_suricata_archive(s: &SharedState, bundle: &str, headers: &HeaderMap
         return r;
     }
     let file_path = s.data_dir.join(&path);
-    let file = match tokio::fs::File::open(&file_path).await {
-        Ok(f) => f,
-        Err(_) => return not_found(),
+    let Some(mut r) = file_response(&file_path).await else {
+        return not_found();
     };
-    let len = file.metadata().await.ok().map(|m| m.len());
-    let stream = tokio_util::io::ReaderStream::new(file);
-    let mut r = Response::new(Body::from_stream(stream));
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/gzip"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    if let Some(n) = len
-        && let Ok(v) = HeaderValue::from_str(&n.to_string())
-    {
-        h.insert(header::CONTENT_LENGTH, v);
-    }
     if let Ok(v) = HeaderValue::from_str(&quoted) {
         h.insert(header::ETAG, v);
     }

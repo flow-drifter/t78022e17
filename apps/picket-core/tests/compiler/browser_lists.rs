@@ -756,6 +756,105 @@ async fn suricata_rules_file() {
     assert_eq!(st["rules_file"], Value::Null);
 }
 
+/// Clients that take no more than the start of a rules file hold nothing the rest of core needs:
+/// with more of them than core has blocking threads (512), other downloads and the signed-in API
+/// still answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_rules_downloads_leave_core_answering() {
+    const PER_CONNECTION: usize = 128;
+    let c = core().await;
+    manual_feed(&c, "et", json!({"format": "suricata", "category": "security"})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "sb",
+        json!({"id": "sb", "name": "sb", "feeds": [{"feed": "et"}]}),
+    )
+    .await;
+    // Well past the 64 KiB chunks and the queue a response could hide in.
+    let pad = "x".repeat(900);
+    let rules: String = (1..=1500)
+        .map(|sid| {
+            format!(
+                "alert dns any any -> any any (msg:\"{pad}\"; dns.query; content:\"n{sid}.example\"; sid:{sid}; rev:1;)\n"
+            )
+        })
+        .collect();
+    save(&c, "et", &rules).await;
+
+    let url = format!("{}/lists/sb.rules", c.downloads("http"));
+    let deadline = std::time::Duration::from_secs(60);
+    let stalled = tokio::time::timeout(deadline, async {
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            let slow = common::stalling_client();
+            let all = (0..PER_CONNECTION).map(|_| slow.get(&url).send());
+            held.extend(futures_util::future::try_join_all(all).await.unwrap());
+        }
+        held
+    })
+    .await
+    .expect("every download starts");
+    assert!(stalled.iter().all(|r| r.status() == StatusCode::OK));
+
+    let (st, feeds) = get(&c, "/feeds").await;
+    assert_eq!(st, StatusCode::OK, "{feeds}");
+    let r = fetch(&c, "/lists/sb.rules", &[]).await;
+    let want = format!("# picket feed: et\n{rules}");
+    assert_eq!(r.headers()["content-length"], want.len().to_string().as_str());
+    assert!(r.text().await.unwrap() == want, "the whole file");
+    // One that starts reading again gets the whole file too, as it was when it asked.
+    save(
+        &c,
+        "et",
+        "alert dns any any -> any any (msg:\"v2\"; dns.query; content:\"v2.example\"; sid:9; rev:1;)\n",
+    )
+    .await;
+    let r = stalled.into_iter().next().unwrap();
+    assert!(r.text().await.unwrap() == want, "the whole file");
+}
+
+/// A list of many chunks arrives whole, plain and compressed, with its headers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_list_is_streamed_whole() {
+    let c = core().await;
+    browser_feed(&c, "bf").await;
+    put_entity(
+        &c,
+        "bundles",
+        "bl",
+        json!({"id": "bl", "name": "bl", "feeds": [{"feed": "bf"}]}),
+    )
+    .await;
+    let rules: String = (0..5000).map(|n| format!("||n{n}.example/{n}.js\n")).collect();
+    save(&c, "bf", &rules).await;
+    build(&c, "bl").await;
+    picket_core::lists::build_bundle_list(&c.state, "bl")
+        .await
+        .unwrap();
+    let raw = reqwest::Client::builder().no_proxy().no_gzip().build().unwrap();
+    let url = format!("{}/lists/bl.txt", c.downloads("http"));
+    for (encoding, file) in [("identity", "bl.txt"), ("gzip", "bl.txt.gz")] {
+        let r = raw
+            .get(&url)
+            .header("Accept-Encoding", encoding)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let on_disk = std::fs::read(c.state.data_dir.join("lists").join(file)).unwrap();
+        let h = r.headers();
+        assert_eq!(h["content-length"], on_disk.len().to_string().as_str());
+        assert_eq!(h["content-type"], "text/plain; charset=utf-8");
+        assert_eq!(h["vary"], "Accept-Encoding");
+        assert_eq!(h["cache-control"], "no-cache");
+        assert!(h.contains_key("etag") && h.contains_key("last-modified"));
+        assert_eq!(h.contains_key("content-encoding"), encoding == "gzip");
+        assert!(on_disk.len() > 3 * 4096, "several chunks");
+        assert!(r.bytes().await.unwrap() == on_disk, "{file}");
+    }
+}
+
 /// An IDS bundle (#316): `ids-common` serves its Suricata feeds' rules file but compiles nothing,
 /// so no rule of it blocks, allows or reaches an edge.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

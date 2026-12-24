@@ -137,6 +137,8 @@ pub struct Lists {
     verified_full: Mutex<HashMap<String, VerifiedFull>>,
     /// Bundle → `(purpose, suricata_rules)` to notice Suricata ruleset toggle or purpose changes.
     suricata_digests: Mutex<HashMap<String, (BundlePurpose, bool)>>,
+    /// The original-signature files being served.
+    rules_files: Arc<tokio::sync::Mutex<rules::RulesFiles>>,
 }
 
 impl Lists {

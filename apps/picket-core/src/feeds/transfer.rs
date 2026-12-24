@@ -39,7 +39,6 @@ use std::io::{BufRead, Read};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use bytes::Bytes;
 use rusqlite::OptionalExtension;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -54,6 +53,7 @@ use crate::config::model::{
 use crate::config::{Actor, EntityKind, Op};
 use crate::modules::download::ctx::{SyncStageWriter, stage_sync_in};
 use crate::state::SharedState;
+use crate::web::download::BodyWriter;
 use picket_rules::{Rule, RuleType};
 
 /// A JSON export may be this many times the download size cap after decompression (api.md §7):
@@ -268,7 +268,8 @@ pub struct Export {
 
 /// Streams chunks a blocking writer produces.
 struct Chunks {
-    tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    body: BodyWriter,
+    idle: std::time::Duration,
     buf: Vec<u8>,
 }
 
@@ -285,8 +286,9 @@ impl Chunks {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let b = Bytes::from(std::mem::take(&mut self.buf));
-        self.tx.blocking_send(Ok(b)).map_err(|_| ())
+        self.body
+            .send_blocking(std::mem::take(&mut self.buf), self.idle)
+            .map_err(|_| ())
     }
 }
 
@@ -300,13 +302,18 @@ pub async fn export(
     let def = def.clone();
     let conn = state.db.stream_reader()?;
     let reg = state.entries.registry().clone();
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    let (writer, body) = crate::web::download::body(8);
+    let idle = state.recovery.stream_idle();
     let (head_tx, head_rx) = tokio::sync::oneshot::channel::<(&'static str, String)>();
     let feed = def.id.clone();
     let now = state.clock.now_ts();
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        let mut out = Chunks { tx, buf: Vec::new() };
+        let mut out = Chunks {
+            body: writer,
+            idle,
+            buf: Vec::new(),
+        };
         let r = (|| -> Result<(), ()> {
             // One view: the entries and their dates come from one publication of the feed's
             // store, and the settings are those of the run behind it, so an ingest meanwhile
@@ -542,24 +549,17 @@ pub async fn export(
             }
             out.flush()
         })();
-        if r.is_err() {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best-effort channel send; receiver may have dropped"
-            )]
-            let _ = out
-                .tx
-                .blocking_send(Err(std::io::Error::other("the export stopped")));
+        if r.is_ok() {
+            out.body.finish();
         }
     });
     let (content_type, filename) = head_rx
         .await
         .map_err(|_| anyhow::anyhow!("the export could not read the feed"))?;
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|x| (x, rx)) });
     Ok(Export {
         content_type,
         filename,
-        body: axum::body::Body::from_stream(stream),
+        body,
     })
 }
 

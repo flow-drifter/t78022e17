@@ -496,6 +496,19 @@ pub fn client() -> reqwest::Client {
         .unwrap()
 }
 
+/// A client whose every response stalls after its first bytes, until its body is read: over
+/// HTTP/2 without TLS, with a flow-control window of 1 KiB a response. All its requests share one
+/// connection.
+pub fn stalling_client() -> reqwest::Client {
+    init_http_provider();
+    reqwest::Client::builder()
+        .no_proxy()
+        .http2_prior_knowledge()
+        .http2_initial_stream_window_size(1024)
+        .build()
+        .unwrap()
+}
+
 /// Runs the binary to completion.
 pub fn run_bin(args: &[&str]) -> std::process::Output {
     Command::new(bin())

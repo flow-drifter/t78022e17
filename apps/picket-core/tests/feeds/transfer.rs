@@ -30,6 +30,41 @@ async fn core_with(srv: Option<&TestServer>) -> Core {
     .await
 }
 
+/// An export whose client stops reading gives up its slot after the download bound, and then fails
+/// rather than ending as if it were whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_export_gives_up_its_slot_and_fails() {
+    let c = core_with(None).await;
+    create_feed(&c, json!({"id": "src", "format": "domains"})).await;
+    // Well past the 64 KiB chunks and the queue a response could hide in.
+    let pad = "x".repeat(60);
+    let text: String = (0..20_000).map(|n| format!("{pad}.n{n}.example\n")).collect();
+    save(&c, "src", &text).await;
+    c.state
+        .recovery
+        .set_stream_idle(std::time::Duration::from_secs(1));
+    let slow = common::stalling_client();
+    // Take every slot.
+    let mut stalled = Vec::new();
+    for _ in 0..picket_core::feeds::manual::MAX_UPLOADS {
+        let r = slow
+            .get(common::feeds::url(&c, "/feeds/src/export?as=file"))
+            .header("cookie", c.cookie())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        stalled.push(r);
+    }
+    wait_until("a free export slot", || async {
+        get(&c, "/feeds/src/export").await.status() == StatusCode::OK
+    })
+    .await;
+    // One of them gave its slot up, and says so.
+    let ended = futures_util::future::join_all(stalled.into_iter().map(reqwest::Response::bytes)).await;
+    assert!(ended.iter().any(Result::is_err));
+}
+
 async fn get(c: &Core, path: &str) -> reqwest::Response {
     client()
         .get(common::feeds::url(c, path))
