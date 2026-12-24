@@ -47,6 +47,7 @@ const VOCABULARIES: [string, Record<string, T.Term>][] = [
   ["DomainsAs", T.DOMAINS_AS],
   ["FailMode", T.LOOKUP_FAIL_MODE],
   ["Role", T.MATCH_ROLE],
+  ["OverriddenBy", T.OVERRIDDEN_BY],
   ["ListenerCertState", T.LISTENER_CERT_STATE],
   ["ArchiveRefusal", T.ARCHIVE_REFUSAL],
   ["DeliveryState", T.SECRET_DELIVERY],
@@ -90,6 +91,11 @@ describe("wording rules", () => {
 
   it("a feed update that passed its gates is Accepted, not Applied: no edge is implied", () => {
     expect(T.label(T.UPDATE_STATUS, "accepted")).toBe("Accepted");
+  });
+
+  it("says what a matching rule did, and what overrode it", () => {
+    expect(T.matchRoleLabel("decisive")).toBe("Decided");
+    expect(T.matchRoleLabel({ overridden: "badfilter" })).toBe("Overridden by a $badfilter rule");
   });
 
   it("says whether a lookup can change the reply", () => {

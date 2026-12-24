@@ -502,9 +502,19 @@ export const MATCH_ROLE: Terms = {
   overridden: { label: "Overridden" },
 };
 
-/** The words for a match's role as core sends it: a name, or an object keyed by one. */
+/** Why a rule that matched didn't count (`OverriddenBy`). */
+export const OVERRIDDEN_BY: Terms = {
+  exception: { label: "an exception" },
+  badfilter: { label: "a $badfilter rule" },
+  rewrite_exception: { label: "a rewrite exception" },
+};
+
+/** The words for a match's role as core sends it: a name, or `overridden` with what overrode it. */
 export function matchRoleLabel(role: unknown): string {
-  if (role !== null && typeof role === "object") return label(MATCH_ROLE, Object.keys(role)[0]);
+  if (role !== null && typeof role === "object") {
+    const [name, by] = Object.entries(role)[0] ?? [];
+    return typeof by === "string" ? `${label(MATCH_ROLE, name)} by ${label(OVERRIDDEN_BY, by)}` : label(MATCH_ROLE, name);
+  }
   return typeof role === "string" ? label(MATCH_ROLE, role) : "Matched";
 }
 
