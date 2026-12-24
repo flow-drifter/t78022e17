@@ -64,8 +64,9 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
        blindly deleted, and any untracked `PicketGuard:` controller objects or prefixed host files
        are surfaced as alert-only warnings in `check` / `status` (removable via
        `picket-unifi-guard cleanup-orphans --yes`).
-       `unprovision-unifi` and `cleanup-orphans` keep a firewall group that a remaining NAT rule
-       names, such as one you renamed. Rename that group in UniFi before you provision again.
+       `provision-unifi`, `unprovision-unifi` and `cleanup-orphans` keep a firewall group that a
+       remaining NAT rule names, such as one you renamed. Rename that group in UniFi before the guard
+       needs it again.
    - `apply` installs `PICKET-EGRESS-NAT` at IPv4 `*nat POSTROUTING 1` so Picket's UID masquerades
      out WAN and root's DHCPv4 renewals (`68 -> 67`) bypass the SNAT backstop (while skipping `lo`
      and `lan_interfaces`).
