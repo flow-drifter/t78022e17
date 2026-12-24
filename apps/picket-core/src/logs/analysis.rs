@@ -465,8 +465,8 @@ impl Analysis {
 
 /// Partitions whose work failed as a whole, each waiting before its next try (a bad item never
 /// stalls the receiver): 10 s, doubling with each failure in a row up to [`MAX_BACKOFF`], while the
-/// other partitions go on. Bounded: at most 4,096 partitions (more forget them all, which only
-/// shortens their waits).
+/// other partitions go on. Bounded: past 4,096 partitions the next failure forgets them all, which
+/// only shortens their waits.
 #[derive(Default)]
 pub(crate) struct Backoff(Mutex<HashMap<Timestamp, (u32, tokio::time::Instant)>>);
 

@@ -55,8 +55,8 @@ It names each of these in its output:
 - A directory that isn't plainly this edge's: a link, one with something mounted on or in it, one
   that belongs to another account, or an SSD directory with another gateway's `.picket-ssd`.
 - Anything else in `/data/picket`, masks and drop-ins of the units, and accounts with other IDs.
-- UniFi rules the edge doesn't track, or that somebody changed, for example by removing Picket's
-  prefix.
+- UniFi rules the edge doesn't track, or that somebody took over, for example by removing
+  Picket's prefix.
 
 ## When a step fails
 
