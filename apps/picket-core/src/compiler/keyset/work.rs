@@ -51,6 +51,8 @@ pub struct SpillLimits {
     pub ops_bytes: usize,
     /// Staged IP runs, before a shard is spilled.
     pub ip_runs: usize,
+    /// Bytes of a re-rank's ranks.
+    pub rank_bytes: usize,
 }
 
 impl Default for SpillLimits {
@@ -59,6 +61,7 @@ impl Default for SpillLimits {
             changed_bytes: 8 << 20,
             ops_bytes: 2 << 20,
             ip_runs: 65_536,
+            rank_bytes: 8 << 20,
         }
     }
 }

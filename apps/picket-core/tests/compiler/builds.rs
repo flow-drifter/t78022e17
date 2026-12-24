@@ -1811,6 +1811,7 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
                 changed_bytes: 512,
                 ops_bytes: 512,
                 ip_runs: 4,
+                rank_bytes: 512,
             });
         }
         // Both passes have to make the same builds of m-edge in the same order: its head

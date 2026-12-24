@@ -108,6 +108,7 @@ fn small(bytes: usize, ip_runs: usize) -> SpillLimits {
         changed_bytes: bytes,
         ops_bytes: bytes,
         ip_runs,
+        rank_bytes: bytes,
     }
 }
 

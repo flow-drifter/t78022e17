@@ -115,7 +115,8 @@ As built (`compiler/keyset.rs`), with today's statements behind all three:
   `bundle_build_ip_rules` (the address pass's staging), each private to its module,
   `bundle_key_hits`, and the emptying of the work tables (`store::clear_work`). Merge B
   replaces the first two with the store's sorter and the merge of the members' address
-  sections. (As built, Merge B moved both to the build's work file instead: §8.)
+  sections. (As built, Merge B moved both to the build's work file instead: §8. The re-rank's sort left it
+  for the store's sorter with #2209.)
 
 ### 3. The segment file as built (`PKSEG001`)
 
@@ -564,8 +565,9 @@ build's first use, removed when the build ends (committed, failed, ended by a re
 bundle retired), and every one a stop left is removed at start. Two builds of different
 bundles never share one. Its tables are `STRICT`, as they were in `core.db`, and a file whose
 setup fails (a full disk) is removed at once. It holds the changed keys, the ops or a fresh
-build's staged keys, the head keys of the shards the build rebuilds as bases, the address rules
-and new runs, and the re-rank's order. Only `bundle_build_blobs` stays in `core.db`, because
+build's staged keys, the head keys of the shards the build rebuilds as bases, and the address rules
+and new runs. A re-rank's order comes from the store's sorter, whose runs are files of their own in
+`staging/` that go with the re-rank (#2209). Only `bundle_build_blobs` stays in `core.db`, because
 retention reads it. The reserve of free pages retention keeps in `core.db` (#149) therefore no
 longer grows with a large build: a build of 30,000 keys releases next to nothing there. A step
 that writes only the work file holds a reader of `core.db` (for the hits), never its writer, so

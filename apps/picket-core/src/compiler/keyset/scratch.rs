@@ -1,7 +1,6 @@
 //! A build's work tables (decision 0060 §8): a disposable SQLite file per build under
 //! `staging/`, so that what a build keeps while it runs (its changed keys, its ops or a fresh
-//! build's staged keys, the head keys of the shards it rebuilds, its IP rules and new runs, a
-//! re-rank's order) never grows `core.db`. Nothing in it is durable: it is opened with neither a
+//! build's staged keys, the head keys of the shards it rebuilds, its IP rules and new runs) never grows `core.db`. Nothing in it is durable: it is opened with neither a
 //! journal nor syncs, removed when the build ends (committed, failed, cancelled, or its
 //! bundle retired), and every one left by a stop is removed at start. Each build
 //! has a file of its own, named once per process: two builds of different bundles never share
@@ -16,8 +15,9 @@ use rusqlite::Connection;
 
 use super::work::{BuildWork, PREFIX, SpillLimits};
 use crate::store::fs::FsRef;
+use crate::store::sort::Sorter;
 
-/// The SQLite work tables still created lazily for `ipfold` and `tier`.
+/// The SQLite work table still created lazily for `ipfold`.
 const WORK_DB_SCHEMA: &str = r#"
 CREATE TABLE bundle_build_ip_rules (
     bundle_id TEXT NOT NULL,
@@ -35,14 +35,6 @@ CREATE TABLE bundle_build_ip_rules (
     value_json TEXT NOT NULL,
     first_seen_at TEXT NOT NULL,
     PRIMARY KEY (bundle_id, fam, "first", "last", entry_id)
-) STRICT, WITHOUT ROWID;
-
-CREATE TABLE bundle_build_rank (
-    bundle_id TEXT NOT NULL,
-    rkey BLOB NOT NULL,
-    hash128 BLOB NOT NULL,
-    r TEXT NOT NULL,
-    PRIMARY KEY (bundle_id, rkey, hash128)
 ) STRICT, WITHOUT ROWID;
 "#;
 
@@ -243,6 +235,20 @@ impl Scratch {
         lock(&self.open).get(bundle).cloned()
     }
 
+    /// A sorter for a re-rank's ranks.
+    pub(crate) fn rank_sorter(&self) -> Result<Sorter> {
+        self.fs.create_dir_all(&self.reg_staging)?;
+        let budget = lock(&self.limits).rank_bytes;
+        let tag = format!("{PREFIX}-rank");
+        Ok(Sorter::new(
+            &self.fs,
+            &self.reg_staging,
+            &tag,
+            budget,
+            <[u8]>::cmp,
+        ))
+    }
+
     /// The SQLite work file of `bundle`'s build, lazily created on first use.
     pub fn get(&self, bundle: &str) -> Result<Arc<WorkDb>> {
         self.work_of(bundle).sql_db()
@@ -284,7 +290,8 @@ mod tests {
         assert_eq!(s.get("a").unwrap().path, a.path);
         a.with(|c| {
             c.execute(
-                "INSERT INTO bundle_build_rank VALUES ('a', X'01', X'02', '2026-01-01T00:00:00Z')",
+                "INSERT INTO bundle_build_ip_rules VALUES ('a', 0, X'01', X'02', 1, 'f', 0, 1, 'ip', 'block', 'k', 0,
+                    '{}', '2026-01-01T00:00:00Z')",
                 [],
             )?;
             Ok(())
@@ -304,7 +311,7 @@ mod tests {
         let n: i64 = s
             .get("a")
             .unwrap()
-            .with(|c| Ok(c.query_row("SELECT count(*) FROM bundle_build_rank", [], |r| r.get(0))?))
+            .with(|c| Ok(c.query_row("SELECT count(*) FROM bundle_build_ip_rules", [], |r| r.get(0))?))
             .unwrap();
         assert_eq!(n, 0);
         drop(b);
