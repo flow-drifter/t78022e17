@@ -166,6 +166,13 @@ function describeReleaseNextSteps(
         "The gateway’s local configuration disables updates (`updates_enabled: false`). Re-enable updates or install the target release directly on the device.",
     };
   }
+  if (rel.next === "blocked") {
+    return {
+      unsupportedRelease: false,
+      guidanceTitle: "Offered release blocked on this gateway",
+      guidanceDetail: `An update to ${rel.offered ?? "the offered release"} failed, so the gateway won’t try it again. It installs the next release Core offers. To install this one anyway, install it directly on the device.`,
+    };
+  }
   if (!rel.offered && rel.running) {
     return {
       unsupportedRelease: false,
@@ -196,7 +203,8 @@ export function summarizeReleaseGuidance(status: EdgeStatusView, edgeId: string)
     guidanceDetail: steps.guidanceDetail,
     installRequest,
     retiredInstallReason,
-    lastUpdate: status.update ?? null,
+    // A failed update to the release that runs now was made good by installing it on the device.
+    lastUpdate: status.update?.outcome === "failed" && status.update.version === release.running ? null : (status.update ?? null),
   };
 }
 

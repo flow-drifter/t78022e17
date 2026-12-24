@@ -151,8 +151,8 @@ running.
   a recovery that is itself cut short counts its attempt once.
 - The updater counts before it points `bin/current` back. Afterwards nothing shows that the
   switch took place.
-- A successful update, a result that blocks the release and a result for another release clear the
-  count. A retryable failure keeps it.
+- A successful update, an install by hand, a result that blocks the release and a result for
+  another release clear the count. A retryable failure keeps it.
 - Core shows the block on the edge's page and in the `edge_update_failed` alert. As with other
   blocked releases, the edge installs the next release core offers, and an operator can install the
   blocked one on the device with `picket-edge-update install`.

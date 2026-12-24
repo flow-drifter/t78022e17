@@ -26,7 +26,7 @@ use crate::snapshot;
 use crate::system::System;
 use crate::systemd::Systemd;
 use crate::units::{self, EDGE, HELPER, UPDATE_PATH, UPDATE_SERVICE};
-use crate::update::{CURRENT, read_current};
+use crate::update::{CURRENT, INTERRUPTED_FILE, read_current};
 
 /// What to install.
 #[derive(Clone, Debug)]
@@ -159,6 +159,11 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
         bin.symlink_atomic(sys, CURRENT, Path::new(&opts.version))
             .context("can't point bin/current")?;
         rep.actions.push(format!("bin/current -> {}", opts.version));
+        // Installing by hand settles attempts that were cut off.
+        if let Err(e) = bin.remove(INTERRUPTED_FILE) {
+            rep.warnings
+                .push(format!("can't delete {}/{INTERRUPTED_FILE}: {e}", layout.bin_dir));
+        }
         // Only the current and previous versions are kept; with no valid previous link there
         // is no previous version to tell apart, so nothing is deleted.
         if let Some(c) = &current {

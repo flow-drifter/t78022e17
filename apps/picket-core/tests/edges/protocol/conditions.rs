@@ -275,7 +275,7 @@ async fn a_release_blocked_after_interruptions_says_how_to_install_it() {
     let c = common::start_core(plain()).await;
     let a = FakeEdge::registered(&c, "edge-a").await;
     let mut h = hello("b1");
-    h["update"] = json!({"result_id": "r1", "outcome": "failed", "version": "9.9.9", "stage": "interrupted", "at": ts(Timestamp::now())});
+    h["update"] = json!({"result_id": "r1", "outcome": "failed", "version": "9.9.9", "stage": "interrupted", "at": "2026-12-01T10:00:00.000000Z"});
     let _session = a.session(h).await;
     let key = format!("edge_update_failed:{}", a.id);
     assert!(eventually(|| alert_open(&c, &key)).await);

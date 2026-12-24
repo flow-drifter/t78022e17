@@ -19936,6 +19936,11 @@
             "const": "updates_disabled",
             "description": "The edge's `edge.json` forbids updates (`updates_enabled: false`): only on the device.",
             "type": "string"
+          },
+          {
+            "const": "blocked",
+            "description": "The edge's last update failed on the offered release in a way that blocks it: the edge\nwaits for another release, unless this one is installed on the device.",
+            "type": "string"
           }
         ]
       },

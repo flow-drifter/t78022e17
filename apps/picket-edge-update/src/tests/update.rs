@@ -1485,6 +1485,15 @@ mod interrupted {
         failed(&w, stage::INTERRUPTED);
         w.install("1.5.0", false).unwrap();
         assert_eq!(w.current().as_deref(), Some("1.5.0"));
+
+        // It also settles a single interruption.
+        w.release("1.6.0", None);
+        w.pending("1.6.0", None, false);
+        cut_off_after_the_switch(&w);
+        w.sys.st.borrow_mut().payloads.clear();
+        failed(&w, stage::STAGE);
+        w.install("1.6.0", false).unwrap();
+        assert!(!w.exists("/data/picket/bin/.update-interrupted.json"));
     }
 
     #[test]
