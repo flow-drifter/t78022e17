@@ -193,6 +193,8 @@ pub struct WSysinfo {
 pub struct WNetwork {
     #[serde(rename = "_id")]
     pub id: String,
+    /// Its id in Integration API v1, which firewall zones and policies name it by.
+    pub external_id: Option<String>,
     pub name: String,
     pub purpose: String,
     #[serde(deserialize_with = "loose_u16")]
@@ -499,6 +501,9 @@ pub struct FirewallZone {
     pub id: String,
     #[serde(deserialize_with = "or_default")]
     pub name: String,
+    /// The Integration API ids of its networks.
+    #[serde(deserialize_with = "or_default")]
+    pub network_ids: Vec<String>,
     pub metadata: IntegrationMetadata,
 }
 

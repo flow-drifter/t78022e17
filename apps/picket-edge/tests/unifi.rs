@@ -2544,6 +2544,8 @@ mod nat_rules {
         nat_rule_in_state(r, RuleState::Owned).unwrap()
     }
 
+    use picket_edge::controller::dns_allow::{RedirectedNetwork, Redirects};
+
     struct AlwaysGate;
 
     #[async_trait::async_trait]
@@ -4096,6 +4098,465 @@ mod nat_rules {
         r.shutdown().await;
     }
 
+    /// `s1n2` ("Kids"), redirected to `target` in each of `families`.
+    fn kids_redirected(families: &[(Family, &str)], held: &[u16]) -> Redirects {
+        let intents: Vec<NatIntent> = families
+            .iter()
+            .map(|(f, target)| NatIntent {
+                network_name: Some("Kids".into()),
+                ..intent(f.as_str(), "s1n2", *f, Some(target))
+            })
+            .collect();
+        Redirects::new("g1", &intents, std::iter::empty(), held.iter().copied())
+    }
+
+    fn allow_policies(f: &Fixture) -> Vec<Value> {
+        firewall_policies(f)
+            .into_iter()
+            .filter(|p| {
+                p["name"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("PicketEdge:DNS-Allow"))
+            })
+            .collect()
+    }
+
+    fn policy_ports(p: &Value) -> Vec<u64> {
+        p["destination"]["trafficFilter"]["portFilter"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["value"].as_u64().unwrap())
+            .collect()
+    }
+
+    /// A redirected network's zone lets only that network's DNS reach only the redirect's port,
+    /// through a port change, another zone and IPv6, until the profile is taken away (#2015).
+    #[tokio::test]
+    async fn a_redirected_network_may_reach_the_edges_dns_port_from_any_zone() {
+        use picket_edge::controller::dns_firewall::reconcile;
+
+        let f = with_zone_firewall().await;
+        f.with(|s| s.sites[0].move_to_zone("s1n2", "zone-hotspot"));
+        let c = client(&f.config());
+        let v4 = (Family::Ipv4, "192.168.20.1:5335");
+
+        let out = reconcile(&c, "default", &[], &kids_redirected(&[v4], &[]), &AlwaysGate).await;
+        assert_eq!(out.error, None);
+        assert_eq!(out.redirects_blocked, Some(vec![]));
+        assert!(out.gateway_dns_armed && out.external_dot_armed);
+        let policies = allow_policies(&f);
+        assert_eq!(policies.len(), 1, "{policies:?}");
+        let p = &policies[0];
+        assert_eq!(p["name"], "PicketEdge:DNS-Allow4:Hotspot");
+        assert_eq!(p["action"], json!({"type": "ALLOW", "allowReturnTraffic": false}));
+        assert_eq!(
+            p["source"],
+            json!({"zoneId": "zone-hotspot", "trafficFilter": {
+                "type": "NETWORK",
+                "networkFilter": {"networkIds": ["ext-s1n2"], "matchOpposite": false},
+            }})
+        );
+        assert_eq!(p["destination"]["zoneId"], "zone-gateway");
+        assert_eq!(policy_ports(p), [5335]);
+        assert_eq!(p["ipProtocolScope"]["ipVersion"], "IPV4");
+        assert_eq!(
+            p["ipProtocolScope"]["protocolFilter"],
+            json!({"type": "PRESET", "preset": {"name": "TCP_UDP"}})
+        );
+        assert_eq!(p["loggingEnabled"], false);
+
+        // Nothing to write while nothing changes.
+        let writes = f.writes_seen().len();
+        let out = reconcile(
+            &c,
+            "default",
+            &out.tracked,
+            &kids_redirected(&[v4], &[]),
+            &AlwaysGate,
+        )
+        .await;
+        assert_eq!(f.writes_seen().len(), writes);
+
+        // A new port, while the edge still holds the old one; then without it, in another zone and
+        // over IPv6 too.
+        let moved = (Family::Ipv4, "192.168.20.1:5400");
+        let both = kids_redirected(&[moved], &[5335]);
+        let out = reconcile(&c, "default", &out.tracked, &both, &AlwaysGate).await;
+        assert_eq!(policy_ports(&allow_policies(&f)[0]), [5335, 5400]);
+        f.with(|s| s.sites[0].move_to_zone("s1n2", "zone-dmz"));
+        let v6 = (Family::Ipv6, "[2001:db8::1]:5400");
+        let out = reconcile(
+            &c,
+            "default",
+            &out.tracked,
+            &kids_redirected(&[moved, v6], &[]),
+            &AlwaysGate,
+        )
+        .await;
+        assert_eq!(out.redirects_blocked, Some(vec![]));
+        let policies = allow_policies(&f);
+        let seen: Vec<_> = policies
+            .iter()
+            .map(|p| {
+                assert_eq!(p["source"]["zoneId"], "zone-dmz");
+                assert_eq!(policy_ports(p), [5400]);
+                p["ipProtocolScope"]["ipVersion"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(seen, ["IPV4", "IPV6"]);
+
+        // Another network there rejects IPv6: only IPv4 is opened for it.
+        f.with(|s| s.sites[0].move_to_zone("s1n1", "zone-dmz"));
+        let mut mixed = kids_redirected(&[moved, v6], &[]);
+        mixed.networks.insert(
+            "s1n1".into(),
+            RedirectedNetwork {
+                name: None,
+                families: [Family::Ipv4].into(),
+            },
+        );
+        let out = reconcile(&c, "default", &out.tracked, &mixed, &AlwaysGate).await;
+        let ids = |p: &Value| p["source"]["trafficFilter"]["networkFilter"]["networkIds"].clone();
+        let policies = allow_policies(&f);
+        assert_eq!(ids(&policies[0]), json!(["ext-s1n1", "ext-s1n2"]));
+        assert_eq!(ids(&policies[1]), json!(["ext-s1n2"]));
+
+        // The profile is taken away.
+        let out = reconcile(&c, "default", &out.tracked, &Redirects::default(), &AlwaysGate).await;
+        assert_eq!(allow_policies(&f), Vec::<Value>::new());
+        assert_eq!(out.tracked.len(), 12);
+    }
+
+    /// Picket's policy sits below an administrator's own policies and above a `Block All`. One of
+    /// theirs that blocks the port stays in force, and is reported.
+    #[tokio::test]
+    async fn an_administrators_policy_keeps_its_place_and_a_block_is_reported() {
+        use picket_edge::controller::dns_firewall::reconcile;
+
+        let f = with_zone_firewall().await;
+        let policy = |id: &str, action: &str, ports: Option<Value>| {
+            let mut p = json!({
+                "id": id, "enabled": true, "name": id, "action": {"type": action},
+                "source": {"zoneId": "zone-internal"},
+                "destination": {"zoneId": "zone-gateway"},
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+                "metadata": {"origin": "USER_DEFINED"},
+            });
+            if let Some(items) = ports {
+                p["destination"]["trafficFilter"] = json!({"type": "PORT", "portFilter": {"type": "PORTS", "matchOpposite": false, "items": items}});
+            }
+            p
+        };
+        let web = json!([{"type": "PORT_NUMBER", "value": 443}]);
+        let range = json!([{"type": "PORT_NUMBER_RANGE", "start": 5000, "stop": 6000}]);
+        f.with(|s| {
+            s.sites[0].firewall_policies = vec![
+                policy("no-web", "BLOCK", Some(web)),
+                policy("block-all", "BLOCK", None),
+            ];
+        });
+        let c = client(&f.config());
+        let redirects = kids_redirected(&[(Family::Ipv4, "192.168.20.1:5335")], &[]);
+        let out = reconcile(&c, "default", &[], &redirects, &AlwaysGate).await;
+        assert_eq!(out.redirects_blocked, Some(vec![]));
+        let own = allow_policies(&f)[0]["id"].as_str().unwrap().to_owned();
+        let order = f.with(|s| {
+            let pair = ("zone-internal".to_owned(), "zone-gateway".to_owned());
+            s.sites[0].firewall_policy_ordering[&pair].0.clone()
+        });
+        let at = |id: &str| order.iter().position(|o| o == id).unwrap();
+        assert!(at("no-web") < at(&own) && at(&own) < at("block-all"), "{order:?}");
+
+        // A block of the port itself, above Picket's policy.
+        f.with(|s| {
+            let site = &mut s.sites[0];
+            site.firewall_policies[0] = policy("no-web", "BLOCK", Some(range));
+        });
+        let writes = f.writes_seen().len();
+        let out = reconcile(&c, "default", &out.tracked, &redirects, &AlwaysGate).await;
+        assert_eq!(
+            f.writes_seen().len(),
+            writes,
+            "their policy and its place are theirs"
+        );
+        let blocked = out.redirects_blocked.unwrap();
+        assert_eq!(blocked.len(), 1, "{blocked:?}");
+        assert_eq!(blocked[0].networks, ["Kids"]);
+        assert_eq!(blocked[0].zone.as_deref(), Some("Internal"));
+        assert!(blocked[0].why.contains("no-web"), "{blocked:?}");
+
+        // So does one below a `Block All` of another network, which Picket's policy stays under.
+        let port = json!([{"type": "PORT_NUMBER", "value": 5335}]);
+        let mut other = policy("block-other", "BLOCK", None);
+        other["source"]["trafficFilter"] = json!({"type": "NETWORK",
+            "networkFilter": {"networkIds": ["ext-s1n1"], "matchOpposite": false}});
+        let f2 = with_zone_firewall().await;
+        f2.with(|s| {
+            s.sites[0].firewall_policies = vec![other, policy("no-dns", "BLOCK", Some(port.clone()))];
+        });
+        let out2 = reconcile(&client(&f2.config()), "default", &[], &redirects, &AlwaysGate).await;
+        assert!(out2.redirects_blocked.unwrap()[0].why.contains("no-dns"));
+
+        // They allow it above their block, in one policy per protocol.
+        f.with(|s| {
+            let site = &mut s.sites[0];
+            for name in ["TCP", "UDP"] {
+                let port = json!([{"type": "PORT_NUMBER", "value": 5335}]);
+                let mut p = policy(name, "ALLOW", Some(port));
+                p["ipProtocolScope"]["protocolFilter"] =
+                    json!({"type": "NAMED_PROTOCOL", "matchOpposite": false, "protocol": {"name": name}});
+                site.firewall_policies.push(p);
+                let pair = ("zone-internal".to_owned(), "zone-gateway".to_owned());
+                site.firewall_policy_ordering
+                    .get_mut(&pair)
+                    .unwrap()
+                    .0
+                    .insert(0, name.into());
+            }
+        });
+        let out = reconcile(&c, "default", &out.tracked, &redirects, &AlwaysGate).await;
+        assert_eq!(out.redirects_blocked, Some(vec![]));
+    }
+
+    /// An edited policy is put back; one whose marker was removed is the administrator's.
+    #[tokio::test]
+    async fn an_edited_allow_policy_is_repaired_and_a_released_one_left_alone() {
+        use picket_edge::controller::dns_firewall::reconcile;
+
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let redirects = kids_redirected(&[(Family::Ipv4, "192.168.20.1:5335")], &[]);
+        let edit = |change: fn(&mut Value)| {
+            f.with(|s| {
+                let name = "PicketEdge:DNS-Allow4:Internal";
+                let p = s.sites[0]
+                    .firewall_policies
+                    .iter_mut()
+                    .find(|p| p["name"] == name);
+                change(p.unwrap());
+            });
+        };
+        let out = reconcile(&c, "default", &[], &redirects, &AlwaysGate).await;
+        let wanted = allow_policies(&f);
+        for change in [
+            (|p: &mut Value| p["source"]["trafficFilter"] = Value::Null) as fn(&mut Value),
+            |p| p["source"]["trafficFilter"]["networkFilter"]["matchOpposite"] = true.into(),
+            |p| p["action"]["type"] = "BLOCK".into(),
+            |p| p["enabled"] = false.into(),
+        ] {
+            edit(change);
+            let out = reconcile(&c, "default", &out.tracked, &redirects, &AlwaysGate).await;
+            assert_eq!(out.redirects_blocked, Some(vec![]));
+            assert_eq!(allow_policies(&f), wanted);
+        }
+
+        edit(|p| {
+            p["description"] = "mine now".into();
+        });
+        let writes = f.writes_seen().len();
+        let out = reconcile(&c, "default", &out.tracked, &redirects, &AlwaysGate).await;
+        assert_eq!(out.redirects_blocked, Some(vec![]), "it still allows the port");
+        // Reported once it doesn't, though Picket's block policy there is theirs too.
+        edit(|p| p["enabled"] = false.into());
+        f.with(|s| {
+            let block = |p: &&mut Value| p["name"] == "PicketEdge:DNS-GW:Internal";
+            let p = s.sites[0].firewall_policies.iter_mut().find(block);
+            p.unwrap()["description"] = "mine too".into();
+        });
+        let out = reconcile(&c, "default", &out.tracked, &redirects, &AlwaysGate).await;
+        assert_eq!(out.redirects_blocked.unwrap()[0].networks, ["Kids"]);
+        f.with(|s| s.fail = [("/policies/ordering".into(), 403)].into());
+        let out = reconcile(&c, "default", &out.tracked, &redirects, &AlwaysGate).await;
+        assert_eq!(out.redirects_blocked.unwrap()[0].networks, ["Kids"]);
+        f.with(|s| s.fail.clear());
+        assert_eq!(f.writes_seen().len(), writes);
+        assert!(
+            out.tracked
+                .iter()
+                .any(|t| t.released && t.logical_key == "dns_fw:redirect_dns_ipv4:zone-internal")
+        );
+        let out = reconcile(&c, "default", &out.tracked, &Redirects::default(), &AlwaysGate).await;
+        assert_eq!(
+            allow_policies(&f).len(),
+            1,
+            "an administrator's policy isn't removed"
+        );
+        assert_eq!(out.error, None);
+    }
+
+    /// A pass that can't read the networks leaves the policies there are. A network in no zone is
+    /// named.
+    #[tokio::test]
+    async fn a_network_without_a_known_zone_is_reported() {
+        use picket_edge::controller::dns_firewall::reconcile;
+
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let redirects = kids_redirected(&[(Family::Ipv4, "192.168.20.1:5335")], &[]);
+        let out = reconcile(&c, "default", &[], &redirects, &AlwaysGate).await;
+        let policies = allow_policies(&f);
+
+        f.with(|s| s.fail.insert("/networkconf".into(), 500));
+        let out = reconcile(&c, "default", &out.tracked, &redirects, &AlwaysGate).await;
+        assert!(out.retry && out.error.is_some());
+        assert_eq!(out.redirects_blocked, None);
+        assert!(
+            out.gateway_dns_armed,
+            "the block policies are kept up all the same"
+        );
+        assert_eq!(allow_policies(&f), policies);
+
+        // Without the order, nothing shows the policy is above a `Block All`.
+        f.with(|s| s.fail = [("/policies/ordering".into(), 403)].into());
+        let out = reconcile(&c, "default", &out.tracked, &redirects, &AlwaysGate).await;
+        let blocked = out.redirects_blocked.unwrap();
+        assert_eq!(blocked[0].networks, ["Kids"], "{blocked:?}");
+        assert!(blocked[0].why.contains("forbidden"), "{blocked:?}");
+
+        f.with(|s| {
+            s.fail.clear();
+            s.sites[0].move_to_zone("s1n2", "none");
+        });
+        let out = reconcile(&c, "default", &out.tracked, &redirects, &AlwaysGate).await;
+        assert_eq!(allow_policies(&f), Vec::<Value>::new());
+        let blocked = out.redirects_blocked.unwrap();
+        assert_eq!(blocked[0].networks, ["Kids"]);
+        assert_eq!(blocked[0].zone, None);
+    }
+
+    /// The most redirected networks an edge takes, in one zone.
+    #[tokio::test]
+    async fn every_redirected_network_of_a_zone_is_in_its_policy() {
+        use picket_edge::controller::dns_firewall::reconcile;
+
+        let most = picket_api::unifi_nat::MAX_REDIRECTED_NETWORKS;
+        let mut s = site("s1", "default", "admin");
+        s.networks = (0..most)
+            .map(|i| json!({"_id": format!("n{i}"), "name": format!("Net {i}"), "purpose": "corporate"}))
+            .collect();
+        s.enable_zone_firewall();
+        let f = Fixture::start(vec![s], Duration::ZERO).await;
+        let intents: Vec<NatIntent> = (0..most)
+            .map(|i| {
+                intent(
+                    &format!("k{i}"),
+                    &format!("n{i}"),
+                    Family::Ipv4,
+                    Some("192.0.2.1:5335"),
+                )
+            })
+            .collect();
+        let redirects = Redirects::new("g1", &intents, std::iter::empty(), std::iter::empty());
+        let out = reconcile(&client(&f.config()), "default", &[], &redirects, &AlwaysGate).await;
+        assert_eq!(out.redirects_blocked, Some(vec![]));
+        let policies = allow_policies(&f);
+        assert_eq!(policies.len(), 1);
+        let ids = &policies[0]["source"]["trafficFilter"]["networkFilter"]["networkIds"];
+        assert_eq!(ids.as_array().unwrap().len(), most);
+    }
+
+    /// The policy is in UniFi before the redirect is made or moved, with the old port until the
+    /// rule has left it. One UniFi refuses is reported with the network, and once it is accepted
+    /// the report goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_allow_policy_precedes_the_redirect_and_a_refused_one_is_reported() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_zone_firewall().await;
+        f.with(|s| {
+            s.sites[0].move_to_zone("s1n2", "zone-hotspot");
+            s.refuse_firewall_policy_zone = Some("zone-hotspot".into());
+        });
+        let mut t = tuning(&d);
+        t.controller.retry = Duration::from_millis(50);
+        let (r, env) = integrated(&core, &d, &f, t).await;
+        let mut want = managed("k4", "192.168.20.1:5335");
+        want.generation = "gen1".into();
+        want.network_name = Some("Kids".into());
+        let rec = reserve_and_own_nat(&core, &r, &env, &f, &want).await;
+        let report = || {
+            r.edge
+                .conditions
+                .snapshot()
+                .into_iter()
+                .find(|c| c.key.as_deref() == Some("dns_firewall_redirect_blocked"))
+                .and_then(|c| c.detail)
+        };
+        assert!(wait_until(T, || report().is_some()).await);
+        let detail = report().unwrap();
+        assert_eq!(detail["blocked"][0]["networks"], json!(["Kids"]), "{detail}");
+        assert_eq!(detail["blocked"][0]["zone"], "Hotspot");
+        assert_eq!(detail["blocked"][0]["ports"], json!([5335]));
+
+        f.with(|s| s.refuse_firewall_policy_zone = None);
+        assert!(wait_until(T, || report().is_none() && allow_policies(&f).len() == 1).await);
+
+        // Core moves the redirect to a new port. While UniFi refuses the policy's change, the
+        // redirect stays where its DNS gets through.
+        let refused = format!("/{}", allow_policies(&f)[0]["id"].as_str().unwrap());
+        f.with(|s| s.fail.insert(refused, 400));
+        want.target = Some("192.168.20.1:5400".parse().unwrap());
+        serve_nat(
+            &core,
+            &env,
+            &f,
+            std::slice::from_ref(&want),
+            std::slice::from_ref(&rec),
+        );
+        let held = || {
+            r.edge
+                .state
+                .get()
+                .applied
+                .controller_nat
+                .get("k4")
+                .is_some_and(|n| n.state == NatState::NoTarget)
+        };
+        assert!(wait_until(T, || report().is_some() && held()).await);
+        assert_eq!(rules(&f)[0]["port"], "5335");
+        // Nor does it move once neither list could be read for a while.
+        f.with(|s| s.fail.insert("/firewall/policies".into(), 500));
+        let reads = f.reads_of("/firewall/policies");
+        assert!(wait_until(T, || f.reads_of("/firewall/policies") > reads + 1).await);
+        f.with(|s| s.fail.insert("/nat".into(), 500));
+        r.edge.controller.hint();
+        assert!(wait_until(T, || !held()).await);
+        f.with(|s| s.fail.remove("/nat"));
+        r.edge.controller.hint();
+        assert!(wait_until(T, held).await);
+        assert_eq!(rules(&f)[0]["port"], "5335");
+        let before = f.writes_seen().len();
+        f.with(|s| s.fail.clear());
+        r.edge.controller.hint();
+        serve_nat(
+            &core,
+            &env,
+            &f,
+            std::slice::from_ref(&want),
+            std::slice::from_ref(&rec),
+        );
+        assert!(wait_until(T, || rules(&f)[0]["port"] == "5400").await);
+        let writes = f.writes_seen()[before..].to_vec();
+        let first = |part: &str| writes.iter().position(|(_, p)| p.contains(part)).unwrap();
+        assert!(first("/firewall/policies/") < first("/nat"), "{writes:?}");
+        assert_eq!(policy_ports(&allow_policies(&f)[0]), [5335, 5400]);
+        // Core has the new target, and nothing holds the old port.
+        let moved = NatRule {
+            target: want.target,
+            ..rec
+        };
+        serve_nat(
+            &core,
+            &env,
+            &f,
+            std::slice::from_ref(&want),
+            std::slice::from_ref(&moved),
+        );
+        assert!(wait_until(T, || policy_ports(&allow_policies(&f)[0]) == [5400]).await);
+        r.shutdown().await;
+    }
+
     /// Ordering preserves admin DoH/DoT `ALLOW` policies ahead of Picket's rules while placing
     /// Picket's rules above any broad `Block All` catch-all; drift is repaired in place via `PUT`,
     /// admin-edited policies are marked `released: true`, deleted zones are cleaned up, and a lost
@@ -4152,7 +4613,7 @@ mod nat_rules {
         });
 
         let c = client(&f.config());
-        let out1 = dns_firewall::reconcile(&c, "default", &[], &AlwaysGate).await;
+        let out1 = dns_firewall::reconcile(&c, "default", &[], &Default::default(), &AlwaysGate).await;
         assert!(out1.read_ok && out1.error.is_none(), "{out1:?}");
         // 5 target zones (Internal, Vpn, Dmz, Hotspot, IoT) * 3 = 15 managed policies.
         assert_eq!(out1.tracked.len(), 15);
@@ -4193,7 +4654,8 @@ mod nat_rules {
 
         // Steady-state second pass: zero writes!
         let writes_before = f.writes_seen().len();
-        let out2 = dns_firewall::reconcile(&c, "default", &out1.tracked, &AlwaysGate).await;
+        let out2 =
+            dns_firewall::reconcile(&c, "default", &out1.tracked, &Default::default(), &AlwaysGate).await;
         assert!(out2.read_ok && out2.error.is_none());
         assert_eq!(f.writes_seen().len(), writes_before);
 
@@ -4222,7 +4684,8 @@ mod nat_rules {
                 .retain(|z| z["id"] != "zone-iot");
         });
 
-        let out3 = dns_firewall::reconcile(&c, "default", &out2.tracked, &AlwaysGate).await;
+        let out3 =
+            dns_firewall::reconcile(&c, "default", &out2.tracked, &Default::default(), &AlwaysGate).await;
         assert!(out3.read_ok && out3.error.is_none(), "{out3:?}");
         // IoT's 3 policies deleted -> 12 remain (including the 1 released policy).
         assert_eq!(out3.tracked.len(), 12);
@@ -4259,9 +4722,11 @@ mod nat_rules {
                 "metadata": {"origin": "USER_DEFINED"}
             }));
         });
-        let out4 = dns_firewall::reconcile(&c, "default", &out3.tracked, &AlwaysGate).await;
+        let out4 =
+            dns_firewall::reconcile(&c, "default", &out3.tracked, &Default::default(), &AlwaysGate).await;
         assert!(out4.error.is_some() && out4.retry);
-        let out5 = dns_firewall::reconcile(&c, "default", &out4.tracked, &AlwaysGate).await;
+        let out5 =
+            dns_firewall::reconcile(&c, "default", &out4.tracked, &Default::default(), &AlwaysGate).await;
         assert!(out5.read_ok && out5.error.is_none(), "{out5:?}");
         assert_eq!(out5.tracked.len(), 15);
         let guest_gw_count = firewall_policies(&f)
@@ -4454,7 +4919,7 @@ mod nat_rules {
             st.fail.insert("dpi/applications".into(), 500);
         });
         let c = client(&f.config());
-        let out_dpi_500 = dns_firewall::reconcile(&c, "default", &[], &AlwaysGate).await;
+        let out_dpi_500 = dns_firewall::reconcile(&c, "default", &[], &Default::default(), &AlwaysGate).await;
         assert!(out_dpi_500.read_ok);
         assert!(out_dpi_500.error.is_some() && out_dpi_500.retry);
         assert!(
@@ -4471,7 +4936,14 @@ mod nat_rules {
         f.with(|st| {
             st.fail.remove("dpi/applications");
         });
-        let out_full = dns_firewall::reconcile(&c, "default", &out_dpi_500.tracked, &AlwaysGate).await;
+        let out_full = dns_firewall::reconcile(
+            &c,
+            "default",
+            &out_dpi_500.tracked,
+            &Default::default(),
+            &AlwaysGate,
+        )
+        .await;
         assert!(out_full.read_ok && out_full.error.is_none(), "{out_full:?}");
         assert_eq!(out_full.tracked.len(), 12);
 
@@ -4481,7 +4953,8 @@ mod nat_rules {
         f.with(|st| {
             st.dpi_applications = Some(vec![json!({"id": 1_310_917, "name": "DNS over TLS"})]);
         });
-        let out_partial = dns_firewall::reconcile(&c, "default", &out_full.tracked, &AlwaysGate).await;
+        let out_partial =
+            dns_firewall::reconcile(&c, "default", &out_full.tracked, &Default::default(), &AlwaysGate).await;
         assert!(out_partial.read_ok && out_partial.error.is_some() && out_partial.retry);
         assert_eq!(
             out_partial.tracked.len(),
@@ -4497,7 +4970,14 @@ mod nat_rules {
         f.with(|st| {
             st.fail.insert("dpi/applications".into(), 404);
         });
-        let out_404 = dns_firewall::reconcile(&c, "default", &out_partial.tracked, &AlwaysGate).await;
+        let out_404 = dns_firewall::reconcile(
+            &c,
+            "default",
+            &out_partial.tracked,
+            &Default::default(),
+            &AlwaysGate,
+        )
+        .await;
         assert!(out_404.read_ok && out_404.error.is_some() && out_404.retry);
         assert_eq!(out_404.tracked.len(), 12, "DPI 404 must preserve existing Rule C");
         assert_eq!(f.writes_seen().len(), writes_before);
@@ -4527,7 +5007,7 @@ mod nat_rules {
             );
         });
         let c_iso = client(&f_iso.config());
-        let out_iso = dns_firewall::reconcile(&c_iso, "default", &[], &AlwaysGate).await;
+        let out_iso = dns_firewall::reconcile(&c_iso, "default", &[], &Default::default(), &AlwaysGate).await;
         assert!(out_iso.read_ok && out_iso.error.is_some() && out_iso.retry);
         assert!(
             !out_iso.external_dot_armed,

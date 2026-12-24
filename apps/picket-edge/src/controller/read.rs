@@ -516,7 +516,7 @@ async fn optional<T: serde::de::DeserializeOwned>(
     }
 }
 
-async fn legacy_list<T: serde::de::DeserializeOwned>(
+pub(super) async fn legacy_list<T: serde::de::DeserializeOwned>(
     client: &ControllerClient,
     path: &str,
     max: u64,
