@@ -367,6 +367,70 @@ mod tests {
         assert_eq!(Scope::of(&model, "g", true), Scope::default());
     }
 
+    /// A moved rewrite is closed and added again, which changes nothing, also where the changes under
+    /// one name are more than are compared with each other.
+    #[test]
+    fn a_moved_rewrite_lets_nothing_more_through() {
+        use crate::feeds::testkit;
+        use crate::store::run::{Join, Listing, Mode, Plan, Stage, Staged};
+
+        let c = crate::store::control::tests::db();
+        let entries = testkit::memory(&c).unwrap();
+        let reg = entries.registry();
+        let rewrite = |id: u64| Rec {
+            value_json: format!(r#"{{"dnsrewrite":"192.0.2.{}"}}"#, 100 + id),
+            ..testkit::name(id, "a.example", RunRef { id: 1, at: 1 })
+        };
+        let count = GROUP as u64;
+        testkit::seed(&c, reg, "f", Some(1), (0..count).map(rewrite).collect()).unwrap();
+
+        // The file has them the other way round, without the first, which leaves an odd number of
+        // changes: a full group ends between the two halves of a move.
+        let mut stage = Stage::new(reg.fs(), &reg.staging());
+        for (id, line) in (1..count).rev().zip(1u64..) {
+            let r = rewrite(id);
+            stage
+                .push(&Staged {
+                    rule_type: r.rule_type,
+                    kind: r.kind,
+                    key: r.key,
+                    flags: r.flags,
+                    value_json: r.value_json,
+                    raw: r.raw,
+                    line_no: Some(line),
+                    first_seen: 2,
+                    addr: None,
+                    redirect: true,
+                    seq: 0,
+                    observed: None,
+                })
+                .unwrap();
+        }
+        let staged = stage.finish().unwrap().step(usize::MAX).unwrap().unwrap();
+        let plan = Plan {
+            run: RunRef { id: 2, at: 2 },
+            modes: [Mode::Replace; 3],
+            listing: Listing::Full { replace_all: false },
+            replayed_replacement: None,
+            replayed_listing: None,
+            policy_drops: Box::new(|_| false),
+            stored_line: None,
+        };
+        let view = reg.live("f").unwrap();
+        let mut join = Join::start(reg.fs(), &reg.staging(), view, Some(&staged), plan).unwrap();
+        let joined = join.step(usize::MAX).unwrap().unwrap();
+        // All but one of those that stay move.
+        assert_eq!(
+            (joined.changes.added[0], joined.changes.removed[0]),
+            (count - 2, count - 1)
+        );
+
+        // In an allow bundle every added rule would let more through.
+        let mut review = Review::start(&joined, scope(true, false, false)).unwrap();
+        let summary = review.step(usize::MAX).unwrap().unwrap();
+        assert_eq!(summary.widened, 0, "{:?}", summary.widened_samples);
+    }
+
     #[test]
     fn a_narrower_rule_of_the_same_name_is_covered() {
         let wide = rec(Kind::Name, "a.example", Flags::B_EXACT | Flags::B_SUBS);

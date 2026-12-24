@@ -370,3 +370,82 @@ impl Lines {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+    use crate::feeds::testkit;
+    use crate::store::fs::{Fault, FsRef, MemFs, Op};
+    use crate::store::record::RunRef;
+
+    /// An export's temporary files are not the feed's: one that is damaged, or that the device
+    /// can't write, fails the export and leaves the feed as it is.
+    #[test]
+    fn a_damaged_temporary_file_of_an_export_is_no_damage_to_the_feed() {
+        let mem = MemFs::default();
+        let fs: FsRef = Arc::new(mem.clone());
+        let reg = Registry::new(fs, Path::new("/d"));
+        let c = crate::store::control::tests::db();
+        crate::store::control::load(&reg, &c).unwrap();
+        // More than an export sorts in memory, and all rewrites, so both sorts write a file.
+        let long = "x".repeat(64 * 1024);
+        let recs = (1..=300).map(|id| Rec {
+            value_json: r#"{"dnsrewrite":"192.0.2.1"}"#.into(),
+            raw: long.clone(),
+            ..testkit::name(id, &format!("n{id}.example"), RunRef { id: 1, at: 1 })
+        });
+        testkit::seed(&c, &reg, "f", Some(1), recs.collect()).unwrap();
+        let v = reg.live("f").unwrap();
+        let file_of = |tag: &str| -> Option<PathBuf> {
+            mem.files().into_iter().find(|p| {
+                let name = p.file_name().and_then(|n| n.to_str());
+                p.starts_with(reg.staging()) && name.is_some_and(|n| n.starts_with(tag))
+            })
+        };
+        let damage = |path: &Path| {
+            let bytes = mem.read(path).unwrap();
+            mem.overwrite(path, &vec![0; bytes.len()]);
+        };
+
+        for tag in ["export-", "exprw-"] {
+            let damaged = std::cell::Cell::new(false);
+            let read = Exported::read(&reg, &v, &|r| {
+                if !damaged.get()
+                    && let Some(path) = file_of(tag)
+                {
+                    damage(&path);
+                    damaged.set(true);
+                }
+                Ok(Some((0, r.id)))
+            });
+            assert!(damaged.get(), "{tag} was written while the feed was read");
+            let error = failed(&reg, &v, read.err().expect("a damaged file is noticed"));
+            assert!(!reg.is_damaged(v.dir), "{tag}: {error:#}");
+        }
+
+        // The files are written in turn: one of each sort, then the sorted lines.
+        mem.count_only(&[Op::Create]);
+        for n in 0..3 {
+            mem.fail_at(n, Fault::Device);
+            let read = Exported::read(&reg, &v, &|r| Ok(Some((0, r.id))));
+            let error = failed(&reg, &v, read.err().expect("a file that can't be written"));
+            assert!(!reg.is_damaged(v.dir), "file {n}: {error:#}");
+        }
+        mem.heal();
+        assert!(Exported::read(&reg, &v, &|r| Ok(Some((0, r.id)))).is_ok());
+
+        // The same damage in a file of the feed's own, one not read before (the blocks are cached), is
+        // the feed's.
+        let rec = testkit::name(1, "a.example", RunRef { id: 2, at: 2 });
+        testkit::seed(&c, &reg, "f", Some(2), vec![rec]).unwrap();
+        let v = reg.live("f").unwrap();
+        for path in mem.files().iter().filter(|p| p.starts_with(reg.feeds_root())) {
+            damage(path);
+        }
+        let read = Exported::read(&reg, &v, &|r| Ok(Some((0, r.id))));
+        failed(&reg, &v, read.err().expect("a damaged feed is noticed"));
+        assert!(reg.is_damaged(v.dir));
+    }
+}
