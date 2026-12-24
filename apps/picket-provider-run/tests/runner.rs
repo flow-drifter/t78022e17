@@ -583,6 +583,46 @@ async fn secrets_come_from_the_environment_and_are_never_kept() {
     }
 }
 
+/// A Suricata export says what each line gives. The database keeps that, so the export made from it
+/// doesn't turn a signature into rules, or an entry's short line into a signature.
+#[tokio::test]
+async fn a_suricata_export_keeps_what_its_lines_give() {
+    let srv = TestServer::start(&["lists.example"], |_| Reply::status(404)).await;
+    let r = runner(&srv, &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let (db, list) = (dir.path().join("x.sqlite"), dir.path().join("et.txt"));
+    let rule = |address: &str, sid: u32| format!("alert ip {address} any -> any any (sid:{sid};)\n");
+    let marked = [
+        "# picket-first-seen: 2021-06-01T00:00:00.000000Z\n",
+        &rule("192.0.2.1", 1),
+        "# picket-gives: rules\n",
+        &rule("192.0.2.2", 2),
+        "# picket-gives: signature\n",
+        &rule("[192.0.2.2,192.0.2.3]", 2),
+        "# picket-gives: both\n# picket-first-seen: none\n",
+    ]
+    .concat();
+    std::fs::write(&list, &marked).unwrap();
+    let args = [
+        "import",
+        "--db",
+        s(&db),
+        "--file",
+        "et",
+        "--format",
+        "suricata",
+        s(&list),
+    ];
+    for new in [3, 0] {
+        let out = run(&r, &args).await.unwrap();
+        assert_eq!(out, format!("imported 3 lines into et ({new} new)\n"));
+        let text = run(&r, &["export", "--db", s(&db), "--file", "et"])
+            .await
+            .unwrap();
+        assert_eq!(text, marked);
+    }
+}
+
 #[tokio::test]
 async fn import_takes_dates_from_directives_or_the_command_and_the_earliest_wins() {
     let srv = TestServer::start(&["lists.example"], |_| Reply::status(404)).await;

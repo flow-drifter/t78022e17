@@ -8250,6 +8250,10 @@
                 },
                 "rule_type": {
                   "type": "string"
+                },
+                "signature": {
+                  "description": "Present and true when the line of a Suricata feed's DNS or IP rule is also an original signature of the feed. Without it an import reads only rules from the line. A row with the rule_type suricata is a signature only: an import reads no DNS or IP rule from it.",
+                  "type": "boolean"
                 }
               },
               "type": "object"
@@ -34351,7 +34355,7 @@
               },
               "text/plain": {
                 "schema": {
-                  "description": "The feed's entries as a file in its format, with picket-first-seen comment lines.",
+                  "description": "The feed's entries as a file in its format, with picket-first-seen comment lines. A Suricata feed's file has picket-gives comment lines, which say whether the lines after them give rules, an original signature or both.",
                   "type": "string"
                 }
               }

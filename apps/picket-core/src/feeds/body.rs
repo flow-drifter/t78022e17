@@ -16,6 +16,8 @@
 
 use std::io::{self, Read};
 
+use picket_rules::formats::Gives;
+
 /// The deepest nesting skipped inside an unknown member.
 const MAX_DEPTH: usize = 32;
 /// Decoded bytes buffered before a sink call.
@@ -575,17 +577,19 @@ pub struct ExportBody {
 }
 
 /// One entry of a JSON export as import reads it: its `raw` line and `first_seen_at`, and whether
-/// the line is read as one between `!#if` and `!#endif`. Everything else is derived again from the
-/// line.
+/// the line is read as one between `!#if` and `!#endif`, or gives rules or a signature only. Everything
+/// else is derived again from the line.
 pub struct ExportEntry<'a> {
     pub raw: &'a str,
     pub first_seen_at: Option<&'a str>,
     pub conditional: bool,
+    /// What the line gives in a `suricata` file.
+    pub gives: Gives,
 }
 
 /// Reads a JSON import body as it streams: a feed export (first key `picket_feed_export`, else
 /// `422`; `feed` before `entries`, else `422`) hands its settings to `on_feed` and each entry to
-/// `on_entry`. An entry's `raw` is at most `max_line` bytes and holds no line break. Any other
+/// `on_entry`. An entry's `raw` is at most `max_line` bytes and holds no line feed. Any other
 /// file, a MISP list included, is imported as a file ([`copy_text`]), never as JSON.
 pub fn parse_export<R: Read>(
     r: R,
@@ -646,6 +650,9 @@ pub fn parse_export<R: Read>(
                     let mut raw: Option<Vec<u8>> = None;
                     let mut fs: Option<Vec<u8>> = None;
                     let mut conditional = false;
+                    // `Some(true)`: a row of an original signature. `Some(false)`: of an entry.
+                    let mut signature_row = None;
+                    let mut signature = false;
                     p.skip_ws()?;
                     if p.peek()? == Some(b'}') {
                         p.peeked = None;
@@ -658,9 +665,10 @@ pub fn parse_export<R: Read>(
                                     p.expect(b'"')?;
                                     let mut v = Vec::new();
                                     p.string(&mut |b| {
-                                        if b.contains(&b'\n') || b.contains(&b'\r') {
+                                        // A carriage return inside a line doesn't end it.
+                                        if b.contains(&b'\n') {
                                             return Err(BodyError::Invalid(
-                                                "an entry's raw line holds a line break".into(),
+                                                "an entry's raw line holds a line feed".into(),
                                             ));
                                         }
                                         if v.len().saturating_add(b.len()) > max_line {
@@ -689,6 +697,28 @@ pub fn parse_export<R: Read>(
                                     } else {
                                         p.skip_value(0)?;
                                     }
+                                }
+                                "rule_type" => {
+                                    p.skip_ws()?;
+                                    if p.peek()? == Some(b'"') {
+                                        p.peeked = None;
+                                        let mut v = Vec::new();
+                                        p.string(&mut |b| {
+                                            // Enough to tell it from the others.
+                                            if v.len() < 16 {
+                                                v.extend_from_slice(b);
+                                            }
+                                            Ok(())
+                                        })?;
+                                        signature_row = Some(v == b"suricata");
+                                    } else {
+                                        p.skip_value(0)?;
+                                    }
+                                }
+                                "signature" => {
+                                    p.skip_ws()?;
+                                    signature = p.peek()? == Some(b't');
+                                    p.skip_value(0)?;
                                 }
                                 "conditional" => {
                                     p.skip_ws()?;
@@ -730,6 +760,11 @@ pub fn parse_export<R: Read>(
                         raw: &raw,
                         first_seen_at: fs.as_deref(),
                         conditional,
+                        gives: match signature_row {
+                            Some(true) => Gives::Signature,
+                            Some(false) if !signature => Gives::Rules,
+                            _ => Gives::Both,
+                        },
                     })?;
                     n += 1;
                     p.skip_ws()?;
@@ -951,7 +986,7 @@ mod tests {
         );
         assert_eq!(entries[1].1, None);
         // entries before feed, another first key (the old {"file": …} wrapper, a MISP list), a
-        // line break in raw: refused.
+        // line feed in raw: refused.
         for bad in [
             &br#"{"file": "a\nb\n"}"#[..],
             &br#"{"type": "hostname", "list": ["a.example"]}"#[..],

@@ -3,7 +3,7 @@
 //! export sent as a file, a file export's header lines, and a MISP warninglist's `type`, `list`,
 //! `picket_first_seen` map and `picket_feed` settings. Never panic; an export's `feed` is an
 //! object and its entry count is the entries handed on; an entry's `raw` is at most the line cap
-//! and holds no line break, and its `first_seen_at` is an RFC 3339 date or date-time or `none`.
+//! and holds no line feed, and its `first_seen_at` is an RFC 3339 date or date-time or `none`.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -22,7 +22,7 @@ fuzz_target!(|data: &[u8]| {
         },
         &mut |e| {
             assert!(e.raw.len() <= MAX_LINE);
-            assert!(!e.raw.contains(['\r', '\n']), "{:?}", e.raw);
+            assert!(!e.raw.contains('\n'), "{:?}", e.raw);
             // It goes into a `picket-first-seen` directive line: a date or `none`, no line break.
             if let Some(f) = e.first_seen_at {
                 assert!(body::first_seen_ok(f), "{f:?}");

@@ -348,6 +348,66 @@ pub fn parse_directive(comment: &str, run_time: Timestamp) -> Option<Directive> 
     })
 }
 
+/// What the lines of a `suricata` file give, as a Picket export of a feed says with a
+/// `picket-gives` directive.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Gives {
+    /// DNS and IP rules and an original signature: a file without the directive.
+    #[default]
+    Both,
+    /// DNS and IP rules only: the text an entry keeps isn't a signature the feed has.
+    Rules,
+    /// An original signature only: the feed doesn't have the rules it would give, or has them from
+    /// other lines.
+    Signature,
+}
+
+impl Gives {
+    const NAME: &str = "picket-gives:";
+
+    /// Reads the directive from a comment's text after its `#`; `None` when the comment isn't one.
+    /// An unknown value is that of a file without it.
+    pub fn parse(comment: &str) -> Option<Gives> {
+        let c = comment.trim();
+        let head = c.get(..Self::NAME.len())?;
+        if !head.eq_ignore_ascii_case(Self::NAME) {
+            return None;
+        }
+        Some(Self::from_value(c.get(Self::NAME.len()..).unwrap_or("").trim()))
+    }
+
+    /// What a directive's value says.
+    pub fn from_value(value: &str) -> Gives {
+        match value {
+            "rules" => Gives::Rules,
+            "signature" => Gives::Signature,
+            _ => Gives::Both,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Gives::Both => "both",
+            Gives::Rules => "rules",
+            Gives::Signature => "signature",
+        }
+    }
+
+    /// The directive's line.
+    pub fn line(self) -> String {
+        format!("# {} {}\n", Self::NAME, self.as_str())
+    }
+
+    /// The directive before a line that gives this, given what the `last` one did; none when that is
+    /// the same.
+    pub fn mark(self, last: &mut Gives) -> String {
+        if std::mem::replace(last, self) == self {
+            return String::new();
+        }
+        self.line()
+    }
+}
+
 pub use picket_api::time::parse_rfc3339;
 
 /// Parses a feed, calling `sink` for each entry. `open` gives a fresh reader of the whole file:
@@ -376,6 +436,7 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
     let mut line_no: u64 = 0;
     let mut first_seen: Option<Timestamp> = None;
     let mut if_depth: u32 = 0;
+    let mut gives = Gives::Both;
     loop {
         let read = read_bounded_line(&mut reader, &mut buf, cfg.max_line_len)?;
         let too_long = match read {
@@ -418,6 +479,11 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
                 }
                 None => {}
             }
+            if cfg.format == Format::Suricata
+                && let Some(g) = Gives::parse(body)
+            {
+                gives = g;
+            }
             if bang {
                 let d = body.trim_start();
                 if d.starts_with("#if") {
@@ -429,13 +495,16 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
             continue;
         }
         let line = parse_line_with(cfg.format, cfg.read, text, if_depth > 0);
-        let items = match line {
+        let mut items = match line {
             Line::Skipped => {
                 stats.skipped = stats.skipped.saturating_add(1);
                 continue;
             }
             Line::Items(items) => items,
         };
+        if gives == Gives::Signature {
+            items.retain(|i| matches!(i, Item::Error(_)));
+        }
         stats.rule_lines = stats.rule_lines.saturating_add(1);
         if is_bare_ip(cfg.format, text) {
             stats.bare_ips = stats.bare_ips.saturating_add(1);
@@ -2210,5 +2279,39 @@ mod tests {
             let got = parse_rfc3339(input).as_ref().map(picket_api::time::format_micros);
             assert_eq!(got.as_deref(), *want, "{input:?}");
         }
+    }
+
+    #[test]
+    fn a_suricata_line_gives_rules_unless_it_is_marked_a_signature() {
+        let rule = |n: u32| format!("alert ip 192.0.2.{n} any -> any any (sid:{n};)\n");
+        let text = [
+            rule(1),
+            Gives::Signature.line(),
+            rule(2),
+            "no rule\n".into(),
+            Gives::Rules.line(),
+            rule(3),
+            Gives::Signature.line(),
+            rule(4),
+            Gives::Both.line(),
+            rule(5),
+        ]
+        .concat();
+        let mut keys = Vec::new();
+        let cfg = ParseConfig::new(Format::Suricata, DomainsAs::default(), Timestamp::UNIX_EPOCH);
+        let stats = parse_lines(text.as_bytes(), &cfg, |e| keys.push(e.rule.key.clone())).unwrap();
+        assert_eq!(keys, ["192.0.2.1", "192.0.2.3", "192.0.2.5"]);
+        assert_eq!(
+            (stats.rule_lines, stats.errors),
+            (6, 1),
+            "a bad line is one wherever it stands"
+        );
+        for gives in [Gives::Both, Gives::Rules, Gives::Signature] {
+            assert_eq!(
+                Gives::parse(gives.line().trim().trim_start_matches('#')),
+                Some(gives)
+            );
+        }
+        assert_eq!(Gives::parse(" picket-first-seen: none"), None);
     }
 }

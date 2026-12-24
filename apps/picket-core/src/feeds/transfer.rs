@@ -11,8 +11,10 @@
 //!   read connection, never held in RAM. A line like `@@||host/`, which gives a DNS rule and a
 //!   browser rule but between `!#if` and `!#endif` only the first, is marked `conditional` in the
 //!   first and stands between them in the second when the feed doesn't have the browser rule.
-//!   A file has such a line once. A Suricata rule with several addresses is one short line per
-//!   address in both, followed by the rule as written, which an import keeps as the signature.
+//!   A file has such a line once. A Suricata feed's entries and original signatures are listed
+//!   apart where they differ, each marked for what it gives ([`Gives`]): a rule with several addresses
+//!   is one short line per address and the rule as written, and a signature whose rules the feed lost
+//!   doesn't bring them back.
 //! - **Import** takes a JSON export (`Content-Type: application/json`, first key
 //!   `picket_feed_export`) or a file as it is (`text/plain` or `application/octet-stream`: a file
 //!   export, a MISP list or MISP export, or a plain list; read as a manual save reads its body,
@@ -56,7 +58,10 @@ use crate::config::model::{
 use crate::config::{Actor, EntityKind, Op};
 use crate::modules::download::ctx::{SyncStageWriter, stage_sync_in};
 use crate::state::SharedState;
+use crate::store::feed::{FeedView, Registry};
+use crate::store::sort::{Spool, SpoolWriter, temp_name};
 use crate::web::download::BodyWriter;
+use picket_rules::formats::Gives;
 use picket_rules::{Rule, RuleType};
 
 /// A JSON export may be this many times the download size cap after decompression (api.md §7):
@@ -203,17 +208,8 @@ fn condition(open: &mut bool, conditional: bool) -> &'static str {
 
 /// The rules `line` of an `adblock` file gives, between `!#if` and `!#endif` when `conditional`.
 fn rules_of(line: &str, read: picket_rules::formats::ReadOptions, conditional: bool) -> Vec<Rule> {
-    rules_in(picket_rules::formats::Format::Adblock, line, read, conditional)
-}
-
-/// The rules `line` of a file in `format` gives.
-fn rules_in(
-    format: picket_rules::formats::Format,
-    line: &str,
-    read: picket_rules::formats::ReadOptions,
-    conditional: bool,
-) -> Vec<Rule> {
     use picket_rules::classify::{Item, Line};
+    let format = picket_rules::formats::Format::Adblock;
     match picket_rules::formats::parse_line_with(format, read, line, conditional) {
         Line::Items(items) => items
             .into_iter()
@@ -274,32 +270,126 @@ fn without_rules(
 /// Takes an entry of an export, whether its line is conditional, and whether it is the first entry
 /// of its line.
 type OnLine<'a> = &'a mut dyn FnMut(super::browse::Line, bool, bool) -> Result<(), ()>;
-/// Takes an original signature of an export, with its first-seen and last-seen times.
-type OnOriginal<'a> = &'a mut dyn FnMut(&str, &str, &str) -> Result<(), ()>;
+/// Takes an original signature of an export.
+type OnOriginal<'a> = &'a mut dyn FnMut(&Original) -> Result<(), ()>;
 
-/// The last line an export wrote for each Suricata signature, by `(gid, sid)`. An import keeps the
-/// last line of a signature's highest revision as its text. Texts are kept as hashes: a feed can
-/// have millions.
-#[derive(Default)]
-struct LastLines {
-    hasher: std::hash::RandomState,
-    of: std::collections::HashMap<(u32, u32), u64>,
+/// An original signature as an export lists it.
+#[derive(Serialize, Deserialize)]
+struct Original {
+    gid: u32,
+    sid: u32,
+    raw: String,
+    first_seen_at: String,
+    last_seen_at: String,
 }
 
-impl LastLines {
-    fn note(&mut self, line: &str) {
-        if let Some(sig) = picket_rules::suricata::parse_original_signature(line) {
-            self.of
-                .insert((sig.gid, sig.sid), self.hasher.hash_one(sig.raw.as_str()));
+/// The original signatures of a feed at an export's start, their texts in a spool under `staging/`.
+struct Originals {
+    texts: Option<Spool>,
+    /// Those no line gave so far, by `(gid, sid)`: the hash of the text and first-seen time, since a
+    /// feed can have millions.
+    left: std::collections::HashMap<(u32, u32), u64>,
+    hasher: std::hash::RandomState,
+}
+
+impl Originals {
+    fn read(reg: &Registry, c: &rusqlite::Connection, feed: &str) -> anyhow::Result<Originals> {
+        let mut st = c.prepare(
+            "SELECT gid, sid, raw, first_seen_at, last_seen_at FROM feed_suricata_signatures
+             WHERE feed_id = ?1 ORDER BY first_seen_at ASC, gid ASC, sid ASC",
+        )?;
+        let mut rows = st.query([feed])?;
+        let mut texts = None;
+        let mut left = std::collections::HashMap::new();
+        let hasher = std::hash::RandomState::new();
+        while let Some(r) = rows.next()? {
+            let o = Original {
+                gid: r.get(0)?,
+                sid: r.get(1)?,
+                raw: r.get(2)?,
+                first_seen_at: r.get(3)?,
+                last_seen_at: r.get(4)?,
+            };
+            left.insert((o.gid, o.sid), hasher.hash_one((&o.raw, &o.first_seen_at)));
+            let out = match &mut texts {
+                Some(out) => out,
+                None => texts.insert(SpoolWriter::create(
+                    reg.fs(),
+                    reg.staging().join(temp_name("signatures")),
+                    true,
+                )?),
+            };
+            out.push(&serde_json::to_vec(&o)?)?;
         }
+        Ok(Originals {
+            texts: texts.map(SpoolWriter::finish).transpose()?,
+            left,
+            hasher,
+        })
     }
 
-    /// Whether the last line of a signature is `raw`; `None` when it has none.
-    fn is(&self, gid: u32, sid: u32, raw: &str) -> Option<bool> {
-        self.of
-            .get(&(gid, sid))
-            .map(|last| *last == self.hasher.hash_one(raw))
+    /// What `line`, first seen at `first_seen_at`, gives beside its rules: true for the first line
+    /// that is a signature as the feed has it.
+    fn take(&mut self, line: &str, first_seen_at: &str) -> bool {
+        let Some(sig) = picket_rules::suricata::parse_original_signature(line) else {
+            return false;
+        };
+        let key = (sig.gid, sig.sid);
+        let same = self.left.get(&key) == Some(&self.hasher.hash_one((&sig.raw, first_seen_at)));
+        if same {
+            self.left.remove(&key);
+        }
+        same
     }
+
+    /// The signatures no line gave.
+    fn rest(&self, f: OnOriginal<'_>) -> Result<(), ()> {
+        let Some(texts) = &self.texts else { return Ok(()) };
+        let mut texts = texts.reader().map_err(|_| ())?;
+        while let Some(o) = texts.pull().map_err(|_| ())? {
+            let o: Original = serde_json::from_slice(o).map_err(|_| ())?;
+            if self.left.contains_key(&(o.gid, o.sid)) {
+                f(&o)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What an export reads of a feed, all from one publication of its store.
+struct Accepted {
+    view: Option<Arc<FeedView>>,
+    run: Option<super::store::RunRow>,
+    originals: Originals,
+}
+
+/// Tries to read one publication, 10 ms apart: a view is swapped right after its commit.
+const SNAPSHOT_TRIES: u32 = 500;
+
+fn accepted(reg: &Registry, c: &rusqlite::Connection, feed: &str) -> anyhow::Result<Accepted> {
+    for _ in 0..SNAPSHOT_TRIES {
+        let tx = c.unchecked_transaction()?;
+        let view = super::browse::accepted(reg, &tx, feed)?;
+        let row = crate::store::control::live_store(&tx, feed)?;
+        let stored = row.map(|r| (r.dir, r.head_run));
+        let behind = match &view {
+            Some(v) => stored != Some((v.dir, v.head_run)),
+            // A first run's commit, or a purge that waits.
+            None => stored.is_some_and(|(_, head)| head != 0) && !super::store::purge_pending(&tx, feed)?,
+        };
+        if behind {
+            drop(tx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
+        let run = match &view {
+            Some(v) => super::store::accepted_run_at(&tx, feed, v.head_run)?,
+            None => None,
+        };
+        let originals = Originals::read(reg, &tx, feed)?;
+        return Ok(Accepted { view, run, originals });
+    }
+    anyhow::bail!("the store of feed {feed} is behind its database")
 }
 
 /// What an export sends: its content type, file name and body.
@@ -358,23 +448,19 @@ pub async fn export(
             buf: Vec::new(),
         };
         let r = (|| -> Result<(), ()> {
-            // One view: the entries and their dates come from one publication of the feed's
+            // The entries, their dates and the signatures come from one publication of the feed's
             // store, and the settings are those of the run behind it, so an ingest meanwhile
-            // can't mix two versions (feeds.md §4: an export is always one list). The response's
-            // type follows the format read there.
-            let view = super::browse::accepted(&reg, &conn, &feed).map_err(|_| ())?;
-            let run = match &view {
-                Some(v) => super::store::accepted_run_at(&conn, &feed, v.head_run).map_err(|_| ())?,
-                None => None,
-            };
+            // can't mix two versions: an export is always one list. The response's type follows
+            // the format read there.
+            let Accepted {
+                view,
+                run,
+                mut originals,
+            } = accepted(&reg, &conn, &feed).map_err(|e| {
+                tracing::warn!(feed = %feed, error = %format!("{e:#}"), "cannot read a feed for its export");
+            })?;
             let open = view.as_ref().map(|v| v.open).unwrap_or_default();
-            let signatures = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM feed_suricata_signatures WHERE feed_id = ?1)",
-                    [&feed],
-                    |r| r.get(0),
-                )
-                .map_err(|_| ())?;
+            let signatures = originals.texts.is_some();
             let mut settings = ExportSettings::of(&def, run.as_ref(), &open, signatures);
             let format = settings.format;
             let head = match (as_file, format) {
@@ -460,52 +546,6 @@ pub async fn export(
                 Ok(())
             };
             let ts_us = crate::entries::seg::ts_us;
-            // The original signatures `last` doesn't end with, after the lines of the entries: those
-            // of a rule with several addresses are one short line per address.
-            let each_original = |last: &LastLines, f: OnOriginal<'_>| -> Result<(), ()> {
-                // None that a run stored since: the settings above say there are none.
-                if format != FeedFormat::Suricata || !signatures {
-                    return Ok(());
-                }
-                let mut st = conn
-                    .prepare(
-                        "SELECT gid, sid, raw, first_seen_at, last_seen_at
-                             FROM feed_suricata_signatures
-                             WHERE feed_id = ?1
-                             ORDER BY first_seen_at ASC, gid ASC, sid ASC",
-                    )
-                    .map_err(|_| ())?;
-                let mut rows = st.query([&feed]).map_err(|_| ())?;
-                while let Some(r) = rows.next().map_err(|_| ())? {
-                    let gid = u32::try_from(r.get::<_, i64>(0).map_err(|_| ())?).unwrap_or(1);
-                    let sid = u32::try_from(r.get::<_, i64>(1).map_err(|_| ())?).unwrap_or(0);
-                    let raw: String = r.get(2).map_err(|_| ())?;
-                    let written = last.is(gid, sid, &raw);
-                    if written == Some(true) {
-                        continue;
-                    }
-                    // An import gives an entry the earliest date of its lines, so the original is
-                    // dated no earlier than the entries it gives.
-                    let mut first_seen_at: String = r.get(3).map_err(|_| ())?;
-                    let mut lost = false;
-                    if let Some(v) = &view {
-                        let suricata = picket_rules::formats::Format::Suricata;
-                        for rule in rules_in(suricata, &raw, read, false) {
-                            match super::browse::entry_of(v, &rule).map_err(|_| ())? {
-                                Some(e) => first_seen_at = first_seen_at.max(ts_us(e.first_seen_us())),
-                                None => lost |= !dropped.contains(&rule.rule_type),
-                            }
-                        }
-                    }
-                    // It would bring back a rule the feed lost: its short lines stand for it.
-                    if lost && written.is_some() {
-                        continue;
-                    }
-                    let last_seen_at: String = r.get(4).map_err(|_| ())?;
-                    f(&raw, &first_seen_at, &last_seen_at)?;
-                }
-                Ok(())
-            };
             if !as_file {
                 // `picket_feed_export` first and `entries` last, in this order.
                 let h = format!(
@@ -515,41 +555,44 @@ pub async fn export(
                 );
                 out.put(h.as_bytes())?;
                 let mut first = true;
-                let mut last = LastLines::default();
                 each(&mut |l, conditional, _| {
-                    if format == FeedFormat::Suricata {
-                        last.note(&l.raw);
-                    }
+                    let fs = ts_us(l.first_seen);
+                    let signature = format == FeedFormat::Suricata && originals.take(&l.raw, &fs);
                     let mut e = json!({
                         "raw": l.raw,
                         "rule_type": l.rule_type.as_str(),
                         "kind": l.kind.as_str(),
-                        "first_seen_at": ts_us(l.first_seen),
+                        "first_seen_at": fs,
                         "last_seen_at": ts_us(l.last_seen),
                     });
                     if conditional && let Some(e) = e.as_object_mut() {
                         e.insert("conditional".into(), Value::Bool(true));
                     }
+                    if signature && let Some(e) = e.as_object_mut() {
+                        e.insert("signature".into(), Value::Bool(true));
+                    }
                     if !first {
                         out.put(b",")?;
                     }
                     first = false;
                     out.put(e.to_string().as_bytes())
                 })?;
-                each_original(&last, &mut |raw, first_seen_at, last_seen_at| {
-                    let e = json!({
-                        "raw": raw,
-                        "rule_type": "suricata",
-                        "kind": "suricata",
-                        "first_seen_at": first_seen_at,
-                        "last_seen_at": last_seen_at,
-                    });
-                    if !first {
-                        out.put(b",")?;
-                    }
-                    first = false;
-                    out.put(e.to_string().as_bytes())
-                })?;
+                if format == FeedFormat::Suricata {
+                    originals.rest(&mut |o| {
+                        let e = json!({
+                            "raw": o.raw,
+                            "rule_type": "suricata",
+                            "kind": "suricata",
+                            "first_seen_at": o.first_seen_at,
+                            "last_seen_at": o.last_seen_at,
+                        });
+                        if !first {
+                            out.put(b",")?;
+                        }
+                        first = false;
+                        out.put(e.to_string().as_bytes())
+                    })?;
+                }
                 out.put(b"]}")?;
             } else if format == FeedFormat::MispWarninglist {
                 let picket_feed = serde_json::to_string(&settings).map_err(|_| ())?;
@@ -584,16 +627,20 @@ pub async fn export(
                 out.put(header.as_bytes())?;
                 let mut current: Option<String> = None;
                 let mut in_condition = false;
-                let mut last = LastLines::default();
+                let mut marked = Gives::Both;
                 each(&mut |l, conditional, first| {
                     // A line stands once, whatever it gives.
                     if !first {
                         return Ok(());
                     }
-                    if format == FeedFormat::Suricata {
-                        last.note(&l.raw);
-                    }
                     let fs = ts_us(l.first_seen);
+                    if format == FeedFormat::Suricata {
+                        let gives = match originals.take(&l.raw, &fs) {
+                            true => Gives::Both,
+                            false => Gives::Rules,
+                        };
+                        out.put(gives.mark(&mut marked).as_bytes())?;
+                    }
                     if current.as_deref() != Some(fs.as_str()) {
                         out.put(format!("{c} picket-first-seen: {fs}\n").as_bytes())?;
                         current = Some(fs);
@@ -602,14 +649,18 @@ pub async fn export(
                     out.put(l.raw.as_bytes())?;
                     out.put(b"\n")
                 })?;
-                each_original(&last, &mut |raw, first_seen_at, _last_seen_at| {
-                    if current.as_deref() != Some(first_seen_at) {
-                        out.put(format!("{c} picket-first-seen: {first_seen_at}\n").as_bytes())?;
-                        current = Some(first_seen_at.to_string());
-                    }
-                    out.put(raw.as_bytes())?;
-                    out.put(b"\n")
-                })?;
+                if format == FeedFormat::Suricata {
+                    originals.rest(&mut |o| {
+                        out.put(Gives::Signature.mark(&mut marked).as_bytes())?;
+                        if current.as_ref() != Some(&o.first_seen_at) {
+                            out.put(format!("{c} picket-first-seen: {}\n", o.first_seen_at).as_bytes())?;
+                            current = Some(o.first_seen_at.clone());
+                        }
+                        out.put(o.raw.as_bytes())?;
+                        out.put(b"\n")
+                    })?;
+                    out.put(Gives::Both.mark(&mut marked).as_bytes())?;
+                }
                 out.put(condition(&mut in_condition, false).as_bytes())?;
                 out.put(format!("{c} picket-first-seen: none\n").as_bytes())?;
             }
@@ -796,6 +847,7 @@ struct Making {
     fmt: Option<FeedFormat>,
     current: Option<Option<String>>,
     in_condition: bool,
+    gives: Gives,
     first_value: bool,
     first_date: bool,
     started: bool,
@@ -846,6 +898,9 @@ impl Making {
             }
             self.current = Some(want);
         }
+        if format == FeedFormat::Suricata {
+            self.w.write(e.gives.mark(&mut self.gives).as_bytes())?;
+        }
         let conditional = e.conditional && format == FeedFormat::Adblock;
         self.w
             .write(condition(&mut self.in_condition, conditional).as_bytes())?;
@@ -885,6 +940,7 @@ fn from_export(
         fmt: format,
         current: None,
         in_condition: false,
+        gives: Gives::Both,
         first_value: true,
         first_date: true,
         started: false,
@@ -927,6 +983,8 @@ fn from_export(
         m.w.write(b"}}").map_err(werr)?;
     } else {
         m.w.write(condition(&mut m.in_condition, false).as_bytes())
+            .map_err(werr)?;
+        m.w.write(Gives::Both.mark(&mut m.gives).as_bytes())
             .map_err(werr)?;
         // Lines appended later keep the default date.
         m.w.write(format!("{} picket-first-seen: none\n", comment(format)).as_bytes())
@@ -1014,10 +1072,10 @@ fn copy(path: &std::path::Path, out: &mut SyncStageWriter, max: u64) -> Result<(
     }
 }
 
-/// Merges an imported file into a manual feed's current one (feeds.md §4): line formats add the
-/// imported lines between `picket-first-seen: none` lines, so neither side's dates reach the
-/// other's lines; MISP lists join their lists and `picket_first_seen` maps (the earlier date
-/// wins).
+/// Merges an imported file into a manual feed's current one: line formats add the imported lines
+/// between `picket-first-seen: none` lines, so neither side's dates (nor, in a `suricata` file, what
+/// its lines give) reach the other's lines; MISP lists join their lists and `picket_first_seen` maps
+/// (the earlier date wins).
 fn merge_files(
     current: Option<&std::path::Path>,
     imported: &std::path::Path,
@@ -1049,8 +1107,11 @@ fn merge_files(
             out.write(b"\n").map_err(werr)?;
         }
     }
-    out.write(format!("{c} picket-first-seen: none\n").as_bytes())
-        .map_err(werr)?;
+    let mut reset = format!("{c} picket-first-seen: none\n");
+    if format == FeedFormat::Suricata {
+        reset.push_str(&Gives::Both.line());
+    }
+    out.write(reset.as_bytes()).map_err(werr)?;
     copy(imported, &mut out, max)?;
     let mut tail = [0u8; 1];
     let ends_nl = std::fs::File::open(imported)
@@ -1069,8 +1130,7 @@ fn merge_files(
     if !ends_nl {
         out.write(b"\n").map_err(werr)?;
     }
-    out.write(format!("{c} picket-first-seen: none\n").as_bytes())
-        .map_err(werr)?;
+    out.write(reset.as_bytes()).map_err(werr)?;
     Ok(out.finish().map_err(anyhow::Error::from)?)
 }
 

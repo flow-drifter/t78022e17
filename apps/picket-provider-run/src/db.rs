@@ -7,7 +7,7 @@
 //! - `files`: each file's format, the module's last run of it (`LastRun`) and when its current
 //!   list was last confirmed (`seen_at`: its lines carry that `last_seen_at`).
 //! - `runs`: one row per file per check.
-//! - `records`: one row per distinct line per file.
+//! - `records`: one row per distinct line per file, and per what a Suricata line gives.
 //! - `provider_secrets`, `provider_tasks`: the provider's own secrets and maintenance tasks, as
 //!   core keeps them (`crate::store`).
 
@@ -20,7 +20,7 @@ use jiff::Timestamp;
 use picket_core::feeds::sqs as sqs_rows;
 use picket_download::{FeedFormat, LastRun, SqsDelivery, SqsMessage};
 use picket_provider_sdk::time::{format_micros, parse};
-use picket_rules::formats::{Directive, parse_directive};
+use picket_rules::formats::{Directive, Gives, parse_directive};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 
@@ -30,7 +30,7 @@ const RUNNER_PROVIDER: &str = "provider";
 
 /// `PRAGMA user_version` of the schema below (and core's provider store tables). Picket is
 /// pre-release: a file of another version is refused, not upgraded.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = "
 CREATE TABLE provider (
@@ -71,9 +71,10 @@ CREATE TABLE runs (
 CREATE TABLE records (
     file TEXT NOT NULL REFERENCES files(name),
     line TEXT NOT NULL,
+    gives TEXT NOT NULL CHECK (gives IN ('both', 'rules', 'signature')),
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
-    PRIMARY KEY (file, line)
+    PRIMARY KEY (file, line, gives)
 ) WITHOUT ROWID;
 CREATE INDEX records_first_seen ON records(file, first_seen_at);
 CREATE TABLE sqs_recent_ids (
@@ -492,22 +493,23 @@ pub fn put_record(
     tx: &Transaction<'_>,
     file: &str,
     line: &str,
+    gives: Gives,
     first: &str,
     last: Option<&str>,
 ) -> Result<bool> {
     let mut add = tx.prepare_cached(
-        "INSERT INTO records(file, line, first_seen_at, last_seen_at) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(file, line) DO NOTHING",
+        "INSERT INTO records(file, line, gives, first_seen_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(file, line, gives) DO NOTHING",
     )?;
-    if add.execute(params![file, line, first, last.unwrap_or(first)])? == 1 {
+    if add.execute(params![file, line, gives.as_str(), first, last.unwrap_or(first)])? == 1 {
         return Ok(true);
     }
     let mut seen = tx.prepare_cached(
-        "UPDATE records SET first_seen_at = min(first_seen_at, ?3),
-            last_seen_at = coalesce(?4, last_seen_at)
-         WHERE file = ?1 AND line = ?2",
+        "UPDATE records SET first_seen_at = min(first_seen_at, ?4),
+            last_seen_at = coalesce(?5, last_seen_at)
+         WHERE file = ?1 AND line = ?2 AND gives = ?3",
     )?;
-    seen.execute(params![file, line, first, last])?;
+    seen.execute(params![file, line, gives.as_str(), first, last])?;
     Ok(false)
 }
 
@@ -532,9 +534,9 @@ pub fn record_download(
     );
     for_each_line(reader, format, |line| {
         match line {
-            Line::Entry(l) => {
+            Line::Entry(l, gives) => {
                 lines += 1;
-                if put_record(tx, file, l, first.as_deref().unwrap_or(&seen), Some(&seen))? {
+                if put_record(tx, file, l, gives, first.as_deref().unwrap_or(&seen), Some(&seen))? {
                     new += 1;
                 }
             }
@@ -570,8 +572,8 @@ pub fn record_unchanged(tx: &Transaction<'_>, file: &str, now: Timestamp) -> Res
 
 /// A line of a list file.
 pub enum Line<'a> {
-    /// A line kept as a record (trimmed).
-    Entry(&'a str),
+    /// A line kept as a record (trimmed), and what it gives in a `suricata` file.
+    Entry(&'a str, Gives),
     /// A comment's text after its marker.
     Comment(&'a str),
 }
@@ -588,6 +590,7 @@ pub fn for_each_line<R: BufRead>(
     let rules = rules_format(format)?;
     let mut buf = Vec::with_capacity(256);
     let mut if_depth = 0u32;
+    let mut gives = Gives::Both;
     loop {
         buf.clear();
         if r.read_until(b'\n', &mut buf)? == 0 {
@@ -609,10 +612,15 @@ pub fn for_each_line<R: BufRead>(
                         if_depth = if_depth.saturating_sub(1);
                     }
                 }
+                if format == FeedFormat::Suricata
+                    && let Some(g) = Gives::parse(body)
+                {
+                    gives = g;
+                }
                 f(Line::Comment(body))?;
             }
             None if if_depth > 0 => {}
-            None => f(Line::Entry(text))?,
+            None => f(Line::Entry(text, gives))?,
         }
     }
 }
@@ -638,21 +646,22 @@ pub fn export_records(
     since: Option<Timestamp>,
     until: Option<Timestamp>,
     seen_since: Option<Timestamp>,
-    mut f: impl FnMut(&str, &str) -> Result<()>,
+    mut f: impl FnMut(&str, Gives, &str) -> Result<()>,
 ) -> Result<()> {
     let mut st = c.prepare(
-        "SELECT line, first_seen_at FROM records
+        "SELECT line, gives, first_seen_at FROM records
          WHERE file = ?1
            AND (?2 IS NULL OR first_seen_at >= ?2)
            AND (?3 IS NULL OR first_seen_at < ?3)
            AND (?4 IS NULL OR last_seen_at >= ?4)
-         ORDER BY first_seen_at, line",
+         ORDER BY first_seen_at, gives, line",
     )?;
     let mut rows = st.query(params![file, since.map(ts), until.map(ts), seen_since.map(ts)])?;
     while let Some(r) = rows.next()? {
         let line: String = r.get(0)?;
-        let first: String = r.get(1)?;
-        f(&line, &first)?;
+        let gives: String = r.get(1)?;
+        let first: String = r.get(2)?;
+        f(&line, Gives::from_value(&gives), &first)?;
     }
     Ok(())
 }

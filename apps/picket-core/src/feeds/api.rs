@@ -1940,7 +1940,8 @@ fn feed_export_schema(c: &mut Components) -> Value {
                 "entries": {"type": "array", "items": {"type": "object", "properties": {
                     "raw": {"type": "string"}, "rule_type": {"type": "string"}, "kind": {"type": "string"},
                     "first_seen_at": {"type": "string"}, "last_seen_at": {"type": "string"},
-                    "conditional": {"type": "boolean", "description": "Present and true when the line by itself would also give a browser rule that the feed doesn't have: an import reads it as one between `!#if` and `!#endif`, where it keeps only its DNS or IP rule."}
+                    "conditional": {"type": "boolean", "description": "Present and true when the line by itself would also give a browser rule that the feed doesn't have: an import reads it as one between `!#if` and `!#endif`, where it keeps only its DNS or IP rule."},
+                    "signature": {"type": "boolean", "description": "Present and true when the line of a Suricata feed's DNS or IP rule is also an original signature of the feed. Without it an import reads only rules from the line. A row with the rule_type suricata is a signature only: an import reads no DNS or IP rule from it."}
                 }}}
             }
         })
@@ -1980,7 +1981,7 @@ fn export_response_schema(c: &mut Components) -> Value {
 fn file_export_schema(_: &mut Components) -> Value {
     serde_json::json!({
         "type": "string",
-        "description": "The feed's entries as a file in its format, with picket-first-seen comment lines."
+        "description": "The feed's entries as a file in its format, with picket-first-seen comment lines. A Suricata feed's file has picket-gives comment lines, which say whether the lines after them give rules, an original signature or both."
     })
 }
 
