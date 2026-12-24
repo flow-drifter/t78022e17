@@ -512,7 +512,7 @@ fn print_cleanup_dry_run(
     }
     for r in &report.tracked_nat_skipped_modified {
         println!(
-            "  [skip] tracked nat_rule _id={} isn't the redirect Picket recorded (prefix, network, family, filters or target differs or is unknown; will not delete)",
+            "  [skip] tracked nat_rule _id={} isn't the redirect Picket recorded (its prefix or a redirect setting differs, or the record is incomplete; will not delete)",
             r.unifi_id
         );
     }
@@ -591,7 +591,7 @@ fn print_cleanup_applied(
     }
     for r in &report.tracked_nat_skipped_modified {
         eprintln!(
-            "WARNING: skipped tracked nat_rule _id={} (not the redirect Picket recorded: prefix, network, family, filters or target differs or is unknown)",
+            "WARNING: skipped tracked nat_rule _id={} (not the redirect Picket recorded: its prefix or a redirect setting differs, or the record is incomplete)",
             r.unifi_id
         );
     }
