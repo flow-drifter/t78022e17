@@ -3,7 +3,7 @@
 What the packed table of names (`crates/picket-bundle/src/domains.rs`, #2046) changes in the edge and in Core.
 
 **These are results from GitHub's arm64 runners and an x86-64 development machine. They are not Cloud Gateway
-Fiber results.** The checks that need a gateway are in #1755.
+Fiber results.** The checks that need a gateway are in #2122.
 
 - **Before:** `9fe57c4a`, with the FST.
 - **After:** the packed table on top of it.
@@ -95,5 +95,5 @@ The largest shard Core can build has 4,194,304 names of up to 253 bytes. Names t
 
 ## Not measured
 
-- A gateway. #1755 has the check of CPU per query.
+- A gateway. #2122 has the check of CPU per query.
 - Real DNS traffic. The unlisted names are listed ones with one letter changed.
