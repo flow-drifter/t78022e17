@@ -2543,6 +2543,62 @@ mod tests {
         assert_eq!((counts, now), ((1, 0, 1), order.into()));
     }
 
+    /// A move doesn't list an entry: it was last seen when it was before.
+    #[test]
+    fn a_moved_rewrite_keeps_its_last_seen_time() {
+        let mut rng = Rng(12);
+        let mut store = Store::new();
+        let mut last_seen = |n: u64, mode: Mode, listing: Listing, names: [&str; 2]| {
+            let run = at_run(n);
+            let lines = names.iter().zip(1..).map(|(name, line)| Staged {
+                value_json: "{\"dnsrewrite\":\"192.0.2.1\"}".into(),
+                line_no: Some(line),
+                observed: match listing {
+                    Listing::Replay(Replay { observed, .. }) => observed.map(|seen| Observed {
+                        seen,
+                        dropped: None,
+                        in_file: true,
+                    }),
+                    _ => None,
+                },
+                ..host(name, run.at)
+            });
+            let input = Input {
+                lines: lines.collect(),
+                ..Input::default()
+            };
+            let set = staged_set(&store.fs, &input, &mut rng);
+            let spec = Spec {
+                run,
+                modes: [mode; 3],
+                listing,
+                policy: 7,
+            };
+            let joined = store.join(Some(&set), &spec, &mut rng);
+            let moved = joined.changes.removed[0];
+            store.publish(joined, run, &mut rng);
+            let open: Vec<Rec> = store.records().into_iter().filter(Rec::is_open).collect();
+            assert_eq!(open.len(), 2);
+            let seen: BTreeSet<u64> = open.iter().map(|r| store.view.last_seen(r).id).collect();
+            (moved, seen)
+        };
+        let (there, back) = (["a.example", "b.example"], ["b.example", "a.example"]);
+        let full = Listing::Full { replace_all: false };
+        let only = |run: u64| BTreeSet::from([run]);
+        // A replaced type's entries were last seen by the run that added them, however often they move.
+        assert_eq!(last_seen(1, Mode::Replace, full, there), (0, only(1)));
+        assert_eq!(last_seen(2, Mode::Replace, full, back), (1, only(1)));
+        assert_eq!(last_seen(3, Mode::Replace, full, there), (1, only(1)));
+        // An aggregated type's by the newest listing, which a run that reads that file again isn't.
+        assert_eq!(last_seen(4, Mode::Aggregate, full, back), (1, only(4)));
+        let replay = Listing::Replay(Replay {
+            observed: Some(at_run(4)),
+            was_aggregate: [true; 3],
+            replace_all: false,
+        });
+        assert_eq!(last_seen(5, Mode::Aggregate, replay, there), (1, only(4)));
+    }
+
     #[test]
     fn runs_leave_the_entries_an_ingest_always_left() {
         for seed in 1..=40u64 {
