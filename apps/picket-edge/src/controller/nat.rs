@@ -17,16 +17,16 @@
 //!   confirm the grant fails the write unsent, and the pass is retried soon.
 //! - **Ownership** is proven on every pass, never assumed: a rule is Picket's only while it is
 //!   listed under the id Picket recorded in the generation in force, *and* still has the
-//!   `PicketEdge:DNS:` prefix in its description and the recorded network and family
-//!   ([`NatRule`]). A rule is never adopted by its prefix alone. Only a create whose id Picket
-//!   never learnt (its reply lost, or without one) is found by what it asked for: the one enabled
-//!   rule under no recorded id that has the prefix and redirects the same network and family to
+//!   `PicketEdge:DNS:` prefix in its description and the recorded network and family ([`NatRule`]).
+//!   A rule is never adopted by its prefix alone. Only a create whose id Picket never learnt (its
+//!   reply lost, or without one) is found by what it asked for: the one enabled rule under no id
+//!   recorded in this generation that has the prefix and redirects the same network and family to
 //!   the same target. If several do, none is taken (`unproven`). The id a create's reply gives is
 //!   recorded at once, and from then on is the only way to the rule: a copy of it is an
 //!   administrator's. A recorded rule listed with another prefix, network or family was changed
 //!   outside Picket: it is released, and left to the administrator. One not listed is gone. One
-//!   recorded under another generation may be on another controller: it is never matched here,
-//!   even by its id, and stays for a person to resolve (`unproven`).
+//!   recorded under another generation may be on another controller: its id proves nothing here,
+//!   and it stays for a person to resolve (`unproven`).
 //! - **Where ownership lives.** Core keeps every rule Picket created and lists each to the edge
 //!   whose controller it is on (`requests.controller_nat_rules`), so a lost `state.json` orphans
 //!   none. `state.json` (`unifi_nat`) keeps only what core hasn't acknowledged yet. Both know a

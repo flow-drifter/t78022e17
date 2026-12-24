@@ -3214,8 +3214,8 @@ mod nat_rules {
 
     /// The edge with a lost `state.json` takes over the rules core lists: each is proven Picket's
     /// by its id, prefix, network and family and kept in place, never created again. One of another
-    /// generation stays for a person, and one whose prefix was removed is released, never touched
-    /// again.
+    /// generation stays for a person, and one whose prefix was removed is released, and not
+    /// removed.
     #[tokio::test]
     async fn ownership_moves_by_proof_and_never_by_trust() {
         let (f, c, mut sim, x) = nat_setup(vec![]).await;
