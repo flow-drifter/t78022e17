@@ -24,7 +24,6 @@ store-failure-output = true
 filter = """
 binary_id(=picket-core::integration) & (
   test(=compiler::bundles::fresh_builds_continue_the_shard_numbering) |
-  test(=compiler::bundles::parity_corpus_end_to_end) |
   test(=compiler::builds::ip_overlays_count_against_the_overlay_budget) |
   test(=compiler::browser_lists::lists_follow_their_triggers) |
   test(=compiler::rich_limit::combinations_with_exclusions_are_cut_as_the_reference_does) |
@@ -37,14 +36,9 @@ binary_id(=picket-core::integration) & (
 """
 priority = 10
 
-# The bundle parity corpus is one long end-to-end test: about a minute on a CI runner, more on a
-# loaded machine. It gets twice the limit; overrides in the default profile apply to every profile.
-[[profile.default.overrides]]
-filter = 'test(=compiler::bundles::parity_corpus_end_to_end)'
-slow-timeout = { period = "120s", terminate-after = 5 }
-
 # The crash matrix on core's publishers starts a core for every call it interrupts: the
-# rebuild's takes most of a minute alone, and more beside the other tests. Twice the limit.
+# rebuild's takes most of a minute alone, and more beside the other tests. It gets twice the limit;
+# overrides in the default profile apply to every profile.
 [[profile.default.overrides]]
 filter = 'test(/^storage::store_crash::.*_interrupted_anywhere_/)'
 slow-timeout = { period = "120s", terminate-after = 5 }

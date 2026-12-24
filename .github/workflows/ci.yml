@@ -1730,7 +1730,7 @@ jobs:
             --partition "$PARTITION" \
             --archive-file "$RUNNER_TEMP/rust-tests/rust-tests.tar.zst" \
             --extract-to "$GITHUB_WORKSPACE" \
-            -E 'not (test(=compiler::bundles::parity_corpus_end_to_end) | test(/^storage::store_crash::.*_interrupted_anywhere_/))'
+            -E 'not test(/^storage::store_crash::.*_interrupted_anywhere_/)'
 
       - name: Upload stress JUnit report
         if: always()

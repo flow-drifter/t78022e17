@@ -132,19 +132,39 @@ fn widen(qs: &[Q]) -> Vec<Q> {
     out
 }
 
-/// AdGuard parity end to end (build-and-test.md §5): every group of the parity corpus goes in a
-/// manual feed, through ingest and a build, into a published version; that version, loaded with
-/// picket-bundle's reader, decides every query (and its neighbours) as picket-rules' reference
-/// matcher does over the same stored rules. Each group builds twice: all hot in one shard, and
-/// as a cold-tier bundle in shards of two keys (cold stage, sharding, pruning across parts).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn parity_corpus_end_to_end() {
+/// AdGuard parity end to end: every group of the parity corpus goes in a list of its own, through
+/// ingest and a build, into a published version; that version, loaded with picket-bundle's reader,
+/// decides every query (and its neighbours) as picket-rules' reference matcher does over the same
+/// stored rules. Each group builds twice: all hot in one shard, and as a cold-tier bundle in shards
+/// of two keys (cold stage, sharding, pruning across parts).
+///
+/// Each part takes every n-th group to a core of its own, `n` being the number of parts: core does more
+/// for each build the more feeds and bundles it has, so all groups in one core take several times the work.
+macro_rules! parity_corpus {
+    ($($part:ident),* $(,)?) => {
+        mod parity_corpus {
+            const PARTS: &[&str] = &[$(stringify!($part)),*];
+            $(
+                #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+                async fn $part() {
+                    let part = PARTS.iter().position(|p| *p == stringify!($part)).unwrap();
+                    super::parity_corpus_part(part, PARTS.len()).await;
+                }
+            )*
+        }
+    };
+}
+
+parity_corpus!(part_1, part_2, part_3, part_4, part_5, part_6, part_7, part_8);
+
+async fn parity_corpus_part(part: usize, parts: usize) {
     // Downloaded: a manual feed would refuse the exceptions a block can't carry.
     let lists = Lists::start().await;
     let c = lists.core().await;
     let groups = corpus();
     assert!(groups.len() > 50, "the corpus is there");
-    for (i, g) in groups.iter().enumerate() {
+    let own = || groups.iter().enumerate().skip(part).step_by(parts);
+    for (i, g) in own() {
         let f = format!("p{i}");
         lists.set(&c, &f, &format!("{}\n", g.rules.join("\n"))).await;
         put_entity(
@@ -165,9 +185,11 @@ async fn parity_corpus_end_to_end() {
     }
     let mut failures = Vec::new();
     let (mut checked, mut cold_parts, mut decided) = (0usize, 0usize, 0usize);
-    for (i, g) in groups.iter().enumerate() {
+    for (i, g) in own() {
         for b in [format!("p{i}"), format!("pc{i}")] {
-            let head = build(&c, &b).await.expect("a published head");
+            let head = build(&c, &b)
+                .await
+                .unwrap_or_else(|| panic!("[{}] {b}: no published head", g.title));
             let (bundle, pages, h) = load(&c, &head);
             cold_parts += usize::from(!h.cold_shards.is_empty());
             let reference = reference(&c, &b).await;
@@ -192,10 +214,10 @@ async fn parity_corpus_end_to_end() {
         failures.join("\n")
     );
     assert!(
-        checked > 500 && decided > 100,
+        checked > 100 && decided > 50,
         "{checked} checked, {decided} decided"
     );
-    assert!(cold_parts > 10, "cold parts exercised: {cold_parts}");
+    assert!(cold_parts > 1, "cold parts exercised: {cold_parts}");
 }
 
 fn probes() -> Vec<Q> {
