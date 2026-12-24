@@ -238,9 +238,10 @@ pub struct Schema {
 /// Version 94: `bundle_shards.base_keys`, to tell what a name of a shard takes on an edge.
 /// Version 95: hits are numbered in the order core stores them (`bundle_key_hits.stored_seq`,
 /// `key_hit_seq`), and a build records the last one it saw (`bundle_builds.hits_read`).
+/// Version 96: `bundle_versions.superseded_at`, which decided nothing, is gone.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 95,
+    version: 96,
     sql: CORE_SQL,
 };
 
@@ -1276,9 +1277,8 @@ CREATE TABLE bundle_versions (
     -- blocks more than its feeds alone would; such a version excludes no name from lookups.
     left_out INTEGER NOT NULL DEFAULT 0,
     -- last_used_at: when retention last saw the version in use (current, pinned, or active or
-    -- previous on an edge); a version no edge ran ages from when it stopped being current.
+    -- previous on an edge), at first when it was published.
     last_used_at TEXT,
-    superseded_at TEXT,
     PRIMARY KEY (bundle_id, head_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX bundle_versions_published ON bundle_versions(bundle_id, published_at);

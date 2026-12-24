@@ -549,7 +549,7 @@ async fn after_degraded_failed_before_publish_stays_open_pins_leftovers_and_pass
                 [&a2],
             )?;
             c.execute(
-                "UPDATE bundle_versions SET published_at = ?1, superseded_at = ?1, last_used_at = NULL",
+                "UPDATE bundle_versions SET published_at = ?1, last_used_at = NULL",
                 [&a2],
             )?;
             Ok::<_, anyhow::Error>(())

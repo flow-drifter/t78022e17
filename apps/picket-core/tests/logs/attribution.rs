@@ -1702,8 +1702,8 @@ async fn a_version_an_edge_keeps_running_past_retention_attributes_completely() 
                     "UPDATE feed_runs SET downloaded_at = '2020-01-01T00:00:00.000000Z',
                         confirmed_at = '2020-01-01T00:00:00.000000Z', updated_at = '2020-01-01T00:00:00.000000Z';
                      UPDATE bundle_versions SET published_at = '2020-01-01T00:00:00.000000Z',
-                        superseded_at = '2020-01-01T00:00:00.000000Z', last_used_at = '2020-01-01T00:00:00.000000Z'
-                        WHERE superseded_at IS NOT NULL;",
+                        last_used_at = '2020-01-01T00:00:00.000000Z'
+                        WHERE head_id NOT IN (SELECT head_id FROM bundle_builds WHERE head_id IS NOT NULL);",
                 )?;
                 Ok::<_, anyhow::Error>(())
             })

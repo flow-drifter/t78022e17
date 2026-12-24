@@ -357,7 +357,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                     .is_ok();
                 if prev_head.as_deref() != Some(hb.id.as_str()) && known {
                     tx.execute(
-                        "UPDATE bundle_versions SET superseded_at = NULL, last_used_at = ?3 WHERE bundle_id = ?1 AND head_id = ?2",
+                        "UPDATE bundle_versions SET last_used_at = ?3 WHERE bundle_id = ?1 AND head_id = ?2",
                         params![b, hb.id, now],
                     )?;
                     published = Some(hb.id.clone());
@@ -393,13 +393,6 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                             super::spec::COMPILER_VERSION
                         ],
                     )?;
-                    if let Some(p) = &prev_head {
-                        tx.execute(
-                            "UPDATE bundle_versions SET superseded_at = ?3 WHERE bundle_id = ?1 AND head_id = ?2
-                               AND superseded_at IS NULL",
-                            params![b, p, now],
-                        )?;
-                    }
                     published = Some(hb.id.clone());
                 }
             }
