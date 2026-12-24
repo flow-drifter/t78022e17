@@ -17,23 +17,15 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use rustix::fs::OFlags;
+
 use crate::system::System;
 
-// Linux open(2) flags std doesn't export. They differ between architectures; the edge ships for
-// aarch64 and x86_64 only (build-and-test.md §3). `tests::nofollow_constants` checks them.
-#[cfg(target_arch = "aarch64")]
-pub const O_NOFOLLOW: i32 = 0o100000;
-#[cfg(target_arch = "aarch64")]
-pub const O_DIRECTORY: i32 = 0o40000;
-#[cfg(not(target_arch = "aarch64"))]
-pub const O_NOFOLLOW: i32 = 0o400000;
-#[cfg(not(target_arch = "aarch64"))]
-pub const O_DIRECTORY: i32 = 0o200000;
-pub const O_NONBLOCK: i32 = 0o4000;
-pub const O_NOCTTY: i32 = 0o400;
-
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-compile_error!("picket-edge-update supports aarch64 and x86_64 Linux only (open(2) flag values)");
+// open(2) flags std doesn't export, for `custom_flags`.
+pub const O_NOFOLLOW: i32 = OFlags::NOFOLLOW.bits().cast_signed();
+pub const O_DIRECTORY: i32 = OFlags::DIRECTORY.bits().cast_signed();
+pub const O_NONBLOCK: i32 = OFlags::NONBLOCK.bits().cast_signed();
+pub const O_NOCTTY: i32 = OFlags::NOCTTY.bits().cast_signed();
 
 const ELOOP: i32 = 40;
 const ENOTDIR: i32 = 20;
@@ -648,9 +640,8 @@ pub fn resolve_dir_checked(
 mod tests {
     use super::*;
 
-    /// The hand-written flag values do what they claim on this architecture.
     #[test]
-    fn nofollow_constants() {
+    fn links_and_non_directories_are_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let root = Root::new(tmp.path());
         fs::create_dir(tmp.path().join("d")).unwrap();
