@@ -762,6 +762,7 @@ pub fn pend_in(
     bundles: &[String],
     room: &mut i64,
     clock: &crate::clock::Clock,
+    moved: &crate::metrics::outbox::Moved,
 ) -> rusqlite::Result<bool> {
     let need = i64::try_from(bundles.len()).unwrap_or(i64::MAX);
     if need > *room {
@@ -769,6 +770,7 @@ pub fn pend_in(
             tx,
             &[super::analysis::skipped_item("trial_pending", 1, clock.now())],
             clock,
+            moved,
         )?;
         return Ok(false);
     }
@@ -1026,6 +1028,7 @@ async fn retry_hour(
             })
             .await?;
     }
+    let moved = state.metrics.outbox.clone();
     let clock = state.clock.clone();
     state
         .db
@@ -1088,7 +1091,7 @@ async fn retry_hour(
                     clock.now(),
                 ));
             }
-            crate::metrics::outbox::queue_in(&tx, &items, &clock)?;
+            crate::metrics::outbox::queue_in(&tx, &items, &clock, &moved)?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(n)
         })

@@ -1367,6 +1367,7 @@ async fn commit_step(
     }
     let alerts = state.alerts.clone();
     let an = state.analysis.clone();
+    let moved = state.metrics.outbox.clone();
     let clock = state.clock.clone();
     let hk = hk.to_string();
     let read = read.clone();
@@ -1400,7 +1401,7 @@ async fn commit_step(
             if discarded > 0.0 {
                 items.push(crate::queues::DropReason::Attempts.metric("retro_match", clock.now(), discarded));
             }
-            outbox::queue_in(&tx, &items, &clock)?;
+            outbox::queue_in(&tx, &items, &clock, &moved)?;
             for (v, p) in &commit.hit_values {
                 tx.prepare_cached(
                     "INSERT OR IGNORE INTO retro_values(hour, run, profile, value) VALUES (?1, ?2, ?3, ?4)",

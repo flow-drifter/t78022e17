@@ -605,6 +605,7 @@ async fn apply_batch(
     let key_s = key.to_string();
     let m2 = model.clone();
     let outbox_clock = state.clock.clone();
+    let moved = state.metrics.outbox.clone();
     let timing_writer = admissions
         .iter()
         .any(|a| a.trace_query.is_some())
@@ -875,6 +876,7 @@ async fn apply_batch(
                         f64::from(u32::try_from(out.dropped)?),
                     )],
                     &outbox_clock,
+                    &moved,
                 )?;
             }
             tx.commit()?;

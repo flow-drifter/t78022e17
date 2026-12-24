@@ -626,6 +626,8 @@ impl CoreCounters {
 pub struct Metrics {
     pub series: store::SeriesCache,
     pub counters: CoreCounters,
+    /// How far `core.db`'s queued increments are in `metrics.db`.
+    pub outbox: std::sync::Arc<outbox::Moved>,
     /// This core process's sample boot (core's own `samples` rows use edge id `""`).
     pub core_boot: String,
     pub started: tokio::time::Instant,
@@ -645,6 +647,7 @@ impl Default for Metrics {
         Self {
             series: store::SeriesCache::default(),
             counters: CoreCounters::default(),
+            outbox: std::sync::Arc::default(),
             core_boot: picket_api::ids::new_boot_id(),
             started: tokio::time::Instant::now(),
             jobs: resources::JobTimes::default(),

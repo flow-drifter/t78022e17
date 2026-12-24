@@ -974,10 +974,10 @@ async fn a_failed_outbox_flush_preserves_the_admission_receipts() {
     ).await;
     seed_lookup_share(&s).await;
     s.c.state
-        .db
+        .metrics_db
         .write(|c| {
             c.execute_batch(
-                "CREATE TEMP TRIGGER keep_outbox BEFORE DELETE ON metric_outbox
+                "CREATE TEMP TRIGGER keep_outbox BEFORE INSERT ON outbox_applied
             BEGIN SELECT RAISE(ABORT, 'delay outbox delivery'); END",
             )?;
             Ok::<_, anyhow::Error>(())
@@ -1009,7 +1009,7 @@ async fn a_failed_outbox_flush_preserves_the_admission_receipts() {
     assert_eq!((done, dropped, s.module.calls()), (1, 1, 1));
     assert!(q::<i64>(&s.c, "SELECT count(*) FROM metric_outbox").await > 0);
     s.c.state
-        .db
+        .metrics_db
         .write(|c| {
             c.execute_batch("DROP TRIGGER keep_outbox")?;
             Ok::<_, anyhow::Error>(())

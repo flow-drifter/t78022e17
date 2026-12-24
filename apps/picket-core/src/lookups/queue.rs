@@ -1118,6 +1118,8 @@ struct AppliedClaim {
     #[cfg(feature = "testkit")]
     cleared: Vec<String>,
     gone: bool,
+    /// The count of the need this claim dropped, for its transaction's outbox.
+    dropped: Option<crate::metrics::outbox::Item>,
 }
 
 impl AppliedClaim {
@@ -1180,6 +1182,7 @@ fn apply_in(
         #[cfg(feature = "testkit")]
         cleared: vec![],
         gone: false,
+        dropped: None,
     };
     let Some((attempts, mut ctx)) = read_row(tx, p, n)? else {
         return Ok(superseded);
@@ -1251,11 +1254,12 @@ fn apply_in(
     });
     let gone = ctx.is_empty();
     write_row_route(tx, p, n, attempts, &ctx, now, o.waiting_route)?;
-    if let Completion::Dropped(reason) = completion
-        && (need.is_some() || !cleared.is_empty())
-    {
-        crate::metrics::outbox::queue_in(tx, &[reason.metric("lookup", clock.now(), 1.0)], clock)?;
-    }
+    let dropped = match completion {
+        Completion::Dropped(reason) if need.is_some() || !cleared.is_empty() => {
+            Some(reason.metric("lookup", clock.now(), 1.0))
+        }
+        _ => None,
+    };
     Ok(AppliedClaim {
         timing,
         completion,
@@ -1264,6 +1268,7 @@ fn apply_in(
         #[cfg(feature = "testkit")]
         cleared,
         gone,
+        dropped,
     })
 }
 
@@ -1280,11 +1285,13 @@ async fn finish(
     let snapshot = snapshot.clone();
     let clock = state.clock.clone();
     let lookups = state.lookups.clone();
+    let moved = state.metrics.outbox.clone();
     let timing = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
             let mut applied = apply_in(&tx, &key.0, &key.1, &snapshot, &o, &now, &clock)?;
+            crate::metrics::outbox::queue_in(&tx, applied.dropped.as_slice(), &clock, &moved)?;
             #[cfg(feature = "testkit")]
             let obsolete = lookups.queue.receipts.obsolete(&tx, Some(&key))?;
             tx.commit()?;

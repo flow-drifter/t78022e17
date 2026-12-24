@@ -246,9 +246,10 @@ pub struct Schema {
 /// Version 100: `feed_provider_state.failures`, for the backoff of a provider without feeds.
 /// Version 101: the generated Suricata archives are gone (`bundles.suricata_rules`,
 /// `suricata_sid_blocks`, `suricata_lists`, `suricata_build_state`, `suricata_coverage`).
+/// Version 102: `dnssec_admitted` is gone; the analysis admits records with its progress.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 101,
+    version: 102,
     sql: CORE_SQL,
 };
 
@@ -2417,16 +2418,6 @@ CREATE TABLE dataset (
     source TEXT NOT NULL
 ) STRICT;
 
--- DNSSEC admission (core.md §8): the q records admitted whose analysis hasn't marked them done
--- yet, so a batch that runs again admits, counts and joins each record once. Deleted once the
--- analysis is done with them; a key a stop left behind goes with the log retention window.
-CREATE TABLE dnssec_admitted (
-    edge_id TEXT NOT NULL,
-    boot TEXT NOT NULL,
-    seq INTEGER NOT NULL,
-    ts TEXT NOT NULL,
-    PRIMARY KEY (edge_id, boot, seq)
-) STRICT, WITHOUT ROWID;
 CREATE INDEX dnssec_queue_unstamped ON dnssec_queue(id) WHERE stamped = 0;
 CREATE INDEX crosscheck_queue_unstamped ON crosscheck_queue(qname, qtype, "check") WHERE stamped = 0;
 
@@ -2978,7 +2969,6 @@ mod tests {
         "crosscheck_queue",
         "crosscheck_seen",
         "dataset",
-        "dnssec_admitted",
         "dnssec_queue",
         "dnssec_results",
         "edge_boots",

@@ -5,9 +5,11 @@
 //! transaction; their metric increments (`feed_hits`, `trial_would_block`, `wire_mismatch`,
 //! `cold_missed_blocks`, `retro_hits`, core.md §10) go into `core.db`'s `metric_outbox` in that
 //! same transaction ([`queue_in`]). [`flush`] then moves them to `metrics.db` in id order: one
-//! `metrics.db` transaction writes the points and the last outbox id applied
-//! (`outbox_applied`), and only then are the rows deleted from `core.db`. A stop between the two
-//! commits leaves rows the next flush recognises as applied, so each increment counts once.
+//! `metrics.db` transaction writes the points and the last outbox id applied (`outbox_applied`).
+//! The moved rows stay in `core.db` until the next [`queue_in`], whose commit takes them along, so
+//! a flush writes nothing to `core.db` unless it works off a backlog; [`clear_moved`] deletes what
+//! an idle core leaves. A flush reads only rows past the last id applied ([`Moved`]), after a
+//! restart too, so each increment counts once.
 //!
 //! - **Bounded** (README §2): a row holds one batch's increments summed per series and
 //!   `metrics.db` bin; while `metrics.db` can't take them the outbox keeps at most
@@ -19,6 +21,7 @@
 //!   makes them look a week old, nor one far ahead new).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -46,13 +49,65 @@ pub const MAX_BYTES: i64 = 32 * 1024 * 1024;
 /// can't take writes; its oldest increments give way.
 pub const MAX_AGE_MS: i64 = 7 * 24 * 3600 * 1000;
 
+/// The last outbox id whose increments are in `metrics.db` (its `outbox_applied`): rows up to it
+/// are only waiting to be deleted.
+#[derive(Debug, Default)]
+pub struct Moved(AtomicI64);
+
+impl Moved {
+    pub fn get(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub fn advance(&self, id: i64) {
+        self.0.fetch_max(id, Ordering::SeqCst);
+    }
+
+    /// Takes the id `metrics_db` holds. At start, before anything is queued: rows an earlier
+    /// process moved never count as dropped.
+    pub async fn load(&self, metrics_db: &crate::db::Db) -> anyhow::Result<()> {
+        let id = metrics_db.read(|c| Ok::<_, anyhow::Error>(applied(c)?)).await?;
+        self.advance(id);
+        Ok(())
+    }
+}
+
+/// `metrics.db`'s last outbox id applied (0: none).
+fn applied(c: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    c.query_row(
+        "SELECT coalesce((SELECT last_id FROM outbox_applied WHERE source = ?1), 0)",
+        [SOURCE],
+        |r| r.get(0),
+    )
+}
+
+fn delete_moved(c: &rusqlite::Connection, moved: i64) -> rusqlite::Result<usize> {
+    c.prepare_cached("DELETE FROM metric_outbox WHERE id <= ?1")?
+        .execute([moved])
+}
+
+/// Deletes the rows already moved that no later [`queue_in`] took along (an idle core's last ones).
+pub async fn clear_moved(state: &AppState) -> anyhow::Result<()> {
+    let moved = state.metrics.outbox.get();
+    state
+        .db
+        .write(move |c| {
+            delete_moved(c, moved)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+}
+
 /// Queues `items` in core.db transaction `tx`, with the effects that produced them: summed per
 /// series and `metrics.db` bin (as the flush bins them), then the outbox's bounds kept (the age
-/// bound only once `clock` is synchronised, module docs).
-pub fn queue_in(tx: &Transaction<'_>, items: &[Item], clock: &Clock) -> rusqlite::Result<()> {
+/// bound only once `clock` is synchronised, module docs). Rows up to `moved` ([`Moved`]) go
+/// first, read here and not before the wait for the writer, so the bounds count and drop only
+/// increments still waiting.
+pub fn queue_in(tx: &Transaction<'_>, items: &[Item], clock: &Clock, moved: &Moved) -> rusqlite::Result<()> {
     if items.is_empty() {
         return Ok(());
     }
+    delete_moved(tx, moved.get())?;
     let now = clock.synced().then(|| clock.now().as_millisecond());
     let mut summed = BTreeMap::<(String, String, Option<i64>), (Labels, f64)>::new();
     for (name, l, ts, v) in items {
@@ -156,18 +211,20 @@ fn bound_in(tx: &Transaction<'_>, now: Option<i64>, clock: &Clock) -> rusqlite::
     Ok(())
 }
 
-/// Moves queued increments to metrics.db, oldest first, until the outbox is empty (each round
+/// Moves queued increments to metrics.db, oldest first, until none is left to move (each round
 /// at most [`FLUSH_ROWS`] rows). Returns the rows moved.
 pub async fn flush(state: &AppState) -> anyhow::Result<usize> {
     let mut moved = 0usize;
     loop {
+        let after = state.metrics.outbox.get();
         let rows: Vec<(i64, String)> = state
             .db
-            .read(|c| {
-                let mut st =
-                    c.prepare_cached("SELECT id, items_json FROM metric_outbox ORDER BY id LIMIT ?1")?;
+            .read(move |c| {
+                let mut st = c.prepare_cached(
+                    "SELECT id, items_json FROM metric_outbox WHERE id > ?1 ORDER BY id LIMIT ?2",
+                )?;
                 let v = st
-                    .query_map([FLUSH_ROWS], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .query_map([after, FLUSH_ROWS], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok::<_, anyhow::Error>(v)
             })
@@ -188,17 +245,13 @@ pub async fn flush(state: &AppState) -> anyhow::Result<usize> {
         {
             anyhow::bail!("stopped between the metrics and the outbox (test)");
         }
-        state
-            .db
-            .write(move |c| {
-                c.execute("DELETE FROM metric_outbox WHERE id <= ?1", [last])?;
-                Ok::<_, anyhow::Error>(())
-            })
-            .await?;
+        state.metrics.outbox.advance(last);
         moved += n;
         if crate::util::sat_i64(n) < FLUSH_ROWS {
             return Ok(moved);
         }
+        // A backlog goes here, round by round, not in one large delete of the next transaction.
+        clear_moved(state).await?;
     }
 }
 
@@ -212,11 +265,7 @@ fn apply(
     metrics: &super::Metrics,
 ) -> anyhow::Result<()> {
     let tx = c.transaction()?;
-    let done: i64 = tx.query_row(
-        "SELECT coalesce((SELECT last_id FROM outbox_applied WHERE source = ?1), 0)",
-        [SOURCE],
-        |r| r.get(0),
-    )?;
+    let done = applied(&tx)?;
     let mut binned: std::collections::HashMap<(String, Labels, i64), f64> = std::collections::HashMap::new();
     let mut applied = Vec::new();
     for (id, j) in rows {

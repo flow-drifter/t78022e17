@@ -38,7 +38,7 @@ fn a_small_outbox_still_keeps_its_byte_cap() {
         .collect();
     for _ in 0..40 {
         let tx = db.transaction().unwrap();
-        queue_in(&tx, &items, &clock(true)).unwrap();
+        queue_in(&tx, &items, &clock(true), &Default::default()).unwrap();
         tx.commit().unwrap();
     }
     let (n, bytes, dropped): (i64, i64, i64) = db
@@ -65,11 +65,17 @@ fn a_small_outbox_still_ages_its_rows() {
         1.0,
     );
     let tx = db.transaction().unwrap();
-    queue_in(&tx, std::slice::from_ref(&item), &clock(true)).unwrap();
+    queue_in(
+        &tx,
+        std::slice::from_ref(&item),
+        &clock(true),
+        &Default::default(),
+    )
+    .unwrap();
     tx.commit().unwrap();
     db.execute("UPDATE metric_outbox SET queued_at = 1", []).unwrap();
     let tx = db.transaction().unwrap();
-    queue_in(&tx, &[item], &clock(true)).unwrap();
+    queue_in(&tx, &[item], &clock(true), &Default::default()).unwrap();
     tx.commit().unwrap();
     let old: i64 = db
         .query_row(
@@ -112,7 +118,7 @@ fn the_outbox_ages_rows_only_by_a_synchronised_clock() {
     };
     let queue = |db: &mut rusqlite::Connection, feed: &str, synced: bool| {
         let tx = db.transaction().unwrap();
-        queue_in(&tx, &[item(feed)], &clock(synced)).unwrap();
+        queue_in(&tx, &[item(feed)], &clock(synced), &Default::default()).unwrap();
         tx.commit().unwrap();
     };
     // Queued at boot, the clock 30 days behind: the time it would have stamped is a month old by
@@ -152,4 +158,41 @@ fn the_outbox_ages_rows_only_by_a_synchronised_clock() {
     assert_eq!(rows(&db, "%\"boot\"%"), 0, "the age bound applies once it is");
     assert_eq!(rows(&db, "%metric_outbox%"), 1, "the dropped row is counted");
     assert_eq!(rows(&db, "%\"unsynced\"%"), 1, "the row queued meanwhile stays");
+}
+
+/// A row already in `metrics.db` only waits for the next queue to delete it: however old, it is
+/// never counted as dropped.
+#[test]
+fn a_moved_row_is_never_counted_as_dropped() {
+    use picket_core::metrics::outbox::{Moved, queue_in};
+    let mut db = core_db();
+    let item = (
+        "feed_hits".to_string(),
+        picket_core::metrics::labels("", &[("feed", "f")]),
+        1_000,
+        1.0,
+    );
+    let moved = Moved::default();
+    let mut queue = |upto: i64| {
+        moved.advance(upto);
+        let tx = db.transaction().unwrap();
+        queue_in(&tx, std::slice::from_ref(&item), &clock(true), &moved).unwrap();
+        tx.execute("UPDATE metric_outbox SET queued_at = 1", []).unwrap();
+        let rows: Vec<(i64, bool)> = tx
+            .prepare("SELECT id, items_json LIKE '%metric_outbox%' FROM metric_outbox ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        tx.commit().unwrap();
+        rows
+    };
+    assert_eq!(queue(0), [(1, false)]);
+    assert_eq!(queue(1), [(2, false)], "the moved row went uncounted");
+    let counted = queue(1);
+    assert!(
+        counted.iter().any(|(_, dropped)| *dropped),
+        "a row not moved yet still counts: {counted:?}"
+    );
 }

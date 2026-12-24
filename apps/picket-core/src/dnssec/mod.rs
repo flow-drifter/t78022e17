@@ -1,13 +1,13 @@
 //! Async DNSSEC validation of logged answers from core, and the cross-check of unsigned answers
 //! (core.md §8).
 //!
-//! - **Candidates** ([`candidate`]): after ingest, the log analysis hands each batch of records
-//!   to [`admit`] (light lane, never delaying ingest or the ack). Each `q` record with decision
-//!   `allow` or `servfail` counts once in `dnssec_answers{edge}` and once in
+//! - **Candidates** ([`candidate`]): after ingest, the log analysis classifies each batch of
+//!   records ([`classify`]; light lane, never delaying ingest or the ack). Each `q` record with
+//!   decision `allow` or `servfail` counts once in `dnssec_answers{edge}` and once in
 //!   `dnssec_coverage{edge, class, outcome}`: at once under `edge`, `forward_zone`,
 //!   `plain_upstream` or `off`, or when its check ends under the check's result. Admission is
-//!   once per record: its key stays in `dnssec_admitted` until the analysis marks it analysed
-//!   ([`Admission`], [`admitted`]), so a batch that runs again counts and joins nothing twice.
+//!   once per record: it commits with the analysis progress past the record
+//!   ([`Candidates::admit_in`]), so a batch that runs again counts and joins nothing twice.
 //! - **Queue** ([`queue`]): `dnssec_queue` in `core.db`, worked by [`start`]'s loop in the light
 //!   lane. `dnssec.max_per_minute` limits the validator's network requests ([`validator::Limiter`]),
 //!   not its local checks. While no member of `dnssec.group` is reachable, items that need a
@@ -54,7 +54,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use hickory_net::proto::dnssec::TrustAnchors;
 use jiff::Timestamp;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 
 use self::candidate::{Class, PartsCache};
@@ -362,48 +362,22 @@ fn client_of(r: &Rec) -> String {
     r.device.clone().unwrap_or_else(|| r.client_ip.clone())
 }
 
-/// The records one [`admit`] took. Their keys stay in `dnssec_admitted` until the analysis has
-/// marked them analysed in their partition ([`admitted`]): a batch cut off between its
-/// admission and that marker runs again, and then counts, queues and joins nothing twice
-/// (core.md §8: each record counts once).
-#[derive(Debug, Default)]
-#[must_use = "pass it to dnssec::admitted once the records are marked analysed"]
-pub struct Admission {
-    keys: Vec<(String, String, i64)>,
+/// A batch's DNSSEC and cross-check candidates, classified ([`classify`]) and ready for the
+/// analysis transaction ([`Candidates::admit_in`]).
+pub(crate) struct Candidates {
+    rows: Vec<(Rec, Class, Option<Vec<std::net::IpAddr>>)>,
+    cx: AdmitCtx,
+    /// The validation queue's cap.
+    cap: i64,
 }
 
-/// Forgets the admission keys of records now marked analysed (see [`Admission`]). A failure
-/// only leaves keys that the age sweep deletes later.
-pub async fn admitted(state: &SharedState, a: Admission) {
-    if a.keys.is_empty() {
-        return;
-    }
-    let r = state
-        .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            {
-                let mut st = tx.prepare_cached(
-                    "DELETE FROM dnssec_admitted WHERE edge_id = ?1 AND boot = ?2 AND seq = ?3",
-                )?;
-                for (e, b, s) in &a.keys {
-                    st.execute(params![e, b, s])?;
-                }
-            }
-            tx.commit()?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await;
-    if let Err(e) = r {
-        tracing::warn!(error = %format!("{e:#}"), "cannot forget DNSSEC admission keys; the age sweep does");
-    }
-}
-
-/// Admits the DNSSEC and cross-check candidates among `recs`, records the analysis just
-/// passed over (core.md §8), and counts `dnssec_answers` and the coverage classes known now.
-pub async fn admit(state: &SharedState, recs: &[Rec]) -> anyhow::Result<Admission> {
+/// Classifies the DNSSEC and cross-check candidates among `recs`, records the analysis just
+/// passed over. Reads only, so the writer isn't held for it.
+pub(crate) async fn classify(
+    state: &SharedState,
+    recs: impl Iterator<Item = &Rec>,
+) -> anyhow::Result<Candidates> {
     let relevant: Vec<Rec> = recs
-        .iter()
         .filter(|r| r.decision == "allow" || r.decision == "servfail")
         .map(|r| {
             let mut r = r.clone();
@@ -414,140 +388,137 @@ pub async fn admit(state: &SharedState, recs: &[Rec]) -> anyhow::Result<Admissio
             r
         })
         .collect();
-    if relevant.is_empty() {
-        return Ok(Admission::default());
-    }
     let settings = state.settings();
-    let enabled = settings.dnssec.audit.enabled;
     let model = state.analysis.model(state).await?;
-    let st = state.clone();
-    let cap = state.dnssec.queue_cap();
-    let recs2 = relevant.clone();
-    // Classify on a read connection (published config parts; the cross-check's scope check).
-    let classes: Vec<(Class, Option<Vec<std::net::IpAddr>>)> = {
-        let model = model.clone();
+    let group = Some(model.settings.dnssec.group.clone());
+    let rows = if relevant.is_empty() {
+        Vec::new()
+    } else {
+        let st = state.clone();
+        let enabled = settings.dnssec.audit.enabled;
         let cc = settings.crosscheck.clone();
         // The upstreams' block page addresses (#12: each upstream's, its preset's or its own).
         let block_page = state.config.refs().block_page_ips.clone();
+        // On a read connection (published config parts; the cross-check's scope check).
         state
             .db
             .read(move |c| {
                 let current = Arc::new(candidate::ConfigParts::from_model(&model));
-                let mut out = Vec::with_capacity(recs2.len());
-                for r in &recs2 {
-                    let short = candidate::config_short(r);
+                let mut out = Vec::with_capacity(relevant.len());
+                for r in relevant {
+                    let short = candidate::config_short(&r);
                     let parts = st
                         .dnssec
                         .parts
                         .get(c, &r.edge, &short)?
                         .unwrap_or_else(|| current.clone());
-                    let class = candidate::classify(r, &parts, enabled);
+                    let class = candidate::classify(&r, &parts, enabled);
                     let sink = if cc.enabled && cc.sinkhole && cc.group.is_some() {
-                        crosscheck::sinkhole_candidate(c, &st.entries, &model, &parts, r, &block_page)?
+                        crosscheck::sinkhole_candidate(c, &st.entries, &model, &parts, &r, &block_page)?
                     } else {
                         None
                     };
-                    out.push((class, sink));
+                    out.push((r, class, sink));
                 }
                 Ok::<_, anyhow::Error>(out)
             })
             .await?
     };
     let now = state.clock.now();
-    let now_s = crate::util::ts(&now);
-    // The dedupe windows and the items' stamps need the wall clock (README §2 Clocks): while it
-    // isn't synchronised, no result is reused by its time and new items wait for their stamps.
+    // The dedupe windows and the items' stamps need the wall clock: while it isn't synchronised,
+    // no result is reused by its time and new items wait for their stamps.
     let synced = state.clock.synced();
     let window = settings.dnssec.dedupe_window.as_duration();
-    let dedupe_from = synced.then(|| crate::util::ts(&crate::util::window_start(now, window)));
-    let servfail_from = crate::util::ts(&crate::util::window_start(now, queue::SERVFAIL_RECHECK));
     let cc_window = settings.crosscheck.dedupe_window.as_duration();
-    let cc_from = synced.then(|| crate::util::ts(&crate::util::window_start(now, cc_window)));
-    let cc_negative =
-        settings.crosscheck.enabled && settings.crosscheck.negative && settings.crosscheck.group.is_some();
-    let rows: Vec<(Rec, Class, Option<Vec<std::net::IpAddr>>)> = relevant
-        .into_iter()
-        .zip(classes)
-        .map(|(r, (c, s))| (r, c, s))
-        .collect();
-    let alerts = state.alerts.clone();
-    let group = Some(model.settings.dnssec.group.clone());
-    let clock = state.clock.clone();
-    let coalesced = state.events.coalesced().clone();
-    let (woke, keys, ch, new_alerts) = state
-        .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            let cx = AdmitCtx {
-                alerts: &alerts,
-                group: group.as_deref(),
-                now,
-                now_s: &now_s,
-                dedupe_from: dedupe_from.as_deref(),
-                servfail_from: &servfail_from,
-                cc_from: cc_from.as_deref(),
-                cc_negative,
-            };
-            let mut acc = Admitting {
-                sizes: queue::Sizes::load(&tx, cap)?,
-                cc_sizes: crosscheck::Sizes::load(&tx)?,
-                counts: Vec::new(),
-                queued: false,
-                newly: QueueChanges::default(),
-                ch: Changes::default(),
-                new_alerts: Vec::new(),
-            };
-            let mut keys: Vec<(String, String, i64)> = Vec::with_capacity(rows.len());
-            for (r, class, sink) in &rows {
-                // Once per record (see [`Admission`]); a key found from an earlier run is
-                // released with this batch too.
-                keys.push((r.edge.clone(), r.boot.clone(), r.seq));
-                admit_record(&tx, &cx, r, class, sink.as_deref(), &mut acc)?;
-            }
-            // The counts commit with the admission markers (README §2 Restarts: a stop or a
-            // failed metrics write loses none, and a batch admitted again adds none); the
-            // analysis moves them to metrics.db after its own commit.
-            crate::metrics::outbox::queue_in(&tx, &acc.counts, &clock)?;
-            tx.commit()?;
-            alerts.committed(&acc.ch);
-            // On the writer, right after the commit (`web::events` module docs).
-            coalesced.dnssec_queued(&acc.newly);
-            Ok::<_, anyhow::Error>((acc.queued, keys, acc.ch, acc.new_alerts))
-        })
-        .await?;
-    if !synced {
-        // Set after the commit: a re-stamp that ran meanwhile didn't see these items.
-        state.dnssec.unstamped.store(true, Ordering::SeqCst);
-    }
-    state.alerts.announce(ch);
-    start_evidence(state, new_alerts);
-    if woke {
-        state.dnssec.wake();
-        state.dnssec.crosscheck.wake();
-    }
-    Ok(Admission { keys })
+    Ok(Candidates {
+        rows,
+        cx: AdmitCtx {
+            alerts: state.alerts.clone(),
+            group,
+            now,
+            now_s: crate::util::ts(&now),
+            dedupe_from: synced.then(|| crate::util::ts(&crate::util::window_start(now, window))),
+            servfail_from: crate::util::ts(&crate::util::window_start(now, queue::SERVFAIL_RECHECK)),
+            cc_from: synced.then(|| crate::util::ts(&crate::util::window_start(now, cc_window))),
+            cc_negative: settings.crosscheck.enabled
+                && settings.crosscheck.negative
+                && settings.crosscheck.group.is_some(),
+        },
+        cap: state.dnssec.queue_cap(),
+    })
 }
 
-/// What every record of an admitted batch shares ([`admit`]).
-struct AdmitCtx<'a> {
-    alerts: &'a crate::alerts::Alerts,
-    group: Option<&'a str>,
+impl Candidates {
+    /// Admits the candidates in `tx`, the transaction that moves the analysis progress past their
+    /// records: so each record is admitted, counted and joined once, whatever stops or fails.
+    pub(crate) fn admit_in(&self, tx: &rusqlite::Transaction<'_>) -> anyhow::Result<Admitting> {
+        let mut acc = Admitting::default();
+        if self.rows.is_empty() {
+            return Ok(acc);
+        }
+        acc.sizes = queue::Sizes::load(tx, self.cap)?;
+        acc.cc_sizes = crosscheck::Sizes::load(tx)?;
+        for (r, class, sink) in &self.rows {
+            admit_record(tx, &self.cx, r, class, sink.as_deref(), &mut acc)?;
+        }
+        acc.unstamped = acc.queued && self.cx.dedupe_from.is_none();
+        Ok(acc)
+    }
+}
+
+impl Admitting {
+    /// Notes what was admitted for the UI, on the writer right after the commit (`web::events`
+    /// module docs).
+    pub(crate) fn committed(
+        &self,
+        alerts: &crate::alerts::Alerts,
+        coalesced: &crate::web::events::Coalesced,
+    ) {
+        alerts.committed(&self.ch);
+        coalesced.dnssec_queued(&self.newly);
+    }
+
+    /// Starts what the admitted records wait for, once their transaction committed.
+    pub(crate) fn start(self, state: &SharedState) {
+        if self.unstamped {
+            // Set after the commit: a re-stamp that ran meanwhile didn't see these items.
+            state.dnssec.unstamped.store(true, Ordering::SeqCst);
+        }
+        state.alerts.announce(self.ch);
+        start_evidence(state, self.new_alerts);
+        if self.queued {
+            state.dnssec.wake();
+            state.dnssec.crosscheck.wake();
+        }
+    }
+}
+
+/// What every record of an admitted batch shares ([`Candidates`]).
+struct AdmitCtx {
+    alerts: crate::alerts::Alerts,
+    group: Option<String>,
     now: Timestamp,
-    now_s: &'a str,
-    dedupe_from: Option<&'a str>,
-    servfail_from: &'a str,
-    cc_from: Option<&'a str>,
+    now_s: String,
+    /// Where the dedupe windows start; `None` while the wall clock isn't synchronised.
+    dedupe_from: Option<String>,
+    servfail_from: String,
+    cc_from: Option<String>,
     /// The negative cross-check is on (`crosscheck.enabled`, `.negative` and a group).
     cc_negative: bool,
 }
 
-/// What admitting a batch gathers in its transaction ([`admit`]).
-struct Admitting {
+/// What admitting a batch gathers in its transaction ([`Candidates::admit_in`]).
+#[derive(Default)]
+#[must_use = "its counts go into the transaction; after the commit, call `committed` and `start`"]
+pub(crate) struct Admitting {
     sizes: queue::Sizes,
     cc_sizes: crosscheck::Sizes,
-    counts: Vec<Count>,
+    /// The records' metric increments, for the transaction's outbox row.
+    pub(crate) counts: Vec<Count>,
     /// Whether an item was queued (the validators and the cross-check wake).
     queued: bool,
+    /// Whether items were queued without a stamp ([`restamp`]).
+    unstamped: bool,
     /// Items newly queued for validation and for the cross-check, and records joining a queued
     /// validation (the `dnssec_queued` UI event, api.md §7).
     newly: QueueChanges,
@@ -555,23 +526,15 @@ struct Admitting {
     new_alerts: Vec<(i64, String)>,
 }
 
-/// Admits one record of a batch, once: its count, then its validation and cross-check items.
+/// Admits one record of a batch: its count, then its validation and cross-check items.
 fn admit_record(
     tx: &rusqlite::Transaction<'_>,
-    cx: &AdmitCtx<'_>,
+    cx: &AdmitCtx,
     r: &Rec,
     class: &Class,
     sink: Option<&[std::net::IpAddr]>,
     acc: &mut Admitting,
 ) -> anyhow::Result<()> {
-    let new = tx
-        .prepare_cached(
-            "INSERT OR IGNORE INTO dnssec_admitted(edge_id, boot, seq, ts) VALUES (?1, ?2, ?3, ?4)",
-        )?
-        .execute(params![r.edge, r.boot, r.seq, r.ts])?;
-    if new == 0 {
-        return Ok(());
-    }
     let ts_ms = r.time().map(|t| t.as_millisecond()).unwrap_or(0);
     acc.counts.push((
         "dnssec_answers".into(),
@@ -613,7 +576,7 @@ fn admit_record(
 /// its alert).
 fn admit_validation(
     tx: &rusqlite::Transaction<'_>,
-    cx: &AdmitCtx<'_>,
+    cx: &AdmitCtx,
     r: &Rec,
     kind: Kind,
     rec: &RecRef,
@@ -633,7 +596,14 @@ fn admit_validation(
         rec: rec.clone(),
         ts_ms,
     };
-    match queue::admit_in(tx, &a, cx.now_s, cx.dedupe_from, cx.servfail_from, &mut acc.sizes)? {
+    match queue::admit_in(
+        tx,
+        &a,
+        &cx.now_s,
+        cx.dedupe_from.as_deref(),
+        &cx.servfail_from,
+        &mut acc.sizes,
+    )? {
         Admitted::Queued => {
             acc.queued = true;
             acc.newly.validation += 1;
@@ -658,14 +628,14 @@ fn admit_validation(
             }
             if o == Outcome::Bogus
                 && let Some(n) = join_bogus_in(
-                    cx.alerts,
+                    &cx.alerts,
                     tx,
                     id,
                     &r.qname,
                     &r.qtype,
                     kind,
                     rec,
-                    cx.group,
+                    cx.group.as_deref(),
                     &mut acc.ch,
                 )?
             {
@@ -690,7 +660,7 @@ fn admit_validation(
 /// Queues the negative cross-check of a record that took a known Insecure result.
 fn admit_negative_record(
     tx: &rusqlite::Transaction<'_>,
-    cx: &AdmitCtx<'_>,
+    cx: &AdmitCtx,
     r: &Rec,
     rec: &RecRef,
     acc: &mut Admitting,
@@ -706,8 +676,8 @@ fn admit_negative_record(
             rec: rec.clone(),
             carried: None,
         },
-        cx.now_s,
-        cx.cc_from,
+        &cx.now_s,
+        cx.cc_from.as_deref(),
         &mut acc.cc_sizes,
     )?;
     if res == crosscheck::Admitted::Queued {
@@ -725,7 +695,7 @@ fn admit_negative_record(
 /// Queues a record's sinkhole cross-check.
 fn admit_sinkhole(
     tx: &rusqlite::Transaction<'_>,
-    cx: &AdmitCtx<'_>,
+    cx: &AdmitCtx,
     r: &Rec,
     addrs: &[std::net::IpAddr],
     rec: &RecRef,
@@ -742,8 +712,8 @@ fn admit_sinkhole(
             rec: rec.clone(),
             carried: None,
         },
-        cx.now_s,
-        cx.cc_from,
+        &cx.now_s,
+        cx.cc_from.as_deref(),
         &mut acc.cc_sizes,
     )?;
     if res == crosscheck::Admitted::Queued {
@@ -1031,7 +1001,7 @@ async fn apply(state: &SharedState, results: Vec<(Item, Verdict)>) -> anyhow::Re
                 apply_one(&tx, &cx, it, v, &mut acc)?;
             }
             // The counts commit with the results (README §2 Restarts).
-            crate::metrics::outbox::queue_in(&tx, &acc.counts, &st.clock)?;
+            crate::metrics::outbox::queue_in(&tx, &acc.counts, &st.clock, &st.metrics.outbox)?;
             tx.commit()?;
             alerts.committed(&acc.ch);
             // On the writer, right after the commit (`web::events` module docs).
@@ -1592,6 +1562,7 @@ async fn drop_old(state: &SharedState) -> anyhow::Result<()> {
     let window = state.settings().retention.short_term.as_duration();
     let now = state.clock.now();
     let cutoff = crate::queues::expiry_cutoff(now, window);
+    let moved = state.metrics.outbox.clone();
     let clock = state.clock.clone();
     let coalesced = state.events.coalesced().clone();
     let dropped = state
@@ -1599,9 +1570,6 @@ async fn drop_old(state: &SharedState) -> anyhow::Result<()> {
         .write(move |c| {
             let tx = c.transaction()?;
             let items = queue::take_old_in(&tx, &cutoff, 1000)?;
-            // Admission keys a stop left behind: past the window their partition is gone, so
-            // the record can't be analysed again.
-            tx.execute("DELETE FROM dnssec_admitted WHERE ts < ?1", [&cutoff])?;
             let mut counts: Vec<Count> = Vec::new();
             for it in &items {
                 counts.extend(coverage_of(&it.ctx, "dropped", ""));
@@ -1613,7 +1581,7 @@ async fn drop_old(state: &SharedState) -> anyhow::Result<()> {
                     1.0,
                 ));
             }
-            crate::metrics::outbox::queue_in(&tx, &counts, &clock)?;
+            crate::metrics::outbox::queue_in(&tx, &counts, &clock, &moved)?;
             tx.commit()?;
             // On the writer, right after the commit (`web::events` module docs).
             coalesced.dnssec_queued(&QueueChanges {
