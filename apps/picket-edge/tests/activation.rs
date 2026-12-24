@@ -2925,6 +2925,262 @@ async fn a_failed_emmc_fill_is_retried_after_an_activation_writes_the_record() {
     r.shutdown().await;
 }
 
+/// A path that can't be written, even by root: a directory with something in it, as a full or
+/// failing disk refuses the write.
+struct Unwritable(PathBuf);
+
+impl Unwritable {
+    fn put(path: PathBuf) -> Self {
+        if path.is_file() {
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::create_dir_all(path.join("in-the-way")).unwrap();
+        Self(path)
+    }
+    fn end(self) {
+        std::fs::remove_dir_all(self.0).unwrap();
+    }
+}
+
+/// A write of a new version's filter file, or of only the record, fails after the hot files were
+/// all in place. Filtering goes on from memory, and once the disk takes writes again both are
+/// written without another version, so a restart without core serves the version that ran.
+async fn a_failed_write_is_made_good(with_ssd: bool, only_the_record: bool) {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = with_ssd.then(|| ssd(&d));
+    let local = |s: &Option<Ssd>| s.as_ref().map_or(json!({}), |s| json!({"ssd_dir": s.root}));
+    let tuned = || {
+        let mut t = tuning(&d, true);
+        if let Some(s) = &s {
+            s.tune(&mut t);
+        }
+        t
+    };
+    write_edge_json(&d.config, Some(&core), local(&s));
+    let store = s.as_ref().map_or(&d.data, |s| &s.root).join("bundles");
+    let b1 = build_bundle("b", &["||one.example^"], None);
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    let r = start(&d, tuned()).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    r.edge.bundles.follow_locations(&r.edge).await;
+    assert!(store.join("active.json").is_file(), "placed");
+
+    let b2 = build_bundle("b", &["||one.example^", "||two.example^"], None);
+    let new_file = b2.blobs.keys().find(|id| !b1.blobs.contains_key(*id)).unwrap();
+    let path = if only_the_record {
+        store.join("active.json")
+    } else {
+        store.join("b/blobs").join(new_file)
+    };
+    let fault = Unwritable::put(path.clone());
+    let id2 = publish(&core, &b2.head, &b2.blobs);
+    let cfg2 = core.set_config(&config(&up, json!({"b": id2})));
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    wait_head(&r, "b", &id2).await;
+    // A retry while the fault lasts changes nothing for clients.
+    r.edge.bundles.follow_locations(&r.edge).await;
+    assert!(path.is_dir(), "still in the way");
+    assert!(blocked(&r, "two.example").await, "served from memory");
+
+    fault.end();
+    assert!(
+        wait_until(T, || path.is_file()).await,
+        "written again without a new version"
+    );
+    // The round that wrote it may still be fetching the files it lists, which the clean-up after
+    // the activation couldn't tell were in use: the next round waits for that one to end.
+    r.edge.bundles.follow_locations(&r.edge).await;
+    assert!(blocked(&r, "two.example").await);
+    // The state names the config a restart runs.
+    assert!(
+        wait_until(T, || r
+            .edge
+            .state
+            .get()
+            .configs
+            .first()
+            .is_some_and(|c| c.hash == core.config_id()))
+        .await
+    );
+    r.shutdown().await;
+
+    write_edge_json(&d.config, None, local(&s));
+    let r = start(&d, tuned()).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || edge.active().config.is_some()
+            && !edge.dns.listeners.local_addrs("lan-dns").is_empty())
+        .await,
+        "serves from disk without core"
+    );
+    wait_head(&r, "b", &id2).await;
+    assert!(blocked(&r, "two.example").await);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_filter_file_is_written_again_without_an_ssd() {
+    a_failed_write_is_made_good(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_record_is_written_again_without_an_ssd() {
+    a_failed_write_is_made_good(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_filter_file_is_written_again_on_the_ssd() {
+    a_failed_write_is_made_good(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_record_is_written_again_on_the_ssd() {
+    a_failed_write_is_made_good(true, true).await;
+}
+
+/// The head file of a new version can't be written, and core then fails the rest of the attempt.
+/// The next attempt has that head in memory and doesn't fetch it: once its config runs, the file
+/// is written all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_a_failed_attempt_could_not_keep_is_written_once_its_config_runs() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let publish_built = |lines: &[&str], name: &str| {
+        let b = build_bundle(name, lines, None);
+        publish(&core, &b.head, &b.blobs)
+    };
+    let both = |a: &str, b: &str| {
+        let mut c = config(&up, json!({"a": a, "b": b}));
+        c["profiles"]["default"]["block"] = json!(["a", "b"]);
+        c
+    };
+    let (a1, b1) = (
+        publish_built(&["||one.example^"], "a"),
+        publish_built(&["||two.example^"], "b"),
+    );
+    let cfg1 = core.set_config(&both(&a1, &b1));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "a", &a1).await;
+    wait_head(&r, "b", &b1).await;
+
+    let (a2, b2) = (
+        publish_built(&["||three.example^"], "a"),
+        publish_built(&["||four.example^"], "b"),
+    );
+    let path = d.data.join(format!("bundles/a/heads/{a2}.json"));
+    let fault = Unwritable::put(path.clone());
+    let b2_key = picket_api::edge_api::keys::bundle_head("b", &b2);
+    core.with(|s| s.unavailable.insert(b2_key.clone()));
+    let cfg2 = core.set_config(&both(&a2, &b2));
+    core.changed(&cfg2);
+    assert!(
+        wait_until(T, || events(&core, "activation_failed")
+            .iter()
+            .any(|e| e["bundle"] == "b"))
+        .await,
+        "the attempt fails after a's head was fetched"
+    );
+    fault.end();
+    // The running config lacks nothing, so a round ends with the new head still not on disk.
+    r.edge.bundles.follow_locations(&r.edge).await;
+    assert!(!path.exists(), "not a file the running config needs");
+
+    core.with(|s| s.unavailable.remove(&b2_key));
+    wait_live(&r, &cfg2).await;
+    assert!(
+        wait_until(T, || path.is_file()).await,
+        "written once its config runs"
+    );
+    r.shutdown().await;
+}
+
+/// The same for a version replaced before its head file was written, while core couldn't give the
+/// file: going back to it runs the head kept in memory, and writes the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_a_replaced_version_could_not_keep_is_written_once_it_runs_again() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let ids = ["||one.example^", "||two.example^", "||three.example^"].map(|line| {
+        let b = build_bundle("b", &[line], None);
+        publish(&core, &b.head, &b.blobs)
+    });
+    let cfg1 = core.set_config(&config(&up, json!({"b": ids[0]})));
+    let mut t = tuning(&d, true);
+    // Only the rounds this test runs: the follower's first wait, before a config runs, is
+    // `start_retry`.
+    t.bundles.start_retry = Duration::from_secs(3600);
+    t.bundles.follow_every = Duration::from_secs(3600);
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &ids[0]).await;
+
+    let path = d.data.join(format!("bundles/b/heads/{}.json", ids[1]));
+    let fault = Unwritable::put(path.clone());
+    let cfg2 = core.set_config(&config(&up, json!({"b": ids[1]})));
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    wait_head(&r, "b", &ids[1]).await;
+    let key = picket_api::edge_api::keys::bundle_head("b", &ids[1]);
+    core.with(|s| s.unavailable.insert(key.clone()));
+    let cfg3 = core.set_config(&config(&up, json!({"b": ids[2]})));
+    core.changed(&cfg3);
+    wait_live(&r, &cfg3).await;
+    wait_head(&r, "b", &ids[2]).await;
+    fault.end();
+    r.edge.bundles.follow_locations(&r.edge).await;
+    assert!(!path.exists(), "core can't give it");
+
+    core.with(|s| s.unavailable.remove(&key));
+    core.set_config(&config(&up, json!({"b": ids[1]})));
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    activation_ended(&r).await;
+    r.edge.bundles.follow_locations(&r.edge).await;
+    assert!(path.is_file(), "written once it runs again");
+    r.shutdown().await;
+}
+
+/// A bundle's own copy of a shared rich.json that couldn't be written is made from another
+/// bundle's once the disk takes writes, without core.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_copy_of_a_shared_rich_json_is_written_again_without_core() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let (ida, idb, rich) = shared_rich_bundles(&core);
+    let cfg1 = core.set_config(&blocking_with(&up, json!({"a": ida}), None));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "a", &ida).await;
+    // Its clean-up would remove what is put under a bundle it doesn't know.
+    activation_ended(&r).await;
+    let path = d.data.join("bundles/b/blobs").join(&rich);
+    let fault = Unwritable::put(path.clone());
+    core.with(|s| s.unavailable.insert(format!("blobs/{rich}")));
+    let cfg2 = core.set_config(&blocking_with(&up, json!({"a": ida, "b": idb}), None));
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    wait_head(&r, "b", &idb).await;
+    drop(core);
+    fault.end();
+    assert!(
+        wait_until(T, || path.is_file()).await,
+        "copied from the other bundle"
+    );
+    r.shutdown().await;
+}
+
 /// Moving to the SSD copies every head a restart may load, not just each bundle's newest: while
 /// a config that moved a bundle to a new head hasn't gone live, the running config still needs
 /// the old head's files (edge-unifi.md §1; edge.md §3).

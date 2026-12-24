@@ -402,7 +402,7 @@ pub async fn fetch_bytes(
             {
                 let dst = path_for(w);
                 if tokio::fs::metadata(&dst).await.is_err() {
-                    return cache_file(edge, &dst, b).await;
+                    return cache_file(edge, tree, &dst, b).await;
                 }
             }
             return Ok(b);
@@ -448,16 +448,21 @@ pub async fn fetch_bytes(
     }
     let bytes = Vec::from(bytes);
     if let Some(w) = write_root {
-        return cache_file(edge, &path_for(w), bytes).await;
+        return cache_file(edge, tree, &path_for(w), bytes).await;
     }
     Ok(bytes)
 }
 
-async fn cache_file(edge: &Edge, path: &Path, bytes: Vec<u8>) -> Result<Vec<u8>, StepError> {
+/// Writes a file read into memory where its tree is kept. The bytes stay usable when that fails;
+/// a hot file, which a restart needs, is then written again by the follower.
+async fn cache_file(edge: &Edge, tree: Tree, path: &Path, bytes: Vec<u8>) -> Result<Vec<u8>, StepError> {
     let (bytes, result) = write_file(edge, path, bytes).await?;
     if let Err(e) = result {
         tracing::warn!("writing {}: {}", path.display(), crate::diag::cap(e));
         edge.storage.recheck();
+        if tree == Tree::Hot {
+            edge.bundles.hot_write_failed();
+        }
     }
     Ok(bytes)
 }
@@ -513,11 +518,31 @@ pub async fn place(
         .filter_map(|root| rel(root))
         .filter(|p| p != dest)
         .collect();
-    place_from(edge, &sources, dest, id, key, max, is_head).await
+    copy_or_download(edge, &sources, dest, id, key, max, is_head).await
 }
 
-/// [`place`], copying from the first of `sources` that verifies.
+/// Keeps hot object `id` at `dest` for a part being loaded: as [`place`], copying from the first
+/// of `sources` that verifies. The part loads either way, so a failed write is left to the
+/// follower to make good.
 pub async fn place_from(
+    edge: &Edge,
+    sources: &[PathBuf],
+    dest: &Path,
+    id: &str,
+    key: &str,
+    max: u64,
+    is_head: bool,
+) -> Result<(), StepError> {
+    let placed = copy_or_download(edge, sources, dest, id, key, max, is_head).await;
+    if placed.as_ref().is_err_and(|e| e.stage == "store") {
+        edge.bundles.hot_write_failed();
+    }
+    placed
+}
+
+/// Leaves a file at `dest` that verifies, else copies the first of `sources` that does, else
+/// downloads it from core.
+pub(super) async fn copy_or_download(
     edge: &Edge,
     sources: &[PathBuf],
     dest: &Path,
