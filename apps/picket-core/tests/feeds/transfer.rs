@@ -862,7 +862,7 @@ async fn an_export_never_brings_back_a_dns_rule_the_feed_lost() {
         json!({"id": id, "name": id, "provider": "http", "format": "adblock",
                "provider_config": {"url": format!("https://{HOST}/{id}.txt")},
                "modes": {"dns": {"mode": dns}, "browser": {"mode": "aggregate"}},
-               "update_gates": {"max_change_ratio": 100.0, "reject_drop_ratio": null}})
+               "update_gates": {"max_change_ratio": 1.0, "min_change_allowance": 1000, "reject_drop_ratio": null}})
     };
     let accepted = async |feed: &str, n: i64| {
         let sql = "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted'";

@@ -295,7 +295,7 @@ pub fn unique_id(base: &str, taken: &dyn Fn(&str) -> bool) -> String {
 /// The id and default name of a new feed of provider `p` for `file` (feeds.md §1): for a module
 /// whose providers have one fixed file ([`DownloadModule::fixed_file`]), the provider's id and
 /// name, or `None` when another feed has that id (validation refuses that, `id_taken`); else
-/// `<provider id>-<file>` ([`feed_id`]) and the file.
+/// `<provider id>-<file>` ([`feed_id`]) and the file, cut to a name's length.
 pub fn new_feed_identity(
     p: &FeedProviderDef,
     m: &dyn DownloadModule,
@@ -310,7 +310,8 @@ pub fn new_feed_identity(
         };
         (!taken(&p.id)).then_some((p.id.clone(), name))
     } else {
-        Some((feed_id(&p.id, file, taken), file.to_string()))
+        // A path can be longer than a name.
+        Some((feed_id(&p.id, file, taken), display_name(file, None)))
     }
 }
 
@@ -359,7 +360,8 @@ pub fn feed_id(provider: &str, file: &str, taken: &dyn Fn(&str) -> bool) -> Stri
 /// The feed core creates for a selected file: defaults, then the template's settings; the
 /// identity fields and `enabled` are core's. Its name is the template's `name` when the files
 /// entry sets one (a preset names its feeds so, whenever a listing creates them), else `name`
-/// ([`new_feed_identity`]: the provider's for a provider of one fixed file, else the file).
+/// ([`new_feed_identity`]: the provider's for a provider of one fixed file, else the file). The
+/// settings are refused as a save of the feed itself would.
 pub fn new_feed(
     id: &str,
     provider: &str,
@@ -367,7 +369,7 @@ pub fn new_feed(
     name: &str,
     template: Option<&Value>,
     start: impl FnOnce(FeedFormat) -> FormatOptions,
-) -> Result<FeedDef, String> {
+) -> Result<FeedDef, Vec<String>> {
     let named = template
         .and_then(|t| t.get("name"))
         .and_then(Value::as_str)
@@ -383,8 +385,27 @@ pub fn new_feed(
     own.insert("system".into(), json!(false));
     // The template's parsing settings and gates are the new feed's overrides, copied once
     // (#70, `feed_live`): later changes to the files entry or a preset don't reach the feed.
-    crate::config::feed_live::new_provider_feed(own, template, start)
-        .map_err(|e| format!("the files entry's feed settings are invalid: {e}"))
+    let feed = crate::config::feed_live::new_provider_feed(own, template, start)
+        .map_err(|e| vec![invalid_entry(&e)])?;
+    // The feed is created after the save that selects its file was checked, or by a later listing.
+    let errors = setting_errors(&feed);
+    if errors.is_empty() { Ok(feed) } else { Err(errors) }
+}
+
+fn invalid_entry(why: &str) -> String {
+    format!("the files entry's feed settings are invalid: {why}")
+}
+
+/// What a save of `feed` itself would refuse, each setting on its own: one stored with an earlier
+/// error then blocks no edit of another.
+fn setting_errors(feed: &FeedDef) -> Vec<String> {
+    validate::feed_setting_issues(feed)
+        .into_iter()
+        .map(|i| match i.field {
+            Some(field) => invalid_entry(&format!("{field}: {}", i.message)),
+            None => invalid_entry(&i.message),
+        })
+        .collect()
 }
 
 /// The format options a new feed of `m` starts with, read as `format`: the module's own, as it knows
@@ -449,22 +470,26 @@ pub(super) fn file_options(
 
 /// Checks a `files` entry's `feed` template at save time. Without a `format`, the feed is added
 /// once the file's content shows one ([`super::check::probe_files`]).
-pub fn check_template(t: Option<&Value>) -> Result<(), String> {
+pub fn check_template(t: Option<&Value>) -> Result<(), Vec<String>> {
     let Some(t) = t else {
         return Ok(());
     };
     let Some(o) = t.as_object() else {
-        return Err("a files entry's feed must be an object of feed settings".into());
+        return Err(vec![
+            "a files entry's feed must be an object of feed settings".into(),
+        ]);
     };
     for k in ["id", "provider", "file", "system"] {
         if o.contains_key(k) {
-            return Err(format!("a files entry's feed can't set {k} (core sets it)"));
+            return Err(vec![format!("a files entry's feed can't set {k} (core sets it)")]);
         }
     }
     if let Some(n) = o.get("name")
         && !n.as_str().is_some_and(crate::config::validate::is_display_name)
     {
-        return Err("a files entry's feed name must be 1–128 characters without control characters".into());
+        return Err(vec![
+            "a files entry's feed name must be 1–128 characters without control characters".into(),
+        ]);
     }
     let mut probe_obj = o.clone();
     probe_obj.entry("format").or_insert_with(|| json!("adblock"));
@@ -696,7 +721,7 @@ fn apply_selection(
         let f = match new_feed(&id, provider, &s.file, &name, effective_template.as_ref(), start) {
             Ok(f) => f,
             Err(e) => {
-                tracing::warn!(provider = %provider, file = %s.file, error = %e, "no feed for a selected file: its files entry's settings are invalid");
+                tracing::warn!(provider = %provider, file = %s.file, error = %e.join("; "), "no feed for a selected file: its files entry's settings are invalid");
                 continue;
             }
         };
@@ -1243,7 +1268,7 @@ mod tests {
         file: &str,
         name: &str,
         t: Option<&Value>,
-    ) -> Result<FeedDef, String> {
+    ) -> Result<FeedDef, Vec<String>> {
         super::new_feed(id, provider, file, name, t, |f| {
             FormatOptions::for_download(f, None)
         })
