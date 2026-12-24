@@ -4180,6 +4180,10 @@ export type FeedExport = {
         last_seen_at?: string;
         raw?: string;
         rule_type?: string;
+        /**
+         * Present and true when the line of a Suricata feed's DNS or IP rule is also an original signature of the feed. Without it an import reads only rules from the line. A row with the rule_type suricata is a signature only: an import reads no DNS or IP rule from it.
+         */
+        signature?: boolean;
     }>;
     exported_at?: string;
     feed?: ExportSettings;

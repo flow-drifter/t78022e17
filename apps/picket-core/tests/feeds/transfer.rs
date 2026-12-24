@@ -1118,15 +1118,10 @@ async fn a_suricata_rule_with_several_addresses_round_trips_through_both_exports
     }
 }
 
-/// A feed that adds to its signatures but replaces its IP rules can keep the text of a rule whose
-/// addresses it lost in part: with a short line of the rule in the export, the text stays out, since
-/// an import would block those addresses again.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_original_signature_never_brings_back_an_address_the_feed_lost() {
-    let rule = |addresses: &str, rev: u32| {
-        format!("alert ip {addresses} any -> any any (msg:\"m\"; sid:1; rev:{rev};)\n")
-    };
-    let body = std::sync::Arc::new(std::sync::Mutex::new(rule("[192.0.2.1,192.0.2.2]", 2)));
+/// A feed that read `first` and then `second`, with its modes for IP rules and signatures, and the
+/// new feeds made from both its exports, which have what it has: the same rules, dates and signatures.
+async fn suricata_twice(suricata: &str, first: &str, second: &str) -> Core {
+    let body = std::sync::Arc::new(std::sync::Mutex::new(first.to_string()));
     let b = body.clone();
     let srv = TestServer::start(&[HOST], move |_s: &Seen| Reply::ok(b.lock().unwrap().clone())).await;
     let c = core_with(Some(&srv)).await;
@@ -1134,21 +1129,105 @@ async fn an_original_signature_never_brings_back_an_address_the_feed_lost() {
         &c,
         json!({"id": "src", "name": "src", "provider": "http", "format": "suricata",
                "provider_config": {"url": format!("https://{HOST}/src.rules")},
-               "modes": {"dns": {"mode": "replace"}, "ip": {"mode": "replace"}, "suricata": {"mode": "aggregate"}},
+               "modes": {"dns": {"mode": "replace"}, "ip": {"mode": "replace"}, "suricata": {"mode": suricata}},
                "update_gates": {"max_change_ratio": 1.0, "min_change_allowance": 1000, "reject_drop_ratio": null}}),
     )
     .await;
     runs_done(&c, "src", 1).await;
-    let original = signatures(&c, "src").await;
-    assert_eq!(entries(&c, "src").len(), 2);
-    // An older revision with fewer addresses.
-    *body.lock().unwrap() = rule("192.0.2.1", 1);
+    *body.lock().unwrap() = second.to_string();
     common::feeds::check_now(&c, "src").await;
     runs_done(&c, "src", 2).await;
-    assert_eq!(signatures(&c, "src").await, original);
-    let src = rules(&entries(&c, "src"));
-    assert_eq!(src.len(), 1, "{src:?}");
-    assert_eq!(copied(&c, "src").await, (src, Value::Null));
+    copied(&c, "src").await;
+    for copy in ["src-json", "src-file"] {
+        assert_eq!(entries(&c, copy), entries(&c, "src"), "{copy}");
+        assert_eq!(signatures(&c, copy).await, signatures(&c, "src").await, "{copy}");
+    }
+    c
+}
+
+fn ip_rule(addresses: &str, sid: u32, rev: u32) -> String {
+    format!("alert ip {addresses} any -> any any (msg:\"m\"; sid:{sid}; rev:{rev};)\n")
+}
+
+/// A signature outlives its rules where the feed adds to its signatures and replaces its IP rules.
+/// An import keeps it and doesn't block its addresses again, whether all or some of them are gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_original_signature_never_brings_back_an_address_the_feed_lost() {
+    let both = ip_rule("[192.0.2.1,192.0.2.2]", 1, 2);
+    for (second, open) in [
+        (ip_rule("[192.0.2.3,192.0.2.4]", 2, 1), 2),
+        (ip_rule("192.0.2.1", 1, 1), 1),
+    ] {
+        let c = suricata_twice("aggregate", &both, &second).await;
+        assert_eq!(entries(&c, "src-file").len(), open);
+        let kept = signatures(&c, "src-file").await;
+        assert_eq!(kept.first().map(|s| s.1.as_str()), Some(both.trim_end()));
+    }
+}
+
+/// An entry keeps the line it was first read from. An import takes no signature from it, whether the
+/// list lowered the rule's revision or gave its addresses to another rule.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entrys_old_line_is_no_signature() {
+    let addresses = "[192.0.2.1,192.0.2.2]";
+    for second in [ip_rule(addresses, 1, 2), ip_rule(addresses, 2, 1)] {
+        let c = suricata_twice("replace", &ip_rule(addresses, 1, 3), &second).await;
+        let kept = signatures(&c, "src-file").await;
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].1, second.trim_end());
+        assert!(entries(&c, "src-file")[0].1.contains("sid:1; rev:3;"));
+    }
+}
+
+/// A feed that drops its signatures has none to give: its export merged into another one leaves that
+/// one's texts, and what each side's lines give stays its own. A line appended later gives both, also
+/// where the file has it for one of the two.
+#[tokio::test(flavor = "multi_thread")]
+async fn merged_and_appended_suricata_lines_give_what_they_gave() {
+    let c = core_with(None).await;
+    let feed = |id: &str, suricata: &str| {
+        json!({"id": id, "name": id, "format": "suricata",
+               "modes": {"dns": {"mode": "replace"}, "ip": {"mode": "replace"}, "suricata": {"mode": suricata}}})
+    };
+    let rule = ip_rule("[192.0.2.1,192.0.2.2]", 1, 1);
+    // A carriage return inside a line is part of it.
+    let single = "alert ip 192.0.2.9 any -> any any (msg:\"a\rb\"; sid:9; rev:1;)\n";
+    create_feed(&c, feed("none", "drop")).await;
+    save(&c, "none", &format!("{rule}{single}")).await;
+    runs_done(&c, "none", 1).await;
+    for (form, query) in [("json", ""), ("file", "?as=file")] {
+        let into = format!("into-{form}");
+        create_feed(&c, feed(&into, "replace")).await;
+        // The admin's own lines say what they give, and leave it open.
+        let own = ip_rule("192.0.2.7", 7, 1);
+        save(&c, &into, &format!("{rule}# picket-gives: signature\n{own}")).await;
+        runs_done(&c, &into, 1).await;
+        let before = signatures(&c, &into).await;
+        assert_eq!(before.len(), 2, "{before:?}");
+        assert_eq!(entries(&c, &into).len(), 2);
+        let export = get(&c, &format!("/feeds/none/export{query}")).await;
+        let export = export.bytes().await.unwrap().to_vec();
+        let base = get_json(&c, &format!("/feeds/{into}/file")).await["version"].clone();
+        let path = format!(
+            "/feeds/{into}/import?mode=merge&base_version={}",
+            base.as_str().unwrap()
+        );
+        let (st, v) = import(&c, &path, export).await;
+        assert_eq!(st, StatusCode::OK, "{form}: {v}");
+        runs_done(&c, &into, 2).await;
+        assert_eq!(signatures(&c, &into).await, before, "{form}");
+        assert_eq!(entries(&c, &into).len(), 3, "{form}");
+
+        let r = ui(&c, Method::POST, &format!("/feeds/{into}/file/lines"))
+            .json(&json!({"lines": [own.trim_end()]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        runs_done(&c, &into, 3).await;
+        let after = entries(&c, &into);
+        assert!(after.iter().any(|e| e.1 == own.trim_end()), "{form}: {after:?}");
+    }
 }
 
 /// A MISP warninglist: both exports imported with their `misp_type` and `picket_first_seen`
@@ -3622,8 +3701,8 @@ async fn merging_original_suricata_signatures_into_an_aggregate_provider_feed() 
 
     // 2. Mixed extracted + original merge with identity and revision precedence.
     let mixed_export = br#"{"picket_feed_export": 1, "feed": {"id": "other-et", "format": "suricata", "format_options": {}}, "entries": [
-        {"raw": "alert dns any any -> any any (msg:\"Mixed DNS\"; dns.query; content:\"mixed.example\"; bsize:13; sid:1004; rev:1;)", "rule_type": "dns", "kind": "exact", "first_seen_at": "2021-05-06T00:00:00Z"},
-        {"raw": "alert ip any any -> 198.51.100.42 any (msg:\"Mixed IP\"; sid:1005; rev:1;)", "rule_type": "ip", "kind": "ip_literal", "first_seen_at": "2021-05-06T00:00:00Z"},
+        {"raw": "alert dns any any -> any any (msg:\"Mixed DNS\"; dns.query; content:\"mixed.example\"; bsize:13; sid:1004; rev:1;)", "rule_type": "dns", "kind": "exact", "signature": true, "first_seen_at": "2021-05-06T00:00:00Z"},
+        {"raw": "alert ip any any -> 198.51.100.42 any (msg:\"Mixed IP\"; sid:1005; rev:1;)", "rule_type": "ip", "kind": "ip_literal", "signature": true, "first_seen_at": "2021-05-06T00:00:00Z"},
         {"raw": "alert http any any -> any any (msg:\"Prov HTTP v2\"; http.uri; content:\"/prov-v2\"; sid:1002; rev:2;)", "rule_type": "suricata", "kind": "suricata", "first_seen_at": "2019-01-01T00:00:00Z"},
         {"raw": "alert dns any any -> any any (msg:\"Downgraded\"; dns.query; content:\"prov.example\"; bsize:12; sid:1001; rev:0;)", "rule_type": "suricata", "kind": "suricata", "first_seen_at": "2018-01-01T00:00:00Z"}
     ]}"#.to_vec();

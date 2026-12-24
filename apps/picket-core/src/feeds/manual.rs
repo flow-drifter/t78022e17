@@ -49,6 +49,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use jiff::Timestamp;
+use picket_rules::formats::Gives;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -883,19 +884,68 @@ fn line_dedup_key(line: &[u8]) -> Option<(blake3::Hash, usize)> {
     Some((hash, trimmed.len()))
 }
 
+/// The directives of a format's file under which a line gives less than by itself, so that it doesn't
+/// make another one superfluous.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Blocks {
+    None,
+    /// `!#if` and `!#endif`.
+    Conditions,
+    /// `# picket-gives` ([`Gives`]).
+    Gives,
+}
+
+impl Blocks {
+    fn of(format: crate::config::model::FeedFormat) -> Blocks {
+        use crate::config::model::FeedFormat;
+        match format {
+            FeedFormat::Adblock => Blocks::Conditions,
+            FeedFormat::Suricata => Blocks::Gives,
+            _ => Blocks::None,
+        }
+    }
+
+    /// The first byte of a line that may hold a directive.
+    fn marker(self) -> Option<u8> {
+        match self {
+            Blocks::None => None,
+            Blocks::Conditions => Some(b'!'),
+            Blocks::Gives => Some(b'#'),
+        }
+    }
+
+    /// Reads the text after the marker, without leading space: how many blocks are open after it,
+    /// given how many were.
+    fn after(self, depth: usize, text: &[u8]) -> usize {
+        match self {
+            Blocks::None => depth,
+            Blocks::Conditions if text.starts_with(b"#if") => depth.saturating_add(1),
+            Blocks::Conditions if text.starts_with(b"#endif") => depth.saturating_sub(1),
+            Blocks::Conditions => depth,
+            Blocks::Gives => std::str::from_utf8(text)
+                .ok()
+                .and_then(Gives::parse)
+                .map_or(depth, |g| usize::from(g != Gives::Both)),
+        }
+    }
+}
+
+/// The longest start of a directive that [`Blocks::after`] needs.
+const DIRECTIVE_HEAD: usize = 64;
+
 struct ExistingLineScanner<'a> {
     candidates: &'a std::collections::HashSet<blake3::Hash>,
     max_candidate_len: usize,
-    track_conditionals: bool,
+    blocks: Blocks,
     hits: std::collections::HashSet<blake3::Hash>,
     line_buf: Vec<u8>,
     pending_ws: Vec<u8>,
     leading_ws: bool,
     pending_ws_overflowed: bool,
     overflowed: bool,
-    if_depth: usize,
-    bang_line: bool,
-    directive_head: [u8; 6],
+    depth: usize,
+    marked_line: bool,
+    directive_head: [u8; DIRECTIVE_HEAD],
     directive_len: usize,
     /// At the start of a line, where the parser drops byte-order marks, and the bytes of one seen.
     line_start: bool,
@@ -906,21 +956,21 @@ impl<'a> ExistingLineScanner<'a> {
     fn new(
         candidates: &'a std::collections::HashSet<blake3::Hash>,
         max_candidate_len: usize,
-        track_conditionals: bool,
+        blocks: Blocks,
     ) -> Self {
         Self {
             candidates,
             max_candidate_len,
-            track_conditionals,
+            blocks,
             hits: std::collections::HashSet::new(),
             line_buf: Vec::new(),
             pending_ws: Vec::new(),
             leading_ws: true,
             pending_ws_overflowed: false,
             overflowed: false,
-            if_depth: 0,
-            bang_line: false,
-            directive_head: [0u8; 6],
+            depth: 0,
+            marked_line: false,
+            directive_head: [0u8; DIRECTIVE_HEAD],
             directive_len: 0,
             line_start: true,
             mark_len: 0,
@@ -928,14 +978,10 @@ impl<'a> ExistingLineScanner<'a> {
     }
 
     fn flush(&mut self) {
-        if self.track_conditionals && self.bang_line {
+        if self.marked_line {
             let head = &self.directive_head[..self.directive_len];
-            if head.starts_with(b"#if") {
-                self.if_depth = self.if_depth.saturating_add(1);
-            } else if head.starts_with(b"#endif") {
-                self.if_depth = self.if_depth.saturating_sub(1);
-            }
-        } else if self.if_depth == 0
+            self.depth = self.blocks.after(self.depth, head);
+        } else if self.depth == 0
             && !self.overflowed
             && !self.line_buf.is_empty()
             && let Some((key, _)) = line_dedup_key(&self.line_buf)
@@ -948,7 +994,7 @@ impl<'a> ExistingLineScanner<'a> {
         self.leading_ws = true;
         self.pending_ws_overflowed = false;
         self.overflowed = false;
-        self.bang_line = false;
+        self.marked_line = false;
         self.directive_len = 0;
         self.line_start = true;
         self.mark_len = 0;
@@ -1014,13 +1060,13 @@ impl<'a> ExistingLineScanner<'a> {
     fn push_text(&mut self, b: u8) {
         if b == b'\n' {
             self.flush();
-        } else if self.bang_line {
+        } else if self.marked_line {
             self.push_directive_byte(b);
         } else if self.leading_ws {
             if !b.is_ascii_whitespace() {
                 self.leading_ws = false;
-                if self.track_conditionals && b == b'!' {
-                    self.bang_line = true;
+                if self.blocks.marker() == Some(b) {
+                    self.marked_line = true;
                 } else {
                     self.push_rule_byte(b);
                 }
@@ -1037,12 +1083,12 @@ fn copy_and_scan_existing(
     max: u64,
     candidates: &std::collections::HashSet<blake3::Hash>,
     max_candidate_len: usize,
-    track_conditionals: bool,
+    blocks: Blocks,
 ) -> Result<(Option<u8>, std::collections::HashSet<blake3::Hash>), SaveError> {
     let mut buf = vec![0u8; 64 * 1024];
     let mut last = None;
     let scan = !candidates.is_empty() && max_candidate_len > 0;
-    let mut scanner = ExistingLineScanner::new(candidates, max_candidate_len, track_conditionals);
+    let mut scanner = ExistingLineScanner::new(candidates, max_candidate_len, blocks);
 
     loop {
         let k = r.read(&mut buf).map_err(anyhow::Error::from)?;
@@ -1076,13 +1122,13 @@ fn stage_deduped_batch(
     feed: &str,
     max: u64,
     pre_check: Option<(&AppendPrecondition, picket_rules::formats::ReadOptions)>,
-    track_conditionals: bool,
+    blocks: Blocks,
 ) -> Result<Option<DedupBatch>, SaveError> {
     let mut lines = stage_sync_in(staging, feed, max).map_err(anyhow::Error::from)?;
     let mut rule_err: Option<SaveError> = None;
     let mut candidate_hashes = std::collections::HashSet::new();
     let mut max_candidate_len = 0usize;
-    let mut if_depth = 0usize;
+    let mut depth = 0usize;
     let n = body::parse_lines(reader, max.min(64 * 1024 * 1024) as usize, &mut |mut l| {
         // The parser drops a byte-order mark at the start of a line. Without it, this check and that
         // of a later append see the same line.
@@ -1100,16 +1146,13 @@ fn stage_deduped_batch(
         {
             rule_err = Some(e);
         }
-        if track_conditionals && let Some(d) = l.trim_ascii().strip_prefix(b"!") {
-            let d = d.trim_ascii_start();
-            if d.starts_with(b"#if") {
-                if_depth = if_depth.saturating_add(1);
-            } else if d.starts_with(b"#endif") {
-                if_depth = if_depth.saturating_sub(1);
-            }
+        if let Some((marker, text)) = l.trim_ascii().split_first()
+            && blocks.marker() == Some(*marker)
+        {
+            depth = blocks.after(depth, text.trim_ascii_start());
         }
-        // A line between `!#if` and `!#endif` may give fewer rules than the same line outside.
-        if if_depth == 0
+        // A line in a block may give less than the same line outside.
+        if depth == 0
             && let Some((key, len)) = line_dedup_key(l)
         {
             if candidate_hashes.contains(&key) {
@@ -1198,7 +1241,7 @@ struct AppendStageParams {
     pre_check: Option<AppendPrecondition>,
     /// How the feed reads its lines.
     read: picket_rules::formats::ReadOptions,
-    track_conditionals: bool,
+    blocks: Blocks,
     dropped: Arc<AtomicBool>,
     shutdown: tokio_util::sync::CancellationToken,
 }
@@ -1212,7 +1255,7 @@ fn stage_append_file(p: AppendStageParams) -> Result<Option<StagedFile>, SaveErr
         &p.feed,
         p.max,
         p.pre_check.as_ref().map(|pre| (pre, p.read)),
-        p.track_conditionals,
+        p.blocks,
     )?
     else {
         return Ok(None);
@@ -1226,7 +1269,7 @@ fn stage_append_file(p: AppendStageParams) -> Result<Option<StagedFile>, SaveErr
             p.max,
             &batch.candidate_hashes,
             batch.max_candidate_len,
-            p.track_conditionals,
+            p.blocks,
         )?
     } else {
         (None, std::collections::HashSet::new())
@@ -1296,7 +1339,7 @@ pub async fn append(
         current_blob: current.as_ref().map(|c| c.blake3.clone()),
         pre_check: precondition,
         read,
-        track_conditionals: accepted.def.format == crate::config::model::FeedFormat::Adblock,
+        blocks: Blocks::of(accepted.def.format),
         dropped,
         shutdown: state.shutdown.clone(),
     };
@@ -1805,8 +1848,15 @@ mod saved_at_tests {
             "! header\n!#if env_mobile_and_tablet_long_condition\nexample.org##.ad\n!#endif\n{long_line}\n  ||ADS.EXAMPLE^  \r\n0.0.0.0\tsecond.example"
         );
         let mut cursor = std::io::Cursor::new(existing.as_bytes());
-        let (last, hits) =
-            copy_and_scan_existing(&mut cursor, &mut out, 1024 * 1024, &candidates, max_len, true).unwrap();
+        let (last, hits) = copy_and_scan_existing(
+            &mut cursor,
+            &mut out,
+            1024 * 1024,
+            &candidates,
+            max_len,
+            super::Blocks::Conditions,
+        )
+        .unwrap();
         assert_eq!(last, Some(b'e'));
         assert!(hits.contains(&k_lower));
         assert!(hits.contains(&k_second));

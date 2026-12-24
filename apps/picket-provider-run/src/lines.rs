@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use jiff::Timestamp;
 use picket_download::FeedFormat;
-use picket_rules::formats::{Directive, parse_directive};
+use picket_rules::formats::{Directive, Gives, parse_directive};
 
 use crate::db::{self, Line};
 use crate::say;
@@ -48,7 +48,7 @@ pub fn import(
                 Some(Directive::Invalid) => bail!("unreadable directive {:?}", body.trim()),
                 None => {}
             },
-            Line::Entry(text) => {
+            Line::Entry(text, gives) => {
                 let Some(d) = date else {
                     bail!(
                         "{text:?} has no date: give --first-seen for lines without a picket-first-seen directive"
@@ -56,7 +56,7 @@ pub fn import(
                 };
                 let d = db::ts(d);
                 lines += 1;
-                if db::put_record(&tx, file, text, &d, None)? {
+                if db::put_record(&tx, file, text, gives, &d, None)? {
                     new += 1;
                 }
             }
@@ -87,14 +87,16 @@ pub fn export(
     db::rules_format(format)?;
     let c = picket_core::feeds::transfer::comment(format);
     let mut current = String::new();
-    db::export_records(&conn, file, since, until, seen_since, |line, first| {
+    let mut marked = Gives::Both;
+    db::export_records(&conn, file, since, until, seen_since, |line, gives, first| {
         if first != current {
             writeln!(out, "{c} picket-first-seen: {first}")?;
             first.clone_into(&mut current);
         }
-        writeln!(out, "{line}")?;
+        writeln!(out, "{}{line}", gives.mark(&mut marked))?;
         Ok(())
     })?;
+    write!(out, "{}", Gives::Both.mark(&mut marked))?;
     writeln!(out, "{c} picket-first-seen: none")?;
     Ok(())
 }

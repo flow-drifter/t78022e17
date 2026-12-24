@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::BufRead;
 
 use jiff::Timestamp;
-use picket_rules::formats::{Directive, parse_directive};
+use picket_rules::formats::{Directive, Gives, parse_directive};
 use picket_rules::suricata::{OriginalSignature, parse_original_signature};
 use rusqlite::{Connection, Transaction, params};
 
@@ -50,7 +50,8 @@ pub struct StoredSig {
 ///
 /// Tracks `picket-first-seen` comment directives (clamped to `run_time`). Within one file,
 /// duplicate `(gid, sid)` entries keep the higher `rev` (or the later line when `rev` is equal)
-/// and the earliest `first_seen` timestamp. Comments, blank lines, and malformed rules are skipped
+/// and the earliest `first_seen` timestamp. Lines that a Picket export marks as giving rules only
+/// ([`Gives::Rules`]) are no signatures. Comments, blank lines, and malformed rules are skipped
 /// (malformed rules are already counted as syntax errors by `picket_rules::formats::parse_feed`).
 pub fn parse_from_reader<R: BufRead>(
     reader: R,
@@ -70,6 +71,7 @@ pub fn parse_from_reader_with_limit<R: BufRead>(
     let mut out: BTreeMap<(u32, u32), StagedSig> = BTreeMap::new();
     let mut buf = Vec::with_capacity(256);
     let mut current_first_seen: Option<Timestamp> = None;
+    let mut gives = Gives::Both;
     loop {
         match read_bounded_line(&mut reader, &mut buf, max_line_len)? {
             ReadLine::Eof => break,
@@ -89,6 +91,12 @@ pub fn parse_from_reader_with_limit<R: BufRead>(
                 Some(Directive::Reset | Directive::Invalid) => current_first_seen = None,
                 None => {}
             }
+            if let Some(g) = Gives::parse(comment) {
+                gives = g;
+            }
+            continue;
+        }
+        if gives == Gives::Rules {
             continue;
         }
         let Some(sig) = parse_original_signature(text) else {

@@ -228,7 +228,9 @@ Times are UTC, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. The file is for one module (anothe
 
 - `records`: one row per distinct line per file: `file`, `line` (as listed, trimmed; blank and
   comment lines aren't kept, nor an adblock list's rules inside `!#if` … `!#endif`, which
-  would lose their condition), `first_seen_at`, `last_seen_at`. A line keeps its first date across
+  would lose their condition), `gives` (what a Suricata line gives, `rules`, `signature` or
+  `both`: a Picket export says so with a `# picket-gives:` directive, and `export` writes it again),
+  `first_seen_at`, `last_seen_at`. A line keeps its first date across
   restarts and across runs where it is missing and then comes back. A downloaded line under a
   `picket-first-seen` directive (a `misp` event's values, a list that dates its lines) is first
   seen at the directive's date, as core reads it: clamped to the check's time, and never later
