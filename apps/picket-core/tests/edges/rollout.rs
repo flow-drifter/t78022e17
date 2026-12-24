@@ -453,3 +453,52 @@ async fn an_activation_status_is_bounded_and_never_ends_the_session() {
     send(&mut ws, report(2, &cfg, json!({}), json!({}), applied)).await;
     assert!(eventually(|| async { status(&c, &a.id).await["activation"]["state"] == "applied" }).await);
 }
+
+/// A config an edge had before, named again after another one, has been waiting since then: its id
+/// is the same, but the edge was asked to leave it in between. A new manifest naming the same config
+/// moves nothing, and the configuration view keeps the date it was first published.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_config_named_again_has_waited_since_then() {
+    use picket_core::config::model::EntityKind;
+    use picket_core::config::{Actor, Op};
+    use picket_core::edges::requests;
+
+    let time = picket_core::clock::ManualTime::starting_at("2030-06-01T12:00:00Z".parse().unwrap());
+    let c = common::start_core_at(plain(), &time).await;
+    let edge = FakeEdge::registered(&c, "edge-a").await;
+    let publish = || async {
+        common::settled(&c).await;
+        c.state.edges.publisher.render(&c.state, None).await.unwrap();
+        let config = item(&fleet(&c, "edge-a").await, "config", "");
+        (config["published"].clone(), config["pending_since"].clone())
+    };
+    let hour = std::time::Duration::from_secs(3600);
+
+    let (a, first) = publish().await;
+    time.advance(hour);
+    let profile = json!({"id": "kids", "name": "Kids"});
+    c.state
+        .config
+        .apply(EntityKind::Profile, Op::Create(profile), Actor::cli(), None)
+        .await
+        .unwrap();
+    let (b, second) = publish().await;
+    assert!(a != b && first != second, "{a} {b} {first} {second}");
+    time.advance(hour);
+    c.state
+        .config
+        .apply(EntityKind::Profile, Op::Delete("kids".into()), Actor::cli(), None)
+        .await
+        .unwrap();
+    let undone = c.state.clock.now_ts();
+    let (again, third) = publish().await;
+    assert_eq!((&again, &third), (&a, &json!(undone)));
+
+    time.advance(hour);
+    let tag = edge.manifest(None).await.1;
+    requests::flush(&c.state, &edge.id, None).await.unwrap();
+    assert_eq!(publish().await, (a, third), "the same config");
+    assert_ne!(edge.manifest(None).await.1, tag, "a new manifest");
+    let view = get(&c, &format!("edges/{}/config", edge.id)).await;
+    assert_eq!(view["published_at"], first, "{view}");
+}

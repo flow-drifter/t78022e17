@@ -939,12 +939,25 @@ async fn a_held_policy_delivers_revocations_until_acknowledged() {
     );
     assert_eq!(edge.manifest(tag.as_deref()).await.0, 304);
 
+    // The cache flushes go out under the config the edge keeps.
+    let dns = requests::flush(&c.state, &edge.id, None).await.unwrap();
+    let lookups = requests::flush(&c.state, &edge.id, Some("q9".into()))
+        .await
+        .unwrap();
+    publisher.render(&c.state, None).await.unwrap();
+    let (status, flushed, body) = edge.manifest(tag.as_deref()).await;
+    assert_eq!(status, 200);
+    assert_ne!(flushed, tag);
+    expected["requests"]["flush_dns"] = json!(dns);
+    expected["requests"]["flush_lookups"] = json!({"q9": lookups});
+    assert_eq!(body, expected);
+
     // Only the revoke list changes. The edge still needs every original policy object.
     let first = requests::revoke_allow(&c.state, &edge.id, "a-19").await.unwrap();
     publisher.render(&c.state, None).await.unwrap();
-    let (status, revoked, body) = edge.manifest(tag.as_deref()).await;
+    let (status, revoked, body) = edge.manifest(flushed.as_deref()).await;
     assert_eq!(status, 200);
-    assert_ne!(revoked, tag);
+    assert_ne!(revoked, flushed);
     expected["requests"]["revoked_allows"] = json!({"id":first,"allows":["a-19"]});
     assert_eq!(body, expected);
 
