@@ -318,12 +318,7 @@ async fn an_update_held_again_after_a_discard_is_judged_again() {
     .await;
     gates["format_options"]["domains_as"] = json!("subdomains");
     update_feed(&c, "f", gates).await;
-    let sql = "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND status = 'held'
-                 AND params_json ->> '$.domains_as' = 'subdomains'";
-    wait_until("the second judgement", || async {
-        q_i64(&c, sql, "f").await == 1
-    })
-    .await;
+    wait_for_held_subdomains(&c, "f").await;
 }
 
 /// A judgement that finds the accepted file not yet read with the feed's settings does nothing:

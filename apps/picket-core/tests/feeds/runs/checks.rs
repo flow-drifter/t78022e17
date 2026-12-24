@@ -996,7 +996,7 @@ async fn last_check_confirmed(c: &Core, feed: &str) -> i64 {
 }
 
 /// The start of `feed`'s current hold.
-async fn held_since(c: &Core, feed: &str) -> Option<String> {
+pub(super) async fn held_since(c: &Core, feed: &str) -> Option<String> {
     let f = feed.to_string();
     c.state
         .db

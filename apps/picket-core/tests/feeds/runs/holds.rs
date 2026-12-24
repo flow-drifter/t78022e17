@@ -3,70 +3,64 @@
 
 use super::*;
 
-/// F1, F12: a held run confirmed after a re-ingest is applied under a new, newer id (the
-/// waiting row moves there, `source_run` keeps its old id), so the next re-ingest reads the
-/// confirmed blob; a re-ingest while a run is held leaves `feed_held` open and the hold's start
-/// as it was.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_confirmed_held_run_takes_a_new_id_after_a_reingest() {
-    let (srv, body) = list_server().await;
-    let c = core_with(Some(&srv), None).await;
+// Reach confirmation before the provider's next scheduled check.
+const CONFIRM_AFTER: Duration = Duration::from_secs(10);
+
+fn confirmation_feed(feed: &str, domains_as: &str) -> Value {
+    let mut def = feed_def(feed, domains_as);
+    def["update_gates"]["confirm_after"] = json!(format!("{}s", CONFIRM_AFTER.as_secs()));
+    def
+}
+
+/// Apply A, hold B, then change how both files are read. Return the held and re-ingest ids
+/// at the original confirmation deadline, with the source still serving B.
+async fn held_after_reingest(srv: &TestServer, body: &Mutex<String>, feed: &str) -> (Core, i64, i64) {
+    let time = picket_core::clock::ManualTime::new();
+    let c = core_with_time(Some(srv), None, Some(time.clone())).await;
     *body.lock().unwrap() = names("a", 50);
-    create_feed(&c, feed_def("f", "exact")).await;
-    first_run(&c, "f").await;
+    create_feed(&c, confirmation_feed(feed, "exact")).await;
+    first_run(&c, feed).await;
     *body.lock().unwrap() = names("b", 50);
-    check_now(&c, "f").await;
-    let held = newest_run(&c, "f").await;
+    check_now(&c, feed).await;
+    let held = newest_run(&c, feed).await;
     assert_eq!(held["status"], "held");
     let held_id = held["id"].as_i64().unwrap();
-    assert_eq!(alert_state(&c, "feed_held:f").await.as_deref(), Some("open"));
-    let since_before: Option<String> = c
-        .state
-        .db
-        .read(|db| {
-            Ok::<_, anyhow::Error>(db.query_row(
-                "SELECT held_since FROM feed_state WHERE feed_id = 'f'",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .await
-        .unwrap();
-    assert!(since_before.is_some());
-    // An edit while held: a re-ingest of the applied blob A. The hold keeps waiting (F12).
-    update_feed(&c, "f", feed_def("f", "subdomains")).await;
-    wait_until("the re-ingest", || async {
-        runs(&c, "f").await >= 3 && !c.state.feeds.is_busy("f")
-    })
-    .await;
+    let alert = format!("feed_held:{feed}");
+    assert_eq!(alert_state(&c, &alert).await.as_deref(), Some("open"));
+    let since = checks::held_since(&c, feed).await;
+    assert!(since.is_some());
+
+    // A restarted window would now expire one second too late.
+    time.advance(Duration::from_secs(1));
+    update_feed(&c, feed, confirmation_feed(feed, "subdomains")).await;
+    wait_for_held_subdomains(&c, feed).await;
+    assert_eq!(alert_state(&c, &alert).await.as_deref(), Some("open"));
     assert_eq!(
-        alert_state(&c, "feed_held:f").await.as_deref(),
-        Some("open"),
-        "a re-ingest accepts no version"
-    );
-    let since_after: Option<String> = c
-        .state
-        .db
-        .read(|db| {
-            Ok::<_, anyhow::Error>(db.query_row(
-                "SELECT held_since FROM feed_state WHERE feed_id = 'f'",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        since_after, since_before,
+        checks::held_since(&c, feed).await,
+        since,
         "the confirm_after window doesn't restart"
     );
     assert_eq!(
-        get_json(&c, "/feeds/f/status").await["pending_update"]["run"],
+        get_json(&c, &format!("/feeds/{feed}/status")).await["pending_update"]["run"],
         held_id
     );
-    let reingest_id = run_list(&c, "f").await.last().unwrap().0;
-    // confirm_after passed; the source still serves B: confirmed, under a new id.
-    age_hold(&c, "f").await;
+    let list = run_list(&c, feed).await;
+    let last = list.last().unwrap();
+    assert_eq!(
+        (last.1.as_str(), last.2.as_str()),
+        ("accepted", "reingest"),
+        "{list:?}"
+    );
+    time.advance(CONFIRM_AFTER - time.elapsed());
+    (c, held_id, last.0)
+}
+
+/// Confirmation moves the held row past the re-ingest and keeps its old id in `source_run`.
+/// The next re-ingest must then read the confirmed file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confirmed_held_run_takes_a_new_id_after_a_reingest() {
+    let (srv, body) = list_server().await;
+    let (c, held_id, reingest_id) = held_after_reingest(&srv, &body, "f").await;
     check_now(&c, "f").await;
     wait_until("the confirmation", || async { !c.state.feeds.is_busy("f") }).await;
     let list = run_list(&c, "f").await;
@@ -88,7 +82,7 @@ async fn a_confirmed_held_run_takes_a_new_id_after_a_reingest() {
     assert_eq!(alert_state(&c, "feed_held:f").await.as_deref(), Some("resolved"));
     assert!(open_keys(&c, "f").iter().all(|k| k.contains("example.b")));
     // The next edit re-ingests the latest applied blob: B, not the pre-hold A.
-    update_feed(&c, "f", feed_def("f", "exact")).await;
+    update_feed(&c, "f", confirmation_feed("f", "exact")).await;
     wait_until("the second re-ingest", || async {
         run_list(&c, "f").await.last().is_some_and(|r| r.0 > confirmed.0) && !c.state.feeds.is_busy("f")
     })
@@ -268,20 +262,7 @@ async fn a_confirmation_is_rejected_by_the_drop_gate() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unchanged_check_confirms_only_the_run_the_source_serves() {
     let (srv, body) = list_server().await;
-    let c = core_with(Some(&srv), None).await;
-    *body.lock().unwrap() = names("a", 50);
-    create_feed(&c, feed_def("u", "exact")).await;
-    first_run(&c, "u").await;
-    *body.lock().unwrap() = names("b", 50);
-    check_now(&c, "u").await;
-    let held = newest_run(&c, "u").await;
-    assert_eq!(held["status"], "held");
-    update_feed(&c, "u", feed_def("u", "subdomains")).await;
-    wait_until("the re-ingest", || async {
-        runs(&c, "u").await >= 3 && !c.state.feeds.is_busy("u")
-    })
-    .await;
-    age_hold(&c, "u").await;
+    let (c, held_id, _) = held_after_reingest(&srv, &body, "u").await;
     // The source reverts to A: identical to the re-ingest's blob.
     *body.lock().unwrap() = names("a", 50);
     check_now(&c, "u").await;
@@ -290,7 +271,7 @@ async fn an_unchanged_check_confirms_only_the_run_the_source_serves() {
         open_keys(&c, "u").iter().all(|k| k.contains("example.a")),
         "B must not be applied"
     );
-    let r = get_json(&c, &format!("/feeds/u/runs/{}", held["id"])).await;
+    let r = get_json(&c, &format!("/feeds/u/runs/{held_id}")).await;
     assert_eq!(
         (r["run"]["status"].as_str(), r["run"]["gate"].as_str()),
         (Some("rejected"), Some("superseded")),
