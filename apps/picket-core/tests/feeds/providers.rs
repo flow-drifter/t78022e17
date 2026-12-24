@@ -3398,6 +3398,13 @@ async fn provider_activity_buckets_checks_updates_and_states() {
         .collect();
     assert_eq!(states, vec!["not_created", "disabled"], "{a}");
     assert_eq!(a["feeds_at"], json!({"count": 2, "membership_complete": true}));
+    // A range at the start of time, less than a day after the earliest timestamp.
+    let path = "/feed-providers/hz/activity?from=-009999-01-02T02:00:00Z&to=-009999-01-03T00:00:00Z";
+    let first = get_json(&c, path).await;
+    assert_eq!(
+        first["range"]["from"], "-009999-01-02T02:00:00.000000Z",
+        "{first}"
+    );
     let d = get_json(&c, "/feed-providers/hz/activity").await;
     assert_eq!(d["range"]["step_s"], 3600, "seven days by default");
     assert_eq!(d["checks"].as_array().unwrap().len(), 168);

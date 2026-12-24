@@ -167,7 +167,10 @@ async fn activity(
     let n = usize::try_from((r.secs() + step - 1) / step).unwrap_or(0).max(1);
     let (from_s, to_s) = (crate::util::ts(&r.from), crate::util::ts(&r.to));
     // A rate limit that began before the range can still cover its start.
-    let pause_from = crate::util::ts(&(r.from - jiff::SignedDuration::from_hours(24)));
+    let pause_from = crate::util::ts(&crate::util::window_start(
+        r.from,
+        std::time::Duration::from_secs(24 * 3600),
+    ));
     let i = id.clone();
     type Rows = (
         Vec<(String, Option<i64>, bool, Option<String>)>,
