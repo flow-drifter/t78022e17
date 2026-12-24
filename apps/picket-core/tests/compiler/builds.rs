@@ -1557,6 +1557,7 @@ async fn a_changed_definition_builds_what_a_fresh_build_does() {
                 changed_bytes: 2048,
                 ops_bytes: 2048,
                 ip_runs: 4,
+                ..Default::default()
             });
         }
         common::wait::park_analysis(&c).await;
