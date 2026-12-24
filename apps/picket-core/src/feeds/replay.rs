@@ -73,7 +73,10 @@ impl Due {
     /// True when replay `last` read this with settings `want` and the current parser.
     fn tried_by(&self, last: &RunRow, want: &IngestParams) -> bool {
         let rebuilt_since = self.head.kind == Some(RunKind::Rebuild) && self.head.id > last.id;
+        // Read with other settings and accepted since: the entries it was judged by are gone.
+        let read_since = self.source.as_ref().is_some_and(|s| s.id > last.id);
         !outdated(last)
+            && !read_since
             && last.observed_run == self.observed()
             && last
                 .params
@@ -522,7 +525,7 @@ pub(super) async fn act(s: &SharedState, def: &FeedDef, body: ReplayBody) -> Api
             let f = feed.clone();
             s.db.write(move |c| Ok::<_, anyhow::Error>(forget_failure(c, &f)?))
                 .await?;
-            s.feeds.maybe_reingest(s, &feed).await;
+            s.feeds.look_again(s, &feed).await;
         }
     }
     Ok(current(s, def).await?)

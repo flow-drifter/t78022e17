@@ -4551,7 +4551,7 @@ async fn streaming_ingest_entry_gates_preserve_params_and_leave_staging_clean() 
     )
     .await;
     wait_until("re-gate settled", || async {
-        newest_run(&c, "sg").await["resolution"]["by"] == "gates_changed" && !c.state.feeds.is_busy("sg")
+        newest_run(&c, "sg").await["resolution"]["by"] == "settings_changed" && !c.state.feeds.is_busy("sg")
     })
     .await;
     *body.lock().unwrap() = "dup.example\n".repeat(25);

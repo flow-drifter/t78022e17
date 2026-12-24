@@ -379,7 +379,8 @@ provenance entry. An override therefore never keeps a field of another variant (
   - A format option set on a feed whose format doesn't have it is refused (`not_in_format`).
 - **Effects:** an inherited gate change applies from the feed's next run, and a held or rejected
   run is judged again, as after a gate edit. An inherited parsing change (`format_options`,
-  `rule_policy`, `modes`) re-ingests the feed's latest applied file. Both are derived from durable
+  `rule_policy`, `modes`) re-ingests the feed's latest applied file, then judges a newer held or
+  rejected run again if the source still serves its file. Both are derived from durable
   state when the feeds runtime loads the refreshed rows (the parameters stored on the latest applied
   run and on the waiting one), so a start-time change is handled the way an edit is.
 

@@ -16442,7 +16442,7 @@
             ]
           },
           "regate_queued": {
-            "description": "A re-judging after a `update_gates` edit waits for the feed to be free.",
+            "description": "A re-judging after an edit of the feed's settings waits for the feed to be free.",
             "type": "boolean"
           },
           "run": {
@@ -20306,7 +20306,7 @@
             "type": "string"
           },
           "by": {
-            "description": "What judged it: `check` (a check found the same content once `confirm_after` had passed),\n`download` (a newer download), `replay` (a newer parser replay), `admin` (accepted or\ndiscarded) or `gates_changed` (judged again after an `update_gates` edit).",
+            "description": "What judged it: `check` (a check found the same content once `confirm_after` had passed),\n`download` (a newer download), `replay` (a newer parser replay), `admin` (accepted or\ndiscarded) or `settings_changed` (judged again after an edit of the feed's settings).",
             "type": "string"
           },
           "gate": {
@@ -35473,7 +35473,7 @@
             "ui": []
           }
         ],
-        "summary": "Discard the held or rejected update. The feed keeps its current content and resolves feed_held. Once the discard commits, a retry returns the saved run even while the feed is busy, for as long as that discard stands: a later re-judgement of the run (an update_gates edit) or the feed's deletion ends it. An overlapping request before commit, or one whose saved run can't be confirmed, can return 409 busy. A newer download can return superseded, and a run that is no longer waiting can return not_waiting.",
+        "summary": "Discard the held or rejected update. The feed keeps its current content and resolves feed_held. The update stays out when an edit changes only how the feed's file is read; new content at the source is judged as usual. Once the discard commits, a retry returns the saved run even while the feed is busy, for as long as that discard stands: a later re-judgement of the run (an update_gates edit) or the feed's deletion ends it. An overlapping request before commit, or one whose saved run can't be confirmed, can return 409 busy. A newer download can return superseded, and a run that is no longer waiting can return not_waiting.",
         "tags": [
           "feeds"
         ]

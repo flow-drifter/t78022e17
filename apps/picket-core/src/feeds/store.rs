@@ -1099,7 +1099,7 @@ pub struct Resolution {
     pub how: String,
     /// What judged it: `check` (a check found the same content once `confirm_after` had passed),
     /// `download` (a newer download), `replay` (a newer parser replay), `admin` (accepted or
-    /// discarded) or `gates_changed` (judged again after an `update_gates` edit).
+    /// discarded) or `settings_changed` (judged again after an edit of the feed's settings).
     pub by: String,
     /// `superseded`: the run that replaced it; otherwise the row's own id.
     pub run: i64,
@@ -1202,6 +1202,40 @@ pub fn run_by_id(c: &Connection, id: i64) -> rusqlite::Result<Option<RunRow>> {
 /// belongs to (feeds.md §3 step 2, §5; a download supersedes a waiting held run).
 pub fn newest_download(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {
     one_run(c, DOWNLOAD_KINDS_SQL, feed)
+}
+
+/// The newest download, when it is held or rejected and was judged with other settings than
+/// `want`: the run an edit judges again. Not:
+///
+/// - one whose content isn't what the source was last seen to serve (a check, or a save, found an
+///   earlier file again, or the feed points elsewhere now and has not been checked);
+/// - one an admin discarded, unless `update_gates` changed;
+/// - one that is not in the feed's confirmed format, unless the format itself changed: that ends
+///   the confirmation, so the file is judged as the new format by the usual gates.
+pub(super) fn run_to_regate(c: &Connection, feed: &str, want: &IngestParams) -> anyhow::Result<Option<i64>> {
+    let Some(run) = newest_download(c, feed)? else {
+        return Ok(None);
+    };
+    let (true, Some(params)) = (
+        matches!(run.status, Some(RunStatus::Held | RunStatus::Rejected)),
+        &run.params,
+    ) else {
+        return Ok(None);
+    };
+    let served = match want.downloaded {
+        true => load_state(c, feed)?.seen_blake3,
+        false => manual_file(c, feed)?.map(|(blob, ..)| blob),
+    };
+    let discarded = run.status == Some(RunStatus::Rejected)
+        && run.resolution.as_ref().is_some_and(|r| r.how == "discarded");
+    let gates = params.update_gates != want.update_gates;
+    let read = params.reads_differently(want) && !discarded;
+    let again = match run.gate.as_deref() {
+        Some("superseded") => false,
+        Some("format_mismatch") => read && params.format != want.format,
+        _ => gates || read,
+    };
+    Ok((again && served.is_some() && served == run.blob).then_some(run.id))
 }
 
 /// The newest run (a download or a re-ingest, never a sweep) that read what a check observed:
@@ -1327,6 +1361,36 @@ pub(super) fn blob_to_reingest(
     };
     let changed = source.params.as_ref().is_none_or(|p| p.reads_differently(want));
     Ok(source.blob.filter(|_| changed))
+}
+
+/// True when run `run` can be judged again with settings `want` now: its source or settings may
+/// have changed since that was asked for.
+pub(super) fn can_regate(c: &Connection, feed: &str, run: i64, want: &IngestParams) -> anyhow::Result<bool> {
+    Ok(run_to_regate(c, feed, want)? == Some(run) && accepted_file_tried(c, feed, want)?)
+}
+
+/// True when the feed's accepted file was read with settings `want`, or a run since that would have
+/// done so was refused, waits or failed: a newer file can be judged against what is accepted now.
+/// What was refused by other gates is read again first. A failed run was judged by none.
+fn accepted_file_tried(c: &Connection, feed: &str, want: &IngestParams) -> anyhow::Result<bool> {
+    if blob_to_reingest(c, feed, want)?.is_none() {
+        return Ok(true);
+    }
+    let source = latest_applied_source(c, feed)?.map_or(0, |r| r.id);
+    let mut st = c.prepare(&format!(
+        "SELECT {RUN_COLUMNS} FROM feed_runs WHERE feed_id = ?1 AND id > ?2 AND kind IN ('reingest', 'replay')"
+    ))?;
+    for run in st.query_map(params![feed, source], row_to_run)? {
+        let run = run?;
+        let failed = run.gate.as_deref() == Some("replay_failed");
+        if run
+            .params
+            .is_some_and(|p| !p.reads_differently(want) && (failed || p.update_gates == want.update_gates))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// True when the feed's accepted file was read with another format or other format options than

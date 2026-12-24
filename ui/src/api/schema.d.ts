@@ -7685,7 +7685,7 @@ export type PendingUpdate = {
      */
     reason?: string | null;
     /**
-     * A re-judging after a `update_gates` edit waits for the feed to be free.
+     * A re-judging after an edit of the feed's settings waits for the feed to be free.
      */
     regate_queued: boolean;
     run: number;
@@ -9432,7 +9432,7 @@ export type Resolution = {
     /**
      * What judged it: `check` (a check found the same content once `confirm_after` had passed),
      * `download` (a newer download), `replay` (a newer parser replay), `admin` (accepted or
-     * discarded) or `gates_changed` (judged again after an `update_gates` edit).
+     * discarded) or `settings_changed` (judged again after an edit of the feed's settings).
      */
     by: string;
     /**

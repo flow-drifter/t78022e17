@@ -8,7 +8,7 @@
 //!   download that differs too much restarts that clock); from `held_since + confirm_after` a
 //!   check that finds the same content, or a newer download within the held one's change limit,
 //!   applies it. Being judged again skips only the change-ratio gate. A rejected update is never
-//!   tried again by itself; a `update_gates` edit judges it again (`maybe_regate`).
+//!   tried again by itself; an edit of the feed's settings judges it again (`maybe_regate`).
 //! - **Accept** (`POST /feeds/{id}/runs/{run}/accept`, held only): exactly the content reviewed
 //!   (`blob`) is applied like a confirmation, without the change-ratio gate and judged by every
 //!   other gate with the current parameters, as a job ([`super::ingest::Work::Accept`]). A
@@ -17,10 +17,10 @@
 //!   not how much it changed. One that waits for nothing (discarded, or an outcome no gate
 //!   judged) is `409 not_waiting`.
 //! - **Discard** (`POST …/discard`) ends the wait: a held update becomes rejected (gate
-//!   `discarded`), a rejected one is marked so a gate change no longer judges it again; the
-//!   feed keeps what it had and its `feed_held` alert is resolved. It takes the feed for the
-//!   write, so while a run of the feed is in progress or queued it is `409 busy`. Once a
-//!   discard has committed, a retry answers the row it saved, even then (a read: it neither
+//!   `discarded`), a rejected one is marked. An edit of how the file is read no longer judges it
+//!   again, only one of `update_gates` does; the feed keeps what it had and its `feed_held`
+//!   alert is resolved. It takes the feed for the write, so while a run of the feed is in
+//!   progress or queued it is `409 busy`. Once a discard has committed, a retry answers the row it saved, even then (a read: it neither
 //!   waits for nor takes the feed), for as long as that discard stands: a later judgement of
 //!   the run (an `update_gates` edit re-gating it) or the feed's deletion ends it, and a run
 //!   held again by a re-gate is discarded again like any. A request overlapping a discard not
@@ -109,7 +109,7 @@ pub struct PendingUpdate {
     /// An admin's accept of this run: `queued` (behind the feed's job in progress) or
     /// `running`; null when none.
     pub accept: Option<String>,
-    /// A re-judging after a `update_gates` edit waits for the feed to be free.
+    /// A re-judging after an edit of the feed's settings waits for the feed to be free.
     pub regate_queued: bool,
     /// How the last attempt to judge it again ended (a rejected update an accept, a re-gate or
     /// a check judged): its row's resolution.
@@ -291,7 +291,7 @@ pub fn read(
             kind: "none".into(),
             ways: vec![],
             earliest: None,
-            explanation: "Not tried again by itself: a change of the feed's update gates judges it \
+            explanation: "Not tried again by itself: a change of the feed's settings judges it \
                           again, and the feed's next download replaces it"
                 .into(),
         }

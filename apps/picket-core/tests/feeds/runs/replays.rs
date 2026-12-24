@@ -2100,7 +2100,8 @@ async fn a_feed_added_again_is_not_asked_about_for_the_deleted_one() {
     assert_eq!((st, &v["added"]), (StatusCode::OK, &json!(["again"])), "{v}");
 }
 
-/// A held download says it waits for an admin only while the edit that held it still stands.
+/// A held download waits for an admin only while the edit that held it still stands: taken back,
+/// the download is judged again as any other.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_download_is_judged_again_once_the_edit_is_taken_back() {
     let (srv, body) = list_server().await;
@@ -2117,7 +2118,9 @@ async fn a_held_download_is_judged_again_once_the_edit_is_taken_back() {
     let next = async || get_json(&c, "/feeds/allowed/status").await["pending_update"]["next"]["kind"].clone();
     assert_eq!(next().await, "none");
     update_feed(&c, "allowed", feed_def("allowed", "exact")).await;
-    assert_eq!(next().await, "judged_again");
+    wait_until("the held download", || async { open(&c, "allowed").len() == 2 }).await;
+    assert!(open(&c, "allowed").values().all(|r| r.flags == 1));
+    assert_eq!(next().await, Value::Null);
 }
 
 /// What an edit waits for ends with the bundle that needed it, and with the edit taken back.

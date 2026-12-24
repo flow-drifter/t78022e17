@@ -81,7 +81,7 @@ export function resolutionSummary(res: Resolution): ReactNode {
     check: "a confirming check",
     download: "a newer download",
     admin: "an administrator",
-    gates_changed: "a threshold change",
+    settings_changed: "a settings change",
   };
   const by = byMap[res.by] ?? escapeControl(res.by);
   const when = timestamp(res.at);
@@ -557,7 +557,7 @@ export function FeedPendingUpdateBanner({
         </p>
       )}
       {pending.regate_queued && (
-        <p className="under">Re-evaluation after threshold changes is queued.</p>
+        <p className="under">Re-evaluation after a settings change is queued.</p>
       )}
       {pending.last_judged && (
         <p className="under">Last evaluation: {resolutionSummary(pending.last_judged)}</p>

@@ -326,10 +326,20 @@ impl FeedRt {
     fn idle_for_reingest(&mut self) -> Option<&FeedDef> {
         let def = self.def.as_ref()?;
         if self.busy {
+            // The waiting update is judged after it, in one follow-up ([`Feeds::look_again`]).
             self.pending_reingest = true;
+            self.pending_regate = true;
             return None;
         }
         Some(def)
+    }
+
+    /// As [`Self::idle_for_reingest`], for the newest held or rejected run: a run in flight can
+    /// still end so, with the settings from before an edit.
+    fn idle_for_regate(&mut self) -> Option<&FeedDef> {
+        let def = self.def.as_ref()?;
+        self.pending_regate = self.busy;
+        (!self.busy).then_some(def)
     }
 }
 
@@ -1579,9 +1589,8 @@ impl Feeds {
             tokio::spawn(async move {
                 let _guard = manual_guard;
                 if reingest {
-                    s.feeds.maybe_reingest(&s, &f).await;
-                }
-                if regate {
+                    s.feeds.look_again(&s, &f).await;
+                } else {
                     s.feeds.maybe_regate(&s, &f).await;
                 }
                 if save {
@@ -1602,8 +1611,8 @@ impl Feeds {
         cx.compiler.feed_settled(&cx, feed);
     }
 
-    /// Looks at the feed again after `wait`: nothing else asks before the next start. A later call
-    /// takes the place of an earlier one.
+    /// Looks at the feed's accepted file and its waiting update again after `wait`: nothing else
+    /// asks before the next start. A later call takes the place of an earlier one.
     fn reingest_later(&self, state: &SharedState, feed: &str, wait: Duration) {
         let (s, f) = (state.clone(), feed.to_string());
         let at = self.clock.instant() + wait;
@@ -1622,13 +1631,13 @@ impl Feeds {
                 .with(|i| i.feeds.get_mut(&f)?.reread_at.take_if(|t| *t == at))
                 .flatten();
             if due.is_some() {
-                s.feeds.maybe_reingest(&s, &f).await;
+                s.feeds.look_again(&s, &f).await;
             }
         });
     }
 
-    /// The run that reads the feed's file with its edited settings failed: it is tried again, after
-    /// a longer wait each time, so one that always fails costs little.
+    /// The run that reads one of the feed's files with its edited settings failed: it is
+    /// tried again, after a longer wait each time, so one that always fails costs little.
     pub(crate) fn reingest_failed(&self, state: &SharedState, feed: &str) {
         let wait = self
             .with(|i| {
@@ -1642,12 +1651,13 @@ impl Feeds {
         }
     }
 
-    /// Looks at whether the feed's accepted file must be read again once its job in progress
-    /// ends.
+    /// Looks at whether the feed's accepted file must be read again, and its waiting update judged
+    /// again, once its job in progress ends.
     pub(crate) fn recheck_when_free(&self, feed: &str) {
         self.with(|i| {
             if let Some(f) = i.feeds.get_mut(feed) {
                 f.pending_reingest = true;
+                f.pending_regate = true;
             }
         });
     }
@@ -1710,7 +1720,7 @@ impl Feeds {
             Work::Import { import, source_gen } => Some((*import, *source_gen)),
             _ => None,
         };
-        let reread = matches!(work, Work::Replay { .. } | Work::Reingest);
+        let reread = matches!(work, Work::Replay { .. } | Work::Reingest | Work::Regate { .. });
         let guard = JobGuard::new(state.clone(), feed);
         let job = IngestJob::new(state.clone(), feed, work, guard);
         if state.scheduler.heavy.submit(Priority::P1, Box::new(job)) == crate::scheduler::Submitted::Dropped {
@@ -1882,30 +1892,31 @@ impl Feeds {
         }
     }
 
+    /// [`Self::maybe_reingest`], then [`Self::maybe_regate`]: never the newer file first, which
+    /// would be judged by entries read with the settings from before an edit. The run checks that
+    /// itself where another edit comes in between ([`store::can_regate`]).
+    pub(crate) async fn look_again(&self, state: &SharedState, feed: &str) {
+        if self.maybe_reingest(state, feed).await {
+            self.maybe_regate(state, feed).await;
+        }
+    }
+
     /// Reads the latest applied blob again when the feed's ingest parameters no longer match the
     /// ones it was applied with, or another parser version read it ([`replay::due`]). The
     /// comparison is with the latest *applied* source run, not the newest run: a run that read
     /// the new parameters but ended held or rejected changed no entries, so the applied set
     /// still has the old ones. While the parser version differs, new parameters are applied by a
     /// replay too, which has its gates.
-    pub(crate) async fn maybe_reingest(&self, state: &SharedState, feed: &str) {
-        self.reread(state, feed, true).await;
-    }
-
-    /// [`Self::maybe_reingest`]; without `settings`, only for the parser.
-    async fn reread(&self, state: &SharedState, feed: &str, settings: bool) {
+    ///
+    /// False when that waits for the feed to be free, or for a retry: the follow-up then looks at
+    /// the waiting update too.
+    async fn maybe_reingest(&self, state: &SharedState, feed: &str) -> bool {
         // Leave idle feeds available for their first download during the database read.
-        let want = self.with(|i| {
-            let f = i.feeds.get_mut(feed)?;
-            match settings {
-                true => f.idle_for_reingest().map(IngestParams::of),
-                // A busy feed is looked at again only if it does need the replay.
-                false => f.def.as_ref().map(IngestParams::of),
-            }
-        });
-        let Some(want) = want.flatten() else { return };
+        let want = self.with(|i| i.feeds.get_mut(feed)?.idle_for_reingest().map(IngestParams::of));
+        let Some(want) = want.flatten() else { return false };
         let (f, params) = (feed.to_string(), want.clone());
         let modules = state.config.modules.clone();
+        let mut unknown = false;
         let work = state
             .db
             .read(move |c| {
@@ -1916,13 +1927,7 @@ impl Feeds {
                     // This replay has failed or waits, so nothing else reads the file.
                     return Ok(None);
                 }
-                // An edit that waited for approval needs none in the bundles as they are now.
-                let settings = settings
-                    || store::newest_replay(c, &f)?.is_some_and(|r| r.status == Some(RunStatus::Held));
-                let blob = match settings {
-                    true => store::blob_to_reingest(c, &f, &want)?,
-                    false => None,
-                };
+                let blob = store::blob_to_reingest(c, &f, &want)?;
                 Ok::<_, anyhow::Error>(blob.map(|_| (Work::Reingest, vec![])))
             })
             .await
@@ -1930,6 +1935,7 @@ impl Feeds {
                 tracing::warn!(feed = %feed, error = %format!("{e:#}"),
                     "cannot tell whether the feed's file must be read again");
                 self.reingest_later(state, feed, REREAD_RETRY);
+                unknown = true;
                 None
             });
         if !matches!(work, Some((Work::Replay { .. }, _)))
@@ -1939,25 +1945,25 @@ impl Feeds {
         }
         let Some((work, bundles)) = work else {
             self.replay_settled(state, feed);
-            return;
+            return !unknown;
         };
         if matches!(work, Work::Replay { .. }) {
-            self.submit_replay(state, feed, work, &bundles);
-            return;
+            return self.submit_replay(state, feed, work, &bundles);
         }
         let start = self.with(|i| {
             let f = i.feeds.get_mut(feed)?;
             f.idle_for_reingest()?;
             f.busy = true;
-            // This run takes the place of the retry that waits.
+            // This run, and the look at the waiting update after it, take the retry's place.
             f.reread_at = None;
             f.rereading = true;
             Some(())
         });
-        if start.flatten().is_some() {
-            self.replay_settled(state, feed);
-            self.submit(state, feed, work);
+        if start.flatten().is_none() {
+            return false;
         }
+        self.replay_settled(state, feed);
+        self.submit(state, feed, work)
     }
 
     /// Queues a parser replay of an idle feed, whose bundles then wait for it: false for a busy
@@ -2004,34 +2010,33 @@ impl Feeds {
             .unwrap_or(false)
     }
 
-    /// Judges the newest held or rejected run again after an `update_gates` edit, skipping
-    /// superseded runs and confirmed-format mismatches that gate edits must never override.
+    /// Judges the newest held or rejected run again with the feed's settings as they are now, after
+    /// an edit of its `update_gates` or of how its file is read ([`store::run_to_regate`]). It
+    /// waits for a busy feed, so it follows a re-read of the older accepted file the same edit
+    /// asked for, and the newer file ends on top.
     pub(crate) async fn maybe_regate(&self, state: &SharedState, feed: &str) {
-        let Some(def) = self.def(feed) else { return };
+        let want = self.with(|i| i.feeds.get_mut(feed)?.idle_for_regate().map(IngestParams::of));
+        let Some(want) = want.flatten() else { return };
         let f = feed.to_string();
-        let update_gates = def.update_gates.clone();
-        let run = state
-            .db
-            .read(move |c| {
-                let newest = store::newest_download(c, &f)?;
-                Ok::<_, anyhow::Error>(newest.filter(|r| {
-                    matches!(r.status, Some(RunStatus::Held | RunStatus::Rejected))
-                        && !matches!(r.gate.as_deref(), Some("superseded" | "format_mismatch"))
-                        && r.params.as_ref().is_some_and(|p| p.update_gates != update_gates)
-                }))
-            })
-            .await
-            .ok()
-            .flatten();
-        let Some(run) = run else { return };
-        if self.try_acquire(feed) {
-            self.submit(state, feed, Work::Regate { run_id: run.id });
-        } else {
-            self.with(|i| {
-                if let Some(f) = i.feeds.get_mut(feed) {
-                    f.pending_regate = true;
-                }
-            });
+        let run = state.db.read(move |c| store::run_to_regate(c, &f, &want)).await;
+        let run_id = match run {
+            Ok(Some(id)) => id,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(feed = %feed, error = %format!("{e:#}"),
+                    "cannot tell whether the feed's waiting update must be judged again");
+                self.reingest_later(state, feed, REREAD_RETRY);
+                return;
+            }
+        };
+        let start = self.with(|i| {
+            let f = i.feeds.get_mut(feed)?;
+            f.idle_for_regate()?;
+            f.busy = true;
+            Some(())
+        });
+        if start.flatten().is_some() {
+            self.submit(state, feed, Work::Regate { run_id });
         }
     }
 
@@ -2423,7 +2428,6 @@ impl Feeds {
         }
         let mut start_purges = Vec::new();
         let mut reingest = Vec::new();
-        let mut regate = Vec::new();
         let mut start_manual = Vec::new();
         let mut removed = Vec::new();
         let mut disabled = Vec::new();
@@ -2593,15 +2597,14 @@ impl Feeds {
                             new_provider_feeds.push(p.clone());
                         }
                         reingest.push(id.clone());
-                        regate.push(id.clone());
                     }
                     Some(old) => {
                         if IngestParams::of(&old).reads_differently(&IngestParams::of(def)) {
                             f.reread_wait = None;
                             reingest.push(id.clone());
-                        }
-                        if old.update_gates != def.update_gates {
-                            regate.push(id.clone());
+                        } else if old.update_gates != def.update_gates {
+                            // Also a re-read or a parser replay the old gates rejected.
+                            reingest.push(id.clone());
                         }
                         if !old.enabled && def.enabled && def.is_manual() {
                             start_manual.push(id.clone());
@@ -2708,12 +2711,7 @@ impl Feeds {
             }
         }
         for id in reingest {
-            self.maybe_reingest(state, &id).await;
-        }
-        for id in regate {
-            // A parser replay the old gates rejected is judged again too.
-            self.reread(state, &id, false).await;
-            self.maybe_regate(state, &id).await;
+            self.look_again(state, &id).await;
         }
         for id in start_manual {
             let _ = self.trigger_manual(state, &id);
@@ -4437,5 +4435,21 @@ mod lifecycle_tests {
         });
         let minutes: Vec<u64> = waits.take(9).map(|w| w.as_secs() / 60).collect();
         assert_eq!(minutes, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+    }
+
+    /// A run in flight when an edit comes can still end held or rejected with the settings from
+    /// before it: a busy feed's waiting update is looked at again when the run ends.
+    #[test]
+    fn a_busy_feed_is_judged_again_when_it_is_free() {
+        let mut f = FeedRt {
+            def: Some(FeedDef::default()),
+            busy: true,
+            ..Default::default()
+        };
+        assert!(f.idle_for_regate().is_none());
+        assert!(f.pending_regate);
+        f.busy = false;
+        assert!(f.idle_for_regate().is_some());
+        assert!(!f.pending_regate);
     }
 }
