@@ -5551,6 +5551,13 @@ impl FwClient {
                 req = rx.recv() => {
                     let Some(req) = req else { return Ok(()) };
                     if req.kind == kind::APPLY {
+                        if req.reply.is_closed() {
+                            // Given up while it was queued: sent now, it would remove the running
+                            // rules, which may have gone out again already ([`ReleaseHold`]). One
+                            // given up from here on is followed by them. (`status` is still sent:
+                            // its answer updates more than its caller.)
+                            continue;
+                        }
                         // Only `prepare` sends one here, and always the empty one. Whatever the
                         // answer, the helper may have taken it: one it is slow over ends in an error.
                         protected.clear();
@@ -10084,6 +10091,36 @@ mod tests {
             );
             assert!(ended, "round {round}: the connections end");
         }
+    }
+
+    /// A switch to a config without the helper is given up while its empty `apply` still waits for
+    /// the session: it is never sent, so the running rules stay.
+    #[tokio::test]
+    async fn an_empty_apply_given_up_in_the_queue_is_never_sent() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        assert!(until(Duration::from_secs(5), || c.state.load().rules_ok).await);
+        // The session is held in a `dump`.
+        let dump = Arc::new(Notify::new());
+        f.st().pause_dump = Some(Arc::clone(&dump));
+        c.reconcile_soon();
+        assert!(until(Duration::from_secs(5), || f.st().dumps_held > 0).await);
+        let prep = {
+            let c = Arc::clone(&c);
+            tokio::spawn(async move { c.prepare(&EdgeConfig::default()).await })
+        };
+        let queued = || c.ctl_tx.capacity() < c.ctl_tx.max_capacity();
+        assert!(until(Duration::from_secs(5), queued).await);
+        prep.abort();
+        assert!(prep.await.unwrap_err().is_cancelled());
+        f.st().pause_dump = None;
+        dump.notify_waiters();
+        // Answered after everything queued before it.
+        assert!(c.snapshot().await.fw.is_some());
+        let applies = f.st().applies.clone();
+        assert!(applies.iter().all(|a| !a.interfaces.is_empty()), "{applies:?}");
+        assert!(c.needed() && !c.releasing.load(Relaxed));
     }
 
     #[tokio::test]
