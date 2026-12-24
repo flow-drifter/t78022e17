@@ -2012,6 +2012,9 @@ pub struct NetworkPolicyBody {
     pub edge: String,
     /// The edge's controller generation, as the row named it.
     pub generation: String,
+    /// The policy the change started from, as the row gave it. A save is refused with
+    /// `intent_changed` when another one is stored by now.
+    pub base: picket_api::unifi_nat::NetworkPolicy,
     /// The policy; `network` names the network. The default one (IPv6 DNS rejected, destination
     /// access off) removes it. Any other policy is
     /// confirmed by this request under the generation: only so does it apply (sending a
@@ -2133,6 +2136,27 @@ fn check_policy(b: &NetworkPolicyBody, model: &Model, inputs: &Inputs) -> CoreRe
     Ok(())
 }
 
+/// Refuses a save whose `base` isn't the policy stored for `network` (the default one when none is).
+fn check_base(
+    def: &crate::config::model::EdgeDef,
+    network: &str,
+    base: &picket_api::unifi_nat::NetworkPolicy,
+) -> CoreResult<()> {
+    let unset = picket_api::unifi_nat::NetworkPolicy {
+        network: network.to_owned(),
+        ..Default::default()
+    };
+    let stored = def.settings.unifi.networks.iter().find(|p| p.network == network);
+    if stored.unwrap_or(&unset) != base {
+        return Err(CoreError::ConflictCode(
+            "intent_changed",
+            "this network's policy changed since it was read: read it again and save on what it holds now"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// `edge`'s intent with its network policies as `f` leaves them.
 fn edge_body(
     def: &crate::config::model::EdgeDef,
@@ -2170,7 +2194,12 @@ async fn put_network_policy(
     let inputs = super::inputs(&s).await?;
     check_policy(&b, &model, &inputs)?;
     let actor = crate::config::Actor::ui(peer.map(|p| crate::net::canonical_ip(p.0.0.ip()).to_string()));
-    let (edge, policy, generation) = (b.edge.clone(), b.policy.clone(), b.generation.clone());
+    let (edge, base, policy, generation) = (
+        b.edge.clone(),
+        b.base.clone(),
+        b.policy.clone(),
+        b.generation.clone(),
+    );
     let (approved_edge, approved) = (edge.clone(), policy.clone());
     let now = crate::util::ts(&s.clock.now());
     let (outcome, (raw_inputs, reports)) = s
@@ -2184,6 +2213,7 @@ async fn put_network_policy(
                     .edges
                     .get(&edge)
                     .ok_or_else(|| CoreError::NotFound(format!("no edge {edge:?}")))?;
+                check_base(def, &policy.network, &base)?;
                 Ok(crate::config::Op::Update(edge.clone(), edge_body(def, &policy)))
             },
             move |tx, _| {
@@ -2447,12 +2477,12 @@ pub fn routes() -> Routes {
             Op::put(
                 "/unifi/network-policies",
                 "putUnifiNetworkPolicy",
-                "Change one network's policy on one edge, as read from GET unifi/network-policies (its controller generation): checked against the edge's latest read and its controller, then saved as an edge change with the usual config checks. The default policy (IPv6 DNS rejected, destination access off) removes it. Any other policy is confirmed by this request under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation, stays suspended (the row's suspended says why) until it is sent here again",
+                "Change one network's policy on one edge, as read from GET unifi/network-policies (its controller generation, and its policy as `base`): checked against the edge's latest read, its controller and the policy stored now, then saved as an edge change with the usual config checks. The default policy (IPv6 DNS rejected, destination access off) removes it. Any other policy is confirmed by this request under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation, stays suspended (the row's suspended says why) until it is sent here again",
                 T,
             )
             .body::<NetworkPolicyBody>()
             .ok::<super::nat::PolicyRow>()
-            .err("409", "`no_controller`, `controller_changed` (read again), `no_snapshot` (only the default policy is taken before the first complete read), `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`. Nothing changed.")
+            .err("409", "`no_controller`, `controller_changed` (read again), `no_snapshot` (only the default policy is taken before the first complete read), `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`, `intent_changed` (the stored policy isn't `base` any more: read it again). Nothing changed.")
             .err("422", "`invalid`: an unknown edge or a malformed network id; or the edge's config checks (`too_many`, …). Nothing changed."),
             put_network_policy,
         )

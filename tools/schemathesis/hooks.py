@@ -159,6 +159,14 @@ def binding(_: dict) -> dict:
     return {"upsert": [change | ({"id": current["id"]} if current else {})]}
 
 
+def network_policy(_: dict) -> dict:
+    network = CONTROLLER["network"]
+    rows = api.get(f"/unifi/network-policies?edge={EDGE}") or []
+    base = next((r["policy"] for r in rows if r["network"] == network), {"network": network})
+    return {"edge": EDGE, "generation": generation(), "base": base,
+            "policy": {"network": network, "destination": one_of(["off", "monitor", "enforce"])}}
+
+
 def unifi_write(_: dict) -> dict:
     mac = one_of(listed("/unifi/devices", "mac") + listed("/unifi/known-devices", "mac")) or "02:00:00:00:00:02"
     operation = one_of([
@@ -201,8 +209,7 @@ BODIES = {
     BINDINGS: binding,
     "/unifi/controllers/{edge}": lambda _: {
         "url": CONTROLLER["url"], "pin_sha256": CONTROLLER["pin_sha256"], "api_key_secret": "unifi"},
-    "/unifi/network-policies": lambda _: {"edge": EDGE, "generation": generation(), "policy": {
-        "network": CONTROLLER["network"], "destination": one_of(["off", "monitor", "enforce"])}},
+    "/unifi/network-policies": network_policy,
     "/unifi/preview": binding,
     "/unifi/writes": unifi_write,
 }

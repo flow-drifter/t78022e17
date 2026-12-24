@@ -2883,6 +2883,7 @@ async fn temporary_allow_grant_allow_state_edge_refusal_profile_delete_and_unifi
         Some(json!({
             "edge": edge,
             "generation": gen_id,
+            "base": {"network": "lan2"},
             "policy": {
                 "network": "lan2",
                 "destination": "enforce",

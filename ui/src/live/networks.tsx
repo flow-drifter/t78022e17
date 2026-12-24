@@ -38,6 +38,7 @@ import type {
   UnifiClientView,
   UnifiEdgeStatus,
 } from "@/api/types";
+import { sameJson } from "@/features/lists/inherit";
 import { assignmentReason } from "@/features/unifi/reasons";
 import { escapeControl } from "@/lib/text";
 import {
@@ -66,6 +67,7 @@ import {
 } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { liveListCount, shouldSelectLiveRow } from "./helpers";
+import { isIntentChangedError } from "./intent-conflict";
 import {
   additionalBindingsOf,
   alertNetworkId,
@@ -98,6 +100,7 @@ import {
 } from "./network-model";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
+import { EntityConflictBanner } from "./references";
 import { unifiClientRowId } from "./unifi-identity";
 import { mapWriteError } from "./write-feedback";
 
@@ -1284,6 +1287,12 @@ function NetworkAssignmentEditor({
     [existingAdditional],
   );
   const [draft, setDraft] = useState<{ primary: string; additional: string[] } | null>(null);
+  /** An assignment changed back to the saved one is no draft: it follows what is saved from then on. */
+  function editDraft(primaryProfile: string, additional: string[]) {
+    const unchanged = primaryProfile === savedPrimary && sameSortedStrings(additional, savedAdditional);
+    setDraft(unchanged ? null : { primary: primaryProfile, additional });
+    invalidatePreview();
+  }
   const [reviewed, setReviewed] = useState<ReviewedPreview | null>(null);
   const [pendingPreviewSeq, setPendingPreviewSeq] = useState<number | null>(null);
   const [showAllPreview, setShowAllPreview] = useState(false);
@@ -1461,8 +1470,9 @@ function NetworkAssignmentEditor({
             disabled={choiceDisabled}
             onChange={(v) => {
               if (upsertsBlocked && v !== "") return;
-              setDraft({ primary: v, additional: v ? draftAdditional : [] });
-              invalidatePreview();
+              // Unmanaged removes the additional profiles with the saved default, so the draft can keep them
+              // for the way back.
+              editDraft(v, v || primary ? draftAdditional : []);
             }}
           />
         </div>
@@ -1481,11 +1491,7 @@ function NetworkAssignmentEditor({
             draftAdditional={draftAdditional}
             profiles={profiles}
             onToggle={(pid, checked) => {
-              setDraft({
-                primary: "",
-                additional: checked ? [...draftAdditional, pid] : draftAdditional.filter((x) => x !== pid),
-              });
-              invalidatePreview();
+              editDraft("", checked ? [...draftAdditional, pid] : draftAdditional.filter((x) => x !== pid));
             }}
           />
         )}
@@ -1498,11 +1504,7 @@ function NetworkAssignmentEditor({
             draftPrimary={draftPrimary}
             draftAdditional={draftAdditional}
             onToggle={(pid, checked) => {
-              setDraft({
-                primary: draftPrimary,
-                additional: checked ? [...draftAdditional, pid] : draftAdditional.filter((x) => x !== pid),
-              });
-              invalidatePreview();
+              editDraft(draftPrimary, checked ? [...draftAdditional, pid] : draftAdditional.filter((x) => x !== pid));
             }}
           />
         )}
@@ -1552,176 +1554,183 @@ function NetworkAssignmentEditor({
   );
 }
 
+type PolicyFields = Required<NetworkPolicy>;
+
 interface NetworkPolicyDraft {
-  ipv6: NetworkPolicy["ipv6"];
-  destination: NetworkPolicy["destination"];
-  addEntries: boolean;
-  granularity: NetworkPolicy["granularity"];
-  onFull: NetworkPolicy["on_full"];
-  confirmBeforeAnswer: boolean;
+  /** The saved policy the edits started from, exactly as Core gave it. */
+  base: NetworkPolicy;
+  fields: PolicyFields;
 }
 
-function normalizePolicy(
-  dest: NetworkPolicy["destination"],
-  ae: boolean,
-  g: NetworkPolicy["granularity"],
-  f: NetworkPolicy["on_full"],
-  c: boolean,
-) {
-  if (dest === "off") {
-    return {
-      addEntries: true,
-      granularity: "per_device" as const,
-      onFull: "reply_anyway" as const,
-      confirm: false,
-    };
-  }
-  if (!ae) {
-    return {
-      addEntries: false,
-      granularity: "per_device" as const,
-      onFull: "reply_anyway" as const,
-      confirm: false,
-    };
-  }
-  if (dest !== "enforce") {
-    return {
-      addEntries: true,
-      granularity: g,
-      onFull: "reply_anyway" as const,
-      confirm: false,
-    };
-  }
+function policyFields(policy: NetworkPolicy): PolicyFields {
   return {
-    addEntries: true,
-    granularity: g,
-    onFull: c ? ("reply_anyway" as const) : f,
-    confirm: c,
+    network: policy.network,
+    ipv6: policy.ipv6 ?? "reject",
+    destination: policy.destination ?? "off",
+    add_entries: policy.add_entries ?? true,
+    granularity: policy.granularity ?? "per_device",
+    on_full: policy.on_full ?? "reply_anyway",
+    confirm_before_answer: policy.confirm_before_answer ?? false,
   };
 }
 
-function NetworkPolicyEditor({ policyRow, stale }: Readonly<{ policyRow: PolicyRow; stale: boolean }>) {
+/** Resets the settings that the others make irrelevant. */
+function normalizePolicy(p: PolicyFields): PolicyFields {
+  const entries = p.destination !== "off" && p.add_entries;
+  const enforcing = entries && p.destination === "enforce";
+  const confirm = enforcing && p.confirm_before_answer;
+  return {
+    network: p.network,
+    ipv6: p.ipv6,
+    destination: p.destination,
+    add_entries: p.destination === "off" || p.add_entries,
+    granularity: entries ? p.granularity : "per_device",
+    on_full: enforcing && !confirm ? p.on_full : "reply_anyway",
+    confirm_before_answer: confirm,
+  };
+}
+
+/** Whether the form shows this setting, so that the draft can hold an edit of it. */
+function applies(key: keyof PolicyFields, p: PolicyFields): boolean {
+  if (key === "ipv6" || key === "destination") return true;
+  if (p.destination === "off") return false;
+  if (key === "add_entries") return true;
+  if (!p.add_entries) return false;
+  if (key === "granularity") return true;
+  return p.destination === "enforce" && (key === "confirm_before_answer" || !p.confirm_before_answer);
+}
+
+/**
+ * The saved policy with the draft's edited settings over it. Settings nobody edited stay as saved, unless the
+ * edits change what they depend on.
+ */
+function policyOver(draft: NetworkPolicyDraft, saved: PolicyFields): PolicyFields {
+  const base = policyFields(draft.base);
+  const edited = Object.entries(draft.fields).filter(([name, value]) => {
+    const key = name as keyof PolicyFields;
+    return value !== base[key] && applies(key, draft.fields);
+  });
+  const merged: PolicyFields = { ...saved, ...Object.fromEntries(edited) };
+  const changesDependents =
+    merged.destination === "off" ||
+    merged.destination !== saved.destination ||
+    merged.add_entries !== saved.add_entries ||
+    merged.confirm_before_answer !== saved.confirm_before_answer;
+  return changesDependents ? normalizePolicy(merged) : merged;
+}
+
+function describePolicy(p: PolicyFields): string {
+  const full = p.destination !== "off" && p.on_full === "servfail" ? " · SERVFAIL when set is full" : "";
+  return `IPv6 DNS: ${formatIpv6Policy(p.ipv6)}; firewall: ${formatFirewallSummary(p)}${full}`;
+}
+
+function NetworkPolicyEditor({
+  policyRow,
+  stale,
+  onReload,
+}: Readonly<{ policyRow: PolicyRow; stale: boolean; onReload: () => Promise<void> }>) {
   const { notify } = useLiveSession();
   const savePolicy = useSaveNetworkPolicy();
-  const saved = policyRow.policy;
-
-  const savedIpv6 = saved.ipv6 ?? "reject";
-  const savedDestination = saved.destination ?? "off";
-  const savedAddEntries = saved.add_entries ?? true;
-  const savedGranularity = saved.granularity ?? "per_device";
-  const savedOnFull = saved.on_full ?? "reply_anyway";
-  const savedConfirm = saved.confirm_before_answer ?? false;
+  const saved = policyFields(policyRow.policy);
 
   const [draft, setDraft] = useState<NetworkPolicyDraft | null>(null);
+  const [conflict, setConflict] = useState(false);
+  const [reloading, setReloading] = useState(false);
+  const [reloadError, setReloadError] = useState("");
   const [actionError, setActionError] = useState("");
 
   const canFullEdit = policyRow.editable && !policyRow.off_only;
+  // Reload drops the draft once the newer policy is read: no edit may start in between.
+  const locked = !canFullEdit || reloading;
   const canTurnOffOnly = policyRow.editable && policyRow.off_only;
   const savedIsDefault = isDefaultNetworkPolicy(saved);
 
-  function patchDraft(patch: Partial<NetworkPolicyDraft>) {
-    if (!canFullEdit) return;
+  function resetDraft() {
+    setDraft(null);
+    setConflict(false);
+    setReloadError("");
     setActionError("");
-    setDraft((prev) => {
-      const base: NetworkPolicyDraft = prev ?? {
-        ipv6: savedIpv6,
-        destination: savedDestination,
-        addEntries: savedAddEntries,
-        granularity: savedGranularity,
-        onFull: savedOnFull,
-        confirmBeforeAnswer: savedConfirm,
-      };
-      return { ...base, ...patch };
-    });
   }
 
-  const ipv6 = draft?.ipv6 ?? savedIpv6;
-  const destination = draft?.destination ?? savedDestination;
-  const addEntries = draft?.addEntries ?? savedAddEntries;
-  const granularity = draft?.granularity ?? savedGranularity;
-  const onFull = draft?.onFull ?? savedOnFull;
-  const confirmBeforeAnswer = draft?.confirmBeforeAnswer ?? savedConfirm;
+  function patchDraft(patch: Partial<PolicyFields>) {
+    if (locked) return;
+    const base = draft?.base ?? policyRow.policy;
+    const fields = { ...(draft?.fields ?? saved), ...patch };
+    if (sameJson(normalizePolicy(fields), normalizePolicy(policyFields(base)))) {
+      resetDraft();
+      return;
+    }
+    setActionError("");
+    setDraft({ base, fields });
+  }
 
-  const effective = normalizePolicy(destination, addEntries, granularity, onFull, confirmBeforeAnswer);
-  const savedEffective = normalizePolicy(
-    savedDestination,
-    savedAddEntries,
-    savedGranularity,
-    savedOnFull,
-    savedConfirm,
-  );
+  const {
+    ipv6,
+    destination,
+    add_entries: addEntries,
+    granularity,
+    on_full: onFull,
+    confirm_before_answer: confirmBeforeAnswer,
+  } = draft?.fields ?? saved;
 
-  const hasLocalEdits =
-    canFullEdit &&
-    (ipv6 !== savedIpv6 ||
-      destination !== savedDestination ||
-      effective.addEntries !== savedEffective.addEntries ||
-      effective.granularity !== savedEffective.granularity ||
-      effective.onFull !== savedEffective.onFull ||
-      effective.confirm !== savedEffective.confirm);
+  const hasLocalEdits = canFullEdit && draft !== null;
   const needsReconfirm = Boolean(policyRow.suspended) && canFullEdit;
 
-  async function savePolicyPayload(policy: NetworkPolicy, successNotice: string) {
+  async function savePolicyPayload(base: NetworkPolicy, policy: NetworkPolicy, successNotice: string) {
     if (!policyRow.generation) {
       throw new Error("Controller generation is unavailable for this network.");
     }
     setActionError("");
     try {
-      await savePolicy.mutateAsync({
-        edge: policyRow.edge,
-        generation: policyRow.generation,
-        policy,
-      });
-      setDraft(null);
+      await savePolicy.mutateAsync({ edge: policyRow.edge, generation: policyRow.generation, base, policy });
+      resetDraft();
       notify(successNotice);
     } catch (e) {
+      if (draft && isIntentChangedError(e)) {
+        setConflict(true);
+        await reloadPolicy();
+      }
       throw new Error(mapWriteError(e).message, { cause: e });
+    }
+  }
+
+  async function reloadPolicy(): Promise<boolean> {
+    setReloading(true);
+    setReloadError("");
+    try {
+      await onReload();
+      return true;
+    } catch (e) {
+      setReloadError(errorMessage(e));
+      return false;
+    } finally {
+      setReloading(false);
     }
   }
 
   async function handleSave() {
     await savePolicyPayload(
-      {
-        network: policyRow.network,
-        ipv6,
-        destination,
-        add_entries: effective.addEntries,
-        granularity: effective.granularity,
-        on_full: effective.onFull,
-        confirm_before_answer: effective.confirm,
-      },
+      draft?.base ?? policyRow.policy,
+      draft ? policyOver(draft, policyFields(draft.base)) : saved,
       needsReconfirm && !hasLocalEdits ? "Network policy confirmed" : "Network policy saved",
     );
   }
 
-  async function handleConfirmOnly() {
+  async function runAction(action: () => Promise<void>) {
     setActionError("");
     try {
-      await handleSave();
+      await action();
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : errorMessage(e));
+      setActionError(errorMessage(e));
     }
   }
 
-  async function handleTurnOff() {
-    setActionError("");
-    try {
-      await savePolicyPayload(
-        {
-          network: policyRow.network,
-          ipv6: "reject",
-          destination: "off",
-          add_entries: true,
-          granularity: "per_device",
-          on_full: "reply_anyway",
-          confirm_before_answer: false,
-        },
-        "Network policy turned off",
-      );
-    } catch (e) {
-      setActionError(e instanceof Error ? e.message : errorMessage(e));
-    }
-  }
+  const handleTurnOff = () =>
+    savePolicyPayload(
+      policyRow.policy,
+      policyFields({ network: policyRow.network }),
+      "Network policy turned off",
+    );
 
   return (
     <Section title="IPv6 DNS and destination firewall">
@@ -1737,7 +1746,7 @@ function NetworkPolicyEditor({ policyRow, stale }: Readonly<{ policyRow: PolicyR
                 type="button"
                 className="action primary"
                 disabled={stale || savePolicy.isPending}
-                onClick={() => void handleConfirmOnly()}
+                onClick={() => void runAction(handleSave)}
               >
                 {savePolicy.isPending ? "Confirming…" : "Confirm policy"}
               </button>
@@ -1759,7 +1768,7 @@ function NetworkPolicyEditor({ policyRow, stale }: Readonly<{ policyRow: PolicyR
                 type="button"
                 className="action secondary"
                 disabled={savePolicy.isPending}
-                onClick={() => void handleTurnOff()}
+                onClick={() => void runAction(handleTurnOff)}
               >
                 {savePolicy.isPending ? "Turning off…" : "Turn policy off"}
               </button>
@@ -1779,24 +1788,40 @@ function NetworkPolicyEditor({ policyRow, stale }: Readonly<{ policyRow: PolicyR
           </Note>
         </div>
       )}
+      {conflict && hasLocalEdits && (
+        <EntityConflictBanner
+          title="Network policy changed elsewhere"
+          message={
+            stale || reloading
+              ? "Someone saved this network’s policy after you started editing. Your edits are kept."
+              : `Someone saved this network’s policy after you started editing. Now saved: ${describePolicy(saved)}. With your edits over it: ${describePolicy(policyOver(draft, saved))}.`
+          }
+          busy={stale || savePolicy.isPending}
+          reloading={reloading}
+          reloadError={reloadError}
+          onReload={() => void reloadPolicy().then((loaded) => loaded && resetDraft())}
+          onOverwrite={() =>
+            void runAction(() =>
+              savePolicyPayload(policyRow.policy, policyOver(draft, saved), "Network policy saved"),
+            )
+          }
+        />
+      )}
       <InlineEdit
         dirty={hasLocalEdits}
         unsaved={hasLocalEdits}
-        cancel={() => {
-          setDraft(null);
-          setActionError("");
-        }}
-        submitDisabled={stale}
+        cancel={resetDraft}
+        submitDisabled={stale || reloading || savePolicy.isPending}
         apply={handleSave}
         submit={needsReconfirm ? "Save and confirm policy" : "Save policy"}
       >
-        <fieldset disabled={!canFullEdit}>
+        <fieldset disabled={locked}>
           <div className="field">
             IPv6 DNS
             <Choice
               label="IPv6 DNS"
               value={ipv6}
-              disabled={!canFullEdit}
+              disabled={locked}
               options={[
                 { value: "reject", label: "Reject IPv6 DNS" },
                 { value: "redirect", label: "Redirect IPv6 DNS to Picket" },
@@ -1809,7 +1834,7 @@ function NetworkPolicyEditor({ policyRow, stale }: Readonly<{ policyRow: PolicyR
             <Choice
               label="Destination firewall"
               value={destination}
-              disabled={!canFullEdit}
+              disabled={locked}
               options={[
                 { value: "off", label: "Off" },
                 { value: "monitor", label: "Monitor" },
@@ -1818,7 +1843,7 @@ function NetworkPolicyEditor({ policyRow, stale }: Readonly<{ policyRow: PolicyR
               onChange={(v) =>
                 patchDraft({
                   destination: v === "enforce" || v === "monitor" ? v : "off",
-                  ...(v !== "enforce" ? { confirmBeforeAnswer: false } : {}),
+                  ...(v !== "enforce" ? { confirm_before_answer: false } : {}),
                 })
               }
             />
@@ -1829,7 +1854,7 @@ function NetworkPolicyEditor({ policyRow, stale }: Readonly<{ policyRow: PolicyR
                 label="Admit entries from DNS answers"
                 value={addEntries}
                 onChange={(next) =>
-                  patchDraft({ addEntries: next, ...(next ? {} : { confirmBeforeAnswer: false }) })
+                  patchDraft({ add_entries: next, ...(next ? {} : { confirm_before_answer: false }) })
                 }
               />
               {addEntries ? (
@@ -1839,7 +1864,7 @@ function NetworkPolicyEditor({ policyRow, stale }: Readonly<{ policyRow: PolicyR
                     <Choice
                       label="Firewall scope"
                       value={granularity}
-                      disabled={!canFullEdit}
+                      disabled={locked}
                       options={[
                         { value: "per_device", label: "Requesting device" },
                         { value: "global", label: "All devices on this gateway" },
@@ -1857,7 +1882,7 @@ function NetworkPolicyEditor({ policyRow, stale }: Readonly<{ policyRow: PolicyR
                       <Toggle
                         label="Confirm before answering (Enforce)"
                         value={confirmBeforeAnswer}
-                        onChange={(v) => patchDraft({ confirmBeforeAnswer: v })}
+                        onChange={(v) => patchDraft({ confirm_before_answer: v })}
                       />
                       {confirmBeforeAnswer ? (
                         <p>Returns SERVFAIL if any address cannot be confirmed, including when the set is full.</p>
@@ -1867,12 +1892,12 @@ function NetworkPolicyEditor({ policyRow, stale }: Readonly<{ policyRow: PolicyR
                           <Choice
                             label="When set is full"
                             value={onFull}
-                            disabled={!canFullEdit}
+                            disabled={locked}
                             options={[
                               { value: "reply_anyway", label: "Reply anyway" },
                               { value: "servfail", label: "Return SERVFAIL" },
                             ]}
-                            onChange={(v) => patchDraft({ onFull: v === "servfail" ? "servfail" : "reply_anyway" })}
+                            onChange={(v) => patchDraft({ on_full: v === "servfail" ? "servfail" : "reply_anyway" })}
                           />
                         </div>
                       )}
@@ -3033,6 +3058,10 @@ export function LiveNetworkInspector({
           key={`policy:${policyRow.edge}:${policyRow.network}:${policyRow.generation ?? ""}`}
           policyRow={policyRow}
           stale={policiesQuery.isError || networksQuery.isError}
+          onReload={async () => {
+            const result = await policiesQuery.refetch();
+            if (result.error) throw result.error;
+          }}
         />
       )}
       <GlobalFirewallGraceReference go={go} />

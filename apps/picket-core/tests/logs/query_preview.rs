@@ -83,6 +83,7 @@ async fn enforce_lan_with(c: &Core, edge: &FakeEdge, confirm_before_answer: bool
         Some(json!({
             "edge": edge.id,
             "generation": g,
+            "base": {"network": "lan"},
             "policy": {
                 "network": "lan",
                 "destination": "enforce",

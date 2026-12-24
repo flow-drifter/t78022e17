@@ -7114,6 +7114,11 @@ export type NetworkPolicy = {
  * `GET unifi/network-policies` row.
  */
 export type NetworkPolicyBody = {
+    /**
+     * The policy the change started from, as the row gave it. A save is refused with
+     * `intent_changed` when another one is stored by now.
+     */
+    base: NetworkPolicy;
     edge: string;
     /**
      * The edge's controller generation, as the row named it.
@@ -21353,7 +21358,7 @@ export type PutUnifiNetworkPolicyErrors = {
      */
     401: Error;
     /**
-     * `no_controller`, `controller_changed` (read again), `no_snapshot` (only the default policy is taken before the first complete read), `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller`, `controller_changed` (read again), `no_snapshot` (only the default policy is taken before the first complete read), `object_missing` (only the default policy is taken for a network gone from the read), `network_disabled`, `network_routed`, `intent_changed` (the stored policy isn't `base` any more: read it again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**

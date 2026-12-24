@@ -8,6 +8,7 @@ import type {
   EdgeView,
   GrantBody,
   NetworkPolicyBody,
+  PolicyRow,
   TempAllowView,
   UnifiEdgeStatus,
   WriteBody,
@@ -462,6 +463,11 @@ export function useSaveNetworkPolicy() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: NetworkPolicyBody) => unwrap(client.PUT("/api/ui/v1/unifi/network-policies", { body })),
+    // The next edit starts from what was just saved, not from the row read before it.
+    onSuccess: (saved) =>
+      qc.setQueriesData<PolicyRow[]>({ queryKey: ["unifi", "network-policies"] }, (rows) =>
+        rows?.map((r) => (r.edge === saved.edge && r.network === saved.network ? saved : r)),
+      ),
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: ["unifi"] });
       void qc.invalidateQueries({ queryKey: qk.edges });
