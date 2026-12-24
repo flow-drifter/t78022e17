@@ -69,8 +69,7 @@ fn other_side(direction: &str) -> String {
 
 /// The edges a chart's per-edge limits are drawn for: one edge's, each edge's, or none for a
 /// line summed across edges (a capacity of one edge doesn't bound a sum).
-fn edges_of(state: &AppState, sel: &EdgeSel, known: &[String]) -> Vec<String> {
-    let _ = state;
+fn edges_of(sel: &EdgeSel, known: &[String]) -> Vec<String> {
     match sel {
         EdgeSel::All => vec![],
         EdgeSel::Each => known.to_vec(),
@@ -158,7 +157,7 @@ pub fn for_chart(
                 }
             }
             "host_swap_used" => {
-                for edge in edges_of(state, sel, known) {
+                for edge in edges_of(sel, known) {
                     let live = state.edges.hub.live(&edge);
                     let Some(h) = live.heartbeat.as_ref().and_then(|h| h.host) else {
                         continue;
@@ -184,7 +183,7 @@ pub fn for_chart(
                 }
             }
             "fw.entries" => {
-                for edge in edges_of(state, sel, known) {
+                for edge in edges_of(sel, known) {
                     let live = state.edges.hub.live(&edge);
                     let Some(fw) = live.heartbeat.as_ref().and_then(|h| h.fw.as_ref()) else {
                         continue;
@@ -225,7 +224,7 @@ pub fn for_chart(
             }
             name @ ("disk.data_dir.used" | "disk.ssd_dir.used" | "rss" | "cgroup_mem.unit"
             | "mem_available") => {
-                for edge in edges_of(state, sel, known) {
+                for edge in edges_of(sel, known) {
                     let live = state.edges.hub.live(&edge);
                     let Some(h) = live.heartbeat.as_ref() else {
                         continue;

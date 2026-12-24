@@ -1056,7 +1056,6 @@ fn load_explain_target(
     bundle: &str,
     head: Option<&str>,
     current: Spec,
-    model: &crate::config::Model,
     entries: &crate::entries::Entries,
     now: jiff::Timestamp,
 ) -> anyhow::Result<Result<ExplainTarget, crate::logs::replay::Unavailable>> {
@@ -1070,7 +1069,7 @@ fn load_explain_target(
         }
     });
     match head {
-        Some(h) => match crate::logs::replay::load_version(c, entries, bundle, h, model)? {
+        Some(h) => match crate::logs::replay::load_version(c, entries, bundle, h)? {
             Err(u) => Ok(Err(u)),
             Ok(v) => {
                 let built_at: Option<String> = c
@@ -1260,7 +1259,7 @@ async fn explain(
                 represents,
                 version,
                 _pin,
-            } = match load_explain_target(c, &bundle, head.as_deref(), current, &model, &entries, now)? {
+            } = match load_explain_target(c, &bundle, head.as_deref(), current, &entries, now)? {
                 Ok(t) => t,
                 Err(u) => return Ok::<_, anyhow::Error>(Err(u)),
             };
@@ -1333,7 +1332,7 @@ async fn explain(
                 .filter(|m| m.role != Role::Overridden(OverriddenBy::Badfilter));
             let mut rewrite_order_unknown = false;
             if matcher.rewrite_order_matters(applied.map(|m| m.rule)) {
-                let load = |h| crate::logs::replay::load_version(c, &entries, &bundle, h, &model);
+                let load = |h| crate::logs::replay::load_version(c, &entries, &bundle, h);
                 let version = version.as_deref().map(load).transpose()?.and_then(Result::ok);
                 let cut = local.as_ref().and_then(|l| l.rich_cut.as_ref());
                 match stored_orders(c, &entries, &view, version.as_ref(), cut, &rows)? {

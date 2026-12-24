@@ -86,6 +86,8 @@ pub struct EventRow {
     pub publication_id: Option<i64>,
     /// True when a response-stage temporary allow decided an item of this query (#153 §4).
     pub temp_allowed: bool,
+    /// The cap on the reply's TTLs from the temporary allow the answer passed on; `events` only.
+    pub ttl_cap: Option<u32>,
     /// An edge's evidence (#729): the MAC seen on ingress, the UniFi network, the
     /// assignment the choice was made under, why it refused and the device's edge-scoped
     /// key. Checked at ingest; `events` only.
@@ -725,6 +727,7 @@ fn insert_row(
         ("selected", &row.selected),
         ("attempt_id", &row.attempt_id),
         ("publication_id", &row.publication_id),
+        ("ttl_cap", &row.ttl_cap),
         ("temp_allowed", &temp_allowed),
         ("mac", &row.mac),
         ("network", &row.network),

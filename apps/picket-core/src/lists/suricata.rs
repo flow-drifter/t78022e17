@@ -1600,12 +1600,11 @@ impl SuricataJob {
         {
             let b_ver = self.bundle.clone();
             let hid_ver = hid.clone();
-            let model_ver = model.clone();
             let entries = self.state.entries.clone();
             if let Ok(Ok(vi)) = self
                 .state
                 .db
-                .read(move |c| crate::logs::replay::load_version(c, &entries, &b_ver, &hid_ver, &model_ver))
+                .read(move |c| crate::logs::replay::load_version(c, &entries, &b_ver, &hid_ver))
                 .await
             {
                 self._entry_pin = Some(crate::compiler::spec::snapshot(&self.state.entries, &vi.spec).pin);

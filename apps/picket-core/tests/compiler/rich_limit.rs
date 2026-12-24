@@ -46,12 +46,11 @@ pub(super) async fn replayed_in(
     names: Vec<String>,
 ) -> Vec<String> {
     let caches = ReplayCaches::new(c.state.entries.clone());
-    let model = c.state.config.model().await.unwrap();
     let versions = BundleVersion::Plain(picket_api::ids::short_id(head).to_string());
     c.state
         .db
         .read(move |db| {
-            let at = BundleAt::resolve(&caches, db, &model, bundle, &versions)?;
+            let at = BundleAt::resolve(&caches, db, bundle, &versions)?;
             assert!(at.unavailable().is_none(), "{:?}", at.unavailable());
             let client = ClientCtx {
                 ip: None,

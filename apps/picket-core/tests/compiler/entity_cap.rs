@@ -44,12 +44,11 @@ fn edge(c: &Core, head: &str) -> Vec<bool> {
 /// What replay finds version `head` of `eb` to block.
 async fn replayed(c: &Core, head: &str) -> Vec<bool> {
     let caches = ReplayCaches::new(c.state.entries.clone());
-    let model = c.state.config.model().await.unwrap();
     let versions = BundleVersion::Plain(picket_api::ids::short_id(head).to_string());
     c.state
         .db
         .read(move |db| {
-            let at = BundleAt::resolve(&caches, db, &model, "eb", &versions)?;
+            let at = BundleAt::resolve(&caches, db, "eb", &versions)?;
             assert!(at.unavailable().is_none(), "{:?}", at.unavailable());
             let client = ClientCtx {
                 ip: None,
@@ -207,7 +206,6 @@ async fn replay_places_a_key_with_a_rule_past_the_cap_as_the_build_does() {
     .await;
     let head = build(&c, "eb").await.unwrap();
     let caches = std::sync::Arc::new(ReplayCaches::new(c.state.entries.clone()));
-    let model = c.state.config.model().await.unwrap();
     for (key, part, tier) in [
         ("example.target", Part::Hot, Tier::Hot),
         ("example.other", Part::Cold, Tier::Cold),
@@ -219,10 +217,10 @@ async fn replay_places_a_key_with_a_rule_past_the_cap_as_the_build_does() {
             .state
             .db
             .read({
-                let (caches, model, head) = (caches.clone(), model.clone(), head.clone());
+                let (caches, head) = (caches.clone(), head.clone());
                 let entries = c.state.entries.clone();
                 move |db| {
-                    let v = caches.version(db, "eb", &head, &model)?;
+                    let v = caches.version(db, "eb", &head)?;
                     let v = v.as_ref().as_ref().unwrap();
                     let rows = View::new(&entries, &v.spec, &v.runs).key_rules(db, key, &mut 0)?;
                     caches.placed(db, v, &rows)

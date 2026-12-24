@@ -18,7 +18,7 @@ use rusqlite::{Connection, OpenFlags, ToSql};
 pub const LOGS_DIR: &str = "logs";
 
 /// The log schema version of partitions this release creates (`PRAGMA user_version`).
-pub const LOG_SCHEMA_VERSION: u32 = 12;
+pub const LOG_SCHEMA_VERSION: u32 = 13;
 
 /// The table of `q` records only core's transition replay takes (decision record 0043): the
 /// profile's `query_log` doesn't keep them. Nothing but the replay reads it; its rows go once
@@ -43,7 +43,8 @@ pub const TRANSITION_ONLY: &str = "transition_only";
 /// `events.network`, `events.assignment`, `events.refusal` and `events.device_key`.
 /// Temporary transition checks (v9) use the assignment, refusal and device key for policy
 /// replay. v10 drops `events.ctags`: a query's `$ctag` follows from its profile. v11 adds
-/// `events.link` for the ingress link index recorded on kept queries. Core's progress through a
+/// `events.link` for the ingress link index recorded on kept queries. v13 adds `events.ttl_cap`,
+/// for the TTLs of an answer passed by a temporary allow. Core's progress through a
 /// partition (the analysis, retro-match) is kept in core.db, never here, so it works on
 /// partitions of every version. Later versions only add tables and nullable or defaulted columns.
 pub const LOG_SCHEMA: &str = r#"
@@ -102,6 +103,7 @@ CREATE TABLE IF NOT EXISTS events (
     link INTEGER,
     trial_only INTEGER NOT NULL DEFAULT 0,
     trials_json TEXT,
+    ttl_cap INTEGER,
     PRIMARY KEY (edge_id, boot, seq)
 );
 CREATE INDEX IF NOT EXISTS events_ts ON events(ts);

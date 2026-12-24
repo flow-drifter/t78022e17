@@ -3703,13 +3703,7 @@ fn replay_endpoint(
         let Some(head_id) = rev.config.bundles.get(bid) else {
             continue;
         };
-        let at = BundleAt::resolve(
-            env.caches,
-            env.c,
-            env.model,
-            bid,
-            &BundleVersion::Plain(head_id.clone()),
-        )?;
+        let at = BundleAt::resolve(env.caches, env.c, bid, &BundleVersion::Plain(head_id.clone()))?;
         if let Some(u) = at.unavailable() {
             return Ok(EndpointOutcome::Unavailable(format!(
                 "bundle {} head {}: {}",
@@ -3724,13 +3718,7 @@ fn replay_endpoint(
         let Some(head_id) = rev.config.bundles.get(bid) else {
             continue;
         };
-        let at = BundleAt::resolve(
-            env.caches,
-            env.c,
-            env.model,
-            bid,
-            &BundleVersion::Plain(head_id.clone()),
-        )?;
+        let at = BundleAt::resolve(env.caches, env.c, bid, &BundleVersion::Plain(head_id.clone()))?;
         if let Some(u) = at.unavailable() {
             return Ok(EndpointOutcome::Unavailable(format!(
                 "bundle {} head {}: {}",
@@ -4243,13 +4231,7 @@ fn in_scope_bundle(
     let Some(head_id) = rev.config.bundles.get(bid) else {
         return Ok(ScopeBundleMatch::Miss);
     };
-    let at = BundleAt::resolve(
-        env.caches,
-        env.c,
-        env.model,
-        bid,
-        &BundleVersion::Plain(head_id.clone()),
-    )?;
+    let at = BundleAt::resolve(env.caches, env.c, bid, &BundleVersion::Plain(head_id.clone()))?;
     if let Some(u) = at.unavailable() {
         return Ok(ScopeBundleMatch::Unavailable(format!(
             "scope bundle {} head {}: {}",

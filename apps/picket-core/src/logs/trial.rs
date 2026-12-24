@@ -560,7 +560,6 @@ pub fn check_bundles(
             let at = BundleAt::resolve(
                 env.caches,
                 env.c,
-                env.model,
                 bundle,
                 &picket_api::logs::BundleVersion::Plain(em.head.clone()),
             )?;
@@ -575,7 +574,6 @@ pub fn check_bundles(
                     let at = BundleAt::resolve(
                         env.caches,
                         env.c,
-                        env.model,
                         bundle,
                         &picket_api::logs::BundleVersion::Plain(head.clone()),
                     )?;

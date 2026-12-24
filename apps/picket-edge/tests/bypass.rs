@@ -2428,6 +2428,23 @@ async fn temp_allow_caps_served_ttl_and_firewall_grant_to_remaining_lifetime() {
             rr.2
         );
     }
+
+    // 5. Both records say the cap, so core shows the TTLs that were sent.
+    let logged = |name: &'static str| {
+        e.core.with(|s| {
+            let allowed = |l: &&Value| l["t"] == "q" && l["qname"] == name && l["decision"] == "allow";
+            s.logs.iter().find(allowed).cloned()
+        })
+    };
+    assert!(
+        wait_until(T, || logged("blocked.example").is_some()
+            && logged("alias.example").is_some())
+        .await
+    );
+    let cap = logged("blocked.example").unwrap()["ttl_cap"].clone();
+    assert_eq!(cap, json!(ttl), "the cap is the TTL the client got");
+    let cap = logged("alias.example").unwrap()["ttl_cap"].clone();
+    assert_eq!(cap, json!(m.answers[0].2));
     e.r.shutdown().await;
 }
 

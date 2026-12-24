@@ -1463,13 +1463,11 @@ async fn pattern_budget_tracks_builds_and_old_heads() {
     assert_ne!(past["outcome"], "block");
     let entries = c.state.entries.clone();
     let caches = picket_core::logs::replay::ReplayCaches::new(entries.clone());
-    let model = c.state.config.model().await.unwrap();
     c.state
         .db
         .read(move |db| {
             for (head, cut) in [(old, true), (new, false)] {
-                let v =
-                    picket_core::logs::replay::load_version(db, &entries, "small", &head, &model)?.unwrap();
+                let v = picket_core::logs::replay::load_version(db, &entries, "small", &head)?.unwrap();
                 assert_eq!(caches.admission_cut(db, &v)?.is_some(), cut);
             }
             Ok::<_, anyhow::Error>(())
@@ -5041,13 +5039,12 @@ async fn patterns_two_feeds_share_are_charged_once() {
     .await;
     let head = build(&c, "sp").await.unwrap();
     let entries = c.state.entries.clone();
-    let model = c.state.config.model().await.unwrap();
     c.state
         .db
         .read(move |db| {
             use picket_core::logs::replay;
             let caches = replay::ReplayCaches::new(entries);
-            let v = replay::load_version(db, &caches.entries, "sp", &head, &model)?.unwrap();
+            let v = replay::load_version(db, &caches.entries, "sp", &head)?.unwrap();
             let cut = caches.admission_cut(db, &v)?.unwrap();
             let view = picket_core::compiler::source::View::new(&caches.entries, &v.spec, &v.runs);
             let rows = view.patterns(db, 10_000, &mut 0)?.unwrap();

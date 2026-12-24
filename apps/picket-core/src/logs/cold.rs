@@ -483,7 +483,7 @@ fn probe(
     let mut versions = Vec::with_capacity(named.len());
     for (only, shorts) in named {
         for short in shorts {
-            versions.push((only, env.caches.version(env.c, bundle, short, env.model)?));
+            versions.push((only, env.caches.version(env.c, bundle, short)?));
         }
     }
     // A head core no longer has may hold any key.

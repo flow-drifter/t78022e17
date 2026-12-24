@@ -336,7 +336,7 @@ pub fn ladder(
             if !seen.insert((step, b.as_str())) {
                 continue;
             }
-            let mut at = BundleAt::resolve(env.caches, env.c, env.model, b, v)?;
+            let mut at = BundleAt::resolve(env.caches, env.c, b, v)?;
             let previous = at.previous.take();
             out.push((step, at));
             if step == 2

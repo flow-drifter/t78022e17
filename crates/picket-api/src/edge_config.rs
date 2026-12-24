@@ -472,6 +472,18 @@ impl TtlClamp {
     pub fn clamp(&self, ttl: u32) -> u32 {
         ttl.max(self.min).min(self.max.max(self.min))
     }
+
+    /// These limits with no TTL over `cap`, below `min` too: how an answer that passed on a
+    /// temporary allow is served, at most as long as the allow has left. The edge and core's
+    /// rebuild of the reply share it.
+    #[must_use]
+    pub fn capped(self, cap: Option<u32>) -> Self {
+        let cap = cap.unwrap_or(u32::MAX);
+        Self {
+            min: self.min.min(cap),
+            max: self.max.min(cap),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]

@@ -51,13 +51,12 @@ async fn explained(c: &Core, bundle: &str, value: &str, head: Option<&str>) -> (
 /// Replay's answer for each value at version `head`, and whether its candidates are partial.
 async fn replayed(c: &Core, bundle: &'static str, head: &str, values: &[&str]) -> Vec<(String, bool)> {
     let caches = ReplayCaches::new(c.state.entries.clone());
-    let model = c.state.config.model().await.unwrap();
     let versions = BundleVersion::Plain(picket_api::ids::short_id(head).to_string());
     let values: Vec<String> = values.iter().map(ToString::to_string).collect();
     c.state
         .db
         .read(move |db| {
-            let at = BundleAt::resolve(&caches, db, &model, bundle, &versions)?;
+            let at = BundleAt::resolve(&caches, db, bundle, &versions)?;
             assert!(at.unavailable().is_none(), "{:?}", at.unavailable());
             let client = ClientCtx {
                 ip: None,

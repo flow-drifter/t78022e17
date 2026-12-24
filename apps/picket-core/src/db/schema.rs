@@ -239,9 +239,10 @@ pub struct Schema {
 /// Version 95: hits are numbered in the order core stores them (`bundle_key_hits.stored_seq`,
 /// `key_hit_seq`), and a build records the last one it saw (`bundle_builds.hits_read`).
 /// Version 96: `bundle_versions.superseded_at`, which decided nothing, is gone.
+/// Version 97: `bundle_versions.definition_json` is never null.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 96,
+    version: 97,
     sql: CORE_SQL,
 };
 
@@ -1269,7 +1270,7 @@ CREATE TABLE bundle_versions (
     -- definition_json: the members of the definition a version was built from, in bundle order,
     -- with the rule types and tier taken from each, so replay reads each feed as that version took
     -- it.
-    definition_json TEXT,
+    definition_json TEXT NOT NULL,
     -- compiler: the compiler version that read the feeds' rules (compiler::spec). Another may read
     -- the same rows otherwise, so replay takes only versions of its own.
     compiler INTEGER NOT NULL,
