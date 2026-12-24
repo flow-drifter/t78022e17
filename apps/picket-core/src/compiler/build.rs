@@ -58,7 +58,7 @@ use crate::config::model::Tier;
 use crate::entries::seg::{
     NUMERIC_PREPARE_PER_STEP, ORDER_SCAN_PER_STEP, OrderStep, OrderStream, OrderedEntries,
 };
-use crate::scheduler::{BoxFuture, HeavyJob, Step};
+use crate::scheduler::{BoxFuture, HeavyJob, Priority, Step};
 
 /// Keys compiled per step.
 pub const KEYS_PER_STEP: usize = 10_000;
@@ -76,6 +76,9 @@ pub const MAX_IP_RULES: usize = 2_000_000;
 pub const ORDER_ROWS_PER_STEP: usize = 100_000;
 /// Maximum entries kept in [`Ctx::ancestor_cache`] across `Phase::Keys` steps (bounded RAM).
 pub const ANCESTOR_CACHE_CAP: usize = 65_536;
+/// A build that compiles more entries than this is a large one, about 5 s of work: it goes on at
+/// the priority of the full rebuilds, and small jobs run beside it.
+pub const LARGE_ENTRIES: usize = 500_000;
 /// Changed keys fetched per batch in [`expand_step`].
 const EXPAND_BATCH: usize = 512;
 /// The most `$dnsrewrite` rules read for the bundle-wide pass.
@@ -386,6 +389,12 @@ pub struct BuildJob {
     started: std::time::Instant,
     /// Set by [`BuildJob::start_fresh`]: what the build it gave up was asked for.
     fresh: Option<Request>,
+    /// A build of many entries ([`LARGE_ENTRIES`]), as its first setup finds, or an incremental
+    /// one's collecting. It then sets up again: large builds wait for one another, and one that
+    /// waits holds none of what it had read.
+    large: bool,
+    /// The request the first setup took, for the next one.
+    asked: Request,
     /// Holds the bundle's "building" mark; dropping it (end, failure, panic) clears it.
     guard: Option<super::RunGuard>,
 }
@@ -400,6 +409,8 @@ impl BuildJob {
             incarnation: None,
             started: std::time::Instant::now(),
             fresh: None,
+            large: false,
+            asked: Request::default(),
             guard: None,
         }
     }
@@ -453,7 +464,21 @@ impl BuildJob {
             Phase::Rank => self.rank().await?,
             Phase::Wide => self.wide().await?,
             Phase::Order => self.order().await?,
-            Phase::Collect(at) => self.collect(at).await?,
+            Phase::Collect(at) => {
+                let next = self.collect(at).await?;
+                let ctx = self.ctx()?;
+                let (read, request) = (ctx.stats.entries_read, ctx.request.clone());
+                if !self.large && read > self.large_entries() {
+                    // An incremental build of many changes.
+                    self.large = true;
+                    self.asked = request;
+                    self.ctx = None;
+                    self.cx.keys.end_build(&self.bundle);
+                    Phase::Setup
+                } else {
+                    next
+                }
+            }
             Phase::Above => self.above().await?,
             Phase::Expand(at) => self.expand(at).await?,
             Phase::Keys { cursor } => self.keys(cursor).await?,
@@ -596,6 +621,7 @@ impl BuildJob {
         let mut request = self.cx.compiler.take_request(&self.bundle);
         let start_fresh = self.fresh.is_some();
         request.merge(self.fresh.take().unwrap_or_default());
+        request.merge(std::mem::take(&mut self.asked));
         #[cfg(feature = "testkit")]
         if let Some(error) = self.cx.compiler.take_injected_failure(&self.bundle) {
             anyhow::bail!(error);
@@ -740,6 +766,17 @@ impl BuildJob {
         } else {
             Mode::Incremental
         };
+        if !self.large && mode != Mode::Incremental && self.live_entries(&spec) > self.large_entries() {
+            self.large = true;
+            // What a build that starts again as a fresh one left.
+            self.cx.keys.end_build(&self.bundle);
+            if start_fresh {
+                self.fresh = Some(request);
+            } else {
+                self.asked = request;
+            }
+            return Ok(Some(Phase::Setup));
+        }
         // Cutoffs worked out for another limit or other feed tiers: the build that changed them asked
         // for this re-rank, but a stop can have lost its request.
         request.rerank |=
@@ -897,6 +934,18 @@ impl BuildJob {
         } else {
             Phase::Wide
         }))
+    }
+
+    /// The entries of the member feeds now.
+    fn live_entries(&self, spec: &Spec) -> u64 {
+        let reg = self.cx.entries.registry();
+        let of = |feed: &str| reg.live(feed).map_or(0, |v| v.open.iter().sum::<u64>());
+        spec.members.iter().map(|m| of(&m.feed)).sum()
+    }
+
+    /// [`LARGE_ENTRIES`] (tests that take small steps have few entries too).
+    fn large_entries(&self) -> u64 {
+        self.cx.compiler.step_rows(LARGE_ENTRIES) as u64
     }
 
     /// One re-rank step; at its end the new cutoffs place this build's keys.
@@ -2311,6 +2360,20 @@ impl HeavyJob for BuildJob {
 
     fn target(&self) -> &str {
         &self.bundle
+    }
+
+    fn large(&self) -> Option<Priority> {
+        self.large.then_some(Priority::P2)
+    }
+
+    /// Once set up, the build reads its feeds at the runs it pinned, and another bundle's build
+    /// has work of its own.
+    fn lets_small_jobs_in(&self) -> bool {
+        self.ctx.is_some()
+    }
+
+    fn runs_beside(&self) -> bool {
+        true
     }
 
     fn step(&mut self) -> BoxFuture<'_, Result<Step>> {

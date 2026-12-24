@@ -1,5 +1,5 @@
 //! Ingest (feeds.md §3 step 4, §2, §5, §8; docs/decisions/0003-feed-storage.md, A feed run): a
-//! heavy-lane P1 job per run.
+//! heavy-lane job per run: P1, or P0 for a manual list's saved file that isn't large.
 //!
 //! 1. **Setup:** the feed's definition and ingest parameters, a new run id (from
 //!    `feed_run_ids`, so ids are never reused), the run registered (`feed_runs_open`), and the
@@ -2975,6 +2975,12 @@ impl HeavyJob for IngestJob {
 
     fn target(&self) -> &str {
         &self.feed
+    }
+
+    /// A saved list's run ([`super::manual::run`]): what it publishes shows to the builds that
+    /// start after it.
+    fn runs_beside(&self) -> bool {
+        true
     }
 
     fn step(&mut self) -> BoxFuture<'_, anyhow::Result<Step>> {

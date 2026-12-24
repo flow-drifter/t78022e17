@@ -1108,7 +1108,9 @@ Memory. The store's buffers are fixed sizes, whatever the feed:
 The budget of the whole is the registry plus the buffers of every job that has started. The
 heavy lane runs one job at a time, but a started job that a more urgent one preempts keeps its
 buffers while it waits, so a preempted rebuild, a delta build and a feed run can hold theirs
-together.
+together. Since #2127 up to two small builds or saved lists may also run beside a build that
+takes long, and a build that finds that it is a large one gives back what it had read until its
+turn comes, so large builds that wait hold no buffers.
 
 Measured, whole process: imports peaked at 77 to 101 MiB with feeds of up to 2 000 000 lines,
 whatever the number of feeds (95 MiB at 50 and at 150), and at 76 to 80 MiB with a feed of

@@ -1720,6 +1720,11 @@ impl Feeds {
     /// Queues a run of a feed the caller holds busy. A job the heavy lane refuses frees it:
     /// false.
     pub(crate) fn submit(&self, state: &SharedState, feed: &str, work: Work) -> bool {
+        self.submit_at(state, feed, work, Priority::P1)
+    }
+
+    /// [`Self::submit`] at another priority than a provider's file.
+    fn submit_at(&self, state: &SharedState, feed: &str, work: Work, priority: Priority) -> bool {
         let import = match &work {
             Work::Import { import, source_gen } => Some((*import, *source_gen)),
             _ => None,
@@ -1727,7 +1732,7 @@ impl Feeds {
         let reread = matches!(work, Work::Replay { .. } | Work::Reingest | Work::Regate { .. });
         let guard = JobGuard::new(state.clone(), feed);
         let job = IngestJob::new(state.clone(), feed, work, guard);
-        if state.scheduler.heavy.submit(Priority::P1, Box::new(job)) == crate::scheduler::Submitted::Dropped {
+        if state.scheduler.heavy.submit(priority, Box::new(job)) == crate::scheduler::Submitted::Dropped {
             if state.scheduler.heavy.is_closed() {
                 // Shutting down, not full: no retry, and an import's refusal is no attempt (its
                 // run starts again with the next start).

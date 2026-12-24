@@ -181,6 +181,9 @@ curl -b jar -H 'X-Picket-UI: 1' -H 'Content-Type: application/octet-stream' \
 
 Another media type is `415`. The design is in [0010](docs/decisions/0010-raw-file-uploads.md).
 
+While core rebuilds a large bundle, a rule you add to a manual list in that bundle waits for the
+rebuild to end, but a rule in a manual list of up to 16 MiB that has a bundle of its own doesn't.
+
 ## Enrolling an edge
 
 An edge and core pin each other's keys (mutual TLS, no CA). A fingerprint on a screen proves only

@@ -59,6 +59,7 @@ use crate::config::Actor;
 use crate::modules::download::OverDownloadLimit;
 use crate::modules::download::StagedFile;
 use crate::modules::download::ctx::stage_sync_in;
+use crate::scheduler::Priority;
 use crate::state::SharedState;
 
 /// Why a write was refused.
@@ -326,6 +327,9 @@ pub(crate) async fn observe(
     Ok((file_of(&state.data_dir, row)?, base))
 }
 
+/// A manual file with more text than this (over 500,000 names) waits its turn as a provider's does.
+const LARGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// The run of a manual feed's current file, when no run has read it yet (a save or a start;
 /// feeds.md §1). The caller marked the feed busy; it is freed unless the run went to
 /// the heavy lane.
@@ -356,13 +360,13 @@ async fn run_inner(state: &SharedState, feed: &str) -> anyhow::Result<bool> {
         .db
         .read(move |c| {
             Ok::<_, anyhow::Error>((
-                super::store::manual_file(c, &f)?,
+                file_row(c, &f)?,
                 super::store::newest_download(c, &f)?.and_then(|r| r.blob),
                 super::store::source_gen(c, &f)?,
             ))
         })
         .await?;
-    let Some((blob, version, saved_at)) = file else {
+    let Some((blob, version, saved_at, size)) = file else {
         return Ok(false);
     };
     if newest.as_deref() == Some(blob.as_str()) {
@@ -370,7 +374,13 @@ async fn run_inner(state: &SharedState, feed: &str) -> anyhow::Result<bool> {
         // re-read of an older file since doesn't count: a file an admin discarded isn't new.
         return Ok(false);
     }
-    state.feeds.submit(
+    // A person's small change doesn't wait for the files of other feeds.
+    let priority = if size.is_some_and(|n| n > LARGE_FILE_BYTES) {
+        Priority::P1
+    } else {
+        Priority::P0
+    };
+    state.feeds.submit_at(
         state,
         feed,
         Work::Download(DownloadInput {
@@ -381,6 +391,7 @@ async fn run_inner(state: &SharedState, feed: &str) -> anyhow::Result<bool> {
             state: serde_json::json!({}),
             source_gen: sgen,
         }),
+        priority,
     );
     Ok(true)
 }

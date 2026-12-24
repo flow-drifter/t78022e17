@@ -303,6 +303,122 @@ fn hold_next_commit(
     (at_commit, release)
 }
 
+/// #2127: a build that finds that it is a large one gives back what it had read and waits as a
+/// full rebuild does, still counting as the bundle's build. When it goes on, it reads its feeds as
+/// they are then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_build_waits_with_nothing_read() {
+    use picket_core::scheduler::{HeavyJob, Step};
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    with_bundle(&c).await;
+    let text: String = (0..50).map(|i| format!("||n{i}.example^\n")).collect();
+    save_quietly(&c, &text).await;
+    // A bundle of 50 entries is a large one here.
+    c.state.compiler.set_step_rows(Some(20));
+    let mut job =
+        picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "b");
+    let mut phases = Vec::new();
+    while job.large().is_none() {
+        phases.push(job.phase_name());
+        assert_eq!(job.step().await.unwrap(), Step::More, "{phases:?}");
+    }
+    assert_eq!(phases.last(), Some(&"collect"), "{phases:?}");
+    assert_eq!(job.large(), Some(Priority::P2));
+    assert_eq!(
+        (job.phase_name(), job.mode_name()),
+        ("setup", None),
+        "nothing is kept"
+    );
+    assert_eq!(c.state.keys.work_files(), 0, "nor its changed keys");
+    assert!(!job.lets_small_jobs_in(), "its inputs are not pinned yet");
+    assert_eq!(c.state.compiler.pending().running, vec!["b".to_string()]);
+    {
+        // Not `save_quietly`: it waits until no build runs, and this one does.
+        let _suppress = c.state.feeds.dirty().suppress_dispatch();
+        save(&c, "f", &format!("{text}||late.example^\n")).await;
+        c.state.feeds.dirty().take("b");
+    }
+    job.step().await.unwrap();
+    assert_eq!(job.mode_name(), Some("incremental"));
+    assert!(job.lets_small_jobs_in());
+    while job.phase_name() != "done" {
+        job.step().await.unwrap();
+    }
+    drop(job);
+    let rows = |c: &Core| c.state.keys.head_rows("b").unwrap();
+    let built = rows(&c);
+    assert_eq!(built.len(), 51, "the later save is in");
+
+    // A changed definition: a full build in the lane, large from its setup on.
+    put_entity(
+        &c,
+        "bundles",
+        "b",
+        json!({"id": "b", "name": "b", "feeds": [{"feed": "f"}], "max_shard_keys": 2_000}),
+    )
+    .await;
+    settle(&c, "b").await.expect("a head");
+    idle(&c).await;
+    assert_eq!(rows(&c), built);
+}
+
+/// #2127: a rule saved to a manual list is published while a large build is still inside one long
+/// step, with the priorities core itself gives the save's run and the builds. The held build
+/// publishes what it had read when it started, and a change saved meanwhile follows in the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_saved_rule_is_published_during_a_long_step_of_another_build() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    with_bundle(&c).await;
+    save_quietly(&c, "||a.example^\n||b.example^\n").await;
+    let (at_commit, release) = hold_next_commit(&c);
+    let mut events = c.state.compiler.events();
+    request(&c, "large", false);
+    reached(at_commit).await;
+
+    for (feed, bundle) in [("manual-block", "block-common"), ("manual-allow", "allow-common")] {
+        save(&c, feed, "||now.example^\n").await;
+        // The quiet time after a feed's run is not what this test is about.
+        c.state.feeds.dirty().flush();
+        let built = next_build(&c, &mut events, bundle).await;
+        assert!(
+            matches!(built, BuildEvent::Built { published: true, .. }),
+            "{built:?}"
+        );
+        let rows = c.state.keys.head_rows(bundle).unwrap();
+        assert!(
+            rows.iter().any(|(k, ..)| k == "example.now"),
+            "{bundle}: {rows:?}"
+        );
+    }
+    save(&c, "f", "||a.example^\n||b.example^\n||c.example^\n").await;
+    c.state.feeds.dirty().flush();
+    assert_eq!(c.state.compiler.pending().running, vec!["b".to_string()]);
+
+    let keys = |c: &Core| -> Vec<String> {
+        let rows = c.state.keys.head_rows("b").unwrap();
+        rows.into_iter().map(|(k, ..)| k).collect()
+    };
+    assert_eq!(keys(&c), ["example.a"], "nothing of the held build shows");
+    // The build that follows it is held too, so the first one's keys can be looked at.
+    let (second, release_second) = hold_next_commit(&c);
+    release.send(()).unwrap();
+    let built = next_build(&c, &mut events, "b").await;
+    assert!(
+        matches!(built, BuildEvent::Built { published: true, .. }),
+        "{built:?}"
+    );
+    reached(second).await;
+    assert_eq!(
+        keys(&c),
+        ["example.a", "example.b"],
+        "only what it had read at its start"
+    );
+    release_second.send(()).unwrap();
+    settle(&c, "b").await;
+    assert_eq!(keys(&c), ["example.a", "example.b", "example.c"]);
+    idle(&c).await;
+}
+
 async fn reached(at_commit: tokio::sync::oneshot::Receiver<()>) {
     tokio::time::timeout(common::wait::LIMIT, at_commit)
         .await
