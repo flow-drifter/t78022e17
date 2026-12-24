@@ -290,6 +290,7 @@ const NOT_METRICS: &[&str] = &[
     "boot",
     "up_ms",
     "versions",
+    "blocked_release",
     "ready_version",
     "have",
     "conditions",
