@@ -53,7 +53,9 @@ use std::sync::Arc;
 use picket_api::edge_config::BlockResponseType;
 use picket_api::logs::{BundleVersion, Decision, MatchKind, Reason, Stage, Versions};
 use picket_rules::Rule;
-use picket_rules::matcher::{MatchHow, MatchResult, Outcome, OverriddenBy, Role, host_mapping_rewrites};
+use picket_rules::matcher::{
+    MatchHow, MatchResult, Outcome, OverriddenBy, Role, RuleMatch, host_mapping_rewrites,
+};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -282,7 +284,7 @@ pub fn matches_of(
     res: &MatchResult,
     stage: Stage,
     value: &Value,
-    role: impl Fn(Role, &Rule) -> MatchRole,
+    role: impl Fn(&RuleMatch, &Rule) -> MatchRole,
     out: &mut Vec<(Value, Match)>,
 ) {
     let canonical = value.canonical();
@@ -297,7 +299,7 @@ pub fn matches_of(
             text,
             line,
             format: cands.formats.get(m.rule).cloned().flatten(),
-            role: role(m.role, &row.rule),
+            role: role(m, &row.rule),
             by: overridden_by(m.role),
             rule_type: row.rule.rule_type.as_str().to_string(),
             stage: stage_str(stage).to_string(),
@@ -580,7 +582,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
             res,
             *stage,
             v,
-            |role, _| role_of(role, here),
+            |m, _| role_of(m.role, here),
             &mut matches,
         );
     }
