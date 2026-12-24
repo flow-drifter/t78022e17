@@ -1326,7 +1326,8 @@ export function UnifiProfileAssignmentSection({
       ) : (
         <InlineEdit
           dirty={dirty}
-          submitDisabled={!canEdit || postWrite.isPending}
+          submitDisabled={!canEdit}
+          saving={postWrite.isPending}
           cancel={() => {
             setDraft(null);
             setInventoryNotice("");
@@ -1532,7 +1533,8 @@ export function UnifiRenameSection({
       />
       <InlineEdit
         dirty={dirty}
-        submitDisabled={!canEdit || postWrite.isPending}
+        submitDisabled={!canEdit}
+        saving={postWrite.isPending}
         cancel={() => {
           setDraftName(null);
           setFieldError("");

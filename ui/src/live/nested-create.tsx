@@ -10,7 +10,7 @@ import { isSlug, slugFromName } from "@/lib/ids";
 import { pemProblem } from "@/lib/pem";
 import { SECRET_NAME } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
-import { Note, SettingLabel, Toggle, type Dependency } from "../../console/primitives";
+import { Note, SavingFields, SettingLabel, Toggle, type Dependency } from "../../console/primitives";
 import { useScopedDiscardDialog } from "../../console/drafts";
 import { useShellOverlay } from "../../console/overlay-context";
 import { useLiveSession } from "./provider";
@@ -87,44 +87,46 @@ function NestedSecretForm({
           </Note>
         </div>
       )}
-      <div className="field">
-        <SettingLabel label="Display name" help="Optional label shown in the console. References use the secret key below." />
-        <input
-          aria-label="Display name"
-          value={displayName}
-          placeholder="e.g. Partner API token"
-          onChange={(e) => {
-            const next = e.target.value;
-            setDisplayName(next);
-            if (!nameEdited) setName(slugFromName(next));
-          }}
-        />
-      </div>
-      <div className="field">
-        <SettingLabel label="Secret key" help="Used inside ${secret:name} references (lowercase letters, digits, hyphens, underscores)." />
-        <input
-          aria-label="Secret key"
-          required
-          spellCheck={false}
-          value={name}
-          placeholder="partner-api-token"
-          onChange={(e) => {
-            setNameEdited(true);
-            setName(e.target.value);
-          }}
-        />
-      </div>
-      <div className="field">
-        <SettingLabel label="Secret value" help="Stored encrypted on Core and never displayed again." />
-        <input
-          aria-label="Secret value"
-          type="password"
-          autoComplete="new-password"
-          required
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-        />
-      </div>
+      <SavingFields saving={saveSecret.isPending}>
+        <div className="field">
+          <SettingLabel label="Display name" help="Optional label shown in the console. References use the secret key below." />
+          <input
+            aria-label="Display name"
+            value={displayName}
+            placeholder="e.g. Partner API token"
+            onChange={(e) => {
+              const next = e.target.value;
+              setDisplayName(next);
+              if (!nameEdited) setName(slugFromName(next));
+            }}
+          />
+        </div>
+        <div className="field">
+          <SettingLabel label="Secret key" help="Used inside ${secret:name} references (lowercase letters, digits, hyphens, underscores)." />
+          <input
+            aria-label="Secret key"
+            required
+            spellCheck={false}
+            value={name}
+            placeholder="partner-api-token"
+            onChange={(e) => {
+              setNameEdited(true);
+              setName(e.target.value);
+            }}
+          />
+        </div>
+        <div className="field">
+          <SettingLabel label="Secret value" help="Stored encrypted on Core and never displayed again." />
+          <input
+            aria-label="Secret value"
+            type="password"
+            autoComplete="new-password"
+            required
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+          />
+        </div>
+      </SavingFields>
       <div className="live-conflict-actions">
         <button type="button" className="action secondary" onClick={onCancel}>
           Cancel
@@ -235,61 +237,63 @@ function NestedTrustStoreForm({
           </Note>
         </div>
       )}
-      <label className="field">
-        <span>Name</span>
-        <input
-          required
-          value={name}
-          placeholder="e.g. Internal CA"
-          onChange={(e) => {
-            const next = e.target.value;
-            setName(next);
-            if (!idEdited) setId(slugFromName(next));
-          }}
-        />
-      </label>
-      <label className="field">
-        <span>ID</span>
-        <input
-          required
-          spellCheck={false}
-          value={id}
-          placeholder="internal-ca"
-          onChange={(e) => {
-            setIdEdited(true);
-            setId(e.target.value);
-          }}
-        />
-      </label>
-      <div className="field">
-        <SettingLabel label="Include Mozilla roots" />
-        <Toggle label="Include Mozilla roots" value={mozillaRoots} onChange={setMozillaRoots} />
-      </div>
-      <div className="field">
-        <div className="row">
-          <SettingLabel
-            label="Additional CA certificates (PEM)"
-            help="Paste one or more -----BEGIN CERTIFICATE----- blocks."
+      <SavingFields saving={saveStore.isPending}>
+        <label className="field">
+          <span>Name</span>
+          <input
+            required
+            value={name}
+            placeholder="e.g. Internal CA"
+            onChange={(e) => {
+              const next = e.target.value;
+              setName(next);
+              if (!idEdited) setId(slugFromName(next));
+            }}
           />
-          <PemFileImportButton
-            onStart={() => setError("")}
-            onImport={(text) => {
-              if (isActive()) setPem((prev) => appendPemText(prev, text));
+        </label>
+        <label className="field">
+          <span>ID</span>
+          <input
+            required
+            spellCheck={false}
+            value={id}
+            placeholder="internal-ca"
+            onChange={(e) => {
+              setIdEdited(true);
+              setId(e.target.value);
             }}
-            onError={(err) => {
-              if (isActive()) setError(mapWriteError(err).message);
-            }}
+          />
+        </label>
+        <div className="field">
+          <SettingLabel label="Include Mozilla roots" />
+          <Toggle label="Include Mozilla roots" value={mozillaRoots} onChange={setMozillaRoots} />
+        </div>
+        <div className="field">
+          <div className="row">
+            <SettingLabel
+              label="Additional CA certificates (PEM)"
+              help="Paste one or more -----BEGIN CERTIFICATE----- blocks."
+            />
+            <PemFileImportButton
+              onStart={() => setError("")}
+              onImport={(text) => {
+                if (isActive()) setPem((prev) => appendPemText(prev, text));
+              }}
+              onError={(err) => {
+                if (isActive()) setError(mapWriteError(err).message);
+              }}
+            />
+          </div>
+          <textarea
+            aria-label="Additional CA certificates (PEM)"
+            rows={6}
+            spellCheck={false}
+            placeholder="-----BEGIN CERTIFICATE-----"
+            value={pem}
+            onChange={(e) => setPem(e.target.value)}
           />
         </div>
-        <textarea
-          aria-label="Additional CA certificates (PEM)"
-          rows={6}
-          spellCheck={false}
-          placeholder="-----BEGIN CERTIFICATE-----"
-          value={pem}
-          onChange={(e) => setPem(e.target.value)}
-        />
-      </div>
+      </SavingFields>
       <div className="live-conflict-actions">
         <button type="button" className="action secondary" onClick={onCancel}>
           Cancel

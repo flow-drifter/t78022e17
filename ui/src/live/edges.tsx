@@ -108,6 +108,7 @@ import {
   Note,
   Panels,
   Section,
+  SavingFields,
   SettingInput,
   State,
   Toggle,
@@ -644,18 +645,20 @@ function PendingKeyRow({
           { label: "Last seen", value: relativeTime(item.last_seen) },
         ]}
       />
-      <label className="field">
-        Gateway name
-        <SettingInput
-          aria-label={`Name for ${item.key}`}
-          value={name}
-          placeholder="e.g. Home gateway"
-          onChange={(e) => {
-            setErr("");
-            setName(e.target.value);
-          }}
-        />
-      </label>
+      <SavingFields saving={busy}>
+        <label className="field">
+          Gateway name
+          <SettingInput
+            aria-label={`Name for ${item.key}`}
+            value={name}
+            placeholder="e.g. Home gateway"
+            onChange={(e) => {
+              setErr("");
+              setName(e.target.value);
+            }}
+          />
+        </label>
+      </SavingFields>
       {err && (
         <p className="field-error" role="alert">
           {err}
@@ -2087,7 +2090,7 @@ function EdgeSettingsForm({
       )}
       <InlineEdit
         dirty={dirty}
-        submitDisabled={busy}
+        saving={busy}
         error={saveError}
         cancel={resetDraft}
         apply={() => requestSave(false)}
@@ -2734,7 +2737,7 @@ function ControllerSettingsForm({
       )}
       <InlineEdit
         dirty={dirty}
-        submitDisabled={busy}
+        saving={busy}
         error={saveError}
         cancel={resetDraft}
         apply={() => requestSave(false)}

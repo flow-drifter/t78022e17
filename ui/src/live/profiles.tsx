@@ -1553,7 +1553,7 @@ function ProfileEditorForm({
       <InlineEdit
         dirty={dirty}
         unsaved={hasChanges}
-        submitDisabled={overwriting}
+        saving={overwriting}
         error={saveError}
         cancel={() => {
           if (isNew) {

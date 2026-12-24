@@ -59,6 +59,7 @@ import {
   State,
   UnavailableAction,
   type FactRow,
+  SavingFields,
 } from "../../console/primitives";
 import { fmt, lowerLabel, names, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
@@ -1152,6 +1153,7 @@ function LookupSettingsForm({
       dirty={dirty}
       error={saveError}
       cancel={resetDraft}
+      saving={saveProvider.isPending}
       apply={() => handleSave(false)}
       footerNote={
         staleEntity && (
@@ -1369,75 +1371,77 @@ function NewLookupProviderDialog({
             </Dialog.Close>
           </div>
           <form noValidate onSubmit={(e) => void handleSubmit(e)}>
-            <div className="field">
-              <label htmlFor="new-lookup-name">Name</label>
-              <input
-                id="new-lookup-name"
-                aria-label="Name"
-                aria-invalid={fieldErrors.name ? true : undefined}
-                aria-describedby={fieldErrors.name ? "new-lookup-name-error" : undefined}
-                required
-                placeholder="e.g. Quad9 threat lookup"
-                value={draft.name}
-                onChange={(e) => {
+            <SavingFields saving={saveProvider.isPending}>
+              <div className="field">
+                <label htmlFor="new-lookup-name">Name</label>
+                <input
+                  id="new-lookup-name"
+                  aria-label="Name"
+                  aria-invalid={fieldErrors.name ? true : undefined}
+                  aria-describedby={fieldErrors.name ? "new-lookup-name-error" : undefined}
+                  required
+                  placeholder="e.g. Quad9 threat lookup"
+                  value={draft.name}
+                  onChange={(e) => {
+                    clearErrors();
+                    setDraft((prev) => ({ ...prev, name: e.target.value }));
+                  }}
+                />
+                {fieldErrors.name && (
+                  <span id="new-lookup-name-error" className="field-error" role="alert">
+                    {fieldErrors.name}
+                  </span>
+                )}
+              </div>
+              <LookupFormFields
+                draft={draft}
+                effective={effective}
+                isNew
+                defaultsReady={defaultsReady}
+                defaultsLoading={preview.status === "loading"}
+                defaultsError={preview.status === "error" ? preview.error : ""}
+                onRetryDefaults={preview.retry}
+                presetProblem={presetProblem}
+                modules={modules}
+                modulesState={modulesState}
+                groups={groups}
+                groupsState={groupsState}
+                upstreams={upstreams}
+                proxies={proxies}
+                proxiesState={proxiesState}
+                bundles={bundles}
+                secrets={secrets}
+                trustStores={trustStores}
+                fieldErrors={fieldErrors}
+                onModuleChange={(mod) => {
+                  preview.cancel(true);
                   clearErrors();
-                  setDraft((prev) => ({ ...prev, name: e.target.value }));
+                  const next: LookupIntentDraft = { ...emptyLookupIntent(mod), name: draft.name };
+                  setDraft(next);
+                  scheduleForDraft(next);
                 }}
+                onPresetChange={handlePresetChange}
+                onSetStored={(path, value) => {
+                  clearErrors();
+                  setDraft((prev) => ({ ...prev, stored: setNested(prev.stored, path, value) }));
+                }}
+                onResetStored={(path) => {
+                  const next = resetIntentPath(draft, path);
+                  clearErrors();
+                  setDraft(next);
+                  scheduleForDraft(next);
+                }}
+                onPatchDraft={(patch) => {
+                  clearErrors();
+                  setDraft((prev) => ({ ...prev, ...patch }));
+                }}
+                onTrustStoreChange={(trustStore) => {
+                  clearErrors();
+                  setDraft((prev) => ({ ...prev, trustStore }));
+                }}
+                onClearCachedChange={() => {}}
               />
-              {fieldErrors.name && (
-                <span id="new-lookup-name-error" className="field-error" role="alert">
-                  {fieldErrors.name}
-                </span>
-              )}
-            </div>
-            <LookupFormFields
-              draft={draft}
-              effective={effective}
-              isNew
-              defaultsReady={defaultsReady}
-              defaultsLoading={preview.status === "loading"}
-              defaultsError={preview.status === "error" ? preview.error : ""}
-              onRetryDefaults={preview.retry}
-              presetProblem={presetProblem}
-              modules={modules}
-              modulesState={modulesState}
-              groups={groups}
-              groupsState={groupsState}
-              upstreams={upstreams}
-              proxies={proxies}
-              proxiesState={proxiesState}
-              bundles={bundles}
-              secrets={secrets}
-              trustStores={trustStores}
-              fieldErrors={fieldErrors}
-              onModuleChange={(mod) => {
-                preview.cancel(true);
-                clearErrors();
-                const next: LookupIntentDraft = { ...emptyLookupIntent(mod), name: draft.name };
-                setDraft(next);
-                scheduleForDraft(next);
-              }}
-              onPresetChange={handlePresetChange}
-              onSetStored={(path, value) => {
-                clearErrors();
-                setDraft((prev) => ({ ...prev, stored: setNested(prev.stored, path, value) }));
-              }}
-              onResetStored={(path) => {
-                const next = resetIntentPath(draft, path);
-                clearErrors();
-                setDraft(next);
-                scheduleForDraft(next);
-              }}
-              onPatchDraft={(patch) => {
-                clearErrors();
-                setDraft((prev) => ({ ...prev, ...patch }));
-              }}
-              onTrustStoreChange={(trustStore) => {
-                clearErrors();
-                setDraft((prev) => ({ ...prev, trustStore }));
-              }}
-              onClearCachedChange={() => {}}
-            />
+            </SavingFields>
             {error && (
               <div role="alert">
                 <Note severity="warning" title="Could not create lookup provider">

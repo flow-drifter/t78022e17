@@ -25,7 +25,7 @@ import { isIpAddress } from "@/lib/ip";
 import { derFingerprint, rootCertificate, type RootCertificate } from "@/lib/pem";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
-import { Note, SettingsGroup, State } from "../../console/primitives";
+import { Note, SavingFields, SettingsGroup, State } from "../../console/primitives";
 import type { Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { SettingsConflictBanner, computeNextConsoleOrigin, normalizeBrowserHost } from "./administration";
@@ -1032,16 +1032,18 @@ function LanCaRotationSection({
           ? "Core reissues its managed HTTPS certificate and gateways renew their DoH and DoT certificates."
           : "Gateways renew their managed DoH and DoT certificates."}
       </p>
-      <label className="field">
-        <span>Permitted zones</span>
-        <input
-          data-unsaved={zonesEdited || undefined}
-          aria-label="Permitted zones"
-          spellCheck={false}
-          value={displayedZones}
-          onChange={(e) => onZonesChange(e.target.value)}
-        />
-      </label>
+      <SavingFields saving={pending || lostAnswerPending}>
+        <label className="field">
+          <span>Permitted zones</span>
+          <input
+            data-unsaved={zonesEdited || undefined}
+            aria-label="Permitted zones"
+            spellCheck={false}
+            value={displayedZones}
+            onChange={(e) => onZonesChange(e.target.value)}
+          />
+        </label>
+      </SavingFields>
       {zoneIssue && (
         <div role="alert">
           <Note severity="warning" title="Check permitted zones">

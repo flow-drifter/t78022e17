@@ -455,6 +455,7 @@ function ForwardZoneForm({
         error={saveError}
         submit={isNew ? "Create forward zone" : "Apply Changes"}
         cancel={isNew ? onCancel : resetForm}
+        saving={saveZone.isPending}
         apply={() => applySave(false)}
         footerNote={
           staleEntity && (

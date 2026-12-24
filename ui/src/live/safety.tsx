@@ -494,7 +494,8 @@ export function LiveSafetySettingsSection({
       <InlineEdit
         dirty={dirty}
         error={saveError}
-        submitDisabled={!hasSettings || saveSettings.isPending}
+        submitDisabled={!hasSettings}
+        saving={saveSettings.isPending || conflictReload.reloading}
         cancel={resetAllDraft}
         apply={() => save(false)}
         footerNote={

@@ -638,6 +638,8 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
 
     // Late lanca WS event for our own rotation does NOT trigger "replaced in another session",
     // and once Core becomes reachable again, background refetch resolves into the verified replacement download.
+    // That read may end the draft, so the zones take no edit until then.
+    expect(screen.getByRole("textbox", { name: "Permitted zones" })).toBeDisabled();
     settingsFail = false;
     act(() => {
       ws.send("lanca", { event: "rotated", root: ROOT_2.fp, previous: ROOT_1.fp, current: ROOT_2.fp });
@@ -649,6 +651,7 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
     expect(await screen.findByText("Download the replacement root")).toBeInTheDocument();
     expect(await screen.findByText(ROOT_2.fp)).toBeInTheDocument();
     expect(screen.queryByText("LAN CA details may be out of date")).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Permitted zones" })).toBeEnabled();
     ws.restore();
   });
 

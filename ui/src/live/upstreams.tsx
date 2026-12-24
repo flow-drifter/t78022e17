@@ -50,6 +50,7 @@ import {
   editMark,
   type Dependency,
   type FactRow,
+  SavingFields,
 } from "../../console/primitives";
 import { useScopedDiscardDialog } from "../../console/drafts";
 import { useShellOverlay } from "../../console/overlay-context";
@@ -1164,6 +1165,7 @@ function UpstreamSettingsForm({
         dirty={dirty}
         error={saveError}
         cancel={resetForm}
+        saving={saveUpstream.isPending}
         apply={() => applySave(false)}
         footerNote={
           staleEntity && (
@@ -1388,75 +1390,77 @@ function NewUpstreamDialog({
             </Dialog.Close>
           </div>
           <form noValidate onSubmit={(e) => void handleSubmit(e)}>
-            <div className="field">
-              <label htmlFor="new-upstream-name">Name</label>
-              <input
-                id="new-upstream-name"
-                aria-label="Name"
-                required
-                placeholder="e.g. Quad9 primary"
-                value={name}
-                onChange={(e) => {
-                  setName(e.target.value);
+            <SavingFields saving={saveUpstream.isPending}>
+              <div className="field">
+                <label htmlFor="new-upstream-name">Name</label>
+                <input
+                  id="new-upstream-name"
+                  aria-label="Name"
+                  required
+                  placeholder="e.g. Quad9 primary"
+                  value={name}
+                  onChange={(e) => {
+                    setName(e.target.value);
+                    setError("");
+                    setFieldErrors((prev) => clearErrorKeys(prev, ["name", "id"]));
+                  }}
+                />
+                {fieldErrors.name && (
+                  <span className="field-error" role="alert">
+                    {fieldErrors.name}
+                  </span>
+                )}
+              </div>
+              <div className="field">
+                <label htmlFor="new-upstream-id">ID</label>
+                <input
+                  id="new-upstream-id"
+                  aria-label="ID"
+                  placeholder={computedId}
+                  value={idOverride}
+                  onChange={(e) => {
+                    setIdOverride(e.target.value);
+                    setError("");
+                    setFieldErrors((prev) => clearErrorKeys(prev, ["id"]));
+                  }}
+                />
+                {fieldErrors.id && (
+                  <span className="field-error" role="alert">
+                    {fieldErrors.id}
+                  </span>
+                )}
+              </div>
+              <PresetParamControls
+                preset={preset}
+                presets={presets}
+                presetProblem={presetProblem}
+                presetError={fieldErrors.preset}
+                previewError={previewError}
+                onRetryPreview={preset ? () => refreshPreview(preset, overrides) : undefined}
+                onChange={handlePresetChange}
+              />
+              <UpstreamFields
+                draft={{ name, preset, overrides }}
+                effective={preview}
+                fieldErrors={fieldErrors}
+                operators={operators}
+                trustStores={trustStores}
+                onPatchOverrides={(patch) => {
+                  const nextOverrides = applyOverridesPatch(overrides, patch);
+                  setOverrides(nextOverrides);
                   setError("");
-                  setFieldErrors((prev) => clearErrorKeys(prev, ["name", "id"]));
+                  setFieldErrors((prev) => clearErrorKeys(prev, Object.keys(patch)));
+                  refreshPreview(preset, nextOverrides);
+                }}
+                onResetField={(k) => {
+                  const copy = omitKey(overrides, k);
+                  setOverrides(copy);
+                  setError("");
+                  setFieldErrors((prev) => clearErrorKeys(prev, [k]));
+                  refreshPreview(preset, copy);
                 }}
               />
-              {fieldErrors.name && (
-                <span className="field-error" role="alert">
-                  {fieldErrors.name}
-                </span>
-              )}
-            </div>
-            <div className="field">
-              <label htmlFor="new-upstream-id">ID</label>
-              <input
-                id="new-upstream-id"
-                aria-label="ID"
-                placeholder={computedId}
-                value={idOverride}
-                onChange={(e) => {
-                  setIdOverride(e.target.value);
-                  setError("");
-                  setFieldErrors((prev) => clearErrorKeys(prev, ["id"]));
-                }}
-              />
-              {fieldErrors.id && (
-                <span className="field-error" role="alert">
-                  {fieldErrors.id}
-                </span>
-              )}
-            </div>
-            <PresetParamControls
-              preset={preset}
-              presets={presets}
-              presetProblem={presetProblem}
-              presetError={fieldErrors.preset}
-              previewError={previewError}
-              onRetryPreview={preset ? () => refreshPreview(preset, overrides) : undefined}
-              onChange={handlePresetChange}
-            />
-            <UpstreamFields
-              draft={{ name, preset, overrides }}
-              effective={preview}
-              fieldErrors={fieldErrors}
-              operators={operators}
-              trustStores={trustStores}
-              onPatchOverrides={(patch) => {
-                const nextOverrides = applyOverridesPatch(overrides, patch);
-                setOverrides(nextOverrides);
-                setError("");
-                setFieldErrors((prev) => clearErrorKeys(prev, Object.keys(patch)));
-                refreshPreview(preset, nextOverrides);
-              }}
-              onResetField={(k) => {
-                const copy = omitKey(overrides, k);
-                setOverrides(copy);
-                setError("");
-                setFieldErrors((prev) => clearErrorKeys(prev, [k]));
-                refreshPreview(preset, copy);
-              }}
-            />
+            </SavingFields>
             {error && (
               <div role="alert">
                 <Note severity="warning" title="Could not create upstream">
@@ -2743,6 +2747,7 @@ function GroupSettingsForm({
         dirty={dirty}
         error={saveError}
         cancel={resetForm}
+        saving={saveGroup.isPending}
         apply={() => applySave(false)}
         footerNote={
           staleEntity && (
@@ -2858,6 +2863,7 @@ export function UpstreamGroupCreateForm({
   const { notify } = useLiveSession();
   const fieldPrefix = useId();
   const submittingRef = useRef(false);
+  const [submitting, setSubmitting] = useState(false);
   const coreRequired = Boolean(requirements?.encrypted || requirements?.lookup || requirements?.requireCore);
   const edgesRequired = Boolean(requirements?.requireEdges);
   const needsContext = coreRequired || Boolean(requirements?.independent) || edgesRequired;
@@ -3005,6 +3011,7 @@ export function UpstreamGroupCreateForm({
     }
 
     submittingRef.current = true;
+    setSubmitting(true);
     try {
       const resolved = await resolvePresetForSubmit();
       if (!resolved) return;
@@ -3043,6 +3050,7 @@ export function UpstreamGroupCreateForm({
       setError(mapped.message);
     } finally {
       submittingRef.current = false;
+      setSubmitting(false);
     }
   }
 
@@ -3058,84 +3066,86 @@ export function UpstreamGroupCreateForm({
 
   return (
     <form className={formClassName} data-unsaved={dirty || undefined} noValidate onSubmit={(e) => void handleSubmit(e)}>
-      <div className="field">
-        <label htmlFor={`${fieldPrefix}-name`}>Name</label>
-        <input
-          id={`${fieldPrefix}-name`}
-          aria-label="Name"
-          required
-          placeholder="e.g. Quad9 encrypted"
-          value={draft.name}
-          onChange={(e) => {
+      <SavingFields saving={submitting}>
+        <div className="field">
+          <label htmlFor={`${fieldPrefix}-name`}>Name</label>
+          <input
+            id={`${fieldPrefix}-name`}
+            aria-label="Name"
+            required
+            placeholder="e.g. Quad9 encrypted"
+            value={draft.name}
+            onChange={(e) => {
+              setError("");
+              setFieldErrors((prev) => clearErrorKeys(prev, ["name", "id"]));
+              setDraft((prev) => ({ ...prev, name: e.target.value }));
+            }}
+          />
+          {fieldErrors.name && (
+            <span className="field-error" role="alert">
+              {fieldErrors.name}
+            </span>
+          )}
+        </div>
+        <div className="field">
+          <label htmlFor={`${fieldPrefix}-id`}>ID</label>
+          <input
+            id={`${fieldPrefix}-id`}
+            aria-label="ID"
+            placeholder={computedId}
+            value={idOverride}
+            onChange={(e) => {
+              setIdOverride(e.target.value);
+              setError("");
+              setFieldErrors((prev) => clearErrorKeys(prev, ["id"]));
+            }}
+          />
+          {fieldErrors.id && (
+            <span className="field-error" role="alert">
+              {fieldErrors.id}
+            </span>
+          )}
+        </div>
+        <GroupEditorFields
+          draft={draft}
+          effective={effective}
+          presetMembers={presetMembers}
+          presets={presetsQuery.data ?? []}
+          standaloneUpstreams={standaloneUpstreams}
+          allUpstreams={allUpstreams}
+          proxies={proxies}
+          edges={edges}
+          proxiesError={proxiesQuery.isError ? proxiesQuery.error : undefined}
+          onRetryProxies={() => void proxiesQuery.refetch()}
+          presetProblem={presetProblem}
+          previewError={previewError}
+          onRetryPreview={draft.preset ? () => refreshPreview(draft) : undefined}
+          fieldErrors={fieldErrors}
+          encryptedRequired={Boolean(requirements?.encrypted)}
+          coreRequired={coreRequired}
+          edgesRequired={edgesRequired && edges.length > 0}
+          showEmptyError={false}
+          onChange={(patch) => {
             setError("");
-            setFieldErrors((prev) => clearErrorKeys(prev, ["name", "id"]));
-            setDraft((prev) => ({ ...prev, name: e.target.value }));
+            setFieldErrors((prev) => clearErrorKeys(prev, Object.keys(patch)));
+            setDraft((prev) => ({ ...prev, ...patch }));
+          }}
+          onPresetChange={(nextPreset) => {
+            setError("");
+            setFieldErrors({});
+            setPreviewError("");
+            previewTask.cancel();
+            const samePreset = draft.preset !== null && nextPreset !== null && draft.preset.id === nextPreset.id;
+            const next: GroupDraftState = {
+              ...draft,
+              preset: nextPreset,
+              exclude: samePreset ? draft.exclude : [],
+            };
+            setDraft(next);
+            refreshPreview(next);
           }}
         />
-        {fieldErrors.name && (
-          <span className="field-error" role="alert">
-            {fieldErrors.name}
-          </span>
-        )}
-      </div>
-      <div className="field">
-        <label htmlFor={`${fieldPrefix}-id`}>ID</label>
-        <input
-          id={`${fieldPrefix}-id`}
-          aria-label="ID"
-          placeholder={computedId}
-          value={idOverride}
-          onChange={(e) => {
-            setIdOverride(e.target.value);
-            setError("");
-            setFieldErrors((prev) => clearErrorKeys(prev, ["id"]));
-          }}
-        />
-        {fieldErrors.id && (
-          <span className="field-error" role="alert">
-            {fieldErrors.id}
-          </span>
-        )}
-      </div>
-      <GroupEditorFields
-        draft={draft}
-        effective={effective}
-        presetMembers={presetMembers}
-        presets={presetsQuery.data ?? []}
-        standaloneUpstreams={standaloneUpstreams}
-        allUpstreams={allUpstreams}
-        proxies={proxies}
-        edges={edges}
-        proxiesError={proxiesQuery.isError ? proxiesQuery.error : undefined}
-        onRetryProxies={() => void proxiesQuery.refetch()}
-        presetProblem={presetProblem}
-        previewError={previewError}
-        onRetryPreview={draft.preset ? () => refreshPreview(draft) : undefined}
-        fieldErrors={fieldErrors}
-        encryptedRequired={Boolean(requirements?.encrypted)}
-        coreRequired={coreRequired}
-        edgesRequired={edgesRequired && edges.length > 0}
-        showEmptyError={false}
-        onChange={(patch) => {
-          setError("");
-          setFieldErrors((prev) => clearErrorKeys(prev, Object.keys(patch)));
-          setDraft((prev) => ({ ...prev, ...patch }));
-        }}
-        onPresetChange={(nextPreset) => {
-          setError("");
-          setFieldErrors({});
-          setPreviewError("");
-          previewTask.cancel();
-          const samePreset = draft.preset !== null && nextPreset !== null && draft.preset.id === nextPreset.id;
-          const next: GroupDraftState = {
-            ...draft,
-            preset: nextPreset,
-            exclude: samePreset ? draft.exclude : [],
-          };
-          setDraft(next);
-          refreshPreview(next);
-        }}
-      />
+      </SavingFields>
       {dataFailed && (
         <div role="alert">
           <Note

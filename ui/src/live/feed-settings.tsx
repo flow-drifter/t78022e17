@@ -1436,6 +1436,7 @@ function FeedSettingsForm({
       error={saveError}
       submitDisabled={hasClientErrors}
       cancel={resetForm}
+      saving={saveFeed.isPending}
       apply={() => handleSave(null)}
       footerNote={
         conflict && (

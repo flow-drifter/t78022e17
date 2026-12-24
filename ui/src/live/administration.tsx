@@ -717,6 +717,7 @@ function SessionLimitsEditor({
         dirty={dirty}
         error={saveError}
         cancel={clearDraft}
+        saving={saveSettings.isPending || reloading}
         apply={() => saveLimits(false)}
         footerNote={
           conflict && (
@@ -1583,6 +1584,7 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
         dirty={dirty}
         error={saveError}
         cancel={clearDraft}
+        saving={saveSettings.isPending || reloading}
         apply={() => saveAccess(false)}
         footerNote={
           conflict && (
@@ -2302,6 +2304,7 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
         dirty={dirty}
         error={saveError}
         cancel={clearDraft}
+        saving={saveSettings.isPending || reloading}
         apply={() => savePorts(false)}
         footerNote={
           conflict && (

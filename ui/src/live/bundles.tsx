@@ -1196,6 +1196,7 @@ function BundleSettingsPanel({
         submitDisabled={Boolean(effectiveConflict)}
         error={saveError}
         cancel={resetDraft}
+        saving={saveBundle.isPending}
         apply={() => saveWithBase(null)}
         footerNote={
           <>

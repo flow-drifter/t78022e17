@@ -586,6 +586,33 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     expect(screen.getByRole("checkbox", { name: /Work DNS/ })).toBeChecked();
   });
 
+  it("takes no edit of an assignment while it is applied (#2055)", async () => {
+    const applying = deferred<unknown>();
+    mockApi(
+      baseNetworkRoutes({
+        bindings: () => [makeBinding({ id: "b1", profile: "home" })],
+        extra: [
+          {
+            method: "POST",
+            path: "/unifi/preview",
+            body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
+          },
+          { method: "POST", path: "/unifi/bindings", body: () => applying.promise },
+        ],
+      }),
+    );
+    renderLive("/networks/e1%3Alan/settings");
+    fireEvent.click(await screen.findByRole("checkbox", { name: /Work DNS/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+    await screen.findByText(/Preview ready/);
+    fireEvent.click(screen.getByRole("button", { name: "Apply assignment" }));
+    await waitFor(() => expect(screen.getByRole("checkbox", { name: /Kids Strict/ })).toBeDisabled());
+    expect(screen.getByRole("combobox", { name: "Default profile" })).toBeDisabled();
+    applying.resolve([]);
+    expect(await screen.findByText("Network assignment saved")).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: /Kids Strict/ })).toBeEnabled();
+  });
+
   describe("a network policy saved elsewhere (#2032)", () => {
     const off = {
       network: "lan",
