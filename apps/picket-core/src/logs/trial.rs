@@ -37,8 +37,9 @@
 //!   rather than checking those bundles again at a head that may have changed; only bundles with
 //!   no stored result are checked.
 //! - **Attribution:** every rule of the bundle's feeds that matched the name or the answer, once
-//!   per value, with role `would_block`, or `overridden` when an exception or `$badfilter`
-//!   cancels it; no self-check and no alert. Would-blocks raise no `category_blocked` or other
+//!   per value, with role `would_block`, `let_through` for an exception that decided,
+//!   `overridden` when an exception or `$badfilter` cancels it, or `also_matched` when it neither
+//!   blocks nor decides; no self-check and no alert. Would-blocks raise no `category_blocked` or other
 //!   alert. A rule that matched a value at several stages shows one that isn't `overridden`,
 //!   if any: the one where it decided the block, else one where another rule did, else the first (a
 //!   stage that ignored a rewrite blocks nothing).
@@ -50,7 +51,7 @@ use picket_rules::matcher::{MatchHow, Outcome, Role};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
-use super::attribution::{Env, Match, Status, dedup_matches, matches_of, stage_str};
+use super::attribution::{Env, Match, MatchRole, Status, dedup_matches, matches_of, stage_str};
 use super::record::Rec;
 use super::replay::{self, BundleAt, CandKey, ClientCtx};
 use crate::state::SharedState;
@@ -643,12 +644,19 @@ pub fn check_bundles(
                 &res,
                 *stage,
                 v,
-                |role| match role {
-                    Role::Overridden(_) => ("overridden".into(), None),
+                |role, rule| match role {
+                    Role::Overridden(_) => MatchRole::Overridden,
                     // Ranks above the rule's other matches of the value until they are
                     // deduplicated, so the match kept is one that would block.
-                    Role::Decisive if hit => ("decisive".into(), None),
-                    _ => ("would_block".into(), None),
+                    Role::Decisive if hit => MatchRole::Decisive,
+                    Role::Decisive if rule.is_exception() => MatchRole::LetThrough,
+                    // Another rule that blocks the value too; a response check ignores rewrites.
+                    Role::AlsoMatched
+                        if hit && !rule.is_exception() && (*stage == Stage::Query || !rule.is_rewrite()) =>
+                    {
+                        MatchRole::WouldBlock
+                    }
+                    Role::Decisive | Role::AlsoMatched => MatchRole::AlsoMatched,
                 },
                 if hit { &mut matches } else { &mut passed },
             );
@@ -656,8 +664,8 @@ pub fn check_bundles(
         // Of equal roles the first is kept: the one at a stage that would block.
         matches.append(&mut passed);
         let mut matches = dedup_matches(matches);
-        for m in matches.iter_mut().filter(|m| m.role == "decisive") {
-            m.role = "would_block".into();
+        for m in matches.iter_mut().filter(|m| m.role == MatchRole::Decisive) {
+            m.role = MatchRole::WouldBlock;
         }
         if let Some((_, key, stage)) = first {
             // A cut preview can leave out the hint the edge matched but hold a target, checked after

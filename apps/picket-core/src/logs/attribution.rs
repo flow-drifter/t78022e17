@@ -52,6 +52,7 @@ use std::sync::Arc;
 
 use picket_api::edge_config::BlockResponseType;
 use picket_api::logs::{BundleVersion, Decision, MatchKind, Reason, Stage, Versions};
+use picket_rules::Rule;
 use picket_rules::matcher::{MatchHow, MatchResult, Outcome, OverriddenBy, Role, host_mapping_rewrites};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -92,6 +93,37 @@ impl Status {
     }
 }
 
+// Strongest first: `dedup_matches` keeps a rule's strongest match by this order.
+/// What a rule that matched a value did.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchRole {
+    /// It decided the reply.
+    Decisive,
+    /// Trial checks: it would have blocked the value.
+    WouldBlock,
+    /// Trial checks: the exception that let the value through.
+    LetThrough,
+    /// It matched and didn't decide.
+    AlsoMatched,
+    /// Another rule cancelled it (`by`).
+    Overridden,
+}
+
+impl MatchRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MatchRole::Decisive => "decisive",
+            MatchRole::WouldBlock => "would_block",
+            MatchRole::LetThrough => "let_through",
+            MatchRole::AlsoMatched => "also_matched",
+            MatchRole::Overridden => "overridden",
+        }
+    }
+}
+
 /// One stored match.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Match {
@@ -105,8 +137,7 @@ pub struct Match {
     /// The feed's format as the replayed version read it (the run's, never today's definition);
     /// null when that run recorded none.
     pub format: Option<String>,
-    /// `decisive`, `also_matched`, `overridden` or (trial checks) `would_block`.
-    pub role: String,
+    pub role: MatchRole,
     /// What cancelled an `overridden` rule: `exception`, `badfilter` or `rewrite_exception`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
@@ -217,22 +248,23 @@ pub fn stage_str(s: Stage) -> &'static str {
     }
 }
 
-fn role_str(role: Role, decisive_here: bool) -> (String, Option<String>) {
+fn role_of(role: Role, decisive_here: bool) -> MatchRole {
     match role {
-        Role::Decisive if decisive_here => ("decisive".into(), None),
-        Role::Decisive | Role::AlsoMatched => ("also_matched".into(), None),
-        Role::Overridden(by) => (
-            "overridden".into(),
-            Some(
-                match by {
-                    OverriddenBy::Exception => "exception",
-                    OverriddenBy::Badfilter => "badfilter",
-                    OverriddenBy::RewriteException => "rewrite_exception",
-                }
-                .into(),
-            ),
-        ),
+        Role::Decisive if decisive_here => MatchRole::Decisive,
+        Role::Decisive | Role::AlsoMatched => MatchRole::AlsoMatched,
+        Role::Overridden(_) => MatchRole::Overridden,
     }
+}
+
+/// What cancelled an overridden rule, as [`Match::by`] holds it.
+fn overridden_by(role: Role) -> Option<String> {
+    let Role::Overridden(by) = role else { return None };
+    let by = match by {
+        OverriddenBy::Exception => "exception",
+        OverriddenBy::Badfilter => "badfilter",
+        OverriddenBy::RewriteException => "rewrite_exception",
+    };
+    Some(by.into())
 }
 
 /// Turns one bundle's result into matches to store, each with its canonical value
@@ -250,7 +282,7 @@ pub fn matches_of(
     res: &MatchResult,
     stage: Stage,
     value: &Value,
-    role: impl Fn(Role) -> (String, Option<String>),
+    role: impl Fn(Role, &Rule) -> MatchRole,
     out: &mut Vec<(Value, Match)>,
 ) {
     let canonical = value.canonical();
@@ -259,15 +291,14 @@ pub fn matches_of(
             continue;
         };
         let (text, line) = replay::raw_of(env.c, env.caches, row).unwrap_or_default();
-        let (role, by) = role(m.role);
         let stored = Match {
             bundle: bundle.to_string(),
             feed: row.feed.clone(),
             text,
             line,
             format: cands.formats.get(m.rule).cloned().flatten(),
-            role,
-            by,
+            role: role(m.role, &row.rule),
+            by: overridden_by(m.role),
             rule_type: row.rule.rule_type.as_str().to_string(),
             stage: stage_str(stage).to_string(),
             value: value.text(),
@@ -281,11 +312,7 @@ pub fn matches_of(
 /// a value at several stages. The decisive matches come first and the overridden ones last. A name
 /// and an address with the same text are different values.
 pub fn dedup_matches(mut matches: Vec<(Value, Match)>) -> Vec<Match> {
-    matches.sort_by_key(|(_, m)| match m.role.as_str() {
-        "decisive" => 0,
-        "overridden" => 2,
-        _ => 1,
-    });
+    matches.sort_by_key(|(_, m)| m.role);
     let mut seen: HashSet<(String, i64, Value)> = HashSet::new();
     matches
         .into_iter()
@@ -553,7 +580,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
             res,
             *stage,
             v,
-            |role| role_str(role, here),
+            |role, _| role_of(role, here),
             &mut matches,
         );
     }
@@ -618,8 +645,8 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
     }
     fx.attribution.decisive = replayed;
     for m in &matches {
-        if m.role == "decisive" || m.role == "also_matched" {
-            fx.feed_hits.insert((m.feed.clone(), m.role.clone()));
+        if matches!(m.role, MatchRole::Decisive | MatchRole::AlsoMatched) {
+            fx.feed_hits.insert((m.feed.clone(), m.role.as_str().to_string()));
         }
     }
     // `last_hit_at` goes to the compiled key the edge matched (the logged `reason.key`), in a
@@ -1081,14 +1108,14 @@ mod tests {
     fn matches_are_kept_once_per_typed_value() {
         let name = Value::name_from_log("1.2.3.4").unwrap();
         let ip = Value::Ip("1.2.3.4".parse().unwrap());
-        let m = |v: &Value, stage: &str, role: &str| {
+        let m = |v: &Value, stage: &str, role: MatchRole| {
             let stored = Match {
                 bundle: "b".into(),
                 feed: "f".into(),
                 text: "||3.4^".into(),
                 line: None,
                 format: None,
-                role: role.into(),
+                role,
                 by: None,
                 rule_type: "dns".into(),
                 stage: stage.into(),
@@ -1097,12 +1124,12 @@ mod tests {
             };
             (v.clone(), stored)
         };
-        let kept: Vec<(String, String)> = dedup_matches(vec![
-            m(&name, "query", "overridden"),
-            m(&name, "cname", "also_matched"),
-            m(&ip, "answer_ip", "also_matched"),
-            m(&name, "svcb", "decisive"),
-            m(&ip, "svcb_hint", "also_matched"),
+        let kept: Vec<(String, MatchRole)> = dedup_matches(vec![
+            m(&name, "query", MatchRole::Overridden),
+            m(&name, "cname", MatchRole::AlsoMatched),
+            m(&ip, "answer_ip", MatchRole::AlsoMatched),
+            m(&name, "svcb", MatchRole::Decisive),
+            m(&ip, "svcb_hint", MatchRole::AlsoMatched),
         ])
         .into_iter()
         .map(|m| (m.stage, m.role))
@@ -1110,8 +1137,8 @@ mod tests {
         assert_eq!(
             kept,
             [
-                ("svcb".to_string(), "decisive".to_string()),
-                ("answer_ip".to_string(), "also_matched".to_string())
+                ("svcb".to_string(), MatchRole::Decisive),
+                ("answer_ip".to_string(), MatchRole::AlsoMatched)
             ]
         );
     }

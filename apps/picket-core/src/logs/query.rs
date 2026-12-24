@@ -19,7 +19,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-use super::attribution::{Attribution, Match};
+use super::attribution::{Attribution, Match, MatchRole};
 use super::partition::{LogStore, Partition, hour_start};
 use super::protection::is_mac_key;
 use super::record::{self, Rec};
@@ -2785,7 +2785,7 @@ pub struct TrialName {
     pub count: i64,
     /// The stage of its first hit (`query`, `cname`, `answer_ip`, `svcb_hint`, `svcb`).
     pub stage: Option<String>,
-    /// The feeds and rules that matched (roles `would_block` or `overridden`), at most 32.
+    /// The feeds and rules that matched, at most 32.
     pub matches: Vec<TrialRule>,
 }
 
@@ -2793,7 +2793,7 @@ pub struct TrialName {
 pub struct TrialRule {
     pub feed: String,
     pub rule: String,
-    pub role: String,
+    pub role: MatchRole,
 }
 
 /// Would-blocks one hourly partition's pass reads for the names and devices (README §2 Bounded):

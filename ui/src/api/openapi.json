@@ -13182,8 +13182,7 @@
             ]
           },
           "role": {
-            "description": "`decisive`, `also_matched`, `overridden` or (trial checks) `would_block`.",
-            "type": "string"
+            "$ref": "#/components/schemas/MatchRole"
           },
           "rule_type": {
             "description": "`dns` or `ip`.",
@@ -13329,6 +13328,36 @@
           "browser_other"
         ],
         "type": "object"
+      },
+      "MatchRole": {
+        "description": "What a rule that matched a value did.",
+        "oneOf": [
+          {
+            "const": "decisive",
+            "description": "It decided the reply.",
+            "type": "string"
+          },
+          {
+            "const": "would_block",
+            "description": "Trial checks: it would have blocked the value.",
+            "type": "string"
+          },
+          {
+            "const": "let_through",
+            "description": "Trial checks: the exception that let the value through.",
+            "type": "string"
+          },
+          {
+            "const": "also_matched",
+            "description": "It matched and didn't decide.",
+            "type": "string"
+          },
+          {
+            "const": "overridden",
+            "description": "Another rule cancelled it (`by`).",
+            "type": "string"
+          }
+        ]
       },
       "MatcherOutcome": {
         "description": "The result for one name or address.",
@@ -24628,7 +24657,7 @@
             "type": "integer"
           },
           "matches": {
-            "description": "The feeds and rules that matched (roles `would_block` or `overridden`), at most 32.",
+            "description": "The feeds and rules that matched, at most 32.",
             "items": {
               "$ref": "#/components/schemas/TrialRule"
             },
@@ -24843,7 +24872,7 @@
             "type": "string"
           },
           "role": {
-            "type": "string"
+            "$ref": "#/components/schemas/MatchRole"
           },
           "rule": {
             "type": "string"

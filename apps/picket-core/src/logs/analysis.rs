@@ -45,7 +45,7 @@ use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
-use super::attribution::{self, Effects as AttrEffects, Env};
+use super::attribution::{self, Effects as AttrEffects, Env, MatchRole};
 use super::cold::{ColdCache, ColdOutcome};
 use super::evidence::{self, Capture, EvidenceRule};
 use super::partition::hour_key;
@@ -1797,7 +1797,7 @@ fn apply_attribution_in(
     {
         let mut feeds: BTreeMap<String, &'static str> = BTreeMap::new();
         for m in &fx.attribution.matches {
-            if (m.role == "decisive" || m.role == "also_matched")
+            if matches!(m.role, MatchRole::Decisive | MatchRole::AlsoMatched)
                 && let Some(cat) = feed_category(model, &m.feed)
                 && profile.traffic_alerts.feed_categories.iter().any(|c| c == cat)
             {

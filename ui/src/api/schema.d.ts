@@ -6760,10 +6760,7 @@ export type Match = {
      * Its line in the feed (as first seen).
      */
     line?: number | null;
-    /**
-     * `decisive`, `also_matched`, `overridden` or (trial checks) `would_block`.
-     */
-    role: string;
+    role: MatchRole;
     /**
      * `dns` or `ip`.
      */
@@ -6809,6 +6806,11 @@ export type MatchKindCounts = {
     ip_literal: number;
     ip_range: number;
 };
+
+/**
+ * What a rule that matched a value did.
+ */
+export type MatchRole = 'decisive' | 'would_block' | 'let_through' | 'also_matched' | 'overridden';
 
 /**
  * The result for one name or address.
@@ -11322,7 +11324,7 @@ export type TrialCoverage = {
 export type TrialName = {
     count: number;
     /**
-     * The feeds and rules that matched (roles `would_block` or `overridden`), at most 32.
+     * The feeds and rules that matched, at most 32.
      */
     matches: Array<TrialRule>;
     name: string;
@@ -11459,7 +11461,7 @@ export type TrialResults = {
 
 export type TrialRule = {
     feed: string;
-    role: string;
+    role: MatchRole;
     rule: string;
 };
 
@@ -22690,6 +22692,7 @@ export interface components {
     Match: Match;
     MatchHow: MatchHow;
     MatchKindCounts: MatchKindCounts;
+    MatchRole: MatchRole;
     MatcherOutcome: MatcherOutcome;
     MatcherStage: MatcherStage;
     MetricSeries: MetricSeries;

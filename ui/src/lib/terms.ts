@@ -495,12 +495,13 @@ export const SECRET_DELIVERY: Terms = {
   no_value: { label: "No value", help: "The secret has no value, so what needs it on this edge cannot sign in to its service." },
 };
 
-/** A matching rule's part in a decision (`Role`). */
+/** A matching rule's part in a decision (`MatchRole` where core stored it, `Role` in an evaluation). */
 export const MATCH_ROLE: Terms = {
   decisive: { label: "Decided" },
   also_matched: { label: "Also matched" },
   overridden: { label: "Overridden" },
   would_block: { label: "Would have blocked" },
+  let_through: { label: "Let through" },
 };
 
 /** Why a rule that matched didn't count (`OverriddenBy`). */

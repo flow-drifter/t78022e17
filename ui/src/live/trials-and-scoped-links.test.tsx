@@ -444,8 +444,7 @@ describe("trial match links and matched trial rules (#1247)", () => {
                   bundle: "shared-trial",
                   feed: "feed-ex",
                   line: 9,
-                  role: "overridden",
-                  by: "exception",
+                  role: "let_through",
                   stage: "query",
                   rule_type: "dns",
                   value: "ok.evil.example",
@@ -524,7 +523,7 @@ describe("trial match links and matched trial rules (#1247)", () => {
     ).toBeInTheDocument();
     expect(within(trialSection).getByText("||evil.example^")).toBeInTheDocument();
     expect(
-      within(trialSection).getByText(/Social Exceptions · line 9 · Overridden by an exception · query · dns · ok\[\.\]evil\[\.\]example/),
+      within(trialSection).getByText(/Social Exceptions · line 9 · Let through · query · dns · ok\[\.\]evil\[\.\]example/),
     ).toBeInTheDocument();
     expect(within(trialSection).getByText("@@||ok.evil.example^")).toBeInTheDocument();
 
