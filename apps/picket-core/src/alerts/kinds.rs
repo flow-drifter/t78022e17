@@ -1694,10 +1694,10 @@ mod tests {
         // `edge_unifi_nat` (1 min), #1410's `edge_unifi_assignment` (1 min), #729's
         // `edge_unifi_assignment_conflict` (at once), #735's `edge_external_health_failed` and
         // `edge_external_health_repaired` (at once), #991's `edge_ap_guard_deploy_failed`
-        // and #1895's `edge_ap_guard_left_behind` (at once).
+        // and #1895's `edge_ap_guard_left_behind` (at once), and #2152's `feed_files_failing` (60 min).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (21, 17));
+        assert_eq!((stated.len(), immediate.len()), (22, 17));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises

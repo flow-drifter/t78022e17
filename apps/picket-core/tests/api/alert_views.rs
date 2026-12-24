@@ -206,7 +206,7 @@ async fn alert_kinds_say_which_delays_apply_and_settings_refuse_the_rest() {
     // `edge_unifi_assignment_conflict` and `edge_unifi_nat`, #735 `edge_external_health_failed` and
     // `edge_external_health_repaired`, #991 `edge_ap_guard_deploy_failed` and
     // #1895 `edge_ap_guard_left_behind` (raised at once).
-    assert_eq!(applicable.len(), 38, "{applicable:?}");
+    assert_eq!(applicable.len(), 39, "{applicable:?}");
     let off = by("edge_offline");
     assert_eq!(off["area"], "health");
     assert_eq!(off["type"], "operational");
