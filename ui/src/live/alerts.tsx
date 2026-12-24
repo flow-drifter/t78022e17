@@ -781,6 +781,8 @@ interface StructuredAlertDetails {
   network?: string;
   reason?: string;
   last_error?: string;
+  files?: string[];
+  count?: number;
   name?: string;
   target?: string;
   device?: string;
@@ -2441,6 +2443,11 @@ function GenericAlertSummary({
   }
   if (alert.bundle) rows.push({ label: "Bundle", value: escapeControl(alert.bundle) });
   if (alert.feed) rows.push({ label: "Feed", value: escapeControl(alert.feed) });
+  if (alert.kind === "feed_files_failing" && Array.isArray(d.files)) {
+    const more = (d.count ?? 0) - d.files.length;
+    const names = d.files.map(escapeControl).join(", ");
+    rows.push({ label: "Files", value: more > 0 ? `${names} and ${fmt(more)} more` : names });
+  }
 
   return (
     <>

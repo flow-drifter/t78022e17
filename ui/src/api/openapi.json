@@ -992,7 +992,7 @@
               "$ref": "#/components/schemas/Duration"
             },
             "default": {},
-            "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
+            "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `feed_files_failing`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
             "type": "object"
           },
           "evidence_per_alert": {
@@ -22248,14 +22248,14 @@
                       "$ref": "#/components/schemas/Duration"
                     },
                     "default": {},
-                    "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
+                    "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `feed_files_failing`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
                     "type": "object"
                   },
                   {
                     "type": "null"
                   }
                 ],
-                "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once."
+                "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `feed_files_failing`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once."
               },
               "evidence_per_alert": {
                 "anyOf": [
@@ -27430,6 +27430,7 @@
                 "release_invalid",
                 "feed_provider_down",
                 "feed_down",
+                "feed_files_failing",
                 "feed_stale",
                 "feed_added",
                 "sqs_queue_down",

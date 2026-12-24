@@ -818,6 +818,36 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     ).toBeInTheDocument();
   });
 
+  it("names the files a feed provider can't read", async () => {
+    const filesAlert = {
+      id: 304,
+      kind: "feed_files_failing",
+      dedupe_key: "feed_files_failing:lists",
+      title: "Feed provider Lists: 3 selected files can't be read",
+      type: "operational",
+      area: "health",
+      severity: "warning",
+      edge: null,
+      bundle: null,
+      feed: null,
+      feed_provider: "lists",
+      first_seen: "2026-11-24T01:00:00Z",
+      last_seen: "2026-11-24T02:00:00Z",
+      count: 1,
+      state: "open",
+      resolved_by_hand: false,
+      details: { since: "2026-11-24T01:00:00Z", last_error: "HTTP 502", files: ["a.txt", "b.txt"], count: 3 },
+    };
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [filesAlert], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/alerts/304", body: { alert: filesAlert, history: [], history_dropped: 0 } },
+    ]);
+
+    renderLive("/alerts/304");
+    expect(await screen.findByText("a.txt, b.txt and 1 more")).toBeInTheDocument();
+  });
+
   it("links details.provider as a Lookup provider only for lookup-provider alerts, not feed alerts", async () => {
     const makeAlert = (overrides: {
       id: number;

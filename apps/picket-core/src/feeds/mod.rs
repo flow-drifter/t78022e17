@@ -2439,7 +2439,7 @@ impl Feeds {
         let limit = state.settings().feeds.max_download_mib;
         let raised = self.with(|i| i.max_download_mib.replace(limit).is_some_and(|old| limit > old));
         let failing = if raised == Some(true) {
-            state.db.read(store::failing_providers).await.unwrap_or_else(|e| {
+            state.db.write(|c| store::retry_failing(c)).await.unwrap_or_else(|e| {
                 tracing::warn!(error = %format!("{e:#}"), "cannot read the failing feed providers; each is checked again after its backoff");
                 vec![]
             })
@@ -2692,7 +2692,11 @@ impl Feeds {
             } else {
                 "feed provider disabled"
             };
-            for kind in ["feed_provider_down", "feed_provider_listing_incomplete"] {
+            for kind in [
+                "feed_provider_down",
+                "feed_files_failing",
+                "feed_provider_listing_incomplete",
+            ] {
                 resolve.push((format!("{kind}:{p}"), by));
             }
             for f in model

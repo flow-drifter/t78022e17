@@ -641,6 +641,7 @@ export const ALERT_KIND: Record<string, string> = {
   feed_limit_reached: "Provider's feed limit reached",
   feed_parser_replay: "Feed not re-read after a Picket update",
   feed_provider_down: "A feed provider cannot be reached",
+  feed_files_failing: "Selected feed files cannot be read",
   feed_provider_listing_incomplete: "Provider's file listing incomplete",
   sqs_queue_down: "Reading or deleting an SQS queue's messages keeps failing",
   feed_rebuilt: "Feed entries rebuilt after damage",

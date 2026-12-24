@@ -1591,6 +1591,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "feed_files_failing",
+  "title": "Selected feed files unreadable",
+  "description": "Files a feed provider selects can't be read to detect their format, so they have no feed and block nothing.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 3600,
+   "effective_s": 3600,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long a selected file must keep failing to be read, counted from the first failure, before the alert is raised; it is tried about once an hour. A file over feeds.max_download_mib raises it at the first failure.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved by the first check after which no selected file is unreadable, or when the provider is disabled or deleted."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "feed_stale",
   "title": "Feed not updated",
   "description": "A feed hasn't changed for longer than its history says it should.",

@@ -141,6 +141,10 @@ pub struct ProviderFileFormat {
     pub probed_at: Option<String>,
     /// The file's lines are addresses and CIDR blocks alone, but for a few.
     pub addresses_only: bool,
+    /// Why the file couldn't be read, since when, and whether it was over the download limit since.
+    pub error: Option<String>,
+    pub failed_since: Option<String>,
+    pub over_limit: bool,
 }
 
 pub fn load_provider_file_formats(
@@ -149,7 +153,7 @@ pub fn load_provider_file_formats(
 ) -> rusqlite::Result<std::collections::HashMap<String, ProviderFileFormat>> {
     let mut st = c.prepare(
         "SELECT file, detected_format, outcome, candidates_json, confirmed_format, probed_at,
-                addresses_only
+                addresses_only, error, failed_since, over_limit
          FROM feed_provider_file_formats WHERE provider_id = ?1",
     )?;
     let rows = st.query_map([provider_id], |r| {
@@ -165,6 +169,9 @@ pub fn load_provider_file_formats(
                 confirmed_format: r.get(4)?,
                 probed_at: r.get(5)?,
                 addresses_only: r.get(6)?,
+                error: r.get(7)?,
+                failed_since: r.get(8)?,
+                over_limit: r.get(9)?,
             },
         ))
     })?;
@@ -203,15 +210,19 @@ pub fn upsert_provider_file_probe(
     c.execute(
         "INSERT INTO feed_provider_file_formats
              (provider_id, file, detected_format, outcome, candidates_json, probed_at,
-              addresses_only, previews_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+              addresses_only, previews_json, error, failed_since, over_limit)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, CASE WHEN ?9 IS NULL THEN NULL ELSE ?6 END, ?10)
          ON CONFLICT(provider_id, file) DO UPDATE SET
              detected_format = excluded.detected_format,
              outcome = excluded.outcome,
              candidates_json = excluded.candidates_json,
              probed_at = excluded.probed_at,
              addresses_only = excluded.addresses_only,
-             previews_json = excluded.previews_json",
+             previews_json = excluded.previews_json,
+             error = excluded.error,
+             failed_since = CASE WHEN excluded.error IS NULL THEN NULL
+                                 ELSE coalesce(failed_since, excluded.failed_since) END,
+             over_limit = excluded.error IS NOT NULL AND (over_limit OR excluded.over_limit)",
         params![
             provider_id,
             probe.file,
@@ -220,7 +231,9 @@ pub fn upsert_provider_file_probe(
             cands_json,
             probed_at,
             probe.addresses_only,
-            previews_json
+            previews_json,
+            probe.error,
+            probe.over_limit
         ],
     )?;
     Ok(())
@@ -855,13 +868,21 @@ pub fn last_check_error(c: &Connection, feed: &str) -> rusqlite::Result<Option<S
     .map(Option::flatten)
 }
 
-/// The providers whose last check failed as a whole or for one of their feeds.
-pub fn failing_providers(c: &Connection) -> anyhow::Result<Vec<String>> {
+/// Once the download limit is raised: the files whose format couldn't be detected for it are due
+/// to be tried again. Returns their providers and those whose last check failed as a whole or for
+/// one of their feeds.
+pub fn retry_failing(c: &Connection) -> anyhow::Result<Vec<String>> {
+    c.execute(
+        "UPDATE feed_provider_file_formats SET probed_at = NULL WHERE over_limit = 1",
+        [],
+    )?;
     let mut st = c.prepare(
         "SELECT provider_id FROM feed_provider_state WHERE failing_since IS NOT NULL
          UNION
          SELECT f.provider_id FROM feeds f JOIN feed_state s ON s.feed_id = f.id
-         WHERE s.failures > 0 AND f.provider_id IS NOT NULL",
+         WHERE s.failures > 0 AND f.provider_id IS NOT NULL
+         UNION
+         SELECT provider_id FROM feed_provider_file_formats WHERE over_limit = 1",
     )?;
     Ok(st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
 }

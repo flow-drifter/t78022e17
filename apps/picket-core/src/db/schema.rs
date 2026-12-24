@@ -241,9 +241,11 @@ pub struct Schema {
 /// Version 96: `bundle_versions.superseded_at`, which decided nothing, is gone.
 /// Version 97: `bundle_versions.definition_json` is never null.
 /// Version 98: `feed_provider_state.down_since`, the streak the provider's alert waits on.
+/// Version 99: why and since when a file's format can't be detected
+/// (`feed_provider_file_formats.error`, `failed_since`, `over_limit`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 98,
+    version: 99,
     sql: CORE_SQL,
 };
 
@@ -1086,7 +1088,9 @@ CREATE TABLE feed_state (
     unreprocessed_json TEXT
 ) STRICT;
 
--- Content-based format detection and persisted operator confirmation per provider file.
+-- Content-based format detection and persisted operator confirmation per provider file. While the
+-- file can't be read (outcome 'error'): error says why, failed_since is when that began, and
+-- over_limit is 1 when it was over the download limit since then.
 CREATE TABLE feed_provider_file_formats (
     provider_id TEXT NOT NULL,
     file TEXT NOT NULL,
@@ -1097,6 +1101,9 @@ CREATE TABLE feed_provider_file_formats (
     probed_at TEXT,
     addresses_only INTEGER NOT NULL DEFAULT 0,
     previews_json TEXT NOT NULL DEFAULT '[]',
+    error TEXT,
+    failed_since TEXT,
+    over_limit INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (provider_id, file)
 ) STRICT;
 
