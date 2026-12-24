@@ -371,6 +371,15 @@ async fn flush_confirmation_auth_alerts_scopes_scores_and_log_filter() {
     let new_gen = fl_sync["cache_generation"].as_str().unwrap().to_string();
     assert_eq!(fl_sync["confirmed"], json!(false), "{fl_sync}");
     assert_eq!(fl_sync["pending_edges"], json!([edge.id]), "{fl_sync}");
+    // The status counts core's own instance too, which has the new generation once the runtime has
+    // reloaded: from here only the edge can hold the flush back.
+    assert!(
+        c.state
+            .lookups
+            .reloaded(&c.state, std::time::Duration::from_secs(10))
+            .await,
+        "the lookups runtime loaded the flush"
+    );
 
     let (_, st_pending) = get(&c, "/lookup-providers/sync1/status").await;
     assert_eq!(st_pending["flush_state"], "pending", "{st_pending}");
