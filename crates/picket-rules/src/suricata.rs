@@ -164,9 +164,6 @@ pub struct OriginalSignature {
 /// `flowbits:noalert`, MISP outgoing IP rules, and payload signatures).
 pub fn parse_original_signature(text: &str) -> Option<OriginalSignature> {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
-    }
     let ([action, _, _, _, _, _, _], options) = split_rule(trimmed)?;
     let mut gid: Option<u32> = None;
     let mut sid: Option<u32> = None;

@@ -318,13 +318,8 @@ pub fn exception_cancels(nr: &RewriteCandidate<'_>, exc: &RewriteCandidate<'_>) 
             return true;
         }
         if n.rrtype == e.rrtype {
-            return match (&n.value, &e.value) {
-                (None, None) => true,
-                (Some(RewriteValue::Ip(a)), Some(RewriteValue::Ip(b))) => a == b,
-                (Some(RewriteValue::Text(a)), Some(RewriteValue::Text(b))) => a == b,
-                (Some(RewriteValue::Ptr(a)), Some(RewriteValue::Ptr(b))) => a == b,
-                _ => false,
-            };
+            use RewriteValue::{Mx, Srv, Svcb};
+            return !matches!(e.value, Some(Mx { .. } | Srv { .. } | Svcb { .. })) && n.value == e.value;
         }
     }
     false

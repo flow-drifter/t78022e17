@@ -330,14 +330,13 @@ impl ParseStats {
 
 /// A line kept as a sample, cut to 200 bytes.
 fn sample(line_no: u64, reason: String, text: &str) -> ErrorSample {
-    let mut cut = text.len().min(200);
-    while !text.is_char_boundary(cut) {
-        cut = cut.saturating_sub(1);
-    }
     ErrorSample {
         line_no,
         reason,
-        text: text.get(..cut).unwrap_or("").to_string(),
+        text: text
+            .get(..text.floor_char_boundary(200))
+            .unwrap_or("")
+            .to_string(),
     }
 }
 

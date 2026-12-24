@@ -59,6 +59,7 @@ fn service_label(label: &str) -> bool {
 // Preserve DNS service labels while UTS 46 checks bidi across the hostname labels.
 fn encode_hostname(name: &str) -> Result<String, NameError> {
     let labels = name.split(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}']);
+    // The usual case, without the work for service labels.
     if !name.contains('_') || !labels.clone().any(service_label) {
         return idna::domain_to_ascii(name).map_err(|_| NameError::Idna);
     }

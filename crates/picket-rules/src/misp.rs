@@ -134,10 +134,7 @@ fn walk<R: BufRead, F: FnMut(Entry)>(
         j.ws()?;
         match key.as_deref() {
             Some("type") if j.peek()? == Some(b'"') => {
-                list_type = j.string()?;
-                if list_type.is_none() {
-                    list_type = Some(String::new());
-                }
+                list_type = Some(j.string()?.unwrap_or_default());
             }
             Some("list") if j.peek()? == Some(b'[') => {
                 saw_list = true;
@@ -591,75 +588,30 @@ impl<R: BufRead> JsonReader<R> {
         Ok(())
     }
 
-    /// Exactly `word` (`true`, `false`, `null`).
+    /// The bytes of `word` (`true`, `false`, `null`). The caller refuses what can't follow a value.
     fn literal(&mut self, word: &[u8]) -> io::Result<()> {
         for &w in word {
             if self.next()? != Some(w) {
                 return Err(bad("bad literal"));
             }
         }
-        if self.peek()?.is_some_and(|b| b.is_ascii_alphanumeric()) {
-            return Err(bad("bad literal"));
-        }
         Ok(())
     }
 
-    /// A number: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`, at most 64 bytes.
+    /// A number, of at most 64 bytes: its value isn't kept, so a longer one is no use to a list.
     fn number(&mut self) -> io::Result<()> {
-        let mut n = 0u32;
-        let mut take = |this: &mut Self| -> io::Result<Option<u8>> {
-            let b = this.peek()?;
-            if b.is_some() {
-                this.next()?;
-                n = n.saturating_add(1);
-                if n > 64 {
-                    return Err(bad("number too long"));
-                }
-            }
-            Ok(b)
-        };
-        let digits =
-            |this: &mut Self, take: &mut dyn FnMut(&mut Self) -> io::Result<Option<u8>>| -> io::Result<u32> {
-                let mut count = 0u32;
-                while this.peek()?.is_some_and(|b| b.is_ascii_digit()) {
-                    take(this)?;
-                    count = count.saturating_add(1);
-                }
-                Ok(count)
-            };
-        if self.peek()? == Some(b'-') {
-            take(self)?;
-        }
-        match self.peek()? {
-            Some(b'0') => {
-                take(self)?;
-            }
-            Some(b'1'..=b'9') => {
-                digits(self, &mut take)?;
-            }
-            _ => return Err(bad("bad number")),
-        }
-        if self.peek()? == Some(b'.') {
-            take(self)?;
-            if digits(self, &mut take)? == 0 {
-                return Err(bad("bad number"));
-            }
-        }
-        if matches!(self.peek()?, Some(b'e' | b'E')) {
-            take(self)?;
-            if matches!(self.peek()?, Some(b'+' | b'-')) {
-                take(self)?;
-            }
-            if digits(self, &mut take)? == 0 {
-                return Err(bad("bad number"));
-            }
-        }
-        if self
+        let mut text = Vec::new();
+        while let Some(b) = self
             .peek()?
-            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'+' || b == b'-')
+            .filter(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E'))
         {
-            return Err(bad("bad number"));
+            self.next()?;
+            text.push(b);
+            if text.len() > 64 {
+                return Err(bad("number too long"));
+            }
         }
+        serde_json::from_slice::<serde::de::IgnoredAny>(&text).map_err(|_| bad("bad number"))?;
         Ok(())
     }
 }

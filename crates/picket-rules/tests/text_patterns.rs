@@ -103,7 +103,7 @@ fn fixture_rules_decide_as_their_regexes() {
 
 /// The text form of a dotted name.
 fn common_text(name: &str) -> String {
-    picket_rules::OwnedName::from_dotted(name).adguard_text()
+    picket_api::names::adguard_text(picket_rules::OwnedName::from_dotted(name).as_labels())
 }
 
 #[test]
