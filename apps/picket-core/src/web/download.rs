@@ -140,7 +140,8 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    // On the real clock: a paused one stands still while a blocking thread runs.
+    #[tokio::test]
     async fn a_stalled_blocking_writer_gives_up_and_the_body_fails() {
         let (writer, body) = body(1);
         let sent = tokio::task::spawn_blocking(move || {
