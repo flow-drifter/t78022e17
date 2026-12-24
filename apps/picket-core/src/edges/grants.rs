@@ -650,11 +650,90 @@ pub fn ack(
     Ok(changed)
 }
 
+/// What the profiles that govern a device allow: every one of them must permit temporary allows,
+/// and the shortest `max_duration` counts.
 struct EvaluatedPolicy {
     governing_profiles: Vec<GoverningProfile>,
     max_duration_s: u64,
     limiting_profile: String,
     limiting_profile_name: String,
+}
+
+/// Why the profiles that govern a device rule a temporary allow out.
+enum PolicyRefusal {
+    /// This governing profile no longer exists.
+    ProfileGone(String),
+    /// The device may no longer use the block's profile.
+    NotAuthorised,
+    /// This governing profile doesn't permit temporary allows.
+    NotPermitted(String),
+}
+
+/// The device a temporary allow is for, as its query had it.
+struct GrantDevice<'a> {
+    mac: &'a str,
+    network: Option<&'a str>,
+    client_ip: &'a str,
+}
+
+/// Whether the profiles that govern `device` under `issued` (`block_profile` among them) permit a
+/// temporary allow, and for how long at most. A new allow and the recheck of a waiting one both
+/// ask this, so Core never makes an allow that it refuses at its next check.
+fn evaluate_governing(
+    model: &crate::config::model::Model,
+    inputs: &crate::unifi::Inputs,
+    edge: &str,
+    issued: &crate::unifi::Issued,
+    device: &GrantDevice<'_>,
+    block_profile: &str,
+) -> Result<EvaluatedPolicy, PolicyRefusal> {
+    let (mut governing, authorised) = governing_profiles_for(
+        &issued.assignment,
+        inputs.snapshots.get(edge).map(|s| s.inventory.as_ref()),
+        device.mac,
+        device.network,
+        Some(device.client_ip),
+        block_profile,
+    );
+    if !authorised {
+        return Err(PolicyRefusal::NotAuthorised);
+    }
+    governing.insert(block_profile.to_owned());
+    let display_name = |id: &str| {
+        model
+            .profiles
+            .get(id)
+            .filter(|p| !p.name.is_empty())
+            .map_or_else(|| id.to_owned(), |p| p.name.clone())
+    };
+    let mut eval = EvaluatedPolicy {
+        governing_profiles: Vec::with_capacity(governing.len()),
+        max_duration_s: BYPASS_MAX_DURATION_S,
+        limiting_profile: block_profile.to_owned(),
+        limiting_profile_name: display_name(block_profile),
+    };
+    for id in governing {
+        let Some(p) = model.profiles.get(&id) else {
+            return Err(PolicyRefusal::ProfileGone(id));
+        };
+        let allows = &p.edge.temporary_allows;
+        let max_duration_s = allows.max_duration.as_secs().min(BYPASS_MAX_DURATION_S);
+        if !allows.self_service || max_duration_s < MIN_DURATION_S {
+            return Err(PolicyRefusal::NotPermitted(id));
+        }
+        let name = display_name(&id);
+        if max_duration_s < eval.max_duration_s {
+            eval.max_duration_s = max_duration_s;
+            eval.limiting_profile.clone_from(&id);
+            eval.limiting_profile_name.clone_from(&name);
+        }
+        eval.governing_profiles.push(GoverningProfile {
+            id,
+            name,
+            max_duration_s,
+        });
+    }
+    Ok(eval)
 }
 
 /// Evaluates whether a temporary allow may be requested for `rec` on `edge` under `model` and
@@ -708,66 +787,22 @@ fn evaluate_grant_policy(
             "the blocked query has no verified device MAC address".into(),
         ));
     };
-    let (extra, authorised) = governing_profiles_for(
-        &issued.assignment,
-        inputs.snapshots.get(edge).map(|s| s.inventory.as_ref()),
+    let device = GrantDevice {
         mac,
-        rec.network.as_deref(),
-        Some(rec.client_ip.as_str()),
-        profile_id,
-    );
-    if !authorised {
-        return Err(CoreError::Forbidden(format!(
+        network: rec.network.as_deref(),
+        client_ip: &rec.client_ip,
+    };
+    evaluate_governing(model, inputs, edge, &issued, &device, profile_id).map_err(|refusal| match refusal {
+        PolicyRefusal::ProfileGone(id) => {
+            CoreError::ConflictCode("profile_gone", format!("profile {id:?} no longer exists"))
+        }
+        PolicyRefusal::NotAuthorised => CoreError::Forbidden(format!(
             "device {mac:?} is no longer authorised for profile {profile_id:?}"
-        )));
-    }
-    let mut governing: BTreeSet<String> = BTreeSet::new();
-    governing.insert(profile_id.to_owned());
-    governing.extend(extra);
-    let mut min_max = BYPASS_MAX_DURATION_S;
-    let mut limiting_profile = profile_id.to_owned();
-    let mut limiting_profile_name = model
-        .profiles
-        .get(profile_id)
-        .filter(|p| !p.name.is_empty())
-        .map_or_else(|| profile_id.to_owned(), |p| p.name.clone());
-    let mut governing_profiles = Vec::with_capacity(governing.len());
-    for gid in &governing {
-        let Some(p) = model.profiles.get(gid) else {
-            return Err(CoreError::ConflictCode(
-                "profile_gone",
-                format!("profile {gid:?} no longer exists"),
-            ));
-        };
-        let display_name = if p.name.is_empty() {
-            gid.clone()
-        } else {
-            p.name.clone()
-        };
-        let temporary_allows = &p.edge.temporary_allows;
-        let max_s = temporary_allows.max_duration.as_secs().min(BYPASS_MAX_DURATION_S);
-        if !temporary_allows.self_service || max_s < MIN_DURATION_S {
-            return Err(CoreError::Forbidden(format!(
-                "profile {gid:?} doesn't permit temporary allows: the edge would \
-                 revoke the allow at its next check"
-            )));
-        }
-        governing_profiles.push(GoverningProfile {
-            id: gid.clone(),
-            name: display_name.clone(),
-            max_duration_s: max_s,
-        });
-        if max_s < min_max {
-            min_max = max_s;
-            limiting_profile = gid.clone();
-            limiting_profile_name = display_name;
-        }
-    }
-    Ok(EvaluatedPolicy {
-        governing_profiles,
-        max_duration_s: min_max,
-        limiting_profile,
-        limiting_profile_name,
+        )),
+        PolicyRefusal::NotPermitted(id) => CoreError::Forbidden(format!(
+            "profile {id:?} doesn't permit temporary allows: the edge would \
+             revoke the allow at its next check"
+        )),
     })
 }
 
@@ -887,7 +922,7 @@ fn collect_device_networks(
 
 /// Computes all current governing profiles for `mac` under `assignment` and whether `mac` is
 /// still authorised to use `block_profile` (either as ordinary default or as an explicitly named
-/// profile). Shared between `grants::create` and `grants::recheck_pending_in`.
+/// profile).
 fn governing_profiles_for(
     assignment: &picket_api::unifi::Assignment,
     inventory: Option<&picket_api::unifi::SiteInventory>,
@@ -966,35 +1001,19 @@ fn evaluate_pending_grant(
     let Some(mac) = row.device.as_deref().filter(|m| picket_api::unifi::is_mac(m)) else {
         return PendingDecision::Refuse("unknown_device");
     };
-    let (extra, authorised) = governing_profiles_for(
-        &issued.assignment,
-        inputs.snapshots.get(&row.edge_id).map(|s| s.inventory.as_ref()),
+    let device = GrantDevice {
         mac,
-        row.network.as_deref(),
-        Some(row.client_ip.as_str()),
-        profile_id,
-    );
-    if !authorised {
-        return PendingDecision::Refuse("bypass_off");
-    }
-    let mut governing: BTreeSet<String> = BTreeSet::new();
-    governing.insert(profile_id.to_owned());
-    governing.extend(extra);
-
-    let mut min_max = BYPASS_MAX_DURATION_S;
-    for gid in &governing {
-        let Some(p) = model.profiles.get(gid) else {
-            return PendingDecision::Refuse("profile_gone");
-        };
-        let ta = &p.edge.temporary_allows;
-        let max_s = ta.max_duration.as_secs().min(BYPASS_MAX_DURATION_S);
-        if !ta.self_service || max_s < MIN_DURATION_S {
-            return PendingDecision::Refuse("bypass_off");
+        network: row.network.as_deref(),
+        client_ip: &row.client_ip,
+    };
+    match evaluate_governing(model, inputs, &row.edge_id, issued, &device, profile_id) {
+        Ok(eval) => PendingDecision::Allow {
+            max_duration_s: eval.max_duration_s,
+        },
+        Err(PolicyRefusal::ProfileGone(_)) => PendingDecision::Refuse("profile_gone"),
+        Err(PolicyRefusal::NotAuthorised | PolicyRefusal::NotPermitted(_)) => {
+            PendingDecision::Refuse("bypass_off")
         }
-        min_max = min_max.min(max_s);
-    }
-    PendingDecision::Allow {
-        max_duration_s: min_max,
     }
 }
 
