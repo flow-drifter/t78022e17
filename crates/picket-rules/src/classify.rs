@@ -1399,7 +1399,8 @@ pub(crate) fn is_read_twice(text: &adguard::NetworkText) -> bool {
 
 /// The DNS rule of a rule that blocks whole pages, when its pattern is a name and nothing more:
 /// `||name^` or `||name/`, and with `$document` or `$popup` also `||name` and `||name^|`. Never an ICANN
-/// public suffix (`||com^$all`), and with those two no private one either.
+/// public suffix (`||com^$all`) or a name with only such suffixes below it (`||np^$all`,
+/// `||sch.uk^$all`), and with those two no private suffix either.
 fn page_rule(pattern: &str, exception: bool, opts: DnsOptions, read: ReadOptions) -> Option<Rule> {
     let all_alone = is_all_alone(&opts.spec.from_options);
     let open = || {
@@ -1417,7 +1418,11 @@ fn page_rule(pattern: &str, exception: bool, opts: DnsOptions, read: ReadOptions
     else {
         return None;
     };
-    match crate::psl::bundled().public_suffix_section(name.as_str()) {
+    let list = crate::psl::bundled();
+    if list.is_icann_wildcard_parent(name.as_str()) {
+        return None;
+    }
+    match list.public_suffix_section(name.as_str()) {
         Some(icann) if icann || !all_alone => return None,
         _ => {}
     }

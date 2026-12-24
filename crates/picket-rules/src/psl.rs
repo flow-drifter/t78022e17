@@ -1049,10 +1049,11 @@ impl PublicSuffixList {
 
     /// Whether `name` (normalised, dotted) is itself a public suffix (excluding children matched
     /// only by a private wildcard) and which PSL section owns it: `Some(true)` for ICANN,
-    /// `Some(false)` for an explicit private-section rule, `None` otherwise.
+    /// `Some(false)` for an explicit private-section rule, `None` otherwise, also for a name that no
+    /// rule of the list has (`lan`).
     pub fn public_suffix_section(&self, name: &str) -> Option<bool> {
-        let (ps, icann) = self.trie.public_suffix(name);
-        if ps != name {
+        let m = self.trie.public_suffix_match(name);
+        if m.suffix != name || !(m.known || m.icann) {
             return None;
         }
         if let Some(exact) = self.rules.iter().find(|r| r.rule == name) {
@@ -1067,7 +1068,14 @@ impl PublicSuffixList {
         {
             return None;
         }
-        Some(icann)
+        Some(m.icann)
+    }
+
+    /// True when an ICANN wildcard makes every name directly below `name` a public suffix, exceptions
+    /// aside: `*.np` for `np`, `*.sch.uk` for `sch.uk`. The name itself may not be listed.
+    pub fn is_icann_wildcard_parent(&self, name: &str) -> bool {
+        let below = format!("*.{name}");
+        self.trie.public_suffix(&below) == (below.as_str(), true)
     }
 
     /// True when `name` is itself a public suffix (excluding private-section wildcard children).

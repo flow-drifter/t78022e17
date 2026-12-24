@@ -95,7 +95,7 @@ fn describe(line: &str, all: All) -> String {
 #[test]
 fn every_case_is_read_as_wanted() {
     let cases = cases();
-    assert_eq!(cases.len(), 167);
+    assert_eq!(cases.len(), 182);
     let mut wrong = Vec::new();
     for case in &cases {
         let (want, all) = if let Some(want) = case.want.strip_suffix(", with all_as_dns") {

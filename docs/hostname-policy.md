@@ -212,6 +212,7 @@ each kind, with examples.
 `$document` may be written `$doc`, the options count in any case and order, and several of them may stand
 together. Beside `$document` or `$popup`, uBlock Origin's `reason=` and filler are allowed, and the name may
 lack its end (`||name$popup`). An ICANN public suffix never counts: `||com^$all` would block all of `.com`.
+Nor does a name with only such suffixes below it, as the list's `*.np` and `*.sch.uk` make `np` and `sch.uk`.
 With `$document` or `$popup` a private one (`github.io`) doesn't either.
 
 A rule with a path, a wildcard, a

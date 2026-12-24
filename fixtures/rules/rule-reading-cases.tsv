@@ -81,6 +81,21 @@
 9	||com^$all	browser
 9	||co.uk^$all,important	browser
 9	@@||com^$all	browser
+9	||np^$all	browser
+9	||np^$document,important	browser
+9	||np$popup	browser
+9	@@||np^$all	browser
+9	||sch.uk^$all	browser
+9	||sch.uk$document	browser
+9	||kawasaki.jp^$all,badfilter	browser
+9	||lan^$popup	name lan and below + browser, with all_as_dns
+9 keep	||com.np^$all	browser
+9 keep	||za^$all	browser
+9 keep	||www.ck^$document	name www.ck and below + browser, with all_as_dns
+9 keep	||city.kawasaki.jp^$all	name city.kawasaki.jp and below + browser, with all_as_dns
+9 keep	||a.sch.uk^$all	browser
+9 keep	||b.a.sch.uk^$all	name b.a.sch.uk and below + browser, with all_as_dns
+9 keep	||github.io^$all	name github.io and below + browser, with all_as_dns
 9	||x.com^|$popup	name x.com and below + browser, with all_as_dns
 9 keep	||3utilities.com^$all	name 3utilities.com and below + browser, with all_as_dns
 9 keep	||x.com^$all	name x.com and below + browser, with all_as_dns
