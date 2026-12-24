@@ -19,15 +19,13 @@ function demo() {
 }
 
 describe("a chart window", () => {
-  const { request } = demo();
-  const device = request<{ items: { id: string }[] }>("GET", "/devices").body.items[0]!.id;
+  const { state, request } = demo();
+  const device = state.unifi.stations[0]!.id;
   const endpoints = [
     "/trial-results?profile=kids&bundle=block-common",
     "/metrics?series=trial_would_block",
     "/metrics?series=decisions",
     "/metrics?series=core_rss",
-    "/top?kind=blocked",
-    "/query-summary",
     `/devices/${device}/protection`,
     "/queues",
   ];

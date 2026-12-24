@@ -32,6 +32,7 @@ const CORE_STATUS_SERIES = new Set([
   "log_dropped",
   "logs.dropped",
   "queue_depth",
+  "queries",
 ]);
 
 const EDGE_PERFORMANCE_SERIES = new Set([
@@ -54,7 +55,7 @@ const EDGE_PERFORMANCE_SERIES = new Set([
 // Any new or removed OpenAPI MetricSeries fails the catalog test until classified explicitly.
 const ACCOUNTED_NON_CONSOLE_SERIES = new Set([
   // DNS volume / decisions / transport (Overview & live telemetry #1005)
-  "queries", "by_decision.allow", "by_decision.block", "by_decision.rewrite",
+  "by_decision.allow", "by_decision.block", "by_decision.rewrite",
   "by_decision.refused", "by_decision.servfail", "rejected", "refused",
   "stale_served", "panics", "queries_by_transport",
   // Upstreams & firewall (Upstreams / Gateway details #997/#999/#1005)

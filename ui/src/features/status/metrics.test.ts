@@ -1054,4 +1054,65 @@ describe("summarizeLogDelivery", () => {
     expect(truncatedUnavailable.gap).toBe("Data unavailable");
     expect(truncatedUnavailable.lost).toBeNull();
   });
+
+  it("tells a reading missing within a day from one missing at its end, for Core and for a gateway", () => {
+    const step = 3600;
+    const start = Date.parse("2026-12-18T12:00:00Z") / 1000;
+    const times = Array.from({ length: 24 }, (_, i) => start + i * step);
+    const day = times.map((t) => ({ time: t * 1000, end: (t + step) * 1000 }));
+    const summary = (core: number[], gateway: number[]) =>
+      summarizeLogDelivery(
+        {
+          step_s: step,
+          series: [
+            { name: "core_rss", labels: {}, edge: null, points: core.map((t) => [t, 1]) },
+            { name: "queries", labels: {}, edge: "e-home", points: gateway.map((t) => [t, 1]) },
+            { name: "log_dropped", labels: {}, edge: null, points: core.map((t) => [t, 1]) },
+            { name: "logs.dropped", labels: {}, edge: "e-home", points: gateway.map((t) => [t, 2]) },
+          ],
+        },
+        day,
+        ["e-home"],
+      );
+    const without = (i: number) => times.filter((_, k) => k !== i);
+
+    expect(summary(times, times)).toMatchObject({ gap: undefined, lost: 72 });
+    for (const [core, gateway] of [
+      [without(5), times],
+      [times, without(5)],
+    ] as const) {
+      expect(summary(core, gateway)).toMatchObject({ gap: "Incomplete data", lost: null });
+    }
+    for (const [core, gateway] of [
+      [without(23), times],
+      [times, without(23)],
+    ] as const) {
+      expect(summary(core, gateway)).toMatchObject({ gap: "Stale data", lost: null });
+    }
+    expect(summary([], []).gap).toBe("Data unavailable");
+  });
+
+  it("judges completeness at the end of the requested range, not at a step that ends after it", () => {
+    const step = 900;
+    // Asked just before 09:00, drawn just after: the step to 09:00 isn't in the answer.
+    const to = Date.parse("2026-12-19T08:59:50Z");
+    const drawn = Date.parse("2026-12-19T09:00:10Z");
+    const from = to - 86_400_000;
+    const lastEnd = Date.parse("2026-12-19T08:45:00Z") / 1000;
+    const times = Array.from({ length: 96 }, (_, i) => lastEnd - 86_400 + i * step);
+    const gap = (read: number[]) => {
+      const chart = makeChart(
+        step,
+        [
+          { name: "core_rss", labels: {}, edge: null, points: times.map((t) => [t, 1]) },
+          { name: "queries", labels: {}, edge: "e-home", points: [...times, lastEnd].map((t) => [t, read.includes(t) ? 1 : null]) },
+        ],
+      );
+      chart.range = { ...chart.range, from: new Date(from).toISOString(), to: new Date(to).toISOString() };
+      return summarizeLogDelivery(chart, chartIntervals(chart, { from, to: drawn }, { completedOnly: true, now: drawn }), ["e-home"]).gap;
+    };
+    expect(gap(times)).toBeUndefined();
+    // The step to 08:45 did end in the range.
+    expect(gap(times.slice(0, -1))).toBe("Stale data");
+  });
 });

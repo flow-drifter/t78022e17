@@ -38,7 +38,7 @@ import { intents } from "../demo/intents";
 import { excludeFile, globMatches } from "../demo/lists";
 import { handle } from "../demo/api";
 import {
-  CORE_RESOURCE_SERIES,
+  CORE_STATUS_SERIES,
   EDGE_PERFORMANCE_SERIES,
   metricsRangeParams,
 } from "../src/features/status/metrics";
@@ -1569,7 +1569,8 @@ export function session() {
       const rangeParams = metricsRangeParams(active);
       const metricsParams = new URLSearchParams({
         ...rangeParams,
-        series: CORE_RESOURCE_SERIES.join(","),
+        edge: "each",
+        series: CORE_STATUS_SERIES.join(","),
       });
       const queueParams = new URLSearchParams(rangeParams);
       const clock = Math.max(Date.now(), range?.to ?? 0);

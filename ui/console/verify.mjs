@@ -2,19 +2,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { chromium, firefox } from "playwright-core";
-import { delivery } from "./delivery.ts";
-
-// One gateway missing a reading must not produce a false zero.
-const zeros = Array.from({ length: 24 }, (_, i) => [i * 3600, 0]);
-const readings = (points) =>
-  delivery({ step_s: 3600, series: [{ name: "log_dropped", points: zeros }, { name: "logs.dropped", points }] }, 86_400_000);
-assert.equal(readings(zeros).lost, 0);
-assert.equal(readings(zeros.with(2, [7200, 7])).lost, 7);
-const partial = readings(zeros.with(2, [7200, null]));
-assert.equal(partial.lost, null);
-assert.equal(partial.gap, "Incomplete data");
-assert.equal(readings(zeros.slice(0, -1)).gap, "Stale data");
-assert.equal(readings([]).gap, "Data unavailable");
 
 const engine = process.argv.includes("--firefox") ? firefox : chromium;
 const browser = await engine.launch({ ignoreDefaultArgs: ["--hide-scrollbars"] });

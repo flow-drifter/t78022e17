@@ -139,7 +139,7 @@ export interface LogDeliverySummary {
   missingEdgeIds: string[];
 }
 
-export const CORE_RESOURCE_SERIES = [
+const CORE_RESOURCE_SERIES = [
   "core_rss",
   "core_cpu_ms",
   "core_host_cpu_busy_ratio",

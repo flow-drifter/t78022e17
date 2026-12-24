@@ -963,6 +963,19 @@ describe("chart ranges, status windows, and queue labels", () => {
     expect(screen.getByText("No active jobs")).toBeInTheDocument();
   });
 
+  it("names the offline gateway whose readings are missing from query log delivery", () => {
+    const demo = session();
+    render(<SystemStatus demo={demo} data={demo.read()} range={preset(24)} onRangeChange={() => {}} />);
+    expect(screen.getByText("Query log delivery").closest("summary")).toHaveTextContent("Stale data");
+    expect(screen.getByText("Missing heartbeat readings from: Cabin.")).toBeInTheDocument();
+    cleanup();
+
+    // Once it is deleted, the others' readings are complete.
+    demo.removeEdge("e-cabin");
+    render(<SystemStatus demo={demo} data={demo.read()} range={preset(24)} onRangeChange={() => {}} />);
+    expect(screen.getByText("Query log delivery").closest("summary")).toHaveTextContent("No losses in 24h");
+  });
+
   it("refreshes relative SystemStatus windows across a 15-minute boundary without false stale warnings and preserves real gaps", () => {
     vi.useFakeTimers();
     const beforeBoundary = Date.parse("2026-12-19T08:59:50Z");
@@ -970,6 +983,8 @@ describe("chart ranges, status windows, and queue labels", () => {
     vi.setSystemTime(beforeBoundary);
 
     const demo = session();
+    // Cabin is offline, which is a gap of its own.
+    demo.removeEdge("e-cabin");
     const data = demo.read();
     const observedRanges: (TimeSpan | undefined)[] = [];
     const baseSystemStatus = demo.systemStatus.bind(demo);
@@ -1025,7 +1040,8 @@ describe("chart ranges, status windows, and queue labels", () => {
     vi.spyOn(demo, "systemStatus").mockReturnValue({
       ...baseStatus,
       chart: makeChart(900, b0, b2, [
-        { name: "log_dropped", labels: { reason: "queue_full" }, edge: null, points: [[b0 / 1000, 0], [b1 / 1000, null]] },
+        { name: "core_rss", labels: {}, edge: null, points: [[b0 / 1000, 1], [b1 / 1000, null]] },
+        ...data.edges.map((e) => ({ name: "queries", labels: {}, edge: e.id, points: [[b0 / 1000, 1], [b1 / 1000, 1]] as [number, number][] })),
       ]),
     });
     rerender(<SystemStatus demo={demo} data={data} range={gapRange} onRangeChange={() => {}} />);
