@@ -63,7 +63,7 @@ use std::sync::PoisonError;
 pub const BATCH: usize = 256;
 /// Batches one loop turn runs.
 const TURN_BATCHES: usize = 32;
-/// Retro steps one loop turn runs.
+/// Retro steps one loop turn runs, a step for each partition it finds nothing due on included.
 const TURN_RETRO_STEPS: usize = 64;
 /// How often every partition in the window is queued again.
 const RESCAN_EVERY: Duration = Duration::from_secs(300);
@@ -131,6 +131,8 @@ pub struct Analysis {
     pub cold: ColdCache,
     pub capture: Capture,
     pub(crate) verdict_sets: super::transition_check::SetCache,
+    /// The partition retro-match last worked on: the next turn starts after it.
+    retro_at: Mutex<Option<Timestamp>>,
     retro_locks: Mutex<HashMap<Timestamp, Arc<tokio::sync::Mutex<()>>>>,
     batch_locks: Mutex<HashMap<Timestamp, Arc<tokio::sync::Mutex<()>>>>,
     model: Mutex<Option<(u64, Arc<Model>)>>,
@@ -190,6 +192,7 @@ impl Default for Analysis {
             cold: ColdCache::default(),
             capture: Capture::default(),
             verdict_sets: super::transition_check::SetCache::default(),
+            retro_at: Mutex::new(None),
             retro_locks: Mutex::new(HashMap::new()),
             batch_locks: Mutex::new(HashMap::new()),
             model: Mutex::new(None),
@@ -1993,9 +1996,11 @@ fn wire_mismatch_in(
     Ok(())
 }
 
-/// One retro turn: new runs, then the due steps on every partition in the window, oldest first;
-/// returns (hits, more work left). A partition whose step fails backs off and the others go on
-/// (README §2); `strict` (tests) ignores back-offs and returns the first failure.
+/// One retro turn: new runs, then the due steps on the partitions in the window, from the one after
+/// the last turn's on, oldest first, and around; returns (hits, more work left). It ends after
+/// [`TURN_RETRO_STEPS`], so each partition gets its turn however many there are and however much
+/// is due on one. A partition whose step fails backs off and the others go on; `strict` (tests)
+/// ignores back-offs, returns the first failure and runs every step due.
 async fn retro_turn(state: &SharedState, strict: bool) -> anyhow::Result<(usize, bool)> {
     let clock = state.clock.clone();
     state
@@ -2003,9 +2008,12 @@ async fn retro_turn(state: &SharedState, strict: bool) -> anyhow::Result<(usize,
         .write(move |c| Ok::<_, anyhow::Error>(super::retro::record_new_runs(c, &clock)?))
         .await?;
     let store = state.logs.writer().store().clone();
-    let list = tokio::task::spawn_blocking(move || store.list()).await??;
+    let mut list = tokio::task::spawn_blocking(move || store.list()).await??;
     let model = state.analysis.model(state).await?;
     let an = state.analysis.clone();
+    let last = *an.retro_at.lock().unwrap_or_else(PoisonError::into_inner);
+    let from = list.partition_point(|(hour, _)| Some(*hour) <= last);
+    list.rotate_left(from);
     let mut steps = 0;
     let mut hits_total = 0;
     for (hour, _) in list {
@@ -2013,10 +2021,11 @@ async fn retro_turn(state: &SharedState, strict: bool) -> anyhow::Result<(usize,
             continue;
         }
         loop {
-            if steps >= TURN_RETRO_STEPS {
+            if !strict && steps >= TURN_RETRO_STEPS {
                 return Ok((hits_total, true));
             }
             steps += 1;
+            *an.retro_at.lock().unwrap_or_else(PoisonError::into_inner) = Some(hour);
             let job = crate::queues::scan::dispatch::<super::retro::RetroScan, _>(
                 state,
                 &an.retro_claims,
