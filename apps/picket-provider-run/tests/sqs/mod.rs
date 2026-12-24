@@ -866,13 +866,13 @@ async fn sqs_idle_queue_runs_backstop_and_maintenance_and_recovers_from_receive_
         g.push("m-rec", r#"{"recovered": true}"#);
     }
     advance_until(&time, Duration::from_secs(5 * 60), "recovered SQS check", || {
-        run_count(&db) == 3
+        // On a slow machine the backstop's check can come before the recovery.
+        run_count(&db) >= 3 && proc.out.text().contains("sqs: receive recovered")
     })
     .await;
 
     let out = proc.stop().await;
     assert!(out.contains("maintenance upkeep: ok"), "{out}");
-    assert!(out.contains("sqs: receive recovered"), "{out}");
     assert!(
         !out.contains("PRIVATE-SQS-DETAIL-123456789012"),
         "SQS error message leaked free-text response body: {out}"
@@ -956,13 +956,14 @@ async fn sqs_storage_failure_skips_delete_and_delete_failures_retry() {
             g.deleted.iter().any(|r| r.starts_with("rh-m-retry-"))
                 && g.deleted.iter().any(|r| r.starts_with("rh-m-stale-"))
                 && run_count(&db) >= 3
+                // The queue records a delete before the runner has read the reply.
+                && proc.out.text().contains("sqs: deletes recovered")
         },
     )
     .await;
 
     let out = proc.stop().await;
     assert!(out.contains("sqs: delete failed:"), "{out}");
-    assert!(out.contains("sqs: deletes recovered"), "{out}");
 }
 
 /// Validation rules, `--every` conflict, `check` ignoring `sqs`, SQS through `sqs.proxy`, and
