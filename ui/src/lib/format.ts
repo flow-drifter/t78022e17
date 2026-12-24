@@ -51,29 +51,6 @@ export function timeOrder(a: string | null | undefined, b: string | null | undef
   return Number(fa > fb) - Number(fa < fb);
 }
 
-export function formatTime(t: TimeInput): string {
-  const d = parseTime(t);
-  if (!d) return "—";
-  return d.toLocaleString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
-
-export function formatRelative(t: TimeInput, now = Date.now()): string {
-  const d = parseTime(t);
-  if (!d) return "—";
-  const diff = (d.getTime() - now) / 1000;
-  const abs = Math.abs(diff);
-  const text = formatSeconds(abs);
-  if (abs < 5) return "just now";
-  return diff < 0 ? `${text} ago` : `in ${text}`;
-}
-
 export function formatBytes(n: number | null | undefined): string {
   if (n === null || n === undefined || !Number.isFinite(n)) return "—";
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -89,16 +66,6 @@ export function formatBytes(n: number | null | undefined): string {
 export function formatNumber(n: number | null | undefined, digits = 0): string {
   if (n === null || n === undefined || !Number.isFinite(n)) return "—";
   return n.toLocaleString(undefined, { maximumFractionDigits: digits });
-}
-
-export function formatCompact(n: number | null | undefined): string {
-  if (n === null || n === undefined || !Number.isFinite(n)) return "—";
-  return Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 }).format(n);
-}
-
-export function formatPercent(ratio: number | null | undefined, digits = 1): string {
-  if (ratio === null || ratio === undefined || !Number.isFinite(ratio)) return "—";
-  return `${(ratio * 100).toFixed(digits)} %`;
 }
 
 /** `snake_case` → "Snake case". */

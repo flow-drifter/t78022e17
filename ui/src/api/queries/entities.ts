@@ -17,14 +17,6 @@ export function useEntities<K extends EntityKind>(kind: K, opts: { enabled?: boo
   });
 }
 
-export function useEntity<K extends EntityKind>(kind: K, id: string | undefined) {
-  return useQuery({
-    queryKey: qk.entity(kind, id ?? ""),
-    queryFn: ({ signal }) => getEntity(kind, id ?? "", signal),
-    enabled: !!id,
-  });
-}
-
 export function useProfileResolved(id: string | undefined) {
   return useQuery({
     queryKey: ["config", "profiles", "resolved", id ?? ""] as const,

@@ -1,9 +1,7 @@
 // Edges and pending edges. (Network area.)
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { deepEqual } from "@/lib/merge";
 import { client, request, unwrap } from "../http";
 import { fetchAllPages } from "../entities";
-import { StaleEntity } from "../errors";
 import type { EdgeDef, EdgeView, GrantAnswer, GrantBody, PendingEdge } from "../types";
 import { composedWrite, serialised, type Composed } from "./entities";
 import { qk } from "./keys";
@@ -137,7 +135,7 @@ export function useFlushEdgeCache() {
 
 /**
  * Any mutation that changes edges; invalidates the edge views, also when it failed: a save
- * refused because the edge changed elsewhere (`saveEdge`) is followed by what it is now, and a
+ * refused because the edge changed elsewhere (`saveEdgeComposed`) is followed by what it is now, and a
  * request whose answer was lost may have been carried out. `removes` is for the one that deletes
  * an edge.
  */
@@ -158,28 +156,6 @@ export function useEdgeMutation<V>(fn: (v: V) => Promise<unknown>, opts: { remov
       void qc.invalidateQueries({ queryKey: qk.attention });
       if (!opts.removes) await edges;
     },
-  });
-}
-
-/** An edge's settings as core stores them: the edge views add its status and its gateway, which a save does not send. */
-export function edgeDef(e: EdgeView): EdgeDef {
-  const { status: _status, gateway_id: _gateway, ...def } = e;
-  return def;
-}
-
-/**
- * Replaces an edge's settings, in the edge's write queue. Like an entity's save
- * (`useSaveEntity`): with `base`, the edge the form was edited from, it sends `body` only while
- * the edge's settings still equal it, and otherwise throws `StaleEntity` and writes nothing. An
- * edge's status changes by itself and is not part of the comparison.
- */
-export function saveEdge(id: string, body: EdgeDef, base?: EdgeView): Promise<unknown> {
-  return serialised(`edges/${id}`, async () => {
-    if (base !== undefined) {
-      const current = await unwrap(client.GET("/api/ui/v1/edges/{id}", { params: { path: { id } } }));
-      if (!deepEqual(edgeDef(current), edgeDef(base))) throw new StaleEntity(current);
-    }
-    return unwrap(client.PUT("/api/ui/v1/edges/{id}", { params: { path: { id } }, body }));
   });
 }
 

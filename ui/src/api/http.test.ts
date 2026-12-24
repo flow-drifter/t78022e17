@@ -4,7 +4,6 @@ import { mockApi } from "@/test/mock-api";
 import { client, download, isDownloadCancelled, request, unwrap } from "./http";
 import type { HistoryEntry, IdentityInfo } from "./schema";
 import { ApiError, errorMessage, isNotAvailable } from "./errors";
-import { registerNotBuilt } from "@/test/registry";
 
 describe("UI API client protections (core.md §12)", () => {
   it("sends X-Picket-UI: 1 and a JSON content type on every mutating request of the typed client", async () => {
@@ -135,25 +134,16 @@ describe("error mapping", () => {
     expect(await request("GET", "/identity")).toBeNull();
   });
 
-  it("tells endpoints core doesn't serve yet from real 404s", async () => {
-    registerNotBuilt({ endpoints: ["/future-endpoint"], series: ["future_series"] });
+  it("takes only core's 501 for not available, never a 404 or a 422", async () => {
     mockApi([
       { method: "GET", path: "/reports/weekly", status: 501, body: { error: { code: "not_implemented", message: "not implemented yet: weekly reports" } } },
       { method: "GET", path: "/profiles/nope", status: 404, body: { error: { code: "not_found", message: 'no profile "nope"' } } },
-      { method: "GET", path: "/metrics", status: 422, body: { error: { code: "invalid", message: 'unknown series "future_series"' } } },
+      { method: "GET", path: "/metrics", status: 422, body: { error: { code: "invalid", message: 'unknown series "queries"' } } },
       { method: "GET", path: "/logs", status: 404, body: { error: { code: "not_found", message: "no such UI API endpoint" } } },
     ]);
-    const notBuilt: unknown = await request("GET", "/future-endpoint").catch((x: unknown) => x);
-    // Core 826b4d6 serves logs: its 404 is a real error now, never "not available yet".
-    const served: unknown = await request("GET", "/logs").catch((x: unknown) => x);
-    const notImpl: unknown = await request("GET", "/reports/weekly").catch((x: unknown) => x);
-    const missing: unknown = await request("GET", "/profiles/nope").catch((x: unknown) => x);
-    const series: unknown = await request("GET", "/metrics", { query: { series: "future_series" } }).catch((x: unknown) => x);
-    expect(isNotAvailable(notBuilt)).toBe(true);
-    expect(isNotAvailable(notImpl)).toBe(true);
-    expect(isNotAvailable(series)).toBe(true);
-    expect(isNotAvailable(missing)).toBe(false);
-    expect(isNotAvailable(served)).toBe(false);
+    const failure = (path: string) => request("GET", path).catch((x: unknown) => x);
+    expect(isNotAvailable(await failure("/reports/weekly"))).toBe(true);
+    for (const path of ["/profiles/nope", "/metrics", "/logs"]) expect(isNotAvailable(await failure(path)), path).toBe(false);
   });
 
   it("suppresses late saves when download is aborted on both streaming and non-streaming responses (#1179)", async () => {

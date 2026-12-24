@@ -17,7 +17,7 @@ import {
   subscribeJobsConfirmation,
 } from "@/api/jobs-order";
 import { nextOrder } from "@/api/order";
-import { JOBS_CONFIRM_TIMEOUT_MS, qk, useJobs, useJobsConfirmationPending } from "@/api/queries";
+import { JOBS_CONFIRM_TIMEOUT_MS, qk, useJobs } from "@/api/queries";
 import type { JobsView } from "@/api/types";
 import { jobFrame } from "@/test/events";
 import { mockApi } from "@/test/mock-api";
@@ -386,8 +386,7 @@ describe("production useJobs and fetchJobsWithDeadline reconciliation", () => {
         () => {
           useEventStream(true);
           const jobs = useJobs();
-          const pending = useJobsConfirmationPending();
-          return { data: jobs.data, error: jobs.error, refetch: jobs.refetch, pending };
+          return { data: jobs.data, error: jobs.error, refetch: jobs.refetch };
         },
         { wrapper },
       );
@@ -400,7 +399,7 @@ describe("production useJobs and fetchJobsWithDeadline reconciliation", () => {
       stallJobs = true;
       const poll = qc.refetchQueries({ queryKey: qk.jobs, exact: true });
       await waitFor(() => expect(jobsRequests).toBe(readsAtSteady + 1), T);
-      expect(result.current.pending).toBe(false);
+      expect(isJobsConfirmationPending(qc)).toBe(false);
 
       // Foreign-epoch frame arms the confirmation deadline for the already-in-flight poll.
       abortSpy.mockClear();
@@ -412,7 +411,7 @@ describe("production useJobs and fetchJobsWithDeadline reconciliation", () => {
           }),
         );
       });
-      expect(result.current.pending).toBe(true);
+      expect(isJobsConfirmationPending(qc)).toBe(true);
 
       // First timeout aborts the hung poll and triggers the confirming follow-up GET; second aborts it with 408.
       await act(async () => {
@@ -428,7 +427,7 @@ describe("production useJobs and fetchJobsWithDeadline reconciliation", () => {
       vi.useRealTimers();
       expect(abortSpy).toHaveBeenCalledTimes(2);
       await waitFor(() => expect(result.current.error?.message).toMatch(/Timed out confirming job queues/i), T);
-      expect(result.current.pending).toBe(true);
+      expect(isJobsConfirmationPending(qc)).toBe(true);
 
       // Once Core answers again, retrying confirms epoch-b and clears confirmation-pending.
       stallJobs = false;
@@ -436,7 +435,7 @@ describe("production useJobs and fetchJobsWithDeadline reconciliation", () => {
       await act(() => result.current.refetch());
       await waitFor(() => expect(result.current.data?.snapshot_epoch).toBe("epoch-b"), T);
       expect(result.current.data?.heavy_running).toBe("bundle_build:after-restart");
-      expect(result.current.pending).toBe(false);
+      expect(isJobsConfirmationPending(qc)).toBe(false);
       unmount();
     } finally {
       vi.useRealTimers();

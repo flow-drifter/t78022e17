@@ -263,5 +263,3 @@ export interface Page<T> {
 }
 
 export type Window = "1h" | "6h" | "24h" | "72h";
-export const WINDOWS: Window[] = ["1h", "6h", "24h", "72h"];
-export const WINDOW_SECONDS: Record<Window, number> = { "1h": 3600, "6h": 21600, "24h": 86400, "72h": 259200 };

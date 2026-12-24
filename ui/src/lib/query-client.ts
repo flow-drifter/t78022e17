@@ -12,7 +12,7 @@ export function makeQueryClient(opts: { retry?: boolean } = {}) {
           opts.retry === false
             ? false
             : (count, e) => {
-                // Unbuilt endpoints/series and 4xx client errors won't change on retry; network blips and 5xx get two more tries.
+                // A 501 and 4xx client errors won't change on retry; network blips and 5xx get two more tries.
                 if (isNotAvailable(e)) return false;
                 if (e instanceof ApiError && e.status >= 400 && e.status < 500) return false;
                 return count < 2;

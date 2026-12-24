@@ -1,5 +1,4 @@
 import type { components } from "./schema";
-import { isNotBuiltEndpoint, isNotBuiltSeries, unknownSeriesOf } from "./availability";
 import { noteDatasetReplaced } from "./dataset";
 import { noteUnauthenticated, type SessionMark } from "./session";
 
@@ -59,26 +58,8 @@ export class StaleEntity<T = unknown> extends Error {
   }
 }
 
-/** Core's message for an API path it doesn't serve (a later wave builds it). */
-export const NO_SUCH_ENDPOINT = "no such UI API endpoint";
-
-/**
- * True when core doesn't serve this yet: its explicit `501`, or, for an endpoint or chart series
- * in the registry of ones core hasn't built (api/availability.ts), a `404` naming no such
- * endpoint or a `422 unknown series`. The same answer for anything else is an error (a typo in
- * the UI's own paths or series). Screens show "not available yet" and light up once core adds
- * the endpoint.
- */
-export function isNotAvailable(e: unknown): boolean {
-  if (!(e instanceof ApiError)) return false;
-  if (e.status === 501) return true;
-  if (e.status === 404 && (e.message === NO_SUCH_ENDPOINT || e.code === "no_endpoint")) return isNotBuiltEndpoint(e.path);
-  if (e.status === 422) {
-    const series = unknownSeriesOf(e.message);
-    return series !== null && isNotBuiltSeries(series);
-  }
-  return false;
-}
+/** True for core's `501`: asking again gives the same answer. */
+export const isNotAvailable = (e: unknown): boolean => e instanceof ApiError && e.status === 501;
 
 const STATUS_TEXT: Record<number, string> = {
   0: "Core can't be reached. Check the network or whether picket-core is running.",

@@ -1,10 +1,10 @@
 // A reconnect or a recovery replaces reads still in flight, first reads included.
+import * as React from "react";
 import { describe, expect, it, vi } from "vitest";
-import { waitFor } from "@testing-library/react";
-import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { renderHook, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { applyEvent, invalidateAll, resync } from "@/api/events";
-import { downloadCap, qk } from "@/api/queries";
-import { DEFAULT_DOWNLOAD_MIB } from "@/lib/import-file";
+import { qk, useSettings } from "@/api/queries";
 
 /** A response the test holds back and sends when it chooses. */
 function held<V>() {
@@ -71,29 +71,31 @@ describe("a reconnect or a recovery replaces reads still in flight, first reads 
     qc.clear();
   });
 
-  it("an import's read of the download cap gets the settings read after it, not core's default", async () => {
+  it("an import's download cap is the one read after a reconnect, not the answer from before it", async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const before = held<Response>();
+    const settings = (max_download_mib: number) =>
+      new Response(JSON.stringify({ settings: { feeds: { max_download_mib } } }), { headers: { "content-type": "application/json" } });
     let reads = 0;
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => {
-        reads++;
-        if (reads === 1) return before.promise;
-        return new Response(JSON.stringify({ settings: { feeds: { max_download_mib: 512 } } }), { headers: { "content-type": "application/json" } });
-      }),
+      vi.fn(async () => (++reads === 1 ? before.promise : settings(512))),
     );
-    const cap = downloadCap(qc);
+    const caps: (number | undefined)[] = [];
+    const { unmount } = renderHook(
+      () => {
+        const cap = useSettings().data?.settings.feeds?.max_download_mib;
+        caps.push(cap);
+        return cap;
+      },
+      { wrapper: ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider> },
+    );
     await waitFor(() => expect(reads).toBe(1));
     invalidateAll(qc);
-    before.send(new Response(JSON.stringify({ settings: { feeds: { max_download_mib: 64 } } }), { headers: { "content-type": "application/json" } }));
-    expect(await cap).toEqual({ bytes: 512 * 1024 * 1024, fromSettings: true });
+    before.send(settings(64));
+    await waitFor(() => expect(caps.at(-1)).toBe(512));
+    expect(caps).not.toContain(64);
     expect(reads).toBe(2);
-    // Settings core can't give are asked for once: core's default.
-    const failing = vi.fn(async () => new Response(JSON.stringify({ error: { code: "unavailable", message: "core is busy" } }), { status: 503, headers: { "content-type": "application/json" } }));
-    vi.stubGlobal("fetch", failing);
-    expect(await downloadCap(new QueryClient())).toEqual({ bytes: DEFAULT_DOWNLOAD_MIB * 1024 * 1024, fromSettings: false });
-    expect(failing).toHaveBeenCalledTimes(1);
+    unmount();
   });
-
 });

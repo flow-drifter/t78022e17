@@ -1,38 +1,27 @@
-// A profile's model (features/profiles/model.ts): values and provenance, the checks core makes,
-// the moves between the trial and the block list, staged changes in words, and how far a
-// trial's figures can be trusted.
+// A profile's model (features/profiles/model.ts): values and the paths set here, the checks core
+// makes, the moves between the trial and the block list, and what a trial records.
 import { describe, expect, it } from "vitest";
-import type { BundleDef, ConfigChange, LookupProviderDef, ProfileDef } from "@/api/types";
-import { COUPLED_FIELDS, mergeKeepingMine } from "@/lib/merge";
+import type { BundleDef, LookupProviderDef, ProfileDef } from "@/api/types";
+import { mergeIntents, overlapsOf } from "@/features/lists/inherit";
 import {
   COLOURS,
+  PROFILE_LAYERS,
   nextColour,
-  TRIAL_CAPS,
-  TRIAL_DEVICE_ROWS,
-  awaitingFirstBuild,
   bodyOf,
-  changeLines,
   copyOf,
   effectiveScope,
   enforceTrial,
   fieldOf,
   hiddenWhy,
-  intentOf,
   isSet,
   moved,
   overridesOf,
   profileBlockedWarnings,
   profileWarnings,
-  provenanceOf,
   soundValues,
   stopTrial,
   trialChoices,
   trialCoverage,
-  trialDevices,
-  trialNames,
-  trialStart,
-  trialTotal,
-  unknownLimits,
   validateProfile,
   valueWords,
   valuesOf,
@@ -89,20 +78,6 @@ describe("where a setting's value comes from", () => {
     expect(valueWords("forward_zones", base())).toBe("no forward zone");
   });
 
-  it("is Set here when the profile's intent sets it (#71), with what it inherits in words", () => {
-    expect(provenanceOf("query_log", base())).toEqual({ source: "default" });
-    expect(provenanceOf("query_log", base({ query_log: "blocked_and_problems" }, ["query_log"]))).toEqual({ source: "override", inherited: "All queries" });
-    expect(provenanceOf("temporary_allows.max_duration", base({ temporary_allows: { max_duration: "2h" } }, ["temporary_allows.max_duration"]))).toEqual({ source: "override", inherited: "1 day" });
-    expect(provenanceOf("traffic_alerts.lookup_providers", base({ traffic_alerts: { lookup_providers: [] } }, ["traffic_alerts.lookup_providers"]))).toEqual({ source: "override", inherited: "every security lookup provider" });
-    // A value set here that equals what it inherits is still set here; a value that differs but
-    // is not set here is what the profile inherits (a release's other default).
-    expect(provenanceOf("query_log", base({}, ["query_log"]))).toEqual({ source: "override", inherited: "All queries" });
-    expect(provenanceOf("query_log", base({ query_log: "none" }))).toEqual({ source: "default" });
-    // What Reset brings back is what core says the profile inherits.
-    const inherited = valuesOf({ query_log: "none" });
-    expect(provenanceOf("query_log", base({}, ["query_log"]), inherited)).toEqual({ source: "override", inherited: "No queries" });
-  });
-
   it("keeps the paths a stored intent sets, a blocked reply and the TTL range whole", () => {
     expect(overridesOf({ id: "kids", name: "Kids", block: ["b"], query_log: "none", temporary_allows: { max_duration: "2h" }, block_response: { type: "nxdomain" }, ttl: { max: 60 } })).toEqual(["block_response", "query_log", "temporary_allows.max_duration", "ttl"]);
     const v = base({}, ["block_response"]);
@@ -111,16 +86,6 @@ describe("where a setting's value comes from", () => {
     expect(withOverride(v, "block_response.type", false).$overrides).toEqual([]);
     expect(withOverride(v, "ttl.min", true).$overrides).toEqual(["block_response", "ttl"]);
     expect(withOverride(v, "upstream_group", true)).toBe(v);
-  });
-
-  it("turns a whole profile into its intent: its relationships, and the behaviour it sets only", () => {
-    const enforced = { id: "kids", name: "Kids", block: ["a", "t"], trial_bundles: [], query_log: "all" } as ProfileDef;
-    expect(intentOf(enforced, { id: "kids", block: ["a"], query_log: "none" })).toEqual({ id: "kids", name: "Kids", block: ["a", "t"], trial_bundles: [], query_log: "none" });
-  });
-
-  it("gives no provenance to a name, a reference to another object, or a list of objects", () => {
-    // The upstream group "cloudflare" is a reference to a system object, not a setting's default.
-    for (const f of ["name", "id", "dns_name", "upstream_group", "block", "allow", "trial_bundles", "lookup_providers", "forward_zones"]) expect(provenanceOf(f, base())).toBeUndefined();
   });
 });
 
@@ -292,26 +257,10 @@ describe("trial and block list", () => {
   });
 });
 
-describe("what a change does", () => {
-  it("says each staged change in a sentence, and an enforcement as one", () => {
+describe("what a change warns of", () => {
+  it("warns that a new DNS name cuts off clients set up with the old one, and of each problem of a blocked reply", () => {
     const saved = base({ block: ["a", "b"], trial_bundles: ["t"], allow: ["ok"] });
-    expect(changeLines(saved, saved)).toEqual([]);
-    const enforced = { ...saved, ...enforceTrial(saved, "t") };
-    expect(changeLines(saved, enforced)).toEqual(["t: from trial to enforcing. Names it matches are blocked for every device that gets this profile."]);
-    expect(changeLines(saved, { ...saved, trial_bundles: [] })[0]).toMatch(/^Stops the trial of t\. No reply changes; its results stay/);
-    expect(changeLines(saved, { ...saved, trial_bundles: ["t", "n"] })[0]).toMatch(/^Starts a trial of n: core counts what it would have blocked from then on/);
-    expect(changeLines(saved, { ...saved, block: ["a"] })[0]).toMatch(/^Stops blocking with b/);
-    expect(changeLines(saved, { ...saved, query_log: "none" })[0]).toMatch(/^Query log goes from All queries to No queries/);
-    expect(changeLines(saved, { ...saved, ttl: { min: 0, max: 60 } })).toEqual(["Changes longest answer lifetime."]);
-    // The same lookup providers in another order: said, with the order it takes (#71).
-    const lp = (ids: string[]) => ids.map((provider) => ({ provider, timing: "after_answer" as const, include_bundles: [], exclude_bundles: [] }));
-    const asked = base({ lookup_providers: lp(["a", "b", "c"]) });
-    expect(changeLines(asked, { ...asked, lookup_providers: lp(["c", "a", "b"]) })).toEqual(["Lookup providers are asked in a new order: c, a, b."]);
-    // Changing DNS name warns about clients using the old DoH/DoT address while keeping id and UniFi objects.
     const renamed = { ...saved, dns_name: "children" };
-    expect(changeLines(saved, renamed)).toEqual([
-      "DNS name changes from kids to children. Clients still set up with the old DoH URL or DoT name will be refused once edges apply this change. Its internal id and UniFi groups and tags stay.",
-    ]);
     expect(profileWarnings(renamed, saved).basics).toMatch(/old DoH URL or DoT name will be refused/);
     expect(profileWarnings(saved, saved).basics).toBeUndefined();
     expect(profileWarnings(renamed).basics).toBeUndefined();
@@ -325,106 +274,29 @@ describe("what a change does", () => {
     expect(profileWarnings(bothBlocked).blocked).toMatch(/open no firewall entry.*at most 890 seconds/i);
   });
 
-  it("keeps the same words while a list is reordered further, and says what the order decides", () => {
-    const saved = base({ block: ["a", "b", "c"] });
-    const once = changeLines(saved, { ...saved, block: ["b", "a", "c"] });
-    const twice = changeLines(saved, { ...saved, block: ["b", "c", "a"] });
-    expect(once).toEqual(twice);
-    expect(once[0]).toMatch(/The first that blocks or rewrites a name decides the reply/);
-  });
-
-  it("tells that saving mine over a change made elsewhere undoes an enforcement", () => {
+  it("saves the block list, trials and lookups as one, and says so where an enforcement elsewhere is undone", () => {
     // The form was opened with t on trial. Elsewhere t was enforced; here the block list was reordered.
-    const opened = base({ block: ["a", "b"], trial_bundles: ["t"] });
+    const opened = { id: "kids", name: "Kids", block: ["a", "b"], trial_bundles: ["t"] };
     const mine = { ...opened, block: ["b", "a"] };
-    const theirs = { ...opened, ...enforceTrial(opened, "t") };
-    const merged = mergeKeepingMine(opened, mine, theirs, COUPLED_FIELDS.profiles);
-    expect(merged.replaced).toEqual([["block", "trial_bundles", "lookup_providers"]]);
-    const lines = changeLines(theirs, merged.value);
-    expect(lines.some((l) => l.startsWith("Stops blocking with t"))).toBe(true);
-    expect(lines.some((l) => l.startsWith("Starts a trial of t"))).toBe(true);
+    const theirs = { ...opened, ...enforceTrial(opened, "t"), name: "Children" };
+    expect(theirs).toMatchObject({ block: ["a", "b", "t"], trial_bundles: [] });
+    // t is not left out of both lists.
+    expect(mergeIntents(opened, mine, theirs, PROFILE_LAYERS)).toEqual({ ...mine, name: "Children" });
+    expect(overlapsOf(opened, mine, theirs, PROFILE_LAYERS)).toEqual(["block", "trial_bundles"]);
+    // A lookup asked before answering has the bundles in its scope: it goes with the two lists.
+    const asked = { ...opened, lookup_providers: [{ provider: "q9", timing: "before_answer" }] };
+    expect(mergeIntents(opened, mine, asked, PROFILE_LAYERS)).toEqual(mine);
+    expect(overlapsOf(opened, mine, asked, PROFILE_LAYERS)).toEqual(["block", "lookup_providers"]);
   });
 });
 
-describe("how far a trial's figures can be trusted", () => {
-  it("gives the total as exact below the per-hour read limit, else as a lower bound", () => {
-    expect(trialTotal(199_999)).toEqual({ state: "ok", value: 199_999 });
-    expect(trialTotal(TRIAL_CAPS.perHour)).toMatchObject({ state: "partial", value: 200_000 });
-  });
-
-  it("calls the names list whole when it is shorter than 100 rows and every match was read", () => {
-    expect(trialNames(40, 12)).toMatchObject({ complete: true, note: "Every name it would have blocked in this time range: 12 names." });
-    expect(trialNames(5_000, 100)).toMatchObject({ complete: false, note: "The 100 names with the most matches. There are 100 or more." });
-    // Core's limit is on different names: only a full list can hide that it was reached.
-    expect(trialNames(10_001, 100).note).toBe(
-      "The 100 names with the most matches. There are 100 or more. Core collects at most 10,000 different names: with more matches than that, a name it met after those is missing however often it matched.",
-    );
-    // A short list holds every name core met, however many matches they had.
-    expect(trialNames(150_000, 99)).toMatchObject({ complete: true, note: "Every name it would have blocked in this time range: 99 names." });
-    // At the per-hour read limit matches may be unread: no list is whole.
-    expect(trialNames(TRIAL_CAPS.perHour, 12)).toMatchObject({ complete: false });
-    expect(trialNames(TRIAL_CAPS.perHour, 12).note).toMatch(/^With 200,000 matches or more, core may not have read them all: it reads at most 200,000 per hour of the log\. Names can be missing/);
-  });
-
-  it("says a devices row is a device or a source address, and states their number only when the list is whole", () => {
-    // Core keys a match by the record's device, else by its source address: every match has a row.
-    expect(trialDevices(40, 3, 12)).toEqual({ complete: true, note: `3 devices would have been affected in this time range. ${TRIAL_DEVICE_ROWS}` });
-    expect(TRIAL_DEVICE_ROWS).toMatch(/Queries they could not tie to a device are listed under the source address they came from/);
-    expect(trialDevices(40, 3, 12).note).not.toMatch(/in no row/);
-    expect(trialDevices(0, 0, 0).note).toBe("No device would have been affected in this time range.");
-    expect(trialDevices(4, 0, 2).note).toBe("The matching records carry no device and no source address, so no device is listed.");
-    expect(trialDevices(4_000, 100, 12)).toMatchObject({ complete: false });
-    expect(trialDevices(4_000, 100, 12).note).toMatch(/^The 100 devices with the most matches\. There are 100 or more\. A row is a device/);
-    // Core's limit is on different devices: a short list is whole whatever the number of matches.
-    expect(trialDevices(60_000, 40, 12)).toMatchObject({ complete: true });
-    expect(trialDevices(60_000, 40, 12).note).toMatch(/^40 devices would have been affected/);
-    expect(trialDevices(5_001, 100, 12).note).toMatch(/Core collects at most 5,000 different devices/);
-    // A match core left out for its name is under no device either: with a full names list and
-    // more matches than the name limit, the devices' counts cannot be trusted.
-    const cut = trialDevices(10_001, 40, 100);
-    expect(cut.complete).toBe(false);
-    expect(cut.note).toMatch(/a match of a further name is counted under no device.*How many devices are affected is not known\./);
-    expect(cut.note).not.toMatch(/40 devices/);
-    expect(trialDevices(10_000, 40, 100).complete).toBe(true);
-    const unread = trialDevices(TRIAL_CAPS.perHour, 40, 12);
-    expect(unread.complete).toBe(false);
-    expect(unread.note).toMatch(/^With 200,000 matches or more.*How many devices are affected is not known\./);
-  });
+describe("what a trial records", () => {
 
   it("says what a trial records by the profile's query log now", () => {
     expect(trialCoverage("all")).toMatchObject({ tone: "ok" });
     expect(trialCoverage("blocked_and_problems").text).toMatch(/still collect matching queries/i);
     expect(trialCoverage("none").text).toMatch(/still collect matching queries/i);
     expect(trialCoverage("all").text).toMatch(/now logs all queries/);
-  });
-
-  it("keeps core's limit sentences it does not already say", () => {
-    expect(unknownLimits(["Query log is All queries: every query is logged, so every query a trial takes is checked.", "Results arrive after ingest.", "Something new."])).toEqual(["Something new."]);
-    // Core's coverage sentence for every query log choice is said in the UI's words; "no such profile" is not.
-    for (const l of ["Query log is Blocked and problem queries: core logs blocks.", "Query log is No queries: core logs none."]) expect(unknownLimits([l])).toEqual([]);
-    expect(unknownLimits(["No such profile: only records already stored are checked."])).toEqual(["No such profile: only records already stored are checked."]);
-  });
-
-  it("finds when a trial started in the journal's newest rows, or says it is not known", () => {
-    const row = (id: number, diff: unknown, entity_id = "kids", entity = "profile"): ConfigChange => ({ id, at: `2026-11-2${id}T10:00:00Z`, entity, entity_id, diff, source_ip: null });
-    const start = row(2, { op: "update", changes: { trial_bundles: { before: [], after: ["t"] } } });
-    const other = row(3, { op: "update", changes: { query_log: { before: "all", after: "none" } } });
-    expect(trialStart([other, start], "kids", "t", false)).toEqual({ known: true, at: start.at });
-    expect(trialStart([row(4, { op: "create", after: { trial_bundles: ["t"] } })], "kids", "t", true)).toMatchObject({ known: true });
-    // Another profile's, another object's, or no row at all.
-    expect(trialStart([row(2, start.diff, "other")], "kids", "t", false)).toEqual({ known: false, read: 1, complete: false });
-    expect(trialStart([row(2, start.diff, "kids", "listener")], "kids", "t", true)).toEqual({ known: false, read: 1, complete: true });
-    // A row where it left the list contradicts a trial running now: nothing older is trusted.
-    const left = row(5, { op: "update", changes: { trial_bundles: { before: ["t"], after: [] } } });
-    expect(trialStart([left, start], "kids", "t", false).known).toBe(false);
-  });
-
-  it("knows a trial is waiting while its bundle has no built version", () => {
-    const st = (bundle: string, head: string | null) => ({ bundle, head }) as never;
-    expect(awaitingFirstBuild("t", [st("t", null)])).toBe(true);
-    expect(awaitingFirstBuild("t", [st("t", "abc")])).toBe(false);
-    expect(awaitingFirstBuild("t", undefined)).toBeNull();
-    expect(awaitingFirstBuild("t", [st("other", "abc")])).toBeNull();
   });
 });
 

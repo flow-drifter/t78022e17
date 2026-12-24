@@ -357,6 +357,18 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     expect(await screen.findByRole("button", { name: "Reset zoom" })).toBeInTheDocument();
   });
 
+  it.each([
+    ["", "suffix"],
+    ["&match=substring", "substring"],
+    ["&match=glob", "suffix"],
+  ])("matches a linked name with \"%s\" as a %s", async (param, match) => {
+    const api = mockApi();
+    renderLive(`/queries?from=2026-11-24T00:00:00Z&to=2026-11-24T02:00:00Z&qname=direct.example${param}`);
+    for (const path of ["/logs", "/logs/totals"]) {
+      await waitFor(() => expect(api.calls.find((c) => c.path === path)?.query.get("match")).toBe(match));
+    }
+  });
+
   it("removes standalone Gateway/IP/Match toolbar controls while supporting lookup filtering and direct investigation links", async () => {
     const api = mockApi(
       baseQueryRoutes([

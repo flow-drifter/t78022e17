@@ -4,7 +4,6 @@
 // to a request core would refuse makes the test fail, so hand-written routes can't hide a body or
 // query core would answer with 422.
 import doc from "@/api/openapi.json";
-import { isNotBuiltEndpoint } from "@/api/availability";
 import { parseDuration } from "@/lib/format";
 import alertKinds from "./fixtures/alert-kinds.json";
 
@@ -761,7 +760,7 @@ const EXPORT_AS_FILE = /^\uFEFF?[ \t\r\n]*\{[ \t\r\n]*"picket_feed_export"/;
 export function contractViolations(method: string, path: string, query: URLSearchParams, body: unknown, lookup?: Lookup, contentType?: string | null): string[] {
   if (!path.startsWith("/") || path.startsWith("/events")) return [];
   const found = findOperation(method, path);
-  if (!found) return isNotBuiltEndpoint(path) ? [] : [`${method} ${path}: core serves no such endpoint`];
+  if (!found) return [`${method} ${path}: core serves no such endpoint`];
   const out: string[] = [];
   const params = ((found.op.parameters as Schema[] | undefined) ?? []).filter((p) => p.in === "query");
   const byName = new Map(params.map((p) => [p.name as string, p]));

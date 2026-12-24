@@ -7,8 +7,6 @@ import { qk } from "./keys";
 import type { MetricsTimeRange } from "./metrics";
 
 export type LogTotalsView = components["schemas"]["LogTotals"];
-export type UnifiClientView = components["schemas"]["ClientView"];
-
 export type LogTotalsFilter = Omit<QueryParams<"getLogTotals">, "window">;
 export type LogsPageFilter = Omit<QueryParams<"searchLogs">, "cursor">;
 export type SeenDevicesFilter = Omit<QueryParams<"listDevices">, "cursor">;

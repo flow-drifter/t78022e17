@@ -293,7 +293,6 @@ const EVENT_KEPT: readonly (readonly unknown[])[] = [
   qk.settings,
   qk.identity,
   qk.tempAllows,
-  qk.querySummary,
   qk.dnssecResults,
   qk.dnssecQueue,
   ["bundles"],
@@ -379,7 +378,6 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       // membership too.
       invPaged(["bundlePublicSuffixes"]);
       invPaged(["bundleCancellations"]);
-      inv(qk.review);
       inv(qk.providerStatus);
       inv(qk.feedStatus);
       // A provider check that finds new files adds feeds and raises feed_added:
@@ -439,7 +437,6 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
         { queryKey: ["allow-grants"], predicate: (q) => allowGrantsChanged(q.queryKey, d) },
         { queryKey: ["logs", "item"], predicate: (q) => logRecordTempAllowChanged(q.state.data, d) },
       );
-      inv(qk.querySummary);
       break;
     }
     case "dnssec": {
@@ -532,7 +529,6 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
         // usable meanwhile.
         { queryKey: ["feed-providers"], predicate: (q) => q.queryKey[2] !== "backtest" },
       );
-      inv(qk.review);
       inv(qk.config("feeds"));
       inv(qk.config("feed-providers"));
       inv(qk.attention);

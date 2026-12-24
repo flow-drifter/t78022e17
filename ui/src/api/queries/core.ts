@@ -1,11 +1,10 @@
 // Core itself: identity, settings, the LAN CA rotation, config issues, secrets, jobs. (System area.)
 import * as React from "react";
-import { CancelledError, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { client, request, unwrap } from "../http";
 import { notePageDataset } from "../dataset";
 import { ApiError } from "../errors";
 import { noteSessionView, session } from "../session";
-import { DEFAULT_DOWNLOAD_MIB, type DownloadCap } from "@/lib/import-file";
 import { fetchAllPages } from "../entities";
 import type {
   AccountPreferences,
@@ -138,28 +137,6 @@ export function useSettings(opts: { enabled?: boolean; refetchInterval?: (view: 
 export function fetchSettings(signal?: AbortSignal) {
   return unwrap(client.GET("/api/ui/v1/settings", { signal }));
 }
-
-/**
- * The download size cap an import is bounded by (api.md §7), read from the settings
- * (`feeds.max_download_mib`) as an import starts; core's default (core.md §5) when they can't be
- * read, which the refusal then says.
- */
-export async function downloadCap(qc: QueryClient): Promise<DownloadCap> {
-  // A recovery or reconnect cancels reads in flight (api/events.ts invalidateAll): asked again.
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const s = await qc.query({ queryKey: qk.settings, queryFn: ({ signal }) => fetchSettings(signal), staleTime: 0, retry: false });
-      // Left out, core's default applies (settings.rs serde defaults).
-      return { bytes: (s.settings.feeds?.max_download_mib ?? DEFAULT_DOWNLOAD_MIB) * MIB, fromSettings: true };
-    } catch (e) {
-      // Unreadable settings: core's default below.
-      if (!(e instanceof CancelledError)) break;
-    }
-  }
-  return { bytes: DEFAULT_DOWNLOAD_MIB * MIB, fromSettings: false };
-}
-
-const MIB = 1024 * 1024;
 
 /** Core's `409` code for a settings write whose `base_version` is no longer the settings' version (settings.rs, A-50). */
 export const SETTINGS_CHANGED = "settings_changed";
@@ -605,15 +582,6 @@ async function fetchJobsWithDeadline(qc: QueryClient, signal: AbortSignal) {
     deadline.clear();
     signal.removeEventListener("abort", onAbort);
   }
-}
-
-export function useJobsConfirmationPending(): boolean {
-  const qc = useQueryClient();
-  return React.useSyncExternalStore(
-    (cb) => subscribeJobsConfirmation(qc, cb),
-    () => isJobsConfirmationPending(qc),
-    () => false,
-  );
 }
 
 export function useJobs(refetchInterval?: number) {
