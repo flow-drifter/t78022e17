@@ -1306,12 +1306,15 @@ async fn an_allow_is_asked_for_from_a_logged_block() {
         (StatusCode::CONFLICT, json!("not_a_block")),
         "{v}"
     );
-    let (st, v) = grant(id_of("ads.example"), 7200).await;
-    assert_eq!(
-        (st, v["error"]["code"].clone()),
-        (StatusCode::CONFLICT, json!("too_long")),
-        "{v}"
-    );
+    // The largest ones don't fit in a timestamp.
+    for too_long in [7200, 1 << 48, u64::MAX] {
+        let (st, v) = grant(id_of("ads.example"), too_long).await;
+        assert_eq!(
+            (st, v["error"]["code"].clone()),
+            (StatusCode::CONFLICT, json!("too_long")),
+            "{too_long}: {v}"
+        );
+    }
     let (st, _) = grant(id_of("ads.example"), 30).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
     let (st, v) = grant(id_of("ads.example"), 600).await;
