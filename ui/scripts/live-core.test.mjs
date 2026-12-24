@@ -3838,7 +3838,7 @@ async function verifyQueriesOutOfOrderGrants(
   const replacementId = pendingGrants[0].id;
   assert.notEqual(replacementId, pendingGrantId);
 
-  await inspector.getByRole("button", { name: "Revoke", exact: true }).click();
+  await inspector.getByRole("button", { name: "Cancel request", exact: true }).click();
   const revokeDialog = page.getByRole("dialog");
   await revokeDialog.getByRole("button", { name: "Cancel request", exact: true }).click();
   await revokeDialog.waitFor({ state: "hidden" });

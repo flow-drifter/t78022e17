@@ -183,9 +183,11 @@ class SessionEndedBeforeSave extends Error {
 
 class KeyReplacementRequired extends Error {
   readonly currentKey: string;
-  constructor(currentKey: string) {
+  readonly newKey: string;
+  constructor(currentKey: string, newKey: string) {
     super("Confirm replacing the gateway key fingerprint before saving.");
     this.currentKey = currentKey;
+    this.newKey = newKey;
   }
 }
 
@@ -1622,16 +1624,16 @@ function formatEdgeSettingBaseline(def: EdgeSettingDef, value: unknown): string 
 function buildEdgeStoredBody(
   currentStored: Record<string, unknown>,
   edgeId: string,
-  name: string,
-  key: string,
+  editedName: string | null,
+  editedKey: string | null,
   baseOverrides: EdgeOverrideMap,
   draftOverrides: EdgeOverrideMap,
   validatedValues: EdgeValidatedValues,
 ): EdgeDef {
   let out: Record<string, unknown> = structuredClone(currentStored);
   out.id = edgeId;
-  out.name = name;
-  out.key = key;
+  if (editedName !== null) out.name = editedName;
+  if (editedKey !== null) out.key = editedKey;
   // Core always manages logging.retention_h from retention.short_term.
   deleteEdgePath(out, "logging.retention_h");
 
@@ -1717,6 +1719,13 @@ function EdgeSettingsForm({
   });
   const savingRef = useRef(false);
 
+  const dirty =
+    draft !== null &&
+    (draft.name !== initName || draft.key !== initKey || overridesDiffer(initOverrides, draft.overrides));
+  // Without a difference from what is loaded there is no draft: the next edit starts from there, not from an
+  // older base.
+  if (draft !== null && !dirty) setDraft(null);
+
   function ensureDraft(prev: EdgeDraft | null): EdgeDraft {
     return (
       prev ?? {
@@ -1758,11 +1767,13 @@ function EdgeSettingsForm({
   const name = draft?.name ?? initName;
   const key = draft?.key ?? initKey;
   const currentOverrides = draft?.overrides ?? initOverrides;
+  const { name: baseName, key: storedKey } = draft?.baseStored ?? loadedStored;
+  const baseKey = typeof storedKey === "string" ? storedKey : "";
 
   const saveMutation = useEdgeMutation(
     ({
-      trimmedName,
-      trimmedKey,
+      editedName,
+      editedKey,
       validatedValues,
       baseRevision,
       baseStored,
@@ -1772,8 +1783,8 @@ function EdgeSettingsForm({
       confirmedFromKey,
       mark,
     }: {
-      trimmedName: string;
-      trimmedKey: string;
+      editedName: string | null;
+      editedKey: string | null;
       validatedValues: EdgeValidatedValues;
       baseRevision: string | null;
       baseStored: Record<string, unknown>;
@@ -1798,17 +1809,18 @@ function EdgeSettingsForm({
           const currentKey = resolvedKeyOf(current);
           if (
             currentKey &&
-            normalizeEdgeKey(trimmedKey) !== normalizeEdgeKey(currentKey) &&
+            editedKey !== null &&
+            normalizeEdgeKey(editedKey) !== normalizeEdgeKey(currentKey) &&
             (!confirmedFromKey || normalizeEdgeKey(confirmedFromKey) !== normalizeEdgeKey(currentKey))
           ) {
-            throw new KeyReplacementRequired(currentKey);
+            throw new KeyReplacementRequired(currentKey, editedKey);
           }
         }
         const body = buildEdgeStoredBody(
           current.stored,
           edgeId,
-          trimmedName,
-          trimmedKey,
+          editedName,
+          editedKey,
           baseOverrides,
           draftOverrides,
           validatedValues,
@@ -1820,10 +1832,6 @@ function EdgeSettingsForm({
       }),
   );
 
-  const dirty =
-    draft !== null &&
-    (name !== initName || key !== initKey || overridesDiffer(initOverrides, currentOverrides));
-
   function resetDraft() {
     setDraft(null);
     setFieldErrors({});
@@ -1834,7 +1842,7 @@ function EdgeSettingsForm({
   }
 
   function validateEdgeFields():
-    | { ok: true; name: string; key: string; values: EdgeValidatedValues }
+    | { ok: true; editedName: string | null; editedKey: string | null; values: EdgeValidatedValues }
     | { ok: false; errs: Record<string, string> } {
     const trimmedName = name.trim();
     const trimmedKey = key.trim();
@@ -1867,19 +1875,19 @@ function EdgeSettingsForm({
     if (Object.keys(errs).length > 0) return { ok: false, errs };
     return {
       ok: true,
-      name: trimmedName,
-      key: trimmedKey,
+      editedName: name === baseName || trimmedName === baseName ? null : trimmedName,
+      editedKey: normalizeEdgeKey(trimmedKey) === normalizeEdgeKey(baseKey) ? null : trimmedKey,
       values,
     };
   }
 
-  function handleSaveError(e: unknown, forceOverwrite: boolean, newKey: string) {
+  function handleSaveError(e: unknown, forceOverwrite: boolean) {
     if (e instanceof KeyReplacementRequired) {
       setConflictLatestKey(e.currentKey);
       setKeyConfirm({
         forceOverwrite,
         oldKey: e.currentKey,
-        newKey,
+        newKey: e.newKey,
         gatewayLabel: escapeControl(initName || edgeId),
       });
       return;
@@ -1924,8 +1932,8 @@ function EdgeSettingsForm({
     const mark = session.mark();
     try {
       await saveMutation.mutateAsync({
-        trimmedName: validated.name,
-        trimmedKey: validated.key,
+        editedName: validated.editedName,
+        editedKey: validated.editedKey,
         validatedValues: validated.values,
         baseRevision,
         baseStored: draft?.baseStored ?? loadedStored,
@@ -1943,7 +1951,7 @@ function EdgeSettingsForm({
       onSaved();
     } catch (e) {
       // A save begun before the session ended asks nothing after it: a confirmation would reopen over sign-in.
-      handleSaveError(session.stillSignedIn(mark) ? e : new SessionEndedBeforeSave(), forceOverwrite, validated.key);
+      handleSaveError(session.stillSignedIn(mark) ? e : new SessionEndedBeforeSave(), forceOverwrite);
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -1960,12 +1968,14 @@ function EdgeSettingsForm({
       setSaveError("Fix the highlighted fields before saving.");
       return;
     }
-    const baselineKey = forceOverwrite ? (conflictLatestKey ?? initKey) : initKey;
-    if (baselineKey && normalizeEdgeKey(validated.key) !== normalizeEdgeKey(baselineKey)) {
+    // Core takes an ordinary save only while the gateway is as the draft found it.
+    const baselineKey = forceOverwrite ? (conflictLatestKey ?? initKey) : baseKey;
+    const newKey = validated.editedKey;
+    if (baselineKey && newKey !== null && normalizeEdgeKey(newKey) !== normalizeEdgeKey(baselineKey)) {
       setKeyConfirm({
         forceOverwrite,
         oldKey: baselineKey,
-        newKey: validated.key,
+        newKey,
         gatewayLabel: escapeControl(initName || edgeId),
       });
       return;

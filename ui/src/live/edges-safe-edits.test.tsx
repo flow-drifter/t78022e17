@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { ControllerView, PendingEdge, PolicyRow, UnifiEdgeStatus } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
@@ -364,7 +364,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     const nameInput = await screen.findByLabelText("Gateway name");
     const keyInput = screen.getByLabelText("Key fingerprint");
 
-    // Unchanged key (even with padding omitted) saves inline without confirmation dialog.
+    // The same key without padding is no edit: it saves inline without confirmation dialog and stays as stored.
     fireEvent.change(nameInput, { target: { value: "Primary gateway" } });
     fireEvent.change(keyInput, { target: { value: FP_A_NO_PAD } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
@@ -385,7 +385,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Replace gateway key fingerprint?")).toBeInTheDocument();
     expect(within(dialog).getByText(/stop accepting reports from the previous key/i)).toBeInTheDocument();
-    expect(within(dialog).getByText(FP_A_NO_PAD)).toBeInTheDocument();
+    expect(within(dialog).getByText(FP_A)).toBeInTheDocument();
     expect(within(dialog).getByText(FP_B)).toBeInTheDocument();
     expect(putCalls).toHaveLength(1);
 
@@ -409,6 +409,127 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     expect(putCalls).toHaveLength(2);
     expect(putCalls[1]?.body.key).toBe(FP_B);
     expect(putCalls[1]?.body.cache).toEqual({ size_mib: 16 });
+  });
+
+  /** Gateway e1's settings as stored and as the form shows them, with every PUT that Core accepted. */
+  function gatewaySettings(first: Record<string, unknown>) {
+    const state = { stored: first, revision: "rev-1", puts: [] as Record<string, unknown>[] };
+    mockApi([
+      ...gatewayReadRoutes(() => state.stored),
+      {
+        method: "GET",
+        path: "/edges/e1/resolved",
+        pure: true,
+        body: () => ({
+          stored: state.stored,
+          effective: { ...state.stored, auto_update: true, firewall: { ack_wait_ms: 20 } },
+          inherited: { auto_update: true, firewall: { ack_wait_ms: 20 } },
+          revision: state.revision,
+        }),
+      },
+      {
+        method: "PUT",
+        path: "/edges/e1",
+        body: (c: Call) => {
+          state.stored = c.body as Record<string, unknown>;
+          state.puts.push(state.stored);
+          state.revision = `rev-saved-${state.puts.length}`;
+          return { ok: true };
+        },
+      },
+      { method: "GET", path: "/unifi/controllers", pure: true, body: [] },
+      ...UNIFI_PAGE_ROUTES,
+    ]);
+    return state;
+  }
+
+  it("keeps a name and key changed elsewhere when only a setting was edited, without asking about the key", async () => {
+    const core = gatewaySettings({ id: "e1", name: "Home gateway", key: FP_A, bundle_budget_mib: 64 });
+    const { qc } = renderLive("/unifi/e1/settings");
+    const nameInput = await screen.findByLabelText("Gateway name");
+    fireEvent.change(screen.getByLabelText("Bundles (MiB)"), { target: { value: "128" } });
+    // A name and key typed back to their start, or the same key without padding, are not edits.
+    fireEvent.change(nameInput, { target: { value: "Attic" } });
+    fireEvent.change(nameInput, { target: { value: "Home gateway " } });
+    fireEvent.change(screen.getByLabelText("Key fingerprint"), { target: { value: FP_A_NO_PAD } });
+
+    // Someone else renames the gateway and replaces its key, and the page reads that before the save.
+    core.stored = { ...core.stored, name: "Renamed elsewhere", key: FP_B };
+    core.revision = "rev-2";
+    await act(async () => {
+      await qc.invalidateQueries();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Gateway changed elsewhere")).toBeInTheDocument();
+    expect(screen.queryByText("Replace gateway key fingerprint?")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
+    expect(await screen.findByText("Gateway settings saved")).toBeInTheDocument();
+    expect(core.puts).toEqual([{ id: "e1", name: "Renamed elsewhere", key: FP_B, bundle_budget_mib: 128 }]);
+  });
+
+  it("asks about an edited key on overwrite against the key now stored, and keeps a name changed elsewhere", async () => {
+    const core = gatewaySettings({ id: "e1", name: "Home gateway", key: FP_A });
+    renderLive("/unifi/e1/settings");
+    fireEvent.change(await screen.findByLabelText("Key fingerprint"), { target: { value: FP_B } });
+    core.stored = { ...core.stored, name: "Renamed elsewhere", key: FP_PEND_1_DISPLAY };
+    core.revision = "rev-2";
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Replace key" }));
+    expect(await screen.findByText("Gateway changed elsewhere")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(FP_PEND_1_DISPLAY)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Replace key" }));
+    expect(await screen.findByText("Gateway settings saved")).toBeInTheDocument();
+    expect(core.puts).toEqual([{ id: "e1", name: "Renamed elsewhere", key: FP_B }]);
+  });
+
+  it("takes a rename back as an edit after someone else saved the drafted name", async () => {
+    const core = gatewaySettings({ id: "e1", name: "Home gateway", key: FP_A });
+    const { qc } = renderLive("/unifi/e1/settings");
+    const nameInput = await screen.findByLabelText("Gateway name");
+    fireEvent.change(nameInput, { target: { value: "Attic" } });
+    core.stored = { ...core.stored, name: "Attic" };
+    core.revision = "rev-2";
+    await act(async () => {
+      await qc.invalidateQueries();
+    });
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Apply Changes" })).not.toBeInTheDocument());
+    core.stored = { ...core.stored, bundle_budget_mib: 128 };
+    core.revision = "rev-3";
+    await act(async () => {
+      await qc.invalidateQueries();
+    });
+    await waitFor(() => expect(screen.getByLabelText("Bundles (MiB)")).toHaveValue("128"));
+
+    fireEvent.change(nameInput, { target: { value: "Home gateway" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Gateway settings saved")).toBeInTheDocument();
+    expect(core.puts).toEqual([{ id: "e1", name: "Home gateway", key: FP_A, bundle_budget_mib: 128 }]);
+  });
+
+  it("asks about an edited key against the key it replaces, not one the page read meanwhile", async () => {
+    const start = { id: "e1", name: " Home gateway", key: FP_A };
+    const core = gatewaySettings(start);
+    const { qc } = renderLive("/unifi/e1/settings");
+    fireEvent.change(await screen.findByLabelText("Key fingerprint"), { target: { value: FP_B } });
+    // Removing the space around the stored name is an edit.
+    fireEvent.change(screen.getByLabelText("Gateway name"), { target: { value: "Home gateway" } });
+    core.stored = { ...start, key: FP_B };
+    await act(async () => {
+      await qc.invalidateQueries();
+    });
+    core.stored = start;
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(FP_A)).toBeInTheDocument();
+    expect(core.puts).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Replace key" }));
+    expect(await screen.findByText("Gateway settings saved")).toBeInTheDocument();
+    expect(core.puts).toEqual([{ id: "e1", name: "Home gateway", key: FP_B }]);
   });
 
   it("keeps the gateway key confirmation closed over sign-in, including one a save in flight asks for after expiry, and keeps the draft (#1504)", async () => {

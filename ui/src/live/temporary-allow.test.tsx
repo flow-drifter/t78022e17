@@ -278,7 +278,8 @@ describe("live temporary allows from blocked queries (#1059)", () => {
       "href",
       "/alerts/412",
     );
-    expect(screen.getAllByRole("button", { name: "Revoke" })).toHaveLength(2);
+    expect(screen.getAllByRole("button", { name: "Revoke" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Cancel request" })).toHaveLength(1);
   });
 
   it("queues and revokes a temporary allow while the gateway is offline, and surfaces stale record 404 refusals", async () => {
@@ -335,7 +336,7 @@ describe("live temporary allows from blocked queries (#1059)", () => {
     expect(await screen.findByText(/Temporary allow queued \(gateway offline\)/i)).toBeInTheDocument();
     expect(await screen.findByText(/Queued on Core while this gateway is offline/i)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel request" }));
     const revokeDialog = await screen.findByRole("dialog");
     expect(within(revokeDialog).getByText("Cancel pending temporary allow?")).toBeInTheDocument();
     expect(within(revokeDialog).getByText(/Branch gateway is currently offline/i)).toBeInTheDocument();
@@ -644,11 +645,10 @@ describe("live temporary allows from blocked queries (#1059)", () => {
     ]);
 
     renderLive(`/queries/${detail.id}`);
-    const revokeButtons = await screen.findAllByRole("button", { name: "Revoke" });
-    expect(revokeButtons).toHaveLength(2);
+    expect(await screen.findAllByRole("button", { name: "Revoke" })).toHaveLength(1);
 
-    // Clicking Revoke on pending grant opens confirmation; Cancel sends nothing.
-    fireEvent.click(revokeButtons[0]!);
+    // Cancelling the pending request opens confirmation; Cancel sends nothing.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel request" }));
     const pendingDialog = await screen.findByRole("dialog");
     expect(within(pendingDialog).getByText("Cancel pending temporary allow?")).toBeInTheDocument();
     expect(within(pendingDialog).getByText("Domain and subdomains")).toBeInTheDocument();
@@ -659,7 +659,7 @@ describe("live temporary allows from blocked queries (#1059)", () => {
     expect(revokeCalls).toEqual([]);
 
     // Confirming pending grant sends once.
-    fireEvent.click(screen.getAllByRole("button", { name: "Revoke" })[0]!);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel request" }));
     const confirmPending = await screen.findByRole("dialog");
     fireEvent.click(within(confirmPending).getByRole("button", { name: "Cancel request" }));
     expect(await screen.findByText("Pending temporary allow revoked")).toBeInTheDocument();
@@ -719,13 +719,13 @@ describe("live temporary allows from blocked queries (#1059)", () => {
 
       renderLive(`/queries/${detail.id}`);
       expect(await screen.findByText("Pending")).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Revoke" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Cancel request" })).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Temporary allow pending" })).toHaveAttribute("aria-disabled", "true");
 
       await vi.advanceTimersByTimeAsync(5_500);
 
       await waitFor(() => expect(screen.getByText("Expired")).toBeInTheDocument());
-      expect(screen.queryByRole("button", { name: "Revoke" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Cancel request" })).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Allow temporarily" })).not.toHaveAttribute("aria-disabled", "true");
       expect(grantReads).toBeGreaterThanOrEqual(2);
     } finally {

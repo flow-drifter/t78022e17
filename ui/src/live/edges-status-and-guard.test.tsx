@@ -579,6 +579,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
         source_addr: "192.0.2.20",
         kind: "dns",
         target: "firmware.example",
+        subdomains: true,
         profile: "p1",
         created_at: T0,
         expires_at: "2026-12-20T03:00:00Z",
@@ -631,7 +632,9 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
         alert_id: 301,
       },
     ];
-    let revokedId: string | null = null;
+    // The request behind the active allow, read before the gateway took it: the allow stands for it.
+    grants.push({ ...grants[0]!, id: "allow-sw-1", target: "firmware.example" });
+    const revoked: string[] = [];
     mockApi(
       makeGatewayRoutes({
         status: () => makeEdgeStatus({ online: false }),
@@ -643,7 +646,15 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
             method: "POST",
             path: "/edges/e1/allows/allow-sw-1/revoke",
             body: () => {
-              revokedId = "allow-sw-1";
+              revoked.push("allow-sw-1");
+              return {};
+            },
+          },
+          {
+            method: "POST",
+            path: "/edges/e1/allows/grant-pend-1/revoke",
+            body: () => {
+              revoked.push("grant-pend-1");
               return {};
             },
           },
@@ -663,12 +674,84 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     expect(screen.getByText(/Queued on Core while this gateway is offline/)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Refusal alert #301/ })).toHaveAttribute("href", "/alerts/301");
 
-    const [firstRevoke] = screen.getAllByRole("button", { name: "Revoke" });
-    expect(firstRevoke).toBeDefined();
-    if (firstRevoke) fireEvent.click(firstRevoke);
-    await waitFor(() => {
-      expect(revokedId).toBe("allow-sw-1");
+    // Revoke asks first, naming the gateway, client and scope; Cancel sends nothing.
+    fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    let dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Revoke temporary access?")).toBeInTheDocument();
+    expect(within(dialog).getByText("firmware.example")).toBeInTheDocument();
+    expect(within(dialog).getByText("Home gateway")).toBeInTheDocument();
+    expect(within(dialog).getByText("Core Switch (02:00:00:00:00:aa)")).toBeInTheDocument();
+    expect(within(dialog).getByText("Domain and subdomains")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(revoked).toEqual([]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Revoke access" }));
+    expect(await screen.findByText("Temporary allow revoke requested")).toBeInTheDocument();
+    expect(revoked).toEqual(["allow-sw-1"]);
+
+    // A request still waiting for the gateway is cancelled, also after asking.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel request" }));
+    dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("telemetry.example")).toBeInTheDocument();
+    expect(within(dialog).getByText("Exact domain only")).toBeInTheDocument();
+    expect(revoked).toEqual(["allow-sw-1"]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel request" }));
+    expect(await screen.findByText("Pending temporary allow revoked")).toBeInTheDocument();
+    expect(revoked).toEqual(["allow-sw-1", "grant-pend-1"]);
+  });
+
+  it("asks before revoking on the gateway page, and states an IP allow's scope and one the gateway never reported", async () => {
+    const allow = (allow_id: string, overrides: Partial<TempAllowView>): TempAllowView => ({
+      edge: "e1",
+      allow_id,
+      device: "02:00:00:00:00:cc",
+      created_at: T0,
+      expires_at: "2099-12-20T03:00:00Z",
+      state: "active",
+      revoke_pending: false,
+      ...overrides,
     });
+    const allows = [
+      allow("allow-ip", { kind: "ip", target: "203.0.113.9", subdomains: null }),
+      allow("allow-dns", { kind: "dns", target: "unscoped.example", subdomains: null }),
+    ];
+    const revoked: string[] = [];
+    mockApi(
+      makeGatewayRoutes({
+        status: () => makeEdgeStatus(),
+        tempAllows: () => allows,
+        extraRoutes: [
+          {
+            method: "POST",
+            path: "/edges/e1/allows/allow-dns/revoke",
+            body: () => {
+              revoked.push("allow-dns");
+              return {};
+            },
+          },
+        ],
+      }),
+    );
+
+    renderLive("/unifi/e1");
+    const cardOf = async (target: string) => (await screen.findByText(target)).closest(".live-card") as HTMLElement;
+    fireEvent.click(within(await cardOf("203.0.113.9")).getByRole("button", { name: "Revoke" }));
+    let dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("IP address")).toBeInTheDocument();
+    expect(within(dialog).getByText("02:00:00:00:00:cc")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(revoked).toEqual([]);
+
+    fireEvent.click(within(await cardOf("unscoped.example")).getByRole("button", { name: "Revoke" }));
+    dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Not reported by the gateway")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Revoke access" }));
+    expect(await screen.findByText("Temporary allow revoke requested")).toBeInTheDocument();
+    expect(revoked).toEqual(["allow-dns"]);
   });
 
   it("expires Online to Offline at Core's 90s threshold without manual reload or events and recovers on a fresh edge_status event (#1328 check #4)", async () => {

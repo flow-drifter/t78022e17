@@ -354,8 +354,9 @@ export function useGrantExpiryNow(
   return asOfMs;
 }
 
-function revokeScopeLabel(kind: "dns" | "ip", subdomains: boolean): string {
+function revokeScopeLabel(kind: "dns" | "ip", subdomains: boolean | null | undefined): string {
   if (kind === "ip") return "IP address";
+  if (subdomains == null) return "Not reported by the gateway";
   return subdomains ? "Domain and subdomains" : "Exact domain only";
 }
 
@@ -392,12 +393,13 @@ export function RevokeTemporaryAllowAction({
   allowId: string;
   target: string;
   flagged: ReadonlySet<string>;
-  subdomains: boolean;
+  /** Null when the gateway never reported a DNS allow's scope. */
+  subdomains: boolean | null | undefined;
   kind?: "dns" | "ip";
   clientLabel: string;
   pendingRequest: boolean;
   profileLabel?: string | null;
-  expiresAt?: string;
+  expiresAt?: string | null;
 }>) {
   const { notify } = useLiveSession();
   const revokeMutation = useRevokeTempAllow();
@@ -433,7 +435,7 @@ export function RevokeTemporaryAllowAction({
   }
 
   return (
-    <Action danger label="Revoke" title={title} submit={submit} apply={applyRevoke}>
+    <Action danger label={pendingRequest ? "Cancel request" : "Revoke"} title={title} submit={submit} apply={applyRevoke}>
       <p>{revokeConsequenceText(pendingRequest, edgeOffline, gatewayName)}</p>
       <FactList rows={rows} />
     </Action>
@@ -461,7 +463,7 @@ function unavailableTempAllowInfo(params: {
       return {
         label: "Temporary allow pending",
         reason:
-          "A temporary allow request for this block is already pending on the gateway. Manage or revoke it above.",
+          "A temporary allow request for this block is already pending on the gateway. Cancel it above.",
       };
     }
     if (state.kind === "acknowledged") {
