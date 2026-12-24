@@ -70,13 +70,16 @@ export { StaleEntity };
  * `check` replaces that comparison where the form was edited from something else than the
  * entity's read (a lookup provider's stored intent, #12): it runs in the queue and throws
  * `StaleEntity` itself. `compose` replaces both the comparison and `body`: it runs in the queue,
- * reads what it needs, throws `StaleEntity` itself, and answers the body to send.
+ * reads what it needs, throws `StaleEntity` itself, and answers the body to send. `over` is
+ * "Save mine over it" (`modifyEntity`): it puts the form's edits on what core has now (the stored
+ * intent, for a kind with live defaults), so a field nobody edited here keeps its current value.
  */
 export function useSaveEntity<K extends EntityKind>(kind: K) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, body, base, flags, check, compose }: { id?: string; body: EntityTypes[K]; base?: EntityTypes[K]; flags?: SaveFlags; check?: () => Promise<void>; compose?: () => Promise<Composed<EntityTypes[K]>> }) =>
-      id
+    mutationFn: ({ id, body, base, flags, check, compose, over }: { id?: string; body: EntityTypes[K]; base?: EntityTypes[K]; flags?: SaveFlags; check?: () => Promise<void>; compose?: () => Promise<Composed<EntityTypes[K]>>; over?: (current: EntityTypes[K]) => EntityTypes[K] }): Promise<Outcome> => {
+      if (id && over) return overwriteEntity(kind, id, over, flags);
+      return id
         ? serialised(entityKey(kind, id), async () => {
             const unchanged = async () => {
               if (check) return check();
@@ -94,7 +97,8 @@ export function useSaveEntity<K extends EntityKind>(kind: K) {
             const baseRevision = kind === "bundles" && base !== undefined ? (base as { revision?: string | null }).revision : undefined;
             return updateEntity(kind, id, body, baseRevision ? { ...flags, base_revision: baseRevision } : flags, unchanged);
           })
-        : serialised(entityKey(kind, entityId(body)), () => createEntity(kind, body)),
+        : serialised(entityKey(kind, entityId(body)), () => createEntity(kind, body));
+    },
     // The save ends once the kind is read again (#146): a form that takes its saved values as
     // its new start then finds them in what it reads, rather than the values from before.
     onSettled: () => refreshAfterWrite(qc, kind),
@@ -192,6 +196,13 @@ export async function modifyEntity<K extends EntityKind>(
       throw e;
     }
   });
+}
+
+/** `modifyEntity` with a change that always gives a body, so there is always an outcome. */
+async function overwriteEntity<K extends EntityKind>(kind: K, id: string, over: (current: EntityTypes[K]) => EntityTypes[K], flags?: SaveFlags): Promise<Outcome> {
+  const outcome = await modifyEntity(kind, id, over, flags);
+  if (outcome === null) throw new Error("Nothing was saved.");
+  return outcome;
 }
 
 /** `modifyEntity` as a mutation that invalidates the kind afterwards. */

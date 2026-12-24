@@ -1,23 +1,5 @@
 // Formatting helpers for times, durations, sizes and counts.
 
-const UNITS: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400, w: 604800 };
-
-/** Parses a duration such as `30s`, `2m`, `24h`, `7d`, `1w` or `1h30m` into seconds. */
-export function parseDuration(d: string | null | undefined): number | null {
-  if (typeof d !== "string" || !d) return null;
-  const re = /(\d+(?:\.\d+)?)\s*(ms|s|m|h|d|w)/g;
-  let total = 0;
-  let matched = "";
-  for (const m of d.trim().matchAll(re)) {
-    const unit = m[2];
-    const num = Number(m[1]);
-    matched += m[0];
-    if (unit === "ms") total += num / 1000;
-    else if (unit !== undefined && Object.hasOwn(UNITS, unit)) total += num * (UNITS[unit] ?? 0);
-  }
-  return matched.replace(/\s/g, "") === d.trim().replace(/\s/g, "") && matched ? total : null;
-}
-
 export function formatSeconds(s: number | null | undefined): string {
   if (s === null || s === undefined || !Number.isFinite(s)) return "—";
   const abs = Math.abs(s);

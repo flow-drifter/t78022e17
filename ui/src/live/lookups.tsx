@@ -39,10 +39,10 @@ import type {
   UpstreamDef,
   UpstreamGroupDef,
 } from "@/api/types";
+import { LOOKUP_PROVIDER_LAYERS, overIntent, sameJson } from "@/features/lists/inherit";
 import { asReason, reasonWords } from "@/features/queries/reason";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { generateEntityId } from "@/lib/ids";
-import { deepEqual } from "@/lib/merge";
 import { escapeControl } from "@/lib/text";
 import { useShellOverlay } from "../../console/overlay-context";
 import {
@@ -1048,7 +1048,8 @@ function LookupSettingsForm({
   const preview = useDebouncedLookupPreview();
   const initialDraft = useMemo(() => lookupIntentFromResolved(provider, resolved), [provider, resolved]);
   const [draftOverride, setDraftOverride] = useState<LookupIntentDraft | null>(null);
-  const [editBaseStored, setEditBaseStored] = useState<Record<string, unknown> | null>(null);
+  /** What editing began from: the stored intent, and the body that saves the form unchanged. */
+  const [editBase, setEditBase] = useState<{ stored: Record<string, unknown>; body: LookupProviderDef } | null>(null);
   const [staleEntity, setStaleEntity] = useState<StaleEntity<ResolvedView> | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
@@ -1062,7 +1063,7 @@ function LookupSettingsForm({
 
   function beginEditIfNeeded() {
     if (draftOverride === null) {
-      setEditBaseStored(comparableLookupStored(resolved.stored));
+      setEditBase({ stored: comparableLookupStored(resolved.stored), body: buildLookupPayload(providerId, initialDraft) });
     }
     setStaleEntity(null);
     setFieldErrors({});
@@ -1084,7 +1085,7 @@ function LookupSettingsForm({
   function resetDraft() {
     preview.cancel(true);
     setDraftOverride(null);
-    setEditBaseStored(null);
+    setEditBase(null);
     setStaleEntity(null);
     setFieldErrors({});
     setSaveError("");
@@ -1110,7 +1111,7 @@ function LookupSettingsForm({
       setSaveError(validation.message);
       throw new Error(validation.message);
     }
-    const baseSnapshot = editBaseStored ?? comparableLookupStored(resolved.stored);
+    const baseSnapshot = editBase?.stored ?? comparableLookupStored(resolved.stored);
     try {
       const body = buildLookupPayload(providerId, draft);
       const outcome = await saveProvider.mutateAsync({
@@ -1125,10 +1126,11 @@ function LookupSettingsForm({
                   params: { path: { id: providerId } },
                 }),
               );
-              if (!deepEqual(comparableLookupStored(fresh.stored), baseSnapshot)) {
+              if (!sameJson(comparableLookupStored(fresh.stored), baseSnapshot)) {
                 throw new StaleEntity(fresh);
               }
             },
+        over: overwrite ? (current) => overIntent(editBase?.body, body, current, LOOKUP_PROVIDER_LAYERS) : undefined,
       });
       const warnings = outcomeWarningMessages(outcome);
       onSavedWarnings(warnings);

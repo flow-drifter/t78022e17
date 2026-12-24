@@ -7,6 +7,7 @@ import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entit
 import { useProviderStatuses } from "@/api/queries/lists";
 import type { Alert, FeedProviderDef, ProviderStatus, ProxyDef, QueueStatus, SecretView, SqsQueueDef } from "@/api/types";
 import { isSlug, slugFromName } from "@/lib/ids";
+import { merge3 } from "@/lib/merge";
 import { secretNameOf, secretReference } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
 import {
@@ -569,12 +570,14 @@ export function QueueForm({
       setSaveError(built.error ?? "Check the highlighted fields.");
       return;
     }
+    const mine = built.body;
     submittingRef.current = true;
     try {
       await saveQueue.mutateAsync({
         id: existing?.id,
-        body: built.body,
-        base: overwrite ? undefined : baseQueue,
+        body: mine,
+        base: baseQueue,
+        over: overwrite ? (current) => merge3(baseQueue ?? current, mine, current) : undefined,
       });
       if (!stillActive()) return;
       setEditState(EMPTY_QUEUE_EDIT);

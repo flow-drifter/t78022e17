@@ -7,7 +7,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import core from "../src/test/fixtures/core.json";
 import wave5 from "../src/test/fixtures/w5.json";
 import { durationSecs, edgeRetentionH } from "../src/test/local-core";
-import { parseDuration } from "../src/lib/format";
+import { parseCoreDuration } from "../src/lib/duration";
 import { handle } from "../demo/api";
 import { queryAdmitted, queryLogged, seed } from "../demo/seed";
 import type { Entry } from "./catalog";
@@ -448,10 +448,10 @@ describe("settings numeric day serialization, bounds, reload, and reset", () => 
     expect(parseDaysSetting(null, field)).toBeNull();
 
     // The serialized duration is accepted by both UI and Core-mirror duration parsers.
-    expect(parseDuration(parseDaysSetting("1e1", field))).toBe(10 * 86_400);
+    expect(parseCoreDuration(parseDaysSetting("1e1", field)!)).toBe(10 * 86_400);
     expect(durationSecs(parseDaysSetting("1e1", field)!)).toBe(10 * 86_400);
     expect(edgeRetentionH(parseDaysSetting("1e1", field)!)).toBe(240);
-    expect(parseDuration("1e1d")).toBeNull();
+    expect(parseCoreDuration("1e1d")).toBeNull();
     expect(durationSecs("1e1d")).toBeNull();
 
     for (const invalid of ["0", "-1", "367", "1e3", "1.5", "1e-1", "0.5", "1.25e1", "", "   ", "10d", "0x10", "1e309"]) {

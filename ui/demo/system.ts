@@ -14,7 +14,7 @@ import { PROXIES, SQS_QUEUES } from "./connections";
 import { feedEntries, hex, iso, lastSeenOf, type DemoState } from "./seed";
 import { providerView } from "../src/test/feed-core";
 import { feedBlocks, savedIntent } from "./lists";
-import { parseDuration } from "../src/lib/format";
+import { parseCoreDuration } from "../src/lib/duration";
 import { rangeOf } from "./window";
 import { rotateControllersForSecret } from "./unifi";
 import openapi from "../src/api/openapi.json";
@@ -617,10 +617,10 @@ export function withSystem(inner: Inner): Inner {
           return ok(
             raw.map((entry) => {
               const hasOverride = entry.delay.applicable && Object.hasOwn(delays, entry.kind);
-              const parsed = hasOverride ? parseDuration(delays[entry.kind]) : null;
+              const parsed = hasOverride ? parseCoreDuration(delays[entry.kind] ?? "") : null;
               let effective_s: number | null = null;
               if (entry.delay.applicable) {
-                effective_s = parsed !== null ? Math.round(parsed) : (entry.delay.default_s ?? null);
+                effective_s = parsed !== null ? parsed : (entry.delay.default_s ?? null);
               }
               let boundary = entry.boundary;
               if (entry.kind === "core_disk_low" && boundary) {
@@ -654,8 +654,8 @@ export function withSystem(inner: Inner): Inner {
         const names = requested.filter((n) => Object.hasOwn(CORE_SERIES, n));
         const made = names.flatMap((n) => CORE_SERIES[n]?.(q, now, s) ?? []);
         const delays = ((st.settings.alerts as Rec | undefined)?.delays ?? {}) as Record<string, string>;
-        const diskDelay = Object.hasOwn(delays, "core_disk_low") ? Math.round(parseDuration(delays.core_disk_low) ?? 0) : 0;
-        const edgeMemDelay = Object.hasOwn(delays, "edge_memory_low") ? Math.round(parseDuration(delays.edge_memory_low) ?? 0) : 0;
+        const diskDelay = Object.hasOwn(delays, "core_disk_low") ? (parseCoreDuration(delays.core_disk_low ?? "") ?? 0) : 0;
+        const edgeMemDelay = Object.hasOwn(delays, "edge_memory_low") ? (parseCoreDuration(delays.edge_memory_low ?? "") ?? 0) : 0;
         const edge = q.get("edge");
         const edgeVal = edge && edge !== "all" && edge !== "each" ? edge : null;
         const boundaries: unknown[] = [...(m.boundaries ?? [])];

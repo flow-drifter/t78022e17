@@ -3,7 +3,7 @@ import { Database, ShieldExclamationPoint, ChartNoAxesCombined, FileCheck } from
 import { dnsGroups } from "./dns-groups";
 import { defaultGrace } from "./model";
 import { icons } from "./icons";
-import { parseDuration } from "../src/lib/format";
+import { parseCoreDuration } from "../src/lib/duration";
 import { at } from "../src/test/layers";
 import fixtures from "virtual:review-data";
 import { feedCategories, defaultSafety, type SafetySettings } from "./safety";
@@ -116,12 +116,12 @@ function readSettingValue(obj: unknown, path: string) {
   if (path === "resolver") return typeof raw === "string" ? raw : "system";
   const value = typeof raw === "string" || typeof raw === "number" || typeof raw === "boolean" ? String(raw) : "";
   if (path === "dnssec.dedupe_window") {
-    const seconds = parseDuration(value);
+    const seconds = parseCoreDuration(value);
     return seconds && seconds % 3600 === 0 ? `${seconds / 3600}h` : value;
   }
   if (path.startsWith("retention.")) {
     // Core writes exact whole-week durations such as 7d as "1w" and allows hours such as "72h".
-    const seconds = parseDuration(value);
+    const seconds = parseCoreDuration(value);
     if (seconds !== null && seconds > 0 && seconds % 86400 === 0) return String(seconds / 86400);
     return value.replace(/d$/, "");
   }
@@ -160,8 +160,8 @@ function parseSettingPatchValue(edit: Change, field: SectionField): unknown {
 
 function validateDurationEdit(edit: Change) {
   if (edit === null) return;
-  const seconds = parseDuration(String(edit));
-  if (seconds === null || !Number.isInteger(seconds) || seconds < 60 || seconds > 30 * 86400) {
+  const seconds = parseCoreDuration(String(edit));
+  if (seconds === null || seconds < 60 || seconds > 30 * 86400) {
     throw new Error("Enter an audit repeat interval from 1m to 30d, for example 72h.");
   }
 }

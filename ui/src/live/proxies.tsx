@@ -10,6 +10,7 @@ import type { Alert, Issue, ProxyAuth, ProxyDef, ProxyTestResult, ReachableFrom 
 import { PROTOCOLS, isProtocol, protocolLabel } from "@/features/proxies/proxy-endpoint";
 import { isSlug, slugFromName } from "@/lib/ids";
 import { isIpAddress } from "@/lib/ip";
+import { deepEqual, merge3 } from "@/lib/merge";
 import { pemProblem } from "@/lib/pem";
 import { secretNameOf, secretReference } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
@@ -384,6 +385,13 @@ function validateProxyDraft(
       ...(trustStore ? { trust_store: trustStore } : {}),
     },
   };
+}
+
+/** The edits from `base` to `mine` on `current`. Credentials stay together: they are one login. */
+function proxyOver(base: ProxyDef | undefined, mine: ProxyDef, current: ProxyDef): ProxyDef {
+  if (!base) return mine;
+  const kept = deepEqual(mine.authentication, base.authentication) ? current : mine;
+  return { ...merge3(base, mine, current), authentication: kept.authentication };
 }
 
 const DRAFT_TO_ERROR_KEYS: Record<keyof ProxyDraftState, readonly string[]> = {
@@ -864,12 +872,14 @@ export function ProxyForm({
       return;
     }
 
+    const mine = validated.body;
     submittingRef.current = true;
     try {
       const outcome = await saveProxy.mutateAsync({
         id: existing?.id,
-        body: validated.body,
-        base: overwrite ? undefined : baseProxy,
+        body: mine,
+        base: baseProxy,
+        over: overwrite ? (current) => proxyOver(baseProxy, mine, current) : undefined,
       });
       if (!stillActive()) return;
       const warnings: Issue[] = Array.isArray(outcome.warnings) ? outcome.warnings : [];

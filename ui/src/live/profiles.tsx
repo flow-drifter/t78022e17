@@ -45,7 +45,7 @@ import {
 } from "@/features/profiles/model";
 import { metricsRangeParams } from "@/features/status/metrics";
 import { assignmentReason } from "@/features/unifi/reasons";
-import { parseDuration } from "@/lib/format";
+import { parseCoreDuration } from "@/lib/duration";
 import { isProfileId, profileIdFromName } from "@/lib/ids";
 import { deepEqual } from "@/lib/merge";
 import {
@@ -257,9 +257,8 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 
 function validateMaxDuration(raw: string | null): string | null {
   const trimmed = (raw ?? "").trim();
-  if (trimmed === "0" || trimmed === "0s") return null;
-  const s = parseDuration(trimmed);
-  if (s == null || !Number.isFinite(s)) {
+  const s = parseCoreDuration(trimmed);
+  if (s === null) {
     return "Enter a duration like 1m, 1h, 1d, 72h, or 0 to deny.";
   }
   if (s > 0 && s < MIN_ALLOW_S) return "Minimum non-zero temporary allow duration is 1 minute (1m).";

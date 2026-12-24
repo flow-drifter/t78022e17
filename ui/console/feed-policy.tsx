@@ -2,7 +2,7 @@ import { useId, useState } from "react";
 import { ListFilter, ShieldCheck } from "lucide-react";
 import type { FeedDef, FeedFormat, ModeSpec, Modes } from "../src/api/schema";
 import { feedDefaults } from "../src/test/feed-core";
-import { parseDuration } from "../src/lib/format";
+import { parseCoreDuration } from "../src/lib/duration";
 import { Choice, SettingInput, SettingLabel, SettingsGroup, Toggle } from "./shared";
 
 // The fourth output mode is proposed for Core. Keep it local to the preview.
@@ -43,12 +43,12 @@ export function useFeedPolicy(feed: FeedDef | undefined, format: FeedFormat, dow
 
   function changes() {
     if (downloaded) {
-      const wait = parseDuration(gates.confirm_after);
+      const wait = parseCoreDuration(gates.confirm_after ?? "");
       if (wait === null || wait > 7 * 86400) throw new Error("Enter a confirmation delay of up to 7 days, e.g. 1h.");
       for (const key of available) {
         const expiry = modes[key]?.expire_after;
         if (!expiry) continue;
-        const seconds = parseDuration(expiry);
+        const seconds = parseCoreDuration(expiry);
         if (!seconds || seconds < 3600 || seconds > 366 * 86400) throw new Error(types[key] + " expiry must be between 1h and 366d.");
       }
     }

@@ -1,5 +1,6 @@
 import type { BundleDef, LookupProviderDef, ProfileDef, ResolvedView } from "@/api/types";
-import { formatNumber, parseDuration } from "@/lib/format";
+import { parseCoreDuration } from "@/lib/duration";
+import { formatNumber } from "@/lib/format";
 import { isDnsLabel, isProfileId, profileIdFromName } from "@/lib/ids";
 import { deepEqual } from "@/lib/merge";
 import { schemaDefault } from "@/lib/provenance";
@@ -414,7 +415,7 @@ const LIMITS: Record<string, Limit> = {
   "block_response.ttl": whole(0, 86_400, "A whole number of seconds from 0 to 86,400 (one day)."),
   "temporary_allows.max_duration": {
     ok: (x) => {
-      const d = typeof x === "string" ? parseDuration(x) : null;
+      const d = typeof x === "string" ? parseCoreDuration(x) : null;
       return d !== null && (d === 0 || (d >= 60 && d <= 72 * 3600));
     },
     problem: "0s to deny, or from 1 minute to 72 hours.",

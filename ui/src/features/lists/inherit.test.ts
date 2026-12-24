@@ -4,7 +4,7 @@
 import { describe, expect, it } from "vitest";
 import { W5 } from "@/test/core-w5";
 import type { ResolvedView } from "@/api/types";
-import { FEED_LAYERS, FEED_PROVIDER_LAYERS, at, keysOf, leafPaths, mergeIntents, put, sameJson, segment, storedIntent, type Layers } from "./inherit";
+import { FEED_LAYERS, FEED_PROVIDER_LAYERS, at, keysOf, leafPaths, mergeIntents, overIntent, put, sameJson, segment, storedIntent, UPSTREAM_LAYERS, type Layers } from "./inherit";
 
 const VIEW = W5["/lookup-providers/q9/resolved"] as ResolvedView;
 const MANAGED = { id: "q9", name: "q9", module: "dns", preset: { id: "quad9", params: {} } };
@@ -15,6 +15,20 @@ const LAYERS: Layers = {
 };
 /** What the captured q9 sets: its servers are an upstream group (a `dns` provider names one, and only that: #11, #12). */
 const GROUP = { config: { servers: { group: "quad9" } } };
+
+describe("saving over a preset switched elsewhere", () => {
+  const base = { id: "u", name: "Mine", preset: { id: "quad9", params: {} }, port: 853 };
+  it("keeps the overrides made for a preset with that preset", () => {
+    const theirs = { id: "u", name: "Mine", preset: { id: "cloudflare", params: {} } };
+    // Only the name was edited here: their preset, without the port set for the old one.
+    expect(overIntent(base, { ...base, name: "New" }, theirs, UPSTREAM_LAYERS)).toEqual({ ...theirs, name: "New" });
+    // An address set here for the old preset is not put on theirs.
+    expect(overIntent(base, { ...base, ip: "192.0.2.1" }, theirs, UPSTREAM_LAYERS)).toEqual({ ...base, ip: "192.0.2.1" });
+  });
+  it("merges field by field while the preset stays", () => {
+    expect(overIntent(base, { ...base, name: "New" }, { ...base, trust_store: null }, UPSTREAM_LAYERS)).toEqual({ ...base, name: "New", trust_store: null });
+  });
+});
 
 describe("the paths set here", () => {
   it("takes lists, scalars, null and an empty object as leaves", () => {

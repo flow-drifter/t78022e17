@@ -4,7 +4,7 @@
 // to a request core would refuse makes the test fail, so hand-written routes can't hide a body or
 // query core would answer with 422.
 import doc from "@/api/openapi.json";
-import { parseDuration } from "@/lib/format";
+import { parseCoreDuration } from "@/lib/duration";
 import alertKinds from "./fixtures/alert-kinds.json";
 
 type Schema = Record<string, unknown>;
@@ -327,7 +327,7 @@ const printable = (v: string, max: number) => v.trim().length <= max && !/\p{Cc}
 /** What a test's core (its `/settings` mock or fixture) keeps short-term history for, in seconds (default 72 h). */
 function queryLogRetention(lookup?: Lookup): number {
   const s = lookup?.("/settings") as { settings?: { retention?: { short_term?: string } } } | undefined;
-  return parseDuration(s?.settings?.retention?.short_term) ?? 72 * 3600;
+  return parseCoreDuration(s?.settings?.retention?.short_term ?? "") ?? 72 * 3600;
 }
 
 /** A test's core's settings view (`/settings`: the settings, their version and the LAN CA's state). */

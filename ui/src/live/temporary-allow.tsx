@@ -7,7 +7,7 @@ import { qk } from "@/api/queries/keys";
 import { useAllowGrants, useGrantTempAllow, useRevokeTempAllow } from "@/api/queries/unifi";
 import type { AllowGrant, EdgeView, LogDetail } from "@/api/types";
 import { displayText } from "@/lib/defang";
-import { parseDuration } from "@/lib/format";
+import { parseCoreDuration } from "@/lib/duration";
 import { escapeControl } from "@/lib/text";
 import {
   Action,
@@ -71,14 +71,14 @@ export function parseProfileTemporaryAllowPolicy(
   const selfService = Boolean(ta?.self_service);
   const ips = Boolean(ta?.ips);
   const rawMax = (ta?.max_duration ?? "1d").trim() || "1d";
-  const parsed = rawMax === "0" || rawMax === "0s" ? 0 : parseDuration(rawMax);
+  const parsed = parseCoreDuration(rawMax);
   let maxDurationS: number;
-  if (parsed === null || !Number.isFinite(parsed)) {
+  if (parsed === null) {
     maxDurationS = DEFAULT_ALLOW_MAX_S;
   } else if (parsed < MIN_ALLOW_S) {
     maxDurationS = 0;
   } else {
-    maxDurationS = Math.min(Math.floor(parsed), MAX_ALLOW_S);
+    maxDurationS = Math.min(parsed, MAX_ALLOW_S);
   }
   const enabled = selfService && maxDurationS >= MIN_ALLOW_S;
   const zeroDenied = selfService && maxDurationS === 0;

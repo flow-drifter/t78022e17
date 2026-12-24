@@ -1256,6 +1256,33 @@ function NamedAdditionalProfilesFieldset({
   );
 }
 
+interface Assignment {
+  primary: string;
+  additional: string[];
+}
+
+interface AssignmentDraft extends Assignment {
+  /** The saved assignment the draft was edited from. */
+  base: Assignment;
+}
+
+/** Whether the draft and someone else each changed the default profile, to different ones. */
+function primaryChangedTwice(draft: AssignmentDraft, savedPrimary: string): boolean {
+  return draft.primary !== draft.base.primary && savedPrimary !== draft.base.primary && draft.primary !== savedPrimary;
+}
+
+/** The saved assignment with only the draft's own changes over it. */
+function assignmentOver(draft: AssignmentDraft | null, saved: Assignment): Assignment {
+  if (draft === null) return saved;
+  const { base } = draft;
+  const kept = saved.additional.filter((p) => draft.additional.includes(p) || !base.additional.includes(p));
+  const added = draft.additional.filter((p) => !base.additional.includes(p) && !saved.additional.includes(p));
+  return {
+    primary: draft.primary === base.primary ? saved.primary : draft.primary,
+    additional: [...kept, ...added],
+  };
+}
+
 function NetworkAssignmentEditor({
   network,
   primary,
@@ -1287,11 +1314,18 @@ function NetworkAssignmentEditor({
     () => existingAdditional.map((b) => b.profile).toSorted((a, b) => a.localeCompare(b)),
     [existingAdditional],
   );
-  const [draft, setDraft] = useState<{ primary: string; additional: string[] } | null>(null);
-  /** An assignment changed back to the saved one is no draft: it follows what is saved from then on. */
+  const [draft, setDraft] = useState<AssignmentDraft | null>(null);
+  const saved: Assignment = { primary: savedPrimary, additional: savedAdditional };
+  const primaryConflict = draft !== null && primaryChangedTwice(draft, savedPrimary);
+  /**
+   * An assignment changed back to the saved one is no draft: it follows what is saved from then on.
+   * Any other draft starts again from what is saved now, which it was shown over, but for a default
+   * profile both people changed: that conflict stays until it is resolved.
+   */
   function editDraft(primaryProfile: string, additional: string[]) {
     const unchanged = primaryProfile === savedPrimary && sameSortedStrings(additional, savedAdditional);
-    setDraft(unchanged ? null : { primary: primaryProfile, additional });
+    const basePrimary = primaryConflict && primaryProfile !== savedPrimary ? draft.base.primary : savedPrimary;
+    setDraft(unchanged ? null : { base: { ...saved, primary: basePrimary }, primary: primaryProfile, additional });
     invalidatePreview();
   }
   const [reviewed, setReviewed] = useState<ReviewedPreview | null>(null);
@@ -1300,8 +1334,10 @@ function NetworkAssignmentEditor({
   const [error, setError] = useState("");
   const [staleMessage, setStaleMessage] = useState("");
 
-  const draftPrimary = draft?.primary ?? savedPrimary;
-  const draftAdditional = draft?.additional ?? savedAdditional;
+  const { primary: draftPrimary, additional: draftAdditional } = useMemo(
+    () => assignmentOver(draft, { primary: savedPrimary, additional: savedAdditional }),
+    [draft, savedPrimary, savedAdditional],
+  );
 
   const reconfirmPrimary = primary?.state === "controller_changed" ? primary : undefined;
   const reconfirmAdditional = useMemo(
@@ -1355,7 +1391,7 @@ function NetworkAssignmentEditor({
   const missingUpsert = changes.upsert?.some(
     (u) => u.profile !== NONE_PROFILE && !profiles.some((p) => p.id === u.profile),
   );
-  const hasChanges = !assignmentsStale && (hasUpserts ? !upsertsBlocked && !missingUpsert : hasDeletes);
+  const hasChanges = !assignmentsStale && !primaryConflict && (hasUpserts ? !upsertsBlocked && !missingUpsert : hasDeletes);
   const edgePreview = activeReviewed?.preview.edges.find((e) => e.edge === network.edge);
   const previewToken = edgePreview?.token;
   const previewChanges = edgePreview?.changes ?? [];
@@ -1458,6 +1494,28 @@ function NetworkAssignmentEditor({
           </div>
         )}
 
+        {primaryConflict && (
+          <div role="alert">
+            <Note severity="warning" title="Default profile changed elsewhere">
+              <p>
+                You chose <strong>{profileDisplayName(profiles, draftPrimary)}</strong>, but someone has since saved{" "}
+                <strong>{profileDisplayName(profiles, savedPrimary)}</strong>. Choose which one to keep before you preview.
+              </p>
+              <div className="live-conflict-actions">
+                <button type="button" className="action secondary" onClick={() => editDraft(savedPrimary, draftAdditional)}>
+                  Use {profileDisplayName(profiles, savedPrimary)}
+                </button>
+                <button
+                  type="button"
+                  className="action primary"
+                  onClick={() => setDraft({ base: saved, primary: draftPrimary, additional: draftAdditional })}
+                >
+                  Keep {profileDisplayName(profiles, draftPrimary)}
+                </button>
+              </div>
+            </Note>
+          </div>
+        )}
         {!upsertsBlocked && missingUpsert && (
           <p role="alert">Replace or remove missing profiles before previewing this assignment.</p>
         )}
