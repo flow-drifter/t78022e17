@@ -209,6 +209,23 @@ pub fn current_generation(c: &rusqlite::Connection, provider: &str) -> rusqlite:
     .optional()
 }
 
+/// Whether `profile` still attaches `provider` in core.db: a detach or deletion can commit after
+/// the model was read. Without a profile there is nothing to check.
+pub(super) fn attached(
+    c: &rusqlite::Connection,
+    profile: Option<&str>,
+    provider: &str,
+) -> rusqlite::Result<bool> {
+    let Some(profile) = profile else {
+        return Ok(true);
+    };
+    c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM profiles p, json_each(p.body_json, '$.lookup_providers') a
+            WHERE p.id = ?1 AND json_extract(a.value, '$.provider') = ?2)",
+    )?
+    .query_row([profile, provider], |r| r.get(0))
+}
+
 /// Deletes what a provider's old generation left in core's lookup tables (providers.md §4 Cache
 /// generation: "a generation change deletes rows and tombstones alike"; the Blocks kept for
 /// alerts go with them), inside the transaction that moves the generation on.

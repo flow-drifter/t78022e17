@@ -1,4 +1,5 @@
-//! Optional completion subscriptions for lookup admissions. Registrations and terminal
+//! Completion subscriptions for lookup admissions, for tests: the shipped binary has none
+//! (feature `testkit`). Registrations and terminal
 //! notifications run on the core.db writer immediately after commit, before another
 //! admission can run. Dropping a handle also removes its subscription.
 
@@ -176,7 +177,9 @@ impl Receipts {
         let mut check = |key: &Key, row: &BTreeMap<u64, Observer>| -> rusqlite::Result<()> {
             let generation = super::store::current_generation(c, &key.0)?;
             for (id, w) in row {
-                if generation.as_ref() != Some(&w.generation) || !attached(c, w.profile.as_deref(), &key.0)? {
+                if generation.as_ref() != Some(&w.generation)
+                    || !super::store::attached(c, w.profile.as_deref(), &key.0)?
+                {
                     obsolete.push((key.clone(), *id));
                 }
             }
@@ -211,21 +214,6 @@ impl Receipts {
             }
         }
     }
-}
-
-pub(super) fn attached(
-    c: &rusqlite::Connection,
-    profile: Option<&str>,
-    provider: &str,
-) -> rusqlite::Result<bool> {
-    let Some(profile) = profile else {
-        return Ok(true);
-    };
-    c.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM profiles p, json_each(p.body_json, '$.lookup_providers') a
-            WHERE p.id = ?1 AND json_extract(a.value, '$.provider') = ?2)",
-    )?
-    .query_row([profile, provider], |r| r.get(0))
 }
 
 #[cfg(test)]

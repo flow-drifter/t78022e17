@@ -216,6 +216,7 @@ impl ItemCtx {
 /// The dispatcher's state.
 pub struct QueueState {
     pub(crate) claims: Arc<Claims<(String, String)>>,
+    #[cfg(feature = "testkit")]
     pub receipts: super::receipts::Receipts,
     last_refresh: Mutex<Option<tokio::time::Instant>>,
     /// Approximate rows per provider: counted from the table, moved by every commit that adds or
@@ -241,6 +242,7 @@ impl Default for QueueState {
     fn default() -> Self {
         Self {
             claims: Default::default(),
+            #[cfg(feature = "testkit")]
             receipts: Default::default(),
             last_refresh: Default::default(),
             depths: Mutex::new(Depths::default()),
@@ -486,7 +488,7 @@ pub fn admit(
     room: &mut Room,
     now: Timestamp,
 ) -> rusqlite::Result<Admitted> {
-    Ok(admit_with_observation(tx, p, name, kind, profile, asker, room, now, false, false)?.result)
+    Ok(admit_with_observation(tx, p, name, kind, profile, asker, room, now, false)?.result)
 }
 
 pub(super) struct Admission {
@@ -494,6 +496,8 @@ pub(super) struct Admission {
     pub shared_need: bool,
     pub trace_key: Option<String>,
     pub result: Admitted,
+    /// The deadlines a receipt waits for.
+    #[cfg(feature = "testkit")]
     pub rechecks: Option<Vec<String>>,
     pub need: Option<(NeedKind, u64)>,
 }
@@ -511,7 +515,6 @@ pub(super) fn admit_with_observation(
     asker: Option<&str>,
     room: &mut Room,
     now: Timestamp,
-    observe: bool,
     trace: bool,
 ) -> rusqlite::Result<Admission> {
     let mut admission = Admission {
@@ -519,6 +522,7 @@ pub(super) fn admit_with_observation(
         shared_need: false,
         trace_key: None,
         result: Admitted::Unchanged,
+        #[cfg(feature = "testkit")]
         rechecks: None,
         need: None,
     };
@@ -566,7 +570,8 @@ pub(super) fn admit_with_observation(
         } => {
             let at = crate::util::ts(answered_at);
             let blocked = ctx.rechecks.last().is_some_and(|last| *last > at);
-            if observe {
+            #[cfg(feature = "testkit")]
+            {
                 admission.rechecks = Some(if blocked {
                     ctx.rechecks.clone()
                 } else {
@@ -601,9 +606,7 @@ pub(super) fn admit_with_observation(
         let due = crate::util::ts(due_at);
         let earliest = last.take().map_or(due.clone(), |(_, earlier)| earlier.min(due));
         *last = Some((ctx.version, earliest));
-        if observe {
-            admission.need = Some((*kind, ctx.version));
-        }
+        admission.need = Some((*kind, ctx.version));
     }
     if trace {
         admission.shared_need = before.need.is_some();
@@ -1106,11 +1109,13 @@ impl NeedCoverage {
     }
 }
 
-/// The writer publishes this receipt set only after the row and its effects commit.
+/// What finishing a claim did, published only after the row and its effects commit.
 struct AppliedClaim {
     timing: Option<super::waterfall::Covered>,
     completion: Completion,
+    #[cfg(feature = "testkit")]
     need: Option<NeedCoverage>,
+    #[cfg(feature = "testkit")]
     cleared: Vec<String>,
     gone: bool,
 }
@@ -1136,15 +1141,18 @@ impl AppliedClaim {
 
     fn publish(
         self,
-        obsolete: Vec<((String, String), u64)>,
+        #[cfg(feature = "testkit")] obsolete: Vec<((String, String), u64)>,
         queue: &QueueState,
-        key: (String, String),
-        generation: &str,
+        key: &(String, String),
+        #[cfg(feature = "testkit")] generation: &str,
     ) {
-        queue.receipts.supersede(obsolete);
-        queue
-            .receipts
-            .applied(&key, generation, self.need, &self.cleared, self.completion);
+        #[cfg(feature = "testkit")]
+        {
+            queue.receipts.supersede(obsolete);
+            queue
+                .receipts
+                .applied(key, generation, self.need, &self.cleared, self.completion);
+        }
         if self.gone {
             queue.bump(&key.0, -1);
         }
@@ -1167,7 +1175,9 @@ fn apply_in(
     let superseded = AppliedClaim {
         timing: None,
         completion: Completion::Superseded,
+        #[cfg(feature = "testkit")]
         need: None,
+        #[cfg(feature = "testkit")]
         cleared: vec![],
         gone: false,
     };
@@ -1249,7 +1259,9 @@ fn apply_in(
     Ok(AppliedClaim {
         timing,
         completion,
+        #[cfg(feature = "testkit")]
         need,
+        #[cfg(feature = "testkit")]
         cleared,
         gone,
     })
@@ -1273,10 +1285,18 @@ async fn finish(
         .write(move |c| {
             let tx = c.transaction()?;
             let mut applied = apply_in(&tx, &key.0, &key.1, &snapshot, &o, &now, &clock)?;
+            #[cfg(feature = "testkit")]
             let obsolete = lookups.queue.receipts.obsolete(&tx, Some(&key))?;
             tx.commit()?;
             let timing = applied.take_timing(&snapshot, &o, &clock);
-            applied.publish(obsolete, &lookups.queue, key, &snapshot.generation);
+            applied.publish(
+                #[cfg(feature = "testkit")]
+                obsolete,
+                &lookups.queue,
+                &key,
+                #[cfg(feature = "testkit")]
+                &snapshot.generation,
+            );
             Ok::<_, anyhow::Error>(timing)
         })
         .await?;
@@ -1808,10 +1828,18 @@ async fn record_answer(
             &decision_clock,
         )?;
         let key = (pid, nm);
+        #[cfg(feature = "testkit")]
         let obsolete = lookups.queue.receipts.obsolete(&tx, Some(&key))?;
         tx.commit()?;
         let timing = applied.take_timing(&answer_claim, &done, &decision_clock);
-        applied.publish(obsolete, &lookups.queue, key, &answer_claim.generation);
+        applied.publish(
+            #[cfg(feature = "testkit")]
+            obsolete,
+            &lookups.queue,
+            &key,
+            #[cfg(feature = "testkit")]
+            &answer_claim.generation,
+        );
         me.committed(&ch);
         Ok::<_, anyhow::Error>((r, ch, made_rule, timing))
     };
@@ -2566,7 +2594,6 @@ mod tests {
                 None,
                 &mut room,
                 t(at),
-                true,
                 false,
             )
             .unwrap()
@@ -2655,7 +2682,7 @@ mod tests {
         let tx = db.transaction().unwrap();
         let applied = apply(&tx);
         tx.commit().unwrap();
-        applied.publish(Vec::new(), &queue, key, &generation);
+        applied.publish(Vec::new(), &queue, &key, &generation);
         assert_eq!(wait.await.unwrap(), Completion::Done);
     }
 

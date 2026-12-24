@@ -490,12 +490,20 @@ pub async fn apply(
     queries: Vec<QueryInfo>,
     records: Vec<LookupRecord>,
 ) -> anyhow::Result<Option<Applied>> {
-    apply_batch(state, edge, key, queries, records, false)
-        .await
-        .map(|r| r.map(|(applied, _)| applied))
+    apply_batch(
+        state,
+        edge,
+        key,
+        queries,
+        records,
+        #[cfg(feature = "testkit")]
+        None,
+    )
+    .await
 }
 
-/// Applies the same ingest transaction and returns one post-commit receipt per admission.
+/// Applies the same ingest transaction and returns one post-commit receipt per admission (tests).
+#[cfg(feature = "testkit")]
 pub async fn apply_observed(
     state: &AppState,
     edge: &str,
@@ -503,7 +511,10 @@ pub async fn apply_observed(
     queries: Vec<QueryInfo>,
     records: Vec<LookupRecord>,
 ) -> anyhow::Result<Option<(Applied, Vec<super::receipts::Receipt>)>> {
-    apply_batch(state, edge, key, queries, records, true).await
+    let receipts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let applied = apply_batch(state, edge, key, queries, records, Some(receipts.clone())).await?;
+    let receipts = std::mem::take(&mut *receipts.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    Ok(applied.map(|a| (a, receipts)))
 }
 
 async fn apply_batch(
@@ -512,13 +523,15 @@ async fn apply_batch(
     key: &str,
     queries: Vec<QueryInfo>,
     records: Vec<LookupRecord>,
-    observe: bool,
-) -> anyhow::Result<Option<(Applied, Vec<super::receipts::Receipt>)>> {
+    #[cfg(feature = "testkit")] receipts: Option<
+        std::sync::Arc<std::sync::Mutex<Vec<super::receipts::Receipt>>>,
+    >,
+) -> anyhow::Result<Option<Applied>> {
     let model = state.lookups.model();
     // `check` records always go through the ledger, so their count leaves out a resend's.
     let has_checks = queries.iter().any(|q| q.unrecorded);
     if model.lookup_providers.is_empty() && !has_checks {
-        return Ok(Some((Applied::default(), Vec::new())));
+        return Ok(Some(Applied::default()));
     }
     let now = state.clock.now();
     let synced = state.clock.synced();
@@ -567,7 +580,7 @@ async fn apply_batch(
         }
     }
     if verdicts.is_empty() && admissions.is_empty() && answers.is_empty() && !has_checks {
-        return Ok(Some((Applied::default(), Vec::new())));
+        return Ok(Some(Applied::default()));
     }
     // Every q record of the batch, for the ledger, and whether it is the first of its (boot, seq)
     // in the batch (a batch may repeat a record).
@@ -596,7 +609,7 @@ async fn apply_batch(
         .iter()
         .any(|a| a.trace_query.is_some())
         .then(|| super::waterfall::Writer::get(state).clone());
-    let Some((applied, ch, admitted, block_changed, new_rules, dropped, receipts, publish_timings)) = state
+    let Some((applied, ch, admitted, block_changed, new_rules, dropped, publish_timings)) = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
@@ -605,6 +618,7 @@ async fn apply_batch(
                 return Ok(None);
             }
             let mut out = Applied::default();
+            #[cfg(feature = "testkit")]
             let mut pending = Vec::new();
             let mut admitted: Vec<(String, Admitted)> = Vec::new();
             // Read on the writer, so no other admission commits until this one has moved the
@@ -716,9 +730,10 @@ async fn apply_batch(
                     }
                 };
                 // A detach or deletion can commit after the batch reads the model.
-                let attached = super::receipts::attached(&tx, a.profile.as_deref(), &a.provider)?;
+                let attached = store::attached(&tx, a.profile.as_deref(), &a.provider)?;
                 let Some(generation) = generation.filter(|_| attached) else {
-                    if observe {
+                    #[cfg(feature = "testkit")]
+                    if receipts.is_some() {
                         pending.push((
                             (a.provider.clone(), a.name.clone()),
                             p.cache_generation.clone(),
@@ -736,7 +751,7 @@ async fn apply_batch(
                     cache: &p.settings.cache,
                 };
                 let traced = a.trace_query.filter(|i| trace_counts.contains_key(i));
-                let mut admission = super::queue::admit_with_observation(
+                let admission = super::queue::admit_with_observation(
                     &tx,
                     &pv,
                     &a.name,
@@ -745,7 +760,6 @@ async fn apply_batch(
                     a.asker.as_deref(),
                     &mut room,
                     now,
-                    observe || traced.is_some(),
                     traced.is_some(),
                 )?;
                 let r = admission.result;
@@ -755,12 +769,13 @@ async fn apply_batch(
                     Admitted::Full => out.dropped += 1,
                     Admitted::Unchanged => {}
                 }
-                if observe {
+                #[cfg(feature = "testkit")]
+                if receipts.is_some() {
                     pending.push((
                         (a.provider.clone(), a.name.clone()),
                         generation.clone(),
                         a.profile.clone(),
-                        admission.rechecks.take(),
+                        admission.rechecks.clone(),
                         admission.need,
                         Some(r),
                     ));
@@ -863,15 +878,20 @@ async fn apply_batch(
                 )?;
             }
             tx.commit()?;
-            let receipts = pending
-                .into_iter()
-                .map(|(key, generation, profile, deadlines, need, result)| {
-                    lookups
-                        .queue
-                        .receipts
-                        .register(key, generation, profile, deadlines, need, result)
-                })
-                .collect();
+            #[cfg(feature = "testkit")]
+            if let Some(receipts) = &receipts {
+                receipts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(pending.into_iter().map(
+                        |(key, generation, profile, deadlines, need, result)| {
+                            lookups
+                                .queue
+                                .receipts
+                                .register(key, generation, profile, deadlines, need, result)
+                        },
+                    ));
+            }
             for (p, a) in &admitted {
                 if *a == Admitted::Queued {
                     lookups.queue.bump(p, 1);
@@ -888,7 +908,6 @@ async fn apply_batch(
                 block_changed,
                 new_rules,
                 dropped,
-                receipts,
                 publish_timings,
             )))
         })
@@ -948,7 +967,7 @@ async fn apply_batch(
     if let Some(publish) = publish_timings {
         publish.send_replace(true);
     }
-    Ok(Some((applied, receipts)))
+    Ok(Some(applied))
 }
 
 #[cfg(test)]
