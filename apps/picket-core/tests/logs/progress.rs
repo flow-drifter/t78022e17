@@ -745,41 +745,48 @@ async fn a_paused_analysis_loop_waits_with_work_ready() {
     settles(&st.analysis, before).await;
 }
 
-/// Lets the analysis loop take `n` turns with the retro steps due, and parks it.
-async fn retro_turns(s: &Setup, time: &picket_core::clock::ManualTime, n: usize) {
-    let an = &s.c.state.analysis;
-    for _ in 0..n {
-        time.advance(std::time::Duration::from_secs(15));
-        an.set_paused(false);
-        // A turn counted from here on sees the time passed, and is over once the next is counted.
-        for _ in 0..2 {
-            let before = an.turns();
-            an.wake([]);
-            common::wait::poll("a turn of the analysis loop", || async { an.turns() > before }).await;
-        }
-        common::wait::park_analysis(&s.c).await;
-    }
+/// Unpauses the analysis loop with the retro steps due, and leaves the clock there.
+fn start_retro(s: &Setup, time: &picket_core::clock::ManualTime) {
+    time.advance(std::time::Duration::from_secs(15));
+    s.c.state.analysis.set_paused(false);
+    s.c.state.analysis.wake([]);
 }
 
-/// Retro-match reaches the newest hour with more hourly files than one turn has steps.
+/// Waits until retro-match closed `hours` hours.
+async fn closed(s: &Setup, hours: i64) {
+    common::wait::poll("the hours to close", || async {
+        s.scalar_core::<i64>("SELECT count(*) FROM retro_progress WHERE closed")
+            .await
+            == hours
+    })
+    .await;
+}
+
+/// A retro-match backlog of several turns is worked off without waiting for the next tick, also
+/// when a turn between two with work finds nothing due; then the loop rests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn retro_match_reaches_the_newest_of_many_hours() {
+async fn a_retro_backlog_drains_without_the_clock_and_rests() {
     let time = picket_core::clock::ManualTime::new();
     let s = Setup::new_at(None, &time).await;
-    // The feeds' runs come before the hours, so there is only their close to do.
+    // The feeds' runs come before the hours, so there is only their close to do, a record a step.
     analysis::drain_retro(&s.c.state).await.unwrap();
+    s.c.state.analysis.set_retro_steps(1, 1);
     time.advance(std::time::Duration::from_secs(70 * 3600));
     let newest = time.now() - jiff::SignedDuration::from_mins(150);
-    let recs = (0..66u32).map(|h| {
-        let at = newest - jiff::SignedDuration::from_hours(h.into());
-        s.q("b-h", u64::from(h) + 1, at, "later.example", "allow", Value::Null)
-    });
-    s.post(recs.collect()).await;
-    // An hour takes two steps: its close, and one that finds nothing more due.
-    retro_turns(&s, &time, 3).await;
-    let newest = hour_key(&newest);
-    let closed = format!("SELECT count(*) FROM retro_progress WHERE closed AND hour = '{newest}'");
-    assert_eq!(s.scalar_core::<i64>(&closed).await, 1);
+    let mut recs: Vec<Value> = (0..66u32)
+        .map(|h| {
+            let at = newest - jiff::SignedDuration::from_hours(h.into());
+            s.q("b-h", u64::from(h) + 1, at, "later.example", "allow", Value::Null)
+        })
+        .collect();
+    // More than a turn's work on one hour: a turn that ends there is followed by one with the 65
+    // others, which have nothing due.
+    recs.extend((100..170).map(|i| s.q("b-h", i, newest, "busy.example", "allow", Value::Null)));
+    s.post(recs).await;
+    start_retro(&s, &time);
+    closed(&s, 66).await;
+    let an = &s.c.state.analysis;
+    settles(an, an.turns()).await;
 }
 
 /// An hour with more to do than a turn has steps takes turns with the others.
@@ -789,17 +796,73 @@ async fn a_busy_hour_leaves_the_others_their_turn() {
     let s = Setup::new_at(None, &time).await;
     // A record a step.
     s.c.state.analysis.set_retro_steps(1, 1);
+    // The hours in the order they close.
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute_batch(
+                "CREATE TABLE closes(hour TEXT);
+                 CREATE TRIGGER closes_i AFTER INSERT ON retro_progress WHEN NEW.closed
+                 BEGIN INSERT INTO closes VALUES (NEW.hour); END;
+                 CREATE TRIGGER closes_u AFTER UPDATE ON retro_progress WHEN NEW.closed AND NOT OLD.closed
+                 BEGIN INSERT INTO closes VALUES (NEW.hour); END;",
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     let newest = time.now() - jiff::SignedDuration::from_mins(150);
     let oldest = newest - jiff::SignedDuration::from_hours(2);
-    let mut recs: Vec<Value> = (1..=400)
+    let mut recs: Vec<Value> = (1..=200)
         .map(|i| s.q("b-h", i, oldest, "busy.example", "allow", Value::Null))
         .collect();
     recs.push(s.q("b-h", 401, newest, "later.example", "allow", Value::Null));
     s.post(recs).await;
     s.drain().await;
-    retro_turns(&s, &time, 2).await;
-    let closed = s
-        .scalar_core::<String>("SELECT group_concat(hour) FROM retro_progress WHERE closed")
+    start_retro(&s, &time);
+    closed(&s, 2).await;
+    let first = s
+        .scalar_core::<String>("SELECT hour FROM closes ORDER BY rowid LIMIT 1")
         .await;
-    assert_eq!(closed, hour_key(&newest), "the busy hour isn't done");
+    assert_eq!(first, hour_key(&newest), "the busy hour took every turn");
+}
+
+/// Retro-match failing on an hour makes neither the analysis of its new records wait nor their
+/// queue show a retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_retro_match_leaves_the_hours_analysis_running() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    let then = time.now() - jiff::SignedDuration::from_mins(150);
+    s.post(vec![s.q(
+        "b-p",
+        1,
+        then,
+        "bad.later.example",
+        "allow",
+        Value::Null,
+    )])
+    .await;
+    s.drain().await;
+    analysis::drain_retro(&s.c.state).await.unwrap();
+    save(&s.c, "f-sec", "||later.example^\n").await;
+    s.c.state.analysis.poison_in("retro", Some("bad.later.example"));
+    // The backlog is counted every 30 s, after the turn's retro-match.
+    time.advance(std::time::Duration::from_secs(60));
+    start_retro(&s, &time);
+    common::wait::poll("the failed hour's retry", || async {
+        get(&s.c, "/queues/retro_match").await.1["next_retry"].is_string()
+    })
+    .await;
+    common::wait::park_analysis(&s.c).await;
+    let (_, q) = get(&s.c, "/queues/attribution").await;
+    assert!(q["next_retry"].is_null(), "{q}");
+    s.post(vec![s.block("b-p", 2, then, "ads.example", "ads.example")])
+        .await;
+    s.c.state.analysis.wake([hour_start(&then)]);
+    analysis::batches(&s.c.state).await.unwrap();
+    assert_eq!(
+        s.part::<i64>(then, "SELECT count(*) FROM attribution WHERE seq = 2"),
+        1
+    );
 }

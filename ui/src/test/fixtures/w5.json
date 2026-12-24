@@ -19684,7 +19684,7 @@
      "kind": "alert_boundary",
      "label": "Alert evidence storage full alert",
      "direction": "above",
-     "value": 134217728,
+     "value": 107374183,
      "unit": "bytes",
      "edge": null,
      "alert_kind": "alert_evidence_full",

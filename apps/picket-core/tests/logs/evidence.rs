@@ -380,6 +380,119 @@ async fn the_budget_holds_copies_and_count_rows_from_the_start() {
     assert_eq!(fresh.used(), used, "the budget follows every insert");
 }
 
+/// The state and severity of `alert_evidence_full`, and how often it was raised, after a check.
+async fn check(s: &Setup) -> Option<(String, String, i64)> {
+    evidence::check_budget(&s.c.state, &s.c.state.alerts)
+        .await
+        .unwrap();
+    let a = s.alert("alert_evidence_full").await?;
+    let text = |k: &str| a[k].as_str().unwrap().to_string();
+    Some((text("state"), text("severity"), a["count"].as_i64().unwrap()))
+}
+
+/// A record of `a.fill.example` whose copy takes some 4 KiB.
+fn large(s: &Setup, seq: u64, at: Timestamp) -> Value {
+    let mut r = allowed(s, seq, at, "a.fill.example", "tablet");
+    r["lookups"] = json!([{"provider": "q9", "verdict": "clean", "cached": false,
+        "obtained_at": common::logs::ts(at), "gen": "b71e4d09a2c63f58", "ms": 12,
+        "timed_out": false, "retry": false, "detail": {"server": "x".repeat(4000)}}]);
+    r
+}
+
+/// Copies one batch evicts make room for its later ones: more bytes pass through an alert's ten
+/// copies than the budget holds, none is refused and the latest five are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batchs_evictions_make_room_for_its_later_copies() {
+    let s = Setup::new(Some(
+        json!({"alerts": {"evidence_per_alert": 10, "evidence_total_mib": 1}}),
+    ))
+    .await;
+    let rule = EvidenceRule {
+        domain: "fill.example".into(),
+        ..Default::default()
+    };
+    let id = raise(&s, "category_blocked:tablet:fill.example", rule)
+        .await
+        .unwrap();
+    let t0 = previous_hour(&s);
+    let lines = (1..=300i64).map(|i| {
+        let at = t0 + jiff::SignedDuration::from_millis(i);
+        large(&s, i.unsigned_abs(), at)
+    });
+    s.post(lines.collect()).await;
+    assert_eq!(
+        live(&s, None, records(&s, t0)).await,
+        300,
+        "every record was copied"
+    );
+    let mut seqs: Vec<i64> = evidence_of(&s, id).await["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["seq"].as_i64().unwrap())
+        .collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs, [1, 2, 3, 4, 5, 296, 297, 298, 299, 300]);
+    assert_eq!(s.c.state.analysis.capture.used(), stored(&s).await);
+    assert_eq!(check(&s).await, None);
+}
+
+/// Records copied by the analysis fill the budget: a warning from 80 % on, critical once a copy
+/// was refused (which leaves the use below the limit), without a change until there is room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_copy_raises_the_critical_alert_until_there_is_room() {
+    let s = Setup::new(Some(
+        json!({"alerts": {"evidence_per_alert": 100000, "evidence_total_mib": 1}}),
+    ))
+    .await;
+    let total: u64 = 1024 * 1024;
+    let rule = EvidenceRule {
+        domain: "fill.example".into(),
+        ..Default::default()
+    };
+    let id = raise(&s, "category_blocked:tablet:fill.example", rule)
+        .await
+        .unwrap();
+    let t0 = previous_hour(&s);
+    let mut seq = 0;
+    // Ten more records, analysed; the bytes in use then.
+    let mut fill = async || {
+        let lines = (0..10).map(|_| {
+            seq += 1;
+            large(&s, seq, t0)
+        });
+        s.post(lines.collect()).await;
+        s.drain().await;
+        s.c.state.analysis.capture.used()
+    };
+    assert_eq!(check(&s).await, None);
+    while fill().await < evidence::raised_at(total) {}
+    let warning = ("open".to_string(), "warning".to_string(), 1);
+    assert_eq!(check(&s).await, Some(warning));
+    let mut used = 0;
+    loop {
+        let now = fill().await;
+        if now == used {
+            break;
+        }
+        used = now;
+    }
+    assert!(
+        used < total,
+        "refused copies leave the use below the limit: {used}"
+    );
+    let full = check(&s).await.unwrap();
+    assert_eq!((full.0.as_str(), full.1.as_str()), ("open", "critical"));
+    // Nothing was refused since the last check.
+    assert_eq!(check(&s).await, Some(full));
+    let deleted = common::bundles::ui(&s.c, reqwest::Method::DELETE, &format!("/alerts/{id}"))
+        .send()
+        .await
+        .unwrap();
+    assert!(deleted.status().is_success(), "{}", deleted.status());
+    assert_eq!(check(&s).await.unwrap().0, "resolved");
+}
+
 /// N10: a copy is the whole logged record: lookups (verdict, reason, detail), versions and EDNS
 /// survive in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

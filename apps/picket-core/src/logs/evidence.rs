@@ -34,7 +34,8 @@
 //!   row at [`COUNT_ROW_BYTES`]), after a recount of what is stored ([`Capture::ensure_counted`]),
 //!   and every eviction or delete gives its bytes back. When it is full, new records aren't
 //!   copied, counts go on (new clients and names into "other"), and `alert_evidence_full` is
-//!   raised (warning past 80 %, critical when full), resolved below 80 %.
+//!   raised ([`check_budget`]): a warning from 80 % on, critical once something didn't fit. It stays
+//!   critical until less than 80 % is used and what didn't fit would.
 //!
 //! [`raise_security_with_rule_in`] is the entry point for any module that raises a security
 //! alert.
@@ -202,6 +203,9 @@ pub struct Capture {
     used: AtomicU64,
     /// `used` was counted from the tables since start.
     counted: AtomicBool,
+    /// The most bytes a refused charge asked for; 0 when none was refused since [`check_budget`]
+    /// last found room.
+    refused: AtomicU64,
     /// The backfill worker runs (it was started) and its wake.
     worker: AtomicBool,
     wake: tokio::sync::Notify,
@@ -212,6 +216,7 @@ impl Default for Capture {
         Self {
             used: AtomicU64::new(0),
             counted: AtomicBool::new(false),
+            refused: AtomicU64::new(0),
             worker: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
         }
@@ -346,12 +351,17 @@ impl Capture {
     /// [`Capture::ensure_counted`] in the same transaction first, so the budget holds what is
     /// stored; [`Capture::release`] gives bytes back when a charged insert doesn't happen.
     pub fn charge(&self, bytes: u64, total_bytes: u64) -> bool {
-        self.used
+        let fits = self
+            .used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
                 let after = u.saturating_add(bytes);
                 (after <= total_bytes).then_some(after)
             })
-            .is_ok()
+            .is_ok();
+        if !fits {
+            self.refused.fetch_max(bytes, Ordering::Relaxed);
+        }
+        fits
     }
 
     /// Gives back `bytes` of the budget (a charged insert that didn't happen, or a delete).
@@ -460,20 +470,10 @@ impl Capture {
     /// Copies `r` into alert `alert_id`'s evidence inside `tx` (see the module docs): counts it
     /// once (a record already copied is neither copied nor counted again), then copies it, with
     /// its answer, when the budget has room for both, then keeps half the first and half the
-    /// latest copies.
+    /// latest copies. `credit` holds the bytes evicted earlier in `tx`: the copy takes from them
+    /// first and adds what it evicts, so evictions make room before the commit; the caller gives
+    /// back what is left ([`Capture::release`]) after it.
     pub fn copy_in(
-        &self,
-        tx: &Transaction<'_>,
-        alert_id: i64,
-        r: &Rec,
-        per_alert: u32,
-        total_bytes: u64,
-    ) -> rusqlite::Result<Copied> {
-        let mut credit = 0u64;
-        self.copy_in_with_credit(tx, alert_id, r, per_alert, total_bytes, &mut credit)
-    }
-
-    fn copy_in_with_credit(
         &self,
         tx: &Transaction<'_>,
         alert_id: i64,
@@ -564,6 +564,7 @@ impl Capture {
         out.bytes = i64::try_from(after).unwrap_or(i64::MAX)
             - i64::try_from(before).unwrap_or(i64::MAX)
             - i64::try_from(out.freed).unwrap_or(i64::MAX);
+        *credit = credit.saturating_add(out.freed);
         Ok(out)
     }
 
@@ -583,14 +584,13 @@ impl Capture {
     ) -> rusqlite::Result<u64> {
         let mut credit = 0u64;
         for r in records {
-            let c = match self.copy_in_with_credit(tx, alert_id, r, per_alert, total_bytes, &mut credit) {
+            let c = match self.copy_in(tx, alert_id, r, per_alert, total_bytes, &mut credit) {
                 Ok(c) => c,
                 Err(e) => {
                     self.forget_count();
                     return Err(e);
                 }
             };
-            credit = credit.saturating_add(c.freed);
             if c.counted {
                 touched.add(alert_id);
             }
@@ -864,8 +864,9 @@ pub async fn backfill_step(state: &AppState, alert_id: i64) -> anyhow::Result<St
             let mut freed = 0u64;
             let mut touched = Touched::default();
             for r in &recs {
-                let copied = an.capture.copy_in(&tx, alert_id, r, per_alert, total)?;
-                freed = freed.saturating_add(copied.freed);
+                let copied = an
+                    .capture
+                    .copy_in(&tx, alert_id, r, per_alert, total, &mut freed)?;
                 if copied.counted {
                     touched.add(alert_id);
                 }
@@ -1088,8 +1089,12 @@ impl Capturing {
     }
 
     /// Copies record `r` into the alerts whose rule it matches, inside `tx`, adding to `touched`
-    /// each alert whose evidence it changed. Returns (copies made, bytes their evictions freed:
-    /// the caller gives them back after its commit).
+    /// each alert whose evidence it changed. `freed` is [`Capture::copy_in`]'s credit: the caller
+    /// gives back what is left after its commit. Returns the copies made.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one record's capture and the transaction's budget, credit and changes"
+    )]
     pub fn record(
         &self,
         cap: &Capture,
@@ -1097,8 +1102,9 @@ impl Capturing {
         r: &Rec,
         per_alert: u32,
         total_bytes: u64,
+        freed: &mut u64,
         touched: &mut Touched,
-    ) -> rusqlite::Result<(usize, u64)> {
+    ) -> rusqlite::Result<usize> {
         // Domain rules are read by index for each record, so a rule made in `tx` after
         // [`Capturing::prepare`] still takes part. (The analysis prepares once its batch's
         // effects, and so its raises, are in, core.md §9; address rules come from retro-match,
@@ -1108,7 +1114,7 @@ impl Capturing {
                 .prepare_cached("SELECT EXISTS (SELECT 1 FROM alert_evidence_rules)")?
                 .query_row([], |r| r.get::<_, bool>(0))?
         {
-            return Ok((0, 0));
+            return Ok(0);
         }
         cap.ensure_counted(tx)?;
         let parse = |id: i64, j: String| serde_json::from_str::<EvidenceRule>(&j).ok().map(|r| (id, r));
@@ -1145,7 +1151,7 @@ impl Capturing {
                 cands.entry(*id).or_insert_with(|| rule.clone());
             }
         }
-        let (mut n, mut freed) = (0usize, 0u64);
+        let mut n = 0usize;
         for (id, rule) in cands {
             let hit = rule.filters(r)
                 && (under(&r.qname, &rule.domain)
@@ -1153,15 +1159,14 @@ impl Capturing {
                         .as_ref()
                         .is_some_and(|av| rule.needs_answers() && rule.matches_answer(av)));
             if hit {
-                let c = cap.copy_in(tx, id, r, per_alert, total_bytes)?;
-                freed = freed.saturating_add(c.freed);
+                let c = cap.copy_in(tx, id, r, per_alert, total_bytes, freed)?;
                 n += usize::from(c.copied);
                 if c.counted {
                     touched.add(id);
                 }
             }
         }
-        Ok((n, freed))
+        Ok(n)
     }
 }
 
@@ -1170,8 +1175,8 @@ impl Capturing {
 /// progress moves). Rules are read by index inside `tx`, so a rule made earlier in `tx` takes
 /// part and a deleted alert's never does; each record is copied and counted at most once per
 /// alert. Adds each alert whose evidence changed to `touched` (the caller notes them after its
-/// commit, [`Alerts::evidence_changed`]). Returns (copies made, bytes their evictions freed: the
-/// caller gives them back after its commit, [`Capture::release`]).
+/// commit, [`Alerts::evidence_changed`]). Returns (copies made, bytes their evictions freed and no
+/// later copy took: the caller gives them back after its commit, [`Capture::release`]).
 pub fn capture_in(
     cap: &Capture,
     tx: &Transaction<'_>,
@@ -1186,29 +1191,47 @@ pub fn capture_in(
     let ctx = Capturing::prepare(cap, tx)?;
     let (mut n, mut freed) = (0usize, 0u64);
     for r in recs {
-        let (c, f) = ctx.record(cap, tx, r, per_alert, total_bytes, touched)?;
-        n += c;
-        freed = freed.saturating_add(f);
+        n += ctx.record(cap, tx, r, per_alert, total_bytes, &mut freed, touched)?;
     }
     Ok((n, freed))
 }
 
-/// Raises or resolves `alert_evidence_full` from the bytes in use (core.md §9: warning past
-/// 80 %, critical when full), recounted on the writer so the count is exact.
+/// The bytes in use from which `alert_evidence_full` is raised: 80 % of `total`.
+pub fn raised_at(total: u64) -> u64 {
+    total.saturating_mul(4).div_ceil(5)
+}
+
+/// Raises or resolves `alert_evidence_full` from the bytes in use, recounted on the writer so the
+/// count is exact: a warning from [`raised_at`] on, critical once a charge was refused. A refused
+/// charge leaves the use below the limit, and smaller ones may still fit after it, so critical
+/// lasts until the use is below [`raised_at`] and the largest refused charge would fit. An open
+/// critical alert says the same after a restart, which forgets the refusals.
 pub async fn check_budget(state: &AppState, alerts: &Alerts) -> anyhow::Result<u64> {
     hook_deletes(state);
     let an = state.analysis.clone();
-    let used = state
+    let total = u64::from(state.settings().alerts.evidence_total_mib) * 1024 * 1024;
+    let (used, refused) = state
         .db
         .write(move |c| {
             an.capture.ensure_counted(c)?;
-            Ok::<_, anyhow::Error>(an.capture.recount(c)?)
+            let used = an.capture.recount(c)?;
+            // Charges are made on the writer too, so none is refused in between.
+            let refused = an.capture.refused.load(Ordering::Relaxed);
+            let room = used < raised_at(total) && used.saturating_add(refused) <= total;
+            if room {
+                an.capture.refused.store(0, Ordering::Relaxed);
+            }
+            Ok::<_, anyhow::Error>((used, refused > 0 && !room))
         })
         .await?;
-    let total = u64::from(state.settings().alerts.evidence_total_mib) * 1024 * 1024;
     let key = "alert_evidence_full";
-    if used.saturating_mul(5) >= total.saturating_mul(4) {
-        let full = used >= total;
+    if refused || used >= raised_at(total) {
+        let open = alerts
+            .get_by_key(key)
+            .await?
+            .filter(|a| a.state == crate::alerts::AlertState::Open);
+        let full =
+            refused || used >= total || open.as_ref().is_some_and(|a| a.severity == Severity::Critical);
         let spec = RaiseSpec::new(
             key,
             if full {
@@ -1224,11 +1247,7 @@ pub async fn check_budget(state: &AppState, alerts: &Alerts) -> anyhow::Result<u
             },
             serde_json::json!({"used_bytes": used, "total_bytes": total}),
         );
-        let open = alerts.get_by_key(key).await?;
-        let same = open
-            .as_ref()
-            .is_some_and(|a| a.state == crate::alerts::AlertState::Open && a.severity == spec.severity);
-        if !same {
+        if open.is_none_or(|a| a.severity != spec.severity) {
             alerts.raise(spec).await?;
         }
     } else {

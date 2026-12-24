@@ -183,7 +183,7 @@ pub enum Level {
     /// The larger of a number of bytes and a share of the data disk's size (`core_disk_low`,
     /// `crate::run::disk_low_level`).
     DiskLow,
-    /// `alerts.evidence_total_mib`.
+    /// 80 % of `alerts.evidence_total_mib` ([`crate::logs::evidence::raised_at`]).
     EvidenceTotal,
 }
 
@@ -1407,11 +1407,11 @@ pub const KINDS: &[KindDef] = &[
             O,
             H,
             "Alert evidence storage full",
-            "Alert evidence reached its storage limit; new evidence isn't kept.",
+            "Alert evidence uses 80 % of its storage limit. Critical once new evidence didn't fit and wasn't kept.",
             EVENT,
             Condition(
                 None,
-                "Resolved when alert evidence uses less than 80 % of its limit.",
+                "Resolved when alert evidence uses less than 80 % of its limit and what didn't fit would.",
             ),
             NotRaised,
         ),
@@ -1597,7 +1597,9 @@ pub fn views(settings: &crate::settings::Settings, disk_total: Option<u64>) -> V
                         "disk_size",
                     ),
                     Level::EvidenceTotal => (
-                        Some(f64::from(settings.alerts.evidence_total_mib) * 1024.0 * 1024.0),
+                        Some(crate::logs::evidence::raised_at(
+                            u64::from(settings.alerts.evidence_total_mib) * 1024 * 1024,
+                        ) as f64),
                         "settings.alerts.evidence_total_mib",
                     ),
                 };
