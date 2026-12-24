@@ -22,7 +22,7 @@
 //!   description carries, as its edge reports them ([`note_rules`]). Listed to the edge whose
 //!   controller it is on; one nothing wants ([`wanted_keys`]) is marked for removal, and the edge
 //!   removes it only once it proves the rule Picket's. A rule is forgotten only when its edge reads it back
-//!   as gone, or a person dismisses one Picket can't prove gone ([`dismiss`]); either leaves a
+//!   as gone (in a heartbeat, or as `cleanup-unifi` tells [`gone`] during an uninstall), or a person dismisses one Picket can't prove gone ([`dismiss`]); either leaves a
 //!   tombstone, so no older report brings it back unless the controller shows it again.
 //! - **Reports**: each edge's latest `unifi_networks` and `applied.controller_nat` come straight
 //!   from `edge_status` (`heartbeat_json`, `heartbeat_at`, `applied_json`, loaded into the hub's
@@ -34,16 +34,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use picket_api::unifi::ControllerError;
 use picket_api::unifi_nat::{
-    AppliedNetwork, Family, MAX_NAT_RULES, NatIntent, NatResult, NatRule, NatState, NetworkPolicy,
-    NetworkStatus, RuleState, nat_key,
+    AppliedNetwork, Family, GoneRules, GoneRulesAck, MAX_NAT_RULES, NatIntent, NatResult, NatRule, NatState,
+    NetworkPolicy, NetworkStatus, RuleState, nat_key,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::{BindingState, Inputs, binding_state, routed};
+use crate::alerts::{Alerts, Changes};
 use crate::config::Model;
 use crate::config::model::EdgeDef;
+use crate::edge_api::EdgePeer;
+use crate::edge_api::api::error;
+use crate::error::CoreError;
+use crate::state::SharedState;
 
 /// The targets edges reported: (edge, network, family) → (generation, listener).
 pub type Targets = BTreeMap<(String, String, Family), (String, SocketAddr)>;
@@ -568,6 +578,105 @@ pub fn note_rules(
         )?;
     }
     Ok(changed)
+}
+
+/// `POST /v1/unifi/nat-gone`: a stopped edge's `cleanup-unifi` read these rules back as gone. Taken
+/// as a heartbeat's report is ([`note_rules`]).
+pub async fn gone(
+    State(state): State<SharedState>,
+    Extension(peer): Extension<EdgePeer>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let report = match super::ingest::decode_upload(
+        &state,
+        &peer,
+        &headers,
+        body,
+        "report",
+        "a list of NAT rules",
+        |r: GoneRules| Ok(r),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let now = crate::util::ts(&state.clock.now());
+    let (edge, key) = (peer.edge_id.clone(), peer.fingerprint.clone());
+    let alerts = state.alerts.clone();
+    let stored = state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            if !crate::edges::status::key_holds(&tx, &edge, &key)? {
+                return Ok::<_, CoreError>(None);
+            }
+            let mut rules = report.rules;
+            // A rule missing from another site proves nothing.
+            let same_site = super::store::snapshot_site(&tx, &edge)?.as_deref() == Some(report.site.as_str());
+            rules.retain(|_, r| same_site && r.state == RuleState::Removed);
+            let changed = note_rules(&tx, &edge, &rules, &now)?;
+            let mut ch = Changes::default();
+            for marker in rules.keys() {
+                if let Some(r) = rule(&tx, marker)?.filter(|r| r.owner_edge == edge && !r.live()) {
+                    resolve_cleanup_alert(&tx, &alerts, &r, "removed", &mut ch)?;
+                }
+            }
+            let left = tx.query_row(
+                "SELECT count(*) FROM unifi_nat_rules
+                 WHERE owner_edge = ?1 AND state NOT IN ('removed', 'dismissed')",
+                [&edge],
+                |r| r.get(0),
+            )?;
+            tx.commit()?;
+            alerts.committed(&ch);
+            Ok(Some((GoneRulesAck { left }, changed, ch)))
+        })
+        .await;
+    match stored {
+        Ok(Some((ack, changed, ch))) => {
+            state.alerts.announce(ch);
+            if changed {
+                state.edges.publisher.trigger(Some(&peer.edge_id));
+            }
+            (StatusCode::OK, Json(ack)).into_response()
+        }
+        Ok(None) => crate::edge_api::api::key_gone(),
+        Err(e) => {
+            tracing::warn!(edge = %peer.edge_id, error = %e, "the NAT rules an edge's cleanup removed weren't stored");
+            super::ingest::retry(error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again"))
+        }
+    }
+}
+
+/// Resolves the `network_cleanup_failed` alert of `gone`'s network and family once no rule of theirs
+/// still reports an error. `how` (`dismissed` or `removed`) goes into the alert's detail.
+pub fn resolve_cleanup_alert(
+    tx: &Transaction<'_>,
+    alerts: &Alerts,
+    gone: &RuleRow,
+    how: &str,
+    ch: &mut Changes,
+) -> rusqlite::Result<()> {
+    let (edge, network, family) = (&gone.owner_edge, &gone.network, gone.family.as_str());
+    let failing: i64 = tx.query_row(
+        "SELECT count(*) FROM unifi_nat_rules
+         WHERE owner_edge = ?1 AND network_id = ?2 AND family = ?3
+           AND state NOT IN ('removed', 'dismissed')
+           AND error_code IS NOT NULL",
+        params![edge, network, family],
+        |r| r.get(0),
+    )?;
+    if failing == 0 {
+        alerts.resolve_in(
+            tx,
+            &format!("network_cleanup_failed:{edge}:{network}:{family}"),
+            Some(&serde_json::json!({ how: true, "marker": gone.marker })),
+            ch,
+        )?;
+    }
+    Ok(())
 }
 
 /// Why a rule can't be dismissed: Picket still proves it its own under the generation in force,

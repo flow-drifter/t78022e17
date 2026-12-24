@@ -172,7 +172,7 @@ impl Meta {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct WSite {
     #[serde(rename = "_id")]

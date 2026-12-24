@@ -30,6 +30,7 @@ server first and add `--ignore-gateway-guard`, or remove the guard as
 3. `picket-edge cleanup-unifi --yes --include-profile-objects`: the firewall policies, NAT rules,
    and the `Picket:Default:` and `Picket:Allow:` groups and tags of Core's profiles, with their
    members. `--keep-profile-objects` keeps the groups and tags, for a later reinstall.
+   It then tells Core which NAT rules UniFi no longer lists, so that Core forgets them.
 4. `picket-edge remove-ap-guards --yes`: on each access point the edge put `picket-unifi-guard` on,
    the guard's own `uninstall` over SSH, then `/data/picket-unifi-guard`. The access point must be
    connected, still adopted as the same device, and have the SSH host key and the report token the
@@ -42,7 +43,8 @@ server first and add `--ignore-gateway-guard`, or remove the guard as
 6. The `picket-edge*` units, and the owner and mode of `/run/xtables.lock`.
 7. Picket's directory on the SSD, `/data/picket`, and the accounts `picket` and `picket-helper`.
 
-Then delete the edge in Core, and its API key in UniFi.
+Then delete the edge in Core, and its API key in UniFi. If you delete it in Core first, Core no longer
+takes the edge's word that its NAT rules are gone.
 
 ## What it leaves
 
@@ -65,6 +67,7 @@ units are gone it can also be run from an unpacked release.
 | Problem | What to do |
 |---|---|
 | UniFi doesn't answer | Try again later. If the stored API key no longer works, run `picket-edge cleanup-unifi --yes --include-profile-objects --api-key-file <file>` by hand, then uninstall with `--ignore-unifi-errors`. A `PicketEdge:` NAT rule left in UniFi stops DNS on its network until it is deleted there. Access points need the key too: clean them by hand as below, then add `--ignore-ap-errors` |
+| Core can't be told which NAT rules are gone, or still lists some | Uninstalling goes on, and Core keeps those rows under outstanding cleanup. Check in UniFi that the rules are gone, delete the edge in Core, then dismiss the rows on Core's Networks page |
 | The edge's data directory can't be opened | Mount its drive. If the data is gone, check UniFi and the access points by hand and give both flags, `--ignore-unifi-errors --ignore-ap-errors` |
 | A NAT rule or firewall policy stays that Picket won't delete | Look at it in UniFi, by the name in the message. Delete it if it sends DNS to this edge or blocks DNS; if it only looks like Picket's, go on with `--ignore-unifi-errors` |
 | An access point can't be cleaned | Connect it and try again, or go on with `--ignore-ap-errors` and clean it by hand |

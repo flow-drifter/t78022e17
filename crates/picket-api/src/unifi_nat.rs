@@ -23,6 +23,7 @@
 //! protection: a NAT rule UniFi accepted proves nothing until the helper's walk of the kernel's
 //! nat table shows every query reaching the listener.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
 use schemars::JsonSchema;
@@ -477,6 +478,25 @@ impl NatRule {
     }
 }
 
+/// `POST /v1/unifi/nat-gone`: what `picket-edge cleanup-unifi` read back as gone. The edge is
+/// stopped by then, so no heartbeat can say it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GoneRules {
+    /// The id of the site whose NAT rules were read: core takes no other than its snapshot's.
+    pub site: String,
+    /// By marker, each [`RuleState::Removed`]; core ignores any other.
+    pub rules: BTreeMap<String, NatRule>,
+}
+
+/// Core's answer to [`GoneRules`] (`200`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GoneRulesAck {
+    /// The edge's rules core still lists.
+    pub left: u32,
+}
+
 /// How far an intent got on the controller.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -607,10 +627,7 @@ impl NatResult {
 }
 
 /// Whether two maps of [`NatResult`] report different outcomes (ignoring `at`).
-pub fn nat_results_changed(
-    prev: &std::collections::BTreeMap<String, NatResult>,
-    next: &std::collections::BTreeMap<String, NatResult>,
-) -> bool {
+pub fn nat_results_changed(prev: &BTreeMap<String, NatResult>, next: &BTreeMap<String, NatResult>) -> bool {
     prev.len() != next.len()
         || prev
             .iter()
@@ -619,10 +636,7 @@ pub fn nat_results_changed(
 }
 
 /// Whether two maps of [`NatRule`] report different rule states (ignoring `at`).
-pub fn nat_rules_changed(
-    prev: &std::collections::BTreeMap<String, NatRule>,
-    next: &std::collections::BTreeMap<String, NatRule>,
-) -> bool {
+pub fn nat_rules_changed(prev: &BTreeMap<String, NatRule>, next: &BTreeMap<String, NatRule>) -> bool {
     prev.len() != next.len()
         || prev
             .iter()

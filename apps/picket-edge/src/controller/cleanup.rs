@@ -12,14 +12,16 @@
 //! - Surfaces untracked `PicketEdge:` NAT rules; deletes them only when `--include-untracked`
 //!   is explicitly passed alongside `--yes`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use http::{Method, StatusCode};
 
 use picket_api::edge_config::EdgeConfig;
 use picket_api::unifi::{ControllerConfig, NONE_PROFILE, ObjectRole, is_object_id};
+use picket_api::unifi_nat::{GoneRules, NatRule, RuleState};
 use picket_unifi::Trust;
 use picket_unifi::api::{
     CLIENTS, FirewallPolicy, Legacy, WGroup, WSite, WTag, delete_tag_path, firewall_policies_path,
@@ -32,6 +34,7 @@ use picket_unifi::ledger::{
 };
 
 use crate::conditions::Conditions;
+use crate::core_client::CoreClient;
 use crate::fsutil;
 use crate::identity;
 use crate::logs::LogProducer;
@@ -46,6 +49,8 @@ use super::{dns_firewall, nat};
 
 const MAX_CONFIG_BYTES: u64 = 16 << 20;
 const MAX_API_KEY_BYTES: u64 = 4096;
+/// An uninstall waits no longer than this for core.
+const TELL_CORE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CleanupOptions {
@@ -57,6 +62,7 @@ pub struct CleanupOptions {
 #[derive(Clone, Debug, Default)]
 pub struct CleanupReport {
     pub site: String,
+    pub site_id: String,
     pub nat_endpoint_unavailable: bool,
     pub firewall_endpoint_unavailable: bool,
     pub tracked_firewall_to_delete: Vec<TrackedResource>,
@@ -269,7 +275,7 @@ async fn optional_get<T: serde::de::DeserializeOwned>(
     }
 }
 
-pub(crate) async fn resolve_single_site(client: &ControllerClient) -> Result<String> {
+pub(crate) async fn resolve_single_site(client: &ControllerClient) -> Result<WSite> {
     let sp = sites_path();
     let sites: Vec<WSite> = client
         .get::<Legacy<WSite>>(&sp, MAX_META_BYTES)
@@ -279,7 +285,7 @@ pub(crate) async fn resolve_single_site(client: &ControllerClient) -> Result<Str
         .map_err(error)
         .map_err(|e| anyhow!("reading UniFi sites: {} ({})", e.detail, e.code))?;
     match sites.as_slice() {
-        [one] => Ok(one.name.clone()),
+        [one] => Ok(one.clone()),
         [] => bail!("controller lists no site the API key can see"),
         _ => bail!("controller lists multiple sites; refusing ambiguous cleanup"),
     }
@@ -750,13 +756,18 @@ pub async fn run_cleanup(
 ) -> Result<CleanupReport> {
     let mut ledger = StateLedger::load(state_path, ManagedOwner::Edge)
         .with_context(|| format!("loading {}", state_path.display()))?;
-    let site = resolve_single_site(client).await?;
+    let WSite {
+        id: site_id,
+        name: site,
+        ..
+    } = resolve_single_site(client).await?;
     ensure_ledger_matches_target(&ledger, state_path, client, &site)?;
     let live_firewall = fetch_live_firewall_policies(client, &site).await?;
     let live_nat = fetch_live_nat(client, &site).await?;
 
     let mut report = CleanupReport {
         site: site.clone(),
+        site_id,
         nat_endpoint_unavailable: live_nat.is_none(),
         firewall_endpoint_unavailable: live_firewall.is_none(),
         ..Default::default()
@@ -800,6 +811,53 @@ pub async fn run_cleanup(
     Ok(report)
 }
 
+/// Tells core which NAT rules are gone after a cleanup with `yes`: the edge is stopped, so no
+/// heartbeat will. Returns how many of this edge's rules core still lists; `None` when the edge
+/// knows of no rule.
+pub async fn tell_core(
+    unifi: &ControllerClient,
+    layout: &DataLayout,
+    overrides: &ClientOverrides,
+    report: &CleanupReport,
+    core: impl FnOnce() -> Result<CoreClient>,
+) -> Result<Option<u32>> {
+    let state = StateStore::load(&layout.state_json())?.get();
+    let known: Vec<&NatRule> = state
+        .unifi_nat
+        .values()
+        .chain(state.applied.controller_nat_rules.values())
+        .collect();
+    if known.is_empty() {
+        return Ok(None);
+    }
+    let live = fetch_live_nat(unifi, &report.site).await?;
+    let stored = load_stored_controller_config(layout);
+    // Another address or trust may reach another console, even one with the same site and rules
+    // (restored from a backup): it proves nothing.
+    let same_console =
+        overrides.controller_url.is_none() && overrides.pin_sha256.is_none() && !overrides.insecure_tls;
+    let mut rules = BTreeMap::new();
+    if same_console && let (Some(live), Some((cfg, _))) = (live, stored) {
+        for r in known.into_iter().filter(|r| r.generation == cfg.generation) {
+            let listed = |id: &String| live.iter().any(|l| l.id == *id);
+            if r.rule_id.as_ref().is_some_and(|id| !listed(id)) {
+                let gone = NatRule {
+                    state: RuleState::Removed,
+                    error: None,
+                    ..r.clone()
+                };
+                rules.insert(r.marker.clone(), gone);
+            }
+        }
+    }
+    let site = report.site_id.clone();
+    let body = super::gzip(&serde_json::to_vec(&GoneRules { site, rules })?)?;
+    let ack = tokio::time::timeout(TELL_CORE_TIMEOUT, core()?.post_unifi_nat_gone(body))
+        .await
+        .context("no answer in time")??;
+    Ok(Some(ack.left))
+}
+
 /// Why a cleanup that deleted all it may still isn't finished: a NAT rule that can send clients'
 /// DNS to this edge or a policy that can block it is left, or an endpoint that didn't answer hides tracked objects.
 pub fn unfinished(report: &CleanupReport, opts: CleanupOptions, state_path: &Path) -> Result<Option<String>> {
@@ -841,9 +899,6 @@ pub fn unfinished(report: &CleanupReport, opts: CleanupOptions, state_path: &Pat
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::time::Duration;
-
     use picket_unifi::testkit::{KEY, Server, Site};
     use serde_json::json;
 

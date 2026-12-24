@@ -554,6 +554,15 @@ impl CoreClient {
         serde_json::from_slice(&body).map_err(|e| ClientError::Invalid(crate::diag::cap(e)))
     }
 
+    /// `POST /v1/unifi/nat-gone`: the NAT rules `cleanup-unifi` proved gone, gzip JSON.
+    pub async fn post_unifi_nat_gone(
+        &self,
+        gz_body: Bytes,
+    ) -> Result<picket_api::unifi_nat::GoneRulesAck, ClientError> {
+        let body = self.post_gzip_json(paths::UNIFI_NAT_GONE, gz_body).await?;
+        serde_json::from_slice(&body).map_err(|e| ClientError::Invalid(crate::diag::cap(e)))
+    }
+
     /// `POST /v1/csr`: core signs a TLS listener's key.
     pub async fn post_csr(&self, req: &CsrRequest) -> Result<CsrResponse, ClientError> {
         let body =

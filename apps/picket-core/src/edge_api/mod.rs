@@ -249,6 +249,10 @@ pub fn router(state: SharedState) -> Router {
             picket_api::edge_api::paths::UNIFI_TOPOLOGY,
             post(crate::unifi::topology::ingest),
         )
+        .route(
+            picket_api::edge_api::paths::UNIFI_NAT_GONE,
+            post(crate::unifi::nat::gone),
+        )
         .route("/objects/{*key}", any(objects::handle))
         .fallback(|| async { api::error(StatusCode::NOT_FOUND, "not_found", "no such edge API path") })
         .layer(axum::middleware::from_fn_with_state(state.clone(), still_pinned))

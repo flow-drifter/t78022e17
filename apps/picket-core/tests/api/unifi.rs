@@ -5363,3 +5363,91 @@ async fn a_stale_snapshot_alert_resolved_by_hand_is_not_reopened_after_a_fresh_r
     assert!(!a.resolved_by_hand, "{a:?}");
     assert_eq!(post("reopen").await, StatusCode::CONFLICT);
 }
+
+/// `cleanup-unifi` on a stopped edge says which NAT rules it proved gone: core forgets those, with
+/// the alert about them, so that deleting the edge leaves only what may still be on the controller.
+/// Another edge's word, a proof under another controller generation or of another site, and a rule
+/// not reported as removed change nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rules_an_uninstall_proved_gone_are_forgotten() {
+    const GONE: &str = "0123456789abcdef";
+    const LEFT: &str = "fedcba9876543210";
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
+    let (c, e1, e2) = setup_at(json!({}), &time).await;
+    connect(&c, &e2, json!({})).await;
+    for (e, id) in [(&e1, "r1"), (&e2, "r2")] {
+        post_read(&c, e, &read(id, time.now(), true, "Emma")).await;
+    }
+    let g = generation(&c, &e1).await;
+    let rule = |marker: &str, generation: &str, state: &str| {
+        json!({"marker": marker, "key": format!("k-{marker}"), "generation": generation, "edge": e1.id,
+            "network": "lan", "family": "ipv4", "rule_id": format!("id-{marker}"), "state": state, "at": 1})
+    };
+    let mut failing = rule(GONE, &g, "owned");
+    failing["remove"] = json!(true);
+    failing["error"] = json!({"code": "forbidden", "detail": "read only"});
+    let (mut ws, _) = e1.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", time.now(), 1000, 0);
+    hb["applied"]["controller_nat_rules"] = json!({(GONE): failing, (LEFT): rule(LEFT, "g-old", "unproven")});
+    stored_heartbeat(&c, &e1, &mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    drop(ws);
+    let alert = async || -> String {
+        let key = format!("network_cleanup_failed:{}:lan:ipv4", e1.id);
+        c.state
+            .db
+            .read(move |c| {
+                Ok::<_, picket_core::error::CoreError>(c.query_row(
+                    "SELECT state FROM alerts WHERE dedupe_key = ?1",
+                    [key],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+    let before = alert().await;
+    assert_ne!(before, "resolved");
+
+    let tell_of = async |edge: &FakeEdge, site: &str, rules: Value| {
+        let r = edge
+            .http
+            .post(edge.url(picket_api::edge_api::paths::UNIFI_NAT_GONE))
+            .header("Content-Encoding", "gzip")
+            .header("Content-Type", "application/json")
+            .body(common::edge::gzip(
+                json!({"site": site, "rules": rules}).to_string().as_bytes(),
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        r.json::<Value>().await.unwrap()["left"].clone()
+    };
+    let tell = async |edge: &FakeEdge, rules: Value| tell_of(edge, "s1", rules).await;
+    assert_eq!(tell(&e2, json!({(GONE): rule(GONE, &g, "removed")})).await, 0);
+    assert_eq!(
+        tell(&e1, json!({(GONE): rule(GONE, "g-old", "removed")})).await,
+        2
+    );
+    assert_eq!(tell(&e1, json!({(GONE): rule(GONE, &g, "released")})).await, 2);
+    assert_eq!(
+        tell(&e1, json!({(LEFT): rule(LEFT, "g-old", "removed")})).await,
+        2
+    );
+    let gone = json!({(GONE): rule(GONE, &g, "removed")});
+    assert_eq!(tell_of(&e1, "s2", gone.clone()).await, 2);
+    assert_eq!(alert().await, before);
+    assert_eq!(tell(&e1, gone.clone()).await, 1);
+    assert_eq!(alert().await, "resolved");
+    assert_eq!(tell(&e1, gone).await, 1, "told twice");
+
+    let (st, v) = send_ui(&c, Method::DELETE, &format!("/edges/{}", e1.id), None).await;
+    assert!(st.is_success(), "{st} {v}");
+    let markers: Vec<Value> = policies(&c, "")
+        .await
+        .iter()
+        .flat_map(|r| r["nat"].as_array().unwrap().clone())
+        .map(|n| n["marker"].clone())
+        .collect();
+    assert_eq!(markers, [LEFT]);
+}
