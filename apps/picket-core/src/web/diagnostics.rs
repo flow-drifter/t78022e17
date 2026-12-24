@@ -585,42 +585,23 @@ impl Drop for Exporting {
 const EXPORT_CHUNK: usize = 64 << 10;
 
 /// An export's text as a response body, sent a chunk at a time while `slot` is held. When the
-/// client goes, or takes no chunk for `idle` (the download bound backups use), the text and the
-/// slot are dropped, and the response then fails rather than ending as if the file were whole.
+/// client goes, or takes the chunks too slowly ([`super::download::BodyWriter::send`]), the text and
+/// the slot are dropped, and the response then fails rather than ending as if the file were whole.
 fn export_body<S: Send + 'static>(text: String, slot: S, idle: std::time::Duration) -> axum::body::Body {
-    let (tx, rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(1);
-    let whole = std::sync::Arc::new(AtomicBool::new(false));
-    let sent = whole.clone();
+    let (mut writer, body) = super::download::body(1);
     tokio::spawn(async move {
         // Bound after the slot, so the text drops first: the slot frees only once it's gone.
         let _slot = slot;
         let text = text;
         for chunk in text.as_bytes().chunks(EXPORT_CHUNK) {
             let chunk = bytes::Bytes::copy_from_slice(chunk);
-            match tokio::time::timeout(idle, tx.send(chunk)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => return,
-                Err(_) => {
-                    tracing::warn!(idle_s = idle.as_secs(), "a diagnostics export's download stalled");
-                    return;
-                }
+            if writer.send(chunk, idle).await.is_err() {
+                return;
             }
         }
-        // Stored while `tx` still holds the channel open: the body reads it once the channel closes.
-        sent.store(true, Ordering::Release);
+        writer.finish();
     });
-    let chunks = futures_util::stream::unfold(Some(rx), move |rx| {
-        let whole = whole.clone();
-        async move {
-            let mut rx = rx?;
-            match rx.recv().await {
-                Some(c) => Some((Ok(c), Some(rx))),
-                None if whole.load(Ordering::Acquire) => None,
-                None => Some((Err(std::io::Error::other("the export's download stalled")), None)),
-            }
-        }
-    });
-    axum::body::Body::from_stream(chunks)
+    body
 }
 
 /// `GET diagnostics/core/export`: the lines a filter matches from the last 72 hours, oldest
@@ -675,6 +656,23 @@ pub fn export_schema(_: &mut super::openapi::Components) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client that takes a chunk just before each idle limit still can't keep the slot.
+    #[tokio::test(start_paused = true)]
+    async fn a_trickled_export_gives_up_its_slot_and_fails() {
+        use futures_util::StreamExt as _;
+        let slot = std::sync::Arc::new(());
+        let idle = std::time::Duration::from_secs(60);
+        let text = "x".repeat(20 * EXPORT_CHUNK);
+        let mut chunks = export_body(text, slot.clone(), idle).into_data_stream();
+        let mut taken = 0;
+        while let Some(Ok(_)) = chunks.next().await {
+            taken += 1;
+            tokio::time::sleep(idle * 9 / 10).await; // flaky-ok: paused clock
+        }
+        assert!(taken < 20, "cut off: {taken}");
+        assert_eq!(std::sync::Arc::strong_count(&slot), 1, "the slot is free");
+    }
 
     #[test]
     fn a_refused_export_leaves_the_running_one_holding_the_slot() {

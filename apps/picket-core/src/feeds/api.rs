@@ -1077,7 +1077,15 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
     let info = manual::file_info(&s, &id)
         .await?
         .ok_or_else(|| ApiError::not_found("the feed has no file yet"))?;
-    let (writer, body) = crate::web::download::body(4);
+    let Some(slot) = s.feeds.file_view_slot() else {
+        let busy = ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "too many feed files are being read; try again in a moment",
+        );
+        return Ok(([(axum::http::header::RETRY_AFTER, "5")], busy).into_response());
+    };
+    let (mut writer, body) = crate::web::download::body(4);
     let idle = s.recovery.stream_idle();
     let prefix = format!(
         "{{\"version\":{},\"saved_at\":{},\"size\":{},\"content\":\"",
@@ -1089,7 +1097,8 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
     let format = super::types::IngestParams::of(&def).rules_format();
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
-        let send = |part: String| writer.send_blocking(part, idle);
+        let _slot = slot;
+        let mut send = |part: String| writer.send_blocking(part, idle);
         let sent = (|| -> std::io::Result<()> {
             send(prefix)?;
             let mut f = crate::blobs::open_text(&data_dir, &blob)?;
@@ -1109,7 +1118,7 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
             tail.push_str("\",\"comment_lines\":[");
             send(tail)?;
             let text = crate::blobs::open_text(&data_dir, &blob)?;
-            comment_lines(text, format, send)?;
+            comment_lines(text, format, &mut send)?;
             send("]}".into())
         })();
         // Without this the response fails, rather than ending as if it were whole.
@@ -1125,7 +1134,7 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
 fn comment_lines(
     text: impl std::io::Read,
     format: picket_rules::formats::Format,
-    send: impl Fn(String) -> std::io::Result<()>,
+    mut send: impl FnMut(String) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     use picket_rules::formats::{DEFAULT_MAX_LINE_LEN, Format, ReadLine, is_comment, read_bounded_line};
     use std::fmt::Write as _;

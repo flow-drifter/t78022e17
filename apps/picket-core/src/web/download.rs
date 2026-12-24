@@ -2,13 +2,12 @@
 //! (a file, a blocking thread, a slot) after a time limit, and then fails rather than ending as if
 //! the file were whole.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::body::Body;
 use bytes::Bytes;
@@ -27,24 +26,22 @@ const FILE_CHUNK: usize = 4 * 1024;
 pub struct BodyWriter {
     tx: mpsc::Sender<Bytes>,
     whole: Arc<AtomicBool>,
-    /// Bytes sent from a blocking thread, and the time spent waiting for the client to take them.
-    sent: Cell<u64>,
-    waited: Cell<Duration>,
+    /// Bytes sent with [`BodyWriter::send`], and the time spent waiting for the client to take them.
+    sent: u64,
+    waited: Duration,
 }
 
 impl BodyWriter {
-    /// Sends a chunk from a blocking thread. An error when the client went away or took no chunk
+    /// Sends a chunk. An error when the client went away or took no chunk
     /// for `idle`, or takes them slower than [`MIN_RATE`].
-    pub fn send_blocking(&self, chunk: impl Into<Bytes>, idle: Duration) -> std::io::Result<()> {
+    pub async fn send(&mut self, chunk: impl Into<Bytes>, idle: Duration) -> std::io::Result<()> {
         let chunk = chunk.into();
-        let sent = self.sent.get() + chunk.len() as u64;
-        let slowest = idle + Duration::from_secs(sent / MIN_RATE);
-        let limit = idle.min(slowest.saturating_sub(self.waited.get()));
-        let start = Instant::now();
-        let send = async { tokio::time::timeout(limit, self.tx.send(chunk)).await };
-        let result = tokio::runtime::Handle::current().block_on(send);
-        self.sent.set(sent);
-        self.waited.set(self.waited.get() + start.elapsed());
+        self.sent += chunk.len() as u64;
+        let slowest = idle + Duration::from_secs(self.sent / MIN_RATE);
+        let limit = idle.min(slowest.saturating_sub(self.waited));
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(limit, self.tx.send(chunk)).await;
+        self.waited += start.elapsed();
         match result {
             Ok(sent) => sent.map_err(|_| std::io::Error::other("the download's client went away")),
             Err(_) => {
@@ -52,6 +49,11 @@ impl BodyWriter {
                 Err(std::io::Error::other("the download stalled"))
             }
         }
+    }
+
+    /// [`BodyWriter::send`] from a blocking thread.
+    pub fn send_blocking(&mut self, chunk: impl Into<Bytes>, idle: Duration) -> std::io::Result<()> {
+        tokio::runtime::Handle::current().block_on(self.send(chunk, idle))
     }
 
     /// The body is complete.
@@ -68,8 +70,8 @@ pub fn body(capacity: usize) -> (BodyWriter, Body) {
     let writer = BodyWriter {
         tx,
         whole: whole.clone(),
-        sent: Cell::default(),
-        waited: Cell::default(),
+        sent: 0,
+        waited: Duration::ZERO,
     };
     let chunks = futures_util::stream::unfold(Some(rx), move |rx| {
         let whole = whole.clone();
@@ -188,6 +190,35 @@ mod tests {
         }
     }
 
+    /// Sends 64 chunks of 256 KiB, as a backup does, to a client that takes one each `pause`.
+    async fn sent_at(pause: Duration) -> bool {
+        const CHUNK: usize = 256 * 1024;
+        let (mut writer, body) = body(4);
+        let client = tokio::spawn(read(body, pause));
+        for _ in 0..64 {
+            if writer
+                .send(vec![b'x'; CHUNK], Duration::from_secs(60))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            if writer.sent == 64 * CHUNK as u64 {
+                writer.finish();
+                break;
+            }
+        }
+        client.await.unwrap() == (64 * CHUNK, true)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_ends_by_the_average_rate_and_not_the_total_time() {
+        // 10 KiB/s: 27 minutes in all.
+        assert!(sent_at(Duration::from_millis(25_600)).await);
+        // 5 KiB/s, always within the idle limit.
+        assert!(!sent_at(Duration::from_millis(51_200)).await);
+    }
+
     #[tokio::test]
     async fn downloads_of_one_file_share_its_handle() {
         let dir = tempfile::tempdir().unwrap();
@@ -212,7 +243,7 @@ mod tests {
     // On the real clock: a paused one stands still while a blocking thread runs.
     #[tokio::test]
     async fn a_stalled_blocking_writer_gives_up_and_the_body_fails() {
-        let (writer, body) = body(1);
+        let (mut writer, body) = body(1);
         let sent = tokio::task::spawn_blocking(move || {
             (0..9)
                 .take_while(|_| {

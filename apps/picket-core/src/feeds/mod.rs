@@ -552,6 +552,11 @@ struct Inner {
     next_retry_claim: u64,
 }
 
+/// Manual feed files read at once (`GET feeds/{id}/file`): each holds a blocking thread for as long
+/// as its client takes. Far more than the open editors of a home or small office, and few of core's
+/// 512 blocking threads.
+pub const FILE_VIEWS: usize = 32;
+
 /// The feeds runtime, one per running core.
 pub struct Feeds {
     clock: Arc<crate::clock::Clock>,
@@ -574,6 +579,8 @@ pub struct Feeds {
     learners: Mutex<HashMap<String, Learner>>,
     /// Manual feed uploads and imports in progress ([`manual::MAX_UPLOADS`]).
     uploads: Arc<tokio::sync::Semaphore>,
+    /// Manual feed files being read ([`FILE_VIEWS`]).
+    file_views: Arc<tokio::sync::Semaphore>,
     /// The busy discards' lookups of a saved discard in progress ([`pending::discard`]): the
     /// readers of the shared pool they hold, at most one.
     discard_lookups: Arc<tokio::sync::Semaphore>,
@@ -648,6 +655,7 @@ impl Feeds {
             save_locks: Mutex::new(HashMap::new()),
             learners: Mutex::new(HashMap::new()),
             uploads: Arc::new(tokio::sync::Semaphore::new(manual::MAX_UPLOADS)),
+            file_views: Arc::new(tokio::sync::Semaphore::new(FILE_VIEWS)),
             discard_lookups: Arc::new(tokio::sync::Semaphore::new(1)),
             spooled: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sqs: sqs::Tasks::default(),
@@ -708,6 +716,11 @@ impl Feeds {
     /// A slot for one manual feed upload or import, if one is free (README §2 Bounded).
     pub(crate) fn upload_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.uploads.clone().try_acquire_owned().ok()
+    }
+
+    /// A slot for reading one manual feed's file, if one is free.
+    pub(crate) fn file_view_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.file_views.clone().try_acquire_owned().ok()
     }
 
     /// The slot for a busy discard's lookup, if no other holds it (README §2 Bounded): a reader
