@@ -804,8 +804,7 @@ fn cleanup_unifi_orphans(
 fn cleanup_host_file_orphans(state_path: &Path, systemd_dir: &Path, dry_run: bool) -> Result<usize> {
     let paths = ManagedFilePaths {
         systemd_dir: Some(systemd_dir),
-        state_path: Some(state_path),
-        ..ManagedFilePaths::default()
+        ..ManagedFilePaths::for_state(state_path)
     };
     let items = with_system_controls(|controls| cleanup_untracked_host_files_with(paths, controls, dry_run))?;
     if items.is_empty() {
