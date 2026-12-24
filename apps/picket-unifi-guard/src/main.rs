@@ -3,6 +3,7 @@ mod check;
 mod command;
 mod config;
 mod csp;
+mod fail_fast;
 mod files;
 mod install;
 mod iptables;
@@ -260,6 +261,7 @@ fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
             return Err(err);
         }
     };
+    let _firewall = fail_fast::lock(&state_path_for(config_path));
     if let Err(err) = apply_rules(&cfg, &uids, &state_path_for(config_path), dry_run) {
         if !dry_run {
             record_failure_if_enabled(

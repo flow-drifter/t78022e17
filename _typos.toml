@@ -24,6 +24,8 @@ extend-ignore-re = [
 [default.extend-words]
 # Extended DNS Errors (RFC 8914) and the extension's EDE probe.
 ede = "ede"
+# The incoming interface of a routing rule (`ip rule`).
+iif = "iif"
 # A Mozilla root's name, in Spanish ("Autoridad de Certificacion Firmaprofesional").
 certificacion = "certificacion"
 # Spellings in use: field names, error kinds, "extendible hashing".
