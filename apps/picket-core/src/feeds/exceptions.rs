@@ -10,8 +10,8 @@
 //! every list with a wildcard block has some, and the build reports them.
 //!
 //! The check reads the file as its run would, for each block bundle that lists the feed, with the
-//! rule types that bundle takes. It refuses what the scan proves, and a file with exceptions too
-//! large to check. Left to the build's report: what a scan its work limit stops did not get to, and the
+//! rule types that bundle takes. It refuses an exception that the scan finds to meet a block, and a
+//! file with exceptions too large to check. Left to the build's report: what a scan its work limit stops did not get to, and the
 //! rules an aggregating feed keeps from earlier files. Such a scan still checks each exception's own
 //! name; a file with too many exceptions and wildcard blocks for that is refused.
 
@@ -179,7 +179,7 @@ fn find(rules: Vec<Rule>, lines: &[(u64, String)], limits: ScanLimits) -> Result
     let mut out: Vec<LeftOut> = report
         .cancellers
         .iter()
-        .filter(|c| c.proven)
+        // One that isn't proven may meet more than its sample, which counts as for any other.
         .filter_map(|c| {
             let exception = kept.get(c.canceller)?;
             let carried = Reach::of(exception).is_ok() || exempt_addresses(exception).is_some();
@@ -362,6 +362,12 @@ mod tests {
             ("||ads.exam\n@@||ads.example.com^\n", Unsupported::PatternBlock),
             ("||2001:db8::1^|\n@@||2001:db8::1^\n", Unsupported::PatternBlock),
             ("/^2001:/\n@@2001:db8::1\n", Unsupported::PatternBlock),
+            // A range that may meet the exception too, which no scan decides, changes nothing.
+            ("||ads.example.com^\n@@/^ad/\n2001:db8::/32\n", Unsupported::Regex),
+            (
+                "||192.0.2.1^\n@@|192.0.2.1|$client=kid\n192.0.2.0/24\n",
+                Unsupported::Conditional,
+            ),
         ] {
             let l = check(text);
             assert_eq!(l.len(), 1, "{text}: {l:?}");
@@ -384,6 +390,9 @@ mod tests {
             "||a.example.com^$dnstype=AAAA\n@@||a.example.com^$dnstype=A\n",
             "@@/^anything/\n@@||x.example.com^$client=kid\n",
             "||direct.example\n/^ads[0-9]+\\./\n@@||ok.example.com^|\n@@||ok.example.org^\n",
+            // Only an address range may meet these, which no scan decides.
+            "2001:db8::/32\n@@/^ad/\n",
+            "192.0.2.0/24\n@@|192.0.2.1|$client=kid\n",
         ] {
             assert_eq!(check(text), [], "{text}");
         }
