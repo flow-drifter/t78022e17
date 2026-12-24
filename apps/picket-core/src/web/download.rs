@@ -18,7 +18,7 @@ const FILE_GRACE: Duration = Duration::from_secs(60);
 /// The average rate in bytes per second below which a download is ended: 64 kbit/s, far
 /// slower than a usable network link. An open download keeps a replaced file on the disk, so it
 /// can't go on for ever, whether its client stopped reading or takes a few bytes at a time.
-const MIN_RATE: u64 = 8 * 1024;
+const MIN_RATE: u64 = 8_000;
 /// Bytes read from a file at a time.
 const FILE_CHUNK: usize = 4 * 1024;
 
@@ -195,20 +195,18 @@ mod tests {
         const CHUNK: usize = 256 * 1024;
         let (mut writer, body) = body(4);
         let client = tokio::spawn(read(body, pause));
-        for _ in 0..64 {
-            if writer
-                .send(vec![b'x'; CHUNK], Duration::from_secs(60))
-                .await
-                .is_err()
-            {
-                break;
+        let sending = async move {
+            for _ in 0..64 {
+                writer.send(vec![b'x'; CHUNK], Duration::from_secs(60)).await?;
             }
-            if writer.sent == 64 * CHUNK as u64 {
-                writer.finish();
-                break;
-            }
-        }
-        client.await.unwrap() == (64 * CHUNK, true)
+            // Dropped without this after a failure, which ends the client's body.
+            writer.finish();
+            Ok::<_, std::io::Error>(())
+        };
+        let sent = sending.await.is_ok();
+        let (n, whole) = client.await.unwrap();
+        assert_eq!((sent, n == 64 * CHUNK), (whole, whole));
+        whole
     }
 
     #[tokio::test(start_paused = true)]
