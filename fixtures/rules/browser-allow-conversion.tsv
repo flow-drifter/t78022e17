@@ -12,3 +12,5 @@ news.example##^script:has-text(adblock)	news.example#@#^script:has-text(adblock)
 news.example#@#.ad-banner	news.example#@#.ad-banner
 news.example#@?#div.x	news.example#@?#div.x
 ||ads.example^$script,badfilter	||ads.example^$script,badfilter
+||ads.example^$script,domain=/^news\.example$/	@@||ads.example^$script,domain=/^news\.example$/
+||ads.example^$script,domain=/^news\.example\$/	@@||ads.example^$script,domain=/^news\.example\$/

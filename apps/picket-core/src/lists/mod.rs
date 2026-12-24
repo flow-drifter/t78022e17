@@ -679,7 +679,7 @@ impl SourceRead {
     ) -> SourceRead {
         let mut h = blake3::Hasher::new();
         // Bump this version tag whenever full-list rendering or rule conversion output changes.
-        hash_str(&mut h, "profile-full-v1");
+        hash_str(&mut h, "profile-full-v2");
         hash_str(&mut h, profile);
         hash_specs(&mut h, allow_specs);
         hash_specs(&mut h, block_specs);

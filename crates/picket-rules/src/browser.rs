@@ -242,7 +242,9 @@ fn split_cosmetic_domains(s: &str) -> Vec<&str> {
 
 /// Splits a domain list at `sep` (`,` for cosmetic rules, `|` for `$domain=` and the other list
 /// options), keeping a `/regex/` entry whole even when its regex holds the separator: such an
-/// entry ends at an unescaped `/` followed by `sep` or the end (bundles.md §8, CC7).
+/// entry ends at an unescaped `/` followed by `sep` or the end. Linear in the length: once a search
+/// finds no such `/`, no later entry has one either. A later search starts at the start of an entry,
+/// which is never between a `\` and the character it escapes, so it reads the rest the same way.
 pub(crate) fn split_domain_list(s: &str, sep: u8) -> Vec<&str> {
     let b = s.as_bytes();
     let next_comma = |from: usize| -> usize {
@@ -252,6 +254,7 @@ pub(crate) fn split_domain_list(s: &str, sep: u8) -> Vec<&str> {
     };
     let mut out = Vec::new();
     let mut i = 0usize;
+    let mut may_close = true;
     while i <= b.len() {
         let mut j = i;
         while b.get(j) == Some(&b' ') {
@@ -260,7 +263,7 @@ pub(crate) fn split_domain_list(s: &str, sep: u8) -> Vec<&str> {
         if b.get(j) == Some(&b'~') {
             j = j.saturating_add(1);
         }
-        let end = if b.get(j) == Some(&b'/') {
+        let end = if may_close && b.get(j) == Some(&b'/') {
             let mut k = j.saturating_add(1);
             let mut found = None;
             while let Some(&c) = b.get(k) {
@@ -280,6 +283,7 @@ pub(crate) fn split_domain_list(s: &str, sep: u8) -> Vec<&str> {
                 }
                 k = k.saturating_add(1);
             }
+            may_close = found.is_some();
             found.unwrap_or_else(|| next_comma(j))
         } else {
             next_comma(j)
@@ -405,7 +409,7 @@ pub struct BrowserOption {
     pub name: String,
     /// `~name`.
     pub negated: bool,
-    /// The value after `=`, if any.
+    /// The value after `=`, if any: `\,` unescaped, `\$` as written.
     pub value: Option<String>,
 }
 
@@ -505,7 +509,7 @@ pub fn parse_network(text: &str) -> NetworkRule {
         Some(r) => (true, r),
         None => (false, text),
     };
-    let split = crate::adguard::split_network(if exception { text } else { rest });
+    let split = crate::adguard::split_network_as_written(if exception { text } else { rest });
     let (pattern, options) = match split {
         Some(t) => (t.pattern, t.options),
         None => (rest.to_string(), String::new()),
@@ -644,7 +648,7 @@ impl NetworkRule {
             let opts: Vec<String> = self
                 .options
                 .iter()
-                .map(|o| o.to_text().replace(',', "\\,").replace('$', "\\$"))
+                .map(|o| o.to_text().replace(',', "\\,"))
                 .collect();
             s.push_str(&opts.join(","));
         }
@@ -1011,18 +1015,128 @@ mod tests {
 
     #[test]
     fn writes_escapes_back() {
-        // The `$` inside an option value is escaped as written, and regex cosmetic domains keep
-        // their case and their commas.
-        let t = "||x.com^$removeparam=/^ab\\$/";
-        assert_eq!(parse_browser(t).to_text(), t);
-        let t = "@@||x.com^$removeparam=/^a\\$|b\\,c/,domain=a.com";
-        assert_eq!(parse_browser(t).to_text(), t);
+        // A `$` in an option value stays as written, with a backslash or without, and regex cosmetic
+        // domains keep their case and their commas.
+        for t in [
+            r"||x.com^$removeparam=/^ab\$/",
+            r"||x.com^$removeparam=/^ab$/",
+            r"@@||x.com^$removeparam=/^a\$|b\,c/,domain=a.com",
+            r"@@||x.com^$removeparam=/^a$|b\,c/,domain=a.com",
+            r"||x.com^$script,domain=/^example\.com$/",
+            r"/ads$/$script,domain=/^a\.com$/|/^b\.com\$/",
+        ] {
+            assert_eq!(parse_browser(t).to_text(), t);
+        }
+        let BrowserRule::Network(n) = parse_browser(r"||x.com^$domain=/^a$/|/^b\$/,redirect-rule=noopjs")
+        else {
+            panic!()
+        };
+        assert_eq!(
+            redirect_rule_to_redirect(&n).as_deref(),
+            Some(r"||x.com^$domain=/^a$/|/^b\$/,redirect=noopjs")
+        );
         let BrowserRule::Cosmetic(r) = parse_browser("/[A-Z]{1,3}\\.example/,B.com##.ad") else {
             panic!()
         };
         let names: Vec<&str> = r.domains.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, vec!["/[A-Z]{1,3}\\.example/", "b.com"]);
         assert_eq!(r.to_text(), "/[A-Z]{1,3}\\.example/,b.com##.ad");
+    }
+
+    /// `$` ends the text in a regex and `\$` is a dollar sign, so the two are different options.
+    #[test]
+    fn an_escaped_dollar_is_another_option() {
+        let c = |a: &str, b: &str| exactly_cancels(&parse_browser(a), &parse_browser(b));
+        let (end, sign) = (r"/^example\.com$/", r"/^example\.com\$/");
+        for (a, b) in [(end, end), (sign, sign), (end, sign), (sign, end)] {
+            for option in ["domain", "removeparam"] {
+                let block = format!("||x.com^$script,{option}={b}");
+                for canceller in [
+                    format!("@@||x.com^${option}={a},script"),
+                    format!("||x.com^${option}={a},script,badfilter"),
+                ] {
+                    assert_eq!(c(&canceller, &block), a == b, "{canceller} on {block}");
+                }
+            }
+        }
+    }
+
+    /// [`split_domain_list`] as it was when each entry that starts with `/` searched the rest of
+    /// the line.
+    fn split_searching_each_time(s: &str, sep: u8) -> Vec<&str> {
+        let b = s.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i <= b.len() {
+            let mut j = i;
+            while b.get(j) == Some(&b' ') {
+                j += 1;
+            }
+            if b.get(j) == Some(&b'~') {
+                j += 1;
+            }
+            let mut end = None;
+            if b.get(j) == Some(&b'/') {
+                let mut k = j + 1;
+                while let Some(&c) = b.get(k) {
+                    if c == b'\\' {
+                        k += 2;
+                        continue;
+                    }
+                    let after = b[k + 1..].iter().take_while(|&&c| c == b' ').count() + k + 1;
+                    if c == b'/' && b.get(after).is_none_or(|&c| c == sep) {
+                        end = Some(after);
+                        break;
+                    }
+                    k += 1;
+                }
+            }
+            let end = end
+                .or_else(|| b[j..].iter().position(|&c| c == sep).map(|p| j + p))
+                .unwrap_or(b.len());
+            let d = s[i..end].trim();
+            if !d.is_empty() {
+                out.push(d);
+            }
+            i = end + 1;
+        }
+        out
+    }
+
+    #[test]
+    fn a_list_splits_as_when_each_entry_searched_the_line() {
+        let mut seed = 0x2030_u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        // Slashes, separators and backslashes are most of the text, so entries with and without a
+        // closing slash and escapes at every place meet on one line.
+        let parts = [
+            "/", "/", "/", ",", ",", "|", "\\", "\\", " ", "~", "a", "\u{e9}", ",/", "/,",
+        ];
+        let (mut closed, mut open) = (0, 0);
+        for _ in 0..200_000 {
+            let text: String = (0..below(16)).map(|_| parts[below(parts.len())]).collect();
+            for sep in [b',', b'|'] {
+                let got = split_domain_list(&text, sep);
+                assert_eq!(got, split_searching_each_time(&text, sep), "{text:?}");
+                for d in got {
+                    let d = d.strip_prefix('~').unwrap_or(d);
+                    closed += u32::from(is_regex_domain(d));
+                    open += u32::from(d.starts_with('/') && !is_regex_domain(d));
+                }
+            }
+        }
+        assert!(closed > 10_000 && open > 10_000, "{closed} {open}");
+    }
+
+    #[test]
+    fn a_long_line_of_open_slashes_splits_at_each_separator() {
+        let line = vec!["/a"; 20_000].join(",");
+        assert_eq!(split_domain_list(&line, b','), vec!["/a"; 20_000]);
     }
 
     #[test]
