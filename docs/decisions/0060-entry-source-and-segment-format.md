@@ -621,7 +621,7 @@ order comes from the store's external sorter.
    bundle, a few MB at the largest feeds, so the run file stays one file rather than one per
    shard.
 3. *One pass for a set of shards everywhere, and a test that counts passes.* Done: the
-   registry counts passes over a head. A routine incremental build makes none
+   registry counts passes over a head in test builds. A routine incremental build makes none
    (`compiler/keyset/tests.rs::a_routine_build_walks_the_head_a_bounded_number_of_times`: none
    but for the build whose delta is merged into a new base, which makes one), and the large
    address feed's routine build made none.

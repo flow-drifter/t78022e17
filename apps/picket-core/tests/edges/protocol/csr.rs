@@ -69,7 +69,7 @@ async fn csr_signs_only_the_edges_tls_listeners_with_names_from_core() {
                 )?;
                 Ok(())
             },
-            |()| true,
+            |()| Ok(()),
         )
         .await
         .unwrap();

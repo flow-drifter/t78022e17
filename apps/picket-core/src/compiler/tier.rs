@@ -615,6 +615,7 @@ pub async fn submit_dry_runs(cx: &BuildCx) {
         Ok(_) if cx.compiler.dry_runs_paused() => return,
         Ok(due) => {
             for spec in due {
+                #[cfg(feature = "testkit")]
                 if let Some(p) = cx.compiler.take_dry_run_register_pause() {
                     p.await;
                 }

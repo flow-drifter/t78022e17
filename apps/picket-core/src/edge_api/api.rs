@@ -386,8 +386,9 @@ fn clock_refusal() -> Response {
 /// read under it is kept past it, nor across an await.
 pub struct CsrLimiter {
     hub: Arc<crate::edges::hub::Hub>,
-    /// [`CSR_RELEASE_WITHIN`], shorter in tests.
-    release_within_ms: std::sync::atomic::AtomicU64,
+    /// What tests set in place of [`CSR_RELEASE_WITHIN`].
+    #[cfg(feature = "testkit")]
+    release_within: Mutex<Option<Duration>>,
     windows: Mutex<CsrWindows>,
 }
 
@@ -500,9 +501,8 @@ impl CsrLimiter {
         Self {
             hub,
             windows: Default::default(),
-            release_within_ms: std::sync::atomic::AtomicU64::new(picket_api::duration::as_millis_u64(
-                CSR_RELEASE_WITHIN,
-            )),
+            #[cfg(feature = "testkit")]
+            release_within: Mutex::default(),
         }
     }
 
@@ -620,6 +620,7 @@ impl CsrLimiter {
     }
 
     /// Tests: the incarnation `edge`'s window counts, if it has one.
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn window_of(&self, edge: &str) -> Option<u64> {
         self.windows
@@ -643,6 +644,7 @@ impl CsrLimiter {
     }
 
     /// Tests: the windows held.
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn held(&self) -> usize {
         self.windows.lock().map(|g| g.by_edge.len()).unwrap_or_default()
@@ -650,16 +652,25 @@ impl CsrLimiter {
 
     /// How long after a CSR arrives its release may still be decided ([`CSR_RELEASE_WITHIN`]).
     pub fn release_within(&self) -> Duration {
-        Duration::from_millis(self.release_within_ms.load(std::sync::atomic::Ordering::Relaxed))
+        #[cfg(feature = "testkit")]
+        if let Some(within) = *self
+            .release_within
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return within;
+        }
+        CSR_RELEASE_WITHIN
     }
 
     /// Tests: sets [`CsrLimiter::release_within`] for the CSRs that arrive from now on.
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn set_release_within(&self, within: Duration) {
-        self.release_within_ms.store(
-            picket_api::duration::as_millis_u64(within),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        *self
+            .release_within
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(within);
     }
 }
 

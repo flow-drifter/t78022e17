@@ -73,7 +73,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::analysis::{FailPoint, feed_category};
+use super::analysis::feed_category;
 use super::attribution::{Env, stage_str};
 use super::evidence::EvidenceRule;
 use super::partition::{Partition, hour_key};
@@ -1000,6 +1000,7 @@ fn match_records(
     let mut skipped = 0usize;
     for r in recs {
         let one = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(feature = "testkit")]
             if an.poisoned_in("retro", &r.qname) {
                 anyhow::bail!("a poisoned record (test)");
             }
@@ -1314,7 +1315,12 @@ async fn commit_step(
     model: Arc<Model>,
     commit: Commit,
 ) -> anyhow::Result<bool> {
-    if commit.tally.hits > 0 && state.analysis.failing(FailPoint::RetroBeforeEffects) {
+    #[cfg(feature = "testkit")]
+    if commit.tally.hits > 0
+        && state
+            .analysis
+            .failing(super::analysis::FailPoint::RetroBeforeEffects)
+    {
         anyhow::bail!("stopped before the retro effects (test)");
     }
     let alerts = state.alerts.clone();
@@ -1454,6 +1460,7 @@ fn apply_hits_in(
             tx,
             || an.failed_item_attempt(hour, &format!("k:{key}")),
             || {
+                #[cfg(feature = "testkit")]
                 if an.poisoned_in("retro_effects", &g.rec.qname) {
                     anyhow::bail!("a poisoned alert key (test)");
                 }

@@ -2414,11 +2414,15 @@ impl OrderedEntries {
     }
 
     /// Seek-cache hits observed by this reader instance.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn seek_hits(&self) -> u64 {
         self.seeks.hits()
     }
 
     /// Seek-cache misses observed by this reader instance.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn seek_misses(&self) -> u64 {
         self.seeks.misses()
     }

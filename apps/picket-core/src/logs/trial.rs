@@ -908,6 +908,7 @@ async fn retry_hour(
                     Some(Err(e)) => Err(e),
                     Some(Ok((r, stored))) => {
                         let one = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            #[cfg(feature = "testkit")]
                             if an.poisoned_in("trial", &r.qname) {
                                 anyhow::bail!("a poisoned record (test)");
                             }

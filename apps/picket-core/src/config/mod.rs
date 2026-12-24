@@ -676,24 +676,21 @@ impl ConfigStore {
     }
 
     /// Runs `f` in one config transaction that may change settings; `after` runs on the writer
-    /// right after the commit, before the new settings and generation are published, and
-    /// returns false to publish nothing (a test stopping there as a crash would). The LAN CA
-    /// rotation puts its new root in place in `after`, so nothing sees the new `lanca.zones`
-    /// with the old root (core.md §11, [`crate::lanca::rotation`]).
+    /// right after the commit, before the new settings and generation are published, and an error
+    /// it returns publishes nothing. The LAN CA rotation puts its new root in place in `after`, so
+    /// nothing sees the new `lanca.zones` with the old root ([`crate::lanca::rotation`]).
     pub async fn change_settings<T: Send + 'static>(
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> CoreResult<T> + Send + 'static,
-        after: impl FnOnce(&T) -> bool + Send + 'static,
-    ) -> CoreResult<(T, bool)> {
+        after: impl FnOnce(&T) -> CoreResult<()> + Send + 'static,
+    ) -> CoreResult<T> {
         let p = self.publisher();
         self.db
             .write(move |c| {
                 let tx = c.transaction()?;
                 let out = f(&tx)?;
                 tx.commit()?;
-                if !after(&out) {
-                    return Ok::<_, CoreError>((out, false));
-                }
+                after(&out)?;
                 // The hook first, as every publication runs it, then the settings read back.
                 p.run_hook(c);
                 let settings = crate::settings::load(c);
@@ -704,7 +701,7 @@ impl ConfigStore {
                         "the change was committed, but its settings couldn't be read back ({e}); core stops what depends on them until they are"
                     )));
                 }
-                Ok((out, true))
+                Ok::<_, CoreError>(out)
             })
             .await
     }

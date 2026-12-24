@@ -18,9 +18,10 @@ path = "src/lib.rs"
 # In-memory filesystem for store crash/fuzz tests (`store::fs::MemFs`), without pulling in the
 # download/provider test servers.
 memfs = []
-# The download modules' test server (`modules::download::testkit`) for the integration tests:
+# The download modules' test server (`modules::download::testkit`) for the integration tests, and
+# the hooks tests use to stop, pause, count or shorten what core does:
 # compiled only with this feature (the tests turn it on through the dev-dependency on this
-# crate), so the shipped binary doesn't carry it.
+# crate), so the shipped binary doesn't carry them.
 testkit = ["memfs", "picket-download/testkit", "picket-provider-sdk/testkit"]
 
 [[bin]]

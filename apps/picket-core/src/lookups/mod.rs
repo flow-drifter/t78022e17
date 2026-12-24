@@ -234,14 +234,15 @@ impl Lookups {
     }
 
     /// Tests: shifts the wall clock core's lookup clients stamp `obtained_at` with by `offset`,
-    /// simulating a boot clock that is wrong until NTP corrects it (README §2 Clocks); zero is
-    /// the system clock.
+    /// simulating a boot clock that is wrong until NTP corrects it; zero is the system clock.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn simulate_clock_offset(&self, offset: jiff::SignedDuration) {
         self.wall.set_offset(offset);
         self.queue.claims.wake.notify_one();
     }
 
-    /// The wall clock the lookups read: the system clock (plus a test's simulated offset).
+    /// The wall clock the lookups read: the system clock.
     pub fn now(&self) -> Timestamp {
         picket_lookup::Clock::now(&*self.wall)
     }
@@ -376,6 +377,7 @@ impl Lookups {
 
     /// Tests: holds off every reload while the guard lives (a test writing to core.db behind
     /// the runtime's back).
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub async fn hold_reloads(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.reload_lock.lock().await

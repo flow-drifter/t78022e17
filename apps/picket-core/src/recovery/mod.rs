@@ -672,9 +672,12 @@ pub struct Runtime {
     backup: Arc<AtomicBool>,
     /// The dataset this core serves (`dataset` table): the UI tells a replaced one by it.
     pub dataset: String,
-    /// (floor, cap) of the free space a backup leaves besides what it writes.
-    margins: std::sync::Mutex<(u64, u64)>,
-    stream_idle_ms: std::sync::atomic::AtomicU64,
+    /// What tests set in place of [`DEFAULT_MARGINS`].
+    #[cfg(feature = "testkit")]
+    margins: std::sync::Mutex<Option<(u64, u64)>>,
+    /// What tests set in place of [`STREAM_IDLE`].
+    #[cfg(feature = "testkit")]
+    stream_idle: std::sync::Mutex<Option<Duration>>,
     /// What `at_start` found (an install awaiting confirmation).
     pub(crate) at_start: AtStart,
     /// The install this start runs is confirmed (or there was none): until then a change from
@@ -769,10 +772,10 @@ impl Runtime {
         Self {
             backup: Arc::default(),
             dataset,
-            margins: std::sync::Mutex::new((DISK_MARGIN_FLOOR, DISK_MARGIN)),
-            stream_idle_ms: std::sync::atomic::AtomicU64::new(picket_api::duration::as_millis_u64(
-                STREAM_IDLE,
-            )),
+            #[cfg(feature = "testkit")]
+            margins: std::sync::Mutex::default(),
+            #[cfg(feature = "testkit")]
+            stream_idle: std::sync::Mutex::default(),
             confirmed: tokio::sync::watch::Sender::new(at_start.unconfirmed.is_none()),
             at_start,
         }
@@ -797,6 +800,7 @@ impl Runtime {
     }
 
     /// Tests: a start whose install isn't confirmed yet (`false`), or confirmed.
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn set_confirmed_for_tests(&self, confirmed: bool) {
         self.confirmed.send_replace(confirmed);
@@ -806,32 +810,50 @@ impl Runtime {
         take(&self.backup)
     }
 
+    /// (floor, cap) of the free space a backup leaves besides what it writes.
     pub fn margins(&self) -> (u64, u64) {
-        *self
+        #[cfg(feature = "testkit")]
+        if let Some(margins) = *self
             .margins
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return margins;
+        }
+        DEFAULT_MARGINS
     }
 
     /// Tests: a disk without room, or with little.
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn set_margins(&self, floor: u64, cap: u64) {
         *self
             .margins
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = (floor, cap);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((floor, cap));
     }
 
+    /// How long a download may take no chunk before it is ended ([`STREAM_IDLE`]).
     pub fn stream_idle(&self) -> Duration {
-        Duration::from_millis(self.stream_idle_ms.load(Ordering::Relaxed))
+        #[cfg(feature = "testkit")]
+        if let Some(idle) = *self
+            .stream_idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return idle;
+        }
+        STREAM_IDLE
     }
 
+    /// Tests: sets [`Self::stream_idle`] for the downloads that start from now on.
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn set_stream_idle(&self, d: Duration) {
-        self.stream_idle_ms.store(
-            u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+        *self
+            .stream_idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(d);
     }
 }
 

@@ -87,7 +87,9 @@ pub const NEXT_PREFIX: &str = "next-";
 /// `409`s of `PUT settings` (module docs; api.md §2 error shape).
 pub const ROOT_CHANGED: &str = "lanca_root_changed";
 
-/// Points where a test stops a rotation as a crash would ([`Runtime::fail_at`]).
+/// Points where a test stops a rotation as a crash would (`Runtime::fail_at`).
+#[cfg(feature = "testkit")]
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     /// The new key is staged, its certificate isn't.
@@ -105,6 +107,8 @@ pub enum Step {
 }
 
 /// Every [`Step`], in order.
+#[cfg(feature = "testkit")]
+#[doc(hidden)]
 pub const STEPS: &[Step] = &[
     Step::KeyStaged,
     Step::Staged,
@@ -119,6 +123,7 @@ pub const STEPS: &[Step] = &[
 #[derive(Default)]
 pub struct Runtime {
     lock: tokio::sync::Mutex<()>,
+    #[cfg(feature = "testkit")]
     fail: Mutex<Option<Step>>,
     /// Held while the managed web certificate is checked, issued, written and swapped in
     /// (`web::managed_web_cert`, `web::refresh_web_cert`), so two issues never interleave their
@@ -134,14 +139,23 @@ pub struct Runtime {
 impl Runtime {
     /// Tests: stop the next rotations at `step` as a crash would (nothing after it runs, nothing
     /// is cleaned up).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn fail_at(&self, step: Option<Step>) {
         if let Ok(mut g) = self.fail.lock() {
             *g = step;
         }
     }
 
-    fn failing(&self, step: Step) -> bool {
-        self.fail.lock().is_ok_and(|g| *g == Some(step))
+    /// The error that stops the rotation at `step`, if a test asked for it.
+    #[cfg(feature = "testkit")]
+    fn stop_at(&self, step: Step) -> CoreResult<()> {
+        if self.fail.lock().is_ok_and(|g| *g == Some(step)) {
+            return Err(CoreError::Other(anyhow::anyhow!(
+                "the rotation stopped after {step:?} (test)"
+            )));
+        }
+        Ok(())
     }
 
     /// Holds the rotation lock: no rotation commits or moves its files meanwhile (an instance
@@ -154,10 +168,6 @@ impl Runtime {
     pub fn web_cert_lock(&self) -> MutexGuard<'_, ()> {
         self.web_cert.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-fn stopped(step: Step) -> CoreError {
-    CoreError::Other(anyhow::anyhow!("the rotation stopped after {step:?} (test)"))
 }
 
 /// The refusal while the wall clock isn't synchronised (module docs, steps 1–2).
@@ -448,8 +458,9 @@ pub fn staging_dir(dir: &Path, fingerprint: &str) -> PathBuf {
     dir.join(format!("{NEXT_PREFIX}{hex}"))
 }
 
-/// Writes `ca` to its staging directory (module docs, step 2). False: a test stopped it.
-fn stage(dir: &Path, ca: &LanCa, rt: &Runtime) -> Result<bool> {
+/// Makes `ca`'s staging directory and writes its key there (module docs, step 2). Returns the
+/// directory, for [`stage_cert`].
+fn stage_key(dir: &Path, ca: &LanCa) -> Result<PathBuf> {
     let next = staging_dir(dir, &ca.fingerprint());
     if fs::symlink_metadata(&next).is_ok() {
         // Only a stop of a rotation to this very root could leave it (its key is random).
@@ -460,30 +471,33 @@ fn stage(dir: &Path, ca: &LanCa, rt: &Runtime) -> Result<bool> {
     fs::set_permissions(&next, fs::Permissions::from_mode(0o700))?;
     crate::util::fsync_dir(dir)?;
     crate::util::write_atomic(&next.join(CA_KEY), ca.key_pem().as_bytes(), 0o600)?;
-    if rt.failing(Step::KeyStaged) {
-        return Ok(false);
-    }
-    crate::util::write_atomic(&next.join(CA_CERT), ca.cert_pem.as_bytes(), 0o600)?;
-    Ok(!rt.failing(Step::Staged))
+    Ok(next)
 }
 
-/// Renames what is still in `staged` into place: the key, then the certificate, each fsync'd
-/// (module docs, step 4). False: a test stopped it after the key.
-fn promote(dir: &Path, staged: &Path, rt: Option<&Runtime>) -> Result<bool> {
+/// Writes `ca`'s certificate to its staging directory `next`, after the key.
+fn stage_cert(next: &Path, ca: &LanCa) -> Result<()> {
+    crate::util::write_atomic(&next.join(CA_CERT), ca.cert_pem.as_bytes(), 0o600)
+}
+
+/// Renames the key into place if it is still in `staged`, fsync'd (module docs, step 4). The
+/// certificate follows ([`promote_cert`]).
+fn promote_key(dir: &Path, staged: &Path) -> Result<()> {
     let key = staged.join(CA_KEY);
     if fs::symlink_metadata(&key).is_ok() {
         fs::rename(&key, dir.join(CA_KEY)).context("rename the staged ca.key")?;
         crate::util::fsync_dir(dir)?;
     }
-    if rt.is_some_and(|r| r.failing(Step::KeyPromoted)) {
-        return Ok(false);
-    }
+    Ok(())
+}
+
+/// Renames the certificate into place if it is still in `staged`, fsync'd, after the key.
+fn promote_cert(dir: &Path, staged: &Path) -> Result<()> {
     let crt = staged.join(CA_CERT);
     if fs::symlink_metadata(&crt).is_ok() {
         fs::rename(&crt, dir.join(CA_CERT)).context("rename the staged ca.crt")?;
         crate::util::fsync_dir(dir)?;
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Removes a staging directory and what is left in it.
@@ -519,7 +533,8 @@ fn recover(dir: &Path, committed: Option<&str>) -> Result<()> {
             && staged_fingerprint(&s).is_none_or(|fp| Some(fp.as_str()) == committed);
         if finish {
             tracing::warn!(root = ?committed, "finishing a LAN CA rotation a stop interrupted");
-            promote(dir, &s, None)?;
+            promote_key(dir, &s)?;
+            promote_cert(dir, &s)?;
         } else {
             tracing::warn!(staged = %s.display(), "discarding a LAN CA root staged by a rotation that never committed");
         }
@@ -678,11 +693,11 @@ async fn rotate_owned(
     //    the root is dated: it may have stopped being synchronised while the checks waited for a
     //    reader (README §2 Clocks).
     let dir = lanca_dir(&state.data_dir);
-    let (ca, staged) = {
+    let ca = {
         let st = state.clone();
         let dir = dir.clone();
         let zones = zones.clone();
-        tokio::task::spawn_blocking(move || -> CoreResult<(LanCa, bool)> {
+        tokio::task::spawn_blocking(move || -> CoreResult<LanCa> {
             if !st.clock.synced() {
                 return Err(unsynchronised());
             }
@@ -693,19 +708,17 @@ async fn rotate_owned(
                 crate::util::utc_minute(&now)
             );
             let ca = LanCa::generate(&zones, &name, now)?;
-            let staged = stage(&dir, &ca, &st.lanca_rt)?;
-            Ok((ca, staged))
+            let next = stage_key(&dir, &ca)?;
+            #[cfg(feature = "testkit")]
+            st.lanca_rt.stop_at(Step::KeyStaged)?;
+            stage_cert(&next, &ca)?;
+            #[cfg(feature = "testkit")]
+            st.lanca_rt.stop_at(Step::Staged)?;
+            Ok(ca)
         })
         .await
         .map_err(|e| CoreError::Other(anyhow::anyhow!("staging the new root: {e}")))??
     };
-    if !staged {
-        return Err(stopped(if rt.failing(Step::KeyStaged) {
-            Step::KeyStaged
-        } else {
-            Step::Staged
-        }));
-    }
 
     // 3. The commit point, and 4. the switch on the writer right after it.
     let new_fp = ca.fingerprint();
@@ -764,16 +777,17 @@ async fn rotate_owned(
                     Ok(new)
                 },
                 move |_| {
-                    let rt = &st2.lanca_rt;
-                    if rt.failing(Step::Committed) {
-                        return false;
+                    #[cfg(feature = "testkit")]
+                    st2.lanca_rt.stop_at(Step::Committed)?;
+                    let key = promote_key(&dir, &staged_dir);
+                    #[cfg(feature = "testkit")]
+                    if key.is_ok() {
+                        st2.lanca_rt.stop_at(Step::KeyPromoted)?;
                     }
-                    match promote(&dir, &staged_dir, Some(rt)) {
-                        Ok(false) => return false,
-                        Ok(true) => {
-                            if rt.failing(Step::Promoted) {
-                                return false;
-                            }
+                    match key.and_then(|()| promote_cert(&dir, &staged_dir)) {
+                        Ok(()) => {
+                            #[cfg(feature = "testkit")]
+                            st2.lanca_rt.stop_at(Step::Promoted)?;
                             if let Err(e) = remove_staged(&dir, &staged_dir) {
                                 tracing::warn!(error = %format!("{e:#}"), "cannot remove the staged LAN CA root");
                             }
@@ -784,22 +798,13 @@ async fn rotate_owned(
                         ),
                     }
                     st2.lanca.store(Arc::new(ca));
-                    true
+                    Ok(())
                 },
             )
             .await
     };
     let new = match committed {
-        Ok((new, true)) => new,
-        Ok((_, false)) => {
-            return Err(stopped(if rt.failing(Step::Committed) {
-                Step::Committed
-            } else if rt.failing(Step::KeyPromoted) {
-                Step::KeyPromoted
-            } else {
-                Step::Promoted
-            }));
-        }
+        Ok(new) => new,
         Err(e) => {
             // Refused (or failed) before the commit: the staged root goes, unless core.db names
             // it after all (an error after the commit), in which case the next start finishes it.
@@ -823,9 +828,8 @@ async fn rotate_owned(
         }
     };
     tracing::info!(from = %old_fp, to = %new_fp, zones = ?new.lanca.zones, "rotated the LAN CA root");
-    if rt.failing(Step::Switched) {
-        return Err(stopped(Step::Switched));
-    }
+    #[cfg(feature = "testkit")]
+    rt.stop_at(Step::Switched)?;
     // The web certificate comes from the new root (core.md §11), issued only on a synchronised
     // clock (README §2 Clocks): `refresh_web_cert` checks it right before signing.
     let st = state.clone();
@@ -1031,6 +1035,11 @@ mod tests {
             .collect()
     }
 
+    /// Stages `ca` as a rotation does.
+    fn stage(dir: &Path, ca: &LanCa) {
+        stage_cert(&stage_key(dir, ca).unwrap(), ca).unwrap();
+    }
+
     /// Every stop point of the file steps, recovered with the commit made (`committed` = new) or
     /// not (= old): the loaded root is always the committed one, with its key, and no staging
     /// directory is left.
@@ -1042,23 +1051,23 @@ mod tests {
                 let old = ca(&["home.arpa"]);
                 write(d.path(), &old);
                 let new = ca(&["lan.example"]);
-                let rt = Runtime::default();
-                rt.fail_at(Some(stop));
-                let staged = stage(d.path(), &new, &rt).unwrap();
+                let s = stage_key(d.path(), &new).unwrap();
+                if stop != Step::KeyStaged {
+                    stage_cert(&s, &new).unwrap();
+                }
                 if matches!(stop, Step::KeyStaged | Step::Staged) {
-                    assert!(!staged);
                     if commit {
                         // A commit needs the whole staged root: no such state.
                         continue;
                     }
                 } else {
-                    assert!(staged);
                     if !commit {
                         continue; // promotion only follows a commit
                     }
-                    let s = staging_dir(d.path(), &new.fingerprint());
-                    let done = promote(d.path(), &s, Some(&rt)).unwrap();
-                    assert_eq!(done, stop != Step::KeyPromoted);
+                    promote_key(d.path(), &s).unwrap();
+                    if stop == Step::Promoted {
+                        promote_cert(d.path(), &s).unwrap();
+                    }
                 }
                 let committed = if commit {
                     new.fingerprint()
@@ -1082,9 +1091,8 @@ mod tests {
         let old = ca(&["home.arpa"]);
         write(d.path(), &old);
         let (a, b) = (ca(&["a.example"]), ca(&["b.example"]));
-        let rt = Runtime::default();
-        assert!(stage(d.path(), &a, &rt).unwrap());
-        assert!(stage(d.path(), &b, &rt).unwrap());
+        stage(d.path(), &a);
+        stage(d.path(), &b);
         let (sa, sb) = (
             staging_dir(d.path(), &a.fingerprint()),
             staging_dir(d.path(), &b.fingerprint()),
@@ -1103,7 +1111,7 @@ mod tests {
 
         let d = tempfile::tempdir().unwrap();
         write(d.path(), &old);
-        assert!(stage(d.path(), &b, &rt).unwrap());
+        stage(d.path(), &b);
         fs::rename(
             staging_dir(d.path(), &b.fingerprint()),
             staging_dir(d.path(), &a.fingerprint()),

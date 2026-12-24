@@ -181,6 +181,7 @@ pub async fn flush(state: &AppState) -> anyhow::Result<usize> {
             .metrics_db
             .write(move |c| apply(c, &rows, last, &metrics))
             .await?;
+        #[cfg(feature = "testkit")]
         if state
             .analysis
             .failing(crate::logs::analysis::FailPoint::OutboxAfterMetrics)

@@ -1503,7 +1503,10 @@ pub(crate) struct SeekCache {
     hand: usize,
     slots: Vec<SeekSlot>,
     index: HashMap<SeekKey, usize>,
+    /// Lookups that found a decoder to go on from, and those that didn't.
+    #[cfg(feature = "testkit")]
     hits: u64,
+    #[cfg(feature = "testkit")]
     misses: u64,
 }
 
@@ -1522,15 +1525,19 @@ impl SeekCache {
             hand: 0,
             slots: Vec::new(),
             index: HashMap::new(),
+            #[cfg(feature = "testkit")]
             hits: 0,
+            #[cfg(feature = "testkit")]
             misses: 0,
         }
     }
 
+    #[cfg(feature = "testkit")]
     pub(crate) fn hits(&self) -> u64 {
         self.hits
     }
 
+    #[cfg(feature = "testkit")]
     pub(crate) fn misses(&self) -> u64 {
         self.misses
     }
@@ -1574,14 +1581,20 @@ impl SeekCache {
         if let Some(&i) = self.index.get(&key) {
             let slot = self.remove_at(i);
             if slot.through.as_slice() < target {
-                self.hits += 1;
+                #[cfg(feature = "testkit")]
+                {
+                    self.hits += 1;
+                }
                 *cursor = slot.cursor;
                 cursor.from_cache = true;
                 cursor.seek_forward(target)?;
                 return Ok(());
             }
         }
-        self.misses += 1;
+        #[cfg(feature = "testkit")]
+        {
+            self.misses += 1;
+        }
         cursor.from_cache = false;
         cursor.seek(target)?;
         Ok(())
