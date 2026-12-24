@@ -763,10 +763,7 @@ async fn reviewed(c: &Core, id: &str, text: &str) -> Vec<(String, Option<i64>)> 
         .unwrap();
     let (st, v): (_, Value) = (r.status().as_u16(), r.json().await.unwrap());
     if st == 200 {
-        wait("the save's run", || async {
-            runs(c, id).await > before && !c.state.feeds.is_busy(id)
-        })
-        .await;
+        save_ran(c, id, before).await;
         return Vec::new();
     }
     assert_eq!(v["error"]["code"], "broad_blocks_review", "{st} {v}");

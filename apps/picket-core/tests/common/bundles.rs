@@ -178,8 +178,16 @@ pub async fn save(c: &Core, feed: &str, content: &str) {
     if v["changed"] == false {
         return;
     }
+    save_ran(c, feed, before).await;
+}
+
+/// Waits for the end of a save's run of manual feed `feed`, which had `before` runs. A settings
+/// edit just before the save reads the old file again first. That run counts too, and when it ends
+/// the feed isn't busy for a moment before the save's run starts, so `Feeds::is_busy` can't tell
+/// that the save has run. `Feeds::busy_manual_feeds` counts the save that still waits.
+pub async fn save_ran(c: &Core, feed: &str, before: i64) {
     wait("the save's run", || async {
-        runs(c, feed).await > before && !c.state.feeds.is_busy(feed)
+        runs(c, feed).await > before && !c.state.feeds.busy_manual_feeds().iter().any(|f| f == feed)
     })
     .await;
 }
