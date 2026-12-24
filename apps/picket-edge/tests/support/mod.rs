@@ -166,6 +166,8 @@ pub struct MockState {
     pub object_delays: std::collections::HashMap<String, std::time::Duration>,
     /// Objects answered only once the test notifies: a GET waits there.
     pub object_gates: std::collections::HashMap<String, Arc<tokio::sync::Notify>>,
+    /// Objects of which the second half is sent only once the test notifies (a download under way).
+    pub object_stalls: std::collections::HashMap<String, Arc<tokio::sync::Notify>>,
     /// Objects answered 503 (a fault core recovers from), unlike one it lacks (404, a lost blob:
     /// the edge makes no attempt under the same object until it is there).
     pub unavailable: std::collections::HashSet<String>,
@@ -485,12 +487,37 @@ impl rustls::server::ResolvesServerCert for Fixed {
     }
 }
 
-type Body = Full<Bytes>;
+type Body = http_body_util::combinators::UnsyncBoxBody<Bytes, std::convert::Infallible>;
+
+fn full(b: Bytes) -> Body {
+    Full::new(b).boxed_unsync()
+}
+
+/// `b` in two halves, the second only once `rest` is notified.
+fn halves(b: Vec<u8>, rest: Arc<tokio::sync::Notify>) -> Body {
+    let mut first = Bytes::from(b);
+    let second = first.split_off(first.len() / 2);
+    let parts = futures_util::stream::unfold(0, move |i| {
+        let (first, second, rest) = (first.clone(), second.clone(), Arc::clone(&rest));
+        async move {
+            let part = match i {
+                0 => first,
+                1 => {
+                    rest.notified().await;
+                    second
+                }
+                _ => return None,
+            };
+            Some((Ok(hyper::body::Frame::data(part)), i + 1))
+        }
+    });
+    http_body_util::StreamBody::new(parts).boxed_unsync()
+}
 
 fn resp(status: u16, body: impl Into<Bytes>) -> Response<Body> {
     Response::builder()
         .status(status)
-        .body(Full::new(body.into()))
+        .body(full(body.into()))
         .unwrap()
 }
 
@@ -500,7 +527,7 @@ fn registration_status_resp(status: u16) -> Response<Body> {
             .status(StatusCode::SERVICE_UNAVAILABLE)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::RETRY_AFTER, "5")
-            .body(Full::new(Bytes::from_static(
+            .body(full(Bytes::from_static(
                 br#"{"error":{"code":"unavailable","message":"the edge's registration can't be checked now; retry later"}}"#,
             )))
             .unwrap()
@@ -520,7 +547,7 @@ fn manifest_response(cfg: Vec<u8>, inm: Option<&str>) -> Response<Body> {
             picket_api::session::RELEASE_RECEIPT,
             if unchanged { 42 } else { 41 },
         )
-        .body(Full::new(if unchanged { Bytes::new() } else { Bytes::from(cfg) }))
+        .body(full(if unchanged { Bytes::new() } else { Bytes::from(cfg) }))
         .unwrap()
 }
 
@@ -556,7 +583,7 @@ async fn handle(
             .header(header::CONNECTION, "Upgrade")
             .header(header::UPGRADE, "websocket")
             .header("sec-websocket-accept", accept)
-            .body(Full::new(Bytes::new()))
+            .body(full(Bytes::new()))
             .unwrap());
     }
     if path == "/v1/logs" {
@@ -620,7 +647,7 @@ async fn handle(
                     Response::builder()
                         .status(200)
                         .header(header::ETAG, format!("\"{id}\""))
-                        .body(Full::new(Bytes::from(b)))
+                        .body(full(Bytes::from(b)))
                         .unwrap()
                 }
                 None => resp(404, ""),
@@ -679,7 +706,7 @@ async fn handle(
             };
             return Ok(manifest_response(cfg, inm.as_deref()));
         }
-        let (body, delay, gate) = {
+        let (body, delay, gate, stall) = {
             let mut s = st.lock().unwrap();
             *s.object_gets.entry(key.to_owned()).or_default() += 1;
             if req.method() == http::Method::HEAD {
@@ -697,6 +724,7 @@ async fn handle(
                 body.cloned(),
                 s.object_delays.get(key).copied(),
                 s.object_gates.get(key).cloned(),
+                s.object_stalls.get(key).cloned(),
             )
         };
         if let Some(gate) = gate {
@@ -706,6 +734,9 @@ async fn handle(
             tokio::time::sleep(d).await;
         }
         return Ok(match body {
+            Some(b) if let Some(rest) = stall => {
+                Response::builder().status(200).body(halves(b, rest)).unwrap()
+            }
             Some(b) => resp(200, b),
             None => resp(404, ""),
         });

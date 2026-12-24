@@ -7713,8 +7713,11 @@ impl BundleManager {
         else {
             return None;
         };
+        if let PageFileState::Unreadable(e) = &local {
+            tracing::warn!("page file {} can't be read: {}", short(id), crate::diag::cap(e));
+        }
         let missing = matches!(local, PageFileState::Missing | PageFileState::Short);
-        if local == PageFileState::Intact {
+        if matches!(local, PageFileState::Intact) {
             // The file is the one core names, so it is never deleted (#120): fetching it again
             // would bring the same bytes. Either the read that failed wasn't the file's fault (a
             // drive that went away for a moment and is back), or the file is bad as core serves

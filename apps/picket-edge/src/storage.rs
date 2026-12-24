@@ -792,13 +792,16 @@ impl Storage {
     fn apply(&self, st: SsdState) {
         let prev = self.ssd_state();
         if st == SsdState::Passing && prev != st {
-            self.ever_passed.store(true, Relaxed);
+            let first = !self.ever_passed.swap(true, Relaxed);
             if let Some(s) = &self.ssd {
-                // Temporary files a crash left on the drive (README §2 Restarts), then Picket's
-                // bytes there, which the drive may hold from before it went away.
-                for d in [s.bundles_dir(), s.spool_dir(), s.verdicts_dir()] {
-                    fsutil::sweep_temp_files_tree(&d, 8);
+                // Temporary files an earlier run left on the drive. Only at the first pass: after a
+                // failure they can belong to downloads that are still running.
+                if first {
+                    for d in [s.bundles_dir(), s.spool_dir(), s.verdicts_dir()] {
+                        fsutil::sweep_temp_files_tree(&d, 8);
+                    }
                 }
+                // Picket's bytes there, which the drive may hold from before it went away.
                 self.recount_ssd();
             }
         }
@@ -1576,6 +1579,14 @@ mod tests {
         assert!(ssd.floor >= Some(GIB));
         let data = disk.data_dir.unwrap();
         assert_eq!(data.floor, data.size.map(floor));
+        // After a failure, a temporary file can be a download still running: it stays, and the
+        // bytes are counted again.
+        let running = seg_dir.join(fsutil::tmp_name("9.jsonl.gz"));
+        std::fs::write(&running, vec![1u8; 20_000]).unwrap();
+        s.apply(SsdState::Failing(SsdFailure::LowSpace));
+        s.apply(SsdState::Passing);
+        assert!(running.exists());
+        assert!(s.disk.get(Loc::Ssd) >= 40_000);
     }
 
     #[test]
