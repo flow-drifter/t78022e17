@@ -1,16 +1,23 @@
-//! What an attempt's preflight approved and what the attempt did, as step names (#153 §3.5,
-//! §3.7): the record the testkit compares, so live activation is seen to execute exactly the
-//! steps the preflight approved. Every departure from the approved plan is recorded with why
-//! (a re-plan after a held reader, a layer phase 1 couldn't attach), never silent.
+//! The names of an attempt's steps, which its undo journal keeps and which are compared as it runs,
+//! and what each step does by the plan (the bundles it stages, its unions and layers).
+//!
+//! With the testkit, also the record of what the preflight approved and what the attempt did
+//! (`Executed`), so tests see live activation execute exactly the approved steps. Every
+//! departure from the approved plan is recorded with why (a re-plan after a held reader, a layer
+//! phase 1 couldn't attach), never silent.
 
+#[cfg(feature = "testkit")]
 use std::collections::BTreeMap;
 
 use picket_api::ids::short_id;
 
-use super::plan::object::{Attachment, Mode, ObjectPlan, ObjectStep, Outcome, Phase};
-use super::plan::{Layer, StepKind, batch::Batch};
+use super::plan::object::{Attachment, Mode, ObjectPlan, ObjectStep, Phase};
+use super::plan::{Layer, StepKind};
+#[cfg(feature = "testkit")]
+use super::plan::{batch::Batch, object::Outcome};
 
 /// An attempt's record.
+#[cfg(feature = "testkit")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Executed {
     /// The object the attempt activates.
@@ -32,6 +39,7 @@ pub struct Executed {
     pub divergences: Vec<String>,
 }
 
+#[cfg(feature = "testkit")]
 impl Executed {
     /// The record of an attempt that runs `plan`.
     pub fn of(object: &str, plan: &ObjectPlan) -> Self {
@@ -57,6 +65,7 @@ impl Executed {
 }
 
 /// How `plan` runs.
+#[cfg(feature = "testkit")]
 pub fn outcome(plan: &ObjectPlan) -> String {
     match &plan.outcome {
         Outcome::Normal if plan.all_at_once => "at once".into(),
@@ -68,6 +77,7 @@ pub fn outcome(plan: &ObjectPlan) -> String {
 }
 
 /// The names of `batches`' steps.
+#[cfg(feature = "testkit")]
 pub fn names(plan: &ObjectPlan, batches: &[Batch]) -> Vec<Vec<String>> {
     batches
         .iter()

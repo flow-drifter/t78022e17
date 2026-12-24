@@ -174,6 +174,7 @@ pub enum Phase {
 }
 
 /// A part, by bundle, the head it belongs to and its name as events name it.
+#[cfg(feature = "testkit")]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PartRef {
     pub bundle: Arc<str>,
@@ -182,6 +183,7 @@ pub struct PartRef {
 }
 
 /// A part a step replaces (#153 §3.7's journal).
+#[cfg(feature = "testkit")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Replaced {
     pub part: PartRef,
@@ -200,6 +202,7 @@ pub enum Attachment {
     /// The transitional runtime (degraded only).
     Transitional,
     /// A bundle's cold previous half (dropped by its settle).
+    #[cfg(feature = "testkit")]
     ColdPrevious(Arc<str>),
 }
 
@@ -231,9 +234,15 @@ pub struct ObjectStep {
     /// Held until phase 3 frees it: a layer, a union's retained versions.
     pub retains: u64,
     pub undo: Undo,
-    pub replaced: Vec<Replaced>,
-    pub built: Vec<PartRef>,
+    /// The step builds a part, even one its hints count no RAM for.
+    pub builds_parts: bool,
     pub attaches: Vec<Attachment>,
+    /// The parts it replaces and builds, and what it drops: the tests of the plan check each.
+    #[cfg(feature = "testkit")]
+    pub replaced: Vec<Replaced>,
+    #[cfg(feature = "testkit")]
+    pub built: Vec<PartRef>,
+    #[cfg(feature = "testkit")]
     pub drops: Vec<Attachment>,
 }
 
@@ -249,10 +258,43 @@ impl ObjectStep {
             frees: 0,
             retains: 0,
             undo: Undo::default(),
-            replaced: Vec::new(),
-            built: Vec::new(),
+            builds_parts: false,
             attaches: Vec::new(),
+            #[cfg(feature = "testkit")]
+            replaced: Vec::new(),
+            #[cfg(feature = "testkit")]
+            built: Vec::new(),
+            #[cfg(feature = "testkit")]
             drops: Vec::new(),
+        }
+    }
+
+    /// Adds a part the step builds, `part` of `head`.
+    #[cfg_attr(
+        not(feature = "testkit"),
+        expect(unused_variables, reason = "only the testkit lists the parts")
+    )]
+    fn build(&mut self, head: &Arc<str>, part: impl FnOnce() -> String) {
+        self.builds_parts = true;
+        #[cfg(feature = "testkit")]
+        self.built.extend(self.part_ref(head, part()));
+    }
+
+    /// Part `part` of `head` of the step's bundle.
+    #[cfg(feature = "testkit")]
+    fn part_ref(&self, head: &Arc<str>, part: String) -> Option<PartRef> {
+        Some(PartRef {
+            bundle: Arc::clone(self.bundle.as_ref()?),
+            head: Arc::clone(head),
+            part,
+        })
+    }
+
+    /// Adds a part the step replaces.
+    #[cfg(feature = "testkit")]
+    fn note_replaced(&mut self, head: &Arc<str>, part: HintOf, in_memory: bool) {
+        if let Some(part) = self.part_ref(head, part.name()) {
+            self.replaced.push(Replaced { part, in_memory });
         }
     }
 
@@ -416,7 +458,7 @@ impl ObjectPlan {
             || self
                 .steps
                 .iter()
-                .any(|s| s.phase == Phase::Staged && (s.builds > 0 || !s.built.is_empty()))
+                .any(|s| s.phase == Phase::Staged && (s.builds > 0 || s.builds_parts))
     }
 }
 
@@ -680,25 +722,25 @@ enum HintOf {
     Whole(bool),
 }
 
-/// Adds the replaced part `(head, part)` to `st`. Undoing the step rebuilds it from O's hint
+#[cfg(feature = "testkit")]
+impl HintOf {
+    /// The part's name as events name it.
+    fn name(self) -> String {
+        match self {
+            HintOf::Hot(n) => format!("shards/{n}"),
+            HintOf::Cold(n) => format!("cold_shards/{n}"),
+            HintOf::Ip(id) => format!("ip_shards/{id}"),
+            HintOf::Segment(name) => format!("segments/{name}"),
+            HintOf::Whole(_) => "head".into(),
+        }
+    }
+}
+
+/// Adds the replaced part `of` of `head` to `st`. Undoing the step rebuilds it from O's hint
 /// when it isn't in memory once the step is published (#153 §5.2's revert peak).
-fn replace(
-    st: &mut ObjectStep,
-    heads: &dyn HeadSource,
-    bundle: &Arc<str>,
-    head: &Arc<str>,
-    part: String,
-    of: HintOf,
-    in_memory: bool,
-) {
-    st.replaced.push(Replaced {
-        part: PartRef {
-            bundle: Arc::clone(bundle),
-            head: Arc::clone(head),
-            part,
-        },
-        in_memory,
-    });
+fn replace(st: &mut ObjectStep, heads: &dyn HeadSource, head: &Arc<str>, of: HintOf, in_memory: bool) {
+    #[cfg(feature = "testkit")]
+    st.note_replaced(head, of, in_memory);
     if in_memory {
         return;
     }
@@ -746,137 +788,72 @@ fn object_step(
     } else {
         o.frees = st.frees;
     }
-    let built = |part: String| PartRef {
-        bundle: Arc::clone(id),
-        head: Arc::clone(&it.head_id),
-        part,
-    };
     let Some(b) = it.cur else {
-        o.built.push(built("head".into()));
+        o.build(&it.head_id, || "head".into());
         return o;
     };
     match &st.kind {
         StepKind::Whole => {
-            o.built.push(built("head".into()));
-            replace(
-                &mut o,
-                heads,
-                id,
-                &b.head().into(),
-                "head".into(),
-                HintOf::Whole(cold_ok),
-                union,
-            );
+            o.build(&it.head_id, || "head".into());
+            replace(&mut o, heads, &b.head().into(), HintOf::Whole(cold_ok), union);
         }
-        StepKind::Head => o.built.push(built("head".into())),
+        StepKind::Head => o.build(&it.head_id, || "head".into()),
         StepKind::Cold(n) => {
-            o.built.push(built(format!("cold_shards/{n}")));
+            o.build(&it.head_id, || format!("cold_shards/{n}"));
             if let Cold::Loaded(cp) = b.cold()
                 && let Some(s) = cp.shards().iter().find(|s| s.number == *n)
             {
                 // Into the previous half, in memory until the settle.
-                replace(
-                    &mut o,
-                    heads,
-                    id,
-                    &s.head,
-                    format!("cold_shards/{n}"),
-                    HintOf::Cold(*n),
-                    true,
-                );
+                replace(&mut o, heads, &s.head, HintOf::Cold(*n), true);
             }
         }
         StepKind::ColdGroup { add, replaces, .. } => {
-            o.built
-                .extend(add.iter().map(|n| built(format!("cold_shards/{n}"))));
+            for n in add {
+                o.build(&it.head_id, || format!("cold_shards/{n}"));
+            }
             if let Cold::Loaded(cp) = b.cold() {
                 for n in replaces {
                     if let Some(s) = cp.shards().iter().find(|s| s.number == *n) {
-                        replace(
-                            &mut o,
-                            heads,
-                            id,
-                            &s.head,
-                            format!("cold_shards/{n}"),
-                            HintOf::Cold(*n),
-                            true,
-                        );
+                        replace(&mut o, heads, &s.head, HintOf::Cold(*n), true);
                     }
                 }
             }
         }
-        StepKind::ColdWhole => o.built.push(built("cold_shards".into())),
+        StepKind::ColdWhole => o.build(&it.head_id, || "cold_shards".into()),
         StepKind::Hot(n) => {
-            o.built.push(built(format!("shards/{n}")));
+            o.build(&it.head_id, || format!("shards/{n}"));
             if let Some(s) = b.hot_shards().iter().find(|s| s.number == *n) {
-                replace(
-                    &mut o,
-                    heads,
-                    id,
-                    &s.head,
-                    format!("shards/{n}"),
-                    HintOf::Hot(*n),
-                    union,
-                );
+                replace(&mut o, heads, &s.head, HintOf::Hot(*n), union);
             }
         }
         StepKind::HotGroup { add, replaces, .. } => {
-            o.built.extend(add.iter().map(|n| built(format!("shards/{n}"))));
+            for n in add {
+                o.build(&it.head_id, || format!("shards/{n}"));
+            }
             for n in replaces {
                 if let Some(s) = b.hot_shards().iter().find(|s| s.number == *n) {
-                    replace(
-                        &mut o,
-                        heads,
-                        id,
-                        &s.head,
-                        format!("shards/{n}"),
-                        HintOf::Hot(*n),
-                        union,
-                    );
+                    replace(&mut o, heads, &s.head, HintOf::Hot(*n), union);
                 }
             }
         }
         StepKind::Ip(ip) => {
-            o.built.push(built(format!("ip_shards/{ip}")));
+            o.build(&it.head_id, || format!("ip_shards/{ip}"));
             if let Some(s) = b.ip_shards().find(|s| s.id == *ip) {
-                replace(
-                    &mut o,
-                    heads,
-                    id,
-                    &s.head,
-                    format!("ip_shards/{ip}"),
-                    HintOf::Ip(*ip),
-                    union,
-                );
+                replace(&mut o, heads, &s.head, HintOf::Ip(*ip), union);
             }
         }
         StepKind::IpRemove(ip) => {
             if let Some(s) = b.ip_shards().find(|s| s.id == *ip) {
-                replace(
-                    &mut o,
-                    heads,
-                    id,
-                    &s.head,
-                    format!("ip_shards/{ip}"),
-                    HintOf::Ip(*ip),
-                    union,
-                );
+                replace(&mut o, heads, &s.head, HintOf::Ip(*ip), union);
             }
         }
         StepKind::Patterns => {
-            o.built.push(built(format!("segments/{PATTERNS}")));
+            o.build(&it.head_id, || format!("segments/{PATTERNS}"));
             let h = Arc::clone(&b.patterns().head);
-            replace(
-                &mut o,
-                heads,
-                id,
-                &h,
-                format!("segments/{PATTERNS}"),
-                HintOf::Segment(PATTERNS),
-                union,
-            );
+            replace(&mut o, heads, &h, HintOf::Segment(PATTERNS), union);
         }
         StepKind::ColdSettle => {
+            #[cfg(feature = "testkit")]
             o.drops.push(Attachment::ColdPrevious(Arc::clone(id)));
             // The settle frees the previous half (every cold shard, for a head without a cold
             // part) and an old `rich.json` no part reads any more: undoing it rebuilds them.
@@ -891,21 +868,14 @@ fn object_step(
                     dropped.extend(cp.previous().into_iter().flat_map(|p| p.shards()));
                 }
                 for s in dropped {
-                    let part = format!("cold_shards/{}", s.number);
-                    replace(&mut o, heads, id, &s.head, part, HintOf::Cold(s.number), union);
+                    replace(&mut o, heads, &s.head, HintOf::Cold(s.number), union);
                 }
             }
             let h = Arc::clone(&b.patterns().head);
             let new_rich = heads.head(&h).and_then(|o| o.segment(RICH)) != it.head.segment(RICH);
             if new_rich && !union {
-                o.replaced.push(Replaced {
-                    part: PartRef {
-                        bundle: Arc::clone(id),
-                        head: Arc::clone(&h),
-                        part: format!("segments/{RICH}"),
-                    },
-                    in_memory: false,
-                });
+                #[cfg(feature = "testkit")]
+                o.note_replaced(&h, HintOf::Segment(RICH), false);
                 match hint(heads, &h, HintOf::Segment(RICH)) {
                     // O's rich.json, up to what its reader may hold (its tolerance of that).
                     Some((ram, scratch, _)) => {
@@ -1371,6 +1341,7 @@ impl<'a> SequenceAcc<'a> {
         }
         // The layers attached before this attempt drop too.
         self.staged.frees = self.staged.frees.saturating_add(self.live.drop_layers());
+        #[cfg(feature = "testkit")]
         for it in &ctx.items {
             if let Some(b) = it.cur.filter(|b| !b.layer().is_empty()) {
                 self.staged.drops.push(Attachment::Layer {
@@ -1410,6 +1381,7 @@ impl<'a> SequenceAcc<'a> {
             .staged
             .frees
             .saturating_add(retained.saturating_sub(union_shared_delta));
+        #[cfg(feature = "testkit")]
         for st in &out {
             self.staged.drops.extend(st.attaches.iter().cloned());
         }
@@ -1470,10 +1442,14 @@ fn merge(into: &mut ObjectStep, o: ObjectStep) {
             into.undo.unknown.push(h);
         }
     }
-    into.replaced.extend(o.replaced);
-    into.built.extend(o.built);
+    into.builds_parts |= o.builds_parts;
     into.attaches.extend(o.attaches);
-    into.drops.extend(o.drops);
+    #[cfg(feature = "testkit")]
+    {
+        into.replaced.extend(o.replaced);
+        into.built.extend(o.built);
+        into.drops.extend(o.drops);
+    }
 }
 
 /// The resident memory after the last of `steps` from `start`, every replaced part freed.

@@ -90,7 +90,7 @@ pub mod verdicts;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -156,9 +156,11 @@ pub struct BundleTuning {
     /// Most bytes of head files the parsed heads in the cache stand for: past it the cache starts
     /// again.
     pub head_cache_bytes: usize,
-    /// A failed attempt goes back to the state it started from (#153 §3.7, [`BundleManager::
-    /// revert`]). Off, a failed attempt stays part-way and is retried from there, as before
-    /// step 6.
+    /// Off, a failed attempt stays part-way and is retried from there, instead of going back to
+    /// the state it started from ([`BundleManager::revert`]): holds a half-finished state for the
+    /// tests of one.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub revert: bool,
     #[cfg(feature = "testkit")]
     /// Called for every intermediate and complete publication when installed by a test.
@@ -198,6 +200,7 @@ impl Default for BundleTuning {
             refetch_backoff: (Duration::from_secs(5), Duration::from_secs(300)),
             chain_run: load::CHAIN_RUN,
             head_cache_bytes: MAX_HEAD_CACHE_BYTES,
+            #[cfg(feature = "testkit")]
             revert: true,
             #[cfg(feature = "testkit")]
             observe: None,
@@ -417,7 +420,12 @@ pub struct BundleManager {
     pending: Mutex<Vec<(String, Arc<Bundle>)>>,
     /// The transitional runtime the batch under way publishes (#153 §3.9, degraded only).
     pending_dns: Mutex<Option<Arc<DnsRuntime>>>,
-    /// What the last attempt's preflight approved and what it did ([`executed::Executed`]).
+    /// The publications the attempt under way made ([`counts`]).
+    publications: AtomicUsize,
+    /// The departures from an approved plan recorded so far ([`Self::diverge`]).
+    departures: AtomicUsize,
+    /// What the last attempt's preflight approved and what it did (`executed::Executed`).
+    #[cfg(feature = "testkit")]
     executed: Mutex<executed::Executed>,
     /// A revert that hasn't completed ([`RevertPending`]).
     revert_pending: Mutex<Option<RevertPending>>,
@@ -504,7 +512,7 @@ struct Working {
     cold_changed: Vec<u32>,
     layer: plan::Layer,
     publish: Publish,
-    /// What its head step did of the layer (the executed record, [`executed::Executed`]), and
+    /// What its head step did of the layer (the executed record, `executed::Executed`), and
     /// why it ran without the layer the plan gave it.
     did_layer: Option<String>,
     no_layer: Option<String>,
@@ -1252,6 +1260,9 @@ impl BundleManager {
             staged: Mutex::new(Vec::new()),
             pending: Mutex::new(Vec::new()),
             pending_dns: Mutex::new(None),
+            publications: AtomicUsize::new(0),
+            departures: AtomicUsize::new(0),
+            #[cfg(feature = "testkit")]
             executed: Mutex::new(executed::Executed::default()),
             revert_pending: Mutex::new(None),
             revert_running: AtomicBool::new(false),
@@ -2018,11 +2029,27 @@ impl BundleManager {
     /// Records a departure from the plan the preflight approved, with why.
     fn diverge(&self, why: String) {
         tracing::info!("activation: {why}");
-        self.executed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .divergences
-            .push(why);
+        self.departures.fetch_add(1, Relaxed);
+        #[cfg(feature = "testkit")]
+        self.note(|x| x.divergences.push(why));
+    }
+
+    /// Counts a publication of the attempt under way; the testkit's record keeps the `names` of
+    /// its steps.
+    #[cfg_attr(
+        not(feature = "testkit"),
+        expect(unused_variables, reason = "only the testkit's record keeps the names")
+    )]
+    fn count_publication(&self, names: impl FnOnce() -> Vec<String>) {
+        self.publications.fetch_add(1, Relaxed);
+        #[cfg(feature = "testkit")]
+        self.note(|x| x.ran.push(names()));
+    }
+
+    /// Adds to the testkit's record of the attempt.
+    #[cfg(feature = "testkit")]
+    fn note(&self, f: impl FnOnce(&mut executed::Executed)) {
+        f(&mut self.executed.lock().unwrap_or_else(PoisonError::into_inner));
     }
 
     /// What the last attempt's preflight approved and what it did.
@@ -2763,11 +2790,7 @@ impl BundleManager {
         if self.lock_journal().recording {
             let names: Vec<String> = keys.iter().map(|k| format!("unload {k}")).collect();
             self.diverge(format!("{} ahead of a step", names.join(", ")));
-            self.executed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .ran
-                .push(names);
+            self.count_publication(|| names);
         }
         self.swap_inner(edge, SwapAttempt::Preserve, None, |ab| {
             for k in keys {
@@ -3073,7 +3096,10 @@ impl BundleManager {
         let wake_follow = {
             let mut ds = self.detached_sets.lock().unwrap_or_else(PoisonError::into_inner);
             let had = !ds.is_empty();
-            if matches!(a, Activation::Active) || !self.tuning.revert {
+            let settled = matches!(a, Activation::Active);
+            #[cfg(feature = "testkit")]
+            let settled = settled || !self.tuning.revert;
+            if settled {
                 ds.clear();
                 *self
                     .detached_revert
@@ -3285,8 +3311,9 @@ impl BundleManager {
             } else {
                 Some(t.attempt_id.clone().unwrap_or_else(picket_api::ids::new_id64))
             };
-            *self.executed.lock().unwrap_or_else(PoisonError::into_inner) =
-                executed::Executed::of(&t.object_id, &object);
+            self.publications.store(0, Relaxed);
+            #[cfg(feature = "testkit")]
+            self.note(|x| *x = executed::Executed::of(&t.object_id, &object));
             self.degraded.store(
                 matches!(object.outcome, plan::object::Outcome::Degraded(_)),
                 Relaxed,
@@ -3547,11 +3574,7 @@ impl BundleManager {
         let ab = Arc::new(ab);
         // The record has the publication before anything can observe it.
         let (later, ran) = last_batch;
-        self.executed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .ran
-            .push(ran);
+        self.count_publication(|| ran);
         // The heads the config runs with, which a start from disk needs. A staged assignment stores
         // its config in `state.json` right below, so they are saved first: a stop between the two
         // still starts the running config, whose own heads and files the record keeps until the
@@ -3637,13 +3660,7 @@ impl BundleManager {
         self.leftover.store(false, Relaxed);
         self.disk_leftover.store(!fallen.is_empty(), Relaxed);
         self.persist(edge).await;
-        let publications = self
-            .executed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .ran
-            .len();
-        self.lock_counts().completed(publications);
+        self.lock_counts().completed(self.publications.load(Relaxed));
         // The swap ends a leftover's `reverting`.
         self.settle_reverting();
         // Phase 3 completion boundary (#153 §3.5, §4): emit `activation_completed` after
@@ -3911,6 +3928,7 @@ impl BundleManager {
                 });
             }
         }
+        #[cfg(feature = "testkit")]
         if !self.tuning.revert {
             return a;
         }
@@ -4412,16 +4430,12 @@ impl BundleManager {
         };
         let dns = run.iter().find_map(|e| e.dns.clone());
         // The record has the publication before anything can observe it.
-        self.executed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .ran
-            .push(
-                run.iter()
-                    .rev()
-                    .flat_map(|e| e.names.iter().map(|n| format!("revert {n}")))
-                    .collect(),
-            );
+        self.count_publication(|| {
+            run.iter()
+                .rev()
+                .flat_map(|e| e.names.iter().map(|n| format!("revert {n}")))
+                .collect()
+        });
         self.swap_inner(edge, mode, dns, |ab| {
             for (k, b) in &pend {
                 if let Some(old) = ab.bundles.insert(k.as_str().into(), Arc::clone(b)) {
@@ -4951,7 +4965,7 @@ impl BundleManager {
     /// the versions serving stay ([`Publish::Batch`]), the batch published in one swap and the
     /// versions it replaced waited for together, against one `wait_freed` deadline. When they are
     /// still held past it, the rest is planned again with them ([`plan::batch::replan`]), and the
-    /// record says so ([`executed::Executed`]). The batch holding the staged step is published
+    /// record says so (`executed::Executed`). The batch holding the staged step is published
     /// by phase 3 with the config: returns the `activated` events that wait for it, and the names
     /// of its steps.
     async fn run_plan(
@@ -4991,7 +5005,7 @@ impl BundleManager {
             for i in batch.steps.clone() {
                 let Some(st) = plan.steps.get(i) else { continue };
                 let planned = executed::step_name(plan, st);
-                let noted = self.divergences();
+                let noted = self.departures.load(Relaxed);
                 let mark = self.step_mark();
                 let name = match st.phase {
                     // Phase 1: the unions enter union mode and the layers attach, with the
@@ -5045,7 +5059,7 @@ impl BundleManager {
                         }
                     }
                 };
-                if name != planned && self.divergences() == noted {
+                if name != planned && self.departures.load(Relaxed) == noted {
                     self.diverge(format!(
                         "unexplained: ran {name:?} where the plan approved {planned:?}"
                     ));
@@ -5060,19 +5074,24 @@ impl BundleManager {
             // state single steps reach there), and the rest of the batch runs as single steps
             // (#153 §3.7): the step then has the headroom alone.
             let end = match &short {
+                #[cfg_attr(
+                    not(feature = "testkit"),
+                    expect(unused_variables, reason = "only the testkit's record says why")
+                )]
                 Some((i, e)) => {
-                    let step = plan.steps.get(*i).map_or_else(String::new, |st| st.name());
-                    let mut g = self.executed.lock().unwrap_or_else(PoisonError::into_inner);
-                    g.divergences.push(format!(
-                        "re-planned batch {} as single steps from {step}: it didn't fit beside \
-                         the batch's earlier steps ({}), which go out without it",
-                        bi + 1,
-                        e.reason
-                    ));
-                    if let Some(this) = g.planned.get_mut(bi) {
-                        this.truncate(i.saturating_sub(batch.steps.start));
-                    }
-                    drop(g);
+                    #[cfg(feature = "testkit")]
+                    self.note(|x| {
+                        let step = plan.steps.get(*i).map_or_else(String::new, |st| st.name());
+                        x.divergences.push(format!(
+                            "re-planned batch {} as single steps from {step}: it didn't fit beside \
+                             the batch's earlier steps ({}), which go out without it",
+                            bi + 1,
+                            e.reason
+                        ));
+                        if let Some(this) = x.planned.get_mut(bi) {
+                            this.truncate(i.saturating_sub(batch.steps.start));
+                        }
+                    });
                     if let Some(b) = batches.get_mut(bi) {
                         b.steps.end = *i;
                     }
@@ -5083,11 +5102,7 @@ impl BundleManager {
             if self.has_pending() {
                 self.name_next(&ran);
                 // The record has the publication before anything can observe it.
-                self.executed
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .ran
-                    .push(ran);
+                self.count_publication(|| ran);
                 self.publish_pending(edge).await;
             } else {
                 // Its steps changed nothing (a phase 1 whose layer can't attach): no publication,
@@ -5112,17 +5127,17 @@ impl BundleManager {
                     short = None;
                     match plan::batch::replan(plan, end, start, lingering) {
                         Ok(rest) => {
-                            let names = executed::names(plan, &rest);
-                            let mut g = self.executed.lock().unwrap_or_else(PoisonError::into_inner);
-                            g.divergences.push(format!(
-                                "re-planned after batch {}: {} MiB of the versions it replaced are \
-                                 still held past the wait_freed deadline (a held reader)",
-                                bi + 1,
-                                held.div_ceil(MIB)
-                            ));
-                            g.planned.truncate(bi + 1);
-                            g.planned.extend(names);
-                            drop(g);
+                            #[cfg(feature = "testkit")]
+                            self.note(|x| {
+                                x.divergences.push(format!(
+                                    "re-planned after batch {}: {} MiB of the versions it replaced \
+                                     are still held past the wait_freed deadline (a held reader)",
+                                    bi + 1,
+                                    held.div_ceil(MIB)
+                                ));
+                                x.planned.truncate(bi + 1);
+                                x.planned.extend(executed::names(plan, &rest));
+                            });
                             batches.truncate(bi + 1);
                             batches.extend(rest);
                         }
@@ -5140,11 +5155,11 @@ impl BundleManager {
                         .into_iter()
                         .take(batch.steps.end.saturating_sub(end))
                         .collect();
-                let names = executed::names(plan, &singles);
-                let mut g = self.executed.lock().unwrap_or_else(PoisonError::into_inner);
-                let at = (bi + 1).min(g.planned.len());
-                g.planned.splice(at..at, names);
-                drop(g);
+                #[cfg(feature = "testkit")]
+                self.note(|x| {
+                    let at = (bi + 1).min(x.planned.len());
+                    x.planned.splice(at..at, executed::names(plan, &singles));
+                });
                 let at = (bi + 1).min(batches.len());
                 batches.splice(at..at, singles);
             }
@@ -5224,15 +5239,6 @@ impl BundleManager {
             "transitional: the runtime couldn't be built ({why}): each profile's allow list stays \
              the running config's until the swap"
         ));
-    }
-
-    /// How many departures from the approved plan the record holds.
-    fn divergences(&self) -> usize {
-        self.executed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .divergences
-            .len()
     }
 
     /// Runs one bundle step of the object's plan ([`Self::run_plan`]) in the batch under way:

@@ -151,6 +151,7 @@ mod tests {
             frees,
             retains: 0,
             undo: Undo::default(),
+            builds_parts: false,
             replaced: Vec::new(),
             built: Vec::new(),
             attaches: Vec::new(),

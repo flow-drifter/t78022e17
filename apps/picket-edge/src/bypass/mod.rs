@@ -243,7 +243,20 @@ fn same_held(a: Option<&Arc<crate::assignment::Held>>, b: Option<&Arc<crate::ass
     }
 }
 
-/// Accumulated state across one `recheck_with_source_hook` scan.
+#[cfg(test)]
+tokio::task_local! {
+    /// Called with the allow and the source right before each source's own check, in the re-check
+    /// a test runs within it.
+    static BEFORE_SOURCE_GRANT: Box<dyn Fn(&str, IpAddr) + Send + Sync>;
+}
+
+#[cfg(test)]
+fn before_source_grant(allow_id: &str, src: IpAddr) {
+    // Unset in every re-check a test doesn't hook.
+    let (Ok(()) | Err(_)) = BEFORE_SOURCE_GRANT.try_with(|f| f(allow_id, src));
+}
+
+/// Accumulated state across one `recheck` scan.
 #[derive(Default)]
 struct RecheckAcc {
     revoke: Vec<StoredAllow>,
@@ -324,6 +337,48 @@ fn refusal_response(r: &Refusal) -> Response<Full<Bytes>> {
             },
         },
     )
+}
+
+/// Browser protection: no CORS, no preflight, the extension header, an extension origin.
+fn check_browser(req: &Request<Incoming>) -> Result<(), Refusal> {
+    if req.method() == Method::OPTIONS {
+        return Err(Refusal::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "preflight refused",
+            None,
+        ));
+    }
+    let ext = req
+        .headers()
+        .get(picket_api::bypass::CLIENT_HEADER)
+        .is_some_and(|v| {
+            v.as_bytes()
+                .eq_ignore_ascii_case(picket_api::bypass::CLIENT_HEADER_VALUE.as_bytes())
+        });
+    if !ext {
+        return Err(Refusal::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "X-Picket-Client: extension is required",
+            None,
+        ));
+    }
+    if let Some(o) = req.headers().get(header::ORIGIN) {
+        let ok = o.to_str().is_ok_and(|s| {
+            let s = s.to_ascii_lowercase();
+            s.starts_with("chrome-extension://") || s.starts_with("moz-extension://")
+        });
+        if !ok {
+            return Err(Refusal::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "origin refused",
+                None,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Unix seconds.
@@ -857,8 +912,8 @@ enum Plan {
     Revoke(Box<StoredAllow>),
 }
 
-/// One IP allow grant already acknowledged by the firewall during [`Bypass::change`], kept until
-/// commit succeeds (for rollback on refusal, or lowering, acknowledged before the write, if
+/// One IP allow grant already acknowledged by the firewall during [`Bypass::change_paged`], kept
+/// until commit succeeds (for rollback on refusal, or lowering, acknowledged before the write, if
 /// `max_duration` tightened).
 struct BatchGrant {
     allow_id: String,
@@ -1243,54 +1298,20 @@ impl Bypass {
         req: Request<Incoming>,
         peer: SocketAddr,
     ) -> Response<Full<Bytes>> {
-        // Browser protection: no CORS, no preflight, the extension header, an extension origin.
-        if req.method() == Method::OPTIONS {
-            return refusal_response(&Refusal::new(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "preflight refused",
-                None,
-            ));
+        if let Err(r) = check_browser(&req) {
+            return refusal_response(&r);
         }
-        let ext = req
-            .headers()
-            .get(picket_api::bypass::CLIENT_HEADER)
-            .is_some_and(|v| {
-                v.as_bytes()
-                    .eq_ignore_ascii_case(picket_api::bypass::CLIENT_HEADER_VALUE.as_bytes())
-            });
-        if !ext {
-            return refusal_response(&Refusal::new(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "X-Picket-Client: extension is required",
-                None,
-            ));
-        }
-        if let Some(o) = req.headers().get(header::ORIGIN) {
-            let ok = o.to_str().is_ok_and(|s| {
-                let s = s.to_ascii_lowercase();
-                s.starts_with("chrome-extension://") || s.starts_with("moz-extension://")
-            });
-            if !ok {
-                return refusal_response(&Refusal::new(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "origin refused",
-                    None,
-                ));
-            }
-        }
-        // The runtime only: the active state (its bundles) isn't held across the body read and
-        // the queue, as a swap waits for the parts it replaces to be freed (bundles.md §6).
-        let Some(rt) = edge.active().dns.clone() else {
+        // Only looked at: the active state (its bundles) isn't held across the body read and the
+        // queue, as a swap waits for the parts it replaces to be freed. A change reads the runtime
+        // itself once it has its turn.
+        if edge.active().dns.is_none() {
             return refusal_response(&Refusal::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
                 "no config is active",
                 None,
             ));
-        };
+        }
         let src = peer.ip().to_canonical();
         // A link-local peer is only itself on the link it came in on.
         let ingress = crate::dns::assigned::peer_ingress(&peer);
@@ -1381,7 +1402,7 @@ impl Bypass {
                 let (me, edge2) = (Arc::clone(self), Arc::clone(edge));
                 let job = tokio::spawn(async move {
                     let r = me
-                        .change_paged(&edge2, &rt, &key, (src, ingress), entries, put, "extension")
+                        .change_paged(&edge2, &key, (src, ingress), entries, put, "extension")
                         .await;
                     drop((place, charge, slot));
                     r
@@ -1629,8 +1650,9 @@ impl Bypass {
         Ok(check_now)
     }
 
-    /// Creates, re-times and revokes `device`'s allows (`PATCH`; `PUT` also revokes every allow
-    /// it leaves out). All or nothing. Returns the device's allows after the change (first page).
+    /// [`Self::change_paged`] as tests call it: the device's allows after the change (first page).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     #[expect(
         clippy::too_many_arguments,
         reason = "one allow change: the device, its entries and where the change came from"
@@ -1638,21 +1660,19 @@ impl Bypass {
     pub async fn change(
         &self,
         edge: &Edge,
-        rt: &DnsRuntime,
+        _rt: &DnsRuntime,
         key: &DeviceKey,
         src: Scoped,
         entries: Vec<AllowEntry>,
         put: bool,
         via: &str,
     ) -> Result<Vec<AllowView>, Refusal> {
-        self.change_paged(edge, rt, key, src, entries, put, via)
+        self.change_paged(edge, key, src, entries, put, via)
             .await
             .map(|p| p.allows)
     }
 
-    /// Creates, re-times and revokes `device`'s allows (`PATCH`; `PUT` also revokes every allow
-    /// it leaves out). All or nothing. Returns up to [`PAGE_MAX`] active allows (always including
-    /// every entry created or re-timed by this request) and whether later allows were omitted.
+    /// Plans what one entry of a change does.
     fn plan_change_entry(
         &self,
         ctx: &EntryPlanCtx<'_>,
@@ -2032,14 +2052,12 @@ impl Bypass {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one allow change: the device, its entries and where the change came from"
-    )]
+    /// Creates, re-times and revokes `device`'s allows (`PATCH`; `PUT` also revokes every allow
+    /// it leaves out). All or nothing. Returns up to [`PAGE_MAX`] active allows (always including
+    /// every entry created or re-timed by this request) and whether later allows were omitted.
     pub async fn change_paged(
         &self,
         edge: &Edge,
-        _rt: &DnsRuntime,
         key: &DeviceKey,
         (src, ingress): Scoped,
         entries: Vec<AllowEntry>,
@@ -2599,9 +2617,10 @@ impl Bypass {
         &self,
         edge: &Edge,
         device: &str,
-        on_before_source_grant: impl Fn(&str, IpAddr),
+        hook: impl Fn(&str, IpAddr) + Send + Sync + 'static,
     ) {
-        self.recheck_with_source_hook(edge, Scope::Device(device), on_before_source_grant)
+        BEFORE_SOURCE_GRANT
+            .scope(Box::new(hook), self.recheck(edge, Scope::Device(device)))
             .await;
     }
 
@@ -2609,14 +2628,11 @@ impl Bypass {
     async fn recheck_catch_up_with_source_hook(
         &self,
         edge: &Edge,
-        on_before_source_grant: impl Fn(&str, IpAddr),
+        hook: impl Fn(&str, IpAddr) + Send + Sync + 'static,
     ) {
-        self.recheck_with_source_hook(edge, Scope::CatchUp, on_before_source_grant)
+        BEFORE_SOURCE_GRANT
+            .scope(Box::new(hook), self.recheck(edge, Scope::CatchUp))
             .await;
-    }
-
-    async fn recheck(&self, edge: &Edge, scope: Scope<'_>) {
-        self.recheck_with_source_hook(edge, scope, |_, _| {}).await;
     }
 
     /// A stored allow's device: its key and MAC. `None` for a text naming neither a MAC nor an
@@ -2669,7 +2685,7 @@ impl Bypass {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "per-source grant check requires allow context, device identity, destination, and test hook"
+        reason = "per-source grant check requires allow context, device identity and destination"
     )]
     async fn grant_single_expanded_source(
         &self,
@@ -2681,9 +2697,9 @@ impl Bypass {
         dst: IpAddr,
         x: IpAddr,
         cached: &CachedPolicy<'_>,
-        on_before_source_grant: &impl Fn(&str, IpAddr),
     ) -> SourceGrantOutcome {
-        on_before_source_grant(&allow.allow_id, x);
+        #[cfg(test)]
+        before_source_grant(&allow.allow_id, x);
         if !self.ensure_clock_synced_or_mark_skipped(edge) {
             return SourceGrantOutcome::SkippedClock;
         }
@@ -2959,7 +2975,7 @@ impl Bypass {
     /// and awaits the helper's acks. `None`: nothing to grant.
     #[expect(
         clippy::too_many_arguments,
-        reason = "per-source grants need the allow, device identity, destination and test hook"
+        reason = "per-source grants need the allow, device identity and destination"
     )]
     async fn grant_new_sources(
         &self,
@@ -2971,15 +2987,16 @@ impl Bypass {
         ip: IpAddr,
         current: &[IpAddr],
         cached: &CachedPolicy<'_>,
-        on_before_source_grant: &impl Fn(&str, IpAddr),
     ) -> Option<ExpandOutcomes> {
         let added = Self::expand_candidates(edge, n, current, ip);
         if added.is_empty() || secs_left(n.expires_at, self.now()).is_none() {
             return None;
         }
-        let results = futures_util::future::join_all(added.iter().map(|&x| {
-            self.grant_single_expanded_source(edge, n, key, mac, src, ip, x, cached, on_before_source_grant)
-        }))
+        let results = futures_util::future::join_all(
+            added
+                .iter()
+                .map(|&x| self.grant_single_expanded_source(edge, n, key, mac, src, ip, x, cached)),
+        )
         .await;
         Some(Self::collect_source_outcomes(&n.allow_id, results))
     }
@@ -3001,23 +3018,12 @@ impl Bypass {
         expanded: &mut bool,
         granted: &mut DeviceKeys,
         any_timeout: &mut bool,
-        on_before_source_grant: &impl Fn(&str, IpAddr),
     ) -> SettlementAction {
         drop_others_addresses(edge, n, &mac, cached.snap);
         match expand_ip_allow_eligibility(&n.target, &edge.dns.interfaces) {
             ExpandEligibility::Allowed(ip) => {
                 let Some(outcomes) = self
-                    .grant_new_sources(
-                        edge,
-                        n,
-                        key,
-                        mac,
-                        src,
-                        ip,
-                        current,
-                        cached,
-                        on_before_source_grant,
-                    )
+                    .grant_new_sources(edge, n, key, mac, src, ip, current, cached)
                     .await
                 else {
                     return SettlementAction::Continue(None);
@@ -3238,7 +3244,7 @@ impl Bypass {
         }
     }
 
-    /// Evaluates one allow during `recheck_with_source_hook`; returns `false` when the scan must
+    /// Evaluates one allow during `recheck`; returns `false` when the scan must
     /// stop early (clock unsynced or active DNS policy removed).
     async fn recheck_single_allow(
         &self,
@@ -3246,7 +3252,6 @@ impl Bypass {
         scope: Scope<'_>,
         a: StoredAllow,
         acc: &mut RecheckAcc,
-        on_before_source_grant: &impl Fn(&str, IpAddr),
     ) -> bool {
         // Re-read clock sync, active policy, and wall clock per entry so earlier helper ack
         // waits never apply stale policy, stale max_duration, or stale expiry calculations.
@@ -3323,7 +3328,6 @@ impl Bypass {
                     &mut expanded,
                     &mut acc.granted,
                     &mut acc.any_timeout,
-                    on_before_source_grant,
                 )
                 .await
             {
@@ -3443,7 +3447,7 @@ impl Bypass {
             lim,
         };
         let Some(outcomes) = self
-            .grant_new_sources(edge, &a, &key, mac, src, ip, &current, &cached, &|_, _| {})
+            .grant_new_sources(edge, &a, &key, mac, src, ip, &current, &cached)
             .await
         else {
             return true;
@@ -3490,12 +3494,7 @@ impl Bypass {
         true
     }
 
-    async fn recheck_with_source_hook(
-        &self,
-        edge: &Edge,
-        scope: Scope<'_>,
-        on_before_source_grant: impl Fn(&str, IpAddr),
-    ) {
+    async fn recheck(&self, edge: &Edge, scope: Scope<'_>) {
         let only = match scope {
             Scope::Device(d) => Some(d),
             Scope::All | Scope::CatchUp => None,
@@ -3526,10 +3525,7 @@ impl Bypass {
             if only.is_some_and(|d| d != a.device) {
                 continue;
             }
-            if !self
-                .recheck_single_allow(edge, scope, a, &mut acc, &on_before_source_grant)
-                .await
-            {
+            if !self.recheck_single_allow(edge, scope, a, &mut acc).await {
                 completed_full_scan = false;
                 break;
             }

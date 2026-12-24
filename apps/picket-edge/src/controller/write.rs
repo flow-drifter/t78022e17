@@ -166,6 +166,7 @@ pub trait Gate: Sync {
     async fn check(&self) -> Result<(), ControllerError>;
 }
 
+#[cfg(feature = "testkit")]
 #[async_trait::async_trait]
 impl<F: Fn() -> Result<(), ControllerError> + Sync> Gate for F {
     async fn check(&self) -> Result<(), ControllerError> {

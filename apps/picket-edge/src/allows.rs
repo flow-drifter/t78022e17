@@ -383,7 +383,9 @@ impl AllowsStore {
         });
     }
 
-    /// Adds or replaces an allow (by `allow_id`), without a log record.
+    /// Adds or replaces an allow (by `allow_id`), without a log record: how tests seed the store.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn upsert(&self, a: StoredAllow) -> Result<()> {
         let _g = self.write.lock().unwrap_or_else(PoisonError::into_inner);
         let mut f = AllowsFile::clone(&self.current.load());
