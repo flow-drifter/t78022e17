@@ -2389,7 +2389,7 @@ async fn a_certificate_error_leaves_the_status_when_no_new_one_is_needed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn managed_certificates_renew_and_survive_restarts() {
+async fn managed_certificates_renew_when_old_or_renamed() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
     cfg["listeners"] = json!([

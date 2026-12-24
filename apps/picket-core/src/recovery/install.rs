@@ -81,7 +81,6 @@ fn move_items(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Rewrites the data directory's marker with the one in `from` (a copy: `from` keeps it).
 /// Creates a parked or failed instance's directory (`recovery/previous/<op>`,
 /// `recovery/failed/<op>`) and makes its name durable up to the data directory, also when an
 /// interrupted step had made it: the step recorded next depends on it.
@@ -94,6 +93,7 @@ pub(super) fn durable_dir(data_dir: &Path, dir: &Path) -> Result<()> {
     crate::util::fsync_dir(data_dir)
 }
 
+/// Rewrites the data directory's marker with the one in `from` (a copy: `from` keeps it).
 fn put_marker(from: &Path, data_dir: &Path) -> Result<()> {
     let bytes =
         fs::read(from.join(MARKER)).with_context(|| format!("read {}", from.join(MARKER).display()))?;

@@ -9,9 +9,9 @@
 //!   site (`multi_site_unsupported`). Only that edge reads and writes it; it gets it in its config
 //!   ([`controller_config`]) with the API key as a `${secret:name}` reference sealed into its
 //!   envelope. Core never calls the controller. Its
-//!   generation changes with the console, key or trust, and on removal: the edge's snapshot and
-//!   reads go, a read or write made under another generation is refused, and a binding made
-//!   under another generation doesn't apply until an operator confirms it again.
+//!   generation changes with the console, key or trust: the edge's snapshot and reads go, a read or
+//!   write made under another generation is refused, and a binding made under another generation
+//!   doesn't apply until an operator confirms it again.
 //! - **Reads** ([`ingest`]): the edge posts each read (`POST /v1/unifi/inventory`). A complete
 //!   read replaces the edge's snapshot (`unifi_sites`) unless it already has a read at least as
 //!   new, or the read lost a capability the snapshot had; an incomplete or failed one updates

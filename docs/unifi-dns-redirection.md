@@ -246,11 +246,11 @@ an administrator's conflicting redirect, or Picket's own rule that a create woul
 On Network 11.1.61 the rule is a DNAT with the network's id as ingress, any source and
 destination address, TCP and UDP to port 53, translated to the network's gateway address and
 the port every edge answers plain DNS on (`edge_dns.port`, 5335 by default). UniFi OS holds
-port 53 itself. The rule's description carries the `PicketEdge:DNS[<16-hex>]` prefix and
-random 16-hex-character marker (32 characters total) that Picket records with the rule's id.
-Picket changes only rules it proves its own, with `PUT` under the same id. Outside an
-unconfirmed update trial, the edge also mirrors its tracked and released NAT rule ids to
-`<data_dir>/unifi-state.json` (mode `0640`) for offline inspection and cleanup.
+port 53 itself. The rule's description is `PicketEdge:DNS:<network>:IPv4` or `:IPv6`, with the
+network's name cut to fit 32 characters. Picket changes only rules it proves its own, with `PUT`
+under the same id. Outside an unconfirmed update trial, the edge also mirrors its tracked and
+released NAT rule ids to `<data_dir>/unifi-state.json` (mode `0640`) for offline inspection and
+cleanup.
 
 ## Authority and ownership
 
@@ -258,20 +258,24 @@ unconfirmed update trial, the edge also mirrors its tracked and released NAT rul
   made or proven under. The edge acts only on intents of the generation its config is in. Core
   uses a target only from a report under the generation in force, and only when it is one of
   the network's gateway addresses in the edge's latest read.
-- **Proof.** A rule is Picket's only while it is listed under its recorded id *and* its
-  description carries its marker. A rule is never adopted by its name. A marker alone finds only
-  the id of a create the edge stopped during, and only when exactly one rule carries it.
-- **Where ownership lives.** Before creating a rule the edge saves a random marker
-  in `state.json` and reports it to Core. Creation waits until Core records that
-  marker in `unifi_nat_rules` and returns it in the manifest. This lets the edge recover
-  the rule after a lost `state.json`, even if it stopped before reporting the rule id.
-  Each mutation requires Core to confirm the current redirect requests and authority.
+- **Proof.** A rule is Picket's only while it is listed under its recorded id, in the generation
+  it was recorded in, *and* still has the `PicketEdge:DNS:` prefix and the recorded network and
+  family. A rule is never adopted by its name. If the id of a create never arrived, the edge looks
+  for an enabled rule with the prefix that redirects the same network and family to the same
+  target, and takes it only when exactly one matches.
+- **Where ownership lives.** Before creating a rule the edge saves a random marker, which names
+  the record and is never written to UniFi, in `state.json` and reports it to Core. Creation
+  waits until Core records that marker in `unifi_nat_rules` and returns it in the manifest. This
+  lets the edge recover the rule after a lost `state.json`, even if it stopped before reporting
+  the rule id. Each mutation requires Core to confirm the current redirect requests and
+  authority.
 - **Administrators' rules.** Picket never changes them. One on the same traffic is a conflict:
   Picket then writes nothing for that network and family. The result names rules that carry
   Picket's label without being proven Picket's.
 - **Removal** happens only when core asks for a rule by marker: no intent wants it any more,
-  or it is a second rule for the same intent. A missing intent removes nothing, so a manifest cut
-  short or out of date can't.
+  or it is a second rule for the same intent. The rule must still be the recorded redirect,
+  target included. A missing intent removes nothing, so a manifest cut short or out of date
+  can't.
 
 ## Lifecycle
 
@@ -322,10 +326,9 @@ unconfirmed update trial, the edge also mirrors its tracked and released NAT rul
   `cleanup_pending` on their network's row (a row of their own when the network is gone from
   the read) until the edge reads the removal back. Core sets `dns_cleanup_pending` in the edge's
   config while a removed redirect still awaits cleanup, keeping any retained plain DNS listener
-  open until removal completes. Removing the edge's controller leaves its rules for a person to
-  remove in UniFi and dismiss. Deleting the edge in Core deletes its controller with it, and
-  leaves its rules in UniFi in the same way: remove the edge from its gateway first
-  ([edge-uninstall.md](edge-uninstall.md)), or run `picket-edge cleanup-unifi` there.
+  open until removal completes. Deleting the edge in Core deletes its controller with it, and
+  leaves its rules for a person to remove in UniFi and dismiss: remove the edge from its gateway
+  first ([edge-uninstall.md](edge-uninstall.md)), or run `picket-edge cleanup-unifi` there.
 - **Untracked rules and explicit cleanup.** Live UniFi NAT rules and firewall policies carrying
   the `PicketEdge:` prefix without matching a tracked or released id in `<data_dir>/unifi-state.json`
   raise the alert-only conditions `unifi_nat:untracked` / `unifi_nat:dns_firewall_untracked`
@@ -334,25 +337,28 @@ unconfirmed update trial, the edge also mirrors its tracked and released NAT rul
   so Picket stops modifying or recreating it while it remains in UniFi. `picket-edge-update uninstall`
   ([edge-uninstall.md](edge-uninstall.md)) runs the cleanup itself. To disconnect a stopped edge without uninstalling it, run `picket-edge cleanup-unifi` (read-only preview by default) and
   then `picket-edge cleanup-unifi --yes` to delete tracked firewall policies and NAT rules from
-  `<data_dir>/unifi-state.json` whose markers are still intact (firewall policies are removed
-  before NAT rules). Released resources and resources whose markers are missing are skipped;
-  `--include-profile-objects` and `--include-untracked` are opt-in. Cleanup verifies the controller
-  origin and site against `unifi-state.json` before acting and preserves tracked entries if the
-  firewall policy or NAT endpoint is unavailable. The preview and `--yes` exit with an error if such
-  an endpoint hides tracked entries, or if a NAT rule or firewall policy stays that may still send
-  DNS to the edge or block it (released, modified or untracked).
+  `<data_dir>/unifi-state.json` that are still Picket's (firewall policies are removed before NAT
+  rules): a policy with its prefix and marker, a NAT rule with its prefix, network, family and
+  target. Released resources and those changed outside Picket are skipped;
+  `--include-profile-objects` and `--include-untracked` are opt-in. Cleanup verifies the
+  controller origin and site against `unifi-state.json` before acting and preserves tracked
+  entries if the firewall policy or NAT endpoint is unavailable. The preview and `--yes` exit
+  with an error if such an endpoint hides tracked entries, or if a NAT rule or firewall policy
+  stays that may still send DNS to the edge or block it (released, modified or untracked).
   After `--yes` it reads the NAT rules again and tells Core (`POST /v1/unifi/nat-gone`, over the
   edge's own connection) which of the edge's rules are no longer listed. With `--controller-url`,
   `--pin-sha256` or `--insecure-tls` it names none, since it may have reached another console. Core
   forgets a rule only if it is the edge's own, was proven under the controller generation in force,
   and the site is the one the edge's last stored read is of. If Core can't be told, the cleanup still
   succeeds, and the rules stay listed until a person dismisses them.
-- **A new controller generation.** The edge proves each listed rule again. One
-  not found under the new generation is `unproven`: it may still be on the controller the old
-  generation reached. One whose marker was removed is `released`, an administrator's rule from
-  then on. Neither is removed by Picket; each stays listed until a person removes it in UniFi and
-  dismisses it. Core keeps a tombstone of each rule it forgot, so an older report can't bring it
-  back unless the controller shows it again.
+- **A new controller generation.** Each rule recorded under the old generation is `unproven`, even
+  if one with its id is listed: the new generation may reach another controller. Picket neither
+  changes nor removes it, and while it still redirects a network's DNS it is a conflict there. It
+  stays listed until a person removes it in UniFi and dismisses it.
+- **A rule changed outside Picket.** One that lost its prefix, or is for another network or family,
+  is `released`: Picket leaves it to the administrator. It stays listed until the edge reads it
+  back as gone or a person dismisses it. Core keeps a tombstone of each rule it forgot, so an
+  older report can't bring it back unless the controller shows it again.
 
 ## Limits
 

@@ -461,13 +461,9 @@ pub fn sync_providers(model: &Model) -> BTreeSet<String> {
         .collect()
 }
 
-/// Renders `edge_id`'s config and manifest.
-///
-/// Model dependencies here and in [`EdgeState::of_model`] must stay covered by the affected-edge
-/// input comparison in [`crate::config::validate::change_errors`].
-/// The edge's spool keeps records for the log retention window (storage.md §4), rounded up to
-/// whole hours so it never drops a record core would still accept: every edge's
-/// `logging.retention_h`, whatever its settings store (#71, `config::edge_live`).
+/// The edge's spool keeps records for the log retention window, rounded up to whole hours so it
+/// never drops a record core would still accept: every edge's `logging.retention_h`, whatever its
+/// settings store (#71, `config::edge_live`).
 pub fn log_retention_h(settings: &crate::settings::Settings) -> u32 {
     u32::try_from(settings.retention.short_term.as_secs().div_ceil(3600))
         .unwrap_or(72)
@@ -520,6 +516,10 @@ fn core_ui_of(
     })
 }
 
+/// Renders `edge_id`'s config and manifest.
+///
+/// Model dependencies here and in [`EdgeState::of_model`] must stay covered by the affected-edge
+/// input comparison in [`crate::config::validate::change_errors`].
 pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendered, RenderError> {
     #[cfg(feature = "testkit")]
     testkit::count_render();

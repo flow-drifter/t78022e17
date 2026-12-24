@@ -1333,15 +1333,9 @@ impl Worker {
         .unwrap_or_default()
     }
 
-    /// Persists the edge's owned UniFi NAT rules to `data_dir/unifi-state.json` atomically.
-    ///
-    /// Called only after a live controller NAT read succeeded and outside an unconfirmed update
-    /// trial, so transient outages or rollbacks never wipe tracked IDs needed for cleanup.
-    /// Preserves non-`NatRule` resources, per-entry additive `extra` fields, live previously
-    /// tracked or released NAT rules, and refuses to overwrite an unreadable or newer-format ledger.
-    /// Correlates NAT pass results with helper TCP/UDP redirect coverage and UniFi gateway DNS
-    /// firewall ordering to distinguish planned changes from unexpected gaps, preserve pre-repair
-    /// exposure evidence, and persist incidents until Core acknowledges them.
+    /// Takes up the unrepaired gap that `state.json` holds for `key`, unless one is tracked already
+    /// or it is of another controller generation. Protection isn't known to have held since it was
+    /// found, so it counts as interrupted, and the DNS firewall is checked again now.
     fn restore_persisted_nat_gap(
         &mut self,
         key: &str,
@@ -1484,6 +1478,9 @@ impl Worker {
         !fully_verified
     }
 
+    /// Correlates NAT pass results with helper TCP/UDP redirect coverage and UniFi gateway DNS
+    /// firewall ordering to distinguish planned changes from unexpected gaps, preserve pre-repair
+    /// exposure evidence, and persist incidents until Core acknowledges them.
     fn correlate_nat_repairs(
         &mut self,
         cfg: &ControllerConfig,
@@ -1592,6 +1589,12 @@ impl Worker {
         next_persisted
     }
 
+    /// Persists the edge's owned UniFi NAT rules to `data_dir/unifi-state.json` atomically.
+    ///
+    /// Called only after a live controller NAT read succeeded and outside an unconfirmed update
+    /// trial, so transient outages or rollbacks never wipe tracked IDs needed for cleanup.
+    /// Preserves non-`NatRule` resources, per-entry additive `extra` fields, live previously
+    /// tracked or released NAT rules, and refuses to overwrite an unreadable or newer-format ledger.
     async fn sync_unifi_state_ledger(
         &self,
         cfg: &ControllerConfig,

@@ -2708,8 +2708,9 @@ CREATE TABLE unifi_network_approvals (
     PRIMARY KEY (edge_id, network_id)
 ) STRICT, WITHOUT ROWID;
 
--- Every port-53 NAT rule Picket created (#729), by the random marker in its description, until
--- its edge reads it back as gone (`state` removed) or a person dismisses one it can't prove gone.
+-- Every port-53 NAT rule Picket created (#729), until its edge reads it back as gone (`state`
+-- removed) or a person dismisses one it can't prove gone. marker: a random key for the record,
+-- not on the controller; there rule_id, the description prefix, network_id and family prove it.
 -- Listed to the edge whose controller it is on, so a lost `state.json` orphans none.
 -- owner_edge, network_id, family: the intent it was made for (intent_key). generation: the
 -- controller generation that last proved it Picket's. reported_by: the edge that last reported

@@ -340,7 +340,6 @@ pub(crate) async fn read_capped(mut body: Body, max: usize) -> Result<bytes::Byt
     }
 }
 
-/// `503` while core's wall clock isn't synchronised: nothing is signed (README §2 Clocks).
 /// `503` with `Retry-After`: core couldn't answer a CSR within the edge's wait for one (the
 /// database was too slow: [`CSR_RELEASE_WITHIN`]). Nothing was released; the edge retries.
 fn late_answer() -> Response {
@@ -354,6 +353,7 @@ fn late_answer() -> Response {
     r
 }
 
+/// `503` while core's wall clock isn't synchronised: nothing is signed.
 fn clock_refusal() -> Response {
     error(
         StatusCode::SERVICE_UNAVAILABLE,

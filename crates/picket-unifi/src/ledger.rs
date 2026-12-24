@@ -201,7 +201,9 @@ pub struct TrackedResource {
     /// Site name on the controller when resources can span multiple sites.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
-    /// Ownership marker carried in the description (for example, the edge's 16-hex-char marker).
+    /// For the edge's firewall policies, the tag in the description that proves ownership with the
+    /// name's prefix. For its NAT rules, the key of the edge's own record (16 hex digits), which
+    /// isn't on the controller and proves nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker: Option<String>,
     /// Whether ownership of this resource was explicitly released to the administrator.

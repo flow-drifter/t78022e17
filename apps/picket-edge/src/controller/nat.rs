@@ -16,31 +16,33 @@
 //!   request: a pass that loses its grant stops before its next one. Core not answering to
 //!   confirm the grant fails the write unsent, and the pass is retried soon.
 //! - **Ownership** is proven on every pass, never assumed: a rule is Picket's only while it is
-//!   listed under the id Picket recorded *and* its description carries the random marker Picket
-//!   put there when it created it ([`NatRule`]). A rule is never adopted by its name or by a
-//!   marker alone, except to find the id of a create the edge stopped during (its marker
-//!   recorded before the create went out, and exactly one rule carrying it). The id a create's
-//!   reply gives is recorded at once, and from then on is the only way to the rule: a copy
-//!   carrying its marker is an administrator's. A recorded rule
-//!   listed without its marker was changed outside Picket: it is released, an administrator's
-//!   rule from then on. One not listed is gone under the generation that last proved it; under
-//!   another generation it can't be told gone from on another controller, and stays for a
-//!   person to resolve (`unproven`).
+//!   listed under the id Picket recorded in the generation in force, *and* still has the
+//!   `PicketEdge:DNS:` prefix in its description and the recorded network and family
+//!   ([`NatRule`]). A rule is never adopted by its prefix alone. Only a create whose id Picket
+//!   never learnt (its reply lost, or without one) is found by what it asked for: the one enabled
+//!   rule under no recorded id that has the prefix and redirects the same network and family to
+//!   the same target. If several do, none is taken (`unproven`). The id a create's reply gives is
+//!   recorded at once, and from then on is the only way to the rule: a copy of it is an
+//!   administrator's. A recorded rule listed with another prefix, network or family was changed
+//!   outside Picket: it is released, and left to the administrator. One not listed is gone. One
+//!   recorded under another generation may be on another controller: it is never matched here,
+//!   even by its id, and stays for a person to resolve (`unproven`).
 //! - **Where ownership lives.** Core keeps every rule Picket created and lists each to the edge
-//!   whose controller it is on (`requests.controller_nat_rules`), so a key rotation or a lost
-//!   `state.json` orphans none: each is proven again under the generation in force.
-//!   `state.json` (`unifi_nat`) keeps, by marker, only what core hasn't acknowledged yet: a
-//!   create waits for Core to return the marker in the manifest before sending the POST.
+//!   whose controller it is on (`requests.controller_nat_rules`), so a lost `state.json` orphans
+//!   none. `state.json` (`unifi_nat`) keeps only what core hasn't acknowledged yet. Both know a
+//!   rule by its marker, a random key that is never written to the controller: a create waits for
+//!   Core to return the marker in the manifest before sending the POST.
 //! - **Administrators' rules** are never changed. One that also redirects, or excludes, the
 //!   network's port-53 traffic is a `conflict`: Picket then writes nothing for that intent, and
 //!   says which of them carry Picket's label without being proven Picket's.
 //! - **Update in place:** a rule Picket owns that differs from what is wanted (a new listener,
 //!   a drift) is put back with `PUT` under the same id, every other field as read.
 //! - **Removal** happens only when core asks for it by marker ([`NatRule::remove`]): a missing
-//!   intent removes nothing, so a manifest cut short or out of date can't. The deletion counts
+//!   intent removes nothing, so a manifest cut short or out of date can't. The rule must still be
+//!   the recorded redirect, filters and target included, or it is released. The deletion counts
 //!   once a read-back no longer lists the rule. An intent without a target (no proven listener)
-//!   leaves an owned rule as it is, so the edge's outage keeps the redirect and its
-//!   queries fail closed.
+//!   leaves an owned rule as it is, so the edge's outage keeps the redirect and its queries fail
+//!   closed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -93,7 +95,7 @@ pub struct Context {
 }
 
 /// How long a create without an id, whose answer was lost, stays `creating` while no rule
-/// carries its marker: a controller may make it late, and only a rule found can be removed.
+/// matches it: a controller may make it late, and only a rule found can be removed.
 pub const LOST_CREATE_S: i64 = 10 * 60;
 
 fn family_text(f: Family) -> &'static str {
@@ -110,7 +112,7 @@ pub fn is_edge_nat_description(desc: &str) -> bool {
 }
 
 /// The body of the rule Picket keeps for `intent` at `target`.
-pub fn desired_body(intent: &NatIntent, target: SocketAddr, _marker: &str) -> Value {
+pub fn desired_body(intent: &NatIntent, target: SocketAddr) -> Value {
     json!({
         "type": "DNAT",
         "description": nat_description(intent.network_name.as_deref(), intent.family),
@@ -296,7 +298,7 @@ impl Rule {
 
     /// The rule as read with the wanted fields in place: what a `PUT` sends back.
     fn updated(&self, intent: &NatIntent, target: SocketAddr) -> Value {
-        let want = desired_body(intent, target, "");
+        let want = desired_body(intent, target);
         let mut out = self.raw.clone();
         if let (Some(o), Some(w)) = (out.as_object_mut(), want.as_object()) {
             for (k, v) in w {
@@ -1164,7 +1166,7 @@ async fn write_nat_rule(
                 out.retry = true;
                 return None;
             }
-            let mut body = desired_body(intent, target, &marker);
+            let mut body = desired_body(intent, target);
             body["rule_index"] = json!(index);
             out.absent.remove(&marker);
             let w = send(
@@ -1475,7 +1477,7 @@ mod tests {
     fn the_body_it_sends_is_what_it_wants() {
         let i = intent(Some("192.168.10.1:53"));
         let t = i.target.unwrap();
-        let mut b = desired_body(&i, t, "m1");
+        let mut b = desired_body(&i, t);
         b["_id"] = json!("bbbbbbbbbbbbbbbbbbbbbbbb");
         let r = rule(b.clone());
         assert!(r.is_wanted(&i, t));
@@ -1570,7 +1572,7 @@ mod tests {
         assert!(NAT_DESCRIPTION_PREFIX_COLON.starts_with(ManagedOwner::Edge.prefix()));
         let mut i = intent(Some("192.168.10.1:53"));
         i.network_name = Some("Guest Network With Very Long Name".into());
-        let body = desired_body(&i, i.target.unwrap(), "0123456789abcdef");
+        let body = desired_body(&i, i.target.unwrap());
         let desc = body["description"].as_str().unwrap();
         assert!(desc.starts_with("PicketEdge:DNS:"), "{desc}");
         assert!(desc.ends_with(":IPv4"), "{desc}");
@@ -1736,7 +1738,7 @@ mod tests {
         let mut i = intent(Some("192.168.1.1:5335"));
         i.network_name = Some("LAN".into());
         let intents = [&i];
-        let body = desired_body(&i, "192.168.1.1:5335".parse().unwrap(), "m1");
+        let body = desired_body(&i, "192.168.1.1:5335".parse().unwrap());
         let mut created = body.clone();
         created["_id"] = json!("r-recovered");
         let rules = vec![rule(created)];
@@ -1883,7 +1885,7 @@ mod tests {
     impl Disk {
         /// A controller listing Picket's rule `R1` for [`intent`] at `live`.
         async fn with_rule_at(live: &str, local: BTreeMap<String, NatRule>) -> Self {
-            let mut rule = desired_body(&intent(Some(live)), live.parse().unwrap(), M);
+            let mut rule = desired_body(&intent(Some(live)), live.parse().unwrap());
             rule["_id"] = json!(R1);
             rule["rule_index"] = json!(1);
             Self::with_rules(vec![rule], local).await
@@ -2160,7 +2162,7 @@ mod tests {
         assert_eq!(out.rules[M].target, at(T2));
         assert_eq!(disk.saved()[M].target, at(T2));
 
-        let mut late = desired_body(&intent(Some(T2)), T2.parse().unwrap(), M);
+        let mut late = desired_body(&intent(Some(T2)), T2.parse().unwrap());
         late["_id"] = json!("000000000000000000000002");
         late["rule_index"] = json!(2);
         disk.controller
@@ -2188,7 +2190,7 @@ mod tests {
             },
         )]);
         let copies = ["000000000000000000000001", "000000000000000000000002"].map(|id| {
-            let mut rule = desired_body(&intent(Some(T2)), T2.parse().unwrap(), M);
+            let mut rule = desired_body(&intent(Some(T2)), T2.parse().unwrap());
             rule["_id"] = json!(id);
             rule["rule_index"] = json!(1);
             rule

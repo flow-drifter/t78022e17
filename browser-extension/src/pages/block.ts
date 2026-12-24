@@ -1,7 +1,7 @@
-// The block page (browser-extension.md §3 steps 3–4): what was blocked and why, 15 min, 1 h, 8 h
-// or 24 h allows, and "Allow permanently…" (core's UI). After an allow it counts down the
-// edge's `retry_after_s` to a fixed deadline (a hidden tab's timers are throttled), then has the
-// background load the original URL again.
+// The block page: what was blocked and why, temporary allows (`DURATIONS`), and "Allow
+// permanently…" (core's UI). After an allow it counts down the edge's `retry_after_s` to a
+// fixed deadline (a hidden tab's timers are throttled), then has the background load the
+// original URL again.
 
 import { describeError, DURATIONS, OUTCOME_UNKNOWN, type ApiError } from '../shared/api';
 import { fromQuery, keptUrl, MAX_URL } from '../shared/block-info';

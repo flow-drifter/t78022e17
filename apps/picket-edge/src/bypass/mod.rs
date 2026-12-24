@@ -2216,12 +2216,8 @@ impl Bypass {
         Ok(ended)
     }
 
-    /// Makes the allows core grants (module docs) that the edge holds none for yet, in one write
-    /// (`via: core`). Returns what became of each grant acted on: `made` (also for one made
-    /// before: its id is an allow) or a refusal code (`invalid`, `unknown_device`, `bypass_off`,
-    /// `limit`). A grant past its expiry is left out (core stops listing it). An
-    /// `Err` (no synchronised clock, no active config, the write failed) records nothing: the
-    /// grants are tried again with the next object.
+    /// Judges one grant of core's, before anything is written: the allow to make, `Some(Ok(None))`
+    /// when `existing` holds it already, a refusal code, or `None` when it has expired.
     fn evaluate_single_grant(
         edge: &Edge,
         active_state: &crate::edge::ActiveState,
@@ -2293,6 +2289,12 @@ impl Bypass {
         })))
     }
 
+    /// Makes the allows core grants (module docs) that the edge holds none for yet, in one write
+    /// (`via: core`). Returns what became of each grant acted on: `made` (also for one made
+    /// before: its id is an allow) or a refusal code (`invalid`, `unknown_device`, `bypass_off`,
+    /// `limit`). A grant past its expiry is left out (core stops listing it). An
+    /// `Err` (no synchronised clock, no active config, no usable UniFi assignment, the write
+    /// failed) records nothing: the grants are tried again with the next object.
     pub async fn grant(&self, edge: &Edge, grants: &[GrantedAllow]) -> anyhow::Result<Vec<(String, String)>> {
         let _g = self.ops.lock().await;
         if !edge.clock.synced() {
@@ -2537,7 +2539,8 @@ impl Bypass {
         self.replays_completed.load(Ordering::SeqCst)
     }
 
-    /// Checks one device's allows (it gained an address), and expands its IP allows to it.
+    /// Notes that expanding an IP allow had to wait, so `run_rechecks` catches up once the clock,
+    /// the policy and a fresh, complete interface table are ready.
     fn record_deferred_expansion(&self, edge: &Edge) {
         self.deferred_expansion.store(true, Ordering::SeqCst);
         // If clock, policy, and a fresh, complete inventory became ready between observing
@@ -2608,6 +2611,7 @@ impl Bypass {
         }
     }
 
+    /// Checks one device's allows (it gained an address), and expands its IP allows to it.
     pub async fn recheck_device(&self, edge: &Edge, device: &str) {
         self.recheck(edge, Scope::Device(device)).await;
     }
