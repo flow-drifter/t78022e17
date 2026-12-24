@@ -51,7 +51,7 @@ import {
 import { fmt, names, type Go, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { DecodedMessageSection } from "./dns-message";
-import { decisionTone } from "./helpers";
+import { decisionTone, protocolLabel } from "./helpers";
 import { LivePermanentRule } from "./permanent-rule";
 import { stageValueType } from "./profile-check";
 import { QueryCurrentProfileCheck, type QueryCheckCatalog } from "./query-inspector-checks";
@@ -691,7 +691,7 @@ function buildQueryContextFacts(
   const rows: FactRow[] = [
     { label: "Gateway", value: escapeControl(edge?.name || detail.edge) },
     { label: "Listener", value: escapeControl(context.profile_selection.listener || detail.listener) },
-    { label: "Protocol", value: escapeControl(detail.proto.toUpperCase()) },
+    { label: "Protocol", value: protocolLabel(detail.proto) },
     { label: "Profile", value: detail.profile ? escapeControl(detail.profile) : "None" },
     { label: "Profile selection", value: selectionLabel },
     { label: "Source address", value: escapeControl(detail.source_addr) },
@@ -763,7 +763,7 @@ function QueryAttributionBlock({ attr }: Readonly<{ attr: NonNullable<LogDetail[
             <div key={`${m.feed}:${m.line ?? "none"}:${i}`}>
               <small>
                 {escapeControl(m.feed)}
-                {m.line != null ? ` · line ${fmt(m.line)}` : ""} ({matchRoleLabel(m.role)})
+                {m.line != null ? ` · line ${fmt(m.line)}` : ""} ({matchRoleLabel(m.role, m.by)})
               </small>
               <code className="rule">{escapeControl(m.text)}</code>
             </div>
@@ -882,13 +882,6 @@ function QueryContextSection({
   );
 }
 
-function formatTrialMatchRole(role: string, by: string | null | undefined): string | null {
-  if (role && by) return `${escapeControl(role)} (by ${escapeControl(by)})`;
-  if (role) return escapeControl(role);
-  if (by) return `by ${escapeControl(by)}`;
-  return null;
-}
-
 function TrialBundleMatchesSection({
   wouldBlocks,
   bundles,
@@ -951,7 +944,7 @@ function TrialBundleMatchesSection({
                   const meta = [
                     feedName,
                     m.line != null ? `line ${fmt(m.line)}` : null,
-                    formatTrialMatchRole(m.role, m.by),
+                    matchRoleLabel(m.role, m.by),
                     m.stage ? escapeControl(m.stage) : null,
                     m.rule_type ? escapeControl(m.rule_type) : null,
                     m.value ? displayText(m.value, flagged) : null,

@@ -50,7 +50,7 @@ import {
 import { fmt, names, type Go, type SelectCopy } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { DecodedDnsMessage } from "./dns-message";
-import { asRecord, decisionTone } from "./helpers";
+import { asRecord, decisionTone, protocolLabel } from "./helpers";
 import {
   asResponseStage,
   evaluateAnswerValueCurrentFeeds,
@@ -993,7 +993,7 @@ function buildCopyFactRows(params: {
       ? [
           {
             label: "Listener / Protocol",
-            value: `${escapeControl(item.listener)} · ${escapeControl(item.proto.toUpperCase())}`,
+            value: `${escapeControl(item.listener)} · ${protocolLabel(item.proto)}`,
           },
         ]
       : []),

@@ -1228,8 +1228,7 @@ function BundleSettingsPanel({
             />
             <small>
               Governs feeds set to <strong>{label(TIER, "auto")}</strong>. When their names don’t all fit, they fill 95%
-              of the cap, which leaves room for new names. Feeds set to <strong>{label(TIER, "hot")}</strong> (default)
-              or <strong>{label(TIER, "cold")}</strong> always stay there.
+              of the cap, which leaves room for new names.
             </small>
           </label>
         )}

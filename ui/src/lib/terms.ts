@@ -500,6 +500,7 @@ export const MATCH_ROLE: Terms = {
   decisive: { label: "Decided" },
   also_matched: { label: "Also matched" },
   overridden: { label: "Overridden" },
+  would_block: { label: "Would have blocked" },
 };
 
 /** Why a rule that matched didn't count (`OverriddenBy`). */
@@ -509,13 +510,17 @@ export const OVERRIDDEN_BY: Terms = {
   rewrite_exception: { label: "a rewrite exception" },
 };
 
-/** The words for a match's role as core sends it: a name, or `overridden` with what overrode it. */
-export function matchRoleLabel(role: unknown): string {
+/**
+ * The words for a match's role as core sends it: a name, with what overrode the rule in `by` (a
+ * stored match) or as the value of `overridden` (an evaluation).
+ */
+export function matchRoleLabel(role: unknown, by?: string | null): string {
   if (role !== null && typeof role === "object") {
-    const [name, by] = Object.entries(role)[0] ?? [];
-    return typeof by === "string" ? `${label(MATCH_ROLE, name)} by ${label(OVERRIDDEN_BY, by)}` : label(MATCH_ROLE, name);
+    const [name, reason] = Object.entries(role)[0] ?? [];
+    return matchRoleLabel(name, typeof reason === "string" ? reason : null);
   }
-  return typeof role === "string" ? label(MATCH_ROLE, role) : "Matched";
+  const words = typeof role === "string" && role ? label(MATCH_ROLE, role) : "Matched";
+  return by ? `${words} by ${label(OVERRIDDEN_BY, by)}` : words;
 }
 
 /**
