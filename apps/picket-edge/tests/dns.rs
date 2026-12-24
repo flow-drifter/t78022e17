@@ -4544,47 +4544,55 @@ async fn stream_connections_are_capped_per_source_and_trickling_isnt_progress() 
 /// stops with it, so the connection's share is given back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_that_never_reads_loses_its_connection() {
-    use picket_edge::dns::listeners::stream::WRITE_TIMEOUT;
+    use picket_edge::dns::listeners::{Live, stream, stream::WRITE_TIMEOUT};
+    use tokio::io::AsyncWriteExt;
+
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
-    cfg["listeners"] = json!([
-        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
-    ]);
     cfg["limits"] = json!({"client_qps": 100000, "client_inflight": 4096});
     let env = start(cfg, |t| {
         t.dns.listener_limits.idle_timeout = Duration::from_millis(600000);
     })
     .await;
-    let edge = Arc::clone(env.edge());
-    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    let edge = env.edge();
+    // Accepted sockets inherit this listener's small send buffer. Limiting only the client's
+    // receive buffer can leave room for tens of thousands of replies before a write blocks.
+    let listener = stream::bind_tcp((std::net::Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    socket2::SockRef::from(&listener)
+        .set_send_buffer_size(2048)
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let spec = Arc::clone(&edge.active().dns.as_ref().unwrap().listeners[0]);
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let accept = stream::spawn_accept(
+        Arc::clone(edge),
+        listener,
+        Arc::new(arc_swap::ArcSwap::new(spec)),
+        shutdown,
+        stream::Kind::Tcp,
+        Live::new(T),
+    )
+    .unwrap();
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
     sock.set_recv_buffer_size(2048).unwrap();
-    sock.connect(&env.dns().into()).unwrap();
-    sock.set_nonblocking(true).unwrap();
-    let s = tokio::net::TcpStream::from_std(std::net::TcpStream::from(sock)).unwrap();
-    let (_rd, mut wr) = s.into_split();
-    // Queries for a name the edge answers itself (fast), never reading a reply.
-    let mut frame = Vec::new();
-    for _ in 0..200 {
-        let q = Q::new("x.home.arpa", 1).bytes();
-        frame.extend_from_slice(&(q.len() as u16).to_be_bytes());
-        frame.extend_from_slice(&q);
-    }
-    let writer = tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
-        for _ in 0..500 {
-            if tokio::time::timeout(Duration::from_secs(1), wr.write_all(&frame))
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-        wr
-    });
+    let mut client = sock.connect(addr).await.unwrap();
     let me = loopback_source();
-    let shares = Arc::clone(&edge.dns.listeners.shares);
+    let shares = &edge.dns.listeners.shares;
     assert!(wait_until(T, || shares.connections(&me) == 1).await);
+
+    // Enough local replies to fill both socket buffers and the pipeline. Keep the client open
+    // without reading until the server gives back its share.
+    let mut frames = Vec::new();
+    for _ in 0..1024 {
+        let q = Q::new("x.home.arpa", 1).bytes();
+        frames.extend_from_slice(&(q.len() as u16).to_be_bytes());
+        frames.extend_from_slice(&q);
+    }
     let start = std::time::Instant::now();
+    tokio::time::timeout(WRITE_TIMEOUT, client.write_all(&frames))
+        .await
+        .expect("send the pipelined queries")
+        .unwrap();
     assert!(
         wait_until(WRITE_TIMEOUT + T, || shares.connections(&me) == 0).await,
         "the connection is closed though the client keeps it open"
@@ -4594,7 +4602,9 @@ async fn a_client_that_never_reads_loses_its_connection() {
         took >= WRITE_TIMEOUT / 2 && took < WRITE_TIMEOUT + Duration::from_secs(8),
         "closed by the write timeout: {took:?}"
     );
-    let _wr = writer.await.unwrap();
+    drop(client);
+    drop(stop);
+    accept.await.unwrap();
     env.shutdown().await;
 }
 
