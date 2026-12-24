@@ -1027,6 +1027,9 @@ pub struct UpdateOutcome {
     pub result_id: String,
     pub outcome: Outcome,
     pub version: String,
+    /// The stage a failed update ended at (`crate::update::stage`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
     #[serde(with = "crate::time::micros")]
     pub at: Timestamp,
 }

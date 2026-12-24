@@ -268,6 +268,26 @@ async fn update_outcomes_raise_once_and_only_a_later_success_resolves() {
     assert!(eventually(|| async { !alert_open(&c, &key).await }).await);
 }
 
+/// A heartbeat alone names the stage, so a release blocked after two interruptions says why and
+/// how to install it, whether or not the event arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_blocked_after_interruptions_says_how_to_install_it() {
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let mut h = hello("b1");
+    h["update"] = json!({"result_id": "r1", "outcome": "failed", "version": "9.9.9", "stage": "interrupted", "at": ts(Timestamp::now())});
+    let _session = a.session(h).await;
+    let key = format!("edge_update_failed:{}", a.id);
+    assert!(eventually(|| alert_open(&c, &key)).await);
+    let alert = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert!(alert.message.contains("interrupted twice"), "{}", alert.message);
+    assert!(
+        alert.message.contains("install it directly on the device"),
+        "{}",
+        alert.message
+    );
+}
+
 /// Records a bundle head and a published config of `edge`, as core's compiler and publisher
 /// would (activation targets core offered).
 async fn offered(c: &common::Core, edge: &str, bundle: &str, head: &str, config: &str) {

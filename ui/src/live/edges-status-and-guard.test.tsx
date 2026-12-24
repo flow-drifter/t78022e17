@@ -157,6 +157,15 @@ function makeGatewayRoutes(opts: GatewayHarnessOpts): Route[] {
 }
 
 describe("gateway updates, rollout exceptions, critical conditions, flush tracking, Activity links, Guard consolidation, equipment access, and 90s freshness", () => {
+  it("says why a release is blocked after two interruptions and how to install it anyway", async () => {
+    const status = makeEdgeStatus({ update: { version: "1.2.1", outcome: "failed", stage: "interrupted", at: T0 } });
+    mockApi(makeGatewayRoutes({ status: () => status }));
+
+    renderLive("/unifi/e1");
+    expect(await screen.findByText("Software update blocked")).toBeInTheDocument();
+    expect(screen.getByText(/1\.2\.1 was interrupted twice/)).toHaveTextContent("To install 1.2.1 anyway, install it directly on the device.");
+  });
+
   it("shows CLI/Core downgrade guidance without Install update button, plus held config, reverting, recovery_unavailable, unloaded parts, and dependency gaps (#1225, #1226)", async () => {
     let status = makeEdgeStatus({
       config_held: { reason: "over_budget", message: "Bundle memory exceeds 64 MiB budget" },

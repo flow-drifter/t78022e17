@@ -1438,6 +1438,116 @@ mod interrupted {
         assert_eq!(original.metadata().unwrap().ino(), path.metadata().unwrap().ino());
     }
 
+    /// Runs the pending update until the switch, then restarts the gateway.
+    fn cut_off_after_the_switch(w: &World) {
+        w.sys.st.borrow_mut().checkpoint_hits.clear();
+        w.update_crashing("switched", 1);
+        w.sys.reboot();
+    }
+
+    #[test]
+    fn a_second_interruption_after_the_switch_blocks_the_release() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", None, false);
+        cut_off_after_the_switch(&w);
+        // The recovery that counts the first interruption goes straight on to a second attempt.
+        cut_off_after_the_switch(&w);
+        assert!(w.result().is_none(), "one interruption is no failure");
+        w.sys.clear_calls();
+        let r = failed(&w, stage::INTERRUPTED);
+        assert_eq!(r.version, "1.5.0");
+        assert!(crate::api::blocks_reinstall(
+            r.outcome,
+            r.stage.as_deref(),
+            &r.version
+        ));
+        assert!(!w.sys.calls().iter().any(|c| c.starts_with("units ")));
+        assert_eq!(w.current().as_deref(), Some("1.4.0"));
+        assert_eq!(w.version_dirs(), ["1.4.0"]);
+        assert!(!w.exists("/data/picket/bin/.incoming"));
+        assert!(!w.snapshot_exists());
+
+        // Allowed again (core offered another release in between), it has its full allowance.
+        w.pending("1.5.0", None, false);
+        cut_off_after_the_switch(&w);
+        assert_eq!(result(w.update()).outcome, Outcome::Ok);
+        assert_eq!(w.current().as_deref(), Some("1.5.0"));
+    }
+
+    #[test]
+    fn a_blocked_release_can_be_installed_by_hand() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", None, false);
+        cut_off_after_the_switch(&w);
+        cut_off_after_the_switch(&w);
+        failed(&w, stage::INTERRUPTED);
+        w.install("1.5.0", false).unwrap();
+        assert_eq!(w.current().as_deref(), Some("1.5.0"));
+    }
+
+    #[test]
+    fn a_retryable_failure_between_two_interruptions_keeps_the_count() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        cut_off_after_the_switch(&w);
+        let files = std::mem::take(&mut w.sys.st.borrow_mut().payloads);
+        failed(&w, stage::STAGE);
+        w.sys.st.borrow_mut().payloads = files;
+        w.pending("1.5.0", Some("req"), false);
+        cut_off_after_the_switch(&w);
+        let r = failed(&w, stage::INTERRUPTED);
+        assert_eq!(r.request_id.as_deref(), Some("req"));
+    }
+
+    #[test]
+    fn a_good_attempt_or_another_release_clears_the_interruptions() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", None, false);
+        cut_off_after_the_switch(&w);
+        assert_eq!(result(w.update()).outcome, Outcome::Ok);
+        assert!(!w.exists("/data/picket/bin/.update-interrupted.json"));
+
+        w.release("1.6.0", None);
+        w.release("1.7.0", None);
+        w.pending("1.6.0", None, false);
+        cut_off_after_the_switch(&w);
+        w.pending("1.7.0", None, false);
+        cut_off_after_the_switch(&w);
+        w.pending("1.6.0", None, false);
+        cut_off_after_the_switch(&w);
+        assert_eq!(result(w.update()).outcome, Outcome::Ok);
+        assert_eq!(w.current().as_deref(), Some("1.6.0"));
+    }
+
+    #[test]
+    fn a_recovery_cut_short_counts_its_attempt_once() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", None, false);
+        cut_off_after_the_switch(&w);
+        // Cut off again after the count, while the previous release is being restored.
+        w.update_crashing("snapshot-delete", 1);
+        w.sys.reboot();
+        assert_eq!(result(w.update()).outcome, Outcome::Ok);
+    }
+
+    #[test]
+    fn an_interruption_before_the_switch_is_not_counted() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", None, false);
+        for _ in 0..3 {
+            w.update_crashing("units-written", 1);
+            w.sys.reboot();
+            w.sys.st.borrow_mut().checkpoint_hits.clear();
+        }
+        assert_eq!(result(w.update()).outcome, Outcome::Ok);
+    }
+
     #[test]
     fn cut_off_while_writing_the_snapshot() {
         let w = installed();

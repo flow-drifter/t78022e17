@@ -44,6 +44,11 @@ const PENDING_MAX: u64 = 512 * 1024;
 pub const READY_FILE: &str = ".update-ready.json";
 const REQUEST_ID_MAX: usize = 256;
 pub const CURRENT: &str = "current";
+/// `bin/.update-interrupted.json`: attempts at one release that ended after the switch without a
+/// result. In `bin/`, so it survives a reboot and is read by whichever release's updater runs.
+pub const INTERRUPTED_FILE: &str = ".update-interrupted.json";
+/// One interruption may be a power cut. The second blocks the release.
+const MAX_INTERRUPTED: usize = 2;
 
 /// What a run ended with.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +137,14 @@ struct Run<'a> {
     unrecorded: Cell<bool>,
     /// Keep the path trigger until both required services are back, even across a reboot.
     restore_pending: Cell<bool>,
+}
+
+#[derive(Default, serde::Serialize, Deserialize)]
+#[serde(default)]
+struct Interrupted {
+    version: String,
+    /// The result ID of each such run, so one whose recovery is itself cut short counts once.
+    runs: Vec<String>,
 }
 
 /// Runs one update.
@@ -304,6 +317,12 @@ impl Run<'_> {
                 version.clone(),
             )
         };
+        if self.interrupted_too_often(&version) {
+            return fail(
+                stage::INTERRUPTED,
+                format!("{MAX_INTERRUPTED} attempts to install {version} were cut off after the switch"),
+            );
+        }
         let manifest =
             match release::authenticate(&pending, &self.settings.release_keys, &self.sys.host_arch()) {
                 Ok(manifest) => manifest,
@@ -753,6 +772,10 @@ impl Run<'_> {
                 " (recorded in another boot)"
             }
         ));
+        // Counted before the link goes back: afterwards nothing shows the switch took place.
+        if recorded.is_none() && self.read_current().as_deref() == Some(m.version.as_str()) {
+            self.count_interruption(m);
+        }
         if let Err(e) = self.roll_back(snap, same_boot) {
             // Report the interrupted run once under its saved ID. A waiting
             // request may belong to a different transfer and must survive.
@@ -772,9 +795,11 @@ impl Run<'_> {
             return self.finish_recorded(snap);
         }
         // Return the interrupted run's own directory to staging. A retry
-        // can reuse its files without leaving a damaged release published.
+        // can reuse its files without leaving a damaged release published. A
+        // release that is now blocked gets no retry and is deleted below.
         if m.created_version_dir
             && is_release_version(&m.version)
+            && !self.interrupted_too_often(&m.version)
             && self.read_current().as_deref() != Some(m.version.as_str())
             && self.open_data().is_some_and(|data| {
                 matches!(read_pending(&data).state, PendingState::Valid(p)
@@ -785,6 +810,60 @@ impl Run<'_> {
         }
         self.forget_snapshot(snap)?;
         Ok(None)
+    }
+
+    fn read_interrupted(&self) -> Interrupted {
+        match self.bin.read_bounded(INTERRUPTED_FILE, 4096, false) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(ReadError::Missing) => Interrupted::default(),
+            Err(e) => {
+                log(&format!("can't read {INTERRUPTED_FILE}: {e}"));
+                Interrupted::default()
+            }
+        }
+    }
+
+    fn interrupted_too_often(&self, version: &str) -> bool {
+        let i = self.read_interrupted();
+        i.version == version && i.runs.len() >= MAX_INTERRUPTED
+    }
+
+    /// Records that the run of `m` was cut off after the switch. A failed write is logged only:
+    /// restoring the previous release matters more than the count.
+    fn count_interruption(&self, m: &Manifest) {
+        let mut i = self.read_interrupted();
+        if i.version != m.version {
+            i = Interrupted {
+                version: m.version.clone(),
+                runs: Vec::new(),
+            };
+        }
+        if i.runs.contains(&m.result_id) {
+            return;
+        }
+        i.runs.push(m.result_id.clone());
+        let written = self.sd.retry(&format!("write {INTERRUPTED_FILE}"), || {
+            let bytes = serde_json::to_vec(&i).map_err(std::io::Error::other)?;
+            self.bin
+                .write_atomic(self.sys, INTERRUPTED_FILE, &bytes, 0o600, (0, 0))
+                .map_err(Into::into)
+        });
+        if let Err(e) = written {
+            log(&format!("can't count the interrupted update: {e}"));
+        }
+    }
+
+    /// Forgets interruptions once `r` settles them: that release installed or is blocked, or
+    /// another release was tried. A retryable failure of the same release keeps them.
+    fn settle_interruptions(&self, r: &UpdateResult) {
+        let same = r.version.is_empty() || r.version == self.read_interrupted().version;
+        if (r.outcome == Outcome::Ok
+            || !same
+            || api::blocks_reinstall(r.outcome, r.stage.as_deref(), &r.version))
+            && let Err(e) = self.bin.remove(INTERRUPTED_FILE)
+        {
+            log(&format!("can't remove {INTERRUPTED_FILE}: {e}"));
+        }
     }
 
     /// Retry each step with backoff. Restore as much as possible, but never
@@ -998,16 +1077,19 @@ impl Run<'_> {
             result::write_file(&self.bin, self.sys, &file, self.gid).map_err(Into::into)
         });
         match written {
-            Ok(()) => log(&format!(
-                "result {}: {:?}{} for {:?}",
-                r.result_id,
-                r.outcome,
-                r.stage
-                    .as_deref()
-                    .map(|s| format!(" at stage {s}"))
-                    .unwrap_or_default(),
-                r.version
-            )),
+            Ok(()) => {
+                log(&format!(
+                    "result {}: {:?}{} for {:?}",
+                    r.result_id,
+                    r.outcome,
+                    r.stage
+                        .as_deref()
+                        .map(|s| format!(" at stage {s}"))
+                        .unwrap_or_default(),
+                    r.version
+                ));
+                self.settle_interruptions(&r);
+            }
             Err(e) => {
                 log(&format!(
                     "can't write {}: {e}; keeping pending.json so a later run records the outcome",

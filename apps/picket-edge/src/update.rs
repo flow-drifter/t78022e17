@@ -168,7 +168,7 @@ pub fn parse_result(v: &serde_json::Value, mtime: Option<Timestamp>) -> Option<U
     })
 }
 
-/// Block repeated attempts after rollback or failed manifest authentication.
+/// Block repeated attempts after rollback, repeated interruption or failed manifest authentication.
 /// Transport and storage failures can succeed on a later attempt.
 fn blocks_reinstall(r: &UpdateResult) -> bool {
     picket_api::update::blocks_reinstall(r.outcome, r.stage.as_deref(), &r.version)
@@ -306,6 +306,7 @@ fn apply_imported_result(s: &mut State, r: &UpdateResult, present: &HashSet<Stri
         result_id: r.result_id.clone(),
         outcome: r.outcome,
         version: r.version.clone(),
+        stage: r.stage.clone(),
         at: r.at,
     });
     s.record_result_seen(r.result_id.clone(), r.transfer_id);
@@ -481,7 +482,6 @@ mod tests {
         assert!(r.at <= Timestamp::now(), "clamped to our clock");
         assert!(parse_result(&serde_json::json!({"outcome": "ok"}), None).is_none());
         assert!(parse_result(&serde_json::json!({"result_id": "x", "outcome": "maybe"}), None).is_none());
-        assert!(!blocks_reinstall(&parse_result(&serde_json::json!({"result_id": "x", "outcome": "failed", "stage": "locked", "version": "1.2.3"}), None).unwrap()));
         assert!(blocks_reinstall(&parse_result(&serde_json::json!({"result_id": "x", "outcome": "failed", "stage": "readiness", "version": "1.2.3"}), None).unwrap()));
         let failed_at = |stage: &str| {
             parse_result(
@@ -490,13 +490,13 @@ mod tests {
             )
             .unwrap()
         };
-        // A rollback (edge.md §14 step 4) and a release that fails verification block it.
-        for st in ["readiness", "units", "rollback", "verify"] {
+        // A rollback, a second interruption and a release that fails verification block it.
+        for st in ["readiness", "units", "rollback", "verify", "interrupted"] {
             assert!(blocks_reinstall(&failed_at(st)), "{st}");
         }
-        // Anything else (no space to stage, the lock busy, superseded) may succeed
+        // Anything else (no space to stage, superseded) may succeed
         // next time.
-        for st in ["stage", "locked", "superseded", "pending"] {
+        for st in ["stage", "superseded", "pending"] {
             assert!(!blocks_reinstall(&failed_at(st)), "{st}");
         }
     }
@@ -525,7 +525,7 @@ mod tests {
             r#"{"version":"1.2.0","request_id":"2222222222222222"}"#,
         )
         .unwrap();
-        for stage in ["stage", "locked", "readiness"] {
+        for stage in ["stage", "readiness"] {
             std::fs::write(
                 &result,
                 serde_json::json!({

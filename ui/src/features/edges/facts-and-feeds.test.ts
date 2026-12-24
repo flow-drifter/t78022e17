@@ -112,6 +112,7 @@ describe("edge facts and release wording", () => {
     expect(eventWords("activation_failed", { head: "0123456789abcdef", stage: "apply", reason: "disk full" }).text).toContain("disk full");
     expect(eventWords("update_ok", { version: "1.3.0" }).text).toBe("Now running 1.3.0.");
     expect(eventWords("update_failed", { version: "1.3.0", stage: "verify", reason: "bad sig" }).text).toContain("bad sig");
+    expect(eventWords("update_failed", { version: "1.3.0", stage: "interrupted" }).text).toContain("interrupted twice");
 
     const profiles: ProfileDef[] = [
       { id: "p1", lookup_providers: [{ provider: "q9", timing: "before_answer" }, { provider: "bg", timing: "after_answer" }] },

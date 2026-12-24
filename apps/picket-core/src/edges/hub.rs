@@ -227,7 +227,7 @@ pub struct UpdateRecord {
     pub outcome: String,
     pub version: String,
     pub at: String,
-    /// The failed stage, when an `update_failed` event named it.
+    /// The stage a failed update ended at.
     pub stage: Option<String>,
 }
 

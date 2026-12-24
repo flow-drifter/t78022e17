@@ -11706,7 +11706,7 @@ export type UpdateRecord = {
     outcome?: string;
     result_id?: string;
     /**
-     * The failed stage, when an `update_failed` event named it.
+     * The stage a failed update ended at.
      */
     stage?: string | null;
     version?: string;

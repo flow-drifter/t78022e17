@@ -1172,7 +1172,7 @@ pub fn update_record(u: &UpdateOutcome, now: Timestamp) -> UpdateRecord {
         },
         version: u.version.clone(),
         at: crate::util::ts(&picket_api::time::clamp_to_now(u.at, now)),
-        stage: None,
+        stage: u.stage.clone(),
     }
 }
 
@@ -1187,11 +1187,21 @@ pub fn update_alert_in(
 ) -> rusqlite::Result<()> {
     let key = format!("edge_update_failed:{edge}");
     if rec.outcome == "failed" {
+        let version = crate::util::sanitize_for_message(&rec.version, 64);
+        let message = if rec.stage.as_deref() == Some(picket_api::update::stage::INTERRUPTED) {
+            format!(
+                "Edge {edge}: the update to {version} was interrupted twice after the switch to it, so the \
+                 edge went back to its previous release and won't try {version} again. It installs the next \
+                 release core offers. To install {version} anyway, install it directly on the device"
+            )
+        } else {
+            format!("Edge {edge}: the update to {version} failed")
+        };
         let spec = RaiseSpec::new(
             "edge_update_failed",
             Severity::Warning,
             key,
-            format!("Edge {edge}: the update to {} failed", crate::util::sanitize_for_message(&rec.version, 64)),
+            message,
             json!({"edge": edge, "result_id": rec.result_id, "version": rec.version, "stage": rec.stage, "at": rec.at}),
         )
         .edge(edge);

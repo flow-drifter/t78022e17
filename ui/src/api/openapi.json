@@ -25514,7 +25514,7 @@
           },
           "stage": {
             "default": null,
-            "description": "The failed stage, when an `update_failed` event named it.",
+            "description": "The stage a failed update ended at.",
             "type": [
               "string",
               "null"

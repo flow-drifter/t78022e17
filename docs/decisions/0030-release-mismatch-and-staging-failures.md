@@ -1,6 +1,6 @@
 # 0030: Core and edge on different releases; staging failures
 
-Issues: #184, #167.
+Issues: #184, #167, #2139.
 
 ## 1. A core rollback never downgrades a healthy edge (#184)
 
@@ -133,6 +133,29 @@ the same release again.
   A failure while applying units or checking readiness rolls back locally.
   A duplicate request with a terminal result leaves that result in place and
   does no work.
+
+### Repeated interruptions (#2139)
+
+An attempt that ends after the switch without a recorded result, such as in a power cut, is
+rolled back and tried again. A power cut must not block a release. But a release that hangs or
+restarts the gateway looks the same, and without a limit it would take the gateway down on every
+attempt.
+
+So the first interruption after the switch is allowed. After the second, recovery restores the
+previous release and the updater records an `interrupted` failure, which blocks the release as a
+failed readiness check does. Interruptions before the switch don't count: the new release wasn't
+running.
+
+- The count is in `bin/.update-interrupted.json`, outside the version directories. It survives a
+  reboot and the return to the previous release. It holds the run ID of each attempt, so
+  a recovery that is itself cut short counts its attempt once.
+- The updater counts before it points `bin/current` back. Afterwards nothing shows that the
+  switch took place.
+- A successful update, a result that blocks the release and a result for another release clear the
+  count. A retryable failure keeps it.
+- Core shows the block on the edge's page and in the `edge_update_failed` alert. As with other
+  blocked releases, the edge installs the next release core offers, and an operator can install the
+  blocked one on the device with `picket-edge-update install`.
 
 ## 3. Offline readiness (#684)
 
