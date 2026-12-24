@@ -1,17 +1,15 @@
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import { AlertTriangle, ArrowUpRight, Globe } from "lucide-react";
 import { useOpenAlerts } from "@/api/queries/alerts";
-import { useAllowGrants, useRevokeTempAllow, useTempAllows } from "@/api/queries/unifi";
+import { useAllowGrants, useTempAllows } from "@/api/queries/unifi";
 import type { AllowGrant, TempAllowView, UnifiDeviceView } from "@/api/types";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { FactList, LinkRow, Note, Section, State, type FactRow } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
-import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
-import { describeGrantState, type GrantStateDescription } from "./temporary-allow";
-import { mapWriteError } from "./write-feedback";
+import { describeGrantState, RevokeTemporaryAllowAction, type GrantStateDescription } from "./temporary-allow";
 
 const MAX_VISIBLE_GRANTS = 50;
 
@@ -82,18 +80,18 @@ function grantNoteTitle(status: GrantStateDescription): string {
 
 function ActiveAllowCard({
   allow,
+  gatewayLabel,
+  edgeOffline,
   gatewayIdentity,
   deviceIdentity,
   flagged,
-  revokePending,
-  onRevoke,
 }: Readonly<{
   allow: TempAllowView;
+  gatewayLabel: string;
+  edgeOffline: boolean;
   gatewayIdentity: string;
   deviceIdentity: string;
   flagged: ReadonlySet<string>;
-  revokePending: boolean;
-  onRevoke: () => void;
 }>) {
   const rows: FactRow[] = [
     { label: "Target", value: <code>{displayText(allow.target || allow.allow_id, flagged)}</code> },
@@ -116,9 +114,20 @@ function ActiveAllowCard({
       <FactList rows={rows} />
       {allow.state === "active" && !allow.revoke_pending && (
         <div className="live-banner-actions">
-          <button type="button" className="action secondary" disabled={revokePending} onClick={onRevoke}>
-            Revoke
-          </button>
+          <RevokeTemporaryAllowAction
+            edge={allow.edge}
+            edgeName={gatewayLabel}
+            edgeOffline={edgeOffline}
+            allowId={allow.allow_id}
+            target={allow.target || allow.allow_id}
+            flagged={flagged}
+            subdomains={allow.subdomains}
+            kind={allow.kind === "ip" ? "ip" : "dns"}
+            clientLabel={deviceIdentity}
+            pendingRequest={false}
+            profileLabel={allow.profile}
+            expiresAt={allow.expires_at}
+          />
         </div>
       )}
     </div>
@@ -128,20 +137,20 @@ function ActiveAllowCard({
 function GrantCard({
   grant,
   status,
+  gatewayLabel,
+  edgeOffline,
   gatewayIdentity,
   deviceIdentity,
   flagged,
-  revokePending,
-  onRevoke,
   go,
 }: Readonly<{
   grant: AllowGrant;
   status: GrantStateDescription;
+  gatewayLabel: string;
+  edgeOffline: boolean;
   gatewayIdentity: string;
   deviceIdentity: string;
   flagged: ReadonlySet<string>;
-  revokePending: boolean;
-  onRevoke: () => void;
   go: Go;
 }>) {
   const displayTarget = displayText(grant.target, flagged);
@@ -185,9 +194,19 @@ function GrantCard({
         <FactList rows={rows} />
         {status.canRevoke && (
           <div className="live-banner-actions">
-            <button type="button" className="action secondary" disabled={revokePending} onClick={onRevoke}>
-              Revoke
-            </button>
+            <RevokeTemporaryAllowAction
+              edge={grant.edge}
+              edgeName={gatewayLabel}
+              edgeOffline={edgeOffline}
+              allowId={grant.id}
+              target={grant.target}
+              flagged={flagged}
+              subdomains={grant.subdomains}
+              clientLabel={deviceIdentity}
+              pendingRequest={status.kind === "pending"}
+              profileLabel={grant.profile}
+              expiresAt={status.effectiveExpiresAt}
+            />
           </div>
         )}
       </Note>
@@ -286,8 +305,7 @@ function filterVisibleGrants(
     const status = describeGrantState(g, edgeOffline, asOfMs);
     const keep =
       status.kind === "refused" ||
-      status.kind === "pending" ||
-      ((status.kind === "acknowledged" || status.kind === "revoke_pending") && !activeAllowIds.has(g.id));
+      (["pending", "acknowledged", "revoke_pending"].includes(status.kind) && !activeAllowIds.has(g.id));
     if (keep) out.push({ grant: g, status });
   }
   return out;
@@ -312,13 +330,10 @@ export function EquipmentTemporaryAccessSection({
   hideWhenEmpty?: boolean;
   go: Go;
 }>) {
-  const { notify } = useLiveSession();
   const openAlerts = useOpenAlerts().data;
   const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
   const allowsQuery = useTempAllows({ state: "active", edge: edgeId });
   const grantsQuery = useAllowGrants({ edge: edgeId });
-  const revokeMutation = useRevokeTempAllow();
-  const [revokeError, setRevokeError] = useState("");
 
   const allows = useMemo(() => {
     const items = (allowsQuery.data ?? []).filter((a) => a.edge === edgeId);
@@ -353,21 +368,8 @@ export function EquipmentTemporaryAccessSection({
   const loadingText = loadingMessage(allowsLoading, grantsLoading);
   const bothLoadedAndEmpty = totalVisible === 0 && allowsHasData && grantsHasData;
 
-  function requestRevoke(allowId: string, pendingGrant = false) {
-    setRevokeError("");
-    void revokeMutation
-      .mutateAsync({ edge: edgeId, allowId })
-      .then(() => notify(pendingGrant ? "Pending temporary allow revoked" : "Temporary allow revoke requested"))
-      .catch((e: unknown) => setRevokeError(mapWriteError(e).message));
-  }
-
   return (
     <Section title={sectionTitle}>
-      {revokeError && (
-        <Note severity="warning" title="Revoke failed">
-          <p>{revokeError}</p>
-        </Note>
-      )}
       <TemporaryAccessReadErrors
         allowsError={allowsQuery.error}
         allowsHasData={allowsHasData}
@@ -387,11 +389,11 @@ export function EquipmentTemporaryAccessSection({
         <ActiveAllowCard
           key={allow.allow_id}
           allow={allow}
+          gatewayLabel={gatewayLabel}
+          edgeOffline={edgeOffline}
           gatewayIdentity={gatewayIdentity}
           deviceIdentity={formatDeviceIdentity(allow, device)}
           flagged={flagged}
-          revokePending={revokeMutation.isPending}
-          onRevoke={() => requestRevoke(allow.allow_id)}
         />
       ))}
       {shownGrants.map(({ grant, status }) => (
@@ -399,11 +401,11 @@ export function EquipmentTemporaryAccessSection({
           key={grant.id}
           grant={grant}
           status={status}
+          gatewayLabel={gatewayLabel}
+          edgeOffline={edgeOffline}
           gatewayIdentity={gatewayIdentity}
           deviceIdentity={formatDeviceIdentity(grant, device)}
           flagged={flagged}
-          revokePending={revokeMutation.isPending}
-          onRevoke={() => requestRevoke(grant.id, status.kind === "pending")}
           go={go}
         />
       ))}
