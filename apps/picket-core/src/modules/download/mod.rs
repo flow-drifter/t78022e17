@@ -130,6 +130,7 @@ mod tests {
                     head: "def".into(),
                     at: t,
                 }),
+                ..Default::default()
             };
             let json = serde_json::to_string(&gh).unwrap();
             let want = format!(

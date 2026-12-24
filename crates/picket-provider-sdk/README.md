@@ -30,7 +30,9 @@ configuration and the source location. Configure file identity, supported format
 files in the trait when needed. Several providers can share one module at once: keep
 per-provider state in the returned `ProviderCheck` and per-file state in the file outcome.
 
-A check gets a `download::Ctx`: the host's HTTP client (`ctx.http`), the staging directory
+A check gets a `download::Ctx`: `ctx.send` (one request through the host's HTTP client,
+`ctx.http`; it stops the check's requests and reports `CheckError::RateLimited` when the server
+asks for a pause, and `ctx.send_with` takes a server's own rate-limit rules), the staging directory
 (`ctx.stage`, `ctx.stage_file`, `ctx.stage_sync`: streamed, hashed and bounded by the size
 cap), the check's time, its cancellation token, the provider's cooldowns (`ctx.cooldown`,
 `ctx.note_cooldown`) and `ctx.waiting` for joining another check's request without holding a

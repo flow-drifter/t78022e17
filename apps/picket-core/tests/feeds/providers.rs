@@ -6483,3 +6483,70 @@ async fn provider_listing_pairs_rows_with_their_own_source_version_during_switch
         json!(["0common.txt"])
     );
 }
+
+/// A provider that finds its files by pattern has no feed before its first successful check: its
+/// own failures bring the next one forward by the error backoff, across a restart too, and a
+/// success leaves it to the trigger again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_without_feeds_backs_off_after_a_failed_check() {
+    let up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answers = up.clone();
+    let srv = TestServer::start(&["misp.example"], move |_: &Seen| {
+        if answers.load(std::sync::atomic::Ordering::SeqCst) {
+            Reply::ok("[]").header("content-type", "application/json")
+        } else {
+            Reply::status(500)
+        }
+    })
+    .await;
+    let time = picket_core::clock::ManualTime::new();
+    let opts = picket_core::run::StartOptions {
+        release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+        feed_http: picket_download::testkit::http_options(&srv),
+        time: Some(time.clone()),
+        ..Default::default()
+    };
+    let mut c = common::start_core_with(Some(json!({"web": {"tls": "off"}})), opts.clone()).await;
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({"id": "m", "name": "M", "module": "misp", "config": {"url": "https://misp.example"},
+               "files": [{"match": "*"}],
+               "trigger": {"kind": "cron", "cron": "0 0 1 1 *", "jitter": "0s", "min_interval": "1m"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let checked = async |c: &Core, n: i64| {
+        wait_until("the provider's check", || async {
+            let sql = "SELECT count(*) FROM feed_provider_checks WHERE provider_id = ?1";
+            q_i64(c, sql, "m").await == n
+        })
+        .await;
+        settle(c, "m").await;
+        // Rounded: the restart reads the last check back with microseconds.
+        (c.state.feeds.next_due("m").unwrap() - c.state.clock.now())
+            .round(jiff::Unit::Millisecond)
+            .unwrap()
+    };
+    let minutes = |m| jiff::SignedDuration::from_mins(m);
+    let wait = |m: u64| std::time::Duration::from_secs(60 * m);
+    assert_eq!(checked(&c, 1).await, minutes(1));
+    time.advance(wait(1));
+    assert_eq!(checked(&c, 2).await, minutes(2));
+    time.advance(wait(2));
+    assert_eq!(checked(&c, 3).await, minutes(4));
+
+    c.stop.cancel();
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir.path());
+    let init = c.init.clone();
+    drop(c);
+    c = common::start_core_in(dir, init, opts).await;
+    assert_eq!(checked(&c, 3).await, minutes(4));
+
+    up.store(true, std::sync::atomic::Ordering::SeqCst);
+    time.advance(wait(4));
+    let cron = picket_core::feeds::schedule::cron_next("0 0 1 1 *", c.state.clock.now()).unwrap();
+    checked(&c, 4).await;
+    assert_eq!(c.state.feeds.next_due("m"), Some(cron));
+}

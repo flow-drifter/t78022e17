@@ -22,18 +22,22 @@
 //!   costs its requests once per head and not at every check (GitHub's 60 requests an hour
 //!   without a token); the tree at a commit never changes, so the same head would fail the same
 //!   way. `feed_provider_listing_incomplete` stays raised meanwhile. A file absent from its
-//!   directory's complete tree, or a `404` from `contents`, is `Missing`; a partial listing never
-//!   makes a file `Missing`.
+//!   directory's complete tree or from a finished walk, or a `404` from `contents`, is `Missing`;
+//!   a partial listing never makes a file `Missing`. The provider state keeps the files a tree
+//!   proved absent ([`MissingAt`]), so they cost no request until the head moves. A `404` isn't
+//!   kept: GitHub also answers it for a commit it doesn't serve yet or a token that can't read
+//!   the contents.
 //! - **Changed files:** the commits API (`sha=<head>`, `path=<path>`, `since=<last check − 1 d>`)
 //!   gives exact change times; the download goes by commit, never by branch
 //!   (`raw.githubusercontent.com/<o>/<r>/<head>/<path>`), verified against git's blob hash
 //!   `sha1("blob <len>\0" + body)`; a mismatch fails that file's check.
 //! - `version` = the blob SHA; `updated_at` = the newest commit time touching the path; file
-//!   `state` = `{head, blob}`; provider `state` = `{listed_head}`.
+//!   `state` = `{head, blob}`; provider `state` = `{listed_head, walk_failed, missing}`.
 //! - **Rate limits:** HTTP 429, or 403 with a rate-limit header, is `RateLimited` until
 //!   `Retry-After` or `x-ratelimit-reset`, kept whole however long past an hour (held to
 //!   [`dates::MAX_COOLDOWN`] against a bad header), which pauses every `github` check
-//!   (the module is the pause scope: one API quota).
+//!   (the module is the pause scope: one API quota). Every request goes through
+//!   [`Ctx::send_with`]: none goes out while the module is paused.
 //! - `history()` pages through the commits API for one path (the warm start).
 //! - **Adding a feed by URL** ([`parse_url`]): `raw.githubusercontent.com/<o>/<r>/<branch>/<path>`,
 //!   `cdn.jsdelivr.net/gh/<o>/<r>@latest/<path>` (the default branch; jsDelivr caches for up to
@@ -135,6 +139,21 @@ pub struct ProviderState {
     /// A walk of a truncated tree that couldn't finish: the head and when ([`WALK_RETRY`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_failed: Option<WalkFailed>,
+    #[serde(default, skip_serializing_if = "MissingAt::is_empty")]
+    pub missing: MissingAt,
+}
+
+/// The files asked about that a complete tree or a finished walk at `head` doesn't hold.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MissingAt {
+    pub head: String,
+    pub files: BTreeSet<String>,
+}
+
+impl MissingAt {
+    fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
 }
 
 /// Where and when a walk couldn't finish.
@@ -608,16 +627,13 @@ fn failed(msg: impl std::fmt::Display) -> CheckError {
     CheckError::Failed(anyhow::anyhow!("{msg}"))
 }
 
-/// The `ls-refs` request and its answer for one branch (`None`: the default branch), with the
-/// rate-limit and status handling every git request needs.
-async fn ls_refs_answer(
-    http: &dyn HttpClient,
-    now: Timestamp,
+/// The `ls-refs` request for one branch (`None`: the default branch).
+fn ls_refs_request(
     owner: &str,
     repo: &str,
     branch: Option<&str>,
     token: Option<&str>,
-) -> Result<bytes::Bytes, CheckError> {
+) -> Result<Req, CheckError> {
     let url = Url::parse(&format!("{GIT_HOST}/{owner}/{repo}.git/git-upload-pack"))
         .map_err(|_| failed("bad repository URL"))?;
     let body = pktline::ls_refs_request(branch);
@@ -629,12 +645,16 @@ async fn ls_refs_answer(
         let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{tok}"));
         req = req.credential("authorization", &format!("Basic {basic}"))?;
     }
-    let resp = tokio::time::timeout(LS_REFS_DEADLINE, http.send(req))
+    Ok(req)
+}
+
+/// The answer to an `ls-refs` request being sent, within its deadline.
+async fn ls_refs_answer(
+    sent: impl Future<Output = Result<Resp, CheckError>>,
+) -> Result<bytes::Bytes, CheckError> {
+    let resp = tokio::time::timeout(LS_REFS_DEADLINE, sent)
         .await
         .map_err(|_| failed("git ls-refs timed out"))??;
-    if let Some(until) = rate_limit_until(&resp, now) {
-        return Err(CheckError::RateLimited { until });
-    }
     if resp.status != http::StatusCode::OK {
         return Err(failed(format!(
             "git ls-refs answered HTTP {} (repository missing or private?)",
@@ -653,7 +673,15 @@ pub async fn default_branch(
     repo: &str,
     token: Option<&str>,
 ) -> Result<String, CheckError> {
-    let answer = ls_refs_answer(http, Timestamp::now(), owner, repo, None, token).await?;
+    let req = ls_refs_request(owner, repo, None, token)?;
+    let answer = ls_refs_answer(async {
+        let resp = http.send(req).await?;
+        match rate_limit_until(&resp, Timestamp::now()) {
+            Some(until) => Err(CheckError::RateLimited { until }),
+            None => Ok(resp),
+        }
+    })
+    .await?;
     pktline::find_symref_branch(&answer, "HEAD")
         .map_err(|e| failed(format!("git ls-refs: {e}")))?
         .ok_or_else(|| failed("the repository's HEAD names no branch"))
@@ -662,8 +690,8 @@ pub async fn default_branch(
 impl Module {
     /// The branch head: one `ls-refs`.
     async fn head(&self, ctx: &Ctx, c: &Config, token: Option<&str>) -> Result<String, CheckError> {
-        let answer =
-            ls_refs_answer(&*ctx.http, ctx.now, &c.owner, &c.repo, c.branch.as_deref(), token).await?;
+        let req = ls_refs_request(&c.owner, &c.repo, c.branch.as_deref(), token)?;
+        let answer = ls_refs_answer(ctx.send_with(req, rate_limit_until)).await?;
         let refname = match &c.branch {
             Some(b) => format!("refs/heads/{b}"),
             None => "HEAD".to_string(),
@@ -688,10 +716,7 @@ impl Module {
         if let Some(tok) = token {
             req = req.credential("authorization", &format!("Bearer {tok}"))?;
         }
-        let resp = ctx.http.send(req).await?;
-        if let Some(until) = rate_limit_until(&resp, ctx.now) {
-            return Err(CheckError::RateLimited { until });
-        }
+        let resp = ctx.send_with(req, rate_limit_until).await?;
         if resp.status == http::StatusCode::NOT_FOUND {
             resp.discard();
             return Ok(None);
@@ -970,7 +995,8 @@ impl Module {
             let parent = p.rsplit_once('/').map_or("", |(d, _)| d);
             let f = match blobs.get(*p) {
                 Some(s) => Found::Blob(s.clone()),
-                None if complete_dirs.contains(parent) => Found::Missing,
+                // A finished walk read every directory on the way to `p`.
+                None if finished || complete_dirs.contains(parent) => Found::Missing,
                 None => Found::Unknown,
             };
             found.insert((*p).to_string(), f);
@@ -1018,10 +1044,7 @@ impl Module {
         if let Some(tok) = token {
             req = req.credential("authorization", &format!("Bearer {tok}"))?;
         }
-        let resp = ctx.http.send(req).await?;
-        if let Some(until) = rate_limit_until(&resp, ctx.now) {
-            return Err(CheckError::RateLimited { until });
-        }
+        let resp = ctx.send_with(req, rate_limit_until).await?;
         if resp.status == http::StatusCode::NOT_FOUND {
             resp.discard();
             return Err(CheckError::Missing);
@@ -1197,6 +1220,13 @@ impl DownloadModule for Module {
         let head = self.head(ctx, &c, token).await?;
         let mut results: Vec<Option<Result<CheckOutcome, CheckError>>> = feeds.iter().map(|_| None).collect();
         let mut todo: Vec<(usize, Option<FileState>)> = Vec::new();
+        let mut new_state = pstate.clone();
+        if new_state.missing.head != head {
+            new_state.missing = MissingAt {
+                head: head.clone(),
+                files: BTreeSet::new(),
+            };
+        }
         for (i, f) in feeds.iter().enumerate() {
             let fs: Option<FileState> = f
                 .last
@@ -1209,6 +1239,8 @@ impl DownloadModule for Module {
                     bytes: 1024,
                     method: "ls-refs",
                 }));
+            } else if new_state.missing.files.contains(&f.file) {
+                results[i] = Some(Err(CheckError::Missing));
             } else {
                 todo.push((i, fs));
             }
@@ -1222,7 +1254,6 @@ impl DownloadModule for Module {
             .is_some_and(|w| w.head == head && ctx.now - w.at < WALK_RETRY);
         let list = pstate.listed_head.as_deref() != Some(head.as_str()) && !backoff;
         let mut listing = None;
-        let mut new_state = pstate.clone();
         if !todo.is_empty() || list {
             let paths: Vec<&str> = todo.iter().map(|(i, _)| feeds[*i].file.as_str()).collect();
             let resolved = if backoff {
@@ -1249,7 +1280,7 @@ impl DownloadModule for Module {
                             CheckError::Failed(_) => failed(&msg),
                         }));
                     }
-                    if feeds.is_empty() || todo.len() == feeds.len() {
+                    if !results.iter().any(|r| matches!(r, Some(Ok(_)))) {
                         // Nothing in the check succeeded: the provider's check failed as a whole.
                         return Err(e);
                     }
@@ -1273,6 +1304,8 @@ impl DownloadModule for Module {
                             at: ctx.now,
                         });
                     }
+                    let gone = r.found.iter().filter(|(_, f)| **f == Found::Missing);
+                    new_state.missing.files.extend(gone.map(|(path, _)| path.clone()));
                     self.check_files(ctx, &c, &head, token, feeds, &todo, &r, &mut results)
                         .await;
                     listing = r.listing;

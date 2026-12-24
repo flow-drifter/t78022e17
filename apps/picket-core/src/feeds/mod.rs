@@ -369,6 +369,9 @@ struct ProviderRt {
     /// it carries no `min_interval` over, whatever other cause joins it, until a check is taken.
     first: bool,
     last_check: Option<Timestamp>,
+    /// The error backoff after a failed check. It counts while the provider has no enabled feed,
+    /// whose ask holds the backoff otherwise.
+    ask: Option<Timestamp>,
     /// The trigger's own next time: the next cron time, or the `sqs` backstop.
     trigger_next: Option<Timestamp>,
     /// Checks in a row that failed before anything could be recorded (in-memory backoff).
@@ -440,6 +443,11 @@ fn next_nonzero_u64(counter: &mut u64) -> u64 {
     *counter
 }
 
+/// When a provider's `failures`th failed check in a row, at `at`, is tried again.
+fn failure_ask(at: Timestamp, failures: u32) -> Option<Timestamp> {
+    (failures > 0).then(|| picket_api::time::saturating_add(at, schedule::backoff(failures)))
+}
+
 fn recompute_due_in(i: &mut Inner, provider: &str, now: Timestamp) {
     let mine: Vec<&FeedRt> = i
         .feeds
@@ -450,7 +458,8 @@ fn recompute_due_in(i: &mut Inner, provider: &str, now: Timestamp) {
                 .is_some_and(|d| d.enabled && d.provider.as_deref() == Some(provider))
         })
         .collect();
-    let asks: Vec<Timestamp> = mine.iter().filter_map(|f| f.ask).collect();
+    let mut asks: Vec<Timestamp> = mine.iter().filter_map(|f| f.ask).collect();
+    let no_feed = mine.is_empty();
     // Under cron, a feed before its list's `! Expires:` floor waits for it (feeds.md §5): the
     // trigger's next time is the earliest at which some feed may be checked.
     let floors: Vec<Option<Timestamp>> = mine.iter().map(|f| f.floor).collect();
@@ -464,6 +473,9 @@ fn recompute_due_in(i: &mut Inner, provider: &str, now: Timestamp) {
     if !def.enabled {
         p.due = None;
         return;
+    }
+    if no_feed {
+        asks.extend(p.ask);
     }
     let trigger_next = match (&def.trigger, p.trigger_next) {
         (Trigger::Cron { .. }, Some(t)) if !floors.is_empty() => {
@@ -1018,12 +1030,12 @@ impl Feeds {
         self.with(|i| i.feeds.get(feed).and_then(|f| f.floor)).flatten()
     }
 
-    /// Sets what a provider check that started under trigger `used` left: its time, and the
-    /// trigger's next time, from the provider's current definition (a trigger edited during the
-    /// check decides at once, feed-scheduling.md §5), and makes the provider's due time follow
-    /// its feeds' asks. Returns the trigger's next time, and whether the trigger is no longer
-    /// `used` (the feeds' asks the check stored are then the old trigger's:
-    /// [`Feeds::trigger_edited`] derives them again).
+    /// Sets what a provider check that started under trigger `used` left: its time, the
+    /// consecutive failed checks up to it, and the trigger's next time, from the provider's
+    /// current definition (a trigger edited during the check decides at once), and makes the
+    /// provider's due time follow its feeds' asks. Returns the trigger's next time, and whether
+    /// the trigger is no longer `used` (the feeds' asks the check stored are then the old
+    /// trigger's: [`Feeds::trigger_edited`] derives them again).
     ///
     /// `source_gen` is the provider source generation the check ran under. An edit of the source
     /// while it ran (a newer generation: a source, module, config or proxy change) reset the
@@ -1035,6 +1047,7 @@ impl Feeds {
         &self,
         provider: &str,
         at: Timestamp,
+        failures: u32,
         used: &Trigger,
         source_gen: Option<i64>,
     ) -> ProviderChecked {
@@ -1046,6 +1059,7 @@ impl Feeds {
                 if p.generations.source == source_gen {
                     p.trigger_next = schedule::trigger_next(trigger, at, Some(at));
                     p.last_check = Some(at);
+                    p.ask = failure_ask(at, failures);
                 }
                 p.cause = None;
                 p.force = false;
@@ -2517,6 +2531,7 @@ impl Feeds {
                         // A new provider (one created again with a deleted one's id too): its
                         // first check is due at once.
                         p.last_check = None;
+                        p.ask = None;
                         p.trigger_next = None;
                         p.cause = Some(Cause::First);
                         p.first = true;
@@ -3381,6 +3396,7 @@ fn restore_provider(i: &mut Inner, n: usize, id: String, st: &store::ProviderSta
     p.incarnation = incarnation;
     p.restored = true;
     p.last_check = st.last_check_at;
+    p.ask = st.last_check_at.and_then(|at| failure_ask(at, st.failures));
     // A due time in the past (core was down) spreads over the first minute.
     let spread = jiff::SignedDuration::from_secs(crate::util::sat_i64(n).saturating_mul(7) % START_SPREAD_S);
     p.start_spread = Some(now + spread);
@@ -4258,7 +4274,7 @@ mod lifecycle_tests {
         });
         let used = rt(&f, |p| p.def.as_ref().unwrap().trigger.clone());
         let source = rt(&f, |p| p.generations.source);
-        f.provider_checked(P, now, &used, source);
+        f.provider_checked(P, now, 0, &used, source);
         let _ = f.complete(P, now);
         assert_eq!(
             tick(&f, now + secs(1)),

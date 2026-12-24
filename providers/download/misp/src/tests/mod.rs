@@ -525,3 +525,50 @@ fn unfit_values_are_skipped() {
     let values: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
     assert_eq!(values, ["kept.example"]);
 }
+
+/// A `429` in the middle of a check stops its requests and pauses the server's providers. The
+/// events read before it are kept, and so is the listing.
+#[tokio::test]
+async fn a_cooldown_stops_the_check_and_keeps_what_it_read() {
+    let srv = TestServer::start(&[HOST], |s: &Seen| match s.path.as_str() {
+        "/events/index" => Reply::ok(INDEX).header("content-type", "application/json"),
+        p if p == format!("/events/view/{UUID_2}") => {
+            Reply::ok(EVENT_2).header("content-type", "application/json")
+        }
+        _ => Reply::status(429).header("retry-after", "7200"),
+    })
+    .await;
+    let d = Staging::new();
+    let ctx = ctx(&srv, &d);
+    let feeds = [
+        "Scanning infrastructure",
+        "Phishing kit - login pages",
+        "Multi line title",
+    ]
+    .map(|file| FileCheck {
+        file: file.into(),
+        last: None,
+    });
+    let before = Timestamp::now().max(ctx.now);
+    let pc = Module.check(&ctx, &cfg(), None, &feeds, &[]).await.unwrap();
+    assert!(matches!(pc.files[0].1, Ok(CheckOutcome::Changed { .. })));
+    for (file, out) in &pc.files[1..] {
+        assert!(
+            matches!(out, Err(CheckError::RateLimited { .. })),
+            "{file}: {out:?}"
+        );
+    }
+    assert_eq!(pc.listing.unwrap().files.len(), 4);
+    let paths: Vec<_> = srv.seen().iter().map(|s| s.path.clone()).collect();
+    assert_eq!(paths.len(), 3, "one request after the good event: {paths:?}");
+    let until = ctx.take_cooldown().expect("the provider is paused");
+    assert!(until >= before + jiff::SignedDuration::from_hours(2), "{until}");
+
+    // Another server isn't paused with it.
+    let scope = |url: &str| Module.pause_scope(&json!({"url": url}));
+    assert_eq!(
+        scope("https://misp.example/a"),
+        scope("https://MISP.example:443/b")
+    );
+    assert_ne!(scope("https://misp.example/"), scope("https://other.example/"));
+}

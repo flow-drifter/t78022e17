@@ -19,7 +19,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use jiff::Timestamp;
 use url::Url;
 
-use super::{CheckError, OverDownloadLimit, StageWriter};
+use super::{CheckError, OverDownloadLimit, StageWriter, dates};
 
 /// An HTTP failure, without any URL or secret in its text.
 #[derive(Debug, thiserror::Error)]
@@ -298,7 +298,7 @@ pub fn last_modified_of(resp: &Resp) -> Option<(String, Timestamp)> {
     if v.len() > 80 {
         return None;
     }
-    super::dates::parse_http_date(v).map(|t| (v.to_string(), t))
+    dates::parse_http_date(v).map(|t| (v.to_string(), t))
 }
 
 /// A failed check for an unexpected status (providers.md §2: anything but 200, 206 or 304).
@@ -307,6 +307,32 @@ pub fn bad_status(resp: &Resp) -> CheckError {
         "the server answered HTTP {}",
         resp.status.as_u16()
     ))
+}
+
+/// The cooldown a `429` or `503` asks for: the deadline its `Retry-After` names
+/// ([`dates::retry_after`]), held to [`dates::MAX_COOLDOWN`]. `None` for any other status, or
+/// without a valid `Retry-After` after `now`: the answer is then an ordinary failure.
+pub fn cooldown_from(status: u16, retry_after: Option<&str>, now: Timestamp) -> Option<Timestamp> {
+    if !matches!(status, 429 | 503) {
+        return None;
+    }
+    dates::bound_cooldown(dates::retry_after(retry_after?, now)?, now)
+}
+
+/// [`cooldown_from`] of an answer.
+pub fn cooldown_of(resp: &Resp, now: Timestamp) -> Option<Timestamp> {
+    cooldown_from(resp.status.as_u16(), resp.header("retry-after"), now)
+}
+
+/// A pause scope ([`DownloadModule::pause_scope`](super::DownloadModule::pause_scope)) of one
+/// server: `http:` and the origin of `url` (scheme, host, a port other than the default), so
+/// providers on one server share a cooldown, whatever their modules, and those on others don't.
+/// `http` alone for a URL that doesn't parse.
+pub fn origin_scope(url: &str) -> String {
+    Url::parse(url).map_or_else(
+        |_| "http".to_string(),
+        |u| format!("http:{}", u.origin().ascii_serialization()),
+    )
 }
 
 /// Refuses a URL with user info: it would go out as Basic auth on every hop of a same-host
@@ -381,4 +407,36 @@ pub fn redirect(
         method: if to_get { Method::GET } else { method.clone() },
         keep_body: !to_get,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cooldowns_from_429_and_503() {
+        let now: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+        let at = |s: &str| Some(s.parse::<Timestamp>().unwrap());
+        assert_eq!(cooldown_from(429, Some("120"), now), at("2026-01-01T00:02:00Z"));
+        // Longer than an hour: kept whole.
+        assert_eq!(
+            cooldown_from(503, Some("Thu, 01 Jan 2026 03:00:00 GMT"), now),
+            at("2026-01-01T03:00:00Z")
+        );
+        // Held to a week.
+        assert_eq!(
+            cooldown_from(429, Some("99999999"), now),
+            at("2026-01-08T00:00:00Z")
+        );
+        // No valid Retry-After, a date already past, another status: an ordinary failure.
+        assert_eq!(cooldown_from(429, None, now), None);
+        assert_eq!(cooldown_from(429, Some("soon"), now), None);
+        assert_eq!(cooldown_from(503, Some("-5"), now), None);
+        assert_eq!(
+            cooldown_from(503, Some("Wed, 31 Dec 2025 23:00:00 GMT"), now),
+            None
+        );
+        assert_eq!(cooldown_from(500, Some("120"), now), None);
+        assert_eq!(cooldown_from(200, Some("120"), now), None);
+    }
 }

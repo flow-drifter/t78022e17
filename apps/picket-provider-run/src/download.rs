@@ -15,7 +15,7 @@ use picket_core::config::model::Trigger;
 use picket_core::feeds::schedule;
 use picket_download::client::Http;
 use picket_download::{
-    CheckError, CheckOutcome, Ctx, DownloadModule, FeedFormat, FileCheck, LastRun, ProviderCheck,
+    CheckError, CheckOutcome, Ctx, DownloadModule, FeedFormat, FileCheck, LastRun, ProviderCheck, dates,
 };
 use picket_provider_sdk::secrets::redact_resolved;
 use serde_json::Value;
@@ -379,6 +379,23 @@ pub async fn collect(
         )
         .await;
     }
+    // A pause the server asked for before a restart still holds.
+    let paused = db::schedule_state(&conn)?
+        .cooldown_until
+        .and_then(|until| dates::bound_cooldown(until, clock.now()));
+    if let Some(until) = paused {
+        if every.is_none() {
+            say(
+                out,
+                format_args!("no check: the server's cooldown lasts until {until}"),
+            )?;
+            maintain_due(&p, &staging, &store, &clock, shutdown.child_token(), out).await?;
+            return Ok(());
+        }
+        if !wait_until(&p, &staging, &store, &clock, &shutdown, until, out).await? {
+            return Ok(());
+        }
+    }
     loop {
         let started = clock.now();
         let (next_conn, outcome) = run_once(
@@ -408,27 +425,42 @@ pub async fn collect(
         if let Some(until) = wait {
             next = next.max(until);
         }
-        say(out, format_args!("next check: {next}"))?;
-        // Until the next check, the provider's maintenance tasks as they fall due.
-        loop {
-            let task = maintain_due(&p, &staging, &store, &clock, shutdown.child_token(), out).await?;
-            let (now, mono) = clock.sample();
-            let wake = task.map_or(next, |t| t.min(next));
-            if wake <= now {
-                if now >= next {
-                    break;
-                }
-                continue;
+        if !wait_until(&p, &staging, &store, &clock, &shutdown, next, out).await? {
+            return Ok(());
+        }
+    }
+}
+
+/// Waits for the next check at `next`, running the provider's maintenance tasks as they fall
+/// due. False when the run is shutting down.
+async fn wait_until(
+    p: &Provider,
+    staging: &Path,
+    store: &Arc<RunStore>,
+    clock: &Clock,
+    shutdown: &CancellationToken,
+    next: Timestamp,
+    out: &mut (dyn Write + Send),
+) -> Result<bool> {
+    say(out, format_args!("next check: {next}"))?;
+    loop {
+        let task = maintain_due(p, staging, store, clock, shutdown.child_token(), out).await?;
+        let (now, mono) = clock.sample();
+        let wake = task.map_or(next, |t| t.min(next));
+        if wake <= now {
+            if now >= next {
+                return Ok(true);
             }
-            let sleep = Duration::try_from(wake.duration_since(now)).unwrap_or(Duration::ZERO);
-            let deadline = mono + sleep;
-            tokio::select! {
-                () = shutdown.cancelled() => return Ok(()),
-                () = clock.sleep_until(deadline) => {}
-            }
-            if clock.now() >= next {
-                break;
-            }
+            continue;
+        }
+        let sleep = Duration::try_from(wake.duration_since(now)).unwrap_or(Duration::ZERO);
+        let deadline = mono + sleep;
+        tokio::select! {
+            () = shutdown.cancelled() => return Ok(false),
+            () = clock.sleep_until(deadline) => {}
+        }
+        if clock.now() >= next {
+            return Ok(true);
         }
     }
 }

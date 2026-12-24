@@ -481,33 +481,6 @@ async fn one_file_per_provider_and_a_missing_url() {
 // ---- Server cooldowns (issue #65) ----
 
 #[test]
-fn cooldowns_from_429_and_503() {
-    let now: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
-    let at = |s: &str| Some(s.parse::<Timestamp>().unwrap());
-    assert_eq!(cooldown_from(429, Some("120"), now), at("2026-01-01T00:02:00Z"));
-    // Longer than an hour: kept whole.
-    assert_eq!(
-        cooldown_from(503, Some("Thu, 01 Jan 2026 03:00:00 GMT"), now),
-        at("2026-01-01T03:00:00Z")
-    );
-    // Held to a week.
-    assert_eq!(
-        cooldown_from(429, Some("99999999"), now),
-        at("2026-01-08T00:00:00Z")
-    );
-    // No valid Retry-After, a date already past, another status: an ordinary failure.
-    assert_eq!(cooldown_from(429, None, now), None);
-    assert_eq!(cooldown_from(429, Some("soon"), now), None);
-    assert_eq!(cooldown_from(503, Some("-5"), now), None);
-    assert_eq!(
-        cooldown_from(503, Some("Wed, 31 Dec 2025 23:00:00 GMT"), now),
-        None
-    );
-    assert_eq!(cooldown_from(500, Some("120"), now), None);
-    assert_eq!(cooldown_from(200, Some("120"), now), None);
-}
-
-#[test]
 fn pause_scope_is_the_origin() {
     let m = Module;
     let scope = |u: &str| m.pause_scope(&json!({ "url": u }));

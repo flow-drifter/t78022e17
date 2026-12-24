@@ -1329,20 +1329,22 @@ async fn finish_feeds(
                 };
                 // The failing streak, and the one the provider's alert waits on: without the checks
                 // the feeds' own alerts cover.
-                let (failing, down): (Option<String>, Option<String>) = tx.query_row(
-                    "SELECT failing_since, down_since FROM feed_provider_state WHERE provider_id = ?1",
+                let (failing, down, failures): (Option<String>, Option<String>, u32) = tx.query_row(
+                    "SELECT failing_since, down_since, failures FROM feed_provider_state WHERE provider_id = ?1",
                     [&p],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?;
                 let start = |t: Option<String>| t.as_deref().and_then(crate::util::parse_ts).unwrap_or(now);
+                let failures = if all_failed { failures.saturating_add(1) } else { 0 };
                 let failing = all_failed.then(|| start(failing));
                 let since = (all_failed && !feeds_over_limit).then(|| start(down));
                 tx.execute(
-                    "UPDATE feed_provider_state SET failing_since = ?2, down_since = ?3 WHERE provider_id = ?1",
+                    "UPDATE feed_provider_state SET failing_since = ?2, down_since = ?3, failures = ?4 WHERE provider_id = ?1",
                     rusqlite::params![
                         p,
                         failing.map(|t| crate::util::ts(&t)),
-                        since.map(|t| crate::util::ts(&t))
+                        since.map(|t| crate::util::ts(&t)),
+                        failures
                     ],
                 )?;
                 let mut ch = AlertChanges::default();
@@ -1397,10 +1399,10 @@ async fn finish_feeds(
                         alerts.raise_in(tx, &spec, &mut ch)?;
                     }
                 }
-                Ok(Some((check_id, provider_down || all_failed, applied, ch)))
+                Ok(Some((check_id, provider_down || all_failed, failures, applied, ch)))
             },
             move |stored| {
-                if let Some((_, _, applied, changes)) = stored {
+                if let Some((.., applied, changes)) = stored {
                     commit_alerts.committed(changes);
                     return applied.is_some();
                 }
@@ -1408,7 +1410,7 @@ async fn finish_feeds(
             },
         )
         .await?;
-    let Some((check_id, suppress_down, applied, ch)) = stored else {
+    let Some((check_id, suppress_down, failures, applied, ch)) = stored else {
         void(state, &provider);
         return Ok(());
     };
@@ -1596,7 +1598,7 @@ async fn finish_feeds(
         trigger_commit_gen: expected_trigger_gen,
     } = state
         .feeds
-        .provider_checked(&provider, now_done, &pdef.trigger, provider_gen);
+        .provider_checked(&provider, now_done, failures, &pdef.trigger, provider_gen);
     if let Some(retry_at) = sqs_retry_at {
         state.feeds.retry_at(&provider, retry_at);
     }

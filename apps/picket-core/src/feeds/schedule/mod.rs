@@ -174,7 +174,7 @@ pub struct ProviderDue<'a> {
     pub trigger: &'a Trigger,
     /// The provider's previous check (`None`: its first check is due at once).
     pub last_check: Option<Timestamp>,
-    /// Its enabled feeds' asks.
+    /// Its enabled feeds' asks, or its own error backoff without one.
     pub asks: Vec<Timestamp>,
     /// The trigger's own next time: the next cron time, or the `sqs` backstop.
     pub trigger_next: Option<Timestamp>,

@@ -113,3 +113,23 @@ async fn converts_and_answers_304() {
     let pc = Module.check(&ctx(), &json!({}), None, &feeds, &[]).await.unwrap();
     assert!(pc.files[0].1.is_err(), "another file fails");
 }
+
+#[tokio::test]
+async fn a_retry_after_pauses_the_provider() {
+    let srv = TestServer::start(&[HOST], |_: &Seen| {
+        Reply::status(503).header("retry-after", "7200")
+    })
+    .await;
+    let d = Staging::new();
+    let ctx = Ctx::new(srv.client(), "am", d.path(), 1 << 20, Default::default());
+    for _ in 0..2 {
+        let out = check1(&ctx, &json!({}), None).await;
+        assert!(matches!(out, Err(CheckError::RateLimited { .. })), "{out:?}");
+    }
+    assert_eq!(srv.seen().len(), 1, "nothing is sent during the cooldown");
+    assert!(ctx.take_cooldown().is_some());
+    assert_ne!(
+        Module.pause_scope(&json!({})),
+        Module.pause_scope(&json!({"url": "https://mirror.example/list.csv"}))
+    );
+}
