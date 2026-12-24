@@ -74,7 +74,7 @@ test('the popup lists blocked sub-resources, allows them, and ends allows', asyn
   // says): the tracker loads now; only the firewall block is listed again.
   await new Promise((r) => setTimeout(r, edge.retryAfterS * 1000 + 500));
   const since = Date.now();
-  await popup.click('#blocks-status button');
+  await popup.click('#blocks-status button', { mayClose: true });
   await eventually('the page to reload', async () => (await ext.navEvents()).some((e) => e.tabId === tab.id && e.event === 'onCompleted' && e.frameId === 0 && e.url === pageUrl && e.at >= since));
   await eventually('the badge to count what is still blocked', async () => (await badge(ext, tab)) === (ipt === null ? '' : '1'));
   expect(await tab.surface().run(() => [...document.images].map((i) => i.naturalWidth), null)).toEqual(ipt === null ? [1, 1] : [1, 1, 0]);
