@@ -1153,47 +1153,47 @@ fn oracle_names(prefix: &str, range: std::ops::Range<usize>) -> String {
         .collect()
 }
 
-/// The format-7 head ids [`heads_are_those_the_table_store_gave`] expects, step by step.
+/// The head ids [`heads_are_those_the_table_store_gave`] expects, step by step.
 const ORACLE_HEADS: &[(&str, &str)] = &[
     (
         "block 1",
-        "2f8147dd1d4a4ffd729a6351308aa5a64cc196c6411a7a0d56e7ba53c29d1932",
+        "a36508d721db9b159cd19af6007690a1cae3a46051927de383441e1b265b42b2",
     ),
     (
         "allow 1",
-        "eceba021a7197be3c3379b7e77b9620d5b8c2e22aac30054edee0d6ee939e4ad",
+        "74c66ef17f0e938a1ae51756dc437c0f0e4c831c3ebde621f73598a0fb1fb74c",
     ),
     (
         "block 2",
-        "15bf01b9bc473b27338069f3ddd1b395d693ad63f5e3da760e365d3d0642f57b",
+        "78e93261a96b82c58d15e3c12bbfbede75719ec41b6921a87779edf92f935857",
     ),
     (
         "block 3",
-        "441c7d6112c4508c0e6026b0ae1580efb1fc866f7bf233b2256d3943c4b91c30",
+        "1183081d6b2d0b51458ec162920648e7941c244bcb48576f18e0f5e80e777e62",
     ),
     (
         "block 4",
-        "d21b53769fb47659ab0ef8c14473541bb4c16971ba4da335f6b8ed18bc33d6cb",
+        "1786d215d2cb1c3d3b85bee9ca3b31bcd46068769c0b67e5374e88df04de0fe6",
     ),
     (
         "block 5",
-        "cbdce54c42f401e590abaf062be91ad073212404684871e9452a16ec048959f3",
+        "9af9282d81b00f0bca9b542b805ed826a3e902e2b7d38c7b9d1a82d0b49d4285",
     ),
     (
         "block 6",
-        "6464da32c5766cf5ac37bcc7d31948fe82dd2bbce58ae5ba90b6afb1a89bab0a",
+        "57c2f1093384afd675781c922c07f06972a605848b0d94d8f67f3b676b41a4b2",
     ),
     (
         "block 7",
-        "4dd251688902827dbbcc015af39ad6a6f6f85c38087e0b6fae6fb36a29763e2e",
+        "ec8f59104a191ce11b47cea6ceabc82e96f2b3e2b45f197177367f4afcc9b09d",
     ),
     (
         "block 8",
-        "e37d646bf0dc346d23da78fc5a6aa9181f26e93b84fce2334e41bfca336c411a",
+        "ddf3ea58fbaa5510fd16a18b3d920082ce7736fc74767bcaaf41b27692780129",
     ),
     (
         "allow 8",
-        "d763f5255a4ed122715ac4d13e3d82a11f54e30b60f1c7d70616943817482192",
+        "716252b1f3a74d33a2dbbed57eebe1ce275b070a3b3c40f243776c36c0303dec",
     ),
 ];
 

@@ -6401,8 +6401,8 @@ async fn a_block_and_its_exception_in_two_hot_shards_stay_unblocked_both_ways() 
     let c = LayerCase::new(
         "hot-hot",
         &[
-            "||par.demo^",
-            "@@||shop.par.demo^",
+            "||k9.demo^",
+            "@@||shop.k9.demo^",
             "||a.fil.demo^",
             "||b.fil.demo^",
             "||anchor.demo^",
@@ -6418,7 +6418,7 @@ async fn a_block_and_its_exception_in_two_hot_shards_stay_unblocked_both_ways() 
         let dir = head.dir().unwrap();
         let shard =
             |key: &str| dir.shard_of(picket_bundle::hash::KeyHash::of(head.hash_seed, key.as_bytes()));
-        assert_ne!(shard("demo.par"), shard("demo.par.shop"), "{revision:?}");
+        assert_ne!(shard("demo.k9"), shard("demo.k9.shop"), "{revision:?}");
     }
     layered_both_ways(&c).await;
 }

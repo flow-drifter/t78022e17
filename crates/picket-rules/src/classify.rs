@@ -1486,6 +1486,46 @@ enum Form {
     NoRule,
 }
 
+/// The forms that fold into a key: a name between an anchor and `^`.
+fn keyed_form(p: &str, allow_paths: bool, read: ReadOptions) -> Option<Form> {
+    for (prefix, flags) in [
+        ("||", Flags::B_EXACT | Flags::B_SUBS),
+        ("|", Flags::B_EXACT),
+        ("://", Flags::B_EXACT),
+        ("*.", Flags::B_SUBS),
+        (".", Flags::B_SUBS),
+    ] {
+        if let Some(d) = p.strip_prefix(prefix).and_then(|r| r.strip_suffix('^')) {
+            if prefix == "|" && d.starts_with('|') {
+                continue;
+            }
+            match keyable_name(d, read) {
+                Err(e) if crate::name::literal_shape(d) && crate::name::hostname_error(d, &e) => {
+                    return Some(Form::BadName);
+                }
+                Err(_) => {}
+                // The start of an address (`||10.10.34.^`), not the name `10.10.34`, below which are the
+                // addresses that end so. No address has a separator after a dot.
+                Ok(name) if d.ends_with('.') && starts_address(&name) => {
+                    return Some(if allow_paths {
+                        Form::Pattern { ip: false }
+                    } else {
+                        Form::NotInDns
+                    });
+                }
+                Ok(name) => {
+                    return Some(Form::Keyed {
+                        name,
+                        flags,
+                        extension: false,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
 /// True for up to three labels of digits (`10.10.34`).
 fn starts_address(name: &RuleName) -> bool {
     name.label_count() < 4 && name.as_str().bytes().all(|b| b.is_ascii_digit() || b == b'.')
@@ -1520,41 +1560,8 @@ fn analyse_pattern(p: &str, exception: bool, allow_paths: bool, read: ReadOption
             return Form::Browser;
         }
     }
-    // Forms that fold into keys.
-    for (prefix, flags) in [
-        ("||", Flags::B_EXACT | Flags::B_SUBS),
-        ("|", Flags::B_EXACT),
-        ("://", Flags::B_EXACT),
-        ("*.", Flags::B_SUBS),
-        (".", Flags::B_SUBS),
-    ] {
-        if let Some(d) = p.strip_prefix(prefix).and_then(|r| r.strip_suffix('^')) {
-            if prefix == "|" && d.starts_with('|') {
-                continue;
-            }
-            match keyable_name(d, read) {
-                Err(e) if crate::name::literal_shape(d) && crate::name::hostname_error(d, &e) => {
-                    return Form::BadName;
-                }
-                Err(_) => {}
-                // The start of an address (`||10.10.34.^`), not the name `10.10.34`, below which are the
-                // addresses that end so. No address has a separator after a dot.
-                Ok(name) if d.ends_with('.') && starts_address(&name) => {
-                    return if allow_paths {
-                        Form::Pattern { ip: false }
-                    } else {
-                        Form::NotInDns
-                    };
-                }
-                Ok(name) => {
-                    return Form::Keyed {
-                        name,
-                        flags,
-                        extension: false,
-                    };
-                }
-            }
-        }
+    if let Some(form) = keyed_form(p, allow_paths, read) {
+        return form;
     }
     if wildcard_applies(p) || allow_paths {
         Form::Pattern { ip: false }
