@@ -349,12 +349,22 @@ pub struct BundleManager {
     refetch_rx: Mutex<Option<mpsc::Receiver<String>>>,
     /// Bounds verdict-set page reads (#120).
     set_gate: Arc<pages::ReadGate>,
-    /// A move of the hot files to the SSD, or the eMMC copy's fill, hasn't completed: retried at
-    /// each follower round.
+    /// The hot files or the record may not all be where they are kept: a move to the SSD or the
+    /// eMMC copy's fill hasn't completed, or a write failed since
+    /// ([`Self::placement_incomplete`]). Retried at each follower round.
     placement_pending: AtomicBool,
-    /// The eMMC copy's fill completed (edge-unifi.md §1): tracked, never inferred from the copy's
-    /// `active.json`, which every activation step writes there during an SSD failure.
+    /// Every hot file and the record are in `data_dir`: tracked, never inferred from the
+    /// `active.json` there, which every activation step writes.
     emmc_filled: AtomicBool,
+    /// A hot file couldn't be written, or a round skipped a head whose files couldn't be had,
+    /// since a config last went live. A round insists only on the running config's files, so the
+    /// next config to go live has its own checked ([`Self::finish_activation`]): it may run from
+    /// what an earlier attempt left in memory.
+    file_unwritten: AtomicBool,
+    /// The last write of the record failed.
+    record_unsaved: AtomicBool,
+    /// Set while a round's writes fail: when the next round may write again.
+    placement_retry: Mutex<Option<PlacementRetry>>,
     /// Recursive removal of the eMMC copy failed after moving hot files to the SSD: keep retrying
     /// `remove_dir_all` on subsequent SSD rounds even if `active.json` was already removed.
     emmc_cleanup_pending: AtomicBool,
@@ -782,7 +792,7 @@ struct Lingering {
     collect: AllocCollector,
 }
 
-/// What a move to the SSD placed there.
+/// What a move to the SSD, or a fill of `data_dir`, placed there.
 #[derive(Debug, Default)]
 struct Placed {
     /// The bundles directory the files went to.
@@ -792,6 +802,54 @@ struct Placed {
     /// Every file a restart may need, and the record, are there: a round with no eMMC copy to
     /// move has nothing to do.
     complete: bool,
+}
+
+/// How a round of [`BundleManager::move_files`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    Done,
+    /// Something else than a write is in the way (core lacks a file, say): the next round tries.
+    Pending,
+    /// A write failed: tried again after [`PlacementRetry`]'s wait.
+    WriteFailed,
+}
+
+impl Placement {
+    /// A round that stopped at `e`.
+    fn stopped(e: &StepError) -> Self {
+        tracing::warn!("keeping the filter files on disk: {e}");
+        if e.stage == "store" {
+            Self::WriteFailed
+        } else {
+            Self::Pending
+        }
+    }
+}
+
+/// The wait after a round whose writes failed. It doubles with each further failure in the same
+/// place, since every try may write a large file again on a disk that is full or wearing out.
+#[derive(Debug)]
+struct PlacementRetry {
+    at: BundlesLocation,
+    wait: Duration,
+    until: Instant,
+}
+
+impl PlacementRetry {
+    /// The longest wait, in follower rounds.
+    const MOST_ROUNDS: u32 = 16;
+
+    fn after(last: Option<Self>, at: BundlesLocation, round: Duration, now: Instant) -> Self {
+        let wait = match last {
+            Some(l) if l.at == at => (l.wait * 2).min(round * Self::MOST_ROUNDS),
+            _ => round,
+        };
+        Self {
+            at,
+            wait,
+            until: now + wait,
+        }
+    }
 }
 
 /// Most files [`Placed`] remembers before starting over (README §2 Bounded).
@@ -1175,6 +1233,9 @@ impl BundleManager {
             detached_sets: Mutex::new(BTreeSet::new()),
             detached_revert: Mutex::new(None),
             emmc_filled: AtomicBool::new(false),
+            file_unwritten: AtomicBool::new(false),
+            record_unsaved: AtomicBool::new(false),
+            placement_retry: Mutex::new(None),
             emmc_cleanup_pending: AtomicBool::new(false),
             placed: Mutex::new(Placed::default()),
             failed_at: Mutex::new(None),
@@ -2051,9 +2112,13 @@ impl BundleManager {
         }
         if let Err(e) = edge
             .blocking(move |mgr, storage| {
-                if let Some(dir) = store::resolve_hot_root(storage)
-                    && let Err(e) = mgr.record().save(&dir)
-                {
+                let Some(dir) = store::resolve_hot_root(storage) else {
+                    return;
+                };
+                let saved = mgr.record().save(&dir);
+                // A later step that saves it makes an earlier failure good.
+                mgr.record_unsaved.store(saved.is_err(), Relaxed);
+                if let Err(e) = saved {
                     tracing::warn!("writing {}/active.json: {}", dir.display(), crate::diag::cap(e));
                     storage.recheck();
                 }
@@ -2061,8 +2126,33 @@ impl BundleManager {
             .await
         {
             tracing::warn!("writing activation record: {e}");
+            self.record_unsaved.store(true, Relaxed);
             edge.storage.recheck();
         }
+    }
+
+    /// The last attempt to write a hot file failed, and what runs goes on from memory.
+    pub(super) fn hot_write_failed(&self) {
+        self.file_unwritten.store(true, Relaxed);
+        self.placement_incomplete();
+    }
+
+    /// A config went live: its files are checked when one couldn't be written before it did.
+    fn check_unwritten_files(&self) {
+        if self.file_unwritten.swap(false, Relaxed) {
+            self.placement_incomplete();
+        }
+    }
+
+    /// The follower checks everything a restart needs again and writes what is missing.
+    fn placement_incomplete(&self) {
+        self.emmc_filled.store(false, Relaxed);
+        {
+            let mut p = self.placed_lock();
+            p.files.clear();
+            p.complete = false;
+        }
+        self.placement_pending.store(true, Relaxed);
     }
 
     fn set_progress(&self, f: impl FnOnce(&mut Progress)) {
@@ -3500,6 +3590,7 @@ impl BundleManager {
                 assignment: Some(assignment),
             },
         );
+        self.check_unwritten_files();
         sync_cold(edge, &ab);
         drop(ab);
         drop(prev);
@@ -6867,88 +6958,117 @@ impl BundleManager {
     /// When the SSD passes: writes there every hot file a restart may need that it lacks (from
     /// the eMMC copy or core), syncs each, then the record (merged with the record already there,
     /// so stored configs' maps survive), and only once all of that succeeded deletes the eMMC
-    /// copy. When it fails past the start window and the copy isn't filled yet: fills the eMMC
-    /// copy with those files and a record (edge-unifi.md §1 "Bundles"). Any failure stops there,
-    /// keeps what exists, and leaves the move pending for the next follower round. Once a move
-    /// completed, a round with no copy to move does nothing.
+    /// copy. When it fails past the start window, or there is none, and `data_dir` isn't known to
+    /// be complete: writes those files and the record there. Any failure stops there, keeps what
+    /// exists, and leaves the rest pending for a later follower round; after a failed write that
+    /// round waits longer each time ([`PlacementRetry`]). Once everything is in place, a round
+    /// with no copy to move does nothing.
     async fn move_files(&self, edge: &LockedEdge<'_>) {
-        if edge.storage.ssd.is_none() {
-            self.placement_pending.store(false, Relaxed);
-            self.emmc_cleanup_pending.store(false, Relaxed);
+        if self.record_unsaved.swap(false, Relaxed) {
+            self.placement_incomplete();
+        }
+        // Without an SSD activations write in place: only a failed write leaves work.
+        if edge.storage.ssd.is_none() && !self.placement_pending.load(Relaxed) {
             return;
         }
+        let location = edge.storage.bundles_location();
+        if self
+            .retry_lock()
+            .as_ref()
+            .is_some_and(|r| r.at == location && Instant::now() < r.until)
+        {
+            return;
+        }
+        let ended = self.place_at(edge, &location).await;
+        {
+            let mut retry = self.retry_lock();
+            *retry = match ended {
+                Placement::Done => None,
+                Placement::Pending => retry.take(),
+                Placement::WriteFailed => Some(PlacementRetry::after(
+                    retry.take(),
+                    location,
+                    self.tuning.follow_every,
+                    Instant::now(),
+                )),
+            };
+        }
+        self.placement_pending.store(ended != Placement::Done, Relaxed);
+    }
+
+    /// One round of [`Self::move_files`] for bundles kept at `location`.
+    async fn place_at(&self, edge: &LockedEdge<'_>, location: &BundlesLocation) -> Placement {
         let emmc = edge.layout.bundles_dir();
-        let emmc_record = emmc.join("active.json");
-        let has_copy = match tokio::fs::try_exists(&emmc_record).await {
-            Ok(exists) => exists,
-            Err(e) => {
-                tracing::warn!(
-                    "checking {}: {}; leaving bundle placement pending",
-                    emmc_record.display(),
-                    crate::diag::cap(e)
-                );
-                edge.storage.recheck();
-                self.placement_pending.store(true, Relaxed);
-                return;
-            }
-        };
-        let done = match edge.storage.bundles_location() {
+        match location {
             // With no copy, the files fetched while they were in memory only, and the record in
             // memory, go there too.
-            BundlesLocation::Ssd(dir) if dir != emmc => {
+            BundlesLocation::Ssd(dir) if *dir != emmc => {
+                let emmc_record = emmc.join("active.json");
+                let has_copy = match tokio::fs::try_exists(&emmc_record).await {
+                    Ok(exists) => exists,
+                    Err(e) => {
+                        tracing::warn!(
+                            "checking {}: {}; leaving bundle placement pending",
+                            emmc_record.display(),
+                            crate::diag::cap(e)
+                        );
+                        edge.storage.recheck();
+                        return Placement::Pending;
+                    }
+                };
                 // A later failure fills a new copy.
                 self.emmc_filled.store(false, Relaxed);
                 let need_cleanup = has_copy || self.emmc_cleanup_pending.load(Relaxed);
-                if !need_cleanup && self.placed_complete(&dir) {
-                    true
-                } else if self.place_hot_files(edge, &dir).await.is_ok() {
-                    edge.blocking(move |mgr, storage| {
-                        mgr.finish_ssd_move(storage, &dir, need_cleanup.then_some(emmc.as_path()))
-                    })
-                    .await
-                    .unwrap_or_else(|e| {
-                        tracing::warn!("moving activation record: {e}");
-                        false
-                    })
-                } else {
-                    false
+                if !need_cleanup && self.placed_complete(dir) {
+                    return Placement::Done;
                 }
+                if let Err(e) = self.place_hot_files(edge, dir).await {
+                    return Placement::stopped(&e);
+                }
+                let dir = dir.clone();
+                edge.blocking(move |mgr, storage| {
+                    mgr.finish_ssd_move(storage, &dir, need_cleanup.then_some(emmc.as_path()))
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!("moving activation record: {e}");
+                    Placement::Pending
+                })
             }
             BundlesLocation::DataDir(dir) => {
-                self.forget_placed();
                 if self.emmc_filled.load(Relaxed) {
-                    true
-                } else if self.place_hot_files(edge, &dir).await.is_ok() {
-                    edge.blocking(move |mgr, _| {
-                        if let Err(e) = save_if_changed(&mgr.record(), &dir) {
-                            tracing::warn!("writing {}/active.json: {}", dir.display(), crate::diag::cap(e));
-                            return false;
-                        }
-                        mgr.emmc_filled.store(true, Relaxed);
-                        true
-                    })
-                    .await
-                    .unwrap_or_else(|e| {
-                        tracing::warn!("copying activation record: {e}");
-                        false
-                    })
-                } else {
-                    false
+                    return Placement::Done;
                 }
+                if let Err(e) = self.place_hot_files(edge, dir).await {
+                    return Placement::stopped(&e);
+                }
+                let dir = dir.clone();
+                edge.blocking(move |mgr, _| {
+                    if let Err(e) = save_if_changed(&mgr.record(), &dir) {
+                        tracing::warn!("writing {}/active.json: {}", dir.display(), crate::diag::cap(e));
+                        return Placement::WriteFailed;
+                    }
+                    mgr.emmc_filled.store(true, Relaxed);
+                    Placement::Done
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!("copying activation record: {e}");
+                    Placement::Pending
+                })
             }
             _ => {
                 self.forget_placed();
-                true
+                Placement::Done
             }
-        };
-        self.placement_pending.store(!done, Relaxed);
+        }
     }
 
     /// Commit the SSD record and retire the eMMC copy in the same blocking job.
-    fn finish_ssd_move(&self, storage: &Storage, dir: &Path, cleanup: Option<&Path>) -> bool {
+    fn finish_ssd_move(&self, storage: &Storage, dir: &Path, cleanup: Option<&Path>) -> Placement {
         // The SSD can fail while files are placed or this job is queued.
         if !storage.ssd_passing() {
-            return false;
+            return Placement::Pending;
         }
         let mut r = self.record();
         if let Some(there) = Record::load(dir) {
@@ -6957,10 +7077,10 @@ impl BundleManager {
         if let Err(e) = save_if_changed(&r, dir) {
             tracing::warn!("writing {}/active.json: {}", dir.display(), crate::diag::cap(e));
             storage.recheck();
-            return false;
+            return Placement::WriteFailed;
         }
         if !storage.ssd_passing() {
-            return false;
+            return Placement::Pending;
         }
         *self.lock_record() = r;
         if let Some(emmc) = cleanup {
@@ -6974,13 +7094,19 @@ impl BundleManager {
                     crate::diag::cap(e)
                 );
                 storage.recheck();
-                return false;
+                return Placement::Pending;
             }
             self.emmc_cleanup_pending.store(false, Relaxed);
             storage.recount();
         }
         self.placed_lock().complete = true;
-        true
+        Placement::Done
+    }
+
+    fn retry_lock(&self) -> std::sync::MutexGuard<'_, Option<PlacementRetry>> {
+        self.placement_retry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn placed_lock(&self) -> std::sync::MutexGuard<'_, Placed> {
@@ -7071,7 +7197,10 @@ impl BundleManager {
             match self.place_head(edge, dir, &read, caps, &k, &hid).await {
                 Ok(()) => {}
                 Err(e) if need => return Err(e),
-                Err(e) => tracing::debug!("bundle {k} head {}: not moved ({e})", short(&hid)),
+                Err(e) => {
+                    self.file_unwritten.store(true, Relaxed);
+                    tracing::debug!("bundle {k} head {}: not moved ({e})", short(&hid));
+                }
             }
         }
         Ok(())
@@ -7169,11 +7298,24 @@ impl BundleManager {
                 .await?;
             }
         }
-        for name in [PATTERNS, RICH] {
-            if let Some(id) = head.head.segment(name) {
-                self.place_once(edge, read, &blob(id), id, &store::blob_key(id), caps.file, false)
-                    .await?;
-            }
+        if let Some(id) = head.head.segment(PATTERNS) {
+            self.place_once(edge, read, &blob(id), id, &store::blob_key(id), caps.file, false)
+                .await?;
+        }
+        // The only copy of rich.json may be under another bundle that shares it.
+        if let Some(id) = head.head.segment(RICH)
+            && let dest = blob(id)
+            && !self.placed_lock().files.contains(&dest)
+        {
+            let sources: Vec<PathBuf> = read
+                .iter()
+                .map(|root| store::blob_path(root, store::Tree::Hot, k, id))
+                .chain(self.rich_paths(read, id))
+                .filter(|p| *p != dest)
+                .collect();
+            store::copy_or_download(edge, &sources, &dest, id, &store::blob_key(id), caps.file, false)
+                .await?;
+            self.placed_lock().files.insert(dest);
         }
         // overrides.bin, which a later activation's layer may need (#153 §3.8, §5.4): best
         // effort, as when an activation keeps it. Nothing serving the head reads it, and an
@@ -7731,7 +7873,9 @@ impl BundleManager {
         let mut last_cold = store::cold_root(&edge).is_some();
         let mut last_loc = edge.storage.bundles_location();
         // A copy to move or fill at start (an eMMC copy left by an SSD failure, say).
-        self.placement_pending.store(true, Relaxed);
+        if edge.storage.ssd.is_some() {
+            self.placement_pending.store(true, Relaxed);
+        }
         loop {
             let wait = if edge.active().config.is_none() {
                 self.tuning.start_retry
@@ -7760,8 +7904,9 @@ impl BundleManager {
                     Cold::None => false,
                 }) || (cold && !self.versions("", &ab).not_loaded.verdict_sets.is_empty())
             } || (!cold && !self.sets.load().is_empty())
-                // A move to the SSD or the eMMC copy's fill that didn't complete (edge-unifi.md §1).
-                || self.placement_pending.load(Relaxed);
+                // Hot files or the record that aren't all where they are kept.
+                || self.placement_pending.load(Relaxed)
+                || self.record_unsaved.load(Relaxed);
             if cold != last_cold || loc != last_loc || pending {
                 self.follow_locations(&edge).await;
                 last_cold = cold;
@@ -7890,6 +8035,24 @@ fn cold_files_of(head: &Head, out: &mut Vec<String>, manifest: impl Fn(&str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_placement_writes_wait_longer_each_time_in_one_place() {
+        let round = Duration::from_secs(60);
+        let now = Instant::now(); // flaky-ok: only an origin the waits are measured from
+        let data = BundlesLocation::DataDir("data".into());
+        let mut last = None;
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            let r = PlacementRetry::after(last, data.clone(), round, now);
+            assert_eq!(r.until, now + r.wait);
+            waits.push(r.wait.as_secs() / 60);
+            last = Some(r);
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 16]);
+        let elsewhere = PlacementRetry::after(last, BundlesLocation::Ssd("ssd".into()), round, now);
+        assert_eq!(elsewhere.wait, round, "another disk is tried at the usual pace");
+    }
 
     fn maps(h: &str) -> ConfigMaps {
         ConfigMaps {
