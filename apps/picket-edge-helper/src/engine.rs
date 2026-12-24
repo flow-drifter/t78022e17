@@ -684,12 +684,12 @@ impl<B: Backend> Engine<B> {
         left
     }
 
-    /// A rule by which UniFi still redirects DNS to a listener on this gateway, in the kernel: it drops a
+    /// The rules by which UniFi still redirects DNS to a listener on this gateway, in the kernel: it drops a
     /// deleted NAT rule only a few seconds later. A `DNAT` to any port but 53 counts, since the edge
     /// may have been moving to another one; a `REDIRECT` only to the edge's own port, and
     /// none in `DNSFILTER`, since UniFi's web and content filters keep such rules of their own. What the edge last asked for doesn't matter: it may have
     /// given a redirect up that UniFi hasn't dropped yet. A table or address list that can't be read is an error.
-    pub fn redirect_left(&mut self) -> Result<Option<String>, String> {
+    pub fn redirects_left(&mut self) -> Result<Vec<String>, String> {
         self.load_rules();
         let addrs = self.b.addresses().map_err(|e| e.to_string())?;
         let local = |to: &str| {
@@ -708,19 +708,19 @@ impl<B: Backend> Engine<B> {
                     _ => false,
                 }
         };
+        let mut left = Vec::new();
         for f in Family::BOTH {
             let t = self.read(f, TableName::Nat)?;
-            if let Some(r) = t
-                .chains
-                .iter()
-                .filter(|c| c.name != "DNSFILTER")
-                .flat_map(|c| &c.rules)
-                .find(|r| to_edge(r))
-            {
-                return Ok(r.args_text());
-            }
+            left.extend(
+                t.chains
+                    .iter()
+                    .filter(|c| c.name != "DNSFILTER")
+                    .flat_map(|c| &c.rules)
+                    .filter(|r| to_edge(r))
+                    .filter_map(Rule::args_text),
+            );
         }
-        Ok(None)
+        Ok(left)
     }
 
     /// Deletes Picket's chains from one table. The kernel refuses while a rule still jumps to one.
