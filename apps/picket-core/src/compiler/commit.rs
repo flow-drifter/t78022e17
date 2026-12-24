@@ -363,20 +363,6 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                     published = Some(hb.id.clone());
                 }
                 if prev_head.as_deref() != Some(hb.id.as_str()) && !known {
-                    let sizes: BTreeMap<&str, u64> = a.written.iter().map(|(i, s)| (i.as_str(), *s)).collect();
-                    for id in &a.named {
-                        crate::blobs::register_named(
-                            tx,
-                            id,
-                            crate::blobs::kind::BUNDLE,
-                            sizes.get(id.as_str()).copied().unwrap_or(0),
-                            &now,
-                        )?;
-                        tx.execute(
-                            "INSERT OR IGNORE INTO bundle_version_blobs(bundle_id, head_id, blake3) VALUES (?1, ?2, ?3)",
-                            params![b, hb.id, id],
-                        )?;
-                    }
                     tx.execute(
                         "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash,
                             published_at, stats_json, last_used_at, definition_json, compiler)
@@ -393,6 +379,9 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                             super::spec::COMPILER_VERSION
                         ],
                     )?;
+                    let number = tx.last_insert_rowid();
+                    let sizes: BTreeMap<&str, u64> = a.written.iter().map(|(i, s)| (i.as_str(), *s)).collect();
+                    store::name_blobs(tx, &b, number, &a.named, &sizes, &now)?;
                     published = Some(hb.id.clone());
                 }
             }

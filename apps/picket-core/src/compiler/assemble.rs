@@ -29,8 +29,8 @@
 //!   `answers_digest` and `has_answers` (#153 §6.6) from the side index ([`super::side_index`],
 //!   the previous head's with the build's changes applied), the head.
 //! - **Blobs** ([`store_blobs`]): registered as pending, as the build's (`bundle_build_blobs`),
-//!   before their files move into the store; the head's other blobs are marked too, so retention
-//!   never collects what a build in progress names (storage.md §4).
+//!   before their files move into the store; the head's other blobs are marked too, but for those
+//!   of the published version, so retention never collects what a build in progress names.
 //!
 //! [`ips`]: picket_bundle::ips
 //! [`fold_runs`]: picket_bundle::runs::fold_runs
@@ -2284,8 +2284,8 @@ async fn finish(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     let (mut named, manifests) = named_blobs(&a, &head, &head_blob.id, patterns_id, rich_id);
     named.extend(manifest_files(cx, manifests).await?);
     (a.edge_mem_bytes, a.overlay_bytes) = edge_sizes(&head, &a);
-    // The rest of the files, and every blob the head names marked as this build's until its
-    // commit names them in the version (storage.md §4).
+    // The rest of the files, and the blobs the head names marked as this build's until its commit
+    // names them in the version ([`store::protect_blobs`]).
     sink.push(cx, head_blob.clone()).await?;
     sink.flush(cx).await?;
     a.written.extend(std::mem::take(&mut sink.written));
@@ -2293,7 +2293,7 @@ async fn finish(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     cx.db
         .write(move |c| {
             let tx = c.transaction()?;
-            store::protect_blobs(&tx, &b2, ids.iter())?;
+            store::protect_blobs(&tx, &b2, &ids)?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
         })

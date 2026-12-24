@@ -249,9 +249,11 @@ pub struct Schema {
 /// Version 102: `dnssec_admitted` is gone; the analysis admits records with its progress.
 /// Version 103: signatures their publisher disabled (`feed_suricata_signatures.disabled`), and the
 /// rules files a sensor may have loaded (`suricata_rules_served`) (#2258).
+/// Version 104: bundle versions are numbered, and `bundle_version_blobs` has a row for each unbroken
+/// stretch of versions that name a blob, not for each blob of each version (#2239).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 103,
+    version: 104,
     sql: CORE_SQL,
 };
 
@@ -1273,6 +1275,8 @@ CREATE TABLE bundle_ip_shards (
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE bundle_versions (
+    -- number: later versions have higher ones, and none is used twice, also after its version went.
+    number INTEGER PRIMARY KEY AUTOINCREMENT,
     bundle_id TEXT NOT NULL,
     head_id TEXT NOT NULL,
     heads_json TEXT NOT NULL,
@@ -1293,9 +1297,11 @@ CREATE TABLE bundle_versions (
     -- last_used_at: when retention last saw the version in use (current, pinned, or active or
     -- previous on an edge), at first when it was published.
     last_used_at TEXT,
-    PRIMARY KEY (bundle_id, head_id)
-) STRICT, WITHOUT ROWID;
+    UNIQUE (bundle_id, head_id)
+) STRICT;
 CREATE INDEX bundle_versions_published ON bundle_versions(bundle_id, published_at);
+-- Finds a bundle's versions by number, which every index ends with.
+CREATE INDEX bundle_versions_bundle ON bundle_versions(bundle_id);
 
 CREATE TABLE blobs (
     blake3 TEXT PRIMARY KEY,
@@ -2203,22 +2209,27 @@ CREATE TABLE bundle_builds (
     hits_read INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
--- The blobs each bundle version names (its head, every base and its files, every delta and
--- segment): a blob is collected once no retained version names it (storage.md §4).
+-- The blobs each bundle version names (its head, every base and its files, every delta and segment,
+-- the side index): a blob is collected once no retained version names it. Versions share most of
+-- their blobs, so a row is an unbroken stretch of the bundle's versions, by number: `first` and
+-- those after it before `until`, the first that no longer names the blob (null: the newest one
+-- does). A blob named again later has another row. Retention deletes a row with the last version
+-- in it, so a blob with a row is in use.
 CREATE TABLE bundle_version_blobs (
-    bundle_id TEXT NOT NULL,
-    head_id TEXT NOT NULL,
     blake3 TEXT NOT NULL,
-    PRIMARY KEY (bundle_id, head_id, blake3)
+    bundle_id TEXT NOT NULL,
+    first INTEGER NOT NULL,
+    until INTEGER,
+    PRIMARY KEY (blake3, bundle_id, first)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX bundle_version_blobs_blob ON bundle_version_blobs(blake3);
+CREATE INDEX bundle_version_blobs_open ON bundle_version_blobs(bundle_id) WHERE until IS NULL;
 
--- The blobs a build in progress wrote or names (bundles.md §2 step 6; storage.md §4): each is
--- registered in `blobs` before its file moves into the store, and retention never collects a blob
--- a row here names. Scratch: emptied when the build ends (its commit registers what the version
--- names) and at start, after which retention collects what no version names (README §2
--- Restarts). The build's other work (its changed keys, ops, staged keys, IP rules and runs,
--- ranks) is in files of its own under staging/ (decision 0060 §8).
+-- The blobs a build in progress wrote or names, but for those of the bundle's published version,
+-- which stays while the build runs: each is registered in `blobs` before its file moves into the
+-- store, and retention never collects a blob a row here names. Scratch: emptied when the build ends
+-- (its commit registers what the version names) and at start, after which retention collects what
+-- no version names. The build's other work (its changed keys, ops, staged keys, IP rules and runs,
+-- ranks) is in files of its own under staging/ (docs/decisions/0060-entry-source-and-segment-format.md).
 CREATE TABLE bundle_build_blobs (
     bundle_id TEXT NOT NULL,
     blake3 TEXT NOT NULL,

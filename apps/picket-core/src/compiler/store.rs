@@ -3,7 +3,7 @@
 //! emptying of a build's work tables. The compiled keys and address runs, and a build's work on
 //! them, are the key set's ([`super::keyset`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use picket_bundle::Head;
 use picket_bundle::head::PartKind;
@@ -323,18 +323,80 @@ pub fn pending_blobs(
     Ok(())
 }
 
-/// Marks blobs a build's head names but didn't write (unchanged bases, earlier deltas) as the
-/// build's, so retention keeps them until its commit names them in the version.
-pub fn protect_blobs<'a>(
-    tx: &Transaction<'_>,
-    bundle: &str,
-    ids: impl Iterator<Item = &'a String>,
-) -> rusqlite::Result<()> {
+/// Marks the blobs a build's head names as the build's, so retention keeps them until its commit names
+/// them in the version. Those of the bundle's published version need no mark: retention keeps it, and
+/// only the build's own commit or the bundle's deletion, after which it commits nothing, ends that.
+pub fn protect_blobs(tx: &Transaction<'_>, bundle: &str, named: &BTreeSet<String>) -> rusqlite::Result<()> {
+    let kept: BTreeSet<String> = match published_head(tx, bundle)? {
+        Some(head) => version_blobs(tx, bundle, &head)?.into_iter().collect(),
+        None => BTreeSet::new(),
+    };
     let mut mark =
         tx.prepare_cached("INSERT OR IGNORE INTO bundle_build_blobs(bundle_id, blake3) VALUES (?1, ?2)")?;
-    for id in ids {
+    for id in named.difference(&kept) {
         mark.execute(params![bundle, id])?;
     }
+    Ok(())
+}
+
+/// The blobs the version `head` of `bundle` names, while it is retained.
+pub fn version_blobs(c: &Connection, bundle: &str, head: &str) -> rusqlite::Result<Vec<String>> {
+    c.prepare_cached(
+        "SELECT b.blake3 FROM bundle_versions v JOIN bundle_version_blobs b ON b.bundle_id = v.bundle_id
+           AND b.first <= v.number AND (b.until IS NULL OR b.until > v.number)
+         WHERE v.bundle_id = ?1 AND v.head_id = ?2",
+    )?
+    .query_map([bundle, head], |r| r.get(0))?
+    .collect()
+}
+
+/// Records the blobs `named` by the version `number` of `bundle`, just added and so its newest one,
+/// and registers those the version before it didn't name (`sizes`: of the blobs the build wrote).
+/// Compared with the open rows, which are the newest version's: the published head can be an older
+/// one, built again.
+pub fn name_blobs(
+    tx: &Transaction<'_>,
+    bundle: &str,
+    number: i64,
+    named: &BTreeSet<String>,
+    sizes: &BTreeMap<&str, u64>,
+    now: &str,
+) -> anyhow::Result<()> {
+    let open: BTreeSet<String> = tx
+        .prepare_cached("SELECT blake3 FROM bundle_version_blobs WHERE bundle_id = ?1 AND until IS NULL")?
+        .query_map([bundle], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut end = tx.prepare_cached(
+        "UPDATE bundle_version_blobs SET until = ?3 WHERE blake3 = ?1 AND bundle_id = ?2 AND until IS NULL",
+    )?;
+    for id in open.difference(named) {
+        end.execute(params![id, bundle, number])?;
+    }
+    let mut begin =
+        tx.prepare_cached("INSERT INTO bundle_version_blobs(blake3, bundle_id, first) VALUES (?1, ?2, ?3)")?;
+    for id in named.difference(&open) {
+        let size = sizes.get(id.as_str()).copied().unwrap_or(0);
+        crate::blobs::register_named(tx, id, crate::blobs::kind::BUNDLE, size, now)?;
+        begin.execute(params![id, bundle, number])?;
+    }
+    Ok(())
+}
+
+/// Deletes versions (bundle, head), and the rows of blobs no retained version names any more.
+pub fn drop_versions(tx: &Transaction<'_>, gone: &[(String, String)]) -> rusqlite::Result<()> {
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let mut del = tx.prepare_cached("DELETE FROM bundle_versions WHERE bundle_id = ?1 AND head_id = ?2")?;
+    for (b, h) in gone {
+        del.execute([b, h])?;
+    }
+    tx.execute(
+        "DELETE FROM bundle_version_blobs AS b WHERE NOT EXISTS (
+           SELECT 1 FROM bundle_versions v WHERE v.bundle_id = b.bundle_id
+             AND v.number >= b.first AND (b.until IS NULL OR v.number < b.until))",
+        [],
+    )?;
     Ok(())
 }
 
@@ -458,11 +520,7 @@ pub fn missing_file(
     let Some(head) = &row.head_id else {
         return Ok(None);
     };
-    let mut st =
-        c.prepare_cached("SELECT blake3 FROM bundle_version_blobs WHERE bundle_id = ?1 AND head_id = ?2")?;
-    let mut files = st
-        .query_map([bundle, head.as_str()], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut files = version_blobs(c, bundle, head)?;
     files.extend(row.state.override_index.clone());
     for b3 in files {
         if !crate::blobs::path(data_dir, &b3)?.try_exists()? {
