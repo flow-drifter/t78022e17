@@ -139,7 +139,7 @@ struct Fit<'a> {
 
 impl Fit<'_> {
     fn size(&self, h: &str) -> u64 {
-        self.sizes.get(h).map_or(0, HeadSize::total)
+        self.sizes.get(h).map_or(0, |s| s.mem_bytes)
     }
 
     fn ov(&self, h: &str) -> u64 {

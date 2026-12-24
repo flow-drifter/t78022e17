@@ -943,8 +943,8 @@ impl Publisher {
                 continue;
             };
             let sz = shared.head_sizes.get(head).copied().unwrap_or_default();
-            if sz.total() <= rem_total && sz.overlay_bytes <= rem_overlay {
-                rem_total -= sz.total();
+            if sz.mem_bytes <= rem_total && sz.overlay_bytes <= rem_overlay {
+                rem_total -= sz.mem_bytes;
                 rem_overlay -= sz.overlay_bytes;
                 bundle_heads.insert(b, head.clone());
             } else {

@@ -481,18 +481,14 @@ pub fn current_heads(c: &Connection) -> rusqlite::Result<BTreeMap<String, String
     st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
 }
 
-/// A version's in-memory size on an edge and its overlays (edge.md §17), from its stats.
+/// A version's in-memory size on an edge and its overlays, from its stats.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeadSize {
-    /// The hot part (filters, FSTs, IP shards, segments) plus cold filters and separator directories, without overlays.
+    /// What the edge holds for the version, against `bundle_budget_mib`: the hot part (filters,
+    /// FSTs, IP shards, segments), cold filters and separator directories, overlays included.
     pub mem_bytes: u64,
+    /// The overlays' share of `mem_bytes`, which `overlay_budget_mib` limits as well.
     pub overlay_bytes: u64,
-}
-
-impl HeadSize {
-    pub fn total(&self) -> u64 {
-        self.mem_bytes.saturating_add(self.overlay_bytes)
-    }
 }
 
 /// The parts of the bundles' current heads with an overlay (`bundle_shards`, `bundle_ip_shards`):
