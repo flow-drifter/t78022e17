@@ -14,6 +14,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
+use base64::{Engine as _, alphabet};
 use bytes::Bytes;
 use jiff::Timestamp;
 use serde_json::Value;
@@ -354,48 +356,18 @@ impl SqsDelivery {
     }
 }
 
-/// Standard RFC 4648 base64 decoder for SNS JSON `"Binary"` `MessageAttributes` values.
+/// Decodes an SNS JSON `"Binary"` attribute: standard base64 with its padding, white space
+/// skipped. Bits left over in the last character are ignored.
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let bytes: Vec<u8> = input
+    const ENGINE: GeneralPurpose = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+    );
+    let text: Vec<u8> = input
         .bytes()
         .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
         .collect();
-    let (chunks, remainder) = bytes.as_chunks::<4>();
-    if !remainder.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(chunks.len() * 3);
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let is_last = idx + 1 == chunks.len();
-        let a = b64_val(chunk[0])?;
-        let b = b64_val(chunk[1])?;
-        out.push((a << 2) | (b >> 4));
-        match (chunk[2], chunk[3]) {
-            (b'=', b'=') if is_last => {}
-            (c, b'=') if is_last => {
-                let c = b64_val(c)?;
-                out.push((b << 4) | (c >> 2));
-            }
-            (c, d) => {
-                let c = b64_val(c)?;
-                let d = b64_val(d)?;
-                out.push((b << 4) | (c >> 2));
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    Some(out)
-}
-
-fn b64_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
+    ENGINE.decode(text).ok()
 }
 
 #[cfg(test)]
@@ -475,5 +447,36 @@ mod tests {
         assert_eq!(delivery.complete_messages().map(<[_]>::len), Some(1));
         assert!(SqsDelivery::truncated(vec![]).complete_messages().is_none());
         assert!(SqsDelivery::new(vec![]).complete_messages().is_none());
+    }
+
+    #[test]
+    fn decodes_base64_attributes() {
+        for (text, want) in [
+            ("", Some(&b""[..])),
+            ("aGVsbG8=", Some(b"hello")),
+            (" aGVs\r\n\tbG8 = ", Some(b"hello")),
+            ("aGVsbA==", Some(b"hell")),
+            ("+/+/", Some(b"\xfb\xff\xbf")),
+            // Bits left over in the last character.
+            ("aGVsbG9=", Some(b"hello")),
+            ("aGVsbB==", Some(b"hell")),
+            // Padding missing, short, misplaced or too long.
+            ("aGVsbG8", None),
+            ("aGVsbA=", None),
+            ("aGVsbA", None),
+            ("aGVsbG8==", None),
+            ("aGVsbA===", None),
+            ("aA==aA==", None),
+            ("aG=s", None),
+            ("a===", None),
+            ("====", None),
+            ("=", None),
+            // Another alphabet, and another space.
+            ("-_-_", None),
+            ("aGVs\u{a0}bG8=", None),
+            ("aGVs\u{b}bG8=", None),
+        ] {
+            assert_eq!(decode_base64(text).as_deref(), want, "{text:?}");
+        }
     }
 }

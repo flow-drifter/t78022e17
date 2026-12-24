@@ -37,6 +37,7 @@ lookup = [
 # Download module contract (`download`), including staging, compression, and hashing helpers.
 download = [
     "lookup",
+    "dep:base64",
     "dep:blake3",
     "dep:flate2",
     "dep:futures-util",
@@ -72,6 +73,7 @@ serde.workspace = true
 
 anyhow = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 croner = { workspace = true, optional = true }
