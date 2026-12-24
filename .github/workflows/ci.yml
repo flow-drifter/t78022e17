@@ -693,10 +693,13 @@ jobs:
 
       # The artifact service can reset the connection while listing the archive (#1902).
       # Retry just the download once. Both attempts use the same ID and digest check.
+      # A download can also hang (#2118): the timeout, over twice the slowest seen (166 s), makes
+      # that a failure, so the retry still runs within the job's own limit.
       - &fetch-suite
         name: Download the compiled test suite
         id: fetch
         continue-on-error: true
+        timeout-minutes: 6
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: &suite-inputs
           artifact-ids: ${{ env.TEST_ARCHIVE_ID }}
@@ -706,6 +709,7 @@ jobs:
         name: Retry the test suite download
         id: retry-fetch
         if: steps.fetch.outcome == 'failure'
+        timeout-minutes: 6
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: *suite-inputs
 
@@ -1863,8 +1867,10 @@ jobs:
         with:
           persist-credentials: false
 
+      # A hung download must leave time for the summary.
       - name: Download JUnit reports
         continue-on-error: true
+        timeout-minutes: 2
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: junit-*-${{ github.run_attempt }}
