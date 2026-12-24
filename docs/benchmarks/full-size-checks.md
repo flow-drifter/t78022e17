@@ -78,7 +78,7 @@ Time from the start of the process to the first right answer, on GitHub's arm64 
 - **CPU time** is the same before and after: 4.05 s with one bundle and 8.1 s with two, on four cores.
   Bundles still load one after the other.
 - **With one or two cores** the shards load one at a time as before.
-- **Not measured since the change:** a gateway (#2122).
+- **On a gateway** it was measured later: about 2 s ([results](cloud-gateway-fiber-packed.md#restart-and-memory)).
 - **How:** the edge ran as its own process with its service's environment and memory limits, and was asked for a
   listed name without pause, so the times are within about 20 ms. Both builds took turns, eight restarts each with
   four cores and three each with fewer. The bundles had 19.8 million generated names each in 32 shards. The build
