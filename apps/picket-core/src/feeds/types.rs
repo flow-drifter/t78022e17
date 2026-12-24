@@ -301,7 +301,7 @@ pub struct ParseSummary {
     pub errors: u64,
     /// Rules dropped on purpose (parse warnings), by reason.
     pub warnings: BTreeMap<String, u64>,
-    /// The first few rules dropped on purpose: line, reason, text (cut).
+    /// The first few rules dropped on purpose for each reason: line, reason, text (cut).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warning_samples: Vec<ErrorSample>,
     /// Entries the parser emitted per type, before modes and `rule_policy`.

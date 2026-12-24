@@ -7535,7 +7535,7 @@ export type ParseSummary = {
     rule_lines?: number;
     suffix_snapshot?: string | null;
     /**
-     * The first few rules dropped on purpose: line, reason, text (cut).
+     * The first few rules dropped on purpose for each reason: line, reason, text (cut).
      */
     warning_samples?: Array<ErrorSample>;
     /**

@@ -23,11 +23,11 @@ pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 /// and what core's feed ingest adds to them. Core then reads each feed's accepted file again. A
 /// change of what a bundle makes of stored rules bumps the compiler version instead. A new Public
 /// Suffix List is such a change too: it decides which bare names cover their subdomains.
-pub const PARSER_VERSION: i64 = 13;
+pub const PARSER_VERSION: i64 = 14;
 /// How many parse errors a run keeps as samples.
 pub const MAX_ERROR_SAMPLES: usize = 20;
-/// How many parse warnings a run keeps as samples ([`ParseStats::warning_samples`]).
-pub const MAX_WARNING_SAMPLES: usize = 5;
+/// How many parse warnings of each reason a run keeps as samples ([`ParseStats::warning_samples`]).
+pub const MAX_WARNING_SAMPLES: u64 = 5;
 /// The notices kept as samples per run ([`ParseStats::notice_samples`]).
 pub const MAX_NOTICE_SAMPLES: usize = 5;
 /// The longest `! Expires:` interval a list may ask for (30 days); longer values are clamped.
@@ -174,10 +174,10 @@ pub struct ParseStats {
     /// Rules dropped on purpose, per type.
     pub warnings: TypeCounts,
     /// Rules dropped on purpose, per reason (`UnknownModifier`, `TooWide`, `AdguardOnly`,
-    /// `Conditional`, `InvalidModifierValue`, `UnsupportedValue`, `Unconverted`, `BareIp`,
+    /// `Conditional`, `InvalidModifierValue`, `UnsupportedValue`, `Unconverted`, `NeverMatches`, `BareIp`,
     /// `BareRegex`, `InvalidPunycode`, `LocalName`).
     pub warning_reasons: std::collections::BTreeMap<String, u64>,
-    /// The first [`MAX_WARNING_SAMPLES`] of those rules.
+    /// The first [`MAX_WARNING_SAMPLES`] of those rules for each reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warning_samples: Vec<ErrorSample>,
     /// Entries emitted, per type (before modes and `rule_policy`).
@@ -307,11 +307,11 @@ impl ParseStats {
     ) {
         self.warnings.add(rule_type);
         let reason = format!("{reason:?}");
-        if self.warning_samples.len() < MAX_WARNING_SAMPLES {
-            self.warning_samples.push(sample(line_no, reason.clone(), text));
-        }
-        let n = self.warning_reasons.entry(reason).or_insert(0);
+        let n = self.warning_reasons.entry(reason.clone()).or_insert(0);
         *n = n.saturating_add(1);
+        if *n <= MAX_WARNING_SAMPLES {
+            self.warning_samples.push(sample(line_no, reason, text));
+        }
     }
 
     /// Counts a notice (and samples its line while there is room): the parser's for each line
@@ -569,7 +569,8 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
                     });
                 }
                 Item::Warning { rule_type, reason } => {
-                    stats.warning(line_no, rule_type, reason, text);
+                    let named = (reason == WarnReason::NeverMatches).then(|| crate::suricata::with_sid(text));
+                    stats.warning(line_no, rule_type, reason, named.as_deref().unwrap_or(text));
                 }
                 Item::BrowserOnly(rule) => stats.all_rules.add(&rule),
                 Item::Error(e) => line_error = line_error.or(Some(e)),
@@ -936,7 +937,7 @@ mod tests {
         let list = crate::psl::BUNDLED_TEXT
             .lines()
             .find_map(|l| l.strip_prefix("// VERSION: "));
-        assert_eq!((PARSER_VERSION, list), (13, Some("2026-11-19_08-30-20_UTC")));
+        assert_eq!((PARSER_VERSION, list), (14, Some("2026-11-19_08-30-20_UTC")));
     }
 
     fn downloaded() -> ReadOptions {

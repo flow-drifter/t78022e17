@@ -29,8 +29,9 @@
 //! `flowbits:isnotset` without a `flowbits:set` of the same bit, a keyword this module doesn't
 //! know, header addresses together with a payload match, `pass` rules) isn't copied: blocking the
 //! whole name or address would block more than the rule does. Such a rule
-//! is a warning ([`WarnReason::Unconverted`]), never a parse error. Commented-out rules are
-//! comments.
+//! is a warning ([`WarnReason::Unconverted`]), never a parse error. So is a rule for a name with an
+//! empty label (`dotprefix; content:"..name"`), which no query has: it never matches as written
+//! ([`WarnReason::NeverMatches`]). Commented-out rules are comments.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -104,9 +105,13 @@ impl Matcher {
 }
 
 fn unconverted() -> Line {
+    warning(WarnReason::Unconverted)
+}
+
+fn warning(reason: WarnReason) -> Line {
     Line::Items(vec![Item::Warning {
         rule_type: None,
-        reason: WarnReason::Unconverted,
+        reason,
     }])
 }
 
@@ -262,6 +267,15 @@ pub(crate) fn address_lines(text: &str) -> Option<Vec<String>> {
         })
         .collect();
     Some(lines)
+}
+
+/// The text of a warning about a rule: its `sid` first, as a sample shows only the start.
+pub(crate) fn with_sid(text: &str) -> String {
+    let sid = split_rule(text).and_then(|(_, options)| {
+        let (_, sid) = options.into_iter().find(|(k, _)| k.eq_ignore_ascii_case("sid"))?;
+        Some(sid)
+    });
+    sid.map_or_else(|| text.to_string(), |sid| format!("sid:{sid} {text}"))
 }
 
 /// True when an address group holds a literal address, negated or not: its addresses narrow
@@ -634,7 +648,12 @@ fn is_domain(text: &str) -> bool {
 
 /// A name buffer's content (module docs).
 fn name_content(text: &str, start: bool, end: bool, dotprefix: bool, strict: bool) -> Line {
-    if !is_name_text(text) {
+    // An empty label. `dotprefix` puts one dot before the name, so the content may start with one.
+    if text.contains("..") || (text.starts_with('.') && start && !dotprefix) {
+        return warning(WarnReason::NeverMatches);
+    }
+    // Suricata's names have no final dot, and a rule for `name.` would be one for `name`.
+    if !is_name_text(text) || (text.ends_with('.') && end) {
         return unconverted();
     }
     // `dotprefix` puts a dot before the name: it matters only to a content that starts there.
@@ -1328,6 +1347,59 @@ mod tests {
         // In a pcre a star is one only when escaped, as in the rule.
         let literal = r#"dns.query; pcre:"/^\*\.bad\.example$/";"#;
         assert_eq!(regex(&rule(DNS, literal)), r"/^\*\.bad\.example$/");
+    }
+
+    /// A list's `.name` means the names below, and its `name.` is `name`. In a signature a dot is a dot.
+    #[test]
+    fn a_dot_too_many_is_not_read_as_in_a_list() {
+        let warned = |opts: &str, reason| {
+            let want = Item::Warning {
+                rule_type: None,
+                reason,
+            };
+            assert_eq!(read(&rule(DNS, opts)), Err(format!("{want:?}")), "{opts}");
+        };
+        for opts in [
+            r#"dns.query; dotprefix; content:"..buzz"; endswith;"#,
+            r#"dns.query; dotprefix; content:"..bad.example"; startswith; endswith;"#,
+            r#"dns.query; content:"..bad.example"; endswith;"#,
+            r#"dns.query; content:"bad..example";"#,
+            r#"dns.query; content:".bad.example"; bsize:12;"#,
+            r#"tls.sni; content:".bad.example"; startswith;"#,
+        ] {
+            warned(opts, WarnReason::NeverMatches);
+        }
+        for opts in [
+            r#"http.host; content:"bad.example."; bsize:12;"#,
+            r#"dns.query; dotprefix; content:".bad.example."; endswith;"#,
+        ] {
+            warned(opts, WarnReason::Unconverted);
+        }
+        // A certificate's `.name` is for the names below, as its `*.name`.
+        assert_eq!(
+            name(&rule(
+                TLS,
+                r#"tls.cert_subject; content:"CN=.bad.example"; endswith;"#
+            )),
+            ("example.bad".into(), Flags::B_SUBS)
+        );
+    }
+
+    /// The warning about a rule that never matches names the rule, however many others come first.
+    #[test]
+    fn a_rule_that_never_matches_is_named_in_the_samples() {
+        use crate::formats::{Format, ParseConfig, parse_lines};
+        let mut text = format!("{}\n", rule(DNS, "dns.query; content:\"bad\"; offset:2;")).repeat(20);
+        text.push_str(
+            r#"alert dns any any -> any any (msg:"x"; dns.query; dotprefix; content:"..buzz"; endswith; sid:77;)"#,
+        );
+        let cfg = ParseConfig::new(Format::Suricata, DomainsAs::Exact, jiff::Timestamp::UNIX_EPOCH);
+        let stats = parse_lines(text.as_bytes(), &cfg, |_| {}).unwrap();
+        assert_eq!(stats.warning_reasons["NeverMatches"], 1);
+        assert_eq!(stats.warning_samples.len(), 6, "five of the others");
+        let sample = stats.warning_samples.last().unwrap();
+        assert_eq!((sample.line_no, sample.reason.as_str()), (21, "NeverMatches"));
+        assert!(sample.text.starts_with("sid:77 alert dns "), "{}", sample.text);
     }
 
     /// A condition that a name rule or the regex can't hold leaves the rule out.
