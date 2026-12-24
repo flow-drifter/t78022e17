@@ -352,6 +352,7 @@ impl<'a> QLog<'a> {
             attempt_id: None,
             publication_id: None,
             temp_allowed: false,
+            ttl_cap: None,
             trials: vec![],
             trial_only: false,
         };
@@ -1439,19 +1440,12 @@ impl<'a> Ctx<'a> {
                 ms,
                 group,
             } => {
-                let mut clamp = self.profile.cfg.ttl;
-                if let Some(cap) = temp_allow_cap {
-                    clamp.max = clamp.max.min(cap);
-                    clamp.min = clamp.min.min(clamp.max);
-                }
-                let stale_ttl = temp_allow_cap.map_or(self.rt.cache.stale_ttl_s, |cap| {
-                    self.rt.cache.stale_ttl_s.min(cap)
-                });
+                log.rec.ttl_cap = temp_allow_cap;
                 let params = ServeParams {
                     age_s: age,
-                    clamp,
+                    clamp: self.profile.cfg.ttl.capped(temp_allow_cap),
                     stale: stale.map(|cause| StaleServe {
-                        ttl: stale_ttl,
+                        ttl: self.rt.cache.stale_ttl_s.min(temp_allow_cap.unwrap_or(u32::MAX)),
                         cause,
                     }),
                 };

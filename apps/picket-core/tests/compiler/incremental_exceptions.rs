@@ -243,12 +243,11 @@ impl Pair {
     async fn replayed(&self, versions: BundleVersion) -> BTreeMap<String, Option<bool>> {
         use picket_core::logs::replay::{BundleAt, CandKey, ClientCtx, ReplayCaches, Value, candidates};
         let caches = ReplayCaches::new(self.c.state.entries.clone());
-        let model = self.c.state.config.model().await.unwrap();
         self.c
             .state
             .db
             .read(move |db| {
-                let at = BundleAt::resolve(&caches, db, &model, "inc", &versions)?;
+                let at = BundleAt::resolve(&caches, db, "inc", &versions)?;
                 assert!(at.unavailable().is_none(), "{:?}", at.unavailable());
                 let client = ClientCtx {
                     ip: None,
@@ -294,14 +293,13 @@ impl Pair {
         };
         mixed.shards.insert("0".into(), short(&old.head));
         let caches = ReplayCaches::new(self.c.state.entries.clone());
-        let model = self.c.state.config.model().await.unwrap();
         let old = old.head.clone();
         self.c
             .state
             .db
             .write(move |db| {
                 let at = |db: &rusqlite::Connection, v: BundleVersion| {
-                    BundleAt::resolve(&caches, db, &model, "inc", &v).map(|a| a.unavailable())
+                    BundleAt::resolve(&caches, db, "inc", &v).map(|a| a.unavailable())
                 };
                 let v = BundleVersion::Parts(mixed.clone());
                 assert_eq!(at(db, v.clone())?.map(|u| u.reason), None);

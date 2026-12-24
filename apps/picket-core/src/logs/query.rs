@@ -21,6 +21,7 @@ use serde_json::Value as Json;
 
 use super::attribution::{Attribution, Match};
 use super::partition::{LogStore, Partition, hour_start};
+use super::protection::is_mac_key;
 use super::record::{self, Rec};
 
 /// Records one search page holds at most.
@@ -139,20 +140,7 @@ fn parse_json(s: &Option<String>) -> Option<Json> {
 
 /// The API shape of a record.
 pub fn record_view(r: &Rec) -> LogRecord {
-    // Ignore the (potentially much larger) waterfall while serving list and evidence views.
-    #[derive(Deserialize)]
-    struct Summary {
-        #[serde(rename = "trace", default)]
-        _trace: serde::de::IgnoredAny,
-        #[serde(flatten)]
-        timings: serde_json::Map<String, Json>,
-    }
-    let us = r
-        .timings_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Summary>(raw).ok())
-        .map(|s| Json::Object(s.timings));
-    record_with_timings(r, us)
+    record_with_timings(r, parse_json(&r.timings_json))
 }
 
 fn record_with_timings(r: &Rec, us: Option<Json>) -> LogRecord {
@@ -1642,7 +1630,7 @@ pub fn reply_of(r: &Rec, cfg: Option<&super::replay::PublishedConfig>) -> Reply 
         return preview(true);
     };
     let profile = cfg.and_then(|c| r.profile.as_ref().and_then(|p| c.profiles.get(p)));
-    let clamp = profile.map(|p| p.ttl).unwrap_or_default();
+    let clamp = profile.map(|p| p.ttl).unwrap_or_default().capped(r.ttl_cap);
     let upstream: Option<picket_api::logs::UpstreamInfo> = r
         .upstream_json
         .as_deref()
@@ -1650,7 +1638,8 @@ pub fn reply_of(r: &Rec, cfg: Option<&super::replay::PublishedConfig>) -> Reply 
     let stale_ttl = cfg
         .and_then(|c| c.cache.as_ref())
         .map(|c| c.stale_ttl_s)
-        .unwrap_or(30);
+        .unwrap_or(30)
+        .min(r.ttl_cap.unwrap_or(u32::MAX));
     let cause = upstream
         .as_ref()
         .and_then(|u| u.cause.clone())
@@ -1703,7 +1692,7 @@ pub fn reply_of(r: &Rec, cfg: Option<&super::replay::PublishedConfig>) -> Reply 
         Ok(rep) => {
             let w = &out[..rep.len];
             Reply {
-                source: if r.tc { "tc" } else { "answer" }.into(),
+                source: "answer".into(),
                 incomplete: r.incomplete(),
                 wire: Some(b64(w)),
                 records: records_text(w),
@@ -1816,12 +1805,7 @@ pub fn detail(
             .flatten();
         reply.approximate = release.as_deref() != Some(picket_api::release_version());
     }
-    let mut us = parse_json(&r.timings_json);
-    // Accept the inline format from development builds when reading those partitions.
-    let inline = us
-        .as_mut()
-        .and_then(Json::as_object_mut)
-        .and_then(|t| t.remove("trace"));
+    let us = parse_json(&r.timings_json);
     let value = if p.has_column("events", "trace_json") {
         p.conn.query_row(
             "SELECT trace_json FROM events WHERE rowid = ?1",
@@ -1834,7 +1818,7 @@ pub fn detail(
             },
         )?
     } else {
-        inline
+        None
     };
     let trace = value
         .and_then(|v| picket_api::logs::RequestTrace::from_json(v, us.as_ref()?.get("total")?.as_u64()?));
@@ -2168,7 +2152,7 @@ pub struct Equipment {
 
 impl Equipment {
     fn lists(&self, edge: &str, key: &str) -> bool {
-        is_mac(key) && self.macs.contains(&(edge.to_owned(), key.to_ascii_lowercase()))
+        is_mac_key(key) && self.macs.contains(&(edge.to_owned(), key.to_ascii_lowercase()))
     }
 }
 
@@ -2197,13 +2181,6 @@ pub struct DeviceList {
     pub inventory_complete: Option<bool>,
     /// The range read, when one was asked for.
     pub range: Option<crate::web::range::RangeUsed>,
-}
-
-fn is_mac(s: &str) -> bool {
-    s.len() == 17
-        && s.split(':').count() == 6
-        && s.split(':')
-            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// The condition of a device read's records and its arguments.
@@ -2263,7 +2240,7 @@ fn keys_with_profile(
                 continue;
             }
             let bucket = (
-                if !per_edge && is_mac(&key) {
+                if !per_edge && is_mac_key(&key) {
                     None
                 } else {
                     Some(edge)
@@ -2321,7 +2298,7 @@ impl Seen {
     fn into_device(mut self, key: String, hints: &AddressMacs) -> Device {
         self.addrs
             .sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
-        let mac = is_mac(&key).then(|| key.to_ascii_lowercase());
+        let mac = is_mac_key(&key).then(|| key.to_ascii_lowercase());
         // A hint only: the MAC last logged at its address by its edge.
         let hint = || hints.0.get(&(self.edge.clone()?, self.last_addr.clone()?));
         let macs = mac.clone().or_else(|| hint().map(|(m, _)| m.clone()));
@@ -2347,7 +2324,7 @@ struct AddressMacs(HashMap<(String, String), (String, String)>);
 
 impl AddressMacs {
     fn note(&mut self, key: &str, s: &Sighting) {
-        let Some(addr) = s.addr.as_ref().filter(|_| is_mac(key)) else {
+        let Some(addr) = s.addr.as_ref().filter(|_| is_mac_key(key)) else {
             return;
         };
         let at = (s.edge.clone(), addr.clone());
@@ -2419,7 +2396,7 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<DeviceScan> {
         for row in rows {
             let (Some(key), s) = row? else { continue };
             let bucket = (
-                if !f.per_edge && is_mac(&key) {
+                if !f.per_edge && is_mac_key(&key) {
                     None
                 } else {
                     Some(s.edge.clone())
@@ -2433,7 +2410,7 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<DeviceScan> {
             // address hints, are combined across edges or are counted against the bound.
             let unread = match &f.equipment {
                 Some(e) if e.lists(&s.edge, &key) => continue,
-                Some(e) => is_mac(&key) && e.unread.contains(&s.edge),
+                Some(e) => is_mac_key(&key) && e.unread.contains(&s.edge),
                 None => false,
             };
             hints.note(&key, &s);

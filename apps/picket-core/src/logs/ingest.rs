@@ -95,8 +95,6 @@ pub const MAX_TEMP_ALLOWS_PER_EDGE: i64 = 50_000;
 /// share is stored at its clamped time without a pin (logged), so a retry of it after the hour
 /// turns may be stored twice. Policy choice: the spec gives no number.
 pub const MAX_CLAMPED_RUNS_PER_EDGE: i64 = 4096;
-/// Most lookup records offered to the lookups seam per batch.
-const MAX_LOOKUPS_PER_BATCH: usize = 1000;
 
 /// Why a batch wasn't acked.
 #[derive(Debug, thiserror::Error)]
@@ -125,16 +123,12 @@ pub struct IngestSeams {
     /// The newest partition hours with new `q` records: the wire check, attribution, retro-match
     /// and trial checks scan them for unchecked records (`wire_check`/`trial_check` null).
     pub stored: watch::Sender<Vec<Timestamp>>,
-    /// Late lookup answers (`lookup` records), bounded per batch, for core.md §7 (NOT
-    /// IMPLEMENTED: their consumer).
-    pub lookups: watch::Sender<Vec<(String, LookupRecord)>>,
 }
 
 impl Default for IngestSeams {
     fn default() -> Self {
         Self {
             stored: watch::channel(Vec::new()).0,
-            lookups: watch::channel(Vec::new()).0,
         }
     }
 }
@@ -301,16 +295,6 @@ impl Ingest {
         state: &AppState,
         edge: &str,
         key: &str,
-        batch: Batch,
-    ) -> Result<IngestReport, IngestError> {
-        self.store_batch_inner(state, edge, key, batch).await
-    }
-
-    async fn store_batch_inner(
-        &self,
-        state: &AppState,
-        edge: &str,
-        key: &str,
         mut batch: Batch,
     ) -> Result<IngestReport, IngestError> {
         let ack = batch.ack();
@@ -411,14 +395,13 @@ impl Ingest {
 
         // 5b. Async lookups (core.md §7): verdicts, Blocks, retries, async attachments, re-check
         // deadlines and answers checked against Blocks, in core.db before the ack.
-        let lookup_records: Vec<LookupRecord> = lookups.iter().map(|(_, l)| l.clone()).collect();
         // `log_checks` counts the `check` records applied now, not a resent batch's again.
         let applied = crate::lookups::ingest::apply(
             state,
             edge,
             key,
             lookup_q.into_values().flatten().flatten().chain(checks).collect(),
-            lookup_records,
+            lookups,
         )
         .await
         .map_err(|e| unavailable(&e))?
@@ -453,9 +436,6 @@ impl Ingest {
         }
         if effects.windows_changed {
             state.analysis.wake([]);
-        }
-        if !lookups.is_empty() {
-            self.seams.lookups.send_replace(lookups);
         }
         Ok(report)
     }
@@ -910,7 +890,7 @@ fn enum_str<T: serde::Serialize>(v: &T) -> String {
     }
 }
 
-/// A batch's records, sorted for their stores (`Ingest::store_batch_inner`, step 4).
+/// A batch's records, sorted for their stores (`Ingest::store_batch`, step 4).
 #[derive(Default)]
 struct Sorted {
     /// Answer records, by id.
@@ -920,7 +900,8 @@ struct Sorted {
     deliveries: BTreeMap<Timestamp, Vec<picket_api::logs::DeliveryRecord>>,
     /// Allows, conditions and events (step 5).
     others: Vec<Record>,
-    lookups: Vec<(String, LookupRecord)>,
+    /// Async lookups' answers (step 5b).
+    lookups: Vec<LookupRecord>,
     /// Async lookups' view of each q record, per hour in row order (`None` for `trial_only`).
     lookup_q: BTreeMap<Timestamp, Vec<Option<crate::lookups::ingest::QueryInfo>>>,
     /// And of each `check` record (stored nowhere else, so not in the hours' row order).
@@ -958,9 +939,7 @@ impl Sorted {
                 }
                 Record::Lookup(l) => {
                     s.note_boot(&l.h);
-                    if s.lookups.len() < MAX_LOOKUPS_PER_BATCH {
-                        s.lookups.push((edge.to_string(), l));
-                    }
+                    s.lookups.push(l);
                 }
                 Record::Check(c) => {
                     s.note_boot(&c.h);
@@ -1243,6 +1222,7 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
         attempt_id: q.attempt_id.clone(),
         publication_id: q.publication_id.and_then(|p| i64::try_from(p).ok()),
         temp_allowed: q.temp_allowed,
+        ttl_cap: q.ttl_cap,
         mac: device(who.mac),
         network: device(who.network),
         assignment: who.assignment,
@@ -1410,7 +1390,7 @@ fn tls_version_refused_spec(edge: &str, edge_name: &str, e: &EventRecord) -> Rai
         .filter(|s| crate::config::validate::is_display_name(s))
         .map(str::to_string);
     let mac = decode::event_str(e, "mac")
-        .filter(|m| is_mac(m))
+        .filter(|m| picket_api::unifi::is_mac(m))
         .map(str::to_string);
     let listener = field("listener", 128);
     let who = mac
@@ -1460,17 +1440,6 @@ fn tls_refusal_title(edge_name: &str, shown: &str, listener: &str, offered: Opti
         ),
         _ => format!("Edge {edge_name}: listener {listener} refuses the TLS handshake of {shown}"),
     }
-}
-
-/// A MAC as the edge writes one: six lowercase hex pairs joined by `:`.
-fn is_mac(s: &str) -> bool {
-    s.len() == 17
-        && s.split(':').count() == 6
-        && s.split(':').all(|p| {
-            p.len() == 2
-                && p.bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
 }
 
 /// The refusals a `tls_version_refused` or `tls_refusals_unlogged` event says the edge couldn't

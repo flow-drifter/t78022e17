@@ -1289,7 +1289,7 @@ pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyho
         next.seen = stopped_at.unwrap_or(seen);
         let close_now = !prog.closed && !full;
         let hits = commit.tally.hits;
-        let committed = commit_step(state, &hk, &prog, next, close_now, hour, model, commit).await?;
+        let committed = commit_step(state, &hk, &prog, next, close_now, hour, commit).await?;
         return Ok(StepOutcome {
             hits: if committed { hits } else { 0 },
             more: true,
@@ -1301,10 +1301,6 @@ pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyho
 
 /// Commits a step: alert effects, metrics and the new progress in one core.db transaction,
 /// guarded by the progress the step read. False when another step got there first.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one retro step's progress and results, committed together"
-)]
 async fn commit_step(
     state: &AppState,
     hk: &str,
@@ -1312,7 +1308,6 @@ async fn commit_step(
     mut next: Progress,
     close_now: bool,
     hour: Timestamp,
-    model: Arc<Model>,
     commit: Commit,
 ) -> anyhow::Result<bool> {
     #[cfg(feature = "testkit")]
@@ -1328,7 +1323,6 @@ async fn commit_step(
     let clock = state.clock.clone();
     let hk = hk.to_string();
     let read = read.clone();
-    let _ = &model;
     let done = state
         .db
         .write(move |c| {
@@ -1521,7 +1515,7 @@ async fn run_step(
             drop_values: prog.phase.is_some(),
             ..Default::default()
         };
-        commit_step(state, hk, &prog, next, false, hour, model, commit).await?;
+        commit_step(state, hk, &prog, next, false, hour, commit).await?;
         return Ok(StepOutcome { hits: 0, more: true });
     }
     let matcher = run_matcher(state, &run).await?;
@@ -1539,7 +1533,7 @@ async fn run_step(
     if !matcher.adds {
         let next = finish(prog.clone(), run.id);
         commit.drop_values = prog.phase.is_some();
-        commit_step(state, hk, &prog, next, false, hour, model, commit).await?;
+        commit_step(state, hk, &prog, next, false, hour, commit).await?;
         return Ok(StepOutcome { hits: 0, more: true });
     }
     if matcher.patterns_left_out > 0 && prog.phase.is_none() {
@@ -1663,7 +1657,7 @@ async fn run_step(
                     }
                 }
             }
-            commit_step(state, hk, &prog, next, false, hour, model, commit).await?;
+            commit_step(state, hk, &prog, next, false, hour, commit).await?;
             Ok(StepOutcome { hits: 0, more: true })
         }
         _ => {
@@ -1753,7 +1747,7 @@ async fn run_step(
                 commit.drop_values = true;
             }
             let hits = commit.tally.hits;
-            let ok = commit_step(state, hk, &prog, next, false, hour, model, commit).await?;
+            let ok = commit_step(state, hk, &prog, next, false, hour, commit).await?;
             Ok(StepOutcome {
                 hits: if ok { hits } else { 0 },
                 more: true,

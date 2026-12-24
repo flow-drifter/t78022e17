@@ -87,7 +87,7 @@ fn read(
     let Some(head) = store::published_head(c, &def.id)? else {
         return Ok(Read::Unpublished);
     };
-    Ok(match replay::load_version(c, entries, &def.id, &head, model)? {
+    Ok(match replay::load_version(c, entries, &def.id, &head)? {
         Ok(v) => Read::Rules(Box::new(Reading {
             key: v.head_id,
             spec: v.spec,

@@ -58,7 +58,7 @@ use crate::compiler::source::{
     LocalByFeed, MAX_LOCAL_EXCEPTIONS, OrderKey, Row, View, badfilter_effects, cuts, matcher_by_feed,
 };
 use crate::compiler::spec::{self, Member, Runs, Spec};
-use crate::config::model::{BundlePurpose, Model, Tier};
+use crate::config::model::{BundlePurpose, Tier};
 use crate::entries::{Entries, EntrySource, HEAD, Special};
 use crate::logs::record::Rec;
 
@@ -401,79 +401,30 @@ fn run_format(params_json: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The spec a version was built from: its stored definition; for a version stored without one,
-/// the current definition when its hash matches, else every member feed of its runs, taking
-/// every rule type.
-fn version_spec(bundle: &str, def_json: Option<&str>, def_hash: &str, runs: &Runs, model: &Model) -> Spec {
-    let members: Vec<Member> = match def_json.and_then(|s| serde_json::from_str::<StoredDefinition>(s).ok()) {
-        Some(d) => {
-            let purpose = action_of(&d.purpose);
-            let members = d
-                .members
-                .iter()
-                .enumerate()
-                .map(|(i, m)| Member {
-                    feed: m.feed.clone(),
-                    position: u32::try_from(i).unwrap_or(u32::MAX),
-                    types: m.types.iter().filter_map(|t| RuleType::parse(t)).collect(),
-                    tier: tier_of(&m.tier),
-                    downloaded: false,
-                })
-                .collect();
-            return Spec {
-                id: bundle.to_string(),
-                purpose,
-                members,
-                max_shard_keys: 0,
-                hot_max_mib: None,
-                pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,
-                def_hash: def_hash.to_string(),
-            };
-        }
-        None => match model.bundles.get(bundle) {
-            Some(def) => {
-                let s = Spec::of(def, model);
-                if s.def_hash == def_hash {
-                    return s;
-                }
-                runs.keys()
-                    .enumerate()
-                    .map(|(i, f)| Member {
-                        feed: f.clone(),
-                        position: u32::try_from(i).unwrap_or(u32::MAX),
-                        types: RuleType::ALL.to_vec(),
-                        tier: Tier::Hot,
-                        downloaded: false,
-                    })
-                    .collect()
-            }
-            None => runs
-                .keys()
-                .enumerate()
-                .map(|(i, f)| Member {
-                    feed: f.clone(),
-                    position: u32::try_from(i).unwrap_or(u32::MAX),
-                    types: RuleType::ALL.to_vec(),
-                    tier: Tier::Hot,
-                    downloaded: false,
-                })
-                .collect(),
-        },
-    };
-    let purpose = model
-        .bundles
-        .get(bundle)
-        .map(|b| b.purpose)
-        .unwrap_or(BundlePurpose::Block);
-    Spec {
+/// The spec a version was built from: its stored definition. `None` when that doesn't parse.
+fn version_spec(bundle: &str, def_json: &str, def_hash: &str) -> Option<Spec> {
+    let d: StoredDefinition = serde_json::from_str(def_json).ok()?;
+    let members = d
+        .members
+        .iter()
+        .enumerate()
+        .map(|(i, m)| Member {
+            feed: m.feed.clone(),
+            position: u32::try_from(i).unwrap_or(u32::MAX),
+            types: m.types.iter().filter_map(|t| RuleType::parse(t)).collect(),
+            tier: tier_of(&m.tier),
+            downloaded: false,
+        })
+        .collect();
+    Some(Spec {
         id: bundle.to_string(),
-        purpose,
+        purpose: action_of(&d.purpose),
         members,
         max_shard_keys: 0,
         hot_max_mib: None,
         pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,
         def_hash: def_hash.to_string(),
-    }
+    })
 }
 
 /// Why a member feed of `v` can no longer be read at the version's run, if one can't. Its
@@ -495,7 +446,6 @@ pub fn load_version(
     entries: &Entries,
     bundle: &str,
     short: &str,
-    model: &Model,
 ) -> Result<Result<VersionInfo, Unavailable>> {
     let unavailable = |reason: &str| Unavailable {
         bundle: bundle.to_string(),
@@ -506,7 +456,7 @@ pub fn load_version(
         return Ok(Err(unavailable("not a head id")));
     }
     let short_l = short.to_ascii_lowercase();
-    let row: Option<(String, String, String, String, Option<String>, u32)> = c
+    let row: Option<(String, String, String, String, String, u32)> = c
         .query_row(
             "SELECT head_id, heads_json, feed_runs_json, definition_hash, definition_json, compiler
              FROM bundle_versions
@@ -553,7 +503,9 @@ pub fn load_version(
             formats.insert(feed.clone(), f);
         }
     }
-    let mut spec = version_spec(bundle, def_json.as_deref(), &def_hash, &runs, model);
+    let Some(mut spec) = version_spec(bundle, &def_json, &def_hash) else {
+        return Ok(Err(unavailable("the version's definition doesn't parse")));
+    };
     spec.pattern_budget = head.pattern_budget;
     let v = VersionInfo {
         bundle: bundle.to_string(),
@@ -1377,7 +1329,6 @@ impl ReplayCaches {
         c: &Connection,
         bundle: &str,
         short: &str,
-        model: &Model,
     ) -> Result<Arc<Result<VersionInfo, Unavailable>>> {
         let k = (bundle.to_string(), short.to_string());
         if let Ok(mut m) = self.versions.lock()
@@ -1388,7 +1339,7 @@ impl ReplayCaches {
         {
             return Ok(v);
         }
-        let v = Arc::new(load_version(c, &self.entries, bundle, short, model)?);
+        let v = Arc::new(load_version(c, &self.entries, bundle, short)?);
         if let Ok(mut m) = self.versions.lock() {
             m.insert(k, (Instant::now(), v.clone()), 1);
         }
@@ -1748,11 +1699,10 @@ impl BundleAt {
     pub fn resolve(
         caches: &ReplayCaches,
         c: &Connection,
-        model: &Model,
         bundle: &str,
         v: &BundleVersion,
     ) -> Result<BundleAt> {
-        Self::resolve_one(caches, c, model, bundle, v, false)
+        Self::resolve_one(caches, c, bundle, v, false)
     }
 
     /// [`Self::resolve`]; for a `retained` version, without its own `previous` (the edge retains
@@ -1760,7 +1710,6 @@ impl BundleAt {
     fn resolve_one(
         caches: &ReplayCaches,
         c: &Connection,
-        model: &Model,
         bundle: &str,
         v: &BundleVersion,
         retained: bool,
@@ -1768,7 +1717,7 @@ impl BundleAt {
         match v {
             BundleVersion::Plain(short) => Ok(BundleAt {
                 bundle: bundle.to_string(),
-                head: caches.version(c, bundle, short, model)?,
+                head: caches.version(c, bundle, short)?,
                 shards: Vec::new(),
                 cold: Vec::new(),
                 ip_shards: HashMap::new(),
@@ -1779,40 +1728,37 @@ impl BundleAt {
                 retained,
             }),
             BundleVersion::Parts(p) => {
-                let head = caches.version(c, bundle, &p.head, model)?;
+                let head = caches.version(c, bundle, &p.head)?;
                 let mut shards = Vec::new();
                 let truncated = p.shards.len() > MAX_PARTS
                     || p.cold_shards.len() > MAX_PARTS
                     || p.ip_shards.len() > MAX_PARTS;
                 for (n, h) in p.shards.iter().take(MAX_PARTS) {
                     if let Ok(n) = n.parse::<u32>() {
-                        shards.push((n, caches.version(c, bundle, h, model)?));
+                        shards.push((n, caches.version(c, bundle, h)?));
                     }
                 }
                 let mut cold = Vec::new();
                 for (n, h) in p.cold_shards.iter().take(MAX_PARTS) {
                     let Ok(n) = n.parse::<u32>() else { continue };
                     let heads = match h {
-                        ColdShardVersion::One(h) => vec![caches.version(c, bundle, h, model)?],
-                        ColdShardVersion::Moving([a, b]) => vec![
-                            caches.version(c, bundle, a, model)?,
-                            caches.version(c, bundle, b, model)?,
-                        ],
+                        ColdShardVersion::One(h) => vec![caches.version(c, bundle, h)?],
+                        ColdShardVersion::Moving([a, b]) => {
+                            vec![caches.version(c, bundle, a)?, caches.version(c, bundle, b)?]
+                        }
                     };
                     cold.push((n, heads));
                 }
                 let mut ip_shards = HashMap::new();
                 for (id, h) in p.ip_shards.iter().take(MAX_PARTS) {
-                    ip_shards.insert(id.clone(), caches.version(c, bundle, h, model)?);
+                    ip_shards.insert(id.clone(), caches.version(c, bundle, h)?);
                 }
                 let patterns = match p.segments.get("patterns.bin") {
-                    Some(h) => Some(caches.version(c, bundle, h, model)?),
+                    Some(h) => Some(caches.version(c, bundle, h)?),
                     None => None,
                 };
                 let previous = match &p.previous {
-                    Some(pv) if !retained => {
-                        Some(Box::new(Self::resolve_one(caches, c, model, bundle, pv, true)?))
-                    }
+                    Some(pv) if !retained => Some(Box::new(Self::resolve_one(caches, c, bundle, pv, true)?)),
                     _ => None,
                 };
                 Ok(BundleAt {
@@ -2782,11 +2728,15 @@ mod tests {
             def_hash: "h".into(),
         };
         let j = definition_json(&spec);
-        let back = version_spec("b", Some(&j), "h", &Runs::new(), &Model::default());
+        let back = version_spec("b", &j, "h").unwrap();
         assert_eq!(back.members.len(), 1);
         assert_eq!(back.members[0].types, vec![RuleType::Dns]);
         assert_eq!(back.members[0].tier, Tier::Cold);
         assert_eq!(back.purpose, BundlePurpose::Block);
+        // One that doesn't parse is never guessed.
+        for bad in ["", "null", "{}", r#"{"purpose":"block"}"#] {
+            assert!(version_spec("b", bad, "h").is_none(), "{bad}");
+        }
     }
 
     fn version_at(

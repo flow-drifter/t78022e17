@@ -859,6 +859,10 @@ pub struct QueryRecord {
     /// outside the published manifest.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub temp_allowed: bool,
+    /// Seconds the temporary allow an answer passed on had left, which capped the TTLs the client
+    /// got (also a stale answer's). Left out when no such allow decided, or it has no end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_cap: Option<u32>,
     /// Active trial bundles on the profile that would have blocked (or rewritten on query name)
     /// this answered query. Each matching trial bundle appears at most once.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1600,16 +1604,18 @@ mod tests {
         assert!(!serialized.contains("attempt_id"));
         assert!(!serialized.contains("publication_id"));
         assert!(!serialized.contains("temp_allowed"));
+        assert!(!serialized.contains("ttl_cap"));
 
         let with = line.replace(
             r#""upstream":null"#,
-            r#""attempt_id":"a1b2c3d4e5f60708","publication_id":42,"temp_allowed":true,"upstream":null"#,
+            r#""attempt_id":"a1b2c3d4e5f60708","publication_id":42,"temp_allowed":true,"ttl_cap":90,"upstream":null"#,
         );
         let r = parse_line(&with).unwrap();
         let LogRecord::Query(q) = &r else { panic!() };
         assert_eq!(q.attempt_id.as_deref(), Some("a1b2c3d4e5f60708"));
         assert_eq!(q.publication_id, Some(42));
         assert!(q.temp_allowed);
+        assert_eq!(q.ttl_cap, Some(90));
         let back = serde_json::to_string(&r).unwrap();
         assert_eq!(parse_line(&back).unwrap(), r);
 

@@ -245,7 +245,7 @@ impl Evaluator<'_> {
             let retained = self
                 .heads
                 .get(bundle)
-                .map(|h| self.caches.version(self.c, bundle, h, self.model))
+                .map(|h| self.caches.version(self.c, bundle, h))
                 .transpose()?;
             let unchanged = retained
                 .as_deref()
@@ -514,7 +514,6 @@ impl Evaluator<'_> {
             let at = replay::BundleAt::resolve(
                 self.caches,
                 self.c,
-                self.model,
                 bundle,
                 &picket_api::logs::BundleVersion::Plain(head.clone()),
             )?;

@@ -65,6 +65,9 @@ pub struct Rec {
     pub publication_id: Option<i64>,
     /// True when a response-stage temporary allow decided an item of this query (#153 §4).
     pub temp_allowed: bool,
+    /// The cap on the reply's TTLs from the temporary allow the answer passed on (`None` too in
+    /// partitions before log schema 13).
+    pub ttl_cap: Option<u32>,
     /// An edge's evidence (#729; `None` in partitions before log schema 8).
     pub mac: Option<String>,
     pub network: Option<String>,
@@ -136,6 +139,7 @@ const COLUMNS: &[(&str, &str)] = &[
     ("link", "NULL"),
     ("trial_only", "0"),
     ("trials_json", "NULL"),
+    ("ttl_cap", "NULL"),
 ];
 
 /// The SELECT that reads records from `events e` (with its version set and answer); append a
@@ -274,10 +278,11 @@ pub fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Rec> {
             .get::<_, Option<String>>(52)?
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default(),
-        versions_json: r.get::<_, Option<String>>(53)?.unwrap_or_default(),
-        versions_blake3: r.get::<_, Option<String>>(54)?.unwrap_or_default(),
-        answer_wire: r.get(55)?,
-        has_trace: r.get::<_, Option<i64>>(56)?.unwrap_or(0) != 0,
+        ttl_cap: r.get(53)?,
+        versions_json: r.get::<_, Option<String>>(54)?.unwrap_or_default(),
+        versions_blake3: r.get::<_, Option<String>>(55)?.unwrap_or_default(),
+        answer_wire: r.get(56)?,
+        has_trace: r.get::<_, Option<i64>>(57)?.unwrap_or(0) != 0,
     })
 }
 

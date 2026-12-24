@@ -261,6 +261,9 @@ pub fn record_json(r: &Rec) -> String {
         if r.temp_allowed {
             o.insert("temp_allowed".into(), serde_json::Value::Bool(true));
         }
+        if let Some(cap) = r.ttl_cap {
+            o.insert("ttl_cap".into(), serde_json::Value::from(cap));
+        }
     }
     serde_json::to_string(&v).unwrap_or_else(|_| "{}".into())
 }
@@ -332,7 +335,6 @@ impl Capture {
     /// writer, inside the transaction that admits (every admission in this module does).
     pub fn ensure_counted(&self, c: &Connection) -> rusqlite::Result<()> {
         if !self.counted.load(Ordering::SeqCst) {
-            normalize_rules(c)?;
             self.recount(c)?;
         }
         Ok(())
@@ -679,29 +681,6 @@ pub(crate) fn insert_rule_in(
             bf_json
         ])?;
     Ok(n > 0)
-}
-
-/// Re-derives the rules' lookup columns from `rule_json` where they are missing (a rule stored
-/// without them).
-fn normalize_rules(c: &Connection) -> rusqlite::Result<()> {
-    let rows: Vec<(i64, String)> = {
-        let mut st = c.prepare(
-            "SELECT alert_id, rule_json FROM alert_evidence_rules
-             WHERE domain = '' AND answers = 0 AND has_ips = 0 LIMIT 100000",
-        )?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?
-    };
-    for (id, j) in rows {
-        let Ok(rule) = serde_json::from_str::<EvidenceRule>(&j) else {
-            continue;
-        };
-        c.execute(
-            "UPDATE alert_evidence_rules SET domain = ?2, answers = ?3, has_ips = ?4 WHERE alert_id = ?1",
-            params![id, rule.lookup_domain(), rule.answers, !rule.ips.is_empty()],
-        )?;
-    }
-    Ok(())
 }
 
 /// Raises `spec` (a security alert) in `tx` and, when the alert has no evidence rule yet, stores

@@ -992,6 +992,7 @@ pub(crate) mod tests {
             attempt_id: None,
             publication_id: None,
             temp_allowed: false,
+            ttl_cap: None,
             trials: vec![],
             trial_only: false,
         }

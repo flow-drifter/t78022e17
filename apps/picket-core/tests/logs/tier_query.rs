@@ -7,7 +7,7 @@ use crate::common;
 use std::time::Duration;
 
 use common::bundles::{build_row, get, put_entity, save, settle, ui, wait};
-use common::logs::{Setup, short, ts};
+use common::logs::{Setup, answer_record, answer_wire, short, ts};
 use common::unifi::list_clients;
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -62,6 +62,52 @@ async fn a_truncated_rewrite_shows_the_tc_form() {
     assert!(d["response"]["wire"].as_str().is_some(), "{d}");
     // The preview stays in the record itself.
     assert_eq!(d["answers"], json!(["192.0.2.9"]), "{d}");
+}
+
+/// The details show the TTLs the client got for an answer passed by a temporary allow: capped at
+/// what the allow had left, below the profile's minimum (30) too, for a fresh and a stale answer
+/// and for one over the 2,048 bytes a logged reply may have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn details_show_the_ttl_a_temporary_allow_capped() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    let now = time.now() - jiff::SignedDuration::from_secs(30);
+    let many: Vec<[u8; 4]> = (0..100).map(|i| [198, 51, 100, i]).collect();
+    // The upstream's TTL is 256, the profile's most 120 and a stale answer's 30.
+    let cases = [
+        ("free.example", 1, false, None, 120),
+        ("fresh.example", 1, false, Some(20), 20),
+        ("stale-free.example", 1, true, None, 30),
+        ("stale.example", 1, true, Some(20), 20),
+        ("large.example", 100, false, Some(20), 20),
+    ];
+    let mut lines = Vec::new();
+    for (i, (name, addrs, stale, cap, _)) in (0u64..).zip(cases) {
+        let wire = answer_wire(name, &[], &many[..addrs]);
+        assert_eq!(wire.len() > 2048, addrs == 100);
+        let (id, answer) = answer_record("b-ttl", 2 * i + 1, now, &wire);
+        let mut r = s.q("b-ttl", 2 * i + 2, now, name, "allow", Value::Null);
+        r["proto"] = json!("tcp");
+        r["answer_id"] = json!(id);
+        r["received_at"] = json!(ts(now));
+        r["age_s"] = json!(0);
+        r["upstream"] =
+            json!({"group": "default", "upstream": "u", "cached": stale, "stale": stale, "ms": 1});
+        if let Some(cap) = cap {
+            r["ttl_cap"] = json!(cap);
+        }
+        lines.extend([answer, r]);
+    }
+    s.post(lines).await;
+    for (i, (name, addrs, _, _, ttl)) in (0i64..).zip(cases) {
+        let id = picket_core::logs::record::record_id(&ts(now), &s.edge.id, "b-ttl", 2 * i + 2);
+        let (st, d) = get(&s.c, &format!("/logs/{id}")).await;
+        assert_eq!(st, 200, "{d}");
+        assert_eq!(d["response"]["source"], "answer", "{name}: {d}");
+        let shown = d["response"]["decoded"]["answer"].as_array().unwrap();
+        assert_eq!(shown.len(), addrs, "{name}");
+        assert!(shown.iter().all(|r| r["ttl"] == ttl), "{name}: {}", shown[0]);
+    }
 }
 
 /// #133: a record of an answer the edge's firewall replaced by SERVFAIL keeps why (`fw.servfail`,
