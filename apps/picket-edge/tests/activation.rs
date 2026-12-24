@@ -1167,7 +1167,7 @@ async fn a_shared_verdict_directory_is_repaired_on_disk_before_offline_restart()
             .get()
             .configs
             .first()
-            .is_some_and(|c| c.object == core.config_id()))
+            .is_some_and(|c| c.hash == core.config_id()))
         .await
     );
     let idx = &head.manifest.base_idx.blake3;

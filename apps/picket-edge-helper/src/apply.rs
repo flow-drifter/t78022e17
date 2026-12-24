@@ -5,34 +5,11 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use picket_helper_api::FwMode;
-use picket_helper_api::helper::{ApplyRequest, InterfaceMode, RedirectCheck};
+use picket_helper_api::helper::{ApplyRequest, IfName, InterfaceMode, RedirectCheck};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use crate::rules::{Desired, MAX_INTERFACES, truncate, valid_ifname};
-
-/// An interface name, checked before making an owned copy. serde_json may use a scratch buffer
-/// for escaped strings; that buffer is bounded by the 1 MiB wire limit, independently of count.
-struct Ifname(String);
-
-impl<'de> Deserialize<'de> for Ifname {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Name;
-        impl Visitor<'_> for Name {
-            type Value = Ifname;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an interface name")
-            }
-            fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
-                if !valid_ifname(s) {
-                    return Err(E::custom(format!("invalid interface name {:?}", truncate(s))));
-                }
-                Ok(Ifname(s.to_owned()))
-            }
-        }
-        d.deserialize_str(Name)
-    }
-}
+use crate::rules::{Desired, MAX_INTERFACES};
 
 /// Unlike Vec's deserializer, do not trust size_hint or grow past the supported count
 /// (`MAX_INTERFACES`, which also bounds the redirect checks): too many `what`.
@@ -80,7 +57,7 @@ where
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Interface {
-    name: Option<Ifname>,
+    name: Option<IfName>,
     mode: FwMode,
 }
 
@@ -88,7 +65,7 @@ struct Interface {
 #[serde(default)]
 struct Redirect {
     #[serde(deserialize_with = "interfaces")]
-    interfaces: Vec<Ifname>,
+    interfaces: Vec<IfName>,
     port: u16,
     ipv6: bool,
 }
@@ -112,7 +89,7 @@ impl Apply {
                 .interfaces
                 .into_iter()
                 .map(|i| InterfaceMode {
-                    name: i.name.map(|Ifname(s)| s).unwrap_or_default(),
+                    name: i.name.map(|n| n.to_string()).unwrap_or_default(),
                     mode: i.mode,
                 })
                 .collect(),
@@ -120,7 +97,7 @@ impl Apply {
                 .redirect
                 .into_iter()
                 .map(|r| RedirectCheck {
-                    interfaces: r.interfaces.into_iter().map(|Ifname(s)| s).collect(),
+                    interfaces: r.interfaces.iter().map(IfName::to_string).collect(),
                     port: r.port,
                     ipv6: r.ipv6,
                 })

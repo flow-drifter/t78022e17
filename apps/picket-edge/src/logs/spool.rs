@@ -57,11 +57,10 @@ pub const SEGMENT_BYTES: u64 = 1 << 20;
 pub const SEGMENT_RAW: u64 = 8 << 20;
 /// Raw (uncompressed) bytes per gzip member.
 const MEMBER_RAW: usize = 512 << 10;
-/// Most decompressed bytes read from one segment. Above what this release writes (one member
-/// can carry a segment past [`SEGMENT_RAW`] by at most one record and its answer), and as high as
-/// earlier releases read, so their segments still read back whole.
-pub const MAX_SEGMENT_RAW: u64 = 64 << 20;
-const _: () = assert!(SEGMENT_RAW + super::MAX_LINE as u64 + (64 << 10) <= MAX_SEGMENT_RAW);
+/// Most decompressed bytes read from one segment: the most written to one. A member can carry a
+/// segment past [`SEGMENT_RAW`] by at most one record and its answer. An update must still read
+/// the segments of the release before it: lower what is written before lowering this.
+pub const MAX_SEGMENT_RAW: u64 = SEGMENT_RAW + super::MAX_LINE as u64 + (64 << 10);
 /// Space above a floor before `spool_evicting` clears.
 const FLOOR_HEADROOM: u64 = 2 << 20;
 /// `<data_dir>/spool/<NEXT_FILE>`: the first segment number no run may have handed out yet.

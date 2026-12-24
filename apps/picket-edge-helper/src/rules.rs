@@ -15,8 +15,6 @@ use serde::{Deserialize, Serialize};
 /// Most protected or redirect interfaces in one `apply`: core refuses more at save time
 /// (`picket_helper_api::FIREWALL_INTERFACES`, decision record 0130).
 pub const MAX_INTERFACES: usize = picket_helper_api::FIREWALL_INTERFACES;
-/// `IFNAMSIZ` - 1.
-pub const MAX_IFNAME: usize = picket_helper_api::helper::IfName::MAX;
 pub const RULES_FILE: &str = "rules.json";
 /// Largest `rules.json` read back (a full `apply` fits a 1 MiB frame).
 pub const RULES_MAX: u64 = 4 << 20;
@@ -33,11 +31,6 @@ pub struct Desired {
     pub unifi_dot_managed: bool,
 }
 
-/// A kernel interface name, safe to put in an iptables rule ([`picket_helper_api::helper::IfName`]).
-pub fn valid_ifname(s: &str) -> bool {
-    picket_helper_api::helper::IfName::valid(s)
-}
-
 pub(crate) fn truncate(s: &str) -> String {
     s.chars().take(40).collect()
 }
@@ -49,7 +42,7 @@ impl Desired {
         }
         let mut ifs: Vec<(String, FwMode)> = Vec::with_capacity(r.interfaces.len());
         for i in &r.interfaces {
-            if !valid_ifname(&i.name) {
+            if !IfName::valid(&i.name) {
                 return Err(format!("invalid interface name {:?}", truncate(&i.name)));
             }
             match ifs.iter().find(|(n, _)| n == &i.name) {
@@ -70,7 +63,7 @@ impl Desired {
             }
             let mut names = BTreeSet::new();
             for n in &rd.interfaces {
-                if !valid_ifname(n) {
+                if !IfName::valid(n) {
                     return Err(format!("redirect: invalid interface name {:?}", truncate(n)));
                 }
                 if !seen.insert(n.clone()) && !names.contains(n) {
@@ -193,10 +186,10 @@ mod tests {
             "..",
             "eth\n0",
         ] {
-            assert!(!valid_ifname(bad), "{bad:?}");
+            assert!(!IfName::valid(bad), "{bad:?}");
         }
         for good in ["br0", "eth4", "br10", "switch0.10", "wg_0", "vlan-1"] {
-            assert!(valid_ifname(good), "{good}");
+            assert!(IfName::valid(good), "{good}");
         }
     }
 

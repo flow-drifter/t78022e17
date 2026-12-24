@@ -101,8 +101,21 @@ impl Serialize for IfName {
 
 impl<'de> Deserialize<'de> for IfName {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
-        IfName::new(&s).ok_or_else(|| serde::de::Error::custom("invalid interface name"))
+        /// Checks the name as the input holds it: no copy is made of one that is too long.
+        struct Name;
+        impl serde::de::Visitor<'_> for Name {
+            type Value = IfName;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an interface name")
+            }
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<IfName, E> {
+                IfName::new(s).ok_or_else(|| {
+                    let shown: String = s.chars().take(40).collect();
+                    E::custom(format_args!("invalid interface name {shown:?}"))
+                })
+            }
+        }
+        d.deserialize_str(Name)
     }
 }
 

@@ -2948,7 +2948,7 @@ impl BundleManager {
             .configs
             .first()
             .filter(|sc| sc.hash != t.config_hash)
-            .map(|sc| sc.object.clone());
+            .map(|sc| sc.hash.clone());
         if newest.is_none() && fallen.is_empty() {
             return None;
         }

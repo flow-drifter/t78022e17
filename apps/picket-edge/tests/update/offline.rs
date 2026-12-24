@@ -336,13 +336,7 @@ async fn stale_restart_selection_defers_handoff_until_repaired() {
     fs::write(&path, bytes).unwrap();
     edge.state
         .update(|s| {
-            s.configs.insert(
-                0,
-                StoredConfig {
-                    hash: hash.clone(),
-                    object: hash,
-                },
-            );
+            s.configs.insert(0, StoredConfig { hash });
         })
         .unwrap();
     let error = update_command(edge, true).await.unwrap_err();
