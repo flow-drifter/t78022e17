@@ -414,6 +414,13 @@ pub struct IpShardRow {
     pub created_at: String,
 }
 
+impl IpShardRow {
+    /// What the overlay of the address shard `id` takes on an edge.
+    pub fn overlay_bytes(&self, id: IpShardId) -> u64 {
+        picket_bundle::alloc::ip_overlay_bytes(id.is_v4(), self.overlay_entries)
+    }
+}
+
 pub fn ip_shard_rows(c: &Connection, bundle: &str) -> rusqlite::Result<BTreeMap<IpShardId, IpShardRow>> {
     let mut st = c.prepare(
         "SELECT ip_shard, runs, mem_bytes, overlay_entries, deltas, coalesce(created_at, '')

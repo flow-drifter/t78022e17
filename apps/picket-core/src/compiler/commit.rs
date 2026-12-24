@@ -331,18 +331,13 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                 )?;
                 for r in &head.ip_shards {
                     let row = a.ip_rows.get(&r.ip_shard).cloned().unwrap_or_default();
-                    let per = if r.ip_shard.is_v4() {
-                        super::assemble::IP4_OVERLAY_BYTES
-                    } else {
-                        super::assemble::IP6_OVERLAY_BYTES
-                    };
                     ins.execute(params![
                         b,
                         r.ip_shard.to_string(),
                         r.base,
                         r.base_seq,
                         r.seq,
-                        crate::util::sat_i64(row.overlay_entries.saturating_mul(per)),
+                        crate::util::sat_i64(row.overlay_bytes(r.ip_shard)),
                         row.created_at,
                         row.runs,
                         row.mem_bytes,

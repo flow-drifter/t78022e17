@@ -14,7 +14,9 @@
 //!   the reader's op cap, or its base is 30 days old; and, before publishing, while the overlays on
 //!   an edge carrying the bundle would pass its `overlay_budget_mib` after this build, the part
 //!   with the largest overlay is rebuilt first ([`overlay_compaction`]: this bundle's parts in the
-//!   build, another bundle's as its compaction build, `Request::compact`). The daily compaction
+//!   build, another bundle's as its compaction build, `Request::compact`). While the head would name
+//!   more deltas than fit in the size a reader accepts, or its longest chains would all reach their
+//!   limit together, the parts with the longest ones are rebuilt ([`head_compaction`]); a head that is too large all the same fails the build. The daily compaction
 //!   build applies the base-age backstop to untouched shards.
 //! - **Bases** (stage `Base`, one per step): streamed from the shard's state, sorted by reversed
 //!   name: the materialised rows merged with the build's ops, or a fresh build's staged keys
@@ -41,7 +43,7 @@ use picket_bundle::checksum::SetChecksum;
 use picket_bundle::delta::DeltaInput;
 use picket_bundle::hash::KeyHash;
 use picket_bundle::head::{
-    COLD_PAGES, DeltaRef, Head, Hint, IpPatternClass, IpShardRef, PATTERNS, RICH, ShardRef,
+    COLD_PAGES, DeltaRef, Head, Hint, IpPatternClass, IpShardRef, MAX_HEAD_BYTES, PATTERNS, RICH, ShardRef,
 };
 use picket_bundle::ips::{IpShardId, Run};
 use picket_bundle::overrides::OverridesRef;
@@ -68,10 +70,11 @@ use super::tier::HotCost;
 pub const MAX_CHAIN_DELTAS: u64 = 1000;
 /// A base this old is rebuilt (bundles.md §5).
 pub const MAX_BASE_AGE_DAYS: i64 = 30;
-/// Bytes an IPv4 / IPv6 overlay run takes on the edge (bundles.md §6): the native tuple the
-/// reader holds, [`picket_bundle::alloc::ip_run_bytes`] (#153 §5.1).
-pub const IP4_OVERLAY_BYTES: u64 = 16;
-pub const IP6_OVERLAY_BYTES: u64 = 48;
+/// The most bytes a delta reference takes in a head, with its comma.
+const DELTA_REF_BYTES: usize = 144;
+/// Bytes a head keeps for all but its delta references and feed runs: its parts' bases (at most 769,
+/// under 400 bytes each), directories and segments.
+const HEAD_REST_BYTES: usize = 1 << 20;
 
 /// What the IP pass computed ([`super::ipfold`]).
 #[derive(Clone, Debug, Default)]
@@ -900,6 +903,9 @@ async fn plan_parts(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     if !fresh {
         overlay_compaction(cx, ctx, &mut a, prev_head.as_ref()).await?;
         hot_limit_compaction(cx, ctx, &mut a).await?;
+        if let Some(head) = &prev_head {
+            head_compaction(&mut a, &ip, head, max_head_deltas(&ctx.runs));
+        }
     }
     queue_tasks(&mut a);
     if !fresh {
@@ -1416,6 +1422,90 @@ async fn hot_limit_compaction(cx: &BuildCx, ctx: &Ctx, a: &mut Assembly) -> Resu
     Ok(())
 }
 
+/// Gives a part that would keep its base a new one in this build.
+fn rebuild_part(a: &mut Assembly, id: &PartId) {
+    let (pp, s) = match id {
+        PartId::Shard(Part::Hot, s) => (a.hot.as_mut(), *s),
+        PartId::Shard(Part::Cold, s) => (a.cold.as_mut(), *s),
+        PartId::Ip(id) => {
+            a.ip_bases.insert(*id);
+            return;
+        }
+    };
+    if let Some(pp) = pp {
+        pp.deltas.remove(&s);
+        pp.bases.insert(s, vec![s]);
+    }
+}
+
+/// How many delta references a head naming the feed runs `runs` may hold: at that many it is still
+/// within the size a reader accepts.
+fn max_head_deltas(runs: &super::spec::Runs) -> u64 {
+    let rest = HEAD_REST_BYTES + super::spec::runs_json(runs).len();
+    (MAX_HEAD_BYTES.saturating_sub(rest) / DELTA_REF_BYTES) as u64
+}
+
+/// Keeps the head within `max` delta references ([`max_head_deltas`]). A chain's own limit doesn't:
+/// a head has up to 769 parts (256 hot, 256 cold and 257 address shards). The longest chains are
+/// rebuilt first, the smaller part of two as long, and no more of them than needed.
+///
+/// Chains that grow together would also reach their own limit together, and all be rebuilt in one
+/// build. So the longest one is rebuilt early when the chains no longer leave room to take them one
+/// per build: one as long as [`MAX_CHAIN_DELTAS`], one a delta shorter, and so on.
+fn head_compaction(a: &mut Assembly, ip: &IpOutcome, prev_head: &Head, max: u64) {
+    // The parts that keep their base: the references each would have, its size, the part.
+    let mut chains: Vec<(u64, u64, PartId)> = Vec::new();
+    for pp in [a.hot.as_ref(), a.cold.as_ref()].into_iter().flatten() {
+        for e in pp
+            .dir
+            .entries()
+            .iter()
+            .filter(|e| !pp.bases.contains_key(&e.shard))
+        {
+            let row = a.prev_rows.get(&(pp.part, e.shard));
+            let (deltas, keys) = row.map_or((0, 0), |r| (r.deltas, r.keys));
+            let refs = deltas.saturating_add(u64::from(pp.deltas.contains(&e.shard)));
+            chains.push((refs, keys, PartId::Shard(pp.part, e.shard)));
+        }
+    }
+    for id in prev_head.ip_shards.iter().map(|r| r.ip_shard) {
+        let changed = ip.changed.get(&id);
+        if a.ip_bases.contains(&id) || changed == Some(&0) {
+            continue;
+        }
+        let (deltas, runs) = a.prev_ip_rows.get(&id).map_or((0, 0), |r| (r.deltas, r.runs));
+        let refs = deltas.saturating_add(u64::from(changed.is_some()));
+        chains.push((refs, runs, PartId::Ip(id)));
+    }
+    let mut total = chains.iter().fold(0u64, |n, (refs, ..)| n.saturating_add(*refs));
+    chains.sort_by_key(|(refs, size, _)| (std::cmp::Reverse(*refs), *size));
+    let due = (0u64..)
+        .zip(&chains)
+        .map(|(i, (refs, ..))| refs.saturating_add(i).saturating_sub(MAX_CHAIN_DELTAS))
+        .max()
+        .unwrap_or(0);
+    for (i, (refs, _, id)) in (0u64..).zip(chains) {
+        if total <= max && i >= due {
+            break;
+        }
+        rebuild_part(a, &id);
+        total = total.saturating_sub(refs);
+    }
+}
+
+/// The head's blob. A head larger than a reader accepts is an error: published, no edge would take it
+/// and no later build could start from it.
+fn head_blob(head: &Head) -> Result<Blob> {
+    let (bytes, _) = head.to_blob();
+    if bytes.len() > MAX_HEAD_BYTES {
+        bail!(
+            "the bundle's head would take {} bytes, more than the {MAX_HEAD_BYTES} an edge accepts",
+            bytes.len()
+        );
+    }
+    Ok(Blob::new(bytes))
+}
+
 /// Keeps this build's head within the `overlay_budget_mib` of every edge carrying the bundle
 /// (bundles.md §5): while the edge's overlays after this build (the other heads its config names,
 /// verdict sets as far as core knows them, and this bundle's hot, cold and IP shards after their
@@ -1466,14 +1556,10 @@ async fn overlay_compaction(
         if a.ip_bases.contains(&id) || ip.changed.get(&id).is_some_and(|runs| *runs == 0) {
             continue;
         }
-        let row = a.prev_ip_rows.get(&id).cloned().unwrap_or_default();
+        let mut row = a.prev_ip_rows.get(&id).cloned().unwrap_or_default();
         let grow = ip.ops.get(&id).copied().unwrap_or(0);
-        let unit = if id.is_v4() {
-            IP4_OVERLAY_BYTES
-        } else {
-            IP6_OVERLAY_BYTES
-        };
-        let bytes = row.overlay_entries.saturating_add(grow).saturating_mul(unit);
+        row.overlay_entries = row.overlay_entries.saturating_add(grow);
+        let bytes = row.overlay_bytes(id);
         if bytes > 0 {
             mine.insert(part_id(&PartId::Ip(id)), bytes);
         }
@@ -1510,22 +1596,8 @@ async fn overlay_compaction(
             }
             match owner {
                 None => {
-                    match parse_part_id(&pid) {
-                        Some(PartId::Shard(part, s)) => {
-                            let pp = match part {
-                                Part::Hot => a.hot.as_mut(),
-                                Part::Cold => a.cold.as_mut(),
-                            };
-                            if let Some(pp) = pp {
-                                pp.deltas.remove(&s);
-                                pp.bases.insert(s, vec![s]);
-                            }
-                        }
-                        Some(PartId::Ip(id)) => {
-                            a.ip_bases.insert(id);
-                        }
-                        None => continue,
-                    }
+                    let Some(id) = parse_part_id(&pid) else { continue };
+                    rebuild_part(a, &id);
                     mine.remove(&pid);
                     total = total.saturating_sub(bytes);
                 }
@@ -2129,8 +2201,7 @@ async fn finish(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
         Some(p) if same_but_time(p, &head) => p.clone(),
         _ => head,
     };
-    let (hb, _) = head.to_blob();
-    let head_blob = Blob::new(hb);
+    let head_blob = head_blob(&head)?;
     // Every blob the head names (unchanged bases' files from their manifests).
     let (mut named, manifests) = named_blobs(&a, &head, &head_blob.id, patterns_id, rich_id);
     named.extend(manifest_files(cx, manifests).await?);
@@ -2318,12 +2389,7 @@ fn edge_sizes(head: &Head, a: &Assembly) -> (u64, u64) {
         overlay = overlay.saturating_add(row.overlay_bytes());
     }
     for (id, row) in &a.ip_rows {
-        overlay += row.overlay_entries
-            * if id.is_v4() {
-                IP4_OVERLAY_BYTES
-            } else {
-                IP6_OVERLAY_BYTES
-            };
+        overlay = overlay.saturating_add(row.overlay_bytes(*id));
     }
     (mem, overlay)
 }
@@ -2566,5 +2632,206 @@ mod tests {
             untouched_old_v6,
         ]);
         assert_eq!(a.ip_bases, expected);
+    }
+
+    /// Parts that every update changes get their new bases one after the other, not all in the build in
+    /// which their chains reach the limit, whether or not the head's size limits them too.
+    #[test]
+    fn chains_that_grow_together_are_not_rebuilt_together() {
+        let max = max_head_deltas(&super::super::spec::Runs::new());
+        for n in [64u8, 110, 220] {
+            let ids: Vec<IpShardId> = (1..=n).map(IpShardId::V4).collect();
+            let prev = prev_head_with(&ids);
+            // Parts of different sizes: the smaller of two chains as long goes first.
+            let row = |id: &IpShardId| IpShardRow {
+                runs: u64::from(id.code()),
+                ..ip_row("", 0)
+            };
+            let mut rows: BTreeMap<IpShardId, IpShardRow> = ids.iter().map(|id| (*id, row(id))).collect();
+            let ip = IpOutcome {
+                changed: ids.iter().map(|id| (*id, 1)).collect(),
+                ..IpOutcome::default()
+            };
+            let mut rebuilt = 0;
+            for _ in 0..3_000 {
+                let mut a = Assembly {
+                    prev_ip_rows: rows,
+                    ..Assembly::default()
+                };
+                head_compaction(&mut a, &ip, &prev, max);
+                rows = a.prev_ip_rows;
+                for (id, row) in &mut rows {
+                    row.deltas = if a.ip_bases.contains(id) {
+                        0
+                    } else {
+                        row.deltas + 1
+                    };
+                    assert!(row.deltas <= MAX_CHAIN_DELTAS);
+                }
+                assert!(
+                    a.ip_bases.len() <= 1,
+                    "{} of {n} parts in one build",
+                    a.ip_bases.len()
+                );
+                rebuilt += a.ip_bases.len();
+            }
+            // Early, but not much: a chain still gets to about its limit or its share of the head.
+            assert!(rebuilt < usize::from(n) * 5, "{rebuilt} bases for {n} parts");
+        }
+    }
+
+    /// A bundle with every part a head can have, each changed by every update, at the longest values a
+    /// delta reference takes: the head always loads, no update rebuilds more than a few parts, and
+    /// one that touches a single part never more than one.
+    #[test]
+    fn a_head_of_many_long_chains_stays_readable() {
+        use picket_bundle::shard_dir::ShardEntry;
+        let delta = |seq: u64| DeltaRef {
+            seq: u64::from(u32::MAX) + seq,
+            blake3: "a".repeat(64),
+            size: picket_bundle::delta::MAX_DELTA_BYTES,
+            ops: u32::try_from(picket_bundle::delta::MAX_OPS).unwrap(),
+            raw: picket_bundle::delta::MAX_DELTA_BYTES,
+        };
+        let one = serde_json::to_vec(&delta(0)).unwrap().len() + 1;
+        assert!(one <= DELTA_REF_BYTES, "{one}");
+        let runs: super::super::spec::Runs = (0..200).map(|i| (format!("feed-{i}"), i64::MAX)).collect();
+        let max = max_head_deltas(&runs);
+
+        let dir = |from: u32| {
+            let entries = (0u32..256)
+                .map(|i| ShardEntry {
+                    prefix: i,
+                    prefix_bits: 8,
+                    shard: from + i,
+                })
+                .collect();
+            ShardDir::new(entries).unwrap()
+        };
+        let ids: Vec<IpShardId> = (0..=255).map(IpShardId::V4).chain([IpShardId::V6]).collect();
+        let ip_of = |changed: &[IpShardId]| IpOutcome {
+            changed: changed.iter().map(|id| (*id, 1)).collect(),
+            ..IpOutcome::default()
+        };
+        let part = |part: Part, from: u32, touched: bool| PartPlan {
+            part,
+            dir: dir(from),
+            next: from + 256,
+            bases: BTreeMap::new(),
+            deltas: if touched {
+                (from..from + 256).collect()
+            } else {
+                BTreeSet::new()
+            },
+            counts: BTreeMap::new(),
+            cant_split: Vec::new(),
+            renumber: Vec::new(),
+        };
+        let prev = prev_head_with(&ids);
+        let (mut rows, mut ip_rows) = (HashMap::new(), BTreeMap::new());
+        let mut plan = |touched: bool, ip: &IpOutcome| {
+            let mut a = Assembly {
+                hot: Some(part(Part::Hot, 1_000_000, touched)),
+                cold: Some(part(Part::Cold, 2_000_000, touched)),
+                prev_rows: std::mem::take(&mut rows),
+                prev_ip_rows: std::mem::take(&mut ip_rows),
+                ..Assembly::default()
+            };
+            head_compaction(&mut a, ip, &prev, max);
+            let mut rebuilt = a.ip_bases.len();
+            for pp in [&a.hot, &a.cold].into_iter().flatten() {
+                rebuilt += pp.bases.len();
+                for e in pp.dir.entries() {
+                    let row: &mut ShardRow = a.prev_rows.entry((pp.part, e.shard)).or_default();
+                    row.deltas += u64::from(pp.deltas.contains(&e.shard));
+                    if pp.bases.contains_key(&e.shard) {
+                        row.deltas = 0;
+                    }
+                }
+            }
+            for id in &ids {
+                let row = a.prev_ip_rows.entry(*id).or_default();
+                row.deltas += u64::from(ip.changed.contains_key(id));
+                if a.ip_bases.contains(id) {
+                    row.deltas = 0;
+                }
+            }
+            (rows, ip_rows) = (a.prev_rows, a.prev_ip_rows);
+            (rebuilt, rows.clone(), ip_rows.clone())
+        };
+
+        let every = ip_of(&ids);
+        let (mut most, mut full) = (0, 0u64);
+        for _ in 0..1_000 {
+            let (rebuilt, rows, ip_rows) = plan(true, &every);
+            most = most.max(rebuilt);
+            let total = rows.values().map(|r| r.deltas).sum::<u64>()
+                + ip_rows.values().map(|r| r.deltas).sum::<u64>();
+            full = full.max(total);
+            assert!(total <= max, "{total} references");
+        }
+        // About as many as fit, and an update of all 769 parts rebuilt at most 1 % of them.
+        assert!(full > max - 1_000, "{full} of {max}");
+        assert!((1..=7).contains(&most), "{most} parts in one build");
+        let mut last = plan(true, &every);
+        for _ in 0..1_000 {
+            last = plan(false, &ip_of(&ids[..1]));
+            assert!(last.0 <= 1, "{} parts for one changed", last.0);
+        }
+
+        // The head those chains make, every other field as long as it gets.
+        let (_, rows, ip_rows) = last;
+        let chain = |n: u64| (1..=n).map(delta).collect::<Vec<_>>();
+        let end = |n: u64| u64::from(u32::MAX) + n;
+        let shards = |part: Part, from: u32| -> Vec<ShardRef> {
+            (from..from + 256)
+                .map(|shard| {
+                    let n = rows.get(&(part, shard)).map_or(0, |r| r.deltas);
+                    ShardRef {
+                        shard,
+                        base: "b".repeat(64),
+                        seq: end(n),
+                        checksum: SetChecksum(u128::MAX),
+                        deltas: chain(n),
+                        base_seq: end(0),
+                        ram: u64::MAX,
+                        scratch: u64::MAX,
+                    }
+                })
+                .collect()
+        };
+        let mut head = Head {
+            shard_dir: dir(1_000_000).entries().to_vec(),
+            shards: shards(Part::Hot, 1_000_000),
+            cold_shard_dir: dir(2_000_000).entries().to_vec(),
+            cold_shards: shards(Part::Cold, 2_000_000),
+            feed_runs: runs.keys().map(|f| (f.clone(), u64::MAX)).collect(),
+            answers_digest: "c".repeat(64),
+            overrides: Some(OverridesRef {
+                blob: "d".repeat(64),
+                size: 1,
+                ram: 0,
+                scratch: 0,
+                pattern_cost: 0,
+                entities: 0,
+            }),
+            ..prev
+        };
+        for r in &mut head.ip_shards {
+            let n = ip_rows.get(&r.ip_shard).map_or(0, |r| r.deltas);
+            (r.base, r.base_seq, r.seq, r.deltas) = ("e".repeat(64), end(0), end(n), chain(n));
+        }
+        let blob = head_blob(&head).unwrap();
+        assert!(blob.bytes.len() > MAX_HEAD_BYTES / 10 * 9, "{}", blob.bytes.len());
+        Head::from_bytes(&blob.bytes).unwrap();
+
+        // One that is too large all the same is refused before anything is stored.
+        head.shards[0].deltas = chain(max);
+        assert!(
+            head_blob(&head)
+                .unwrap_err()
+                .to_string()
+                .contains("head would take")
+        );
     }
 }

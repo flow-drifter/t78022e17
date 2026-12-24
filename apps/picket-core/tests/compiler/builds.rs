@@ -2907,3 +2907,129 @@ async fn a_re_rank_of_unchanged_feeds_counts_no_changed_key() {
     assert_eq!(stats["mode"], "incremental", "{stats}");
     assert_eq!(stats["changed_keys"], 0, "{stats}");
 }
+
+/// A head just within the size a reader accepts: an update that adds a delta would pass it, so one
+/// long chain gets a new base instead, and the build after it starts from the head that leaves. The
+/// chains are written into the stored version: updates would take weeks to grow them. So only the first
+/// shard's chain and the new bases can be loaded, and those are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_at_its_size_limit_still_builds() {
+    use picket_bundle::Head;
+    use picket_bundle::head::{DeltaRef, IpShardRef, MAX_HEAD_BYTES};
+    const SHARDS: u8 = 200;
+    let c = core().await;
+    manual_feed(&c, "hl", json!({"format": "plain"})).await;
+    let list = |updates: u8, shards: u8| -> String {
+        let of = |a: u8| (0..=updates).map(move |u| format!("{a}.0.{u}.0/25\n"));
+        (1..=shards).flat_map(of).collect()
+    };
+    let first = list(1, SHARDS);
+    save(&c, "hl", &list(0, SHARDS)).await;
+    put_entity(
+        &c,
+        "bundles",
+        "hlb",
+        json!({"id": "hlb", "name": "hlb", "feeds": [{"feed": "hl"}]}),
+    )
+    .await;
+    build(&c, "hlb").await.unwrap();
+    save(&c, "hl", &first).await;
+    let old = build(&c, "hlb").await.unwrap();
+    common::settled(&c).await;
+
+    // Every chain but the first shard's repeats its delta, until the head has no room for another.
+    let mut head = load(&c, &old).2;
+    let parts = head.ip_shards.len();
+    assert!(parts > 150, "{parts} parts");
+    let mut longer = (1..parts).cycle();
+    while let left @ 200.. = MAX_HEAD_BYTES - head.to_bytes().len() {
+        for i in longer.by_ref().take((left / 130).max(1)) {
+            let r = &mut head.ip_shards[i];
+            r.seq += 1;
+            let d = r.deltas[0].clone();
+            r.deltas.push(DeltaRef { seq: r.seq, ..d });
+        }
+    }
+    let (bytes, new) = head.to_blob();
+    picket_core::blobs::write_file(c.dir.path(), &bytes).unwrap();
+    let chains: Vec<(String, i64)> = head
+        .ip_shards
+        .iter()
+        .map(|r| (r.ip_shard.to_string(), r.deltas.len() as i64))
+        .collect();
+    c.state
+        .db
+        .write(move |db| {
+            let tx = db.transaction()?;
+            let now = "2026-01-01T00:00:00.000000Z";
+            picket_core::blobs::register_named(&tx, &new, "bundle", bytes.len() as u64, now)?;
+            for sql in [
+                "INSERT INTO bundle_version_blobs(bundle_id, head_id, blake3)
+                 SELECT bundle_id, ?2, CASE blake3 WHEN ?1 THEN ?2 ELSE blake3 END
+                 FROM bundle_version_blobs WHERE head_id = ?1",
+                "UPDATE bundle_versions SET head_id = ?2 WHERE head_id = ?1",
+                "UPDATE bundle_builds SET head_id = ?2 WHERE head_id = ?1",
+            ] {
+                tx.execute(sql, [&old, &new])?;
+            }
+            for (shard, n) in &chains {
+                tx.execute(
+                    "UPDATE bundle_ip_shards SET deltas = ?1 WHERE bundle_id = 'hlb' AND ip_shard = ?2",
+                    rusqlite::params![n, shard],
+                )?;
+            }
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    for update in 2..=3 {
+        save(&c, "hl", &format!("{first}{}", list(update, 1))).await;
+        let id = build(&c, "hlb").await.unwrap();
+        let blob = std::fs::read(picket_core::blobs::path(c.dir.path(), &id).unwrap()).unwrap();
+        let next = Head::from_bytes(&blob).unwrap();
+        assert_eq!(
+            next.ip_shards[0].deltas.len(),
+            usize::from(update),
+            "a delta each"
+        );
+        // Some chains gave way, to bases of the same runs.
+        assert!(next.ip_shards.iter().any(|r| r.deltas.is_empty()));
+        assert_eq!(next.ip_shards.len(), parts);
+        for (r, was) in next.ip_shards.iter().zip(&head.ip_shards).skip(1) {
+            assert_eq!((r.ip_shard, r.checksum), (was.ip_shard, was.checksum));
+        }
+        // They load and block what they did.
+        let mut loads = next.clone();
+        let whole = |i: usize, r: &IpShardRef| i == 0 || r.deltas.is_empty();
+        loads.ip_shards = (0..)
+            .zip(next.ip_shards)
+            .filter(|(i, r)| whole(*i, r))
+            .map(|(_, r)| r)
+            .collect();
+        let pages = picket_bundle::page::MemPages::default();
+        let source = DirBlobs(c.dir.path().to_path_buf());
+        let b = picket_bundle::compile::load_bundle(
+            &loads.to_bytes(),
+            &source,
+            Some(&pages),
+            loads.pattern_budget,
+        )
+        .unwrap();
+        assert!(loads.ip_shards.len() > 1);
+        for r in &loads.ip_shards {
+            let a = r.ip_shard.code();
+            for (ip, want) in [
+                ("0.0.1", true),
+                ("0.1.127", true),
+                ("0.0.128", false),
+                ("9.0.1", false),
+            ] {
+                let ip = format!("{a}.{ip}");
+                let got = decide(&b, &pages, &Q::ip(&ip)) == "block";
+                assert_eq!(got, want, "{ip}");
+            }
+        }
+    }
+}
