@@ -28,6 +28,7 @@ import {
   Toggle,
   editMark,
   type Dependency,
+  SavingFields,
 } from "../../console/primitives";
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { probeLabel, probeTone } from "./helpers";
@@ -1050,7 +1051,9 @@ export function ProxyForm({
               </Note>
             </div>
           )}
-          {fields}
+          <SavingFields saving={saveProxy.isPending}>
+            {fields}
+          </SavingFields>
           <div className="live-conflict-actions">
             <button type="button" className="action secondary" onClick={onCancel}>
               Cancel
@@ -1074,6 +1077,7 @@ export function ProxyForm({
         error={saveError}
         submit={isNew ? "Create proxy" : "Apply Changes"}
         cancel={isNew ? onCancel : resetForm}
+        saving={saveProxy.isPending}
         apply={() => applySave(false)}
         footerNote={
           staleEntity && (

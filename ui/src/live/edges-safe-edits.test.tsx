@@ -169,6 +169,10 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
         last_seen: T1,
       },
     ];
+    let approve!: () => void;
+    const approving = new Promise<void>((resolve) => {
+      approve = resolve;
+    });
     let failFirstApprove = true;
     let dismissExpired = false;
     let edgeReportedState: "never" | "online" | "offline" = "never";
@@ -192,11 +196,12 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
         method: "POST",
         path: new RegExp(`^/edges/pending/${FP_PEND_1_PATH}/approve$`),
         refuses: true,
-        body: (c: Call) => {
+        body: async (c: Call) => {
           if (failFirstApprove) {
             failFirstApprove = false;
             return reply(500, { error: { code: "internal", message: "Temporary write failure" } });
           }
+          await approving;
           const body = c.body as { name: string };
           pendingItems = pendingItems.filter((p) => p.key_path !== FP_PEND_1_PATH);
           edges = [
@@ -283,6 +288,8 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     expect(nameInput).toHaveValue("Lab Primary");
 
     fireEvent.click(within(firstCard).getByRole("button", { name: "Approve gateway" }));
+    await waitFor(() => expect(nameInput).toBeDisabled());
+    approve();
     expect(await screen.findByText("Gateway approved")).toBeInTheDocument();
     const approveCalls = api.calls.filter(
       (c) => c.method === "POST" && c.path === `/edges/pending/${FP_PEND_1_PATH}/approve`,
@@ -413,7 +420,12 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
 
   /** Gateway e1's settings as stored and as the form shows them, with every PUT that Core accepted. */
   function gatewaySettings(first: Record<string, unknown>) {
-    const state = { stored: first, revision: "rev-1", puts: [] as Record<string, unknown>[] };
+    const state = {
+      stored: first,
+      revision: "rev-1",
+      puts: [] as Record<string, unknown>[],
+      held: undefined as Promise<void> | undefined,
+    };
     mockApi([
       ...gatewayReadRoutes(() => state.stored),
       {
@@ -430,7 +442,8 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       {
         method: "PUT",
         path: "/edges/e1",
-        body: (c: Call) => {
+        body: async (c: Call) => {
+          await state.held;
           state.stored = c.body as Record<string, unknown>;
           state.puts.push(state.stored);
           state.revision = `rev-saved-${state.puts.length}`;
@@ -466,6 +479,29 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
     expect(await screen.findByText("Gateway settings saved")).toBeInTheDocument();
     expect(core.puts).toEqual([{ id: "e1", name: "Renamed elsewhere", key: FP_B, bundle_budget_mib: 128 }]);
+  });
+
+  it("takes no edit while a save from the conflict notice runs (#2055)", async () => {
+    const core = gatewaySettings({ id: "e1", name: "Home gateway", key: FP_A });
+    renderLive("/unifi/e1/settings");
+    const nameInput = await screen.findByLabelText("Gateway name");
+    fireEvent.change(nameInput, { target: { value: "Attic" } });
+    core.stored = { ...core.stored, bundle_budget_mib: 128 };
+    core.revision = "rev-2";
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Gateway changed elsewhere")).toBeInTheDocument();
+
+    let release!: () => void;
+    core.held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(nameInput).toBeDisabled());
+    expect(screen.getByLabelText("Bundles (MiB)")).toBeDisabled();
+    release();
+    expect(await screen.findByText("Gateway settings saved")).toBeInTheDocument();
+    await waitFor(() => expect(nameInput).toBeEnabled());
+    expect(core.puts).toEqual([{ id: "e1", name: "Attic", key: FP_A, bundle_budget_mib: 128 }]);
   });
 
   it("asks about an edited key on overwrite against the key now stored, and keeps a name changed elsewhere", async () => {

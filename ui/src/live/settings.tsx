@@ -1540,6 +1540,7 @@ function SettingsEditor({
         dirty={dirty}
         error={saveError}
         cancel={clearEdits}
+        saving={saveSettings.isPending || conflictReload.reloading}
         apply={() => submitSave(false)}
         footerNote={
           conflict && (

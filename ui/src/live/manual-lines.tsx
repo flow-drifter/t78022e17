@@ -9,7 +9,7 @@ import { sum } from "@/features/feeds/state";
 import { DEFAULT_DOWNLOAD_MIB } from "@/lib/import-file";
 import { exampleRule, sourceRows, writeSource, type SourceRow } from "@/lib/feed-source-lines";
 import { escapeControl } from "@/lib/text";
-import { Note, PanelAction, State } from "../../console/primitives";
+import { Note, PanelAction, SavingFields, State } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
@@ -290,7 +290,7 @@ export function ManualFileEditorPanel({
           rows={14}
           aria-label={isMisp ? "MISP warning list JSON" : "Manual feed rules"}
           disabled={blocked}
-          readOnly={saveFile.isPending}
+          readOnly={saveFile.isPending || session.reloadingLatest}
           value={effectiveText}
           onChange={(e) => setDraft(e.target.value)}
         />
@@ -623,12 +623,11 @@ export function ManualLinesEditor({
     );
   }
 
-  // Disabled while saving: a finished save closes the draft, so nothing may be typed into it meanwhile.
   return (
-    <fieldset
+    <SavingFields
       className="manual-lines-editor"
       data-unsaved={unsaved || undefined}
-      disabled={saveFile.isPending}
+      saving={saveFile.isPending || session.reloadingLatest}
       onChange={() => setUnapplied(null)}
     >
       {session.backgroundLoadError && (
@@ -753,6 +752,6 @@ export function ManualLinesEditor({
           </p>
         )}
       </div>
-    </fieldset>
+    </SavingFields>
   );
 }

@@ -2810,6 +2810,7 @@ function ProviderFilesTab({
                 dirty={patternDraft !== null && patternDraft.trim() !== currentGlob}
                 submitDisabled={writesBlocked}
                 cancel={() => patchFiles({ patternDraft: null })}
+                saving={applyFiles.isPending}
                 apply={handleSavePattern}
               >
                 <label className="field">
@@ -3423,6 +3424,7 @@ function ProviderSettingsForm({
         dirty={dirty}
         error={saveError}
         cancel={resetForm}
+        saving={saveProvider.isPending}
         apply={() => handleSave(null)}
         footerNote={
           conflict && (

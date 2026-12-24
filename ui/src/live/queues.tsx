@@ -23,6 +23,7 @@ import {
   editMark,
   type Dependency,
   type FactRow,
+  SavingFields,
 } from "../../console/primitives";
 import { CREATE_ID, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime } from "../../console/time";
@@ -718,7 +719,9 @@ export function QueueForm({
               </Note>
             </div>
           )}
-          {fields}
+          <SavingFields saving={saveQueue.isPending}>
+            {fields}
+          </SavingFields>
           <div className="live-conflict-actions">
             <button type="button" className="action secondary" onClick={onCancel}>
               Cancel
@@ -737,7 +740,7 @@ export function QueueForm({
     <>
       <InlineEdit
         dirty={dirty}
-        submitDisabled={saveQueue.isPending}
+        saving={saveQueue.isPending}
         error={saveError}
         submit={isNew ? "Create SQS queue" : "Apply Changes"}
         cancel={isNew ? onCancel : resetForm}

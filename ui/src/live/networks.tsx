@@ -55,6 +55,7 @@ import {
   State,
   Toggle,
   type FactRow,
+  SavingFields,
 } from "../../console/primitives";
 import {
   fmt,
@@ -1461,54 +1462,56 @@ function NetworkAssignmentEditor({
           <p role="alert">Replace or remove missing profiles before previewing this assignment.</p>
         )}
         {profilesStatus === "pending" && <p data-settings-loading="true">Loading profiles…</p>}
-        <div className="field">
-          Default profile
-          <Choice
-            label="Default profile"
-            value={draftPrimary}
-            options={profileOptions}
-            disabled={choiceDisabled}
-            onChange={(v) => {
-              if (upsertsBlocked && v !== "") return;
-              // Unmanaged removes the additional profiles with the saved default, so the draft can keep them
-              // for the way back.
-              editDraft(v, v || primary ? draftAdditional : []);
-            }}
-          />
-        </div>
+        <SavingFields saving={saveMutation.isPending}>
+          <div className="field">
+            Default profile
+            <Choice
+              label="Default profile"
+              value={draftPrimary}
+              options={profileOptions}
+              disabled={choiceDisabled}
+              onChange={(v) => {
+                if (upsertsBlocked && v !== "") return;
+                // Unmanaged removes the additional profiles with the saved default, so the draft can keep them
+                // for the way back.
+                editDraft(v, v || primary ? draftAdditional : []);
+              }}
+            />
+          </div>
 
-        <NetworkAssignmentImpactHelp
-          draftPrimary={draftPrimary}
-          draftAdditional={draftAdditional}
-          primary={primary}
-          existingAdditional={existingAdditional}
-          profiles={profiles}
-        />
-
-        {canClearOrphanedAdditional && (
-          <OrphanedAdditionalFieldset
-            existingAdditional={existingAdditional}
-            draftAdditional={draftAdditional}
-            profiles={profiles}
-            onToggle={(pid, checked) => {
-              editDraft("", checked ? [...draftAdditional, pid] : draftAdditional.filter((x) => x !== pid));
-            }}
-          />
-        )}
-
-        {draftPrimary && !isWan && !isDisabled && profilesStatus !== "pending" && (
-          <NamedAdditionalProfilesFieldset
-            savedAdditional={savedAdditional}
-            profiles={profiles}
-            removalOnly={upsertsBlocked}
+          <NetworkAssignmentImpactHelp
             draftPrimary={draftPrimary}
             draftAdditional={draftAdditional}
-            onToggle={(pid, checked) => {
-              editDraft(draftPrimary, checked ? [...draftAdditional, pid] : draftAdditional.filter((x) => x !== pid));
-            }}
+            primary={primary}
+            existingAdditional={existingAdditional}
+            profiles={profiles}
           />
-        )}
 
+          {canClearOrphanedAdditional && (
+            <OrphanedAdditionalFieldset
+              existingAdditional={existingAdditional}
+              draftAdditional={draftAdditional}
+              profiles={profiles}
+              onToggle={(pid, checked) => {
+                editDraft("", checked ? [...draftAdditional, pid] : draftAdditional.filter((x) => x !== pid));
+              }}
+            />
+          )}
+
+          {draftPrimary && !isWan && !isDisabled && profilesStatus !== "pending" && (
+            <NamedAdditionalProfilesFieldset
+              savedAdditional={savedAdditional}
+              profiles={profiles}
+              removalOnly={upsertsBlocked}
+              draftPrimary={draftPrimary}
+              draftAdditional={draftAdditional}
+              onToggle={(pid, checked) => {
+                editDraft(draftPrimary, checked ? [...draftAdditional, pid] : draftAdditional.filter((x) => x !== pid));
+              }}
+            />
+          )}
+
+        </SavingFields>
         {activeReviewed && (
           <NetworkPreviewSummary
             changes={previewChanges}
@@ -1640,8 +1643,6 @@ function NetworkPolicyEditor({
   const [actionError, setActionError] = useState("");
 
   const canFullEdit = policyRow.editable && !policyRow.off_only;
-  // Reload drops the draft once the newer policy is read: no edit may start in between.
-  const locked = !canFullEdit || reloading;
   const canTurnOffOnly = policyRow.editable && policyRow.off_only;
   const savedIsDefault = isDefaultNetworkPolicy(saved);
 
@@ -1653,7 +1654,7 @@ function NetworkPolicyEditor({
   }
 
   function patchDraft(patch: Partial<PolicyFields>) {
-    if (locked) return;
+    if (!canFullEdit) return;
     const base = draft?.base ?? policyRow.policy;
     const fields = { ...(draft?.fields ?? saved), ...patch };
     if (sameJson(normalizePolicy(fields), normalizePolicy(policyFields(base)))) {
@@ -1811,17 +1812,18 @@ function NetworkPolicyEditor({
         dirty={hasLocalEdits}
         unsaved={hasLocalEdits}
         cancel={resetDraft}
-        submitDisabled={stale || reloading || savePolicy.isPending}
+        submitDisabled={stale}
+        saving={savePolicy.isPending || reloading}
         apply={handleSave}
         submit={needsReconfirm ? "Save and confirm policy" : "Save policy"}
       >
-        <fieldset disabled={locked}>
+        <fieldset disabled={!canFullEdit}>
           <div className="field">
             IPv6 DNS
             <Choice
               label="IPv6 DNS"
               value={ipv6}
-              disabled={locked}
+              disabled={!canFullEdit}
               options={[
                 { value: "reject", label: "Reject IPv6 DNS" },
                 { value: "redirect", label: "Redirect IPv6 DNS to Picket" },
@@ -1834,7 +1836,7 @@ function NetworkPolicyEditor({
             <Choice
               label="Destination firewall"
               value={destination}
-              disabled={locked}
+              disabled={!canFullEdit}
               options={[
                 { value: "off", label: "Off" },
                 { value: "monitor", label: "Monitor" },
@@ -1864,7 +1866,7 @@ function NetworkPolicyEditor({
                     <Choice
                       label="Firewall scope"
                       value={granularity}
-                      disabled={locked}
+                      disabled={!canFullEdit}
                       options={[
                         { value: "per_device", label: "Requesting device" },
                         { value: "global", label: "All devices on this gateway" },
@@ -1892,7 +1894,7 @@ function NetworkPolicyEditor({
                           <Choice
                             label="When set is full"
                             value={onFull}
-                            disabled={locked}
+                            disabled={!canFullEdit}
                             options={[
                               { value: "reply_anyway", label: "Reply anyway" },
                               { value: "servfail", label: "Return SERVFAIL" },

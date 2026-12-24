@@ -471,6 +471,7 @@ function TrustStoreForm({
       error={saveError}
       submit={isNew ? "Create trust store" : "Apply Changes"}
       cancel={isNew ? onCancel : resetForm}
+      saving={saveStore.isPending || conflictReload.reloading}
       apply={() => applySave(false)}
       footerNote={
         staleEntity && (

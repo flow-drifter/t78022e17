@@ -50,6 +50,9 @@ export { ActionHint, alertTone };
 
 export const ClearErrorContext = createContext<(() => void) | undefined>(undefined);
 
+/** Whether the draft around a control is being saved. A disabled fieldset doesn't reach what is no native control. */
+const SavingContext = createContext(false);
+
 export function editMark(edited?: boolean) {
   return edited ? { "data-edited": true, "aria-description": "Unsaved change" } : {};
 }
@@ -322,9 +325,11 @@ export function Toggle({
 }>) {
   const id = useId();
   const clearError = useContext(ClearErrorContext);
+  const saving = useContext(SavingContext);
   const control = (
     <Switch.Root
       id={help ? id : undefined}
+      disabled={saving}
       aria-label={label}
       className="switch"
       {...editMark(edited)}
@@ -824,7 +829,7 @@ function ActionDialogBody({
         if (!busy && !submitDisabled) onSubmit();
       }}
     >
-      {children}
+      <SavingFields saving={busy}>{children}</SavingFields>
       {error && (
         <div role="alert">
           <Note severity="warning" title="Action failed">
@@ -950,6 +955,46 @@ export function Action({
   );
 }
 
+/**
+ * The fields of a draft that a finished save or reload discards. They are disabled while it runs, so that nothing is
+ * typed into them and lost. Disabling takes the focus away: it comes back afterwards, with the caret where it was,
+ * unless the user moved on. In a form that goes for its buttons too.
+ */
+export function SavingFields({
+  saving,
+  className = "saving-fields",
+  ...props
+}: Omit<ComponentProps<"fieldset">, "disabled" | "ref"> & { saving: boolean }) {
+  const ref = useRef<HTMLFieldSetElement>(null);
+  const kept = useRef<{ element: HTMLElement; caret: Parameters<HTMLInputElement["setSelectionRange"]> | null } | null>(null);
+
+  useLayoutEffect(() => {
+    const active = document.activeElement;
+    if (saving) {
+      const scope = ref.current?.form ?? ref.current;
+      if (!(active instanceof HTMLElement) || !scope?.contains(active)) return;
+      const text = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement ? active : null;
+      const start = text?.selectionStart ?? null;
+      kept.current = {
+        element: active,
+        caret: start === null ? null : [start, text?.selectionEnd ?? start, text?.selectionDirection ?? undefined],
+      };
+      return;
+    }
+    const last = kept.current;
+    kept.current = null;
+    if (!last || (active && active !== document.body)) return;
+    last.element.focus({ preventScroll: true });
+    if (last.caret) (last.element as HTMLInputElement | HTMLTextAreaElement).setSelectionRange(...last.caret);
+  }, [saving]);
+
+  return (
+    <SavingContext.Provider value={saving}>
+      <fieldset {...props} ref={ref} className={className} disabled={saving} />
+    </SavingContext.Provider>
+  );
+}
+
 function finishInlineEdit(
   form: HTMLFormElement,
   action: () => void | Promise<void>,
@@ -1024,6 +1069,7 @@ function InlineEditFooter({
 export function InlineEdit({
   submit = "Apply Changes",
   submitDisabled = false,
+  saving = false,
   noValidate = false,
   unsaved,
   dirty,
@@ -1036,6 +1082,8 @@ export function InlineEdit({
 }: Readonly<{
   submit?: string;
   submitDisabled?: boolean;
+  /** A save or reload of the draft runs that `apply` didn't start, such as one from a conflict banner. */
+  saving?: boolean;
   noValidate?: boolean;
   unsaved?: boolean;
   dirty: boolean;
@@ -1051,6 +1099,7 @@ export function InlineEdit({
   const clearError = useCallback(() => setError(""), []);
 
   const shownError = externalError || error;
+  const locked = busy || saving;
 
   return (
     <form
@@ -1059,7 +1108,7 @@ export function InlineEdit({
       data-unsaved={(unsaved ?? dirty) || undefined}
       onReset={(e) => {
         e.preventDefault();
-        if (!busy) finishInlineEdit(e.currentTarget, cancel, setBusy, setError);
+        if (!locked) finishInlineEdit(e.currentTarget, cancel, setBusy, setError);
       }}
       onInvalidCapture={(e) => {
         const group = (e.target as HTMLElement).closest("details");
@@ -1069,18 +1118,20 @@ export function InlineEdit({
       onSubmit={(e) => {
         e.preventDefault();
         e.stopPropagation();
-        if (dirty && !submitDisabled && !busy) {
+        if (dirty && !submitDisabled && !locked) {
           finishInlineEdit(e.currentTarget, apply, setBusy, setError);
         }
       }}
     >
-      <ClearErrorContext.Provider value={clearError}>{children}</ClearErrorContext.Provider>
+      <ClearErrorContext.Provider value={clearError}>
+        <SavingFields saving={locked}>{children}</SavingFields>
+      </ClearErrorContext.Provider>
       {dirty && (
         <InlineEditFooter
           footerNote={footerNote}
           shownError={shownError}
           errorTitle={errorTitle}
-          busy={busy}
+          busy={locked}
           submitDisabled={submitDisabled}
           submit={submit}
         />

@@ -465,6 +465,7 @@ function SecretSettingsTab({
       error={saveError}
       submit={isMissingPlaceholder ? "Create secret" : undefined}
       cancel={resetForm}
+      saving={saveSecret.isPending || conflictReload.reloading}
       apply={() => applyChanges(false)}
       footerNote={
         staleSecret && (

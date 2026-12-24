@@ -841,8 +841,10 @@ describe("live manual file editor for new feeds, load errors, and version confli
     expect(textarea.value).toBe("||my-local-draft.example^\n");
     expect(core.st.fileReads).toBe(readsAfterOpen);
 
-    // Explicit Load latest fetches the latest content and clears the warning.
+    // Explicit Load latest fetches the latest content and clears the warning. It replaces the draft, so nothing can be
+    // typed into it meanwhile.
     fireEvent.click(screen.getByRole("button", { name: "Load latest" }));
+    expect(textarea).toHaveAttribute("readonly");
     await waitFor(() => {
       expect(textarea.value).toBe("||remote-edit.example^\n");
       expect(screen.queryByText("File changed elsewhere")).not.toBeInTheDocument();
