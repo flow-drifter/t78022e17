@@ -17,7 +17,8 @@
 //!   each name's old record (the overlay's, else the base page's) and the set checksum moves in
 //!   O(delta).
 //! - **Deltas** (heavy lane, P0): every `lookups.verdict_delta_s` (default 300) while rows changed,
-//!   and at once when core records a Block. A delta upserts the names whose live record changed and
+//!   and at once while a Block waits to be published. One that has to wait for a compaction, or
+//!   that failed, is tried again after 30 s. A delta upserts the names whose live record changed and
 //!   deletes the names whose live record went (replaced by a tombstone); a record that only expired
 //!   stays until the base is rebuilt (the edge judges expiry itself). It reads the rows of the
 //!   current generation past `published_seq` (change numbers only increase, [`super::store`]) and
@@ -75,24 +76,24 @@ pub const MAX_BASE_AGE: Duration = Duration::from_secs(30 * 86_400);
 /// Unreferenced verdict-set blobs younger than this stay (a publish between writing its files and
 /// its commit).
 const BLOB_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
-/// How long a delta deferred for a compaction waits before it is tried again.
-const DEFER: Duration = Duration::from_secs(30);
+/// How long a delta that didn't publish (it waits for a compaction, or it failed) waits before it
+/// is tried again.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// The publisher's state.
 #[derive(Default)]
 pub struct SetsState {
     pub wake: Notify,
-    /// Providers that recorded a Block since their last delta (a delta at once).
-    urgent: Mutex<HashSet<String>>,
-    /// When each provider's last delta was planned.
+    /// When each provider's last delta was published.
     last_delta: Mutex<HashMap<String, tokio::time::Instant>>,
     /// One verified index per provider. The file identity also detects repairs and in-place writes.
     verified_indexes: Mutex<HashMap<String, VerifiedIndex>>,
     /// One verified `(head_id, hash_seed)` per provider whose stored head blob matched the current
     /// `FORMAT` and derived seed, avoiding repeated head reads on unchanged ticks.
     verified_heads: Mutex<HashMap<String, (String, u64)>>,
-    /// Deltas deferred for a compaction, until.
-    deferred: Mutex<HashMap<String, tokio::time::Instant>>,
+    /// Providers whose delta hasn't published: no other one while it is queued or runs (`None`),
+    /// and until then once it ended.
+    held: Mutex<HashMap<String, Option<tokio::time::Instant>>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -147,33 +148,33 @@ impl SetsState {
         Ok(())
     }
 
-    /// Core recorded a Block for `provider`: its next delta is built at once.
-    pub fn block_recorded(&self, provider: &str) {
-        if let Ok(mut u) = self.urgent.lock() {
-            u.insert(provider.to_string());
-        }
+    /// No other delta for `provider` before `until`, or before the one submitted ends.
+    fn hold(&self, provider: &str, until: Option<tokio::time::Instant>) {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(provider.to_string(), until);
+    }
+
+    fn held(&self, provider: &str, now: tokio::time::Instant) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(provider)
+            .is_some_and(|until| until.is_none_or(|t| t > now))
+    }
+
+    /// `provider`'s delta was published: plans again, for a Block recorded while it was built.
+    fn delta_published(&self, provider: &str, now: tokio::time::Instant) {
+        self.last_delta
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(provider.to_string(), now);
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(provider);
         self.wake.notify_one();
-    }
-
-    fn take_urgent(&self, provider: &str) -> bool {
-        self.urgent
-            .lock()
-            .map(|mut u| u.remove(provider))
-            .unwrap_or(false)
-    }
-
-    fn defer(&self, provider: &str) {
-        if let Ok(mut d) = self.deferred.lock() {
-            d.insert(provider.to_string(), tokio::time::Instant::now() + DEFER);
-        }
-    }
-
-    fn deferred(&self, provider: &str) -> bool {
-        self.deferred
-            .lock()
-            .ok()
-            .and_then(|d| d.get(provider).copied())
-            .is_some_and(|t| t > tokio::time::Instant::now())
     }
 }
 
@@ -432,12 +433,15 @@ pub async fn plan(state: &SharedState) -> Result<()> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .retain(|provider, _| sync.contains(provider));
-    let sync2 = sync.clone();
-    let (rows, maxes) = state
+    let (sync2, model2) = (sync.clone(), model.clone());
+    let (rows, maxes, urgent) = state
         .db
         .read(move |c| {
             let rows = states(c)?;
             let mut maxes = BTreeMap::new();
+            // Providers with a Block their head doesn't include yet: a delta at once. One that
+            // had already expired (or whose TTL is 0) left a tombstone, which may remove a Clean.
+            let mut urgent = BTreeSet::new();
             for p in &sync2 {
                 let m: i64 = c.query_row(
                     "SELECT coalesce(max(changed_seq), 0) FROM lookup_verdicts WHERE provider_id = ?1",
@@ -445,8 +449,22 @@ pub async fn plan(state: &SharedState) -> Result<()> {
                     |r| r.get(0),
                 )?;
                 maxes.insert(p.clone(), m);
+                if let (Some(s), Some(def)) = (rows.get(p), model2.lookup_providers.get(p))
+                    && m > s.published_seq
+                    && c.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM lookup_verdicts v WHERE v.provider_id = ?1
+                           AND v.changed_seq > ?2 AND v.generation = ?3 AND (v.verdict = 'block'
+                             OR (v.verdict IS NULL AND EXISTS (SELECT 1 FROM lookup_blocks b
+                               WHERE b.provider_id = v.provider_id AND b.name = v.name
+                                 AND b.obtained_at = v.obtained_at))))",
+                        params![p, s.published_seq, def.cache_generation],
+                        |r| r.get(0),
+                    )?
+                {
+                    urgent.insert(p.clone());
+                }
             }
-            Ok::<_, anyhow::Error>((rows, maxes))
+            Ok::<_, anyhow::Error>((rows, maxes, urgent))
         })
         .await?;
     // Providers no longer attached `before_answer` (or deleted): their state goes, their versions age out.
@@ -478,7 +496,7 @@ pub async fn plan(state: &SharedState) -> Result<()> {
         return Ok(());
     }
     let interval = Duration::from_secs(u64::from(state.settings().lookups.verdict_delta_s.max(1)));
-    let now = state.clock.now();
+    let (now, mono) = state.clock.sample();
     let stale_heads = stale_verdict_heads(state, &model, &sync, &rows).await?;
     for p in sync {
         let Some(def) = model.lookup_providers.get(&p) else {
@@ -502,22 +520,19 @@ pub async fn plan(state: &SharedState) -> Result<()> {
             continue;
         }
         let Some(s) = st else { continue };
-        if maxes.get(&p).copied().unwrap_or(0) <= s.published_seq || state.lookups.sets.deferred(&p) {
+        if maxes.get(&p).copied().unwrap_or(0) <= s.published_seq || state.lookups.sets.held(&p, mono) {
             continue;
         }
-        let urgent = state.lookups.sets.take_urgent(&p);
         let elapsed = state
             .lookups
             .sets
             .last_delta
             .lock()
-            .ok()
-            .and_then(|m| m.get(&p).map(|t| t.elapsed()))
-            .is_none_or(|e| e >= interval);
-        if urgent || elapsed {
-            if let Ok(mut m) = state.lookups.sets.last_delta.lock() {
-                m.insert(p.clone(), tokio::time::Instant::now());
-            }
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&p)
+            .is_none_or(|t| mono.saturating_duration_since(*t) >= interval);
+        if elapsed || urgent.contains(&p) {
+            state.lookups.sets.hold(&p, None);
             submit_delta(state, &p);
         }
     }
@@ -538,7 +553,10 @@ fn submit_base(state: &SharedState, provider: &str) {
 fn submit_delta(state: &SharedState, provider: &str) {
     state.scheduler.heavy.submit(
         Priority::P0,
-        Box::new(DeltaJob(DeltaBuild::new(state.clone(), provider))),
+        Box::new(DeltaJob {
+            build: DeltaBuild::new(state.clone(), provider),
+            published: false,
+        }),
     );
 }
 
@@ -1189,10 +1207,7 @@ impl DeltaBuild {
         match compaction(state, &model, provider, bytes).await? {
             Compaction::Fits => {}
             Compaction::RebuildThis => return rebuild_base(state, provider).await,
-            Compaction::Wait => {
-                state.lookups.sets.defer(provider);
-                return Ok(Published::Deferred);
-            }
+            Compaction::Wait => return Ok(Published::Deferred),
         }
         let mut deltas = st.deltas.context("invalid verdict chain at publication")?;
         deltas.push(blob.delta_ref(header.seq, header.ops, header.raw));
@@ -1262,7 +1277,22 @@ impl DeltaBuild {
 }
 
 /// A delta as the heavy lane runs it: one [`DeltaBuild`] step per scheduler step.
-struct DeltaJob(DeltaBuild);
+struct DeltaJob {
+    build: DeltaBuild,
+    published: bool,
+}
+
+/// However it ended without publishing (deferred, failed, panicked, refused by a full lane), the
+/// next one waits [`RETRY_AFTER`].
+impl Drop for DeltaJob {
+    fn drop(&mut self) {
+        if !self.published {
+            let state = &self.build.state;
+            let until = state.clock.instant() + RETRY_AFTER;
+            state.lookups.sets.hold(&self.build.provider, Some(until));
+        }
+    }
+}
 
 impl crate::scheduler::HeavyJob for DeltaJob {
     fn kind(&self) -> &str {
@@ -1270,15 +1300,23 @@ impl crate::scheduler::HeavyJob for DeltaJob {
     }
 
     fn target(&self) -> &str {
-        &self.0.provider
+        &self.build.provider
     }
 
     fn step(&mut self) -> crate::scheduler::BoxFuture<'_, Result<crate::scheduler::Step>> {
         Box::pin(async move {
-            Ok(match self.0.step().await? {
-                Some(_) => crate::scheduler::Step::Done,
-                None => crate::scheduler::Step::More,
-            })
+            let Some(result) = self.build.step().await? else {
+                return Ok(crate::scheduler::Step::More);
+            };
+            if matches!(result, Published::Head(_) | Published::Unchanged) {
+                self.published = true;
+                let state = &self.build.state;
+                state
+                    .lookups
+                    .sets
+                    .delta_published(&self.build.provider, state.clock.instant());
+            }
+            Ok(crate::scheduler::Step::Done)
         })
     }
 }

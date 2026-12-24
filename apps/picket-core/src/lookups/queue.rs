@@ -1825,7 +1825,7 @@ async fn record_answer(
         state.lookups.blocks_wake.notify_one();
     }
     if rec.changed && v == picket_bundle::verdict::VerdictKind::Block {
-        state.lookups.sets.block_recorded(provider);
+        state.lookups.sets.wake.notify_one();
     }
     if let Some(timing) = timing {
         timing.enqueue(state);

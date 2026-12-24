@@ -905,3 +905,140 @@ async fn stale_verdict_head_rebuilds_base_on_next_plan() {
         picket_bundle::hash::verdict_hash_seed("q9", &s.generation("q9"))
     );
 }
+
+/// Core on `time` with q8 and q9 attached `before_answer`, their first bases and one delta of q9
+/// published: the next change to q9 waits for `lookups.verdict_delta_s`, unless it is urgent.
+async fn after_a_delta(time: &picket_core::clock::ManualTime, q9: Value) -> Setup {
+    let s = Setup::with_time(
+        vec![named_provider("q9", q9), named_provider("q8", json!({}))],
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [
+            {"provider": "q9", "timing": "before_answer"}, {"provider": "q8", "timing": "before_answer"}]}),
+        by_name(),
+        Some(time),
+        true,
+    )
+    .await;
+    wait_for("the first bases", 20, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM verdict_set_state").await == 2
+    })
+    .await;
+    s.post(vec![s.late("q9", "ok.example.org", "clean", &ts_at(time.now()))])
+        .await;
+    picket_core::lookups::verdict_sets::plan(&s.c.state)
+        .await
+        .unwrap();
+    published(&s, "the first delta").await;
+    common::settled(&s.c).await;
+    s
+}
+
+const UNPUBLISHED: &str = "SELECT (SELECT max(changed_seq) FROM lookup_verdicts WHERE provider_id = 'q9')
+    - (SELECT published_seq FROM verdict_set_state WHERE provider_id = 'q9')";
+
+async fn published(s: &Setup, what: &str) {
+    wait_for(what, 20, || async { q::<i64>(&s.c, UNPUBLISHED).await == 0 }).await;
+}
+
+/// Plans and waits until whatever that submitted has run: q9's change is still unpublished.
+async fn still_waits(s: &Setup, why: &str) {
+    picket_core::lookups::verdict_sets::plan(&s.c.state)
+        .await
+        .unwrap();
+    common::wait::idle(&s.c).await;
+    assert_eq!(q::<i64>(&s.c, UNPUBLISHED).await, 1, "{why}");
+}
+
+/// A Block whose delta has to wait for another set's compaction is still urgent: it goes 30 s
+/// later, not after `lookups.verdict_delta_s`. Once it is out, the next Clean waits again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deferred_block_is_sent_after_30_seconds() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = after_a_delta(&time, json!({})).await;
+    let q8_head = "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q8'";
+    let before: String = q(&s.c, q8_head).await;
+    // q8's overlay fills the edge's budget. Nothing changes q8, so core doesn't write its row.
+    s.c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE verdict_set_state SET overlay_bytes = 1 << 30 WHERE provider_id = 'q8'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    // The base's `issued_at` differs, so its rebuild has a new head.
+    time.advance(Duration::from_secs(1));
+    s.post(vec![s.late("q9", "bad.example.org", "block", &ts_at(time.now()))])
+        .await;
+    wait_for("q8's compaction", 20, || async {
+        q::<String>(&s.c, q8_head).await != before
+    })
+    .await;
+    common::wait::idle(&s.c).await;
+    still_waits(&s, "deferred for the compaction").await;
+    time.advance(Duration::from_secs(29));
+    still_waits(&s, "29 s later").await;
+    time.advance(Duration::from_secs(1));
+    picket_core::lookups::verdict_sets::plan(&s.c.state)
+        .await
+        .unwrap();
+    published(&s, "the deferred Block").await;
+    s.post(vec![s.late("q9", "ok2.example.org", "clean", &ts_at(time.now()))])
+        .await;
+    still_waits(&s, "a Clean isn't urgent").await;
+}
+
+/// A Block whose delta failed is still urgent, and isn't tried again before 30 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_block_is_retried_after_30_seconds() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = after_a_delta(&time, json!({})).await;
+    let sql = |sql: &'static str| {
+        s.c.state.db.write(move |db| {
+            db.execute_batch(sql)?;
+            Ok::<_, anyhow::Error>(())
+        })
+    };
+    let failed = || s.c.state.scheduler.heavy.stats().failed;
+    assert_eq!(failed(), 0);
+    sql(
+        "CREATE TRIGGER fail_delta BEFORE UPDATE ON verdict_set_state BEGIN SELECT RAISE(ABORT, 'full'); END",
+    )
+    .await
+    .unwrap();
+    s.post(vec![s.late("q9", "bad.example.org", "block", &ts_at(time.now()))])
+        .await;
+    wait_for("the delta to fail", 20, || async { failed() == 1 }).await;
+    still_waits(&s, "failed").await;
+    assert_eq!(failed(), 1, "not tried again at once");
+    time.advance(Duration::from_secs(30));
+    still_waits(&s, "failed again").await;
+    assert_eq!(failed(), 2, "one retry");
+    sql("DROP TRIGGER fail_delta").await.unwrap();
+    time.advance(Duration::from_secs(30));
+    picket_core::lookups::verdict_sets::plan(&s.c.state)
+        .await
+        .unwrap();
+    published(&s, "the Block").await;
+}
+
+/// A Block that doesn't last (its TTL is 0) leaves no record, but still removes an older Clean from
+/// the edges at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_block_removes_a_clean_at_once() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = after_a_delta(&time, json!({"cache": {"block_ttl_s": 0}})).await;
+    time.advance(Duration::from_secs(1));
+    s.post(vec![s.late("q9", "ok.example.org", "block", &ts_at(time.now()))])
+        .await;
+    published(&s, "the Clean's removal").await;
+    let head: String = q(
+        &s.c,
+        "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'",
+    )
+    .await;
+    let (set, pages) = load_set(&s.c, &head);
+    assert_eq!(set.lookup("ok.example.org", &pages).unwrap(), None);
+}

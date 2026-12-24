@@ -1008,3 +1008,122 @@ async fn lookup_provider_down_refreshes_retry_time_and_per_sender_status_in_plac
     let (_, status3) = common::bundles::get(&s.c, "/lookup-providers/q9/status").await;
     assert!(status3["open_alert_id"].is_null());
 }
+
+/// A provider saved while its self-test runs is tested again with the new settings: the end of the
+/// first test doesn't replace the second save's request (the next scheduled test is on 1 January).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_save_during_a_self_test_is_tested_too() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = release.clone();
+    let module = ScriptedModule::with_self_test(
+        "http_json",
+        SelfTest {
+            name: "malware.testcategory.example".into(),
+            expect: Expect::Block,
+            cron: "0 0 1 1 *".into(),
+        },
+        move |_cfg, _name, n| {
+            let gate = gate.clone();
+            Box::pin(async move {
+                if n == 0 {
+                    gate.notified().await;
+                }
+                Ok(Answer {
+                    verdict: Verdict::Block {
+                        score: None,
+                        reason: "malware".into(),
+                    },
+                    detail: None,
+                })
+            })
+        },
+    );
+    let s = Setup::new(
+        http_json(json!({"after_answer_timeout_ms": 60000})),
+        json!({"id": "kids", "name": "Kids"}),
+        module.clone(),
+    )
+    .await;
+    wait_for("the first save's test", 20, || async { module.calls() == 1 }).await;
+    s.c.state
+        .config
+        .apply(
+            EntityKind::LookupProvider,
+            Op::Update("q9".into(), http_json(json!({"after_answer_timeout_ms": 59000}))),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        s.c.state
+            .lookups
+            .reloaded(&s.c.state, Duration::from_secs(10))
+            .await,
+        "the lookups runtime loaded the second save"
+    );
+    assert_eq!(module.calls(), 1, "the first test still runs");
+    release.notify_one();
+    wait_for("the second save's test", 20, || async { module.calls() == 2 }).await;
+}
+
+/// A save whose test the provider refused (nothing to judge) is tested again 5 min later, not at
+/// the next scheduled time (1 January).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_saves_refused_self_test_runs_again() {
+    let time = picket_core::clock::ManualTime::starting_at("2026-06-05T06:07:08Z".parse().unwrap());
+    let module = ScriptedModule::with_self_test(
+        "http_json",
+        SelfTest {
+            name: "malware.testcategory.example".into(),
+            expect: Expect::Block,
+            cron: "0 0 1 1 *".into(),
+        },
+        |_cfg, _name, n| {
+            Box::pin(async move {
+                if n == 0 {
+                    return Err(LookupError::Rejected {
+                        retry_after: Some(Duration::ZERO),
+                    });
+                }
+                Ok(Answer {
+                    verdict: Verdict::Block {
+                        score: None,
+                        reason: "malware".into(),
+                    },
+                    detail: None,
+                })
+            })
+        },
+    );
+    let s = Setup::with_time(
+        vec![http_json(json!({}))],
+        json!({"id": "kids", "name": "Kids"}),
+        module.clone(),
+        Some(&time),
+        true,
+    )
+    .await;
+    self_test_recorded(&s.c, "q9").await;
+    let last = || async {
+        let j: String = q(
+            &s.c,
+            "SELECT last_self_test_json FROM lookup_providers WHERE id = 'q9'",
+        )
+        .await;
+        serde_json::from_str::<Value>(&j).unwrap()
+    };
+    let first = last().await;
+    assert_eq!(first["result"], "inconclusive", "{first}");
+    assert_eq!(
+        first["next_at"],
+        ts_at(time.now() + jiff::SignedDuration::from_mins(5))
+    );
+    time.advance(Duration::from_secs(300));
+    wait_for("the save's test to pass", 20, || async {
+        last().await["result"] == "pass"
+    })
+    .await;
+    assert_eq!(last().await["trigger"], "save");
+    assert_eq!(module.calls(), 2);
+}
