@@ -51,7 +51,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use picket_rules::compile::decide_keys;
 use picket_rules::{Flags, RuleName};
 use rusqlite::{Connection, params};
@@ -1504,23 +1504,40 @@ async fn write_lists(
     Ok(written_stats)
 }
 
+/// Runs `job` in the heavy lane in one step and waits for its end: never next to one of core's own
+/// list jobs, which may write the same files.
+async fn run_in_lane(
+    state: &SharedState,
+    target: &str,
+    job: impl Future<Output = Result<()>> + Send + 'static,
+) -> Result<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    state
+        .scheduler
+        .heavy
+        .submit_fn("list_now", target, Priority::P0, move || async move {
+            tx.send(job.await)
+                .map_err(|_| anyhow::anyhow!("nobody waits for the list"))
+        });
+    rx.await.context("the list's job was dropped")?
+}
+
 /// Writes (or removes) a bundle's list now (every step of its job).
 pub async fn build_bundle_list(state: &SharedState, bundle: &str) -> Result<()> {
-    ListJob::new(state.clone(), &format!("bundle:{bundle}"))
-        .run()
-        .await
+    let key = format!("bundle:{bundle}");
+    run_in_lane(state, &key, ListJob::new(state.clone(), &key).run()).await
 }
 
 /// Writes (or removes) a profile's two lists now (every step of its job).
 pub async fn build_profile_lists(state: &SharedState, profile: &str) -> Result<()> {
-    ListJob::new(state.clone(), &format!("profile:{profile}"))
-        .run()
-        .await
+    let key = format!("profile:{profile}");
+    run_in_lane(state, &key, ListJob::new(state.clone(), &key).run()).await
 }
 
 /// Writes (or removes) a bundle's generated Suricata ruleset archive now (every step of its job).
 pub async fn build_suricata_rules(state: &SharedState, bundle: &str) -> Result<()> {
-    suricata::SuricataJob::new(state.clone(), bundle).run().await
+    let job = suricata::SuricataJob::new(state.clone(), bundle).run();
+    run_in_lane(state, &format!("suricata:{bundle}"), job).await
 }
 
 /// A name's verdict: the bundle blocking its whole scope, and the one blocking the name itself
