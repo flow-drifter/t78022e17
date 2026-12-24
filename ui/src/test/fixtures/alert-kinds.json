@@ -1568,7 +1568,7 @@
  {
   "kind": "feed_down",
   "title": "Feed failing",
-  "description": "A feed's checks keep failing; its last good content stays in use.",
+  "description": "A feed's checks keep failing, or its file is over the download limit; its last good content stays in use.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1578,7 +1578,7 @@
    "overridden": false,
    "min_s": 0,
    "max_s": 604800,
-   "measures": "How long a feed's checks must keep failing, counted from the first failure, before the alert is raised.",
+   "measures": "How long a feed's checks must keep failing, counted from the first failure, before the alert is raised. A file over feeds.max_download_mib raises it at the first failed check.",
    "reason": null
   },
   "boundary": null,

@@ -844,6 +844,17 @@ pub fn oldest_import(c: &Connection, feed: &str) -> rusqlite::Result<Option<Pend
     .optional()
 }
 
+/// The providers whose last check failed as a whole or for one of their feeds.
+pub fn failing_providers(c: &Connection) -> anyhow::Result<Vec<String>> {
+    let mut st = c.prepare(
+        "SELECT provider_id FROM feed_provider_state WHERE failing_since IS NOT NULL
+         UNION
+         SELECT f.provider_id FROM feeds f JOIN feed_state s ON s.feed_id = f.id
+         WHERE s.failures > 0 AND f.provider_id IS NOT NULL",
+    )?;
+    Ok(st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
 /// The feeds with pending imports (start-up).
 pub fn feeds_with_imports(c: &Connection) -> rusqlite::Result<Vec<String>> {
     let mut st = c.prepare("SELECT DISTINCT feed_id FROM feed_imports ORDER BY feed_id")?;

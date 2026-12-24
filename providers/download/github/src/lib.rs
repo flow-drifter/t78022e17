@@ -1245,6 +1245,7 @@ impl DownloadModule for Module {
                             CheckError::RateLimited { until } => CheckError::RateLimited { until: *until },
                             CheckError::Missing => CheckError::Missing,
                             CheckError::RouteUnavailable(why) => CheckError::RouteUnavailable(why.clone()),
+                            CheckError::OverDownloadLimit(over) => CheckError::OverDownloadLimit(*over),
                             CheckError::Failed(_) => failed(&msg),
                         }));
                     }
@@ -1309,7 +1310,11 @@ impl DownloadModule for Module {
                 // Core pauses the module on it (providers.md §2): the error carries it.
                 Err(e @ CheckError::RateLimited { .. }) => return Err(anyhow::Error::new(e)),
                 Err(CheckError::Failed(e)) => return Err(e),
-                Err(e @ (CheckError::Missing | CheckError::RouteUnavailable(_))) => {
+                Err(
+                    e @ (CheckError::Missing
+                    | CheckError::RouteUnavailable(_)
+                    | CheckError::OverDownloadLimit(_)),
+                ) => {
                     return Err(anyhow::Error::new(e));
                 }
             };

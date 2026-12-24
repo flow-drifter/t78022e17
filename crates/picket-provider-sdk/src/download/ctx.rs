@@ -16,6 +16,7 @@ use sha2::Digest;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
+use super::OverDownloadLimit;
 use super::http::{HttpClient, HttpError, Resp};
 use super::sqs::{SqsDelivery, SqsMessage};
 use super::store::{NoStore, Store};
@@ -301,7 +302,7 @@ impl StageWriter {
     pub async fn write(&mut self, chunk: &[u8]) -> Result<(), HttpError> {
         self.size = self.size.saturating_add(chunk.len() as u64);
         if self.size > self.max {
-            return Err(HttpError::TooLarge(self.max));
+            return Err(OverDownloadLimit(self.max).into());
         }
         self.blake3.update(chunk);
         self.sha256.update(chunk);
@@ -391,7 +392,7 @@ impl SyncStageWriter {
         if self.size > self.max {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::FileTooLarge,
-                format!("the file is larger than {} bytes", self.max),
+                OverDownloadLimit(self.max),
             ));
         }
         self.blake3.update(chunk);
@@ -644,7 +645,10 @@ mod tests {
         assert!(!p.exists(), "a dropped staged file is removed");
 
         let mut w = StageWriter::create(d.path(), "f", 4).await.unwrap();
-        assert!(matches!(w.write(b"hello").await, Err(HttpError::TooLarge(4))));
+        assert!(matches!(
+            w.write(b"hello").await,
+            Err(HttpError::OverDownloadLimit(OverDownloadLimit(4)))
+        ));
         drop(w);
         assert_eq!(
             std::fs::read_dir(d.path()).unwrap().count(),

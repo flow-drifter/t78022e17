@@ -19,7 +19,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use jiff::Timestamp;
 use url::Url;
 
-use super::{CheckError, StageWriter};
+use super::{CheckError, OverDownloadLimit, StageWriter};
 
 /// An HTTP failure, without any URL or secret in its text.
 #[derive(Debug, thiserror::Error)]
@@ -34,8 +34,12 @@ pub enum HttpError {
     RouteUnavailable(String),
     #[error("provider route changed")]
     RouteChanged,
+    /// A body over the size its reader allows ([`Resp::bytes_limited`]).
     #[error("the body is larger than {0} bytes")]
     TooLarge(u64),
+    /// A staged file over the download limit.
+    #[error(transparent)]
+    OverDownloadLimit(#[from] OverDownloadLimit),
     #[error("cancelled")]
     Cancelled,
 }

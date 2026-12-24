@@ -1191,8 +1191,9 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
             "must be between 0 and 64".into(),
         );
     }
-    if !(1..=4096).contains(&s.feeds.max_download_mib) {
-        err("feeds.max_download_mib", "must be between 1 and 4096".into());
+    let max = crate::modules::download::MAX_DOWNLOAD_MIB;
+    if !(1..=max).contains(&s.feeds.max_download_mib) {
+        err("feeds.max_download_mib", format!("must be between 1 and {max}"));
     }
     if !(1..=1000).contains(&s.feeds.max_per_provider) {
         err("feeds.max_per_provider", "must be between 1 and 1000".into());

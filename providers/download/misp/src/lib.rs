@@ -280,7 +280,7 @@ impl Module {
         })
         .await
         .map_err(|e| failed(format_args!("the conversion failed: {e}")))?
-        .map_err(|e| failed(format_args!("cannot convert the event: {e}")))?;
+        .map_err(|e| anyhow::Error::new(e).context("cannot convert the event"))?;
         drop(body);
         if conv.uuid.as_deref().is_some_and(|u| u != ev.uuid) {
             return Err(failed("the server answered with another event"));
