@@ -69,6 +69,7 @@ mod reading;
 pub mod rewrite;
 pub mod rrtype;
 pub mod rule;
+mod scan_regex;
 pub mod suricata;
 pub mod wildcard;
 

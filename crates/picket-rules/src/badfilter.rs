@@ -27,15 +27,16 @@ use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use crate::analysis::{Budget, Exhausted, IPV6_TEXT, KeyMatcher, Overlap, patterns_overlap};
+use crate::analysis::{Budget, Exhausted, IPV6_TEXT, KeyMatcher, Overlap, may_match, patterns_overlap};
 use crate::exclusion::{address_text, carries, is_below, is_local_exception, misses_address};
 use crate::flags::{Flags, Level};
 use crate::ip::{IpRange, go_ip_string};
-use crate::matcher::IpIndex;
+use crate::matcher::{BundleMatcher, BundlePurpose, IpIndex, REGEX_CACHE_BUDGET};
 use crate::modifiers::{ClientCond, DnsTypeCond, OnlyClient, TagCond};
 use crate::rewrite::{RewriteCandidate, exception_cancels};
 use crate::rrtype::TypeSet;
 use crate::rule::{Kind, PatternSpec, Rule, SourceOption, Suppressor};
+use crate::scan_regex::ScanRegexes;
 
 /// What `$badfilter` does to one rule. The lists are shared by every target of one identity
 /// group, so resolving costs the rules' count, not targets × `$badfilter` rules.
@@ -255,10 +256,8 @@ pub enum CancelKind {
 /// Cancelled rules a report names per canceller.
 pub const CANCELLATION_SAMPLE: usize = 5;
 
-/// The default work cap of one scan ([`Budget`] units: automaton transitions, keys and rule pairs
-/// visited, and an automaton's NFA states for each one built and each DFA state a proof expands):
-/// at most about two seconds of CPU on core; the AdGuard DNS filter with HaGeZi Pro takes ~1 %
-/// of it. The spec leaves it open.
+/// The default work cap of one scan, in [`Budget`] units: a second or two of CPU for ordinary lists, and up
+/// to about 20 for one made to be slow.
 pub const DEFAULT_SCAN_WORK: u64 = 2_000_000_000;
 
 /// The default bytes of pattern automata a scan keeps at once.
@@ -275,7 +274,7 @@ pub struct ScanLimits {
     pub work: u64,
     /// The steps that look may take for the blocks with a wildcard or a regular expression: one for each
     /// pair of an exception's name and such a block, unless the matcher's index tells that they don't
-    /// match, and for each regular expression built 500 and one for each hundred bytes of it. The address
+    /// match, and what building and running regular expressions and matching long wildcards costs. The address
     /// ranges it meets take steps too ([`Budget`]). All else it does is in proportion to the rules.
     pub own_names: u64,
     /// Bytes of pattern automata (lazy DFAs, each at most its NFA plus
@@ -1145,17 +1144,27 @@ struct Unmet {
     address: Option<IpAddr>,
 }
 
-/// The wildcards and the regexes [`own_name_patterns`] gives one matcher: all of the wildcards fit in it,
-/// and several of the largest regexes, so that few are built before they are charged, and few wait for the
-/// next matcher.
+/// The wildcards and the regexes [`own_name_patterns`] gives one matcher: few regexes, since the largest
+/// take up to 3 MiB each.
 const WILDCARDS_TOGETHER: usize = 1_024;
-const REGEXES_TOGETHER: usize = 32;
+const REGEXES_TOGETHER: usize = 8;
+/// The work of a regex that is worth one step ([`crate::analysis::running_work`]).
+const STEP_WORK: u64 = 35;
+/// The work of looking at one pattern that a matcher's index gives for a name, besides what its text costs
+/// ([`wildcard_work`]) or running its regex.
+const LOOK_WORK: u64 = 20;
+
+/// The most work of matching wildcards of `length` together on `text`: each of their pieces can be tried at
+/// every place.
+fn wildcard_work(text: &str, length: usize) -> u64 {
+    u64::try_from(text.len().saturating_mul(length) / 64).unwrap_or(u64::MAX)
+}
+
 /// The steps of looking up one name or address in a matcher's index.
 const LOOKUP_STEPS: usize = 10;
 
 /// Finds a block among `patterns` that matches what each exception of `left` gives, of those it
-/// [`Pairs::meets`]. The patterns past one matcher's budget go into the next, so one is in memory at a
-/// time. The exceptions that `steps` don't last for stay unchecked.
+/// [`Pairs::meets`]. The exceptions that `steps` don't last for stay unchecked.
 fn own_name_patterns<F: PartialEq>(
     pairs: &Pairs<'_, F>,
     patterns: Vec<usize>,
@@ -1188,45 +1197,30 @@ fn own_name_patterns<F: PartialEq>(
         .chunks(WILDCARDS_TOGETHER)
         .chain(regexes.chunks(REGEXES_TOGETHER));
     for group in groups {
-        let mut together = group.to_vec();
-        while !left.is_empty() && !together.is_empty() {
-            steps.spend(1)?;
-            let matcher = crate::matcher::BundleMatcher::new(
-                crate::matcher::BundlePurpose::Block,
-                together
-                    .iter()
-                    .filter_map(|&i| rules.get(i))
-                    .map(unconditional)
-                    .collect(),
-            );
-            steps.spend(building_steps(matcher.built()))?;
-            let later: HashSet<usize> = matcher.patterns_over_budget().into_iter().collect();
-            left = own_names_among(pairs, &matcher, (&together, &later), left, steps, c)?;
-            // One that has no room in a matcher of its own matches nothing.
-            if later.len() >= together.len() {
-                break;
-            }
-            let waits = together.iter().enumerate().filter(|(i, _)| later.contains(i));
-            together = waits.map(|(_, p)| *p).collect();
+        if left.is_empty() {
+            break;
         }
+        steps.spend(1)?;
+        let of_group = group.iter().filter_map(|&i| rules.get(i));
+        let of_group: Vec<Rule> = of_group.map(unconditional).collect();
+        // Those that are too large match nothing.
+        let (regexes, _) = ScanRegexes::of(&of_group, usize::MAX, |work| steps.spend(steps_of(work)))?;
+        let regexes = Arc::new(regexes);
+        let matcher = BundleMatcher::new(BundlePurpose::Block, of_group).with_regex_provider(regexes.clone());
+        left = own_names_among(pairs, (&matcher, &regexes), group, left, steps, c)?;
     }
     Ok(())
 }
 
-/// The steps that building these regexes took. One that is too large takes as long as the largest.
-fn building_steps(built: crate::matcher::Built) -> u64 {
-    let too_large = built.too_large.saturating_mul(crate::analysis::NFA_SIZE_LIMIT);
-    let bytes = built.bytes.saturating_add(too_large);
-    let each = built.regexes.saturating_add(built.too_large).saturating_mul(500);
-    u64::try_from(each.saturating_add(bytes / 100)).unwrap_or(u64::MAX)
+fn steps_of(work: u64) -> u64 {
+    work.div_ceil(STEP_WORK)
 }
 
-/// [`own_name_patterns`] for the `patterns` of one matcher, but for those `later` ones that had no room in
-/// it. Returns the exceptions that meet none.
+/// [`own_name_patterns`] for the `patterns` of one matcher. Returns the exceptions that meet none.
 fn own_names_among<F: PartialEq>(
     pairs: &Pairs<'_, F>,
-    matcher: &crate::matcher::BundleMatcher,
-    (patterns, later): (&[usize], &HashSet<usize>),
+    (matcher, regexes): (&BundleMatcher, &ScanRegexes),
+    patterns: &[usize],
     exceptions: Vec<Unmet>,
     steps: &mut Budget,
     c: &mut Collector,
@@ -1237,8 +1231,9 @@ fn own_names_among<F: PartialEq>(
         let name = u.name.as_ref().map(|n| n.as_str().to_string());
         let address = u.address.map(go_ip_string);
         for text in name.iter().chain(&address) {
-            let looks = matcher.looked_at(text).filter(|i| !later.contains(i)).count();
+            let (looks, length) = matcher.looked_at(text);
             steps.spend(u64::try_from(looks.saturating_add(LOOKUP_STEPS)).unwrap_or(u64::MAX))?;
+            steps.spend(steps_of(wildcard_work(text, length)))?;
         }
         let by_name = u.name.iter().flat_map(|n| matcher.match_key_any(n).matches);
         let by_address = u
@@ -1252,6 +1247,7 @@ fn own_names_among<F: PartialEq>(
             Some(b) => c.add(CancelKind::Exception, u.exception, b, true),
             None => left.push(u),
         }
+        steps.spend(steps_of(regexes.take_work()))?;
     }
     Ok(left)
 }
@@ -1432,13 +1428,9 @@ fn may_match_address_text(r: &Rule, v4: bool, v6: bool, budget: &mut Budget) -> 
     let Some(spec) = r.pattern_spec().filter(|_| v4 || v6) else {
         return Ok(false);
     };
-    let mut auto = Overlap::of(&spec, budget)?;
-    for (asked, alphabet) in [(v4, IPV4_TEXT), (v6, IPV6_TEXT)] {
-        if asked && auto.can_match_over(alphabet, budget)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let asked = [(v4, IPV4_TEXT), (v6, IPV6_TEXT)];
+    let alphabets: Vec<&[u8]> = asked.iter().filter(|a| a.0).map(|a| a.1).collect();
+    may_match(&spec, &alphabets, budget)
 }
 
 /// True when exception `r` may apply to an answer's address: not with `$denyallow`, which keeps a
@@ -1469,7 +1461,7 @@ pub fn meets_ip_ranges(r: &Rule) -> bool {
 }
 
 /// The work [`meets_ip_ranges`] may spend on one pattern's automaton.
-pub const ADDRESS_CHECK_WORK: u64 = 50_000;
+pub const ADDRESS_CHECK_WORK: u64 = 10_000_000;
 
 /// The IP ranges of a scan, and its exception patterns, which name no address.
 #[derive(Default)]
@@ -1821,22 +1813,16 @@ fn keyed_pattern_cancellations<F: PartialEq>(
             true,
             budget,
             |chunk, auto, budget| {
-                // Building the matcher and the multi-pattern search compiles the chunk's patterns again.
-                let chunk_cost: u64 = auto.iter().map(Overlap::nfa_states).sum();
-                budget.spend(chunk_cost)?;
                 // Exact names, conditions left out, through the matcher's shortcut index.
                 let sub: Vec<Rule> = chunk
                     .iter()
                     .filter_map(|&i| rules.get(i))
                     .map(unconditional)
                     .collect();
-                let m = crate::matcher::BundleMatcher::new(crate::matcher::BundlePurpose::Block, sub);
-                // A pattern the matcher can't run (over its budget or the NFA limit) may match any name.
-                let unrun: Vec<usize> = m
-                    .patterns_over_budget()
-                    .into_iter()
-                    .chain(m.patterns_too_large())
-                    .collect();
+                // A regex that isn't built may match any name.
+                let (regexes, unrun) = ScanRegexes::of(&sub, REGEX_CACHE_BUDGET, |work| budget.spend(work))?;
+                let regexes = Arc::new(regexes);
+                let m = BundleMatcher::new(BundlePurpose::Block, sub).with_regex_provider(regexes.clone());
                 let lits: Vec<Option<String>> = chunk
                     .iter()
                     .map(|&i| rules.get(i).and_then(end_literal))
@@ -1846,7 +1832,7 @@ fn keyed_pattern_cancellations<F: PartialEq>(
                     .iter()
                     .map(|&i| rules.get(i).and_then(Rule::pattern_spec))
                     .collect();
-                let mut inside = KeyMatcher::new(&specs, chunk_cost, budget)?;
+                let mut inside = KeyMatcher::new(&specs, budget)?;
                 // Below a key, a match starting before it: each pattern's entry into a subtree, and
                 // the first bytes it survives.
                 let mut entries = Vec::with_capacity(chunk.len());
@@ -1867,8 +1853,14 @@ fn keyed_pattern_cancellations<F: PartialEq>(
                     budget.spend(1)?;
                     let mut hits: Vec<usize> = Vec::new();
                     if kflags.intersects(Flags::ALL_EXACT) {
+                        let (looks, length) = m.looked_at(name.as_str());
+                        budget.spend(u64::try_from(looks).unwrap_or(u64::MAX).saturating_mul(LOOK_WORK))?;
+                        budget.spend(wildcard_work(name.as_str(), length))?;
+                        let letters = u64::try_from(name.as_str().len()).unwrap_or(u64::MAX);
+                        budget.spend(letters.saturating_mul(2))?;
                         let r = m.match_key_any(name);
                         budget.spend(u64::try_from(r.matches.len()).unwrap_or(u64::MAX))?;
+                        budget.spend(regexes.take_work())?;
                         hits.extend(r.matches.iter().map(|h| h.rule));
                     }
                     let own: HashSet<usize> = hits.iter().copied().collect();
@@ -1879,7 +1871,9 @@ fn keyed_pattern_cancellations<F: PartialEq>(
                         hits.extend(inside.starting_inside(&format!(".{}", name.as_str()), budget)?);
                         let text = name.as_str().as_bytes();
                         let first = text.first().copied().unwrap_or(b'.');
-                        for &ci in by_byte.get(usize::from(first)).map_or(&[][..], Vec::as_slice) {
+                        let started = by_byte.get(usize::from(first)).map_or(&[][..], Vec::as_slice);
+                        budget.spend(u64::try_from(started.len()).unwrap_or(u64::MAX))?;
+                        for &ci in started {
                             let (Some(o), Some(e)) = (auto.get_mut(ci), entries.get(ci)) else {
                                 continue;
                             };
@@ -1951,7 +1945,7 @@ fn keyed_pattern_cancellations<F: PartialEq>(
                         Some(spec) => Overlap::of(&spec, budget)?,
                         None => Overlap::Never,
                     };
-                    let mut block = None;
+                    let mut block: Option<(BundleMatcher, Arc<ScanRegexes>)> = None;
                     for (ci, &e) in chunk.iter().enumerate() {
                         if !pairs.cancels(e, b, false) {
                             continue;
@@ -1963,17 +1957,24 @@ fn keyed_pattern_cancellations<F: PartialEq>(
                             let own = match rules.get(b) {
                                 Some(br) if name.is_some() || address.is_some() => {
                                     if block.is_none() {
-                                        budget.spend(ob.nfa_states())?;
+                                        let of_block = vec![unconditional(br)];
+                                        let spend = |work| budget.spend(work);
+                                        let (regexes, _) = ScanRegexes::of(&of_block, usize::MAX, spend)?;
+                                        let regexes = Arc::new(regexes);
+                                        let m = BundleMatcher::new(BundlePurpose::Block, of_block);
+                                        block = Some((m.with_regex_provider(regexes.clone()), regexes));
                                     }
-                                    let m = block.get_or_insert_with(|| {
-                                        crate::matcher::BundleMatcher::new(
-                                            crate::matcher::BundlePurpose::Block,
-                                            vec![unconditional(br)],
-                                        )
-                                    });
+                                    budget.spend(LOOK_WORK)?;
+                                    budget
+                                        .spend(name.map_or(0, |n| wildcard_work(n.as_str(), br.key.len())))?;
                                     let ctx = crate::modifiers::QueryCtx::default();
-                                    name.is_some_and(|n| !m.match_key_any(n).matches.is_empty())
-                                        || address.is_some_and(|ip| !m.match_ip(ip, &ctx).matches.is_empty())
+                                    let met = block.as_ref().is_some_and(|(m, _)| {
+                                        name.is_some_and(|n| !m.match_key_any(n).matches.is_empty())
+                                            || address
+                                                .is_some_and(|ip| !m.match_ip(ip, &ctx).matches.is_empty())
+                                    });
+                                    budget.spend(block.as_ref().map_or(0, |b| b.1.take_work()))?;
+                                    met
                                 }
                                 _ => false,
                             };
@@ -3344,14 +3345,18 @@ mod tests {
         same_start.extend((0..10).map(|i| format!("@@||{long}-{i}.example.com^")));
         assert!(steps_for(&same_start) >= 10 * 200);
         // So does building a regular expression: by its size, and most for one that is too large.
-        let regex = |n: usize| {
-            let block = format!("/x[a-z]{{0,{n}}}y/");
-            steps_for(&[block, "@@||n.example.com^".to_string()])
-        };
-        let (small, large) = (regex(1), regex(1_000));
-        assert!(small > 500 && large > 5 * small, "{small} {large}");
-        let too_large = steps_for(&[r"/^z\pL{1000}$/".to_string(), "@@||n.example.com^".to_string()]);
+        let regex = |block: String| steps_for(&[block, "@@||n.example.com^".to_string()]);
+        let (small, large) = (regex("/x[a-z]{0,1}y/".into()), regex("/x[a-z]{0,1000}y/".into()));
+        assert!(small > 500 && large > 2 * small, "{small} {large}");
+        let too_large = regex(format!("/^z{}$/", "([a-z]{40}[0-9a-z]{40}){12}".repeat(40)));
         assert!(too_large > 20_000, "{too_large}");
+        // And running it, by its size and the length of the name.
+        let run = |name: &str| {
+            let block = "/([a-m]|[a-z.][a-z.]){1,60}[0-9]?x/".to_string();
+            steps_for(&[block, format!("@@||{name}.example.com^")])
+        };
+        let (short, long) = (run("n"), run(&["n"; 100].join(".")));
+        assert!(long > short + 1_000, "{short} {long}");
         // Not a wildcard, which has nothing to build, long or not.
         let long = format!("||z*{}.net^", "x".repeat(1_100));
         assert!(steps_for(&[long, "@@||n.example.com^".to_string()]) < 100);
@@ -3361,25 +3366,6 @@ mod tests {
         addresses.extend((1..=10).map(|i| format!("@@2001:db8::{i:x}")));
         let more = steps_for(&addresses);
         assert!(more >= few + 9 * 200, "{few} {more}");
-    }
-
-    /// Patterns that need more than one matcher are looked at once each, and all of them.
-    #[test]
-    fn a_pattern_that_waits_for_the_next_matcher_is_looked_at_once() {
-        let mut lines: Vec<String> = (0..60)
-            .map(|i| format!("/x?[ab]{{900}}[a-z0-9]{{0,900}}{i}y/"))
-            .collect();
-        let r = rules(&lines.iter().map(String::as_str).collect::<Vec<_>>());
-        let m = crate::matcher::BundleMatcher::new(crate::matcher::BundlePurpose::Block, r);
-        assert!(!m.patterns_over_budget().is_empty());
-        lines.extend((0..5).map(|i| format!("@@||n{i}.example.com^")));
-        let five = steps_for(&lines);
-        lines.extend((5..25).map(|i| format!("@@||n{i}.example.com^")));
-        let more = steps_for(&lines) - five;
-        assert!((20 * 60..20 * 60 + 20 * 100).contains(&more), "{more}");
-        // The last pattern is met too.
-        lines.extend(["/^last/".to_string(), "@@||last.example.com^".to_string()]);
-        assert_eq!(own_names_with(&lines, DEFAULT_OWN_NAMES).0, [86]);
     }
 
     /// No exception takes a step that no pattern can count for.
@@ -3533,6 +3519,68 @@ mod tests {
         }
     }
 
+    /// Running a small regex costs little, so that many exceptions and regexes stay within the limits.
+    #[test]
+    fn the_scan_charges_little_for_a_small_regex() {
+        let mut lines: Vec<String> = (0..20)
+            .map(|i| format!("/^ad[sv]?{i}[0-9]{{1,3}}[.-]/"))
+            .collect();
+        lines.extend((0..500).map(|i| format!("@@||host{i}.example.net^")));
+        let pairs = 20 * 500;
+        let steps = steps_for(&lines);
+        assert!(steps < 50 * pairs, "{steps}");
+        let r = rules(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        let work = left_out_exceptions_within(&r, &vec![(); r.len()], ScanLimits::default()).work;
+        assert!(work < 1_500 * pairs, "{work}");
+    }
+
+    /// A look at wildcards costs what their text and the name's come to.
+    #[test]
+    fn the_scan_charges_wildcards_for_their_length() {
+        let steps = |letters: usize| {
+            let start = "k".repeat(40);
+            let mut lines: Vec<String> = (0..50)
+                .map(|i| format!("{start}*{}z{i}^", "a".repeat(letters)))
+                .collect();
+            lines.push(format!(
+                "@@||{start}.{}.example^",
+                vec!["a".repeat(60); 3].join(".")
+            ));
+            steps_for(&lines)
+        };
+        let (short, long) = (steps(1), steps(200));
+        assert!(
+            long > short + 50 * 200 * 200 / 64 / STEP_WORK / 2,
+            "{short} {long}"
+        );
+    }
+
+    /// Many names cost little beside patterns that can't start in them, and more where the index gives many
+    /// patterns to look at.
+    #[test]
+    fn the_scan_charges_a_name_for_the_patterns_it_looks_at() {
+        let work_for = |blocks: usize, exceptions: usize, ending: &str| {
+            let blocks = (0..blocks).map(|i| format!("|host{i}.{ending}^"));
+            let exceptions = (0..exceptions).map(|i| format!("@@||ads{i}*.example^"));
+            let lines: Vec<String> = blocks.chain(exceptions).collect();
+            let r = rules(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+            left_out_exceptions_within(&r, &vec![(); r.len()], ScanLimits::default()).work
+        };
+        let for_names = |exceptions: usize, ending: &str| {
+            work_for(2_000, exceptions, ending) - work_for(1_000, exceptions, ending)
+        };
+        let (other, same) = (for_names(20, "test"), for_names(20, "example"));
+        assert!(other < 200 * 1_000, "{other}");
+        assert!(same - other >= 20 * LOOK_WORK * 1_000, "{same} {other}");
+        // Names below the blocks' own, where the search starts and ends at once.
+        let mut lines: Vec<String> = (0..1_000).map(|i| format!("||host{i}.test^")).collect();
+        lines.extend((0..20).map(|i| format!("@@||ads{i}*.example^")));
+        let r = rules(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        let few = left_out_exceptions_within(&r[900..], &[(); 120], ScanLimits::default()).work;
+        let all = left_out_exceptions_within(&r, &[(); 1_020], ScanLimits::default()).work;
+        assert!(all - few < 100 * 900, "{all} {few}");
+    }
+
     /// However many blocks one name has, an exception is compared with a few.
     #[test]
     fn few_blocks_are_kept_at_a_name() {
@@ -3663,13 +3711,14 @@ mod tests {
     #[test]
     fn automata_stay_within_their_bytes() {
         // CC3: 1,024 heavy block patterns and one keyed exception of another feed: the scan
-        // keeps at most `kept_bytes` of automata at once and finishes within its work.
+        // keeps at most `kept_bytes` of automata at once.
         let mut lines: Vec<String> = (0..1_024).map(|i| format!("/^[ab]{{900}}x{i}$/")).collect();
         lines.push("@@||ab.example^".to_string());
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         let r = rules(&refs);
         let feeds: Vec<usize> = (0..r.len()).map(|i| usize::from(i >= 1_024)).collect();
         let limits = ScanLimits {
+            work: u64::MAX,
             kept_bytes: 4 * 1024 * 1024,
             ..ScanLimits::default()
         };

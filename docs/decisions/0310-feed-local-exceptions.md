@@ -106,25 +106,39 @@ Most of what the scan finds are odd overlaps: `@@||ok.example^` can't exempt `ad
 rules meet at a name one of them names (`own_name`). Those lead the list and raise a warning; a feed
 with only the others raises an informational alert.
 
-The scan has a work limit, 2.5 times what the 114 public lists need together. It takes the exceptions
-to the block patterns a page of patterns at a time, since preparing a pattern costs most of the work.
-Whatever it stops before, it still checks each exception's own name. Only what it does there for blocks
-with a wildcard or a regular expression, and for address ranges, has a limit: 40 million steps in one
-scan. Which names a pattern matches can't be known without trying, so a list made to be slow could hold
-up a build for hours. The steps are:
+The scan has a work limit, 3.5 billion units for a build: over ten times what the 114 public lists need together.
+A manual file is checked alone and has 700 million; the largest public list needs 163 million. The scan takes
+the exceptions to the block patterns a page of patterns at a time, since preparing a pattern costs most of the
+work. Whatever it stops before, it still checks each exception's own name. Only what it does there for blocks
+with a wildcard or a regular expression, and for address ranges, has a limit: 40 million steps in one scan.
+Which names a pattern matches can't be known without trying, so a list made to be slow could hold up a build
+for hours.
 
-- One for each pair of an exception and a block with a wildcard or a regular expression, but for those
-  that the matcher's index or the rules' levels and query types already rule out.
-- 500 for building a regular expression, and one for each hundred bytes of it.
-- Ten for looking up a name among up to 1,024 blocks with a wildcard, or 32 with a regular expression, and
-  one for each such group.
-- One for each rule, one to four for each address range, and one for each pair found, where exceptions name
-  addresses or their last octets.
+Both count what a regular expression can cost, not how many there are. A step is 35 units of work, or part of
+them:
 
-The 114 public lists would need at most 4.1 million for the first three together: 334 exceptions, and 1,850
-such blocks in the lists that have them. The slowest lists found so far take 11 seconds to reach the limit
-(3 to 11, in a release build). A change of a feed or bundle can then hold the configuration's lock for as
-long while it checks a manual file.
+- **Building one** costs 17,500 units and one for each three bytes of it. One too large to build costs as
+  much as the largest, since it takes as long to find that out.
+- **Reading its text** costs 100 units a byte, since a long one can come to a small automaton.
+- **Running one** on a name costs the bytes of its automaton times the name's characters, divided by 25.
+  Few need a hundredth of that, but nothing tells which.
+- **Looking at a pattern** that the matcher's index gives for a name costs 20 units in the scan, and for a
+  wildcard its length times the name's, divided by 64. The lookup itself costs two for each character.
+- **Comparing two** costs one unit for each step of the proof, and half their states more where the step was
+  not worked out before.
+
+The look at own names also counts one step for each pair of an exception and a block with a wildcard or a
+regular expression, but for those that the matcher's index or the rules' levels and query types already rule
+out, and a few for each lookup, rule and address range.
+
+The 114 public lists need at most 59,000 steps together for their own names. The slowest lists found so far
+reach the 40 million in some 15 seconds, in a release build on a busy machine. The check of a manual file does
+both parts, and would take up to about 25 seconds there. A change of a feed or bundle can hold the
+configuration's lock for as long while it checks a manual file. A build does its part in short steps, about
+40 seconds in all.
+
+The checks that look at one pattern alone, once each, count the same way: whether it can match an address,
+and whether it is broad, which counts only the running. One that passes its limit there is taken to match.
 
 A build past the limit goes on, lists the exceptions it did not get to as unchecked and warns that the
 scan is incomplete. A manual save past it is refused, with how many exceptions and such blocks the file

@@ -4,8 +4,8 @@
 
 use std::borrow::Cow;
 
-use crate::adguard::{MatchTarget, URL_PREFIX, shortcut_present};
-use crate::analysis::build_regex;
+use crate::adguard::{MatchTarget, URL_PREFIX, pattern_ascii_regex, shortcut_present};
+use crate::analysis::{Budget, build_regex, may_match, running_work};
 use crate::flags::{Flags, Level};
 use crate::ip::is_broad_range;
 use crate::modifiers::{NameSemantics, denyallow_permits};
@@ -262,16 +262,24 @@ pub fn is_whole_tld(rule: &Rule) -> bool {
     rule.kind == Kind::Name && !rule.key.contains('.') && rule.flags.intersects(Flags::ALL_SUBS)
 }
 
+/// The work that running a pattern on the probe names may take: enough for a regex of half a megabyte, three
+/// times the largest in public lists.
+const PROBE_WORK: u64 = 10_000_000;
+
 /// How many probe names a pattern rule matches (its `$denyallow` applied). `None` when the regex
 /// can't be built.
 pub fn probe_matches(rule: &Rule) -> Option<usize> {
     let spec = rule.pattern_spec()?;
     let regex = match &spec.form {
-        PatternForm::Regex(source) => Some(build_regex(source).ok()?),
+        PatternForm::Regex(_) => {
+            let regex = pattern_ascii_regex(&spec.source).ok()?;
+            Some(build_regex(&regex).ok()?)
+        }
         PatternForm::Nothing => return None,
         PatternForm::Text(_) | PatternForm::All => None,
     };
     let mut n = 0usize;
+    let mut work = Budget::new(PROBE_WORK);
     for name in PROBE_NAMES {
         let labels: Vec<&[u8]> = name.split('.').map(str::as_bytes).collect();
         // Entities are taken as covering nothing here (no public suffix list): the probe count
@@ -288,7 +296,12 @@ pub fn probe_matches(rule: &Rule) -> Option<usize> {
         };
         let hit = match (&spec.form, &regex) {
             (PatternForm::Text(p), _) => p.is_match(text.as_bytes()),
-            (_, Some(re)) => re.is_match(text.as_ref()),
+            // One that takes too long is taken to match the rest, which is on the safe side too.
+            // A regex takes about four times as much as its automaton.
+            (_, Some(re)) => {
+                let most = running_work(re.memory_usage() / 4, text.len());
+                work.spend(most).is_err() || re.is_match(text.as_ref())
+            }
             _ => true,
         };
         if hit {
@@ -313,6 +326,10 @@ pub fn public_suffix_below_tld_section<F: Fn(&RuleName) -> Option<bool>>(
     let name = rule.name()?;
     (name.label_count() >= 2).then(|| suffix_section(&name)).flatten()
 }
+
+/// The work that finding out whether a pattern can match an address's text may take. Past it, it can,
+/// as can one of some 100,000 characters, which takes as much to read.
+const ADDRESS_TEXT_WORK: u64 = 10_000_000;
 
 /// True when a rule other than an IP rule can match an address's text: an IP-text pattern
 /// (rules.md §6, bundles.md §6 `ip_pattern_classes`). Keys whose labels are decimal octets match
@@ -346,18 +363,8 @@ pub fn can_match_ip_text(rule: &Rule) -> bool {
             let Some(spec) = rule.pattern_spec() else {
                 return false;
             };
-            if spec.form == PatternForm::All {
-                return true;
-            }
-            let Some(re) = spec.regex() else {
-                return false;
-            };
-            let prefix: &[u8] = match spec.target {
-                MatchTarget::Host => b"",
-                MatchTarget::HttpHost => URL_PREFIX.as_bytes(),
-            };
-            let v4 = crate::analysis::can_match_after(&re, prefix, b"0123456789.").unwrap_or(true);
-            v4 || crate::analysis::can_match_after(&re, prefix, b"0123456789abcdef:.").unwrap_or(true)
+            let mut budget = Budget::new(ADDRESS_TEXT_WORK);
+            may_match(&spec, &[b"0123456789.", b"0123456789abcdef:."], &mut budget) != Ok(false)
         }
         _ => false,
     }
@@ -498,6 +505,28 @@ mod tests {
         for n in PROBE_NAMES {
             assert!(RuleName::parse(n).is_ok(), "{n}");
         }
+    }
+
+    /// A pattern that takes too long on the probe names, or on addresses, is taken to match.
+    #[test]
+    fn checks_of_a_slow_pattern_end() {
+        let regex =
+            |text: &str| Rule::from_stored("dns", "regex", text, Flags::B_EXACT.bits(), "{}").unwrap();
+        let slow = regex("/(([a-m]|[a-z.]|[b-y.][a-z.]|[a-t.][c-z.][a-z.]){1,99}[n-z.]){1,9}!/");
+        assert!(
+            probe_matches(&slow).is_some_and(|n| n > 50),
+            "{:?}",
+            probe_matches(&slow)
+        );
+        let large = regex("/(([a-m]|[a-z.]|[b-y.][a-z.]|[a-t.][c-z.][a-z.]){1,20}[n-z.]){1,9}!/");
+        assert_eq!(probe_matches(&large), Some(0));
+        assert!(!can_match_ip_text(&large));
+        let too_large = regex(&format!(
+            "/^({}){{1000}}$/",
+            "abcdefghijklmnopqrstuvwxyz".repeat(3)
+        ));
+        assert_eq!(probe_matches(&too_large), None);
+        assert!(can_match_ip_text(&too_large));
     }
 
     #[test]
