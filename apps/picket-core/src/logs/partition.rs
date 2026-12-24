@@ -18,7 +18,7 @@ use rusqlite::{Connection, OpenFlags, ToSql};
 pub const LOGS_DIR: &str = "logs";
 
 /// The log schema version of partitions this release creates (`PRAGMA user_version`).
-pub const LOG_SCHEMA_VERSION: u32 = 13;
+pub const LOG_SCHEMA_VERSION: u32 = 14;
 
 /// The table of `q` records only core's transition replay takes (decision record 0043): the
 /// profile's `query_log` doesn't keep them. Nothing but the replay reads it; its rows go once
@@ -44,7 +44,8 @@ pub const TRANSITION_ONLY: &str = "transition_only";
 /// Temporary transition checks (v9) use the assignment, refusal and device key for policy
 /// replay. v10 drops `events.ctags`: a query's `$ctag` follows from its profile. v11 adds
 /// `events.link` for the ingress link index recorded on kept queries. v13 adds `events.ttl_cap`,
-/// for the TTLs of an answer passed by a temporary allow. Core's progress through a
+/// for the TTLs of an answer passed by a temporary allow. v14 leaves [`CLOSED_INDEXES`] to the
+/// hour's close. Core's progress through a
 /// partition (the analysis, retro-match) is kept in core.db, never here, so it works on
 /// partitions of every version. Later versions only add tables and nullable or defaulted columns.
 pub const LOG_SCHEMA: &str = r#"
@@ -107,9 +108,6 @@ CREATE TABLE IF NOT EXISTS events (
     PRIMARY KEY (edge_id, boot, seq)
 );
 CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
-CREATE INDEX IF NOT EXISTS events_qname ON events(qname);
-CREATE INDEX IF NOT EXISTS events_client_ip ON events(client_ip);
-CREATE INDEX IF NOT EXISTS events_device ON events(device);
 CREATE INDEX IF NOT EXISTS events_decision ON events(decision);
 CREATE INDEX IF NOT EXISTS events_bundle ON events(bundle) WHERE bundle IS NOT NULL;
 CREATE INDEX IF NOT EXISTS events_attempt ON events(edge_id, attempt_id) WHERE attempt_id IS NOT NULL;
@@ -237,6 +235,16 @@ CREATE TABLE IF NOT EXISTS transition_only_totals (
     PRIMARY KEY (edge_id, attempt_id)
 ) WITHOUT ROWID;
 "#;
+
+/// The indexes a partition gets once its hour has closed ([`super::retro`]). Every batch
+/// would dirty a page of each for nearly every record: kept from the start they are three fifths of
+/// what an hour's records write (`docs/benchmarks/log-and-metric-writes.md`). Until then a search
+/// by one of these columns reads the hour by another index.
+pub(super) const CLOSED_INDEXES: [&str; 3] = [
+    "CREATE INDEX IF NOT EXISTS events_qname ON events(qname)",
+    "CREATE INDEX IF NOT EXISTS events_client_ip ON events(client_ip)",
+    "CREATE INDEX IF NOT EXISTS events_device ON events(device)",
+];
 
 /// The file name of the partition holding `t`'s hour (UTC).
 pub fn partition_file_name(t: &Timestamp) -> String {

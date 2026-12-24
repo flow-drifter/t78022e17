@@ -4,6 +4,7 @@
 
 mod analysis;
 mod attribution;
+mod closed_indexes;
 mod evidence;
 mod evidence_capture;
 mod integrated_replay;

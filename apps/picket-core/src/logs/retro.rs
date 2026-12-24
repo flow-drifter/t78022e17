@@ -17,7 +17,8 @@
 //!   partitions are never migrated (storage.md §5).
 //! - **Closing an hour** (its end plus [`CLOSE_GRACE`]): its answered records' names and
 //!   addresses go into `answered_names`/`answered_ips` in pages of [`STEP_RECORDS`] by rowid; the
-//!   hour's run progress starts at the newest run seen before the hour began.
+//!   hour's run progress starts at the newest run seen before the hour began. The partition gets
+//!   the indexes an open one goes without ([`index_closed`]).
 //! - **Late records** (stored after their hour closed): their names and addresses are added to
 //!   the hour's tables, and they are matched against the additions already matched there (and the
 //!   run in progress) that came after their event time.
@@ -61,6 +62,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map};
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use picket_api::logs::Stage;
@@ -76,7 +78,7 @@ use serde_json::json;
 use super::analysis::feed_category;
 use super::attribution::{Env, stage_str};
 use super::evidence::EvidenceRule;
-use super::partition::{Partition, hour_key};
+use super::partition::{CLOSED_INDEXES, Partition, hour_key};
 use super::record::Rec;
 use super::replay::{ClientCtx, ReplayCaches, Value, names_client, row_bytes};
 use crate::alerts::{self as alerts_mod, Changes, RaiseSpec};
@@ -1243,32 +1245,7 @@ pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyho
                         caches: &an2.caches,
                         model: &model2,
                     };
-                    // The runs already matched here, and the one in progress (the next after
-                    // them), within the window; the newest LATE_RUNS of them.
-                    let mut runs: Vec<SeenRun> = Vec::new();
-                    let mut st = c.prepare_cached(
-                        "SELECT run_id, feed_id, at FROM retro_runs WHERE run_id <= ?1 AND at > ?2
-                         ORDER BY run_id DESC LIMIT ?3",
-                    )?;
-                    let rows = st.query_map(params![run_limit, crate::util::ts(&since), LATE_RUNS], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                        ))
-                    })?;
-                    for row in rows {
-                        let (id, feed, at) = row?;
-                        if let Some(at) = crate::util::parse_ts(&at) {
-                            runs.push(SeenRun { id, feed, at });
-                        }
-                    }
-                    if in_progress
-                        && let Some(next) = runs_after(c, run_limit, 1)?.into_iter().next()
-                        && next.at > oldest
-                    {
-                        runs.push(next);
-                    }
+                    let runs = late_runs(c, run_limit, in_progress, &since, &oldest)?;
                     let matcher = RunMatcher::load_many(c, &an2.caches.entries, &runs)?;
                     let mut sm = StepMatch::new(&env, &matcher);
                     let (last, stopped, skipped) =
@@ -1288,6 +1265,12 @@ pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyho
         // A step stopped by its work cap resumes after the last record it matched.
         next.seen = stopped_at.unwrap_or(seen);
         let close_now = !prog.closed && !full;
+        if close_now {
+            // Before the close is committed, so a stop in between builds what is missing next time.
+            if !index_closed(state, hour).await? {
+                return Ok(StepOutcome::default());
+            }
+        }
         let hits = commit.tally.hits;
         let committed = commit_step(state, &hk, &prog, next, close_now, hour, commit).await?;
         return Ok(StepOutcome {
@@ -1297,6 +1280,70 @@ pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyho
     }
     // 2. The next run after the hour's progress.
     run_step(state, hour, &hk, prog, oldest, model).await
+}
+
+/// The runs a closed hour's late records are matched against: those already matched there (up to
+/// `run_limit`) and, with `in_progress`, the one after them, within the window; the newest
+/// [`LATE_RUNS`] of them.
+fn late_runs(
+    c: &Connection,
+    run_limit: i64,
+    in_progress: bool,
+    since: &Timestamp,
+    oldest: &Timestamp,
+) -> rusqlite::Result<Vec<SeenRun>> {
+    let mut runs: Vec<SeenRun> = Vec::new();
+    let mut st = c.prepare_cached(
+        "SELECT run_id, feed_id, at FROM retro_runs WHERE run_id <= ?1 AND at > ?2
+         ORDER BY run_id DESC LIMIT ?3",
+    )?;
+    let rows = st.query_map(params![run_limit, crate::util::ts(since), LATE_RUNS], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, feed, at) = row?;
+        if let Some(at) = crate::util::parse_ts(&at) {
+            runs.push(SeenRun { id, feed, at });
+        }
+    }
+    if in_progress
+        && let Some(next) = runs_after(c, run_limit, 1)?.into_iter().next()
+        && next.at > *oldest
+    {
+        runs.push(next);
+    }
+    Ok(runs)
+}
+
+/// Builds those of [`CLOSED_INDEXES`] the partition of `hour` lacks; false when there is no
+/// partition any more (retention deleted it). On a connection beside the writer's, so batches go
+/// on, until one brings a late record of this hour: that makes the writer wait for the index being
+/// built. Each is a transaction of its own, with a break as long as it took before the next, to let
+/// the writer in between.
+async fn index_closed(state: &AppState, hour: Timestamp) -> anyhow::Result<bool> {
+    let mut took = Duration::ZERO;
+    for sql in CLOSED_INDEXES {
+        tokio::time::sleep(took).await;
+        let store = state.logs.writer().store().clone();
+        let built = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let start = std::time::Instant::now();
+            let Some(p) = store.open(&hour, false)? else {
+                return Ok(None);
+            };
+            p.conn.execute_batch(sql)?;
+            Ok(Some(start.elapsed()))
+        })
+        .await??;
+        let Some(d) = built else {
+            return Ok(false);
+        };
+        took = d;
+    }
+    Ok(true)
 }
 
 /// Commits a step: alert effects, metrics and the new progress in one core.db transaction,
