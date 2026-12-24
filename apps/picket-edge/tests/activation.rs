@@ -2557,6 +2557,93 @@ async fn delta_refused_before_fetch(edit: fn(&mut picket_bundle::head::DeltaRef)
     r.shutdown().await;
 }
 
+/// 96 names in at least five hot shards.
+fn many_shards() -> picket_bundle::compile::BuiltBundle {
+    let names: Vec<String> = (0..96).map(|i| format!("||k{i}.demo^")).collect();
+    let b = build_sharded("b", &str_refs(&names), None, 16);
+    assert!(b.head.shards.len() >= 5, "{} hot shards", b.head.shards.len());
+    b
+}
+
+/// A start loads several shards at once where it has the cores (one stays free), and still ends
+/// as if it had loaded them one by one: of two damaged shards the first is named, although the
+/// other one doesn't wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_loads_shards_at_once_and_names_the_first_that_fails() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let b = many_shards();
+    let id = publish(&core, &b.head, &b.blobs);
+    let key = |i: usize| format!("blobs/{}", b.head.shards[i].base);
+    let good = core.with(|s| s.objects[&key(0)].clone());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    core.with(|s| {
+        for i in [0, 1] {
+            s.objects.insert(key(i), b"damaged".to_vec());
+        }
+        s.object_gates.insert(key(0), Arc::clone(&gate));
+    });
+    let cfg = core.set_config(&config(&up, json!({"b": id})));
+    let r = start(&d, tuning(&d, true)).await;
+    let asked = |i: usize| core.with(|s| s.object_gets.get(&key(i)).copied().unwrap_or(0));
+    assert!(wait_until(T, || asked(0) > 0).await);
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    if cores > 2 {
+        assert!(
+            wait_until(T, || asked(1) > 0).await,
+            "the second shard doesn't wait for the first"
+        );
+    }
+    assert_eq!(asked(3), 0, "at most three at a time");
+    core.with(|s| s.object_gates.remove(&key(0)));
+    // One request waits; its permit is kept should it not have got there yet.
+    gate.notify_one();
+    let failed = events_soon(&core, "activation_failed").await;
+    assert_eq!(failed[0]["stage"], "verify", "{failed:#?}");
+    let reason = failed[0]["reason"].as_str().unwrap();
+    assert!(reason.contains(&key(0)), "{failed:#?}");
+    // Both files whole again: a retry loads everything.
+    core.with(|s| {
+        s.objects.insert(key(0), good);
+        s.objects.insert(key(1), b.blobs[&b.head.shards[1].base].clone());
+    });
+    wait_live(&r, &cfg).await;
+    for i in [0, 40, 95] {
+        assert!(blocked(&r, &format!("k{i}.demo")).await);
+    }
+    r.shutdown().await;
+}
+
+/// A shard that needs more scratch space than its head says loads within a start all the same
+/// when the budget has the room, as it does alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_loads_a_shard_whose_scratch_hint_is_too_low() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    // Filters of more than the 4 KiB tolerance.
+    let names: Vec<String> = (0..60_000).map(|i| format!("||k{i}.demo^")).collect();
+    let mut b = build_sharded("b", &str_refs(&names), None, 10_000);
+    assert!(b.head.shards.len() >= 5, "{} hot shards", b.head.shards.len());
+    b.head.shards[1].scratch = 0;
+    let id = publish(&core, &b.head, &b.blobs);
+    let cfg = core.set_config(&config(&up, json!({"b": id})));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg).await;
+    assert!(
+        events(&core, "activation_failed").is_empty(),
+        "{:#?}",
+        events(&core, "activation_failed")
+    );
+    let loaded = r.edge.active().bundles.get("b").unwrap().memory_usage();
+    let want: u64 = b.head.shards.iter().map(|s| s.ram).sum();
+    assert!(loaded as u64 >= want, "{loaded} of {want} bytes");
+    r.shutdown().await;
+}
+
 /// A whole head is checked against the overlay budget as each part is built: the hints don't
 /// split a part's `ram` into base and overlay, so admission can't, but a head whose overlays pass
 /// the budget stops at the part that passes it, before the parts after it are fetched.
