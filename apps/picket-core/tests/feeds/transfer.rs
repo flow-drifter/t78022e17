@@ -40,6 +40,7 @@ async fn a_stalled_export_gives_up_its_slot_and_fails() {
     let pad = "x".repeat(60);
     let text: String = (0..20_000).map(|n| format!("{pad}.n{n}.example\n")).collect();
     save(&c, "src", &text).await;
+    runs_done(&c, "src", 1).await;
     c.state
         .recovery
         .set_stream_idle(std::time::Duration::from_secs(1));
