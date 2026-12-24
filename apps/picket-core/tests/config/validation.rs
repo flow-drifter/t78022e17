@@ -2004,6 +2004,49 @@ fn misplaced_cron_names_are_refused() {
     c.create(EntityKind::FeedProvider, p).unwrap();
 }
 
+/// A schedule without a next time is refused, never run at some other interval. A rare one is
+/// accepted whatever the year: from 2096 the next 29 February is eight years away, and the next
+/// one on a Sunday later still.
+#[test]
+fn a_cron_schedule_that_never_occurs_is_refused() {
+    let mut c = Cfg::new();
+    let mut create = |id: String, now: &str, cron: &str| {
+        let mut p = fp(&id, "http", json!({"url": "https://x.example/l.txt"}));
+        p["trigger"] = json!({"kind": "cron", "cron": cron});
+        store::with_tx(&mut c.conn, |tx| {
+            let op = Op::Create(p);
+            let now = now.parse().unwrap();
+            store::apply(tx, now, EntityKind::FeedProvider, op, &Actor::cli(), None)
+        })
+    };
+    let now = "2026-12-24T00:00:00Z";
+    for (i, cron) in [
+        "0 0 30 2 *",
+        "* * 31 2 *",
+        "0 0 31 4,6,9,11 *",
+        "0 0 0 29 2 * 2027",
+        "0 0 0 1 1 * 2026",
+    ]
+    .iter()
+    .enumerate()
+    {
+        refused(create(format!("never{i}"), now, cron), "bad_cron");
+    }
+    let mut n = 0;
+    for now in [
+        "2026-12-24T00:00:00Z",
+        "2028-02-29T00:00:00Z",
+        "2096-03-01T00:00:00Z",
+    ] {
+        for cron in ["0 0 29 2 *", "0 0 29 2 +0", "0 0 31 12 *", "0 0 30 2 1"] {
+            n += 1;
+            if let Err(e) = create(format!("rare{n}"), now, cron) {
+                panic!("{cron} from {now}: {e}");
+            }
+        }
+    }
+}
+
 #[test]
 fn credentials_only_as_secret_references() {
     // README §2 Secrets, security.md §4, providers.md §2–§5: a provider config carries a

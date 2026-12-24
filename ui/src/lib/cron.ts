@@ -138,13 +138,14 @@ function matchesDay(c: Cron, d: Date): boolean {
   return dom && dow;
 }
 
-/** The next `count` run times after `from`, in UTC (bounded search: about two years). */
+/** The next `count` run times after `from`, in UTC (bounded search: nine years, since 29
+ * February can be eight away). */
 export function nextRuns(expr: string, count = 3, from = new Date()): Date[] | null {
   const c = parseCron(expr);
   if (!c) return null;
   const out: Date[] = [];
   const t = new Date(Math.floor(from.getTime() / 60000) * 60000 + 60000);
-  const limit = from.getTime() + 2 * 366 * 86_400_000;
+  const limit = from.getTime() + 9 * 366 * 86_400_000;
   while (out.length < count && t.getTime() < limit) {
     if (!c.month.has(t.getUTCMonth() + 1) || !matchesDay(c, t)) {
       t.setUTCDate(t.getUTCDate() + 1);
