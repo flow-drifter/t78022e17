@@ -1,29 +1,21 @@
 //! Proofs about pattern regexes (rules.md §3 "Dropped only when it can't change a decision").
 //!
-//! [`can_match`] decides whether a regex can match any string over an alphabet. It first walks the
-//! regex's NFA restricted to that alphabet, taking look-around assertions as always true: linear
-//! in the NFA's size, and exact when the regex has no look-around. Only a regex with look-around
-//! that this walk can't rule out is then decided on its dense DFA, within [`PROOF_DFA_LIMIT`]. It
-//! is sound: it answers `Some(false)` only when no such string exists, and `None` (callers keep
-//! the rule) when it can't decide within those limits. The limits are sizes, not times, so a build
-//! decides the same way every time (bundles.md §2 "Determinism"); they bound a proof's CPU (review
-//! round 1, R7: a 2,000-pattern feed of `/(?:\w|-){900}N/` took 0.5 s per pattern on dense DFAs).
+//! They run on names and addresses, which are ASCII, so their automata are built without the runes that
+//! only other texts hold. A proof that comes to a limit counts as "matches". The limits are sizes and
+//! counted work, not times, so a build decides the same way every time (bundles.md §2 "Determinism").
 
-use regex_automata::dfa::{Automaton, StartKind, dense};
 use regex_automata::hybrid::{self, LazyStateID};
 use regex_automata::nfa::thompson::State;
 use regex_automata::util::look::Look;
 use regex_automata::util::primitives::StateID;
 use regex_automata::util::start;
-use regex_automata::{Anchored, nfa::thompson, util::syntax};
+use regex_automata::{Anchored, MatchKind, nfa::thompson, util::syntax};
 
-use crate::adguard::{MatchTarget, URL_PREFIX};
+use crate::adguard::{MatchTarget, URL_PREFIX, pattern_ascii_regex};
 use crate::rule::{PatternForm, PatternSpec};
 
 /// The NFA size limit for every pattern regex, the same on core and edge (bundles.md §4).
 pub const NFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
-/// The dense-DFA size limit for the proofs here (only regexes with look-around get that far).
-pub const PROOF_DFA_LIMIT: usize = 1024 * 1024;
 
 /// Rust's nesting limit for pattern regexes: Go accepts parse trees up to 1000 high (`maxHeight`),
 /// and the translation adds at most one group level per Go level (regex-syntax's default is 250).
@@ -77,191 +69,6 @@ pub fn compiling<T: Send>(regexes: &[impl AsRef<str>], compile: impl FnOnce() ->
 pub const ORDINARY_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-_.";
 /// Bytes of IPv6 text as Go writes it. No ordinary name holds a `:`, which `^` matches.
 pub(crate) const IPV6_TEXT: &[u8] = b"0123456789abcdef:";
-
-/// Can `regex` (Rust syntax, unanchored search) match some string made only of `alphabet` bytes?
-/// `None` when undecided (the DFA is over the limits).
-pub fn can_match(regex: &str, alphabet: &[u8]) -> Option<bool> {
-    can_match_after(regex, b"", alphabet)
-}
-
-/// Can `regex` match some string `prefix` + (bytes of `alphabet`)*?
-pub fn can_match_after(regex: &str, prefix: &[u8], alphabet: &[u8]) -> Option<bool> {
-    let nfa = build_nfa(regex, NFA_SIZE_LIMIT)?;
-    if !nfa_reachable(&nfa, prefix, alphabet) {
-        return Some(false);
-    }
-    if nfa.look_set_any().is_empty() {
-        return Some(true);
-    }
-    dfa_can_match_after(regex, prefix, alphabet)
-}
-
-/// The epsilon closure of `from` (look-around taken as true): adds byte-consuming states to `out`;
-/// true when a match state is reached.
-fn closure(
-    nfa: &thompson::NFA,
-    from: regex_automata::util::primitives::StateID,
-    seen: &mut std::collections::HashSet<regex_automata::util::primitives::StateID>,
-    out: &mut Vec<regex_automata::util::primitives::StateID>,
-) -> bool {
-    use regex_automata::nfa::thompson::State;
-    let mut stack = vec![from];
-    let mut matched = false;
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        match nfa.state(id) {
-            State::ByteRange { .. } | State::Sparse(_) | State::Dense(_) => out.push(id),
-            State::Look { next, .. } | State::Capture { next, .. } => stack.push(*next),
-            State::Union { alternates } => stack.extend(alternates.iter().copied()),
-            State::BinaryUnion { alt1, alt2 } => {
-                stack.push(*alt1);
-                stack.push(*alt2);
-            }
-            State::Fail => {}
-            State::Match { .. } => matched = true,
-        }
-    }
-    matched
-}
-
-/// The states a byte-consuming NFA state moves to on `b`.
-fn step(
-    nfa: &thompson::NFA,
-    id: regex_automata::util::primitives::StateID,
-    b: u8,
-    out: &mut Vec<regex_automata::util::primitives::StateID>,
-) {
-    use regex_automata::nfa::thompson::State;
-    match nfa.state(id) {
-        State::ByteRange { trans } => {
-            if trans.start <= b && b <= trans.end {
-                out.push(trans.next);
-            }
-        }
-        State::Sparse(sp) => out.extend(
-            sp.transitions
-                .iter()
-                .filter(|t| t.start <= b && b <= t.end)
-                .map(|t| t.next),
-        ),
-        State::Dense(d) => {
-            if let Some(&n) = d.transitions.get(usize::from(b))
-                && n != regex_automata::util::primitives::StateID::ZERO
-            {
-                out.push(n);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Can the NFA reach a match on some `prefix` + alphabet* (look-around taken as true)?
-fn nfa_reachable(nfa: &thompson::NFA, prefix: &[u8], alphabet: &[u8]) -> bool {
-    // After the prefix: a set simulation.
-    let mut cur = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    if closure(nfa, nfa.start_unanchored(), &mut seen, &mut cur) {
-        return true;
-    }
-    for &b in prefix {
-        let mut moved = Vec::new();
-        for &id in &cur {
-            step(nfa, id, b, &mut moved);
-        }
-        let mut next = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for id in moved {
-            if closure(nfa, id, &mut seen, &mut next) {
-                return true;
-            }
-        }
-        if next.is_empty() {
-            return false;
-        }
-        cur = next;
-    }
-    // Then any alphabet bytes: plain reachability.
-    let mut seen = std::collections::HashSet::new();
-    let mut queue: std::collections::VecDeque<_> = cur.iter().copied().collect();
-    let mut visited: std::collections::HashSet<_> = cur.iter().copied().collect();
-    while let Some(id) = queue.pop_front() {
-        let mut moved = Vec::new();
-        for &b in alphabet {
-            step(nfa, id, b, &mut moved);
-        }
-        for t in moved {
-            let mut out = Vec::new();
-            if closure(nfa, t, &mut seen, &mut out) {
-                return true;
-            }
-            for o in out {
-                if visited.insert(o) {
-                    queue.push_back(o);
-                }
-            }
-        }
-    }
-    false
-}
-
-/// The dense-DFA proof (exact for look-around), within the proof limits.
-fn dfa_can_match_after(regex: &str, prefix: &[u8], alphabet: &[u8]) -> Option<bool> {
-    let mut builder = dense::Builder::new();
-    builder
-        .configure(
-            dense::Config::new()
-                .start_kind(StartKind::Unanchored)
-                .dfa_size_limit(Some(PROOF_DFA_LIMIT))
-                .determinize_size_limit(Some(PROOF_DFA_LIMIT)),
-        )
-        .syntax(syntax_config())
-        .thompson(thompson::Config::new().nfa_size_limit(Some(NFA_SIZE_LIMIT)));
-    let dfa = compiling(&[regex], move || builder.build(regex).ok())?;
-    let cfg = start::Config::new().anchored(Anchored::No).look_behind(None);
-    let mut state = dfa.start_state(&cfg).ok()?;
-    for &b in prefix {
-        state = dfa.next_state(state, b);
-        if dfa.is_match_state(state) {
-            return Some(true);
-        }
-        if dfa.is_dead_state(state) {
-            return Some(false);
-        }
-        if dfa.is_quit_state(state) {
-            return None;
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut queue = std::collections::VecDeque::new();
-    seen.insert(state);
-    queue.push_back(state);
-    while let Some(s) = queue.pop_front() {
-        if dfa.is_match_state(s) || dfa.is_match_state(dfa.next_eoi_state(s)) {
-            return Some(true);
-        }
-        for &b in alphabet {
-            let t = dfa.next_state(s, b);
-            if dfa.is_quit_state(t) {
-                return None;
-            }
-            if dfa.is_dead_state(t) {
-                continue;
-            }
-            if dfa.is_match_state(t) {
-                return Some(true);
-            }
-            if seen.insert(t) {
-                queue.push_back(t);
-            }
-        }
-        if seen.len() > 1_000_000 {
-            return None;
-        }
-    }
-    Some(false)
-}
 
 /// The kinds of what can come next in a text: a byte of a word, another byte, or its end.
 const WORD: u8 = 1;
@@ -394,8 +201,82 @@ const OVERLAP_STATE_LIMIT: usize = 200_000;
 /// would be cleared) answers "overlaps" (sound), so an automaton never holds more.
 pub const OVERLAP_CACHE_BYTES: usize = 256 * 1024;
 
-/// Work a bounded scan may still spend (README §2 "Bounded"): one unit per automaton transition,
-/// key or rule pair visited, and per NFA state built.
+/// The work of building an automaton of `bytes`, or `None` for one that is too large, which takes as long as
+/// the largest.
+pub(crate) fn building_work(bytes: Option<usize>) -> u64 {
+    let bytes = u64::try_from(bytes.unwrap_or(NFA_SIZE_LIMIT)).unwrap_or(u64::MAX);
+    17_500u64.saturating_add(bytes / 3)
+}
+
+/// The work of reading a pattern's text, however small the automaton is that comes of it. Classes such as
+/// `\pL` take about twice as long.
+pub(crate) fn reading_work(pattern: &str) -> u64 {
+    u64::try_from(pattern.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(100)
+}
+
+/// The most work of running a regex whose automaton takes `bytes` on a text of `len` bytes: it can have to
+/// follow most of its states at every byte. Few need a hundredth of that, but nothing tells which.
+pub(crate) fn running_work(bytes: usize, len: usize) -> u64 {
+    let most = bytes.saturating_mul(len) / 25;
+    u64::try_from(most).unwrap_or(u64::MAX).saturating_add(1)
+}
+
+/// The work of a place that [`can_match_text`] visits.
+const PLACE_WORK: u64 = 10;
+
+/// Can the pattern `spec` match some text of its match target's prefix and one or more bytes of one of
+/// `alphabets`? True for one that is too large.
+pub(crate) fn may_match(
+    spec: &PatternSpec,
+    alphabets: &[&[u8]],
+    budget: &mut Budget,
+) -> Result<bool, Exhausted> {
+    let nfa = match ascii_nfa(spec, budget)? {
+        Automaton::Built(nfa) => nfa,
+        Automaton::Nothing => return Ok(false),
+        Automaton::Everything | Automaton::TooLarge => return Ok(true),
+    };
+    let mut places = Budget::new(budget.left / PLACE_WORK);
+    let mut matches = Ok(false);
+    for alphabet in alphabets {
+        matches = can_match_text(&nfa, prefix_of(spec.target), alphabet, &mut places)
+            .map(|matches| matches.unwrap_or(true));
+        if matches != Ok(false) {
+            break;
+        }
+    }
+    budget.spend(places.spent().saturating_mul(PLACE_WORK))?;
+    matches
+}
+
+/// The automaton of a pattern for ASCII texts.
+enum Automaton {
+    Nothing,
+    Everything,
+    TooLarge,
+    Built(thompson::NFA),
+}
+
+fn ascii_nfa(spec: &PatternSpec, budget: &mut Budget) -> Result<Automaton, Exhausted> {
+    budget.spend(reading_work(&spec.source))?;
+    match spec.form {
+        PatternForm::All => return Ok(Automaton::Everything),
+        PatternForm::Nothing => return Ok(Automaton::Nothing),
+        PatternForm::Text(_) | PatternForm::Regex(_) => {}
+    }
+    // One that Go refuses matches nothing.
+    let Ok(regex) = pattern_ascii_regex(&spec.source) else {
+        return Ok(Automaton::Nothing);
+    };
+    let nfa = build_nfa(&regex, NFA_SIZE_LIMIT);
+    budget.spend(building_work(nfa.as_ref().map(thompson::NFA::memory_usage)))?;
+    Ok(nfa.map_or(Automaton::TooLarge, Automaton::Built))
+}
+
+/// Work a bounded scan may still spend: one unit for each automaton transition, key or rule pair visited, and
+/// more for what takes longer ([`building_work`], [`running_work`], [`Transitions`]). A unit is about 7 ns.
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
     left: u64,
@@ -459,9 +340,7 @@ pub struct LazyPattern {
     target: MatchTarget,
     /// Bytes it holds (its NFA and cache bound).
     bytes: usize,
-    /// Its NFA's states: what building one new DFA state can cost, charged per state a proof
-    /// expands (cached transitions cost one unit).
-    nfa_states: u64,
+    transitions: Transitions,
 }
 
 /// Where a pattern's anchored automaton can be once a match has started before a key (in the
@@ -474,6 +353,44 @@ pub enum SubtreeEntry {
     States(Vec<LazyStateID>),
 }
 
+/// What the transitions of a lazy DFA cost.
+struct Transitions {
+    /// A transition that isn't known yet is worked out from as many of the NFA's states as all of them.
+    nfa_states: u64,
+    /// Those from match states that are known, by class of byte, since the cache was last cleared: the DFA doesn't tell.
+    after_match: std::collections::HashSet<(LazyStateID, u8)>,
+    clears: usize,
+}
+
+impl Transitions {
+    fn of(nfa: &thompson::NFA) -> Transitions {
+        Transitions {
+            nfa_states: u64::try_from(nfa.states().len()).unwrap_or(u64::MAX),
+            after_match: std::collections::HashSet::new(),
+            clears: 0,
+        }
+    }
+
+    /// The work of the transition from `s` on `b`: one unit when it is known.
+    fn work(&mut self, dfa: &hybrid::dfa::DFA, cache: &hybrid::dfa::Cache, s: LazyStateID, b: u8) -> u64 {
+        if self.clears != cache.clear_count() {
+            self.clears = cache.clear_count();
+            self.after_match.clear();
+        }
+        let known = s.is_dead()
+            || if s.is_tagged() {
+                !self.after_match.insert((s, dfa.byte_classes().get(b)))
+            } else {
+                !dfa.next_state_untagged(cache, s, b).is_unknown()
+            };
+        if known {
+            1
+        } else {
+            (self.nfa_states / 2).saturating_add(1)
+        }
+    }
+}
+
 /// One transition: `None` when the automaton can't decide (its cache is full, or a quit byte),
 /// which proofs take as "overlaps".
 fn next(
@@ -482,7 +399,7 @@ fn next(
     b: u8,
     budget: &mut Budget,
 ) -> Result<Option<LazyStateID>, Exhausted> {
-    budget.spend(1)?;
+    budget.spend(p.transitions.work(&p.dfa, &p.cache, s, b))?;
     match p.dfa.next_state(&mut p.cache, s, b) {
         Ok(t) if t.is_quit() || t.is_unknown() => Ok(None),
         Ok(t) => Ok(Some(t)),
@@ -517,19 +434,14 @@ impl Overlap {
         Self::build(spec, true, budget)
     }
 
-    /// Building it spends one unit per NFA state.
+    /// Building it spends [`reading_work`] and [`building_work`].
     fn build(spec: &PatternSpec, anchored: bool, budget: &mut Budget) -> Result<Overlap, Exhausted> {
-        if spec.form == PatternForm::All {
-            return Ok(Overlap::Always);
-        }
-        let Some(re) = spec.regex() else {
-            return Ok(Overlap::Never);
+        let nfa = match ascii_nfa(spec, budget)? {
+            Automaton::Nothing => return Ok(Overlap::Never),
+            Automaton::Everything | Automaton::TooLarge => return Ok(Overlap::Always),
+            Automaton::Built(nfa) => nfa,
         };
-        let Some(nfa) = build_nfa(&re, NFA_SIZE_LIMIT) else {
-            return Ok(Overlap::Always);
-        };
-        let nfa_states = u64::try_from(nfa.states().len()).unwrap_or(u64::MAX);
-        budget.spend(nfa_states)?;
+        let transitions = Transitions::of(&nfa);
         let nfa_bytes = nfa.memory_usage();
         let Ok(dfa) = hybrid::dfa::DFA::builder()
             .configure(
@@ -554,7 +466,7 @@ impl Overlap {
             anchored,
             target: spec.target,
             bytes: nfa_bytes.saturating_add(OVERLAP_CACHE_BYTES),
-            nfa_states,
+            transitions,
         };
         if !anchored {
             let mut state = p.start;
@@ -573,14 +485,6 @@ impl Overlap {
     pub fn bytes(&self) -> usize {
         match self {
             Overlap::Lazy(p) => p.bytes,
-            _ => 0,
-        }
-    }
-
-    /// Its NFA's states (0 without an automaton): the work unit of building or searching with it.
-    pub fn nfa_states(&self) -> u64 {
-        match self {
-            Overlap::Lazy(p) => p.nfa_states,
             _ => 0,
         }
     }
@@ -638,37 +542,6 @@ impl Overlap {
         }
         Ok(out)
     }
-
-    /// True when a search automaton ([`Overlap::of`]) can match some text of its match target's
-    /// prefix and one or more `alphabet` bytes; over the proof limits, or for an anchored one,
-    /// true. Expanding a state costs its NFA's states, like the other proofs.
-    pub fn can_match_over(&mut self, alphabet: &[u8], budget: &mut Budget) -> Result<bool, Exhausted> {
-        let p = match self {
-            Overlap::Never => return Ok(false),
-            Overlap::Lazy(p) if !p.anchored => p,
-            _ => return Ok(true),
-        };
-        let mut seen = std::collections::HashSet::from([p.start]);
-        let mut queue = std::collections::VecDeque::from([p.start]);
-        while let Some(s) = queue.pop_front() {
-            budget.spend(p.nfa_states)?;
-            for &b in alphabet {
-                let Some(t) = next(p, s, b, budget)? else {
-                    return Ok(true);
-                };
-                if t.is_match() || eoi(p, t, budget)?.is_none_or(|e| e.is_match()) {
-                    return Ok(true);
-                }
-                if !t.is_dead() && seen.insert(t) {
-                    queue.push_back(t);
-                }
-            }
-            if seen.len() > OVERLAP_STATE_LIMIT {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
 }
 
 impl LazyPattern {
@@ -719,8 +592,6 @@ impl LazyPattern {
             if s.is_match() {
                 return Ok(SubtreeEntry::Always);
             }
-            // Expanding a new state determinises its transitions.
-            budget.spend(self.nfa_states)?;
             for &b in ORDINARY_ALPHABET {
                 let t = match next(self, s, b, budget)? {
                     None => return Ok(SubtreeEntry::Always),
@@ -730,7 +601,7 @@ impl LazyPattern {
                 if t.is_dead() {
                     continue;
                 }
-                if b == b'.' && !entry.contains(&t) {
+                if b == b'.' {
                     entry.push(t);
                 }
                 if seen.insert(t) {
@@ -741,6 +612,8 @@ impl LazyPattern {
                 return Ok(SubtreeEntry::Always);
             }
         }
+        entry.sort_unstable();
+        entry.dedup();
         Ok(SubtreeEntry::States(entry))
     }
 
@@ -762,13 +635,15 @@ impl LazyPattern {
                 match next(self, s, b, budget)? {
                     None => return Ok(true),
                     Some(t) if t.is_match() => return Ok(true),
-                    Some(t) if !t.is_dead() && !nx.contains(&t) => nx.push(t),
+                    Some(t) if !t.is_dead() => nx.push(t),
                     Some(_) => {}
                 }
             }
             if nx.is_empty() {
                 return Ok(false);
             }
+            nx.sort_unstable();
+            nx.dedup();
             cur = nx;
         }
         for s in cur {
@@ -787,81 +662,150 @@ impl LazyPattern {
 /// patterns. The other half of the subtree proof ([`SubtreeEntry`] covers matches starting before
 /// the key).
 pub struct KeyMatcher {
-    re: Option<regex_automata::meta::Regex>,
-    /// Pattern ids → chunk positions; positions it can't run (no regex built) are in `always`.
+    /// `None` when there is nothing to search with.
+    search: Option<KeySearch>,
+    /// Pattern ids → chunk positions; positions it can't run (no automaton built) are in `always`.
     ids: Vec<usize>,
-    /// Chunk positions taken as matching inside every key (a regex that wouldn't build).
+    /// Chunk positions taken as matching inside every key.
     pub always: Vec<usize>,
-    set: regex_automata::PatternSet,
 }
 
+struct KeySearch {
+    dfa: hybrid::dfa::DFA,
+    cache: hybrid::dfa::Cache,
+    transitions: Transitions,
+}
+
+/// The bytes of transitions a [`KeyMatcher`] keeps. Past them it starts over and works them out again.
+const KEY_CACHE_BYTES: usize = OVERLAP_CACHE_BYTES * 8;
+
 impl KeyMatcher {
-    /// For the chunk's specs (`None`: not a pattern, never matches); `cost` is what building it
-    /// is charged (the chunk's NFA states).
-    pub fn new(
-        specs: &[Option<PatternSpec>],
-        cost: u64,
-        budget: &mut Budget,
-    ) -> Result<KeyMatcher, Exhausted> {
-        budget.spend(cost)?;
+    /// For the chunk's specs (`None`: not a pattern, never matches). Building it spends
+    /// [`reading_work`] for each and [`building_work`].
+    pub fn new(specs: &[Option<PatternSpec>], budget: &mut Budget) -> Result<KeyMatcher, Exhausted> {
         let mut ids = Vec::new();
         let mut srcs = Vec::new();
         let mut always = Vec::new();
         for (ci, spec) in specs.iter().enumerate() {
             let Some(spec) = spec else { continue };
-            if spec.form == PatternForm::All {
-                always.push(ci);
-                continue;
-            }
-            if let Some(re) = spec.regex() {
-                budget.spend(u64::try_from(re.len()).unwrap_or(u64::MAX))?;
-                ids.push(ci);
-                srcs.push(re);
+            budget.spend(reading_work(&spec.source))?;
+            match spec.form {
+                PatternForm::All => always.push(ci),
+                PatternForm::Nothing => {}
+                PatternForm::Text(_) | PatternForm::Regex(_) => {
+                    if let Ok(regex) = pattern_ascii_regex(&spec.source) {
+                        ids.push(ci);
+                        srcs.push(regex);
+                    }
+                }
             }
         }
-        let re = if srcs.is_empty() {
-            None
-        } else {
-            let mut builder = regex_automata::meta::Regex::builder();
-            builder.syntax(syntax_config()).configure(
-                regex_automata::meta::Config::new()
-                    .match_kind(regex_automata::MatchKind::All)
-                    .nfa_size_limit(Some(NFA_SIZE_LIMIT.saturating_mul(8)))
-                    .hybrid_cache_capacity(OVERLAP_CACHE_BYTES.saturating_mul(8)),
-            );
+        let mut search = None;
+        if !srcs.is_empty() {
+            let limit = NFA_SIZE_LIMIT.saturating_mul(8);
             let regexes = &srcs;
-            let built = compiling(regexes, move || builder.build_many(regexes).ok());
-            if built.is_none() {
+            let nfa = compiling(regexes, || {
+                thompson::Compiler::new()
+                    .syntax(syntax_config())
+                    .configure(thompson::Config::new().nfa_size_limit(Some(limit)))
+                    .build_many(regexes)
+                    .ok()
+            });
+            let bytes = nfa.as_ref().map_or(limit, thompson::NFA::memory_usage);
+            budget.spend(building_work(Some(bytes)))?;
+            search = nfa.and_then(KeySearch::of);
+            if search.is_none() {
                 // Too large together: every one is taken as matching (sound).
                 always.append(&mut ids);
             }
-            built
-        };
-        let set = regex_automata::PatternSet::new(re.as_ref().map_or(0, |r| r.pattern_len()));
-        Ok(KeyMatcher { re, ids, always, set })
+        }
+        Ok(KeyMatcher { search, ids, always })
     }
 
     /// The chunk positions of the patterns with a match starting inside `key` (`text` is `.` and
-    /// the key's text). Spends one unit per byte.
+    /// the key's text). Spends one unit per byte and match, and more for the
+    /// transitions it works out.
     pub fn starting_inside(&mut self, text: &str, budget: &mut Budget) -> Result<Vec<usize>, Exhausted> {
-        budget.spend(u64::try_from(text.len()).unwrap_or(u64::MAX))?;
         let mut out = self.always.clone();
-        let Some(re) = &self.re else {
+        let Some((dot, key)) = text.as_bytes().split_first() else {
             return Ok(out);
         };
-        if text.len() < 2 {
+        let Some(search) = self.search.as_mut().filter(|_| !key.is_empty()) else {
             return Ok(out);
+        };
+        match search.matches(*dot, key, budget)? {
+            Some(found) => out.extend(found.iter().filter_map(|id| self.ids.get(*id))),
+            None => out.extend(&self.ids),
         }
-        self.set.clear();
-        re.which_overlapping_matches(&regex_automata::Input::new(text).range(1..), &mut self.set);
-        out.extend(
-            self.set
-                .iter()
-                .filter_map(|pid| self.ids.get(pid.as_usize()).copied()),
-        );
         Ok(out)
     }
 }
+
+impl KeySearch {
+    fn of(nfa: thompson::NFA) -> Option<KeySearch> {
+        let transitions = Transitions::of(&nfa);
+        let dfa = hybrid::dfa::DFA::builder()
+            .configure(
+                hybrid::dfa::Config::new()
+                    .match_kind(MatchKind::All)
+                    .cache_capacity(KEY_CACHE_BYTES)
+                    .skip_cache_capacity_check(true)
+                    .unicode_word_boundary(true),
+            )
+            .build_from_nfa(nfa)
+            .ok()?;
+        let cache = dfa.create_cache();
+        Some(KeySearch {
+            dfa,
+            cache,
+            transitions,
+        })
+    }
+
+    /// The ids of the patterns that match somewhere in `key`, after the byte `before` it. `None` when the
+    /// automaton can't tell.
+    fn matches(
+        &mut self,
+        before: u8,
+        key: &[u8],
+        budget: &mut Budget,
+    ) -> Result<Option<std::collections::BTreeSet<usize>>, Exhausted> {
+        let start = start::Config::new()
+            .anchored(Anchored::No)
+            .look_behind(Some(before));
+        let Ok(mut state) = self.dfa.start_state(&mut self.cache, &start) else {
+            return Ok(None);
+        };
+        let mut found = std::collections::BTreeSet::new();
+        // A match is known one byte after its end.
+        for b in key.iter().map(Some).chain([None]) {
+            let next = if let Some(&b) = b {
+                budget.spend(self.transitions.work(&self.dfa, &self.cache, state, b))?;
+                self.dfa.next_state(&mut self.cache, state, b)
+            } else {
+                budget.spend(1)?;
+                self.dfa.next_eoi_state(&mut self.cache, state)
+            };
+            let Ok(next) = next else { return Ok(None) };
+            if next.is_quit() {
+                return Ok(None);
+            }
+            if next.is_match() {
+                let patterns = 0..self.dfa.match_len(&self.cache, next);
+                budget.spend(u64::try_from(patterns.len()).unwrap_or(u64::MAX))?;
+                found.extend(patterns.map(|i| self.dfa.match_pattern(&self.cache, next, i).as_usize()));
+            }
+            if next.is_dead() {
+                break;
+            }
+            state = next;
+        }
+        Ok(Some(found))
+    }
+}
+
+/// The work of looking up a pair of states in [`patterns_overlap`].
+const PAIR_WORK: u64 = 2;
 
 /// True when two patterns can both match the text of one ordinary name or address (an
 /// over-approximation: any text of their bytes stands for one). Over the proof limits: true.
@@ -885,9 +829,7 @@ fn overlap_over(
     let mut queue = std::collections::VecDeque::new();
     seen.insert(start);
     queue.push_back((start, false));
-    let expand = a.nfa_states.saturating_add(b.nfa_states);
     while let Some(((sa, ma, sb, mb), nonempty)) = queue.pop_front() {
-        budget.spend(expand)?;
         if nonempty {
             let fa = ma || eoi(a, sa, budget)?.is_none_or(|t| t.is_match());
             let fb = mb || eoi(b, sb, budget)?.is_none_or(|t| t.is_match());
@@ -908,6 +850,7 @@ fn overlap_over(
                 continue;
             }
             let st = (ta, na, tb, nb);
+            budget.spend(PAIR_WORK)?;
             if seen.insert(st) {
                 queue.push_back((st, true));
             }
@@ -952,41 +895,51 @@ mod tests {
         (0x20u8..=0x7e).filter(|b| !b.is_ascii_uppercase()).collect()
     }
 
-    fn cm(go_pattern: &str, alphabet: &[u8]) -> Option<bool> {
-        can_match(&pattern_rust_regex(go_pattern).unwrap(), alphabet)
+    fn cm(go_pattern: &str, alphabet: &[u8]) -> bool {
+        let line = crate::Rule::from_stored("dns", "regex", go_pattern, crate::Flags::B_EXACT.bits(), "{}");
+        let spec = line.unwrap().pattern_spec().unwrap();
+        may_match(&spec, &[alphabet], &mut Budget::new(u64::MAX)).unwrap()
     }
 
-    /// The walk over an NFA says what the proof on its DFA says.
+    /// The walk over an NFA finds a match where some text of up to four bytes has one.
     #[test]
-    fn walks_say_what_automata_say() {
+    fn walks_say_what_searches_say() {
         let looks = [
             "", "^", "$", r"\b", r"\B", "(?m)^", "(?m)$", r"\b\B", "$^", r"\B$",
         ];
         let parts = [
             "", "a", r"\.", "[a.]", "a?", r"\W*", "http:", "//a", "/", "(a|/|)",
         ];
-        let alphabets: [&[u8]; 4] = [b"a.", b"a", b".", ORDINARY_ALPHABET];
+        let texts = |alphabet: &str| -> Vec<String> {
+            let mut texts = vec![String::new()];
+            let mut from = 0;
+            for _ in 0..4 {
+                let to = texts.len();
+                for i in from..to {
+                    texts.extend(
+                        alphabet
+                            .chars()
+                            .map(|c| format!("{}{c}", texts[i]))
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                from = to;
+            }
+            texts.split_off(1)
+        };
         let mut matched = [0; 2];
         for (first, last) in looks.iter().flat_map(|a| looks.iter().map(move |b| (a, b))) {
             for (part, end) in parts.iter().flat_map(|a| parts.iter().map(move |b| (a, b))) {
-                let source = format!("/{first}{part}{last}{end}/");
-                let regex = pattern_rust_regex(&source).unwrap();
+                let regex = pattern_rust_regex(&format!("/{first}{part}{last}{end}/")).unwrap();
                 let nfa = build_nfa(&regex, NFA_SIZE_LIMIT).unwrap();
-                for target in [MatchTarget::Host, MatchTarget::HttpHost] {
-                    let spec = PatternSpec {
-                        form: PatternForm::Regex(regex.clone()),
-                        target,
-                        source: source.clone(),
-                        shortcut: None,
-                        flags: crate::Flags::B_EXACT,
-                        rich: None,
-                    };
-                    let mut budget = Budget::new(u64::MAX);
-                    let mut automaton = Overlap::of(&spec, &mut budget).unwrap();
-                    for alphabet in alphabets {
-                        let want = automaton.can_match_over(alphabet, &mut budget).unwrap();
-                        let got = can_match_text(&nfa, prefix_of(target), alphabet, &mut budget);
-                        assert_eq!(got, Ok(Some(want)), "{source} {target:?} {alphabet:?}");
+                let search = build_regex(&regex).unwrap();
+                for prefix in ["", URL_PREFIX] {
+                    for alphabet in ["a.", "a", "."] {
+                        let texts = texts(alphabet);
+                        let want = texts.iter().any(|t| search.is_match(&format!("{prefix}{t}")));
+                        let mut budget = Budget::new(u64::MAX);
+                        let got = can_match_text(&nfa, prefix.as_bytes(), alphabet.as_bytes(), &mut budget);
+                        assert_eq!(got, Ok(Some(want)), "{regex} {prefix} {alphabet}");
                         matched[usize::from(want)] += 1;
                     }
                 }
@@ -995,27 +948,115 @@ mod tests {
         assert!(matched.iter().all(|n| *n > 1000), "{matched:?}");
     }
 
+    fn spec(pattern: &str) -> PatternSpec {
+        let kind = if crate::adguard::is_regex_pattern(pattern) {
+            "regex"
+        } else {
+            "pattern"
+        };
+        let rule = crate::Rule::from_stored("dns", kind, pattern, crate::Flags::B_EXACT.bits(), "{}");
+        let rule = rule.unwrap_or_else(|e| panic!("{pattern}: {e:?}"));
+        rule.pattern_spec().unwrap()
+    }
+
+    /// The search below a key finds what each pattern's own regex finds there.
+    #[test]
+    fn a_key_matcher_finds_what_each_regex_finds() {
+        let patterns = [
+            r"/ads/",
+            r"/\.example$/",
+            r"/^ads/",
+            r"/\bx\b/",
+            r"/\Ba\B/",
+            r"/[a-c]{2,}\./",
+            r"/k|\.org/",
+            "/z*/",
+            r"/\pL{4}/",
+            "ads*.example^",
+            "||tracker.",
+            "|ads",
+            "lan|",
+            "x*y",
+            r"/(?=x)/",
+        ];
+        let specs: Vec<Option<PatternSpec>> = patterns.iter().map(|p| Some(spec(p))).collect();
+        let mut budget = Budget::new(u64::MAX);
+        let mut matcher = KeyMatcher::new(&specs, &mut budget).unwrap();
+        let mut hits = 0;
+        for key in [
+            "ads.example",
+            "x.example.org",
+            "a",
+            "xaya",
+            "tracker.lan",
+            "ab.cabc.k",
+            "my-x.y",
+            "lan",
+            "ads",
+            "zz",
+        ] {
+            let text = format!(".{key}");
+            let mut got = matcher.starting_inside(&text, &mut budget).unwrap();
+            got.sort_unstable();
+            let finds = |i: &usize| {
+                let regex = specs[*i].as_ref().unwrap().regex();
+                let input = regex_automata::Input::new(&text).range(1..);
+                regex.is_some_and(|regex| build_regex(&regex).unwrap().find(input).is_some())
+            };
+            let want: Vec<usize> = (0..patterns.len()).filter(finds).collect();
+            assert_eq!(got, want, "{key}");
+            hits += got.len();
+        }
+        assert!(hits > 30, "{hits}");
+    }
+
+    /// A proof is charged for each transition it works out, and an automaton for its size, also when it is
+    /// too large to build.
+    #[test]
+    fn work_is_charged_where_time_is_spent() {
+        let building = |pattern: &str| {
+            let mut budget = Budget::new(u64::MAX);
+            Overlap::of(&spec(pattern), &mut budget).unwrap();
+            budget.spent()
+        };
+        let (small, large) = (building("/ads/"), building("/([a-z]{30}[0-9]){30}x/"));
+        assert!(small < 20_000 && large > small + 5_000, "{small} {large}");
+        let too_large = format!("/^({}){{1000}}$/", "abcdefghijklmnopqrstuvwxyz".repeat(3));
+        let too_large = building(&too_large);
+        assert!(too_large > large, "{too_large}");
+        // Also a long text that comes to a small automaton, or to none.
+        for end in ["x", "(?=x)"] {
+            let long = building(&format!("/^({}{end})$/", "a|".repeat(1_000)));
+            assert!(long > 200_000, "{long}");
+        }
+        // As many bytes to search, and automata of about one size: one of them has to work out most of its
+        // transitions anew.
+        let searching = |pattern: &str| {
+            let mut budget = Budget::new(u64::MAX);
+            let mut matcher = KeyMatcher::new(&[Some(spec(pattern))], &mut budget).unwrap();
+            let built = budget.spent();
+            let key: String = (0..200u32)
+                .map(|i| if i * i % 7 < 3 { 'a' } else { 'b' })
+                .collect();
+            matcher.starting_inside(&format!(".{key}"), &mut budget).unwrap();
+            budget.spent() - built
+        };
+        let (known, new) = (searching("/c[ab]{150}c/"), searching("/a[ab]{150}c/"));
+        assert!(new > 20 * known, "{known} {new}");
+    }
+
     #[test]
     fn proofs() {
         let t = text_alphabet();
-        assert_eq!(cm("/[A-Z]{3}/", &t), Some(true), "case-insensitive");
-        assert_eq!(
-            cm("/\\p{L}+\\.example/", &t),
-            Some(true),
-            "unicode class with ASCII letters"
-        );
-        assert_eq!(cm("/\\p{Greek}/", &t), Some(false));
-        assert_eq!(cm("/\\p{Cyrillic}|a/", &t), Some(true));
-        assert_eq!(cm("/[^\\x00-\\x7f]/", &t), Some(false));
-        assert_eq!(cm("/a\\nb/", &t), Some(false));
-        assert_eq!(cm("/[!]/", &t), Some(true));
-        assert_eq!(cm("/[!]/", ORDINARY_ALPHABET), Some(false));
-        assert_eq!(cm("/^ads\\./", ORDINARY_ALPHABET), Some(true));
-        assert_eq!(cm("/^https?:\\/\\//", ORDINARY_ALPHABET), Some(false));
-        assert_eq!(
-            can_match_after("^http://x", b"http://", ORDINARY_ALPHABET),
-            Some(true)
-        );
-        assert_eq!(can_match_after("(?i)^https://", b"http://", &t), Some(false));
+        assert!(cm("/[A-Z]{3}/", &t), "case-insensitive");
+        assert!(cm("/\\p{L}+\\.example/", &t), "unicode class with ASCII letters");
+        assert!(!cm("/\\p{Greek}/", &t));
+        assert!(cm("/\\p{Cyrillic}|a/", &t));
+        assert!(!cm("/[^\\x00-\\x7f]/", &t));
+        assert!(!cm("/a\\nb/", &t));
+        assert!(cm("/[!]/", &t));
+        assert!(!cm("/[!]/", ORDINARY_ALPHABET));
+        assert!(cm("/^ads\\./", ORDINARY_ALPHABET));
+        assert!(!cm("/^https?:\\/\\//", ORDINARY_ALPHABET));
     }
 }

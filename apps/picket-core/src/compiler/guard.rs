@@ -100,8 +100,8 @@ pub const SWEEP_KEYS_PER_STEP: usize = 10_000;
 /// The fewest keys a sweep step reads.
 pub const SWEEP_KEYS_MIN: usize = 64;
 /// The scan's work cap for the whole bundle. The 114 public lists of
-/// `docs/benchmarks/feed-local-exceptions.md` need 0.8 billion.
-pub const SCAN_WORK: u64 = 2_000_000_000;
+/// `docs/benchmarks/feed-local-exceptions.md` need 0.2 billion.
+pub const SCAN_WORK: u64 = 3_500_000_000;
 /// The scan's work in one heavy step (core.md §3: bounded steps; about a second of CPU).
 pub const SCAN_WORK_PER_STEP: u64 = 50_000_000;
 /// Block patterns the first step takes that meets the exceptions with them. Later ones take more or

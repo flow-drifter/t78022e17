@@ -1,10 +1,12 @@
 //! The Go → Rust regex translator: never panics; a translation either builds within the NFA limit
-//! or fails cleanly, and the can-match proof terminates.
+//! or fails cleanly, and the proof that it can match an address terminates.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use picket_rules::analysis::{ORDINARY_ALPHABET, build_regex, can_match};
+use picket_rules::analysis::build_regex;
+use picket_rules::compile::can_match_ip_text;
 use picket_rules::goregex::translate;
+use picket_rules::{Flags, Rule};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {
@@ -17,6 +19,9 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(r) = build_regex(&re) {
             let _ = r.is_match("ads.example.com");
         }
-        let _ = can_match(&re, ORDINARY_ALPHABET);
+        let key = format!("/{text}/");
+        if let Ok(rule) = Rule::from_stored("dns", "regex", &key, Flags::B_EXACT.bits(), "{}") {
+            let _ = can_match_ip_text(&rule);
+        }
     }
 });

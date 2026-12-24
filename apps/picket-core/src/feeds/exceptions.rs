@@ -34,8 +34,8 @@ use crate::config::validate::{Issue, Severity};
 
 /// Rules one check holds.
 pub const MAX_CHECKED_RULES: usize = 500_000;
-/// Work of one scan (one to two seconds of CPU). A list of 208,624 lines needs 234 million.
-const WORK: u64 = 500_000_000;
+/// Work of one scan (a few seconds of CPU). A list of 208,956 rules needs 163 million.
+const WORK: u64 = 700_000_000;
 const LIMITS: ScanLimits = ScanLimits {
     work: WORK,
     own_names: DEFAULT_OWN_NAMES,

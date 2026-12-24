@@ -644,15 +644,6 @@ impl RegexCache {
     }
 }
 
-/// The regexes of a [`BundleMatcher`]: how many it built, how many were too large to, and the bytes of
-/// those it keeps.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Built {
-    pub regexes: usize,
-    pub too_large: usize,
-    pub bytes: usize,
-}
-
 /// The reference matcher over one bundle's rules.
 pub struct BundleMatcher {
     purpose: BundlePurpose,
@@ -1265,28 +1256,16 @@ impl BundleMatcher {
         todo
     }
 
-    /// The rules whose patterns a match of the name or address `text` looks at.
-    pub(crate) fn looked_at(&self, text: &str) -> impl Iterator<Item = usize> + '_ {
+    /// How many patterns a match of the name or address `text` looks at, and the length of the wildcards
+    /// among them.
+    pub(crate) fn looked_at(&self, text: &str) -> (usize, usize) {
         let patterns = self.indexed_patterns(&format!("{URL_PREFIX}{text}"));
-        patterns
-            .into_iter()
-            .filter_map(|pi| self.patterns.get(pi).map(|p| p.rule))
-    }
-
-    /// What its regexes took to build.
-    pub(crate) fn built(&self) -> Built {
-        let mut c = self.regexes();
-        c.admit(&self.patterns);
-        let bytes = c.entries.values().map(|e| e.regex.resident_cost());
-        let is_regex = |pi: &&usize| {
-            let form = self.patterns.get(**pi).map(|p| &p.spec.form);
-            matches!(form, Some(PatternForm::Regex(_)))
-        };
-        Built {
-            regexes: usize::try_from(c.builds).unwrap_or(usize::MAX),
-            too_large: c.failed.iter().filter(|pi| is_regex(pi)).count(),
-            bytes: bytes.fold(0, usize::saturating_add),
-        }
+        let specs = patterns
+            .iter()
+            .filter_map(|pi| self.patterns.get(*pi))
+            .map(|p| &p.spec);
+        let wildcards = specs.filter(|s| matches!(s.form, PatternForm::Text(_)));
+        (patterns.len(), wildcards.map(|s| s.source.len()).sum())
     }
 
     fn pattern_cands(&self, text: &str, out: &mut Vec<Cand>) {
