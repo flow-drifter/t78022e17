@@ -342,6 +342,15 @@ fn a_regex_provider_replaces_the_matchers_own_cache() {
     );
 }
 
+/// AdGuard has no limit near the size of this automaton.
+#[test]
+fn a_large_regex_within_the_limit_blocks() {
+    let rules = rules(&[r"/^ads\pL{0,40}\.example$/".to_string()]);
+    let m = BundleMatcher::new(BundlePurpose::Block, rules);
+    let got = m.match_dotted("adsx.example", &QueryCtx::default());
+    assert_eq!(got.outcome, picket_rules::Outcome::Block);
+}
+
 /// Searching grows the regexes' caches; what they hold stays within the matcher's budget, and one
 /// regex's growth within its allowance.
 #[test]

@@ -10,10 +10,13 @@
 )]
 
 use jiff::Timestamp;
+use picket_rules::classify::{Item, Line, WarnReason, classify_adblock_line};
 use picket_rules::formats::{DomainsAs, Format, ParseConfig, ParseStats, parse_lines};
+use picket_rules::matcher::{BundleMatcher, BundlePurpose, Outcome};
 use picket_rules::name::reverse_dotted;
-use picket_rules::rule::{Kind, Rule};
-use picket_rules::{Flags, badfilter};
+use picket_rules::rewrite::RewriteAnswer;
+use picket_rules::rule::{Kind, Rule, RuleType};
+use picket_rules::{Flags, QueryCtx, badfilter};
 
 /// One case: its row, its line and the reading wanted.
 struct Case {
@@ -176,6 +179,14 @@ fn dns_rule(line: &str, all: All) -> Rule {
     rule
 }
 
+/// What the rules of `lines` decide for `name`.
+fn outcome(purpose: BundlePurpose, lines: &[&str], name: &str) -> Outcome {
+    let (rules, _) = read(&lines.join("\n"), All::None);
+    BundleMatcher::new(purpose, rules)
+        .match_dotted(name, &QueryCtx::default())
+        .outcome
+}
+
 /// A `$badfilter` takes back the DNS rule of the same options, however they are written, and no other.
 #[test]
 fn a_cancellation_needs_the_options_of_its_rule() {
@@ -226,6 +237,85 @@ fn an_open_ended_exception_takes_no_invalid_punycode() {
     ] {
         let (rules, stats) = read(line, All::None);
         assert!(rules.is_empty() && stats.errors == 1, "{line}: {rules:?}");
+    }
+}
+
+/// A block of a whole site takes a name with an invalid `xn--` label where the feed does, in whatever
+/// form it is written, and else is counted as skipped for that name.
+#[test]
+fn page_blocks_take_invalid_punycode_as_other_blocks_do() {
+    for options in ["", "$all", "$document", "$popup,important"] {
+        let line = format!("||xn--999999999999.com^{options}");
+        assert_eq!(
+            classify_adblock_line(&line, false),
+            Line::Items(vec![Item::Warning {
+                rule_type: Some(RuleType::Dns),
+                reason: WarnReason::InvalidPunycode
+            }]),
+            "{line}"
+        );
+        let mut cfg = ParseConfig::new(Format::Adblock, DomainsAs::Exact, Timestamp::UNIX_EPOCH);
+        cfg.read.literal_punycode = true;
+        cfg.read.important_all_as_dns = true;
+        cfg.read.all_as_dns = true;
+        let mut rules = Vec::new();
+        parse_lines(line.as_bytes(), &cfg, |e| rules.push(e.rule)).unwrap();
+        let dns = rules.iter().filter(|r| r.rule_type == RuleType::Dns);
+        let keys: Vec<&str> = dns.map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, ["com.xn--999999999999"], "{line}");
+        assert_eq!(rules.len(), 1 + usize::from(!options.is_empty()), "{line}");
+    }
+}
+
+/// An exception for the URLs of a host (`@@|http://host^`, `@@http://host/`) lifts no DNS block, and
+/// `@@*.name` lifts whatever holds `.name`, as in AdGuard's DNS engine.
+#[test]
+fn an_exception_reaches_as_far_as_its_text() {
+    for (exception, name, blocked) in [
+        ("@@|http://ads.example.com^", "ads.example.com", true),
+        ("@@|http://ads.example.com/", "ads.example.com", true),
+        ("@@http://ads.example.com/", "ads.example.com", true),
+        ("@@||ads.example.com^", "ads.example.com", false),
+        ("@@*.example.com", "ads.example.com", false),
+        ("@@*.example.com", "ads.example.com.other.test", false),
+        ("@@*.example.com", "example.com.other.test", true),
+    ] {
+        let lines = ["||ads.example.com^", "||other.test^", exception];
+        let got = outcome(BundlePurpose::Block, &lines, name);
+        let want = if blocked {
+            Outcome::Block
+        } else {
+            Outcome::Exception
+        };
+        assert_eq!(got, want, "{exception} on {name}");
+    }
+}
+
+/// `://text` is a pattern for names, so a lookup scope takes it.
+#[test]
+fn a_host_start_is_a_rule_for_names() {
+    let rule = dns_rule("://ad-api-", All::None);
+    assert_eq!((rule.rule_type, rule.kind), (RuleType::Dns, Kind::Pattern));
+    let got = outcome(BundlePurpose::LookupScope, &["://ad-api-"], "ad-api-1.example");
+    assert_eq!(got, Outcome::InScope);
+}
+
+/// A line takes one slice of AdGuard's index: once when Picket reads it as a DNS and a browser rule,
+/// and also when only browsers get it. Which slices are taken decides which rewrite answers.
+#[test]
+fn a_line_is_filed_once_whoever_reads_it() {
+    for (line, kept) in [("example-ad-", 2), ("example&ad=", 1)] {
+        assert_eq!(read(line, All::None).0.len(), kept, "{line}");
+        let lines = [
+            line,
+            "||example^$dnsrewrite=one.test",
+            "||example^$dnsrewrite=two.test",
+        ];
+        assert_eq!(
+            outcome(BundlePurpose::Block, &lines, "example"),
+            Outcome::Rewrite(RewriteAnswer::Cname("two.test".into())),
+            "{line}"
+        );
     }
 }
 

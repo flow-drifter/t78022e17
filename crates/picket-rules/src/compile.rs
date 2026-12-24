@@ -483,7 +483,11 @@ mod tests {
         assert!(is_broad(&rule("*$denyallow=com|net")));
         assert!(is_broad(&rule("||*^$dnstype=AAAA")));
         assert!(!is_broad(&rule("||ads*^")));
+        assert!(!is_broad(&rule("||x*^")));
+        assert!(!is_broad(&rule("|a*z|")));
         assert!(is_broad(&rule("/./")));
+        assert!(is_broad(&rule("/^[a-z]/")));
+        assert!(!is_broad(&rule("/^x[0-9]/")));
         assert!(!is_broad(&rule("-728x90-")));
         let ip = |s: &str| crate::formats::ip_indicator(crate::ip::IpRange::parse(s).unwrap());
         assert!(is_broad(&ip("8.0.0.0/8")));
@@ -541,6 +545,11 @@ mod tests {
         assert!(can_match_ip_text(&rule("||2001:db8::1^")));
         assert!(can_match_ip_text(&rule("/^10\\./")));
         assert!(!can_match_ip_text(&rule("/^ads\\./")));
+        assert!(can_match_ip_text(&rule(r"@@/^192\.0\.2\.1$/")));
+        assert!(can_match_ip_text(&rule(r"@@/\.2\.1$/")));
+        assert!(!can_match_ip_text(&rule(r"@@/^ads\.example$/")));
+        assert!(can_match_ip_text(&rule("@@/^[.-z~]+$/")));
+        assert!(can_match_ip_text(&rule("@@/(?-i)^[fz]e80:/")));
         assert!(!can_match_ip_text(&rule("||example.com^")));
         assert!(can_match_ip_text(&rule("||*^")));
     }
