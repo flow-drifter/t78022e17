@@ -382,13 +382,6 @@ pub trait EntrySource {
     /// The line and line number of the feed's entry with this identity, when it has one.
     fn identity_at(&self, feed: FeedRun<'_>, ident: &Ident<'_>) -> Result<Option<RawLine>>;
 
-    /// [`Self::identity_at`] for several identities, in the order asked.
-    fn identities_at(&self, asks: &[(FeedRun<'_>, Ident<'_>)]) -> Result<Vec<Option<RawLine>>> {
-        asks.iter()
-            .map(|(feed, ident)| self.identity_at(*feed, ident))
-            .collect()
-    }
-
     /// The line and line number of entry `id` of the feed (`None`: the feed has no such entry).
     /// The run says which feed of that id is meant, should one have been deleted and created
     /// again; the entry need not be live at it.

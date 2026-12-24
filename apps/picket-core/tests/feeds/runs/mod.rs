@@ -285,7 +285,6 @@ async fn download_job(c: &Core, feed: &str, blob: String) -> picket_core::feeds:
             downloaded_at: Timestamp::now(),
             state: json!({}),
             source_gen,
-            trigger_cron: false,
         }),
         guard,
     )

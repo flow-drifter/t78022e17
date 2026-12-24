@@ -622,6 +622,65 @@ async fn a_manual_save_whose_run_cant_be_queued_is_retried() {
     assert!(c.state.feeds.manual_retry("m").is_none());
 }
 
+/// A saved file whose run fails after it was queued is run again a minute later, without another
+/// save. A retry never runs a file that a run has read, so one an admin discarded stays out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manual_save_whose_run_fails_is_retried() {
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    create_feed(
+        &c,
+        json!({"id": "m", "name": "M", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    // Core's database refuses to store the run's result.
+    exec(
+        &c,
+        "CREATE TRIGGER refuse_run BEFORE INSERT ON feed_runs WHEN NEW.feed_id = 'm'
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )
+    .await;
+    let r = ui(&c, Method::PUT, "/feeds/m/file")
+        .header("content-type", "text/plain")
+        .body("a.example\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    wait_until("the failed run's retry", || async {
+        c.state.feeds.manual_retry("m").is_some() && !c.state.feeds.is_busy("m")
+    })
+    .await;
+    assert_eq!(runs(&c, "m").await, 0);
+    exec(&c, "DROP TRIGGER refuse_run").await;
+    time.advance(std::time::Duration::from_secs(60));
+    let _ = picket_core::feeds::check_turn(&c.state);
+    wait_until("the saved file's run", || async {
+        runs(&c, "m").await == 1 && !c.state.feeds.is_busy("m")
+    })
+    .await;
+    assert_eq!(open_keys(&c, "m"), vec!["dns:example.a"]);
+    assert!(c.state.feeds.manual_retry("m").is_none());
+
+    // A retry that comes after a run read the file, which an admin then discarded: no run.
+    save_and_run(&c, "m", 2, "0.0.0.0 b.example\n0.0.0.0 c.example\n".into()).await;
+    let run = newest_run(&c, "m").await;
+    assert_eq!(run["gate"], "parse_errors", "{run}");
+    let r = ui(&c, Method::POST, &format!("/feeds/m/runs/{}/discard", run["id"]))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    c.state.feeds.retry_manual("m", c.state.clock.now());
+    wait_until("the retry", || async {
+        c.state.feeds.manual_retry("m").is_none() && !c.state.feeds.is_busy("m")
+    })
+    .await;
+    assert_eq!(runs(&c, "m").await, 2);
+    assert_eq!(open_keys(&c, "m"), vec!["dns:example.a"]);
+}
+
 /// A request body that sends `first` and then nothing.
 fn stalled_body(first: Vec<u8>) -> reqwest::Body {
     reqwest::Body::wrap_stream(

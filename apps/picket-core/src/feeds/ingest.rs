@@ -342,9 +342,6 @@ pub struct DownloadInput {
     /// deletion or a source edit since makes the run end with nothing (before it starts) or
     /// keeps `last` as the edit left it (after).
     pub source_gen: Option<i64>,
-    /// The provider's trigger is `cron`: the list's `! Expires:` floors its next full download
-    /// (feeds.md §5).
-    pub trigger_cron: bool,
 }
 
 /// How a run ended.
@@ -2315,17 +2312,6 @@ impl IngestJob {
             Work::Download(d) => Some(d.downloaded_at),
             _ => None,
         };
-        // On cron triggers, a list's `! Expires:` is the minimum interval between full downloads
-        // of its file (feeds.md §5): the check that downloaded it chose its next time before the
-        // file was parsed, so the floor is applied now.
-        let cron = matches!(&self.work, Work::Download(d) if d.trigger_cron);
-        let expires_floor = match (cron, downloaded_dt, expires) {
-            (true, Some(at), Some(e)) if !run.manual => Some(picket_api::time::saturating_add(
-                at,
-                jiff::SignedDuration::from_secs(crate::util::sat_i64(e.min(super::schedule::MAX_EXPIRES_S))),
-            )),
-            _ => None,
-        };
         let check_gen = self.work.source_gen();
         let coalesced = state.events.coalesced().clone();
         let stores = state.entries.registry().clone();
@@ -2618,7 +2604,6 @@ impl IngestJob {
                 if let Some(at) = downloaded_dt.filter(|_| source_ok) {
                     store::set_download(tx, &feed, at, expires)?;
                 }
-                let _ = expires_floor;
                 let now_ts = clock.now_ts();
                 let summary_day = now_ts.get(..10).unwrap_or(&now_ts);
                 let active_total_for_summary = if let Some(sr) = &store_row {
@@ -2993,7 +2978,7 @@ impl HeavyJob for IngestJob {
                     // tries again when the job is dropped).
                     self.phase = Phase::Done;
                     self.run = None;
-                    self.reread_failed(&e).await;
+                    self.job_failed(&e).await;
                     if let Some(run) = self.guard.run() {
                         match store::forget_run(&self.state.db, run).await {
                             Ok(_) => {
@@ -3035,14 +3020,21 @@ impl Run {
 }
 
 impl IngestJob {
-    /// Stores a run whose job failed while it read the feed's file again: a parser replay, which
-    /// does not start again by itself then, or one for an edit, which does later
+    /// What follows a failed job. A manual feed's saved file is run again in a minute, unless a run
+    /// has read it by then ([`super::manual::run`]); a provider's next check does that for a
+    /// download. A run that read the feed's file again is stored: a parser replay, which does not
+    /// start again by itself then, or one for an edit, which does later
     /// ([`super::Feeds::reingest_failed`]). One that met a damaged store waits for the rebuild
     /// instead.
-    async fn reread_failed(&mut self, error: &anyhow::Error) {
+    async fn job_failed(&mut self, error: &anyhow::Error) {
         let kind = match self.work {
             Work::Replay { .. } => RunKind::Replay,
             Work::Reingest => RunKind::Reingest,
+            Work::Download(_) => {
+                let at = self.state.clock.now() + jiff::SignedDuration::from_mins(1);
+                self.state.feeds.retry_manual(&self.feed, at);
+                return;
+            }
             Work::Regate { .. } if !self.state.scheduler.heavy.is_closed() => {
                 // Its row says what it waits for, as before.
                 self.state.feeds.reingest_failed(&self.state, &self.feed);

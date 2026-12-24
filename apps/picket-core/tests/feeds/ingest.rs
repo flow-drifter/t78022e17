@@ -3579,7 +3579,6 @@ async fn a_failed_or_interrupted_run_leaves_no_partial_applied_set() {
             downloaded_at: Timestamp::now(),
             state: json!({}),
             source_gen,
-            trigger_cron: false,
         }),
         guard,
     );

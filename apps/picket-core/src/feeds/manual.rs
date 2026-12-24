@@ -375,7 +375,6 @@ async fn run_inner(state: &SharedState, feed: &str) -> anyhow::Result<bool> {
             downloaded_at: state.clock.now(),
             state: serde_json::json!({}),
             source_gen: sgen,
-            trigger_cron: false,
         }),
     );
     Ok(true)

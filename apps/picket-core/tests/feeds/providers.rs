@@ -3697,6 +3697,77 @@ async fn discovered_feeds_have_a_first_check_queued_when_an_existing_file_fails(
     assert_eq!(attempted.recv().await, Some((true, Some(Cause::First))));
 }
 
+/// Deleting a provider resolves its alert about files past the feed cap, at once, and at the next
+/// start when core stopped in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_providers_cap_alert_resolves() {
+    const KEY: &str = "feed_added:provider:hz";
+    let (srv, repo) = github::fake().await;
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(1, &[("a.txt", "||a.example^\n"), ("b.txt", "||b.example^\n")]);
+        r.commits = vec![commit("2026-01-01T00:00:00Z", false)];
+    }
+    let c = core_with(Some(&srv), Some(json!({"feeds": {"max_per_provider": 1}}))).await;
+    let provider = |enabled: bool| {
+        json!({"id": "hz", "name": "HZ", "enabled": enabled, "module": "github",
+               "config": {"owner": "o", "repo": "r"}, "files": [{"match": "*.txt", "feed": {"format": "adblock"}}]})
+    };
+    let (st, v) = post(&c, "/feed-providers", provider(true)).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_until("the cap alert", || async {
+        alert_state(&c, KEY).await.as_deref() == Some("open")
+    })
+    .await;
+    settle(&c, "hz").await;
+    // Disabled, it lists no more, so no other file takes the deleted feed's place.
+    let (st, v) = put(&c, "/feed-providers/hz", provider(false)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    for path in ["/feeds/hz-a", "/feed-providers/hz"] {
+        if path == "/feed-providers/hz" {
+            assert_eq!(alert_state(&c, KEY).await.as_deref(), Some("open"));
+        }
+        let r = ui(&c, Method::DELETE, path)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+    }
+    wait_until("the cap alert to resolve", || async {
+        alert_state(&c, KEY).await.as_deref() == Some("resolved")
+    })
+    .await;
+
+    // Core stopped between the deletion and the resolve: the copy has the alert still open.
+    c.stop.cancel();
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir.path());
+    let changed = rusqlite::Connection::open(dir.path().join("core.db"))
+        .unwrap()
+        .execute(
+            "UPDATE alerts SET state = 'open', resolved_at = NULL WHERE dedupe_key = ?1",
+            [KEY],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let init = c.init.clone();
+    drop(c);
+    let c = common::start_core_in(
+        dir,
+        init,
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_until("the cap alert to resolve after the restart", || async {
+        alert_state(&c, KEY).await.as_deref() == Some("resolved")
+    })
+    .await;
+}
+
 /// Content-based format detection, atomic `files/apply` validation (ambiguous requires manual
 /// choice, bundle compatibility enforced, single glob pattern limit), prospective pattern edits,
 /// and confirmed-format guard rejecting incompatible later downloads without replacing active data.
