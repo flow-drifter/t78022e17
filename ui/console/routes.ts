@@ -195,11 +195,12 @@ export const fmt = (n: number) => n.toLocaleString("en-US");
 export function age(t?: string | number | null, at = Date.now()): string {
   if (!t) return "—";
   const ms = typeof t === "string" ? Date.parse(t) : t * 1000;
-  const minutes = Math.max(0, Math.floor((at - ms) / 60000));
+  const minutes = Math.floor(Math.abs(at - ms) / 60000);
   if (minutes < 1) return "Just now";
-  if (minutes < 60) return `${minutes}m ago`;
-  if (minutes < 1440) return `${Math.floor(minutes / 60)}h ago`;
-  return `${Math.floor(minutes / 1440)}d ago`;
+  let span = `${Math.floor(minutes / 1440)}d`;
+  if (minutes < 60) span = `${minutes}m`;
+  else if (minutes < 1440) span = `${Math.floor(minutes / 60)}h`;
+  return ms > at ? `in ${span}` : `${span} ago`;
 }
 
 export function memory(b: number): string {

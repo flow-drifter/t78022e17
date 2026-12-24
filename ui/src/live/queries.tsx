@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { hashKey, useInfiniteQuery, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Download, Funnel, Globe, X } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
@@ -34,6 +34,7 @@ import {
   tickTime,
   type TimeSpan,
 } from "../../console/time-span";
+import { shouldSelectLiveRow } from "./helpers";
 import { useLiveSession } from "./provider";
 
 const DECISION_ITEMS = [
@@ -309,11 +310,6 @@ function decisionTone(decision: string): string {
 
 function parseMatchParam(raw: string | undefined): MatchMode {
   return raw && MATCHES.has(raw) ? (raw as MatchMode) : "suffix";
-}
-
-function shouldSelectLiveRow(event: ReactMouseEvent<HTMLTableRowElement>): boolean {
-  if (!(event.target instanceof Element)) return true;
-  return event.currentTarget.contains(event.target) && !event.target.closest("a, button");
 }
 
 function coverageWarning(

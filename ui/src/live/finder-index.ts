@@ -20,6 +20,7 @@ import type {
   UnifiDeviceView,
 } from "@/api/types";
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
+import { formatOptionKeys } from "@/lib/feed-formats";
 import { escapeControl } from "@/lib/text";
 import { pageMatchesFinder } from "../../console/finder-input";
 import { deviceKind } from "../../console/art";
@@ -464,7 +465,7 @@ function addResourceSpecs(
 
 function specsForFeed(feed: FeedDef): ResourceSettingSpec[] {
   const specs: ResourceSettingSpec[] = [...FEED_COMMON_SETTINGS, ...FEED_MODE_SETTINGS.slice(0, 4)];
-  if (feed.format === "plain") specs.push(FEED_DOMAIN_MATCHING_SPEC);
+  if (formatOptionKeys(feed.format).includes("domains_as")) specs.push(FEED_DOMAIN_MATCHING_SPEC);
   if (feed.provider) specs.push(...FEED_DOWNLOAD_SETTINGS);
   for (const [modeKey, spec] of FEED_EXPIRE_SPECS) {
     if (spec && feed.modes?.[modeKey]?.mode === "aggregate") specs.push(spec);

@@ -110,7 +110,7 @@ import {
   UiAuthFailuresSection,
   UpstreamInvalidSpikeSection,
 } from "./alert-findings";
-import { shouldSelectLiveRow } from "./helpers";
+import { lookupStateLabel, shouldSelectLiveRow } from "./helpers";
 import { alertNetworkId, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
 import { resolveVerifiedDeviceTarget } from "./unifi-identity";
@@ -1230,23 +1230,6 @@ function RefusedAllowSection({
   );
 }
 
-function lookupInstanceStateLabel(state: string): string {
-  switch (state) {
-    case "active":
-      return "Active";
-    case "rate_limited":
-      return "Rate limited";
-    case "refused":
-      return "Refused";
-    case "breaker_open":
-      return "Breaker open";
-    case "invalid_credentials":
-      return "Invalid credentials";
-    default:
-      return escapeControl(state);
-  }
-}
-
 function useVerifiedLookupProvider(providerId: string | undefined) {
   const providersQuery = useEntities("lookup-providers", { enabled: Boolean(providerId) });
   const knownProvider = providerId ? providersQuery.data?.find((p) => p.id === providerId) : undefined;
@@ -1357,7 +1340,7 @@ function LiveLookupSenderStatusSection({
         const parts = [
           inst.online ? "Online" : "Offline",
           inst.breaker_open ? "Breaker open" : "Breaker closed",
-          lookupInstanceStateLabel(inst.state),
+          lookupStateLabel(inst.state),
         ];
         if (showAuthErrors && inst.auth_errors > 0) {
           parts.push(`${fmt(inst.auth_errors)} auth ${inst.auth_errors === 1 ? "error" : "errors"}`);
@@ -1752,7 +1735,7 @@ function LookupSelfTestFailedSection({
         <Section title="Current live self-test status">
           <FactList
             rows={[
-              { label: "Current provider state", value: lookupInstanceStateLabel(statusQuery.data.state) },
+              { label: "Current provider state", value: lookupStateLabel(statusQuery.data.state) },
               { label: "Latest self-test result", value: liveResult ? escapeControl(liveResult) : "Not run" },
               ...(liveAt ? [{ label: "Latest self-test time", value: timestamp(liveAt) }] : []),
               ...(liveWhy ? [{ label: "Latest self-test note", value: escapeControl(liveWhy) }] : []),
