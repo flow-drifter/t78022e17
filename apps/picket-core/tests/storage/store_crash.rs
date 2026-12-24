@@ -1366,6 +1366,9 @@ async fn the_scrub_reads_a_file_again_after_a_failed_read_and_marks_one_the_devi
 #[tokio::test(flavor = "multi_thread")]
 async fn the_store_of_a_feed_deleted_before_it_published_goes() {
     let s = fresh(None).await;
+    // The system feeds publish their first segments in the background. Let them finish
+    // before taking the snapshot and imposing a quota on the whole store disk.
+    common::settled(&s.c).await;
     let files = on_disk(&s.mem);
     let stores = || async {
         s.c.state
