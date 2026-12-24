@@ -703,6 +703,15 @@ impl Publisher {
             manifest.release.clone_from(&release);
             manifest.requests.install_now.clone_from(&install);
             manifest.requests.revoked_allows = revokes.cloned();
+            manifest.requests.flush_dns.clone_from(&es.requests.flush_dns);
+            // Only for the providers the held config runs: the edge has no cache of any other.
+            manifest.requests.flush_lookups = es
+                .requests
+                .flush_lookups
+                .iter()
+                .filter(|(provider, _)| p.config.lookup_providers.contains_key(*provider))
+                .map(|(provider, id)| (provider.clone(), id.clone()))
+                .collect();
             // The edge applies revocations before grants. Never reissue a withdrawn
             // grant alongside its revoke, or introduce a new grant under old policy.
             manifest
@@ -2120,8 +2129,9 @@ pub fn edge_keys(c: &Connection) -> rusqlite::Result<BTreeMap<String, EdgeKey>> 
     Ok(out)
 }
 
-/// Records what `p` names in `edge_named`: a version keeps the time core first named it there;
-/// a target no longer named is dropped.
+/// Records what `p` names in `edge_named`: a version keeps the time core first named it there while
+/// core goes on naming it, and one named again after another starts anew (a config undone to an
+/// earlier one has that one's id). A target no longer named is dropped.
 fn name_versions(tx: &Transaction<'_>, p: &Published, now: &str) -> rusqlite::Result<()> {
     let named = p.named();
     let keep: BTreeSet<(String, String)> = named.iter().map(|(k, t, _)| (k.to_string(), t.clone())).collect();
@@ -2139,16 +2149,11 @@ fn name_versions(tx: &Transaction<'_>, p: &Published, now: &str) -> rusqlite::Re
         }
     }
     for (kind, target, id) in named {
-        let at = if kind == "config" {
-            p.config_published_at.as_str()
-        } else {
-            now
-        };
         tx.execute(
             "INSERT INTO edge_named(edge_id, kind, target, id, named_at) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(edge_id, kind, target) DO UPDATE SET id = excluded.id, named_at = excluded.named_at,
                 active_at = NULL WHERE edge_named.id <> excluded.id",
-            params![p.edge, kind, target, id, at],
+            params![p.edge, kind, target, id, now],
         )?;
     }
     Ok(())

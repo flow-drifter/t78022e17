@@ -76,8 +76,9 @@ that policy.
 
 A missing lookup module, an oversized object or a sealing failure can block a new policy.
 If the edge supports the previous policy's modules and the manifest still fits, core pairs
-that policy and its sealed envelope with the current release, install request and pending
-temporary allow revocations. A change to the revoke list alone changes the ETag. Core
+that policy and its sealed envelope with the current release, install request, cache flushes
+and pending temporary allow revocations. A lookup flush goes out only for a provider the
+previous policy runs. A new flush or a change to the revoke list alone changes the ETag. Core
 keeps only grants that are still pending and defers new grants until the hold clears.
 An edge that lost its local copy can fetch the policy again by id.
 
