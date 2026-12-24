@@ -141,7 +141,8 @@ export const UPSTREAM_LAYERS: Layers = {
   sent: ["id", "name", "preset"],
   switches: {
     "preset.id": ["preset", "operator", "protocol", "ip", "port", "tls_host", "path", "trust_store", "block_page_ips"],
-    protocol: ["protocol", "port", "tls_host", "path", "trust_store"],
+    protocol: ["protocol", "preset.params.transport", "port", "tls_host", "path", "trust_store"],
+    "preset.params.transport": ["protocol", "preset.params.transport", "port", "tls_host", "path", "trust_store"],
   },
 };
 
@@ -234,6 +235,12 @@ export function mergeIntents(base: unknown, mine: unknown, theirs: unknown, laye
   return out;
 }
 
+/** `v` without its empty objects: they set nothing, but would be a leaf that hides what the other side adds inside. */
+function withoutEmpty(v: unknown): unknown {
+  if (!isPlain(v)) return v;
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, withoutEmpty(x)] as const).filter(([, x]) => !isPlain(x) || Object.keys(x).length > 0));
+}
+
 /**
  * `mergeIntents` for a form with choices other fields depend on (`Layers.switches`). Once either
  * side changed such a choice, it and those fields come from one side, so one service's address
@@ -244,7 +251,8 @@ export function overIntent(base: unknown, mine: unknown, theirs: unknown, layers
     .filter(([choice]) => [mine, theirs].some((side) => !sameJson(at(side, choice), at(base, choice))))
     .flatMap(([, fields]) => fields);
   const notPreset = (k: string) => k !== "preset";
-  return mergeIntents(base, mine, theirs, { ...layers, managed: layers.managed.filter(notPreset), sent: layers.sent.filter(notPreset), together });
+  const merged = mergeIntents(withoutEmpty(base), withoutEmpty(mine), withoutEmpty(theirs), { ...layers, managed: layers.managed.filter(notPreset), sent: layers.sent.filter(notPreset), together });
+  return isPlain(merged.preset) ? { ...merged, preset: { params: {}, ...merged.preset } } : merged;
 }
 
 /**

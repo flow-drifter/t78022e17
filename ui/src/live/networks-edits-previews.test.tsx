@@ -602,6 +602,9 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       const { qc } = renderLive("/networks/e1%3Alan/settings");
       await screen.findByRole("checkbox", { name: /Work DNS/ });
       return {
+        saveUnseen: (next: ReturnType<typeof makeBinding>[]) => {
+          held.bindings = next;
+        },
         saveElsewhere: async (next: ReturnType<typeof makeBinding>[]) => {
           held.bindings = next;
           await qc.refetchQueries({ queryKey: ["unifi"] });
@@ -661,6 +664,25 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
         upsert: [{ id: "b1", generation: "g1", edge: "e1", object: "lan", profile: "home", additional: false }],
         delete: [],
       });
+    });
+
+    it("finds a default saved elsewhere before this page read it when previewing", async () => {
+      const { saveUnseen } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
+      await selectChoice("Default profile", /^None \(/);
+      saveUnseen([makeBinding({ id: "b1", profile: "kids" })]);
+      fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+      expect(await screen.findByText("Default profile changed elsewhere")).toBeInTheDocument();
+      expect(screen.getByText(/Someone changed this network’s assignment/)).toBeInTheDocument();
+      expect(screen.queryByText(/Preview ready/)).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Apply assignment" })).toBeDisabled();
+    });
+
+    it("has nothing left to save once a profile added here became the default elsewhere", async () => {
+      const { saveElsewhere } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
+      fireEvent.click(screen.getByRole("checkbox", { name: /Work DNS/ }));
+      await saveElsewhere([makeBinding({ id: "b1", profile: "work" })]);
+      await waitFor(() => expect(defaultProfile()).toHaveTextContent("Work DNS"));
+      expect(document.querySelector("[data-unsaved]")).toBeNull();
     });
 
     it("says why a profile added here can't be saved once the network has no default", async () => {

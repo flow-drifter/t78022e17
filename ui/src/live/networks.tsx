@@ -1276,7 +1276,10 @@ function assignmentOver(draft: AssignmentDraft | null, saved: Assignment): Assig
   if (draft === null) return saved;
   const { base } = draft;
   const kept = saved.additional.filter((p) => draft.additional.includes(p) || !base.additional.includes(p));
-  const added = draft.additional.filter((p) => !base.additional.includes(p) && !saved.additional.includes(p));
+  // One made the default elsewhere needs no adding.
+  const added = draft.additional.filter(
+    (p) => !base.additional.includes(p) && !saved.additional.includes(p) && p !== saved.primary,
+  );
   return {
     primary: draft.primary === base.primary ? saved.primary : draft.primary,
     additional: [...kept, ...added],
@@ -1291,6 +1294,7 @@ function NetworkAssignmentEditor({
   profilesStatus,
   assignmentsStale,
   readFailures,
+  readBindings,
 }: Readonly<{
   network: NetworkView;
   primary: BindingView | undefined;
@@ -1299,6 +1303,8 @@ function NetworkAssignmentEditor({
   profilesStatus: QueryStatus;
   assignmentsStale: boolean;
   readFailures: number;
+  /** Reads the saved bindings again; throws when that fails. */
+  readBindings: () => Promise<readonly BindingView[]>;
 }>) {
   const { notify } = useLiveSession();
   const previewMutation = usePreviewBindings();
@@ -1418,6 +1424,22 @@ function NetworkAssignmentEditor({
     setShowAllPreview(false);
     try {
       const res = await previewMutation.mutateAsync(snapshotChanges);
+      if (isPreviewSnapshotStale(previewSeqRef, latestContextRef, seq, snapshotKey, snapshotGeneration)) return;
+      // Core works the preview out from what is saved now, which this page may not have read yet. Read after it,
+      // an assignment saved before the preview shows here, and the token refuses one saved later.
+      const now = await readBindings();
+      const networkId = network.id ?? "";
+      const savedAs = (p: BindingView | undefined, extra: readonly BindingView[]) =>
+        bindingChangesFingerprint(snapshotGeneration, p, extra, snapshotChanges);
+      if (
+        savedAs(primary, existingAdditional) !==
+        savedAs(primaryBindingOf(now, network.edge, networkId), additionalBindingsOf(now, network.edge, networkId))
+      ) {
+        if (previewSeqRef.current === seq) {
+          setStaleMessage("Someone changed this network’s assignment. Your edits are kept: check them and preview again.");
+        }
+        return;
+      }
       if (isPreviewSnapshotStale(previewSeqRef, latestContextRef, seq, snapshotKey, snapshotGeneration)) return;
       setReviewed({ preview: res, changes: snapshotChanges, key: snapshotKey, generation: snapshotGeneration });
     } catch (e) {
@@ -2751,7 +2773,7 @@ function NetworkInspectorAssignmentPanel({
   profiles: ProfileDef[];
   generationForCleanup: string;
   networksQuery: Pick<UseQueryResult, "status" | "errorUpdateCount" | "isLoadingError">;
-  bindingsQuery: Pick<UseQueryResult, "status" | "errorUpdateCount" | "isLoadingError">;
+  bindingsQuery: Pick<UseQueryResult<BindingView[]>, "status" | "errorUpdateCount" | "isLoadingError" | "refetch">;
   profilesQuery: Pick<UseQueryResult, "status" | "errorUpdateCount">;
 }>) {
   const stale = networksQuery.status === "error" || bindingsQuery.status === "error";
@@ -2774,6 +2796,7 @@ function NetworkInspectorAssignmentPanel({
         profilesStatus={profilesQuery.status}
         assignmentsStale={stale}
         readFailures={networksQuery.errorUpdateCount + bindingsQuery.errorUpdateCount + profilesQuery.errorUpdateCount}
+        readBindings={async () => (await bindingsQuery.refetch({ throwOnError: true })).data ?? []}
       />
     );
   }
