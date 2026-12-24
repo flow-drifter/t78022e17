@@ -303,7 +303,7 @@ export interface Release {
   next: ReleaseNext;
 }
 
-const NEXT: readonly ReleaseNext[] = ["none", "automatic", "update", "downgrade", "updates_disabled"];
+const NEXT: readonly ReleaseNext[] = ["none", "automatic", "update", "downgrade", "updates_disabled", "blocked"];
 const RELATIONS: readonly ReleaseRelation[] = ["same", "edge_older", "edge_newer", "unknown"];
 
 /**
@@ -337,6 +337,8 @@ export function releaseNextWords(r: Release): string | null {
       return "older than the running release; requires an explicit Core downgrade request";
     case "updates_disabled":
       return "not installed: updates are turned off in the gateway's own configuration (updates_enabled)";
+    case "blocked":
+      return "not installed: an update to it failed on this gateway";
     default:
       return null;
   }

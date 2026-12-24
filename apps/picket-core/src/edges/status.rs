@@ -3017,6 +3017,9 @@ pub enum ReleaseNext {
     Downgrade,
     /// The edge's `edge.json` forbids updates (`updates_enabled: false`): only on the device.
     UpdatesDisabled,
+    /// The edge's last update failed on the offered release in a way that blocks it: the edge
+    /// waits for another release, unless this one is installed on the device.
+    Blocked,
 }
 
 /// The release an edge runs against the one core offers it (#184). Picket has one release
@@ -3037,7 +3040,13 @@ pub struct ReleaseState {
 }
 
 /// The release state of an edge whose last hello is `hello`, offered `offered`.
-pub fn release_state(hello: Option<&HelloInfo>, offered: Option<&str>, auto_update: bool) -> ReleaseState {
+/// `update` is the last update outcome it reported.
+pub fn release_state(
+    hello: Option<&HelloInfo>,
+    offered: Option<&str>,
+    auto_update: bool,
+    update: Option<&UpdateRecord>,
+) -> ReleaseState {
     use crate::edges::render::{ReleaseRelation, release_relation};
     let running = hello.map(|h| h.edge_version.clone());
     let offered = offered.filter(|_| {
@@ -3050,9 +3059,19 @@ pub fn release_state(hello: Option<&HelloInfo>, offered: Option<&str>, auto_upda
         release_relation(running.as_deref(), o)
     });
     let enabled = hello.is_some_and(|h| h.updates_enabled);
+    let blocked = update.is_some_and(|u| {
+        u.outcome == "failed"
+            && Some(u.version.as_str()) == offered
+            && picket_api::update::blocks_reinstall(
+                picket_api::session::Outcome::Failed,
+                u.stage.as_deref(),
+                &u.version,
+            )
+    });
     let next = match relation {
         ReleaseRelation::Same | ReleaseRelation::Unknown => ReleaseNext::None,
         _ if !enabled => ReleaseNext::UpdatesDisabled,
+        _ if blocked => ReleaseNext::Blocked,
         ReleaseRelation::EdgeOlder if auto_update => ReleaseNext::Automatic,
         ReleaseRelation::EdgeOlder => ReleaseNext::Update,
         ReleaseRelation::EdgeNewer => ReleaseNext::Downgrade,
@@ -3063,6 +3082,42 @@ pub fn release_state(hello: Option<&HelloInfo>, offered: Option<&str>, auto_upda
         running,
         relation,
         next,
+    }
+}
+
+#[cfg(test)]
+mod release_state_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_update_blocks_only_the_release_it_failed_on() {
+        let hello = |version: &str| HelloInfo {
+            edge_version: version.into(),
+            updates_enabled: true,
+            ..Default::default()
+        };
+        let failed = |stage: Option<&str>| UpdateRecord {
+            outcome: "failed".into(),
+            version: "1.5.0".into(),
+            stage: stage.map(Into::into),
+            ..Default::default()
+        };
+        let next = |running: &str, offered: &str, update: &UpdateRecord| {
+            release_state(Some(&hello(running)), Some(offered), true, Some(update)).next
+        };
+        let interrupted = failed(Some("interrupted"));
+        assert_eq!(next("1.4.0", "1.5.0", &interrupted), ReleaseNext::Blocked);
+        assert_eq!(
+            next("1.4.0", "1.5.0", &failed(Some("readiness"))),
+            ReleaseNext::Blocked
+        );
+        // A retryable failure, another release, and one installed on the device meanwhile.
+        assert_eq!(
+            next("1.4.0", "1.5.0", &failed(Some("stage"))),
+            ReleaseNext::Automatic
+        );
+        assert_eq!(next("1.4.0", "1.6.0", &interrupted), ReleaseNext::Automatic);
+        assert_eq!(next("1.5.0", "1.5.0", &interrupted), ReleaseNext::None);
     }
 }
 
@@ -3340,6 +3395,7 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
                 .map(|o| o.version)
                 .as_deref(),
             def.settings.auto_update,
+            live.update.as_ref(),
         ),
         named,
         rollout,

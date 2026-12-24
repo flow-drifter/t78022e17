@@ -158,12 +158,16 @@ function makeGatewayRoutes(opts: GatewayHarnessOpts): Route[] {
 
 describe("gateway updates, rollout exceptions, critical conditions, flush tracking, Activity links, Guard consolidation, equipment access, and 90s freshness", () => {
   it("says why a release is blocked after two interruptions and how to install it anyway", async () => {
-    const status = makeEdgeStatus({ update: { version: "1.2.1", outcome: "failed", stage: "interrupted", at: T0 } });
+    const status = makeEdgeStatus({
+      release_state: { core_version: "1.2.1", offered: "1.2.1", running: "1.2.0", relation: "edge_older", next: "blocked" },
+      update: { version: "1.2.1", outcome: "failed", stage: "interrupted", at: T0 },
+    });
     mockApi(makeGatewayRoutes({ status: () => status }));
 
     renderLive("/unifi/e1");
-    expect(await screen.findByText("Software update blocked")).toBeInTheDocument();
-    expect(screen.getByText(/1\.2\.1 was interrupted twice/)).toHaveTextContent("To install 1.2.1 anyway, install it directly on the device.");
+    expect(await screen.findByText("Offered release blocked on this gateway")).toBeInTheDocument();
+    expect(screen.getByText(/An update to 1\.2\.1 failed/)).toHaveTextContent("To install this one anyway, install it directly on the device.");
+    expect(screen.getByText(/was interrupted twice/)).toHaveTextContent("Version 1.2.1 was interrupted twice");
   });
 
   it("shows CLI/Core downgrade guidance without Install update button, plus held config, reverting, recovery_unavailable, unloaded parts, and dependency gaps (#1225, #1226)", async () => {

@@ -170,24 +170,12 @@ function InstallRequestNote({
 function FailedUpdateNote({ guidance }: Readonly<{ guidance: ReleaseGuidance }>) {
   const failedUpdate = guidance.lastUpdate?.outcome === "failed" ? guidance.lastUpdate : null;
   if (!failedUpdate) return null;
-  if (failedUpdate.stage === "interrupted") {
-    const version = escapeControl(failedUpdate.version || "unknown");
-    return (
-      <Note severity="warning" title="Software update blocked">
-        <p>
-          Version {version} was interrupted twice after the gateway switched to it
-          {failedUpdate.at ? <> ({timestamp(failedUpdate.at)})</> : null}. The gateway went back to its previous release and
-          won’t try {version} again. It installs the next release Core offers. To install {version} anyway, install it
-          directly on the device.
-        </p>
-      </Note>
-    );
-  }
   const stageSuffix = failedUpdate.stage ? ` at stage “${escapeControl(failedUpdate.stage)}”` : "";
   return (
     <Note severity="warning" title="Last software update failed">
       <p>
-        Version {escapeControl(failedUpdate.version || "unknown")} failed{stageSuffix}
+        Version {escapeControl(failedUpdate.version || "unknown")}{" "}
+        {failedUpdate.stage === "interrupted" ? "was interrupted twice after the gateway switched to it" : `failed${stageSuffix}`}
         {failedUpdate.at ? <> ({timestamp(failedUpdate.at)})</> : null}. The gateway kept its previous release.
       </p>
     </Note>

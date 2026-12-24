@@ -128,6 +128,19 @@ describe("gateway release guidance (#1225)", () => {
     expect(automatic.guidanceTitle).toBeNull();
   });
 
+  it("drops a failed update once its release runs", () => {
+    const at = (running: string) =>
+      summarizeReleaseGuidance(
+        makeEdgeStatus({
+          release_state: { core_version: "1.3.0", offered: "1.3.0", running, relation: "same", next: "none" },
+          update: { version: "1.3.0", outcome: "failed", stage: "interrupted" },
+        }),
+        "e1",
+      ).lastUpdate;
+    expect(at("1.2.0")?.stage).toBe("interrupted");
+    expect(at("1.3.0")).toBeNull();
+  });
+
   it("reports disabled updates, unsupported releases, unavailable offers, and pending/retired/failed update states", () => {
     const disabled = summarizeReleaseGuidance(
       makeEdgeStatus({

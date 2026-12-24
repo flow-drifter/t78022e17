@@ -9241,7 +9241,7 @@ export type References = {
 /**
  * What brings an edge and core back to the same release (#184).
  */
-export type ReleaseNext = 'none' | 'automatic' | 'update' | 'downgrade' | 'updates_disabled';
+export type ReleaseNext = 'none' | 'automatic' | 'update' | 'downgrade' | 'updates_disabled' | 'blocked';
 
 /**
  * How the release an edge runs relates to the one core offers it.
