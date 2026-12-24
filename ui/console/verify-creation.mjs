@@ -13,8 +13,10 @@ try {
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   page.setDefaultTimeout(5000);
-  const open = async (route) => {
-    await page.goto(new URL("../../target/console/Picket.html#" + route, import.meta.url).href);
+  const consoleFile = new URL("../../target/console/Picket.html", import.meta.url);
+  const open = async (route, file = consoleFile) => {
+    await page.goto(file.href + "#" + route);
+    // A fragment change alone leaves the previous case's console session running.
     await page.reload();
     await page.locator("aside").waitFor();
   };
@@ -451,24 +453,24 @@ try {
   const dir = await mkdtemp(join(tmpdir(), "picket-evidence-"));
   try {
     const file = pathToFileURL(join(dir, "fixture.html"));
-    const html = await readFile(new URL("../../target/console/Picket.html", import.meta.url), "utf8");
+    const html = await readFile(consoleFile, "utf8");
     await writeFile(file, html
       .replaceAll("CN=Home CA", "CN=Home\u202e\u200b CA")
       .replaceAll("examples/community.rules", "examples/community\u202e\u200b.rules")
       .replaceAll("Download timed out after 30 seconds.", "Timeout\u202e\u0085")
       .replaceAll(packet.toString("base64"), "invalid-base64!"));
-    await page.goto(file.href + "#stores/home-ca");
+    await open("stores/home-ca", file);
     assert.equal(await panel.locator(".certificate-row bdi").first().innerText(), String.raw`Home\u{202e}\u{200b} CA`);
-    await page.goto(file.href + "#alerts/102/evidence");
+    await open("alerts/102/evidence", file);
     await panel.getByText("malware-c2[.]example[.]org", { exact: true }).first().waitFor();
     const download = page.waitForEvent("download");
     await button("Export evidence").click();
     const raw = JSON.parse(await readFile(await (await download).path(), "utf8"));
     assert.equal(raw.evidence.items[0].response, "invalid-base64!");
-    await page.goto(file.href + "#providers/partner-threats");
+    await open("providers/partner-threats", file);
     await panel.locator("summary").filter({ hasText: "Previous checks" }).click();
     assert.equal(await panel.getByText(String.raw`Timeout\u{202e}\x85`, { exact: true }).count(), 3);
-    await page.goto(file.href + "#providers/hagezi/files");
+    await open("providers/hagezi/files", file);
     const path = String.raw`examples/community\u{202e}\u{200b}.rules`;
     await field("Select " + path).check();
     await button("File actions (1 selected)").click();
