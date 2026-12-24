@@ -500,6 +500,7 @@ fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>, now: 
     zone_rules(m, &mut o);
     sqs_queue_rules(m, &mut o);
     feed_provider_rules(m, &mut o);
+    cron_trigger_rules(m, now, &mut o);
     feed_rules(m, &mut o);
     bundle_rules(m, &mut o);
     provider_rules(m, &mut o);
@@ -2639,6 +2640,31 @@ fn sqs_queue_rules(m: &Model, o: &mut Out) {
     }
 }
 
+/// A `cron` trigger's expression parses and has a time to run at from `now` on.
+fn cron_trigger_rules(m: &Model, now: Timestamp, o: &mut Out) {
+    use picket_lookup::cron::{MAX_CRON, next_after, parse};
+    for (id, p) in &m.feed_providers {
+        let Trigger::Cron { cron, .. } = &p.trigger else {
+            continue;
+        };
+        let refusal = if cron.len() > MAX_CRON {
+            format!("the cron expression is over {MAX_CRON} bytes")
+        } else {
+            match parse(cron) {
+                // With the parser's reason (picket_lookup::cron's module docs: a name outside
+                // its field says which).
+                Err(why) => format!("{cron:?} is not a cron expression: {why}"),
+                // Searched to the parser's last year, so a rare date is always found.
+                Ok(c) if next_after(&c, now).is_none() => {
+                    format!("{cron:?} never runs: no date matches it from now on")
+                }
+                Ok(_) => continue,
+            }
+        };
+        o.err("feed_provider", id, Some("trigger.cron"), "bad_cron", refusal);
+    }
+}
+
 fn feed_provider_rules(m: &Model, o: &mut Out) {
     let e = "feed_provider";
     let reg = &m.modules.downloads;
@@ -2726,20 +2752,7 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
         }
         match &p.trigger {
             Trigger::Dynamic { .. } => {}
-            Trigger::Cron { cron, jitter, .. } => {
-                // With the parser's reason (picket_lookup::cron's module docs: a name outside
-                // its field says which).
-                let max = picket_lookup::cron::MAX_CRON;
-                let refusal = if cron.len() > max {
-                    Some(format!("the cron expression is over {max} bytes"))
-                } else {
-                    picket_lookup::cron::parse(cron)
-                        .err()
-                        .map(|why| format!("{cron:?} is not a cron expression: {why}"))
-                };
-                if let Some(refusal) = refusal {
-                    o.err(e, id, Some("trigger.cron"), "bad_cron", refusal);
-                }
+            Trigger::Cron { jitter, .. } => {
                 if jitter.as_secs() > 86_400 {
                     o.err(
                         e,

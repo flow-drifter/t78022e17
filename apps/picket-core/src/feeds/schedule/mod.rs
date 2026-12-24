@@ -87,7 +87,8 @@ pub fn next_check(i: &Inputs<'_>) -> Timestamp {
         }
         Trigger::Cron { cron, jitter, .. } => {
             let after = floor.max(i.now) - jiff::SignedDuration::from_secs(1);
-            let mut next = cron_next(cron, after).unwrap_or(i.now + SignedDuration::from_hours(1));
+            // None: the schedule's years are over (one that never occurs is refused at save time).
+            let mut next = cron_next(cron, after).unwrap_or(Timestamp::MAX);
             let j = jitter.as_secs();
             if j > 0 {
                 let jitter =
@@ -379,6 +380,22 @@ mod tests {
                 .map(picket_api::time::format_micros);
             assert_eq!(got.as_deref(), want, "{expr}");
         }
+    }
+
+    /// A schedule whose years are over is never due again, not checked at some other interval.
+    #[test]
+    fn a_schedule_that_has_ended_is_not_due_again() {
+        let now = utc("2028-01-01T00:00:00Z");
+        let s = Trigger::Cron {
+            cron: "0 0 0 * * * 2027".into(),
+            jitter: DurationStr::minutes(5),
+            min_interval: DurationStr::minutes(2),
+        };
+        assert_eq!(trigger_next(&s, now, Some(now)), Some(Timestamp::MAX));
+        assert_eq!(
+            trigger_next(&s, utc("2027-12-30T12:00:00Z"), None).map(|t| t.strftime("%F").to_string()),
+            Some("2027-12-31".into())
+        );
     }
 
     #[test]
