@@ -154,7 +154,6 @@ impl ServerCertVerifier for CoreVerifier {
     }
 }
 
-/// SHA-256 of `b`, through picket-api's fingerprint helper (the one definition of the hash).
 /// True when `e` is our verifier refusing core's key (the pin didn't match), as opposed to any
 /// other connect or TLS failure.
 pub fn is_pin_mismatch(e: &anyhow::Error) -> bool {
@@ -172,6 +171,7 @@ pub fn is_pin_mismatch(e: &anyhow::Error) -> bool {
     })
 }
 
+/// SHA-256 of `b`, through picket-api's fingerprint helper (the one definition of the hash).
 fn sha256(b: &[u8]) -> [u8; 32] {
     picket_api::ids::parse_fingerprint(&picket_api::ids::fingerprint_spki(b)).unwrap_or_default()
 }

@@ -390,33 +390,37 @@ pub fn is_marker(s: &str) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleState {
-    /// Listed under its id with Picket's marker in its description, under the generation in
-    /// force: Picket may change or remove it.
+    /// Listed under its recorded id with Picket's description prefix and the recorded network and
+    /// family, under the generation in force: Picket may change or remove it.
     #[default]
     Owned,
-    /// A create was sent (or is about to be) and no rule with the marker is listed yet.
+    /// A create was sent (or is about to be) and no rule that matches it is listed yet.
     Creating,
     /// Gone: removed by Picket, or by someone else, and read back as gone under the generation
     /// it was proven in. Core forgets it.
     Removed,
-    /// Proven under another controller generation and not found under this one: it may still
-    /// be on the controller that generation reached. Picket can't remove it; a person must.
+    /// Recorded under another controller generation, so it may be on another controller, or a
+    /// create without an id that several rules match. Picket can't tell which rule is its own and
+    /// removes none; a person must.
     Unproven,
-    /// Listed under its id without Picket's marker: changed outside Picket. Picket treats it as
-    /// an administrator's rule and never touches it again.
+    /// Listed under its id, but changed outside Picket: without the prefix, for another network or
+    /// family or, when it was to be removed, with another filter or target. Picket leaves it to
+    /// the administrator.
     Released,
     /// The controller's site isn't read now, or its NAT rules couldn't be: as it was.
     Unknown,
 }
 
-/// A NAT rule Picket created, by the random marker its description carries: the proof, with
-/// its id, that it is Picket's. Core keeps every one until its edge reads it back as gone or a
-/// person dismisses it, and lists each to the edge whose controller it is on, so a lost
-/// `state.json` orphans none.
+/// Picket's record of a NAT rule it created. The rule on the controller is Picket's while it has
+/// the recorded id, network and family and Picket's description prefix, under the recorded
+/// generation; the marker only names the record. Core keeps every one until its edge reads it back
+/// as gone or a person dismisses it, and lists each to the edge whose controller it is on, so a
+/// lost `state.json` orphans none.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct NatRule {
-    /// 16 hex digits ([`is_marker`]), random per create, in the rule's description.
+    /// 16 hex digits ([`is_marker`]), random per create: the record's key in core and in
+    /// `state.json`. The controller never sees it.
     pub marker: String,
     /// The intent it was made for.
     pub key: String,

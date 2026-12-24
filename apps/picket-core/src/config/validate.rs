@@ -293,13 +293,10 @@ fn literal_credential_rule(o: &mut Out, entity: &str, id: &str, field: &str, cfg
     }
 }
 
-/// The `literal_credential` errors of one feed or lookup provider. A save of that entity is
-/// refused while it has any, even if an older release stored them (README §2 Secrets): a save
-/// can't keep a credential in clear or swap it for another.
-#[deny(clippy::wildcard_enum_match_arm)]
 /// A saved lookup provider, upstream, group or feed provider naming a preset this release can't
 /// build (#12, #70): refused on its own save even when it was already so (a save would store a definition without the preset's
 /// servers and rules, which a later start would keep). Other saves aren't held up by it.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
     use super::net_live::{Kind, preset_layer};
     let mut o = Out(Vec::new());
@@ -347,6 +344,10 @@ pub fn preset_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
     o.0
 }
 
+/// The `literal_credential` errors of one feed or lookup provider. A save of that entity is
+/// refused while it has any, even if they were already stored: a save can't keep a credential in
+/// clear or swap it for another.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub fn credential_issues(m: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
     let mut o = Out(Vec::new());
     match kind {

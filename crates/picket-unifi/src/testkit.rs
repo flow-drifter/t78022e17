@@ -154,7 +154,7 @@ pub struct State {
     pub nat_list_reply: Option<Value>,
     /// One response per window, with a missing response simulating a stalled request.
     pub timeline_replies: VecDeque<Option<Value>>,
-    /// The next NAT write of this method also takes Picket's marker out of the rule with this id
+    /// The next NAT write of this method also takes Picket's prefix off the rule with this id
     /// (an administrator's edit landing during a pass).
     pub strip_on_nat: Option<(Method, String)>,
     /// Integration API v1 DPI applications (`None` falls back to [`standard_dpi_applications`]

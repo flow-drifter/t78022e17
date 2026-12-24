@@ -3,7 +3,7 @@
 //! Designed for clean uninstalls and edge removal:
 //! - Preview by default (read-only); deletes only with `--yes`.
 //! - Deletes tracked `PicketEdge:` NAT rules from `unifi-state.json` by exact `_id`, verifying
-//!   the ownership marker is still present in the description (never deletes admin-edited rules).
+//!   each still has the prefix and is the recorded redirect (never deletes admin-edited rules).
 //! - Opt-in `--include-profile-objects` removes `Picket:Default:<id>` and `Picket:Allow:<id>`
 //!   client groups and device tags matching known profiles from the stored edge config (only when
 //!   explicitly requested, so reinstalling or cleaning NAT rules never wipes client/device

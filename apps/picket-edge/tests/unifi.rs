@@ -3083,8 +3083,8 @@ mod nat_rules {
         assert_eq!(f.writes_seen().len(), n);
     }
 
-    /// A create whose answer is lost is found by its marker at the next pass, not created twice;
-    /// a rule merely named like Picket's is never taken for it.
+    /// A create whose answer is lost is found at the next pass by the redirect it asked for, not
+    /// created twice; a rule merely named like Picket's is never taken for it.
     #[tokio::test]
     async fn an_interrupted_create_is_found_by_its_marker_never_by_name() {
         let lookalike = json!({
@@ -3108,7 +3108,7 @@ mod nat_rules {
         );
         assert_eq!(rules(&f).len(), 2, "the controller made it anyway");
 
-        // A restart: the rule comes back from the store and is found by its marker.
+        // A restart: the rule comes back from the store and is found by its redirect.
         let out = nat::reconcile(&c, &x, std::slice::from_ref(&i), &[], &saved, &store).await;
         assert_eq!(
             out.results["k"].state,
@@ -3212,10 +3212,10 @@ mod nat_rules {
         assert!(rules(&f).is_empty());
     }
 
-    /// The edge with a lost `state.json`, or the same console under a new generation (a rotated
-    /// key), takes over the rules core lists: each is proven Picket's by its id and marker and kept in place,
-    /// never created again. One not found under another generation stays for a person, and one
-    /// whose marker was removed is released, never touched again.
+    /// The edge with a lost `state.json` takes over the rules core lists: each is proven Picket's
+    /// by its id, prefix, network and family and kept in place, never created again. One of another
+    /// generation stays for a person, and one whose prefix was removed is released, never touched
+    /// again.
     #[tokio::test]
     async fn ownership_moves_by_proof_and_never_by_trust() {
         let (f, c, mut sim, x) = nat_setup(vec![]).await;
@@ -3319,7 +3319,7 @@ mod nat_rules {
         assert_eq!(rules(&f).len(), 1);
     }
 
-    /// A copy of Picket's rule (its description and marker with another id) is never taken for
+    /// A copy of Picket's rule (the same but for its id) is never taken for
     /// it: once Picket's own is gone, the copy is a conflict.
     #[tokio::test]
     async fn a_copy_of_a_picket_rule_is_never_adopted() {
@@ -3466,7 +3466,7 @@ mod nat_rules {
         let out = sim.pass(&c, &almost, &[]).await;
         assert_eq!(out.rules[&marker].state, RuleState::Creating);
         x.absent = out.absent;
-        let mut late = nat::desired_body(&i, "192.168.20.1:53".parse().unwrap(), &marker);
+        let mut late = nat::desired_body(&i, "192.168.20.1:53".parse().unwrap());
         late["_id"] = "000000000000000000000009".into();
         f.with(|s| s.sites[0].nat.as_mut().unwrap().push(late));
         let out = sim.pass(&c, &x, &[]).await;
@@ -3544,7 +3544,7 @@ mod nat_rules {
     }
 
     /// The id a create's reply gives is saved at once and is the only way to the rule from then
-    /// on: a copy carrying its marker under another id is an administrator's, never adopted.
+    /// on: a copy of it under another id is an administrator's, never adopted.
     #[tokio::test]
     async fn a_created_rules_id_is_kept_and_a_copy_never_adopted() {
         let (f, c, sim, x) = nat_setup(vec![]).await;
@@ -3608,7 +3608,7 @@ mod nat_rules {
     }
 
     /// The created id's own save fails and so does the read-back: the pass's last save keeps
-    /// the id, so a restart never has to find the rule by its marker.
+    /// the id, so a restart never has to find the rule by its redirect.
     #[tokio::test]
     async fn a_created_id_whose_save_failed_is_saved_again() {
         let (f, c, sim, x) = nat_setup(vec![]).await;
@@ -3628,7 +3628,7 @@ mod nat_rules {
         );
     }
 
-    /// A rule Picket owned whose marker an administrator removes during a pass is released at
+    /// A rule Picket owned whose prefix an administrator removes during a pass is released at
     /// the next read-back, never written to again in that pass.
     #[tokio::test]
     async fn a_marker_removed_during_a_pass_releases_the_rule_at_once() {

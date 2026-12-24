@@ -128,11 +128,11 @@ the profile before you confirm. A profile that a network uses cannot be deleted.
 ## Replacing the controller
 
 Changing an edge's console URL, API key secret, trust store or pin starts a new
-generation of its controller, and so does removing the controller. Another
-edge's controller is unaffected.
+generation of its controller. Another edge's controller is unaffected.
 Replacing the key value in Secrets has the same effect, even if the name
 stays the same. Changing the trust store's certificates or Mozilla roots also
 starts a new generation. Renaming the store keeps its existing approvals.
+A controller can't be removed on its own: it goes when its edge is deleted.
 Plan for DNS refusals while you confirm assignments and network policies.
 
 Picket discards the old generation's snapshot and reads and refuses any read

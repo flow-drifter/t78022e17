@@ -765,8 +765,8 @@ fn family_affirmatively_verified(applied: &picket_api::session::Applied, fam: &s
 
 /// Which address families (`[ipv4, ipv6]`) still have a desired UniFi NAT redirect on `edge_id`
 /// (under its active controller generation and own bindings). When a family is no longer wanted
-/// (controller removed, last network unmanaged, or IPv6 switched to `reject`), an unverified
-/// repair-gap flag for that family can clear cleanly.
+/// (last network unmanaged, or IPv6 switched to `reject`), an unverified repair-gap flag for that
+/// family can clear cleanly.
 fn edge_wants_nat_families_in(tx: &Transaction<'_>, edge_id: &str) -> rusqlite::Result<[bool; 2]> {
     let Some(gen_id): Option<String> = tx
         .query_row(

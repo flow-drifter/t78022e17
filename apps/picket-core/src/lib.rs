@@ -16,7 +16,7 @@
 //! | [`compiler`] | bundle builds: incremental and full shard builds, deltas, compaction, tiering, guardrails, compile-time warnings, versions, per-edge heads within budgets, retention (bundles.md §1–§7) |
 //! | [`lists`] | browser lists: per bundle and per profile (pruned and full), served under `/lists/*` (bundles.md §8) |
 //! | [`lookups`] | async lookups, retries and re-checks (`lookup_queue`), the verdict store, verdict sets, self-tests, `category_answered` from provider Blocks, the lookup UI endpoints (core.md §7) |
-//! | [`dnssec`] | async DNSSEC validation of logged answers through an edge (hickory's validator over an adapter), fallback queries, `dnssec_queue`, coverage, `dnssec_bogus`/`dnssec_unavailable`, the cross-check of unsigned answers, the DNSSEC UI endpoints (core.md §8) |
+//! | [`dnssec`] | async DNSSEC validation of logged answers (hickory's validator, asking `dnssec.group` from core), fallback queries, `dnssec_queue`, coverage, `dnssec_bogus`/`dnssec_unavailable`, the cross-check of unsigned answers, the DNSSEC UI endpoints |
 //! | [`alerts`] | raise, dedupe, resolve, thresholds, history (core.md §9) |
 //! | [`retention`] | the hourly heavy-lane P3 job (storage.md §4) |
 //! | [`clock`] | wall-clock synchronisation for time decisions (README §2 Clocks) |

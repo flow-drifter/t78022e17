@@ -18,8 +18,8 @@
 //!   edge proves it, a target from another controller or an address the network no longer has is
 //!   never used, and an edge that stops reporting keeps its last target, so the redirect stays
 //!   and its queries fail closed.
-//! - **Rules** (`unifi_nat_rules`): each rule Picket created, by the random marker its
-//!   description carries, as its edge reports them ([`note_rules`]). Listed to the edge whose
+//! - **Rules** (`unifi_nat_rules`): each rule Picket created, by the random marker that
+//!   names its record, as its edge reports them ([`note_rules`]). Listed to the edge whose
 //!   controller it is on; one nothing wants ([`wanted_keys`]) is marked for removal, and the edge
 //!   removes it only once it proves the rule Picket's. A rule is forgotten only when its edge reads it back
 //!   as gone (in a heartbeat, or as `cleanup-unifi` tells [`gone`] during an uninstall), or a person dismisses one Picket can't prove gone ([`dismiss`]); either leaves a
@@ -301,10 +301,9 @@ pub fn applied(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Vec<AppliedNetw
 
 /// Whether Picket is actively removing any of `def`'s live managed DNS redirect rules on its
 /// current controller (`requests` marks them `remove: true` and `proven_now` allows removal).
-/// Rules left for an operator (controller removed, multi-site refusal withholding NAT requests,
-/// released after external edits, or unproven under another controller generation) and rules
-/// intentionally held in `wanted_keys` do not set this flag so port handovers cannot wedge
-/// indefinitely.
+/// Rules left for an operator (multi-site refusal withholding NAT requests, released after
+/// external edits, or unproven under another controller generation) and rules intentionally held in
+/// `wanted_keys` do not set this flag so port handovers cannot wedge indefinitely.
 pub fn cleanup_pending(inputs: &Inputs, model: &Model, def: &EdgeDef) -> bool {
     let Some(c) = inputs.controller(&def.id).filter(|c| !c.multi_site_refused) else {
         return false;
@@ -988,8 +987,8 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
     for e in model
         .edges
         .values()
-        // An edge whose controller was removed keeps its saved policies listed, suspended and not
-        // editable, until they are cleared.
+        // An edge without a controller has its saved policies listed, suspended and not editable,
+        // until they are cleared.
         .filter(|e| {
             edge.is_none_or(|x| x == e.id)
                 && (inputs.controller(&e.id).is_some() || !e.settings.unifi.networks.is_empty())
@@ -1657,8 +1656,8 @@ mod tests {
         ];
         assert!(cleanup_pending(&i, &m, &m.edges["a"]));
         assert!(!cleanup_pending(&i, &m, &m.edges["b"]));
-        // Rules Picket will not remove (removed, released, unproven, or controller removed)
-        // must not hold `cleanup_pending` indefinitely.
+        // Rules Picket will not remove (removed, released, unproven, or of an edge without
+        // a controller) must not hold `cleanup_pending` indefinitely.
         for state in ["removed", "released", "unproven"] {
             i.nat_rules[1].state = state.into();
             assert!(!cleanup_pending(&i, &m, &m.edges["a"]), "state={state}");
