@@ -475,7 +475,7 @@ export const EDGE_CONDITION: Terms = {
   unifi_assignment: { label: "Gateway refuses UniFi-assigned DNS", help: "This gateway has no current UniFi assignment lease or cannot verify its clock, so it refuses DNS queries until a valid assignment is active." },
   unifi_controller: { label: "UniFi controller request failed", help: "The gateway could not complete a controller read or write; existing assignments keep running until their lease ends." },
   unifi_assignment_conflict: { label: "UniFi profile assignment conflict", help: "A device matches multiple conflicting UniFi groups or tags; resolve the conflict in UniFi so Picket can assign one profile." },
-  unifi_nat: { label: "UniFi port-53 NAT redirect needs attention", help: "A controller port-53 NAT rule conflicts with another rule, failed to apply, could not be verified, or still has cleanup pending." },
+  unifi_nat: { label: "UniFi port-53 NAT redirect needs attention", help: "A controller port-53 NAT rule conflicts with another rule, failed to apply, could not be verified, or still has cleanup pending, or a UniFi firewall policy may block redirected DNS." },
 };
 
 /** Why an edge cannot use its secrets (`secrets_unavailable`'s `reason`). */

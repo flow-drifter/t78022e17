@@ -43,6 +43,7 @@
 
 pub mod cleanup;
 pub mod client;
+pub mod dns_allow;
 pub mod dns_firewall;
 pub mod hints;
 pub mod nat;
@@ -63,6 +64,7 @@ use bytes::Bytes;
 use tokio::sync::{Notify, broadcast};
 use tokio::time::Instant;
 
+use dns_allow::Redirects;
 use picket_api::session::condition_kind::{UNIFI_CONTROLLER, UNIFI_NAT};
 use picket_api::time::Timestamp;
 use picket_api::unifi::{
@@ -70,7 +72,9 @@ use picket_api::unifi::{
     MAX_CONTROLLER_WRITES, MAX_INVENTORY_BYTES, RETRY_S, WriteResult, WriteState,
 };
 use picket_api::unifi::{Topology, TopologyAck};
-use picket_api::unifi_nat::{NatIntent, NatRepair, NatResult, NatRule, NatState, RuleState, nat_description};
+use picket_api::unifi_nat::{
+    Family, NatIntent, NatRepair, NatResult, NatRule, NatState, RuleState, nat_description,
+};
 use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger, TrackedResource, UntrackedResource};
 
 use crate::core_client::ClientError;
@@ -374,15 +378,20 @@ pub struct Worker {
     nat_held: BTreeSet<String>,
     /// Untracked `PicketEdge:` NAT rules found on the last live controller read (alert-only).
     nat_untracked: Vec<UntrackedResource>,
-    /// When the next managed DNS firewall policy pass is due, the authority it last ran under,
-    /// and its retry delay.
+    /// When the next managed DNS firewall policy pass is due, the authority and redirects it last
+    /// ran under, and its retry delay.
     dns_fw_due: Option<Instant>,
-    dns_fw_seen: Option<Option<ControllerAuthority>>,
+    dns_fw_seen: Option<(Option<ControllerAuthority>, Redirects)>,
     dns_fw_backoff: Duration,
     /// The `unifi_nat` keys held for managed DNS firewall policies (disjoint from `nat_held`).
     dns_fw_held: BTreeSet<String>,
     /// Last known DPI-disabled status (preserved if a transient `rest/setting` read fails).
     dns_fw_dpi_disabled: bool,
+    /// Redirected networks whose DNS UniFi's firewall may drop, and the redirects this is about.
+    dns_fw_blocked: Vec<dns_allow::Blocked>,
+    dns_fw_checked: Option<Redirects>,
+    /// Networks whose redirect keeps its port until UniFi's firewall lets the new one through.
+    dns_fw_outdated: BTreeSet<String>,
     /// Untracked `PicketEdge:` firewall policies found on the last pass (alert-only).
     dns_fw_untracked: Vec<UntrackedResource>,
     /// True when the last successful DNS firewall pass verified gateway DNS block policies and ordering.
@@ -456,6 +465,9 @@ impl Worker {
             nat_held: BTreeSet::new(),
             nat_untracked: Vec::new(),
             dns_fw_due: None,
+            dns_fw_blocked: Vec::new(),
+            dns_fw_checked: None,
+            dns_fw_outdated: BTreeSet::new(),
             dns_fw_seen: None,
             dns_fw_backoff: t.retry,
             dns_fw_held: BTreeSet::new(),
@@ -666,6 +678,8 @@ impl Worker {
         self.dns_fw_dpi_disabled = false;
         self.dns_fw_gateway_armed = false;
         self.dns_fw_verified_at = None;
+        self.dns_fw_checked = None;
+        self.dns_fw_outdated.clear();
         self.nat_verified.clear();
         self.nat_gaps.clear();
         self.nat_unread_since.clear();
@@ -715,6 +729,8 @@ impl Worker {
             self.nat_untracked.clear();
             self.set_nat_condition(&BTreeMap::new(), &BTreeMap::new());
             self.dns_fw_untracked.clear();
+            self.dns_fw_blocked.clear();
+            self.dns_fw_checked = None;
             self.dns_fw_dpi_disabled = false;
             self.dns_fw_gateway_armed = false;
             self.nat_verified.clear();
@@ -782,11 +798,18 @@ impl Worker {
             self.read_and_send().await;
         }
         if !in_trial {
-            if self.dns_fw_seen.as_ref().is_none_or(|a| *a != req.authority) {
+            // Before the NAT pass: UniFi's firewall lets a redirect's new port through before the
+            // redirect moves to it.
+            let redirects = self.redirects(&req);
+            if self
+                .dns_fw_seen
+                .as_ref()
+                .is_none_or(|(a, r)| *a != req.authority || *r != redirects)
+            {
                 self.dns_fw_due = Some(Instant::now());
             }
             if self.dns_fw_due.is_some_and(|n| Instant::now() >= n) {
-                self.dns_fw_pass(&req).await;
+                self.dns_fw_pass(&req, redirects).await;
             }
             if self
                 .nat_seen
@@ -800,6 +823,22 @@ impl Worker {
             }
         }
         self.prune().await;
+    }
+
+    /// The networks redirected under the controller generation in force, and the ports their DNS
+    /// arrives on.
+    fn redirects(&self, req: &ControllerRequests) -> Redirects {
+        let Some((cfg, _)) = &self.built else {
+            return Redirects::default();
+        };
+        let st = self.edge.state.get();
+        let held = self.edge.dns.listeners.held_targets();
+        Redirects::new(
+            &cfg.generation,
+            &req.nat,
+            live_rules(req, &st),
+            held.iter().map(std::net::SocketAddr::port),
+        )
     }
 
     /// One pass over core's NAT intents and the rules Picket created ([`nat`]).
@@ -842,7 +881,21 @@ impl Worker {
             absent: std::mem::take(&mut self.nat_absent),
         };
         let store = StateStore(Arc::clone(&self.edge), cfg.clone(), req);
-        let mut out = nat::reconcile(&client, &ctx, &req.nat, &req.nat_rules, &st.unifi_nat, &store).await;
+        // Without a target a rule stays where it is: where UniFi's firewall lets it through.
+        let mut intents = req.nat.clone();
+        for i in intents
+            .iter_mut()
+            .filter(|i| self.dns_fw_outdated.contains(&i.network))
+        {
+            let port = i.target.map(|t| t.port());
+            // Core's list and what it hasn't acknowledged keep a rule's target while UniFi's rules
+            // can't be read.
+            let moves = |r: &NatRule| r.key == i.key && r.target.is_some_and(|t| Some(t.port()) != port);
+            if live_rules(req, &st).any(moves) {
+                i.target = None;
+            }
+        }
+        let mut out = nat::reconcile(&client, &ctx, &intents, &req.nat_rules, &st.unifi_nat, &store).await;
         self.nat_absent.clone_from(&out.absent);
         // Re-read persisted repairs after the async reconcile so any AckNatRepairs delivered while
         // talking to the controller are not overwritten.
@@ -854,7 +907,7 @@ impl Worker {
             .collect();
         let mut pending_repairs = self.correlate_nat_repairs(
             &cfg,
-            &req.nat,
+            &intents,
             &fresh_repairs,
             &st.applied.controller_nat,
             &mut out,
@@ -922,12 +975,17 @@ impl Worker {
 
     /// One pass reconciling managed UniFi Zone-Based Firewall policies blocking non-Picket DNS,
     /// DoT, DoQ, and DoH across every non-Gateway/non-External zone ([`dns_firewall`]).
-    async fn dns_fw_pass(&mut self, req: &ControllerRequests) {
+    async fn dns_fw_pass(&mut self, req: &ControllerRequests, redirects: Redirects) {
         let (Some(client), Some((cfg, _))) = (self.client.clone(), self.built.clone()) else {
             return;
         };
         if !granted(&cfg, req.authority.as_ref()) {
             self.dns_fw_untracked.clear();
+            // What UniFi blocks stays so without this edge's writes: say so while it redirects.
+            if redirects.networks.is_empty() {
+                self.dns_fw_blocked.clear();
+            }
+            self.dns_fw_checked = None;
             self.dns_fw_dpi_disabled = false;
             self.dns_fw_gateway_armed = false;
             self.dns_fw_verified_at = None;
@@ -935,7 +993,7 @@ impl Worker {
             if self.set_dns_fw_condition(None, false, None) {
                 self.edge.heartbeat_now.notify_one();
             }
-            self.dns_fw_seen = Some(req.authority.clone());
+            self.dns_fw_seen = Some((req.authority.clone(), redirects));
             self.dns_fw_due = None;
             return;
         }
@@ -956,7 +1014,7 @@ impl Worker {
             .load_matching_ledger_firewall_policies(&cfg, Some(&site.name))
             .await;
         let gate = DnsFirewallGate(Arc::clone(&self.edge), cfg.clone());
-        let out = dns_firewall::reconcile(&client, &site.name, &existing, &gate).await;
+        let out = dns_firewall::reconcile(&client, &site.name, &existing, &redirects, &gate).await;
         let now_mono = Instant::now();
         self.dns_fw_gateway_armed = out.read_ok && out.gateway_dns_armed;
         self.dns_fw_verified_at = out.read_ok.then_some(now_mono);
@@ -977,11 +1035,39 @@ impl Worker {
             self.dns_fw_dpi_disabled = disabled;
         }
         let err = out.error.as_ref().filter(|e| e.code != code::NOT_GRANTED);
+        let mut outdated = out.redirects_outdated;
+        if out.redirects_blocked.is_none() {
+            // Nothing shows an earlier refusal is over.
+            outdated.extend(self.dns_fw_outdated.iter().cloned());
+        }
+        if out.redirects_blocked.is_none()
+            && self.dns_fw_checked.as_ref() != Some(&redirects)
+            && existing
+                .iter()
+                .any(|t| !t.released && dns_firewall::is_redirect_policy(t))
+        {
+            outdated.extend(redirects.networks.keys().cloned());
+        }
+        if outdated != self.dns_fw_outdated {
+            self.dns_fw_outdated = outdated;
+            self.nat_due = Some(now_mono);
+        }
+        if let Some(blocked) = out.redirects_blocked {
+            self.dns_fw_blocked = blocked;
+            self.dns_fw_checked = Some(redirects.clone());
+        } else if let Some(e) = err
+            && self.dns_fw_checked.as_ref() != Some(&redirects)
+        {
+            self.dns_fw_blocked = redirects.all_blocked(&format!(
+                "Picket couldn't check UniFi's policies: {} ({})",
+                e.detail, e.code
+            ));
+        }
         let changed = self.set_dns_fw_condition(out.unsupported.as_deref(), self.dns_fw_dpi_disabled, err);
         if changed {
             self.edge.heartbeat_now.notify_one();
         }
-        self.dns_fw_seen = Some(req.authority.clone());
+        self.dns_fw_seen = Some((req.authority.clone(), redirects));
         let every = Duration::from_secs(u64::from(cfg.refresh_s)).max(self.t.min_refresh);
         let now = Instant::now();
         if out.retry {
@@ -1164,6 +1250,34 @@ impl Worker {
                     "count": self.dns_fw_untracked.len(),
                     "resources": resources,
                 }),
+            );
+        }
+        if !self.dns_fw_blocked.is_empty() {
+            // Core drops a detail over 4 KiB, and the names with it.
+            let mut room = 3500usize;
+            let blocked: Vec<_> = self
+                .dns_fw_blocked
+                .iter()
+                .map(|b| {
+                    let names: Vec<_> = b.networks.iter().map(|n| crate::diag::truncate(n, 32)).collect();
+                    serde_json::json!({
+                        "family": b.family.map(|f| if f == Family::Ipv4 { "IPv4" } else { "IPv6" }),
+                        "zone": b.zone.as_deref().map(|z| crate::diag::truncate(z, 32)),
+                        "networks": names,
+                        "ports": b.ports,
+                        "why": crate::diag::truncate(&b.why, 256),
+                    })
+                })
+                .take_while(|b| {
+                    let size = b.to_string().len();
+                    let fits = size <= room;
+                    room = room.saturating_sub(size);
+                    fits
+                })
+                .collect();
+            next.insert(
+                "dns_firewall_redirect_blocked",
+                serde_json::json!({ "count": self.dns_fw_blocked.len(), "blocked": blocked }),
             );
         }
         let next_keys: BTreeSet<String> = next.keys().map(|k| (*k).to_owned()).collect();
@@ -2018,7 +2132,13 @@ impl Worker {
             self.reverify(&inv).await;
             self.last = Some(Arc::new(inv.clone()));
             self.last_at = Some(Instant::now());
-            if self.dns_fw_due.is_none() {
+            // A network may have moved to another firewall zone, which the read doesn't show.
+            if self.dns_fw_due.is_none()
+                || self
+                    .dns_fw_seen
+                    .as_ref()
+                    .is_some_and(|(_, r)| !r.networks.is_empty())
+            {
                 self.dns_fw_due = Some(Instant::now());
             }
             // The redirects are checked after each complete read, whatever asked for it.
@@ -2339,6 +2459,31 @@ fn ledger_matches_controller(ledger: &StateLedger, url: &str, site: Option<&str>
         return false;
     }
     true
+}
+
+/// The redirect rules Picket has in UniFi, by core's list and this edge's record of what core hasn't
+/// acknowledged. Core's list keeps `remove`, but doesn't say that the edge found a rule gone or
+/// taken over.
+fn live_rules<'a>(
+    req: &'a ControllerRequests,
+    st: &'a crate::state::State,
+) -> impl Iterator<Item = &'a NatRule> {
+    let lost = |r: &NatRule| {
+        st.applied.controller_nat_rules.get(&r.marker).is_some_and(|a| {
+            a.generation == r.generation
+                && !matches!(
+                    a.state,
+                    RuleState::Owned | RuleState::Creating | RuleState::Unknown
+                )
+        })
+    };
+    let unlisted = |m: &String| !req.nat_rules.iter().any(|r| r.marker == *m);
+    req.nat_rules.iter().filter(move |r| !lost(r)).chain(
+        st.unifi_nat
+            .iter()
+            .filter(move |(m, _)| unlisted(m))
+            .map(|(_, r)| r),
+    )
 }
 
 /// Write-authority gate for managed DNS firewall policies ([`may_write`]).

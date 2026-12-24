@@ -26,7 +26,8 @@ Picket enforces a fail-closed DNS posture on UniFi gateways using two complement
 2. **Per-network port-53 DNAT redirection (active when a network has a DNS profile).** Picket
    redirects the port-53 traffic of every network that has a DNS profile to its own listener (DNAT
    in `nat PREROUTING` rewrites port `53` to `edge_dns.port` before the filter table sees it, so
-   redirected networks reach Picket unaffected by the `<Zone> → Gateway :53` reject). There is no
+   the `<Zone> → Gateway :53` reject doesn't apply to redirected networks; the zone's other policies
+   do, see [Letting redirected DNS through the firewall](#letting-redirected-dns-through-the-firewall)). There is no
    separate switch: assign the network a profile to redirect it, and take the profile away to stop.
    For each address family the edge keeps one DNAT rule of its own in UniFi and proves on the
    gateway that queries reach it.
@@ -49,6 +50,38 @@ An edge sets at most 64 network policies and redirects at most 64 networks; each
 is one NAT intent in that edge's own manifest. A routed (VPN) network is never redirected over
 DNAT; its zone (`Vpn`) is still covered by the managed DNS/DoT/DoH block policies until VPN DNS
 redirection is built.
+
+### Letting redirected DNS through the firewall
+
+A redirected query reaches the zone firewall with the edge's port (`edge_dns.port`, 5335 by
+default), not 53. UniFi's default policies let the `Hotspot` and `Dmz` zones reach only a few of
+the gateway's ports, 53 among them, so they would drop it. An administrator's `Block All` towards
+the gateway does the same in any zone.
+
+In each zone that holds a redirected network the edge therefore keeps one more policy per
+redirected address family, `PicketEdge:DNS-Allow4:<zone>` for IPv4 and `PicketEdge:DNS-Allow6:<zone>`
+for IPv6 (`<Zone> → Gateway`, `ALLOW`, TCP/UDP, not logged):
+
+- **Only the zone's networks redirected in that family** are its source. Other networks there don't gain a way to the port, and the edge refuses queries from a
+  network without a profile anyway.
+- **Only the ports redirects go to.** On a port change it holds the new port before the redirect
+  moves, and the old one until the edge releases it (see "Port change" under
+  [Lifecycle](#lifecycle)). While UniFi refuses that change, the redirect stays on the old port.
+- **Order:** like Picket's block policies, it goes at the end of the administrator's own policies
+  but above an enabled `Block All` for the zone or for one of its networks. A profile thus gives a network DNS from
+  Picket in spite of a `Block All`. To keep a network from Picket's DNS, take its profile away.
+  An administrator's narrower policy above it, such as a block of the port, stays there and wins. A
+  block of the port has to come before the first such `Block All`: below it, it has no effect.
+- **Changes:** it follows a network to another zone at the next controller read, and goes when the
+  last redirected network of the zone loses its profile. An edited policy is put back; one whose
+  `PicketEdge:` prefix or marker was removed is the administrator's from then on.
+
+When the edge can't put the policy in place, finds no zone for a network, or finds a policy above
+its own that blocks the port, it raises `unifi_nat:dns_firewall_redirect_blocked`. The alert names
+the networks, the reason and the policy to add in UniFi. So it does when an
+administrator took over its policy and none of theirs allows the port, even in a zone that UniFi
+opens by default. The edge doesn't recognise every block: one that matches single addresses or
+devices, names a port list or runs on a schedule raises no alert.
 
 ### Administrator DoH/DoT bypass rules
 
@@ -317,8 +350,11 @@ unconfirmed update trial, the edge also mirrors its tracked and released NAT rul
 
 ## Limits
 
-- The IPv6 rule body, and a redirect on a guest network, were not tried on a live controller with
-  this release's rule ([benchmarks](benchmarks/unifi-network-api.md)). Verification relies on the
-  read-back and on the edge's coverage check.
+- The IPv6 rule body was not tried on a live controller with this release's rule
+  ([benchmarks](benchmarks/unifi-network-api.md)). Verification relies on the read-back and on the
+  edge's coverage check.
+- On a live gateway, UniFi's default policies dropped redirected DNS of a `Hotspot` and a `Dmz`
+  network, and a policy made by hand that allows TCP/UDP 5335 from `Hotspot` to `Gateway` brought it
+  back. The policy Picket makes itself, with its network filter, was not tried on one yet.
 - A rule proven gone is forgotten only once its edge reports it; tombstones are kept
   without bound.

@@ -16,6 +16,9 @@
 //!    `/integration/v1/dpi/applications`, all protocols and all connection states so DPI inspects
 //!    TLS ClientHello/SNI).
 //!
+//! In each zone with a network Picket redirects it also keeps one `ALLOW` policy to `Gateway`, for
+//! those networks and the ports their redirects go to ([`super::dns_allow`]).
+//!
 //! Ordering preserves administrator `ALLOW` policies placed ahead of Picket's rules (and ahead of
 //! any zone-wide or per-network `Block All` catch-all) while keeping Picket's policies in
 //! `beforeSystemDefined` and above any enabled catch-all block so `Enforce` mode's `PURE_MODULES`
@@ -28,12 +31,13 @@ use http::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use picket_api::unifi::{ControllerError, is_object_id};
+use picket_api::unifi_nat::Family;
 use picket_unifi::api::{
     DpiApplication, FirewallIpProtocolScope, FirewallPolicy, FirewallPolicyAction, FirewallPolicyEndpoint,
     FirewallPolicyOrdering, FirewallPolicyOrderingEnvelope, FirewallPolicyRequest, FirewallZone,
-    IntegrationPage, IntegrationSite, Legacy, SiteSetting, dpi_applications_path,
+    IntegrationPage, IntegrationSite, Legacy, SiteSetting, WNetwork, dpi_applications_path,
     firewall_policies_page_path, firewall_policies_path, firewall_policy_ordering_path, firewall_zones_path,
-    integration_sites_path, settings_path,
+    integration_sites_path, networks_path, settings_path,
 };
 use picket_unifi::ledger::{
     LiveResource, MAX_UNIFI_UI_NAME_LEN, ManagedOwner, ResourceKind, TrackedResource, UntrackedResource,
@@ -41,7 +45,8 @@ use picket_unifi::ledger::{
 };
 
 use super::client::{ControllerClient, MAX_SMALL, code, decode, error};
-use super::read::MAX_META_BYTES;
+use super::dns_allow::{self, Blocked, Redirects, ZoneRedirects};
+use super::read::{MAX_META_BYTES, legacy_list};
 
 /// DPI application display name for DNS over HTTPS in UniFi Network.
 pub const DPI_APP_DOH: &str = "DNS over HTTPS (DoH)";
@@ -63,12 +68,14 @@ pub trait Gate: Send + Sync {
     async fn may_write(&self) -> Result<(), ControllerError>;
 }
 
-/// Which of the three managed DNS block policies a tracked entry represents.
+/// Which of the managed DNS policies a tracked entry represents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PolicyKind {
     GatewayDns,
     ExternalDns,
     ExternalDpiDns,
+    /// Lets the DNS of redirected networks reach the edge's port; the others block.
+    RedirectDns(Family),
 }
 
 impl PolicyKind {
@@ -77,6 +84,8 @@ impl PolicyKind {
             Self::GatewayDns => "gw",
             Self::ExternalDns => "ext",
             Self::ExternalDpiDns => "app",
+            Self::RedirectDns(Family::Ipv4) => "redirect4",
+            Self::RedirectDns(Family::Ipv6) => "redirect6",
         }
     }
 
@@ -85,6 +94,8 @@ impl PolicyKind {
             Self::GatewayDns => "DNS-GW",
             Self::ExternalDns => "DNS-Ext",
             Self::ExternalDpiDns => "DNS-App",
+            Self::RedirectDns(Family::Ipv4) => "DNS-Allow4",
+            Self::RedirectDns(Family::Ipv6) => "DNS-Allow6",
         }
     }
 
@@ -93,6 +104,7 @@ impl PolicyKind {
             Self::GatewayDns => format!("dns_fw:gateway_dns:{zone_id}"),
             Self::ExternalDns => format!("dns_fw:external_dns:{zone_id}"),
             Self::ExternalDpiDns => format!("dns_fw:external_dpi_dns:{zone_id}"),
+            Self::RedirectDns(f) => format!("dns_fw:redirect_dns_{}:{zone_id}", f.as_str()),
         }
     }
 
@@ -137,6 +149,11 @@ pub fn is_owned_live(live: &FirewallPolicy, marker: &str) -> bool {
     ManagedOwner::Edge.matches_name(&live.name) && live.description.contains(&format!("[{marker}]"))
 }
 
+/// Whether `entry` is a policy that lets redirected DNS through.
+pub fn is_redirect_policy(entry: &TrackedResource) -> bool {
+    entry.logical_key.starts_with("dns_fw:redirect_dns_")
+}
+
 fn entry_is_owned(entry: &TrackedResource, live: &FirewallPolicy) -> bool {
     entry.marker.as_deref().map_or_else(
         || ManagedOwner::Edge.matches_name(&live.name),
@@ -154,6 +171,8 @@ struct DesiredPolicy {
     request: FirewallPolicyRequest,
     expected_ports: Option<BTreeSet<u16>>,
     expected_dpi_apps: Option<BTreeSet<u64>>,
+    /// The only networks it applies to; every one of the zone's without it.
+    expected_networks: Option<BTreeSet<String>>,
 }
 
 impl DesiredPolicy {
@@ -175,6 +194,7 @@ impl DesiredPolicy {
             ),
             expected_ports: Some(ports.into_iter().collect()),
             expected_dpi_apps: None,
+            expected_networks: None,
         }
     }
 
@@ -196,6 +216,7 @@ impl DesiredPolicy {
             ),
             expected_ports: Some(ports.into_iter().collect()),
             expected_dpi_apps: None,
+            expected_networks: None,
         }
     }
 
@@ -236,6 +257,44 @@ impl DesiredPolicy {
             },
             expected_ports: None,
             expected_dpi_apps: Some(app_ids.iter().copied().collect()),
+            expected_networks: None,
+        }
+    }
+
+    fn redirect_dns(z: &ZoneRedirects, gateway_zone_id: &str) -> Self {
+        let kind = z.kind();
+        let zone = &z.zone;
+        let ports: Vec<u16> = z.ports.iter().copied().collect();
+        let networks: BTreeSet<String> = z.networks.keys().cloned().collect();
+        let mut request = port_policy_request(
+            policy_name(kind, &zone.name, &zone.id),
+            kind.description(&zone.id),
+            &zone.id,
+            gateway_zone_id,
+            &ports,
+        );
+        request.action = FirewallPolicyAction {
+            kind: "ALLOW".into(),
+            // UniFi refuses `true` towards the gateway, whose replies it always allows.
+            allow_return_traffic: Some(false),
+        };
+        request.source.traffic_filter = Some(json!({
+            "type": "NETWORK",
+            "networkFilter": {"networkIds": &networks, "matchOpposite": false},
+        }));
+        request.ip_protocol_scope.ip_version = z.ip_version().into();
+        // Every query would be logged.
+        request.logging_enabled = false;
+        Self {
+            kind,
+            logical_key: kind.logical_key(&zone.id),
+            marker: kind.marker(&zone.id),
+            src_zone_id: zone.id.clone(),
+            dst_zone_id: gateway_zone_id.to_owned(),
+            request,
+            expected_ports: Some(z.ports.clone()),
+            expected_dpi_apps: None,
+            expected_networks: Some(networks),
         }
     }
 }
@@ -350,21 +409,38 @@ fn dpi_filter_matches(live: &FirewallPolicy, want_apps: &BTreeSet<u64>) -> bool 
     &live_apps == want_apps
 }
 
+fn source_matches(live: &FirewallPolicy, want: Option<&BTreeSet<String>>) -> bool {
+    let live = live.source.traffic_filter.as_ref().filter(|v| !v.is_null());
+    let (Some(tf), Some(want)) = (live, want) else {
+        return live.is_none() && want.is_none();
+    };
+    let nf = &tf["networkFilter"];
+    let Some(ids) = nf["networkIds"].as_array() else {
+        return false;
+    };
+    field_eq_ci(&tf["type"], "NETWORK")
+        && !nf["matchOpposite"].as_bool().unwrap_or(false)
+        && tf["portFilter"].is_null()
+        && tf["macAddressFilter"].is_null()
+        && ids.len() == want.len()
+        && ids.iter().all(|i| i.as_str().is_some_and(|i| want.contains(i)))
+}
+
 /// Checks whether a live UniFi firewall policy semantically matches `want` so steady-state
 /// passes perform zero writes regardless of benign controller JSON normalization.
 fn policy_matches_desired(live: &FirewallPolicy, want: &DesiredPolicy) -> bool {
     let core_ok = live.enabled
         && live.name == want.request.name
         && live.description == want.request.description
-        && live.logging_enabled
-        && live.action.kind.eq_ignore_ascii_case("REJECT")
+        && live.logging_enabled == want.request.logging_enabled
+        && live.action.kind.eq_ignore_ascii_case(&want.request.action.kind)
         && live.source.zone_id == want.src_zone_id
-        && !live.source.traffic_filter.as_ref().is_some_and(|v| !v.is_null())
+        && source_matches(live, want.expected_networks.as_ref())
         && live.destination.zone_id == want.dst_zone_id
         && live
             .ip_protocol_scope
             .ip_version
-            .eq_ignore_ascii_case("IPV4_AND_IPV6");
+            .eq_ignore_ascii_case(&want.request.ip_protocol_scope.ip_version);
     if !core_ok {
         return false;
     }
@@ -448,6 +524,37 @@ pub fn plan_ordering(
     managed_ids: &[String],
     policies_by_id: &BTreeMap<String, &FirewallPolicy>,
 ) -> Result<Option<FirewallPolicyOrdering>, ControllerError> {
+    plan_ordering_above(current, managed_ids, policies_by_id, &is_broad_deny)
+}
+
+/// [`plan_ordering`] for a zone's policies towards one other: `blocks`, then each of `allows` above
+/// the broad denies that match its networks. One for other networks says nothing about where it
+/// goes: moving above it could pass an administrator's own block of the port. The second value is
+/// whether `blocks` move.
+fn plan_pair(
+    current: &FirewallPolicyOrdering,
+    blocks: &[String],
+    allows: &[(String, &ZoneRedirects)],
+    policies: &BTreeMap<String, &FirewallPolicy>,
+) -> Result<(Option<FirewallPolicyOrdering>, bool), ControllerError> {
+    let mut planned = plan_ordering(current, blocks, policies)?;
+    let blocks_move = planned.is_some();
+    for (id, z) in allows {
+        let deny = |p: &FirewallPolicy| is_broad_deny(p) && dns_allow::touches(p, z);
+        let base = planned.as_ref().unwrap_or(current);
+        if let Some(next) = plan_ordering_above(base, std::slice::from_ref(id), policies, &deny)? {
+            planned = Some(next);
+        }
+    }
+    Ok((planned, blocks_move))
+}
+
+fn plan_ordering_above(
+    current: &FirewallPolicyOrdering,
+    managed_ids: &[String],
+    policies_by_id: &BTreeMap<String, &FirewallPolicy>,
+    is_deny: &dyn Fn(&FirewallPolicy) -> bool,
+) -> Result<Option<FirewallPolicyOrdering>, ControllerError> {
     if managed_ids.is_empty() {
         return Ok(None);
     }
@@ -469,7 +576,7 @@ pub fn plan_ordering(
     let managed_set: BTreeSet<&str> = managed_ids.iter().map(String::as_str).collect();
 
     let first_broad_deny = current.before_system_defined.iter().position(|id| {
-        !managed_set.contains(id.as_str()) && policies_by_id.get(id).is_some_and(|p| is_broad_deny(p))
+        !managed_set.contains(id.as_str()) && policies_by_id.get(id).is_some_and(|p| is_deny(p))
     });
 
     let mut misplaced: BTreeSet<&str> = BTreeSet::new();
@@ -505,7 +612,7 @@ pub fn plan_ordering(
     let insert_at = new_before
         .iter()
         .position(|id| {
-            !managed_set.contains(id.as_str()) && policies_by_id.get(id).is_some_and(|p| is_broad_deny(p))
+            !managed_set.contains(id.as_str()) && policies_by_id.get(id).is_some_and(|p| is_deny(p))
         })
         .unwrap_or(new_before.len());
 
@@ -788,6 +895,12 @@ pub struct Outcome {
     /// meaning uninterrupted gateway firewall protection cannot be claimed across a concurrent
     /// redirect gap.
     pub gateway_dns_repaired: bool,
+    /// The redirected networks whose DNS the zone firewall may drop. `None` when the pass couldn't
+    /// tell.
+    pub redirects_blocked: Option<Vec<Blocked>>,
+    /// The redirected networks, by `_id`, whose policy is in UniFi but couldn't be brought up to
+    /// date: it may let through only the port their redirect goes to now.
+    pub redirects_outdated: BTreeSet<String>,
     /// Whether the pass should be retried soon.
     pub retry: bool,
 }
@@ -839,6 +952,7 @@ struct LoadedSite {
     gateway_id: String,
     external_id: String,
     target_zones: Vec<FirewallZone>,
+    networks: Result<Vec<WNetwork>, ControllerError>,
     dpi_disabled: Option<bool>,
     live_policies: Vec<FirewallPolicy>,
 }
@@ -868,7 +982,11 @@ fn validate_zones(zones: &[FirewallZone]) -> Result<(), ControllerError> {
     Ok(())
 }
 
-async fn load_reconcile_inputs(client: &ControllerClient, legacy_site_name: &str) -> LoadResult {
+async fn load_reconcile_inputs(
+    client: &ControllerClient,
+    legacy_site_name: &str,
+    redirects: &Redirects,
+) -> LoadResult {
     let integration_site_id = match resolve_integration_site_id(client, legacy_site_name).await {
         Ok(Some(id)) => id,
         Ok(None) => {
@@ -916,6 +1034,11 @@ async fn load_reconcile_inputs(client: &ControllerClient, legacy_site_name: &str
         }
         Err(e) => return LoadResult::Error(e),
     };
+    let networks = if redirects.networks.is_empty() {
+        Ok(Vec::new())
+    } else {
+        legacy_list(client, &networks_path(legacy_site_name, None), MAX_META_BYTES).await
+    };
     let mut target_zones: Vec<FirewallZone> = zones
         .into_iter()
         .filter(|z| z.id != gateway_id && z.id != external_id)
@@ -926,6 +1049,7 @@ async fn load_reconcile_inputs(client: &ControllerClient, legacy_site_name: &str
         gateway_id,
         external_id,
         target_zones,
+        networks,
         dpi_disabled,
         live_policies,
     })
@@ -936,8 +1060,13 @@ fn build_desired_policies(
     gateway_id: &str,
     external_id: &str,
     dpi_app_ids: Option<&[u64]>,
+    redirected: &[ZoneRedirects],
 ) -> Vec<DesiredPolicy> {
-    let mut desired = Vec::with_capacity(target_zones.len() * 3);
+    let mut desired = Vec::with_capacity(target_zones.len() * 3 + redirected.len());
+    // First, so that a pass cut short has let redirected DNS through before anything else.
+    for z in redirected {
+        desired.push(DesiredPolicy::redirect_dns(z, gateway_id));
+    }
     for zone in target_zones {
         desired.push(DesiredPolicy::gateway_dns(zone, gateway_id));
         desired.push(DesiredPolicy::external_dns(zone, external_id));
@@ -950,7 +1079,18 @@ fn build_desired_policies(
     desired
 }
 
+impl ZoneRedirects {
+    fn kind(&self) -> PolicyKind {
+        PolicyKind::RedirectDns(self.family)
+    }
+
+    fn key(&self) -> String {
+        self.kind().logical_key(&self.zone.id)
+    }
+}
+
 struct ReconcileCtx<'a> {
+    redirected: &'a [ZoneRedirects],
     client: &'a ControllerClient,
     gate: &'a dyn Gate,
     integration_site_id: &'a str,
@@ -962,7 +1102,13 @@ struct ReconcileCtx<'a> {
     ordered_ext_zones: BTreeSet<String>,
     armed_gw_zones: BTreeSet<String>,
     ordered_gw_zones: BTreeSet<String>,
+    /// The user-defined policies ahead of UniFi's own, per zone, towards `Gateway`.
+    gw_order: BTreeMap<String, Vec<String>>,
+    /// Why a `RedirectDns` policy couldn't be written or put in its place, by logical key.
+    redirect_errors: BTreeMap<String, ControllerError>,
     first_error: Option<ControllerError>,
+    last_error: Option<ControllerError>,
+    not_granted: bool,
     retry: bool,
     aborted: bool,
     wrote_any: bool,
@@ -974,11 +1120,12 @@ impl<'a> ReconcileCtx<'a> {
         if is_pass_abort_error(&e) {
             self.aborted = true;
         }
-        self.first_error.get_or_insert(e);
-        self.retry = true;
+        self.record_local_error(e);
     }
 
     fn record_local_error(&mut self, e: ControllerError) {
+        self.not_granted |= e.code == code::NOT_GRANTED;
+        self.last_error = Some(e.clone());
         self.first_error.get_or_insert(e);
         self.retry = true;
     }
@@ -1153,13 +1300,18 @@ impl<'a> ReconcileCtx<'a> {
             {
                 continue;
             }
-            let Ok(existing_idx) = self.find_or_adopt_tracked(want) else {
-                continue;
+            self.last_error = None;
+            let managed_id = match self.find_or_adopt_tracked(want) {
+                Ok(Some(idx)) => self.repair_tracked_policy(idx, want).await,
+                Ok(None) => self.create_managed_policy(want).await,
+                Err(()) => None,
             };
-            let managed_id = match existing_idx {
-                Some(idx) => self.repair_tracked_policy(idx, want).await,
-                None => self.create_managed_policy(want).await,
-            };
+            if matches!(want.kind, PolicyKind::RedirectDns(_))
+                && managed_id.is_none()
+                && let Some(e) = &self.last_error
+            {
+                self.redirect_errors.insert(want.logical_key.clone(), e.clone());
+            }
             if let Some(id) = managed_id {
                 self.owned_by_pair
                     .entry((want.src_zone_id.clone(), want.dst_zone_id.clone()))
@@ -1257,7 +1409,23 @@ impl<'a> ReconcileCtx<'a> {
         };
         let policy_refs: BTreeMap<String, &FirewallPolicy> =
             self.live_by_id.iter().map(|(k, v)| (k.clone(), v)).collect();
-        let planned = match plan_ordering(&env.ordered_firewall_policy_ids, managed_ids, &policy_refs) {
+        let (allows, blocks) = managed_ids
+            .iter()
+            .cloned()
+            .fold((Vec::new(), Vec::new()), |mut to, id| {
+                let entry = self.tracked.iter().find(|t| t.unifi_id == id);
+                match self
+                    .redirected
+                    .iter()
+                    .find(|z| entry.is_some_and(|t| t.logical_key == z.key()))
+                {
+                    Some(z) => to.0.push((id, z)),
+                    None => to.1.push(id),
+                }
+                to
+            });
+        let planned = plan_pair(&env.ordered_firewall_policy_ids, &blocks, &allows, &policy_refs);
+        let (planned, blocks_move) = match planned {
             Ok(p) => p,
             Err(e) => {
                 self.record_local_error(e);
@@ -1265,6 +1433,12 @@ impl<'a> ReconcileCtx<'a> {
             }
         };
         let Some(new_order) = planned else {
+            if dst_zone == gateway_id {
+                self.gw_order.insert(
+                    src_zone.to_owned(),
+                    env.ordered_firewall_policy_ids.before_system_defined,
+                );
+            }
             return true;
         };
         let body = match encode_json(
@@ -1282,9 +1456,7 @@ impl<'a> ReconcileCtx<'a> {
         match send_json(self.client, self.gate, Method::PUT, &path, Some(&body)).await {
             Ok(_) => {
                 self.wrote_any = true;
-                if dst_zone == gateway_id {
-                    self.gateway_dns_repaired = true;
-                }
+                self.gateway_dns_repaired |= dst_zone == gateway_id && blocks_move;
             }
             Err(e) => {
                 self.record_error(e);
@@ -1306,9 +1478,17 @@ impl<'a> ReconcileCtx<'a> {
                 return false;
             }
         };
-        match plan_ordering(&after.ordered_firewall_policy_ids, managed_ids, &policy_refs) {
-            Ok(None) => true,
-            Ok(Some(_)) => {
+        match plan_pair(&after.ordered_firewall_policy_ids, &blocks, &allows, &policy_refs) {
+            Ok((None, _)) => {
+                if dst_zone == gateway_id {
+                    self.gw_order.insert(
+                        src_zone.to_owned(),
+                        after.ordered_firewall_policy_ids.before_system_defined,
+                    );
+                }
+                true
+            }
+            Ok((Some(_), _)) => {
                 self.record_local_error(ControllerError::new(
                     code::MISMATCH,
                     "firewall policy ordering read-back did not reflect the requested order",
@@ -1332,10 +1512,19 @@ impl<'a> ReconcileCtx<'a> {
             if self.aborted {
                 break;
             }
-            if self
+            self.last_error = None;
+            let ordered = self
                 .reconcile_pair_ordering(&src_zone, &dst_zone, gateway_id, &managed_ids)
-                .await
+                .await;
+            if !ordered
+                && dst_zone == gateway_id
+                && let Some(e) = &self.last_error
             {
+                for z in self.redirected.iter().filter(|z| z.zone.id == src_zone) {
+                    self.redirect_errors.entry(z.key()).or_insert_with(|| e.clone());
+                }
+            }
+            if ordered {
                 if dst_zone == external_id {
                     self.ordered_ext_zones.insert(src_zone.clone());
                 }
@@ -1344,6 +1533,114 @@ impl<'a> ReconcileCtx<'a> {
                 }
             }
         }
+    }
+
+    /// The policies as they are at the end of the pass, and whether they could be read.
+    async fn final_policies(&mut self) -> (Vec<FirewallPolicy>, bool) {
+        let error = if self.wrote_any {
+            match list_firewall_policies(self.client, self.integration_site_id).await {
+                Ok(Some(refreshed)) => return (refreshed, true),
+                Ok(None) => Some(ControllerError::new(
+                    code::NOT_FOUND,
+                    "firewall policy list unavailable on post-write verification",
+                )),
+                Err(e) => Some(e),
+            }
+        } else {
+            None
+        };
+        let read = error.is_none();
+        if let Some(e) = error {
+            self.record_error(e);
+        }
+        (std::mem::take(&mut self.live_by_id).into_values().collect(), read)
+    }
+
+    /// Whether the zone's policy of `kind` is Picket's and in UniFi as it wants it.
+    fn verified(
+        &self,
+        desired: &[DesiredPolicy],
+        live_by_id: &BTreeMap<&str, &FirewallPolicy>,
+        kind: PolicyKind,
+        zone_id: &str,
+    ) -> bool {
+        let Some(want) = desired
+            .iter()
+            .find(|d| d.kind == kind && d.src_zone_id == zone_id)
+        else {
+            return false;
+        };
+        self.tracked
+            .iter()
+            .find(|t| t.logical_key == want.logical_key && !t.released)
+            .and_then(|t| live_by_id.get(t.unifi_id.as_str()).map(|live| (t, *live)))
+            .is_some_and(|(t, live)| entry_is_owned(t, live) && policy_matches_desired(live, want))
+    }
+
+    /// [`Self::blocked_redirects`] of every zone, with the networks in no zone (`unplaced`).
+    fn all_blocked_redirects(
+        &self,
+        unplaced: Vec<Blocked>,
+        desired: &[DesiredPolicy],
+        live_by_id: &BTreeMap<&str, &FirewallPolicy>,
+    ) -> (Vec<Blocked>, BTreeSet<String>) {
+        let mut all = (unplaced, BTreeSet::new());
+        for z in self.redirected {
+            let (blocked, outdated) = self.blocked_redirects(z, desired, live_by_id);
+            all.0.extend(blocked);
+            all.1.extend(outdated);
+        }
+        all
+    }
+
+    /// What of `z`'s redirected DNS the zone firewall may drop, and `z`'s networks if its policy is
+    /// in UniFi but out of date.
+    fn blocked_redirects(
+        &self,
+        z: &ZoneRedirects,
+        desired: &[DesiredPolicy],
+        live_by_id: &BTreeMap<&str, &FirewallPolicy>,
+    ) -> (Vec<Blocked>, BTreeSet<String>) {
+        let zone = z.zone.id.as_str();
+        let own = self.tracked.iter().find(|t| t.logical_key == z.key());
+        let released = own.is_some_and(|t| t.released);
+        let own = own.filter(|t| !t.released).map(|t| t.unifi_id.as_str());
+        let written = self.verified(desired, live_by_id, z.kind(), zone);
+        let placed = written && self.ordered_gw_zones.contains(zone);
+        let outdated = if !written && own.is_some_and(|id| live_by_id.contains_key(id)) {
+            z.ids.clone()
+        } else {
+            BTreeSet::new()
+        };
+        // Without the order nothing shows what a policy somebody took over lets through.
+        let Some(order) = self.gw_order.get(zone).filter(|_| placed || released) else {
+            let error = self.redirect_errors.get(&z.key());
+            let why = error
+                .or(self.last_error.as_ref().filter(|_| self.aborted))
+                .map_or_else(
+                    || "Picket's policy for it isn't in place".to_owned(),
+                    |e| format!("Picket's policy for it isn't in place: {} ({})", e.detail, e.code),
+                );
+            return (vec![z.blocked(&why)], outdated);
+        };
+        // A policy an administrator took over is theirs to order and change.
+        (dns_allow::blocked_above(z, order, live_by_id, own), outdated)
+    }
+}
+
+/// The redirected networks by zone, those in none, and why the networks couldn't be read.
+fn place_redirects(
+    redirects: &Redirects,
+    networks: Result<Vec<WNetwork>, ControllerError>,
+    zones: &[FirewallZone],
+) -> (Vec<ZoneRedirects>, Vec<Blocked>, Option<ControllerError>) {
+    match networks {
+        Ok(listed) if !redirects.ports.is_empty() => {
+            let (placed, lost) = dns_allow::by_zone(redirects, &listed, zones);
+            (placed, lost, None)
+        }
+        Ok(_) => (Vec::new(), Vec::new(), None),
+        Err(e) => (Vec::new(), Vec::new(), Some(e)),
     }
 }
 
@@ -1356,6 +1653,7 @@ pub async fn reconcile(
     client: &ControllerClient,
     legacy_site_name: &str,
     existing_tracked: &[TrackedResource],
+    redirects: &Redirects,
     gate: &dyn Gate,
 ) -> Outcome {
     let mut out = Outcome {
@@ -1363,9 +1661,10 @@ pub async fn reconcile(
         ..Default::default()
     };
 
-    let site = match load_reconcile_inputs(client, legacy_site_name).await {
+    let site = match load_reconcile_inputs(client, legacy_site_name, redirects).await {
         LoadResult::Ready(s) => s,
         LoadResult::Unsupported(msg) => {
+            out.redirects_blocked = Some(redirects.all_blocked(&msg));
             out.unsupported = Some(msg);
             return out;
         }
@@ -1389,11 +1688,14 @@ pub async fn reconcile(
         }
     };
 
+    let (redirected, unplaced, networks_error) =
+        place_redirects(redirects, site.networks, &site.target_zones);
     let desired = build_desired_policies(
         &site.target_zones,
         &site.gateway_id,
         &site.external_id,
         dpi_app_ids.as_deref(),
+        &redirected,
     );
 
     let mut tracked: Vec<TrackedResource> = existing_tracked
@@ -1418,6 +1720,7 @@ pub async fn reconcile(
     });
 
     let mut ctx = ReconcileCtx {
+        redirected: &redirected,
         client,
         gate,
         integration_site_id: &site.integration_site_id,
@@ -1429,8 +1732,12 @@ pub async fn reconcile(
         ordered_ext_zones: BTreeSet::new(),
         armed_gw_zones: BTreeSet::new(),
         ordered_gw_zones: BTreeSet::new(),
-        retry: dpi_error.is_some(),
-        first_error: dpi_error,
+        gw_order: BTreeMap::new(),
+        redirect_errors: BTreeMap::new(),
+        retry: dpi_error.is_some() || networks_error.is_some(),
+        first_error: networks_error.clone().or(dpi_error),
+        last_error: None,
+        not_granted: false,
         aborted: false,
         wrote_any: false,
         gateway_dns_repaired: false,
@@ -1442,48 +1749,39 @@ pub async fn reconcile(
     if dpi_app_ids.is_none() {
         ctx.preserve_incomplete_dpi_policies(&site.target_zones, &site.external_id, &mut keep_keys);
     }
+    if networks_error.is_some() {
+        // Which networks and zones still need one isn't known.
+        keep_keys.extend(
+            site.target_zones
+                .iter()
+                .flat_map(|z| Family::BOTH.map(|f| PolicyKind::RedirectDns(f).logical_key(&z.id))),
+        );
+    }
     if !ctx.aborted {
         ctx.sweep_obsolete_policies(&keep_keys).await;
     }
     if !ctx.aborted {
+        // Read even where Picket has no policy left to order: an administrator may have taken over
+        // each of them.
+        for z in &redirected {
+            let pair = (z.zone.id.clone(), site.gateway_id.clone());
+            ctx.owned_by_pair.entry(pair).or_default();
+        }
         ctx.reconcile_policy_ordering(&site.external_id, &site.gateway_id)
             .await;
     }
 
-    let (live_policies, refreshed_ok) = if ctx.wrote_any {
-        match list_firewall_policies(client, &site.integration_site_id).await {
-            Ok(Some(refreshed)) => (refreshed, true),
-            Ok(None) => {
-                ctx.record_local_error(ControllerError::new(
-                    code::NOT_FOUND,
-                    "firewall policy list unavailable on post-write verification",
-                ));
-                (ctx.live_by_id.into_values().collect(), false)
-            }
-            Err(e) => {
-                ctx.record_error(e);
-                (ctx.live_by_id.into_values().collect(), false)
-            }
-        }
-    } else {
-        (ctx.live_by_id.into_values().collect(), true)
-    };
-
+    let (live_policies, refreshed_ok) = ctx.final_policies().await;
     let live_by_id: BTreeMap<&str, &FirewallPolicy> =
         live_policies.iter().map(|p| (p.id.as_str(), p)).collect();
-    let policy_verified = |kind: PolicyKind, zone_id: &str| -> bool {
-        let Some(want) = desired
-            .iter()
-            .find(|d| d.kind == kind && d.src_zone_id == zone_id)
-        else {
-            return false;
-        };
-        ctx.tracked
-            .iter()
-            .find(|t| t.logical_key == want.logical_key && !t.released)
-            .and_then(|t| live_by_id.get(t.unifi_id.as_str()).map(|live| (t, *live)))
-            .is_some_and(|(t, live)| entry_is_owned(t, live) && policy_matches_desired(live, want))
-    };
+    let policy_verified =
+        |kind: PolicyKind, zone_id: &str| ctx.verified(&desired, &live_by_id, kind, zone_id);
+
+    if networks_error.is_none() && !ctx.not_granted {
+        let (blocked, outdated) = ctx.all_blocked_redirects(unplaced, &desired, &live_by_id);
+        out.redirects_blocked = Some(blocked);
+        out.redirects_outdated = outdated;
+    }
 
     out.live_names = live_policies
         .iter()

@@ -210,10 +210,42 @@ impl Site {
     /// enabled in `rest/setting`.
     pub fn enable_zone_firewall(&mut self) {
         if self.firewall_zones.is_none() {
-            self.firewall_zones = Some(standard_firewall_zones());
+            // Every network starts in `Internal`, under its Integration API id.
+            let ids: Vec<Value> = self
+                .networks
+                .iter_mut()
+                .map(|n| {
+                    if n["external_id"].is_null() {
+                        n["external_id"] = format!("ext-{}", n["_id"].as_str().unwrap_or_default()).into();
+                    }
+                    n["external_id"].clone()
+                })
+                .collect();
+            let mut zones = standard_firewall_zones();
+            zones[0]["networkIds"] = ids.into();
+            self.firewall_zones = Some(zones);
         }
         if !self.settings.iter().any(|s| s["key"] == "dpi") {
             self.settings.push(json!({"key": "dpi", "enabled": true}));
+        }
+    }
+
+    /// Moves a network to a firewall zone, by its `_id`.
+    pub fn move_to_zone(&mut self, network: &str, zone: &str) {
+        let id = self
+            .networks
+            .iter()
+            .find(|n| n["_id"] == network)
+            .map(|n| n["external_id"].clone())
+            .unwrap_or_default();
+        for z in self.firewall_zones.iter_mut().flatten() {
+            let here = z["id"] == zone;
+            if let Some(ids) = z["networkIds"].as_array_mut() {
+                ids.retain(|n| *n != id);
+                if here {
+                    ids.push(id.clone());
+                }
+            }
         }
     }
 
@@ -257,7 +289,7 @@ impl Site {
         entry.clone()
     }
 
-    fn firewall_policy_refusal(body: &Value) -> Option<&'static str> {
+    fn firewall_policy_refusal(&self, body: &Value) -> Option<&'static str> {
         let obj = body.as_object()?;
         for forbidden in ["id", "index", "metadata"] {
             if obj.contains_key(forbidden) {
@@ -281,6 +313,23 @@ impl Site {
         {
             return Some("missing ipProtocolScope.ipVersion");
         }
+        if obj["action"]["type"] == "ALLOW" {
+            match obj["action"]["allowReturnTraffic"].as_bool() {
+                None => return Some("missing action.allowReturnTraffic"),
+                Some(true) if obj["destination"]["zoneId"] == "zone-gateway" => {
+                    return Some("api.err.FirewallPolicyCreateRespondTrafficPolicyNotAllowed");
+                }
+                Some(_) => {}
+            }
+        }
+        let network_ids = obj["source"]["trafficFilter"]["networkFilter"]["networkIds"].as_array();
+        if network_ids
+            .into_iter()
+            .flatten()
+            .any(|id| !self.networks.iter().any(|n| n["external_id"] == *id))
+        {
+            return Some("unknown network id");
+        }
         None
     }
 
@@ -303,7 +352,7 @@ impl Site {
     ) -> Answer {
         match (method.as_str(), id) {
             ("POST", None) => {
-                if let Some(why) = Self::firewall_policy_refusal(body) {
+                if let Some(why) = self.firewall_policy_refusal(body) {
                     return refused(why);
                 }
                 let mut stored = body.clone();
@@ -323,7 +372,7 @@ impl Site {
                 }
             }
             ("PUT", Some(id)) => {
-                if let Some(why) = Self::firewall_policy_refusal(body) {
+                if let Some(why) = self.firewall_policy_refusal(body) {
                     return refused(why);
                 }
                 let Some(existing) = self.firewall_policies.iter_mut().find(|p| p["id"] == id) else {

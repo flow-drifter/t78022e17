@@ -133,6 +133,66 @@ pub fn condition_key(alert_kind: &str, edge: &str, key: Option<&str>) -> String 
     }
 }
 
+/// Which redirected networks UniFi's firewall may cut off from Picket, why, and the policy to add.
+fn redirect_blocked_title(detail: Option<&Value>) -> String {
+    const MOST: usize = 8;
+    let text = |v: &Value, max| {
+        v.as_str()
+            .map(|s| crate::util::sanitize_for_message(s, max))
+            .filter(|s| !s.is_empty())
+    };
+    let join = |v: &Value, one: &dyn Fn(&Value) -> Option<String>| {
+        let all: Vec<String> = v.as_array().into_iter().flatten().filter_map(one).collect();
+        let more = all.len().saturating_sub(MOST);
+        let shown = all.iter().take(MOST).cloned().collect::<Vec<_>>().join(", ");
+        if more == 0 {
+            shown
+        } else {
+            format!("{shown} and {more} more")
+        }
+    };
+    let count = detail.and_then(|d| d["count"].as_u64()).unwrap_or(0);
+    let zones: Vec<String> = detail
+        .and_then(|d| d["blocked"].as_array())
+        .into_iter()
+        .flatten()
+        .take(3)
+        .map(|b| {
+            let networks = join(&b["networks"], &|n| text(n, 64));
+            let ports = join(&b["ports"], &|p| p.as_u64().map(|p| p.to_string()));
+            let zone = text(&b["zone"], 64);
+            let family = text(&b["family"], 8);
+            let place = zone.as_ref().map_or_else(String::new, |z| {
+                let family = family.as_ref().map(|f| format!(", {f}")).unwrap_or_default();
+                format!(" (zone {z}{family})")
+            });
+            // Without a zone, the controller may have no zone policies at all.
+            let rule = zone.map_or_else(
+                || "firewall rule in UniFi".to_owned(),
+                |z| format!("UniFi policy from {z} to Gateway"),
+            );
+            let port = if ports.is_empty() {
+                "the edge's DNS port".to_owned()
+            } else {
+                format!("port {ports} on the gateway")
+            };
+            let why = text(&b["why"], 256).unwrap_or_default();
+            format!(
+                "{networks}{place}: {why}. They need a {rule} that allows TCP and UDP to {port}, above any that \
+                 blocks it"
+            )
+        })
+        .collect();
+    let more = match count.saturating_sub(zones.len() as u64) {
+        0 => String::new(),
+        n => format!(" ({n} more in the alert's details)"),
+    };
+    format!(
+        "UniFi's firewall may block DNS of networks redirected to Picket. {}{more}",
+        zones.join(". ")
+    )
+}
+
 fn condition_title(c: &Condition, name: &str) -> String {
     let key = c.key.as_deref().unwrap_or("");
     let what = match c.kind.as_str() {
@@ -207,6 +267,7 @@ fn condition_title(c: &Condition, name: &str) -> String {
                 "this UniFi controller does not expose zone-based firewall policies for Picket's DNS/DoT/DoH block rules"
                     .into()
             }
+            "dns_firewall_redirect_blocked" => redirect_blocked_title(c.detail.as_ref()),
             "dns_firewall_untracked" => {
                 "untracked UniFi firewall policies carry the PicketEdge: prefix without being tracked in Picket; inspect and remove them in UniFi or run `picket-edge cleanup-unifi --include-untracked`"
                     .into()
@@ -3535,6 +3596,24 @@ mod tests {
         );
         assert!(title.contains("PicketEdge:"), "{title}");
         assert!(title.contains("cleanup-unifi --include-untracked"), "{title}");
+
+        let title = condition_title(
+            &Condition {
+                kind: "unifi_nat".into(),
+                key: Some("dns_firewall_redirect_blocked".into()),
+                since: Timestamp::UNIX_EPOCH,
+                detail: Some(json!({"count": 1, "blocked": [
+                    {"zone": "Hotspot", "family": "IPv4", "networks": ["Guest", "Cafe"], "ports": [5335], "why": "refused (http_400)"},
+                ]})),
+            },
+            "edge-1",
+        );
+        assert_eq!(
+            title,
+            "Edge edge-1: UniFi's firewall may block DNS of networks redirected to Picket. Guest, Cafe (zone \
+             Hotspot, IPv4): refused (http_400). They need a UniFi policy from Hotspot to Gateway that allows TCP and \
+             UDP to port 5335 on the gateway, above any that blocks it"
+        );
 
         for (key, needle) in [
             ("dns_firewall_failed", "DNS/DoT/DoH"),

@@ -672,7 +672,12 @@ async fn step_inner(edge: &Arc<Edge>) -> bool {
     // Hold newly probed targets before advertising them to Core, and release obsolete ports once
     // every redirect is confirmed on the replacement.
     sync_handover(edge, Some(&proven)).await;
-    edge.dns.listeners.set_proven_targets(proven)
+    let changed = edge.dns.listeners.set_proven_targets(proven);
+    if changed {
+        // UniFi's firewall lets a new port through before core moves the redirects to it.
+        edge.controller.wake();
+    }
+    changed
 }
 
 /// Configured redirect networks that actually have an active redirect (reported by the helper's
