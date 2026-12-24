@@ -4345,6 +4345,54 @@ mod tests {
         }
     }
 
+    /// A pass over the keys of very many segments without a filter reads each block about once: it
+    /// finds its place in every one of them again.
+    #[test]
+    fn a_pass_over_very_many_segments_without_filters_reads_each_block_once() {
+        use crate::store::fs::Op;
+        use crate::store::record::tests::name;
+        use crate::store::segment::Gate;
+        use crate::store::segment::tests::write;
+
+        const FEEDS: u64 = 600;
+        let w = World::new();
+        let (fs, mem) = mem();
+        let gate = Gate::with_block_cache(0, 512, 0);
+        let reg = Registry::new(fs.clone(), Path::new("/d"));
+        let mut keys = Vec::new();
+        for f in 0..FEEDS {
+            // A block and an exception: two sections, of one block each.
+            let mut recs: Vec<Rec> = [f, FEEDS + f]
+                .map(|i| name(i + 1, &format!("n{i:05}.example"), 4))
+                .into();
+            recs[1].flags = 4;
+            keys.extend(recs.iter().map(|r| r.key.clone()));
+            let path = format!("/d/staging/{f}.seg");
+            write(&fs, &path, recs);
+            let seg = Segment::open_with(&fs, Path::new(&path), None, Some(&gate)).unwrap();
+            let row = control::ensure_store(&w.c, &format!("f{f}")).unwrap();
+            reg.install(row.view(vec![seg]));
+        }
+        keys.sort_unstable();
+        let names: Vec<String> = (0..FEEDS).map(|f| format!("f{f}")).collect();
+        let feeds: Vec<FeedRun<'_>> = names.iter().map(|n| (n.as_str(), HEAD)).collect();
+        let mut ordered = OrderedEntries::open(reg, &feeds, true).unwrap();
+        mem.count_only(&[Op::Read]);
+        let before = mem.calls();
+        let mut found = 0;
+        for key in &keys {
+            ordered
+                .at_key(key, false, &mut |_, _| {
+                    found += 1;
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+        }
+        assert_eq!(found, keys.len());
+        let reads = mem.calls() - before;
+        assert!(reads <= 2 * FEEDS, "{reads} reads of {} blocks", 2 * FEEDS);
+    }
+
     /// Jobs side by side share the filters: together they stay under the limit, and none makes
     /// another read a filter again and again.
     #[test]
