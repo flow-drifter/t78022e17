@@ -182,15 +182,6 @@ pub trait TempAllows: Send + Sync {
     fn find(&self, device: &DeviceKey, profile: &str, name: NameRef<'_>) -> Option<TempAllowHit>;
 }
 
-/// No temporary allows.
-pub struct NoTempAllows;
-
-impl TempAllows for NoTempAllows {
-    fn find(&self, _: &DeviceKey, _: &str, _: NameRef<'_>) -> Option<TempAllowHit> {
-        None
-    }
-}
-
 /// One indexed allow: name, subdomains, expiry, allow id and the profile of its block.
 type Indexed = (
     WireName,

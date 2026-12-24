@@ -60,6 +60,9 @@ The DoH listener uses it; the pipeline no longer carries TTLs for HTTP (`Outboun
 `min_ttl` now counts the negative SOA at its negative TTL, matching the copies, for the
 firewall's fallback and any later reader.
 
+**Later (#2038).** Nothing read the facts' `min_ttl` any more, so it is gone. The facts'
+`negative_ttl` still says what the copies hold for the negative SOA.
+
 **Later (#141).** `freshness` now judges a reply as the answer scrub judges an upstream answer,
 so the HTTP lifetime and the response cache's agree. It gives `None` for a reply with TC set and
 for a full response code (the header's bits and the OPT's upper bits) other than NOERROR or

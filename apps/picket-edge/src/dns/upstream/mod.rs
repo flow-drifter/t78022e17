@@ -14,8 +14,8 @@
 //!   DO, edge.md §7 step 3), and doesn't count against health.
 //! - **Health** is passive (only timeouts, transport errors and malformed answers count) plus a
 //!   breaker per upstream. An answer refused for its size alone
-//!   ([`Invalid::is_size_limit`]: too many records in a section, an RRset over
-//!   `limits.max_rrset_records`) or for one domain's data (an SVCB/HTTPS record's RFC
+//!   ([`Invalid::TooManyRecords`], too many records in a section; [`Invalid::RrsetTooLarge`], an
+//!   RRset over `limits.max_rrset_records`) or for one domain's data (an SVCB/HTTPS record's RFC
 //!   9460-forbidden parameters, a valid record the edge can't decode;
 //!   [`Invalid::leaves_upstream_unjudged`]) fails the
 //!   attempt (counted as invalid, the query moving on) without judging the upstream: the breaker is
@@ -68,7 +68,7 @@ use arc_swap::ArcSwap;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use picket_api::edge_config::{
-    EdgeConfig, GroupStrategy, Proxy, Upstream as UpstreamCfg, UpstreamGroup as GroupCfg, UpstreamProtocol,
+    EdgeConfig, GroupStrategy, Proxy, Upstream as UpstreamCfg, UpstreamGroup as GroupCfg,
 };
 use picket_api::session::condition_kind;
 use picket_wire::{AnswerLimits, Invalid, ScrubbedAnswer, SentQuery, WireName};
@@ -1184,15 +1184,6 @@ pub fn upstream_do(group_encrypted: bool, via_zone: bool, client_do: bool) -> bo
         client_do
     } else {
         true
-    }
-}
-
-/// The protocol's default port, for display.
-pub fn default_port(p: UpstreamProtocol) -> u16 {
-    match p {
-        UpstreamProtocol::Dot => 853,
-        UpstreamProtocol::Doh => 443,
-        UpstreamProtocol::Udp | UpstreamProtocol::Tcp => 53,
     }
 }
 

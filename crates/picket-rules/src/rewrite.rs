@@ -272,14 +272,8 @@ pub struct RewriteCandidate<'a> {
 }
 
 /// urlfilter `DNSResult.DNSRewrites`: applies each `@@…$dnsrewrite` in order and returns the
-/// indices (into `cands`) of the rewrites left, in order, and of those each exception removed.
-pub fn apply_rewrite_exceptions(cands: &[RewriteCandidate<'_>]) -> (Vec<usize>, Vec<usize>) {
-    let (left, removed) = apply_rewrite_exceptions_by(cands);
-    (left, removed.into_iter().map(|(r, _)| r).collect())
-}
-
-/// As [`apply_rewrite_exceptions`], with each removed rewrite paired with the exception (index
-/// into `cands`) that removed it.
+/// indices (into `cands`) of the rewrites left, in order, and of those removed, each paired with
+/// the exception that removed it.
 pub fn apply_rewrite_exceptions_by(cands: &[RewriteCandidate<'_>]) -> (Vec<usize>, Vec<(usize, usize)>) {
     let mut live: Vec<usize> = (0..cands.len()).collect();
     let mut removed = Vec::new();
@@ -510,10 +504,9 @@ mod tests {
                 exception: true,
             },
         ];
-        let (left, removed) = apply_rewrite_exceptions(&cands);
+        let (left, removed) = apply_rewrite_exceptions_by(&cands);
         assert_eq!(left, vec![1]);
-        assert_eq!(removed, vec![0]);
-        assert_eq!(apply_rewrite_exceptions_by(&cands).1, vec![(0, 2)]);
+        assert_eq!(removed, vec![(0, 2)]);
         let cands = [
             RewriteCandidate {
                 rewrite: &a,
@@ -531,7 +524,7 @@ mod tests {
                 exception: true,
             },
         ];
-        assert_eq!(apply_rewrite_exceptions(&cands).0, vec![1]);
+        assert_eq!(apply_rewrite_exceptions_by(&cands).0, vec![1]);
         let mx = p("NOERROR;MX;10 mail.example");
         let cands = [
             RewriteCandidate {
@@ -545,7 +538,7 @@ mod tests {
                 exception: true,
             },
         ];
-        assert_eq!(apply_rewrite_exceptions(&cands).0, vec![0]);
+        assert_eq!(apply_rewrite_exceptions_by(&cands).0, vec![0]);
         let cands = [
             RewriteCandidate {
                 rewrite: &n,
@@ -558,7 +551,7 @@ mod tests {
                 exception: true,
             },
         ];
-        assert_eq!(apply_rewrite_exceptions(&cands).0, Vec::<usize>::new());
+        assert_eq!(apply_rewrite_exceptions_by(&cands).0, Vec::<usize>::new());
     }
 
     /// The algorithm before removals were recorded inside `retain`: the reference the one-pass
@@ -665,7 +658,7 @@ mod tests {
             exception,
         });
         assert!(
-            apply_rewrite_exceptions(&cands).0.is_empty(),
+            apply_rewrite_exceptions_by(&cands).0.is_empty(),
             "the same value cancels"
         );
     }

@@ -136,11 +136,9 @@ mod tests {
                 .collect(),
             targets: vec![],
             ede: vec![],
-            ede_dropped: 0,
             stale: false,
             negative: None,
             soa: false,
-            min_ttl: None,
             negative_ttl: None,
             cache_ttl: None,
         }

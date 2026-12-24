@@ -12,9 +12,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
+use picket_api::host::{TIMESYNCD_FLAG, clock_synced};
 use tokio::sync::watch;
 
-const TIMESYNCD_FLAG: &str = "/run/systemd/timesync/synchronized";
 const SYNCED_POLL: Duration = Duration::from_secs(600);
 const UNSYNCED_FLAG_POLL: Duration = Duration::from_secs(2);
 const UNSYNCED_FULL_POLL_TICKS: u32 = 30;
@@ -79,7 +79,7 @@ impl Clock {
         if self.pinned {
             return self.synced();
         }
-        let s = probe();
+        let s = clock_synced();
         self.set(s);
         s
     }
@@ -122,54 +122,6 @@ async fn wait_for_flag(path: &std::path::Path, interval: Duration, ticks: u32) -
         }
     }
     false
-}
-
-/// Whether systemd-timesyncd's flag says it has synchronised the clock since boot.
-pub fn timesyncd_flag_present() -> bool {
-    matches!(std::path::Path::new(TIMESYNCD_FLAG).try_exists(), Ok(true))
-}
-
-fn probe() -> bool {
-    if timesyncd_flag_present() {
-        return true;
-    }
-    timedatectl()
-}
-
-fn timedatectl() -> bool {
-    use std::process::{Command, Stdio};
-    let child = Command::new("timedatectl")
-        .args(["show", "-p", "NTPSynchronized", "--value"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let Ok(mut child) = child else { return false };
-    // Bounded: give it 3 s, then kill it.
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                #[expect(clippy::let_underscore_must_use, reason = "best-effort child process cleanup")]
-                let _ = child.kill();
-                #[expect(clippy::let_underscore_must_use, reason = "best-effort child process cleanup")]
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
-    let mut out = String::new();
-    if let Some(mut so) = child.stdout.take() {
-        use std::io::Read;
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "best-effort bounded read; empty/partial result is handled"
-        )]
-        let _ = (&mut so).take(64).read_to_string(&mut out);
-    }
-    out.trim() == "yes"
 }
 
 #[cfg(test)]

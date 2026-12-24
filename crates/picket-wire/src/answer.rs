@@ -71,9 +71,8 @@ const LINEAR_SCAN_MAX: usize = 32;
 const MAX_SIGNER_ANCHORS: usize = 16;
 /// The most CNAME/DNAME hops in a chain (edge.md §7).
 pub const MAX_CNAME_HOPS: usize = 8;
-/// The most EDE options kept in an answer's facts. More is well-formed (README "Health"): the
-/// rest are counted in [`AnswerFacts::ede_dropped`] ("Bounded"), and every option is still
-/// scanned for the stale codes ([`ede_code::is_stale`]: EDE 3 and 19).
+/// The most EDE options kept in an answer's facts. More is well-formed: every option is still
+/// checked and scanned for the stale codes ([`ede_code::is_stale`]: EDE 3 and 19).
 pub const MAX_EDE: usize = 8;
 
 /// The answer size caps.
@@ -214,20 +213,13 @@ impl Invalid {
         }
     }
 
-    /// True when the answer was refused for its size alone ([`Self::TooManyRecords`],
-    /// [`Self::RrsetTooLarge`]), both reached only once the header matched the query: a limit,
-    /// not a sign the upstream is broken, so the edge leaves its breaker alone (edge.md §6).
-    pub fn is_size_limit(&self) -> bool {
-        matches!(self, Self::TooManyRecords | Self::RrsetTooLarge)
-    }
-
     /// True when the refusal says nothing about the upstream's health, so the edge fails the
-    /// attempt without judging it: a size limit ([`Self::is_size_limit`]), or one domain's data
-    /// that the upstream relays faithfully: [`Self::BadSvcb`], an SVCB/HTTPS record whose
-    /// parameters RFC 9460 forbids, or [`Self::OpaqueCompressible`], a record of a type such as RP
-    /// or AFSDB that a domain may publish but that the edge can't decode. Both are reached only
-    /// once the header and question matched; counting them would let any client that asks for
-    /// such a record open a resolver-wide breaker. Undecodable answers, identity and protocol
+    /// attempt without judging it: a size limit ([`Self::TooManyRecords`],
+    /// [`Self::RrsetTooLarge`]), or one domain's data that the upstream relays faithfully:
+    /// [`Self::BadSvcb`], an SVCB/HTTPS record whose parameters RFC 9460 forbids, or
+    /// [`Self::OpaqueCompressible`], a record of a type such as RP or AFSDB that a domain may
+    /// publish but that the edge can't decode. Both are reached only once the header and question
+    /// matched; counting them would let any client that asks for such a record open a resolver-wide breaker. Undecodable answers, identity and protocol
     /// errors stay health signals. The match lists every reason, so a new one needs a decision.
     pub fn leaves_upstream_unjudged(&self) -> bool {
         match self {
@@ -386,8 +378,6 @@ pub struct AnswerFacts {
     pub targets: Vec<WireName>,
     /// The first [`MAX_EDE`] EDE options, in order.
     pub ede: Vec<EdeInfo>,
-    /// EDE options past the first [`MAX_EDE`], left out of `ede` and counted (README "Bounded").
-    pub ede_dropped: u16,
     /// The answer carries EDE 3 (Stale Answer) or EDE 19 (Stale NXDOMAIN Answer), in any
     /// position: never cached; withheld from DO clients and from callers that want fresh data
     /// (edge.md §7 step 3, §8).
@@ -395,11 +385,8 @@ pub struct AnswerFacts {
     pub negative: Option<Negative>,
     /// The scrubbed answer kept a negative-caching SOA in its authority section.
     pub soa: bool,
-    /// The smallest TTL the copies carry before aging (RFC 2181 §8: top-bit values count as 0):
-    /// the kept records' header TTLs, the negative-caching SOA's at [`Self::negative_ttl`],
-    /// which is what the copies hold for it (RFC 2308 §5).
-    pub min_ttl: Option<u32>,
-    /// RFC 2308 §5: min(SOA TTL, SOA MINIMUM) of the kept SOA.
+    /// RFC 2308 §5: min(SOA TTL, SOA MINIMUM) of the kept SOA, which is the TTL the copies hold
+    /// for it.
     pub negative_ttl: Option<u32>,
     /// How long the answer may be cached; `None` when it may not be (TC, EDE 3 or 19, an rcode
     /// other than NOERROR/NXDOMAIN, a negative answer without an SOA, or a TTL of 0).
@@ -711,9 +698,8 @@ pub(crate) fn analyze(msg: &[u8], sent: &SentQuery<'_>, limits: &AnswerLimits) -
     }
 
     // EDE options (RFC 8914): every one is checked and scanned for the stale codes (EDE 3, 19);
-    // the first MAX_EDE are kept with their text, the rest counted.
+    // the first MAX_EDE are kept with their text.
     let mut ede: Vec<EdeInfo> = Vec::new();
-    let mut ede_dropped: u16 = 0;
     let mut stale = false;
     if let Some(o) = &opt {
         let data = msg.get(o.options.clone()).ok_or(Invalid::MalformedOpt)?;
@@ -726,8 +712,6 @@ pub(crate) fn analyze(msg: &[u8], sent: &SentQuery<'_>, limits: &AnswerLimits) -
                         code: info,
                         text: String::from_utf8_lossy(text).into_owned(),
                     });
-                } else {
-                    ede_dropped = ede_dropped.saturating_add(1);
                 }
             } else if code == edns_code::PADDING {
                 removed.padding = removed.padding.saturating_add(1);
@@ -982,14 +966,6 @@ pub(crate) fn analyze(msg: &[u8], sent: &SentQuery<'_>, limits: &AnswerLimits) -
         RData::SOA(soa) => Some(normalize_ttl(r.rec.ttl).min(normalize_ttl(soa.minimum))),
         _ => None,
     });
-    // The encoded copies give the negative-caching SOA its negative TTL (see `encode`).
-    let min_ttl = kept
-        .iter()
-        .map(|k| match (k.is_negative_soa(), negative_ttl) {
-            (true, Some(t)) => t,
-            _ => normalize_ttl(k.rec.ttl),
-        })
-        .min();
     let cache_ttl = cache_ttl(
         &kept,
         negative,
@@ -1006,11 +982,9 @@ pub(crate) fn analyze(msg: &[u8], sent: &SentQuery<'_>, limits: &AnswerLimits) -
         addrs,
         targets,
         ede,
-        ede_dropped,
         stale,
         negative,
         soa: soa_rec.is_some(),
-        min_ttl,
         negative_ttl,
         cache_ttl,
     };

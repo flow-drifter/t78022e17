@@ -41,7 +41,6 @@ pub const IPSET_MAXNAMELEN: usize = 32;
 pub const IPSET_CMD_PROTOCOL: u8 = 1;
 pub const IPSET_CMD_CREATE: u8 = 2;
 pub const IPSET_CMD_DESTROY: u8 = 3;
-pub const IPSET_CMD_FLUSH: u8 = 4;
 pub const IPSET_CMD_LIST: u8 = 7;
 pub const IPSET_CMD_ADD: u8 = 9;
 pub const IPSET_CMD_DEL: u8 = 10;
@@ -598,15 +597,6 @@ pub fn req_create(protocol: u8, spec: &CreateSpec) -> Request {
 pub fn req_destroy(protocol: u8, name: &str) -> Request {
     Request {
         cmd: IPSET_CMD_DESTROY,
-        flags: NLM_F_REQUEST | NLM_F_ACK,
-        attrs: base(protocol, Some(name)).finish(),
-    }
-}
-
-/// `IPSET_CMD_FLUSH` of one set.
-pub fn req_flush(protocol: u8, name: &str) -> Request {
-    Request {
-        cmd: IPSET_CMD_FLUSH,
         flags: NLM_F_REQUEST | NLM_F_ACK,
         attrs: base(protocol, Some(name)).finish(),
     }

@@ -150,7 +150,7 @@ mod tests {
     use std::sync::OnceLock;
 
     use super::*;
-    use crate::learner::{K_CHOICES, K_REPLAY_DAYS, k_replay_starts, provider_k, respace};
+    use crate::learner::{K_CHOICES, K_REPLAY_DAYS, k_replay_starts, provider_k_choice, respace};
 
     const DAY: f64 = 86_400.0;
 
@@ -369,7 +369,7 @@ mod tests {
     /// exact changes (providers.md §3). Once a day, a provider whose `k` is unset or a week old
     /// picks it again: each feed replays its last 28 days alone, from no earlier than its own
     /// checks, with each `k` in {1, 2, 3, 5}, and the provider takes the most aggressive feed
-    /// choice ([`k_replay_starts`], [`provider_k`], §5). Measures changes and checks from
+    /// choice ([`k_replay_starts`], [`provider_k_choice`]). Measures changes and checks from
     /// `created` on.
     ///
     /// Shortcuts that keep it fast without moving the figures (measured against the full path:
@@ -491,8 +491,8 @@ mod tests {
                     results[0].clone()
                 };
                 let per_feed = results;
-                if let Some(c) = provider_k(per_feed.iter().map(Vec::as_slice), &pooled) {
-                    k = c;
+                if let Some(c) = provider_k_choice(per_feed.iter().map(Vec::as_slice), &pooled) {
+                    k = c.k;
                 }
                 k_chosen_at = Some(tick);
                 ks.push(k);

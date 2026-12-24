@@ -835,7 +835,7 @@ pub struct SimResult {
     pub median_delay_s: Option<f64>,
     pub p90_delay_s: Option<f64>,
     /// A provider replay's result per feed, in the order of its feeds, so an aggregate never
-    /// hides one feed's losses (empty for a single-feed simulation, `simulate`).
+    /// hides one feed's losses.
     pub feeds: Vec<FeedSim>,
 }
 
@@ -863,86 +863,6 @@ impl FeedSim {
     }
 }
 
-/// Replays `[start, end)` with simulated checks: `base` is the learner trained on what came
-/// before `start`, `changes` the true change times (exact, or placed where the learner placed
-/// them).
-pub fn simulate(
-    base: &Learner,
-    changes: &[f64],
-    start: f64,
-    end: f64,
-    k: f64,
-    cost_factor: f64,
-    min_interval: f64,
-) -> SimResult {
-    let mut l = base.clone();
-    let mut last = start;
-    if l.prev_ok.is_none() {
-        l.prev_ok = Some(start);
-    }
-    let mut sorted: Vec<f64> = changes
-        .iter()
-        .copied()
-        .filter(|c| *c >= start && *c < end)
-        .collect();
-    sorted.sort_by(f64::total_cmp);
-    let mut delays = Vec::new();
-    let mut checks = 0usize;
-    let mut i = 0usize;
-    let k_eff = k * cost_factor;
-    loop {
-        let next = l.next_check(last, min_interval, k_eff);
-        if next >= end {
-            break;
-        }
-        let mut seen = Vec::new();
-        while i < sorted.len() && sorted[i] <= next {
-            seen.push(sorted[i]);
-            i += 1;
-        }
-        for c in &seen {
-            delays.push(next - c);
-        }
-        l.observe(
-            &Obs {
-                t: next,
-                exact: seen,
-                interval: false,
-                history: false,
-            },
-            false,
-        );
-        checks += 1;
-        last = next;
-    }
-    let days = ((end - start) / 86_400.0).max(1.0 / 24.0);
-    let caught = delays.iter().filter(|d| **d <= 120.0).count();
-    delays.sort_by(f64::total_cmp);
-    let pct = |q: f64| -> Option<f64> {
-        if delays.is_empty() {
-            None
-        } else {
-            let idx = crate::f64_to_usize(((delays.len() as f64 - 1.0) * q).round());
-            delays.get(idx).copied()
-        }
-    };
-    SimResult {
-        k,
-        changes: sorted.len(),
-        caught_2min: caught,
-        checks,
-        checks_per_day: checks as f64 / days,
-        share_2min: if sorted.is_empty() {
-            1.0
-        } else {
-            caught as f64 / sorted.len() as f64
-        },
-        median_delay_s: pct(0.5),
-        p90_delay_s: pct(0.9),
-        feeds: vec![],
-    }
-}
-
 /// A feed's ask after a successful check of its provider at `t` (feed-scheduling.md §5
 /// "Spacing"): `fresh`, the ask spaced from `t`, unless the check came before the feed's
 /// `pending` ask and found none of its changes (a sibling's check, or a manual one). That check
@@ -956,10 +876,11 @@ pub fn respace<T: PartialOrd + Copy>(pending: Option<T>, fresh: T, t: T, changed
     }
 }
 
-/// [`simulate`] for a feed provider (feed-scheduling.md §5): one check covers every feed, and the
-/// provider is checked at its feeds' earliest ask, each feed's ask spaced from its own last check
-/// ([`respace`]). `feeds` pairs each feed's learner (trained on what came before `start`) with its
-/// true change times; delays count every feed's changes.
+/// Replays `[start, end)` with simulated checks of a feed provider: one check covers every feed,
+/// and the provider is checked at its feeds' earliest ask, each feed's ask spaced from its own last
+/// check ([`respace`]). `feeds` pairs each feed's learner (trained on what came before `start`) with
+/// its true change times (exact, or placed where the learner placed them); delays count every
+/// feed's changes.
 pub fn simulate_provider(
     feeds: &[(Learner, Vec<f64>)],
     start: f64,
@@ -1140,19 +1061,6 @@ pub fn choose_k(results: &[SimResult]) -> Option<f64> {
         .or_else(|| results.iter().map(|r| r.k).reduce(f64::max))
 }
 
-/// The provider's `k` (feed-scheduling.md §5): the most aggressive (smallest) of its feeds' own
-/// choices, each from that feed's replay alone ([`choose_k`]), so no feed is checked less
-/// eagerly than it would be alone, and feeds that change together don't count a change twice;
-/// but if `pooled` (the replay of all those feeds together) puts that `k` over the budget, the
-/// most aggressive `k` that keeps within it, else the largest. `None` (keep `k`) when no feed
-/// has a choice. [`provider_k_choice`] says how the budget shaped it.
-pub fn provider_k<'a>(
-    per_feed: impl IntoIterator<Item = &'a [SimResult]>,
-    pooled: &[SimResult],
-) -> Option<f64> {
-    provider_k_choice(per_feed, pooled).map(|c| c.k)
-}
-
 /// How the planning budget shaped a provider's `k` (`KChoice::budget`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1166,7 +1074,7 @@ pub enum BudgetFit {
     NoneFits,
 }
 
-/// The weekly `k` choice of a provider with the planning budget's part in it (`provider_k`).
+/// The weekly `k` choice of a provider with the planning budget's part in it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct KChoice {
     /// The `k` taken.
@@ -1181,7 +1089,12 @@ pub struct KChoice {
     pub checks_per_day: Option<f64>,
 }
 
-/// [`provider_k`] with how the budget shaped the choice.
+/// The provider's `k`: the most aggressive (smallest) of its feeds' own choices, each from that
+/// feed's replay alone ([`choose_k`]), so no feed is checked less eagerly than it would be alone,
+/// and feeds that change together don't count a change twice; but if `pooled` (the replay of all
+/// those feeds together) puts that `k` over the budget, the most aggressive `k` that keeps within
+/// it, else the largest. `None` (keep `k`) when no feed has a choice. The result also says how the
+/// budget shaped it.
 pub fn provider_k_choice<'a>(
     per_feed: impl IntoIterator<Item = &'a [SimResult]>,
     pooled: &[SimResult],
@@ -1306,9 +1219,8 @@ mod tests {
         let future: Vec<f64> = (0..72)
             .map(|i| start + 14.0 * DAY + i as f64 * H + 300.0)
             .collect();
-        let r = simulate(
-            &l,
-            &future,
+        let r = simulate_provider(
+            &[(l, future)],
             start + 14.0 * DAY,
             start + 17.0 * DAY,
             3.0,
@@ -1491,8 +1403,8 @@ mod tests {
         };
         let (a, b) = (train(&hourly), train(&daily));
         let (s0, s1) = (start + 14.0 * DAY, start + 21.0 * DAY);
-        let ra = simulate(&a, &hourly, s0, s1, 3.0, 1.0, 120.0);
-        let rb = simulate(&b, &daily, s0, s1, 3.0, 1.0, 120.0);
+        let ra = simulate_provider(&[(a.clone(), hourly.clone())], s0, s1, 3.0, 1.0, 120.0);
+        let rb = simulate_provider(&[(b.clone(), daily.clone())], s0, s1, 3.0, 1.0, 120.0);
         let both = simulate_provider(
             &[(a, hourly.clone()), (b, daily.clone())],
             s0,
@@ -1624,14 +1536,14 @@ mod tests {
         let busy = [r(1.0, 29, 4_000), r(2.0, 25, 2_200), r(3.0, 22, 1_600)];
         let rare = [r(1.0, 25, 3_800), r(3.0, 22, 1_600), r(5.0, 21, 1_000)];
         let quiet = [r(1.0, 0, 900), r(5.0, 0, 300)].map(|x| SimResult { changes: 0, ..x });
-        assert_eq!(provider_k([&busy[..], &rare[..]], &[]), Some(2.0));
-        assert_eq!(provider_k([&rare[..], &quiet[..]], &[]), Some(5.0));
-        assert_eq!(
-            provider_k([&busy[..], &busy[..]], &[]),
-            provider_k([&busy[..]], &[])
-        );
-        assert_eq!(provider_k([&quiet[..]], &[]), None);
-        assert_eq!(provider_k(std::iter::empty::<&[SimResult]>(), &[]), None);
+        let k = |per_feed: &[&[SimResult]], pooled: &[SimResult]| {
+            provider_k_choice(per_feed.iter().copied(), pooled).map(|c| c.k)
+        };
+        assert_eq!(k(&[&busy[..], &rare[..]], &[]), Some(2.0));
+        assert_eq!(k(&[&rare[..], &quiet[..]], &[]), Some(5.0));
+        assert_eq!(k(&[&busy[..], &busy[..]], &[]), k(&[&busy[..]], &[]));
+        assert_eq!(k(&[&quiet[..]], &[]), None);
+        assert_eq!(k(&[], &[]), None);
         // The provider's own checks keep within the budget: k=2 would take 420 a day together.
         let pooled = |k: f64, per_day: f64| SimResult {
             k,
@@ -1644,12 +1556,12 @@ mod tests {
             pooled(3.0, 330.0),
             pooled(5.0, 200.0),
         ];
-        assert_eq!(provider_k([&busy[..], &rare[..]], &together), Some(3.0));
+        assert_eq!(k(&[&busy[..], &rare[..]], &together), Some(3.0));
         let flooded = together.clone().map(|r| SimResult {
             checks_per_day: 900.0,
             ..r
         });
-        assert_eq!(provider_k([&busy[..], &rare[..]], &flooded), Some(5.0));
+        assert_eq!(k(&[&busy[..], &rare[..]], &flooded), Some(5.0));
 
         // How the budget shaped each choice (issue #65): the diagnostics tell a fit, a slowdown
         // and a fallback apart.
@@ -1670,7 +1582,6 @@ mod tests {
         let c = provider_k_choice([&busy[..], &rare[..]], &flooded).unwrap();
         assert_eq!((c.k, c.preferred, c.budget), (5.0, 2.0, BudgetFit::NoneFits));
         assert_eq!(c.checks_per_day, Some(900.0), "over the budget all the same");
-        assert_eq!(provider_k_choice([&quiet[..]], &[]), None);
         let impact = FeedImpact::new("f".into(), Some(2.0), 40, 0.9, 0.85);
         assert!((impact.change_points + 5.0).abs() < 1e-9, "{impact:?}");
     }

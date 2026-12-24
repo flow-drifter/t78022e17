@@ -2,7 +2,7 @@
 //! "Lookup providers", "Verdict caches", "Lookup sharing"). Timing tests run on tokio's paused
 //! clock, so they don't depend on the machine's speed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Duration;
@@ -1335,12 +1335,12 @@ async fn set_activation_drops_superseded_entries_before_the_swap() {
         GEN,
     );
     f.clock.advance(Duration::from_secs(10));
-    let dropped = f.client.activate_set_delta(
+    let dropped = f.client.activate_set_delta_by_name(
         set.clone(),
-        [
+        HashMap::from([
             ("a.example".to_owned(), t0() + SignedDuration::from_secs(5)),
             ("b.example".to_owned(), t0() - SignedDuration::from_secs(5)),
-        ],
+        ]),
     );
     assert_eq!(dropped, 1);
     // a: the set's record is newer, so the set answers; b: the RAM entry is newer and stays.
@@ -1363,15 +1363,14 @@ async fn verdict_set_activation_drops_only_older_or_equal_entries() {
     sync(&f.client, "d.example").await;
     let set = TestSet::new();
     // A delta's record obtained earlier than the RAM entry: the RAM entry stays.
-    let older = [("a.example".to_owned(), t0() - SignedDuration::from_secs(1))];
-    assert_eq!(f.client.activate_set_delta(set.clone(), older), 0);
-    // Equal or later: dropped. Duplicate keys: the latest record counts.
-    let changed = [
+    let older = HashMap::from([("a.example".to_owned(), t0() - SignedDuration::from_secs(1))]);
+    assert_eq!(f.client.activate_set_delta_by_name(set.clone(), older), 0);
+    // Equal or later: dropped.
+    let changed = HashMap::from([
         ("a.example".to_owned(), t0()),
         ("b.example".to_owned(), t0() + SignedDuration::from_secs(1)),
-        ("b.example".to_owned(), t0() - SignedDuration::from_secs(9)),
-    ];
-    assert_eq!(f.client.activate_set_delta(set.clone(), changed), 2);
+    ]);
+    assert_eq!(f.client.activate_set_delta_by_name(set.clone(), changed), 2);
     assert_eq!(f.client.metrics().entries, 2);
     // A new base: every RAM entry checked; one obtained after the record stays, and a record
     // from the future counts as obtained now (clamped).
@@ -1971,7 +1970,7 @@ async fn a_set_record_read_across_an_activation_is_not_used() {
         let new = TestSet::new();
         new.put("x.example", StoredVerdict::Clean, t0(), GEN);
         f.client
-            .activate_set_delta(new.clone(), [("x.example".to_owned(), t0())]);
+            .activate_set_delta_by_name(new.clone(), HashMap::from([("x.example".to_owned(), t0())]));
         old.gate.add_permits(1);
         let result = h.await.unwrap();
         assert!(
@@ -2007,7 +2006,7 @@ async fn a_call_spanning_an_activation_never_hides_the_new_set() {
         GEN,
     );
     f.client
-        .activate_set_delta(set.clone(), [("x.example".to_owned(), later)]);
+        .activate_set_delta_by_name(set.clone(), HashMap::from([("x.example".to_owned(), later)]));
     // The call ends after the activation; the provider answered at t0, before the set's record.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let o = sync(&f.client, "x.example").await;

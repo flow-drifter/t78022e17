@@ -33,7 +33,6 @@ fn plain_answer() {
     assert_eq!(f.addrs[0].ip, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
     assert_eq!(f.addrs[0].source, AddrSource::A);
     assert!(f.chain.is_empty());
-    assert_eq!(f.min_ttl, Some(200));
     assert_eq!(f.cache_ttl, Some(200));
     assert!(f.negative.is_none());
     assert!(!s.has_stripped_copy());
@@ -225,18 +224,18 @@ fn ede_extracted_and_bounded() {
     assert!(!s.facts.soa);
     assert_eq!(s.facts.cache_ttl, None);
 
-    // Nine EDE options: the first eight kept, the ninth counted (see also
+    // Nine EDE options: only the first eight are kept (see also
     // many_ede_options_kept_bounded_and_scanned).
     let opts: Vec<(u16, &[u8])> = (0..9).map(|_| (edns_code::EDE, &b"\x00\x0f"[..])).collect();
     let mut m = Msg::response(ID, "blocked.example", rtype::A, 3);
     m.opt(1232, 0, 0, false, &opts);
     let s = check(&m, "blocked.example", rtype::A).unwrap();
-    assert_eq!((s.facts.ede.len(), s.facts.ede_dropped), (8, 1));
-    // Eight: none dropped.
+    assert_eq!(s.facts.ede.len(), 8);
+    // Eight: all kept.
     let mut m = Msg::response(ID, "blocked.example", rtype::A, 3);
     m.opt(1232, 0, 0, false, &opts[..8]);
     let s = check(&m, "blocked.example", rtype::A).unwrap();
-    assert_eq!((s.facts.ede.len(), s.facts.ede_dropped), (8, 0));
+    assert_eq!(s.facts.ede.len(), 8);
     // An EDE option shorter than its INFO-CODE.
     let mut m = Msg::response(ID, "blocked.example", rtype::A, 3);
     m.opt(1232, 0, 0, false, &[(edns_code::EDE, b"\x00")]);
@@ -301,7 +300,7 @@ fn tc_and_stale_not_cacheable() {
     // A TTL with the top bit set counts as 0 (RFC 2181 §8).
     let mut m = Msg::response(ID, "example.com", rtype::A, 0);
     m.rr(1, &ptr(12), rtype::A, 0x8000_0000, &a("192.0.2.1"));
-    assert_eq!(check(&m, "example.com", rtype::A).unwrap().facts.min_ttl, Some(0));
+    assert_eq!(check(&m, "example.com", rtype::A).unwrap().facts.cache_ttl, None);
 }
 
 #[test]
@@ -660,7 +659,6 @@ fn signed_dname_keeps_redirection_data_for_do0() {
         let s = check(&m, "www.old.example", rtype::A).unwrap();
         assert!(s.has_stripped_copy(), "the RRSIGs are stripped for DO=0");
         assert_eq!(s.facts.cache_ttl, Some(120));
-        assert_eq!(s.facts.min_ttl, Some(120));
         let v = crate::cache::CacheValue::new(s, std::time::SystemTime::now(), std::time::Instant::now());
         let d0 = decode(&super::cache::copy_message(&v, false));
         let t0: Vec<RecordType> = d0.answers.iter().map(|r| r.record_type()).collect();
@@ -729,8 +727,6 @@ fn negative_soa_and_ttl() {
     assert!(s.facts.soa);
     assert_eq!(s.facts.negative_ttl, Some(60), "min(900, 60)");
     assert_eq!(s.facts.cache_ttl, Some(60));
-    // Issue #173: the copies carry the SOA at its negative TTL, and min_ttl says so.
-    assert_eq!(s.facts.min_ttl, Some(60));
 
     // SOA TTL smaller than MINIMUM.
     let mut m = Msg::response(ID, "x.other.net", rtype::AAAA, 0);
@@ -1516,8 +1512,8 @@ fn rrset_limit() {
         300
     );
     assert!(!Invalid::RrsetTooLarge.reason().is_empty());
-    assert!(Invalid::RrsetTooLarge.is_size_limit() && Invalid::TooManyRecords.is_size_limit());
-    assert!(!Invalid::Undecodable.is_size_limit());
+    assert!(Invalid::RrsetTooLarge.leaves_upstream_unjudged());
+    assert!(Invalid::TooManyRecords.leaves_upstream_unjudged());
 
     // Duplicates don't count: 200 records, each twice, fit a limit of 200.
     let mut d = Msg::response(ID, "pool.example", rtype::A, 0);
@@ -1699,7 +1695,7 @@ fn svcb_malformations_cannot_cancel_out() {
 }
 
 /// W9: more than 8 EDE options is well-formed (README "Health": only malformed answers count
-/// against an upstream). The first 8 are kept in the facts and the rest counted ("Bounded"); an
+/// against an upstream). Only the first 8 are kept in the facts; an
 /// EDE 3 among the rest still marks the answer stale.
 #[test]
 fn many_ede_options_kept_bounded_and_scanned() {
@@ -1710,7 +1706,6 @@ fn many_ede_options_kept_bounded_and_scanned() {
     m.opt(1232, 0, 0, false, &opts);
     let s = check(&m, "blocked.example", rtype::A).unwrap();
     assert_eq!(s.facts.ede.len(), crate::answer::MAX_EDE);
-    assert_eq!(s.facts.ede_dropped, 2);
     assert!(s.facts.stale, "EDE 3 past the first 8 still counts");
     assert_eq!(s.facts.cache_ttl, None);
     // A malformed option anywhere is still malformed.

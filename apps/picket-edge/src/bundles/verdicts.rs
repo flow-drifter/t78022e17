@@ -6,7 +6,7 @@
 //!   SSD the set isn't loaded, lookups skip it, and `versions.not_loaded.verdict_sets` names it.
 //! - A head that extends the active one's chain (same base) applies only the new deltas, and
 //!   activates as a delta: the lookup client drops the RAM-tier entries those deltas supersede
-//!   ([`picket_lookup::LookupClient::activate_set_delta`]). A new base activates with
+//!   ([`picket_lookup::LookupClient::activate_set_delta_by_name`]). A new base activates with
 //!   [`picket_lookup::LookupClient::activate_set_base`], every RAM entry checked against the new
 //!   set off the hot path (in a blocking thread).
 //! - A page that fails its checksum is a miss; the file is deleted and fetched again

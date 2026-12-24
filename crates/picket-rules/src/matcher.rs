@@ -1123,19 +1123,6 @@ impl BundleMatcher {
         self.match_labels(&labels, &QueryCtx::default(), Mode::AnyQuery)
     }
 
-    /// The IP rules (not removed by `$badfilter`) whose ranges overlap `range`: how a warn or allow
-    /// bundle matches a block bundle's IP rule (bundles.md §3).
-    pub fn overlapping_ip_rules(&self, range: &crate::ip::IpRange) -> Vec<usize> {
-        let mut out: Vec<usize> = self
-            .ip_rules
-            .overlapping(range)
-            .filter(|&i| !matches!(self.effects.get(i), Some(BadfilterEffect::Removed { .. })))
-            .filter(|i| !self.left_out.contains(i))
-            .collect();
-        out.sort_unstable();
-        out
-    }
-
     /// Matches an address (an answer IP or HTTPS/SVCB hint, rules.md §6): IP rules by range, plus
     /// every rule that matches its Go text as AdGuard matches it.
     pub fn match_ip(&self, ip: IpAddr, ctx: &QueryCtx<'_>) -> MatchResult {
@@ -2377,14 +2364,14 @@ mod tests {
         assert_eq!(hits("12.0.0.1"), Vec::<usize>::new());
         assert_eq!(hits("2001:db8::5"), vec![5]);
         assert_eq!(hits("::ffff:10.1.2.3"), vec![0, 1, 2]);
-        assert_eq!(
-            nested.overlapping_ip_rules(&crate::ip::IpRange::parse("10.1.0.0/20").unwrap()),
-            vec![0, 1, 2]
-        );
-        assert_eq!(
-            nested.overlapping_ip_rules(&crate::ip::IpRange::parse("0.0.0.0/0").unwrap()),
-            vec![0, 1, 2, 3, 4]
-        );
+        let overlapping = |s: &str| {
+            let range = crate::ip::IpRange::parse(s).unwrap();
+            let mut v: Vec<usize> = nested.ip_rules.overlapping(&range).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(overlapping("10.1.0.0/20"), vec![0, 1, 2]);
+        assert_eq!(overlapping("0.0.0.0/0"), vec![0, 1, 2, 3, 4]);
         let da = m(&["||10.0.0^$denyallow=example.com"]);
         assert_eq!(
             da.match_ip("1.10.0.0".parse().unwrap(), &A).outcome,
