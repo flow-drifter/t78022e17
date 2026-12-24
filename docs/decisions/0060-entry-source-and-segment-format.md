@@ -543,10 +543,12 @@ the version records. `bundle_key_hits`, `bundle_shards`, the versions and the bu
 it takes the directory and three file numbers in a short transaction of their own, then, on a
 blocking thread, writes and syncs the files and places them (renamed into the directory,
 directory synced). A fresh build writes a base from its staged keys. Another writes a delta of
-its ops, and merges the view and the delta into a new base when the deltas would be more than
-eight, the deltas reach a quarter of the base's bytes, or the build drops the cold part. The
-run file is written again, its unchanged shards copied from the old one, when the build is
-fresh or changed an address shard; otherwise it is kept. It is written as it is read, one run at
+its ops. It merges the view and the delta into a new base when the deltas reach a quarter of the
+base's bytes or the build drops the cold part, and only the deltas, into one that keeps their
+deletions, when they would be more than eight. A build whose ops are at least half as many as the
+head's keys writes the new base without a delta. The run file is written again, its unchanged
+shards copied from the old one, when the build is fresh or changed an address shard; otherwise it
+is kept. It is written as it is read, one run at
 a time: the changed shards' names are in key order, so the old file's cursor and one query of
 the work file per changed shard, in name order, are merged as they go. What the commit holds for
 it is the writer's (its filter hashes up to 8 MiB, spilled past that, and the filter, 10 bits a
@@ -624,7 +626,7 @@ order comes from the store's external sorter.
 3. *One pass for a set of shards everywhere, and a test that counts passes.* Done: the
    registry counts passes over a head in test builds. A routine incremental build makes none
    (`compiler/keyset/tests.rs::a_routine_build_walks_the_head_a_bounded_number_of_times`: none
-   but for the build whose delta is merged into a new base, which makes one), and the large
+   but for the build whose delta is merged, which makes one), and the large
    address feed's routine build made none.
 4. *A damaged key set makes the next build fresh; edges get an ordinary new version with full
    bases; a log line says why; a damaged bundle blocks no other.* Done. A read or the scrub

@@ -6,7 +6,7 @@
 //! | File | Records |
 //! |---|---|
 //! | `bundles/<dir>/<seq>-b.kv` | a base: every key of the head as of one build |
-//! | `bundles/<dir>/<seq>-d.kv` | a delta: the keys one build changed, a tombstone for each it removed |
+//! | `bundles/<dir>/<seq>-d.kv` | a delta: the keys one build changed, or several merged, a tombstone for each it removed |
 //! | `bundles/<dir>/<seq>-i.kv` | the address runs, every address shard's, written whole when one changes |
 //!
 //! A key record's value is a head varint, the compiled value, then what the head's bits say
