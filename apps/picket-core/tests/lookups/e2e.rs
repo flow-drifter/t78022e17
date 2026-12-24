@@ -375,13 +375,9 @@ async fn ask_dns(addr: std::net::SocketAddr, id: u16, name: &str, qtype: u16) ->
     q.extend_from_slice(&qtype.to_be_bytes());
     q.extend_from_slice(&[0, 1]);
     q.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
-    let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    s.send_to(&q, addr).await.unwrap();
-    let mut buf = vec![0u8; 4096];
-    matches!(
-        tokio::time::timeout(Duration::from_secs(5), s.recv_from(&mut buf)).await,
-        Ok(Ok((n, _))) if n >= 12 && buf[3] & 0x0f == 0
-    )
+    common::edge::udp(addr, &q)
+        .await
+        .is_some_and(|r| r.len() >= 12 && r[3] & 0x0f == 0)
 }
 
 /// #186 review (decision record 0042), end to end: with `query_log: none` and an async attachment whose

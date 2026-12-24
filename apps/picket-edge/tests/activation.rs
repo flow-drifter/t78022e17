@@ -4798,14 +4798,8 @@ async fn queries_held_across_back_to_back_swaps() {
     let addr = r.edge.dns.listeners.local_addrs("lan-dns")[0];
     // The held query: in flight, holding the active state it loaded (pipeline.rs).
     let held = tokio::spawn(async move {
-        let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        s.send_to(&Q::new("held.example", 1).bytes(), addr).await.unwrap();
-        let mut buf = vec![0u8; 4096];
-        let (n, _) = tokio::time::timeout(Duration::from_secs(60), s.recv_from(&mut buf))
-            .await
-            .expect("the held query is answered")
-            .unwrap();
-        parse(&buf[..n])
+        let reply = udp_within(addr, &Q::new("held.example", 1).bytes(), Duration::from_secs(60)).await;
+        parse(&reply.expect("the held query is answered"))
     });
     assert!(wait_until(T, || entered.load(Ordering::SeqCst)).await);
     // Back-to-back swaps: the first goes through, the second waits for the held query.
@@ -4911,14 +4905,8 @@ async fn a_query_held_across_a_config_swap_decides_with_its_snapshots_provider()
     wait_live(&r, &cfg1).await;
     let addr = r.edge.dns.listeners.local_addrs("lan-dns")[0];
     let held = tokio::spawn(async move {
-        let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        s.send_to(&Q::new("held.example", 1).bytes(), addr).await.unwrap();
-        let mut buf = vec![0u8; 4096];
-        let (n, _) = tokio::time::timeout(Duration::from_secs(60), s.recv_from(&mut buf))
-            .await
-            .expect("the held query is answered")
-            .unwrap();
-        parse(&buf[..n])
+        let reply = udp_within(addr, &Q::new("held.example", 1).bytes(), Duration::from_secs(60)).await;
+        parse(&reply.expect("the held query is answered"))
     });
     assert!(wait_until(T, || entered.load(Ordering::SeqCst)).await);
     let cfg2 = core.set_config(&cfg("clean", "fedcba9876543210"));

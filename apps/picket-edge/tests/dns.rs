@@ -3261,14 +3261,13 @@ async fn group_down_condition_and_mixed_groups_refused() {
     );
     // The upstream answers again: after the breaker's open time a probe succeeds and it clears.
     dead.set(ok_upstream());
+    // One socket, kept to the end: a reply to one already closed would reach the port's next owner.
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     assert!(
         wait_until(Duration::from_secs(20), || {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "test mock server/client I/O where peer may disconnect"
-            )]
-            let _ = std::net::UdpSocket::bind("127.0.0.1:0")
-                .and_then(|s| s.send_to(&Q::new("probe.example", 1).bytes(), env.dns()));
+            probe
+                .send_to(&Q::new("probe.example", 1).bytes(), env.dns())
+                .unwrap();
             !edge.conditions.is_set(kind, Some("g"))
         })
         .await,
@@ -4294,16 +4293,13 @@ async fn a_wildcard_listener_answers_only_known_networks() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
     cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "[::]:0"}]);
-    let env = start(cfg, |_| {}).await;
-    let edge = Arc::clone(env.edge());
+    let env = start(cfg.clone(), |_| {}).await;
     let port = env.dns().port();
     let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     assert_eq!(udp_q(at, &Q::new("x.example", 1)).await.rcode, 0);
     assert_eq!(tcp_rcode(at, "y.example").await, 0);
-    let mut none = picket_edge::testkit::assignment("default", vec![]);
-    none.networks.clear();
-    let version = edge.active().config_version.clone().unwrap();
-    picket_edge::testkit::hold(&edge, none, &version);
+    cfg["lan"] = Value::Null;
+    env.set_config(&cfg).await;
     let asked = up.count();
     assert_eq!(udp_q(at, &Q::new("z.example", 1)).await.rcode, 5);
     assert_eq!(tcp_rcode(at, "z.example").await, 5);
@@ -4324,15 +4320,12 @@ async fn a_dot_client_without_a_profile_is_disconnected() {
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
         {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
     ]);
-    let (env, ca) = start_tls(cfg, "lan-dot", |_| {}).await;
-    let edge = env.edge();
+    let (env, ca) = start_tls(cfg.clone(), "lan-dot", |_| {}).await;
     let at = env.addr("lan-dot");
     let ask = async |sni: &str| dot(at, sni, &ca, &[Q::new("x.example", 1).bytes()]).await;
     assert_eq!(parse(&ask("dns.home.arpa").await.unwrap()[0]).rcode, 0);
-    let mut none = picket_edge::testkit::assignment("default", vec![]);
-    none.networks[0].profile = None;
-    let version = edge.active().config_version.clone().unwrap();
-    picket_edge::testkit::hold(edge, none, &version);
+    cfg["lan"] = json!({"profile": null});
+    env.set_config(&cfg).await;
     let closed = tokio::time::timeout(Duration::from_secs(2), ask("dns.home.arpa"))
         .await
         .expect("closed at once");
@@ -6417,13 +6410,7 @@ async fn assert_dns_answers_udp_and_tcp(addr: std::net::SocketAddr, name: &str) 
 }
 
 async fn udp_probe_brief(addr: std::net::SocketAddr, q: &[u8]) -> Option<Vec<u8>> {
-    let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    s.send_to(q, addr).await.unwrap();
-    let mut buf = vec![0u8; 4096];
-    match tokio::time::timeout(Duration::from_millis(250), s.recv_from(&mut buf)).await {
-        Ok(Ok((n, _))) => Some(buf[..n].to_vec()),
-        _ => None,
-    }
+    udp_within(addr, q, Duration::from_millis(250)).await
 }
 
 async fn assert_port_closed(addr: std::net::SocketAddr) {

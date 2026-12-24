@@ -773,13 +773,25 @@ where
 // Clients
 
 pub async fn udp(addr: SocketAddr, q: &[u8]) -> Option<Vec<u8>> {
+    udp_within(addr, q, Duration::from_secs(5)).await
+}
+
+/// The reply `addr` sends to `q` within `wait`. A datagram from anyone else is passed over: it may
+/// be a late reply to the port's last owner, in this test run or another.
+pub async fn udp_within(addr: SocketAddr, q: &[u8], wait: Duration) -> Option<Vec<u8>> {
     let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     s.send_to(q, addr).await.unwrap();
     let mut buf = vec![0u8; 65535];
-    match tokio::time::timeout(Duration::from_secs(5), s.recv_from(&mut buf)).await {
-        Ok(Ok((n, _))) => Some(buf[..n].to_vec()),
-        _ => None,
-    }
+    let reply = async {
+        loop {
+            let (n, from) = s.recv_from(&mut buf).await.ok()?;
+            if from == addr {
+                return Some(n);
+            }
+        }
+    };
+    let n = tokio::time::timeout(wait, reply).await.ok()??;
+    Some(buf[..n].to_vec())
 }
 
 pub async fn udp_q(addr: SocketAddr, q: &Q) -> Msg {

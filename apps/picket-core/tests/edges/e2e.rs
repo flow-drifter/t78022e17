@@ -413,13 +413,9 @@ fn ede_codes(m: &[u8]) -> Vec<u16> {
 
 /// True when the edge's listener at `addr` blocks `name`: an answer with EDE 15 (Blocked).
 async fn blocked(addr: std::net::SocketAddr, name: &str) -> bool {
-    let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    s.send_to(&dns_query(0x4242, name), addr).await.unwrap();
-    let mut buf = vec![0u8; 4096];
-    match tokio::time::timeout(Duration::from_secs(5), s.recv_from(&mut buf)).await {
-        Ok(Ok((n, _))) => ede_codes(&buf[..n]).contains(&15),
-        _ => false,
-    }
+    common::edge::udp(addr, &dns_query(0x4242, name))
+        .await
+        .is_some_and(|r| ede_codes(&r).contains(&15))
 }
 
 /// Starts the real edge in `d` against `c` and approves it. Returns it with its id.
