@@ -193,11 +193,13 @@ pub fn verdicts_root(edge: &Edge) -> Option<PathBuf> {
     edge.storage.verdict_root().map(|r| r.join("verdicts"))
 }
 
+const COLD_DIR: &str = "cold";
+
 /// A file's path in `root` for `scope` (a bundle or provider id).
 pub fn blob_path(root: &Path, tree: Tree, scope: &str, id: &str) -> PathBuf {
     match tree {
         Tree::Hot | Tree::Verdicts => root.join(scope).join("blobs").join(id),
-        Tree::Cold => root.join(scope).join("cold").join(id),
+        Tree::Cold => root.join(scope).join(COLD_DIR).join(id),
     }
 }
 
@@ -355,7 +357,7 @@ pub async fn fetch_local(
         && let Some(core) = edge.core.load_full()
     {
         let p = blob_path(w, tree, scope, id);
-        match download_to(edge, &core, &p, id, key, max).await {
+        match download_to(edge, &core, &p, id, key, max, None).await {
             Ok(()) => return Ok(Local::Path(p)),
             Err(e) if goes_to_memory(edge, &e) => {}
             Err(e) => return Err(unreadable.explain(e)),
@@ -447,7 +449,7 @@ async fn fetch_from_core(
     if let Some(p) = &dest
         && !is_head
     {
-        match download_to(edge, &core, p, id, key, max).await {
+        match download_to(edge, &core, p, id, key, max, None).await {
             Ok(()) => {
                 let p2 = p.clone();
                 match tokio::task::spawn_blocking(move || fsutil::read_nofollow_bounded(&p2, max)).await {
@@ -508,6 +510,7 @@ async fn download_to(
     id: &str,
     key: &str,
     max: u64,
+    install: Option<Install>,
 ) -> Result<(), StepError> {
     let dir = path
         .parent()
@@ -522,7 +525,7 @@ async fn download_to(
             id,
             max,
             &|n| edge.storage.admit(path, n),
-            charge(edge, path, None),
+            charge(edge, path, install),
         )
         .await
     {
@@ -590,6 +593,13 @@ pub(super) async fn copy_or_download(
     max: u64,
     is_head: bool,
 ) -> Result<(), StepError> {
+    // The follower can find the same missing page file as a read-triggered repair.
+    // Lock before verifying so the second installer sees the first one's replacement.
+    let install = if dest.parent().is_some_and(|dir| dir.ends_with(COLD_DIR)) {
+        Some(Arc::new(edge.bundles.pages.lock_install(id).await))
+    } else {
+        None
+    };
     // Hashes and copies stream (64 KiB at a time): a move never holds a file in RAM.
     let mut unreadable = Unreadable::default();
     match verifies(dest, id, max).await {
@@ -611,7 +621,7 @@ pub(super) async fn copy_or_download(
             dest,
             tokio::fs::metadata(src).await.map_or(max, |m| m.len()),
         )?;
-        let charge = charge(edge, dest, None);
+        let charge = charge(edge, dest, install.clone());
         let (src, dst) = (src.clone(), dest.to_owned());
         let copied = tokio::task::spawn_blocking(move || {
             fsutil::accounted_write(&dst, || copy_file(&src, &dst), charge)
@@ -622,7 +632,7 @@ pub(super) async fn copy_or_download(
             Ok(()) => match verifies(dest, id, max).await {
                 Ok(true) => return Ok(()),
                 Ok(false) => {
-                    remove(edge, dest, None).await;
+                    remove(edge, dest, install).await;
                     return Err(StepError::retry(
                         "store",
                         format!("{}: the copy doesn't verify", dest.display()),
@@ -635,7 +645,7 @@ pub(super) async fn copy_or_download(
             }
         }
     }
-    download_copy(edge, dest, id, key, max, is_head)
+    download_copy(edge, dest, id, key, max, is_head, install)
         .await
         .map_err(|e| unreadable.explain(e))
 }
@@ -648,6 +658,7 @@ async fn download_copy(
     key: &str,
     max: u64,
     is_head: bool,
+    install: Option<Install>,
 ) -> Result<(), StepError> {
     let Some(core) = edge.core.load_full() else {
         return Err(StepError::retry(
@@ -672,7 +683,7 @@ async fn download_copy(
             .1
             .map_err(|e| StepError::retry("store", format!("{}: {e}", dest.display())));
     }
-    download_to(edge, &core, dest, id, key, max).await
+    download_to(edge, &core, dest, id, key, max, install).await
 }
 
 /// Copies `src` to `dest` (tmp → fsync → rename, 0640, then the directory synced), streaming.
