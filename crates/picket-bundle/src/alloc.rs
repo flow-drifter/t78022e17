@@ -335,6 +335,19 @@ impl KeyLive {
     pub fn key_bytes(&self) -> u64 {
         self.key_bytes
     }
+
+    /// About the bytes this takes itself, each key's allocation counted with 16 more than its length.
+    pub fn memory_usage(&self) -> usize {
+        let slots = self
+            .keys
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(Vec<u8>, u8)>());
+        let keys = usize::try_from(self.key_bytes).unwrap_or(usize::MAX);
+        slots
+            .saturating_add(keys)
+            .saturating_add(self.keys.len().saturating_mul(16))
+            .saturating_add(std::mem::size_of_val(self.files.as_slice()))
+    }
 }
 
 /// The runs of an IP overlay built from a chain (#153 §5.1): each delta paints its deletes, then
@@ -420,6 +433,15 @@ impl RangeLive {
     /// are bounded by.
     pub fn peak_runs(&self) -> u64 {
         self.peak
+    }
+
+    /// About the bytes this takes itself: a tree's nodes are at least half full.
+    pub fn memory_usage(&self) -> usize {
+        let runs = self
+            .staged
+            .len()
+            .saturating_mul(std::mem::size_of::<[(u128, u128); 2]>());
+        runs.saturating_add(std::mem::size_of_val(self.files.as_slice()))
     }
 }
 

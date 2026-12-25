@@ -12,6 +12,7 @@
 //! | [`build`] | the build job: collect, expand, key pass |
 //! | [`ipfold`] | the IP pass in bounded steps: staged rules, a resumable fold, changed shards' runs |
 //! | [`assemble`] | IP shards, patterns, shard plans, bases, deltas, segments, `overrides.bin`, head |
+//! | [`chains`] | what the last builds knew about the parts' delta chains, in memory |
 //! | [`side_index`] | the allow and answer items a head's `overrides.bin` and `answers_digest` come from |
 //! | [`commit`] | the one transaction that publishes a version |
 //! | [`tier`] | hot/cold placement, ranking, re-rank, promotions |
@@ -64,6 +65,7 @@ pub mod assemble;
 pub mod broad;
 pub mod budget;
 pub mod build;
+mod chains;
 pub mod commit;
 pub mod compile;
 pub mod guard;
@@ -261,6 +263,8 @@ pub struct Compiler {
     /// Per bundle: the digest of its pattern rules and the reference's admission of them, so a
     /// build whose patterns didn't change skips building every regex to cost it.
     admissions: Mutex<HashMap<String, (String, assemble::CostedAdmission)>>,
+    /// What the last builds knew about their parts' delta chains.
+    chains: Mutex<chains::Chains>,
     /// Per reference or allow bundle, how many names it held when a warning check last counted them.
     names: Mutex<HashMap<String, (warn::Source, u64)>>,
     /// Tiering dry runs aren't submitted (tests watching a split held for its dry run).
@@ -471,6 +475,10 @@ impl Compiler {
             .map(|(_, a)| a.clone())
     }
 
+    pub(crate) fn chains(&self) -> std::sync::MutexGuard<'_, chains::Chains> {
+        self.chains.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The names reference or allow bundle `id` holds, when they were counted as `source` has them.
     pub(crate) fn names_of(&self, id: &str, source: &warn::Source) -> Option<u64> {
         let names = self.names.lock().ok()?;
@@ -491,6 +499,7 @@ impl Compiler {
         if let Ok(mut m) = self.names.lock() {
             m.retain(|id, _| model.bundles.contains_key(id));
         }
+        self.chains().retain(|id| model.bundles.contains_key(id));
     }
 
     pub(crate) fn remember_admission(&self, bundle: &str, digest: String, a: assemble::CostedAdmission) {

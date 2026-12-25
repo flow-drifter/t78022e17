@@ -506,6 +506,102 @@ async fn heads_hint_what_the_edge_builds_at_boundary_sizes() {
     }
 }
 
+/// #2265: a build that adds a delta reads none of the chain's earlier ones, which it knows from the
+/// build before, and still says exactly what an edge holds. A core that starts again reads them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_reads_none_of_the_earlier_deltas() {
+    use picket_bundle::alloc::{ip_shard_cost, shard_cost};
+    use picket_bundle::compile::BlobSource;
+    let mut c = core().await;
+    for (id, def) in [
+        ("hf", json!({})),
+        ("cf", json!({})),
+        ("ipf", json!({"format": "plain"})),
+    ] {
+        manual_feed(&c, id, def).await;
+    }
+    let feeds = json!([{"feed": "hf"}, {"feed": "cf", "tier": "cold"}, {"feed": "ipf"}]);
+    put_entity(
+        &c,
+        "bundles",
+        "chain",
+        json!({"id": "chain", "name": "chain", "feeds": feeds}),
+    )
+    .await;
+    // Of each part some entries stay, one goes, one comes, and one that went comes back.
+    let update = async |c: &Core, i: u32| {
+        let names = |p: &str| -> String {
+            let own = (i..i + 60)
+                .map(|n| format!("||{p}{n}.example^\n"))
+                .collect::<String>();
+            own + if i % 2 == 0 { "||back.example^\n" } else { "" }
+        };
+        save(c, "hf", &names("h")).await;
+        save(c, "cf", &names("c")).await;
+        let ips: String = (i..i + 60).map(|n| format!("192.0.2.{}\n", 2 * n)).collect();
+        save(c, "ipf", &ips).await;
+        build(c, "chain").await
+    };
+    // The chains' lengths, hot, cold and IP, and their deltas.
+    let chains = |c: &Core, head: &str| -> (Vec<usize>, Vec<String>) {
+        let h = load(c, head).2;
+        let keys = h.shards.iter().chain(&h.cold_shards).map(|s| &s.deltas);
+        let of: Vec<_> = keys.chain(h.ip_shards.iter().map(|s| &s.deltas)).collect();
+        let lengths = of.iter().map(|d| d.len()).collect();
+        (
+            lengths,
+            of.into_iter().flatten().map(|d| d.blake3.clone()).collect(),
+        )
+    };
+    let check = |c: &Core, head: &str| {
+        check_hints(c, head);
+        let (blobs, h) = (DirBlobs(c.dir.path().to_path_buf()), load(c, head).2);
+        for s in h.shards.iter().chain(&h.cold_shards) {
+            let want = shard_cost(s, &|id| blobs.blob(id)).unwrap();
+            assert_eq!((s.ram, s.scratch), (want.ram, want.scratch), "shard {}", s.shard);
+        }
+        for s in &h.ip_shards {
+            let want = ip_shard_cost(s, &|id| blobs.blob(id)).unwrap();
+            assert_eq!(
+                (s.ram, s.scratch),
+                (want.ram, want.scratch),
+                "ip shard {}",
+                s.ip_shard
+            );
+        }
+    };
+    let away = |c: &Core, id: &str| {
+        let at = picket_core::blobs::path(c.dir.path(), id).unwrap();
+        (at.with_extension("away"), at)
+    };
+    let mut head = update(&c, 0).await.unwrap();
+    for i in 1..=8 {
+        let (lengths, earlier) = chains(&c, &head);
+        let n = i as usize;
+        assert_eq!(lengths, [n, n - 1, n - 1]);
+        // The first build after a start needs them.
+        if i != 5 {
+            for (aside, at) in earlier.iter().map(|id| away(&c, id)) {
+                std::fs::rename(at, aside).unwrap();
+            }
+        }
+        head = update(&c, i).await.unwrap();
+        if i != 5 {
+            for (aside, at) in earlier.iter().map(|id| away(&c, id)) {
+                std::fs::rename(aside, at).unwrap();
+            }
+        }
+        check(&c, &head);
+        if i == 4 {
+            c.stop.cancel();
+            let dir = tempfile::tempdir().unwrap();
+            common::snapshot_dir(c.dir.path(), dir.path());
+            c = common::start_core_in(dir, c.init.clone(), picket_core::run::StartOptions::default()).await;
+        }
+    }
+    assert_eq!(chains(&c, &head).0, [9, 8, 8]);
+}
+
 /// The answer rules' stored orders in a head's `rich.json`: each object with a `dnsrewrite`,
 /// with its `order` (#153 §6.6).
 fn answer_orders(c: &Core, head: &picket_bundle::Head) -> Vec<String> {
