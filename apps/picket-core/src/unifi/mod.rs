@@ -73,8 +73,8 @@ pub const WRITE_TTL_S: i64 = 15 * 60;
 pub const STALE_REFRESHES: u64 = 3;
 /// Most bindings in all.
 pub const MAX_BINDINGS: usize = 4096;
-/// Grace window after a controller is created or replaced before a missing initial snapshot raises
-/// `unifi_snapshot_expired`.
+/// Grace window after a controller is created, replaced or renewed before a missing initial
+/// snapshot raises `unifi_snapshot_expired`.
 pub const INITIAL_SNAPSHOT_GRACE_S: u64 = 60;
 /// How far ahead of core's clock a read or snapshot may be dated and still count.
 pub const MAX_SKEW_S: i64 = 60;

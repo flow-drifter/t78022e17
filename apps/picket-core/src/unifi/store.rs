@@ -115,8 +115,9 @@ fn forget_controller(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<()> {
 
 /// An in-place change of a secret or trust store can point a controller that uses it at another
 /// inventory even when the controller settings still name the same secret and trust store: each
-/// such controller starts a new generation.
-fn renew(tx: &Transaction<'_>, column: &str, value: &str) -> rusqlite::Result<()> {
+/// such controller starts a new generation. `updated_at` moves with it, which gives the edge the
+/// same time for its first read as after a replaced controller (`INITIAL_SNAPSHOT_GRACE_S`).
+fn renew(tx: &Transaction<'_>, now: Timestamp, column: &str, value: &str) -> rusqlite::Result<()> {
     let edges: Vec<String> = tx
         .prepare(&format!(
             "SELECT edge_id FROM unifi_controllers WHERE {column} = ?1"
@@ -126,8 +127,9 @@ fn renew(tx: &Transaction<'_>, column: &str, value: &str) -> rusqlite::Result<()
     for edge in edges {
         forget_controller(tx, &edge)?;
         tx.execute(
-            "UPDATE unifi_controllers SET generation = ?1, multi_site_refused = 0 WHERE edge_id = ?2",
-            params![picket_api::ids::new_id64(), edge],
+            "UPDATE unifi_controllers SET generation = ?1, multi_site_refused = 0, updated_at = ?2
+             WHERE edge_id = ?3",
+            params![picket_api::ids::new_id64(), crate::util::ts(&now), edge],
         )?;
     }
     Ok(())
@@ -135,18 +137,18 @@ fn renew(tx: &Transaction<'_>, column: &str, value: &str) -> rusqlite::Result<()
 
 /// `edge`'s controller now reports another site under the same settings: as far as what it said
 /// can be believed, it is another controller, and starts anew.
-pub fn site_changed(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<()> {
-    renew(tx, "edge_id", edge)
+pub fn site_changed(tx: &Transaction<'_>, now: Timestamp, edge: &str) -> rusqlite::Result<()> {
+    renew(tx, now, "edge_id", edge)
 }
 
 /// Secret `name`'s value changed: every controller whose API key it holds starts anew.
-pub fn secret_changed(tx: &Transaction<'_>, name: &str) -> rusqlite::Result<()> {
-    renew(tx, "api_key_secret", name)
+pub fn secret_changed(tx: &Transaction<'_>, now: Timestamp, name: &str) -> rusqlite::Result<()> {
+    renew(tx, now, "api_key_secret", name)
 }
 
 /// Trust store `id`'s certificates changed: every controller that trusts it starts anew.
-pub fn trust_store_changed(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<()> {
-    renew(tx, "trust_store_id", id)
+pub fn trust_store_changed(tx: &Transaction<'_>, now: Timestamp, id: &str) -> rusqlite::Result<()> {
+    renew(tx, now, "trust_store_id", id)
 }
 
 /// Sets `v.edge`'s controller (`v.generation` is ignored): the generation stays when `v` is the

@@ -4,7 +4,8 @@
 //!   store is never deleted while something trusts it (its "Used by", [`refs`]).
 //! - **Storage.** The `trust_stores` row.
 //! - **Sets off.** New certificates give every feed provider that trusts the store, directly
-//!   or through its HTTPS proxy, a new route ([`SetOff::ProviderRoute`]).
+//!   or through its HTTPS proxy, a new route ([`SetOff::ProviderRoute`]), and every UniFi
+//!   controller that trusts it a new generation.
 
 use anyhow::Result;
 use rusqlite::Transaction;
@@ -66,7 +67,7 @@ impl Handler for TrustStore {
 
     fn persist(
         tx: &Transaction<'_>,
-        _now: jiff::Timestamp,
+        now: jiff::Timestamp,
         before: &Model,
         after: &Model,
         id: &str,
@@ -79,6 +80,7 @@ impl Handler for TrustStore {
             .get(id)
             .is_some_and(|old| old.pem != store.pem || old.mozilla_roots != store.mozilla_roots)
         {
+            crate::unifi::store::trust_store_changed(tx, now, id)?;
             let mut providers = tx.prepare("SELECT id FROM feed_providers WHERE trust_store_id = ?1")?;
             let ids: Vec<String> = providers
                 .query_map([id], |r| r.get::<_, String>(0))?
