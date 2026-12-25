@@ -17,8 +17,8 @@
 //! - **Secrets** go on their own ([`Convergence::apply_secrets`]): a new envelope is fetched
 //!   (or read from `secrets/`), opened with the edge's key and its values handed to the lookup
 //!   clients and the proxy routes (#66), before and apart from any activation, so a rotation never waits on a bundle.
-//! - **The config** is fetched by id only when it changed (`config/<id>.json` keeps the last 3,
-//!   as served) and goes with the targets through the [`crate::hooks::Activator`] until the edge runs what the
+//! - **The config** is fetched by id only when it changed (`config/<id>.json`, as
+//!   served) and goes with the targets through the [`crate::hooks::Activator`] until the edge runs what the
 //!   manifest names, retried with backoff. `config/<id>.json` is written only when the config
 //!   changes; `state.json` then too, and around each attempt on targets the edge doesn't serve
 //!   yet, which it marks as under way (#56, [`crate::oom`]).
@@ -51,6 +51,7 @@ use crate::fsutil::{self, WriteOpts};
 use crate::hooks::{Activation, ActivationTarget, Component};
 use crate::logs::fields;
 use crate::paths::DataLayout;
+use crate::starts;
 use crate::state::{KEEP_CONFIGS, State, StoredConfig};
 use crate::update::{InstallDecision, decide_install};
 
@@ -572,70 +573,35 @@ pub fn delete_unreferenced_configs(layout: &DataLayout, state: &State) {
     }
 }
 
-/// The stored configs that can never run: missing, failing their BLAKE3 hash, or not parsing.
-/// A file that can't be read for another reason (permissions, an I/O error) isn't counted: that
-/// may pass. Startup drops these from `state.json` and deletes their files, so `have` lists only
-/// configs the edge holds (api.md §3).
-pub fn unusable_stored(layout: &DataLayout, state: &State) -> Vec<String> {
-    let mut out = vec![];
-    for sc in &state.configs {
-        let path = layout.config_dir().join(format!("{}.json", sc.hash));
-        let bad = match fsutil::read_nofollow_bounded(&path, MAX_CONFIG) {
-            Ok(b) => {
-                picket_api::ids::object_id(&b) != sc.hash
-                    || check_shape(&b).is_err()
-                    || serde_json::from_slice::<EdgeConfig>(&b).is_err()
-            }
-            Err(e) => matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
-            ),
-        };
-        if bad {
-            out.push(sc.hash.clone());
-        }
+/// Reads the stored config `sc`: its bytes are the ones its id names (BLAKE3) and parse.
+fn read_stored(layout: &DataLayout, sc: &StoredConfig) -> std::io::Result<EdgeConfig> {
+    use std::io::{Error, ErrorKind::InvalidData};
+    let bytes =
+        fsutil::read_nofollow_bounded(&layout.config_dir().join(format!("{}.json", sc.hash)), MAX_CONFIG)?;
+    if picket_api::ids::object_id(&bytes) != sc.hash {
+        return Err(Error::new(InvalidData, "it fails its BLAKE3 check"));
     }
-    out
+    check_shape(&bytes).map_err(|e| Error::new(InvalidData, e.to_string()))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| Error::new(InvalidData, format!("it doesn't parse: {}", json_error(&e))))
 }
 
-/// The stored configs that verify (BLAKE3 of the file = its id) and parse, newest first
-/// (edge.md §3 step 1), without targets (`active.json` keeps the heads each ran with). A failing
-/// one is reported and skipped.
-pub fn load_stored(layout: &DataLayout, state: &State) -> Vec<(StoredConfig, Arc<Desired>, Arc<Vec<u8>>)> {
-    let mut out = vec![];
-    for sc in &state.configs {
-        let path = layout.config_dir().join(format!("{}.json", sc.hash));
-        let bytes = match fsutil::read_nofollow_bounded(&path, MAX_CONFIG) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!("stored config {}: {}", path.display(), crate::diag::cap(e));
-                continue;
-            }
-        };
-        if picket_api::ids::object_id(&bytes) != sc.hash {
-            tracing::warn!(
-                "stored config {} fails its BLAKE3 check; skipping it",
-                path.display()
-            );
-            continue;
-        }
-        if let Err(e) = check_shape(&bytes) {
-            tracing::warn!("stored config {} refused: {e}", path.display());
-            continue;
-        }
-        match serde_json::from_slice::<EdgeConfig>(&bytes) {
-            Ok(c) => out.push((sc.clone(), effective(Desired::from_policy(c)), Arc::new(bytes))),
-            Err(e) => tracing::warn!(
-                "stored config {} doesn't parse: {}",
-                path.display(),
-                json_error(&e)
-            ),
-        }
-    }
-    out
+/// The stored config, if there is one, without targets (`active.json` keeps the heads it ran with).
+/// One that is missing, damaged or can't be read is an error. Another one is never run in its
+/// place: the edge would refuse every client under it, and give the firewall helper rules the
+/// newest config replaced (decision record 0340).
+pub fn load_stored(
+    layout: &DataLayout,
+    state: &State,
+) -> std::io::Result<Option<(StoredConfig, Arc<Desired>)>> {
+    let Some(sc) = state.configs.first() else {
+        return Ok(None);
+    };
+    let c = read_stored(layout, sc)?;
+    Ok(Some((sc.clone(), effective(Desired::from_policy(c)))))
 }
 
-/// Records the config id as the newest stored version, keeping the last 3.
+/// Records the config id as the stored one.
 /// Note: `picket-unifi-guard` relies on `configs[0].hash` naming the newest `config/<hash>.json`.
 pub(crate) fn push_config(s: &mut State, hash: &str) {
     s.configs.retain(|c| c.hash != hash);
@@ -793,12 +759,13 @@ pub async fn secrets_from_disk(edge: &Edge) {
 /// with them.
 const FIRST_SSD_CHECK: Duration = Duration::from_secs(2);
 
-/// Runs the newest stored config the activator accepts and returns the running config's ID.
+/// Runs the stored config and returns the running config's id. One that can't run leaves the edge
+/// without any: it answers no DNS and the bundle follower tries again every few seconds.
 /// Startup, the bundle follower and core can race to activate the first config.
 pub async fn start_from_disk(edge: &Edge) -> Option<String> {
     // Neither a config nor its secrets are read.
     if edge.closed {
-        crate::starts::closed(edge).await;
+        starts::closed(edge).await;
         return None;
     }
     run_stored(edge).await
@@ -822,7 +789,7 @@ async fn run_stored(edge: &Edge) -> Option<String> {
         if active.config.is_some() {
             return active.config_hash.clone();
         }
-        tracing::warn!("interface inventory not ready within {limit:?}; deferring stored config activation");
+        starts::cannot_run(edge, "the network interfaces can't be read", false).await;
         return None;
     }
     secrets_from_disk(edge).await;
@@ -831,59 +798,46 @@ async fn run_stored(edge: &Edge) -> Option<String> {
     let stored = tokio::task::spawn_blocking(move || load_stored(&layout, &state))
         .await
         .ok()?;
-    let newest = stored.first().map(|(sc, _, _)| sc.hash.clone());
-    'select: loop {
-        for (sc, cfg, _) in &stored {
-            let target = ActivationTarget {
-                object_id: sc.hash.clone(),
-                config_version: sc.hash.clone(),
-                config_hash: sc.hash.clone(),
-                config: Arc::clone(cfg),
-                config_changed: true,
-                from_disk: true,
-                attempt_id: None,
-                cautious: false,
-                assignment: None,
-            };
-            match edge.hooks.activator().activate(edge, &target).await {
-                Activation::Active => {
-                    if newest.as_deref() != Some(sc.hash.as_str()) {
-                        tracing::warn!(
-                            "running an older stored config ({}): the newest can't run",
-                            picket_api::ids::short_id(&sc.hash)
-                        );
-                    }
-                    return Some(sc.hash.clone());
-                }
-                Activation::Retry { reason, .. } if !edge.dns.interfaces.has_fresh_complete_local_table() => {
-                    let active = edge.active();
-                    if active.config.is_some() {
-                        return active.config_hash.clone();
-                    }
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if !remaining.is_zero() && edge.dns.interfaces.first_read(remaining).await {
-                        continue 'select;
-                    }
-                    tracing::warn!(
-                        "stored config {} deferred while interface inventory is unavailable: {reason}",
-                        picket_api::ids::short_id(&sc.hash)
-                    );
-                    return None;
-                }
-                Activation::Retry { reason, .. } | Activation::Failed { reason, .. } => {
-                    // Refused because a config already runs: nothing is wrong with this one, and
-                    // there is nothing left to start.
-                    let active = edge.active();
-                    if active.config.is_some() {
-                        return active.config_hash.clone();
-                    }
-                    tracing::warn!(
-                        "stored config {} can't run: {reason}",
-                        picket_api::ids::short_id(&sc.hash)
-                    );
-                }
+    let (sc, cfg) = match stored {
+        Ok(stored) => stored?,
+        Err(e) => {
+            use std::io::ErrorKind::{InvalidData, NotFound};
+            // Another error may pass.
+            let for_good = matches!(e.kind(), NotFound | InvalidData);
+            starts::cannot_run(edge, &format!("reading it: {}", crate::diag::cap(e)), for_good).await;
+            return None;
+        }
+    };
+    loop {
+        let target = ActivationTarget {
+            object_id: sc.hash.clone(),
+            config_version: sc.hash.clone(),
+            config_hash: sc.hash.clone(),
+            config: Arc::clone(&cfg),
+            config_changed: true,
+            from_disk: true,
+            attempt_id: None,
+            cautious: false,
+            assignment: None,
+        };
+        let outcome = edge.hooks.activator().activate(edge, &target).await;
+        let for_good = matches!(outcome, Activation::Failed { .. });
+        let (Activation::Retry { reason, .. } | Activation::Failed { reason, .. }) = outcome else {
+            return Some(sc.hash);
+        };
+        // Refused because a config already runs: nothing is wrong with this one, and there is
+        // nothing left to start.
+        let active = edge.active();
+        if active.config.is_some() {
+            return active.config_hash.clone();
+        }
+        if !for_good && !edge.dns.interfaces.has_fresh_complete_local_table() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if !remaining.is_zero() && edge.dns.interfaces.first_read(remaining).await {
+                continue;
             }
         }
+        starts::cannot_run(edge, &reason, for_good).await;
         return None;
     }
 }
@@ -1802,7 +1756,7 @@ impl Convergence {
         let done = matches!(outcome, Activation::Active);
         match outcome {
             Activation::Active => {
-                // A cold start may have fallen back to a previous entry. When a staged assignment
+                // `state.json` may not name it yet, after a write that failed. When a staged assignment
                 // was committed with this activation, both the config file and `state.json` entry
                 // were already persisted together in the same transaction.
                 // Either way an earlier config's write that still waits is off: this one runs.
@@ -2564,40 +2518,35 @@ mod tests {
     }
 
     #[test]
-    fn stored_configs_keep_three_and_verify() {
+    fn only_the_newest_config_is_stored_and_it_verifies() {
         let d = tempfile::tempdir().unwrap();
         let layout = DataLayout::new(d.path());
         let mut state = State::default();
         let mut hashes = vec![];
-        for i in 0..4 {
+        for i in 0..2 {
             let bytes = serde_json::to_vec(&serde_json::json!({"cache": {"size_mib": i + 1}})).unwrap();
             let h = picket_api::ids::object_id(&bytes);
             store_config_file(&layout, &h, &bytes).unwrap();
             push_config(&mut state, &h);
             hashes.push(h);
         }
-        assert_eq!(state.configs.len(), 3);
-        assert_eq!(state.configs[0].hash, hashes[3]);
+        let path = |h: &str| layout.config_dir().join(format!("{h}.json"));
+        assert_eq!(state.configs.len(), 1);
+        assert_eq!(state.configs[0].hash, hashes[1]);
         delete_unreferenced_configs(&layout, &state);
-        assert!(!layout.config_dir().join(format!("{}.json", hashes[0])).exists());
-        let m = std::fs::metadata(layout.config_dir().join(format!("{}.json", hashes[3]))).unwrap();
+        assert!(!path(&hashes[0]).exists());
+        let m = std::fs::metadata(path(&hashes[1])).unwrap();
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(m.permissions().mode() & 0o777, 0o600);
-        // Corrupt the newest: it is skipped.
-        std::fs::write(
-            layout.config_dir().join(format!("{}.json", hashes[3])),
-            b"{\"tampered\":1}",
-        )
-        .unwrap();
-        let loaded = load_stored(&layout, &state);
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[0].0.hash, hashes[2]);
-        // The tampered one and a missing one can never run; an unreadable one might.
-        std::fs::remove_file(layout.config_dir().join(format!("{}.json", hashes[1]))).unwrap();
-        assert_eq!(
-            unusable_stored(&layout, &state),
-            vec![hashes[3].clone(), hashes[1].clone()]
-        );
+        let (sc, _) = load_stored(&layout, &state).unwrap().unwrap();
+        assert_eq!(sc.hash, hashes[1]);
+        assert!(load_stored(&layout, &State::default()).unwrap().is_none());
+        use std::io::ErrorKind::{InvalidData, NotFound};
+        let error = || load_stored(&layout, &state).unwrap_err().kind();
+        std::fs::write(path(&hashes[1]), b"{\"tampered\":1}").unwrap();
+        assert_eq!(error(), InvalidData);
+        std::fs::remove_file(path(&hashes[1])).unwrap();
+        assert_eq!(error(), NotFound);
     }
 
     #[test]
@@ -2635,7 +2584,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_from_disk_restarts_from_newest_when_inventory_drops_mid_loop() {
+    async fn start_from_disk_tries_again_when_the_inventory_drops_meanwhile() {
         use crate::dns::interfaces::{Interfaces, Table};
         use crate::hooks::{Activator, Component};
         use crate::service::{Options, Tuning, start};
@@ -2691,23 +2640,11 @@ mod tests {
         .await
         .unwrap();
 
-        // Store two valid configs (older then newer) so newest is first in state.configs.
-        let old_bytes = serde_json::to_vec(&serde_json::json!({"cache": {"size_mib": 1}})).unwrap();
-        let new_bytes = serde_json::to_vec(&serde_json::json!({"cache": {"size_mib": 2}})).unwrap();
-        let old_hash = picket_api::ids::object_id(&old_bytes);
-        let new_hash = picket_api::ids::object_id(&new_bytes);
-        store_config_file(&r.edge.layout, &old_hash, &old_bytes).unwrap();
-        store_config_file(&r.edge.layout, &new_hash, &new_bytes).unwrap();
-        r.edge
-            .state
-            .update({
-                let (oh, nh) = (old_hash.clone(), new_hash.clone());
-                move |s| {
-                    push_config(s, &oh);
-                    push_config(s, &nh);
-                }
-            })
-            .unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({"cache": {"size_mib": 2}})).unwrap();
+        let hash = picket_api::ids::object_id(&bytes);
+        store_config_file(&r.edge.layout, &hash, &bytes).unwrap();
+        let h = hash.clone();
+        r.edge.state.update(move |s| push_config(s, &h)).unwrap();
 
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         r.edge.hooks.set_activator(Box::new(DropOnce {
@@ -2716,12 +2653,8 @@ mod tests {
         }));
 
         let selected = start_from_disk(&r.edge).await;
-        assert_eq!(selected.as_deref(), Some(new_hash.as_str()));
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![new_hash.clone(), new_hash],
-            "must restart from newest instead of advancing to older candidate"
-        );
+        assert_eq!(selected.as_deref(), Some(hash.as_str()));
+        assert_eq!(*seen.lock().unwrap(), [hash.clone(), hash]);
         r.shutdown().await;
     }
 }

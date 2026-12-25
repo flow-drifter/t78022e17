@@ -1105,9 +1105,8 @@ pub mod event_kind {
     /// - `after_degraded`: `{target, reason, leftover_of}`. The attempt runs from a leftover, so
     ///   it is degraded even when it fits: the state the failed revert of `leftover_of` left, or
     ///   (`leftover_of` null) a start from disk's.
-    /// - `start_from_disk`: `{target, reason, newest, bundles, attempt_id, previous_object,
-    ///   leftover_objects, seq_start}`. A start from disk serves other than the newest stored
-    ///   config: an older one (`newest`, the newest's object, which can't run; else null), or
+    /// - `start_from_disk`: `{target, reason, bundles, attempt_id, previous_object,
+    ///   leftover_objects, seq_start}`. A start from disk serves other than its stored config:
     ///   `bundles` whose stored head loads from neither the store nor core, each `{head, serves,
     ///   reason}`: what serves instead is the record's head, or nothing (`serves` null, the
     ///   bundle left out). With such bundles, a name can be answered otherwise than either

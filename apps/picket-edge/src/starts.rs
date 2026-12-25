@@ -7,6 +7,9 @@
 //!   config goes live ([`live`]). Listeners bind only after that, so no client's query can end a
 //!   run that still counts. One found by the next start ended with the process.
 //! - **What counts** is [`counts`]'s to say: ends that the start itself can have caused.
+//! - **A config that can't run** without a crash ([`cannot_run`]) closes the edge as well: no older one
+//!   runs in its place. It is tried again after 5 s, then
+//!   less often, up to once a minute, and when the SSD's state changes.
 //! - **The way back.** Nothing stored is deleted. Core's targets are tried at once as any other
 //!   attempt, and reopen the edge when they go live ([`live`]). Without core, the start
 //!   after a closed one tries the stored config once more ([`FailedStarts::settled`]).
@@ -111,6 +114,10 @@ pub async fn live(edge: &Edge) {
         })
         .await;
     }
+}
+
+/// A config went live: the edge isn't closed any more.
+pub fn opened(edge: &Edge) {
     edge.conditions.clear(START_FALLBACK, None);
 }
 
@@ -135,7 +142,43 @@ async fn write(edge: &Edge, f: impl FnOnce(&mut State) + Send + 'static) {
     }
 }
 
-/// Holds `start_fallback` while the edge is closed.
+/// The stored config can't run, so the edge has none (`for_good`: trying it again won't help). Said
+/// at once then; else only after a while, as what it waits for usually comes. From then on an end
+/// of this run doesn't count as the start's: it isn't what the edge does any more.
+pub async fn cannot_run(edge: &Edge, reason: &str, for_good: bool) {
+    let state = edge.state.get();
+    // Without a stored config there is nothing to run yet, as on a first install.
+    let Some(config) = state.configs.first() else {
+        return;
+    };
+    let reason = crate::diag::cap(reason);
+    let waits = !for_good && edge.started.elapsed() < edge.bundles.start_grace();
+    if !waits && state.start.is_some() {
+        write(edge, |s| s.start = None).await;
+    }
+    // Core's config, or another try, may be live by now.
+    if edge.active().config.is_some() {
+        return;
+    }
+    if waits {
+        tracing::warn!("the stored config can't run yet: {reason}");
+        return;
+    }
+    if !edge.conditions.is_set(START_FALLBACK, None) {
+        tracing::error!("the stored config can't run, so this edge ANSWERS NO DNS: {reason}");
+    }
+    edge.conditions.set(
+        START_FALLBACK,
+        None,
+        Some(json!({"reason": reason, "config": picket_api::ids::short_id(&config.hash)})),
+    );
+    // [`opened`] comes after the publication, so one of the two clears it.
+    if edge.active().config.is_some() {
+        opened(edge);
+    }
+}
+
+/// Holds `start_fallback` while the edge is closed after crashes.
 pub fn report(edge: &Edge) {
     let state = edge.state.get();
     let Some(f) = state.failed_starts.as_ref().filter(|_| edge.closed) else {

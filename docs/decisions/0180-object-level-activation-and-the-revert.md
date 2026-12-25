@@ -762,9 +762,8 @@ Done:
     `configs`, `heads` kept by them), not what serves, so the next start tries the stored heads
     again. Such a bundle gets no `activation_failed` (`BundleManager.from_disk`; a `budget`
     failure still does and fails the start, as before).
-  - As it goes live (before phase 3's publication) a start that fell back, or that runs an older
-    stored config than the newest, raises `activation_unstaged` (`start_from_disk`): `target`,
-    `newest` (the newest's object when an older one runs), `bundles` (each one's stored head,
+  - As it goes live (before phase 3's publication) a start that fell back raises
+    `activation_unstaged` (`start_from_disk`): `target`, `bundles` (each one's stored head,
     what serves, why), and core's window fields (`attempt_id`, new; `previous_object`, the stored
     config's object from its maps; `leftover_objects`, the objects whose recorded maps name a
     head served instead; `seq_start`). With bundles fallen back, phase 3 publishes with that
@@ -776,8 +775,7 @@ Done:
     says from the store; it differs only when core lacks the stored head and has the record's).
     An attempt for the stored config's own object from the leftover is `after_degraded` too,
     not a resume (no journal is pending). `leftover_objects` is empty when no recorded config
-    names the head served (a mid-attempt target's maps are recorded only at its swap). An older
-    stored config that runs without falling back sends the event, but serves no leftover. A
+    names the head served (a mid-attempt target's maps are recorded only at its swap). A
     start that waits (`Wait`, only for parts or directories held, which nothing is at a start)
     is a retry, as for any attempt, not run anyway. A head fails over only while every store is
     usable (`store_settled`: no SSD, or it passes): until then it may be on an SSD not mounted

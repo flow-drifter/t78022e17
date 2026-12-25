@@ -26,8 +26,9 @@ use std::sync::PoisonError;
 
 /// Largest `state.json` we read.
 const MAX_STATE: u64 = 1 << 20;
-/// How many configs `config/` keeps (edge.md §2).
-pub const KEEP_CONFIGS: usize = 3;
+/// How many configs `config/` keeps: the newest. Nothing runs an older one, and core has the one it
+/// goes back to.
+pub const KEEP_CONFIGS: usize = 1;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

@@ -231,13 +231,7 @@ async fn three_crashes_in_a_start_from_disk_close_the_edge() {
     let (up, core, d) = (upstream().await, MockCore::start().await, dirs());
     let b = build_bundle("b", &["||blocked.example^"], None);
     let head = publish(&core, &b.head, &b.blobs);
-    // An older config is stored too: it isn't tried either.
-    store(
-        &core,
-        &d,
-        &[config(&up, None, false), config(&up, Some(&head), true)],
-    )
-    .await;
+    store(&core, &d, &[config(&up, Some(&head), true)]).await;
 
     let p = Process::run(&d);
     p.seeding().await;
@@ -272,7 +266,7 @@ async fn three_crashes_in_a_start_from_disk_close_the_edge() {
             (&s["closed"], &s["config"], &s["listeners"]),
             (&json!(true), &Value::Null, &json!([]))
         );
-        assert_eq!(state(&d).configs.len(), 2, "nothing stored is dropped");
+        assert_eq!(state(&d).configs.len(), 1, "what is stored is kept");
         p.end(Signal::TERM);
         let p = Process::run(&d);
         p.seeding().await;
@@ -398,6 +392,33 @@ pub fn crashed(d: &Dirs, times: u32) {
         assert!(note_exit(&layout, &note).unwrap());
         picket_edge::oom::at_start(&layout, &store, None).unwrap();
     }
+}
+
+/// A damaged stored config closes the edge, which says so again after a restart. `cleanup-unifi`
+/// still finds a config named that it can't read, instead of none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_stored_config_closes_the_edge_until_core_sends_one() {
+    let (up, core, d) = (upstream().await, MockCore::start().await, dirs());
+    let b = build_bundle("b", &["||blocked.example^"], None);
+    let cfg = config(&up, Some(&publish(&core, &b.head, &b.blobs)), false);
+    let ids = store(&core, &d, std::slice::from_ref(&cfg)).await;
+    let file = d.data.join(format!("config/{}.json", ids[0]));
+    std::fs::write(&file, b"{").unwrap();
+    for _ in 0..2 {
+        let r = start(&d).await;
+        assert_eq!(r.edge.active().config, None);
+        assert!(r.edge.conditions.is_set("start_fallback", None));
+        assert!(r.edge.dns.listeners.status().is_empty());
+        r.shutdown().await;
+    }
+    let layout = DataLayout::new(&d.data);
+    assert!(picket_edge::controller::cleanup::nothing_to_clean(&layout).is_err());
+
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let r = start(&d).await;
+    answers(&r).await;
+    assert!(wait_until(T, || !r.edge.conditions.is_set("start_fallback", None)).await);
+    r.shutdown().await;
 }
 
 /// A closed edge leaves the firewall as its last config left it: it doesn't even connect to the

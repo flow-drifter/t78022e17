@@ -993,18 +993,16 @@ async fn status(common: &Common, raw: bool) -> Result<()> {
             }
         );
     }
+    if v.pointer("/closed") == Some(&Value::Bool(true)) {
+        println!("closed: NO DNS is answered, on purpose, until a config runs (see start_fallback below)");
+    }
     if let Some(f) = v.pointer("/failed_starts").filter(|f| !f.is_null()) {
         let text = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("-");
         println!(
-            "starts from disk not lived through: {} in a row (last: {}, {}){}",
+            "starts from disk not lived through: {} in a row (last: {}, {})",
             f.get("crashes").map(Value::to_string).unwrap_or_default(),
             text("cause"),
-            text("at"),
-            if v.pointer("/closed") == Some(&Value::Bool(true)) {
-                "; NO DNS is answered, on purpose, until core sends a config that runs"
-            } else {
-                ""
-            }
+            text("at")
         );
     }
     if let Some(k) = v.pointer("/killed").filter(|k| !k.is_null()) {

@@ -9,14 +9,19 @@ use crate::helperkit;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::dnsh::*;
 use crate::support::{Dirs, MockCore, dirs, wait_until, write_edge_json};
 use picket_api::helper::{EnsureRequest, EnsureResponse, SetEntry, kind};
+use picket_edge::bundles::EdgeActivator;
+use picket_edge::edge::Edge;
 use picket_edge::firewall::shadow::{FwKey, SetId};
+use picket_edge::hooks::{Activation, ActivationTarget, Activator, Component};
 use picket_edge::service::{self, Options, Running, Tuning};
 
 const T: Duration = Duration::from_secs(30);
@@ -318,6 +323,121 @@ async fn a_config_without_the_helper_replaces_one_with_it_only_after_an_empty_ap
     // Without the helper nothing is added.
     let _ = udp_q(addr(&r), &Q::new("other.example", 1)).await;
     assert!(!h.has("picket4-br0", Some("127.0.0.1"), "93.184.216.34"));
+    r.shutdown().await;
+}
+
+/// The edge's own activator, behind what the config `newest` can wait for or lack. Any other config
+/// would run.
+#[derive(Clone, Default)]
+struct Held {
+    newest: Option<String>,
+    /// 0: it has to wait, 1: it can't run, 2: it runs.
+    state: Arc<AtomicUsize>,
+    tries: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Activator for Held {
+    async fn activate(&self, edge: &Edge, t: &ActivationTarget) -> Activation {
+        self.tries.fetch_add(1, SeqCst);
+        let at = Box::new(Component::config());
+        let (stage, reason) = ("test".to_owned(), "held by the test".to_owned());
+        if self.newest.as_ref() != Some(&t.config_hash) {
+            return EdgeActivator.activate(edge, t).await;
+        }
+        match self.state.load(SeqCst) {
+            0 => Activation::Retry { at, stage, reason },
+            1 => Activation::Failed {
+                at,
+                stage,
+                reason,
+                lost: None,
+            },
+            _ => EdgeActivator.activate(edge, t).await,
+        }
+    }
+}
+
+/// A stored config that can't run leaves the helper's rules as they are, though the config before
+/// it enforced nothing, and the edge answers no client. One that only has to wait is reported once
+/// that takes long, and either comes up by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_config_that_cannot_run_leaves_enforce_in_place_and_comes_up_by_itself() {
+    let h = helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let older = core.set_config(&config(&up, None));
+    let r = start(&d, tuning(&d, h.path.clone())).await;
+    live(&r, &older).await;
+    let id = core.set_config(&config(&up, Some("enforce")));
+    core.changed(&id);
+    live(&r, &id).await;
+    stored(&r).await;
+    let newest = r.edge.active().config_hash.clone();
+    let enforces = || h.rules(WAN).iter().any(|x| x.contains("-i br0 -j PICKET-FWD"));
+    assert!(wait_until(T, enforces).await);
+    r.shutdown().await;
+    let rules = h.rules(WAN);
+
+    write_edge_json(&d.config, None, json!({}));
+    let run = async |grace: Option<Duration>| {
+        let held = Held {
+            newest: newest.clone(),
+            ..Held::default()
+        };
+        let mut t = tuning(&d, h.path.clone());
+        t.bundles.start_retry = Duration::from_millis(20);
+        t.bundles.follow_every = Duration::from_millis(50);
+        if let Some(g) = grace {
+            t.bundles.start_grace = g;
+        }
+        let hook = held.clone();
+        let o = Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        };
+        let r = service::start(o, t, move |hooks| hooks.set_activator(Box::new(hook)))
+            .await
+            .unwrap();
+        (r, held)
+    };
+    let tried = async |held: &Held| {
+        let n = held.tries.load(SeqCst);
+        assert!(
+            wait_until(T, || held.tries.load(SeqCst) > n + 3).await,
+            "tried again"
+        );
+    };
+    let closed = |r: &Running| {
+        assert_eq!(r.edge.active().config, None);
+        assert!(r.edge.dns.listeners.status().is_empty());
+        assert_eq!(h.rules(WAN), rules);
+    };
+
+    let (r, held) = run(None).await;
+    tried(&held).await;
+    closed(&r);
+    assert!(!r.edge.conditions.is_set("start_fallback", None), "it only waits");
+    held.state.store(1, SeqCst);
+    assert!(wait_until(T, || r.edge.conditions.is_set("start_fallback", None)).await);
+    tried(&held).await;
+    closed(&r);
+    held.state.store(2, SeqCst);
+    assert!(wait_until(T, || r.edge.active().config_hash == newest).await);
+    assert!(wait_until(T, || !r.edge.dns.listeners.local_addrs("lan-dns").is_empty()).await);
+    assert!(!r.edge.conditions.is_set("start_fallback", None));
+    let m = udp_q(addr(&r), &Q::new("www.example.com", 1)).await;
+    assert_eq!(m.ips(), ["93.184.216.34".parse::<IpAddr>().unwrap()]);
+    assert!(enforces());
+    r.shutdown().await;
+
+    // Waiting for long: said then.
+    let (r, _held) = run(Some(Duration::ZERO)).await;
+    assert!(wait_until(T, || r.edge.conditions.is_set("start_fallback", None)).await);
+    closed(&r);
     r.shutdown().await;
 }
 

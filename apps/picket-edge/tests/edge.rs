@@ -259,7 +259,7 @@ async fn session_hello_welcome_heartbeats_and_changed() {
         .await
     );
     let st = edge.state.get();
-    assert_eq!(st.configs.len(), 2);
+    assert_eq!(st.configs.len(), 1);
     assert_eq!(st.configs[0].hash, config2);
     r.shutdown().await;
 }
@@ -548,8 +548,8 @@ fn cant_run(lines: &Lines) -> Vec<String> {
 }
 
 /// #468: startup and the bundle follower both start from disk while no config runs. The one that
-/// comes second finds a config running: it warns of no stored config and tries no other. A
-/// stored config that really can't run is still warned of, and the older one runs.
+/// comes second finds a config running and warns of nothing. A stored config that really can't run
+/// is still warned of, tried again, and nothing older runs in its place.
 ///
 /// On one thread, so the log lines of the edge's tasks reach this test's subscriber.
 #[tokio::test]
@@ -578,7 +578,7 @@ async fn a_second_start_from_disk_ends_quietly_once_a_config_runs() {
     }
     r.shutdown().await;
     drop(core);
-    let [older, newest] = [&hashes[0], &hashes[1]];
+    let newest = &hashes[1];
 
     let lines = Lines::default();
     let l = lines.clone();
@@ -598,7 +598,7 @@ async fn a_second_start_from_disk_ends_quietly_once_a_config_runs() {
     let a = disk.clone();
     let r = start(&d, t, move |h| h.set_activator(Box::new(a))).await;
     assert_eq!(r.edge.active().config_hash.as_ref(), Some(newest));
-    // Time for the second caller to go on to the older config, if it were to.
+    // Time for the second caller to try again, if it were to.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(*disk.tried.lock().unwrap(), [newest.clone(), newest.clone()]);
     assert_eq!(cant_run(&lines), [""; 0]);
@@ -616,9 +616,13 @@ async fn a_second_start_from_disk_ends_quietly_once_a_config_runs() {
         broken: Some(newest.clone()),
     };
     let a = disk.clone();
-    let r = start(&d, tuning(&d), move |h| h.set_activator(Box::new(a))).await;
-    assert_eq!(r.edge.active().config_hash.as_ref(), Some(older));
-    assert_eq!(*disk.tried.lock().unwrap(), [newest.clone(), older.clone()]);
+    let mut t = tuning(&d);
+    t.bundles.start_retry = Duration::from_millis(20);
+    let r = start(&d, t, move |h| h.set_activator(Box::new(a))).await;
+    assert!(wait_until(T, || disk.tried.lock().unwrap().len() > 2).await);
+    assert!(disk.tried.lock().unwrap().iter().all(|c| c == newest));
+    assert_eq!(r.edge.active().config, None);
+    assert!(r.edge.conditions.is_set("start_fallback", None));
     let warned = cant_run(&lines);
     assert!(
         warned.iter().any(|l| l.contains("broken for the test")),

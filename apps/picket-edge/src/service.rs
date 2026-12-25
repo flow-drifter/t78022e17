@@ -1,13 +1,12 @@
 //! `picket-edge run` (edge.md §3): the startup order, the supervised tasks and shutdown.
 //!
 //! 1. Load `state.json`, record how the previous run ended ([`crate::oom`]), set `ready_version`
-//!    null (written before anything else changes), count the start, and verify the stored
-//!    configs against their BLAKE3 hashes.
-//! 2. If the newest stored config needs the helper, seed the firewall shadow map from it
+//!    null (written before anything else changes) and count the start.
+//! 2. If the stored config needs the helper, seed the firewall shadow map from it
 //!    ([`crate::firewall`]).
 //! 3. `READY=1`.
 //! 4. Connect to core if `core_key` is set, forever with backoff (session + convergence tasks).
-//! 5. Run the newest stored config the activator accepts, with the bundle heads `active.json`
+//! 5. Run the stored config, with the bundle heads `active.json`
 //!    records ([`crate::bundles`]); retried while nothing runs (the SSD may mount later).
 //! 6. Bind listeners ([`crate::dns::listeners`]); until they are bound the watchdog is fed by a
 //!    runtime tick, then by the internal test query (edge.md §16).
@@ -245,22 +244,6 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     let closed = trial.is_none() && starts::closes(&state.get());
     let mark = (trial.is_none() && !state.get().configs.is_empty()).then(starts::StartMark::now);
     state.record_start(mark).context("writing state.json at start")?;
-    // Reading them all can be what the last starts died of.
-    let unusable = if closed {
-        Vec::new()
-    } else {
-        convergence::unusable_stored(&layout, &state.get())
-    };
-    if trial.is_none() && !unusable.is_empty() {
-        tracing::warn!(
-            "dropping {} stored config(s) that fail verification",
-            unusable.len()
-        );
-        state
-            .update(|s| s.configs.retain(|c| !unusable.contains(&c.hash)))
-            .context("writing state.json at start")?;
-        convergence::delete_unreferenced_configs(&layout, &state.get());
-    }
     let identity = identity::load_or_create(&layout)?;
 
     let boot = picket_api::ids::new_boot_id();
@@ -700,8 +683,8 @@ async fn seed_helper(edge: &Edge) -> Result<()> {
     if edge.closed {
         return Ok(());
     }
-    match convergence::load_stored(&edge.layout, &edge.state.get()).first() {
-        Some((_, cfg, _)) if cfg.needs_helper() => edge.hooks.helper_seed().seed(edge, cfg).await,
+    match convergence::load_stored(&edge.layout, &edge.state.get()) {
+        Ok(Some((_, cfg))) if cfg.needs_helper() => edge.hooks.helper_seed().seed(edge, &cfg).await,
         _ => Ok(()),
     }
 }

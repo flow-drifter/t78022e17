@@ -131,14 +131,13 @@ table is noticed.
 
 ### The token
 
-Core makes a token for an edge's sensor (`POST edges/{id}/sensor-token`), shows it once and keeps its
-hash. Having a token is what turns the sensor on. A new token replaces the old one, and taking it
-away (`DELETE`) turns the sensor off, also while Core holds a newer config back from the edge. Only an
-edge that Core offers nothing but an update, as its release is no longer supported, keeps the old
-token until it is updated. An offline edge keeps it until it is back, and one that falls back to an
-older stored config after a restart takes that config's token until it has Core's again. All a token
-allows is reporting names. Restoring a backup restores the token's hash with it, so make a new token
-if the old one had leaked.
+Core makes a token for an edge's sensor (`POST edges/{id}/sensor-token`), shows it once and keeps
+its hash. Having a token is what turns the sensor on. A new token replaces the old one, and taking
+it away (`DELETE`) turns the sensor off, also while Core holds a newer config back from the edge.
+Only an edge that Core offers nothing but an update, as its release is no longer supported, keeps
+the old token until it is updated. An offline edge keeps it until it is back. All a token allows is
+reporting names. Restoring a backup restores the token's hash with it, so make a new token if the
+old one had leaked.
 
 ### Later: a source on the gateway
 

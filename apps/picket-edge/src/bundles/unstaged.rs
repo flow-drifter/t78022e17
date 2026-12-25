@@ -96,16 +96,12 @@ impl Fallback {
     }
 }
 
-/// The `start_from_disk` event (§3.7 Restart): a start from disk serves an older stored config
-/// than `newest` (the newest, which can't run; `None` when it runs), or `fallen`, the bundles
+/// The `start_from_disk` event (§3.7 Restart): a start from disk serves other heads than its
+/// config's for `fallen`, the bundles
 /// whose stored head loads from neither the store nor core, each with that head, what serves
 /// instead (the record's head, null when left out) and why. The caller adds the window's fields
 /// (`attempt_id`, `previous_object`, `leftover_objects`, `seq_start`).
-pub fn start_from_disk(
-    target: &str,
-    newest: Option<&str>,
-    fallen: &BTreeMap<String, Fallback>,
-) -> Map<String, Value> {
+pub fn start_from_disk(target: &str, fallen: &BTreeMap<String, Fallback>) -> Map<String, Value> {
     let bundles: Map<String, Value> = fallen
         .iter()
         .map(|(b, f)| {
@@ -119,11 +115,7 @@ pub fn start_from_disk(
             (b.clone(), v.into())
         })
         .collect();
-    let mut f = fields(&[
-        ("target", target.into()),
-        ("reason", "start_from_disk".into()),
-        ("newest", newest.map_or(Value::Null, Value::from)),
-    ]);
+    let mut f = fields(&[("target", target.into()), ("reason", "start_from_disk".into())]);
     f.insert("bundles".into(), bundles.into());
     f
 }

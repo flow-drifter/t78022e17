@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use super::{
-    BundleManager, DnsRuntime, cold_files_of, hot_files,
+    BundleManager, cold_files_of, hot_files,
     store::{self, Tree},
 };
 use crate::edge::{ActiveState, Edge};
@@ -118,8 +118,8 @@ fn should_wait_for_disk(edge: &Edge, before: &State) -> bool {
             .is_some_and(|hash| state.configs.first().is_none_or(|c| c.hash != *hash))
 }
 
-/// Check the choice a restart would make, even if a failed write left the
-/// running policy somewhere in the history. Leave payload validation to the trial.
+/// Check that a restart would run what runs now, even if a failed write left another config stored.
+/// Leave payload validation to the trial.
 fn check_restart(edge: &Edge, active: &ActiveState, state: &State) -> Result<()> {
     let disk = BundleManager::disk_record(&edge.storage);
     let Some(config) = &active.config_hash else {
@@ -129,42 +129,16 @@ fn check_restart(edge: &Edge, active: &ActiveState, state: &State) -> Result<()>
         );
         return Ok(());
     };
-    let mut selected = None;
-    for (sc, cfg, _) in crate::convergence::load_stored(&edge.layout, state) {
-        let Ok(target) = BundleManager::disk_config(&disk, &sc.hash, &cfg) else {
-            continue;
-        };
-        if let Err(reason) = crate::gateway::loops::check(edge, &target.policy) {
-            if sc.hash == *config {
-                anyhow::bail!("offline startup would not select the active configuration: {reason}");
-            }
-            tracing::debug!(hash = %sc.hash, reason, "skipping stored config candidate");
-            continue;
-        }
-        // A newer entry that startup cannot build does not outrank the running one.
-        if sc.hash != *config {
-            if edge.dns.lookups.check_availability(&cfg).is_err()
-                || DnsRuntime::build(Arc::clone(&target.policy)).is_err()
-            {
-                continue;
-            }
-            // prepare_set skips sets without a usable store. With one,
-            // a missing required set rejects this config on offline boot.
-            if let Some(root) = store::verdicts_root(edge)
-                && target
-                    .verdict_sets
-                    .iter()
-                    .any(|(name, id)| stored_set(&root, name, id).is_err())
-            {
-                continue;
-            }
-        }
-        selected = Some((sc, target));
-        break;
-    }
-    let (selected_sc, target) = selected
+    let (newest, cfg) = crate::convergence::load_stored(&edge.layout, state)
+        .context("reading the stored configuration")?
         .filter(|(sc, _)| sc.hash == *config)
         .context("offline startup would not select the active configuration")?;
+    let target = BundleManager::disk_config(&disk, &newest.hash, &cfg)
+        .ok()
+        .context("the stored configuration's filter references aren't recorded")?;
+    if let Err(reason) = crate::gateway::loops::check(edge, &target.policy) {
+        anyhow::bail!("offline startup would not run the active configuration: {reason}");
+    }
 
     // A degraded boot retains the requested maps even when a bundle is absent
     // or serves the record's fallback head. In that case the fallback must
@@ -203,7 +177,7 @@ fn check_restart(edge: &Edge, active: &ActiveState, state: &State) -> Result<()>
             .map_err(|why| anyhow::anyhow!("active UniFi assignment is not usable ({why})"))?;
         let stored = crate::assignment::Assignments::load(&edge.layout, state);
         let disk_held = stored
-            .usable(Some(generation), Some(&selected_sc.hash), synced, now)
+            .usable(Some(generation), Some(&newest.hash), synced, now)
             .map_err(|why| anyhow::anyhow!("stored UniFi assignment is not usable offline ({why})"))?;
         ensure!(
             disk_held.lease == live.lease,
@@ -488,7 +462,9 @@ mod tests {
             });
         }
         let mut active = (*edge.active()).clone();
-        active.dns = Some(Arc::new(DnsRuntime::build(Arc::new(pol)).unwrap()));
+        active.dns = Some(Arc::new(
+            crate::dns::runtime::DnsRuntime::build(Arc::new(pol)).unwrap(),
+        ));
         edge.publish_active(Arc::new(active));
     }
 

@@ -144,8 +144,12 @@ pub struct BundleTuning {
     pub wait_freed: Duration,
     /// How often the SSD follower re-checks locations without a state change.
     pub follow_every: Duration,
-    /// How often a start from disk is retried while nothing runs.
+    /// How soon a start from disk is tried again while nothing runs; twice as long each time, up to
+    /// `follow_every`.
     pub start_retry: Duration,
+    /// How long a stored config may wait to run (for the SSD, the interfaces or the firewall helper)
+    /// before `start_fallback` says that the edge answers no DNS.
+    pub start_grace: Duration,
     /// First and largest delay before a failed page-file refetch is tried again.
     pub refetch_backoff: (Duration, Duration),
     /// The compressed deltas fetched and applied together.
@@ -194,6 +198,7 @@ impl Default for BundleTuning {
             wait_freed: WAIT_FREED_MAX,
             follow_every: Duration::from_secs(60),
             start_retry: Duration::from_secs(5),
+            start_grace: Duration::from_secs(120),
             refetch_backoff: (Duration::from_secs(5), Duration::from_secs(300)),
             chain_run: load::CHAIN_RUN,
             head_cache_bytes: MAX_HEAD_CACHE_BYTES,
@@ -1375,6 +1380,11 @@ impl BundleManager {
     /// A snapshot of `active.json` as held.
     pub fn record(&self) -> Record {
         self.lock_record().clone()
+    }
+
+    /// [`BundleTuning::start_grace`].
+    pub(crate) fn start_grace(&self) -> Duration {
+        self.tuning.start_grace
     }
 
     /// What `status` counts of the activations since the edge started (#153 §7).
@@ -2928,8 +2938,8 @@ impl BundleManager {
         Some((b, h, reason.clone()))
     }
 
-    /// A start from disk goes live serving other than its stored config's heads, or an older
-    /// stored config than the newest (#153 §3.7 Restart): a mixed state that can false-block,
+    /// A start from disk goes live serving other than its stored config's heads: a mixed
+    /// state that can false-block,
     /// raised as `activation_unstaged` (`start_from_disk`) naming the bundles and heads, with the
     /// window core judges it in (§4: a new `attempt_id`, the stored config's object as
     /// `previous_object`, and the objects whose maps name a head served instead). Returns the
@@ -2940,14 +2950,7 @@ impl BundleManager {
         t: &ActivationTarget,
         fallen: &BTreeMap<String, unstaged::Fallback>,
     ) -> Option<String> {
-        let newest = edge
-            .state
-            .get()
-            .configs
-            .first()
-            .filter(|sc| sc.hash != t.config_hash)
-            .map(|sc| sc.hash.clone());
-        if newest.is_none() && fallen.is_empty() {
+        if fallen.is_empty() {
             return None;
         }
         // The stored config's object as core knows it (a start from disk runs it by its id).
@@ -2968,25 +2971,23 @@ impl BundleManager {
             (previous, leftovers)
         };
         let id = picket_api::ids::new_id64();
-        if !fallen.is_empty() {
-            tracing::warn!(
-                "object {}: started from disk serving other heads than its stored config's ({}): \
-                 a name either revision decides differently can be answered otherwise until the \
-                 next config swap",
-                short(&t.object_id),
-                fallen.keys().map(String::as_str).collect::<Vec<_>>().join(", ")
-            );
-        }
+        tracing::warn!(
+            "object {}: started from disk serving other heads than its stored config's ({}): \
+             a name either revision decides differently can be answered otherwise until the \
+             next config swap",
+            short(&t.object_id),
+            fallen.keys().map(String::as_str).collect::<Vec<_>>().join(", ")
+        );
         self.lock_counts().unstaged("start_from_disk");
         edge.logs.event_with_seq(event_kind::ACTIVATION_UNSTAGED, |seq| {
-            let mut f = unstaged::start_from_disk(&t.object_id, newest.as_deref(), fallen);
+            let mut f = unstaged::start_from_disk(&t.object_id, fallen);
             f.insert("attempt_id".into(), id.clone().into());
             f.insert("previous_object".into(), previous.into());
             f.insert("leftover_objects".into(), leftovers.into());
             f.insert("seq_start".into(), seq.into());
             f
         });
-        (!fallen.is_empty()).then_some(id)
+        Some(id)
     }
 
     /// Makes `t` live (the [`Activator`]): bundles, verdict sets, then the config. One that fails
@@ -3135,8 +3136,12 @@ impl BundleManager {
         self.unload_bundles(edge, &unused).await;
         // Verdict-set files it fetched for heads that never went live: the record names only
         // committed sets, so the sweep deletes them (bundle heads it started stay in the record,
-        // their files kept for a later config).
-        self.gc_after_readers(edge).await;
+        // their files kept for a later config). Not while the record lacks the stored config, as when
+        // its SSD wasn't there yet: the sweep would take the files that config needs.
+        let recorded = |c: &crate::state::StoredConfig| self.lock_record().maps_for(&c.hash).is_some();
+        if edge.state.get().configs.first().is_none_or(recorded) {
+            self.gc_after_readers(edge).await;
+        }
     }
 
     /// [`Self::gc`] outside an activation that went live. A query may still hold a version an
@@ -3641,6 +3646,7 @@ impl BundleManager {
                 assignment: Some(assignment),
             },
         );
+        crate::starts::opened(edge);
         self.check_unwritten_files();
         sync_cold(edge, &ab);
         drop(ab);
@@ -7787,9 +7793,11 @@ impl BundleManager {
     /// no config runs (edge.md §3: with core down and no eMMC copy the edge waits for the SSD).
     pub async fn run_follow(self: Arc<Self>, edge: Arc<Edge>) -> anyhow::Result<()> {
         let mut rx = edge.storage.subscribe();
+        // Between tries of a stored config that can't run: longer each time, up to `follow_every`.
+        let mut start_retry = self.tuning.start_retry;
         loop {
             let wait = if edge.active().config.is_none() {
-                self.tuning.start_retry
+                start_retry
             } else {
                 self.tuning.follow_every
             };
@@ -7800,6 +7808,7 @@ impl BundleManager {
             }
             if edge.active().config.is_none() {
                 crate::convergence::start_from_disk(&edge).await;
+                start_retry = (start_retry * 2).min(self.tuning.follow_every);
                 continue;
             }
             // A cold part or verdict set waiting for its place, a set loaded without one, or files

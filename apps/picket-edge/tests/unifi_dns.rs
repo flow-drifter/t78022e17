@@ -2805,6 +2805,9 @@ async fn a_stop_around_a_combined_commit_starts_the_config_it_stored() {
     );
     let active_json = std::fs::read(bundles.join("active.json")).unwrap();
     let before = std::fs::read(&state_json).unwrap();
+    // Deleted only once `state.json` names the new one.
+    let old_file = edge.layout.config_dir().join(format!("{old}.json"));
+    let old_config = std::fs::read(&old_file).unwrap();
     let stored: picket_edge::state::State = serde_json::from_slice(&before).unwrap();
     assert!(stored.configs.iter().all(|c| c.hash != new), "not committed yet");
     assert_eq!(
@@ -2858,6 +2861,7 @@ async fn a_stop_around_a_combined_commit_starts_the_config_it_stored() {
         .restart_with(offline, |d| {
             std::fs::write(bundles.join("active.json"), &active_json).unwrap();
             std::fs::write(&state_json, &before).unwrap();
+            std::fs::write(&old_file, &old_config).unwrap();
             tuning(d)
         })
         .await;
