@@ -68,6 +68,12 @@ pub struct State {
     /// Attempts on one set of targets the edge didn't live through (#56).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub killed: Option<crate::oom::KilledAttempts>,
+    /// The start from disk under way ([`crate::starts`]), until a config goes live.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<crate::starts::StartMark>,
+    /// Starts from disk the edge didn't live through ([`crate::starts`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_starts: Option<crate::starts::FailedStarts>,
     /// The last kill for memory the edge found (#56).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oom_kill: Option<crate::oom::OomKill>,
@@ -410,9 +416,10 @@ impl StateStore {
     }
 
     /// Startup step 1 (edge.md §3): `ready_version` null and one more start since the last
-    /// session, written before `READY=1`.
-    pub fn record_start(&self) -> Result<u32> {
+    /// session, written before `READY=1`, with the mark of the start from disk that follows.
+    pub fn record_start(&self, mark: Option<crate::starts::StartMark>) -> Result<u32> {
         self.update(|s| {
+            s.start = mark;
             s.ready_version = None;
             s.starts = s.starts.saturating_add(1);
             s.starts
@@ -445,12 +452,12 @@ mod tests {
         let p = d.path().join("state.json");
         let s = StateStore::load(&p).unwrap();
         s.mark_ready("1.4.0").unwrap();
-        assert_eq!(s.record_start().unwrap(), 1);
+        assert_eq!(s.record_start(None).unwrap(), 1);
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.contains("\"ready_version\": null"), "{text}");
         drop(s);
         let s = StateStore::load(&p).unwrap();
-        assert_eq!(s.record_start().unwrap(), 2);
+        assert_eq!(s.record_start(None).unwrap(), 2);
         s.reset_starts().unwrap();
         assert_eq!(StateStore::load(&p).unwrap().get().starts, 0);
     }

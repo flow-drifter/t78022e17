@@ -858,6 +858,44 @@ async fn integrated(core: &MockCore, d: &Dirs, f: &Fixture, t: Tuning) -> (Runni
     (r, env)
 }
 
+/// A closed edge (`picket_edge::starts`) leaves UniFi as its last config left it: it asks the
+/// controller nothing, where the same edge read it and wrote to it before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_edge_sends_nothing_to_its_controller() {
+    use picket_edge::starts::Step;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let (r, _) = integrated(&core, &d, &f, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    let id = core.config_id();
+    assert!(
+        wait_until(T, || edge
+            .state
+            .get()
+            .configs
+            .first()
+            .is_some_and(|c| c.hash == id)
+            && edge.state.get().attempt.is_none())
+        .await
+    );
+    r.shutdown().await;
+    // Two configs are stored: with and without the controller.
+    crate::starts::crash_at(&d, Step::Full, 3);
+    crate::starts::crash_at(&d, Step::OlderConfig, 3);
+    core.with(|s| {
+        s.config = None;
+        s.heartbeats.clear();
+    });
+    f.with(|s| s.requests.clear());
+    let r = start(&d, tuning(&d)).await;
+    // Several rounds of the worker, which runs every 50 ms: the heartbeats are 200 ms apart.
+    assert!(wait_until(T, || core.with(|s| s.heartbeats.len() >= 5)).await);
+    assert_eq!(r.edge.active().config, None);
+    f.with(|s| assert_eq!(s.requests, []));
+    r.shutdown().await;
+}
+
 /// An edge reads its controller at start, sends complete inventories, makes core's writes once
 /// each with their read-back, answers a refresh request, and reads again soon after the
 /// neighbour table shows a MAC it didn't know (coalesced).

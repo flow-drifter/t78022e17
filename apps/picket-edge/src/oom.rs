@@ -25,8 +25,7 @@
 //!   its uptime, and every start holds it until a report carrying it reached core, so core raises
 //!   `edge_oom_killed`; `state.json`'s `oom_kill` ([`OomKill`]) keeps the last one for `status`.
 //!
-//! A start from disk isn't marked: what it runs is the stored config, the last revision that
-//! completed, and there is nothing safer to fall back to than what it already falls back to.
+//! A start from disk has a mark and a count of its own ([`crate::starts`]).
 
 use std::io;
 use std::sync::atomic::Ordering::SeqCst;
@@ -245,6 +244,8 @@ pub mod cause {
     pub const WATCHDOG: &str = "watchdog";
     /// A signal: killed, or a crash.
     pub const SIGNAL: &str = "signal";
+    /// A panic on the main thread.
+    pub const PANIC: &str = "panic";
     /// The system booted again meanwhile.
     pub const REBOOT: &str = "reboot";
     /// No note and nothing else to tell.
@@ -252,7 +253,8 @@ pub mod cause {
 }
 
 /// The kernel's facts a mark is compared with.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Kernel {
     pub boot_id: Option<String>,
     pub oom_kills: Option<u64>,
@@ -281,34 +283,52 @@ pub struct Ended {
 
 /// How the previous run ended, from systemd's note, the attempt mark it left and the kernel now.
 pub fn classify(note: Option<&ExitNote>, mark: Option<&AttemptMark>, now: &Kernel) -> Ended {
-    let mut oom = note.filter(|n| n.result == "oom-kill").map(|_| "systemd");
+    let mut oom = by_systemd(note);
+    let attempt = mark.filter(|_| !note.is_some_and(ExitNote::by_itself)).map(|m| {
+        let then = Kernel {
+            boot_id: m.boot_id.clone(),
+            oom_kills: m.oom_kills,
+            cgroup_oom_kills: m.cgroup_oom_kills,
+        };
+        let (found, why) = why_ended(note, &then, now);
+        oom = found;
+        (m.clone(), why)
+    });
+    Ended { oom, attempt }
+}
+
+fn by_systemd(note: Option<&ExitNote>) -> Option<&'static str> {
+    note.filter(|n| n.result == "oom-kill").map(|_| "systemd")
+}
+
+/// Whether memory ran out, and how it is known, and why ([`cause`]) a run that didn't stop by
+/// itself ended, given the kernel's facts at its mark (`then`) and `now`.
+fn why_ended(note: Option<&ExitNote>, then: &Kernel, now: &Kernel) -> (Option<&'static str>, &'static str) {
+    let mut oom = by_systemd(note);
     // The kernel's counts speak only where systemd couldn't: no note, or a plain SIGKILL (cgroup
     // v1 reports an out-of-memory kill so). A watchdog, a crash or another signal is what the
     // note says it is, whatever else the kernel killed meanwhile.
     let counts_speak = note.is_none_or(|n| n.result == "signal" && n.status == "KILL");
-    let attempt = mark.filter(|_| !note.is_some_and(ExitNote::by_itself)).map(|m| {
-        let same_boot = m.boot_id.is_some() && m.boot_id == now.boot_id;
-        let grew = |then: Option<u64>, now: Option<u64>| matches!((then, now), (Some(a), Some(b)) if b > a);
-        if oom.is_none() && same_boot && counts_speak {
-            if grew(m.cgroup_oom_kills, now.cgroup_oom_kills) {
-                oom = Some("cgroup");
-            } else if grew(m.oom_kills, now.oom_kills) {
-                oom = Some("vmstat");
-            }
+    let same_boot = then.boot_id.is_some() && then.boot_id == now.boot_id;
+    let grew = |then: Option<u64>, now: Option<u64>| matches!((then, now), (Some(a), Some(b)) if b > a);
+    if oom.is_none() && same_boot && counts_speak {
+        if grew(then.cgroup_oom_kills, now.cgroup_oom_kills) {
+            oom = Some("cgroup");
+        } else if grew(then.oom_kills, now.oom_kills) {
+            oom = Some("vmstat");
         }
-        let why = if oom.is_some() {
-            cause::OOM_KILL
-        } else {
-            match note.map(|n| n.result.as_str()) {
-                Some("watchdog") => cause::WATCHDOG,
-                Some("signal" | "core-dump") => cause::SIGNAL,
-                None if !same_boot && m.boot_id.is_some() && now.boot_id.is_some() => cause::REBOOT,
-                _ => cause::UNKNOWN,
-            }
-        };
-        (m.clone(), why)
-    });
-    Ended { oom, attempt }
+    }
+    let why = if oom.is_some() {
+        cause::OOM_KILL
+    } else {
+        match note.map(|n| n.result.as_str()) {
+            Some("watchdog") => cause::WATCHDOG,
+            Some("signal" | "core-dump") => cause::SIGNAL,
+            None if !same_boot && then.boot_id.is_some() && now.boot_id.is_some() => cause::REBOOT,
+            _ => cause::UNKNOWN,
+        }
+    };
+    (oom, why)
 }
 
 /// Startup (before anything else runs): reads how the previous run ended, counts the attempt it
@@ -327,7 +347,26 @@ pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> a
         .attempt
         .clone()
         .filter(|m| ran.is_none_or(|r| m.version.is_empty() || m.version == r));
-    let ended = classify(note.as_ref(), mark.as_ref(), &Kernel::read());
+    let now = Kernel::read();
+    let mut ended = classify(note.as_ref(), mark.as_ref(), &now);
+    // A start from disk the run didn't get through. One that ended in an activation attempt is
+    // that attempt's; another release's says nothing about this one.
+    let release = picket_api::release_version();
+    let panicked = crate::starts::panicked(note.as_ref());
+    let crashed = state
+        .get()
+        .start
+        .clone()
+        .filter(|m| m.version == release && ran.is_none_or(|r| r == release))
+        .filter(|_| ended.attempt.is_none() && (panicked || !note.as_ref().is_some_and(ExitNote::by_itself)))
+        .and_then(|m| {
+            let (oom, mut why) = why_ended(note.as_ref(), &m.kernel, &now);
+            if panicked {
+                why = cause::PANIC;
+            }
+            ended.oom = ended.oom.or(oom);
+            crate::starts::counts(note.as_ref(), why).then_some((m.step, why))
+        });
     let at = Timestamp::now();
     let e = ended.clone();
     // A count another release outlived: one that ran since, neither this release nor the one
@@ -337,6 +376,11 @@ pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> a
         .map(str::to_owned);
     state.update(move |s| {
         s.attempt = None;
+        s.start = None;
+        s.failed_starts.take_if(|f| f.version != release);
+        if let Some((step, why)) = crashed {
+            crate::starts::count(s, step, why, at);
+        }
         if let Some(r) = &outlived
             && s.killed
                 .as_ref()
@@ -380,6 +424,13 @@ pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> a
     }
     if let Some(source) = ended.oom {
         tracing::warn!("the previous run was killed for want of memory ({source})");
+    }
+    if let Some(f) = state.get().failed_starts.as_ref().filter(|_| crashed.is_some()) {
+        tracing::warn!(
+            "the previous run ended ({}) while it started from disk: {} in a row",
+            f.cause,
+            f.crashes
+        );
     }
     if let Some(k) = state.get().killed.as_ref().filter(|_| ended.attempt.is_some()) {
         tracing::warn!(
@@ -437,13 +488,17 @@ pub async fn begin(edge: &Edge, mark: AttemptMark) {
     }
 }
 
-/// The attempt ended (`done`: its targets run, so their count of killed attempts ends).
+/// The attempt ended (`done`: its targets run, so their count of killed attempts ends, and with
+/// it a fallback this run started on, [`crate::starts`]).
 pub async fn end(edge: &Edge, target: &str, done: bool) {
     let target = target.to_owned();
     let r = edge
         .state
         .update_async(move |s| {
             s.attempt = None;
+            if done {
+                s.failed_starts = None;
+            }
             if done && s.killed.as_ref().is_some_and(|k| k.target == target) {
                 s.killed = None;
             }
@@ -451,6 +506,9 @@ pub async fn end(edge: &Edge, target: &str, done: bool) {
         .await;
     if let Err(e) = r {
         tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+    }
+    if done {
+        crate::starts::over(edge);
     }
 }
 
@@ -487,10 +545,14 @@ pub fn oom_held(o: Option<&OomKill>, found: bool, up: Duration, delivered: Optio
     o.is_some_and(|o| !o.delivered || (found && up < OOM_HOLD) || delivered.is_some_and(|d| d < OOM_HOLD))
 }
 
-/// A clean stop: an attempt it cuts short wasn't killed, and none is marked after this.
+/// A clean stop: an attempt or a start it cuts short wasn't killed, and no attempt is marked
+/// after this.
 pub fn stop(edge: &Edge) {
     edge.stopping.store(true, SeqCst);
-    if let Err(e) = edge.state.update(|s| s.attempt = None) {
+    if let Err(e) = edge.state.update(|s| {
+        s.attempt = None;
+        s.start = None;
+    }) {
         tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
     }
 }

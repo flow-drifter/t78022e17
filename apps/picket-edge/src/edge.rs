@@ -176,6 +176,8 @@ pub struct Edge {
     pub watchdog: Arc<Watchdog>,
     pub supervisor: Arc<Supervisor>,
     pub active: ArcSwap<ActiveState>,
+    /// What this run's start from disk runs ([`crate::starts`]).
+    pub start_step: crate::starts::Step,
     /// Monotonic publication sequence within this boot, incremented on every `active` swap
     /// (#153 §4).
     pub publication_seq: AtomicU64,

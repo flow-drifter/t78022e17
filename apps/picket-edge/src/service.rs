@@ -43,6 +43,7 @@ use crate::logs::{DropCounters, LogProducer, ProducerRx};
 use crate::metrics::Metrics;
 use crate::neighbours::Neighbours;
 use crate::paths::{self, DataLayout};
+use crate::starts::{self, Step};
 use crate::state::StateStore;
 use crate::storage::{MountTables, Storage};
 use crate::supervisor::{self, Fatal, Kind, Supervisor};
@@ -239,8 +240,21 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         );
         crate::oom::Ended::default()
     });
-    state.record_start().context("writing state.json at start")?;
-    let unusable = convergence::unusable_stored(&layout, &state.get());
+    // A trial isn't marked: the updater rolls back a release that can't start.
+    let start_step = if trial.is_none() {
+        starts::next(&state.get())
+    } else {
+        Step::Full
+    };
+    let mark =
+        (trial.is_none() && !state.get().configs.is_empty()).then(|| starts::StartMark::now(start_step));
+    state.record_start(mark).context("writing state.json at start")?;
+    // Reading them all can be what the last starts died of.
+    let unusable = if start_step == Step::Full {
+        convergence::unusable_stored(&layout, &state.get())
+    } else {
+        Vec::new()
+    };
     if trial.is_none() && !unusable.is_empty() {
         tracing::warn!(
             "dropping {} stored config(s) that fail verification",
@@ -403,6 +417,7 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
             assignment: Some(initial_assignment_slot),
             ..ActiveState::default()
         }),
+        start_step,
         publication_seq: std::sync::atomic::AtomicU64::new(1),
         session: ArcSwap::from_pointee(SessionStatus::new(
             if core_ready {
@@ -550,6 +565,9 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         })
     };
 
+    // A fallback is closed until a config is live. Said before a follower can make one live.
+    starts::report(&edge, Step::Closed, None);
+
     // Background tasks.
     spawn_background_tasks(
         &edge,
@@ -564,7 +582,8 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
     // instead of the wait running out (#69). A helper speaking another protocol stops the start
     // here, before the admin socket, any listener or `ready_version`: the shipper flushes the
     // `helper_protocol_mismatch` event to the spool and the process exits unsuccessfully.
-    let stored = convergence::load_stored(layout, &state.get());
+    let configs = state.get().configs.clone();
+    let stored = convergence::load_stored(layout, edge.start_step.candidates(&configs));
     let seeded = match stored.first() {
         Some((_, cfg, _)) if cfg.needs_helper() => edge.hooks.helper_seed().seed(&edge, cfg).await,
         _ => Ok(()),

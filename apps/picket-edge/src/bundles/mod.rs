@@ -1150,8 +1150,14 @@ fn overrides_files(b: &Bundle, out: &mut HashSet<String>) {
 /// Every store a head may be read from is usable (#153 §3.7 Restart): no SSD is configured, or
 /// it passes. Until then a head a start from disk can't read may be on an SSD not mounted yet,
 /// so the start is retried rather than falling back.
-fn store_settled(edge: &Edge) -> bool {
+pub(crate) fn store_settled(edge: &Edge) -> bool {
     edge.storage.ssd.is_none() || edge.storage.ssd_passing()
+}
+
+/// A start from disk on an older config, after starts that crashed ([`crate::starts`]), runs it
+/// with everything it names or not at all.
+fn whole_only(edge: &Edge, t: &ActivationTarget) -> bool {
+    t.from_disk && edge.start_step == crate::starts::Step::OlderConfig
 }
 
 /// The heads a published bundle holds, the current head first, each once: those whose parts
@@ -3288,7 +3294,7 @@ impl BundleManager {
                     heads = h;
                     p
                 }
-                Err((b, h, e)) if t.from_disk && store_settled(edge) => {
+                Err((b, h, e)) if t.from_disk && !whole_only(edge, t) && store_settled(edge) => {
                     cfg = self.fall_back(&cfg, &before, (&b, &h, &e.reason), &mut fallen);
                     continue;
                 }
@@ -3363,6 +3369,7 @@ impl BundleManager {
                 Ok(x) => break x,
                 Err(a) => {
                     if t.from_disk
+                        && !whole_only(edge, t)
                         && store_settled(edge)
                         && let Some((b, h, why)) = self.unloadable(&cfg, &a)
                     {
@@ -3382,6 +3389,54 @@ impl BundleManager {
             heads,
             last_batch,
         })
+    }
+
+    /// Why `cfg` can't go live though its bundles and verdict sets are loaded: something it names
+    /// is missing where it may only run whole ([`whole_only`]), or a lower budget doesn't hold it.
+    fn refuse_loaded(
+        &self,
+        edge: &LockedEdge<'_>,
+        t: &ActivationTarget,
+        cfg: &Desired,
+        prepared: &[PreparedSet],
+        heads: &HashMap<String, Arc<HeadInfo>>,
+        cold_ok: bool,
+    ) -> Option<Activation> {
+        if whole_only(edge, t) {
+            let sets = self.sets.load();
+            let set_missing = cfg.verdict_sets.iter().any(|(p, h)| {
+                !prepared.iter().any(|x| x.provider == *p) && sets.get(p).is_none_or(|s| *s.head != **h)
+            });
+            // Core lists no head for a bundle it hasn't built.
+            let bundle_missing = cfg.profiles.values().any(|p| {
+                let mut lists = p.block.iter().chain(&p.allow).chain(
+                    p.lookup_providers
+                        .iter()
+                        .flat_map(|l| l.include_bundles.iter().chain(&l.exclude_bundles)),
+                );
+                lists.any(|b| !cfg.bundles.contains_key(b))
+            });
+            if set_missing || bundle_missing || (!cold_ok && heads.values().any(|h| h.head.has_cold())) {
+                let a = Activation::Retry {
+                    at: Box::new(Component::config()),
+                    stage: "load".into(),
+                    reason: "a bundle or verdict set it names can't be loaded whole".into(),
+                };
+                return Some(a);
+            }
+        }
+
+        // A lower limit also applies when every named head stays on its current version.
+        if prepared.is_empty()
+            && edge.active().config.as_ref().is_some_and(|current| {
+                cfg.memory.bundle_budget_mib < current.memory.bundle_budget_mib
+                    || cfg.memory.overlay_budget_mib < current.memory.overlay_budget_mib
+            })
+            && let Err(e) = self.check_set_budget(edge, cfg, prepared, None)
+        {
+            return Some(outcome(e));
+        }
+        None
     }
 
     /// Complete the reversible steps before publishing the config and its record.
@@ -3428,15 +3483,8 @@ impl BundleManager {
             });
         }
 
-        // A lower limit also applies when every named head stays on its current version.
-        if prepared.is_empty()
-            && edge.active().config.as_ref().is_some_and(|current| {
-                cfg.memory.bundle_budget_mib < current.memory.bundle_budget_mib
-                    || cfg.memory.overlay_budget_mib < current.memory.overlay_budget_mib
-            })
-            && let Err(e) = self.check_set_budget(edge, &cfg, &prepared, None)
-        {
-            return self.reverted(edge, t, &before, cold_ok, outcome(e)).await;
+        if let Some(a) = self.refuse_loaded(edge, t, &cfg, &prepared, &heads, cold_ok) {
+            return self.reverted(edge, t, &before, cold_ok, a).await;
         }
         // The firewall, once everything else the config needs is active (edge.md §3 step 2, §9):
         // a config that needs the helper has its shadow map seeded first; one that runs without
@@ -3593,6 +3641,7 @@ impl BundleManager {
             self.persist(edge).await;
         }
         let assignment = crate::assignment::commit_for_activation(edge, t, &prev).await;
+        crate::starts::live(edge, t.from_disk.then_some(t.config_hash.as_str())).await;
         // A bundle whose layer or retained version the swap drops goes on as a copy that reads the
         // same page files: a later swap that replaces the copy waits for this version too.
         self.note_replaced_cold(&prev.bundles, &ab);
