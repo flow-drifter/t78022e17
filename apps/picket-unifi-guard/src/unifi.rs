@@ -1018,9 +1018,10 @@ fn release_renamed_wan_slas(
             (!owned).then_some(live)
         })
         .collect();
+    let dry_run = if ctx.dry_run { "[dry-run] " } else { "" };
     for live in &renamed {
         eprintln!(
-            "WARNING: skipping tracked WAN SLA {} because it was renamed externally to {:?}",
+            "{dry_run}WARNING: skipping tracked WAN SLA {} because it was renamed externally to {:?}",
             live.id, live.name
         );
         let _ = ctx.ledger.remove_resource(ResourceKind::WanSla, &live.id);
@@ -1036,7 +1037,7 @@ fn release_renamed_wan_slas(
             .extract_if(.., |wan_id, _| uses_it(wan_id))
             .collect();
         for note in describe_forgotten_wan_slas(&forgotten, slas, networks) {
-            eprintln!("WARNING: {note}");
+            eprintln!("{dry_run}WARNING: {note}");
         }
     }
     // A dry run only forgets them for the rest of its plan.
@@ -2071,7 +2072,6 @@ fn unprovision_one_resource(
     snap: &UnprovisionSnapshot,
     client: &mut dyn UnifiTransport,
     ledger: &mut StateLedger,
-    skipped_sla_ids: &mut BTreeSet<String>,
 ) -> Result<usize> {
     let site = &cfg.backstop.site;
     let mut deleted_nat = 0_usize;
@@ -2114,7 +2114,6 @@ fn unprovision_one_resource(
                     "WARNING: skipping tracked WAN SLA {} because it was renamed externally to {:?}",
                     res.unifi_id, live.name
                 );
-                skipped_sla_ids.insert(res.unifi_id.clone());
             } else {
                 detach_and_delete_wan_sla(
                     site,
@@ -2236,31 +2235,15 @@ pub fn unprovision_unifi(
     };
 
     let mut deleted_nat = 0_usize;
-    let mut skipped_sla_ids: BTreeSet<String> = BTreeSet::new();
     for res in &to_delete {
-        deleted_nat += unprovision_one_resource(cfg, res, &snap, client, &mut ledger, &mut skipped_sla_ids)?;
+        deleted_nat += unprovision_one_resource(cfg, res, &snap, client, &mut ledger)?;
         save_unifi_ledger(state_path, &ledger)?;
     }
     println!("Deleted {deleted_nat} tracked UniFi SNAT rules.");
 
-    // Clear prior.wan_slas entries once no tracked WAN SLAs exist, EXCEPT for WANs still attached
-    // to an externally renamed WAN SLA that we skipped detaching.
+    // What is left belongs to WANs that no longer use an SLA of the guard's.
     if !ledger.resources.iter().any(|r| r.kind == ResourceKind::WanSla) {
-        let still_attached_wans: BTreeSet<&str> = snap
-            .networks
-            .iter()
-            .filter(|w| {
-                w.wan_sla
-                    .as_deref()
-                    .is_some_and(|id| skipped_sla_ids.contains(id))
-            })
-            .map(|w| w.id.as_str())
-            .collect();
-        let forgotten: BTreeMap<String, String> = ledger
-            .prior
-            .wan_slas
-            .extract_if(.., |wan_id, _| !still_attached_wans.contains(wan_id.as_str()))
-            .collect();
+        let forgotten = std::mem::take(&mut ledger.prior.wan_slas);
         for note in describe_forgotten_wan_slas(&forgotten, &snap.slas, &snap.networks) {
             eprintln!("WARNING: {note}");
         }
@@ -3895,7 +3878,7 @@ mod tests {
     }
 
     #[test]
-    fn unprovision_deletes_unnamed_tracked_nat_and_preserves_prior_for_renamed_attached_sla() {
+    fn unprovision_deletes_unnamed_tracked_nat_and_leaves_a_renamed_attached_sla() {
         let dir = tempfile::tempdir().unwrap();
         let state_path = dir.path().join("unifi-state.json");
         let cfg = parse_config_str("{}").unwrap();
@@ -3938,29 +3921,21 @@ mod tests {
             client.0.sites[0].nat.as_ref().unwrap().is_empty(),
             "unnamed tracked NAT rule must be deleted by exact _id"
         );
-        // Externally renamed WAN SLA must stay untouched AND its prior mapping must be preserved!
-        assert_eq!(client.0.sites[0].networks[0]["wan_sla"], json!(tracked_sla_id));
-        let after = crate::state::load_ledger(&state_path).unwrap();
-        assert_eq!(
-            after.prior.wan_slas.get("wan1").map(String::as_str),
-            Some("isp-original-sla")
-        );
-
-        // The next run can't restore it either, so it names both before it forgets the earlier one.
-        // `provision_unifi` without a WAN SLA does the same.
+        // The renamed WAN SLA is the administrator's, and so is its use on the WAN.
         let site = &client.0.sites[0];
+        assert_eq!(site.networks[0]["wan_sla"], json!(tracked_sla_id));
+        let after = crate::state::load_ledger(&state_path).unwrap();
+        assert!(after.prior.wan_slas.is_empty());
+
         let list = |values: &[Value]| json!(values);
         let slas: Vec<WanSla> = serde_json::from_value(list(&site.wan_slas)).unwrap();
         let networks: Vec<WNetwork> = serde_json::from_value(list(&site.networks)).unwrap();
-        let notes = describe_forgotten_wan_slas(&after.prior.wan_slas, &slas, &networks);
+        let prior = BTreeMap::from([("wan1".to_string(), "isp-original-sla".to_string())]);
+        let notes = describe_forgotten_wan_slas(&prior, &slas, &networks);
         assert_eq!(notes.len(), 1);
         for name in ["'WAN1'", "'Admin Repurposed SLA'", "'ISP Original SLA'"] {
             assert!(notes[0].contains(name), "{}", notes[0]);
         }
-        unprovision_unifi(&cfg, &mut client, false, Some(&state_path)).unwrap();
-        assert_eq!(client.0.sites[0].networks[0]["wan_sla"], json!(tracked_sla_id));
-        let after = crate::state::load_ledger(&state_path).unwrap();
-        assert!(after.prior.wan_slas.is_empty());
 
         let gone = BTreeMap::from([("wan1".to_string(), "deleted-sla".to_string())]);
         let notes = describe_forgotten_wan_slas(&gone, &slas, &networks);
@@ -3977,7 +3952,8 @@ mod tests {
 
     #[test]
     fn provisioning_leaves_a_renamed_wan_sla_to_the_administrator() {
-        for icmp in ["[]", r#"["1.1.1.1"]"#] {
+        for (icmp, unprovision_first) in [("[]", false), (r#"["1.1.1.1"]"#, false), (r#"["1.1.1.1"]"#, true)]
+        {
             let dir = tempfile::tempdir().unwrap();
             let state_path = dir.path().join("unifi-state.json");
             let mut client = FakeUnifi::new(
@@ -4004,6 +3980,9 @@ mod tests {
                 dry_run: true,
                 ..ready_opts()
             };
+            if unprovision_first {
+                unprovision_unifi(&cfg, &mut client, false, Some(&state_path)).unwrap();
+            }
             let before = std::fs::read(&state_path).unwrap();
             provision_unifi(&cfg, &mut client, dry_run, &ips, Some(&state_path)).unwrap();
             assert_eq!(std::fs::read(&state_path).unwrap(), before);
