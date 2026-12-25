@@ -241,14 +241,11 @@ pub fn is_adguard_host_name(name: &str) -> bool {
 }
 
 /// True for a name whose subdomains a list may mean when it only gives the name: not a single label
-/// or a public suffix, private ones (`github.io`) included.
+/// or a public suffix, private ones (`github.io`) included, nor the parent of an ICANN
+/// wildcard (`sch.uk` of `*.sch.uk`).
 pub(crate) fn covers_subdomains(name: &str) -> bool {
-    crate::psl::bundled()
-        .trie()
-        .public_suffix_match(name)
-        .suffix
-        .len()
-        < name.len()
+    let list = crate::psl::bundled();
+    list.public_suffix(name).0.len() < name.len() && !list.is_icann_wildcard_parent(name)
 }
 
 /// True for a lowercase dotted name that only an `_` or an outer `-` keeps from being a host name

@@ -350,7 +350,9 @@ pub(super) fn public_suffix_names() -> &'static (HashSet<String>, HashSet<String
 
 fn is_public_suffix_candidate(dotted: &str) -> bool {
     let (names, wild) = public_suffix_names();
-    names.contains(dotted) || dotted.split_once('.').is_some_and(|(_, p)| wild.contains(p))
+    names.contains(dotted)
+        || wild.contains(dotted)
+        || dotted.split_once('.').is_some_and(|(_, p)| wild.contains(p))
 }
 
 /// Why a block is worth an operator's look.
@@ -383,10 +385,15 @@ fn may_be_broad(kind: Kind, key: &str, f: Flags, blocks: bool) -> bool {
     }
 }
 
-/// The section of the public suffix below the top level `rule` blocks, if it does (ICANN: true).
+/// The section of the public suffix below the top level `rule` blocks, if it does (ICANN: true). The
+/// parent of an ICANN wildcard counts: `||sch.uk^` blocks all that `*.sch.uk` lists.
 fn blocked_suffix(rule: &Rule) -> Option<bool> {
     public_suffix_below_tld_section(rule, |n| {
-        crate::psl::rules_list().public_suffix_section(n.as_str())
+        let list = crate::psl::rules_list();
+        if list.is_icann_wildcard_parent(n.as_str()) {
+            return Some(true);
+        }
+        list.public_suffix_section(n.as_str())
     })
 }
 
@@ -2909,6 +2916,16 @@ mod tests {
         assert!(is_public_suffix_candidate("co.uk"));
         assert!(is_public_suffix_candidate("github.io"));
         assert!(!is_public_suffix_candidate("example.com"));
+        for (line, want) in [
+            ("||sch.uk^", Some(Breadth::PublicSuffix)),
+            ("||a.sch.uk^", Some(Breadth::PublicSuffix)),
+            ("||b.a.sch.uk^", None),
+            ("||city.kawasaki.jp^", None),
+            ("||compute.amazonaws.com^", None),
+            ("|sch.uk^", None),
+        ] {
+            assert_eq!(breadth(&rule(line)), want, "{line}");
+        }
         let a = Identity::of("f", "dns", "name", "org.example", 3, "{}");
         assert_eq!(a.short(), a.clone().short());
         assert_eq!(a.short().len(), 16);
