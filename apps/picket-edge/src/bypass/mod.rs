@@ -3660,7 +3660,9 @@ impl Bypass {
         if *open {
             let _ = rx.borrow_and_update();
         }
-        *open && self.take_ready_catch_up(edge)
+        // Without a synchronised clock there is no catch-up, but what is open may not be permitted by
+        // the new interfaces, or be known only now (what the last run left).
+        *open && (!edge.clock.synced() || self.take_ready_catch_up(edge))
     }
 
     /// Runs a requested startup replay of committed IP allows in turn with allow changes, only
@@ -3733,9 +3735,7 @@ impl Bypass {
                     self.handle_watch_ready(&edge, &mut inv, &mut inv_open, r)
                 }
                 r = helper.changed(), if helper_open => {
-                    let ready = self.handle_watch_ready(&edge, &mut helper, &mut helper_open, r);
-                    // What the last run left open is known only now, and may not be permitted.
-                    ready || (helper_open && !edge.clock.synced())
+                    self.handle_watch_ready(&edge, &mut helper, &mut helper_open, r)
                 }
                 _ = self.deferred_retry.notified() => self.take_skipped_or_ready(&edge),
                 () = edge.fw.wait_replay(), if !replay_held => {
@@ -10656,9 +10656,17 @@ pub(crate) mod tests {
         edge.clock.set(false);
         bypass.recheck_all(&edge).await;
         assert!(open(old), "still permitted");
+        let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
         edge.dns.interfaces.set(br0_with(&[]));
-        bypass.recheck_all(&edge).await;
+        let op = tokio::time::timeout(Duration::from_secs(10), backend.recv())
+            .await
+            .expect("the new table is judged")
+            .unwrap();
+        assert!(op.is_delete() && op.key().src == Some(old));
+        op.ack_ok();
         assert!(listed() == [old] && !open(old));
+        rechecks.abort();
+        assert!(rechecks.await.unwrap_err().is_cancelled());
         edge.clock.set(true);
 
         // The prefix goes: so does the address's entry, not the allow.
