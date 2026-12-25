@@ -2082,6 +2082,35 @@ fn unprovision_one_resource(
     Ok(deleted_nat)
 }
 
+/// What to say about the WANs whose earlier SLA the ledger gives up without restoring it. The guard no
+/// longer tracks the one they have now, such as one an administrator renamed and kept.
+fn describe_forgotten_wan_slas(
+    forgotten: &BTreeMap<String, String>,
+    snap: &UnprovisionSnapshot,
+) -> Vec<String> {
+    let name = |id: &str| match snap.slas.iter().find(|sla| sla.id == id) {
+        _ if id.is_empty() => Some("UniFi's default".to_string()),
+        sla => sla.map(|sla| format!("'{}'", sla.name)),
+    };
+    snap.networks
+        .iter()
+        .filter_map(|wan| {
+            let (now, before) = (wan.wan_sla.as_deref().unwrap_or(""), forgotten.get(&wan.id)?);
+            (now != before).then(|| {
+                let now = name(now).unwrap_or_else(|| now.to_string());
+                let before = match name(before) {
+                    Some(before) => format!("{before}; set that in UniFi if you want it back"),
+                    None => format!("one that UniFi no longer has ({before})"),
+                };
+                format!(
+                    "WAN '{}' keeps its WAN SLA, {now}. Before the guard it had {before}",
+                    wan.name
+                )
+            })
+        })
+        .collect()
+}
+
 pub fn unprovision_unifi(
     cfg: &GuardConfig,
     client: &mut dyn UnifiTransport,
@@ -2138,7 +2167,7 @@ pub fn unprovision_unifi(
     } else {
         BTreeMap::new()
     };
-    let (slas, networks) = if has_slas {
+    let (slas, networks) = if has_slas || !ledger.prior.wan_slas.is_empty() {
         (
             list_wan_slas(site, client)?,
             list::<WNetwork>(client, &networks_path(site, None))?,
@@ -2175,10 +2204,14 @@ pub fn unprovision_unifi(
             })
             .map(|w| w.id.as_str())
             .collect();
-        ledger
+        let forgotten: BTreeMap<String, String> = ledger
             .prior
             .wan_slas
-            .retain(|wan_id, _| still_attached_wans.contains(wan_id.as_str()));
+            .extract_if(.., |wan_id, _| !still_attached_wans.contains(wan_id.as_str()))
+            .collect();
+        for note in describe_forgotten_wan_slas(&forgotten, &snap) {
+            eprintln!("WARNING: {note}");
+        }
     }
 
     if restore_ntp {
@@ -3860,5 +3893,37 @@ mod tests {
             after.prior.wan_slas.get("wan1").map(String::as_str),
             Some("isp-original-sla")
         );
+
+        // The next run can't restore it either, so it names both before it forgets the earlier one.
+        let site = &client.0.sites[0];
+        let list = |values: &[Value]| json!(values);
+        let snap = UnprovisionSnapshot {
+            nat_names: BTreeMap::new(),
+            group_names: BTreeMap::new(),
+            groups_in_use: BTreeSet::new(),
+            slas: serde_json::from_value(list(&site.wan_slas)).unwrap(),
+            networks: serde_json::from_value(list(&site.networks)).unwrap(),
+        };
+        let notes = describe_forgotten_wan_slas(&after.prior.wan_slas, &snap);
+        assert_eq!(notes.len(), 1);
+        for name in ["'WAN1'", "'Admin Repurposed SLA'", "'ISP Original SLA'"] {
+            assert!(notes[0].contains(name), "{}", notes[0]);
+        }
+        unprovision_unifi(&cfg, &mut client, false, Some(&state_path)).unwrap();
+        assert_eq!(client.0.sites[0].networks[0]["wan_sla"], json!(tracked_sla_id));
+        let after = crate::state::load_ledger(&state_path).unwrap();
+        assert!(after.prior.wan_slas.is_empty());
+
+        let gone = BTreeMap::from([("wan1".to_string(), "deleted-sla".to_string())]);
+        let notes = describe_forgotten_wan_slas(&gone, &snap);
+        assert!(
+            notes[0].ends_with("one that UniFi no longer has (deleted-sla)"),
+            "{}",
+            notes[0]
+        );
+
+        // A WAN that has its earlier SLA again needs no word.
+        let same = BTreeMap::from([("wan1".to_string(), tracked_sla_id)]);
+        assert!(describe_forgotten_wan_slas(&same, &snap).is_empty());
     }
 }
