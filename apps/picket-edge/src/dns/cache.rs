@@ -256,11 +256,30 @@ pub struct DnsCache {
 
 const MIB: u64 = 1 << 20;
 
+/// The share of the cache for answers asked for again; new ones have the rest. With
+/// `quick_cache`'s own 0.97, a full cache drops a new answer before its second question: a dropped
+/// answer that is fetched again counts as asked for again, and takes its room from the new ones.
+/// 0.85 keeps most new answers even after many dropped ones came back, for at most 1 point of the
+/// hit rate of popular names (`docs/benchmarks/cache-new-names.md`).
+const HOT_SHARE: f64 = 0.85;
+
 impl DnsCache {
+    #[expect(clippy::expect_used, reason = "build fails only without a weight capacity")]
     pub fn new(settings: CacheSettings) -> Self {
         let cap = u64::from(settings.size_mib.max(1)) * MIB;
+        let options = quick_cache::OptionsBuilder::new()
+            .estimated_items_capacity((cap / 1024) as usize)
+            .weight_capacity(cap)
+            .hot_allocation(HOT_SHARE)
+            .build()
+            .expect("a weight capacity is set");
         Self {
-            cache: quick_cache::sync::Cache::with_weighter((cap / 1024) as usize, cap, ByBytes),
+            cache: quick_cache::sync::Cache::with_options(
+                options,
+                ByBytes,
+                Default::default(),
+                Default::default(),
+            ),
             settings: ArcSwap::from_pointee(settings),
             epoch: AtomicU64::new(0),
         }
@@ -424,6 +443,43 @@ mod tests {
             Lookup::Miss
         ));
         assert!(matches!(c.get(&key, now, 0), Lookup::Fresh { entry, .. } if Arc::ptr_eq(&entry, &new)));
+    }
+
+    /// A full cache keeps a new answer until its second question, also after dropped answers came
+    /// back and took their room from the new ones.
+    #[test]
+    fn a_full_cache_keeps_a_new_answer_for_its_second_question() {
+        // Large enough that a shard has room for several new answers, however many cores there are.
+        let c = DnsCache::new(CacheSettings {
+            size_mib: 64,
+            ..CacheSettings::default()
+        });
+        let now = Instant::now();
+        let entry = Arc::new(Entry::new(value(now), "up".into(), c.epoch()));
+        // Looks a name up as the resolver does: a miss is fetched and inserted.
+        let ask = |i: usize| {
+            let name = picket_wire::QName::from_text(&format!("n{i}.example")).unwrap();
+            let key = KeyRef::new(name.as_name(), 1, 1, false, false, "g", 0);
+            let hit = matches!(c.get(&key, now, 0), Lookup::Fresh { .. });
+            if !hit {
+                c.insert(key.to_owned(), Arc::clone(&entry));
+            }
+            hit
+        };
+        // Full of names asked once: the last ones are still new, those before them dropped.
+        let mut asked = 0;
+        while asked < 2 * c.len().max(1000) {
+            ask(asked);
+            asked += 1;
+        }
+        let full = c.len();
+        let dropped = asked - full * 3 / 10;
+        let back = (dropped - full / 25..dropped).filter(|i| !ask(*i)).count();
+        assert!(back > full / 30, "{back} of {full} came back");
+
+        let new = asked..asked + 50;
+        assert_eq!(new.clone().filter(|i| ask(*i)).count(), 0);
+        assert_eq!(new.filter(|i| ask(*i)).count(), 50);
     }
 
     /// #153 §3.6: how long an expired entry stays servable is the caller's `stale_max_s` (a

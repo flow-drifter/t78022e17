@@ -10,7 +10,7 @@ use std::time::Duration;
 use picket_api::edge_config::VerdictCacheSettings;
 use picket_api::time::Timestamp;
 use quick_cache::sync::Cache;
-use quick_cache::{DefaultHashBuilder, Lifecycle, Weighter};
+use quick_cache::{DefaultHashBuilder, Lifecycle, OptionsBuilder, Weighter};
 use tokio::time::Instant;
 
 use super::outcome::{ErrorKind, StoredVerdict};
@@ -24,6 +24,11 @@ pub const TTL_CAP: Duration = Duration::from_secs(30 * 86_400);
 pub const MAX_RAM_MIB: u32 = 64;
 /// Bytes per entry beyond its key and value: the cache's slot, hash and queue bookkeeping.
 const ENTRY_OVERHEAD: usize = 48;
+/// The share of the tier for results asked for again; new ones have the rest. As in the edge's
+/// DNS cache, `quick_cache`'s own 0.97 lets a full tier drop a new result before its second use:
+/// a dropped one that comes back takes its room from the new ones
+/// (`docs/benchmarks/cache-new-names.md`).
+const HOT_SHARE: f64 = 0.85;
 
 /// What an entry holds.
 #[derive(Clone, Debug, PartialEq)]
@@ -106,14 +111,20 @@ fn capacity_bytes(c: &VerdictCacheSettings) -> u64 {
 }
 
 impl RamTier {
+    #[expect(clippy::expect_used, reason = "build fails only without a weight capacity")]
     pub fn new(c: &VerdictCacheSettings) -> Self {
         let bytes = capacity_bytes(c);
         let evictions = Arc::new(AtomicU64::new(0));
         // An estimate for sizing the shards: ~128 bytes an entry.
         let items = usize::try_from(bytes / 128).unwrap_or(usize::MAX).max(64);
-        let cache = Cache::with(
-            items,
-            bytes.max(1),
+        let options = OptionsBuilder::new()
+            .estimated_items_capacity(items)
+            .weight_capacity(bytes.max(1))
+            .hot_allocation(HOT_SHARE)
+            .build()
+            .expect("a weight capacity is set");
+        let cache = Cache::with_options(
+            options,
             ByteWeighter,
             DefaultHashBuilder::default(),
             EvictionCounter(evictions.clone()),
