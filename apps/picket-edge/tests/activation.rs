@@ -5810,6 +5810,20 @@ async fn a_file_that_is_intact_when_looked_at_is_never_deleted() {
     r.shutdown().await;
 }
 
+/// The bundles query `name` couldn't be checked against, once its record has reached core.
+async fn unchecked_in_log(core: &MockCore, name: &str) -> Value {
+    let find = || {
+        core.with(|s| {
+            s.logs
+                .iter()
+                .find(|l| l["t"] == "q" && l["qname"] == name)
+                .cloned()
+        })
+    };
+    assert!(wait_until(T, || find().is_some()).await, "{name} is logged");
+    find().unwrap()["cold_unchecked"].clone()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drive_returning_errors_fails_open_and_nothing_is_fetched() {
     let up = FakeUpstream::plain(ok_upstream()).await;
@@ -5891,6 +5905,9 @@ async fn a_stalled_drive_delays_no_query_beyond_its_budget_and_starts_no_more_re
     }
     assert!(t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
     assert_eq!(started.load(SeqCst), slots);
+    // A name the filter clears needs no slot: it is checked as ever.
+    assert!(!blocked(&r, "other.example").await);
+    assert_eq!(unchecked_in_log(&core, "other.example").await, Value::Null);
     // The record of an unchecked query names the bundle.
     assert!(
         wait_until(T, || core.with(|s| s.logs.iter().any(|l| l["t"] == "q"

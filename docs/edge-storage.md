@@ -4,7 +4,8 @@ On a UniFi gateway, `data_dir` (default `/data/picket/var`) is on the gateway's 
 OS shares and which wears with every write. An edge with an SSD writes its bulky, frequent data
 there instead, under `<ssd_dir>` ([below](#choosing-the-ssd)), while the SSD passes its checks: the
 mount, the marker `<ssd_dir>/.picket-ssd`, writability and free space. When the SSD doesn't pass,
-the edge falls back to `data_dir` (or memory) and reports why.
+the edge falls back to `data_dir` (or memory) and reports why. A check that takes over 10 s fails the
+SSD as `stalled`.
 
 | What | On the SSD while it passes | Otherwise |
 |---|---|---|

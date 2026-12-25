@@ -22,7 +22,7 @@ use std::sync::Arc;
 use picket_api::logs::{MatchKind, Reason as LogReason, Stage, TrialMatch};
 use picket_api::time::Timestamp;
 use picket_bundle::matcher::{Bundle, ColdCheck, Decision, Reason as BundleReason};
-use picket_bundle::page::PageReader;
+use picket_bundle::page::{PAGE_SIZE, PageReader};
 use picket_rules::QueryCtx;
 use picket_rules::matcher::Outcome;
 use picket_rules::rewrite::RewriteAnswer;
@@ -277,6 +277,18 @@ fn hit(bundle: &Arc<str>, b: &Arc<Bundle>, reason: BundleReason, target: Target<
     }
 }
 
+/// Reads nothing, and remembers that it was asked: a cold lookup that never asks is decided by what
+/// the bundle holds in memory.
+#[derive(Default)]
+struct MemoryOnly(std::sync::atomic::AtomicBool);
+
+impl PageReader for MemoryOnly {
+    fn read_page(&self, _: &str, _: u64, _: &mut [u8; PAGE_SIZE]) -> std::io::Result<()> {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        Err(std::io::ErrorKind::Other.into())
+    }
+}
+
 /// One bundle's decision for a target, with the cold stage run when needed, and why the cold
 /// check couldn't be made when it couldn't.
 async fn decide(
@@ -295,14 +307,24 @@ async fn decide(
         let miss = matches!(d.cold, ColdCheck::Unchecked { .. }).then_some(Miss::NotLoaded);
         return (d, miss);
     }
-    let unchecked = || picket_bundle::matcher::ColdResult {
-        matched: None,
-        failed: true,
-        refetch: vec![],
+    // Without a thread and a read slot for the names the filter clears, nearly all of them: a drive
+    // that doesn't answer can hold every slot, and those names don't need it.
+    let memory = MemoryOnly::default();
+    let cold = match target {
+        Target::Name(q) => b.lookup_cold(q, &memory),
+        Target::Addr(ip) => b.lookup_ip_cold(ip, &memory),
+    };
+    if !memory.0.into_inner() {
+        return (d.with_cold(cold), None);
+    }
+    // Without the page a rule in memory still decides, if there is one.
+    let unread = |d: Decision, miss| {
+        let miss = cold.matched.is_none().then_some(miss);
+        (d.with_cold(cold), miss)
     };
     let Some(pages) = pages else {
-        // No reader: the cold part can't be checked (edge.md §9 "Unchecked cold lookups").
-        return (d.with_cold(unchecked()), Some(Miss::NotLoaded));
+        // No reader: the cold part can't be checked.
+        return unread(d, Miss::NotLoaded);
     };
     let b2 = Arc::clone(b);
     let r = Arc::clone(pages);
@@ -322,7 +344,7 @@ async fn decide(
             });
             (d.with_cold(cold), miss)
         }
-        Err(miss) => (d.with_cold(unchecked()), Some(miss)),
+        Err(miss) => unread(d, miss),
     }
 }
 

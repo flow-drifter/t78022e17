@@ -40,6 +40,10 @@ use std::sync::PoisonError;
 
 /// How long after start the SSD may take to pass before hot bundle files go to an eMMC copy.
 pub const START_WINDOW: Duration = Duration::from_secs(600);
+/// The longest an SSD check may take. A healthy drive answers in milliseconds and one that spins up
+/// in 5 to 15 s, but UniFi keeps its drive in use; one that takes longer than this has stopped
+/// answering, and the kernel may hold the check's thread for as long as it does.
+pub const CHECK_LIMIT: Duration = Duration::from_secs(10);
 const GIB: u64 = 1 << 30;
 
 /// Why the SSD fails its checks (api.md §3 `ssd_unavailable` detail).
@@ -51,6 +55,8 @@ pub enum SsdFailure {
     Foreign,
     NotWritable,
     LowSpace,
+    /// A check didn't finish within [`CHECK_LIMIT`].
+    Stalled,
 }
 
 impl SsdFailure {
@@ -62,6 +68,7 @@ impl SsdFailure {
             Self::Foreign => "foreign",
             Self::NotWritable => "not_writable",
             Self::LowSpace => "low_space",
+            Self::Stalled => "stalled",
         }
     }
 }
@@ -99,6 +106,8 @@ pub type SsdCheckFn = Arc<dyn Fn() -> Result<(), SsdFailure> + Send + Sync>;
 pub struct StorageTuning {
     /// How long after start the SSD may take to pass before hot files go to an eMMC copy.
     pub start_window: Duration,
+    /// The longest an SSD check may take ([`CHECK_LIMIT`]).
+    pub check_limit: Duration,
     /// Replaces the four checks when set.
     #[cfg(feature = "testkit")]
     pub ssd_check: Option<SsdCheckFn>,
@@ -111,6 +120,7 @@ impl Default for StorageTuning {
     fn default() -> Self {
         Self {
             start_window: START_WINDOW,
+            check_limit: CHECK_LIMIT,
             #[cfg(feature = "testkit")]
             ssd_check: None,
             cold_in_data_dir: false,
@@ -573,6 +583,11 @@ pub struct Storage {
     /// The SSD has passed its checks at least once since start.
     ever_passed: std::sync::atomic::AtomicBool,
     start_window: std::sync::Mutex<Duration>,
+    check_limit: std::sync::Mutex<Duration>,
+    /// Held by the thread that checks the SSD: one at a time, however long the drive holds it.
+    checking: Arc<tokio::sync::Mutex<()>>,
+    /// That thread is past the checks and counts the files on the drive.
+    counting: std::sync::atomic::AtomicBool,
     #[cfg(feature = "testkit")]
     check_override: std::sync::Mutex<Option<SsdCheckFn>>,
     /// Why the diagnostic writer's lines go to stderr, as it last said ([`crate::diag_log::Target::off_ssd`]).
@@ -614,6 +629,9 @@ impl Storage {
             last_check: ArcSwap::from_pointee(None),
             ever_passed: std::sync::atomic::AtomicBool::new(false),
             start_window: std::sync::Mutex::new(START_WINDOW),
+            check_limit: std::sync::Mutex::new(CHECK_LIMIT),
+            checking: Arc::default(),
+            counting: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "testkit")]
             check_override: std::sync::Mutex::new(None),
             diag_failure: std::sync::Mutex::new(None),
@@ -624,6 +642,7 @@ impl Storage {
     /// Applies test knobs.
     pub fn tune(&self, t: &StorageTuning) {
         *self.start_window.lock().unwrap_or_else(PoisonError::into_inner) = t.start_window;
+        *self.check_limit.lock().unwrap_or_else(PoisonError::into_inner) = t.check_limit;
         #[cfg(feature = "testkit")]
         {
             *self.check_override.lock().unwrap_or_else(PoisonError::into_inner) = t.ssd_check.clone();
@@ -702,15 +721,74 @@ impl Storage {
         self.ssd.is_some() || self.cold_in_data_dir.load(Relaxed)
     }
 
-    /// Runs the checks now and publishes the result.
+    /// Runs the checks now and publishes the result. Blocks for as long as the drive does.
     pub fn check_now(&self) -> SsdState {
-        let Some(c) = &self.checker else {
-            return SsdState::NotConfigured;
+        let st = self.checked();
+        self.publish_check(st);
+        st
+    }
+
+    /// [`Self::check_now`] in a thread of its own. A check that takes longer than [`CHECK_LIMIT`]
+    /// fails the SSD as `stalled`. Its thread can't be stopped, and no other check starts until it
+    /// ends: a drive that never answers holds one thread. What such a check finds in the end is out
+    /// of date, so another one is asked for instead.
+    pub async fn check(self: &Arc<Self>) {
+        if self.checker.is_none() {
+            return;
+        }
+        let limit = *self.check_limit.lock().unwrap_or_else(PoisonError::into_inner);
+        let (tx, checked) = tokio::sync::oneshot::channel();
+        let me = Arc::clone(self);
+        let run = async move {
+            let turn = Arc::clone(&me.checking).lock_owned().await;
+            let job = tokio::task::spawn_blocking(move || {
+                let _turn = turn;
+                let start = Instant::now();
+                let st = me.checked();
+                me.counting.store(true, Relaxed);
+                if tx.send(()).is_ok() {
+                    me.publish_check(st);
+                }
+                me.counting.store(false, Relaxed);
+                if start.elapsed() > limit {
+                    // The drive may have gone while its files were counted.
+                    me.recheck();
+                }
+            });
+            // An error is a check that panicked: it says nothing of the drive, as no answer does.
+            checked.await.ok().map(|()| job)
         };
-        let st = match self.run_checks(c) {
-            Ok(()) => SsdState::Passing,
-            Err(f) => SsdState::Failing(f),
-        };
+        match tokio::time::timeout(limit, run).await {
+            // A drive that passes again has its files counted before it is used, and can stop
+            // answering then too: it isn't in use until the count ends.
+            Ok(Some(published)) => {
+                if tokio::time::timeout(limit, published).await.is_err() {
+                    tracing::debug!("counting the files on the SSD goes on");
+                }
+            }
+            // Whatever the state was still says so, but for the first check since the start.
+            Err(_) if self.counting.load(Relaxed) && self.ssd_state() != SsdState::Unknown => {}
+            // Asked again at once: that waits for the thread, and the drive may answer any moment.
+            Err(_) => {
+                self.publish_check(SsdState::Failing(SsdFailure::Stalled));
+                self.recheck();
+            }
+            Ok(None) => self.publish_check(SsdState::Failing(SsdFailure::Stalled)),
+        }
+    }
+
+    fn checked(&self) -> SsdState {
+        match self.checker.as_ref().map(|c| self.run_checks(c)) {
+            None => SsdState::NotConfigured,
+            Some(Ok(())) => SsdState::Passing,
+            Some(Err(f)) => SsdState::Failing(f),
+        }
+    }
+
+    fn publish_check(&self, st: SsdState) {
+        if st == SsdState::NotConfigured {
+            return;
+        }
         self.last_check.store(Arc::new(Some(Instant::now())));
         self.apply(st);
         if st != SsdState::Passing {
@@ -727,7 +805,6 @@ impl Storage {
             .store(crate::diag_log::take_overflowed(), Relaxed);
         let failure = self.diag_failure.lock().unwrap_or_else(PoisonError::into_inner);
         self.publish_diag(*failure);
-        st
     }
 
     fn run_checks(&self, c: &SsdChecker) -> Result<(), SsdFailure> {
@@ -836,7 +913,10 @@ impl Storage {
     pub fn recount(&self) {
         let data = count_bytes(std::slice::from_ref(&self.data.root));
         self.disk.set(Place::DataDir, data);
-        self.recount_ssd();
+        // A drive that fails its checks may hold the thread, and is counted when it passes again.
+        if self.ssd_passing() {
+            self.recount_ssd();
+        }
         self.disk.counted.store(true, Relaxed);
     }
 
@@ -898,19 +978,16 @@ impl Storage {
             .unwrap_or_default();
         // Read before the first check, so a mount change after it is noticed by the first poll.
         let mut last_table = mount_digest(&own_table);
+        // The check first: a start from disk waits for it (`first_check`), and not for the walk
+        // through the data directory.
+        self.check().await;
         let me = Arc::clone(&self);
-        tokio::task::spawn_blocking(move || {
-            // The check first: a start from disk waits for it (`first_check`), and not for
-            // the walk through the data directory.
-            me.check_now();
-            me.recount();
-        })
-        .await?;
+        let mut recount = tokio::task::spawn_blocking(move || me.recount());
         if self.checker.is_none() {
-            let mut recount = tokio::time::interval(Duration::from_secs(600));
-            recount.tick().await;
+            let mut every = tokio::time::interval(Duration::from_secs(600));
+            every.tick().await;
             loop {
-                recount.tick().await;
+                every.tick().await;
                 let me = Arc::clone(&self);
                 tokio::task::spawn_blocking(move || me.recount()).await?;
             }
@@ -928,13 +1005,13 @@ impl Storage {
             if due {
                 last_table = digest;
                 last_full = Instant::now();
-                let me = Arc::clone(&self);
-                tokio::task::spawn_blocking(move || me.check_now()).await?;
+                self.check().await;
             }
-            if last_recount.elapsed() >= Duration::from_secs(600) {
+            // Not waited for: a drive that stops answering holds it, and the checks go on.
+            if last_recount.elapsed() >= Duration::from_secs(600) && recount.is_finished() {
                 last_recount = Instant::now();
                 let me = Arc::clone(&self);
-                tokio::task::spawn_blocking(move || me.recount()).await?;
+                recount = tokio::task::spawn_blocking(move || me.recount());
             }
         }
     }
@@ -1493,6 +1570,62 @@ mod tests {
         s.off_ssd(None);
         s.diag_backlog.store(true, Relaxed);
         assert_eq!(why(&s, true).as_deref(), Some(crate::diag_log::BACKLOG));
+    }
+
+    /// A drive that stops answering fails the checks, holds one thread however often it is asked,
+    /// and passes again once it answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_that_hangs_fails_the_ssd_and_holds_one_thread() {
+        let d = tempfile::tempdir().unwrap();
+        let (p, _rx) = LogProducer::new("b".into(), Arc::default());
+        let conds = Conditions::new(p);
+        let s = Storage::new(
+            DataLayout::new(d.path().join("var")),
+            Some(d.path().join("volume1/.picket")),
+            MountTables {
+                host: d.path().join("none"),
+                own: d.path().join("none"),
+            },
+            Arc::clone(&conds),
+            Clock::fixed(true),
+        );
+        let (release, hung) = std::sync::mpsc::channel::<()>();
+        let hung = std::sync::Mutex::new(hung);
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&started);
+        let check: SsdCheckFn = Arc::new(move || {
+            count.fetch_add(1, Relaxed);
+            // The sender is only ever dropped: from then on checks pass at once.
+            assert!(hung.lock().unwrap().recv().is_err());
+            Ok(())
+        });
+        let tune = |check_limit| {
+            s.tune(&StorageTuning {
+                check_limit,
+                ssd_check: Some(Arc::clone(&check)),
+                ..StorageTuning::default()
+            });
+        };
+        tune(Duration::from_millis(20));
+        // The first may give up before its thread runs.
+        while started.load(Relaxed) == 0 {
+            s.check().await;
+        }
+        for _ in 0..3 {
+            s.check().await;
+            assert_eq!(s.ssd_state(), SsdState::Failing(SsdFailure::Stalled));
+        }
+        assert_eq!(started.load(Relaxed), 1);
+        assert_eq!(conds.snapshot()[0].detail, Some("stalled".into()));
+        // What the late check found isn't taken; the next one is.
+        tune(Duration::from_secs(30));
+        drop(release);
+        drop(s.checking.lock().await);
+        assert_eq!(s.ssd_state(), SsdState::Failing(SsdFailure::Stalled));
+        s.check().await;
+        assert_eq!(started.load(Relaxed), 2);
+        assert!(s.ssd_passing());
+        assert!(!conds.is_set(condition_kind::SSD_UNAVAILABLE, None));
     }
 
     #[tokio::test]

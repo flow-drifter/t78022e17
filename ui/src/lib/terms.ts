@@ -434,6 +434,7 @@ export const DIAG_LOG_REASON: Terms = {
   foreign: { label: "the SSD belongs to another Picket installation" },
   not_writable: { label: "the SSD cannot be written" },
   low_space: { label: "the SSD is low on space" },
+  stalled: { label: "the SSD does not answer" },
   dir_refused: { label: "the logs directory's owner or permissions are refused" },
   floor: { label: "the SSD is down to its free-space floor" },
   write_error: { label: "writes to the SSD fail" },
