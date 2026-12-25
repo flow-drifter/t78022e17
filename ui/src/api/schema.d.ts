@@ -7116,7 +7116,7 @@ export type NetworkPolicyBody = {
      */
     generation: string;
     /**
-     * The policy; `network` names the network. The default one (IPv6 DNS rejected, destination
+     * The policy; `network` names the network. The default one (destination
      * access off) removes it. Any other policy is
      * confirmed by this request under the generation: only so does it apply (sending a
      * suspended policy again confirms it again).
@@ -11551,8 +11551,7 @@ export type UnavailableView = {
  */
 export type UnifiSettings = {
     /**
-     * IPv6 DNS and destination access per network, by controller id. One with no entry has its
-     * IPv6 DNS rejected while it has a DNS profile, and its destination access off.
+     * Destination access per network, by controller id. One with no entry has it off.
      */
     networks?: Array<NetworkPolicy>;
 };

@@ -3495,8 +3495,7 @@ async fn failed_interface_refresh_clears_stale_proven_targets() {
     cfg["unifi"]["networks"] = json!([{
         "network": "lan",
         "redirect": true,
-        "destination": "off",
-        "ipv6": "reject"
+        "destination": "off"
     }]);
     let r = start_on_links(&d, &h).await;
     let env = Env { core, up, _d: d, r };

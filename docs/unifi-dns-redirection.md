@@ -163,7 +163,7 @@ interrupt traffic.
 
 Saving the setting confirms it for the edge and its controller generation.
 [Replacing the controller or its credentials](unifi-controller.md#replacing-the-controller)
-suspends it, and the network's profile with them. A direct edge settings change cannot confirm a
+suspends it, and the network's profile with it. A direct edge settings change cannot confirm a
 policy. Removing a policy and restoring the same settings does not restore its approval. During
 suspension Picket withholds the policy and keeps the existing redirects. Inspect those redirects
 before disconnecting an edge. After a complete read, review and confirm each profile and policy in
@@ -186,7 +186,7 @@ Networks, including those whose settings did not change.
   Core checks the edge's controller generation is still that one, the network is in the edge's
   latest read,
   enabled and not routed. It then saves the edge with that one policy changed, through the edge's
-  usual config checks. The default policy (`reject` and `off`) removes the saved one. A missing, disabled or routed network
+  usual config checks. The default policy (`off`) removes the saved one. A missing, disabled or routed network
   can still have its saved policy removed. An `off_only` row permits only removal.
   The response includes the resulting row.
 - `DELETE /api/ui/v1/unifi/network-policies/cleanup/{marker}` dismisses a rule Picket can't
@@ -376,7 +376,7 @@ they go on bypassing the filter after the edge is back:
   evicted); any long-lived TCP connection still pinned to a closed old port resets and reconnects
   to the new port.
 - **IPv6 link-local clients.** Their prefix is the same on every network, so when the local bypass goes
-  on or off, the helper flushes their entries by the gateway address that answers them, and only by
+  on or off, the helper flushes their entries, on networks in Monitor or Enforce, by the gateway address that answers them, and only by
   addresses no other interface holds. Where several networks share the gateway's link-local address,
   a client that keeps using the same socket isn't found.
 - **Outage.** Core keeps the last target of an edge that stops reporting, so the redirect stays

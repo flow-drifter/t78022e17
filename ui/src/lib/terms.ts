@@ -386,7 +386,7 @@ export const ZONE_FALLBACK: Terms = {
  */
 export const EDGE_CONDITION: Terms = {
   upstream_down: { label: "Every upstream of a group is down", help: "Devices whose profile uses the group get no answers for names that are not cached." },
-  redirect_missing: { label: "The port-53 redirect is unverified", help: "Some plain DNS queries may bypass filtering in any destination mode. Verify TCP and UDP port 53 on each network, including the configured IPv6 redirect or rejection." },
+  redirect_missing: { label: "The port-53 redirect is unverified", help: "Some plain DNS queries may bypass filtering in any destination mode. Verify TCP and UDP port 53 on each network, including the rejection over IPv6." },
   helper_unreachable: { label: "The edge's helper is unreachable", help: "DNS filtering continues. The edge cannot change firewall entries until its helper answers again." },
   unifi_conflict: { label: "A UniFi setting conflicts with Picket", help: "A UniFi feature that answers or redirects DNS itself is on, so some queries may not reach this edge." },
   listener_failed: { label: "A DNS port could not be opened", help: "The edge does not answer on that port. Devices that use it get no answers from it." },

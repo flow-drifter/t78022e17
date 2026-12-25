@@ -2002,7 +2002,7 @@ async fn create_write(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Network policies (IPv6 DNS and destination access per network)
+// Network policies (destination access per network)
 
 /// `PUT unifi/network-policies`: one network's policy on one edge, composed from a
 /// `GET unifi/network-policies` row.
@@ -2015,7 +2015,7 @@ pub struct NetworkPolicyBody {
     /// The policy the change started from, as the row gave it. A save is refused with
     /// `intent_changed` when another one is stored by now.
     pub base: picket_api::unifi_nat::NetworkPolicy,
-    /// The policy; `network` names the network. The default one (IPv6 DNS rejected, destination
+    /// The policy; `network` names the network. The default one (destination
     /// access off) removes it. Any other policy is
     /// confirmed by this request under the generation: only so does it apply (sending a
     /// suspended policy again confirms it again).
@@ -2444,7 +2444,7 @@ pub fn routes() -> Routes {
             Op::get(
                 "/unifi/network-policies",
                 "listUnifiNetworkPolicies",
-                "Every edge's networks (one edge's with edge) with whether their DNS is redirected, their IPv6 DNS and destination access policy, what the edge last proved of them, its NAT results and the NAT rules still to clean up; and a row for each network whose rules are left over from a controller or network gone",
+                "Every edge's networks (one edge's with edge) with whether their DNS is redirected, their destination access policy, what the edge last proved of them, its NAT results and the NAT rules still to clean up; and a row for each network whose rules are left over from a controller or network gone",
                 T,
             )
             .query::<EdgeFilter>()
@@ -2456,7 +2456,7 @@ pub fn routes() -> Routes {
             Op::put(
                 "/unifi/network-policies",
                 "putUnifiNetworkPolicy",
-                "Change one network's policy on one edge, as read from GET unifi/network-policies (its controller generation, and its policy as `base`): checked against the edge's latest read, its controller and the policy stored now, then saved as an edge change with the usual config checks. The default policy (IPv6 DNS rejected, destination access off) removes it. Any other policy is confirmed by this request under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation, stays suspended (the row's suspended says why) until it is sent here again",
+                "Change one network's policy on one edge, as read from GET unifi/network-policies (its controller generation, and its policy as `base`): checked against the edge's latest read, its controller and the policy stored now, then saved as an edge change with the usual config checks. The default policy (destination access off) removes it. Any other policy is confirmed by this request under the generation: a policy applies only as confirmed here, so one saved any other way, or left from another controller generation, stays suspended (the row's suspended says why) until it is sent here again",
                 T,
             )
             .body::<NetworkPolicyBody>()

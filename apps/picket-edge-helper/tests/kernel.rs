@@ -366,7 +366,7 @@ fn kernel_inner() {
         .unwrap();
     assert_eq!(left, vec![host]);
 
-    // The IPv6 DNS reject (redirect.ipv6: false) as the real ip6tables prints it: first in
+    // The IPv6 DNS reject as the real ip6tables prints it: first in
     // UniFi's hooks, and stable across passes.
     let mut with_dns6 = req_lo_eth9.clone();
     with_dns6.redirect = vec![RedirectCheck {
