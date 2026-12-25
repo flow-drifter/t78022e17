@@ -2213,26 +2213,50 @@ function EdgeSettingsForm({
   );
 }
 
+/**
+ * Only the fields edited here; the others follow the saved controller. The trust store and the pin exclude each
+ * other, so an edit of one keeps both.
+ */
 interface ControllerDraft {
   baseRevision: string;
-  url: string;
-  secretName: string;
-  trustStore: string;
-  pinInput: string;
+  url?: string;
+  secretName?: string;
+  trustStore?: string;
+  pinInput?: string;
 }
 
-interface ControllerReplaceConfirmState {
+interface ControllerWrite {
+  body: ControllerBody;
+  /** The fields of `body` edited here: an overwrite puts them on top of the current controller. */
+  edits: Partial<ControllerBody>;
+  baseRevision: string;
+}
+
+interface ControllerReplaceConfirmState extends ControllerWrite {
   forceOverwrite: boolean;
   baseline: ControllerView;
-  body: ControllerBody;
 }
 
 class ControllerReplacementRequired extends Error {
   readonly currentController: ControllerView;
-  constructor(currentController: ControllerView) {
+  readonly body: ControllerBody;
+  constructor(currentController: ControllerView, body: ControllerBody) {
     super("Confirm replacing the UniFi controller before saving.");
     this.currentController = currentController;
+    this.body = body;
   }
+}
+
+function applyControllerEdits(current: ControllerView, edits: Partial<ControllerBody>): ControllerBody {
+  return {
+    url: current.url,
+    api_key_secret: current.api_key_secret,
+    trust_store: current.trust_store ?? null,
+    pin_sha256: current.pin_sha256 ?? null,
+    refresh_s: current.refresh_s,
+    max_age_s: current.max_age_s,
+    ...edits,
+  };
 }
 
 function formatControllerTrustLabel(
@@ -2260,12 +2284,13 @@ function parseControllerOrigin(raw: string): string | null {
 
 async function prepareControllerOverwrite(
   edgeId: string,
-  body: ControllerBody,
+  write: ControllerWrite,
   confirmedBaseline: ControllerView | null,
 ): Promise<{ submitBody: ControllerBody; revision: string }> {
   const latestList = await unwrap(client.GET("/api/ui/v1/unifi/controllers"));
   const latest = latestList.find((c) => c.edge === edgeId);
-  if (!latest) return { submitBody: body, revision: "new" };
+  if (!latest) return { submitBody: write.body, revision: "new" };
+  const body = applyControllerEdits(latest, write.edits);
   const changesGen = isControllerGenerationChange(
     {
       url: body.url,
@@ -2279,14 +2304,10 @@ async function prepareControllerOverwrite(
     confirmedBaseline?.generation === latest.generation &&
     confirmedBaseline.updated_at === latest.updated_at;
   if (changesGen && !alreadyConfirmed) {
-    throw new ControllerReplacementRequired(latest);
+    throw new ControllerReplacementRequired(latest, body);
   }
   return {
-    submitBody: {
-      ...body,
-      refresh_s: latest.refresh_s,
-      max_age_s: latest.max_age_s,
-    },
+    submitBody: body,
     revision: `${latest.generation}@${latest.updated_at}`,
   };
 }
@@ -2467,14 +2488,18 @@ function ControllerSettingsForm({
       return next;
     });
     setDraft((prev) => {
-      const base: ControllerDraft = prev ?? {
-        baseRevision: currentRevision,
-        url: savedUrl,
-        secretName: savedSecretName,
-        trustStore: savedTrustStore,
-        pinInput: savedPinSha256,
+      const next = { ...prev, ...patch };
+      const nextTrustStore = next.trustStore ?? savedTrustStore;
+      const nextPinInput = next.pinInput ?? savedPinSha256;
+      const trustEdited = nextTrustStore !== savedTrustStore || nextPinInput !== savedPinSha256;
+      // A field typed back to what is saved is not an edit.
+      return {
+        baseRevision: prev?.baseRevision ?? currentRevision,
+        url: next.url === savedUrl ? undefined : next.url,
+        secretName: next.secretName === savedSecretName ? undefined : next.secretName,
+        trustStore: trustEdited ? nextTrustStore : undefined,
+        pinInput: trustEdited ? nextPinInput : undefined,
       };
-      return { ...base, ...patch };
     });
   }
 
@@ -2514,6 +2539,9 @@ function ControllerSettingsForm({
       secretName !== savedSecretName ||
       trustStore !== savedTrustStore ||
       pinInput !== savedPinSha256);
+  // Without a difference from what is loaded there is no draft: the next edit starts from there, not from an
+  // older revision.
+  if (draft !== null && !dirty) setDraft(null);
 
   const isGenerationEdit = Boolean(
     controller &&
@@ -2539,7 +2567,7 @@ function ControllerSettingsForm({
   }
 
   async function validateControllerDraft(): Promise<
-    | { ok: true; body: ControllerBody }
+    | { ok: true; write: ControllerWrite }
     | { ok: false; errs: Record<string, string> }
   > {
     const errs: Record<string, string> = {};
@@ -2574,13 +2602,20 @@ function ControllerSettingsForm({
           }
         : {}),
     };
-    return { ok: true, body };
+    const edits: Partial<ControllerBody> = {};
+    if (draft?.url !== undefined) edits.url = body.url;
+    if (draft?.secretName !== undefined) edits.api_key_secret = body.api_key_secret;
+    if (draft?.trustStore !== undefined) {
+      edits.trust_store = body.trust_store;
+      edits.pin_sha256 = body.pin_sha256;
+    }
+    return { ok: true, write: { body, edits, baseRevision: draft?.baseRevision ?? currentRevision } };
   }
 
-  function handleControllerSaveError(e: unknown, forceOverwrite: boolean, body: ControllerBody) {
+  function handleControllerSaveError(e: unknown, forceOverwrite: boolean, write: ControllerWrite) {
     if (e instanceof ControllerReplacementRequired) {
       setConflictLatest(e.currentController);
-      setReplaceConfirm({ forceOverwrite, baseline: e.currentController, body });
+      setReplaceConfirm({ ...write, forceOverwrite, baseline: e.currentController, body: e.body });
       return;
     }
     setReplaceConfirm(null);
@@ -2599,38 +2634,26 @@ function ControllerSettingsForm({
   async function executeSave(
     forceOverwrite: boolean,
     confirmedBaseline: ControllerView | null,
-    prevalidatedBody?: ControllerBody,
+    write: ControllerWrite,
   ) {
     if (savingRef.current || reloading) return;
     const mark = session.mark();
     setFieldErrors({});
     setSaveError("");
     if (!forceOverwrite) setConflict(null);
-    let body = prevalidatedBody;
-    if (!body) {
-      const validated = await validateControllerDraft();
-      if (!validated.ok) {
-        setFieldErrors(validated.errs);
-        setSaveError("Fix the highlighted controller fields.");
-        setReplaceConfirm(null);
-        return;
-      }
-      body = validated.body;
-    }
-    const baseRevision = draft?.baseRevision ?? currentRevision;
     savingRef.current = true;
     setSaving(true);
     try {
       const prepared = forceOverwrite
-        ? await prepareControllerOverwrite(edgeId, body, confirmedBaseline)
-        : { submitBody: body, revision: baseRevision };
+        ? await prepareControllerOverwrite(edgeId, write, confirmedBaseline)
+        : { submitBody: write.body, revision: write.baseRevision };
       if (!session.stillSignedIn(mark)) throw new SessionEndedBeforeSave();
       await saveController.mutateAsync({ edge: edgeId, body: prepared.submitBody, revision: prepared.revision });
       resetDraft();
       onSaved();
     } catch (e) {
       // A save begun before the session ended asks nothing after it: a confirmation would reopen over sign-in.
-      handleControllerSaveError(session.stillSignedIn(mark) ? e : new SessionEndedBeforeSave(), forceOverwrite, body);
+      handleControllerSaveError(session.stillSignedIn(mark) ? e : new SessionEndedBeforeSave(), forceOverwrite, write);
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -2650,27 +2673,25 @@ function ControllerSettingsForm({
       setSaveError("Fix the highlighted controller fields.");
       return;
     }
+    const { write } = validated;
     const baseline = forceOverwrite ? (conflictLatest ?? controller) : controller;
+    const body = forceOverwrite && baseline ? applyControllerEdits(baseline, write.edits) : write.body;
     if (
       baseline &&
       isControllerGenerationChange(
         {
-          url: validated.body.url,
-          api_key_secret: validated.body.api_key_secret,
-          trust_store: validated.body.trust_store ?? null,
-          pin_sha256: validated.body.pin_sha256 ?? null,
+          url: body.url,
+          api_key_secret: body.api_key_secret,
+          trust_store: body.trust_store ?? null,
+          pin_sha256: body.pin_sha256 ?? null,
         },
         baseline,
       )
     ) {
-      setReplaceConfirm({
-        forceOverwrite,
-        baseline,
-        body: validated.body,
-      });
+      setReplaceConfirm({ ...write, forceOverwrite, baseline, body });
       return;
     }
-    await executeSave(forceOverwrite, null, validated.body);
+    await executeSave(forceOverwrite, null, write);
   }
 
   async function handleReload() {
@@ -2828,7 +2849,7 @@ function ControllerSettingsForm({
         replaceConfirm={replaceConfirm}
         saving={saving}
         onClose={() => setReplaceConfirm(null)}
-        onConfirm={(state) => void executeSave(state.forceOverwrite, state.baseline, state.body)}
+        onConfirm={(state) => void executeSave(state.forceOverwrite, state.baseline, state)}
       />
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </Section>

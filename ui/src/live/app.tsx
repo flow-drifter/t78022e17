@@ -1168,6 +1168,10 @@ function handleLivePopState(
 
 const PRESET_REFRESH_MS = 30_000;
 
+function sameQueryWindow(a: LiveFilters | undefined, b: LiveFilters | undefined): boolean {
+  return (["window", "from", "to", "parentFrom", "parentTo"] as const).every((key) => a?.[key] === b?.[key]);
+}
+
 function useLiveRouter(
   active: boolean,
   guard: (fn: () => void, nextPage?: Page) => void,
@@ -1241,8 +1245,11 @@ function useLiveRouter(
     return () => window.clearInterval(timer);
   }, [active, presetHours]);
 
-  const syncRangeForRoute = useCallback((next: LiveRoute, nextFallback: TimeSpan) => {
+  const syncRangeForRoute = useCallback((cur: LiveRoute, next: LiveRoute, nextFallback: TimeSpan) => {
     if (next.page === "queries") {
+      // Opening a row or changing another filter chooses no time range. Reading the window again then would turn
+      // a preset whose pinned end is over a minute old into a fixed range on every other page.
+      if (cur.page === "queries" && sameQueryWindow(cur.filters, next.filters)) return;
       const win = readLiveQueryWindow(next.filters, nextFallback);
       if (win.validBounds) setActiveRange(win.activeSpan);
       return;
@@ -1274,7 +1281,7 @@ function useLiveRouter(
       ) {
         setQueriesFollow(false);
       }
-      syncRangeForRoute(next, nextFallback);
+      syncRangeForRoute(cur, next, nextFallback);
       setRoute(next);
       if (reveal && next.field) setRevealSeq((n) => n + 1);
       syncHistoryUrl(cur, next, replace);
@@ -1500,7 +1507,7 @@ function useLiveRouter(
           nextFallback = presetRange(DEFAULT_PRESET_HOURS, snapToSecond(Date.now()));
           setQueriesFallbackSpan(nextFallback);
         }
-        syncRangeForRoute(next, nextFallback);
+        syncRangeForRoute(route, next, nextFallback);
         latestRouteRef.current = next;
         setRoute(next);
         if (next.field) setRevealSeq((n) => n + 1);
