@@ -64,8 +64,9 @@ addresses from Picket over IPv4 DNS.
 - **IPv6 DoT** (TCP `853`) to other addresses is rejected too, unless `unifi_dot_managed` is true. The
   edge sets that only while it verifies that UniFi's `PicketEdge:DNS-Ext:*` policies are armed and
   ordered across every zone but `Gateway` and `External`. UniFi's policies then decide, as for IPv4.
-  On an unsupported controller, without authority or after a failed reconciliation, the port stays
-  rejected and the edge alerts via `unifi_nat:dns_firewall_unsupported` / `dns_firewall_failed`.
+  Otherwise the port stays rejected: while the edge has no authority to write to the controller, on an
+  unsupported controller (`unifi_nat:dns_firewall_unsupported`) and after a failed reconciliation
+  (`unifi_nat:dns_firewall_failed`). Only the last two raise an alert.
 
 Picket doesn't redirect IPv6 DNS, because **any IPv6 NAT rule makes UniFi switch the gateway's hardware
 acceleration off**, also one an administrator makes. All routed traffic then goes through the CPU.

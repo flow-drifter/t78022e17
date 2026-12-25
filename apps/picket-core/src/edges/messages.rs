@@ -420,7 +420,7 @@ fn sanitize_nat(
     let id_ok = |o: &Option<String>| o.as_deref().is_none_or(picket_api::unifi::is_object_id);
     let mut nat = BTreeMap::new();
     for (k, mut v) in std::mem::take(controller_nat) {
-        if nat.len() >= picket_api::unifi_nat::MAX_NAT_INTENTS || !picket_api::unifi::is_object_id(&k) {
+        if nat.len() >= picket_api::unifi_nat::MAX_NAT_RESULTS || !picket_api::unifi::is_object_id(&k) {
             continue;
         }
         if !id_ok(&v.rule_id) {
@@ -785,6 +785,22 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every intent's result fits beside that of a removed one whose repair isn't acknowledged yet.
+    #[test]
+    fn a_removed_intents_repair_fits_beside_a_full_set_of_results() {
+        use picket_api::unifi_nat::{Family, MAX_NAT_INTENTS, NatResult, nat_key};
+        let mut results: BTreeMap<String, NatResult> = (0..=MAX_NAT_INTENTS)
+            .map(|n| {
+                (
+                    nat_key("e1", &format!("n{n}"), Family::Ipv4),
+                    NatResult::default(),
+                )
+            })
+            .collect();
+        sanitize_nat(&mut results, &mut BTreeMap::new());
+        assert_eq!(results.len(), MAX_NAT_INTENTS + 1);
+    }
 
     #[test]
     fn a_diag_log_keeps_only_a_short_reason_code() {
