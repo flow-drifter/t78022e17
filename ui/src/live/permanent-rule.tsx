@@ -495,6 +495,86 @@ function useRewritePrecedence(
   };
 }
 
+interface CancelledAllow {
+  bundleId: string;
+  bundleName: string;
+  rules: Explanation["allow_cancelled_by"];
+}
+
+interface CancelledAllowState {
+  checking: boolean;
+  cancelled: readonly CancelledAllow[];
+  error: unknown;
+}
+
+/** Asks Core which allow bundles of `choice` have a `$badfilter` rule that would cancel the new allow line. */
+function useCancelledAllow(
+  choice: ManualRuleDestination | undefined,
+  key: RewriteExplainKey,
+  { action, safe, opened }: Readonly<{ action: Action; safe: boolean; opened: boolean }>,
+): CancelledAllowState {
+  const bundles = (choice?.reach.bundles ?? []).flatMap((b) =>
+    b.id ? [{ id: b.id, name: b.name || b.id, feeds: b.feeds }] : [],
+  );
+  const query = explainQueryParamsOf(key);
+  const active = opened && safe && action === "allow" && bundles.length > 0;
+  const result = useQuery({
+    queryKey: qk.allowCancelled({ bundles, query }),
+    queryFn: ({ signal }) =>
+      Promise.all(
+        bundles.map(async ({ id, name }): Promise<CancelledAllow> => {
+          const explanation = await unwrap(
+            client.GET("/api/ui/v1/bundles/{id}/explain", { params: { path: { id }, query }, signal }),
+          );
+          return { bundleId: id, bundleName: name, rules: explanation.allow_cancelled_by };
+        }),
+      ),
+    enabled: active,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  return {
+    // The first check only: feeds can change every second, and each run asks again.
+    checking: active && result.isPending,
+    cancelled: active ? (result.data ?? []).filter((b) => b.rules.length > 0) : [],
+    error: active ? result.error : null,
+  };
+}
+
+function CancelledAllowNotice({
+  state,
+  feeds,
+  exists,
+}: Readonly<{ state: CancelledAllowState; feeds: readonly FeedDef[]; exists: boolean }>) {
+  if (state.checking) return <p>Checking whether another rule cancels this one…</p>;
+  if (state.error) {
+    return (
+      <Note severity="warning" title="Could not check whether another rule cancels this one">
+        <p>{escapeControl(errorMessage(state.error))}</p>
+      </Note>
+    );
+  }
+  if (state.cancelled.length === 0) return null;
+  return (
+    <Note severity="warning" title="Another rule cancels this one">
+      {state.cancelled.map(({ bundleId, bundleName, rules }) => (
+        <div key={bundleId}>
+          <p>In the allow bundle {escapeControl(bundleName)}, it doesn't allow this query because of:</p>
+          <ul>
+            {rules.map(({ feed, rule, line }) => (
+              <li key={`${feed}:${line}:${rule}`}>
+                <code>{escapeControl(rule)}</code> in {escapeControl(feeds.find((f) => f.id === feed)?.name || feed)}
+                {line ? ` (line ${line})` : ""}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+      {!exists && <p>You can still add the rule.</p>}
+    </Note>
+  );
+}
+
 function profileListText(profiles: readonly ProfileDef[]): string {
   return profiles.map((p) => escapeControl(p.name || p.id || "")).join(", ");
 }
@@ -945,6 +1025,8 @@ function PermanentRuleDialogBody({
   reachChanged,
   rewriteState,
   existingState,
+  cancelledAllow,
+  feeds,
   activeChoice,
   choices,
   choosing,
@@ -965,6 +1047,8 @@ function PermanentRuleDialogBody({
   reachChanged: boolean;
   rewriteState: DialogRewriteState;
   existingState: ExistingRuleState;
+  cancelledAllow: CancelledAllowState;
+  feeds: readonly FeedDef[];
   activeChoice: ManualRuleDestination | undefined;
   choices: readonly ManualRuleDestination[];
   choosing: boolean;
@@ -1034,6 +1118,11 @@ function PermanentRuleDialogBody({
             error={existingState.error}
             onRetry={existingState.onRetry}
           />
+          {action === "allow" && (
+            <div role="status" aria-live="polite">
+              <CancelledAllowNotice state={cancelledAllow} feeds={feeds} exists={existingState.exists} />
+            </div>
+          )}
           <RuleReachSummary action={action} reach={activeChoice.reach} uncovered={activeChoice.uncovered} />
           {rewriteState.active && rewriteState.overriddenCount > 0 && <p>{rewriteHintText(rewriteState.active)}</p>}
         </>
@@ -1175,6 +1264,7 @@ export function LivePermanentRule({
   // to another feed if background refreshes invalidate the chosen one.
   const activeChoice = reviewed ? choices.find((c) => c.feed.id === reviewed.feedId) : choices[0];
   const existingState = useExistingFeedRuleCheck(activeChoice?.feed.id, line, opened);
+  const cancelledAllow = useCancelledAllow(activeChoice, explainKey, { action, safe, opened });
   const reachChanged = hasReachChanged(reviewed, activeChoice);
   const loading = feedsQuery.isPending || bundlesQuery.isPending || profilesQuery.isPending;
   const overriddenReason = reviewed && !activeChoice ? lostChoiceReason(reviewed, resolved) : null;
@@ -1213,6 +1303,7 @@ export function LivePermanentRule({
     checkingRewrite ||
     explainError !== null ||
     existingState.exists ||
+    cancelledAllow.checking ||
     !activeChoice ||
     reachChanged ||
     sourceExpired ||
@@ -1286,6 +1377,8 @@ export function LivePermanentRule({
           partial,
         }}
         existingState={existingState}
+        cancelledAllow={cancelledAllow}
+        feeds={feeds}
         activeChoice={activeChoice}
         choices={choices}
         choosing={choosing}

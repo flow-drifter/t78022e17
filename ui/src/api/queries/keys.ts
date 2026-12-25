@@ -66,6 +66,8 @@ export const qk = {
   bundleStatus: ["bundles", "status"] as const,
   bundle: (id: string, part: string) => ["bundles", id, part] as const,
   bundleRewritePrecedence: (params: object) => ["bundles", "rewrite-precedence", params] as const,
+  /** Under `feeds`: any feed's run can add or remove the rule that cancels. */
+  allowCancelled: (params: object) => ["feeds", "allow-cancelled", params] as const,
   downloadModules: ["modules", "download"] as const,
   lookupModules: ["modules", "lookup"] as const,
   upstreamPresets: ["upstream-presets"] as const,

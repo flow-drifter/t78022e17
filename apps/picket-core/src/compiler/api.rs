@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use super::rewrite_order::RewriteOrders;
 use super::source::{LocalByFeed, OrderKey, Row, View};
 use super::spec::{self, Spec};
+use picket_rules::Rule;
 use picket_rules::classify::{Item, Line};
 use picket_rules::formats::{Format, ReadOptions, parse_line_with};
 use picket_rules::matcher::{OverriddenBy, Role};
@@ -337,7 +338,8 @@ pub struct ExplainQuery {
     /// What `name` is: a CNAME or service target can be spelled like an address (`1.2.3.4`), and IP
     /// rules don't apply to it. Without it, text that reads as an address is one.
     pub value_type: Option<ExplainValueType>,
-    /// The name in the line that `block_cancelled_in` judges: `name` (the default) or a parent.
+    /// The name in the line that `block_cancelled_in` and `allow_cancelled_by` judge: `name` (the default)
+    /// or a parent.
     pub block: Option<String>,
     /// The query type (default A).
     pub qtype: Option<String>,
@@ -393,6 +395,9 @@ pub struct Explanation {
     /// name) would not block the name, since an exception or a `$badfilter` rule of the same feed
     /// that is in force cancels it. Empty for an address.
     pub block_cancelled_in: Vec<String>,
+    /// Allow bundles: the `$badfilter` rules, of any feed, that cancel a new line `@@||block^` for the name
+    /// (as in `block_cancelled_in`, but an address too).
+    pub allow_cancelled_by: Vec<CancellingRule>,
     /// The feed runs read (the feeds as they stand now, or the version's with `head=`).
     pub feed_runs: BTreeMap<String, i64>,
     /// True when two or more matching rewrites could answer and it isn't known which does, so the
@@ -402,6 +407,13 @@ pub struct Explanation {
     /// Whether the bundle's currently built version already holds the evaluated content.
     pub built: BuiltMatch,
     pub represents: Represents,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct CancellingRule {
+    pub feed: String,
+    pub rule: String,
+    pub line: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -1138,6 +1150,63 @@ fn load_explain_target(
     }
 }
 
+/// The rule that a feed reads `line`, written for one name, as.
+fn rule_of_line(line: &str) -> Option<Rule> {
+    // A feed takes some names only with this option, and reads the line the same way then.
+    let read = ReadOptions {
+        literal_punycode: true,
+        ..ReadOptions::default()
+    };
+    match parse_line_with(Format::Adblock, read, line, false) {
+        Line::Items(items) => items.into_iter().find_map(|i| match i {
+            Item::Rule(r) => Some(r),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+/// The `$badfilter` rules among `rows`, the rules of an allow bundle that can meet a value, that each cancel
+/// `@@||name^` for it if a feed of the bundle had that line: its feeds act as one list. `decide` asks a
+/// matcher about the value. None for other bundles.
+fn cancel_allow(
+    view: &View<'_>,
+    c: &rusqlite::Connection,
+    name: &str,
+    rows: &[Row],
+    decide: impl Fn(&picket_rules::BundleMatcher) -> picket_rules::MatchResult,
+) -> anyhow::Result<Vec<CancellingRule>> {
+    if view.spec.purpose != crate::config::model::BundlePurpose::Allow {
+        return Ok(vec![]);
+    }
+    let Some(allow) = rule_of_line(&format!("@@||{name}^")) else {
+        return Ok(vec![]);
+    };
+    let allow = Row::alone(String::new(), allow, 0);
+    let cancels = |r: &&Row| {
+        let with = [(*r).clone(), allow.clone()];
+        let matcher = super::source::reference_matcher(crate::config::model::BundlePurpose::Allow, &with)
+            .with_public_suffix_list(crate::psl::rules_list());
+        let matches = decide(&matcher).matches;
+        matches
+            .iter()
+            .any(|m| m.rule == 1 && m.role == Role::Overridden(OverriddenBy::Badfilter))
+    };
+    // Those of its text: a matcher for each of the others would find nothing.
+    let of_text = rows
+        .iter()
+        .filter(|r| picket_rules::badfilter::cancels(&r.rule, &allow.rule));
+    let named = of_text.filter(cancels).map(|row| {
+        let (rule, line) = view.raw_of(c, row)?.unwrap_or_default();
+        Ok(CancellingRule {
+            feed: row.feed.clone(),
+            rule,
+            line,
+        })
+    });
+    named.collect()
+}
+
 /// The feeds of a block bundle whose own rules would cancel `||block^` for `name` if it were added
 /// to them: the reference matcher's answer with the line in each feed that has an exception or a
 /// `$badfilter` rule among `rows`, the bundle's rules that can meet the name.
@@ -1148,19 +1217,9 @@ fn cancelled_blocks(
     local: &LocalByFeed,
     ctx: &picket_rules::QueryCtx<'_>,
 ) -> Vec<String> {
-    // A feed takes some names only with this option, and reads the line the same way then.
-    let read = ReadOptions {
-        literal_punycode: true,
-        ..ReadOptions::default()
+    let Some(block) = rule_of_line(&format!("||{block}^")) else {
+        return vec![];
     };
-    let block = match parse_line_with(Format::Adblock, read, &format!("||{block}^"), false) {
-        Line::Items(items) => items.into_iter().find_map(|i| match i {
-            Item::Rule(r) => Some(r),
-            _ => None,
-        }),
-        _ => None,
-    };
-    let Some(block) = block else { return vec![] };
     let mut with: Vec<Row> = rows
         .iter()
         .filter(|r| r.rule.is_exception() || r.rule.is_badfilter())
@@ -1347,6 +1406,7 @@ async fn explain(
                 (Some(local), None) => cancelled_blocks(&name, &block, &rows, local, &ctx),
                 _ => vec![],
             };
+            let allow_cancelled_by = cancel_allow(&view, c, &block, &rows, decide)?;
             let mut matches = Vec::new();
             for m in &r.matches {
                 let Some(row) = rows.get(m.rule) else { continue };
@@ -1368,6 +1428,7 @@ async fn explain(
                 partial,
                 rewrite_order_unknown,
                 block_cancelled_in,
+                allow_cancelled_by,
                 feed_runs: runs.clone(),
                 built,
                 represents,

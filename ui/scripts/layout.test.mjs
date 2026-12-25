@@ -1343,6 +1343,23 @@ async function installLiveCoreStub(
     if (apiPath === "/bundle-status" && req.method() === "GET") {
       return json(200, data.bundleStatuses);
     }
+    const explained = /^\/bundles\/([^/]+)\/explain$/.exec(apiPath);
+    if (explained && req.method() === "GET") {
+      return json(200, {
+        bundle: explained[1],
+        name: new URL(req.url()).searchParams.get("name"),
+        outcome: "none",
+        step: null,
+        matches: [],
+        partial: false,
+        rewrite_order_unknown: false,
+        block_cancelled_in: [],
+        allow_cancelled_by: [],
+        feed_runs: {},
+        built: "same",
+        represents: { kind: "current_feeds", head: null, built_at: null },
+      });
+    }
     if (apiPath === "/bundles/core-block/status" && req.method() === "GET") {
       const status = data.bundleStatuses.find((b) => b.bundle === "core-block");
       if (!status) return json(404, { error: { code: "not_found", message: "bundle not found" } });
