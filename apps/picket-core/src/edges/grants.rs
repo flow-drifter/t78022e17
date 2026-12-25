@@ -530,8 +530,9 @@ struct RefusalMeta<'a> {
     code: &'a str,
 }
 
-/// The `temporary_allow_refused` alert's key for grant `grant_id` of `edge`.
-fn refusal_key(edge: &str, grant_id: &str) -> String {
+/// The `temporary_allow_refused` alert's key for grant `grant_id` of `edge`; a recovery builds the
+/// same key in SQL (`recovery::install`).
+pub(crate) fn refusal_key(edge: &str, grant_id: &str) -> String {
     format!("temporary_allow_refused:{edge}:{grant_id}")
 }
 

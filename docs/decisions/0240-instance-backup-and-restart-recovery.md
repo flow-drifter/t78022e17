@@ -177,9 +177,11 @@ What the instance being replaced knows better than the backup:
   account keeps the backup's.
 - **Browser sessions** live in memory only (decision record 0009), so none survives the restart.
 - **The edges' own state**, for every edge that both have with the same id and key:
-  - `edge_status`, `edge_external_health`, `edge_keys` and `edge_boots`: what the edge last reported;
+  - `edge_status`, `edge_external_health`, `edge_nat_unverified`, `edge_keys` and `edge_boots`: what
+    the edge last reported;
   - `edge_requests`: pending commands such as an Update, a flush, or a revoke of a temporary allow;
-  - `temp_allows` and `edge_grants`.
+  - `temp_allows` and `edge_grants`. The alerts come from the backup, so a refused grant keeps a
+    link only to its own alert there; without one, the next start raises the alert again.
 
   An edge doesn't rewind when core does, so a revoke made after the backup is still sent, and a
   grant the edge made is still known.

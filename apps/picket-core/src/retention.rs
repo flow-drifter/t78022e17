@@ -22,6 +22,10 @@
 //! ([`Retention::last_maintenance`]) and stored as the `core_db_maintenance{measure}` gauges, in
 //! bytes.
 //!
+//! **Failures**: a table rule or hook that fails is logged and tried again by the next run, and
+//! this run goes on. On a full disk no row can be deleted, and the hooks after the table rules
+//! are what frees space (query log partitions, downloads, blobs).
+//!
 //! **Clock gate** (README §2 Clocks): every delete compares against a wall-clock cutoff, so the
 //! table rules and hooks run only while the clock is synchronised ([`crate::clock`]); a clock
 //! ahead of real time would otherwise delete history irreversibly before NTP corrects it. The
@@ -679,17 +683,27 @@ impl HeavyJob for RetentionJob {
                         cols = rule.key.trim_start_matches('(').trim_end_matches(')'),
                         c = rule.condition
                     );
-                    let n = self
+                    let deleted = self
                         .db
                         .write(move |c| Ok::<_, anyhow::Error>(c.execute(&sql, [cutoff])?))
-                        .await?;
-                    // Tables whose final row per MAC can only be removed once earlier rows are
-                    // gone need another step whenever anything was deleted, even below `CHUNK`,
-                    // so a departed device's closing row does not wait for the next hourly run.
-                    let drain_dependents =
-                        n > 0 && matches!(rule.table, "unifi_topology" | "unifi_membership");
-                    if crate::util::sat_i64(n) >= CHUNK || drain_dependents {
-                        self.tasks.push_front(Task::Table(i)); // more to delete
+                        .await;
+                    match deleted {
+                        Ok(n) => {
+                            // Tables whose final row per MAC can only be removed once earlier
+                            // rows are gone need another step whenever anything was deleted, even
+                            // below `CHUNK`, so a departed device's closing row does not wait for
+                            // the next hourly run.
+                            let drain_dependents =
+                                n > 0 && matches!(rule.table, "unifi_topology" | "unifi_membership");
+                            if crate::util::sat_i64(n) >= CHUNK || drain_dependents {
+                                self.tasks.push_front(Task::Table(i)); // more to delete
+                            }
+                        }
+                        // The later tasks still run: on a full disk they free the space that
+                        // this delete needs.
+                        Err(e) => {
+                            tracing::warn!(table = rule.table, error = %format!("{e:#}"), "retention table rule failed")
+                        }
                     }
                 }
                 Task::Hook(h) => match h.step(&self.cx).await {
@@ -1153,6 +1167,93 @@ mod tests {
         );
         assert_eq!(ips_left, 0, "departed wired IP rows removed in one run");
         assert_eq!(mem_left, 0, "unlisted final membership rows removed in one run");
+    }
+
+    struct CountingHook(std::sync::atomic::AtomicUsize);
+
+    impl RetentionHook for CountingHook {
+        fn name(&self) -> &str {
+            "counting"
+        }
+        fn step<'a>(&'a self, _: &'a RetentionCx) -> BoxFuture<'a, anyhow::Result<Step>> {
+            Box::pin(async move {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Step::Done)
+            })
+        }
+    }
+
+    /// A table whose rows can't be deleted (a full disk, a damaged table) doesn't keep the run
+    /// from the later table rules and the hooks, which free the disk.
+    #[tokio::test]
+    async fn a_failing_table_rule_does_not_end_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(crate::db::DbOptions::core(dir.path())).unwrap();
+        let metrics_db = crate::db::Db::open(crate::db::DbOptions::metrics(dir.path())).unwrap();
+        db.write(|c| crate::db::schema::create(c, &crate::db::schema::CORE))
+            .await
+            .unwrap();
+        metrics_db
+            .write(|c| crate::db::schema::create(c, &crate::db::schema::METRICS))
+            .await
+            .unwrap();
+        let now = jiff::Timestamp::from_second(1_796_500_000).unwrap();
+        let time = crate::clock::ManualTime::starting_at(now);
+        let clock = Arc::new(crate::clock::Clock::with_time(Some(time)));
+        clock.pin(true);
+        let settings = db.read(crate::settings::load).await.unwrap();
+        let config = crate::config::ConfigStore::with_modules(
+            db.clone(),
+            None,
+            settings,
+            Default::default(),
+            clock.clone(),
+        );
+        let old = crate::util::ts(&(now - jiff::SignedDuration::from_hours(24 * 400)));
+        db.write(move |c| {
+            c.execute(
+                "INSERT INTO config_changes(at, entity, entity_id, diff_json) VALUES (?1, 'x', 'x', '{}')",
+                [&old],
+            )?;
+            c.execute(
+                "INSERT INTO edge_pending(key_sha256, addr, first_seen, last_seen)
+                 VALUES ('SHA256:expired', NULL, ?1, ?1)",
+                [&old],
+            )?;
+            c.execute_batch(
+                "CREATE TRIGGER no_delete BEFORE DELETE ON config_changes
+                 BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+        let hook = Arc::new(CountingHook(std::sync::atomic::AtomicUsize::new(0)));
+        let retention = Retention::default();
+        retention.register(hook.clone());
+
+        let mut job = RetentionJob::new(
+            db.clone(),
+            metrics_db,
+            clock,
+            config,
+            retention,
+            Arc::new(crate::metrics::Metrics::default()),
+            false,
+        );
+        while matches!(job.step().await.unwrap(), crate::scheduler::Step::More) {}
+
+        let left: (i64, i64) = db
+            .read(|c| {
+                Ok::<_, anyhow::Error>((
+                    c.query_row("SELECT count(*) FROM config_changes", [], |r| r.get(0))?,
+                    c.query_row("SELECT count(*) FROM edge_pending", [], |r| r.get(0))?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(left, (1, 0), "only the failing rule's row stays");
+        assert_eq!(hook.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// Pending edge keys age strictly by `last_seen` at the 72-hour boundary: keys seen at

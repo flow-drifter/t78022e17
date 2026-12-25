@@ -54,6 +54,7 @@ pub const ITEMS: &[&str] = &[
 pub const EDGE_TABLES: &[&str] = &[
     "edge_status",
     "edge_external_health",
+    "edge_nat_unverified",
     "edge_keys",
     "edge_boots",
     "edge_requests",
@@ -290,6 +291,19 @@ fn carry_local(c: &rusqlite::Connection) -> Result<()> {
             insert(c, t, &row[1..]).with_context(|| format!("carry {t} into the candidate"))?;
         }
     }
+    // The alerts come from the backup, so a carried grant's alert id may be missing there or be
+    // (or later become) another alert's. It keeps only its own refusal's alert, found by its key
+    // (`edges::grants::refusal_key`); without one, the start raises and links it again.
+    for id in &same {
+        c.execute(
+            "UPDATE main.edge_grants AS g SET alert_id = (
+                 SELECT a.id FROM main.alerts a
+                 WHERE a.dedupe_key = 'temporary_allow_refused:' || g.edge_id || ':' || g.grant_id)
+             WHERE g.edge_id = ?1 AND g.alert_id IS NOT NULL",
+            [id],
+        )
+        .context("link the carried grants to the candidate's alerts")?;
+    }
     Ok(())
 }
 
@@ -300,7 +314,8 @@ fn carry_local(c: &rusqlite::Connection) -> Result<()> {
 ///
 /// - The admin password (`ui_account`): whoever recovers is signed in with it. Sessions live in
 ///   memory only, so none survives the restart either way.
-/// - The edges' own state ([`EDGE_TABLES`]) of every edge both have with the same id and key.
+/// - The edges' own state ([`EDGE_TABLES`]) of every edge both have with the same id and key; a
+///   grant's alert id is set anew, since the alerts come from the backup.
 /// - No named version shows when it was applied until the edge reports it again: every
 ///   `edge_named` row is named anew, with no activation.
 ///

@@ -16,7 +16,8 @@
 //!   row per kind and sample ([`JobTimes`], fed by the heavy lane's job reports and the light
 //!   lane's timed jobs).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -190,10 +191,15 @@ fn part_of(top: Option<usize>, name: &std::ffi::OsStr) -> Option<usize> {
     }
 }
 
-/// The size of the files under `dir`, without following links.
+/// The size of the files under `dir`, without following symbolic links. A file with several hard
+/// links (a kept instance's blobs under `recovery/`) counts once in the total, as the disk holds
+/// it once; a part counts each of its own entries, so the walk's order never moves bytes
+/// between parts.
 pub fn dir_bytes(dir: &Path) -> DirBytes {
     let mut out = DirBytes::default();
     let mut seen = 0usize;
+    // The hard-linked files already in the total, by device and inode.
+    let mut linked: HashSet<(u64, u64)> = HashSet::new();
     // Each directory with the part its files count under.
     let mut stack: Vec<(std::path::PathBuf, Option<usize>)> = vec![(dir.to_path_buf(), None)];
     let mut root = true;
@@ -217,7 +223,9 @@ pub fn dir_bytes(dir: &Path) -> DirBytes {
                 };
                 stack.push((e.path(), top));
             } else if m.is_file() {
-                out.total = out.total.saturating_add(m.len());
+                if m.nlink() < 2 || linked.insert((m.dev(), m.ino())) {
+                    out.total = out.total.saturating_add(m.len());
+                }
                 if let Some(p) = part_of(top, &e.file_name())
                     && let Some(part) = out.parts.get_mut(p)
                 {
@@ -611,6 +619,18 @@ mod tests {
         assert_eq!(w.total, 7 + 120 + 30 + 405 + 9 + 66 + 1000);
         assert_eq!(w.parts, [120, 30, 405, 9, 66]);
         assert_eq!(sample(d.path()).store, w.parts);
+        // An upgrade keeps the previous instance's blobs as hard links: one copy on the disk.
+        let kept = d.path().join("recovery/previous/op/blobs/ab");
+        std::fs::create_dir_all(&kept).unwrap();
+        for name in ["abcd.gz", "abce"] {
+            std::fs::hard_link(d.path().join("blobs/ab").join(name), kept.join(name)).unwrap();
+        }
+        assert_eq!(dir_bytes(d.path()), w);
+        // Once the store drops its own link, the kept one still takes the space.
+        std::fs::remove_file(d.path().join("blobs/ab/abce")).unwrap();
+        let after = dir_bytes(d.path());
+        assert_eq!(after.total, w.total);
+        assert_eq!(after.parts, [120, 30, 5, 9, 66]);
     }
 
     #[test]
