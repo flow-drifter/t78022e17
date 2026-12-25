@@ -1708,7 +1708,7 @@ fn check_and_repair_managed_files(
             cfg,
             repair,
             ManagedFilePaths {
-                config_path: Some(config_path),
+                config: Some((config_path, cfg)),
                 ..ManagedFilePaths::for_state(state_path)
             },
             controls,
@@ -2508,7 +2508,7 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
             },
             systemd_dir: None,
             state_path: &state_path,
-            config_path: None,
+            config: None,
         };
         let cfg = crate::config::parse_config_str(&format!(
             r#"{{"uidb_loopback":{{"source_path":"{}"}}}}"#,
@@ -3518,7 +3518,7 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
             },
             systemd_dir: Some(&etc_systemd_dir),
             state_path: &state_path,
-            config_path: None,
+            config: None,
         };
 
         let nginx = MockNginx;

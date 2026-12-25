@@ -1120,8 +1120,6 @@ pub fn set_console_ui_enabled(
     update_badge: bool,
     update_csp: bool,
 ) -> Result<GuardConfig> {
-    use std::os::unix::fs::MetadataExt;
-
     let target_path = fs::canonicalize(config_path)
         .with_context(|| format!("cannot read config file {}", config_path.display()))?;
     let meta = fs::metadata(&target_path)
@@ -1148,14 +1146,28 @@ pub fn set_console_ui_enabled(
     let parsed = parse_config_str(&rendered)
         .with_context(|| format!("updated config for {} failed validation", target_path.display()))?;
 
-    crate::csp::atomic_write_bytes_with_mode(
-        &target_path,
-        rendered.as_bytes(),
-        meta.mode() & 0o777,
-        Some((meta.uid(), meta.gid())),
-    )?;
+    replace_config_text(&target_path, &text, &rendered, &meta)?;
 
     Ok(parsed)
+}
+
+/// Replaces the configuration at `path` with `new`, unless it is no longer `old`: a change made
+/// meanwhile, such as to `enforce`, must not be undone.
+fn replace_config_text(path: &Path, old: &str, new: &str, meta: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let owner = Some((meta.uid(), meta.gid()));
+    crate::csp::atomic_write_bytes_with_mode(path, new.as_bytes(), meta.mode() & 0o777, owner, || {
+        let now = fs::read_to_string(path)
+            .with_context(|| format!("cannot read config file {}", path.display()))?;
+        if now != old {
+            bail!(
+                "{} changed meanwhile and was left as it is; run this command again",
+                path.display()
+            );
+        }
+        Ok(())
+    })
 }
 
 fn validate_uidb_source_path(raw: &str) -> Result<String> {
@@ -1566,6 +1578,26 @@ pub fn resolve_uids(cfg: &GuardConfig) -> Result<ResolvedUids> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_changed_meanwhile_is_not_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("egress.json");
+        fs::write(&path, "enforce").unwrap();
+        let meta = fs::metadata(&path).unwrap();
+
+        let err = replace_config_text(&path, "monitor", "monitor, badge", &meta).unwrap_err();
+        assert!(format!("{err:#}").contains("changed meanwhile"), "{err:#}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "enforce");
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            1,
+            "a temporary file is left"
+        );
+
+        replace_config_text(&path, "enforce", "enforce, badge", &meta).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "enforce, badge");
+    }
 
     #[test]
     fn a_changed_or_unreadable_config_stops_a_command_that_read_it_before() {
