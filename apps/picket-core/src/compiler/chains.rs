@@ -16,8 +16,8 @@ use picket_bundle::head::DeltaRef;
 
 use super::assemble::PartId;
 
-/// The memory the entries may take together. The overlays of an edge at its default budget
-/// (`overlay_budget_mib`, 16) need less.
+/// The memory the entries of all bundles may take together. The chain of a part whose entry
+/// doesn't fit is read again at its next delta.
 const MAX_BYTES: usize = 64 << 20;
 
 /// A chain's base cost and its live keys or runs.
