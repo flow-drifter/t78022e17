@@ -761,12 +761,9 @@ async fn one_process_per_data_directory() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn start_failures_a_restart_can_fix_are_not_78() {
-    // core.md §13: 78 is for no marker, a missing core.db and a database of another schema
-    // version. A port in use is temporary: systemd must restart core.
-    let busy = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-    let port = busy.local_addr().unwrap().port();
+    // An occupied administration port is temporary, so systemd must restart Core.
     let (d, _, _, _) = init_dir();
-    set_settings(d.path(), serde_json::json!({"web": {"tls": "off", "port": port}}));
+    let [_busy, _, _] = occupy_listener_ports(d.path());
     let stop = tokio_util::sync::CancellationToken::new();
     let e = picket_core::run::start(d.path(), stop.clone())
         .await
@@ -774,7 +771,7 @@ async fn start_failures_a_restart_can_fix_are_not_78() {
         .unwrap();
     stop.cancel();
     assert_eq!(e.code, 1, "{}", e.message);
-    assert!(e.message.contains("web port"), "{}", e.message);
+    assert!(e.message.contains("administration port"), "{}", e.message);
 }
 
 /// Starts a core on `dir` in this process, riding out the moment another test's forked child
@@ -1179,9 +1176,7 @@ fn upgrade_failure_restores_the_stopped_instance_and_requires_an_explicit_retry(
 
     let (d, _, _, _) = init_dir();
     let dir = d.path();
-    let busy = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
-    let port = busy.local_addr().unwrap().port();
-    set_settings(dir, serde_json::json!({"web": {"tls": "off", "port": port}}));
+    let [busy, _, _] = occupy_listener_ports(dir);
     set_confirmed_release(dir, "999.0.0");
     fs::write(dir.join("logs/probe"), b"old").unwrap();
     let original = ["core.db", "metrics.db", MARKER, "identity/core.key", "logs/probe"]
@@ -1191,7 +1186,11 @@ fn upgrade_failure_restores_the_stopped_instance_and_requires_an_explicit_retry(
     assert_eq!(retry().status.code(), Some(78));
     let first = run();
     assert_eq!(first.status.code(), Some(1), "{}", stderr(&first));
-    assert!(stderr(&first).contains("web port"), "{}", stderr(&first));
+    assert!(
+        stderr(&first).contains("administration port"),
+        "{}",
+        stderr(&first)
+    );
     let journal = recovery::read_state(dir).unwrap();
     let trial = journal.latest().unwrap();
     assert_eq!(trial.phase, recovery::Phase::Starting);
@@ -1224,7 +1223,7 @@ fn upgrade_failure_restores_the_stopped_instance_and_requires_an_explicit_retry(
     let before = recovery::read_state(dir).unwrap();
     let failure = before.latest().unwrap();
     assert_eq!(failure.id, trial.id);
-    assert!(failure.error.as_deref().unwrap().contains("web port"));
+    assert!(failure.error.as_deref().unwrap().contains("administration port"));
     assert!(before.blocked_upgrades.contains(picket_api::VERSION));
     let rejected = run_bin(&[
         "recover",

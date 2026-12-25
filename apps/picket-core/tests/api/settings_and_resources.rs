@@ -894,26 +894,9 @@ async fn identity_reports_enrolment_address_and_metrics_port_only_validated_when
 async fn port_bind_failure_stops_startup_and_reset_listeners_recovers() {
     let (dir, init, _, _) = common::init_dir();
 
-    // Core binds the web ports first. Hold the edge listener across both starts so
-    // another process cannot take its port between selection and the second start.
-    let reserve = || std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let occupied = reserve();
-    let downloads = reserve();
-    let occupied_edge = reserve();
-    let busy_port = occupied.local_addr().unwrap().port();
-    let dl_port = downloads.local_addr().unwrap().port();
-    let edge_port = occupied_edge.local_addr().unwrap().port();
+    // Core binds the web ports first. Hold the edge listener across both starts.
+    let [occupied, downloads, occupied_edge] = common::occupy_listener_ports(dir.path());
 
-    common::set_settings(
-        dir.path(),
-        json!({
-            "web": {"tls": "off", "bind": "127.0.0.1", "port": busy_port},
-            "downloads": {"bind": "127.0.0.1", "port": dl_port},
-            "edge_api": {"bind": "127.0.0.1", "port": edge_port}
-        }),
-    );
-
-    // Startup with any_port = false must fail cleanly because busy_port is held.
     let failed = picket_core::run::start_with(
         dir.path(),
         tokio_util::sync::CancellationToken::new(),

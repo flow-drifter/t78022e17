@@ -35,7 +35,7 @@ pub mod zones;
 
 pub use wait::{idle, settled};
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -97,6 +97,23 @@ pub fn set_settings(dir: &Path, patch: serde_json::Value) {
     )
     .unwrap();
     tx.commit().unwrap();
+}
+
+/// Configure and occupy the administration, downloads and edge API ports, in that order.
+/// Reserve all three together so the OS cannot reuse one number for two settings.
+pub fn occupy_listener_ports(dir: &Path) -> [TcpListener; 3] {
+    let bind = Ipv4Addr::LOCALHOST;
+    let listeners = std::array::from_fn(|_| TcpListener::bind((bind, 0)).unwrap());
+    let [web, downloads, edge] = listeners.each_ref().map(|l| l.local_addr().unwrap().port());
+    set_settings(
+        dir,
+        serde_json::json!({
+            "web": {"tls": "off", "bind": bind, "port": web},
+            "downloads": {"bind": bind, "port": downloads},
+            "edge_api": {"bind": bind, "port": edge}
+        }),
+    );
+    listeners
 }
 
 /// Copies a core's data directory into `to` as one consistent state, whether that core still runs
