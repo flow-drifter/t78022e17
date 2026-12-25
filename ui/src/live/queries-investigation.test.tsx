@@ -1864,6 +1864,28 @@ describe("Queries and Overview time bounds, retention presets, history, and scop
     expect(scopedLink).toBeDefined();
   });
 
+  it("keeps a preset live on other pages when a row is opened after its pinned window has aged", async () => {
+    setupFollowClockLogs("q-p1", "preset.example");
+    const view = renderLive("/queries");
+    fireEvent.click(await screen.findByRole("button", { name: "Time range" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Last 6 hours" }));
+    await waitFor(() => expect(new URLSearchParams(window.location.search).get("window")).toBe("6h"));
+
+    vi.setSystemTime(Date.parse("2026-11-24T02:05:00Z"));
+    fireEvent.click(await screen.findByRole("link", { name: /preset\.example/i }));
+    expect(await screen.findByRole("complementary", { name: "Details" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Overview" })).toHaveAttribute("href", expect.stringContaining("window=6h"));
+    view.unmount();
+
+    // A dated bookmark stays the fixed range it names.
+    renderLive("/queries?window=1h&from=2026-11-20T01:00:00Z&to=2026-11-20T02:00:00Z");
+    fireEvent.click(await screen.findByRole("link", { name: /preset\.example/i }));
+    expect(await screen.findByRole("complementary", { name: "Details" })).toBeInTheDocument();
+    const href = screen.getByRole("link", { name: "Overview" }).getAttribute("href") ?? "";
+    expect(href).toContain("from=2026-11-20T01");
+    expect(href).not.toContain("window=");
+  });
+
   it("preserves zoomed interval for Back when enabling Follow and keeps ticks out of history", async () => {
     setupFollowClockLogs("q-z1", "zoomed.example");
 

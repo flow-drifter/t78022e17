@@ -843,6 +843,127 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     expect(controllerPutCount).toBe(3);
   });
 
+  /** Gateway e1's controller, which refuses a write made from an older revision, with every accepted body. */
+  function controllerSettings() {
+    const state = { controller: makeController(), puts: [] as unknown[] };
+    const stored = { id: "e1", name: "Home gateway", key: FP_A };
+    mockApi([
+      ...gatewayReadRoutes(() => stored),
+      {
+        method: "GET",
+        path: "/edges/e1/resolved",
+        pure: true,
+        body: {
+          stored,
+          effective: { ...stored, auto_update: true, firewall: { ack_wait_ms: 20 } },
+          inherited: { auto_update: true, firewall: { ack_wait_ms: 20 } },
+          revision: "rev-1",
+        },
+      },
+      { method: "GET", path: "/unifi/controllers", pure: true, body: () => [state.controller] },
+      {
+        method: "PUT",
+        path: "/unifi/controllers/e1",
+        refuses: true,
+        body: (c: Call) => {
+          if (c.query.get("revision") !== `${state.controller.generation}@${state.controller.updated_at}`) {
+            return reply(409, { error: { code: "controller_changed", message: "The controller settings changed." } });
+          }
+          const body = c.body as Partial<ControllerView>;
+          state.puts.push(body);
+          state.controller = makeController({ ...body, generation: `gen-saved-${state.puts.length}` });
+          return state.controller;
+        },
+      },
+      ...UNIFI_PAGE_ROUTES,
+      { method: "GET", path: "/secrets", pure: true, body: { items: [{ name: "unifi-key" }, { name: "unifi-key-2" }] } },
+      ...CONTROLLER_FORM_ROUTES,
+    ]);
+    return state;
+  }
+
+  it("puts only the controller fields edited here over a change made elsewhere, with trust store and pin as one", async () => {
+    const core = controllerSettings();
+    const pinA = "a".repeat(64);
+    const pinB = "b".repeat(64);
+    renderLive("/unifi/e1/settings");
+    const urlInput = await screen.findByLabelText("Console URL");
+    const section = within(urlInput.closest("section") as HTMLElement);
+    const pinInput = section.getByLabelText("Certificate SHA-256 pin");
+    const saveOver = async () => {
+      fireEvent.click(section.getByRole("button", { name: "Save mine over it" }));
+      const dialog = within(await screen.findByRole("dialog"));
+      return { dialog, replace: dialog.getByRole("button", { name: "Replace controller" }) };
+    };
+
+    // Only the URL is edited here; the key and the certificate trust change elsewhere.
+    fireEvent.change(urlInput, { target: { value: "https://198.51.100.3" } });
+    core.controller = makeController({
+      api_key_secret: "unifi-key-2",
+      trust_store: null,
+      pin_sha256: pinB,
+      generation: "gen-2",
+      updated_at: T1,
+    });
+    fireEvent.click(section.getByRole("button", { name: "Save controller" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+    expect(await section.findByText("Controller changed elsewhere")).toBeInTheDocument();
+    // The fields not edited here follow the controller as it is now.
+    await waitFor(() => expect(pinInput).toHaveValue(pinB));
+    expect(urlInput).toHaveValue("https://198.51.100.3");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+    const first = await saveOver();
+    expect(first.dialog.getByText("unifi-key-2 → unifi-key-2")).toBeInTheDocument();
+    expect(first.dialog.getByText("https://198.51.100.3")).toBeInTheDocument();
+    fireEvent.click(first.replace);
+    await waitFor(() => expect(core.puts).toHaveLength(1));
+    expect(core.puts[0]).toEqual({
+      url: "https://198.51.100.3",
+      api_key_secret: "unifi-key-2",
+      trust_store: null,
+      pin_sha256: pinB,
+      refresh_s: 300,
+      max_age_s: 86400,
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await waitFor(() => expect(pinInput).toBeEnabled());
+
+    // Only the pin is edited here; elsewhere the URL changes and a trust store replaces the pin.
+    fireEvent.change(pinInput, { target: { value: pinA } });
+    core.controller = makeController({ url: "https://198.51.100.9", generation: "gen-4", updated_at: T1 });
+    fireEvent.click(section.getByRole("button", { name: "Save controller" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+    expect(await section.findByText("Controller changed elsewhere")).toBeInTheDocument();
+    await waitFor(() => expect(urlInput).toHaveValue("https://198.51.100.9"));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+    fireEvent.click((await saveOver()).replace);
+    await waitFor(() => expect(core.puts).toHaveLength(2));
+    expect(core.puts[1]).toMatchObject({ url: "https://198.51.100.9", trust_store: null, pin_sha256: pinA });
+  });
+
+  it("forgets a controller edit typed back to what is saved", async () => {
+    const core = controllerSettings();
+    const { qc } = renderLive("/unifi/e1/settings");
+    const urlInput = await screen.findByLabelText("Console URL");
+    fireEvent.change(urlInput, { target: { value: "https://198.51.100.3" } });
+    fireEvent.change(urlInput, { target: { value: "https://198.51.100.2" } });
+
+    core.controller = makeController({ url: "https://198.51.100.9", generation: "gen-2", updated_at: T1 });
+    await act(async () => {
+      await qc.invalidateQueries();
+    });
+    await waitFor(() => expect(urlInput).toHaveValue("https://198.51.100.9"));
+
+    // The next edit starts from the controller as it is now, so it saves without a conflict.
+    fireEvent.change(urlInput, { target: { value: "https://198.51.100.4" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save controller" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+    await waitFor(() => expect(core.puts).toHaveLength(1));
+    expect(core.puts[0]).toMatchObject({ url: "https://198.51.100.4", trust_store: "ca-1" });
+  });
+
   it("handles gateway and controller conflict retries, validation errors, failed reloads, and prevents unhandled rejections or duplicate writes (#1220)", async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (e: PromiseRejectionEvent) => {
