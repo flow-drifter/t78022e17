@@ -27,7 +27,9 @@ use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use crate::analysis::{Budget, Exhausted, IPV6_TEXT, KeyMatcher, Overlap, may_match, patterns_overlap};
+use crate::analysis::{
+    Budget, Exhausted, IPV4_TEXT, IPV6_TEXT, KeyMatcher, Overlap, may_match, patterns_overlap,
+};
 use crate::exclusion::{address_text, carries, is_below, is_local_exception, misses_address};
 use crate::flags::{Flags, Level};
 use crate::ip::{IpRange, go_ip_string};
@@ -1417,9 +1419,6 @@ fn exception_suffix(r: &Rule, eff: Option<&(crate::name::RuleName, Flags)>) -> O
     }
     Some((bits, value))
 }
-
-/// The bytes of an IPv4 address's text as the matcher meets it.
-const IPV4_TEXT: &[u8] = b"0123456789.";
 
 /// True when pattern rule `r` may match the text of some address of a family asked for (`v4`:
 /// dotted IPv4; `v6`: IPv6 as Go writes it, lowercase hex digits and `:`), as the matcher meets an
