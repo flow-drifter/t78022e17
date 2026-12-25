@@ -1455,7 +1455,12 @@ fn evaluate(
                 target: None,
             };
             match r {
-                RewriteAnswer::Cname(_) if qt == picket_wire::types::rtype::CNAME => {}
+                // The edge answers these with the alias alone and doesn't follow it.
+                RewriteAnswer::Cname(_)
+                    if matches!(
+                        qt,
+                        picket_wire::types::rtype::CNAME | picket_wire::types::rtype::ANY
+                    ) => {}
                 RewriteAnswer::Cname(n) => {
                     let route = picket_wire::WireName::from_text(n)
                         .ok()

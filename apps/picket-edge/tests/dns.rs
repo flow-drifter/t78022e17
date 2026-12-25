@@ -977,13 +977,16 @@ async fn rewrites_host_mappings_and_cname_rewrites() {
     assert_eq!(local.ips(), vec!["::1".parse::<std::net::IpAddr>().unwrap()]);
     let missing = udp_q(addr, &Q::new("missing-alias.example", 1)).await;
     assert_eq!((missing.rcode, missing.types()), (3, vec![5]));
+    // CNAME and ANY questions get the alias alone: its target isn't looked up.
     for alias in ["missing-alias.example", "c.example"] {
-        let m = udp_q(addr, &Q::new(alias, 5)).await;
-        assert_eq!(
-            (m.rcode, m.types(), m.authority.len()),
-            (0, vec![5], 0),
-            "{alias}"
-        );
+        for qtype in [5, 255] {
+            let m = udp_q(addr, &Q::new(alias, qtype)).await;
+            assert_eq!(
+                (m.rcode, m.types(), m.authority.len()),
+                (0, vec![5], 0),
+                "{alias} {qtype}"
+            );
+        }
     }
     assert_eq!(up.count(), before);
     // A host-IP mapping under null_ip: A with its address (a rewrite), AAAA gets ::.

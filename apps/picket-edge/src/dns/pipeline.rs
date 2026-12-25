@@ -1715,8 +1715,10 @@ impl<'a> Ctx<'a> {
             return self.finish_reply(log, out, false);
         };
         let target = tname.as_name();
-        // A CNAME question asks for the alias itself and never follows it (RFC 1034 §4.3.2).
-        if self.q.qtype == rtype::CNAME {
+        // A CNAME question asks for the alias itself and never follows it (RFC 1034 §4.3.2). Neither
+        // does ANY: the alias is the one RRset RFC 8482 §4.1 lets it answer with, and ANY never goes
+        // upstream.
+        if matches!(self.q.qtype, rtype::CNAME | rtype::ANY) {
             let alias = RecordSpec {
                 owner: None,
                 ttl,
