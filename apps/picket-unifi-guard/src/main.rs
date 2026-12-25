@@ -1,3 +1,7 @@
+// First, so that its `eprintln!` replaces the standard one in the modules after it.
+#[macro_use]
+mod stderr;
+
 mod bluetooth;
 mod check;
 mod command;
