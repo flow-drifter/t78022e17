@@ -29,7 +29,7 @@ Read the reason on the edge's `activation_unstaged` event:
 | `headroom` | The complete staged step would not fit. The event identifies the affected changes. |
 | `revert_headroom` | A single step fits going forward but its estimated undo does not. |
 | `after_degraded` | The attempt starts from parts left by an earlier transition. |
-| `start_from_disk` | The edge started with an older stored config or fallback bundle heads. |
+| `start_from_disk` | The edge started with other bundle heads than its stored config names, or without one of them. |
 
 On failure before the config swap, the edge walks its publication journal backwards. It takes
 back as many changes together as headroom permits under **the failed attempt's budget**,
@@ -87,11 +87,11 @@ sends a change. A kill for memory also raises `edge_oom_killed`.
 `picket-edge status` shows the RSS beside the accounted bundle memory and the budget. See
 decision record 0230.
 
-## When the edge crashes while it starts
+## When the edge can't start with its stored config
 
-After three crashes in a row before its stored config is live, the edge is *closed*: it answers no
-DNS on purpose, because it can't load its filter, and only connects to core. `edge_start_fallback`
-(critical), `picket-edge status` and the log say so. Decision record
+After three crashes in a row before its stored config is live, or when that config can't run, the
+edge is *closed*: it answers no DNS on purpose, because it can't load its filter, and only connects
+to core. `edge_start_fallback` (critical), `picket-edge status` and the log say so. Decision record
 [0340](decisions/0340-a-start-from-disk-that-crashes.md) has the reasons.
 
 What to do:

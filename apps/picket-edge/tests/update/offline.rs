@@ -329,7 +329,7 @@ async fn stale_restart_selection_defers_handoff_until_repaired() {
     fs::remove_file(picket_edge::release::pending_path(edge)).unwrap();
     record.save(&root).unwrap();
 
-    // A failed promotion can leave a usable older config ahead of the running one.
+    // A failed write can leave another config stored than the one that runs.
     let bytes = br#"{"edge":{"id":"e-01","name":"older"},"listeners":[]}"#;
     let hash = picket_api::ids::object_id(bytes);
     let path = edge.layout.config_dir().join(format!("{hash}.json"));
@@ -345,16 +345,18 @@ async fn stale_restart_selection_defers_handoff_until_repaired() {
     answers(&source).await;
     fs::remove_file(picket_edge::release::pending_path(edge)).unwrap();
 
-    // Ordinary startup skips a missing config file and reaches the working one.
     fs::remove_file(path).unwrap();
+    edge.state
+        .update(|s| {
+            s.configs.remove(0);
+        })
+        .unwrap();
     assert_eq!(update_command(edge, true).await.unwrap()["handed_off"], true);
     source.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn restart_selection_rejects_stale_verdict_set_references() {
-    use std::os::unix::fs::PermissionsExt;
-
+async fn an_update_waits_for_a_stored_config_whose_verdict_set_loads() {
     use picket_bundle::verdict::VerdictKind;
     use picket_edge::release::update_command;
 
@@ -365,7 +367,6 @@ async fn restart_selection_rejects_stale_verdict_set_references() {
     let offer = json!({"auto_update":false,"version":"9.9.9","blake3":rel.blake3});
     let mut cfg = config(offer.clone());
     core.set_config(&cfg);
-    let older = core.config_id();
     let source = start(&d, &core, &rel.pk).await;
     wait_saved(&source).await;
 
@@ -399,49 +400,44 @@ async fn restart_selection_rejects_stale_verdict_set_references() {
     source.shutdown().await;
     fs::remove_file(d.data.join("releases/pending.json")).unwrap();
 
-    // On restart the newer config now fails to load that set. The older
-    // config works and must be eligible for an offline update.
+    // On restart the config fails to load that set: the edge runs none, not the one before it, and
+    // has no policy an update could keep.
     core.update_only(offer, Value::Null);
-    let fallback = restart(&d, None).await;
-    assert!(wait_until(T, || fallback.edge.convergence.load().release.is_some()).await);
-    assert_eq!(fallback.edge.state.get().configs[0].hash, newer);
-    assert_eq!(fallback.edge.active().config_hash.as_ref(), Some(&older));
-    assert_eq!(
-        update_command(&fallback.edge, true).await.unwrap()["handed_off"],
-        true
-    );
-    // The test updater closes the stream before switching. Start a fresh attempt.
+    let mut settings = tuning(&d);
+    settings.bundles.start_retry = Duration::from_millis(50);
+    let closed = restart_with(&d, None, settings).await;
+    assert!(wait_until(T, || closed.edge.convergence.load().release.is_some()).await);
+    assert_eq!(closed.edge.state.get().configs[0].hash, newer);
+    assert_eq!(closed.edge.active().config, None);
+    let error = update_command(&closed.edge, true).await.unwrap_err();
+    assert!(format!("{error:#}").contains("has not loaded"), "{error:#}");
     fs::remove_file(d.data.join("releases/pending.json")).unwrap();
-    fs::remove_file(d.data.join("complete")).unwrap();
 
-    // Restoring the files makes the newer config viable again, but only
-    // while the edge can read them.
-    let provider = fallback.edge.layout.verdicts_dir().join("vp");
+    // With its files there, it comes up by itself, and an update keeps it.
+    let provider = closed.edge.layout.verdicts_dir().join("vp");
     fs::create_dir_all(provider.join("heads")).unwrap();
     fs::create_dir_all(provider.join("blobs")).unwrap();
-    fs::write(provider.join(format!("heads/{}.json", head.id)), head.bytes).unwrap();
     for (id, bytes) in blobs {
         fs::write(provider.join("blobs").join(id), bytes).unwrap();
     }
-    let error = update_command(&fallback.edge, true).await.unwrap_err();
-    assert!(format!("{error:#}").contains("configuration"), "{error:#}");
-    fs::remove_file(d.data.join("releases/pending.json")).unwrap();
-    let pages = provider.join("blobs").join(&set.base);
-    fs::set_permissions(&pages, fs::Permissions::from_mode(0o000)).unwrap();
-    if fs::File::open(&pages).is_ok() {
-        // A privileged runner bypasses permissions. Leave a truncated file instead.
-        fs::write(&pages, []).unwrap();
-    }
+    // In one step: the edge is trying all the while, and deletes a head it finds half written.
+    fs::write(provider.join("head"), head.bytes).unwrap();
+    fs::rename(
+        provider.join("head"),
+        provider.join(format!("heads/{}.json", head.id)),
+    )
+    .unwrap();
+    assert!(wait_until(T, || closed.edge.active().config_hash.as_ref() == Some(&newer)).await);
     assert_eq!(
-        update_command(&fallback.edge, true).await.unwrap()["handed_off"],
+        update_command(&closed.edge, true).await.unwrap()["handed_off"],
         true
     );
-    fallback.shutdown().await;
+    closed.shutdown().await;
     drop(core);
     trial(&d, fs::read(d.data.join("complete")).unwrap().try_into().unwrap());
     let candidate = restart(&d, None).await;
     assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
-    assert_eq!(candidate.edge.active().config_hash.as_ref(), Some(&older));
+    assert_eq!(candidate.edge.active().config_hash.as_ref(), Some(&newer));
     candidate.shutdown().await;
 }
 

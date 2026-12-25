@@ -962,9 +962,10 @@ pub mod condition_kind {
     /// kernel's count of such kills grew during an activation attempt the edge didn't finish);
     /// `during`, the config of that attempt, when there was one.
     pub const OOM_KILLED: &str = "oom_killed";
-    /// Starts from disk killed the edge several times in a row, so it is closed: it runs nothing it
-    /// has stored and answers no DNS until what core sends runs. Detail `{crashes, cause, config,
-    /// at}`: `config`, the newest stored one; `at`, when the last crash was found.
+    /// The edge can't start with the config it has stored, so it runs none and answers no DNS until
+    /// that one runs after all or core sends one that does. Detail after crashes at start:
+    /// `{crashes, cause, config, at}`: `config`, the stored one; `at`, when the last crash was found.
+    /// When the config can't run: `{reason, config}`.
     pub const START_FALLBACK: &str = "start_fallback";
     /// The SSD passes its checks but the edge's diagnostics can't be written to
     /// `<ssd_dir>/logs`, so they go to stderr (journald, the eMMC on UniFi) instead. Detail

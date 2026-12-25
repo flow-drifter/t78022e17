@@ -404,7 +404,7 @@ export const EDGE_CONDITION: Terms = {
   spool_off_ssd: { label: "Waiting log records cannot be written to the SSD", help: "Filtering continues. The records go to the gateway's own storage instead, which wears it out." },
   bundles_off_ssd: { label: "The lists are on the gateway's own storage", help: "Filtering continues. The edge keeps its lists there while its SSD is down, and limits how much it writes." },
   oom_killed: { label: "The edge was killed for lack of memory", help: "It answered nothing until it restarted. After three such kills during the same configuration and bundle versions it stops trying them and keeps filtering with what it ran before." },
-  start_fallback: { label: "The edge can't start with its configuration", help: "Starting with it crashed the edge several times in a row. It answers no DNS on purpose, because it can't load its filter, until a configuration from core runs." },
+  start_fallback: { label: "The edge can't start with its configuration", help: "The configuration it had stored can't run, or starting with it crashed the edge several times in a row. It answers no DNS on purpose, because it can't load its filter, until a configuration runs." },
   external_health_failed: { label: "An external health check failed", help: "A local external health check drop-in reported a failure, stopped reporting, or could not be read." },
   external_health_repaired: { label: "An external health check repaired drift", help: "A local external health check drop-in detected drift and repaired it automatically." },
   ap_guard_deploy_failed: { label: "AP guard deployment failed", help: "The edge could not deploy or update picket-unifi-guard on a supported UniFi AP." },

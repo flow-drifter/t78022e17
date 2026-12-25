@@ -686,7 +686,6 @@ async fn a_start_from_disk_serves_the_records_head_or_leaves_the_bundle_out() {
     );
     let e = &unstaged("start_from_disk")[0];
     assert_eq!(e["target"], hash2.as_str());
-    assert!(e["newest"].is_null(), "{e}");
     assert_eq!(e["bundles"]["b"]["head"], picket_api::ids::short_id(&id1));
     assert_eq!(e["bundles"]["b"]["serves"], picket_api::ids::short_id(&id2));
     // The window core judges the leftover in: against the stored config's object, its queries

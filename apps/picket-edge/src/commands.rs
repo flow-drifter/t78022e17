@@ -151,8 +151,8 @@ pub fn status(edge: &Edge) -> Value {
         "oom_kill": state.oom_kill,
         // Starts from disk it didn't live through ([`crate::starts`]).
         "failed_starts": state.failed_starts,
-        // They closed it, and no config has run since.
-        "closed": edge.closed && active.config.is_none(),
+        // It answers no DNS on purpose: they closed it, or its stored config can't run.
+        "closed": edge.conditions.is_set(picket_api::session::condition_kind::START_FALLBACK, None),
         "memory": {
             "rss": sysinfo::rss(None),
             // Beside RSS: what the bundle budget accounts for, of it the replaced parts held past

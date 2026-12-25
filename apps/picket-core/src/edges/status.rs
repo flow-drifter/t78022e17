@@ -371,14 +371,20 @@ fn condition_title(c: &Condition, name: &str) -> String {
             ),
             None => "picket-edge was killed for want of memory".into(),
         },
-        "start_fallback" => format!(
-            "DNS is off on purpose: it can't load its filter, because starting with its stored configuration crashed it \
-             ({} crashes in a row)",
-            c.detail
-                .as_ref()
-                .and_then(|d| d["crashes"].as_u64())
-                .unwrap_or_default()
-        ),
+        "start_fallback" => {
+            let d = c.detail.as_ref();
+            let why = match d.and_then(|d| d["reason"].as_str()) {
+                Some(r) => format!(
+                    "the configuration it has stored can't run ({})",
+                    crate::util::sanitize_for_message(r, 160)
+                ),
+                None => format!(
+                    "it can't load its filter, because starting with its stored configuration crashed it ({} crashes in a row)",
+                    d.and_then(|d| d["crashes"].as_u64()).unwrap_or_default()
+                ),
+            };
+            format!("DNS is off on purpose: {why}")
+        }
         "proxy_unreachable" => format!(
             "it can't reach proxy {key}; the upstream groups and lookup providers that route through it fail there (check the proxy's reachable_from)"
         ),
@@ -3658,16 +3664,24 @@ mod tests {
         assert!(condition_alert("future_kind").is_none());
         assert_eq!(CONDITION_ALERT_KINDS.len(), 30);
 
-        let closed = condition_title(
-            &Condition {
-                kind: "start_fallback".into(),
-                key: None,
-                since: Timestamp::UNIX_EPOCH,
-                detail: Some(json!({"crashes": 3})),
-            },
-            "edge-1",
-        );
-        assert!(closed.contains("DNS is off on purpose"), "{closed}");
+        for (detail, why) in [
+            (json!({"crashes": 3}), "3 crashes in a row"),
+            (json!({"reason": "no such module"}), "can't run (no such module)"),
+        ] {
+            let title = condition_title(
+                &Condition {
+                    kind: "start_fallback".into(),
+                    key: None,
+                    since: Timestamp::UNIX_EPOCH,
+                    detail: Some(detail),
+                },
+                "edge-1",
+            );
+            assert!(
+                title.contains("DNS is off on purpose") && title.contains(why),
+                "{title}"
+            );
+        }
 
         let title = condition_title(
             &Condition {

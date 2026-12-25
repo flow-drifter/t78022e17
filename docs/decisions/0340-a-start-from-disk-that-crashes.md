@@ -1,6 +1,6 @@
-# 0340: A start from disk that crashes
+# 0340: A start from disk that crashes or can't run
 
-Issue: #2304. Related: [0230](0230-an-edge-out-of-memory.md) (crashes during an activation).
+Issues: #2304, #2392. Related: [0230](0230-an-edge-out-of-memory.md) (crashes during an activation).
 
 ## Context
 
@@ -16,14 +16,26 @@ and connects to core.
 **Closed, not open.** The owner's rule is that Picket closes when it can't protect. So there is no
 step that answers DNS without the block lists.
 
-**No step with an older stored config.** The first version of this decision had one, for the next
-three crashes. It gave nobody DNS: the edge answers a client only by the assignment that core paired
+**No start runs an older stored config** (#2392), neither after crashes nor because the newest can't
+run. Nobody would get DNS from it: the edge answers a client only by the assignment that core paired
 with its newest config, and refuses everyone under another. Pairing the assignment with an older
-config would let it grant profiles that config defines differently.
+config would let it grant profiles that config defines differently. An older config would also give
+the firewall helper rules the newest one replaced: it could let through destinations that the newest
+leaves to UniFi's block, or drop an IPv6 DNS reject. The edge stores one config. Core has any it
+goes back to.
+
+**A stored config that can't run** without a crash closes the edge in the same way. It is tried
+again after five seconds, then less often, up to once a minute, and whenever the SSD's state
+changes. So one that waits for the SSD, the interfaces or the helper comes up by itself.
+`edge_start_fallback` is raised at once for a config that can never run on this edge, and at the
+first try after two minutes for one that waits. From then on the run's end doesn't count as a crash
+at start. A damaged config stays named in `state.json`, so that the reason is still known after a
+restart.
 
 **Closed means no listener.** A SERVFAIL would tell clients more than silence, but the addresses,
 ports and certificates are in the config that can't be loaded. The firewall rules, redirects and
-block policies stay: without a config the edge doesn't connect to the helper or the controller.
+block policies stay: an edge without a config writes nothing to the controller and applies nothing
+to the helper. It may ask the helper what it holds before it tries the stored config.
 
 **What counts.** `state.json`'s `start` marks a start. It is part of a write every start makes, and
 one small write clears it. An end counts when the mark is still there and the end was a crash's

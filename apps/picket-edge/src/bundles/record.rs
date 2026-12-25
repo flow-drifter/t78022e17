@@ -4,8 +4,8 @@
 //! `verdict_sets` maps. It sits next to the bundle files and is rewritten (tmp →
 //! fsync → rename) at every activation step. While files are in memory only, nothing is written.
 //!
-//! The record also keeps the runtime maps of the last few stored configs (`configs`): the stored
-//! config files leave those fields out (edge.md §2), so a start from disk takes them from here.
+//! The record also keeps the runtime maps of the last few configs (`configs`): the stored config's
+//! file leaves those fields out (edge.md §2), so a start from disk takes them from here.
 //!
 //! **Restart** (#153 §3.7): a start from disk loads the heads its stored config's maps name
 //! (`configs`), each whole (always consistent: no key is in neither part); a bundle whose head
@@ -28,8 +28,9 @@ use crate::fsutil::{self, WriteOpts};
 
 /// Largest `active.json` read (many bundles, each with up to 256 shards and parts).
 pub const MAX_RECORD: u64 = 4 << 20;
-/// How many configs' runtime maps are kept (the stored configs: edge.md §2).
-pub const KEEP_CONFIGS: usize = crate::state::KEEP_CONFIGS;
+/// How many configs' runtime maps are kept: the stored one's, which a start from disk needs, and
+/// those before it, which tell core whose heads a start serves instead (`leftover_objects`).
+pub const KEEP_CONFIGS: usize = 3;
 /// Most bundles and verdict sets recorded (README §2 Bounded).
 pub const MAX_ENTRIES: usize = 4096;
 /// Most held heads per bundle ([`BundleRecord::held`]): each attempt from a leftover adds at most
@@ -45,7 +46,7 @@ pub struct Record {
     pub object: Option<String>,
     pub bundles: BTreeMap<String, String>,
     pub verdict_sets: BTreeMap<String, String>,
-    /// The runtime maps of the configs the edge stores, newest first.
+    /// The runtime maps of the stored config and those before it, newest first.
     pub configs: Vec<ConfigMaps>,
     pub heads: BTreeMap<String, BundleRecord>,
     pub sets: BTreeMap<String, SetRecord>,
