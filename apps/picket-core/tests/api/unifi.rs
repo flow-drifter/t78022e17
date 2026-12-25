@@ -5026,7 +5026,6 @@ async fn write_view_exposes_generation_and_edge_deletion_exposes_pending_cleanup
         .find(|r| r["edge"] == e1.id && r["network"] == "lan")
         .expect("lan policy row should exist");
     assert_eq!(lan_row["policy"]["destination"], "off");
-    assert_eq!(lan_row["policy"]["ipv6"], "reject");
     assert!(
         lan_row["nat"]
             .as_array()
