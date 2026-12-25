@@ -1430,13 +1430,23 @@ impl Convergence {
     }
 
     /// Brings the assignment to the one the manifest leases (#729), for the
-    /// controller generation of the config that runs, paired with the config the manifest names: an assignment
+    /// controller generation of the config that runs (with none, of the assignment held), paired with
+    /// the config the manifest names: an assignment
     /// for a config not active yet (one held back, still downloading or failed) is fetched once
     /// that config runs and never grants under another; the one held keeps granting only under
-    /// the config it was paired with, and stops once the manifest's config fails to activate
+    /// the config it was paired with, and stops once the config of another one fails to activate
     /// ([`crate::assignment`]).
     async fn apply_assignment(&self, f: &Fetched) {
-        let active = crate::assignment::active_generation(&self.edge);
+        // While no config runs, the stored assignment stays if the manifest names the same one, so a
+        // start without core still serves by it. It grants nothing meanwhile. Any other goes at once.
+        let active = if self.edge.active().config.is_some() {
+            crate::assignment::active_generation(&self.edge)
+        } else {
+            let named = f.assignment.as_ref().map(|lease| lease.id.as_str());
+            let held = self.edge.assignment.held();
+            held.filter(|h| Some(h.lease.id.as_str()) == named)
+                .map(|h| h.assignment.generation.clone())
+        };
         // The manifest's config names another controller generation than the one running: its
         // lease is for that config, so none applies until it runs (nothing fetched for it
         // meanwhile).
