@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use crate::adguard::{MatchTarget, URL_PREFIX, pattern_ascii_regex, shortcut_present};
-use crate::analysis::{Budget, build_regex, may_match, running_work};
+use crate::analysis::{Budget, IPV4_TEXT, IPV6_TEXT, build_regex, may_match, running_work};
 use crate::flags::{Flags, Level};
 use crate::ip::is_broad_range;
 use crate::modifiers::{NameSemantics, denyallow_permits};
@@ -331,12 +331,12 @@ pub fn public_suffix_below_tld_section<F: Fn(&RuleName) -> Option<bool>>(
 /// as can one of some 100,000 characters, which takes as much to read.
 const ADDRESS_TEXT_WORK: u64 = 10_000_000;
 
-/// True when a rule other than an IP rule can match an address's text: an IP-text pattern
-/// (rules.md §6, bundles.md §6 `ip_pattern_classes`). Keys whose labels are decimal octets match
-/// IPv4 text (a 4-label key at the address itself, a shorter one at its last labels with a
-/// subdomain flag, as `||10.0.0^` does); patterns are checked against IPv4 and IPv6 text by their
-/// automaton (over-approximating: any string of those characters). IP rules themselves are the
-/// address set, not IP-text patterns.
+/// True when a rule other than an IP rule can match an address's text (`ip_pattern_classes` of a
+/// bundle). Keys whose labels are decimal octets match IPv4 text (a 4-label key at the address itself, a
+/// shorter one at its last labels with a subdomain flag, as `||10.0.0^` does). Patterns are checked by
+/// their automaton against any text of the bytes of IPv4 addresses, and any of those of IPv6 ones: no
+/// address is written with a dot and also a hex letter or a colon. IP rules themselves are the address
+/// set, not IP-text patterns.
 pub fn can_match_ip_text(rule: &Rule) -> bool {
     if rule.is_badfilter() && !rule.is_rewrite() {
         return false;
@@ -364,7 +364,7 @@ pub fn can_match_ip_text(rule: &Rule) -> bool {
                 return false;
             };
             let mut budget = Budget::new(ADDRESS_TEXT_WORK);
-            may_match(&spec, &[b"0123456789.", b"0123456789abcdef:."], &mut budget) != Ok(false)
+            may_match(&spec, &[IPV4_TEXT, IPV6_TEXT], &mut budget) != Ok(false)
         }
         _ => false,
     }
@@ -578,6 +578,24 @@ mod tests {
         assert!(can_match_ip_text(&rule("@@/(?-i)^[fz]e80:/")));
         assert!(!can_match_ip_text(&rule("||example.com^")));
         assert!(can_match_ip_text(&rule("||*^")));
+        // No address's text holds both a dot and a hex letter or a colon.
+        for line in [
+            "a..b",
+            r"/[a-f]+\./",
+            r"/:.*\.\d/$dnsrewrite=192.0.2.9",
+            "10.*.a*",
+        ] {
+            assert!(!can_match_ip_text(&rule(line)), "{line}");
+        }
+        for line in [
+            "a*:b",
+            r"/[a-f]+:/",
+            r"/[a-f]+\.|\d\.1$/",
+            r"/[.:]1$/",
+            r"/(?i)\bfe80\b/",
+        ] {
+            assert!(can_match_ip_text(&rule(line)), "{line}");
+        }
     }
 
     #[test]

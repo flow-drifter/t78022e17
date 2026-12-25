@@ -32,8 +32,9 @@ use crate::entries::{Entries, Snapshot};
 /// conditions for their limit; version 11 holds text and wildcard rules without an automaton, at their
 /// own cost; version 12 checks blocks against reference and allow bundles with any number of names;
 /// version 13 counts combinations of an exclusion and a condition for the limit of version 10; version 14
-/// looks for hostname globs by the longest text between their stars.
-pub const COMPILER_VERSION: u32 = 14;
+/// looks for hostname globs by the longest text between their stars; version 15 doesn't count a pattern
+/// as one that can match an address if the address had to hold both a dot and a hex letter or a colon.
+pub const COMPILER_VERSION: u32 = 15;
 
 /// One feed of a bundle, as the compiler reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]

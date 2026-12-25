@@ -67,6 +67,8 @@ pub fn compiling<T: Send>(regexes: &[impl AsRef<str>], compile: impl FnOnce() ->
 
 /// Bytes of ordinary names, and so of IPv4 text.
 pub const ORDINARY_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-_.";
+/// Bytes of an IPv4 address's text.
+pub(crate) const IPV4_TEXT: &[u8] = b"0123456789.";
 /// Bytes of IPv6 text as Go writes it. No ordinary name holds a `:`, which `^` matches.
 pub(crate) const IPV6_TEXT: &[u8] = b"0123456789abcdef:";
 
