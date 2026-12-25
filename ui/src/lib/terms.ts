@@ -395,7 +395,7 @@ export const EDGE_CONDITION: Terms = {
   fw_set_full: { label: "A firewall set is nearly full", help: "New destinations may not be let through for profiles that enforce the destination firewall." },
   spool_evicting: { label: "The log spool is dropping records", help: "Filtering continues. The query log will have gaps for this edge." },
   helper_disabled: { label: "Picket's firewall rules are disabled", help: "DNS filtering continues. UniFi rules still apply, including blocks that require a temporary Picket permission." },
-  fw_layout_unknown: { label: "No place for the firewall check", help: "Picket cannot verify a safe place to permit destinations on this network. UniFi rules still apply. DNS filtering continues." },
+  fw_layout_unknown: { label: "No place for the firewall check", help: "Picket cannot verify a safe place to permit destinations on this network. DNS filtering continues, but where UniFi blocks the network by default, its clients may not be able to open new connections. If the reason is about a rule, change, move or remove that UniFi firewall policy." },
   fw_catch_all: { label: "A network's destination block is unverified", help: "UniFi decides which destinations are reachable. Check the block and its position for each address family." },
   fw_drift: { label: "Firewall entries differ from the edge's own", help: "The edge repairs them. Until then some destinations may be wrongly let through or held back." },
   firmware_check_failed: { label: "The self-check after a firmware change failed", help: "The edge keeps running; what the new firmware changed may have broken part of its setup." },

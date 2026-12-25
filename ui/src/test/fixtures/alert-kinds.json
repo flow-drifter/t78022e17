@@ -868,7 +868,7 @@
  {
   "kind": "edge_fw_layout_unknown",
   "title": "Unknown firewall layout",
-  "description": "An edge doesn't recognise the gateway's firewall layout and can't place its rules.",
+  "description": "An edge finds no safe place for its firewall check on a network. DNS goes on answering, but where UniFi blocks the network by default, its clients may not be able to open new connections.",
   "area": "health",
   "type": "operational",
   "delay": {

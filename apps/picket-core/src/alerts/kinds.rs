@@ -693,7 +693,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "Unknown firewall layout",
-        "An edge doesn't recognise the gateway's firewall layout and can't place its rules.",
+        "An edge finds no safe place for its firewall check on a network. DNS goes on answering, but where UniFi blocks the network by default, its clients may not be able to open new connections.",
         Waits(delayed::EDGE_FW_LAYOUT_UNKNOWN),
         edge("fw_layout_unknown"),
         NotRaised,
