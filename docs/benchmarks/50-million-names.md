@@ -120,8 +120,8 @@ Both runs of each mix.
 | Build after 100,000 names exchanged | 41, 61 s | 53, 59 s |
 | Core's highest memory | 417, 472 MiB | 438, 449 MiB |
 
-- **The daily re-rank compiles every `auto` name again** although few move (#2240), and an update of the same bundle
-  waits for it.
+- **The daily re-rank compiles every `auto` name again** although few move (#2240). In these runs an update of
+  the same bundle waited for it; since #2345 the update goes first.
 - **Writing the shards** takes 36 to 48 % of the second build of a first split and about 40 % of a full replacement,
   mostly because every shard reads all changes again (#2310).
 

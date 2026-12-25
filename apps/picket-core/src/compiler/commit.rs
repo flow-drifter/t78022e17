@@ -99,6 +99,13 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     let ips = ctx.ips.clone().unwrap_or_default();
     let mut st = ctx.state.clone();
     let hits_read = ctx.hits_read;
+    // Still due when this build went ahead of it. Without a limit or cold parts there is none.
+    let can_rank = ctx.spec.cold_capable() && ctx.spec.hot_max_mib.is_some();
+    let reranks_put_off = if ctx.ranks || !can_rank {
+        0
+    } else {
+        ctx.reranks_put_off
+    };
     let mut assembly = ctx.assembly;
     let compact_requests = assembly
         .as_mut()
@@ -388,12 +395,25 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             store::claim_row(tx, &b, incarnation)?;
             tx.execute(
                 "INSERT INTO bundle_builds(bundle_id, incarnation, attempt, feed_runs_json, definition_hash, head_id,
-                    built_at, status, error, failed_at, stats_json, state_json, hits_read)
-                 VALUES (?1, ?8, 1, ?2, ?3, ?4, ?5, 'ok', NULL, NULL, ?6, ?7, ?9)
+                    built_at, status, error, failed_at, stats_json, state_json, hits_read,
+                    reranks_put_off)
+                 VALUES (?1, ?8, 1, ?2, ?3, ?4, ?5, 'ok', NULL, NULL, ?6, ?7, ?9, ?10)
                  ON CONFLICT(bundle_id) DO UPDATE SET attempt = attempt + 1, feed_runs_json = ?2,
                     definition_hash = ?3, head_id = ?4, built_at = ?5, status = 'ok', error = NULL,
-                    failed_at = NULL, stats_json = ?6, state_json = ?7, hits_read = ?9",
-                params![b, runs_json, def_hash, head_id2, now, stats_s, state_s, incarnation, hits_read],
+                    failed_at = NULL, stats_json = ?6, state_json = ?7, hits_read = ?9,
+                    reranks_put_off = ?10",
+                params![
+                    b,
+                    runs_json,
+                    def_hash,
+                    head_id2,
+                    now,
+                    stats_s,
+                    state_s,
+                    incarnation,
+                    hits_read,
+                    reranks_put_off
+                ],
             )?;
             // Alerts.
             let view = super::source::View::new(&entries, &spec, &runs);
@@ -524,8 +544,20 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     }
     // A build that pushed the hot part past hot_max_mib re-ranks. So does one that made room for cold
     // auto keys, and one that placed its keys by cutoffs worked out for another limit or other feed
-    // tiers. While the hot-tier keys leave no room, there is nothing to rank.
-    if hot_max.is_some() && cold_capable && (stale_cutoffs || past || again || !reranked && room) {
+    // tiers. While the hot-tier keys leave no room, there is nothing to rank. One that this build went
+    // ahead of is asked for again.
+    if reranks_put_off > 0 {
+        cx.compiler.request(
+            cx,
+            bundle,
+            super::build::Request {
+                reasons: ["re-rank after an update that went first".to_string()].into(),
+                rerank: true,
+                ..super::build::Request::default()
+            },
+            crate::scheduler::Priority::P2,
+        );
+    } else if hot_max.is_some() && cold_capable && (stale_cutoffs || past || again || !reranked && room) {
         cx.compiler.request(
             cx,
             bundle,
@@ -583,7 +615,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
 /// [`super::derive_pending`] compares it); `None` when it can't be read or the bundle is gone.
 /// Read only: a split the dry run released is recorded by the build that applies it
 /// ([`super::tier::effective_spec`]), not here.
-async fn current_hash(cx: &BuildCx, bundle: &str) -> Option<String> {
+pub(super) async fn current_hash(cx: &BuildCx, bundle: &str) -> Option<String> {
     let model = cx.config.model().await.ok()?;
     let spec = super::spec::Spec::of(model.bundles.get(bundle)?, &model);
     let now = cx.clock.now();
