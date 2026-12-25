@@ -2208,7 +2208,7 @@ async fn classify_outcome(
                 let previews = det
                     .candidates
                     .iter()
-                    .filter_map(|f| serde_json::from_value(Value::String(format_str(*f).into())).ok())
+                    .filter_map(|f| serde_json::from_value(Value::String(f.as_str().into())).ok())
                     .map(|f| {
                         let m = module.as_ref();
                         let options = super::select::file_options(&pdef, m, &name, f, det.addresses_only);
@@ -2220,7 +2220,7 @@ async fn classify_outcome(
             .await??;
             let (outcome, detected_format) = match det.outcome {
                 picket_rules::detect::DetectOutcome::Detected(fmt) => {
-                    ("detected", Some(format_str(fmt).to_string()))
+                    ("detected", Some(fmt.as_str().to_string()))
                 }
                 picket_rules::detect::DetectOutcome::Empty => ("empty", None),
                 picket_rules::detect::DetectOutcome::Ambiguous => ("ambiguous", None),
@@ -2230,11 +2230,7 @@ async fn classify_outcome(
                 file: file.to_owned(),
                 outcome: outcome.into(),
                 detected_format,
-                candidates: det
-                    .candidates
-                    .iter()
-                    .map(|f| format_str(*f).to_string())
-                    .collect(),
+                candidates: det.candidates.iter().map(|f| f.as_str().to_string()).collect(),
                 addresses_only: det.addresses_only,
                 previews,
                 error: None,
@@ -2272,16 +2268,6 @@ fn preview<R: std::io::BufRead>(
         format_options,
         parse,
     })
-}
-
-fn format_str(f: picket_rules::formats::Format) -> &'static str {
-    match f {
-        picket_rules::formats::Format::Adblock => "adblock",
-        picket_rules::formats::Format::Hosts => "hosts",
-        picket_rules::formats::Format::Plain => "plain",
-        picket_rules::formats::Format::Suricata => "suricata",
-        picket_rules::formats::Format::MispWarninglist => "misp-warninglist",
-    }
 }
 
 /// The module's context (with the provider's own store), its config with secrets resolved, and

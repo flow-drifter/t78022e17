@@ -126,13 +126,6 @@ impl EntityList {
             _ => false,
         }
     }
-
-    fn memory_usage(&self) -> usize {
-        match self {
-            EntityList::Full(l) => list_memory_usage(l),
-            EntityList::Lookup(t) => trie_memory_usage(t),
-        }
-    }
 }
 
 /// An entity expanded for the edge: the part of the public suffix list that decides it, as a
@@ -232,7 +225,7 @@ impl EntityExpansion {
         EntityExpansion::from_parts(prefix.to_string(), rules)
     }
 
-    /// Builds an expansion from its suffix rules (an [`EntityTable`] entry read back).
+    /// Builds an expansion from its suffix rules (an entry of the bundle's table read back).
     pub fn from_parts(prefix: String, rules: Vec<SuffixRule>) -> EntityExpansion {
         EntityExpansion {
             prefix,
@@ -269,6 +262,7 @@ impl EntityExpansion {
     }
 
     /// True when both share one expansion (no copy).
+    #[cfg(test)]
     pub fn shares_expansion_with(&self, other: &EntityExpansion) -> bool {
         match (&self.list, &other.list) {
             (Some(a), Some(b)) => a.ptr_eq(b),
@@ -298,26 +292,9 @@ impl EntityExpansion {
         self.list.as_ref().map_or(0, |l| l.trie().len())
     }
 
-    /// Heap bytes the expansion's shared lookup structure holds (its `Arc`, the compact trie and,
-    /// when retained, the suffix rules), 0 when unexpanded.
-    /// Rules linked to it share it, so a table counts it once.
-    pub fn memory_usage(&self) -> usize {
-        self.list.as_ref().map_or(0, EntityList::memory_usage)
-    }
-
     /// True when it carries no rule.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// The concrete domains it covers by subdomain semantics: `prefix.S` for each ICANN suffix
-    /// rule `S` listed outright.
-    pub fn domains(&self) -> Vec<String> {
-        self.rules()
-            .iter()
-            .filter(|r| r.icann && !r.rule.starts_with(['*', '!']))
-            .map(|r| format!("{}.{}", self.prefix, r.rule))
-            .collect()
     }
 
     /// True when the entity covers the name ([`entity_covers_trie`] with the expansion's rules); an
@@ -330,12 +307,6 @@ impl EntityExpansion {
     }
 }
 
-/// Heap bytes held by one `Arc<PublicSuffixList>` (its `Arc` allocation plus the list's own).
-pub fn list_memory_usage(list: &PublicSuffixList) -> usize {
-    crate::mem::alloc_bytes(16usize.saturating_add(std::mem::size_of::<PublicSuffixList>()))
-        .saturating_add(list.memory_usage())
-}
-
 /// Heap bytes held by one `Arc<PublicSuffixTrie>` (its `Arc` allocation plus its arrays).
 pub fn trie_memory_usage(trie: &PublicSuffixTrie) -> usize {
     trie.arc_memory_usage()
@@ -346,17 +317,15 @@ pub fn trie_memory_usage(trie: &PublicSuffixTrie) -> usize {
 pub const MAX_EXPANSION_RULES: usize = 16_384;
 
 /// An expansion as the table stores it.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct StoredExpansion {
     prefix: String,
     rules: Vec<SuffixRule>,
 }
 
 /// The expansions of a bundle's `$denyallow` entities (bundles.md §4 `rich.json`), each stored
-/// once: rich rules reference an entity by its prefix ([`EntityExpansion`]). Reading the table
-/// builds each lookup structure once; [`EntityTable::link`] shares it with every rich rule naming
-/// the entity. Bounded on read: at most [`MAX_ENTITIES_PER_BUNDLE`] entities of at most
-/// [`MAX_EXPANSION_RULES`] rules, distinct prefixes.
+/// once: rich rules reference an entity by its prefix ([`EntityExpansion`]), and
+/// [`EntityTable::link`] shares its lookup structure with every rich rule naming the entity.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EntityTable {
     entities: std::collections::BTreeMap<String, EntityExpansion>,
@@ -379,14 +348,6 @@ impl EntityTable {
     /// The prefixes of its entities.
     pub fn prefixes(&self) -> impl Iterator<Item = &str> {
         self.entities.keys().map(String::as_str)
-    }
-
-    pub fn len(&self) -> usize {
-        self.entities.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entities.is_empty()
     }
 
     /// Fills in the expansions `rich` (and its `$badfilter` suppressors) reference. False when one
@@ -421,35 +382,6 @@ impl Serialize for EntityTable {
             })?;
         }
         seq.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for EntityTable {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        use serde::de::Error;
-        let stored = Vec::<StoredExpansion>::deserialize(d)?;
-        if stored.len() > MAX_ENTITIES_PER_BUNDLE {
-            return Err(D::Error::custom(format!(
-                "{} entities, at most {MAX_ENTITIES_PER_BUNDLE}",
-                stored.len()
-            )));
-        }
-        let mut t = EntityTable::default();
-        for x in stored {
-            if x.rules.len() > MAX_EXPANSION_RULES {
-                return Err(D::Error::custom(format!(
-                    "entity {:?} carries {} suffix rules, at most {MAX_EXPANSION_RULES}",
-                    x.prefix,
-                    x.rules.len()
-                )));
-            }
-            if t.entities.contains_key(&x.prefix) {
-                return Err(D::Error::custom(format!("entity {:?} listed twice", x.prefix)));
-            }
-            let e = EntityExpansion::from_parts(x.prefix.clone(), x.rules);
-            t.entities.insert(x.prefix, e);
-        }
-        Ok(t)
     }
 }
 
@@ -522,11 +454,6 @@ impl<'a> EntityExpander<'a> {
         true
     }
 
-    /// The distinct entities expanded so far.
-    pub fn entities(&self) -> usize {
-        self.cache.len()
-    }
-
     /// The table `rich.json` carries: each expansion once (rich rules reference them by prefix).
     pub fn table(&self) -> EntityTable {
         let mut t = EntityTable::default();
@@ -534,11 +461,6 @@ impl<'a> EntityExpander<'a> {
             t.insert(e);
         }
         t
-    }
-
-    /// The suffix rules all expansions carry (what they cost in `rich.json` and on the edge).
-    pub fn suffix_rules(&self) -> usize {
-        self.cache.values().map(EntityExpansion::len).sum()
     }
 }
 
@@ -596,15 +518,14 @@ mod tests {
         assert!(x.expand(&mut b), "already expanded");
         let mut c = rule("||y.example^$denyallow=other.*").rich().unwrap();
         assert!(!x.expand(&mut c), "a third entity is past the cap");
-        assert_eq!((x.refused, x.entities()), (1, 2));
-        assert!(x.suffix_rules() > 10_000);
+        assert_eq!((x.refused, x.table().prefixes().count()), (1, 2));
     }
 
     #[test]
     fn rich_json_stores_each_expansion_once() {
         // CC4: 1,000 rules naming one entity carry one expansion in the table and a reference
-        // each (255 MB of JSON before); reading the table back builds the lookup once, and a
-        // rich rule linked to it decides as the expanded one without rebuilding per call.
+        // each (255 MB of JSON before), and a rich rule linked to it decides as the expanded one
+        // without rebuilding per call.
         let full = bundled();
         let rule = |l: &str| match crate::classify::classify_adblock_line(l, false) {
             crate::classify::Line::Items(v) => match v.into_iter().next() {
@@ -630,7 +551,6 @@ mod tests {
         );
         assert!(rules_json.len() < 200_000, "{}", rules_json.len());
         assert!(table_json.len() < 400_000, "{}", table_json.len());
-        let table: EntityTable = serde_json::from_str(&table_json).unwrap();
         let mut back: Vec<crate::rule::RichRule> = serde_json::from_str(&rules_json).unwrap();
         let ctx = crate::modifiers::QueryCtx {
             qtype: 1,
@@ -739,25 +659,16 @@ mod tests {
             assert!(checked > 50_000);
         }
         let e = EntityExpansion::expand("tracker", &full);
-        assert!(e.domains().contains(&"tracker.co.uk".to_string()));
         // Its size (reported to the owner with the cap).
         eprintln!(
-            "tracker.* expands to {} suffix rules ({} concrete domains), {} bytes as JSON",
+            "tracker.* expands to {} suffix rules, {} bytes as JSON",
             e.len(),
-            e.domains().len(),
             serde_json::to_string(e.rules()).map(|j| j.len()).unwrap_or(0)
         );
         assert!(e.len() < 8_000);
         // In a rich rule it is a reference; the table carries the rules and builds the lookup.
         assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"prefix":"tracker"}"#);
-        let mut t = EntityTable::default();
-        t.insert(&e);
-        let json = serde_json::to_string(&t).unwrap();
-        let back: EntityTable = serde_json::from_str(&json).unwrap();
-        let back = back.get("tracker").unwrap();
-        assert!(back.covers(&[b"a", b"tracker", b"de"], "a.tracker.de", NameSemantics::Text));
-        assert_eq!(back, &e);
-        let back = EntityExpansion::from_parts(back.prefix.clone(), back.rules().to_vec());
+        let back = EntityExpansion::from_parts(e.prefix.clone(), e.rules().to_vec());
         assert_eq!(back, e);
         assert!(!EntityExpansion::unexpanded("tracker").covers(
             &[b"tracker", b"de"],

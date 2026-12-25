@@ -579,16 +579,16 @@ fn compatibility_of(expected: Format, det: &Detection, stats: &LineStats) -> Res
         DetectOutcome::Ambiguous if det.candidates.contains(&expected) => Ok(()),
         DetectOutcome::Detected(got) => Err(format!(
             "downloaded content looks like {} instead of confirmed format {}",
-            format_name(got),
-            format_name(expected)
+            got.as_str(),
+            expected.as_str()
         )),
         DetectOutcome::Ambiguous => Err(format!(
             "downloaded content is ambiguous and does not match confirmed format {}",
-            format_name(expected)
+            expected.as_str()
         )),
         DetectOutcome::Unrecognized => Err(format!(
             "downloaded content is not a valid {} list",
-            format_name(expected)
+            expected.as_str()
         )),
     }
 }
@@ -611,16 +611,6 @@ where
 {
     let (detection, stats) = detect_reader(open, Some(MAX_SAMPLE_LINES))?;
     Ok(compatibility_of(expected, &detection, &stats))
-}
-
-fn format_name(f: Format) -> &'static str {
-    match f {
-        Format::Adblock => "adblock",
-        Format::Hosts => "hosts",
-        Format::Plain => "plain",
-        Format::Suricata => "suricata",
-        Format::MispWarninglist => "misp-warninglist",
-    }
 }
 
 /// Normalizes a defanged indicator or query string (`[.]`, `(.)`, `{.}`, `[:]`, `hxxp://`,

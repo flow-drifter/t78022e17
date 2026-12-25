@@ -36,7 +36,6 @@ use common::{
     Case, Group, Query, block_matcher, build, decision, evaluate, normalise_oracle, parse_rules, run_oracle,
 };
 use picket_rules::Rule;
-use picket_rules::classify::path_rule_as_pattern;
 
 const MAIN: &str = "main (the metric)";
 const NORMALISATION: &str = "normalisation (rules.md §1; owner decision)";
@@ -329,14 +328,14 @@ fn urlfilter_differential() {
 
 /// Every decision on a name with other bytes than hostnames have that a rule only browsers get makes
 /// in AdGuard. Listed from the corpus definition, not from the run: such a rule (one
-/// [`path_rule_as_pattern`] reads) matching the name's text.
+/// [`common::path_rule_as_pattern`] reads) matching the name's text.
 fn path_deviations(cases: &[Case]) -> BTreeSet<(&'static str, String, String, u16)> {
     let mut out = BTreeSet::new();
     for case in cases.iter().filter(|c| c.group == Group::Main) {
         let paths: Vec<Rule> = case
             .rules
             .iter()
-            .filter_map(|l| path_rule_as_pattern(l.trim()))
+            .filter_map(|l| common::path_rule_as_pattern(l.trim()))
             .collect();
         if paths.is_empty() {
             continue;

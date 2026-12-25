@@ -31,7 +31,6 @@ use std::fmt::Write as _;
 use std::net::IpAddr;
 
 use common::{Group, Query, Target, block_matcher, build, decision, evaluate, parse_rules};
-use picket_rules::classify::path_rule_as_pattern;
 use picket_rules::matcher::{BundleMatcher, Outcome};
 use picket_rules::{QueryCtx, Rule};
 
@@ -310,7 +309,11 @@ fn response_differential() {
         let has_extension = rules.iter().any(|r| r.spec.extension);
         let no_ext_m = block_matcher(rules.iter().filter(|r| !r.spec.extension).cloned().collect());
         let mut with_paths = rules.clone();
-        with_paths.extend(c.rules.iter().filter_map(|l| path_rule_as_pattern(l.trim())));
+        with_paths.extend(
+            c.rules
+                .iter()
+                .filter_map(|l| common::path_rule_as_pattern(l.trim())),
+        );
         let paths_m = block_matcher(with_paths);
         let as_written = |r: &Rule| common::as_written(r).unwrap_or_else(|| r.clone());
         let written_m = rules

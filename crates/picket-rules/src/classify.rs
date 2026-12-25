@@ -907,31 +907,6 @@ fn read_options(options: &str, strict: bool) -> OptionsOutcome {
     OptionsOutcome::Dns(d)
 }
 
-/// Classifies a network rule (rules.md §2).
-pub fn classify_network(line: &str, in_conditional: bool) -> Item {
-    classify_network_as(line, in_conditional, false)
-}
-
-/// AdGuard's DNS reading of a network rule that Picket gives to browsers alone or to nobody, for its
-/// URL path (`/ads/banner`, `||example.com/ads/*`) or since it matches no hostname and no address
-/// (`&ad=`, `/^ads:/`, `a.example,b.example`): the same rule as a pattern over the name's text form,
-/// which matches only names with other bytes. Never used to build bundles; the parity tests use it to
-/// measure that deviation (`crates/picket-rules/PARITY.md`). `None` when the line isn't such a rule.
-pub fn path_rule_as_pattern(line: &str) -> Option<Rule> {
-    match classify_network(line, false) {
-        Item::Rule(r) if r.kind != Kind::Network => None,
-        Item::Rule(_)
-        | Item::Warning {
-            reason: WarnReason::Unusable,
-            ..
-        } => match classify_network_as(line, false, true) {
-            Item::Rule(p) if p.rule_type != RuleType::Browser => Some(p),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// The rule of a `/regex/` from a format other than `adblock`, whose regexes are meant for names: read
 /// as it is, whatever it can match.
 pub(crate) fn name_regex(text: &str, strict_hostnames: bool) -> Item {
@@ -940,16 +915,6 @@ pub(crate) fn name_regex(text: &str, strict_hostnames: bool) -> Item {
         ..ReadOptions::default()
     };
     classify_network_inner(text, false, true, read, &mut None)
-}
-
-fn classify_network_as(line: &str, in_conditional: bool, allow_paths: bool) -> Item {
-    classify_network_inner(
-        line,
-        in_conditional,
-        allow_paths,
-        ReadOptions::default(),
-        &mut None,
-    )
 }
 
 // URL authority ends at a path, query or fragment. Adblock also has its own anchors.
@@ -1069,11 +1034,11 @@ fn dns_options(
 
 /// The item of a network rule, and in `more` what goes with it: a notice, the DNS rule of a rule that
 /// blocks whole pages or of an exception `@@||host/`, or the browser rule of text that names and URLs
-/// can both hold. `allow_paths`: AdGuard's DNS reading of the text ([`path_rule_as_pattern`]).
+/// can both hold. `for_names`: the text is meant for names, whatever it can match ([`name_regex`]).
 fn classify_network_inner(
     line: &str,
     in_conditional: bool,
-    allow_paths: bool,
+    for_names: bool,
     mut read: ReadOptions,
     more: &mut Option<Item>,
 ) -> Item {
@@ -1131,7 +1096,7 @@ fn classify_network_inner(
     let form = analyse_pattern(
         site.as_deref().unwrap_or(&pattern),
         text.exception,
-        allow_paths,
+        for_names,
         read,
     );
     // A rewrite keeps to the text as written, since an answer must not reach more names.
@@ -1139,7 +1104,7 @@ fn classify_network_inner(
     let Reading {
         form,
         text: read_text,
-    } = if rewrites || allow_paths {
+    } = if rewrites || for_names {
         Reading { form, text: None }
     } else {
         read_by_match(form, &pattern, &text.pattern, text.exception, read)
@@ -1150,7 +1115,7 @@ fn classify_network_inner(
     };
     let key_text = read_text.as_deref().unwrap_or(&pattern);
     let written = read_text.is_some().then(|| pattern_key(&pattern));
-    let in_browsers = !rewrites && !allow_paths && !in_conditional && !opts.restricted;
+    let in_browsers = !rewrites && !for_names && !in_conditional && !opts.restricted;
     let in_browsers = in_browsers && matches!(form, Form::Pattern { ip: false }) && is_open_text(key_text);
     let (rule_type, kind, key, flags, spec_pattern, extension) = match form {
         Form::BadName => return Item::Error(ErrorReason::BadName),
@@ -1496,7 +1461,7 @@ enum Form {
 }
 
 /// The forms that fold into a key: a name between an anchor and `^`.
-fn keyed_form(p: &str, allow_paths: bool, read: ReadOptions) -> Option<Form> {
+fn keyed_form(p: &str, read: ReadOptions) -> Option<Form> {
     for (prefix, flags) in [
         ("||", Flags::B_EXACT | Flags::B_SUBS),
         ("|", Flags::B_EXACT),
@@ -1505,9 +1470,6 @@ fn keyed_form(p: &str, allow_paths: bool, read: ReadOptions) -> Option<Form> {
         (".", Flags::B_SUBS),
     ] {
         if let Some(d) = p.strip_prefix(prefix).and_then(|r| r.strip_suffix('^')) {
-            if prefix == "|" && d.starts_with('|') {
-                continue;
-            }
             match keyable_name(d, read) {
                 Err(e) if crate::name::literal_shape(d) && crate::name::hostname_error(d, &e) => {
                     return Some(Form::BadName);
@@ -1516,11 +1478,7 @@ fn keyed_form(p: &str, allow_paths: bool, read: ReadOptions) -> Option<Form> {
                 // The start of an address (`||10.10.34.^`), not the name `10.10.34`, below which are the
                 // addresses that end so. No address has a separator after a dot.
                 Ok(name) if d.ends_with('.') && starts_address(&name) => {
-                    return Some(if allow_paths {
-                        Form::Pattern { ip: false }
-                    } else {
-                        Form::NotInDns
-                    });
+                    return Some(Form::NotInDns);
                 }
                 Ok(name) => {
                     return Some(Form::Keyed {
@@ -1540,7 +1498,7 @@ fn starts_address(name: &RuleName) -> bool {
     name.label_count() < 4 && name.as_str().bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
-fn analyse_pattern(p: &str, exception: bool, allow_paths: bool, read: ReadOptions) -> Form {
+fn analyse_pattern(p: &str, exception: bool, for_names: bool, read: ReadOptions) -> Form {
     // `/regex/` rules run on the name's text form; one that can't match any is a browser rule
     // ([`read_by_match`]).
     if adguard::is_regex_pattern(p) {
@@ -1569,10 +1527,10 @@ fn analyse_pattern(p: &str, exception: bool, allow_paths: bool, read: ReadOption
             return Form::Browser;
         }
     }
-    if let Some(form) = keyed_form(p, allow_paths, read) {
+    if let Some(form) = keyed_form(p, read) {
         return form;
     }
-    if wildcard_applies(p) || allow_paths {
+    if wildcard_applies(p) || for_names {
         Form::Pattern { ip: false }
     } else {
         Form::Browser

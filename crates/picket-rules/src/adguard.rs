@@ -324,9 +324,6 @@ pub fn pattern_to_go_regex(pattern: &str) -> String {
 
 fn escape_pipes(s: &str) -> String {
     let b = s.as_bytes();
-    if b.len() <= 1 {
-        return s.to_string();
-    }
     let prefix_len = if s.starts_with("||") { 2 } else { 1 };
     let last = b.len().saturating_sub(1);
     if last < prefix_len {

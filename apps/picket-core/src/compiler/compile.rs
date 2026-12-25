@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use picket_bundle::compile::{CompiledPattern, admit_once, conditions, takes_part};
+use picket_bundle::compile::{CompiledPattern, admit_once, class_of, conditions, takes_part};
 use picket_bundle::head::IpPatternClass;
 use picket_bundle::patterns::PatternAdmit;
 use picket_bundle::rich::names_entity;
@@ -37,7 +37,6 @@ use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies, TooManySuppress
 use picket_rules::compile::{KeyValue, can_match_ip_text};
 use picket_rules::entity::{EntityExpander, EntityTable, MAX_ENTITIES_PER_BUNDLE, needed};
 use picket_rules::exclusion::{LocalExceptions, is_local_exception};
-use picket_rules::flags::Level;
 use picket_rules::matcher::{BundlePurpose, PatternAdmission, pattern_admission_of};
 use picket_rules::order::MatchOrder;
 use picket_rules::rule::{Folded, RichRule};
@@ -356,24 +355,9 @@ pub fn ip_pattern_classes<'a>(rows: impl Iterator<Item = &'a Row>) -> Vec<IpPatt
     let mut classes = BTreeSet::new();
     for row in rows {
         let r = &row.rule;
-        if r.kind.is_browser() || (r.is_badfilter() && !r.is_rewrite()) {
-            continue;
+        if !r.kind.is_browser() && can_match_ip_text(r) {
+            classes.insert(class_of(r));
         }
-        if !can_match_ip_text(r) {
-            continue;
-        }
-        classes.insert(if r.is_rewrite() {
-            IpPatternClass::Rewrite
-        } else if r.is_mapping() {
-            IpPatternClass::Mapping
-        } else {
-            match r.level() {
-                Some(Level::ImportantAllow) => IpPatternClass::ImportantAllow,
-                Some(Level::ImportantBlock) => IpPatternClass::Important,
-                Some(Level::Allow) => IpPatternClass::Allow,
-                _ => IpPatternClass::Block,
-            }
-        });
     }
     classes.into_iter().collect()
 }

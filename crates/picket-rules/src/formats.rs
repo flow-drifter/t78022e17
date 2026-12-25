@@ -45,6 +45,19 @@ pub enum Format {
     Suricata,
 }
 
+impl Format {
+    /// Its name, as it is serialised.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Format::Adblock => "adblock",
+            Format::Hosts => "hosts",
+            Format::Plain => "plain",
+            Format::MispWarninglist => "misp-warninglist",
+            Format::Suricata => "suricata",
+        }
+    }
+}
+
 /// `format_options.domains_as`: how a bare name matches, a line of a `plain` or `adblock` list or
 /// a blocked name of a `hosts` list. A hostname glob by itself (`ad*.example.com`) is such a name.
 /// Rules that say it themselves (`||name^`) keep what they say.
