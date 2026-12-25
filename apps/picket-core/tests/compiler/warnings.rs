@@ -637,6 +637,41 @@ async fn a_removed_ip_rule_resolves_its_warning() {
     );
 }
 
+/// A reference bundle's exception for an address makes no warning, as one for a name makes none, in the
+/// block bundle's build and in a re-check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reference_exception_for_an_address_makes_no_warning() {
+    let c = core().await;
+    let reference = "@@||192.0.2.7^\n@@||ok.example^\n||192.0.2.8^\n";
+    save(&c, "manual-warn", reference).await;
+    build(&c, "warn-common").await;
+    manual_feed(&c, "wf", json!({"category": "security"})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "wb",
+        json!({"id": "wb", "name": "wb", "feeds": [{"feed": "wf"}]}),
+    )
+    .await;
+    save(
+        &c,
+        "wf",
+        "||192.0.2.7^\n||ok.example^\n||192.0.2.8^\n||192.0.2.9^\n",
+    )
+    .await;
+    build(&c, "wb").await.unwrap();
+    idle(&c).await;
+    let values = async || -> Vec<String> {
+        let found = open_findings(&c).await;
+        found.into_iter().map(|(_, value, ..)| value).collect()
+    };
+    assert_eq!(values().await, ["192.0.2.8"]);
+    save(&c, "manual-warn", &format!("{reference}||192.0.2.9^\n")).await;
+    build(&c, "warn-common").await;
+    idle(&c).await;
+    assert_eq!(values().await, ["192.0.2.8", "192.0.2.9"]);
+}
+
 /// A warning follows its feed from a block bundle to unassigned (`#unassigned`), and resolves
 /// when the feed is assigned only to a non-block bundle or deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -51,8 +51,9 @@
 //! - **`bundle_guardrail`**, each when new: a cross-feed scan that left something unchecked
 //!   (`cancel_scan_incomplete`, with its reasons); more than 10k patterns or host-IP mappings;
 //!   patterns past the reference's budget or too large to build; rules whose `$denyallow`
-//!   entities didn't fit the cap; a shard that can't split. Each resolves when its condition
-//!   clears.
+//!   entities didn't fit the cap; a shard that can't split; exceptions left out. Each resolves when
+//!   its condition clears. Its text follows the builds while it is open, but for
+//!   `cancel_scan_incomplete`: a scan of the changed feeds alone knows only its own gaps.
 //!
 //! Checks run on the entries a build reads as changed (all of them in a fresh or full build), with
 //! cheap filters first so a 10M-entry feed costs little: a key is a public-suffix candidate only
@@ -177,7 +178,8 @@ impl Identity {
     }
 }
 
-/// One per-rule finding: raised at commit unless already open.
+/// One per-rule finding: raised at commit unless its alert is open, or was resolved by hand while the
+/// rule stays in force.
 #[derive(Clone, Debug)]
 pub struct Finding {
     pub kind: &'static str,
@@ -2048,6 +2050,11 @@ pub fn apply(
             }
             continue;
         }
+        // Resolved by hand, it stays so: a full build finds again the rules that were in force all
+        // along. Once the rule leaves or is cancelled, the pass below clears that.
+        if crate::alerts::Alerts::unsettled_in(tx, &f.dedupe_key)? == Some(false) {
+            continue;
+        }
         // As the feed lists the rule at the run the build read; a read that fails is not a
         // rule that left.
         let (raw, line): (String, Option<i64>) = src
@@ -2074,19 +2081,14 @@ pub fn apply(
     for (key, spec) in &findings.conditions {
         match spec {
             Some(s) => {
-                if ["patterns_over_budget", "cant_split"]
-                    .iter()
-                    .any(|what| *key == aggregate_key(bundle, what))
-                {
-                    // Update the evidence on each build without repeating an
-                    // unchanged alert. A severity transition belongs in history.
-                    if open_severity(tx, key)? == Some(s.severity) {
-                        alerts.refresh_open_in(tx, s, ch)?;
-                    } else {
-                        alerts.raise_in(tx, s, ch)?;
-                    }
-                } else if !crate::alerts::Alerts::is_open_in(tx, key)? {
+                // Update the evidence on each build without repeating an unchanged alert. A
+                // severity transition belongs in history.
+                if open_severity(tx, key)? != Some(s.severity) {
                     alerts.raise_in(tx, s, ch)?;
+                } else if *key != incomplete_key(bundle) {
+                    // A scan of the changed feeds alone knows only its own gaps, so the
+                    // incomplete-scan warning keeps the reasons it has.
+                    alerts.refresh_open_in(tx, s, ch)?;
                 }
             }
             None => {
@@ -2857,6 +2859,9 @@ pub const PATTERN_AGGREGATES: [&str; 6] = [
     "too_many_conditions",
 ];
 
+/// The aggregate warnings of a build's other passes, but for [`incomplete_key`]'s.
+pub const OTHER_AGGREGATES: [&str; 3] = ["cancel_scan", "cant_split", "too_many_exceptions"];
+
 /// A deleted bundle's broad-rule alerts (those resolved by hand too, so they can't be reopened),
 /// aggregate `bundle_guardrail` warnings and hot-tier over-budget warning resolve. The aggregate
 /// keys are listed, not matched by prefix: the browser lists' `bundle_guardrail:list:` keys would
@@ -2875,7 +2880,7 @@ pub fn retire_build_warnings(
         st.query_map([bundle], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?
     };
-    let aggregates = ["cancel_scan", "cant_split"]
+    let aggregates = OTHER_AGGREGATES
         .into_iter()
         .chain(PATTERN_AGGREGATES)
         .map(|what| aggregate_key(bundle, what));
@@ -2899,6 +2904,10 @@ pub fn aggregate(
     title: String,
     detail: Value,
 ) -> (String, Option<RaiseSpec>) {
+    debug_assert!(
+        OTHER_AGGREGATES.contains(&what) || PATTERN_AGGREGATES.contains(&what),
+        "a deleted bundle's {what} warning would stay open"
+    );
     let key = aggregate_key(bundle, what);
     let spec = on.then(|| {
         RaiseSpec::new("bundle_guardrail", Severity::Warning, key.clone(), title, {

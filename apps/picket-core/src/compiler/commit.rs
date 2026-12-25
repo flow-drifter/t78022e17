@@ -54,6 +54,21 @@ pub fn hot_over_budget_key(bundle: &str) -> String {
     format!("bundle_over_budget:hot:{bundle}")
 }
 
+/// Raises the build's warning `spec`, or brings the open one to what this build found.
+fn raise_or_refresh(
+    tx: &rusqlite::Transaction<'_>,
+    alerts: &crate::alerts::Alerts,
+    spec: &RaiseSpec,
+    ch: &mut Changes,
+) -> rusqlite::Result<()> {
+    if crate::alerts::Alerts::is_open_in(tx, &spec.dedupe_key)? {
+        alerts.refresh_open_in(tx, spec, ch)?;
+    } else {
+        alerts.raise_in(tx, spec, ch)?;
+    }
+    Ok(())
+}
+
 /// Commits a finished build.
 pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::Instant) -> Result<()> {
     let edge = ctx.spec.has_edge_bundle();
@@ -456,18 +471,16 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             let hot_key = hot_over_budget_key(&b);
             // A build that assembles nothing has no hot tier to pass.
             if edge && cold_capable && hot_over {
-                if !crate::alerts::Alerts::is_open_in(tx, &hot_key)? {
-                    let spec = RaiseSpec::new(
-                        "bundle_over_budget",
-                        Severity::Warning,
-                        hot_key,
-                        format!("Bundle {b}: its hot-tier keys alone pass hot_max_mib"),
-                        json!({"bundle": b, "hot_max_mib": hot_max, "hot_keys": hot_keys,
-                               "note": "every auto key went cold; the version is published"}),
-                    )
-                    .bundle(b.clone());
-                    alerts.raise_in(tx, &spec, &mut ch)?;
-                }
+                let spec = RaiseSpec::new(
+                    "bundle_over_budget",
+                    Severity::Warning,
+                    hot_key,
+                    format!("Bundle {b}: its hot-tier keys alone pass hot_max_mib"),
+                    json!({"bundle": b, "hot_max_mib": hot_max, "hot_keys": hot_keys,
+                           "note": "every auto key went cold; the version is published"}),
+                )
+                .bundle(b.clone());
+                raise_or_refresh(tx, &alerts, &spec, &mut ch)?;
             } else {
                 alerts.resolve_in(tx, &hot_key, Some(&json!({"cleared": now})), &mut ch)?;
             }
@@ -475,21 +488,19 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             // budget while one of its versions activates part by part (#153 §6.7).
             let large_key = large_overrides_key(&b);
             if overrides_bytes > LARGE_OVERRIDES_BYTES {
-                if !crate::alerts::Alerts::is_open_in(tx, &large_key)? {
-                    let spec = RaiseSpec::new(
-                        "bundle_guardrail",
-                        Severity::Warning,
-                        large_key,
-                        format!(
-                            "Bundle {b}: its exceptions take {} MiB on an edge while a version activates",
-                            overrides_bytes >> 20
-                        ),
-                        json!({"bundle": b, "overrides_bytes": overrides_bytes,
-                               "note": "an edge without room for them activates the bundle part by part, as before"}),
-                    )
-                    .bundle(b.clone());
-                    alerts.raise_in(tx, &spec, &mut ch)?;
-                }
+                let spec = RaiseSpec::new(
+                    "bundle_guardrail",
+                    Severity::Warning,
+                    large_key,
+                    format!(
+                        "Bundle {b}: its exceptions take {} MiB on an edge while a version activates",
+                        overrides_bytes >> 20
+                    ),
+                    json!({"bundle": b, "overrides_bytes": overrides_bytes,
+                           "note": "an edge without room for them activates the bundle part by part, as before"}),
+                )
+                .bundle(b.clone());
+                raise_or_refresh(tx, &alerts, &spec, &mut ch)?;
             } else {
                 alerts.resolve_in(tx, &large_key, Some(&json!({"cleared": now})), &mut ch)?;
             }

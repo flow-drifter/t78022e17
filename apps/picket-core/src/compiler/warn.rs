@@ -5,8 +5,8 @@
 //! allow bundle a profile lists with the block bundle whose downloaded feeds match it (kind
 //! `allow`). A reference or allow bundle matches a key as it would a query for the key's name
 //! (its rule at the name, or a subdomain rule above it, or one of its patterns), and an IP rule
-//! when its range overlaps one of the bundle's IPs or CIDRs; it takes from each member only the
-//! rule types the member selects.
+//! when its range overlaps one of the bundle's IPs or CIDRs (in a reference bundle one that blocks,
+//! not an exception); it takes from each member only the rule types the member selects.
 //! The key keeps blocking. A warning is keyed on (reference or allow bundle, value, feed) **per
 //! block bundle** (or unassigned `""` when the feed is in no block bundle); a new one raises
 //! `safety_finding` (per reference bundle and feed) or `allow_override` (per allow and block
@@ -485,10 +485,16 @@ impl MatcherLoad {
                 };
                 let (rows, next) = view.ip_page(c, f, cursor.as_ref(), IP_ROWS_PER_STEP, &mut bad)?;
                 let left_out = self.left_out.left_out(self.spec.purpose, &rows);
+                // As for names, an exception in a reference bundle is no address it warns about.
+                let blocks_only = self.kind == "warn";
                 let page: Vec<(IpRange, &str)> = rows
                     .iter()
                     .enumerate()
-                    .filter(|(i, r)| !r.rule.is_badfilter() && !left_out.contains(i))
+                    .filter(|(i, r)| {
+                        !(r.rule.is_badfilter()
+                            || blocks_only && r.rule.is_exception()
+                            || left_out.contains(i))
+                    })
                     .filter_map(|(_, r)| r.rule.ip_range().map(|ip| (ip, r.feed.as_str())))
                     .collect();
                 if self.ips.len() + page.len() > MAX_MATCHER_IPS {

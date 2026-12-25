@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::common::bundles::*;
 use crate::common::{Core, start_core};
 use crate::compiler::incremental_exceptions::stats;
-use picket_core::compiler::guard::{cancel_key, unsupported_key};
+use picket_core::compiler::guard::{aggregate_key, cancel_key, unsupported_key};
 
 /// The bundle's decisions for `names`, from its published head read as an edge reads it, checked
 /// against core's own reference matcher.
@@ -214,6 +214,17 @@ async fn unsupported_exceptions_keep_the_block_and_are_reported() {
     assert!(open.iter().any(|a| a.title.contains("$badfilter")), "{open:?}");
     let sql = format!("SELECT left_out FROM bundle_versions WHERE head_id = '{head}'");
     assert_eq!(count(&c, sql).await, 2);
+    // The open warning follows the build when another one is left out, without a new occurrence.
+    let key = aggregate_key("uw", "too_many_exceptions");
+    let first = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert_eq!(first.details["conditional"], 1, "{first:?}");
+    let more = format!("{partial}||b.example^\n@@||ok.b.example^\n@@||ok.b.example^$dnstype=A,badfilter\n");
+    lists.set(&c, "lw", &more).await;
+    build(&c, "uw").await.unwrap();
+    let now = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert_eq!(now.details["conditional"], 2, "{now:?}");
+    assert_ne!(now.title, first.title);
+    assert_eq!((now.id, now.count), (first.id, first.count));
     // A wildcard exception ending in octets meets the address too; one that meets only a block its
     // own feed cancels leaves nothing out.
     let octets = "||192.0.2.1^\n@@||1*.2.1^|\n||gone.example^\n||gone.example^$badfilter\n@@/^gone\\.example$/\n\
@@ -1167,7 +1178,7 @@ async fn an_incremental_build_reports_what_a_fresh_one_does() {
 /// with its warning deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_feeds_unchecked_exceptions_are_kept_in_mind() {
-    use picket_core::compiler::guard::{BELOW_PER_CANCELLER, MAX_CANCELLERS, aggregate_key, incomplete_key};
+    use picket_core::compiler::guard::{BELOW_PER_CANCELLER, MAX_CANCELLERS, incomplete_key};
     let lists = Lists::start().await;
     let c = lists.core().await;
     let warns = async |bundle: &str, key: &str| {
