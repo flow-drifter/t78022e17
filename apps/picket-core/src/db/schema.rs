@@ -257,9 +257,11 @@ pub struct Schema {
 /// Version 108: a dry run keeps the last rank that stays hot (`tier_dry_runs.cutoff_at`, `cutoff_hash`).
 /// Version 109: IPv6 DNS is always rejected, so `unifi_network_approvals.ipv6` is gone, and
 /// `edge_status` has one flag for unverified NAT repairs (`nat_repair_unverified`).
+/// Version 110: feed runs are numbered in the order they were applied (`retro_runs.seq`), and the
+/// flag for unverified NAT repairs is kept per redirect (`edge_nat_unverified`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 109,
+    version: 110,
     sql: CORE_SQL,
 };
 
@@ -1350,9 +1352,16 @@ CREATE TABLE edge_status (
     guard_summary TEXT,
     guard_repaired_issues_json TEXT,
     guard_failures_json TEXT,
-    dns_endpoints_json TEXT,
-    nat_repair_unverified INTEGER NOT NULL DEFAULT 0 CHECK (nat_repair_unverified IN (0, 1))
+    dns_endpoints_json TEXT
 ) STRICT;
+
+-- The port-53 redirects an edge found missing and hasn't reported verified since, by their intent's
+-- key (`picket_api::unifi_nat::nat_key`: one per edge, network and family).
+CREATE TABLE edge_nat_unverified (
+    edge_id TEXT NOT NULL,
+    intent_key TEXT NOT NULL,
+    PRIMARY KEY (edge_id, intent_key)
+) STRICT, WITHOUT ROWID;
 
 -- Positive external health reports (local gateway guard and managed AP guards) last reported by
 -- each edge (#991), stored in typed columns rather than a JSON blob.
@@ -2072,10 +2081,13 @@ CREATE TABLE feed_purges (
 ) STRICT;
 
 -- Logs, attribution and the checks that read logged queries (core.md §6, §9; bundles.md §2) ---
--- When core first saw each applied feed run that added `dns` or `ip` entries (retro-match: an
--- entry counts for answers before it, core.md §6), and the newest run seen.
+-- When each feed run was applied, parser replays and rebuilds aside (retro-match: an entry counts
+-- for answers before it). seq numbers the runs in that order, which isn't the order of their ids:
+-- a run takes its id when it starts, and another feed's run can overtake it. Retention keeps the
+-- newest row, so a seq is never given out twice.
 CREATE TABLE retro_runs (
-    run_id INTEGER PRIMARY KEY,
+    seq INTEGER PRIMARY KEY,
+    run_id INTEGER NOT NULL,
     feed_id TEXT NOT NULL,
     at TEXT NOT NULL
 ) STRICT;
@@ -2098,10 +2110,11 @@ CREATE TABLE log_progress (
 -- Retro-match's progress on each hourly partition (core.md §6 Retro-match; logs::retro), committed
 -- with its alert effects and metrics: `seen` is the highest events rowid whose names and
 -- addresses are in the hour's answered_names/answered_ips (and, after the close, matched as a
--- late record); `closed` is set once the hour closed; `run` is the newest feed run fully matched
--- against the hour; `phase` and `cursor` are the progress inside the next run (`names`, `ips`,
--- `records`, with the last name/profile, address/profile or rowid done). retro_values holds
--- the distinct answered values that run's additions hit, found in the first two phases.
+-- late record); `closed` is set once the hour closed; `run` is the `retro_runs.seq` of the newest
+-- feed run fully matched against the hour; `phase` and `cursor` are the progress inside the next
+-- run (`names`, `ips`, `records`, with the last name/profile, address/profile or rowid done).
+-- retro_values holds the distinct answered values that run's additions hit, found in the first
+-- two phases.
 CREATE TABLE retro_progress (
     hour TEXT PRIMARY KEY,
     seen INTEGER NOT NULL DEFAULT 0,
@@ -3014,6 +3027,7 @@ mod tests {
         "edge_keys",
         "edge_manifests",
         "edge_named",
+        "edge_nat_unverified",
         "edge_pending",
         "edge_pins",
         "edge_releases",

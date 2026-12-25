@@ -552,6 +552,8 @@ pub struct AlertsSettings {
     /// `edge_spool_off_ssd`, `edge_bundles_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
     /// `feed_provider_down`, `feed_files_failing`, `sqs_queue_down` and `dnssec_unavailable` 60 min;
     /// `lookup_provider_down` 15 min; any other kind at once.
+    /// A redirect rule that went missing unexpectedly raises `edge_redirect_missing` at once,
+    /// whatever its delay, until the edge verifies the redirect again.
     // The defaults: alerts::delayed (a test checks the list above).
     pub delays: BTreeMap<String, DurationStr>,
     /// The days per false `feed_stale` alert its threshold allows.

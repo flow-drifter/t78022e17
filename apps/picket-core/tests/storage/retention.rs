@@ -1820,6 +1820,10 @@ async fn a_deleted_edges_allows_boots_and_health_end_and_age_out() {
                  VALUES (?1, 'guard', 'ok', ?2)",
                 rusqlite::params![e, t0.as_second()],
             )?;
+            conn.execute(
+                "INSERT INTO edge_nat_unverified(edge_id, intent_key) VALUES (?1, 'k')",
+                [&e],
+            )?;
             Ok::<_, anyhow::Error>(())
         })
         .await
@@ -1905,7 +1909,7 @@ async fn a_deleted_edges_allows_boots_and_health_end_and_age_out() {
         "the revoke-only placeholder goes: {after:?}"
     );
     let e = id.clone();
-    let (current, health): (i64, i64) = c
+    let (current, health, gaps): (i64, i64, i64) = c
         .state
         .db
         .read(move |conn| {
@@ -1920,14 +1924,19 @@ async fn a_deleted_edges_allows_boots_and_health_end_and_age_out() {
                     [&e],
                     |r| r.get(0),
                 )?,
+                conn.query_row(
+                    "SELECT count(*) FROM edge_nat_unverified WHERE edge_id = ?1",
+                    [&e],
+                    |r| r.get(0),
+                )?,
             ))
         })
         .await
         .unwrap();
     assert_eq!(
-        (current, health),
-        (0, 0),
-        "the boot is superseded and the health goes"
+        (current, health, gaps),
+        (0, 0, 0),
+        "the boot is superseded; the health and the redirect gaps go"
     );
 
     // An edge added again under the same id is neither sent nor charged the old revokes.

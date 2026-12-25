@@ -828,7 +828,7 @@
    "overridden": false,
    "min_s": 0,
    "max_s": 604800,
-   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised. A redirect rule that went missing unexpectedly raises it at once, whatever the delay, until the edge verifies the redirect again.",
    "reason": null
   },
   "boundary": null,
@@ -1510,7 +1510,7 @@
   "resolves": {
    "how": "condition",
    "condition": null,
-   "when": "Resolved when the obsolete rule is verified removed, dismissed, or the edge is removed."
+   "when": "Resolved when the obsolete rule is verified removed or dismissed, when the network needs it again, or when the edge is removed."
   },
   "from_query_records": false,
   "keeps_evidence": false
@@ -2176,7 +2176,7 @@
   "resolves": {
    "how": "event",
    "condition": null,
-   "when": "Resolved by a self-test of the provider that passes."
+   "when": "Resolved by a self-test of the provider that passes, or when the test is removed."
   },
   "from_query_records": false,
   "keeps_evidence": false

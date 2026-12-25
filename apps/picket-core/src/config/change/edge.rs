@@ -87,6 +87,7 @@ impl Handler for Edge {
         let now = crate::util::ts(&now);
         tx.execute("DELETE FROM edges WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM edge_status WHERE edge_id = ?1", [id])?;
+        tx.execute("DELETE FROM edge_nat_unverified WHERE edge_id = ?1", [id])?;
         // Foreign keys are off, so its `ON DELETE CASCADE` does nothing.
         tx.execute("DELETE FROM edge_external_health WHERE edge_id = ?1", [id])?;
         // Its current boot is superseded now, so boot retention ages it out; query records

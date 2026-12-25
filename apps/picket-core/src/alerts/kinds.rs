@@ -11,7 +11,10 @@
 //! catalogue says has no effect, and a stored delay for any other kind is refused at save time
 //! (`settings::validate`). The other direction (a kind the catalogue says waits, whose code never
 //! reads its delay) is the test `every_delayed_kind_is_read`, which finds each constant used
-//! outside this file.
+//! outside this file. One raise of a kind with a delay doesn't wait for it: `edge_redirect_missing`
+//! for a redirect rule that went missing unexpectedly and isn't verified again yet
+//! (`edges::status::apply_nat_alerts_in`), since queries may bypass Picket meanwhile. Its `measures`
+//! says so.
 //!
 //! A delay of 0 means "raise at once", never "don't raise": no delay disables an alert.
 
@@ -98,7 +101,9 @@ delayed_kinds! {
         "How long the edge must go without a heartbeat, counted from its last one (or from when it was added, \
          or from core's start, whichever is latest), before the alert is raised.";
     EDGE_UPSTREAM_DOWN = "edge_upstream_down", 120, EDGE_CONDITION;
-    EDGE_REDIRECT_MISSING = "edge_redirect_missing", 120, EDGE_CONDITION;
+    EDGE_REDIRECT_MISSING = "edge_redirect_missing", 120,
+        "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised. \
+        A redirect rule that went missing unexpectedly raises it at once, whatever the delay, until the edge verifies the redirect again.";
     EDGE_FW_LAYOUT_UNKNOWN = "edge_fw_layout_unknown", 120, EDGE_CONDITION;
     EDGE_FW_CATCH_ALL = "edge_fw_catch_all", 120, EDGE_CONDITION;
     EDGE_HELPER_UNREACHABLE = "edge_helper_unreachable", 60, EDGE_CONDITION;
@@ -968,7 +973,7 @@ pub const KINDS: &[KindDef] = &[
         Now("Raised when a controller cleanup write or verification fails."),
         Condition(
             None,
-            "Resolved when the obsolete rule is verified removed, dismissed, or the edge is removed.",
+            "Resolved when the obsolete rule is verified removed or dismissed, when the network needs it again, or when the edge is removed.",
         ),
         NotRaised,
     ),
@@ -1294,7 +1299,7 @@ pub const KINDS: &[KindDef] = &[
         "Lookup provider self-test failed",
         "A lookup provider's self-test failed twice in a row: it gave the wrong verdict, or the call failed.",
         Now("Raised when a confirmation self-test fails again; the confirmation is its own delay."),
-        Event("Resolved by a self-test of the provider that passes."),
+        Event("Resolved by a self-test of the provider that passes, or when the test is removed."),
         NotRaised,
     ),
     k(
