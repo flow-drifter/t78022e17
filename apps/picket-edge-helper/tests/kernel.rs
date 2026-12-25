@@ -372,7 +372,6 @@ fn kernel_inner() {
     with_dns6.redirect = vec![RedirectCheck {
         interfaces: vec!["eth9".into()],
         port: 5335,
-        ipv6: false,
     }];
     let r = e.apply(&with_dns6).unwrap();
     assert!(r.rules_ok, "{r:?}");

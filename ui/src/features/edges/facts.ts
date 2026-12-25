@@ -129,7 +129,6 @@ export function summarizeEdgePoliciesForDelete(policies: readonly PolicyRow[]): 
   for (const p of policies) {
     const networkLabel = p.name || p.network;
     const hasCustomPolicy =
-      (p.policy.ipv6 !== undefined && p.policy.ipv6 !== "reject") ||
       (p.policy.destination !== undefined && p.policy.destination !== "off");
     if (p.redirect || hasCustomPolicy) {
       redirected.push({

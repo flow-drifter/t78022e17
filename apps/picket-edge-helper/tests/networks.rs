@@ -611,7 +611,7 @@ fn with_reject() -> (Env, picket_helper_api::helper::ApplyRequest) {
     );
     g.b.set_table(Family::V6, TableName::Filter, &six);
     let mut r = both_enforce();
-    r.redirect = vec![redirect(false)];
+    r.redirect = vec![redirect()];
     (g, r)
 }
 
@@ -1026,9 +1026,8 @@ fn rule_edits_between_passes_are_caught_up_at_the_next_pass_in_both_families() {
 fn transient_address_failure_withholds_redirect_proof_but_keeps_recent_filter_scopes() {
     let mut g = gateway("", "", [true, true]);
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
-    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
     let mut request = both_enforce();
-    request.redirect = vec![common::redirect(true)];
+    request.redirect = vec![common::redirect()];
     let r = g.apply(&request);
     assert_eq!(net(&r.conditions, "br0", Family::V4).state, "active");
     assert!(
@@ -1042,7 +1041,7 @@ fn transient_address_failure_withholds_redirect_proof_but_keeps_recent_filter_sc
     for f in Family::BOTH {
         assert_eq!(net(&r.conditions, "br0", f).state, "active");
     }
-    assert_eq!(r.conditions.redirect_missing, vec!["ipv4", "ipv6"]);
+    assert_eq!(r.conditions.redirect_missing, vec!["ipv4"]);
     g.b.st().mono += std::time::Duration::from_secs(180);
     let r = g.e.pass(Mode::Reassert);
     for f in Family::BOTH {
@@ -1095,7 +1094,7 @@ fn filter_scope_cache_180s_boundary_mixed_redirect_and_60s_ttl() {
     let mut g = gateway("", "", [true, true]);
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
     let mut req = both_enforce();
-    req.redirect = vec![common::redirect(false)]; // IPv4 redirect + IPv6 reject
+    req.redirect = vec![common::redirect()];
     let r = g.apply(&req);
     assert_eq!(net(&r.conditions, "br0", Family::V4).state, "active");
     assert_eq!(net(&r.conditions, "br0", Family::V6).state, "active");

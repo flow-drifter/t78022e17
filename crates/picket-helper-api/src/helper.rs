@@ -216,8 +216,8 @@ pub struct InterfaceMode {
 #[serde(default)]
 pub struct ApplyRequest {
     pub interfaces: Vec<InterfaceMode>,
-    /// The port-53 checks: one per listener target and IPv6 choice, from the edge's UniFi
-    /// networks. An interface is in at most one.
+    /// The port-53 checks: one per listener target, from the edge's UniFi networks. IPv4 must be
+    /// redirected there; IPv6 gets the reject. An interface is in at most one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub redirect: Vec<RedirectCheck>,
     /// True when UniFi's managed `PicketEdge:DNS-Ext:*` firewall policies are armed across all
@@ -234,7 +234,6 @@ pub struct RedirectCheck {
     pub interfaces: Vec<String>,
     /// The `dns` listener's port: the redirect must reach it at one of the gateway's own addresses.
     pub port: u16,
-    pub ipv6: bool,
 }
 
 /// The `dns` listener a redirect was proven to reach.

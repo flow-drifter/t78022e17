@@ -95,7 +95,6 @@ function baseNetworkRoutes(overrides: {
             generation: "g1",
             policy: {
               network: "lan",
-              ipv6: "reject",
               destination: "off",
               add_entries: true,
               granularity: "per_device",
@@ -358,7 +357,6 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
   it("sends typed global firewall scope, hides inapplicable controls, and displays existing global policies (#1167)", async () => {
     let savedPolicy: Record<string, unknown> = {
       network: "lan",
-      ipv6: "reject",
       destination: "enforce",
       add_entries: true,
       granularity: "global",
@@ -766,14 +764,15 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
   describe("a network policy saved elsewhere (#2032)", () => {
     const off = {
       network: "lan",
-      ipv6: "reject",
       destination: "off",
       add_entries: true,
       granularity: "per_device",
       on_full: "reply_anyway",
       confirm_before_answer: false,
     };
-    const enforced = { ...off, destination: "enforce", granularity: "global" };
+    const monitored = { ...off, destination: "monitor" };
+    const perDevice = { ...off, destination: "enforce" };
+    const enforced = { ...perDevice, granularity: "global" };
 
     /** Core with one policy, refusing a save whose `base` isn't the stored one. */
     function policyCore(extra: Record<string, unknown> = {}) {
@@ -816,10 +815,12 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       return { core, puts };
     }
 
-    async function editIpv6ThenSaveOverEnforce(core: { stored: unknown }, newer: Record<string, unknown> = enforced) {
+    /** Edits the firewall scope of a Monitor policy, which another save replaces with `newer` first. */
+    async function editScopeThenSaveOver(core: { stored: unknown }, newer: Record<string, unknown> = perDevice) {
+      core.stored = monitored;
       const view = renderLive("/networks/e1%3Alan/settings");
-      await screen.findByRole("combobox", { name: "IPv6 DNS" });
-      await selectChoice("IPv6 DNS", "Redirect IPv6 DNS to Picket");
+      await screen.findByRole("combobox", { name: "Firewall scope" });
+      await selectChoice("Firewall scope", "Everyone on the gateway");
       core.stored = newer;
       // The draft keeps its base through a refresh.
       await view.qc.refetchQueries({ queryKey: ["unifi"] });
@@ -830,15 +831,15 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
 
     it("refuses an outdated draft, keeps it, and saves only its edits over the newer policy", async () => {
       const { core, puts } = policyCore();
-      await editIpv6ThenSaveOverEnforce(core);
-      expect(core.stored).toEqual(enforced);
+      await editScopeThenSaveOver(core);
+      expect(core.stored).toEqual(perDevice);
       expect(puts()).toEqual([
-        { edge: "e1", generation: "g1", base: off, policy: { ...off, ipv6: "redirect" } },
+        { edge: "e1", generation: "g1", base: monitored, policy: { ...monitored, granularity: "global" } },
       ]);
-      expect(screen.getByRole("combobox", { name: "IPv6 DNS" })).toHaveTextContent("Redirect IPv6 DNS to Picket");
+      expect(screen.getByRole("combobox", { name: "Firewall scope" })).toHaveTextContent("Everyone on the gateway");
       expect(
         await screen.findByText(
-          /Now saved: IPv6 DNS: Reject; firewall: Enforce · Everyone on the gateway\. With your edits over it: IPv6 DNS: Redirect; firewall: Enforce · Everyone on the gateway\./,
+          /Now saved: Firewall: Enforce · Per device \(its known addresses\)\. With your edits over it: Firewall: Enforce · Everyone on the gateway\./,
         ),
       ).toBeInTheDocument();
 
@@ -846,38 +847,39 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       await waitFor(() => expect(overwrite).toBeEnabled());
       fireEvent.click(overwrite);
       expect(await screen.findByText("Network policy saved")).toBeInTheDocument();
-      expect(core.stored).toEqual({ ...enforced, ipv6: "redirect" });
+      expect(core.stored).toEqual(enforced);
       expect(screen.queryByText("Network policy changed elsewhere")).not.toBeInTheDocument();
       expect(document.querySelector("[data-unsaved]")).toBeNull();
     });
 
     it("leaves out a setting the draft no longer uses when it saves over the newer policy", async () => {
       const { core } = policyCore();
+      core.stored = monitored;
       renderLive("/networks/e1%3Alan/settings");
-      await screen.findByRole("combobox", { name: "IPv6 DNS" });
+      await screen.findByRole("combobox", { name: "Destination firewall" });
       await selectChoice("Destination firewall", "Enforce");
       await selectChoice("When set is full", "Return SERVFAIL");
-      await selectChoice("Destination firewall", "Off");
-      await selectChoice("IPv6 DNS", "Redirect IPv6 DNS to Picket");
-      core.stored = enforced;
+      await selectChoice("Destination firewall", "Monitor");
+      await selectChoice("Firewall scope", "Everyone on the gateway");
+      core.stored = perDevice;
       fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
       const overwrite = await screen.findByRole("button", { name: "Save mine over it" });
       await waitFor(() => expect(overwrite).toBeEnabled());
       fireEvent.click(overwrite);
       expect(await screen.findByText("Network policy saved")).toBeInTheDocument();
-      expect(core.stored).toEqual({ ...enforced, ipv6: "redirect" });
+      expect(core.stored).toEqual(enforced);
     });
 
     it("keeps firewall settings nobody edited as they were saved, and names them", async () => {
       const { core } = policyCore();
-      const monitored = { ...off, destination: "monitor", on_full: "servfail" };
-      await editIpv6ThenSaveOverEnforce(core, monitored);
+      const newer = { ...monitored, on_full: "servfail" };
+      await editScopeThenSaveOver(core, newer);
       expect(await screen.findByText(/Now saved: .*Monitor · Per device \(its known addresses\) · SERVFAIL when set is full/)).toBeInTheDocument();
       const overwrite = screen.getByRole("button", { name: "Save mine over it" });
       await waitFor(() => expect(overwrite).toBeEnabled());
       fireEvent.click(overwrite);
       expect(await screen.findByText("Network policy saved")).toBeInTheDocument();
-      expect(core.stored).toEqual({ ...monitored, ipv6: "redirect" });
+      expect(core.stored).toEqual({ ...newer, granularity: "global" });
     });
 
     it("saves a scope chosen after DNS entries are turned on, whatever the policy held unseen", async () => {
@@ -894,7 +896,6 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
 
     it("keeps a firewall setting saved elsewhere next to an edit of another one", async () => {
       const { core } = policyCore();
-      const monitored = { ...off, destination: "monitor" };
       core.stored = monitored;
       renderLive("/networks/e1%3Alan/settings");
       await screen.findByRole("combobox", { name: "Firewall scope" });
@@ -910,7 +911,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
 
     it("takes no edit while Reload is reading, as it would be dropped", async () => {
       const { core } = policyCore();
-      await editIpv6ThenSaveOverEnforce(core);
+      await editScopeThenSaveOver(core);
       const reload = screen.getByRole("button", { name: "Reload" });
       await waitFor(() => expect(reload).toBeEnabled());
       const read = deferred<undefined>();
@@ -919,58 +920,60 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       await waitFor(() => expect(screen.getByRole("combobox", { name: "Destination firewall" })).toBeDisabled());
       read.resolve(undefined);
       await waitFor(() => expect(screen.getByRole("combobox", { name: "Destination firewall" })).toBeEnabled());
-      expect(screen.getByRole("combobox", { name: "IPv6 DNS" })).toHaveTextContent("Reject IPv6 DNS");
+      expect(screen.getByRole("combobox", { name: "Firewall scope" })).toHaveTextContent("Per device (its known addresses)");
     });
 
     it("shows the saved policy at once, before the next read", async () => {
       const { core } = policyCore();
+      core.stored = monitored;
       renderLive("/networks/e1%3Alan/settings");
-      await screen.findByRole("combobox", { name: "IPv6 DNS" });
-      await selectChoice("IPv6 DNS", "Redirect IPv6 DNS to Picket");
+      await screen.findByRole("combobox", { name: "Firewall scope" });
+      await selectChoice("Firewall scope", "Everyone on the gateway");
       core.readFails = true;
       fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
       expect(await screen.findByText("Network policy saved")).toBeInTheDocument();
-      expect(screen.getByRole("combobox", { name: "IPv6 DNS" })).toHaveTextContent("Redirect IPv6 DNS to Picket");
+      expect(screen.getByRole("combobox", { name: "Firewall scope" })).toHaveTextContent("Everyone on the gateway");
     });
 
     it("drops the draft on Reload, and only once the newer policy is read", async () => {
       const { core, puts } = policyCore();
-      await editIpv6ThenSaveOverEnforce(core);
+      await editScopeThenSaveOver(core);
       const reload = screen.getByRole("button", { name: "Reload" });
       await waitFor(() => expect(reload).toBeEnabled());
 
       core.readFails = true;
       fireEvent.click(reload);
       expect(await screen.findByText(/Could not reload/)).toBeInTheDocument();
-      expect(screen.getByRole("combobox", { name: "IPv6 DNS" })).toHaveTextContent("Redirect IPv6 DNS to Picket");
+      expect(screen.getByRole("combobox", { name: "Firewall scope" })).toHaveTextContent("Everyone on the gateway");
       expect(screen.getByRole("button", { name: "Save mine over it" })).toBeDisabled();
 
       core.readFails = false;
       fireEvent.click(screen.getByRole("button", { name: "Reload" }));
       await waitFor(() => expect(screen.queryByText("Network policy changed elsewhere")).not.toBeInTheDocument());
-      expect(screen.getByRole("combobox", { name: "IPv6 DNS" })).toHaveTextContent("Reject IPv6 DNS");
+      expect(screen.getByRole("combobox", { name: "Firewall scope" })).toHaveTextContent("Per device (its known addresses)");
       expect(screen.getByRole("combobox", { name: "Destination firewall" })).toHaveTextContent("Enforce");
       expect(puts()).toHaveLength(1);
     });
 
     it("drops a draft that was changed back, so the next edit starts from the policy saved now", async () => {
       const { core, puts } = policyCore();
+      core.stored = monitored;
       const { qc } = renderLive("/networks/e1%3Alan/settings");
-      await screen.findByRole("combobox", { name: "IPv6 DNS" });
-      await selectChoice("IPv6 DNS", "Redirect IPv6 DNS to Picket");
-      await selectChoice("IPv6 DNS", "Reject IPv6 DNS");
+      await screen.findByRole("combobox", { name: "Firewall scope" });
+      await selectChoice("Firewall scope", "Everyone on the gateway");
+      await selectChoice("Firewall scope", "Per device (its known addresses)");
       expect(document.querySelector("[data-unsaved]")).toBeNull();
 
-      core.stored = enforced;
+      core.stored = perDevice;
       await qc.refetchQueries({ queryKey: ["unifi"] });
       await waitFor(() =>
         expect(screen.getByRole("combobox", { name: "Destination firewall" })).toHaveTextContent("Enforce"),
       );
-      await selectChoice("IPv6 DNS", "Redirect IPv6 DNS to Picket");
+      await selectChoice("Firewall scope", "Everyone on the gateway");
       fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
       expect(await screen.findByText("Network policy saved")).toBeInTheDocument();
       expect(puts()).toEqual([
-        { edge: "e1", generation: "g1", base: enforced, policy: { ...enforced, ipv6: "redirect" } },
+        { edge: "e1", generation: "g1", base: perDevice, policy: enforced },
       ]);
     });
 
@@ -979,14 +982,14 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       core.stored = enforced;
       renderLive("/networks/e1%3Alan/settings");
       const confirm = await screen.findByRole("button", { name: "Confirm policy" });
-      const newer = { ...enforced, ipv6: "redirect" };
+      const newer = { ...enforced, on_full: "servfail" };
       core.stored = newer;
       fireEvent.click(confirm);
       expect(await screen.findByText("This network's policy changed.")).toBeInTheDocument();
       expect(core.stored).toEqual(newer);
       expect(screen.queryByText("Network policy changed elsewhere")).not.toBeInTheDocument();
       await waitFor(() =>
-        expect(screen.getByRole("combobox", { name: "IPv6 DNS" })).toHaveTextContent("Redirect IPv6 DNS to Picket"),
+        expect(screen.getByRole("combobox", { name: "When set is full" })).toHaveTextContent("Return SERVFAIL"),
       );
     });
   });
@@ -1212,7 +1215,6 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
             generation: "g2",
             policy: {
               network: "lan",
-              ipv6: "redirect",
               destination: "monitor",
               add_entries: true,
               granularity: "per_device",
@@ -1350,7 +1352,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     expect(policyPut?.body).toMatchObject({
       edge: "e1",
       generation: "g2",
-      policy: { network: "lan", ipv6: "redirect", destination: "monitor" },
+      policy: { network: "lan", destination: "monitor" },
     });
 
     // Overview after confirmation still does not present held assignment as active prematurely.

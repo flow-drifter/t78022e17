@@ -77,7 +77,6 @@ fn bounded_apply_decode_and_semantic_parity() {
         redirect: vec![RedirectCheck {
             interfaces: (0..MAX_INTERFACES).map(|i| format!("br{i}")).collect(),
             port: 5335,
-            ipv6: true,
         }],
         unifi_dot_managed: false,
     };

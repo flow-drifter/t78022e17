@@ -980,9 +980,6 @@ pub(super) fn withdraw_networks(cfg: &mut EdgeConfig, state: &EdgeState) -> bool
         let now = state.unifi_networks.iter().find(|x| x.network == n.network);
         if let Some(now) = now.filter(|_| same_controller) {
             keep.redirect = n.redirect && now.redirect;
-            if now.ipv6 == n.ipv6 {
-                keep.ipv6 = n.ipv6;
-            }
             if now.destination == n.destination {
                 keep.destination = n.destination;
             }
@@ -2126,7 +2123,7 @@ mod tests {
     #[test]
     fn held_networks_lose_withdrawn_permissions() {
         use picket_api::edge_config::FwMode;
-        use picket_api::unifi_nat::{AppliedNetwork, Ipv6Dns};
+        use picket_api::unifi_nat::AppliedNetwork;
         let (m, mut s) = (model(), state());
         s.unifi_controller = Some(picket_api::unifi::ControllerConfig {
             generation: "g1".into(),
@@ -2135,7 +2132,6 @@ mod tests {
         let lan = AppliedNetwork {
             network: "lan".into(),
             redirect: true,
-            ipv6: Ipv6Dns::Redirect,
             destination: FwMode::Enforce,
             add_entries: true,
             granularity: picket_api::edge_config::FwGranularity::PerDevice,

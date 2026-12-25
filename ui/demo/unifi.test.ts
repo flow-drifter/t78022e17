@@ -180,7 +180,7 @@ describe("UniFi demo", () => {
     const guestRow = read(ids.guests);
     expect(request("PUT", "/unifi/network-policies", {
       ...guestRow,
-      policy: { network: ids.guests, destination: "off", ipv6: "reject" },
+      policy: { network: ids.guests, destination: "off" },
     }).status).toBe(200);
     request("PUT", "/unifi/controllers/e-home", { ...home().controller, url: "https://other.example" });
     expect(read().suspended).toBeTruthy();

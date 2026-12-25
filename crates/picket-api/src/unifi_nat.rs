@@ -1,16 +1,13 @@
 //! DNS redirection and destination access per UniFi network (#729).
 //!
-//! A network with a DNS profile has its port-53 traffic redirected to Picket: the edge keeps one
-//! network-scoped DNAT rule per address family in UniFi, owned by Picket, and its helper
-//! verifies that every query reaches Picket. Unassigned networks get no DNAT rule and fail closed
+//! A network with a DNS profile has its IPv4 port-53 traffic redirected to Picket: the edge keeps
+//! one network-scoped DNAT rule in UniFi, owned by Picket, and its helper verifies that every query
+//! reaches Picket. IPv6 port 53 is rejected at the gateway, so a client can't skip Picket over
+//! IPv6: any IPv6 NAT rule makes UniFi switch the gateway's hardware acceleration off. Unassigned networks get no DNAT rule and fail closed
 //! under Picket's zone-wide UniFi DNS/DoT/DoH block firewall policies.
 //!
-//! The edge's settings name a UniFi network by its controller id ([`NetworkPolicy`]) and say,
-//! independently:
-//!
-//! - **IPv6 DNS** ([`Ipv6Dns`]): redirect it as IPv4 is, or reject it at the gateway, so a client
-//!   can't skip Picket over IPv6;
-//! - **destination access** ([`crate::edge_config::FwMode`]): `off`, `monitor` or `enforce`.
+//! The edge's settings name a UniFi network by its controller id ([`NetworkPolicy`]) and say its
+//! destination access ([`crate::edge_config::FwMode`]): `off`, `monitor` or `enforce`.
 //!
 //! Core gives the edge both as one [`AppliedNetwork`] per network.
 //!
@@ -39,8 +36,8 @@ pub const MAX_NETWORK_POLICIES: usize = crate::edge_limits::FIREWALL_INTERFACES;
 pub const MAX_REDIRECTED_NETWORKS: usize = crate::edge_limits::FIREWALL_INTERFACES;
 /// Most networks an edge's config names: those with a policy and those redirected.
 pub const MAX_APPLIED_NETWORKS: usize = MAX_NETWORK_POLICIES + MAX_REDIRECTED_NETWORKS;
-/// Most NAT intents one manifest carries: at most two families of each redirected network.
-pub const MAX_NAT_INTENTS: usize = 2 * MAX_REDIRECTED_NETWORKS;
+/// Most NAT intents one manifest carries: one for each redirected network.
+pub const MAX_NAT_INTENTS: usize = MAX_REDIRECTED_NETWORKS;
 /// Most rules Picket created that one manifest lists ([`NatRule`]), and one report carries.
 pub const MAX_NAT_RULES: usize = 512;
 /// Most conflicting administrator NAT rule ids reported per intent in [`NatResult::conflicts`].
@@ -77,27 +74,12 @@ pub fn nat_description(network_name: Option<&str>, family: Family) -> String {
     format!("{NAT_DESCRIPTION_PREFIX_COLON}{final_label}{suffix}")
 }
 
-/// What happens to a network's IPv6 DNS while its IPv4 DNS is redirected.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Ipv6Dns {
-    /// The helper rejects IPv6 port-53 traffic on the network (no IPv6 redirect needed).
-    #[default]
-    Reject,
-    /// IPv6 port-53 traffic is redirected too; without an IPv6 gateway address on the network,
-    /// coverage stays incomplete and is reported so.
-    Redirect,
-}
-
-/// One UniFi network's IPv6 DNS and destination firewall policy in an edge's settings.
+/// One UniFi network's destination firewall policy in an edge's settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkPolicy {
     /// The network's controller id (`_id`): a rename keeps the policy.
     pub network: String,
-    /// What happens to its IPv6 DNS while the network has a DNS profile.
-    #[serde(default)]
-    pub ipv6: Ipv6Dns,
     /// Destination access: whether DNS answers open the network's UniFi block.
     #[serde(default = "destination_off")]
     pub destination: FwMode,
@@ -127,7 +109,6 @@ impl Default for NetworkPolicy {
     fn default() -> Self {
         Self {
             network: String::new(),
-            ipv6: Ipv6Dns::Reject,
             destination: FwMode::Off,
             add_entries: true,
             granularity: FwGranularity::PerDevice,
@@ -147,8 +128,7 @@ impl DnsState {
 impl NetworkPolicy {
     /// Whether it says no more than having no policy does.
     pub fn is_default(&self) -> bool {
-        self.ipv6 == Ipv6Dns::Reject
-            && self.destination == FwMode::Off
+        self.destination == FwMode::Off
             && self.add_entries
             && self.granularity == FwGranularity::PerDevice
             && self.on_full == OnFull::ReplyAnyway
@@ -162,11 +142,10 @@ impl NetworkPolicy {
 pub struct AppliedNetwork {
     /// The network's controller id (`_id`).
     pub network: String,
-    /// Its port-53 traffic goes to Picket: it has a DNS profile.
+    /// Its IPv4 port-53 traffic goes to Picket, and its IPv6 port-53 traffic is rejected: it has a
+    /// DNS profile.
     #[serde(default)]
     pub redirect: bool,
-    #[serde(default)]
-    pub ipv6: Ipv6Dns,
     #[serde(default = "destination_off")]
     pub destination: FwMode,
     #[serde(default = "default_add_entries")]
@@ -190,7 +169,6 @@ impl From<NetworkPolicy> for AppliedNetwork {
         Self {
             network: p.network,
             redirect: false,
-            ipv6: p.ipv6,
             destination: p.destination,
             add_entries: p.add_entries,
             granularity: p.granularity,
@@ -215,16 +193,6 @@ impl AppliedNetwork {
     /// Whether it asks anything of the edge's helper.
     pub fn needs_helper(&self) -> bool {
         self.redirect || self.destination != FwMode::Off
-    }
-
-    /// The families whose DNS is redirected: none without a redirect, else IPv4, and IPv6 when
-    /// asked for.
-    pub fn redirected(&self) -> &'static [Family] {
-        match (self.redirect, self.ipv6) {
-            (false, _) => &[],
-            (true, Ipv6Dns::Reject) => &[Family::Ipv4],
-            (true, Ipv6Dns::Redirect) => &[Family::Ipv4, Family::Ipv6],
-        }
     }
 }
 
@@ -330,7 +298,6 @@ pub struct NetworkStatus {
     /// takes a redirect target only from a report under the generation in force.
     pub generation: String,
     pub redirect: bool,
-    pub ipv6: Ipv6Dns,
     pub destination: FwMode,
     /// The interface carrying the network: the one link holding its gateway address, from a
     /// fresh interface read. `None` with `ingress_reason`.
@@ -654,12 +621,12 @@ mod tests {
     fn everything_defaults_to_off() {
         let p: NetworkPolicy = serde_json::from_str(r#"{"network":"n1"}"#).unwrap();
         assert_eq!(p.destination, FwMode::Off);
-        assert_eq!(p.ipv6, Ipv6Dns::Reject);
         assert!(p.is_default());
         let applied = AppliedNetwork::from(p);
         assert!(!applied.needs_helper());
-        assert!(applied.redirected().is_empty());
+        assert!(!applied.redirect);
         assert!(serde_json::from_str::<NetworkPolicy>(r#"{"network":"n1","redirect":true}"#).is_err());
+        assert!(serde_json::from_str::<NetworkPolicy>(r#"{"network":"n1","ipv6":"redirect"}"#).is_err());
     }
 
     #[test]

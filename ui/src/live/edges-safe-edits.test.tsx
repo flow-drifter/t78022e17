@@ -129,7 +129,7 @@ function makePolicyRow(overrides: Partial<PolicyRow> = {}): PolicyRow {
     network: "net-1",
     name: "Home LAN",
     generation: "gen-1",
-    policy: { network: "net-1", ipv6: "redirect", destination: "enforce" },
+    policy: { network: "net-1", destination: "enforce" },
     redirect: true,
     suspended: null,
     status: {

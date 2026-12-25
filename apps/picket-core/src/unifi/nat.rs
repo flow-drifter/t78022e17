@@ -8,9 +8,8 @@
 //!   (`unifi_network_approvals`). A new controller generation, or a change of the policy saved
 //!   any other way (an edge save, the edge's settings) suspends it: the edge gets it off until it
 //!   is confirmed again.
-//! - **Intents** ([`intents`]): each redirected network gets one per redirected family, keyed by
-//!   edge, network and family
-//!   ([`picket_api::unifi_nat::nat_key`]) and made under the edge's controller generation, listed
+//! - **Intents** ([`intents`]): each redirected network gets one, for IPv4, keyed by edge, network and
+//!   family ([`picket_api::unifi_nat::nat_key`]) and made under the edge's controller generation, listed
 //!   in that edge's manifest. Their target is the listener the edge last proved answering for
 //!   that network and family ([`note_targets`]), never one core works out from the config, and
 //!   only when that report was made under the generation in force and names one of the
@@ -149,7 +148,7 @@ pub fn load_approvals(c: &Connection) -> rusqlite::Result<Approvals> {
 
 fn approvals(c: &Connection, edge: Option<&str>) -> rusqlite::Result<Approvals> {
     let mut st = c.prepare(
-        "SELECT edge_id, network_id, generation, ipv6, destination,
+        "SELECT edge_id, network_id, generation, destination,
                 add_entries, granularity, on_full, confirm_before_answer
          FROM unifi_network_approvals
          WHERE ?1 IS NULL OR edge_id = ?1",
@@ -162,12 +161,11 @@ fn approvals(c: &Connection, edge: Option<&str>) -> rusqlite::Result<Approvals> 
                 generation: r.get(2)?,
                 policy: NetworkPolicy {
                     network,
-                    ipv6: parse(&r.get::<_, String>(3)?),
-                    destination: parse(&r.get::<_, String>(4)?),
-                    add_entries: r.get::<_, i64>(5)? != 0,
-                    granularity: parse(&r.get::<_, String>(6)?),
-                    on_full: parse(&r.get::<_, String>(7)?),
-                    confirm_before_answer: r.get::<_, i64>(8)? != 0,
+                    destination: parse(&r.get::<_, String>(3)?),
+                    add_entries: r.get::<_, i64>(4)? != 0,
+                    granularity: parse(&r.get::<_, String>(5)?),
+                    on_full: parse(&r.get::<_, String>(6)?),
+                    confirm_before_answer: r.get::<_, i64>(7)? != 0,
                 },
             },
         ))
@@ -208,14 +206,13 @@ pub fn approve(
     }
     tx.execute(
         "INSERT OR REPLACE INTO unifi_network_approvals(
-             edge_id, network_id, generation, ipv6, destination,
+             edge_id, network_id, generation, destination,
              add_entries, granularity, on_full, confirm_before_answer, approved_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             edge,
             policy.network,
             generation,
-            text(&policy.ipv6),
             text(&policy.destination),
             i64::from(policy.add_entries),
             text(&policy.granularity),
@@ -314,7 +311,7 @@ pub fn cleanup_pending(inputs: &Inputs, model: &Model, def: &EdgeDef) -> bool {
     })
 }
 
-/// The keys whose rules `def` wants: every intent's, and both families' of a network whose profile
+/// The keys whose rules `def` wants: every intent's, and that of a network whose profile
 /// doesn't apply now or whose policy is suspended. Its rules stay as they are until an operator
 /// decides, so its DNS fails closed.
 pub fn wanted_keys(inputs: &Inputs, model: &Model, def: &EdgeDef) -> BTreeSet<String> {
@@ -347,7 +344,7 @@ pub fn wanted_keys(inputs: &Inputs, model: &Model, def: &EdgeDef) -> BTreeSet<St
         state != BindingState::Active || policy.is_some_and(|p| suspended(inputs, def, p).is_some())
     };
     for b in own_bindings(inputs, &def.id).filter(|b| undecided(b)) {
-        out.extend(Family::BOTH.iter().map(|f| nat_key(&def.id, &b.object, *f)));
+        out.insert(nat_key(&def.id, &b.object, Family::Ipv4));
     }
     out
 }
@@ -359,20 +356,19 @@ pub fn intents(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Vec<NatIntent> 
     };
     let mut out = Vec::new();
     let snap = inputs.snapshots.get(&def.id);
-    for n in applied(inputs, model, def) {
+    for n in applied(inputs, model, def).into_iter().filter(|n| n.redirect) {
         let network_name =
             snap.and_then(|s| super::network_name(&s.inventory, &n.network).map(str::to_owned));
-        for f in n.redirected() {
-            out.push(NatIntent {
-                key: nat_key(&def.id, &n.network, *f),
-                generation: c.generation.clone(),
-                edge: def.id.clone(),
-                network: n.network.clone(),
-                network_name: network_name.clone(),
-                family: *f,
-                target: target(inputs, &def.id, &n.network, *f, &c.generation),
-            });
-        }
+        let family = Family::Ipv4;
+        out.push(NatIntent {
+            key: nat_key(&def.id, &n.network, family),
+            generation: c.generation.clone(),
+            edge: def.id.clone(),
+            network_name,
+            family,
+            target: target(inputs, &def.id, &n.network, family, &c.generation),
+            network: n.network,
+        });
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));
     out
@@ -721,13 +717,6 @@ pub fn note_targets(
     let before = load_targets_for(tx, Some(edge))?;
     let mut keep = BTreeSet::new();
     for n in networks {
-        let applied = AppliedNetwork {
-            network: n.network.clone(),
-            redirect: n.redirect,
-            ipv6: n.ipv6,
-            destination: n.destination,
-            ..Default::default()
-        };
         for f in &n.families {
             if let Some(t) = f.target {
                 keep.insert((n.network.clone(), f.family));
@@ -736,10 +725,10 @@ pub fn note_targets(
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![edge, n.network, f.family.as_str(), n.generation, t.to_string(), now],
                 )?;
-            } else if applied.redirected().contains(&f.family)
-                // The stored target outlives a report without one only while the family is
+            } else if n.redirect
+                // The stored target outlives a report without one only while the network is
                 // redirected, and under the generation it was proven in: the port may be another
-                // by the time the family is redirected again.
+                // by the time the network is redirected again.
                 && before
                     .get(&(edge.to_owned(), n.network.clone(), f.family))
                     .is_some_and(|(g, _)| g == &n.generation)
@@ -1041,13 +1030,12 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
                             && Some(&s.generation) == generation.as_ref()
                             && !s.families.is_empty()
                             && s.redirect == now.redirect
-                            && s.ipv6 == now.ipv6
                             && s.destination == now.destination
                     })?;
                     let mut s = s.clone();
                     s.families.sort_by_key(|f| f.family);
                     for fam in &mut s.families {
-                        if fam.target.is_none() && now.redirected().contains(&fam.family) {
+                        if fam.target.is_none() && now.redirect {
                             fam.target = inputs
                                 .nat_targets
                                 .get(&(e.id.clone(), id.clone(), fam.family))
@@ -1059,10 +1047,10 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
                 })
                 .unzip();
             // Results of the intents in force only: one dropped with its policy says nothing.
-            let mut nat: Vec<NatResult> = Family::BOTH
-                .iter()
-                .map(|f| nat_key(&e.id, &id, *f))
-                .filter_map(|k| results.get(k.as_str()).map(|r| (*r).clone()))
+            let mut nat: Vec<NatResult> = results
+                .get(nat_key(&e.id, &id, Family::Ipv4).as_str())
+                .map(|r| (*r).clone())
+                .into_iter()
                 .collect();
             nat.extend(
                 reports
@@ -1145,7 +1133,7 @@ mod tests {
     use crate::config::model::ProfileDef;
     use picket_api::edge_config::FwMode;
     use picket_api::unifi::{Network, SiteInventory};
-    use picket_api::unifi_nat::{DestinationState, DnsState, FamilyStatus, Ipv6Dns};
+    use picket_api::unifi_nat::{DestinationState, DnsState, FamilyStatus};
     use std::sync::Arc;
 
     fn edge(id: &str, policies: Vec<NetworkPolicy>) -> EdgeDef {
@@ -1157,10 +1145,9 @@ mod tests {
         e
     }
 
-    fn pol(n: &str, ipv6: Ipv6Dns, destination: FwMode) -> NetworkPolicy {
+    fn pol(n: &str, destination: FwMode) -> NetworkPolicy {
         NetworkPolicy {
             network: n.into(),
-            ipv6,
             destination,
             add_entries: true,
             granularity: picket_api::edge_config::FwGranularity::PerDevice,
@@ -1184,11 +1171,10 @@ mod tests {
         }
     }
 
-    fn net(network: &str, redirect: bool, ipv6: Ipv6Dns, destination: FwMode) -> AppliedNetwork {
+    fn net(network: &str, redirect: bool, destination: FwMode) -> AppliedNetwork {
         AppliedNetwork {
             network: network.into(),
             redirect,
-            ipv6,
             destination,
             add_entries: true,
             granularity: picket_api::edge_config::FwGranularity::PerDevice,
@@ -1256,14 +1242,8 @@ mod tests {
         let mut m = Model::default();
         m.profiles.insert("p".into(), ProfileDef::default());
         for e in [
-            edge(
-                "a",
-                vec![
-                    pol("n1", Ipv6Dns::Redirect, FwMode::Off),
-                    pol("n3", Ipv6Dns::Reject, FwMode::Monitor),
-                ],
-            ),
-            edge("b", vec![pol("n9", Ipv6Dns::Reject, FwMode::Monitor)]),
+            edge("a", vec![pol("n1", FwMode::Enforce), pol("n3", FwMode::Monitor)]),
+            edge("b", vec![pol("n9", FwMode::Monitor)]),
         ] {
             m.edges.insert(e.id.clone(), e);
         }
@@ -1295,11 +1275,7 @@ mod tests {
             ("a".into(), "n1".into(), Family::Ipv4),
             ("g1".into(), t("192.168.1.1:53")),
         );
-        // Another generation's target, and one that isn't the network's gateway address.
-        i.nat_targets.insert(
-            ("a".into(), "n1".into(), Family::Ipv6),
-            ("g0".into(), t("[fd01::1]:53")),
-        );
+        // One that isn't the network's gateway address.
         i.nat_targets.insert(
             ("a".into(), "n2".into(), Family::Ipv4),
             ("g1".into(), t("10.0.0.1:53")),
@@ -1311,32 +1287,33 @@ mod tests {
         );
         assert_eq!(requests(&inputs(vec![]), &m, &m.edges["a"]), (vec![], vec![]));
         let (it, _) = requests(&i, &m, &m.edges["a"]);
-        // n1 both families, n2 (no policy) IPv4 only; n3 has no profile.
-        assert_eq!(it.len(), 3);
-        let by = |n: &str, f: Family| it.iter().find(|x| x.network == n && x.family == f).unwrap();
-        let n1v4 = by("n1", Family::Ipv4);
+        // One each, for IPv4: IPv6 DNS is rejected. n2 has no policy; n3 has no profile.
+        assert_eq!(it.len(), 2);
+        assert!(it.iter().all(|x| x.family == Family::Ipv4));
+        let by = |n: &str| it.iter().find(|x| x.network == n).unwrap();
+        let n1v4 = by("n1");
         assert_eq!(n1v4.key, nat_key("a", "n1", Family::Ipv4));
         assert_eq!((n1v4.generation.as_str(), n1v4.edge.as_str()), ("g1", "a"));
         assert_eq!(n1v4.target, Some(t("192.168.1.1:53")));
-        assert_eq!(
-            by("n1", Family::Ipv6).target,
-            None,
+        assert_eq!(by("n2").target, None, "not the network's gateway address");
+        i.nat_targets
+            .get_mut(&("a".into(), "n1".into(), Family::Ipv4))
+            .unwrap()
+            .0 = "g0".into();
+        let (it, _) = requests(&i, &m, &m.edges["a"]);
+        assert!(
+            it.iter().all(|x| x.target.is_none()),
             "proven under another generation"
-        );
-        assert_eq!(
-            by("n2", Family::Ipv4).target,
-            None,
-            "not the network's gateway address"
         );
     }
 
-    fn owned(network: &str, family: Family) -> RuleRow {
+    fn owned(network: &str) -> RuleRow {
         RuleRow {
-            marker: format!("{network}{}", family.as_str()),
-            key: nat_key("a", network, family),
+            marker: network.into(),
+            key: nat_key("a", network, Family::Ipv4),
             owner_edge: "a".into(),
             network: network.into(),
-            family,
+            family: Family::Ipv4,
             generation: "g1".into(),
             rule_id: Some("r1".into()),
             target: None,
@@ -1356,17 +1333,14 @@ mod tests {
         m.edges.get_mut("a").unwrap().settings.unifi.networks.clear();
         let a = &m.edges["a"];
         let mut i = inputs(vec![controller("a")]);
-        i.nat_rules = vec![owned("n1", Family::Ipv4), owned("n1", Family::Ipv6)];
+        i.nat_rules = vec![owned("n1")];
         let redirected = |i: &Inputs, m: &Model| -> Vec<String> {
             let on = applied(i, m, a).into_iter().filter(|n| n.redirect);
             on.map(|n| n.network).collect()
         };
-        let removed = |i: &Inputs| -> Vec<Family> {
-            let rules = requests(i, &m, a).1;
-            rules.iter().filter(|r| r.remove).map(|r| r.family).collect()
-        };
+        let removed = |i: &Inputs| requests(i, &m, a).1[0].remove;
         assert_eq!(redirected(&i, &m), ["n1", "n2"]);
-        assert_eq!(removed(&i), [Family::Ipv6], "its IPv6 DNS is rejected");
+        assert!(!removed(&i));
         // An additional profile redirects nothing, nor does one that is gone.
         i.bindings[1].additional = true;
         assert_eq!(redirected(&i, &m), ["n1"]);
@@ -1374,16 +1348,16 @@ mod tests {
         // Bound under another controller: not redirected, its rules kept.
         i.bindings[0].generation = "g0".into();
         assert!(redirected(&i, &m).is_empty() && requests(&i, &m, a).0.is_empty());
-        assert!(removed(&i).is_empty());
+        assert!(!removed(&i));
         // A VPN network has no local ingress: one that became a VPN loses its rules.
         i.bindings[0].generation = "g1".into();
         let snap = i.snapshots.get_mut("a").unwrap();
         Arc::make_mut(&mut snap.inventory).networks[0].purpose = "remote-user-vpn".into();
         assert!(redirected(&i, &m).is_empty());
-        assert_eq!(removed(&i), Family::BOTH);
+        assert!(removed(&i));
         // No profile any more.
         i.bindings.clear();
-        assert_eq!(removed(&i), Family::BOTH);
+        assert!(removed(&i));
     }
 
     /// A policy applies only as confirmed under the edge's controller generation in force.
@@ -1391,35 +1365,29 @@ mod tests {
     /// network's rules stay until it is confirmed again.
     #[test]
     fn a_policy_applies_only_as_confirmed_under_the_controller_in_force() {
-        use FwMode::{Monitor, Off};
-        use Ipv6Dns::{Redirect, Reject};
+        use FwMode::{Enforce, Monitor, Off};
         let m = model();
         let a = &m.edges["a"];
         let mut i = inputs(vec![controller("a")]);
-        i.nat_rules = vec![owned("n1", Family::Ipv6)];
+        i.nat_rules = vec![owned("n1")];
         let why =
             |i: &Inputs, e: &EdgeDef| suspended(i, e, &e.settings.unifi.networks[0]).unwrap_or_default();
         // Confirmed under the old generation: suspended, the rule kept.
         approve_all(&mut i, &m, "g0");
         assert!(why(&i, a).contains("another controller"));
-        assert_eq!(suspended(&i, a, &pol("n2", Reject, Off)), None, "no policy");
-        let default = [
-            net("n1", true, Reject, Off),
-            net("n2", true, Reject, Off),
-            net("n3", false, Reject, Off),
-        ];
+        assert_eq!(suspended(&i, a, &pol("n2", Off)), None, "no policy");
+        let default = [net("n1", true, Off), net("n2", true, Off), net("n3", false, Off)];
         assert_eq!(applied(&i, &m, a), default);
         let (it, rules) = requests(&i, &m, a);
         assert_eq!((it.len(), rules.len(), rules[0].remove), (2, 1, false));
         // Confirmed again: in force.
         approve_all(&mut i, &m, "g1");
         let confirmed = [
-            net("n1", true, Redirect, Off),
-            net("n2", true, Reject, Off),
-            net("n3", false, Reject, Monitor),
+            net("n1", true, Enforce),
+            net("n2", true, Off),
+            net("n3", false, Monitor),
         ];
         assert_eq!(applied(&i, &m, a), confirmed);
-        assert_eq!(requests(&i, &m, a).0.len(), 3);
         // Changed since (an edge save): that one alone is suspended.
         let mut m2 = m.clone();
         m2.edges.get_mut("a").unwrap().settings.unifi.networks[0].destination = Monitor;
@@ -1430,10 +1398,6 @@ mod tests {
         i.approvals.clear();
         assert!(why(&i, a).contains("not confirmed"));
         assert!(why(&inputs(vec![]), a).contains("no UniFi controller"));
-        // The policy removed: its IPv6 rule goes.
-        let mut m3 = m.clone();
-        m3.edges.get_mut("a").unwrap().settings.unifi.networks.remove(0);
-        assert!(requests(&i, &m3, &m3.edges["a"]).1[0].remove);
     }
 
     fn rule(marker: &str, key: &str, state: RuleState, generation: &str) -> NatRule {
@@ -1774,7 +1738,6 @@ mod tests {
             network: "n1".into(),
             generation: generation.into(),
             redirect: true,
-            ipv6: Ipv6Dns::Reject,
             destination: FwMode::Off,
             interface: Some("br0".into()),
             ingress_reason: None,
@@ -1849,7 +1812,6 @@ mod tests {
         let a = AppliedNetwork {
             network: "n1".into(),
             redirect: true,
-            ipv6: Ipv6Dns::Reject,
             destination: FwMode::Enforce,
             add_entries: true,
             granularity: FwGranularity::Global,

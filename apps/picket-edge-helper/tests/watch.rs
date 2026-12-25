@@ -69,7 +69,6 @@ impl Harness {
         b.st().addrs = fixture_addrs();
         if with_nat {
             b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
-            b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
         }
         let shared = Shared::new();
         let (etx, erx) = sync_channel::<Cmd>(engine::CMD_QUEUE);
@@ -82,7 +81,7 @@ impl Harness {
         e.startup();
         let mut req = lan();
         if with_nat {
-            req.redirect = vec![redirect(true)];
+            req.redirect = vec![redirect()];
         }
         let resp = e.apply(&req).unwrap();
         assert!(resp.rules_ok, "initial apply failed: {resp:?}");
@@ -707,7 +706,7 @@ fn address_read_failure_leaves_rules_ok_true_when_filter_verifies() {
     let mut e = Engine::new(b.clone(), shared);
     e.startup();
     let mut r = lan();
-    r.redirect = vec![redirect(true)];
+    r.redirect = vec![redirect()];
     assert!(e.apply(&r).unwrap().rules_ok);
     b.st().addr_fail = true;
     let rep = e.pass(engine::Mode::Reassert);

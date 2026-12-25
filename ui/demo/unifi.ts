@@ -41,8 +41,8 @@ const ok = (body: unknown, status = 200): Answer => ({ body, status });
 const refuse = (message: string): Answer => ({ status: 409, body: { error: { code: "conflict", message } } });
 
 export const homePolicies: NetworkPolicy[] = [
-  { network: ids.main, ipv6: "reject", destination: "enforce" },
-  { network: ids.guests, ipv6: "reject", destination: "monitor" },
+  { network: ids.main, destination: "enforce" },
+  { network: ids.guests, destination: "monitor" },
 ];
 
 type Station = (ClientView | DeviceView) & { mac: string; name: string };
@@ -230,7 +230,6 @@ function dnsListenerPort(s: DemoState): number | null {
 
 function isDefaultPolicy(p: NetworkPolicy): boolean {
   return (p.destination ?? "off") === "off" &&
-    (p.ipv6 ?? "reject") === "reject" &&
     (p.add_entries ?? true) === true &&
     (p.granularity ?? "per_device") === "per_device" &&
     (p.on_full ?? "reply_anyway") === "reply_anyway" &&
@@ -243,7 +242,7 @@ function policies(s: DemoState, status: StatusView, now: number): PolicyRow[] {
     const dnsPort = dnsListenerPort(s);
     return s.unifi.networks.filter(n => n.edge === e.edge).map(n => {
       const policy: NetworkPolicy = settings?.networks?.find(p => p.network === n.id) ??
-        { network: n.id ?? "", destination: "off", ipv6: "reject" };
+        { network: n.id ?? "", destination: "off" };
       const redirect = s.unifi.bindings.some(b => b.edge === e.edge && b.object === n.id && !b.additional && b.state === "active");
       const dns = redirect ? "redirect" : "off";
       const suspended = s.unifi.suspended.has(policyKey(e.edge, n.generation, policy.network)) && settings?.networks?.some(p => p.network === n.id);
@@ -257,7 +256,7 @@ function policies(s: DemoState, status: StatusView, now: number): PolicyRow[] {
         nat: verified ? [{ family: "ipv4", state: "verified", at: now / 1000 }] : [],
         status: suspended || e.state !== "active" ? null : { ...policy, redirect, families: (["ipv4","ipv6"] as const).map(family => ({
           family, destination: policy.destination === "off" ? "off" : "active",
-          dns: redirect && family === "ipv6" && policy.ipv6 === "reject" ? "reject" : dns,
+          dns: redirect && family === "ipv6" ? "reject" : dns,
           target: family === "ipv4" ? ipv4Target : null,
         })) },
       } satisfies PolicyRow;

@@ -129,7 +129,7 @@ pub fn dns6_rules(iface: &str, block_dot: bool) -> Vec<String> {
 pub struct Want<'a> {
     pub family: Family,
     pub interfaces: &'a [(String, FwMode)],
-    /// Redirect interfaces that get the IPv6 DNS reject (IPv6 with `redirect.ipv6: false`).
+    /// Redirect interfaces that get the IPv6 DNS reject (none for IPv4).
     pub dns6: &'a [String],
     /// Include forwarded IPv6 TCP `:853` in `PICKET-DNS6` (true by default; false only while
     /// UniFi's managed `PicketEdge:DNS-Ext:*` policies are verified armed across all zones).

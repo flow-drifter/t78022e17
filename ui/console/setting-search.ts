@@ -123,7 +123,6 @@ function indexNetworkSettings(data: Data, n: Data["networks"][number], add: AddS
   }
   const rule = data.policies.find((p) => p.network === n.id && p.edge === n.edge);
   if (!rule?.editable) return;
-  add("networks", n, "IPv6 DNS");
   add("networks", n, "Destination firewall");
   const { destination, add_entries, confirm_before_answer } = rule.policy;
   if (!destination || destination === "off") return;

@@ -2579,7 +2579,7 @@ mod nat_rules {
         nat_rule_in_state(r, RuleState::Owned).unwrap()
     }
 
-    use picket_edge::controller::dns_allow::{RedirectedNetwork, Redirects};
+    use picket_edge::controller::dns_allow::Redirects;
 
     struct AlwaysGate;
 
@@ -4133,16 +4133,13 @@ mod nat_rules {
         r.shutdown().await;
     }
 
-    /// `s1n2` ("Kids"), redirected to `target` in each of `families`.
-    fn kids_redirected(families: &[(Family, &str)], held: &[u16]) -> Redirects {
-        let intents: Vec<NatIntent> = families
-            .iter()
-            .map(|(f, target)| NatIntent {
-                network_name: Some("Kids".into()),
-                ..intent(f.as_str(), "s1n2", *f, Some(target))
-            })
-            .collect();
-        Redirects::new("g1", &intents, std::iter::empty(), held.iter().copied())
+    /// `s1n2` ("Kids"), redirected to `target`.
+    fn kids_redirected(target: &str, held: &[u16]) -> Redirects {
+        let intent = NatIntent {
+            network_name: Some("Kids".into()),
+            ..managed("k4", target)
+        };
+        Redirects::new("g1", &[intent], std::iter::empty(), held.iter().copied())
     }
 
     fn allow_policies(f: &Fixture) -> Vec<Value> {
@@ -4166,7 +4163,7 @@ mod nat_rules {
     }
 
     /// A redirected network's zone lets only that network's DNS reach only the redirect's port,
-    /// through a port change, another zone and IPv6, until the profile is taken away (#2015).
+    /// through a port change and another zone, until the profile is taken away (#2015).
     #[tokio::test]
     async fn a_redirected_network_may_reach_the_edges_dns_port_from_any_zone() {
         use picket_edge::controller::dns_firewall::reconcile;
@@ -4174,9 +4171,9 @@ mod nat_rules {
         let f = with_zone_firewall().await;
         f.with(|s| s.sites[0].move_to_zone("s1n2", "zone-hotspot"));
         let c = client(&f.config());
-        let v4 = (Family::Ipv4, "192.168.20.1:5335");
+        let v4 = "192.168.20.1:5335";
 
-        let out = reconcile(&c, "default", &[], &kids_redirected(&[v4], &[]), &AlwaysGate).await;
+        let out = reconcile(&c, "default", &[], &kids_redirected(v4, &[]), &AlwaysGate).await;
         assert_eq!(out.error, None);
         assert_eq!(out.redirects_blocked, Some(vec![]));
         assert!(out.gateway_dns_armed && out.external_dot_armed);
@@ -4207,55 +4204,33 @@ mod nat_rules {
             &c,
             "default",
             &out.tracked,
-            &kids_redirected(&[v4], &[]),
+            &kids_redirected(v4, &[]),
             &AlwaysGate,
         )
         .await;
         assert_eq!(f.writes_seen().len(), writes);
 
-        // A new port, while the edge still holds the old one; then without it, in another zone and
-        // over IPv6 too.
-        let moved = (Family::Ipv4, "192.168.20.1:5400");
-        let both = kids_redirected(&[moved], &[5335]);
+        // A new port, while the edge still holds the old one; then without it, in another zone.
+        let moved = "192.168.20.1:5400";
+        let both = kids_redirected(moved, &[5335]);
         let out = reconcile(&c, "default", &out.tracked, &both, &AlwaysGate).await;
         assert_eq!(policy_ports(&allow_policies(&f)[0]), [5335, 5400]);
         f.with(|s| s.sites[0].move_to_zone("s1n2", "zone-dmz"));
-        let v6 = (Family::Ipv6, "[2001:db8::1]:5400");
-        let out = reconcile(
-            &c,
-            "default",
-            &out.tracked,
-            &kids_redirected(&[moved, v6], &[]),
-            &AlwaysGate,
-        )
-        .await;
+        // Another redirected network there shares the policy.
+        f.with(|s| s.sites[0].move_to_zone("s1n1", "zone-dmz"));
+        let mut two = kids_redirected(moved, &[]);
+        two.networks.insert("s1n1".into(), None);
+        let out = reconcile(&c, "default", &out.tracked, &two, &AlwaysGate).await;
         assert_eq!(out.redirects_blocked, Some(vec![]));
         let policies = allow_policies(&f);
-        let seen: Vec<_> = policies
-            .iter()
-            .map(|p| {
-                assert_eq!(p["source"]["zoneId"], "zone-dmz");
-                assert_eq!(policy_ports(p), [5400]);
-                p["ipProtocolScope"]["ipVersion"].as_str().unwrap()
-            })
-            .collect();
-        assert_eq!(seen, ["IPV4", "IPV6"]);
-
-        // Another network there rejects IPv6: only IPv4 is opened for it.
-        f.with(|s| s.sites[0].move_to_zone("s1n1", "zone-dmz"));
-        let mut mixed = kids_redirected(&[moved, v6], &[]);
-        mixed.networks.insert(
-            "s1n1".into(),
-            RedirectedNetwork {
-                name: None,
-                families: [Family::Ipv4].into(),
-            },
+        assert_eq!(policies.len(), 1, "{policies:?}");
+        assert_eq!(policies[0]["source"]["zoneId"], "zone-dmz");
+        assert_eq!(policy_ports(&policies[0]), [5400]);
+        assert_eq!(policies[0]["ipProtocolScope"]["ipVersion"], "IPV4");
+        assert_eq!(
+            policies[0]["source"]["trafficFilter"]["networkFilter"]["networkIds"],
+            json!(["ext-s1n1", "ext-s1n2"])
         );
-        let out = reconcile(&c, "default", &out.tracked, &mixed, &AlwaysGate).await;
-        let ids = |p: &Value| p["source"]["trafficFilter"]["networkFilter"]["networkIds"].clone();
-        let policies = allow_policies(&f);
-        assert_eq!(ids(&policies[0]), json!(["ext-s1n1", "ext-s1n2"]));
-        assert_eq!(ids(&policies[1]), json!(["ext-s1n2"]));
 
         // The profile is taken away.
         let out = reconcile(&c, "default", &out.tracked, &Redirects::default(), &AlwaysGate).await;
@@ -4292,7 +4267,7 @@ mod nat_rules {
             ];
         });
         let c = client(&f.config());
-        let redirects = kids_redirected(&[(Family::Ipv4, "192.168.20.1:5335")], &[]);
+        let redirects = kids_redirected("192.168.20.1:5335", &[]);
         let out = reconcile(&c, "default", &[], &redirects, &AlwaysGate).await;
         assert_eq!(out.redirects_blocked, Some(vec![]));
         let own = allow_policies(&f)[0]["id"].as_str().unwrap().to_owned();
@@ -4361,7 +4336,7 @@ mod nat_rules {
 
         let f = with_zone_firewall().await;
         let c = client(&f.config());
-        let redirects = kids_redirected(&[(Family::Ipv4, "192.168.20.1:5335")], &[]);
+        let redirects = kids_redirected("192.168.20.1:5335", &[]);
         let edit = |change: fn(&mut Value)| {
             f.with(|s| {
                 let name = "PicketEdge:DNS-Allow4:Internal";
@@ -4428,7 +4403,7 @@ mod nat_rules {
 
         let f = with_zone_firewall().await;
         let c = client(&f.config());
-        let redirects = kids_redirected(&[(Family::Ipv4, "192.168.20.1:5335")], &[]);
+        let redirects = kids_redirected("192.168.20.1:5335", &[]);
         let out = reconcile(&c, "default", &[], &redirects, &AlwaysGate).await;
         let policies = allow_policies(&f);
 

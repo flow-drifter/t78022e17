@@ -73,9 +73,7 @@ use picket_api::unifi::{
     MAX_CONTROLLER_WRITES, MAX_INVENTORY_BYTES, RETRY_S, WriteResult, WriteState,
 };
 use picket_api::unifi::{Topology, TopologyAck};
-use picket_api::unifi_nat::{
-    Family, NatIntent, NatRepair, NatResult, NatRule, NatState, RuleState, nat_description,
-};
+use picket_api::unifi_nat::{NatIntent, NatRepair, NatResult, NatRule, NatState, RuleState, nat_description};
 use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger, TrackedResource, UntrackedResource};
 
 use crate::core_client::ClientError;
@@ -1236,7 +1234,6 @@ impl Worker {
                 .map(|b| {
                     let names: Vec<_> = b.networks.iter().map(|n| crate::diag::truncate(n, 32)).collect();
                     serde_json::json!({
-                        "family": b.family.map(|f| if f == Family::Ipv4 { "IPv4" } else { "IPv6" }),
                         "zone": b.zone.as_deref().map(|z| crate::diag::truncate(z, 32)),
                         "networks": names,
                         "ports": b.ports,
