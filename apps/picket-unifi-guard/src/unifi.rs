@@ -1312,6 +1312,40 @@ fn reconcile_firewall_group(
     Ok((id, true))
 }
 
+/// Stops tracking the guard's firewall groups that an administrator renamed. The guard then makes its
+/// own again, and moves its NAT rules there before it deletes those that name the renamed one.
+fn release_renamed_groups(
+    cfg: &GuardConfig,
+    existing_groups: &[FirewallGroup],
+    dry_run: bool,
+    ledger: &mut StateLedger,
+    state_path: Option<&Path>,
+) -> Result<()> {
+    let renamed: Vec<&FirewallGroup> = existing_groups
+        .iter()
+        .filter(|group| {
+            ledger
+                .find_resource_by_id(ResourceKind::FirewallGroup, &group.id)
+                .is_some_and(|res| {
+                    !group.name.is_empty() && !is_guard_owned_name(&group.name, res.name.as_deref(), cfg)
+                })
+        })
+        .collect();
+    let mark = if dry_run { "[dry-run] " } else { "" };
+    for group in &renamed {
+        eprintln!(
+            "{mark}WARNING: skipping tracked Firewall Group {} because it was renamed externally to {:?}",
+            group.id, group.name
+        );
+        let _ = ledger.remove_resource(ResourceKind::FirewallGroup, &group.id);
+    }
+    // A dry run only forgets them for the rest of its plan.
+    if !renamed.is_empty() && !dry_run {
+        save_unifi_ledger(state_path, ledger)?;
+    }
+    Ok(())
+}
+
 fn reconcile_managed_groups(
     cfg: &GuardConfig,
     selected: &SelectedGateway,
@@ -1589,6 +1623,17 @@ fn reconcile_nat_backstop(
         note_untracked_snat_rules(cfg, path, nat_list, |id| tracked_nat_ids.contains(id))?;
     }
 
+    let tracks_groups = ledger
+        .resources
+        .iter()
+        .any(|r| r.kind == ResourceKind::FirewallGroup);
+    let existing_groups = if cfg.backstop.enabled || tracks_groups {
+        list_firewall_groups(site, client)?
+    } else {
+        Vec::new()
+    };
+    release_renamed_groups(cfg, &existing_groups, opts.dry_run, ledger, state_path)?;
+
     if !cfg.backstop.enabled {
         let keep_slas: Vec<TrackedResource> = ledger
             .resources
@@ -1621,7 +1666,6 @@ fn reconcile_nat_backstop(
         return Ok(());
     }
 
-    let existing_groups = list_firewall_groups(site, client)?;
     let (groups, groups_changed) = reconcile_managed_groups(
         cfg,
         selected,
@@ -1922,6 +1966,8 @@ pub enum GroupSyncOutcome {
     UpToDate,
     Updated,
     GroupMissing,
+    /// An administrator renamed the group, so it is theirs. The next provisioning makes a new one.
+    GroupRenamed,
 }
 
 /// Refreshes only the tracked `Gateway IPs` UniFi Address Group in place by exact `_id` from
@@ -1955,6 +2001,17 @@ pub fn sync_gateway_ip_group(
     }) else {
         return Ok(GroupSyncOutcome::GroupMissing);
     };
+    let tracked_name = ledger
+        .find_resource_by_id(ResourceKind::FirewallGroup, &cur.id)
+        .and_then(|res| res.name.as_deref());
+    if !cur.name.is_empty() && !is_guard_owned_name(&cur.name, tracked_name, cfg) {
+        eprintln!(
+            "WARNING: Firewall Group {} was renamed externally to {:?} and isn't updated any more; run \
+             'provision-unifi' to move the guard's NAT rules to a group of their own",
+            cur.id, cur.name
+        );
+        return Ok(GroupSyncOutcome::GroupRenamed);
+    }
     let group_name = gateway_ip_group_name(&cfg.backstop.rule_prefix);
     let desired_members: Vec<String> = selected.gateway_ips.iter().map(ToString::to_string).collect();
     if cur.name == group_name && same_members(&cur.group_members, &desired_members) {
@@ -4005,6 +4062,85 @@ mod tests {
                 unprovision_unifi(&cfg, &mut client, false, Some(&state_path)).unwrap();
                 assert_eq!(client.0.sites[0].networks[0]["wan_sla"], renamed);
             }
+        }
+    }
+
+    #[test]
+    fn a_renamed_firewall_group_is_left_to_the_administrator() {
+        let names = |group: &Value, rule: &Value| {
+            let id = &group["_id"];
+            ["source_filter", "destination_filter"].iter().any(|filter| {
+                rule[*filter]["firewall_group_ids"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(id))
+            })
+        };
+        for (config, name) in [
+            ("{}", "PicketGuard:Gateway IPs"),
+            ("{}", "PicketGuard:NTP Port"),
+            (r#"{"backstop": {"enabled": false}}"#, "PicketGuard:Gateway IPs"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state_path = dir.path().join("unifi-state.json");
+            let wan = json!({"_id": "wan1", "name": "WAN1", "purpose": "wan", "enabled": true});
+            let mut fake = FakeUnifi::new(vec![wan], vec![]);
+            let (old, new) = (
+                ["198.51.100.10".parse().unwrap()],
+                ["198.51.100.20".parse().unwrap()],
+            );
+            let cfg = parse_config_str("{}").unwrap();
+            provision_unifi(&cfg, &mut fake, ready_opts(), &old, Some(&state_path)).unwrap();
+            let group = fake
+                .firewall_groups
+                .iter_mut()
+                .find(|g| g["name"] == name)
+                .unwrap();
+            group["name"] = json!("Mine");
+            let mine = group.clone();
+
+            // Neither the watch service nor a dry run touches it.
+            fake.0.requests.clear();
+            let synced = sync_gateway_ip_group(&cfg, &mut fake, &old, Some(&state_path)).unwrap();
+            let gateway_ips = name == "PicketGuard:Gateway IPs";
+            assert_eq!(synced == GroupSyncOutcome::GroupRenamed, gateway_ips);
+            let cfg = parse_config_str(config).unwrap();
+            let before = std::fs::read(&state_path).unwrap();
+            let dry_run = ProvisionOptions {
+                dry_run: true,
+                ..ready_opts()
+            };
+            provision_unifi(&cfg, &mut fake, dry_run, &new, Some(&state_path)).unwrap();
+            assert!(fake.0.requests.iter().all(|(method, _)| method == "GET"));
+            assert_eq!(std::fs::read(&state_path).unwrap(), before);
+
+            provision_unifi(&cfg, &mut fake, ready_opts(), &new, Some(&state_path)).unwrap();
+            assert!(fake.firewall_groups.contains(&mine));
+            assert!(!fake.nat_rules().iter().any(|rule| names(&mine, rule)));
+            if cfg.backstop.enabled {
+                let own = fake.firewall_groups.iter().find(|g| g["name"] == name).unwrap();
+                assert!(fake.nat_rules().iter().any(|rule| names(own, rule)));
+                // The rules always name a group that exists: first the group, then the new rules, and
+                // only then the old ones go.
+                let at = |method: &str, path: &str| {
+                    let mut found = fake.0.requests.iter();
+                    found.position(|(m, p)| m == method && p.contains(path)).unwrap()
+                };
+                assert!(at("POST", "/firewallgroup") < at("POST", "/nat"));
+                let last_new = fake
+                    .0
+                    .requests
+                    .iter()
+                    .rposition(|(m, p)| m == "POST" && p.contains("/nat"));
+                assert!(last_new.unwrap() < at("DELETE", "/nat"));
+
+                // Once is enough.
+                fake.0.requests.clear();
+                provision_unifi(&cfg, &mut fake, ready_opts(), &new, Some(&state_path)).unwrap();
+                assert!(fake.0.requests.iter().all(|(method, _)| method == "GET"));
+            }
+            unprovision_unifi(&cfg, &mut fake, false, Some(&state_path)).unwrap();
+            assert_eq!(fake.firewall_groups, [mine]);
+            assert!(fake.nat_rules().is_empty());
         }
     }
 }
