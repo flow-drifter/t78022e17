@@ -53,19 +53,23 @@ redirection is built.
 ### IPv6 DNS
 
 On a network with a DNS profile the helper rejects IPv6 port 53 at once (`PICKET-DNS6`), to the
-gateway and to any other address, so that a client can't skip Picket over IPv6. Clients are expected
-to ask over IPv4 then. IPv6 addresses and traffic work as usual: a client gets a site's IPv6
+gateway and to any other address, so that a client can't skip Picket over IPv6. TCP gets a reset,
+anything else ICMPv6 "port unreachable". Clients are expected to ask over IPv4 then. IPv6 addresses and traffic work as usual: a client gets a site's IPv6
 addresses from Picket over IPv4 DNS.
 
 - **A device that can only ask for DNS over IPv6 gets none from Picket on port 53.**
 - **Only the first few queries of a burst are refused at once.** The gateway's kernel limits how many
   refusals it sends to one client. On a gateway, about 6 queries sent together were refused at once, and the
   rest of a burst of 20 or 50 got no answer within 1.5 seconds. At one query every 200 ms each was refused at
-  once. TCP attempts made at the same time waited about a second too. A device that asks over IPv6 first can
-  therefore be slow when it opens several sites at once. How much a phone or laptop shows of that wasn't
-  tested. UniFi's form for a network with IPv6 has no choice to hand out no IPv6 DNS server: **Auto DNS
-  Server** is on, or at least one address is required (read in the interface files of UniFi Network
-  10.6.111). Switching IPv6 off for the network in UniFi avoids the wait.
+  once. TCP attempts made at the same time waited about a second too. Picket leaves the kernel's setting as
+  it is.
+  - **Browsers:** no noticeable difference on Android 15, Windows 11 and Ubuntu 26.04, tried in virtual
+    machines. Real phones and laptops, iPhones and Macs weren't tried.
+  - **Programs that look up many names at once** with the C library's own lookup, as in containers: of 40
+    names, 36 or 37 waited 5 seconds.
+  - **To avoid the wait,** switch IPv6 off for that network in UniFi. UniFi's form for a network with IPv6
+    has no choice to hand out no IPv6 DNS server: **Auto DNS Server** is on, or at least one address is
+    required (read in the interface files of UniFi Network 10.6.111).
 - **A UniFi policy can't open IPv6 port 53** on such a network: Picket's reject comes before every
   UniFi policy. A policy can open DoH, and DoT while `unifi_dot_managed` is true, as under
   [Administrator DoH/DoT bypass rules](#administrator-dohdot-bypass-rules). Picket doesn't filter that

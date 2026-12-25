@@ -1039,6 +1039,36 @@ fn ipv6_dns_is_rejected_on_every_redirected_network() {
     );
 }
 
+/// The kind of refusal decides whether a client asks its next DNS server. A chain that an earlier
+/// helper left with another kind is replaced after an update, in one write.
+#[test]
+fn the_ipv6_reject_answers_port_unreachable_and_replaces_another_kind() {
+    let want = [
+        "-p tcp -j REJECT --reject-with tcp-reset",
+        "-j REJECT --reject-with icmp6-port-unreachable",
+    ];
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    let mut r = lan();
+    r.redirect = vec![redirect()];
+    g.apply(&r);
+    assert_eq!(g.chain(Family::V6, DNS6), want);
+
+    let mut t = g.b.table(Family::V6, TableName::Filter);
+    let old = t.chains.iter_mut().find(|c| c.name == DNS6).unwrap();
+    old.rules[1].0 = "-j REJECT --reject-with icmp6-adm-prohibited".into();
+    g.b.st().tables.insert((Family::V6, TableName::Filter), t);
+    g.b.st().restores.clear();
+    g.e = Engine::new(g.b.clone(), Shared::new());
+    g.e.startup();
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok, "{resp:?}");
+    assert!(resp.conditions.redirect_missing.is_empty(), "{resp:?}");
+    assert_eq!(g.chain(Family::V6, DNS6), want);
+    let writes = g.b.st().restores.len();
+    assert_eq!(writes, 1);
+}
+
 /// The reject matches port 53 in the filter table: a NAT rule that moves the queries to another port
 /// comes first, so they get past it. That network alone is reported, until the rule is gone.
 #[test]
