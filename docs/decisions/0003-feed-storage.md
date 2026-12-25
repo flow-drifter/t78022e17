@@ -4,7 +4,7 @@ Status: accepted, and built. Proposed by the comparison of #149; an independent 
 method and the results agreed with the choice and asked for the changes this text carries: the
 limits of the evidence stated, the target design completed, and the build split into steps.
 All five steps of "The build" are in: the seam (#161), Merge A (feeds on segments), Merge B (key
-sets, address runs, and the work tables in a work file per build) and the one publication.
+sets, address runs, and the work tables in files of the build) and the one publication.
 Record 0060 holds what was built where it differs from this text (§6 to §9); the code follows
 0060. The benchmark harness, `tools/storage-bench`, was retired once this decision was settled
 (#448). It is in git history at `15fde24e4ca3fa240399a6d4ca4b426e0e4cbd16`.
@@ -819,7 +819,8 @@ run in (shard, first address) order whenever address rules may have changed, wri
 compares each shard with the previous file as it goes, the set checksum first, as today. Its
 input, the bundle's address rules in address order, is a merge of the members' address
 sections, in place of the `bundle_build_ip_rules` table. This part is designed, not measured:
-every layout of the benchmark compiled address rules in memory.
+every layout of the benchmark compiled address rules in memory. (As built, the rules go through the
+store's sorter instead: record 0060 §8.)
 
 ### Raw downloads
 

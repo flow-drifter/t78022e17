@@ -174,7 +174,7 @@ async fn sorted_ranks_cut_where_a_table_by_rank_does() {
     let rerank = |all| Rerank::new(&spec, spec.tiers(), cost(all)).unwrap();
 
     let mut ats = Vec::new();
-    for (all, rank_bytes) in [
+    for (all, sort_bytes) in [
         (total + 1_000, 8 << 20),
         (total + 1_000, 1),
         (total, 1),
@@ -191,7 +191,7 @@ async fn sorted_ranks_cut_where_a_table_by_rank_does() {
         (base - 1, 1),
     ] {
         c.state.keys.set_spill_limits(SpillLimits {
-            rank_bytes,
+            sort_bytes,
             ..SpillLimits::default()
         });
         let want = by_table(&rows, &spec.tiers(), cost(all));
@@ -201,7 +201,7 @@ async fn sorted_ranks_cut_where_a_table_by_rank_does() {
                 break cut.unwrap();
             }
         };
-        assert_eq!(got, want, "{all} names fit, {rank_bytes} bytes in memory");
+        assert_eq!(got, want, "{all} names fit, {sort_bytes} bytes in memory");
         ats.push((want.all_fit, want.last_hot.map(|r| r.at[..13].to_string())));
         drop(rr);
         assert_eq!(rank_files(&c), 0);

@@ -374,7 +374,7 @@ async fn open_after_recovery(
                 clock,
             )),
             entries,
-            keys: crate::compiler::keyset::Keys::new(key_sets, &data_dir.join("staging")),
+            keys: crate::compiler::keyset::Keys::new(key_sets),
             compiler: Arc::default(),
             lists: crate::lists::Lists::default(),
             lookups: Arc::new(crate::lookups::Lookups::with_registry(

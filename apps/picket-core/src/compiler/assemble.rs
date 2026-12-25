@@ -1101,7 +1101,7 @@ async fn renumber_fresh(cx: &BuildCx, bundle: &str, part: Part, dir: &ShardDir) 
     let entries: Vec<ShardEntry> = dir.entries().to_vec();
     let b = bundle.to_string();
     let keyset = cx.keys.clone();
-    // Only the work file is written: this holds no writer of `core.db`.
+    // Only the build's work files are written: this holds no writer of `core.db`.
     cx.db
         .read(move |c| {
             let build = keyset.build(c, &b, true);

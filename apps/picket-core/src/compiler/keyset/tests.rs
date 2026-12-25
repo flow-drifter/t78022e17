@@ -61,7 +61,6 @@ struct World {
     core: Connection,
     mem: MemFs,
     keys: Keys,
-    _tmp: tempfile::TempDir,
     rng: Rng,
     hot: ShardDir,
     cold: ShardDir,
@@ -114,7 +113,7 @@ fn small(bytes: usize, ip_runs: usize) -> SpillLimits {
         changed_bytes: bytes,
         ops_bytes: bytes,
         ip_runs,
-        rank_bytes: bytes,
+        sort_bytes: bytes,
     }
 }
 
@@ -127,8 +126,7 @@ impl World {
         let mem = MemFs::new();
         mem.create_dir_all(Path::new("/d/staging")).unwrap();
         let fs: FsRef = Arc::new(mem.clone());
-        let tmp = tempfile::tempdir().unwrap();
-        let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")), tmp.path());
+        let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")));
         keys.set_spill_limits(limits);
         let mut universe = Vec::new();
         for a in 0..12 {
@@ -147,7 +145,6 @@ impl World {
             core: crate::store::control::tests::db(),
             mem,
             keys,
-            _tmp: tmp,
             rng: Rng(seed | 1),
             hot: ShardDir::single(0),
             cold: ShardDir::single(1),
@@ -443,10 +440,6 @@ impl World {
             self.merges += 1;
         }
         drop((before, after));
-        assert!(
-            self.keys.scratch.existing_work(B).is_none_or(|w| !w.has_sql_db()),
-            "routine domain/IP builds must not open a SQLite WorkDb"
-        );
         self.keys.end_build(B);
         self.built = true;
         self.compare_head();
@@ -630,7 +623,7 @@ fn small_builds_merge_their_deltas_and_keep_the_base() {
             });
             let opened = KeyRegistry::new(w.keys.registry().fs().clone(), Path::new("/d"));
             assert!(crate::store::keys::load(&opened, &w.core).unwrap().is_empty());
-            let opened = Keys::new(opened, w._tmp.path());
+            let opened = Keys::new(opened);
             assert_eq!(opened.head_rows(B).unwrap(), w.keys.head_rows(B).unwrap());
         }
         assert!(w.merges >= 4, "seed {seed}: {} merges", w.merges);
@@ -644,7 +637,6 @@ type Placed = (Part, u64);
 struct Small {
     mem: MemFs,
     fs: FsRef,
-    work_dir: tempfile::TempDir,
     core: Connection,
     keys: Keys,
     model: BTreeMap<String, Placed>,
@@ -669,12 +661,10 @@ impl Small {
             FsOp::Unlink,
         ]);
         let fs: FsRef = Arc::new(mem.clone());
-        let work_dir = tempfile::tempdir().unwrap();
-        let keys = Keys::new(KeyRegistry::new(fs.clone(), Path::new("/d")), work_dir.path());
+        let keys = Keys::new(KeyRegistry::new(fs.clone(), Path::new("/d")));
         let mut s = Small {
             mem,
             fs,
-            work_dir,
             core: crate::store::control::tests::db(),
             keys,
             model: BTreeMap::new(),
@@ -757,7 +747,7 @@ impl Small {
         assert!(crate::store::keys::load(&opened, &self.core).unwrap().is_empty());
         for reg in [self.keys.registry().clone(), opened] {
             let view = reg.view(B);
-            let rows = Keys::new(reg, self.work_dir.path()).head_rows(B).unwrap();
+            let rows = Keys::new(reg).head_rows(B).unwrap();
             let rows: BTreeMap<String, Placed> = rows.into_iter().map(|r| (r.0, (r.1, r.2))).collect();
             assert_eq!(rows, self.model);
             assert_eq!(view.counts, walked_counts(&view));
@@ -960,10 +950,6 @@ fn a_routine_build_walks_the_head_a_bounded_number_of_times() {
                 w.mem.files().iter().all(|p| !p.starts_with("/d/staging")),
                 "routine incremental build {i} touched no scratch disk"
             );
-            assert!(
-                !w.keys.scratch.work_of(B).has_sql_db(),
-                "routine incremental build {i} never opens WorkDb"
-            );
         }
         let prepared = prepare_on(
             &w.keys,
@@ -1015,8 +1001,8 @@ fn a_routine_build_walks_the_head_a_bounded_number_of_times() {
 }
 
 /// Forced-spill differential test: tiny in-memory limits spill `ChangedKeys` and `OpStage` on
-/// every build and exercise multi-shard `BaseSpools` prefetching, `masked_changes`, and zero
-/// SQLite `WorkDb` creation across all build kinds.
+/// every build and exercise multi-shard `BaseSpools` prefetching and `masked_changes`
+/// across all build kinds.
 #[test]
 fn the_files_read_what_the_tables_read_when_scratch_spills() {
     for seed in [17u64, 4242] {
@@ -1053,8 +1039,7 @@ fn ancestor_window_matches_oracle_across_hyphen_and_chunk_boundaries() {
     let mem = MemFs::new();
     mem.create_dir_all(Path::new("/d/staging")).unwrap();
     let fs: FsRef = Arc::new(mem.clone());
-    let tmp = tempfile::tempdir().unwrap();
-    let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")), tmp.path());
+    let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")));
     keys.set_spill_limits(small(256, SpillLimits::default().ip_runs));
     let mut oracle_conn = sql::oracle_db();
     let mut core = crate::store::control::tests::db();
@@ -1197,8 +1182,7 @@ fn op_upserts_release_changed_cold_drop_and_ip_spills_match_oracle() {
     let mem = MemFs::new();
     mem.create_dir_all(Path::new("/d/staging")).unwrap();
     let fs: FsRef = Arc::new(mem.clone());
-    let tmp = tempfile::tempdir().unwrap();
-    let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")), tmp.path());
+    let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")));
     keys.set_spill_limits(small(256, SpillLimits::default().ip_runs));
     let mut oracle_conn = sql::oracle_db();
     let mut core = crate::store::control::tests::db();
@@ -1402,9 +1386,8 @@ fn empty_shards_cost_a_fresh_build_no_scan() {
     let mem = MemFs::new();
     mem.create_dir_all(Path::new("/d/staging")).unwrap();
     let fs: FsRef = Arc::new(mem);
-    let work_dir = tempfile::tempdir().unwrap();
     let core = crate::store::control::tests::db();
-    let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")), work_dir.path());
+    let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")));
     let seed = bundle_hash_seed(B);
     let dir = ShardDir::new(
         (0..=255u32)
@@ -1464,10 +1447,9 @@ fn tiered_compaction_scan_counts_and_safety_guards() {
     let mem = MemFs::new();
     mem.create_dir_all(Path::new("/d/staging")).unwrap();
     let fs: FsRef = Arc::new(mem.clone());
-    let work_dir = tempfile::tempdir().unwrap();
     let mut core = crate::store::control::tests::db();
     let reg = KeyRegistry::new(fs, Path::new("/d"));
-    let keys = Keys::new(reg.clone(), work_dir.path());
+    let keys = Keys::new(reg.clone());
     keys.set_spill_limits(small(512, 16));
     let seed = bundle_hash_seed(B);
 
@@ -1710,10 +1692,9 @@ fn stage3_fresh_dup_after_flush_verify_and_rich_overflow() {
     let mem = MemFs::new();
     mem.create_dir_all(Path::new("/d/staging")).unwrap();
     let fs: FsRef = Arc::new(mem.clone());
-    let work_dir = tempfile::tempdir().unwrap();
     let mut core = crate::store::control::tests::db();
     let reg = KeyRegistry::new(fs, Path::new("/d"));
-    let keys = Keys::new(reg.clone(), work_dir.path());
+    let keys = Keys::new(reg.clone());
     keys.set_spill_limits(small(512, 8));
     let seed = bundle_hash_seed(B);
     let dir = ShardDir::single(0);
@@ -1906,10 +1887,9 @@ fn a_build_that_changes_most_keys_writes_one_work_file_and_one_base() {
     let mem = MemFs::new();
     mem.create_dir_all(Path::new("/d/staging")).unwrap();
     let fs: FsRef = Arc::new(mem.clone());
-    let work_dir = tempfile::tempdir().unwrap();
     let mut core = crate::store::control::tests::db();
     let reg = KeyRegistry::new(fs, Path::new("/d"));
-    let keys = Keys::new(reg.clone(), work_dir.path());
+    let keys = Keys::new(reg.clone());
     keys.set_spill_limits(small(512, 8));
     let names: Vec<String> = (0..300).map(|i| format!("com.k{i:04}")).collect();
     let head: Vec<(&str, u64)> = names[..200].iter().map(|k| (k.as_str(), 1)).collect();
@@ -2026,10 +2006,9 @@ fn spilled_runs_bound_resident_filter_memory() {
     let mem = MemFs::new();
     mem.create_dir_all(Path::new("/d/staging")).unwrap();
     let fs: FsRef = Arc::new(mem);
-    let work_dir = tempfile::tempdir().unwrap();
     let core = crate::store::control::tests::db();
     let reg = KeyRegistry::new(fs, Path::new("/d"));
-    let keys = Keys::new(reg, work_dir.path());
+    let keys = Keys::new(reg);
     keys.set_spill_limits(small(256, SpillLimits::default().ip_runs));
     let seed = bundle_hash_seed(B);
 
@@ -2112,9 +2091,8 @@ fn changed_keys_repeated_across_overlapping_runs_match_the_tables() {
             mem.create_dir_all(Path::new("/d/staging")).unwrap();
             mem.count_only(&[FsOp::Read]);
             let fs: FsRef = Arc::new(mem.clone());
-            let work_dir = tempfile::tempdir().unwrap();
             let core = crate::store::control::tests::db();
-            let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")), work_dir.path());
+            let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")));
             keys.set_spill_limits(small(changed_bytes, SpillLimits::default().ip_runs));
             let work = keys.scratch.work_of(B);
             work.set_filter_budget(budget);
@@ -2209,9 +2187,8 @@ fn a_seed_of_the_auto_keys_reads_them_in_place() {
     let mem = MemFs::new();
     mem.create_dir_all(Path::new("/d/staging")).unwrap();
     let fs: FsRef = Arc::new(mem.clone());
-    let work_dir = tempfile::tempdir().unwrap();
     let mut core = crate::store::control::tests::db();
-    let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")), work_dir.path());
+    let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")));
     // Room for the three keys added below, but not for a copy of the auto ones.
     keys.set_spill_limits(small(200, 8));
     let names: Vec<String> = (0..2 * HEAD_SKIP_MAX + 100)

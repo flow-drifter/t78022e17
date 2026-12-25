@@ -262,7 +262,7 @@ pub struct Ctx {
     pub bad_rows: u64,
     pub ips: Option<super::assemble::IpOutcome>,
     /// The IP pass while it runs: staging, then the fold ([`super::ipfold`]).
-    pub ip_load: super::ipfold::LoadAt,
+    pub ip_load: Option<super::ipfold::IpLoad>,
     pub ip_fold: Option<super::ipfold::IpFold>,
     /// The patterns pass while it runs.
     pub pattern_pass: Option<super::assemble::PatternPass>,
@@ -489,8 +489,6 @@ impl BuildJob {
                     ctx.ips = Some(super::assemble::IpOutcome::default());
                     Phase::Patterns
                 } else if super::ipfold::load_step(&st, ctx).await? {
-                    let f = super::ipfold::IpFold::new(ctx);
-                    ctx.ip_fold = Some(f);
                     Phase::IpFold
                 } else {
                     Phase::Ips
@@ -912,7 +910,7 @@ impl BuildJob {
             cancel: None,
             bad_rows: 0,
             ips: None,
-            ip_load: super::ipfold::LoadAt::default(),
+            ip_load: Some(super::ipfold::IpLoad::default()),
             ip_fold: None,
             pattern_pass: None,
             patterns: None,
@@ -1131,7 +1129,7 @@ impl BuildJob {
             let promotions = ctx.spec.can_promote();
             let rerank = ctx.request.rerank && ctx.spec.cold_capable();
             let last = ctx.hits_read;
-            // The work file takes the keys; `core.db` is only read (the hits), so this holds no
+            // The build's work files take the keys; `core.db` is only read (the hits), so this holds no
             // writer while a full build walks the whole head.
             let hits_read = self
                 .cx
@@ -1387,7 +1385,7 @@ impl BuildJob {
         let bundle = self.bundle.clone();
         let keyset = self.cx.keys.clone();
         let fresh = self.ctx()?.mode == Mode::Fresh;
-        // Only the work file is written: this holds no writer of `core.db`.
+        // Only the build's work files are written: this holds no writer of `core.db`.
         self.cx
             .db
             .read(move |c| keyset.build(c, &bundle, fresh).add_changed(&keys))
@@ -1609,7 +1607,7 @@ impl BuildJob {
         let last = out.last.clone();
         let ops = out.ops;
         let local = out.local;
-        // Only the work file is written: this holds no writer of `core.db`.
+        // Only the build's work files are written: this holds no writer of `core.db`.
         self.cx
             .db
             .read(move |c| keyset.build(c, &bundle, direct).write(&ops))

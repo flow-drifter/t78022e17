@@ -2215,7 +2215,7 @@ CREATE INDEX bundle_version_blobs_blob ON bundle_version_blobs(blake3);
 -- a row here names. Scratch: emptied when the build ends (its commit registers what the version
 -- names) and at start, after which retention collects what no version names (README §2
 -- Restarts). The build's other work (its changed keys, ops, staged keys, IP rules and runs,
--- ranks) is in a work file of its own under staging/ (decision 0060 §8).
+-- ranks) is in files of its own under staging/ (decision 0060 §8).
 CREATE TABLE bundle_build_blobs (
     bundle_id TEXT NOT NULL,
     blake3 TEXT NOT NULL,

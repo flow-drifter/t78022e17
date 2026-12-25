@@ -869,7 +869,7 @@ async fn retire_as(
                 store::clear_work(tx, &b)?;
                 Ok(crate::store::publish::Decision::Publish(ch))
             })?;
-            // The work file goes on the writer, in order with the rows: a build of the bundle
+            // The work files go on the writer, in order with the rows: a build of the bundle
             // created again empties its work in a later write and only then starts its own.
             keys.end_build(&b);
             alerts.committed(&published.value);

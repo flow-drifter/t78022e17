@@ -7,6 +7,7 @@ mod bundles;
 mod entity_cap;
 mod exceptions;
 mod incremental_exceptions;
+mod ip_rules;
 mod lifecycle;
 mod major_sites;
 mod publication;

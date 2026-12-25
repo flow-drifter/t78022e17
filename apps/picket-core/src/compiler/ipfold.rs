@@ -1,11 +1,10 @@
-//! The IP pass in bounded steps (bundles.md §2 step 4, §4 IP shards; core.md §3: a heavy step is
-//! bounded): the bundle's IP rules are staged a page per step in `bundle_build_ip_rules` (in the
-//! build's work file)
-//! ([`load_step`]), then folded into runs in address order a page per step ([`fold_step`]).
+//! The IP pass in bounded steps: the bundle's IP rules are given a page per step to an external
+//! sorter ([`load_step`]), then folded into runs in address order a page per step ([`fold_step`]).
 //!
 //! - **Staging** reads each member feed's IP rules by stored kind and entry id
-//!   ([`super::source::View::ip_page`]); past [`super::build::MAX_IP_RULES`] the build is refused,
-//!   as before.
+//!   ([`super::source::View::ip_page`]); past [`super::build::MAX_IP_RULES`] the build is refused.
+//!   The sorter orders them by family, first and last address and entry id ([`stage_rec`]), in files
+//!   that go with the pass.
 //! - **Compiling** goes one range group at a time (every rule with one first and last address,
 //!   read together): `$badfilter` only relates rules with one identity, so a group compiles as
 //!   the whole bundle would ([`super::compile::compile_ips_ordered`]).
@@ -32,13 +31,14 @@ use picket_bundle::runs::{IpRuleInput, diff_runs};
 use picket_rules::Flags;
 use picket_rules::exclusion::next_left;
 use picket_rules::ip::IpRange;
-use rusqlite::{Connection, OptionalExtension, params};
 
 use super::BuildCx;
 use super::build::{Ctx, MAX_IP_RULES, Mode};
 use super::compile::CompileCounts;
-use super::keyset::{BuildKeys, KeySet};
+use super::keyset::{BuildKeys, KeySet, on_files};
 use super::source::{OrderKey, Row, View};
+use crate::store::codec::{Reader, put_bytes, put_var, unzigzag, zigzag};
+use crate::store::sort::{Sorted, Sorter, SorterMerge};
 
 /// IP rule rows one staging step reads.
 pub const LOAD_ROWS: usize = 50_000;
@@ -259,212 +259,240 @@ pub fn split_into(out: &mut BTreeMap<IpShardId, Vec<Run>>, v4: bool, run: Run) {
     }
 }
 
-/// Where staging stands: member (among those taking `ip` rules) and the place in its IP rules.
-#[derive(Clone, Debug, Default)]
+/// The staging of the bundle's IP rules while it runs.
+pub enum IpLoad {
+    /// Reading them, a page per step.
+    Reading(Box<LoadAt>),
+    /// Merging the sorter's runs while there are too many to read at once.
+    Merging(Box<SorterMerge>),
+}
+
+impl Default for IpLoad {
+    fn default() -> Self {
+        IpLoad::Reading(Box::default())
+    }
+}
+
+/// Where the reading stands: member (among those taking `ip` rules) and the place in its IP rules.
+#[derive(Default)]
 pub struct LoadAt {
     feed: usize,
     cursor: Option<crate::entries::Cursor>,
-    pub rows: usize,
-    pub done: bool,
+    rows: usize,
+    /// Takes the rules; none before the first page.
+    sorter: Option<Sorter>,
 }
 
-/// Stages one page of the bundle's IP rules (see the module docs); `true` when all are staged.
+/// Stages one page of the bundle's IP rules (see the module docs); `true` when all are in order and
+/// [`Ctx::ip_fold`] is ready to read them.
 pub async fn load_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
-    let at = ctx.ip_load.clone();
-    if at.done {
-        return Ok(true);
-    }
-    let entries = cx.entries.clone();
-    let (spec, runs, bundle) = (ctx.spec.clone(), ctx.runs.clone(), ctx.spec.id.clone());
+    // A step that fails or is cancelled drops what it took, and the files with it.
+    let load = ctx.ip_load.take().ok_or_else(|| anyhow!("IP rules missing"))?;
     let limit = cx.compiler.step_rows(LOAD_ROWS);
-    let (rows, next, bad) = cx
-        .db
-        .read(move |c| {
-            let view = View::new(&entries, &spec, &runs);
-            let feeds: Vec<String> = view
-                .feeds()
-                .filter(|(f, _)| {
-                    spec.member(f)
-                        .is_some_and(|m| spec.compiled_types(m).contains(&picket_rules::RuleType::Ip))
-                })
-                .map(|(f, _)| f.to_string())
-                .collect();
-            let mut at = at;
-            let mut bad = 0u64;
-            let Some(f) = feeds.get(at.feed) else {
-                at.done = true;
-                return Ok::<_, anyhow::Error>((Vec::new(), at, bad));
-            };
-            let (rows, next) = view.ip_page(c, f, at.cursor.as_ref(), limit, &mut bad)?;
-            if next.is_none() {
-                at.feed += 1;
-            }
-            at.cursor = next;
-            Ok((rows, at, bad))
-        })
-        .await?;
-    ctx.bad_rows += bad;
-    let mut next = next;
-    next.rows += rows.len();
-    if next.rows > MAX_IP_RULES {
-        return Err(anyhow!("more than {MAX_IP_RULES} IP rules; the build is refused"));
-    }
-    if !rows.is_empty() {
-        let b = bundle.clone();
-        cx
-            .keys
-            .with_work(&b, move |c| {
-                let tx = c.unchecked_transaction()?;
-                {
-                    let mut st = tx.prepare_cached(
-                        "INSERT OR IGNORE INTO bundle_build_ip_rules(bundle_id, fam, \"first\", \"last\", entry_id, feed_id,
-                            position, line_no, rule_type, kind, key, flags, value_json, first_seen_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                    )?;
-                    for r in &rows {
-                        let Some(ip) = r.rule.ip_range() else { continue };
-                        st.execute(params![
-                            bundle,
-                            if ip.v4 { 0 } else { 1 },
-                            &ip.first.to_be_bytes()[..],
-                            &ip.last.to_be_bytes()[..],
-                            r.entry_id,
-                            r.feed,
-                            i64::from(r.order.position),
-                            r.order.line_no,
-                            r.order.rule_type,
-                            r.order.kind,
-                            r.order.key,
-                            i64::from(r.order.flags),
-                            r.order.value_json,
-                            r.first_seen_at,
-                        ])?;
-                    }
-                }
-                tx.commit()?;
-                Ok::<_, anyhow::Error>(())
+    let at = match load {
+        IpLoad::Reading(at) => *at,
+        IpLoad::Merging(mut merge) => {
+            let (merge, sorted) = on_files(move || {
+                let sorted = merge.step(limit)?.map(Staged::start).transpose()?;
+                Ok((merge, sorted))
             })
             .await?;
-    }
-    let done = next.done;
-    ctx.ip_load = next;
-    Ok(done)
+            return Ok(match sorted {
+                Some(staged) => {
+                    ctx.ip_fold = Some(IpFold::new(ctx, staged)?);
+                    true
+                }
+                None => {
+                    ctx.ip_load = Some(IpLoad::Merging(merge));
+                    false
+                }
+            });
+        }
+    };
+    let (entries, keys) = (cx.entries.clone(), cx.keys.clone());
+    let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
+    let (at, sorter, bad) = cx
+        .db
+        .read(move |c| load_page(c, &View::new(&entries, &spec, &runs), &keys, at, limit))
+        .await?;
+    ctx.bad_rows += bad;
+    ctx.ip_load = Some(match sorter {
+        None => IpLoad::Reading(Box::new(at)),
+        Some(sorter) => IpLoad::Merging(Box::new(on_files(move || Ok(sorter.into_merge()?)).await?)),
+    });
+    Ok(false)
 }
 
-/// A position in the staged rules: (family, first, last, entry id).
-pub type StageCursor = (i64, Vec<u8>, Vec<u8>, i64);
-
-/// The position before family `fam`'s first staged rule.
-pub fn fam_start(fam: i64) -> StageCursor {
-    (fam, Vec::new(), Vec::new(), -1)
-}
-
-/// One page of family `cursor.0`'s staged rules after `cursor`: whole range groups (every rule
-/// with one first and last address), at least `limit` rows unless the family ends first, each
-/// group as rows in bundle order. Returns the groups, the new cursor, and the family and first
-/// address of the next unread row of any family (`None`: the end).
-#[expect(
-    clippy::type_complexity,
-    reason = "the groups, cursor and next row described above, taken apart at once by the caller"
-)]
-pub fn read_groups(
-    c: &Connection,
-    bundle: &str,
-    cursor: &StageCursor,
+/// Gives the sorter one page of IP rules. Returns the place after it, the sorter by itself once no
+/// feed is left to read, and how many rows could not be read.
+fn load_page(
+    c: &rusqlite::Connection,
+    view: &View<'_>,
+    keys: &super::keyset::Keys,
+    mut at: LoadAt,
     limit: usize,
-    bad: &mut u64,
-) -> Result<(Vec<Vec<Row>>, StageCursor, Option<(i64, u128)>)> {
-    const COLS: &str =
-        "fam, \"first\", \"last\", entry_id, feed_id, position, line_no, rule_type, kind, key, flags,
-        value_json, first_seen_at";
-    let mut page = c.prepare_cached(&format!(
-        "SELECT {COLS} FROM bundle_build_ip_rules WHERE bundle_id = ?1 AND fam = ?2
-           AND (\"first\", \"last\", entry_id) > (?3, ?4, ?5) ORDER BY \"first\", \"last\", entry_id LIMIT ?6"
-    ))?;
-    let mut rest = c.prepare_cached(&format!(
-        "SELECT {COLS} FROM bundle_build_ip_rules WHERE bundle_id = ?1 AND fam = ?2 AND \"first\" = ?3
-           AND \"last\" = ?4 AND entry_id > ?5 ORDER BY entry_id"
-    ))?;
-    let mut peek = c.prepare_cached(
-        "SELECT fam, \"first\" FROM bundle_build_ip_rules WHERE bundle_id = ?1
-           AND (fam, \"first\", \"last\", entry_id) > (?2, ?3, ?4, ?5) ORDER BY fam, \"first\", \"last\", entry_id LIMIT 1",
-    )?;
-    let mut groups: Vec<Vec<Row>> = Vec::new();
-    let mut cur = cursor.clone();
-    let mut last_key: Option<(Vec<u8>, Vec<u8>)> = None;
-    let mut take = |r: &rusqlite::Row<'_>,
-                    groups: &mut Vec<Vec<Row>>,
-                    cur: &mut StageCursor,
-                    last_key: &mut Option<(Vec<u8>, Vec<u8>)>|
-     -> rusqlite::Result<()> {
-        let first: Vec<u8> = r.get(1)?;
-        let last: Vec<u8> = r.get(2)?;
-        *cur = (r.get(0)?, first.clone(), last.clone(), r.get(3)?);
-        let key = (first, last);
-        if last_key.as_ref() != Some(&key) {
-            groups.push(Vec::new());
-            *last_key = Some(key);
-        }
-        if let (Some(row), Some(g)) = (stored_row(r, bad)?, groups.last_mut()) {
-            g.push(row);
-        }
-        Ok(())
+) -> Result<(LoadAt, Option<Sorter>, u64)> {
+    let mut sorter = match at.sorter.take() {
+        Some(s) => s,
+        None => keys.sorter("rules", by_stage_key)?,
     };
-    {
-        let mut rows = page.query(params![bundle, cursor.0, cursor.1, cursor.2, cursor.3, limit])?;
-        while let Some(r) = rows.next()? {
-            take(r, &mut groups, &mut cur, &mut last_key)?;
-        }
-    }
-    // The rest of the last group.
-    if last_key.is_some() {
-        let (fam, first, last, id) = cur.clone();
-        let mut rows = rest.query(params![bundle, fam, first, last, id])?;
-        while let Some(r) = rows.next()? {
-            take(r, &mut groups, &mut cur, &mut last_key)?;
-        }
-    }
-    let next = peek
-        .query_row(params![bundle, cur.0, cur.1, cur.2, cur.3], |r| {
-            Ok((r.get::<_, i64>(0)?, u128_of(&r.get::<_, Vec<u8>>(1)?)))
+    let feed = view
+        .feeds()
+        .filter(|(f, _)| {
+            view.spec
+                .member(f)
+                .is_some_and(|m| view.spec.compiled_types(m).contains(&picket_rules::RuleType::Ip))
         })
-        .optional()?;
-    for g in groups.iter_mut() {
-        g.sort_by(|a, b| a.order.cmp(&b.order));
-    }
-    Ok((groups, cur, next))
-}
-
-fn u128_of(b: &[u8]) -> u128 {
-    <[u8; 16]>::try_from(b).map(u128::from_be_bytes).unwrap_or(0)
-}
-
-/// A staged row as a rule of the bundle (as [`View`] reads it).
-fn stored_row(r: &rusqlite::Row<'_>, bad: &mut u64) -> rusqlite::Result<Option<Row>> {
-    let rule_type: String = r.get(7)?;
-    let kind: String = r.get(8)?;
-    let key: String = r.get(9)?;
-    let flags: i64 = r.get(10)?;
-    let value_json: String = r.get(11)?;
-    let Some((flags, rule)) = super::source::stored_rule(&rule_type, &kind, &key, flags, &value_json) else {
-        *bad += 1;
-        return Ok(None);
+        .nth(at.feed);
+    let mut bad = 0u64;
+    let Some((feed, _)) = feed else {
+        return Ok((at, Some(sorter), bad));
     };
-    Ok(Some(Row {
+    let (rows, next) = view.ip_page(c, feed, at.cursor.as_ref(), limit, &mut bad)?;
+    if next.is_none() {
+        at.feed += 1;
+    }
+    at.cursor = next;
+    at.rows += rows.len();
+    if at.rows > MAX_IP_RULES {
+        return Err(anyhow!("more than {MAX_IP_RULES} IP rules; the build is refused"));
+    }
+    for r in &rows {
+        if let Some(ip) = r.rule.ip_range() {
+            sorter.push(&stage_rec(ip, r))?;
+        }
+    }
+    at.sorter = Some(sorter);
+    Ok((at, None, bad))
+}
+
+/// Bytes of a staged rule's family and range, which start its record.
+const RANGE_LEN: usize = 1 + 16 + 16;
+/// Bytes of what orders a staged rule: its family, range and entry id.
+const STAGE_KEY: usize = RANGE_LEN + 8;
+
+fn by_stage_key(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    a[..STAGE_KEY].cmp(&b[..STAGE_KEY])
+}
+
+/// A rule of `ip` as the sorter takes it. Its first [`STAGE_KEY`] bytes sort by family (IPv4
+/// first), first address, last address and entry id.
+fn stage_rec(ip: IpRange, r: &Row) -> Vec<u8> {
+    let mut b = Vec::with_capacity(160);
+    b.push(u8::from(!ip.v4));
+    b.extend_from_slice(&ip.first.to_be_bytes());
+    b.extend_from_slice(&ip.last.to_be_bytes());
+    // The sign bit flipped, so that signed ids sort as bytes.
+    b.extend_from_slice(&(r.entry_id ^ i64::MIN).to_be_bytes());
+    let o = &r.order;
+    put_var(&mut b, u64::from(o.position));
+    put_var(&mut b, zigzag(o.line_no));
+    put_var(&mut b, zigzag(i64::from(o.flags)));
+    for s in [
+        o.rule_type,
+        o.kind,
+        &o.key,
+        &o.value_json,
+        &r.feed,
+        &r.first_seen_at,
+    ] {
+        put_bytes(&mut b, s.as_bytes());
+    }
+    b
+}
+
+/// The rule [`stage_rec`] wrote.
+fn row_of_rec(rec: &[u8]) -> Result<Row> {
+    let mut r = Reader::new(rec);
+    r.bytes(RANGE_LEN)?;
+    let entry_id = i64::from_be_bytes(r.array()?) ^ i64::MIN;
+    let position = r.var_u32()?;
+    let line_no = unzigzag(r.var()?);
+    let flags = unzigzag(r.var()?);
+    let mut text = || -> Result<String> { Ok(std::str::from_utf8(r.len_bytes()?)?.to_string()) };
+    let (rule_type, kind, key, value_json) = (text()?, text()?, text()?, text()?);
+    let (feed, first_seen_at) = (text()?, text()?);
+    let (flags, rule) = super::source::stored_rule(&rule_type, &kind, &key, flags, &value_json)
+        .ok_or_else(|| anyhow!("a staged IP rule does not parse"))?;
+    Ok(Row {
         order: OrderKey {
-            position: u32::try_from(r.get::<_, i64>(5)?).unwrap_or(u32::MAX),
-            line_no: r.get(6)?,
+            position,
+            line_no,
             rule_type: rule.rule_type.as_str(),
             kind: rule.kind.as_str(),
             key,
             flags,
             value_json,
         },
-        feed: r.get(4)?,
+        feed,
         rule,
-        first_seen_at: r.get(12)?,
-        entry_id: r.get(3)?,
-    }))
+        first_seen_at,
+        entry_id,
+    })
+}
+
+/// The staged rules not read yet, in order: at least one.
+struct Staged {
+    sorted: Sorted,
+    /// The record of the next one.
+    next: Vec<u8>,
+}
+
+impl Staged {
+    /// `None`: there is no rule.
+    fn start(mut sorted: Sorted) -> Result<Option<Staged>> {
+        let next = sorted.pull()?.map(<[u8]>::to_vec);
+        Ok(next.map(|next| Staged { sorted, next }))
+    }
+
+    /// Moves to the next rule; `None` at the end. An entry staged twice is one rule, the first.
+    fn advance(mut self) -> Result<Option<Staged>> {
+        while let Some(rec) = self.sorted.pull()? {
+            if by_stage_key(rec, &self.next).is_ne() {
+                self.next.clear();
+                self.next.extend_from_slice(rec);
+                return Ok(Some(self));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The family (0: IPv4, 1: IPv6) and first address of the next rule.
+    fn next_at(&self) -> Result<(u8, u128)> {
+        let mut r = Reader::new(&self.next);
+        Ok((r.u8()?, u128::from_be_bytes(r.array()?)))
+    }
+
+    /// One page of family `fam`'s rules: whole range groups (every rule with one first and last
+    /// address), at least `limit` rules unless the family ends first, each group in bundle order.
+    /// Returns the groups and the rules after them.
+    fn read_groups(self, fam: u8, limit: usize) -> Result<(Vec<Vec<Row>>, Option<Staged>)> {
+        let mut groups: Vec<Vec<Row>> = Vec::new();
+        let mut group: Vec<Row> = Vec::new();
+        let mut range = self.next[..RANGE_LEN].to_vec();
+        let mut n = 0;
+        let mut left = Some(self);
+        while let Some(s) = left.take_if(|s| s.next[0] == fam) {
+            if s.next[..RANGE_LEN] != range[..] {
+                groups.push(std::mem::take(&mut group));
+                if n >= limit {
+                    left = Some(s);
+                    break;
+                }
+                range.copy_from_slice(&s.next[..RANGE_LEN]);
+            }
+            group.push(row_of_rec(&s.next)?);
+            n += 1;
+            left = s.advance()?;
+        }
+        if !group.is_empty() {
+            groups.push(group);
+        }
+        for g in &mut groups {
+            g.sort_by(|a, b| a.order.cmp(&b.order));
+        }
+        Ok((groups, left))
+    }
 }
 
 /// The fold of the staged rules while it runs (see the module docs).
@@ -472,10 +500,10 @@ pub struct IpFold {
     /// The previous head's IP shards and their set checksums.
     prev: BTreeMap<IpShardId, SetChecksum>,
     /// The family being swept (0: IPv4, 1: IPv6, 2: done).
-    fam: i64,
-    cursor: StageCursor,
-    /// The next unread row (`None`: every row is read).
-    next: Option<(i64, u128)>,
+    fam: u8,
+    /// The rules not read yet (`None`: every rule is read), and where the next one is.
+    staged: Option<Staged>,
+    next: Option<(u8, u128)>,
     /// The last sweep visited every point below the horizon: read more first.
     starved: bool,
     sweep: Sweep,
@@ -488,7 +516,7 @@ pub struct IpFold {
 }
 
 impl IpFold {
-    pub fn new(ctx: &Ctx) -> IpFold {
+    fn new(ctx: &Ctx, staged: Option<Staged>) -> Result<IpFold> {
         let prev = ctx
             .prev
             .as_ref()
@@ -501,11 +529,11 @@ impl IpFold {
                     .collect()
             })
             .unwrap_or_default();
-        IpFold {
+        Ok(IpFold {
             prev,
             fam: 0,
-            cursor: fam_start(0),
-            next: Some((0, 0)),
+            next: staged.as_ref().map(Staged::next_at).transpose()?,
+            staged,
             starved: true,
             sweep: Sweep::new(),
             shards: BTreeMap::new(),
@@ -519,7 +547,7 @@ impl IpFold {
                 suppressors: ctx.counts.suppressors,
                 ..CompileCounts::default()
             },
-        }
+        })
     }
 
     /// The horizon of the family being swept: the first address of its next unread rule.
@@ -544,18 +572,14 @@ pub async fn fold_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
     let shards_per_step = cx.compiler.step_rows(SHARDS_PER_STEP);
     // Read a page when the sweep needs one.
     if f.fam < 2 && !f.fam_read() && (f.starved || f.sweep.buffered() < rows_per_step.div_ceil(2)) {
-        let (b, cursor) = (bundle.clone(), f.cursor.clone());
-        let (groups, cursor, next, bad) = cx
-            .keys
-            .with_work(&bundle, move |c| {
-                let mut bad = 0u64;
-                let (g, cur, next) = read_groups(c, &b, &cursor, rows_per_step, &mut bad)?;
-                Ok::<_, anyhow::Error>((g, cur, next, bad))
-            })
-            .await?;
-        ctx.bad_rows += bad;
-        f.cursor = cursor;
-        f.next = next;
+        let staged = f
+            .staged
+            .take()
+            .ok_or_else(|| anyhow!("the staged IP rules are missing"))?;
+        let fam = f.fam;
+        let (groups, staged) = on_files(move || staged.read_groups(fam, rows_per_step)).await?;
+        f.next = staged.as_ref().map(Staged::next_at).transpose()?;
+        f.staged = staged;
         for rows in groups {
             for rule in super::compile::compile_ips_ordered(&ctx.wide, &rows, &mut f.counts)? {
                 f.out.rules += 1;
@@ -600,7 +624,6 @@ pub async fn fold_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         }
         if fam_done {
             f.fam += 1;
-            f.cursor = fam_start(f.fam);
             f.sweep = Sweep::new();
             f.starved = true;
         }
@@ -649,7 +672,7 @@ pub async fn fold_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         if !changed.is_empty() {
             let b = bundle.clone();
             let keyset = cx.keys.clone();
-            // Only the work file is written: this holds no writer of `core.db`.
+            // Only the build's work files are written: this holds no writer of `core.db`.
             cx.db
                 .read(move |c| keyset.build(c, &b, fresh).stage_ip_runs(&changed))
                 .await?;
@@ -676,6 +699,7 @@ pub async fn fold_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
 mod tests {
     use super::*;
     use picket_bundle::runs::fold_runs;
+    use picket_rules::Rule;
     use picket_rules::ip::IpRange;
 
     fn rng(seed: u64) -> impl FnMut() -> u64 {
@@ -742,23 +766,173 @@ mod tests {
         out.into()
     }
 
-    /// A next row that can't be read is an error, not the end of the rules: a build that took it for
+    /// A sorter on files in memory that holds `budget` bytes (64 KiB at least) before it writes a run.
+    fn sorter(budget: usize) -> (Sorter, crate::store::fs::MemFs) {
+        use crate::store::fs::{Fs, MemFs};
+        let mem = MemFs::new();
+        let dir = std::path::Path::new("/staging");
+        mem.create_dir_all(dir).unwrap();
+        let fs: crate::store::fs::FsRef = Arc::new(mem.clone());
+        (Sorter::new(&fs, dir, "t", budget, by_stage_key), mem)
+    }
+
+    fn staged(rows: &[Row]) -> (Option<Staged>, crate::store::fs::MemFs) {
+        let (mut s, mem) = sorter(1);
+        for r in rows {
+            s.push(&stage_rec(r.rule.ip_range().unwrap(), r)).unwrap();
+        }
+        assert!(rows.len() < 5_000 || s.spilled_runs() > 1);
+        (Staged::start(s.finish().unwrap()).unwrap(), mem)
+    }
+
+    /// Rules of many feeds, each feed's in address order, in both families: ranges that nest, the
+    /// same range in several feeds, ids and lines of any order, and some entries staged twice.
+    fn rows_of_feeds(seed: u64) -> Vec<Row> {
+        let mut next = rng(seed);
+        let mut out = Vec::new();
+        for f in 0..40u32 {
+            let mut feed: Vec<Row> = (0..200)
+                .map(|i| {
+                    let (net, len) = (next() % 700, 24 + next() % 9);
+                    let key = match next() % 3 {
+                        // Every feed has these two.
+                        _ if i < 2 => format!("10.{i}.0.0/16"),
+                        0 => format!("2001:db8:{net:x}::/{}", len + 24),
+                        _ => format!("10.{}.{}.0/{len}", net % 7, net % 100),
+                    };
+                    let flags = [Flags::B_EXACT, Flags::A_EXACT][(next() % 2) as usize].bits();
+                    let rule = Rule::from_stored("ip", "ip_range", &key, flags, "{}").unwrap();
+                    Row {
+                        order: OrderKey {
+                            position: f,
+                            line_no: (next() % 1_000) as i64 - 10,
+                            rule_type: rule.rule_type.as_str(),
+                            kind: rule.kind.as_str(),
+                            key,
+                            flags,
+                            value_json: "{}".into(),
+                        },
+                        feed: format!("feed-{f}"),
+                        rule,
+                        first_seen_at: format!("2030-01-01T00:00:{:02}Z", next() % 60),
+                        entry_id: (next() >> 20) as i64 - 1_000,
+                    }
+                })
+                .collect();
+            feed.sort_by_key(|r| {
+                let ip = r.rule.ip_range().unwrap();
+                (!ip.v4, ip.first, ip.last)
+            });
+            let again = feed[feed.len() - 1].clone();
+            feed.push(Row {
+                first_seen_at: "again".into(),
+                ..again
+            });
+            out.extend(feed);
+        }
+        out
+    }
+
+    /// The staged rules come in groups as a table keyed by family, range and entry id gives them,
+    /// whatever the page size, and the runs are gone once they are read.
+    #[test]
+    fn staged_rules_come_in_the_order_of_a_table() {
+        for seed in 1..4u64 {
+            let rows = rows_of_feeds(seed);
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            db.execute_batch(
+                r#"CREATE TABLE rules (fam INTEGER, "first" BLOB, "last" BLOB, entry_id INTEGER, i INTEGER,
+                     PRIMARY KEY (fam, "first", "last", entry_id)) WITHOUT ROWID; BEGIN;"#,
+            )
+            .unwrap();
+            for (i, r) in rows.iter().enumerate() {
+                let ip = r.rule.ip_range().unwrap();
+                db.prepare_cached("INSERT OR IGNORE INTO rules VALUES (?1, ?2, ?3, ?4, ?5)")
+                    .unwrap()
+                    .execute(rusqlite::params![
+                        !ip.v4,
+                        ip.first.to_be_bytes(),
+                        ip.last.to_be_bytes(),
+                        r.entry_id,
+                        i
+                    ])
+                    .unwrap();
+            }
+            let mut want: Vec<(IpRange, Vec<Row>)> = Vec::new();
+            for i in db
+                .prepare(r#"SELECT i FROM rules ORDER BY fam, "first", "last", entry_id"#)
+                .unwrap()
+                .query_map([], |r| r.get::<_, usize>(0))
+                .unwrap()
+            {
+                let row = rows[i.unwrap()].clone();
+                let ip = row.rule.ip_range().unwrap();
+                match want.last_mut().filter(|(range, _)| *range == ip) {
+                    Some((_, g)) => g.push(row),
+                    None => want.push((ip, vec![row])),
+                }
+            }
+            for (_, g) in &mut want {
+                g.sort_by(|a, b| a.order.cmp(&b.order));
+            }
+            // One run holds a few feeds, so equal ranges of feeds far apart come from several runs. The
+            // smallest pages below end inside such a group.
+            assert!(
+                want.iter().any(|(_, g)| {
+                    g.len() > 7 && g[g.len() - 1].order.position - g[0].order.position > 20
+                })
+            );
+            let text = |rows: &[Row]| format!("{rows:?}");
+            for limit in [1, 7, 1_000, usize::MAX] {
+                let (mut left, mem) = staged(&rows);
+                let mut at = 0;
+                for fam in [0u8, 1] {
+                    while let Some(s) = left.take_if(|s| s.next[0] == fam) {
+                        let (groups, rest) = s.read_groups(fam, limit).unwrap();
+                        let n: usize = groups.iter().map(Vec::len).sum();
+                        let before_last = n - groups.last().unwrap().len();
+                        assert!(before_last < limit, "{n} rules for a page of {limit}");
+                        for g in groups {
+                            assert_eq!(text(&g), text(&want[at].1), "seed {seed}, group {at}");
+                            at += 1;
+                        }
+                        let next = rest.as_ref().map(|s| s.next_at().unwrap());
+                        let want_next = want.get(at).map(|(ip, _)| (u8::from(!ip.v4), ip.first));
+                        assert_eq!(next, want_next);
+                        assert!(n >= limit || next.is_none_or(|(f, _)| f != fam));
+                        left = rest;
+                    }
+                }
+                assert_eq!(at, want.len());
+                assert!(left.is_none() && mem.files().is_empty());
+            }
+        }
+        assert!(staged(&[]).0.is_none(), "no rule is the end");
+    }
+
+    /// A next rule that can't be read is an error, not the end of the rules: a build that took it for
     /// the end would leave out every rule from there on.
     #[test]
-    fn a_failed_read_of_the_next_row_is_not_the_end_of_the_rules() {
-        let c = Connection::open_in_memory().unwrap();
-        // The work file's columns, without its type checks: a text address can't be read.
-        c.execute_batch(
-            r#"CREATE TABLE bundle_build_ip_rules(bundle_id, fam, "first", "last", entry_id, feed_id, position,
-                 line_no, rule_type, kind, key, flags, value_json, first_seen_at);
-               INSERT INTO bundle_build_ip_rules(bundle_id, fam, "first", "last", entry_id)
-                 VALUES ('b', 1, 'text', x'00', 1);"#,
-        )
-        .unwrap();
-        let read = |c: &Connection| read_groups(c, "b", &fam_start(0), 10, &mut 0);
-        assert!(read(&c).is_err(), "the failed read ended the rules");
-        c.execute("DELETE FROM bundle_build_ip_rules", []).unwrap();
-        assert_eq!(read(&c).unwrap().2, None, "no row is the end");
+    fn a_failed_read_of_the_next_rule_is_not_the_end_of_the_rules() {
+        let rows = rows_of_feeds(1);
+        // Runs of several frames: the damage is past the first one, which the merge reads as it starts.
+        let (mut s, mem) = sorter(256 << 10);
+        for r in &rows {
+            s.push(&stage_rec(r.rule.ip_range().unwrap(), r)).unwrap();
+        }
+        let run = mem.files()[0].clone();
+        let mut bytes = mem.read(&run).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        mem.overwrite(&run, &bytes);
+        let mut read = Staged::start(s.finish().unwrap());
+        assert!(matches!(read, Ok(Some(_))));
+        for fam in [0u8, 1] {
+            if let Ok(Some(s)) = read {
+                read = s.read_groups(fam, usize::MAX).map(|(_, left)| left);
+            }
+        }
+        assert!(read.is_err(), "the failed read ended the rules");
     }
 
     /// The sweep, fed in pages with small work budgets, gives fold_runs' runs and rich sets, also of
