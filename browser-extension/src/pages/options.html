@@ -37,73 +37,76 @@
         </p>
       </section>
 
-      <section>
-        <h2>Updates</h2>
-        <p>
-          Core serves this extension's Brave and Firefox builds for its release, with their SHA-256 sums
-          and install steps. To update, install the newer build the same way as the first.
-        </p>
-        <p id="update-none" class="hint" hidden>Enter core's UI URL above to link to them.</p>
-        <p id="update-link-row" hidden>
-          <a id="update-link" target="_blank" rel="noopener noreferrer">Open Browser integration in Picket</a>
-        </p>
-      </section>
+      <!-- Shown once the settings are read: what they show above would move these. -->
+      <div id="rest" hidden>
+        <section>
+          <h2>Updates</h2>
+          <p>
+            Core serves this extension's Brave and Firefox builds for its release, with their SHA-256 sums
+            and install steps. To update, install the newer build the same way as the first.
+          </p>
+          <p id="update-none" class="hint" hidden>Enter core's UI URL above to link to them.</p>
+          <p id="update-link-row" hidden>
+            <a id="update-link" target="_blank" rel="noopener noreferrer">Open Browser integration in Picket</a>
+          </p>
+        </section>
 
-      <section>
-        <h2>Blocked sub-resources</h2>
-        <label class="check">
-          <input type="checkbox" id="detection" />
-          <span>Detect blocked requests inside pages (images, scripts, frames) and list them in the popup</span>
-        </label>
-        <p class="hint">
-          Needs access to the requests of every site. The extension still sends nothing anywhere but the
-          edge: a failed request's host name is probed at the edge, which already resolves it.
-        </p>
-        <output id="detection-status" class="status" aria-live="polite" hidden></output>
-      </section>
+        <section>
+          <h2>Blocked sub-resources</h2>
+          <label class="check">
+            <input type="checkbox" id="detection" />
+            <span>Detect blocked requests inside pages (images, scripts, frames) and list them in the popup</span>
+          </label>
+          <p class="hint">
+            Needs access to the requests of every site. The extension still sends nothing anywhere but the
+            edge: a failed request's host name is probed at the edge, which already resolves it.
+          </p>
+          <output id="detection-status" class="status" aria-live="polite" hidden></output>
+        </section>
 
-      <section>
-        <h2>Browser lists</h2>
-        <p>
-          Picket publishes a profile's browser rules (rules a DNS answer can't apply, such as page paths
-          and element hiding) as filter lists for this browser's content blocker. Subscribe to one.
-          Names Picket blocks only by DNS are in neither profile list.
-        </p>
-        <label for="list-kind">List</label>
-        <select id="list-kind">
-          <option value="all">All browser rules: any browser, also one that may resolve elsewhere</option>
-          <option value="not_covered_by_dns">Browser rules Picket DNS doesn't already cover: a browser that always resolves through Picket</option>
-          <option value="bundle">One bundle's browser rules (for a profile without browser lists)</option>
-        </select>
-        <p id="list-kind-hint" class="hint"></p>
-        <label for="list-id" id="list-id-label">Profile ID</label>
-        <input id="list-id" type="text" placeholder="default" autocomplete="off" spellcheck="false" />
-        <label for="list-base">Downloads address</label>
-        <input id="list-base" type="url" placeholder="https://picket.home.arpa:8444" autocomplete="off" spellcheck="false" />
-        <p class="hint">Copy the Downloads address from Administration in Picket. Port 8444 is suggested by default. For managed HTTPS, trust the LAN CA.</p>
-        <label for="list-url">Subscription URL</label>
-        <div class="row">
-          <input id="list-url" type="text" readonly />
-          <button type="button" id="copy-url" class="secondary">Copy</button>
-        </div>
-        <output id="list-status" class="status" aria-live="polite" hidden></output>
-        <h3>Brave</h3>
-        <p>
-          Open <code>brave://settings/shields/filters</code>, choose <em>Add custom filter list</em> and paste the
-          URL. Brave's built-in lists stay on; a subscribed list's network exceptions cancel built-in
-          blocks, but its site-specific cosmetic exceptions don't.
-        </p>
-        <h3>Firefox</h3>
-        <p>
-          In uBlock Origin's dashboard, open <em>Filter lists</em>, tick <em>Import…</em> under
-          <em>Custom</em>, paste the URL and press <em>Apply changes</em>. All of uBlock Origin's lists share one
-          engine, so every exception applies to every list.
-        </p>
-        <p class="hint">
-          A temporary allow lifts only Picket's DNS or firewall block on this device. A browser rule for the
-          name, in a Picket browser list or in the content blocker's own lists, can still block it.
-        </p>
-      </section>
+        <section>
+          <h2>Browser lists</h2>
+          <p>
+            Picket publishes a profile's browser rules (rules a DNS answer can't apply, such as page paths
+            and element hiding) as filter lists for this browser's content blocker. Subscribe to one.
+            Names Picket blocks only by DNS are in neither profile list.
+          </p>
+          <label for="list-kind">List</label>
+          <select id="list-kind">
+            <option value="all">All browser rules: any browser, also one that may resolve elsewhere</option>
+            <option value="not_covered_by_dns">Browser rules Picket DNS doesn't already cover: a browser that always resolves through Picket</option>
+            <option value="bundle">One bundle's browser rules (for a profile without browser lists)</option>
+          </select>
+          <p id="list-kind-hint" class="hint"></p>
+          <label for="list-id" id="list-id-label">Profile ID</label>
+          <input id="list-id" type="text" placeholder="default" autocomplete="off" spellcheck="false" />
+          <label for="list-base">Downloads address</label>
+          <input id="list-base" type="url" placeholder="https://picket.home.arpa:8444" autocomplete="off" spellcheck="false" />
+          <p class="hint">Copy the Downloads address from Administration in Picket. Port 8444 is suggested by default. For managed HTTPS, trust the LAN CA.</p>
+          <label for="list-url">Subscription URL</label>
+          <div class="row">
+            <input id="list-url" type="text" readonly />
+            <button type="button" id="copy-url" class="secondary">Copy</button>
+          </div>
+          <output id="list-status" class="status" aria-live="polite" hidden></output>
+          <h3>Brave</h3>
+          <p>
+            Open <code>brave://settings/shields/filters</code>, choose <em>Add custom filter list</em> and paste the
+            URL. Brave's built-in lists stay on; a subscribed list's network exceptions cancel built-in
+            blocks, but its site-specific cosmetic exceptions don't.
+          </p>
+          <h3>Firefox</h3>
+          <p>
+            In uBlock Origin's dashboard, open <em>Filter lists</em>, tick <em>Import…</em> under
+            <em>Custom</em>, paste the URL and press <em>Apply changes</em>. All of uBlock Origin's lists share one
+            engine, so every exception applies to every list.
+          </p>
+          <p class="hint">
+            A temporary allow lifts only Picket's DNS or firewall block on this device. A browser rule for the
+            name, in a Picket browser list or in the content blocker's own lists, can still block it.
+          </p>
+        </section>
+      </div>
     </main>
   </body>
 </html>

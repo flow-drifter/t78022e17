@@ -46,6 +46,11 @@ body {
   color: var(--text);
 }
 
+/* Room for a scrollbar, so that one appearing as a page fills in doesn't move the card. */
+html:has(body.page) {
+  scrollbar-gutter: stable;
+}
+
 body.page {
   min-height: 100vh;
   padding: 48px 16px;
@@ -73,6 +78,11 @@ body.page {
   letter-spacing: 0.02em;
 }
 
+/* The block page's "Go back". */
+.brand button {
+  margin-left: auto;
+}
+
 h1 {
   margin: 16px 0 8px;
   font-size: 1.6rem;
@@ -89,7 +99,8 @@ h3 {
   font-size: 0.95rem;
 }
 
-section + section {
+section + section,
+#rest > section {
   border-top: 1px solid var(--border);
   margin-top: 24px;
 }
@@ -257,11 +268,10 @@ body.popup h2 {
   font-size: 0.95rem;
 }
 
-body.popup footer {
-  margin-top: 12px;
-  border-top: 1px solid var(--border);
-  padding-top: 8px;
-  justify-content: flex-end;
+body.popup nav {
+  margin-top: 8px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
 }
 
 .list {

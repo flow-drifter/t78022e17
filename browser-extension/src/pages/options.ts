@@ -88,6 +88,7 @@ export function listUrl(kind: ListKind, rawId: string, rawBase: string): UrlChec
 
 export function startOptions(env: OptionsEnv = defaultEnv()): void {
   const form = byId('settings', HTMLFormElement);
+  const rest = byId('rest', HTMLElement);
   const edgeInput = byId('edge-url', HTMLInputElement);
   const coreInput = byId('core-url', HTMLInputElement);
   const save = byId('save', HTMLButtonElement);
@@ -270,5 +271,7 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
     } else if (!s.value.edgeAccess) {
       show(settingsStatus, 'The extension has no access to the edge: press "Save and test" to grant it.', 'error');
     }
-  })();
+  })().finally(() => {
+    rest.hidden = false;
+  });
 }
