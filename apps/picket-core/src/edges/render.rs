@@ -794,15 +794,16 @@ pub fn keep(
     withdraw_networks(&mut config, state);
     withdraw_ended_trials(model, &mut config, &mut targets.bundles);
     // Keep the controller in a held config in sync with the controller in force:
-    // - same controller identity (URL, key secret, trust settings, ignoring `refresh_s`):
-    //   adopt rotated generation/key revision when readable, preserve the working revision while
-    //   the same generation's secret is unavailable, or drop the controller if the generation
-    //   changed while the secret is unreadable;
+    // - same key secret and trust settings (ignoring `refresh_s`): adopt the address, and the
+    //   rotated generation/key revision when readable, preserve the working revision while the same
+    //   generation's secret is unavailable, or drop the controller if the generation changed while the
+    //   secret is unreadable;
     // - replaced controller: adopt the new controller when its secret is readable, else remove the
     //   old one so the edge stops polling the replaced console;
     // - removed controller: remove it from the held config.
     match (config.unifi.controller.take(), state.unifi_controller.as_ref()) {
-        (Some(mut held), Some(now)) if same_controller_identity(&held, now) => {
+        (Some(mut held), Some(now)) if same_credentials(&held, now) => {
+            held.url.clone_from(&now.url);
             if let Some(revision) = api_key_revision(now, state) {
                 held.generation.clone_from(&now.generation);
                 held.api_key_revision = revision;
@@ -890,14 +891,14 @@ pub fn is_edge_name(listeners: &[Listener], name: picket_wire::NameRef<'_>) -> b
         })
 }
 
-/// Whether `a` and `b` name the same controller URL, key secret and trust settings (ignoring
-/// non-identity settings like `refresh_s` and version fields `generation` / `api_key_revision`).
-pub(super) fn same_controller_identity(
+/// Whether `a` and `b` name the same key secret and trust settings. The address may differ within a
+/// generation.
+pub(super) fn same_credentials(
     a: &picket_api::unifi::ControllerConfig,
     b: &picket_api::unifi::ControllerConfig,
 ) -> bool {
-    (&a.url, &a.api_key, &a.trust_store, a.mozilla_roots, &a.pin_sha256)
-        == (&b.url, &b.api_key, &b.trust_store, b.mozilla_roots, &b.pin_sha256)
+    (&a.api_key, &a.trust_store, a.mozilla_roots, &a.pin_sha256)
+        == (&b.api_key, &b.trust_store, b.mozilla_roots, &b.pin_sha256)
 }
 
 /// Whether `c`'s API key secret is currently `Read::Unavailable`.
@@ -907,17 +908,15 @@ fn controller_secret_unavailable(c: &picket_api::unifi::ControllerConfig, state:
 }
 
 /// The last usable `api_key_revision` for `c` when its secret is temporarily unavailable, only for
-/// the exact same controller generation and identity so a replacement controller never inherits
+/// the exact same controller generation and credentials so a replacement controller never inherits
 /// its predecessor's key.
 fn preserved_key_revision(c: &picket_api::unifi::ControllerConfig, state: &EdgeState) -> Option<String> {
     if !controller_secret_unavailable(c, state) {
         return None;
     }
     let prev = state.previous_unifi_controller.as_ref()?;
-    (prev.generation == c.generation
-        && same_controller_identity(prev, c)
-        && !prev.api_key_revision.is_empty())
-    .then(|| prev.api_key_revision.clone())
+    (prev.generation == c.generation && same_credentials(prev, c) && !prev.api_key_revision.is_empty())
+        .then(|| prev.api_key_revision.clone())
 }
 
 /// Every secret name `cfg` references (lookup providers, proxies, and UniFi controller).

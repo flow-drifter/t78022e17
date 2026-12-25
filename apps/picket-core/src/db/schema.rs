@@ -259,9 +259,11 @@ pub struct Schema {
 /// `edge_status` has one flag for unverified NAT repairs (`nat_repair_unverified`).
 /// Version 110: feed runs are numbered in the order they were applied (`retro_runs.seq`), and the
 /// flag for unverified NAT repairs is kept per redirect (`edge_nat_unverified`).
+/// Version 111: the address a controller was last proven at (`unifi_controllers.proven_url`), and its
+/// console's gateway (`unifi_sites.gateway_mac`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 110,
+    version: 111,
     sql: CORE_SQL,
 };
 
@@ -2580,7 +2582,10 @@ CREATE TABLE unifi_controllers (
     refresh_at TEXT,
     -- Set when a read of this generation reports more than one site; cleared only by an accepted
     -- complete read of a supported single-site controller (or when the controller changes).
-    multi_site_refused INTEGER NOT NULL DEFAULT 0
+    multi_site_refused INTEGER NOT NULL DEFAULT 0,
+    -- The address the console was last proven at. While url is another one, no read has shown yet that
+    -- the same console answers there: the edge may write nothing.
+    proven_url TEXT NOT NULL
 ) STRICT;
 
 -- The controller reads the edges sent: each edge's newest by arrival sequence (`seq`), and each a
@@ -2618,7 +2623,10 @@ CREATE TABLE unifi_sites (
     observed_at TEXT NOT NULL,
     -- The controller's max_age_s when the read was stored: a later, longer one never revives it.
     max_age_s INTEGER NOT NULL,
-    body_json TEXT NOT NULL
+    body_json TEXT NOT NULL,
+    -- The MAC of the console's gateway, by the last read that showed exactly one connected: it tells the
+    -- same console at a new address.
+    gateway_mac TEXT
 ) STRICT;
 
 -- A network of an edge's controller mapped to a profile, by its controller id (a rename keeps it).

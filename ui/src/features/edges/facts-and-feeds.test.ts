@@ -10,6 +10,7 @@ import {
   diagLogWords,
   eventWords,
   isControllerGenerationChange,
+  isControllerTrustChange,
   isNatCleanupDismissible,
   KEY_RE,
   normalizeEdgeKey,
@@ -233,6 +234,8 @@ describe("edge facts and release wording", () => {
     const current = { url: "https://198.51.100.1", api_key_secret: "k1", trust_store: null, pin_sha256: null };
     expect(isControllerGenerationChange({ ...current }, current)).toBe(false);
     expect(isControllerGenerationChange({ ...current, url: "https://198.51.100.2" }, current)).toBe(true);
+    expect(isControllerTrustChange({ ...current }, current)).toBe(false);
+    expect(isControllerTrustChange({ ...current, api_key_secret: "k2" }, current)).toBe(true);
     expect(isControllerGenerationChange({ ...current, api_key_secret: "k2" }, current)).toBe(true);
     expect(isControllerGenerationChange({ ...current, trust_store: "ca-1" }, current)).toBe(true);
     expect(isControllerGenerationChange({ ...current, pin_sha256: hex }, current)).toBe(true);

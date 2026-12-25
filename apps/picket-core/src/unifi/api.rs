@@ -196,6 +196,7 @@ fn check_controller_with_secrets(
         max_age_s,
         updated_at: now.to_owned(),
         multi_site_refused: false,
+        proven_url: String::new(),
     })
 }
 
@@ -2327,7 +2328,7 @@ pub fn routes() -> Routes {
             Op::put(
                 "/unifi/controllers/{edge}",
                 "putUnifiController",
-                "Set the edge's own UniFi controller: the console URL of a single-site controller (such as the UniFi gateway's own Network application; the edge refuses one that lists more than one site), the secret holding the API key (an admin's: Picket also writes), how its certificate is trusted, the refresh period and the assignments' maximum age. Another URL, key secret, trust store or pin starts a new generation: the old one's snapshot and reads go, and bindings and writes made under it don't apply until confirmed again",
+                "Set the edge's own UniFi controller: the console URL of a single-site controller (such as the UniFi gateway's own Network application; the edge refuses one that lists more than one site), the secret holding the API key (an admin's: Picket also writes), how its certificate is trusted, the refresh period and the assignments' maximum age. Another key secret, trust store or pin starts a new generation: the old one's snapshot and reads go, and bindings and writes made under it don't apply until confirmed again. Another URL alone does so too unless the same console (its site and gateway) answers there; until a read shows that, the edge writes nothing to it",
                 T,
             )
             .query::<ControllerEdit>()
@@ -2530,6 +2531,7 @@ mod tests {
                 max_age_s: 3600,
                 updated_at: now_s.clone(),
                 multi_site_refused: false,
+                proven_url: String::new(),
             },
         );
         inputs.snapshots.insert("e1".into(), snap);

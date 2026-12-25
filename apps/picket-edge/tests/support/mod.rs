@@ -995,6 +995,13 @@ pub fn split_config(v: &serde_json::Value) -> (Vec<u8>, String, Vec<u8>) {
             requests.insert(k.into(), x);
         }
     }
+    // Core grants writes at the controller's address in force, unless the test names another.
+    let url = policy.get("unifi").map(|u| u["controller"]["url"].clone());
+    if let (Some(a), Some(url)) = (requests.get_mut("controller_authority"), url)
+        && a.get("url").is_none()
+    {
+        a["url"] = url;
+    }
     let config = serde_json::to_vec(&Value::Object(policy)).unwrap();
     let config_id = picket_api::ids::object_id(&config);
     manifest.insert("config".into(), config_id.clone().into());

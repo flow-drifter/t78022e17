@@ -581,10 +581,10 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
     // Clear pin and change Console URL -> shows inline warning, prompts confirmation, Cancel keeps draft, Confirm preserves ca-missing & timings!
     fireEvent.change(pinArea, { target: { value: "" } });
     fireEvent.change(within(ctlSection).getByLabelText("Console URL"), { target: { value: "https://198.51.100.2" } });
-    expect(within(ctlSection).getByText("Controller replacement starts a new generation")).toBeInTheDocument();
+    expect(within(ctlSection).getByText("The same console must answer there")).toBeInTheDocument();
 
     fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
-    expect(await screen.findByText("Replace UniFi controller?")).toBeInTheDocument();
+    expect(await screen.findByText("Change the console's address?")).toBeInTheDocument();
     const dialog = screen.getByRole("dialog");
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
@@ -592,7 +592,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
     expect(within(ctlSection).getByLabelText("Console URL")).toHaveValue("https://198.51.100.2");
 
     fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Change address" }));
     expect(await screen.findByText("UniFi controller saved")).toBeInTheDocument();
     expect(putControllers).toHaveLength(2);
     expect(putControllers[1]?.trust_store).toBe("ca-missing");

@@ -200,6 +200,21 @@ pub struct Controller {
     /// A read of this controller generation reported more than one site; cleared only by an
     /// accepted complete read of a supported single-site controller.
     pub multi_site_refused: bool,
+    /// The address the console was last proven at. While `url` is another one, no read has shown yet
+    /// that the same console answers there.
+    pub proven_url: String,
+}
+
+impl Controller {
+    /// Whether the console that `url` reaches is the one this generation is of.
+    pub fn proven(&self) -> bool {
+        self.url == self.proven_url
+    }
+
+    /// Whether its edge may change anything on it now.
+    pub fn writable(&self) -> bool {
+        self.proven() && !self.multi_site_refused
+    }
 }
 
 /// An edge's last complete read of its controller's site.
@@ -675,7 +690,7 @@ pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
 /// expired or dated ahead of core's clock so edges pause deploys without revoking pins or certificates.
 pub fn ap_guard_targets(inputs: &Inputs, edge: &str) -> Option<Vec<picket_api::edge_config::ApGuardTarget>> {
     let controller = inputs.controller(edge)?;
-    if controller.multi_site_refused {
+    if !controller.writable() {
         return None;
     }
     let snapshot = inputs.snapshots.get(edge)?;
@@ -899,14 +914,16 @@ pub fn edge_inputs(
 }
 
 /// `def`'s right to write to its controller in force (`requests.controller_authority`); `None`
-/// for an edge without one yet or while a multi-site refusal holds.
+/// for an edge without one yet, while a multi-site refusal holds, and until a read at a new address has
+/// shown the same console.
 pub fn authority(inputs: &Inputs, def: &EdgeDef) -> Option<picket_api::unifi::ControllerAuthority> {
     let c = inputs.controller(&def.id)?;
-    if c.multi_site_refused {
+    if !c.writable() {
         return None;
     }
     Some(picket_api::unifi::ControllerAuthority {
         generation: c.generation.clone(),
+        url: c.url.clone(),
     })
 }
 

@@ -135,7 +135,8 @@ pub const RETRY_S: u32 = 10;
 #[serde(default)]
 pub struct ControllerConfig {
     /// The controller's generation: a new one each time the console, its key or its trust
-    /// changes. Opaque, compared for equality only. A read carries the generation
+    /// changes. Another address keeps it while core has yet to see which console answers there
+    /// ([`ControllerAuthority::url`]). Opaque, compared for equality only. A read carries the generation
     /// it was made under ([`Inventory::generation`]) and a write the one it was asked under
     /// ([`ControllerWrite::generation`]): neither crosses into another.
     pub generation: String,
@@ -219,6 +220,9 @@ pub struct Inventory {
     /// The controller generation the read was made under ([`ControllerConfig::generation`]).
     /// Core stores a read only under the generation in force when it arrives.
     pub generation: String,
+    /// The address it was read at ([`ControllerConfig::url`]): core takes only a read of the address
+    /// in force.
+    pub url: String,
     #[serde(with = "crate::time::micros")]
     #[schemars(with = "String")]
     pub started_at: Timestamp,
@@ -618,11 +622,14 @@ impl WriteOp {
 /// What core lets an edge do to its controller now (`requests.controller_authority`).
 /// It travels with the requests, apart from the config: a config core holds back, or one the
 /// edge fails to activate, keeps the controller it names, but never the right to write to it.
-/// The edge writes only while this names the generation of the config it runs.
+/// The edge writes only while this names the generation and the address of the config it runs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ControllerAuthority {
     /// The controller generation in force ([`ControllerConfig::generation`]).
     pub generation: String,
+    /// The address the console was proven at ([`ControllerConfig::url`]): a generation outlives a
+    /// change of only the address.
+    pub url: String,
 }
 
 /// A write core asks an edge to make on its controller. The id is the idempotency key: the edge makes

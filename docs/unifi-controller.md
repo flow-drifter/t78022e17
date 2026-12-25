@@ -127,13 +127,16 @@ the profile before you confirm. A profile that a network uses cannot be deleted.
 
 ## Replacing the controller
 
-Changing an edge's console URL, API key secret, trust store or pin starts a new
-generation of its controller. Another edge's controller is unaffected.
+Changing an edge's API key secret, trust store or pin starts a new
+generation of its controller, also together with the console URL. Changing only the URL
+[can keep it](#changing-only-the-address). Another edge's controller is unaffected.
 Replacing the key value in Secrets has the same effect, even if the name
 stays the same. Changing the trust store's certificates or Mozilla roots also
 starts a new generation. Renaming the store keeps its existing approvals.
 A controller can't be removed on its own: it goes when its edge is deleted.
-Plan for DNS refusals while you confirm assignments and network policies.
+Plan for DNS refusals while you confirm assignments and network policies. Clients of guest and
+DMZ networks can get timeouts instead: UniFi no longer lets their redirected DNS in, while the old
+redirect rules stay.
 
 Picket discards the old generation's snapshot and reads and refuses any read
 or write made under it. Network bindings remain but grant nothing until you confirm
@@ -145,6 +148,24 @@ Remove obsolete assignments in **Inactive assignments**. Changing only
 the refresh period or the maximum age keeps the generation. See the
 [capability checks](benchmarks/unifi-network-api.md) for version and permission
 limits.
+
+### Changing only the address
+
+If only the console URL changes and the same console answers there, network bindings,
+network policies, redirect rules and firewall policies stay in force, and DNS goes on.
+
+- **Proof.** Core compares the first complete read at the new address with what it recorded
+  before: the site's ID, and the MAC of the console's gateway. A copy of the site restored on
+  another console has the same ID but another gateway.
+- **Until then,** the edge changes nothing in UniFi, and the last snapshot keeps its ordinary
+  lifetime: if no read proves the console before the maximum age, DNS is refused as it is when
+  the console can't be reached.
+- **Another site or gateway** is another console. It starts a new generation, as above.
+- **No gateway connected** in that read tells nothing (`console_unproven` in the last read's
+  error). The edge reads again until one is.
+- **No gateway recorded,** because no read ever showed exactly one connected: the change starts a
+  new generation at once.
+- **Back to the old address** before the new one is proven costs nothing.
 
 ## Assignment lifetime and recovery
 

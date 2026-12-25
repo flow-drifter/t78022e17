@@ -464,10 +464,16 @@ they go on bypassing the filter after the edge is back:
   forgets a rule only if it is the edge's own, was proven under the controller generation in force,
   and the site is the one the edge's last stored read is of. If Core can't be told, the cleanup still
   succeeds, and the rules stay listed until a person dismisses them.
+- **Another address of the same console** keeps the generation, and with it every rule. Core
+  withholds the edge's authority until a read at the new address has
+  [proven the console](unifi-controller.md#changing-only-the-address); nothing is created, changed or
+  removed until then.
 - **A new controller generation.** Each rule recorded under the old generation is `unproven`,
   even if one with its id is listed: the new generation may reach another controller. The
   running edge neither changes nor removes it (`cleanup-unifi` still can, on the console and
   site it was recorded on), and while it still redirects a network's DNS it is a conflict there.
+  Until the networks are confirmed, clients get refusals. Those of guest and DMZ networks can get
+  timeouts: the policy that let their redirected DNS in is gone, while the redirect stays.
   It stays listed until a person removes it in UniFi and dismisses it.
 - **A rule changed outside Picket.** One that lost its prefix, or is for another network or family,
   is `released`: Picket leaves it to the administrator. It stays listed until the edge reads it

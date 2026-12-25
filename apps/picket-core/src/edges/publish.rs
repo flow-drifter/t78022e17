@@ -750,15 +750,21 @@ impl Publisher {
             let mut config_changed = super::render::withdraw_networks(&mut config, es);
             config_changed |= super::render::withdraw_ended_trials(model, &mut config, &mut manifest.bundles);
             // A held config cannot keep polling a replaced or removed controller while Core
-            // rejects its uploads under the new generation.
-            if let Some(held_c) = &config.unifi.controller
-                && es.unifi_controller.as_ref().is_none_or(|now| {
-                    held_c.generation != now.generation
-                        || !super::render::same_controller_identity(held_c, now)
-                })
-            {
-                config.unifi.controller = None;
-                config_changed = true;
+            // rejects its uploads under the new generation. The same one follows its address.
+            if let Some(held_c) = &mut config.unifi.controller {
+                match es.unifi_controller.as_ref().filter(|now| {
+                    held_c.generation == now.generation && super::render::same_credentials(held_c, now)
+                }) {
+                    Some(now) if held_c.url == now.url => {}
+                    Some(now) => {
+                        held_c.url.clone_from(&now.url);
+                        config_changed = true;
+                    }
+                    None => {
+                        config.unifi.controller = None;
+                        config_changed = true;
+                    }
+                }
             }
             if config_changed || manifest != p.manifest {
                 if let Some(c) = p.with_manifest(manifest, decision.clone(), config) {
@@ -1715,7 +1721,7 @@ fn candidate(
                 .and_then(|p| p.config.unifi.controller.as_ref())
                 .filter(|prev| {
                     prev.generation == c.generation
-                        && super::render::same_controller_identity(prev, c)
+                        && super::render::same_credentials(prev, c)
                         && !prev.api_key_revision.is_empty()
                         && env_rev == Some(&prev.api_key_revision)
                 })

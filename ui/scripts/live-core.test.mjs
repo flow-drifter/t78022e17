@@ -2673,6 +2673,7 @@ async function exerciseControllerAndSafeDelete(page, adminUrl, edgePort, approve
   const invRes = await postEdgeHttpJson(edgePort, rotatedId, "/v1/unifi/inventory", {
     read_id: "read-e2e-0001",
     generation: activeCtl.generation,
+    url: activeCtl.url,
     started_at: invNow,
     observed_at: invNow,
     clock_synced: true,
@@ -3318,6 +3319,7 @@ async function setupQueriesUnifiAssignment(page, adminUrl, edgePort, edgeIdentit
   const invRes = await postEdgeHttpJson(edgePort, edgeIdentity, "/v1/unifi/inventory", {
     read_id: "e2e-q-read-1",
     generation: ctl.generation,
+    url: ctl.url,
     started_at: invNow,
     observed_at: invNow,
     clock_synced: true,
@@ -5249,6 +5251,7 @@ function buildClientsE2eInventory({ readId, generation, observedAt, laptopName, 
   return {
     read_id: readId,
     generation,
+    url: "https://192.0.2.1",
     started_at: observedAt,
     observed_at: observedAt,
     clock_synced: true,
@@ -5726,7 +5729,8 @@ test("inactive assignments block profile deletion until removed after controller
   await api("POST", "/profiles", { id: "extra", name: "Extra profile" });
   const edge = await createSyntheticTestEdge(t, page, core, "Cleanup Gateway");
   await api("PUT", "/secrets/controller-test", { value: "synthetic-test-key" });
-  const controller = (url) => api("PUT", "/unifi/controllers/" + edge.id, { url, api_key_secret: "controller-test" });
+  const controller = (url, pin_sha256) =>
+    api("PUT", "/unifi/controllers/" + edge.id, { url, api_key_secret: "controller-test", pin_sha256 });
   const { generation } = await controller("https://192.0.2.1");
   await edge.postInventory(buildClientsE2eInventory({
     readId: "cleanup-1", generation, observedAt: edge.isoMicros(Date.now() - 1000), laptopName: "Laptop", laptopGroups: [],
@@ -5736,7 +5740,7 @@ test("inactive assignments block profile deletion until removed after controller
     const preview = await api("POST", "/unifi/preview", change);
     await api("POST", "/unifi/bindings?token=" + encodeURIComponent(preview.edges[0].token), change);
   }
-  const replacement = await controller("https://192.0.2.2");
+  const replacement = await controller("https://192.0.2.2", "b".repeat(64));
   assert.notEqual(replacement.generation, generation);
   assert.deepEqual(await api("GET", "/unifi/networks"), []);
   const profileUrl = core.adminUrl + "/profiles/extra/settings";

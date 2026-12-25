@@ -572,8 +572,15 @@ export function isControllerGenerationChange(
   next: Readonly<{ url: string; api_key_secret: string; trust_store: string | null; pin_sha256: string | null }>,
   current: Readonly<Pick<ControllerView, "url" | "api_key_secret" | "trust_store" | "pin_sha256">>,
 ): boolean {
+  return next.url.trim() !== current.url || isControllerTrustChange(next, current);
+}
+
+/** Another key or trust is always another controller; with only another address, Core first looks who answers there. */
+export function isControllerTrustChange(
+  next: Readonly<{ api_key_secret: string; trust_store?: string | null; pin_sha256?: string | null }>,
+  current: Readonly<Pick<ControllerView, "api_key_secret" | "trust_store" | "pin_sha256">>,
+): boolean {
   return (
-    next.url.trim() !== current.url ||
     next.api_key_secret.trim() !== current.api_key_secret ||
     (next.trust_store || null) !== (current.trust_store ?? null) ||
     (next.pin_sha256?.toLowerCase() || null) !== (current.pin_sha256?.toLowerCase() ?? null)

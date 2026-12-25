@@ -408,10 +408,10 @@ const TABLET_ID = "c-tablet";
  */
 async function listClients(edge, opts, clients) {
   await ok("PUT", "/secrets/unifi_capture_key", { value: "capture-key" });
-  const { generation } = await ok("PUT", `/unifi/controllers/${edge}`, { url: "https://192.0.2.1", api_key_secret: "unifi_capture_key" });
+  const { generation, url } = await ok("PUT", `/unifi/controllers/${edge}`, { url: "https://192.0.2.1", api_key_secret: "unifi_capture_key" });
   const at = ts(Date.now());
   const read = {
-    read_id: `listed-${edge}`, generation, started_at: at, observed_at: at, clock_synced: true, complete: true,
+    read_id: `listed-${edge}`, generation, url, started_at: at, observed_at: at, clock_synced: true, complete: true,
     capabilities: { groups: true, tags: true, adoption: true },
     site: { id: "s1", name: "default", desc: "Home", networks: [], clients: clients.map(([id, mac, name]) => ({ id, mac, ...(name ? { name } : {}) })), devices: [], groups: [], tags: [] },
   };

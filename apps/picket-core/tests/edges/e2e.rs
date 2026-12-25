@@ -8,6 +8,7 @@ use crate::common;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 use common::edge::eventually;
@@ -567,6 +568,64 @@ async fn a_moved_network_keeps_its_dns_while_the_edges_config_is_held() {
         eventually_long(|| async { blocked(addr, "late.example").await }).await,
         "by the new profile's list"
     );
+    r.shutdown().await;
+}
+
+/// The console gets another address, and then the first one again: DNS answers all the while, and no
+/// network has to be confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dns_goes_on_while_the_consoles_address_changes() {
+    use common::bundles::{build, save};
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    save(&c, "manual-block", "||blocked.example^\n").await;
+    build(&c, "block-common").await.unwrap();
+    let d = dirs();
+    let (r, id) = approved(&c, &d).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(eventually_long(|| async { !edge.dns.listeners.local_addrs("dns").is_empty() }).await);
+    let console = common::unifi::assign_simulated(&c, &edge, &id, "default").await;
+    let addr = edge.dns.listeners.local_addrs("dns")[0];
+    assert!(eventually_long(|| async { blocked(addr, "blocked.example").await }).await);
+    let path = format!("/unifi/controllers/{id}");
+    let (_, before) = common::bundles::get(&c, &path).await;
+
+    let asked = AtomicUsize::new(0);
+    let done = AtomicBool::new(false);
+    let clients = async {
+        let every = Duration::from_millis(20);
+        let mut pace = common::wait::Retry::new(Duration::from_secs(600), every, every);
+        while !done.load(SeqCst) {
+            assert!(blocked(addr, "blocked.example").await, "DNS stopped");
+            asked.fetch_add(1, SeqCst);
+            assert!(pace.again().await);
+        }
+    };
+    let first = console.url();
+    let second = first.replace("127.0.0.1", "localhost");
+    assert_ne!(first, second);
+    let change = async {
+        for url in [&second, &first] {
+            let body = json!({"url": url, "api_key_secret": before["api_key_secret"],
+                "pin_sha256": before["pin_sha256"]});
+            let (st, v) = common::unifi::send_ui(&c, reqwest::Method::PUT, &path, Some(body)).await;
+            assert!(st.is_success(), "{v}");
+            assert_eq!(v["generation"], before["generation"]);
+            // Core has judged a read of the edge at the new address.
+            let proven = || async {
+                let a = edge.controller.requests().authority.clone();
+                a.is_some_and(|a| {
+                    a.url == *url && Some(a.generation.as_str()) == before["generation"].as_str()
+                })
+            };
+            assert!(eventually_long(proven).await, "{url} isn't proven");
+            let now = asked.load(SeqCst);
+            assert!(eventually_long(|| async { asked.load(SeqCst) > now }).await);
+        }
+        done.store(true, SeqCst);
+    };
+    tokio::join!(clients, change);
+    let (_, bindings) = common::bundles::get(&c, "/unifi/bindings").await;
+    assert_eq!(bindings[0]["state"], "active", "{bindings}");
     r.shutdown().await;
 }
 
