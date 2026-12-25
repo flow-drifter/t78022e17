@@ -34,6 +34,9 @@ pub enum TxError {
     Timeout,
     #[error("connect failed: {0}")]
     Connect(String),
+    /// Not tried: an earlier connect failed and the next isn't due yet.
+    #[error("connect failed: reconnect backing off")]
+    BackingOff,
     #[error("transport error: {0}")]
     Transport(String),
     #[error("answer over the size limit")]

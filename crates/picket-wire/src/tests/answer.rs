@@ -379,6 +379,11 @@ fn cname_hops_and_loops() {
     m.rr(1, &n("a.example"), rtype::CNAME, 60, &n("b.example"));
     m.rr(1, &n("b.example"), rtype::CNAME, 60, &n("a.example"));
     assert_eq!(check(&m, "a.example", rtype::A).unwrap_err(), Invalid::CnameLoop);
+
+    // The domain's own records, relayed by a working upstream.
+    for chain in [Invalid::CnameHops, Invalid::CnameLoop, Invalid::AmbiguousChain] {
+        assert!(chain.leaves_upstream_unjudged(), "{chain:?}");
+    }
 }
 
 /// Two different CNAMEs at one owner, or a DNAME whose synthesised CNAME conflicts with the

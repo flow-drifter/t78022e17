@@ -21,7 +21,9 @@
 //!   attempt (counted as invalid, the query moving on) without judging the upstream: the breaker is
 //!   left as it was (no failure, so one large domain can't take a single-upstream group down; no
 //!   success, so a refused reply never erases earlier failures or closes a half-open breaker), and
-//!   a probe slot the attempt held goes back. A
+//!   a probe slot the attempt held goes back. So does an attempt refused while the transport backs
+//!   off from a failed connect (that connect already counted), and a timeout that says no more
+//!   about the upstream than is known already ([`Breaker::timed_out`]). A
 //!   group whose upstreams are all unhealthy for 30 s holds `upstream_down` (key: the group). An
 //!   upstream is healthy while its breaker is closed:
 //!   a half-open one takes a query as its probe but counts as unhealthy until that probe
@@ -97,6 +99,9 @@ pub const DOWN_AFTER: Duration = Duration::from_secs(30);
 pub const BREAKER_FAILURES: u32 = 3;
 const BREAKER_OPEN_MIN: Duration = Duration::from_secs(5);
 const BREAKER_OPEN_MAX: Duration = Duration::from_secs(60);
+/// The longest an open breaker refuses queries while its whole group is down: nothing else can
+/// answer them, so DNS must come back soon after the upstreams do.
+const BREAKER_OPEN_GROUP_DOWN: Duration = Duration::from_secs(2);
 const RTT_SAMPLES: usize = 128;
 
 /// The last upstream failure, as the EDE `cause=` token names it (edge.md §4 EDE).
@@ -183,6 +188,31 @@ struct BreakerState {
     open_until: Option<Instant>,
     open_for: Duration,
     probing: bool,
+    /// When the last valid answer came.
+    last_success: Option<Instant>,
+    /// When the last failure was counted.
+    last_failure: Option<Instant>,
+}
+
+impl BreakerState {
+    /// Open with its time (at most `longest`) up and its probe slot free.
+    fn half_open(&self, until: Instant, now: Instant, longest: Duration) -> bool {
+        now + self.open_for.saturating_sub(longest) >= until && !self.probing
+    }
+
+    fn fail(&mut self, now: Instant) {
+        self.last_failure = Some(now);
+        self.failures = self.failures.saturating_add(1);
+        if self.probing || self.open_until.is_some() {
+            if self.probing {
+                self.open_for = (self.open_for * 2).min(BREAKER_OPEN_MAX);
+            }
+            self.open_until = Some(now + self.open_for);
+            self.probing = false;
+        } else if self.failures >= BREAKER_FAILURES {
+            self.open_until = Some(now + self.open_for);
+        }
+    }
 }
 
 /// The circuit breaker of one upstream.
@@ -195,6 +225,8 @@ impl Breaker {
             open_until: None,
             open_for: BREAKER_OPEN_MIN,
             probing: false,
+            last_success: None,
+            last_failure: None,
         }))
     }
 
@@ -211,22 +243,19 @@ impl Breaker {
     }
 
     /// May take a query now: closed, or open with its time up and its probe slot free
-    /// (half-open, one probe).
-    fn selectable(&self, now: Instant) -> bool {
+    /// (half-open, one probe). `longest` bounds the open time.
+    fn selectable(&self, now: Instant, longest: Duration) -> bool {
         let g = self.lock();
-        match g.open_until {
-            None => true,
-            Some(t) => now >= t && !g.probing,
-        }
+        g.open_until.is_none_or(|t| g.half_open(t, now, longest))
     }
 
     /// Admits a query: `Some(false)` while closed, `Some(true)` taking the half-open probe slot,
-    /// `None` while open (or another probe runs).
-    fn admit(&self, now: Instant) -> Option<bool> {
+    /// `None` while open (or another probe runs). `longest` bounds the open time.
+    fn admit(&self, now: Instant, longest: Duration) -> Option<bool> {
         let mut g = self.lock();
         match g.open_until {
             None => Some(false),
-            Some(t) if now >= t && !g.probing => {
+            Some(t) if g.half_open(t, now, longest) => {
                 g.probing = true;
                 Some(true)
             }
@@ -236,6 +265,7 @@ impl Breaker {
 
     fn success(&self) {
         let mut g = self.lock();
+        g.last_success = Some(Instant::now());
         g.failures = 0;
         g.open_until = None;
         g.open_for = BREAKER_OPEN_MIN;
@@ -243,19 +273,22 @@ impl Breaker {
     }
 
     fn failure(&self, now: Instant) {
+        self.lock().fail(now);
+    }
+
+    /// Judges an attempt that began at `started` and timed out at `now`; false when it says
+    /// nothing new about the upstream and isn't counted. A name whose own servers don't answer
+    /// times out at a working upstream too, so a timeout doesn't count when the upstream gave a
+    /// valid answer since the attempt began, and attempts that overlap in time count once: one
+    /// page naming many such hosts mustn't open the breaker for every other name. A silent
+    /// upstream still opens it, by three timeouts one after another.
+    fn timed_out(&self, started: Instant, now: Instant) -> bool {
         let mut g = self.lock();
-        g.failures = g.failures.saturating_add(1);
-        if g.probing || g.open_until.is_some() {
-            g.open_for = if g.probing {
-                (g.open_for * 2).min(BREAKER_OPEN_MAX)
-            } else {
-                g.open_for
-            };
-            g.open_until = Some(now + g.open_for);
-            g.probing = false;
-        } else if g.failures >= BREAKER_FAILURES {
-            g.open_until = Some(now + g.open_for);
+        let known = g.last_success.max(g.last_failure).is_some_and(|t| t > started);
+        if !known {
+            g.fail(now);
         }
+        !known
     }
 
     /// Releases a probe slot that ended without a verdict (a cancelled attempt).
@@ -733,12 +766,15 @@ impl UpstreamPool {
     /// True when every upstream of the group is unhealthy or confirmed unroutable (or it has none).
     pub fn group_down(&self, id: &str) -> bool {
         match self.group(id) {
-            Some(g) => g
-                .upstreams
-                .iter()
-                .all(|u| !u.healthy() || self.route_status(u).is_confirmed_unreachable()),
+            Some(g) => self.all_down(&g),
             None => true,
         }
+    }
+
+    fn all_down(&self, g: &Group) -> bool {
+        g.upstreams
+            .iter()
+            .all(|u| !u.healthy() || self.route_status(u).is_confirmed_unreachable())
     }
 
     /// One health pass for `upstream_down`: call about every second and on route invalidation.
@@ -750,11 +786,7 @@ impl UpstreamPool {
         {
             let mut d = self.down_since.lock().unwrap_or_else(PoisonError::into_inner);
             for (id, g) in groups.iter() {
-                let down = g
-                    .upstreams
-                    .iter()
-                    .all(|u| !u.healthy() || self.route_status(u).is_confirmed_unreachable());
-                if down {
+                if self.all_down(g) {
                     let since = *d.entry(id.clone()).or_insert(now);
                     if now.duration_since(since) >= self.down_after {
                         set.push(id.clone());
@@ -775,19 +807,30 @@ impl UpstreamPool {
 
     /// Picks an upstream the query hasn't tried and admits it. Confirmed-unreachable upstreams
     /// are skipped without dialing or touching their breakers; unknown routes are preserved.
+    /// While the whole group is down its breakers' open times are cut to
+    /// [`BREAKER_OPEN_GROUP_DOWN`].
     fn pick(&self, g: &Group, tried: &HashSet<Arc<str>>, exclude: Option<&Arc<str>>) -> Option<ProbeGuard> {
         let now = Instant::now();
-        let candidates: smallvec::SmallVec<[&Arc<Upstream>; 8]> = g
-            .upstreams
-            .iter()
-            .filter(|u| {
-                !tried.contains(&u.id)
-                    && exclude != Some(&u.id)
-                    && !self.route_status(u).is_confirmed_unreachable()
-                    && u.breaker.selectable(now)
-            })
-            .collect();
-        Self::choose(g.strategy, candidates, |u| u.breaker.admit(now))
+        let within = |longest: Duration| {
+            let candidates: smallvec::SmallVec<[&Arc<Upstream>; 8]> = g
+                .upstreams
+                .iter()
+                .filter(|u| {
+                    !tried.contains(&u.id)
+                        && exclude != Some(&u.id)
+                        && !self.route_status(u).is_confirmed_unreachable()
+                        && u.breaker.selectable(now, longest)
+                })
+                .collect();
+            Self::choose(g.strategy, candidates, |u| u.breaker.admit(now, longest))
+        };
+        within(BREAKER_OPEN_MAX).or_else(|| {
+            if self.all_down(g) {
+                within(BREAKER_OPEN_GROUP_DOWN)
+            } else {
+                None
+            }
+        })
     }
 
     /// Chooses among `candidates` by `strategy` until `admit` takes one, dropping each it refuses.
@@ -994,8 +1037,17 @@ impl UpstreamPool {
         let (raw, stream_leg) = match raw {
             Ok(r) => r,
             Err(e) => {
+                let now = Instant::now();
+                let judged = match e {
+                    TxError::Timeout => u.breaker.timed_out(start, now),
+                    // The connect that failed was counted by the query that made it.
+                    TxError::BackingOff => false,
+                    TxError::Connect(_) | TxError::Transport(_) | TxError::TooLarge | TxError::Mismatch => {
+                        u.breaker.failure(now);
+                        true
+                    }
+                };
                 u.counters.errors.fetch_add(1, Relaxed);
-                u.breaker.failure(Instant::now());
                 let cause = match e {
                     TxError::Timeout => Cause::Timeout,
                     TxError::Mismatch | TxError::TooLarge => {
@@ -1009,9 +1061,13 @@ impl UpstreamPool {
                             .fetch_add(1, Relaxed);
                         Cause::Invalid
                     }
-                    TxError::Connect(_) | TxError::Transport(_) => Cause::Connect,
+                    TxError::Connect(_) | TxError::Transport(_) | TxError::BackingOff => Cause::Connect,
                 };
-                return Attempt::Fail(u, cause);
+                return if judged {
+                    Attempt::Fail(u, cause)
+                } else {
+                    Attempt::Unjudged(u, cause)
+                };
             }
         };
         if stream_leg && picket_wire::answer::is_truncated_response(&raw, 0) {
@@ -1052,8 +1108,8 @@ impl UpstreamPool {
                 u.counters.invalid.get(inv.reason()).fetch_add(1, Relaxed);
                 if inv.leaves_upstream_unjudged() {
                     // Refused by a size limit (issue #16) or for one domain's data (SVCB/HTTPS
-                    // parameters, a record the edge can't decode), not shown broken: no health
-                    // signal.
+                    // parameters, a record the edge can't decode, its alias chain), not shown
+                    // broken: no health signal.
                     return Attempt::Unjudged(u, Cause::Invalid);
                 }
                 u.breaker.failure(Instant::now());
@@ -1194,26 +1250,121 @@ mod tests {
     fn breaker_opens_after_failures_and_probes_once() {
         let b = Breaker::new();
         let t0 = Instant::now();
-        assert!(b.healthy() && b.selectable(t0));
+        assert!(b.healthy() && b.selectable(t0, BREAKER_OPEN_MAX));
         for _ in 0..BREAKER_FAILURES {
             b.failure(t0);
         }
-        assert!(!b.selectable(t0));
+        assert!(!b.selectable(t0, BREAKER_OPEN_MAX));
         let later = t0 + BREAKER_OPEN_MIN + Duration::from_millis(1);
-        assert!(b.selectable(later), "half-open");
+        assert!(b.selectable(later, BREAKER_OPEN_MAX), "half-open");
         assert!(!b.healthy(), "unhealthy until a probe succeeds");
-        assert_eq!(b.admit(later), Some(true));
-        assert_eq!(b.admit(later), None, "one probe at a time");
+        assert_eq!(b.admit(later, BREAKER_OPEN_MAX), Some(true));
+        assert_eq!(b.admit(later, BREAKER_OPEN_MAX), None, "one probe at a time");
         b.release_probe();
         assert_eq!(
-            b.admit(later),
+            b.admit(later, BREAKER_OPEN_MAX),
             Some(true),
             "a cancelled probe gives its slot back"
         );
         b.failure(later);
-        assert!(!b.selectable(later + BREAKER_OPEN_MIN), "the open time doubled");
+        assert!(
+            !b.selectable(later + BREAKER_OPEN_MIN, BREAKER_OPEN_MAX),
+            "the open time doubled"
+        );
         b.success();
-        assert!(b.healthy() && b.selectable(later));
+        assert!(b.healthy() && b.selectable(later, BREAKER_OPEN_MAX));
+    }
+
+    #[test]
+    fn a_timeout_counts_only_when_it_says_something_new() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // Attempts that overlap count once, however many there are.
+        let b = Breaker::new();
+        assert!(b.timed_out(at(0), at(2)));
+        for _ in 0..BREAKER_FAILURES * 2 {
+            assert!(!b.timed_out(at(1), at(3)));
+        }
+        assert!(b.healthy());
+        // One after another they open it, and a probe that times out keeps it open.
+        assert!(b.timed_out(at(3), at(5)));
+        assert!(b.timed_out(at(6), at(8)));
+        assert!(!b.healthy(), "a silent upstream");
+        assert_eq!(b.admit(at(20), BREAKER_OPEN_MAX), Some(true));
+        assert!(b.timed_out(at(20), at(22)));
+        assert!(!b.selectable(at(22) + BREAKER_OPEN_MIN, BREAKER_OPEN_MAX));
+
+        // The upstream answered something since the attempt began: the slow name is no failure.
+        let b = Breaker::new();
+        b.success();
+        let answered = b.lock().last_success.unwrap();
+        for _ in 0..BREAKER_FAILURES * 2 {
+            assert!(!b.timed_out(t0, answered + ATTEMPT_TIMEOUT));
+        }
+        assert_eq!(b.lock().failures, 0);
+        // It answered only before: that counts.
+        assert!(b.timed_out(answered, answered + ATTEMPT_TIMEOUT));
+    }
+
+    /// Names whose own servers don't answer, asked for at once on an otherwise idle edge, leave
+    /// the upstream to every other name.
+    #[tokio::test]
+    async fn a_burst_of_dead_names_leaves_the_upstream_in_use() {
+        let (mut pool, u) = pool_for(fake_svcb_upstream().await, 256);
+        Arc::get_mut(&mut pool).unwrap().attempt_timeout = Duration::from_millis(500);
+        let ask = |name: &str| ResolveRequest {
+            qname: WireName::from_text(name).unwrap(),
+            ..request(&pool)
+        };
+        let dead: Vec<ResolveRequest> = (0..8).map(|i| ask(&format!("dead.r{i}.example"))).collect();
+        let results = futures_util::future::join_all(dead.iter().map(|r| pool.resolve(r))).await;
+        for r in results {
+            assert_eq!(r.err().map(|f| f.cause), Some(Cause::Timeout));
+        }
+        assert!(u.healthy(), "the breaker stays closed");
+        assert!(pool.resolve(&ask("ok.example")).await.is_ok());
+    }
+
+    /// With every upstream's breaker open, however long, one is probed again within seconds; a
+    /// group with a working member leaves the open one alone for its whole time.
+    #[test]
+    fn a_group_that_is_down_is_probed_soon() {
+        let (logs, _rx) = crate::logs::LogProducer::new("b".into(), Arc::default());
+        let pool = UpstreamPool::new(Metrics::new(), Conditions::new(logs));
+        let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
+            "edge": {"id": "e-01", "name": "test-edge"},
+            "listeners": [],
+            "upstreams": {
+                "u": {"protocol": "udp", "ip": "127.0.0.1", "port": 5399},
+                "v": {"protocol": "udp", "ip": "127.0.0.1", "port": 5398},
+            },
+            "upstream_groups": {"g": {"upstreams": ["u", "v"], "strategy": "failover"}},
+        }))
+        .unwrap();
+        assert!(pool.configure(&cfg).is_empty());
+        let group = pool.group("g").unwrap();
+        let [u, v] = group.upstreams.as_slice() else {
+            panic!("expected two group members");
+        };
+        let open_since = |t: Instant| {
+            for x in [u, v] {
+                x.breaker.success();
+                x.breaker.lock().open_for = BREAKER_OPEN_MAX;
+                for _ in 0..BREAKER_FAILURES {
+                    x.breaker.failure(t);
+                }
+            }
+        };
+        let pick = || pool.pick(&group, &HashSet::new(), None);
+        // Opened in the future, so that a slow test can't reach the end of the pause.
+        open_since(Instant::now() + BREAKER_OPEN_MAX);
+        assert!(pick().is_none(), "refused at first");
+        open_since(Instant::now().checked_sub(BREAKER_OPEN_GROUP_DOWN).unwrap());
+        let probe = pick().expect("a probe");
+        assert!(probe.active && probe.u.id == u.id);
+        drop(probe);
+        v.breaker.success();
+        assert!(pick().is_some_and(|p| p.u.id == v.id), "u stays open");
     }
 
     #[test]
@@ -1457,13 +1608,17 @@ mod tests {
             Cause::Invalid
         );
         assert!(!u.healthy(), "a refused probe doesn't close the breaker");
-        assert!(u.breaker.selectable(Instant::now()), "the probe slot went back");
+        assert!(
+            u.breaker.selectable(Instant::now(), BREAKER_OPEN_MAX),
+            "the probe slot went back"
+        );
     }
 
     /// A fake UDP upstream on loopback answering by the question's first label: `bad`, an HTTPS
     /// ServiceMode record with an empty `ipv4hint` (RFC 9460 §7.3 forbids it: `bad_svcb`);
     /// `rp`, a valid RP record, a type the edge can't decode (`opaque_compressible`); `broken`, a
-    /// record whose RDLENGTH runs past the message (`undecodable`); anything else, one A record.
+    /// record whose RDLENGTH runs past the message (`undecodable`); `dead`, no answer; anything
+    /// else, one A record.
     async fn fake_svcb_upstream() -> u16 {
         let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = sock.local_addr().unwrap().port();
@@ -1476,6 +1631,9 @@ mod tests {
                 let q = &buf[..n];
                 let name_end = 12 + q[12..].iter().position(|b| *b == 0).unwrap() + 1;
                 let first = &q[13..13 + usize::from(q[12])];
+                if first == b"dead" {
+                    continue;
+                }
                 let mut a = Vec::new();
                 a.extend_from_slice(&q[..2]);
                 a.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
@@ -1576,7 +1734,7 @@ mod tests {
         let admitted = pool.pick(&req.group, &tried, None).expect("half-open probe");
         let limits = UpstreamPool::answer_limits(req.group.max_rrset);
         let hedge = pool.start_attempt(admitted, &req, AttemptKind::Hedge, &limits, Trace::default());
-        assert!(!u.breaker.selectable(Instant::now()));
+        assert!(!u.breaker.selectable(Instant::now(), BREAKER_OPEN_MAX));
         drop(hedge);
         assert!(pool.pick(&req.group, &tried, None).is_some());
     }
@@ -1613,13 +1771,20 @@ mod tests {
             u.breaker.failure(past);
         }
         let now = Instant::now();
-        assert!(u.breaker.selectable(now), "u is half-open, its probe slot free");
+        assert!(
+            u.breaker.selectable(now, BREAKER_OPEN_MAX),
+            "u is half-open, its probe slot free"
+        );
         // Another lookup takes u's probe after this one selected u, before it admits.
         let racing = |x: &Upstream| {
             if x.id == u.id {
-                assert_eq!(u.breaker.admit(now), Some(true), "the other lookup's probe");
+                assert_eq!(
+                    u.breaker.admit(now, BREAKER_OPEN_MAX),
+                    Some(true),
+                    "the other lookup's probe"
+                );
             }
-            x.breaker.admit(now)
+            x.breaker.admit(now, BREAKER_OPEN_MAX)
         };
         for strategy in [GroupStrategy::Failover, GroupStrategy::Fastest] {
             let mut attempts = Vec::new();

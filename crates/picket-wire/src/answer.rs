@@ -206,13 +206,21 @@ impl Invalid {
     /// [`Self::RrsetTooLarge`]), or one domain's data that the upstream relays faithfully:
     /// [`Self::BadSvcb`], an SVCB/HTTPS record whose parameters RFC 9460 forbids, or
     /// [`Self::OpaqueCompressible`], a record of a type such as RP or AFSDB that a domain may
-    /// publish but that the edge can't decode. Both are reached only once the header and question
+    /// publish but that the edge can't decode, or a chain of aliases the domain made too long
+    /// ([`Self::CnameHops`]; resolvers follow more), circular ([`Self::CnameLoop`]) or
+    /// contradictory ([`Self::AmbiguousChain`]). All are reached only once the header and question
     /// matched; counting them would let any client that asks for such a record open a
     /// resolver-wide breaker. Undecodable answers, identity and protocol errors stay health
     /// signals. The match lists every reason, so a new one needs a decision.
     pub fn leaves_upstream_unjudged(&self) -> bool {
         match self {
-            Self::TooManyRecords | Self::RrsetTooLarge | Self::BadSvcb | Self::OpaqueCompressible => true,
+            Self::TooManyRecords
+            | Self::RrsetTooLarge
+            | Self::BadSvcb
+            | Self::OpaqueCompressible
+            | Self::CnameHops
+            | Self::CnameLoop
+            | Self::AmbiguousChain => true,
             Self::TooLarge
             | Self::ShortHeader
             | Self::NotResponse
@@ -225,9 +233,6 @@ impl Invalid {
             | Self::OptNotAdditional
             | Self::DuplicateOpt
             | Self::MalformedOpt
-            | Self::CnameHops
-            | Self::CnameLoop
-            | Self::AmbiguousChain
             | Self::DnameTarget
             | Self::EmptyRdata
             | Self::Encode => false,
