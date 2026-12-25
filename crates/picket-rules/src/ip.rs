@@ -312,6 +312,15 @@ mod tests {
         s.parse().unwrap()
     }
 
+    /// A zone counts towards the longest text that is read as an address.
+    #[test]
+    fn a_long_zone_is_refused() {
+        let zoned = |len: usize| format!("fe80::1%{}", "z".repeat(len - "fe80::1%".len()));
+        assert_eq!(parse_go_ip(&zoned(64)), Some(ip("fe80::1")));
+        assert_eq!(parse_go_ip(&zoned(65)), None);
+        assert_eq!(parse_go_ip(&zoned(80)), None);
+    }
+
     #[test]
     fn go_text() {
         assert_eq!(go_ip_string(ip("1.2.3.4")), "1.2.3.4");

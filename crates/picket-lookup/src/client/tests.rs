@@ -281,6 +281,35 @@ async fn ttl_capped_at_30_days() {
 // ---------------------------------------------------------------------------------------------
 // Generations and flushes
 
+/// Each setting that a provider's connections depend on gives it new ones when it alone changes: else a changed
+/// trust store or proxy would take effect only at the next restart.
+#[tokio::test(start_paused = true)]
+async fn each_connection_setting_alone_gives_new_connections() {
+    type Edit = fn(&mut ProviderSpec);
+    let base = || spec("p1", json!({"verdict": "clean"}), LookupSettings::default());
+    let edits: [(&str, Edit); 5] = [
+        ("config", |s| s.config = json!({"verdict": "block"})),
+        ("trust_store", |s| s.trust_store = Some("PEM".into())),
+        ("mozilla_roots", |s| s.mozilla_roots = !s.mozilla_roots),
+        ("proxy", |s| s.proxy = Some("p".into())),
+        ("dns_group", |s| s.dns_group = Some("g".into())),
+    ];
+    let f = fixture(json!({"verdict": "clean"}));
+    assert!(!f.client.update(base(), &BTreeMap::new()).config_changed);
+    for (what, edit) in edits {
+        let mut changed = base();
+        edit(&mut changed);
+        assert!(
+            f.client.update(changed, &BTreeMap::new()).config_changed,
+            "{what}"
+        );
+        assert!(
+            f.client.update(base(), &BTreeMap::new()).config_changed,
+            "{what} back"
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn generation_change_makes_misses() {
     let f = fixture(json!({"verdict": "block"}));

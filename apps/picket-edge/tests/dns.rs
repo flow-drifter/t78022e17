@@ -3383,6 +3383,64 @@ async fn sync_lookups_ask_only_about_names_the_local_lists_left_undecided() {
     env.shutdown().await;
 }
 
+/// A lookup provider is only asked about the names of its scope: those in each list of included bundles,
+/// its own and the profile's, and in none of the excluded ones. Any other name would leave the network
+/// against the administrator's choice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lookup_provider_only_sees_the_names_of_its_scope() {
+    use picket_lookup::testkit::ScriptedModule;
+    use picket_lookup::{Answer, Verdict};
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let names = Arc::clone(&asked);
+    let module = ScriptedModule::new("scripted", move |_cfg, name, _n| {
+        names.lock().unwrap().push(name);
+        Box::pin(async {
+            Ok(Answer {
+                verdict: Verdict::Clean,
+                detail: None,
+            })
+        })
+    });
+    let mut reg = picket_lookup::Registry::empty();
+    reg.insert(module);
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["profiles"]["default"]["lookup_providers"] = json!([{"provider": "am", "timing": "before_answer",
+        "include_bundles": ["mine", "gone"], "exclude_bundles": ["profile-out"]}]);
+    cfg["profiles"]["default"]["before_answer_budget_ms"] = 3000.into();
+    cfg["lookup_providers"] = json!({"am": {"module": "scripted", "config": {}, "cache_generation": "0123456789abcdef",
+        "before_answer_timeout_ms": 3000, "after_answer_timeout_ms": 5000, "fail_mode": "open",
+        "scope": {"include_bundles": ["all"], "exclude_bundles": ["provider-out"], "qtypes": ["A"]}}});
+    let reg = Arc::new(reg);
+    let env = start(cfg, |t| t.lookup_registry = Some(Arc::clone(&reg))).await;
+    let list = |name: &'static str, rules: &[&str]| (name, bundle(name, BundlePurpose::LookupScope, rules));
+    set_bundles(
+        env.edge(),
+        vec![
+            list("all", &["||in.example^", "||other.example^"]),
+            list("mine", &["||in.example^", "||elsewhere.example.net^"]),
+            list("provider-out", &["||a.in.example^"]),
+            list("profile-out", &["||b.in.example^"]),
+        ],
+    );
+    for name in [
+        "in.example",
+        "x.in.example",
+        // In one of the two included lists only.
+        "other.example",
+        "elsewhere.example.net",
+        "neither.example.net",
+        // Excluded by the provider, then by the profile.
+        "a.in.example",
+        "b.in.example",
+    ] {
+        let m = udp_q(env.dns(), &Q::new(name, 1)).await;
+        assert_eq!(m.rcode, 0, "{name}");
+    }
+    assert_eq!(*asked.lock().unwrap(), ["in.example", "x.in.example"]);
+    env.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sync_lookups_block_fail_modes_and_late_answers() {
     use picket_lookup::testkit::ScriptedModule;
@@ -4138,6 +4196,33 @@ impl picket_edge::dns::FirewallEnsure for RecFw {
             .push((req.addrs.iter().map(|a| a.ip).collect(), ttl));
         Default::default()
     }
+}
+
+/// Core's own addresses go to the firewall too, each for the query type that asked for it: Core may be
+/// outside the client's network, and would then be out of its reach.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cores_addresses_reach_the_firewall() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["core"] = json!({"names": ["picket.home.arpa"], "addresses": ["192.0.2.5", "2001:db8::5"]});
+    let env = start(cfg, |_| {}).await;
+    let rec = Arc::new(std::sync::Mutex::new(vec![]));
+    env.edge()
+        .dns
+        .hooks
+        .firewall
+        .store(Arc::new(Box::new(RecFw(Arc::clone(&rec)))));
+    for (qtype, address) in [(1, "192.0.2.5"), (28, "2001:db8::5")] {
+        rec.lock().unwrap().clear();
+        let want = vec![address.parse::<std::net::IpAddr>().unwrap()];
+        let m = udp_q(env.dns(), &Q::new("picket.home.arpa", qtype)).await;
+        assert_eq!(m.ips(), want);
+        let calls = rec.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, want);
+    }
+    assert_eq!(up.count(), 0);
+    env.shutdown().await;
 }
 
 /// D3 (edge.md §4, §9; edge-firewall.md §1): every allowed or rewritten answer with addresses

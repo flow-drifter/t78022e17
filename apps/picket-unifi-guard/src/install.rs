@@ -1256,6 +1256,33 @@ mod tests {
     use super::*;
     use crate::config::{DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR};
 
+    /// An install never overwrites a unit file that somebody else wrote, but takes over its own.
+    #[test]
+    fn a_foreign_unit_file_is_never_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("unifi-state.json");
+        let path = tmp.path().join("picket-x.service");
+        let install = |content: &str| {
+            let units = [("systemd_unit:picket-x.service", path.clone(), content)];
+            record_managed_units(&state, Role::Gateway, &units, &["picket-x.service"])
+        };
+        fs::write(&path, "[Unit]\nDescription=mine\n").unwrap();
+        let err = install("[Unit]\nDescription=new\n").unwrap_err();
+        assert!(format!("{err:#}").contains("refusing to overwrite"), "{err:#}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[Unit]\nDescription=mine\n");
+        // One that can't be read as text is no reason to go on either.
+        fs::write(&path, [0xff, 0xfe]).unwrap();
+        install("[Unit]\nDescription=new\n").unwrap_err();
+        assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe]);
+        // The guard's own from an install that lost its ledger.
+        fs::write(&path, "[Service]\nExecStart=/data/picket-unifi-guard/x\n").unwrap();
+        install("[Unit]\nDescription=new\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[Unit]\nDescription=new\n");
+        // Now it is tracked: an update replaces it.
+        install("[Unit]\nDescription=newer\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[Unit]\nDescription=newer\n");
+    }
+
     #[test]
     fn install_writes_units_with_restart_and_preserves_existing_config() {
         let tmp = tempfile::tempdir().unwrap();

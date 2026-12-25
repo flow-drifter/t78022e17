@@ -2676,6 +2676,23 @@ mod tests {
         assert!(!crate::dns::listeners::out_of_resources(&e(Errno::CONNABORTED)));
     }
 
+    /// A rewritten answer holds each address of the question's type, and the same addresses are handed
+    /// on: the firewall opens only what it is told of.
+    #[test]
+    fn a_rewritten_answers_addresses_are_all_known() {
+        let v4 = "192.0.2.1".parse::<IpAddr>().unwrap();
+        let v6 = "2001:db8::1".parse::<IpAddr>().unwrap();
+        let mapped = "::ffff:192.0.2.1".parse::<IpAddr>().unwrap();
+        let values: Vec<(u16, RewriteValue)> = [rtype::A, rtype::AAAA]
+            .into_iter()
+            .flat_map(|t| [(t, RewriteValue::Ip(v4)), (t, RewriteValue::Ip(v6))])
+            .collect();
+        let known = |qtype| response_values(&build_records(&values, qtype)).0;
+        assert_eq!(known(rtype::A), [v4]);
+        assert_eq!(known(rtype::AAAA), [mapped, v6]);
+        assert!(known(rtype::TXT).is_empty());
+    }
+
     /// A test query that keeps failing is logged at once, then once a minute; another failure (a
     /// different listener) is logged at once too.
     #[test]

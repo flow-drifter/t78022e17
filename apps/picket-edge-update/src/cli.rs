@@ -223,6 +223,27 @@ pub fn run<S: AsRef<str>>(
 mod tests {
     use super::*;
 
+    /// Each flag of `uninstall` sets its own option and no other.
+    #[test]
+    fn each_uninstall_flag_sets_its_option() {
+        type Flag = (&'static str, fn(&mut UninstallOptions));
+        let flags: [Flag; 6] = [
+            ("--yes", |o| o.yes = true),
+            ("--keep-profile-objects", |o| o.keep_profile_objects = true),
+            ("--ignore-unifi-errors", |o| o.ignore_unifi_errors = true),
+            ("--ignore-redirects", |o| o.ignore_redirects = true),
+            ("--ignore-gateway-guard", |o| o.ignore_gateway_guard = true),
+            ("--ignore-ap-errors", |o| o.ignore_ap_errors = true),
+        ];
+        for (flag, set) in flags {
+            let mut want = UninstallOptions::default();
+            set(&mut want);
+            assert_eq!(parse(&["uninstall", flag]), Ok(Command::Uninstall(want)));
+            parse(&["install", flag]).unwrap_err();
+        }
+        parse(&["uninstall", "--force"]).unwrap_err();
+    }
+
     #[test]
     fn commands() {
         let none: [&str; 0] = [];

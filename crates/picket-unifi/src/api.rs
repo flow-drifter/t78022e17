@@ -617,3 +617,61 @@ fn loose_u16<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
         _ => None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cut or refused list is never taken for the whole one: what is missing from it would be
+    /// created again or forgotten.
+    #[test]
+    fn a_cut_list_is_no_list() {
+        let read = |meta: &str| {
+            let doc = format!(r#"{{"meta":{meta},"data":[1,2]}}"#);
+            serde_json::from_str::<Legacy<u8>>(&doc)
+                .unwrap()
+                .ok("/x")
+                .map_err(|e| e.code)
+        };
+        assert_eq!(read(r#"{"rc":"ok"}"#), Ok(vec![1, 2]));
+        assert_eq!(read(r#"{"rc":"ok","count":2}"#), Ok(vec![1, 2]));
+        assert_eq!(read(r#"{"rc":"ok","count":"2"}"#), Ok(vec![1, 2]));
+        for count in ["3", "1", "\"3\"", "\"x\""] {
+            let meta = format!(r#"{{"rc":"ok","count":{count}}}"#);
+            assert_eq!(read(&meta), Err(code::TRUNCATED.to_string()), "{count}");
+        }
+        for (msg, want) in [
+            ("api.err.LoginRequired", code::UNAUTHORIZED),
+            ("api.err.Invalid", code::UNAUTHORIZED),
+            ("api.err.NoPermission", code::FORBIDDEN),
+            ("api.err.NoSiteContext", code::NOT_FOUND),
+            ("api.err.UnknownSite", code::NOT_FOUND),
+            ("api.err.Other", code::INVALID),
+        ] {
+            let meta = format!(r#"{{"rc":"error","msg":"{msg}"}}"#);
+            assert_eq!(read(&meta), Err(want.to_string()), "{msg}");
+        }
+        let page = |offset, count| IntegrationPage {
+            offset,
+            count,
+            total_count: 9,
+            data: vec![1, 2],
+        };
+        assert!(page(4, 2).check("/x", 4).is_ok());
+        assert_eq!(page(0, 2).check("/x", 4).unwrap_err().code, code::INCOMPATIBLE);
+        assert_eq!(page(4, 3).check("/x", 4).unwrap_err().code, code::TRUNCATED);
+    }
+
+    #[test]
+    fn a_vlan_is_read_from_a_number_or_a_text() {
+        let vlan = |v: &str| {
+            serde_json::from_str::<WNetwork>(&format!(r#"{{"vlan":{v}}}"#))
+                .unwrap()
+                .vlan
+        };
+        assert_eq!(vlan("40"), Some(40));
+        assert_eq!(vlan("\"40\""), Some(40));
+        assert_eq!(vlan("\"\""), None);
+        assert_eq!(vlan("null"), None);
+    }
+}

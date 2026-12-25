@@ -100,6 +100,93 @@ fn a_preview_names_everything_and_changes_nothing() {
     assert_eq!(tree(&w), before);
 }
 
+/// It waits for an update or install that runs, and changes nothing if that doesn't end. A preview
+/// needs no lock.
+#[test]
+fn it_never_runs_beside_an_update() {
+    let (w, _) = installed();
+    let before = tree(&w);
+    let holder = std::fs::File::open(w.real("/data/picket/bin/.lock")).unwrap();
+    holder.lock().unwrap();
+    run(&w, UninstallOptions::default()).0.unwrap();
+    let (r, _) = run(&w, yes());
+    let e = r.unwrap_err();
+    assert!(e.contains("nothing was changed"), "{e}");
+    assert_eq!(tree(&w), before);
+    drop(holder);
+    run(&w, yes()).0.unwrap();
+}
+
+/// Whatever a run cut short left behind, the next run still finds and names.
+#[test]
+fn a_single_leftover_is_still_something_to_remove() {
+    let edge_unit = "/etc/systemd/system/picket-edge.service";
+    let accounts = |w: &World| {
+        write_mode(
+            w.real("/etc/passwd"),
+            "root:x:0:0::/root:/bin/sh\npicket:x:880:880::/:/x\n",
+            0o644,
+        );
+        write_mode(w.real("/etc/group"), "root:x:0:\npicket:x:880:\n", 0o644);
+    };
+    let clean = || {
+        let w = World::new();
+        std::fs::remove_dir_all(w.real("/data/picket")).unwrap();
+        w
+    };
+    let (r, text) = run(&clean(), yes());
+    r.unwrap();
+    assert!(text.contains("nothing to remove"), "{text}");
+    type Leftover<'a> = (&'a str, &'a dyn Fn(&World));
+    let leave: [Leftover<'_>; 3] = [
+        ("the user and group picket", &accounts),
+        (edge_unit, &|w| {
+            write_mode(w.real(edge_unit), "[Service]\n", 0o644)
+        }),
+        ("/data/picket", &|w| mkdir_mode(&w.root, "/data/picket", 0o755)),
+    ];
+    for (what, make) in leave {
+        let w = clean();
+        make(&w);
+        let (_, text) = run(&w, UninstallOptions::default());
+        assert!(!text.contains("nothing to remove"), "{what}: {text}");
+        assert!(text.contains(what), "{what}: {text}");
+    }
+}
+
+/// An update runs as root on the settings of `edge.json`, so nobody else may be able to replace it: not
+/// even through a folder above it.
+#[test]
+fn edge_json_is_trusted_only_below_folders_of_root() {
+    use std::os::unix::fs::PermissionsExt;
+    let (w, _) = installed();
+    let check = || crate::platform::edge_json_trusted(&w.root, &crate::platform::LAYOUT, &w.sys);
+    check().unwrap();
+    for dir in ["/data/picket/etc", "/data/picket", "/data", "/"] {
+        let path = w.real(dir);
+        let was = std::fs::metadata(&path).unwrap().permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777)).unwrap();
+        check().unwrap_err();
+        std::fs::set_permissions(&path, was).unwrap();
+        check().unwrap();
+        w.sys.set_owner(dir, 880, 880);
+        check().unwrap_err();
+        w.sys.set_owner(dir, 0, 0);
+    }
+}
+
+/// The updater never starts, stops or restarts its own service, which would end the update.
+#[test]
+fn the_updaters_own_service_is_never_controlled() {
+    let w = World::new();
+    let sd = crate::systemd::Systemd { sys: &w.sys };
+    w.sys.clear_calls();
+    sd.start(crate::units::UPDATE_SERVICE).unwrap_err();
+    sd.stop(crate::units::UPDATE_SERVICE).unwrap_err();
+    sd.restart(crate::units::UPDATE_SERVICE).unwrap_err();
+    assert_eq!(w.sys.calls(), Vec::<String>::new());
+}
+
 #[test]
 fn it_restores_the_state_before_the_install_in_an_order_that_keeps_dns_working() {
     let (w, before) = installed();

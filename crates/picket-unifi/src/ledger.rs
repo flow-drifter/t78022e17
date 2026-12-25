@@ -1304,6 +1304,51 @@ mod tests {
         );
     }
 
+    /// A resource tracked without its site is tracked at whatever site it is found: else the cleanup of
+    /// orphans would delete it.
+    #[test]
+    fn a_resource_tracked_without_a_site_is_no_orphan() {
+        let find = |tracked: Option<&str>, live: Option<&str>| {
+            let tracked = TrackedResource {
+                logical_key: "nat:x".into(),
+                kind: ResourceKind::NatRule,
+                unifi_id: "n1".into(),
+                name: None,
+                site: tracked.map(str::to_owned),
+                marker: None,
+                released: false,
+                extra: BTreeMap::new(),
+            };
+            let live = LiveResource {
+                kind: ResourceKind::NatRule,
+                unifi_id: "n1".into(),
+                name: "PicketGuard:x".into(),
+                site: live.map(str::to_owned),
+            };
+            find_untracked_resources(ManagedOwner::Guard, &[], &[live], &[tracked]).len()
+        };
+        assert_eq!(find(Some("default"), Some("default")), 0);
+        assert_eq!(find(None, Some("default")), 0);
+        assert_eq!(find(Some("default"), None), 0);
+        assert_eq!(find(Some("default"), Some("other")), 1);
+    }
+
+    /// An empty ledger removes its own file, and never what a link in its place points to or the link.
+    #[test]
+    fn an_empty_ledger_leaves_a_link_alone() {
+        let dir = tmp_dir("empty-link");
+        let (target, link) = (dir.join("target"), dir.join("ledger.json"));
+        fs::write(&target, "x").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let empty = StateLedger::new(ManagedOwner::Guard);
+        empty.save_or_remove_atomic(&link, 0o600).unwrap_err();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        fs::remove_file(&link).unwrap();
+        // Nothing there: nothing to do.
+        empty.save_or_remove_atomic(&link, 0o600).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn pass2_finds_untracked_unifi_resources_only_for_this_owner() {
         let tracked = vec![TrackedResource {

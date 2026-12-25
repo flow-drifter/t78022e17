@@ -675,6 +675,27 @@ fn redirects_to_the_edge_are_seen_behind_the_bypass_until_they_go() {
     assert_eq!(left(&g.b), Ok(0));
 }
 
+/// A redirect to one of the edge's own ports counts as one to it, also without an address.
+#[test]
+fn a_port_redirect_to_the_edge_is_seen_until_it_goes() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    let mut r = lan();
+    r.redirect = vec![RedirectCheck {
+        interfaces: vec!["br0".into()],
+        port: 5335,
+    }];
+    g.apply(&r);
+    let mut left = |port: u16| {
+        let nat = format!(
+            "*nat\n:PREROUTING ACCEPT [0:0]\n-A PREROUTING -i br0 -p udp -m udp --dport 53 -j REDIRECT --to-ports {port}\nCOMMIT\n"
+        );
+        g.b.set_table(Family::V4, TableName::Nat, &nat);
+        g.e.redirects_left().map(|r| r.len())
+    };
+    assert_eq!(left(5335), Ok(1));
+    assert_eq!(left(20201), Ok(0));
+}
+
 #[test]
 fn remove_says_what_it_could_not_take_out() {
     let mut g = unifi("filter-block-all-reject.rules");
@@ -2382,6 +2403,56 @@ fn no_redirect_is_reported_while_the_bypass_is_wanted() {
         "{:?}",
         a.conditions.dns_coverage
     );
+}
+
+/// The bypass opens DNS on the interfaces the edge serves, but never on one that UniFi has as a WAN,
+/// even if a request names it; and rules changed in its chain are put right.
+#[test]
+fn the_bypass_opens_only_lan_interfaces_and_keeps_its_rules() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.b.set_table(
+        Family::V6,
+        TableName::Filter,
+        &fx("ucgf-6.0.19/filter6-block-all-reject-flow-only.rules"),
+    );
+    let mut r = req(&[
+        ("br0", FwMode::Enforce),
+        ("br55", FwMode::Enforce),
+        ("eth4", FwMode::Monitor),
+    ]);
+    r.redirect = vec![RedirectCheck {
+        interfaces: vec!["br0".into(), "br66".into(), "eth4".into()],
+        port: 5335,
+    }];
+    g.apply(&r);
+    g.e.dns_bypass(true);
+    let rules = |chain: &str| -> Vec<String> {
+        let t = g.b.table(Family::V6, TableName::Filter);
+        let c = t.chains.iter().find(|c| c.name == chain).unwrap();
+        c.rules.iter().map(|r| r.0.clone()).collect()
+    };
+    let input = rules("INPUT");
+    for lan in ["br0", "br55", "br66"] {
+        assert!(
+            input.contains(&format!("-i {lan} -j PICKET-DNSBYPASS")),
+            "{lan}: {input:?}"
+        );
+    }
+    assert!(!input.iter().any(|r| r.contains("eth4")), "{input:?}");
+
+    let good = rules("PICKET-DNSBYPASS");
+    assert_eq!(good.len(), 2, "{good:?}");
+    let saved = g.b.table(Family::V6, TableName::Filter).render("filter", false);
+    let changed = saved.replace(
+        &format!("-A PICKET-DNSBYPASS {}\n", good[0]),
+        "-A PICKET-DNSBYPASS -p udp -m udp --dport 5353 -j ACCEPT\n",
+    );
+    assert_ne!(changed, saved);
+    g.b.set_table(Family::V6, TableName::Filter, &changed);
+    g.e.pass(Mode::Reassert);
+    let t = g.b.table(Family::V6, TableName::Filter);
+    let c = t.chains.iter().find(|c| c.name == "PICKET-DNSBYPASS").unwrap();
+    assert_eq!(c.rules.iter().map(|r| r.0.clone()).collect::<Vec<_>>(), good);
 }
 
 /// `dns-bypass on` installs scoped `PICKET-DNSBYPASS` jumps in filter `INPUT` (per non-WAN

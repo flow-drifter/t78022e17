@@ -694,6 +694,17 @@ mod tests {
         text.into_bytes()
     }
 
+    /// Only a last label of digits and dashes makes an address of a name.
+    #[test]
+    fn a_name_ending_in_a_label_with_digits_is_no_address() {
+        for name in ["nas.2nd", "printer.4a", "files.1-b"] {
+            assert!(is_plain_token(name), "{name}");
+        }
+        for name in ["198.51.100", "203.0.113.256", "192.0.2.1-9"] {
+            assert!(!is_plain_token(name), "{name}");
+        }
+    }
+
     #[test]
     fn globs_and_domain_regexes_are_plain_lines() {
         for line in [
