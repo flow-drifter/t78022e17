@@ -753,25 +753,17 @@ pub fn pending_room(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<i64> {
 }
 
 /// Records that record `rowid` of partition `hour_key` waits for `bundles`' first heads, in the
-/// analysis transaction `tx`, within `room` ([`pending_room`]); a record past it is counted (in the
-/// metric outbox, aged by `clock`) and checked without them. True when it waits.
+/// analysis transaction `tx`, within `room` ([`pending_room`]). True when it waits; a record past
+/// the room doesn't: the batch counts it, and it is checked without them.
 pub fn pend_in(
     tx: &rusqlite::Transaction<'_>,
     hour_key: &str,
     rowid: i64,
     bundles: &[String],
     room: &mut i64,
-    clock: &crate::clock::Clock,
-    moved: &crate::metrics::outbox::Moved,
 ) -> rusqlite::Result<bool> {
     let need = i64::try_from(bundles.len()).unwrap_or(i64::MAX);
     if need > *room {
-        crate::metrics::outbox::queue_in(
-            tx,
-            &[super::analysis::skipped_item("trial_pending", 1, clock.now())],
-            clock,
-            moved,
-        )?;
         return Ok(false);
     }
     for b in bundles {

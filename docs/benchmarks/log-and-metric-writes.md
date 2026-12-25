@@ -15,6 +15,10 @@ indexes to the WAL, and each checkpoint writes them again.
 - **The checkpoint interval is counted in pages.** With 1 KiB pages and SQLite's 1,000 pages,
   `metrics.db` writes 17 % more than with the interval kept at 4 MB.
 
+- **A batch of query records writes nothing to `metrics.db` of its own.** The analysis counts the
+  records it takes, and its counts are moved every 15 seconds instead of after each batch. That takes
+  `metrics.db` from 4.1 to 0.4 MiB in four minutes of one batch a second.
+
 ## A real Core
 
 A release build of `585597f1b` with the page sizes taken from the environment, fed over the
@@ -31,6 +35,38 @@ heartbeat: each log batch counts itself in a `metrics.db` transaction of its own
 adds one for the batches it takes together.
 
 A batch of five was acknowledged in 1.1 ms (p50) and 2.1 ms (p95) with either page size, in memory.
+
+## Counts of log batches
+
+`5a20e4d4c`, before and after the counts of a batch moved into the analysis's `core.db` transaction
+and their way to `metrics.db` from every batch to every 15 seconds. MiB written:
+
+| | `metrics.db` | `core.db` |
+|---|---:|---:|
+| a batch of 5 queries a second, 243 s | 4.1 → 0.4 | 3.2 → 3.6 |
+| a batch of 55 queries a second, 243 s | 4.4 → 0.4 | 3.2 → 3.9 |
+| 4,000 batches of 5 queries, 50 a second | 68.7 → 0.3 | 47.6 → 57.5 |
+
+One batch a second for a day comes to about 2,600 MiB before and 1,420 after, both files together. The
+number of batches counts, not that of queries. The DNSSEC audit was off, since the names were made up:
+each of its rounds still moves its own counts at once.
+
+Two limits stay as they were. A power loss can take the last counts from `metrics.db`, but never
+counts one twice. An outbox at its bounds can report up to 256 rows as dropped that were moved.
+
+**A table for recent points** was the other candidate: points go into a table without indexes and are
+moved into the indexed one every 15 minutes. In the model below, with two small transactions a second,
+one edge of 95 series writes:
+
+| | MiB in a day |
+|---|---:|
+| before | 3,063 |
+| counts of batches joined | 925 |
+| recent table alone | 921 |
+| both | 359 |
+
+Joining the counts gets as much without a second table that charts, retention and restarts have to know
+about. The rest are heartbeats: with three edges it is 2,288 MiB joined and 703 with both.
 
 ## Log indexes
 

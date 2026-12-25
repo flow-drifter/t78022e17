@@ -116,6 +116,52 @@ async fn outbox_rows(s: &Setup) -> i64 {
     s.scalar_core::<i64>("SELECT count(*) FROM metric_outbox").await
 }
 
+/// The analysis counts each stored record once, by transport and at its own time: not one kept only
+/// for a trial by transport, and a batch sent again not at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_stored_record_counts_once() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    let now = time.now() - jiff::SignedDuration::from_mins(5);
+    let batch: Vec<Value> = [("udp", 0), ("tcp", 0), ("dot", 60), ("doh", 60), ("udp", 60)]
+        .into_iter()
+        .zip(1..)
+        .map(|((proto, later), seq)| {
+            let at = now + jiff::SignedDuration::from_secs(later);
+            let mut r = s.q("b-n", seq, at, "a.example", "allow", Value::Null);
+            r["proto"] = json!(proto);
+            if seq == 5 {
+                r["trial_only"] = json!(true);
+                r["trials"] =
+                    json!([{"bundle": "trial-b", "head": s.b1, "stage": "query", "key": "a.example"}]);
+            }
+            r
+        })
+        .collect();
+    for _ in 0..2 {
+        s.post(batch.clone()).await;
+        s.drain().await;
+        assert_eq!(s.metric_total("log_records", &s.edge.id).await, 5.0);
+        for (transport, n) in [("dns", 2.0), ("dot", 1.0), ("doh", 1.0)] {
+            let label = format!("\"transport\":\"{transport}\"");
+            assert_eq!(
+                s.metric_total("queries_by_transport", &label).await,
+                n,
+                "{transport}"
+            );
+        }
+    }
+    let bins = "SELECT count(DISTINCT p.ts) FROM points p JOIN series s ON s.id = p.series_id
+                WHERE s.name = 'queries_by_transport'";
+    let bins: i64 =
+        s.c.state
+            .metrics_db
+            .read(move |c| Ok::<_, anyhow::Error>(c.query_row(bins, [], |r| r.get(0))?))
+            .await
+            .unwrap();
+    assert_eq!(bins, 2, "at the queries' times, not the batch's");
+}
+
 /// A stop at each point of a batch (before its core.db effects, after them, and between the
 /// metrics.db commit and core's note of it): every alert raise and metric increment counts
 /// exactly once.
@@ -154,10 +200,12 @@ async fn a_restart_mid_batch_repeats_and_loses_nothing() {
     assert!(analysis::drain(&s.c.state).await.is_err());
     let after_metrics = s.metric_total("feed_hits", "\"feed\":\"f-sec\"").await;
     assert_eq!(after_metrics, 2.0, "one f-sec hit per record");
+    assert_eq!(s.metric_total("log_records", "").await, 2.0);
 
     // The next pass: nothing repeated.
     assert_eq!(analysis::drain(&s.c.state).await.unwrap(), 0);
     assert_eq!(s.metric_total("feed_hits", "\"feed\":\"f-sec\"").await, 2.0);
+    assert_eq!(s.metric_total("log_records", "").await, 2.0);
     assert_eq!(s.alert(&key).await.unwrap()["count"], 2);
     // The moved rows go with the next batch's commit, which queues one row of its own.
     s.post(vec![s.block("b-1", 3, now, "ads.example", "ads.example")])
@@ -750,14 +798,8 @@ async fn an_idle_analysis_loop_waits() {
     settles(&s.c.state.analysis, before).await;
 }
 
-/// A turn that leaves work ready starts the next at once, but a paused loop
-/// waits whatever the last turn left. It used to keep "ready" across paused turns and spin.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_paused_analysis_loop_waits_with_work_ready() {
-    let s = Setup::new(None).await;
-    let st = s.c.state.clone();
-    // An increment in the outbox, so the turn's metrics flush writes metrics.db, where the test
-    // holds it.
+/// Queues one increment of `crosscheck` in the outbox.
+async fn queue_increment(st: &picket_core::state::SharedState) {
     let clock = st.clock.clone();
     let moved = st.metrics.outbox.clone();
     st.db
@@ -778,6 +820,18 @@ async fn a_paused_analysis_loop_waits_with_work_ready() {
         })
         .await
         .unwrap();
+}
+
+/// A turn that leaves work ready starts the next at once, but a paused loop
+/// waits whatever the last turn left. It used to keep "ready" across paused turns and spin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_analysis_loop_waits_with_work_ready() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    let st = s.c.state.clone();
+    // An increment in the outbox, so the turn's metrics flush writes metrics.db, where the test
+    // holds it.
+    queue_increment(&st).await;
     let reached = tokio_util::sync::CancellationToken::new();
     let signal = reached.clone();
     let (go, held) = std::sync::mpsc::channel::<()>();
@@ -796,9 +850,11 @@ async fn a_paused_analysis_loop_waits_with_work_ready() {
     .await;
     // More hours than one turn's batches (old hours, no partitions): the turn ends with work
     // ready, then flushes the metrics and stops there.
-    let old = hour_start(&Timestamp::now()) - jiff::SignedDuration::from_hours(24 * 30);
+    let old = hour_start(&time.now()) - jiff::SignedDuration::from_hours(24 * 30);
     st.analysis
         .wake((0..40).map(|h| old - jiff::SignedDuration::from_hours(h)));
+    // The turn moves the metrics only once a tick has passed since the last time.
+    time.advance(std::time::Duration::from_secs(15));
     st.analysis.set_paused(false);
     tokio::time::timeout(std::time::Duration::from_secs(30), reached.cancelled())
         .await
@@ -812,6 +868,80 @@ async fn a_paused_analysis_loop_waits_with_work_ready() {
     .await;
     // It observes the pause and must then wait.
     settles(&st.analysis, before).await;
+}
+
+/// The loop moves a batch's counts to metrics.db with its tick, not with the batch, and neither a
+/// turn in between nor events it skips over put the tick off. On a core without feeds: their runs
+/// and builds would start a tick's work themselves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_tick_moves_the_counts_of_the_batches() {
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    common::wait::park_analysis(&c).await;
+    let edge = common::edge::FakeEdge::registered(&c, "e1").await;
+    let st = c.state.clone();
+    let total = |name: &'static str| {
+        let db = st.metrics_db.clone();
+        async move {
+            db.read(move |c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT coalesce(sum(p.value), 0) FROM points p JOIN series s ON s.id = p.series_id
+                     WHERE s.name = ?1",
+                    [name],
+                    |r| r.get::<_, f64>(0),
+                )?)
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let analysed = |records: i64| {
+        let db = st.db.clone();
+        async move {
+            let sql = "SELECT coalesce(sum(value), 0) FROM log_progress WHERE kind = 'analysis'";
+            let n: i64 = db
+                .read(move |c| Ok::<_, anyhow::Error>(c.query_row(sql, [], |r| r.get(0))?))
+                .await
+                .unwrap();
+            n == records
+        }
+    };
+    let post = |seq: i64| {
+        let at = ts(time.now());
+        let edge = &edge;
+        async move {
+            let r = json!({"t": "q", "ts": at, "boot": "b-t", "seq": seq, "listener": "lan-dns",
+                "proto": "udp", "source_addr": "192.0.2.10", "profile": "p1", "qname": "a.example",
+                "qtype": "A", "rcode": "NOERROR", "decision": "allow"});
+            assert_eq!(edge.post_logs(&[r]).await.status(), 200);
+        }
+    };
+    // A tick's work, up to its move of the outbox.
+    queue_increment(&st).await;
+    time.advance(std::time::Duration::from_secs(15));
+    st.analysis.set_paused(false);
+    common::wait::poll("the first tick", || async { total("crosscheck").await == 1.0 }).await;
+    // Two batches, each with a turn of its own, the second 14 s after the tick.
+    post(1).await;
+    common::wait::poll("the first batch's analysis", || analysed(1)).await;
+    time.advance(std::time::Duration::from_secs(14));
+    post(2).await;
+    common::wait::poll("the second batch's analysis", || analysed(2)).await;
+    assert_eq!(total("log_records").await, 0.0);
+    // Now the tick is due, whatever the loop skips over: well before 15 s from the last turn.
+    let mut moved = false;
+    for _ in 0..5 {
+        st.events.send("edge_status", json!({}));
+        time.advance(std::time::Duration::from_secs(1));
+        moved = common::wait::poll_within(std::time::Duration::from_secs(1), || async {
+            total("log_records").await == 2.0
+        })
+        .await;
+        if moved {
+            break;
+        }
+    }
+    assert!(moved, "the tick was put off");
 }
 
 /// Unpauses the analysis loop with the retro steps due, and leaves the clock there.

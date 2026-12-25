@@ -40,6 +40,42 @@ async fn give_trial_new_a_head(s: &Setup) {
         .expect("trial-new head");
 }
 
+/// Records that find no room to wait for a head are counted once per batch: a row of the metric
+/// outbox for each could push other counts out of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn records_past_the_waiting_room_take_one_outbox_row() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = trial_new_setup(&time).await;
+    let full = picket_core::logs::trial::MAX_PENDING;
+    s.c.state
+        .db
+        .write(move |c| {
+            c.execute(
+                "INSERT INTO trial_pending(hour, rowid_, bundle)
+                 WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                 SELECT '2000-01-01T00', i, 'x' FROM n",
+                [full],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let now = time.now();
+    let batch = (1..=3).map(|seq| s.q("b-full", seq, now, "new.example", "allow", Value::Null));
+    s.post(batch.collect()).await;
+    s.drain().await;
+    // The batch's row, moved to metrics.db and not deleted yet.
+    assert_eq!(
+        s.scalar_core::<i64>("SELECT count(*) FROM metric_outbox").await,
+        1
+    );
+    let skipped = s
+        .metric_total("analysis_skipped", "\"work\":\"trial_pending\"")
+        .await;
+    assert_eq!(skipped, 3.0);
+    assert_eq!(s.metric_total("log_records", "").await, 3.0);
+}
+
 /// A partition that can't be opened fails only its own hour of the trial retry (README §2: a bad
 /// item never stalls the receiver): the records waiting in later hours are checked and counted
 /// (core.md §6 Trial would-block) in the same round, and the failing hour, backing off, keeps its

@@ -16,7 +16,8 @@
 //!   once"). Then one `core.db` transaction holds the batch's every effect (the records'
 //!   admission to the DNSSEC checks, [`crate::dnssec`], alert raises,
 //!   `bundle_key_hits`, wire examples, evidence copies, trial records awaiting a head, the metric
-//!   increments as an outbox, [`crate::metrics::outbox`]) and moves the progress past the batch.
+//!   increments as an outbox, [`crate::metrics::outbox`]) and moves the progress past the batch. The
+//!   loop moves the outbox to `metrics.db` every [`TICK`].
 //!   A stop before that commit repeats the batch with no effect applied yet; a stop after it
 //!   repeats nothing.
 //! - **Failures stay local** (README §2: a bad item never stalls the receiver): a record whose
@@ -70,7 +71,7 @@ const TURN_RETRO_STEPS: usize = 64;
 const RESCAN_EVERY: Duration = Duration::from_secs(300);
 /// How often the attribution backlog is counted (`queue_depth{queue=attribution}`).
 const BACKLOG_EVERY: Duration = Duration::from_secs(30);
-/// The loop's idle tick (hour closes, new feed runs, the backlog gauge).
+/// The loop's idle tick (hour closes, new feed runs, the backlog gauge, the metric outbox).
 const TICK: Duration = Duration::from_secs(15);
 /// How often the evidence budget is recounted.
 const BUDGET_EVERY: Duration = Duration::from_secs(300);
@@ -670,6 +671,10 @@ pub fn start(state: &SharedState) {
         let mut again = false;
         let mut retro_again = false;
         loop {
+            // Counted from the last tick, so neither turns nor events the loop skips over put it
+            // off. Never at once: a paused loop's is overdue.
+            let now = st.clock.instant();
+            let tick = last_retro.map_or(now + TICK, |t| (t + TICK).max(now + Duration::from_secs(1)));
             let retro_due = loop {
                 tokio::select! {
                     _ = st.shutdown.cancelled() => return,
@@ -687,7 +692,7 @@ pub fn start(state: &SharedState) {
                             feed_runs = st.events.subscribe();
                         }
                     },
-                    () = st.clock.sleep_until(st.clock.instant() + TICK) => break false,
+                    () = st.clock.sleep_until(tick) => break false,
                 }
             };
             #[cfg(feature = "testkit")]
@@ -727,9 +732,6 @@ pub fn start(state: &SharedState) {
                     tracing::warn!(error = %format!("{e:#}"), "transition replay check failed");
                 }
             }
-            if let Err(e) = outbox::flush(&st).await {
-                tracing::warn!(error = %format!("{e:#}"), "cannot move queued metrics");
-            }
             if rescan {
                 clear_moved(&st).await;
             }
@@ -750,6 +752,8 @@ pub fn start(state: &SharedState) {
                 if let Err(e) = trial::retry_pending(&st).await {
                     tracing::warn!(error = %format!("{e:#}"), "trial checks awaiting a head failed");
                 }
+                // Not after every batch: each write to metrics.db costs a page of every index, so
+                // the batches of a tick share one.
                 if let Err(e) = outbox::flush(&st).await {
                     tracing::warn!(error = %format!("{e:#}"), "cannot move queued metrics");
                 }
@@ -1303,8 +1307,11 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                 let mut ch = Changes::default();
                 let mut new: Vec<(i64, EvidenceRule)> = Vec::new();
                 let mut metrics: Vec<Item> = std::mem::take(&mut admitted.counts);
+                metrics.extend(stored_items(rows.iter().map(|(r, _)| r), clock.now()));
                 let mut freed = 0u64;
                 let mut skipped = skipped;
+                // Records past the room, which are checked without their trial bundles.
+                let mut over_room = 0;
                 // Each record's effects on their own (a savepoint): one whose writes keep failing
                 // is skipped and counted after its attempts; while it has some left, the batch is
                 // tried again later (README §2).
@@ -1313,6 +1320,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                     let mut one_ch = Changes::default();
                     let mut one_new: Vec<(i64, EvidenceRule)> = Vec::new();
                     let mut one_room = room;
+                    let mut one_over = false;
                     let applied = isolated(
                         &tx,
                         || an.failed_attempt(hour, r.rowid, Work::Effects),
@@ -1356,15 +1364,8 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                                 )?;
                             }
                             if !res.trial.pending.is_empty() {
-                                trial::pend_in(
-                                    &tx,
-                                    &hk,
-                                    r.rowid,
-                                    &res.trial.pending,
-                                    &mut one_room,
-                                    &clock,
-                                    &moved,
-                                )?;
+                                one_over =
+                                    !trial::pend_in(&tx, &hk, r.rowid, &res.trial.pending, &mut one_room)?;
                             }
                             Ok(())
                         },
@@ -1374,6 +1375,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                             ch.extend(one_ch);
                             new.extend(one_new);
                             room = one_room;
+                            over_room += usize::from(one_over);
                             metrics.extend(record_items(r, res));
                         }
                         None => {
@@ -1383,6 +1385,8 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                         }
                     }
                 }
+                metrics
+                    .extend((over_room > 0).then(|| skipped_item("trial_pending", over_room, clock.now())));
                 if skipped > 0 {
                     metrics.push(skipped_item("analysis", skipped, clock.now()));
                     metrics.push(crate::queues::DropReason::Attempts.metric(
@@ -1467,7 +1471,6 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
     if an.failing(FailPoint::AnalysisAfterEffects) {
         anyhow::bail!("stopped after the effects (test)");
     }
-    outbox::flush(state).await?;
     // Evidence for the security alerts this batch raised.
     for (id, rule) in new_security {
         let st = state.clone();
@@ -1551,6 +1554,29 @@ fn write_results(p: &mut super::Partition, rows: &[(Rec, RecResult)], now: &str)
     }
     tx.commit()?;
     Ok(())
+}
+
+/// How many records a batch holds, at `now`, and its queries by transport, at their event time. The
+/// analysis takes every record of the query log once, so it counts them with its progress and
+/// ingest needn't write to `metrics.db` for each batch.
+fn stored_items<'a>(rows: impl Iterator<Item = &'a Rec>, now: Timestamp) -> Vec<Item> {
+    let mut items = Vec::new();
+    for r in rows {
+        let l = crate::metrics::labels(&r.edge, &[]);
+        items.push(("log_records".to_string(), l, now.as_millisecond(), 1.0));
+        if r.trial_only {
+            continue;
+        }
+        let transport = match r.proto.as_str() {
+            "dot" => "dot",
+            "doh" => "doh",
+            _ => "dns",
+        };
+        let l = crate::metrics::labels(&r.edge, &[("transport", transport)]);
+        let at = r.time().map_or(0, |t| t.as_millisecond());
+        items.push(("queries_by_transport".to_string(), l, at, 1.0));
+    }
+    items
 }
 
 /// One record's metric increments (core.md §10), at its event time.
