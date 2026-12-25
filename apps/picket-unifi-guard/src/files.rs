@@ -21,7 +21,7 @@ use crate::bluetooth::{
 use crate::command::system_command;
 use crate::config::{
     ConsoleBadgeConfig, ConsoleCspConfig, DEFAULT_CONSOLE_BADGE_JS_PATH, DEFAULT_PUBLIC_STATUS_FILE,
-    DEFAULT_SYSTEMD_DIR, DEFAULT_UNIFI_UIDB_SEED_PATH, GuardConfig, UidbLoopbackConfig,
+    DEFAULT_SYSTEMD_DIR, DEFAULT_UNIFI_UIDB_SEED_PATH, GuardConfig, Role, UidbLoopbackConfig,
     ensure_config_unchanged,
 };
 use crate::csp::{
@@ -1655,10 +1655,14 @@ pub(crate) fn ap_role_gateway_blocker(ledger: &StateLedger) -> Option<String> {
 }
 
 /// What `uninstall` says about the guard's objects and settings that stay in UniFi, if any do.
-pub(crate) fn left_in_unifi_warning(ledger: &StateLedger) -> Option<String> {
+pub(crate) fn left_in_unifi_warning(ledger: &StateLedger, role: Role) -> Option<String> {
     let (held, unprovision) = left_in_unifi(ledger)?;
+    let first = match role {
+        Role::Gateway => "",
+        Role::Ap => "set \"role\": \"gateway\" again and ",
+    };
     Some(format!(
-        "UniFi still has what the guard set up there ({held}). To take it back, run '{unprovision}' \
+        "UniFi still has what the guard set up there ({held}). To take it back, {first}run '{unprovision}' \
          before you delete the guard's directory"
     ))
 }
@@ -3511,7 +3515,7 @@ mod tests {
         use picket_unifi::ledger::{ResourceKind, TrackedResource};
 
         let mut ledger = StateLedger::new(ManagedOwner::Guard);
-        assert_eq!(left_in_unifi_warning(&ledger), None);
+        assert_eq!(left_in_unifi_warning(&ledger, Role::Gateway), None);
 
         // Neither keeps `uninstall` from succeeding: it refuses only for NAT rules and groups.
         ledger.record_resource(TrackedResource {
@@ -3524,15 +3528,20 @@ mod tests {
             released: false,
             extra: BTreeMap::new(),
         });
-        let sla = left_in_unifi_warning(&ledger).unwrap();
+        let sla = left_in_unifi_warning(&ledger, Role::Gateway).unwrap();
         assert!(sla.contains("1 tracked UniFi controller resource(s)"), "{sla}");
         assert!(sla.contains("'picket-unifi-guard unprovision-unifi'"), "{sla}");
 
         ledger.resources.clear();
         ledger.prior.ntp = Some(picket_unifi::api::NtpSetting::default());
-        let ntp = left_in_unifi_warning(&ledger).unwrap();
+        let ntp = left_in_unifi_warning(&ledger, Role::Gateway).unwrap();
         assert!(ntp.contains("a prior NTP setting"), "{ntp}");
         assert!(ntp.contains("unprovision-unifi --restore-ntp"), "{ntp}");
+
+        // The command refuses to run with the access point's role.
+        assert!(!ntp.contains("role"), "{ntp}");
+        let ap = left_in_unifi_warning(&ledger, Role::Ap).unwrap();
+        assert!(ap.contains(r#"set "role": "gateway" again and run"#), "{ap}");
     }
 
     #[test]

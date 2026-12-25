@@ -1192,7 +1192,7 @@ pub fn run_uninstall(
         eprintln!("  Run 'picket-unifi-guard cleanup-orphans --files --yes' to remove them.");
     }
 
-    if let Some(left) = left_in_unifi_warning(&scan_ledger) {
+    if let Some(left) = left_in_unifi_warning(&scan_ledger, role) {
         eprintln!("WARNING: {left}.");
     }
 
