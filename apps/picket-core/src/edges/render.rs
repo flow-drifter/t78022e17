@@ -137,6 +137,8 @@ pub struct EdgeState {
     /// The edge's networks as it applies them now (`crate::unifi::nat::applied`).
     pub unifi_networks: Vec<picket_api::unifi_nat::AppliedNetwork>,
     pub dns_cleanup_pending: bool,
+    /// The hash of the token of the edge's network sensor (`edges::sensor`).
+    pub sensor_token: Option<String>,
     /// The Chrome major version core's outbound `User-Agent` names now
     /// (`picket_provider_sdk::user_agent`), for `EdgeConfig.chrome_major`.
     pub chrome_major: u16,
@@ -732,6 +734,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
         controller: state.unifi_controller.clone(),
     };
     cfg.dns_cleanup_pending = state.dns_cleanup_pending;
+    cfg.sensor = sensor_config(state);
     // The key's revision binds it to this config: the envelope travels apart, and a newer key
     // must not reach the controller an older config names. When the secret is temporarily
     // unavailable, preserve the last usable revision only for the same controller generation.
@@ -949,15 +952,26 @@ fn api_key_revision(c: &picket_api::unifi::ControllerConfig, state: &EdgeState) 
     }
 }
 
+fn sensor_config(state: &EdgeState) -> Option<picket_api::edge_config::SensorConfig> {
+    let token_blake3 = state.sensor_token.clone()?;
+    Some(picket_api::edge_config::SensorConfig { token_blake3 })
+}
+
 /// Takes back what `cfg` (a held one) does to a network and the edge's networks in force don't: a
 /// hold can retain old bundles, but never authority over a withdrawn, changed or unconfirmed
 /// network, even when another controller uses the same ids. Nothing is added before its config
-/// goes out: the edge may lack the profile a new redirect is for.
+/// goes out: the edge may lack the profile a new redirect is for. Only a sensor's token follows the
+/// edge's state whole, made, replaced or taken away.
 pub(super) fn withdraw_networks(cfg: &mut EdgeConfig, state: &EdgeState) -> bool {
     let same_controller =
         cfg.unifi.generation() == state.unifi_controller.as_ref().map(|c| c.generation.as_str());
-    let before = (cfg.dns_cleanup_pending, cfg.unifi.networks.clone());
+    let before = (
+        cfg.dns_cleanup_pending,
+        cfg.unifi.networks.clone(),
+        cfg.sensor.clone(),
+    );
     cfg.dns_cleanup_pending = state.dns_cleanup_pending;
+    cfg.sensor = sensor_config(state);
     for n in &mut cfg.unifi.networks {
         let mut keep = picket_api::unifi_nat::AppliedNetwork {
             network: n.network.clone(),
@@ -975,7 +989,12 @@ pub(super) fn withdraw_networks(cfg: &mut EdgeConfig, state: &EdgeState) -> bool
         }
         *n = keep;
     }
-    before != (cfg.dns_cleanup_pending, cfg.unifi.networks.clone())
+    before
+        != (
+            cfg.dns_cleanup_pending,
+            cfg.unifi.networks.clone(),
+            cfg.sensor.clone(),
+        )
 }
 
 /// Removes ended trial assignments from a held config (`cfg.trials`) and drops any bundle head
@@ -2143,6 +2162,14 @@ mod tests {
         assert_eq!(h.config.unifi.networks, [kept]);
         assert!(h.config.dns_cleanup_pending);
         assert_ne!(old.config_id, h.manifest.config);
+        // Its sensor got a token, which needs nothing of the held-back config, then lost it.
+        s.sensor_token = Some("ab".repeat(32));
+        let with = held(&s).config;
+        assert_eq!(with.sensor, sensor_config(&s));
+        assert!(with.sensor.is_some());
+        s.sensor_token = None;
+        let without = keep(&m, "e-01", with.clone(), Targets::default(), &s).unwrap();
+        assert_eq!(without.config.sensor, None);
         // Another controller with the same ids, or its profile taken away.
         let none = AppliedNetwork {
             network: "lan".into(),

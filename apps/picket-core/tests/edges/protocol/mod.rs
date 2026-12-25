@@ -173,5 +173,6 @@ mod conditions;
 mod config;
 mod csr;
 mod log_ingest;
+mod sensor;
 mod sessions;
 mod tls_refusals;

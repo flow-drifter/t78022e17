@@ -2901,7 +2901,8 @@ async fn tls_refused_tick(state: &AppState, edge: &str) -> CoreResult<()> {
 }
 
 /// Events the edge page shows: the newest of every kind but `tls_version_refused`, and the
-/// newest of that kind, which an edge logs up to once per listener and device an hour.
+/// newest of that kind, which an edge logs up to once per listener and device an hour. A
+/// `blocked_name_reached` event isn't among them: its alert tells it.
 pub const PAGE_EVENTS: i64 = 50;
 pub const PAGE_TLS_REFUSALS: i64 = 20;
 
@@ -3139,6 +3140,9 @@ pub struct EdgeStatusView {
     /// Where the edge's diagnostic lines go, why not its SSD, and how many were lost, as its
     /// last heartbeat says (#248); null before one that says.
     pub diag_log: Option<picket_api::session::DiagLog>,
+    /// The network sensor set up for the edge; null while none is. The edge follows a change once it
+    /// runs the config that has it.
+    pub sensor: Option<super::sensor::SensorView>,
     /// Typed Picket Guard installation and health status as last reported in heartbeat.
     pub guard: Option<picket_api::session::GuardStatus>,
     /// Active DNS, DoT and DoH endpoints as last reported in heartbeat.
@@ -3214,7 +3218,8 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
         .unwrap_or_default();
     let (e1, applied) = (edge.to_string(), live.applied.clone());
     let offered = state.edges.releases.offer().map(|o| o.version);
-    let (named, requests, events) = state
+    let names_seen = live.heartbeat.as_ref().and_then(|h| h.sensor.clone());
+    let (named, requests, events, sensor) = state
         .db
         .read(move |c| {
             let mut st = c.prepare(
@@ -3246,7 +3251,7 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
             let mut events = Vec::new();
             for (sql, limit) in [
                 (
-                    "SELECT at, kind, detail_json FROM edge_events WHERE edge_id = ?1 AND kind <> ?2 ORDER BY at DESC LIMIT ?3",
+                    "SELECT at, kind, detail_json FROM edge_events WHERE edge_id = ?1 AND kind NOT IN (?2, 'blocked_name_reached') ORDER BY at DESC LIMIT ?3",
                     PAGE_EVENTS,
                 ),
                 (
@@ -3268,7 +3273,8 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
                 events.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
             }
             events.sort_by(|a, b| b.at.cmp(&a.at));
-            Ok::<_, CoreError>((named, requests, events))
+            let sensor = super::sensor::view(c, &e1, names_seen)?;
+            Ok::<_, CoreError>((named, requests, events, sensor))
         })
         .await?;
     let rows: Vec<crate::edges::rollout::Named> = named
@@ -3327,6 +3333,7 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
             .as_ref()
             .and_then(|h| serde_json::to_value(&**h).ok()),
         diag_log: live.heartbeat.as_ref().and_then(|h| h.diag_log.clone()),
+        sensor,
         guard: live.heartbeat.as_ref().and_then(|h| h.guard.clone()),
         dns_endpoints: live
             .heartbeat

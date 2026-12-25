@@ -20,6 +20,7 @@ pub mod render;
 pub mod requests;
 pub mod rollout;
 pub mod secrets;
+pub mod sensor;
 pub mod status;
 
 use std::sync::Arc;
