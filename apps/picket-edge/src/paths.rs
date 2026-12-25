@@ -18,10 +18,35 @@ pub fn install_bin_dir() -> Option<PathBuf> {
     install_bin_dir_from(&exe)
 }
 
-pub fn install_bin_dir_from(exe: &Path) -> Option<PathBuf> {
+/// Fails if this is an installed edge of another release than `bin/current` names: the updater
+/// switched releases, or back, as it started. It must not go on beside the one that is to run, and
+/// write the state that one goes on with. The unit starts through `bin/current`, so its next start
+/// passes.
+pub fn ensure_current() -> anyhow::Result<()> {
+    if let Ok(exe) = std::fs::read_link("/proc/self/exe")
+        && let Some(bin) = install_bin_dir_from(&exe)
+        && let Ok(current) = std::fs::read_link(bin.join("current"))
+        && let (Some(ours), Some(current)) =
+            (version_dir(&exe).and_then(Path::file_name), current.file_name())
+    {
+        anyhow::ensure!(
+            ours == current,
+            "{} is no longer the current release ({} is): the next start runs that one",
+            ours.display(),
+            current.display()
+        );
+    }
+    Ok(())
+}
+
+/// The directory of `exe`, also once that is deleted.
+fn version_dir(exe: &Path) -> Option<&Path> {
     let s = exe.to_str()?;
-    let exe = Path::new(s.strip_suffix(" (deleted)").unwrap_or(s));
-    let version_dir = exe.parent()?;
+    Path::new(s.strip_suffix(" (deleted)").unwrap_or(s)).parent()
+}
+
+pub fn install_bin_dir_from(exe: &Path) -> Option<PathBuf> {
+    let version_dir = version_dir(exe)?;
     let bin = version_dir.parent()?;
     let current = bin.join("current");
     std::fs::symlink_metadata(&current).ok()?;

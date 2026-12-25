@@ -222,6 +222,8 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         .update_result
         .or_else(|| paths::install_bin_dir().map(|b| b.join("update-result.json")));
     let trial = Trial::load(tuning.update_result.as_deref())?;
+    // After it: a start that isn't on trial has then seen its own release current last.
+    paths::ensure_current()?;
     let state = Arc::new(if let Some(t) = &trial {
         t.load_state(&layout.state_json())?
     } else {

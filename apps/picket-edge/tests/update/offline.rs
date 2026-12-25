@@ -8,6 +8,7 @@ use picket_bundle::compile::{BuildOptions, CompileOptions, build, compile_rules}
 use picket_edge::bundles::record::Record;
 use picket_edge::dns::interfaces::{Interfaces, Table};
 use picket_edge::hooks::{Activation, ActivationTarget, Activator};
+use picket_edge::state::StateStore;
 use picket_edge_update::{
     release::{HANDOFF, Handoff},
     snapshot::NAME,
@@ -15,6 +16,7 @@ use picket_edge_update::{
 };
 use picket_rules::matcher::BundlePurpose;
 use std::fs;
+use std::path::Path;
 
 const RUN: &str = "aaaaaaaaaaaaaaaa";
 
@@ -683,6 +685,74 @@ async fn offline_switch_preserves_allow_and_block_filters_through_rollback() {
     answers(&success).await;
     assert!(up.seen().iter().all(|q| !q.msg.qname.starts_with("blocked.")));
     success.shutdown().await;
+}
+
+/// The updater points `bin/current` back while systemd is starting the candidate again: that
+/// process stops before it writes anything, with the snapshot still there (a rollback) or not (an
+/// install over an interrupted update). The start after it, through `bin/current`, is the previous
+/// release's and runs. Both are the same build: only its directory names a release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_candidate_that_lost_its_place_as_it_started_writes_nothing() {
+    let d = dirs();
+    fs::create_dir_all(&d.data).unwrap();
+    write_edge_json(&d.config, None, json!({}));
+    let program = Path::new(env!("CARGO_BIN_EXE_picket-edge"));
+    // Beside the program, so that it can be linked: a copy just written may be busy.
+    let install = tempfile::tempdir_in(program.parent().unwrap()).unwrap();
+    let bin = install.path();
+    for version in ["1.0.0", "2.0.0"] {
+        fs::create_dir(bin.join(version)).unwrap();
+        fs::hard_link(program, bin.join(version).join("picket-edge")).unwrap();
+    }
+    let handoff = Handoff {
+        version: "2.0.0".into(),
+        result_id: RUN.into(),
+        policy: [0; 32],
+        bound_listeners: 0,
+    };
+    fs::write(bin.join(HANDOFF), serde_json::to_vec(&handoff).unwrap()).unwrap();
+    std::os::unix::fs::symlink("1.0.0", bin.join("current")).unwrap();
+    let state = d.data.join("state.json");
+    fs::write(&state, r#"{"starts":7}"#).unwrap();
+    let run = |release: &str| {
+        tokio::process::Command::new(bin.join(release).join("picket-edge"))
+            .arg("run")
+            .arg("--config")
+            .arg(&d.config)
+            .arg("--data-dir")
+            .arg(&d.data)
+            .arg("--runtime-dir")
+            .arg(&d.run)
+            .env_remove("NOTIFY_SOCKET")
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+
+    for snapshot in [true, false] {
+        if snapshot {
+            fs::create_dir(bin.join(NAME)).unwrap();
+        } else {
+            fs::remove_dir(bin.join(NAME)).unwrap();
+        }
+        let candidate = tokio::time::timeout(T, run("2.0.0").wait_with_output())
+            .await
+            .expect("it stops")
+            .unwrap();
+        let said = String::from_utf8_lossy(&candidate.stderr);
+        assert!(
+            !candidate.status.success() && said.contains("no longer the current release"),
+            "snapshot {snapshot}: {said}"
+        );
+        assert_eq!(fs::read(&state).unwrap(), br#"{"starts":7}"#);
+    }
+
+    let mut previous = run("current");
+    let starts = || StateStore::load(&state).unwrap().get().starts;
+    assert!(wait_until(T, || starts() == 8).await, "the previous release runs");
+    assert!(wait_until(T, || d.run.join(picket_edge::paths::ADMIN_SOCKET).exists()).await);
+    assert!(previous.try_wait().unwrap().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

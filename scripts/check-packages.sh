@@ -1763,6 +1763,65 @@ fast_e1_readiness() {
 	as_root systemctl daemon-reload
 }
 
+# Has a start of the candidate meet the rollback: the second one, after the first was killed. It
+# finds its release through bin/current, as the unit does, and runs it once the updater has pointed
+# the link back. The helper's restart comes between the link's change and the edge's restart; 8 s
+# leave the candidate time to run. Each stop of the edge records the state.json it left.
+meet_the_rollback() { # the candidate's version
+	lost=$1
+	lost_dropins=yes
+	as_root rm -f /run/picket-e1-stops
+	as_root install -d -m 0755 /run/systemd/system/picket-edge.service.d /run/systemd/system/picket-edge-helper.service.d || return 1
+	as_root tee /run/systemd/system/picket-edge.service.d/60-package-ci.conf >/dev/null <<-EOF || return 1
+		[Service]
+		TimeoutStartSec=infinity
+		ExecStart=
+		ExecStart=/bin/sh -c 'r=\$\$(readlink -f /data/picket/bin/current); if [ "\$\$r" = /data/picket/bin/$lost ] && [ "\$\$(wc -l < /run/picket-e1-stops)" -ge 2 ]; then while [ "\$\$(readlink -f /data/picket/bin/current)" = "\$\$r" ]; do sleep 0.2; done; fi; exec "\$\$r/picket-edge" run --config /data/picket/etc/edge.json --data-dir /data/picket/var'
+		ExecStopPost=+/bin/sh -c 'echo "\$\$(sha256sum < /data/picket/var/state.json | cut -c1-64) \$\$SERVICE_RESULT" >> /run/picket-e1-stops'
+	EOF
+	printf '[Service]\nExecStartPre=/bin/sleep 8\n' |
+		as_root tee /run/systemd/system/picket-edge-helper.service.d/60-package-ci.conf >/dev/null || return 1
+	as_root systemctl daemon-reload
+}
+
+kill_the_candidate() { # its version, once it runs
+	lost=$1
+	kill_i=0
+	while [ "$kill_i" -lt 120 ]; do
+		kill_pid=$(systemctl show -P MainPID picket-edge.service)
+		if [ "$(systemctl is-active picket-edge.service || true)" = active ] &&
+			[ "$(as_root readlink "/proc/$kill_pid/exe" || true)" = "/data/picket/bin/$lost/picket-edge" ]; then
+			as_root systemctl kill --signal=SIGKILL picket-edge.service
+			return
+		fi
+		kill_i=$((kill_i + 1))
+		sleep 0.5
+	done
+	return 1
+}
+
+forget_the_rollback() {
+	as_root rm -f /run/systemd/system/picket-edge.service.d/60-package-ci.conf \
+		/run/systemd/system/picket-edge-helper.service.d/60-package-ci.conf /run/picket-e1-stops &&
+		as_root systemctl daemon-reload
+}
+
+# The stops are the previous release's, the killed candidate's and that of the candidate that lost,
+# which failed by itself: state.json stayed as the previous release left it.
+candidate_wrote_nothing() {
+	as_root cat /run/picket-e1-stops > "$work/stops" || return 1
+	cat "$work/stops" >&2
+	awk 'NR == 1 { left = $1 } NR <= 3 && $1 != left { bad = 1 } NR == 3 { result = $2 } END { exit bad || result != "exit-code" }' "$work/stops"
+}
+
+said_after() { # cursor, unit, text
+	said_cursor=$1
+	said_unit=$2
+	said_text=$3
+	as_root journalctl --sync || return 1
+	as_root journalctl -u "$said_unit" --after-cursor="$said_cursor" --no-pager -o cat | grep -Fq "$said_text"
+}
+
 kill_interrupted_updater() {
 	pid=$(systemctl show -P MainPID picket-edge-update.service)
 	[ -n "$pid" ] && [ "$pid" != 0 ] || {
@@ -1794,7 +1853,8 @@ edge_update() {
 		if [ -n "${e1_dropin:-}" ]; then
 			as_root rm -f "$e1_dropin"
 			as_root systemctl daemon-reload
-		fi' EXIT
+		fi
+		[ -z "${lost_dropins:-}" ] || forget_the_rollback' EXIT
 	v=$(build_version)
 	unpack_release >"$work/rel"
 	rel=$(cat "$work/rel")
@@ -1825,6 +1885,17 @@ edge_update() {
 			grep -F \"didn't report ready within 20 s\" >/dev/null"
 	fi
 	check "readiness failure: rolled back to $v, services active" back_on_previous
+
+	lost_cursor=$(as_root journalctl -b -n 0 --show-cursor | sed -n 's/^-- cursor: //p')
+	[ -n "$lost_cursor" ] || die "could not read journal cursor before the lost candidate"
+	check "lost candidate: its start will meet the rollback" meet_the_rollback "$vn"
+	offer "$vn" e1-lost good
+	check "lost candidate: killed once it runs" kill_the_candidate "$vn"
+	check "lost candidate: failed at readiness" expect_result e1-lost 400 failed readiness
+	check "lost candidate: rolled back to $v, services active" back_on_previous
+	check "lost candidate: it stopped by itself" said_after "$lost_cursor" picket-edge.service "$vn is no longer the current release"
+	check "lost candidate: it wrote no state" candidate_wrote_nothing
+	check "lost candidate: ordinary starts again" forget_the_rollback
 
 	interrupted_cursor=$(as_root journalctl -b -n 0 --show-cursor | sed -n 's/^-- cursor: //p')
 	[ -n "$interrupted_cursor" ] || die "could not read journal cursor before interrupted update"
