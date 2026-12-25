@@ -383,15 +383,16 @@ impl crate::retention::RetentionHook for EdgesRetention {
                     )?;
                     // Manifests: each edge's newest (served after a restart) and last served
                     // (what its `fetched` names), and those a policy acknowledgement can
-                    // still use to end outstanding pins. Release receipts are independent.
+                    // still use to end outstanding pins. Release receipts are independent. One never
+                    // served is neither of the last two, also when the edge never fetched any.
                     n += tx.execute(
                         "DELETE FROM edge_manifests WHERE manifest_id IN (
                            SELECT m.manifest_id FROM edge_manifests m
                            WHERE m.published_at < ?1
                              AND m.manifest_id NOT IN (SELECT value FROM json_each(?2))
                              AND m.pub_seq < (SELECT max(x.pub_seq) FROM edge_manifests x WHERE x.edge_id = m.edge_id)
-                             AND coalesce(m.served_seq, -1) < coalesce(
-                               (SELECT max(x.served_seq) FROM edge_manifests x WHERE x.edge_id = m.edge_id), -1)
+                             AND (m.served_seq IS NULL OR m.served_seq <
+                               (SELECT max(x.served_seq) FROM edge_manifests x WHERE x.edge_id = m.edge_id))
                              AND coalesce(m.served_seq, -1) < coalesce(
                                (SELECT min(p.served_seq) FROM edge_pins p WHERE p.edge_id = m.edge_id AND p.kind NOT IN ('release', 'guard_release')), 9223372036854775807)
                            LIMIT 5000)",

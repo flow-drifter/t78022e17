@@ -3461,6 +3461,71 @@ async fn fresh_controller_has_initial_grace_before_snapshot_expired() {
     );
 }
 
+/// A new API key, changed trust-store certificates and another site each drop the snapshot of a
+/// controller set up long ago. The edge has the same time to read again as after a replaced
+/// controller before `unifi_snapshot_expired` opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renewed_controller_has_initial_grace_before_snapshot_expired() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
+    let (c, e1, _e2) = setup_at(json!({"refresh_s": 60, "max_age_s": 900}), &time).await;
+    let store = |pem: &str| json!({"id": "private", "name": "A", "pem": pem, "mozilla_roots": true});
+    put_entity(&c, "trust-stores", "private", store("")).await;
+    connect(
+        &c,
+        &e1,
+        json!({"refresh_s": 60, "max_age_s": 900, "trust_store": "private"}),
+    )
+    .await;
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["console.example".to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let expired = || async {
+        picket_core::edges::status::watch_once(&c.state).await.unwrap();
+        let (_, alerts) = get(&c, "/alerts?kind=unifi_snapshot_expired&state=open").await;
+        alerts["items"].as_array().unwrap().clone()
+    };
+
+    for change in ["key", "trust", "site"] {
+        let (st, v) = post_read(&c, &e1, &read(change, time.now(), true, "Emma")).await;
+        assert_eq!(
+            (st, &v["stored"]),
+            (StatusCode::OK, &json!(true)),
+            "{change}: {v}"
+        );
+        // Longer than the grace, and short of a stale snapshot.
+        time.advance(Duration::from_secs(120));
+        let old = generation(&c, &e1).await;
+        match change {
+            "key" => put_secret(&c, "unifi_key", "replacement").await,
+            "trust" => put_entity(&c, "trust-stores", "private", store(&cert.pem())).await,
+            _ => {
+                let mut other = read("r-other", time.now(), true, "Emma");
+                other["site"]["id"] = json!("s2");
+                assert_error(
+                    post_read(&c, &e1, &other).await,
+                    StatusCode::CONFLICT,
+                    "stale_generation",
+                );
+            }
+        }
+        assert_ne!(generation(&c, &e1).await, old, "{change}");
+        assert_eq!(
+            edge_status(&c, &e1).await["site"]["freshness"],
+            "missing",
+            "{change}"
+        );
+        assert_eq!(expired().await, Vec::<Value>::new(), "{change}");
+    }
+
+    // Without a read by the end of the grace, it opens.
+    time.advance(Duration::from_secs(120));
+    let open = expired().await;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0]["dedupe_key"], format!("unifi_snapshot_expired:{}", e1.id));
+}
+
 /// Core and the edge don't wait for each other after a long outage (#1870): core starts again on
 /// an unsynchronised clock, the assignment has expired, and the edge refuses the DNS core needs to
 /// find its time servers. A read whose synchronised clock agrees with core's renews the assignment.

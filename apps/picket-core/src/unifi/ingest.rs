@@ -308,7 +308,7 @@ async fn store(
                 && let Some(s) = &inv.site
                 && super::store::snapshot_site(&tx, &edge)?.is_some_and(|old| old != s.id)
             {
-                super::store::site_changed(&tx, &edge)?;
+                super::store::site_changed(&tx, now, &edge)?;
                 let grant_edges = crate::edges::grants::recheck_pending_for_stored_model_in(&tx, now)?;
                 tx.commit()?;
                 return Ok(Some((

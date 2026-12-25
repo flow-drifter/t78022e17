@@ -1906,3 +1906,50 @@ async fn proxy_credentials_reach_the_edges_that_route_through_them() {
         assert!(values.contains_key(n), "{n} left the envelope of a held config");
     }
 }
+
+/// Manifests past the window go also for an edge that never fetched one; its newest stays, to be
+/// served when the edge first comes up.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_manifests_of_an_edge_that_never_fetched_one_expire() {
+    use picket_core::retention::{RetentionCx, RetentionHook as _};
+
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(plain(), &time).await;
+    c.state.clock.pin(true);
+    let edge = FakeEdge::registered(&c, "never-up").await;
+    for id in ["kids", "teens"] {
+        apply(&c, EntityKind::Profile, Op::Create(json!({"id": id, "name": id}))).await;
+        common::settled(&c).await;
+        c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    }
+    let manifests = || {
+        let (db, edge) = (c.state.db.clone(), edge.id.clone());
+        async move {
+            db.read(move |conn| {
+                let mut st = conn.prepare(
+                    "SELECT manifest_id, served_seq FROM edge_manifests WHERE edge_id = ?1 ORDER BY pub_seq",
+                )?;
+                let rows = st
+                    .query_map([edge], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<(String, Option<i64>)>>>()?;
+                Ok::<_, anyhow::Error>(rows)
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let before = manifests().await;
+    assert!(before.len() >= 2, "{before:?}");
+    assert!(before.iter().all(|(_, served)| served.is_none()), "{before:?}");
+
+    // Past the 72 h window.
+    time.advance(Duration::from_hours(80));
+    let hook = picket_core::edges::EdgesRetention::of(&c.state);
+    while hook.step(&RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+    let current = c.state.edges.publisher.current(&edge.id).unwrap().id.clone();
+    let after = manifests().await;
+    assert!(after.iter().any(|(id, _)| *id == current), "{after:?}");
+    for (id, _) in &before[..before.len() - 1] {
+        assert!(!after.iter().any(|(kept, _)| kept == id), "{id} stays: {after:?}");
+    }
+}
