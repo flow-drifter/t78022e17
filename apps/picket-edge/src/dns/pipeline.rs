@@ -1179,11 +1179,8 @@ impl<'a> Ctx<'a> {
                 log.rec.cold_unchecked.push(s);
             }
             self.edge.metrics.cold.get(b).unchecked.fetch_add(1, Relaxed);
-            // The bundle's `cold_unchecked` condition, with the reason (#120). Not for a part
-            // that isn't loaded on an edge with nowhere to keep one: that is how it runs.
-            if *miss != super::cold::Miss::NotLoaded || self.edge.storage.cold_configured() {
-                self.edge.dns.cold.health.note(b, *miss);
-            }
+            // The bundle's `cold_unchecked` condition, with the reason (#120).
+            self.edge.dns.cold.health.note(b, *miss);
         }
         // Page files that failed their checksum, are missing or cut short are deleted and fetched
         // again, logged as `page_file_refetched` (bundles.md §4 "Reading").

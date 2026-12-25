@@ -101,7 +101,7 @@ pub struct Timings {
 impl Default for Timings {
     fn default() -> Self {
         Self {
-            window: crate::storage::START_WINDOW,
+            window: Duration::from_secs(600),
             during: Duration::from_secs(60),
             after: Duration::from_secs(600),
             check_timeout: Duration::from_secs(30),

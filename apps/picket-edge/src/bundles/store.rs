@@ -2,14 +2,14 @@
 //! edge-unifi.md §1 "Bundles"; bundles.md §7; api.md §2 objects).
 //!
 //! - **Hot files** (heads, hot shard bases, IP shard bases, segments, hot and IP deltas):
-//!   `<bundles>/<bundle>/heads/<head>.json` and `<bundles>/<bundle>/blobs/<blake3>`, where
-//!   `<bundles>` is where bundles are kept at that moment ([`crate::storage::Storage::bundles_location`]):
-//!   the SSD while it passes its checks, the eMMC copy in `data_dir` during an SSD failure (or its
-//!   only place without `ssd_dir`), or memory only in the first 10 minutes after start.
+//!   `<bundles>/<bundle>/heads/<head>.json` and `<bundles>/<bundle>/blobs/<blake3>`.
 //! - **Cold files** (cold shard manifests, cold filters, page files, cold deltas):
-//!   `<cold root>/bundles/<bundle>/cold/<blake3>`, only where cold parts can live (the SSD),
-//!   never in the eMMC copy or in memory.
-//! - **Verdict sets:** `<cold root>/verdicts/<provider>/heads/<head>.json` and `…/blobs/<blake3>`.
+//!   `<bundles>/<bundle>/cold/<blake3>`.
+//!
+//!   `<bundles>` is on the SSD, or on internal storage while that is down for long
+//!   ([`crate::storage::Storage::bundles_root`]). While neither is decided hot files stay in memory
+//!   only, and cold parts aren't loaded.
+//! - **Verdict sets:** `<ssd_dir>/verdicts/<provider>/heads/<head>.json` and `…/blobs/<blake3>`.
 //!
 //! Every file is named by its BLAKE3 and verified before use, so a file can come from the SSD,
 //! the eMMC copy or core. A local file whose bytes were read and aren't the ones it is named for is
@@ -34,7 +34,7 @@ use picket_api::edge_api::keys;
 use crate::core_client::{ClientError, ObjectReply};
 use crate::edge::Edge;
 use crate::fsutil::{self, WriteOpts};
-use crate::storage::{BundlesLocation, Place, SsdPart, Storage};
+use crate::storage::{Place, SsdPart, Storage};
 
 /// Largest head (`head.json`, verdict-set head) accepted (picket-bundle's own limit).
 pub const MAX_HEAD: u64 = picket_bundle::head::MAX_HEAD_BYTES as u64;
@@ -172,40 +172,6 @@ pub enum Tree {
     Verdicts,
 }
 
-/// The directory hot files are written to now (`None`: memory only). While an eMMC copy exists
-/// it stays the authority, so activations go there until the move to the SSD has completed
-/// and the eMMC copy has been removed. This may check the filesystem.
-pub fn hot_write_root(edge: &Edge) -> Option<PathBuf> {
-    resolve_hot_root(&edge.storage)
-}
-
-pub(super) fn resolve_hot_root(storage: &Storage) -> Option<PathBuf> {
-    match storage.bundles_location() {
-        BundlesLocation::Ssd(p) => {
-            let emmc = storage.data.bundles_dir();
-            if emmc == p {
-                return Some(p);
-            }
-            let record = emmc.join("active.json");
-            match record.try_exists() {
-                Ok(true) => Some(emmc),
-                Ok(false) => Some(p),
-                Err(e) => {
-                    tracing::warn!(
-                        "checking {}: {}; keeping eMMC as write root",
-                        record.display(),
-                        crate::diag::cap(e)
-                    );
-                    storage.recheck();
-                    Some(emmc)
-                }
-            }
-        }
-        BundlesLocation::DataDir(p) => Some(p),
-        BundlesLocation::MemoryOnly => None,
-    }
-}
-
 /// Every directory hot files may be read from: the eMMC copy, then the SSD while
 /// it passes. A file is verified whatever its source.
 pub fn hot_read_roots(edge: &Edge) -> Vec<PathBuf> {
@@ -222,14 +188,9 @@ pub(super) fn read_roots(storage: &Storage) -> Vec<PathBuf> {
     v
 }
 
-/// The bundles tree cold files live in, if cold parts can be loaded now.
-pub fn cold_root(edge: &Edge) -> Option<PathBuf> {
-    edge.storage.cold_root().map(|r| r.join("bundles"))
-}
-
 /// The verdict-set tree, if verdict sets can be loaded now.
 pub fn verdicts_root(edge: &Edge) -> Option<PathBuf> {
-    edge.storage.cold_root().map(|r| r.join("verdicts"))
+    edge.storage.verdict_root().map(|r| r.join("verdicts"))
 }
 
 /// A file's path in `root` for `scope` (a bundle or provider id).
@@ -287,6 +248,26 @@ pub(super) async fn remove(edge: &Edge, path: &Path, install: Option<Install>) {
     }
 }
 
+/// The stage of a file internal storage doesn't take ([`Storage::admit`]): the attempt ends, and what
+/// runs goes on. Only an edge that runs nothing yet goes on from memory.
+pub const REFUSED: &str = "no_place";
+
+fn admit(edge: &Edge, path: &Path, bytes: u64) -> Result<(), StepError> {
+    let r = edge.storage.admit(path, bytes);
+    r.map_err(|why| StepError::retry(REFUSED, why))
+}
+
+/// Whether what `e` kept from being written is held in memory instead.
+fn goes_to_memory(edge: &Edge, e: &StepError) -> bool {
+    let refused = e.stage == REFUSED && edge.active().config.is_none();
+    if refused {
+        edge.bundles.hot_write_failed();
+    } else if e.stage == "store" {
+        edge.storage.recheck();
+    }
+    refused || e.stage == "store"
+}
+
 async fn create_dir(dir: &Path) -> io::Result<()> {
     let dir = dir.to_owned();
     tokio::task::spawn_blocking(move || fsutil::create_dir_all_mode(&dir, 0o750))
@@ -324,6 +305,7 @@ fn client_error(stage: &'static str, key: &str, e: ClientError) -> StepError {
     match e {
         // Core sent something that fails verification or a limit: core is untrusted (README §2).
         ClientError::Invalid(m) => StepError::retry("verify", format!("{key}: {m}")),
+        ClientError::Refused(why) => StepError::retry(REFUSED, why),
         // A blob a head names that core no longer has is lost, not late: an attempt would end the
         // same way until core names another head or has the file again.
         ClientError::NotFound if key.starts_with("blobs/") => StepError::lost(stage, key),
@@ -375,7 +357,7 @@ pub async fn fetch_local(
         let p = blob_path(w, tree, scope, id);
         match download_to(edge, &core, &p, id, key, max).await {
             Ok(()) => return Ok(Local::Path(p)),
-            Err(StepError { stage: "store", .. }) => edge.storage.recheck(),
+            Err(e) if goes_to_memory(edge, &e) => {}
             Err(e) => return Err(unreadable.explain(e)),
         }
     }
@@ -478,7 +460,7 @@ async fn fetch_from_core(
             }
             // The SSD may have just gone away: fetch into memory for this activation
             // (edge-unifi.md §1: retried where it would go after a failed check).
-            Err(StepError { stage: "store", .. }) => edge.storage.recheck(),
+            Err(e) if goes_to_memory(edge, &e) => {}
             Err(e) => return Err(e),
         }
     }
@@ -502,6 +484,10 @@ async fn fetch_from_core(
 /// Writes a file read into memory where its tree is kept. The bytes stay usable when that fails;
 /// a hot file, which a restart needs, is then written again by the follower.
 async fn cache_file(edge: &Edge, tree: Tree, path: &Path, bytes: Vec<u8>) -> Result<Vec<u8>, StepError> {
+    match admit(edge, path, u64::try_from(bytes.len()).unwrap_or(u64::MAX)) {
+        Err(e) if goes_to_memory(edge, &e) => return Ok(bytes),
+        r => r?,
+    }
     let (bytes, result) = write_file(edge, path, bytes).await?;
     if let Err(e) = result {
         tracing::warn!("writing {}: {}", path.display(), crate::diag::cap(e));
@@ -530,7 +516,14 @@ async fn download_to(
         return Err(StepError::retry("store", format!("{}: {e}", dir.display())));
     }
     match core
-        .download_object(key, dir, id, max, charge(edge, path, None))
+        .download_object(
+            key,
+            dir,
+            id,
+            max,
+            &|n| edge.storage.admit(path, n),
+            charge(edge, path, None),
+        )
         .await
     {
         Ok(_) => Ok(()),
@@ -613,6 +606,11 @@ pub(super) async fn copy_or_download(
                 continue;
             }
         }
+        admit(
+            edge,
+            dest,
+            tokio::fs::metadata(src).await.map_or(max, |m| m.len()),
+        )?;
         let charge = charge(edge, dest, None);
         let (src, dst) = (src.clone(), dest.to_owned());
         let copied = tokio::task::spawn_blocking(move || {
@@ -668,6 +666,7 @@ async fn download_copy(
         if picket_api::ids::object_id(&bytes) != id {
             return Err(StepError::retry("verify", format!("{key}: blake3 mismatch")));
         }
+        admit(edge, dest, u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
         return write_file(edge, dest, bytes)
             .await?
             .1
@@ -847,8 +846,10 @@ async fn download_page_file(
     max: u64,
     install: Install,
 ) -> Result<(), StepError> {
-    let charge = charge(edge, &dir.join(id), Some(install));
-    match core.download_object(key, dir, id, max, charge).await {
+    let path = dir.join(id);
+    let charge = charge(edge, &path, Some(install));
+    let admit = |n| edge.storage.admit(&path, n);
+    match core.download_object(key, dir, id, max, &admit, charge).await {
         Ok(_) => Ok(()),
         Err(ClientError::Io(m)) => {
             edge.storage.recheck();

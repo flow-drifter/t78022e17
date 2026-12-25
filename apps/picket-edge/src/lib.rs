@@ -54,6 +54,7 @@ pub mod neighbours;
 pub mod network_dns;
 pub mod oom;
 pub mod paths;
+pub mod place;
 pub mod release;
 pub mod report;
 pub mod secrets;

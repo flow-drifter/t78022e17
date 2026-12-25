@@ -1428,6 +1428,7 @@ impl Convergence {
                 }) => {
                     // Keep the active policy and secrets. Do not retry the superseded manifest.
                     self.latest = None;
+                    crate::bundles::note_held_back(&self.edge, &Activation::Active);
                     self.held_revocations = revocations;
                     self.retry_at = None;
                     self.rejected = false;
@@ -1721,6 +1722,8 @@ impl Convergence {
                 self.status.failure = None;
                 self.status.steps = None;
                 self.publish_status();
+                // Core went back from a configuration that waited.
+                crate::bundles::note_held_back(&self.edge, &Activation::Active);
             }
             return (converged, false);
         }

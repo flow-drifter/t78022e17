@@ -58,7 +58,10 @@ pub fn simulate(t: &mut Tuning) {
         .collect();
     neighbours.replace_on(&entries);
     t.neighbours = Some(neighbours);
-    t.storage.cold_in_data_dir = true;
+    t.storage.verdicts_in_data_dir = true;
+    // The test host's disk isn't a gateway's flash.
+    t.storage.place.reserve = 0;
+    t.storage.place.per_day = u64::MAX;
     t.dns.binds = [DNS_LISTENER, DOT_LISTENER, DOH_LISTENER]
         .map(|id| (id, (std::net::Ipv4Addr::LOCALHOST, 0).into()))
         .into();

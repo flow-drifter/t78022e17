@@ -987,6 +987,13 @@ pub mod condition_kind {
     /// SSD, once the spool holds none of the class's records on `data_dir` (checked each minute),
     /// or while the SSD doesn't pass (`ssd_unavailable` says so).
     pub const SPOOL_OFF_SSD: &str = "spool_off_ssd";
+    /// The edge keeps its bundle files on internal storage instead of the SSD, or should (#2337).
+    /// Key `copy`: detail `{"state": "in_use"}` while it runs from the copy as its SSD is down, or
+    /// `{"state": "incomplete", "reason": …}` while a file a restart needs is missing there. Key
+    /// `update`, detail `{"reason": …}`: a new configuration waits because its files don't fit, and
+    /// the running one goes on. Reasons: `no_room`, `write_limit` (the day's writes are spent), else
+    /// the step that failed, such as `fetch`.
+    pub const BUNDLES_OFF_SSD: &str = "bundles_off_ssd";
     /// The edge can't answer DNS (#729): key `missing` (no assignment
     /// yet), `expired` (its lease ended) or `unverifiable` (the clock isn't synchronised, so the
     /// lease can't be checked). Detail `{"assignment": id?, "expires_at": s?}`.

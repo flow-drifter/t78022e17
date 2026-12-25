@@ -97,6 +97,9 @@ pub enum ClientError {
     Invalid(String),
     #[error("local I/O: {0}")]
     Io(String),
+    /// The storage doesn't take the file ([`crate::storage::Storage::admit`]).
+    #[error("not kept: {0}")]
+    Refused(&'static str),
 }
 
 /// A `GET /objects/<key>` result.
@@ -337,6 +340,7 @@ impl CoreClient {
         dir: &Path,
         expected_blake3: &str,
         max: u64,
+        admit: &(dyn Fn(u64) -> Result<(), &'static str> + Sync),
         charge: impl FnOnce(i64) + Send + 'static,
     ) -> Result<PathBuf, ClientError> {
         check_key(key)?;
@@ -350,9 +354,11 @@ impl CoreClient {
         if resp.status() != StatusCode::OK {
             return Err(status_error(resp.status()));
         }
-        if content_length(&resp).is_some_and(|l| l > max) {
+        let size = content_length(&resp).unwrap_or(max);
+        if size > max {
             return Err(ClientError::Invalid(format!("object {key} is over {max} bytes")));
         }
+        admit(size).map_err(ClientError::Refused)?;
         let final_path = dir.join(expected_blake3);
         let tmp_path = dir.join(crate::fsutil::tmp_name(expected_blake3));
         let result = tokio::time::timeout(self.timeouts.download, async {

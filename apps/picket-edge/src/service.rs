@@ -88,7 +88,7 @@ pub struct Tuning {
     pub bundles: crate::bundles::BundleTuning,
     /// The firewall client's socket and timings.
     pub firewall: crate::firewall::FwTuning,
-    /// The SSD's start window and checks.
+    /// The SSD's checks and where bundle files are kept.
     pub storage: crate::storage::StorageTuning,
     /// The check for UniFi features that fight Picket (edge-unifi.md §7).
     pub unifi: crate::unifi::UnifiTuning,

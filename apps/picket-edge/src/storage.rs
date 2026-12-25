@@ -14,8 +14,7 @@
 //!    own files there as free (`low_space`).
 //!
 //! A failure holds `ssd_unavailable` with the reason. The service tells the spool and the bundle
-//! and verdict-set code ([`crate::bundles::store`]) where their files go, including the first 10
-//! minutes after start, while the SSD hasn't passed yet, when hot bundle files stay in memory only.
+//! and verdict-set code ([`crate::bundles::store`]) where their files go ([`crate::place`]).
 //! The edge never holds a file open on the SSD between uses.
 
 use std::collections::HashMap;
@@ -36,10 +35,9 @@ use crate::fsutil;
 use crate::logs::Class;
 use crate::logs::spool::{Loc, SpoolDirs, SpoolEnv, SsdSpace};
 use crate::paths::{DataLayout, SsdLayout};
+use crate::place::{BundlePlace, Limits};
 use std::sync::PoisonError;
 
-/// How long after start the SSD may take to pass before hot bundle files go to an eMMC copy.
-pub const START_WINDOW: Duration = Duration::from_secs(600);
 /// The longest an SSD check may take. A healthy drive answers in milliseconds and one that spins up
 /// in 5 to 15 s, but UniFi keeps its drive in use; one that takes longer than this has stopped
 /// answering, and the kernel may hold the check's thread for as long as it does.
@@ -84,19 +82,6 @@ pub enum SsdState {
     Failing(SsdFailure),
 }
 
-/// Where bundle files go now (edge-unifi.md §1 Bundles).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BundlesLocation {
-    /// `<ssd_dir>/bundles` (the SSD passes its checks).
-    Ssd(PathBuf),
-    /// The first 10 minutes after start while the SSD hasn't passed: hot files and activations
-    /// stay in memory only; cold page files and verdict sets wait.
-    MemoryOnly,
-    /// `<data_dir>/bundles`: the eMMC copy of hot parts during an SSD failure, or their only
-    /// place without `ssd_dir`.
-    DataDir(PathBuf),
-}
-
 /// The SSD checks' stand-in (tests: a drive that mounts late without a second filesystem).
 #[cfg(feature = "testkit")]
 pub type SsdCheckFn = Arc<dyn Fn() -> Result<(), SsdFailure> + Send + Sync>;
@@ -104,26 +89,25 @@ pub type SsdCheckFn = Arc<dyn Fn() -> Result<(), SsdFailure> + Send + Sync>;
 /// Knobs tests set.
 #[derive(Clone)]
 pub struct StorageTuning {
-    /// How long after start the SSD may take to pass before hot files go to an eMMC copy.
-    pub start_window: Duration,
+    pub place: Limits,
     /// The longest an SSD check may take ([`CHECK_LIMIT`]).
     pub check_limit: Duration,
     /// Replaces the four checks when set.
     #[cfg(feature = "testkit")]
     pub ssd_check: Option<SsdCheckFn>,
-    /// Without an SSD, keep cold page files and verdict sets in `data_dir` (a test host's, which
-    /// isn't a gateway's eMMC).
-    pub cold_in_data_dir: bool,
+    /// Without an SSD, keep verdict sets in `data_dir` (a test host's, which isn't a gateway's
+    /// eMMC).
+    pub verdicts_in_data_dir: bool,
 }
 
 impl Default for StorageTuning {
     fn default() -> Self {
         Self {
-            start_window: START_WINDOW,
+            place: Limits::default(),
             check_limit: CHECK_LIMIT,
             #[cfg(feature = "testkit")]
             ssd_check: None,
-            cold_in_data_dir: false,
+            verdicts_in_data_dir: false,
         }
     }
 }
@@ -569,11 +553,11 @@ pub fn count_bytes(roots: &[PathBuf]) -> u64 {
 
 /// The storage service: SSD state, locations, disk use.
 pub struct Storage {
-    cold_in_data_dir: std::sync::atomic::AtomicBool,
+    verdicts_in_data_dir: std::sync::atomic::AtomicBool,
+    place: std::sync::Mutex<(BundlePlace, Limits)>,
     pub data: DataLayout,
     pub ssd: Option<SsdLayout>,
     checker: Option<SsdChecker>,
-    started: Instant,
     state: watch::Sender<SsdState>,
     recheck: Notify,
     conditions: Arc<Conditions>,
@@ -582,7 +566,6 @@ pub struct Storage {
     last_check: ArcSwap<Option<Instant>>,
     /// The SSD has passed its checks at least once since start.
     ever_passed: std::sync::atomic::AtomicBool,
-    start_window: std::sync::Mutex<Duration>,
     check_limit: std::sync::Mutex<Duration>,
     /// Held by the thread that checks the SSD: one at a time, however long the drive holds it.
     checking: Arc<tokio::sync::Mutex<()>>,
@@ -615,12 +598,15 @@ impl Storage {
         } else {
             SsdState::NotConfigured
         };
+        // A copy that wasn't moved back is newer than what the SSD holds.
+        let internal =
+            ssd.is_none() || std::fs::symlink_metadata(data.bundles_dir().join("active.json")).is_ok();
         Arc::new(Self {
-            cold_in_data_dir: std::sync::atomic::AtomicBool::new(false),
+            verdicts_in_data_dir: std::sync::atomic::AtomicBool::new(false),
+            place: std::sync::Mutex::new((BundlePlace::new(internal, Instant::now()), Limits::default())),
             data,
             ssd,
             checker,
-            started: Instant::now(),
             state: watch::channel(initial).0,
             recheck: Notify::new(),
             conditions,
@@ -628,7 +614,6 @@ impl Storage {
             clock,
             last_check: ArcSwap::from_pointee(None),
             ever_passed: std::sync::atomic::AtomicBool::new(false),
-            start_window: std::sync::Mutex::new(START_WINDOW),
             check_limit: std::sync::Mutex::new(CHECK_LIMIT),
             checking: Arc::default(),
             counting: std::sync::atomic::AtomicBool::new(false),
@@ -641,13 +626,13 @@ impl Storage {
 
     /// Applies test knobs.
     pub fn tune(&self, t: &StorageTuning) {
-        *self.start_window.lock().unwrap_or_else(PoisonError::into_inner) = t.start_window;
+        self.place().1 = t.place;
         *self.check_limit.lock().unwrap_or_else(PoisonError::into_inner) = t.check_limit;
         #[cfg(feature = "testkit")]
         {
             *self.check_override.lock().unwrap_or_else(PoisonError::into_inner) = t.ssd_check.clone();
         }
-        self.cold_in_data_dir.store(t.cold_in_data_dir, Relaxed);
+        self.verdicts_in_data_dir.store(t.verdicts_in_data_dir, Relaxed);
     }
 
     pub fn ssd_state(&self) -> SsdState {
@@ -673,14 +658,6 @@ impl Storage {
         }
     }
 
-    /// The first 10 minutes after start, while the SSD hasn't passed its checks yet. Once it
-    /// has, a later failure is a failure, window or not (edge-unifi.md §1: "or fails them
-    /// later").
-    pub fn in_start_window(&self) -> bool {
-        let window = *self.start_window.lock().unwrap_or_else(PoisonError::into_inner);
-        self.started.elapsed() < window && !self.ever_passed.load(Relaxed)
-    }
-
     /// Asks for a check within a second (a write on the SSD failed).
     pub fn recheck(&self) {
         self.recheck.notify_one();
@@ -694,31 +671,64 @@ impl Storage {
         }
     }
 
-    /// Where bundle files go now.
-    pub fn bundles_location(&self) -> BundlesLocation {
-        match (&self.ssd, self.ssd_state()) {
-            (None, _) => BundlesLocation::DataDir(self.data.bundles_dir()),
-            (Some(s), SsdState::Passing) => BundlesLocation::Ssd(s.bundles_dir()),
-            (Some(_), _) if self.in_start_window() => BundlesLocation::MemoryOnly,
-            (Some(_), _) => BundlesLocation::DataDir(self.data.bundles_dir()),
+    fn place(&self) -> std::sync::MutexGuard<'_, (BundlePlace, Limits)> {
+        self.place.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The directory bundle files are kept in now. `None` while the SSD is down and may be back
+    /// soon: nothing is written, and what is loaded stays in memory only.
+    pub fn bundles_root(&self) -> Option<PathBuf> {
+        if self.place().0.internal() {
+            return Some(self.data.bundles_dir());
+        }
+        self.ssd_bundles()
+    }
+
+    fn ssd_bundles(&self) -> Option<PathBuf> {
+        let ssd = self.ssd.as_ref().filter(|_| self.ssd_passing());
+        ssd.map(SsdLayout::bundles_dir)
+    }
+
+    /// Where they should be: [`Self::bundles_root`], or the SSD when they are due to go back.
+    pub fn bundles_target(&self) -> Option<PathBuf> {
+        let place = self.place();
+        let back = place.0.back_due(&place.1, Instant::now());
+        drop(place);
+        if back {
+            self.ssd_bundles()
+        } else {
+            self.bundles_root()
         }
     }
 
-    /// Where cold page files and verdict sets live, if anywhere usable now: the SSD while it
-    /// passes; nowhere otherwise (cold lookups go unchecked, lookups skip verdict sets).
-    pub fn cold_root(&self) -> Option<PathBuf> {
-        match (&self.ssd, self.ssd_state()) {
-            (Some(s), SsdState::Passing) => Some(s.root.clone()),
-            (Some(_), _) => None,
-            (None, _) if self.cold_in_data_dir.load(Relaxed) => Some(self.data.root.clone()),
-            (None, _) => None,
+    /// Every bundle file is on the SSD again: it is their place from now on.
+    pub fn bundles_back_on_ssd(&self) {
+        self.place().0.back_on_ssd();
+    }
+
+    /// Where verdict sets live: only on the SSD. Lookups ask the provider without them.
+    pub fn verdict_root(&self) -> Option<PathBuf> {
+        match &self.ssd {
+            Some(s) => self.ssd_passing().then(|| s.root.clone()),
+            None => (self.verdicts_in_data_dir.load(Relaxed)).then(|| self.data.root.clone()),
         }
     }
 
-    /// True when this edge has somewhere to keep cold page files by its configuration: an SSD. Without one, cold parts are never loaded, which is how such an
-    /// edge runs and not a fault of its storage.
-    pub fn cold_configured(&self) -> bool {
-        self.ssd.is_some() || self.cold_in_data_dir.load(Relaxed)
+    /// Whether `bytes` more may be written at `path`, a bundle file, which counts them: refused, with
+    /// the reason, only on internal storage. Asked before each file, so that what others write there
+    /// counts too.
+    pub fn admit(&self, path: &Path, bytes: u64) -> Result<(), &'static str> {
+        if !path.starts_with(self.data.bundles_dir()) {
+            return Ok(());
+        }
+        // UniFi OS has an overlay at `/`: these are the figures of its writable layer.
+        let fs = rustix::fs::statvfs(&self.data.root).map_or((0, 0), |s| {
+            let bytes = |blocks: u64| blocks.saturating_mul(s.f_frsize);
+            (bytes(s.f_bavail), bytes(s.f_blocks))
+        });
+        let mut place = self.place();
+        let limits = place.1;
+        place.0.admit(bytes, fs, &limits, Instant::now())
     }
 
     /// Runs the checks now and publishes the result. Blocks for as long as the drive does.
@@ -897,6 +907,7 @@ impl Storage {
                 self.recount_ssd();
             }
         }
+        self.place().0.ssd(st == SsdState::Passing, Instant::now());
         if prev != st {
             match st {
                 SsdState::Failing(f) => {
@@ -1006,6 +1017,14 @@ impl Storage {
                 last_table = digest;
                 last_full = Instant::now();
                 self.check().await;
+            }
+            let left = {
+                let mut place = self.place();
+                let limits = place.1;
+                place.0.leave_ssd(&limits, Instant::now())
+            };
+            if left {
+                self.state.send_modify(|_| {});
             }
             // Not waited for: a drive that stops answering holds it, and the checks go on.
             if last_recount.elapsed() >= Duration::from_secs(600) && recount.is_finished() {
@@ -1629,70 +1648,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn locations_follow_ssd_state_and_window() {
+    async fn the_places_follow_the_ssd() {
         let d = tempfile::tempdir().unwrap();
         let (p, _rx) = LogProducer::new("b".into(), Arc::default());
         let conds = Conditions::new(p);
-        let s = Storage::new(
-            DataLayout::new(d.path().join("var")),
-            Some(d.path().join("volume1/.picket")),
-            MountTables {
-                host: d.path().join("none"),
-                own: d.path().join("none"),
-            },
-            Arc::clone(&conds),
-            Clock::fixed(true),
-        );
-        assert_eq!(s.bundles_location(), BundlesLocation::MemoryOnly);
+        let open = |ssd: Option<PathBuf>| {
+            let data = DataLayout::new(d.path().join("var"));
+            let none = d.path().join("none");
+            let mounts = MountTables {
+                host: none.clone(),
+                own: none,
+            };
+            Storage::new(data, ssd, mounts, Arc::clone(&conds), Clock::fixed(true))
+        };
+        let ssd = d.path().join("volume1/.picket");
+        let copy = d.path().join("var/bundles");
+        let s = open(Some(ssd.clone()));
+        assert_eq!(s.bundles_root(), None, "may still mount");
         assert_eq!(s.spool_root(), d.path().join("var/spool"));
         assert_eq!(s.check_now(), SsdState::Failing(SsdFailure::Unmounted));
         assert!(conds.is_set(condition_kind::SSD_UNAVAILABLE, None));
         assert_eq!(conds.snapshot()[0].detail, Some("unmounted".into()));
-        assert_eq!(s.cold_root(), None);
+        assert_eq!((s.bundles_root(), s.verdict_root()), (None, None));
         assert!(s.dirs().ssd.is_none());
-        let deb = Storage::new(
-            DataLayout::new(d.path().join("var")),
-            None,
-            MountTables::default(),
-            conds,
-            Clock::fixed(true),
-        );
-        assert_eq!(deb.cold_root(), None);
-        deb.tune(&StorageTuning {
-            cold_in_data_dir: true,
-            ..Default::default()
-        });
-        assert_eq!(deb.cold_root(), Some(d.path().join("var")));
-        assert_eq!(
-            deb.bundles_location(),
-            BundlesLocation::DataDir(d.path().join("var/bundles"))
-        );
-    }
-
-    #[tokio::test]
-    async fn a_failure_after_the_ssd_passed_goes_to_the_emmc_copy_at_once() {
-        let d = tempfile::tempdir().unwrap();
-        let (p, _rx) = LogProducer::new("b".into(), Arc::default());
-        let s = Storage::new(
-            DataLayout::new(d.path().join("var")),
-            Some(d.path().join("volume1/.picket")),
-            MountTables::default(),
-            Conditions::new(p),
-            Clock::fixed(true),
-        );
-        assert_eq!(s.bundles_location(), BundlesLocation::MemoryOnly);
         s.apply(SsdState::Passing);
-        assert_eq!(
-            s.bundles_location(),
-            BundlesLocation::Ssd(d.path().join("volume1/.picket/bundles"))
-        );
-        // Still inside the first 10 minutes, but the SSD has passed: a later failure means the
-        // eMMC copy now, not memory only (edge-unifi.md §1).
+        assert_eq!(s.bundles_root(), Some(ssd.join("bundles")));
+        assert_eq!(s.verdict_root(), Some(ssd.clone()));
         s.apply(SsdState::Failing(SsdFailure::Unmounted));
-        assert_eq!(
-            s.bundles_location(),
-            BundlesLocation::DataDir(d.path().join("var/bundles"))
-        );
+        assert_eq!(s.bundles_target(), None, "may be back soon");
+
+        assert_eq!(open(None).bundles_root(), Some(copy.clone()));
+        assert_eq!(open(None).verdict_root(), None);
+        // A copy an earlier run left is newer than the SSD's files, until they went back.
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("active.json"), "{}").unwrap();
+        let s = open(Some(ssd.clone()));
+        s.apply(SsdState::Passing);
+        assert_eq!(s.bundles_target(), Some(copy));
+        s.place().1.back_after = Duration::ZERO;
+        assert_eq!(s.bundles_target(), Some(ssd.join("bundles")));
+        s.bundles_back_on_ssd();
+        assert_eq!(s.bundles_root(), Some(ssd.join("bundles")));
     }
 
     #[tokio::test]

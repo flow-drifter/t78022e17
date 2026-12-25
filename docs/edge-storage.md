@@ -9,7 +9,8 @@ SSD as `stalled`.
 
 | What | On the SSD while it passes | Otherwise |
 |---|---|---|
-| Bundle files, verdict sets | `<ssd_dir>/bundles`, `<ssd_dir>/verdicts` | memory, or the `data_dir` copy |
+| Bundle files | `<ssd_dir>/bundles` | memory only for 5 minutes, then `<data_dir>/bundles` until the SSD has passed for 10 minutes ([rules and limits](decisions/0031-cold-reads-under-a-failing-drive.md)) |
+| Verdict sets | `<ssd_dir>/verdicts` | none: lookups ask the provider |
 | Log spool | `<ssd_dir>/spool` | `<data_dir>/spool` |
 | Diagnostics | `<ssd_dir>/logs/edge.log` | stderr: the system journal (the eMMC) |
 

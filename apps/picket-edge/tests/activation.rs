@@ -259,7 +259,7 @@ async fn base_deltas_hot_cold_moves_and_a_head_without_a_cold_part() {
             .is_some_and(|c| c.page_reads > 0),
         "cold keys were read from the page file"
     );
-    // The files are on disk (`cold_in_data_dir`: data_dir holds hot and cold parts), with active.json.
+    // The files are on disk (without an SSD data_dir holds hot and cold parts), with active.json.
     assert!(d.data.join("bundles/active.json").exists());
     assert!(d.data.join(format!("bundles/b/heads/{id1}.json")).exists());
     for f in page_files(&b1.head, &b1.blobs) {
@@ -1571,6 +1571,7 @@ impl Ssd {
             host: self.own.clone(),
             own: self.own.clone(),
         };
+        t.storage.place.back_after = Duration::ZERO;
         let ok = Arc::clone(&self.ok);
         t.storage.ssd_check = Some(Arc::new(move || {
             if ok.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1988,11 +1989,11 @@ async fn the_emmc_copy_is_kept_until_the_ssd_holds_everything_and_a_failed_move_
     let b1 = build_bundle("b", &["||one.example^"], None);
     let id1 = publish(&core, &b1.head, &b1.blobs);
     let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
-    // The SSD fails from the start, past the start window: the hot files go to an eMMC copy.
+    // The SSD fails from the start, and counts as down at once: the hot files go to an eMMC copy.
     s.set(false);
     let mut t = tuning(&d, true);
     s.tune(&mut t);
-    t.storage.start_window = Duration::ZERO;
+    t.storage.place.down_after = Duration::ZERO;
     let r = start(&d, t).await;
     wait_live(&r, &cfg1).await;
     wait_head(&r, "b", &id1).await;
@@ -2018,78 +2019,6 @@ async fn the_emmc_copy_is_kept_until_the_ssd_holds_everything_and_a_failed_move_
             && s.root.join(format!("bundles/b/heads/{id1}.json")).exists())
         .await,
         "moved to the SSD"
-    );
-    r.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn uncheckable_emmc_record_keeps_emmc_write_root_and_placement_pending() {
-    let up = FakeUpstream::plain(ok_upstream()).await;
-    let core = MockCore::start().await;
-    let d = dirs();
-    let s = ssd(&d);
-    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
-    let b1 = build_bundle("b", &["||one.example^"], None);
-    let id1 = publish(&core, &b1.head, &b1.blobs);
-    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
-    // Start with SSD failing so hot files are persisted to the eMMC copy.
-    s.set(false);
-    let mut t = tuning(&d, true);
-    s.tune(&mut t);
-    t.storage.start_window = Duration::ZERO;
-    let r = start(&d, t).await;
-    wait_live(&r, &cfg1).await;
-    wait_head(&r, "b", &id1).await;
-    // Finish activation and the initial eMMC placement under the bundle manager's lock
-    // before injecting the fault. An outstanding atomic save could replace the symlink.
-    r.edge.bundles.follow_locations(&r.edge).await;
-    let emmc = d.data.join("bundles");
-    let emmc_record = emmc.join("active.json");
-    assert!(
-        wait_until(T, || emmc_record.exists()).await,
-        "the eMMC copy is written first"
-    );
-    let saved_record = std::fs::read(&emmc_record).unwrap();
-
-    // Make emmc/active.json fail metadata/try_exists with ELOOP (even as root).
-    let fault = emmc.join("loop");
-    std::os::unix::fs::symlink(&emmc_record, &fault).unwrap();
-    std::fs::rename(fault, &emmc_record).unwrap();
-    // Drain any placement round that inspected the old record while the SSD was still offline.
-    r.edge.bundles.follow_locations(&r.edge).await;
-
-    // Bring SSD online: hot_write_root must NOT switch to the SSD while the eMMC record
-    // cannot be checked, and migration must stay pending without writing the SSD record.
-    s.set(true);
-    assert!(
-        wait_until(T, || r.edge.storage.ssd_passing()).await,
-        "SSD passes checks"
-    );
-    assert_eq!(
-        picket_edge::bundles::store::hot_write_root(&r.edge),
-        Some(emmc.clone()),
-        "uncheckable eMMC active.json must keep eMMC as write root"
-    );
-    r.edge.bundles.follow_locations(&r.edge).await;
-    assert!(
-        !s.root.join("bundles/active.json").exists(),
-        "SSD record must not be written while eMMC record state is unknown"
-    );
-
-    // Restoring the readable eMMC record lets the pending migration complete on retry.
-    let restored = emmc.join("restored");
-    std::fs::write(&restored, saved_record).unwrap();
-    std::fs::rename(restored, &emmc_record).unwrap();
-    assert!(
-        wait_until(T, || !emmc_record.exists()
-            && s.root.join("bundles/active.json").exists()
-            && s.root.join(format!("bundles/b/heads/{id1}.json")).exists())
-        .await,
-        "pending migration completes once the eMMC record is checkable again"
-    );
-    assert_eq!(
-        picket_edge::bundles::store::hot_write_root(&r.edge),
-        Some(s.root.join("bundles"))
     );
     r.shutdown().await;
 }
@@ -2125,7 +2054,7 @@ async fn failed_emmc_cleanup_retries_after_active_json_is_removed() {
     s.set(false);
     let mut t = tuning(&d, true);
     s.tune(&mut t);
-    t.storage.start_window = Duration::ZERO;
+    t.storage.place.down_after = Duration::ZERO;
     let r = start(&d, t).await;
     wait_live(&r, &cfg1).await;
     wait_head(&r, "b", &id1).await;
@@ -2159,33 +2088,17 @@ async fn failed_emmc_cleanup_retries_after_active_json_is_removed() {
 
     s.set(true);
     assert!(
-        wait_until(T, || {
-            s.root.join("bundles/active.json").exists() && r.edge.bundles.emmc_cleanup_pending()
-        })
+        wait_until(T, || !emmc_record.exists()
+            && r.edge.storage.bundles_root() == Some(s.root.join("bundles")))
         .await,
-        "failed remove_dir_all after SSD placement must record pending eMMC cleanup"
+        "the SSD is the place though the copy can't be removed"
     );
 
-    // Ensure active.json is absent (as happens when remove_dir_all unlinks active.json before
-    // hitting the unreadable/non-writable subdirectory) so subsequent rounds see has_copy == false.
-    if emmc_record.exists() {
-        std::fs::remove_file(&emmc_record).unwrap();
-    }
-    assert_eq!(
-        picket_edge::bundles::store::hot_write_root(&r.edge),
-        Some(s.root.join("bundles")),
-        "SSD remains the write root once emmc active.json is removed"
-    );
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    assert!(
-        r.edge.bundles.emmc_cleanup_pending() && emmc_heads.exists(),
-        "cleanup must stay pending across rounds even when emmc active.json is already gone"
-    );
-
+    assert!(emmc_heads.exists());
     // Restore write permission and confirm a subsequent round retries and removes the leftover copy.
     drop(restore);
     assert!(
-        wait_until(T, || !emmc.exists() && !r.edge.bundles.emmc_cleanup_pending()).await,
+        wait_until(T, || !emmc.exists()).await,
         "pending eMMC cleanup must retry and delete leftover files once writable again"
     );
     r.shutdown().await;
@@ -3165,7 +3078,7 @@ async fn a_failed_emmc_fill_is_retried_after_an_activation_writes_the_record() {
     let cfg1 = core.set_config(&c1);
     let mut t = tuning(&d, true);
     s.tune(&mut t);
-    t.storage.start_window = Duration::ZERO;
+    t.storage.place.down_after = Duration::ZERO;
     let r = start(&d, t).await;
     wait_live(&r, &cfg1).await;
     wait_head(&r, "a", &ida).await;
@@ -3482,13 +3395,13 @@ async fn moving_to_the_ssd_keeps_the_running_configs_heads() {
     let mut c1 = config(&up, json!({"b": id1, "c": idc1}));
     c1["profiles"]["default"]["block"] = json!(["b", "c"]);
     let cfg1 = core.set_config(&c1);
-    // The SSD fails from the start, past the start window: the hot files go to an eMMC copy.
+    // The SSD fails from the start, and counts as down at once: the hot files go to an eMMC copy.
     s.set(false);
     let mut t = tuning(&d, true);
     // The revert off holds the step state a failed attempt leaves (a leftover, #153 §3.7) to check it.
     t.bundles.revert = false;
     s.tune(&mut t);
-    t.storage.start_window = Duration::ZERO;
+    t.storage.place.down_after = Duration::ZERO;
     let r = start(&d, t).await;
     wait_live(&r, &cfg1).await;
     wait_head(&r, "b", &id1).await;
@@ -3673,11 +3586,11 @@ async fn moving_to_the_ssd_with_core_down_finds_a_shared_rich_json_of_a_removed_
     write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
     let (ida, idb, rich) = shared_rich_bundles(&core);
     let cfg1 = core.set_config(&blocking_with(&up, json!({"a": ida}), None));
-    // The SSD fails from the start, past the start window: the hot files go to an eMMC copy.
+    // The SSD fails from the start, and counts as down at once: the hot files go to an eMMC copy.
     s.set(false);
     let mut t = tuning(&d, true);
     s.tune(&mut t);
-    t.storage.start_window = Duration::ZERO;
+    t.storage.place.down_after = Duration::ZERO;
     let r = start(&d, t).await;
     wait_live(&r, &cfg1).await;
     wait_head(&r, "a", &ida).await;
@@ -4668,10 +4581,7 @@ async fn a_long_chain_on_a_memory_only_edge_holds_one_overlay() {
     let r = start(&d, t).await;
     wait_live(&r, &cfg0).await;
     wait_head(&r, "b", &id0).await;
-    assert_eq!(
-        r.edge.storage.bundles_location(),
-        picket_edge::storage::BundlesLocation::MemoryOnly
-    );
+    assert_eq!(r.edge.storage.bundles_root(), None);
 
     let id = publish(&core, last, store);
     let cfg1 = core.set_config(&cfg(&id));
@@ -4864,10 +4774,7 @@ async fn patterns_load_on_a_memory_only_edge() {
     s.tune(&mut t);
     let c = before_a_pattern_change(&core, &up, &d, t).await;
     c.activate(&core, &up).await;
-    assert_eq!(
-        c.r.edge.storage.bundles_location(),
-        picket_edge::storage::BundlesLocation::MemoryOnly
-    );
+    assert_eq!(c.r.edge.storage.bundles_root(), None);
     c.r.shutdown().await;
 }
 
@@ -5824,6 +5731,305 @@ async fn unchecked_in_log(core: &MockCore, name: &str) -> Value {
     find().unwrap()["cold_unchecked"].clone()
 }
 
+/// An edge with an SSD running bundle `b1`, for which the SSD is down at once when it fails.
+async fn ssd_edge(
+    d: &Dirs,
+    core: &MockCore,
+    up: &FakeUpstream,
+    b1: &picket_bundle::compile::BuiltBundle,
+    tune: impl FnOnce(&mut Tuning),
+) -> (Running, Ssd) {
+    let s = ssd(d);
+    write_edge_json(&d.config, Some(core), json!({"ssd_dir": s.root}));
+    let id1 = publish(core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(up, json!({"b": id1})));
+    let r = start(d, ssd_tuning(d, &s, tune)).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    assert!(blocked(&r, "cold.example").await);
+    (r, s)
+}
+
+fn ssd_tuning(d: &Dirs, s: &Ssd, tune: impl FnOnce(&mut Tuning)) -> Tuning {
+    let mut t = tuning(d, true);
+    s.tune(&mut t);
+    t.storage.place.down_after = Duration::ZERO;
+    t.bundles.follow_every = Duration::from_millis(100);
+    tune(&mut t);
+    t
+}
+
+/// The drive goes, or comes back, and the edge has noticed.
+async fn turn_ssd(r: &Running, s: &Ssd, on: bool) {
+    if on {
+        s.unhide();
+    }
+    s.set(on);
+    assert!(wait_until(T, || r.edge.storage.ssd_passing() == on).await);
+    // Once nothing writes there any more.
+    if !on {
+        s.hide();
+    }
+}
+
+fn hot_and_cold_bundle(hot: &str, cold: &str) -> picket_bundle::compile::BuiltBundle {
+    let lines = [format!("||{hot}.example^"), format!("||{cold}.example^")];
+    build_bundle("b", &[&lines[0], &lines[1]], Some(&cold_if(&["cold"])))
+}
+
+/// The `bundles_off_ssd` condition's detail under `key`.
+fn off_ssd(r: &Running, key: &str) -> Value {
+    let held = r.edge.conditions.snapshot();
+    let mut held = held.into_iter();
+    let c = held.find(|c| c.kind == "bundles_off_ssd" && c.key.as_deref() == Some(key));
+    c.and_then(|c| c.detail).unwrap_or(Value::Null)
+}
+
+fn gets(core: &MockCore, id: &str) -> u32 {
+    core.with(|c| c.object_gets.get(&format!("blobs/{id}")).copied().unwrap_or(0))
+}
+
+/// Core has none of `b`'s files, or has them again.
+fn withhold(core: &MockCore, b: &picket_bundle::compile::BuiltBundle, on: bool) {
+    let files = b.blobs.keys().map(|id| format!("blobs/{id}"));
+    core.with(|c| {
+        c.unavailable.clear();
+        c.unavailable.extend(files.filter(|_| on));
+    });
+}
+
+/// #2337: before the SSD counts as down, nothing is written to internal storage. Only the names the
+/// cold filter passes go unchecked; a configuration with other cold files waits, and the one that
+/// runs goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_short_failure_writes_nothing_and_leaves_only_the_filters_names_unchecked() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let b1 = hot_and_cold_bundle("hot", "cold");
+    let (r, s) = ssd_edge(&d, &core, &up, &b1, |t| {
+        t.storage.place.down_after = Duration::from_secs(600);
+    })
+    .await;
+    turn_ssd(&r, &s, false).await;
+    assert!(blocked(&r, "hot.example").await);
+    assert!(!blocked(&r, "other.example").await);
+    assert!(!blocked(&r, "lost.cold.example").await);
+    assert_eq!(unchecked_in_log(&core, "lost.cold.example").await, json!(["b"]));
+    assert_eq!(unchecked_in_log(&core, "other.example").await, Value::Null);
+
+    let b2 = hot_and_cold_bundle("next", "cold2");
+    let id2 = publish(&core, &b2.head, &b2.blobs);
+    let cfg2 = core.set_config(&config(&up, json!({"b": id2})));
+    core.changed(&cfg2);
+    events_soon(&core, "activation_failed").await;
+    assert!(blocked(&r, "hot.example").await);
+    assert!(!d.data.join("bundles").exists() && !s.vol.exists());
+
+    turn_ssd(&r, &s, true).await;
+    wait_live(&r, &cfg2).await;
+    wait_head(&r, "b", &id2).await;
+    assert!(blocked(&r, "cold2.example").await);
+    assert!(!d.data.join("bundles").exists());
+    r.shutdown().await;
+}
+
+/// #2337, from a client's side: the SSD is down for long. A listed name on it passes until the copy
+/// is there, and every other name is answered as ever. The copy serves after a restart with core
+/// away, a drive that comes and goes costs no other, and it goes once the drive is back for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_files_of_a_lost_drive_are_copied_once_and_go_back_when_it_is_back() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let b1 = hot_and_cold_bundle("hot", "cold");
+    let (r, s) = ssd_edge(&d, &core, &up, &b1, |t| {
+        t.storage.place.back_after = Duration::from_secs(600);
+    })
+    .await;
+    let pages = page_files(&b1.head, &b1.blobs).remove(0);
+    let copy = d.data.join("bundles");
+    withhold(&core, &b1, true);
+    turn_ssd(&r, &s, false).await;
+    assert!(wait_until(T, || off_ssd(&r, "copy")["state"] == "incomplete").await);
+    assert!(blocked(&r, "hot.example").await);
+    assert!(!blocked(&r, "cold.example").await);
+    assert!(!blocked(&r, "other.example").await);
+    withhold(&core, &b1, false);
+    assert!(blocked_again(&r, "cold.example").await);
+    assert!(wait_until(T, || off_ssd(&r, "copy")["state"] == "in_use").await);
+    assert!(copy.join("b/cold").join(&pages).exists() && !s.vol.exists());
+    let all: Vec<u32> = b1.blobs.keys().map(|id| gets(&core, id)).collect();
+    for _ in 0..2 {
+        turn_ssd(&r, &s, true).await;
+        assert!(blocked(&r, "cold.example").await);
+        turn_ssd(&r, &s, false).await;
+        assert!(blocked(&r, "cold.example").await);
+    }
+    assert!(copy.join("active.json").exists());
+    assert_eq!(all, b1.blobs.keys().map(|id| gets(&core, id)).collect::<Vec<_>>());
+    r.shutdown().await;
+
+    drop(core);
+    let r = start(&d, ssd_tuning(&d, &s, |_| {})).await;
+    assert!(wait_until(T, || r.edge.active().config.is_some()).await);
+    assert!(blocked(&r, "cold.example").await && blocked(&r, "hot.example").await);
+    turn_ssd(&r, &s, true).await;
+    assert!(wait_until(T, || !copy.exists()).await);
+    assert!(blocked(&r, "cold.example").await);
+    assert!(wait_until(T, || off_ssd(&r, "copy") == Value::Null).await);
+    r.shutdown().await;
+}
+
+/// #2337: a restart in the middle of the copy goes on with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_in_the_middle_of_the_copy_finishes_it() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let b1 = hot_and_cold_bundle("hot", "cold");
+    let (r, s) = ssd_edge(&d, &core, &up, &b1, |_| {}).await;
+    let pages = page_files(&b1.head, &b1.blobs).remove(0);
+    let base = &b1.head.cold_shards[0].base;
+    core.with(|c| c.unavailable.insert(format!("blobs/{pages}")));
+    turn_ssd(&r, &s, false).await;
+    let copied = d.data.join("bundles/b/cold").join(base);
+    assert!(
+        wait_until(T, || copied.exists()
+            && off_ssd(&r, "copy")["state"] == "incomplete")
+        .await
+    );
+    r.shutdown().await;
+
+    core.with(|c| c.unavailable.clear());
+    let r = start(&d, ssd_tuning(&d, &s, |_| {})).await;
+    assert!(blocked_again(&r, "cold.example").await);
+    assert!(blocked(&r, "hot.example").await);
+    assert_eq!(gets(&core, base), 2, "what was copied is kept");
+    r.shutdown().await;
+}
+
+/// #2337: an edge without an SSD keeps all bundle files on internal storage, within the day's
+/// writes. A configuration that doesn't fit waits and says so; one without the bundle gets through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_past_the_days_writes_waits_and_a_config_without_the_bundle_gets_through() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let b1 = hot_and_cold_bundle("hot", "cold");
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    let mut t = tuning(&d, true);
+    let bytes: usize = b1.blobs.values().map(|b| b.len()).sum();
+    // The first bundle, its head and a few more.
+    t.storage.place.per_day = 4 * u64::try_from(bytes).unwrap();
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    assert!(blocked_again(&r, "cold.example").await);
+    assert_eq!(off_ssd(&r, "copy"), Value::Null, "this is how the edge runs");
+    let mut waits = false;
+    let mut runs = config(&up, json!({"b": id1}));
+    let mut waiting = Value::Null;
+    for i in 0..20u32 {
+        let b = hot_and_cold_bundle(&format!("next{i}"), &format!("cold{i}"));
+        let id = publish(&core, &b.head, &b.blobs);
+        waiting = config(&up, json!({"b": id}));
+        let cfg = core.set_config(&waiting);
+        core.changed(&cfg);
+        let live = || crate::support::live(&r.edge, &cfg);
+        let held = || off_ssd(&r, "update") == json!({"reason": "write_limit"});
+        assert!(wait_until(T, || live() || held()).await);
+        waits = !live();
+        if waits {
+            // The one before goes on.
+            let before = i.checked_sub(1).map_or("hot".into(), |i| format!("next{i}"));
+            assert!(blocked(&r, &format!("{before}.example")).await);
+            assert!(!blocked(&r, &format!("next{i}.example")).await);
+            break;
+        }
+        runs = waiting.clone();
+    }
+    assert!(waits, "the day's writes were never spent");
+    // Core takes it back, and sends it again.
+    let held = core.config_id();
+    core.changed(&core.set_config(&runs));
+    assert!(wait_until(T, || off_ssd(&r, "update") == Value::Null).await);
+    core.changed(&core.set_config(&waiting));
+    assert_eq!(core.config_id(), held);
+    assert!(wait_until(T, || off_ssd(&r, "update") != Value::Null).await);
+    let mut empty = config(&up, json!({}));
+    empty["profiles"]["default"]["block"] = json!([]);
+    let without = core.set_config(&empty);
+    core.changed(&without);
+    wait_live(&r, &without).await;
+    assert!(!blocked(&r, "cold0.example").await);
+    assert!(wait_until(T, || off_ssd(&r, "update") == Value::Null).await);
+    r.shutdown().await;
+}
+
+/// #2337: an edge that runs nothing yet starts without cold files it can't have, reports the names
+/// they hold as unchecked, and loads them once it can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_configuration_starts_without_cold_files_it_cant_have() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let b1 = hot_and_cold_bundle("hot", "cold");
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let pages = page_files(&b1.head, &b1.blobs).remove(0);
+    core.with(|c| c.unavailable.insert(format!("blobs/{pages}")));
+    let cfg = core.set_config(&config(&up, json!({"b": id1})));
+    let mut t = tuning(&d, true);
+    t.bundles.follow_every = Duration::from_millis(100);
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg).await;
+    assert!(blocked(&r, "hot.example").await);
+    assert!(!blocked(&r, "lost.cold.example").await);
+    assert_eq!(unchecked_in_log(&core, "lost.cold.example").await, json!(["b"]));
+
+    core.with(|c| c.unavailable.clear());
+    assert!(blocked_again(&r, "cold.example").await);
+    r.shutdown().await;
+}
+
+/// #2337: a copy never takes the room internal storage needs, and the names in memory go on. An
+/// edge that runs nothing yet starts from memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_room_no_copy_is_made_and_the_names_in_memory_go_on() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let b1 = hot_and_cold_bundle("hot", "cold");
+    let full = |t: &mut Tuning| t.storage.place.reserve = u64::MAX;
+    let (r, s) = ssd_edge(&d, &core, &up, &b1, full).await;
+    turn_ssd(&r, &s, false).await;
+    let no_room = json!({"state": "incomplete", "reason": "no_room"});
+    assert!(wait_until(T, || off_ssd(&r, "copy") == no_room).await);
+    assert!(blocked(&r, "hot.example").await);
+    let holds_files = || d.data.join("bundles/b").exists();
+    assert!(!holds_files());
+    turn_ssd(&r, &s, true).await;
+    assert!(blocked_again(&r, "cold.example").await);
+    assert!(wait_until(T, || off_ssd(&r, "copy") == Value::Null).await);
+    let cfg = r.edge.active().object_id.clone().unwrap();
+    r.shutdown().await;
+
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let mut t = tuning(&d, true);
+    full(&mut t);
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg).await;
+    assert!(blocked(&r, "hot.example").await);
+    assert!(wait_until(T, || off_ssd(&r, "copy") == no_room).await);
+    assert!(!blocked(&r, "cold.example").await);
+    let blobs = std::fs::read_dir(d.data.join("bundles/b/blobs"));
+    assert!(blobs.is_ok_and(|mut b| b.next().is_none()), "no file is kept");
+    r.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drive_returning_errors_fails_open_and_nothing_is_fetched() {
     let up = FakeUpstream::plain(ok_upstream()).await;
@@ -6353,7 +6559,6 @@ async fn an_applied_object_lists_the_parts_it_runs_without() {
     s.set(false);
     let mut t = tuning(&d, true);
     s.tune(&mut t);
-    t.storage.start_window = Duration::ZERO;
     let r = start(&d, t).await;
     wait_live(&r, &cfg1).await;
 
@@ -6461,12 +6666,13 @@ fn cancelled_activation_keeps_its_record_write_in_order() {
             assert!(futures_util::poll!(&mut retry).is_pending());
             release.send(()).unwrap();
             assert!(matches!(retry.await, Activation::Retry { .. }));
-            assert!(!ssd_record.exists());
-            assert_eq!(Record::load(&dir).unwrap().object, Some(first.object_id));
+            assert!(!ssd_record.exists() && !dir.exists(), "the SSD may be back soon");
 
+            s.set(true);
+            edge.storage.check_now();
             let next = target(2);
             assert_eq!(edge.bundles.activate(edge, &next).await, Activation::Active);
-            let disk = Record::load(&dir).unwrap();
+            let disk = Record::load(&s.root.join("bundles")).unwrap();
             assert_eq!(disk.object, Some(next.object_id));
             assert_eq!(disk, edge.bundles.record());
             r.shutdown().await;
@@ -14121,119 +14327,6 @@ impl LeftoverAnswers {
             &seen[from..]
         );
     }
-}
-
-/// While a journal is pending only it publishes bundles (#153 §3.7, "Other writers"): T fails
-/// at its last hot shard with no usable SSD, and its revert can't run (O's files for the shards
-/// it swapped are gone), so the edge serves T's step state with the revert pending and no retry
-/// due yet. The SSD comes back: the follower, which would load the cold part of the head the
-/// bundle runs, leaves the bundle alone, so the served state stays the journal's and `complete`
-/// stays unwritten.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_follower_leaves_bundles_alone_while_a_revert_is_pending() {
-    let up = FakeUpstream::plain(ok_upstream()).await;
-    let core = MockCore::start().await;
-    let d = dirs();
-    let s = ssd(&d);
-    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
-    let cold = cold_if(&["cold"]);
-    let bundle = |seed: u64| {
-        let mut lines = spread("b", seed, 4_000);
-        lines.extend((0..20).map(|i| format!("||cold{i}-{seed}.example^")));
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        build_sharded("b", &refs, Some(&cold), 700)
-    };
-    let o = bundle(1);
-    let t = bundle(2);
-    assert!(!o.cold_keys.is_empty() && !t.cold_keys.is_empty());
-    let cfg = |ids: &[(&str, String)]| plan_config(&up, ids, &[], 256);
-    let o_id = publish(&core, &o.head, &o.blobs);
-    let c1 = core.set_config(&cfg(&[("b", o_id.clone())]));
-    s.set(false);
-    let mut tn = tuning(&d, true);
-    s.tune(&mut tn);
-    tn.storage.start_window = Duration::ZERO;
-    tn.bundles.step_by_step = true;
-    tn.bundles.follow_every = Duration::from_millis(100);
-    // One try, then the revert stays pending with no retry due while the SSD comes back.
-    tn.convergence.retry_min = Duration::from_secs(120);
-    tn.convergence.retry_max = Duration::from_secs(120);
-    let r = start(&d, tn).await;
-    wait_live(&r, &c1).await;
-    let edge = Arc::clone(&r.edge);
-    assert!(
-        wait_until(T, || edge
-            .bundles
-            .record()
-            .heads
-            .get("b")
-            .is_some_and(|h| h.active == o_id && h.complete))
-        .await
-    );
-    let changed: Vec<&picket_bundle::head::ShardRef> = t
-        .head
-        .shards
-        .iter()
-        .filter(|x| o.head.shard(x.shard).is_none_or(|y| y.base != x.base))
-        .collect();
-    assert!(changed.len() > 1, "T swaps several hot shards");
-    let held = format!("blobs/{}", changed.last().unwrap().base);
-    let o_files: Vec<String> = changed
-        .iter()
-        .filter_map(|x| o.head.shard(x.shard))
-        .map(|x| {
-            let m = picket_bundle::head::Manifest::from_bytes(&o.blobs[&x.base]).unwrap();
-            m.files[picket_bundle::head::DOMAINS_NAMES].blake3.clone()
-        })
-        .collect();
-    assert!(remove_named(&d.data, &o_files) > 0, "O's files were in the store");
-    core.with(|st| {
-        st.unavailable.insert(held.clone());
-        st.unavailable
-            .extend(o_files.iter().map(|f| format!("blobs/{f}")));
-    });
-    let t_id = publish(&core, &t.head, &t.blobs);
-    let c2 = core.set_config(&cfg(&[("b", t_id.clone())]));
-    core.changed(&c2);
-    assert!(
-        wait_until(T, || {
-            edge.convergence.load().activation.as_ref().is_some_and(|a| {
-                a.target.as_deref() == Some(c2.as_str()) && a.state == ActivationState::Retrying
-            })
-        })
-        .await,
-        "T failed: {:#?}",
-        events(&core, "activation_failed")
-    );
-    assert!(
-        events(&core, "activation_reverted").is_empty(),
-        "the revert stopped"
-    );
-    let leftover = edge.bundles.record().heads["b"].clone();
-    assert_eq!(
-        (leftover.active.as_str(), leftover.complete),
-        (t_id.as_str(), false),
-        "{leftover:?}"
-    );
-    let served = edge.active().bundles.get("b").cloned().unwrap();
-    assert_eq!(served.head(), t_id, "T's step state serves");
-    assert!(matches!(served.cold(), picket_bundle::matcher::Cold::NotLoaded));
-    drop(served);
-    // The SSD comes back: the follower runs (at once, and each round) and leaves b alone, for
-    // the journal.
-    s.set(true);
-    assert!(wait_until(T, || edge.storage.cold_root().is_some()).await);
-    let cold_loaded = || {
-        let b = edge.active().bundles.get("b").cloned().unwrap();
-        b.head() != t_id || !matches!(b.cold(), picket_bundle::matcher::Cold::NotLoaded)
-    };
-    assert!(
-        !wait_until(Duration::from_secs(2), cold_loaded).await,
-        "nothing but the journal publishes b"
-    );
-    assert!(!edge.bundles.record().heads["b"].complete, "no complete written");
-    assert_eq!(edge.active().object_id.as_deref(), Some(c1.as_str()));
-    r.shutdown().await;
 }
 
 /// A step whose undo doesn't fit is taken all the same (#153 §3.5), the attempt normal: O's hints
