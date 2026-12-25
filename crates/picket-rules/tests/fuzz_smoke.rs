@@ -161,7 +161,9 @@ fn mutated_lines() {
         }
     }
     let feeds: Vec<usize> = (0..all_rules.len()).map(|i| i % 3).collect();
-    let _ = picket_rules::badfilter::cross_feed_cancellations(&all_rules, &feeds);
+    let limits = picket_rules::badfilter::ScanLimits::default;
+    let _ = picket_rules::badfilter::cross_feed_cancellations_within(&all_rules, &feeds, limits());
+    let _ = picket_rules::badfilter::rewrite_cancellations_within(&all_rules, &feeds, limits());
 }
 
 /// Every entry a parser emits reads back from its stored identity (storage.md §3).
