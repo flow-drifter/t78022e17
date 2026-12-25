@@ -1994,7 +1994,7 @@ mod tests {
         assert!(on_disk(&trial_dir).stopped);
         let rebooted = Assignments::load_at(&layout, &state, Some("b2".into()), 5);
         assert_eq!(rebooted.time(back), 1000 + ALLOWANCE);
-        trial.confirm_trial().unwrap();
+        trial.confirm_trial(&DataLayout::new(&trial_dir)).unwrap();
         assert!(!on_disk(&trial_dir).stopped);
 
         // A write that fails: the start fails.

@@ -21,6 +21,7 @@ use picket_api::session::{Applied, UpdateOutcome};
 use picket_api::time::Timestamp;
 
 use crate::fsutil::{self, WriteOpts};
+use crate::paths::DataLayout;
 use std::sync::PoisonError;
 
 /// Largest `state.json` we read.
@@ -366,9 +367,12 @@ impl StateStore {
         *self.trial.get_mut().unwrap_or_else(PoisonError::into_inner) = Some(result_id);
     }
 
-    pub(crate) fn confirm_trial(&self) -> Result<()> {
+    /// The trial is kept: saves what it held in memory, how the runs during it ended included, so
+    /// the note of that goes.
+    pub(crate) fn confirm_trial(&self, layout: &DataLayout) -> Result<()> {
         let mut trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
         self.save(&self.current.load())?;
+        crate::oom::remove_note(layout);
         *trial = None;
         Ok(())
     }
@@ -418,8 +422,9 @@ impl StateStore {
     }
 
     /// [`Self::confirm_trial`] off the async worker threads.
-    pub(crate) async fn confirm_trial_async(self: &Arc<Self>) -> Result<()> {
-        self.blocking(Self::confirm_trial).await
+    pub(crate) async fn confirm_trial_async(self: &Arc<Self>, layout: &DataLayout) -> Result<()> {
+        let layout = layout.clone();
+        self.blocking(move |me| me.confirm_trial(&layout)).await
     }
 
     async fn blocking<R: Send + 'static>(
