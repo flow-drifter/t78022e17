@@ -247,9 +247,11 @@ pub struct Schema {
 /// Version 101: the generated Suricata archives are gone (`bundles.suricata_rules`,
 /// `suricata_sid_blocks`, `suricata_lists`, `suricata_build_state`, `suricata_coverage`).
 /// Version 102: `dnssec_admitted` is gone; the analysis admits records with its progress.
+/// Version 103: signatures their publisher disabled (`feed_suricata_signatures.disabled`), and the
+/// rules files a sensor may have loaded (`suricata_rules_served`) (#2258).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 102,
+    version: 103,
     sql: CORE_SQL,
 };
 
@@ -2280,13 +2282,15 @@ CREATE TABLE browser_lists (
 
 -- Active original Suricata signatures per feed, keyed by `(feed_id, gid, sid)` for Replace,
 -- Aggregate (with revision comparison and expiry) and Ignore modes, kept distinct from extracted
--- DNS and IP entries.
+-- DNS and IP entries. `disabled`: commented out by the publisher, and served as a comment.
+-- Not WITHOUT ROWID: there most rows, about 1 KB each, would take an overflow page of their own.
 CREATE TABLE feed_suricata_signatures (
     feed_id TEXT NOT NULL,
     gid INTEGER NOT NULL,
     sid INTEGER NOT NULL,
     rev INTEGER NOT NULL,
     raw TEXT NOT NULL,
+    disabled INTEGER NOT NULL,
     action TEXT NOT NULL,
     msg TEXT,
     first_run INTEGER NOT NULL,
@@ -2294,9 +2298,16 @@ CREATE TABLE feed_suricata_signatures (
     last_seen_at TEXT NOT NULL,
     dropped_at TEXT,
     PRIMARY KEY (feed_id, gid, sid)
-) STRICT, WITHOUT ROWID;
+) STRICT;
 CREATE INDEX feed_suricata_signatures_dropped ON feed_suricata_signatures(feed_id, dropped_at)
     WHERE dropped_at IS NOT NULL;
+
+-- The rules files (`/lists/<bundle>.rules` by bundle id, `suricata/all`) served with signatures at
+-- least once. When such a file has none left it is served empty, so that a sensor drops the rules it
+-- loaded; `suricata-update` keeps them when the answer is an error.
+CREATE TABLE suricata_rules_served (
+    name TEXT PRIMARY KEY
+) STRICT, WITHOUT ROWID;
 
 -- Async lookups (core.md §7) ------------------------------------------------------------------
 CREATE INDEX lookup_verdicts_changed ON lookup_verdicts(provider_id, changed_seq);
@@ -3043,6 +3054,7 @@ mod tests {
         "sqs_queue_state",
         "sqs_queues",
         "store_seq",
+        "suricata_rules_served",
         "temp_allows",
         "tier_dry_runs",
         "trial_pending",

@@ -4,7 +4,8 @@
 //! - `GET /lists/<bundle>.txt`, `GET /lists/profiles/<profile>.txt`, and
 //!   `GET /lists/profiles/<profile>-all.txt` (browser subscription lists, with `ETag` = BLAKE3,
 //!   `Last-Modified`, `304` on `If-None-Match`, and gzip when accepted)
-//! - `GET /lists/<bundle>.rules` (a bundle's raw Suricata feed downloads, [`super::rules`])
+//! - `GET /lists/suricata/all.rules` and `GET /lists/<bundle>.rules` (the signatures of every Suricata
+//!   feed, or of a bundle's), each with its `.md5` ([`super::rules`])
 //!
 //! A list core doesn't serve (an unknown bundle or profile, or a profile whose list is off) returns
 //! `404`; one whose file is there but can't be opened, `503`.
@@ -18,7 +19,7 @@ use rusqlite::OptionalExtension;
 use crate::state::SharedState;
 
 /// True for a path segment a list name may hold (bundle and profile ids).
-fn segment_ok(s: &str) -> bool {
+pub(super) fn segment_ok(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
@@ -69,8 +70,9 @@ async fn file_response(path: &std::path::Path) -> Option<Response> {
 
 /// `GET /lists/{*path}`.
 pub async fn get(State(s): State<SharedState>, Path(p): Path<String>, headers: HeaderMap) -> Response {
-    if let Some(bundle) = p.strip_suffix(".rules").filter(|b| segment_ok(b)) {
-        return super::rules::get(&s, bundle, &headers).await;
+    let (file, checksum) = p.strip_suffix(".md5").map_or((p.as_str(), false), |f| (f, true));
+    if let Some(target) = file.strip_suffix(".rules").and_then(super::rules::Target::parse) {
+        return super::rules::get(&s, target, checksum, &headers).await;
     }
     let Some(path) = list_path(&p) else {
         return not_found();

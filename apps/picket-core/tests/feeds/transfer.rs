@@ -1028,15 +1028,16 @@ async fn a_hosts_line_with_several_names_round_trips_through_both_exports() {
     }
 }
 
-/// (gid:sid, text, first_seen_at) of each original signature of a feed.
+/// (gid:sid, text, first_seen_at) of each original signature of a feed; the text of a disabled one
+/// starts with `# `.
 async fn signatures(c: &Core, feed: &str) -> Vec<(String, String, String)> {
     let f = feed.to_string();
     c.state
         .db
         .read(move |db| {
             let mut st = db.prepare(
-                "SELECT gid || ':' || sid, raw, first_seen_at FROM feed_suricata_signatures
-                 WHERE feed_id = ?1 ORDER BY gid, sid",
+                "SELECT gid || ':' || sid, iif(disabled, '# ', '') || raw, first_seen_at
+                 FROM feed_suricata_signatures WHERE feed_id = ?1 ORDER BY gid, sid",
             )?;
             let rows = st.query_map([f], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             Ok::<_, anyhow::Error>(rows.collect::<Result<_, _>>()?)
@@ -1162,6 +1163,25 @@ async fn an_original_signature_never_brings_back_an_address_the_feed_lost() {
         assert_eq!(entries(&c, "src-file").len(), open);
         let kept = signatures(&c, "src-file").await;
         assert_eq!(kept.first().map(|s| s.1.as_str()), Some(both.trim_end()));
+    }
+}
+
+/// A signature its publisher disables stays disabled in a feed made from an export, also where the
+/// feed still has the addresses that the rule gave while it was enabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_signature_round_trips_through_both_exports() {
+    let (gave, never) = (ip_rule("192.0.2.1", 1, 1), ip_rule("192.0.2.2", 2, 1));
+    let disabled = format!("#{gave}# {never}");
+    for mode in ["replace", "aggregate"] {
+        let c = suricata_twice(mode, &gave, &disabled).await;
+        let kept: Vec<_> = signatures(&c, "src-file")
+            .await
+            .into_iter()
+            .map(|s| s.1)
+            .collect();
+        let want = [&gave, &never].map(|r| format!("# {}", r.trim_end()));
+        assert_eq!(kept, want, "{mode}");
+        assert!(entries(&c, "src-file").is_empty(), "{mode}");
     }
 }
 

@@ -1274,8 +1274,8 @@ pub struct BundleStatus {
     /// The browser list's URL path on the downloads port (`services` in GET identity), when the
     /// bundle has one.
     pub browser_list: Option<String>,
-    /// The Suricata rules file's URL path on the downloads port, when the bundle has `suricata`
-    /// feeds.
+    /// The Suricata rules file's URL path on the downloads port, when the bundle's `suricata`
+    /// feeds have signatures, or had some once when it was fetched (it is then served empty).
     pub rules_file: Option<String>,
     /// Open guardrail and build alerts of the bundle.
     pub open_alerts: i64,
@@ -1288,20 +1288,26 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
     // has its outcome in them.
     let busy = cx.compiler.busy_bundles();
     let model_for_states = model.clone();
-    let (rows, sig_counts, bundle_sig_counts, browser_counts, unlike_parser) = cx
+    let (rows, rule_files, bundle_sig_counts, browser_counts, unlike_parser) = cx
         .db
         .read(move |c| {
             let live = store::incarnations(c)?;
             let mut rows = store::build_rows(c)?;
             rows.retain(|b, r| live.get(b) == Some(&r.incarnation));
             let sig_counts = crate::feeds::suricata_sigs::active_counts_by_feed(c)?;
+            let served = crate::lists::rules::served(c)?;
+            let mut rule_files: HashMap<String, String> = HashMap::new();
             let mut bundle_sig_counts: HashMap<String, u64> = HashMap::new();
             for d in model_for_states.bundles.values() {
+                if let Some(path) = crate::lists::rules::url_path(d, &model_for_states, &sig_counts, &served)
+                {
+                    rule_files.insert(d.id.clone(), path);
+                }
                 let sig_feeds = crate::lists::rules::rules_feeds(d, &model_for_states);
                 let populated: Vec<&str> = sig_feeds
                     .iter()
                     .map(String::as_str)
-                    .filter(|f| sig_counts.get(*f).copied().unwrap_or(0) > 0)
+                    .filter(|f| sig_counts.contains_key(*f))
                     .collect();
                 let count = match populated.as_slice() {
                     [] => 0,
@@ -1327,7 +1333,7 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
                 .collect::<rusqlite::Result<_>>()?;
             Ok::<_, anyhow::Error>((
                 rows,
-                sig_counts,
+                rule_files,
                 bundle_sig_counts,
                 browser_counts,
                 crate::feeds::replay::unlike_parser_feeds(c)?,
@@ -1407,7 +1413,7 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
                 compiled_totals,
                 previous: r.map_or(store::Previous::None, store::BuildRow::previous),
                 browser_list: s.has_browser_list().then(|| format!("/lists/{}.txt", d.id)),
-                rules_file: crate::lists::rules::url_path(d, &model, &sig_counts),
+                rules_file: rule_files.get(&d.id).cloned(),
                 open_alerts: open.get(&d.id).copied().unwrap_or(0),
             }
         })

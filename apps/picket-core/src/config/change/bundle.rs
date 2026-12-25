@@ -103,6 +103,7 @@ impl Handler for Bundle {
     fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         tx.execute("DELETE FROM bundles WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM bundle_feeds WHERE bundle_id = ?1", [id])?;
+        tx.execute("DELETE FROM suricata_rules_served WHERE name = ?1", [id])?;
         tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [id])?;
         tx.execute("DELETE FROM bundle_psl_hits WHERE bundle_id = ?1", [id])?;
         tx.execute("DELETE FROM bundle_cancellers WHERE bundle_id = ?1", [id])?;

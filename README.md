@@ -158,6 +158,11 @@ Browsers share cookies across ports on a host. Give Core a dedicated hostname in
 `POST /api/ui/v1/session` and send the cookie with `X-Picket-UI: 1`. The design is in
 [0009](docs/decisions/0009-local-sessions.md).
 
+## Feeding a Suricata sensor
+
+Core serves the rules of its Suricata feeds as their publishers wrote them, for `suricata-update`:
+see [Giving a Suricata sensor Picket's rules](docs/suricata-sensor.md).
+
 ## Uploading a feed file from a script
 
 A manual feed's file and a file import are sent as they are, with no JSON around them:

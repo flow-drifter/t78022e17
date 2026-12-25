@@ -21,6 +21,7 @@ const BASE_IDENTITY = {
   lanca_zones: ["home.arpa"],
   lanca_fingerprint: "SHA256:ca",
   lanca_download: "/ca/root.crt",
+  suricata_rules: "/lists/suricata/all.rules",
   services: { downloads: "https://picket.home.arpa:8444" },
   ui_embedded: true,
   plain_http: false,
@@ -276,6 +277,25 @@ describe("IDS integration error states (#1276, #1336 #7)", () => {
     renderLive("/ids/block-ids");
     expect(await screen.findByText("Could not load bundle statuses")).toBeInTheDocument();
     expect(await screen.findByText(/Original Suricata signatures \(\.rules\)/)).toBeInTheDocument();
+  });
+
+  it("offers the rules of every Suricata feed once a bundle has some", async () => {
+    let rulesFile: string | null = null;
+    mockApi([
+      { method: "GET", path: "/identity", pure: true, body: BASE_IDENTITY },
+      { method: "GET", path: "/bundles", body: { items: [{ id: "ids", name: "IDS", purpose: "ids", feeds: [] }], next_cursor: null } },
+      { method: "GET", path: "/bundle-status", body: () => [{ bundle: "ids", rules_file: rulesFile }] },
+      { method: "GET", path: "/bundles/ids/status", body: () => ({ bundle: "ids", rules_file: rulesFile, compiled_totals: EMPTY_TOTALS }) },
+    ]);
+    renderLive("/ids");
+    expect(await screen.findByText(/No original Suricata signatures are published/)).toBeInTheDocument();
+    expect(screen.queryByText("Original signatures of every feed (.rules)")).not.toBeInTheDocument();
+
+    cleanup();
+    rulesFile = "/lists/ids.rules";
+    renderLive("/ids");
+    expect(await screen.findByText("https://picket.home.arpa:8444/lists/suricata/all.rules")).toBeInTheDocument();
+    expect(await screen.findByText("https://picket.home.arpa:8444/lists/ids.rules")).toBeInTheDocument();
   });
 });
 

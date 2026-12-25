@@ -1512,7 +1512,7 @@ function FeedEntryRow({
       </td>
       <td>
         <span>
-          {escapeControl(entry.rule_type)} · {escapeControl(entry.effect)}
+          {escapeControl(entry.rule_type)} · {entry.disabled ? "disabled by its publisher" : escapeControl(entry.effect)}
         </span>
         <div className="under">{escapeControl(entry.kind)}</div>
       </td>

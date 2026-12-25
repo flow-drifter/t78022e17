@@ -716,10 +716,12 @@ async fn suricata_rules_file() {
     assert_eq!(r.status(), StatusCode::OK);
     let etag = r.headers()["etag"].to_str().unwrap().to_string();
     let text = r.text().await.unwrap();
-    // Every active rule as written; no comment, disabled rule or name of the other feed.
-    let active: Vec<&str> = rules.lines().filter(|l| l.starts_with("alert")).collect();
-    assert_eq!(active.len(), 4);
-    assert_eq!(text, format!("# picket feed: et\n{}\n", active.join("\n")));
+    // Every rule as written, the disabled one as a comment; no other comment or name of the other feed.
+    let served = rules
+        .strip_prefix("# ET-style header\n")
+        .unwrap()
+        .replace("#alert", "# alert");
+    assert_eq!(text, format!("# picket feed: et\n{served}\n"));
     let r = fetch(&c, "/lists/sb.rules", &[("If-None-Match", &etag)]).await;
     assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
     // A new file is a new version.
@@ -738,7 +740,7 @@ async fn suricata_rules_file() {
             .count()
     };
     assert_eq!(kept(), 1);
-    // No Suricata feed, no file.
+    // No Suricata feed: an empty file, so that a sensor drops the rules it has.
     put_entity(
         &c,
         "bundles",
@@ -746,17 +748,223 @@ async fn suricata_rules_file() {
         json!({"id": "sb", "name": "sb", "feeds": [{"feed": "ab"}]}),
     )
     .await;
-    assert_eq!(
-        fetch(&c, "/lists/sb.rules", &[]).await.status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(kept(), 0);
+    let r = fetch(&c, "/lists/sb.rules", &[]).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.text().await.unwrap(), "# no signatures\n");
+    assert_eq!(kept(), 1);
     assert_eq!(
         fetch(&c, "/lists/nope.rules", &[]).await.status(),
         StatusCode::NOT_FOUND
     );
     let (_, st) = get(&c, "/bundles/sb/status").await;
-    assert_eq!(st["rules_file"], Value::Null);
+    assert_eq!(st["rules_file"], "/lists/sb.rules");
+    // A bundle that is gone has none, nor does a new one with its id.
+    let r = ui(&c, Method::DELETE, "/bundles/sb")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    let gone = async || fetch(&c, "/lists/sb.rules", &[]).await.status() == StatusCode::NOT_FOUND;
+    assert!(gone().await);
+    assert_eq!(kept(), 0);
+    put_entity(
+        &c,
+        "bundles",
+        "sb",
+        json!({"id": "sb", "name": "sb", "feeds": [{"feed": "ab"}]}),
+    )
+    .await;
+    assert!(gone().await);
+    // A sensor that has the same copy already asks only for the checksum.
+    put_entity(
+        &c,
+        "bundles",
+        "sb",
+        json!({"id": "sb", "name": "sb", "feeds": [{"feed": "et"}]}),
+    )
+    .await;
+    let sum = fetch(&c, "/lists/sb.rules.md5", &[]).await;
+    assert_eq!(sum.status(), StatusCode::OK);
+    put_entity(
+        &c,
+        "bundles",
+        "sb",
+        json!({"id": "sb", "name": "sb", "feeds": []}),
+    )
+    .await;
+    assert_eq!(rules_text(&c, "sb").await, "# no signatures\n");
+}
+
+/// The text of a rules file, which its `.md5` names.
+async fn rules_text(c: &Core, name: &str) -> String {
+    // As `suricata-update` asks: first the checksum, then the file.
+    let sum = fetch(c, &format!("/lists/{name}.rules.md5"), &[]).await;
+    assert_eq!(sum.status(), StatusCode::OK, "{name}");
+    let sum = sum.text().await.unwrap();
+    let r = fetch(c, &format!("/lists/{name}.rules"), &[]).await;
+    assert_eq!(r.status(), StatusCode::OK, "{name}");
+    let text = r.text().await.unwrap();
+    let digest = picket_core::modules::download::emerging_threats::md5::hex_digest(text.as_bytes());
+    assert_eq!(sum.trim(), digest, "{name}");
+    text
+}
+
+/// The file of all feeds has the signatures of each, whatever bundle it is in. Of equal SIDs the
+/// higher revision wins, then the first feed, also where one of them is disabled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_rules_file_of_all_feeds() {
+    let c = core().await;
+    let rule = |sid: u32, rev: u32, feed: &str| {
+        format!("alert ip 192.0.2.{sid} any -> any any (msg:\"{feed}\"; sid:{sid}; rev:{rev};)")
+    };
+    for id in ["a", "b", "c"] {
+        manual_feed(&c, id, json!({"format": "suricata", "category": "security"})).await;
+    }
+    for (id, feeds) in [
+        ("one", json!([{"feed": "a"}])),
+        ("two", json!([{"feed": "b"}, {"feed": "a"}])),
+    ] {
+        put_entity(&c, "bundles", id, json!({"id": id, "name": id, "feeds": feeds})).await;
+    }
+    for path in [
+        "/lists/suricata/all.rules",
+        "/lists/suricata/all.rules.md5",
+        "/lists/one.rules.md5",
+    ] {
+        assert_eq!(
+            fetch(&c, path, &[]).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    let lines = |lines: &[String]| lines.join("\n") + "\n";
+    save(
+        &c,
+        "a",
+        &lines(&[rule(1, 1, "a"), format!("#{}", rule(2, 2, "a")), rule(3, 1, "a")]),
+    )
+    .await;
+    save(
+        &c,
+        "b",
+        &lines(&[format!("# {}", rule(1, 1, "b")), rule(2, 1, "b"), rule(3, 2, "b")]),
+    )
+    .await;
+    save(&c, "c", &lines(&[format!("#{}", rule(4, 1, "c"))])).await;
+
+    let all = rules_text(&c, "suricata/all").await;
+    let (r1, r2, r3, r4) = (rule(1, 1, "a"), rule(2, 2, "a"), rule(3, 2, "b"), rule(4, 1, "c"));
+    let want = format!("# picket feed: a\n{r1}\n# {r2}\n# picket feed: b\n{r3}\n# picket feed: c\n# {r4}\n");
+    assert_eq!(all, want);
+    // In `two` the first feed is `b`, whose rule 1 is disabled.
+    let two = rules_text(&c, "two").await;
+    let b1 = rule(1, 1, "b");
+    assert_eq!(
+        two,
+        format!("# picket feed: b\n# {b1}\n{r3}\n# picket feed: a\n# {r2}\n")
+    );
+    let (_, st) = get(&c, "/bundles/two/status").await;
+    assert_eq!(st["compiled_totals"]["suricata_signatures"], 1, "{st}");
+    let (_, st) = get(&c, "/feeds/c/status").await;
+    assert_eq!(st["original_signatures"], 0, "{st}");
+    let (_, page) = get(&c, "/feeds/a/entries?rule_type=suricata").await;
+    let disabled: Vec<_> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["disabled"])
+        .collect();
+    assert_eq!(disabled, [false, true, false]);
+
+    // Deleted feeds take their signatures along; a feed set to Ignore too.
+    for (id, feeds) in [("one", json!([])), ("two", json!([]))] {
+        put_entity(&c, "bundles", id, json!({"id": id, "name": id, "feeds": feeds})).await;
+    }
+    for id in ["b", "c"] {
+        let r = ui(&c, Method::DELETE, &format!("/feeds/{id}"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    }
+    let (ra, rb) = (rule(1, 1, "a"), rule(3, 1, "a"));
+    let want = format!("# picket feed: a\n{ra}\n# {r2}\n{rb}\n");
+    assert_eq!(rules_text(&c, "suricata/all").await, want);
+    let def = json!({"format": "suricata", "category": "security", "modes": {"suricata": {"mode": "drop"}}});
+    manual_feed(&c, "a", def).await;
+    assert_eq!(rules_text(&c, "suricata/all").await, "# no signatures\n");
+}
+
+/// A rule that its publisher disables and enables again keeps its history, and blocks only while it
+/// is enabled. One that left the file comes back as the file has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_that_is_disabled_and_enabled_again() {
+    let c = core().await;
+    let rule = "alert dns any any -> any any (msg:\"m\"; dns.query; content:\"bad.example\"; bsize:11; sid:1; rev:1;)";
+    let other = "alert http any any -> any any (msg:\"o\"; http.uri; content:\"/o\"; sid:2; rev:1;)";
+    let gates = json!({"max_change_ratio": 1.0, "min_change_allowance": 1000, "reject_drop_ratio": null});
+    for mode in ["replace", "aggregate"] {
+        let modes = json!({"dns": {"mode": "replace"}, "suricata": {"mode": mode}});
+        let def =
+            json!({"format": "suricata", "category": "security", "modes": modes, "update_gates": gates});
+        manual_feed(&c, mode, def).await;
+        put_entity(
+            &c,
+            "bundles",
+            mode,
+            json!({"id": mode, "name": mode, "feeds": [{"feed": mode}]}),
+        )
+        .await;
+        let mut first_seen = Value::Null;
+        // Whether the rule is enabled, disabled or gone, and the signatures the run adds and removes.
+        for (line, state, added, removed) in [
+            (rule.to_string(), "enabled", 2, 0),
+            (format!("#{rule}"), "disabled", 0, 1),
+            (rule.to_string(), "enabled", 1, 0),
+            (format!("# {rule}"), "disabled", 0, 1),
+            (String::new(), "gone", 0, 0),
+            (rule.to_string(), "enabled", 1, 0),
+        ] {
+            save(&c, mode, &format!("{line}\n{other}\n")).await;
+            let (_, runs) = get(&c, &format!("/feeds/{mode}/runs?limit=1")).await;
+            let run = &runs["items"][0];
+            assert_eq!(
+                (&run["sig_added"], &run["sig_removed"]),
+                (&json!(added), &json!(removed)),
+                "{mode} {state}: {run}"
+            );
+            build(&c, mode).await;
+            let blocked = decide_ref(&reference(&c, mode).await, &Q::name("bad.example")) != "none";
+            assert_eq!(blocked, state == "enabled", "{mode} {state}");
+            let text = rules_text(&c, mode).await;
+            let kept = state != "gone" || mode == "aggregate";
+            assert_eq!(
+                text.contains(&format!("\n{rule}\n")),
+                state == "enabled",
+                "{mode} {state}: {text}"
+            );
+            assert_eq!(text.contains(rule), kept, "{mode} {state}: {text}");
+            let (_, page) = get(&c, &format!("/feeds/{mode}/entries?rule_type=suricata")).await;
+            let sig = &page["items"][0];
+            if !kept {
+                first_seen = Value::Null;
+                continue;
+            }
+            assert_eq!(sig["dropped_at"].is_null(), state != "gone", "{mode}: {sig}");
+            if first_seen.is_null() {
+                first_seen = sig["first_seen_at"].clone();
+            }
+            assert_eq!(sig["first_seen_at"], first_seen, "{mode} {state}");
+            let other_seen = &page["items"][1]["last_seen_at"];
+            assert_eq!(
+                &sig["last_seen_at"] == other_seen,
+                state != "gone",
+                "{mode} {state}: {page}"
+            );
+        }
+    }
 }
 
 /// Clients that take no more than the start of a rules file hold nothing the rest of core needs:

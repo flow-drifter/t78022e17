@@ -2681,7 +2681,7 @@
             "type": "string"
           },
           "rules_file": {
-            "description": "The Suricata rules file's URL path on the downloads port, when the bundle has `suricata`\nfeeds.",
+            "description": "The Suricata rules file's URL path on the downloads port, when the bundle's `suricata`\nfeeds have signatures, or had some once when it was fetched (it is then served empty).",
             "type": [
               "string",
               "null"
@@ -2974,7 +2974,7 @@
             "type": "string"
           },
           "rules_file": {
-            "description": "The Suricata rules file's URL path on the downloads port, when the bundle has `suricata`\nfeeds.",
+            "description": "The Suricata rules file's URL path on the downloads port, when the bundle's `suricata`\nfeeds have signatures, or had some once when it was fetched (it is then served empty).",
             "type": [
               "string",
               "null"
@@ -6883,6 +6883,10 @@
       "EntryView": {
         "description": "One entry of the feed's accepted version (`feed_entries`, or original Suricata signatures\nwhen `rule_type=suricata`): as its latest applied run left it, never an unfinished run's.",
         "properties": {
+          "disabled": {
+            "description": "A Suricata signature its publisher ships commented out. It blocks nothing; a sensor gets it\nas a comment, which `suricata-update` enables when another rule needs its flowbits.",
+            "type": "boolean"
+          },
           "dropped_at": {
             "description": "`aggregate` types: when the first applied run without it ran.",
             "type": [
@@ -6966,6 +6970,7 @@
           "first_seen_at",
           "last_seen_at",
           "effect",
+          "disabled",
           "source",
           "permanent_allow_eligible"
         ],
@@ -9870,6 +9875,10 @@
             "description": "When this core process started (A-51): no delay that core counts itself (an edge\noffline, a condition it watches) is counted from before it.",
             "type": "string"
           },
+          "suricata_rules": {
+            "description": "The path on the same ports of the rules file with every Suricata feed's signatures.",
+            "type": "string"
+          },
           "ui_embedded": {
             "description": "False while no UI is embedded in this build.",
             "type": "boolean"
@@ -9885,6 +9894,7 @@
           "lanca_zones",
           "lanca_fingerprint",
           "lanca_download",
+          "suricata_rules",
           "services",
           "ui_embedded",
           "plain_http",
