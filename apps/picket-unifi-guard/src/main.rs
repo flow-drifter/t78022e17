@@ -225,8 +225,20 @@ enum ConsoleUiAction {
     },
 }
 
-fn record_failure_if_enabled(status_file: Option<&str>, write_public: bool, mode: Mode, msg: &str) {
-    write_startup_failure_status(status_file.map(Path::new), write_public, mode, msg);
+fn record_failure_if_enabled(
+    status_file: Option<&str>,
+    write_public: bool,
+    mode: Mode,
+    blackhole_ipv4: Ipv4Addr,
+    msg: &str,
+) {
+    write_startup_failure_status(
+        status_file.map(Path::new),
+        write_public,
+        mode,
+        blackhole_ipv4,
+        msg,
+    );
 }
 
 /// Whether this is an access point, where the guard has no firewall.
@@ -264,18 +276,25 @@ fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
         }
     };
     if !dry_run {
-        let (status_file, badge, mode) =
-            cfg.as_ref()
-                .map_or((Some(DEFAULT_STATUS_FILE), true, Mode::Enforce), |cfg| {
-                    (
-                        cfg.check.status_file.as_deref(),
-                        cfg.console_badge.enabled,
-                        cfg.mode,
-                    )
-                });
+        let default = (
+            Some(DEFAULT_STATUS_FILE),
+            true,
+            Mode::Enforce,
+            DEFAULT_BLACKHOLE_IPV4,
+        );
+        let (status_file, badge, mode, blackhole) = cfg.as_ref().map_or(default, |cfg| {
+            (
+                cfg.check.status_file.as_deref(),
+                cfg.console_badge.enabled,
+                cfg.mode,
+                cfg.backstop.blackhole_ipv4,
+            )
+        });
         match &result {
             Ok(_) => clear_stale_default_status(status_file),
-            Err(err) => record_failure_if_enabled(status_file, badge, mode, &format!("{err:#}")),
+            Err(err) => {
+                record_failure_if_enabled(status_file, badge, mode, blackhole, &format!("{err:#}"));
+            }
         }
     }
     result
@@ -518,6 +537,7 @@ fn cmd_check(config_path: &Path, repair: bool, allow_untested_model: bool) -> Re
                 Some(Path::new(DEFAULT_STATUS_FILE)),
                 true,
                 Mode::Enforce,
+                DEFAULT_BLACKHOLE_IPV4,
                 &format!("check failed loading config: {err:#}"),
             );
             return Err(err);
@@ -533,6 +553,7 @@ fn cmd_check(config_path: &Path, repair: bool, allow_untested_model: bool) -> Re
                 cfg.check.status_file.as_deref(),
                 false,
                 cfg.mode,
+                cfg.backstop.blackhole_ipv4,
                 &format!("check failed model verification: {err:#}"),
             );
             return Err(err);
@@ -546,6 +567,7 @@ fn cmd_check(config_path: &Path, repair: bool, allow_untested_model: bool) -> Re
                 cfg.check.status_file.as_deref(),
                 cfg.console_badge.enabled,
                 cfg.mode,
+                cfg.backstop.blackhole_ipv4,
                 &format!("check failed resolving UIDs: {err:#}"),
             );
             return Err(err);

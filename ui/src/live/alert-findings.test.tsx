@@ -66,6 +66,32 @@ describe("Alert catalogue fixture sync (#1332 check 2)", () => {
   });
 });
 
+describe("A failed health check", () => {
+  it.each([
+    ["its failures", { status: "failed", summary: "cause", failures: ["cause", "what it means for DNS", "cause"] }, ["cause", "what it means for DNS"]],
+    ["its summary without any", { status: "missing", summary: "there is no report from it" }, ["there is no report from it"]],
+  ])("shows %s", async (_, report, lines) => {
+    const detail = makeDetail({
+      id: 140,
+      kind: "edge_external_health_failed",
+      type: "operational",
+      area: "health",
+      edge: "e1",
+      title: "Edge e1: external health check picket-unifi-guard failed",
+      details: { key: "picket-unifi-guard", detail: report },
+    });
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [detail.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/140", body: detail },
+    ]);
+
+    renderLive("/alerts/140");
+
+    expect(await screen.findByText("What the check reported")).toBeInTheDocument();
+    for (const line of lines) expect(screen.getByText(line)).toBeInTheDocument();
+  });
+});
+
 describe("Non-traffic security findings (#1203)", () => {
   it("renders feed_rules_dropped with option counts, escaped samples, and feed policy link without query replay", async () => {
     const detail = makeDetail({
