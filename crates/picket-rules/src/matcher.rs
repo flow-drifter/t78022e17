@@ -23,7 +23,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use aho_corasick::AhoCorasick;
 use serde::{Deserialize, Serialize};
@@ -575,7 +575,6 @@ impl RegexCache {
         if self.admitted {
             return;
         }
-        self.admitted = true;
         let limit = pattern_admission_limit(self.budget);
         let mut builds = 0u64;
         let admitted = admit_in_order(patterns, limit, |spec| {
@@ -599,6 +598,8 @@ impl RegexCache {
         self.growth = 0;
         let regexes = admitted.resident.into_iter();
         self.entries = regexes.filter_map(|(pi, e, _)| Some((pi, e?))).collect();
+        // Not before: when a build panics, the next use decides again.
+        self.admitted = true;
     }
 
     /// True when text rule `pi` is resident.
@@ -922,11 +923,18 @@ impl BundleMatcher {
     /// Sets the memory budget for compiled pattern regexes (default [`REGEX_CACHE_BUDGET`]); the
     /// resident set is decided again on next use.
     pub fn with_regex_budget(self, bytes: usize) -> BundleMatcher {
-        if let Ok(mut c) = self.regexes.lock() {
+        {
+            let mut c = self.regexes();
             c.budget = bytes;
             c.admitted = false;
         }
         self
+    }
+
+    /// The regexes, also after a panic while they were built ([`RegexCache::admit`] starts again then).
+    /// Without them, exceptions and exclusions would stop matching for as long as the matcher is kept.
+    fn regexes(&self) -> MutexGuard<'_, RegexCache> {
+        self.regexes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The rules (indices into the matcher's rules, in bundle order) whose pattern doesn't fit in
@@ -947,9 +955,7 @@ impl BundleMatcher {
         if self.provider.is_some() {
             return Vec::new();
         }
-        let Ok(mut c) = self.regexes.lock() else {
-            return Vec::new();
-        };
+        let mut c = self.regexes();
         c.admit(&self.patterns);
         let dropped: HashSet<usize> = f(&c).into_iter().collect();
         self.patterns
@@ -963,10 +969,8 @@ impl BundleMatcher {
     /// The compiled regexes' memory now (regex heaps plus lazy-DFA caches, at most the budget
     /// once caches are trimmed), and how many regexes have been built so far.
     pub fn regex_cache_stats(&self) -> (usize, u64) {
-        self.regexes
-            .lock()
-            .map(|c| (c.used(), c.builds))
-            .unwrap_or((0, 0))
+        let c = self.regexes();
+        (c.used(), c.builds)
     }
 
     /// Gives the matcher the public suffix list, so `$denyallow` entities (`tracker.*`) decide as
@@ -1271,9 +1275,7 @@ impl BundleMatcher {
 
     /// What its regexes took to build.
     pub(crate) fn built(&self) -> Built {
-        let Ok(mut c) = self.regexes.lock() else {
-            return Built::default();
-        };
+        let mut c = self.regexes();
         c.admit(&self.patterns);
         let bytes = c.entries.values().map(|e| e.regex.resident_cost());
         let is_regex = |pi: &&usize| {
@@ -1307,11 +1309,7 @@ impl BundleMatcher {
             };
             let source = match &p.spec.form {
                 PatternForm::Text(t) => Err(t.is_match(hay.as_bytes())
-                    && (self.provider.is_some()
-                        || self
-                            .regexes
-                            .lock()
-                            .is_ok_and(|mut c| c.holds_text(held, &self.patterns)))),
+                    && (self.provider.is_some() || self.regexes().holds_text(held, &self.patterns))),
                 PatternForm::Regex(source) => Ok(source),
                 PatternForm::All => Err(true),
                 PatternForm::Nothing => Err(false),
@@ -1321,17 +1319,11 @@ impl BundleMatcher {
             } else if let (Some(provider), Ok(source)) = (&self.provider, source) {
                 provider.is_match(source, hay)
             } else {
-                let held_regex = self
-                    .regexes
-                    .lock()
-                    .ok()
-                    .and_then(|mut c| c.get(held, &self.patterns));
+                let held_regex = self.regexes().get(held, &self.patterns);
                 held_regex.is_some_and(|regex| {
                     // The budget bounds the growth of all caches together.
                     let hit = regex.search(hay, usize::MAX);
-                    if let Ok(mut c) = self.regexes.lock() {
-                        c.measured(held);
-                    }
+                    self.regexes().measured(held);
                     hit
                 })
             };
@@ -1871,6 +1863,20 @@ mod tests {
             out(&m(&bf).with_rules_left_out([1]), "block.example"),
             Outcome::None
         );
+    }
+
+    #[test]
+    fn a_panic_while_the_regexes_are_built_does_not_disable_them() {
+        let mm = m(&["/block\\.example/"]);
+        let held = std::thread::scope(|s| {
+            let build = s.spawn(|| {
+                let _regexes = mm.regexes();
+                panic!("as when the system gives no thread");
+            });
+            build.join()
+        });
+        assert!(held.is_err() && mm.regexes.is_poisoned());
+        assert_eq!(out(&mm, "block.example"), Outcome::Block);
     }
 
     fn bundled_psl() -> PublicSuffixList {
