@@ -41,7 +41,7 @@ env:
   CARGO_NET_RETRY: '5'
   # A cache part (128 MB) that takes longer counts as a cache miss. The default is 10 minutes.
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: '3'
-  # Per request, tried three times. The default is 5 minutes.
+  # A silent request, tried three times (scripts/npm-ci.sh stops a slow one). The default is 5 minutes.
   npm_config_fetch_timeout: '60000'
   RUST_BACKTRACE: '1'
   # nextest's ci profile stops at the first failure. Every run but a PR's sets this, and the test
@@ -224,6 +224,7 @@ jobs:
               - '!**/*.{md,rst,adoc}'
             ui:
               - 'ui/**'
+              - scripts/npm-ci.sh
               # layout.test.mjs imports the extension URL helpers and reads Core's CSP.
               - browser-extension/src/shared/settings.ts
               - apps/picket-core/src/web/protect.rs
@@ -233,6 +234,7 @@ jobs:
             # Browser verification of the freshly built UI embedded in picket-core (#1085).
             ui_live_core:
               - 'ui/**'
+              - scripts/npm-ci.sh
               - .node-version
               - 'apps/picket-core/src/**'
               - apps/picket-core/build.rs
@@ -252,6 +254,7 @@ jobs:
               - '!**/*.{md,rst,adoc}'
             browser_extension:
               - 'browser-extension/**'
+              - scripts/npm-ci.sh
               - scripts/apt-install.sh
               - scripts/ci-versions.env
               - .node-version
@@ -1418,7 +1421,7 @@ jobs:
 
       - name: Install UI dependencies
         working-directory: ui
-        run: npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
+        run: ../scripts/npm-ci.sh
 
       - name: UI schema, lint, typecheck and build
         if: matrix.check == 'lint-build'
@@ -1495,7 +1498,7 @@ jobs:
       - name: Install UI dependencies and build embedded assets
         working-directory: ui
         run: |
-          npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
+          ../scripts/npm-ci.sh
           npm run build
 
       - name: Install Chromium for Playwright
@@ -1573,7 +1576,7 @@ jobs:
       - name: Browser extension build, lint, test and reproducible packages
         working-directory: browser-extension
         run: |
-          npm ci --ignore-scripts --no-audit --no-fund
+          ../scripts/npm-ci.sh
           npm run build
           npm run lint
           ../scripts/ci-repeat.sh junit-browser-extension-unit npm test -- \

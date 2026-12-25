@@ -36,6 +36,7 @@ on:
       - 'apps/picket-unifi-guard/systemd/**'
       - 'crates/picket-release/**'
       - scripts/apt-install.sh
+      - scripts/npm-ci.sh
       - scripts/ci-versions.env
       - scripts/install-ci-tool.sh
       - scripts/check-packages.sh
@@ -71,7 +72,7 @@ env:
   CARGO_NET_RETRY: '5'
   # A cache part (128 MB) that takes longer counts as a cache miss. The default is 10 minutes.
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: '3'
-  # Per request, tried three times. The default is 5 minutes.
+  # A silent request, tried three times (scripts/npm-ci.sh stops a slow one). The default is 5 minutes.
   npm_config_fetch_timeout: '60000'
   PICKET_PACKAGES_OUT: ${{ github.workspace }}/target/packages
   # Runs by hand and the weekly run optimise picket-edge with a profile (#476), which takes each
