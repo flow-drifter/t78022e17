@@ -1060,6 +1060,9 @@ fn reconcile_wan_sla(
             .any(|r| r.kind == ResourceKind::WanSla)
         && !ctx.ledger.prior.wan_slas.is_empty()
     {
+        for note in describe_forgotten_wan_slas(&ctx.ledger.prior.wan_slas, &slas, networkconfs) {
+            eprintln!("WARNING: {note}");
+        }
         ctx.ledger.prior.wan_slas.clear();
         save_unifi_ledger(state_path, ctx.ledger)?;
     }
@@ -2086,13 +2089,14 @@ fn unprovision_one_resource(
 /// longer tracks the one they have now, such as one an administrator renamed and kept.
 fn describe_forgotten_wan_slas(
     forgotten: &BTreeMap<String, String>,
-    snap: &UnprovisionSnapshot,
+    slas: &[WanSla],
+    networks: &[WNetwork],
 ) -> Vec<String> {
-    let name = |id: &str| match snap.slas.iter().find(|sla| sla.id == id) {
+    let name = |id: &str| match slas.iter().find(|sla| sla.id == id) {
         _ if id.is_empty() => Some("UniFi's default".to_string()),
         sla => sla.map(|sla| format!("'{}'", sla.name)),
     };
-    snap.networks
+    networks
         .iter()
         .filter_map(|wan| {
             let (now, before) = (wan.wan_sla.as_deref().unwrap_or(""), forgotten.get(&wan.id)?);
@@ -2209,7 +2213,7 @@ pub fn unprovision_unifi(
             .wan_slas
             .extract_if(.., |wan_id, _| !still_attached_wans.contains(wan_id.as_str()))
             .collect();
-        for note in describe_forgotten_wan_slas(&forgotten, &snap) {
+        for note in describe_forgotten_wan_slas(&forgotten, &snap.slas, &snap.networks) {
             eprintln!("WARNING: {note}");
         }
     }
@@ -3895,16 +3899,12 @@ mod tests {
         );
 
         // The next run can't restore it either, so it names both before it forgets the earlier one.
+        // `provision_unifi` without a WAN SLA does the same.
         let site = &client.0.sites[0];
         let list = |values: &[Value]| json!(values);
-        let snap = UnprovisionSnapshot {
-            nat_names: BTreeMap::new(),
-            group_names: BTreeMap::new(),
-            groups_in_use: BTreeSet::new(),
-            slas: serde_json::from_value(list(&site.wan_slas)).unwrap(),
-            networks: serde_json::from_value(list(&site.networks)).unwrap(),
-        };
-        let notes = describe_forgotten_wan_slas(&after.prior.wan_slas, &snap);
+        let slas: Vec<WanSla> = serde_json::from_value(list(&site.wan_slas)).unwrap();
+        let networks: Vec<WNetwork> = serde_json::from_value(list(&site.networks)).unwrap();
+        let notes = describe_forgotten_wan_slas(&after.prior.wan_slas, &slas, &networks);
         assert_eq!(notes.len(), 1);
         for name in ["'WAN1'", "'Admin Repurposed SLA'", "'ISP Original SLA'"] {
             assert!(notes[0].contains(name), "{}", notes[0]);
@@ -3915,7 +3915,7 @@ mod tests {
         assert!(after.prior.wan_slas.is_empty());
 
         let gone = BTreeMap::from([("wan1".to_string(), "deleted-sla".to_string())]);
-        let notes = describe_forgotten_wan_slas(&gone, &snap);
+        let notes = describe_forgotten_wan_slas(&gone, &slas, &networks);
         assert!(
             notes[0].ends_with("one that UniFi no longer has (deleted-sla)"),
             "{}",
@@ -3924,6 +3924,6 @@ mod tests {
 
         // A WAN that has its earlier SLA again needs no word.
         let same = BTreeMap::from([("wan1".to_string(), tracked_sla_id)]);
-        assert!(describe_forgotten_wan_slas(&same, &snap).is_empty());
+        assert!(describe_forgotten_wan_slas(&same, &slas, &networks).is_empty());
     }
 }
