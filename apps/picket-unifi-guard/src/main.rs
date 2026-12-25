@@ -228,10 +228,22 @@ fn record_failure_if_enabled(status_file: Option<&str>, write_public: bool, mode
     write_startup_failure_status(status_file.map(Path::new), write_public, mode, msg);
 }
 
+/// Whether this is an access point, where the guard has no firewall.
+fn is_ap(cfg: &Result<GuardConfig>) -> bool {
+    cfg.as_ref().is_ok_and(|cfg| cfg.role == Role::Ap)
+}
+
 fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
     // Before the configuration is read, so that a run that waited doesn't load an older one.
     let _firewall = fail_fast::lock(&state_path_for(config_path));
-    let cfg = match load_config(config_path) {
+    let cfg = load_config(config_path);
+    if !dry_run && !is_ap(&cfg) {
+        // Not an error: `apply` runs before UniFi's network service, which its retries could hold up.
+        for left in fail_fast::clear_all(true) {
+            eprintln!("WARNING: {left}");
+        }
+    }
+    let cfg = match cfg {
         Ok(c) => c,
         Err(err) => {
             if !dry_run {
@@ -495,7 +507,13 @@ fn cmd_console_ui(config_path: &Path, enabled: bool, target: ConsoleUiTarget) ->
 
 fn cmd_check(config_path: &Path, repair: bool, allow_untested_model: bool) -> Result<bool> {
     let firewall = fail_fast::lock(&state_path_for(config_path));
-    let cfg = match load_config(config_path) {
+    let cfg = load_config(config_path);
+    let rules_left = if is_ap(&cfg) {
+        Vec::new()
+    } else {
+        fail_fast::clear_all(repair)
+    };
+    let cfg = match cfg {
         Ok(c) => c,
         Err(err) => {
             write_startup_failure_status(
@@ -535,7 +553,15 @@ fn cmd_check(config_path: &Path, repair: bool, allow_untested_model: bool) -> Re
             return Err(err);
         }
     };
-    run_check(&cfg, &uids, repair, config_path, &state_path, firewall)
+    run_check(
+        &cfg,
+        &uids,
+        repair,
+        config_path,
+        &state_path,
+        firewall,
+        rules_left,
+    )
 }
 
 fn write_status(

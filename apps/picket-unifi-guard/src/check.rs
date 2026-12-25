@@ -20,17 +20,15 @@ use crate::config::{
     resolve_uids, validate_picket_ui_url,
 };
 use crate::csp::atomic_write_bytes_0644;
-use crate::fail_fast::{self, FailFast};
 use crate::files::{
     ApplyFilesOptions, DEFAULT_SYSTEMD_RUNTIME_DIR, ManagedFileControls, ManagedFilePaths,
     repair_managed_files_with, verify_managed_files_with, with_system_controls,
 };
 use crate::install::WATCH_UNIT;
 use crate::iptables::{
-    BackstopSnatGaps, Family, TableDump, apply_rules, backstop_snat_coverage,
-    backstop_snat_coverage_from_dump, backstop_snat_gaps, detect_local_gateway_ipv4s,
-    forget_live_converged_snat_targets, live_active_snat_targets, nat_exemption_active,
-    verify_applied_rules_with_nat,
+    BackstopSnatGaps, TableDump, apply_rules, backstop_snat_coverage, backstop_snat_coverage_from_dump,
+    backstop_snat_gaps, detect_local_gateway_ipv4s, forget_live_converged_snat_targets,
+    live_active_snat_targets, nat_exemption_active, verify_applied_rules_with_nat,
 };
 use crate::state::{
     ControllerLock, acquire_controller_lock, load_ledger, replaced_snat_targets, try_acquire_controller_lock,
@@ -2019,17 +2017,11 @@ pub fn run_check(
     config_path: &Path,
     state_path: &Path,
     firewall: Option<fs::File>,
+    rules_left: Vec<String>,
 ) -> Result<bool> {
     let (probe_uid, probe_gid) = resolve_probe_user(cfg, uids)?;
     let mut chains = check_and_repair_chains(cfg, uids, repair, config_path, state_path)?;
-    let raw_drops = |family: Family| {
-        let label = format!("{} *raw", family.label());
-        !chains.rule_failures.iter().any(|f| f.starts_with(&label))
-    };
-    let fail_fast = [Family::V4, Family::V6].map(|family| {
-        let state = fail_fast::sync(cfg, uids, family, raw_drops(family), repair);
-        (family, state)
-    });
+    chains.rule_failures.extend(rules_left);
     drop(firewall);
     check_and_repair_backstop_snat(cfg, repair, config_path, state_path, &mut chains);
     let ChainCheckResult {
@@ -2052,21 +2044,6 @@ pub fn run_check(
         repaired_issues,
     } = file_state;
     check_untracked_unifi_resources(cfg, state_path, &mut warnings);
-    for (family, state) in fail_fast {
-        let family = family.label();
-        match state {
-            FailFast::On => println!("UniFi's blocked {family} connections fail at once: OK"),
-            FailFast::Off(why) => println!("UniFi's blocked {family} connections fail at once: off, {why}"),
-            FailFast::Failed(why) => warnings.push(format!(
-                "UniFi's blocked {family} connections don't fail at once, so changes made in UniFi can take \
-                 minutes to reach the gateway: {why}"
-            )),
-            FailFast::Left(why) => warnings.push(format!(
-                "the {family} routing rule that refuses UniFi's connections is still loaded, though the \
-                 guard allows them: {why}"
-            )),
-        }
-    }
 
     let (route_failures, has_v6_default) = collect_route_failures(cfg);
     let (targets, outcomes) = run_probe_suite(cfg, probe_uid, probe_gid, has_v6_default);

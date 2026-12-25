@@ -11,7 +11,7 @@ use picket_unifi::ledger::{ResourceKind, StateLedger};
 
 use crate::command::system_command;
 use crate::config::{GuardConfig, Mode, Proto, ResolvedUids, ensure_config_unchanged, iface_pattern_matches};
-use crate::fail_fast::{self, FailFast};
+use crate::fail_fast;
 use crate::state::{
     ControllerLock, acquire_controller_lock, forget_snat_targets, load_ledger, try_acquire_controller_lock,
 };
@@ -1412,26 +1412,6 @@ fn remove_hooks_and_chains(family: Family, table: &str, parent_chain: &str, chai
     errors
 }
 
-/// Brings the routing rules in line with the `*raw` chains, of which `errors` names those that
-/// couldn't be loaded.
-fn sync_fail_fast(cfg: &GuardConfig, uids: &ResolvedUids, errors: &mut Vec<String>) {
-    for family in [Family::V4, Family::V6] {
-        let raw = format!("{} *raw", family.label());
-        let raw_drops = !errors.iter().any(|e| e.starts_with(&raw));
-        match fail_fast::sync(cfg, uids, family, raw_drops, true) {
-            FailFast::On | FailFast::Off(_) => {}
-            FailFast::Failed(why) => eprintln!(
-                "WARNING: UniFi's blocked {} connections don't fail at once: {why}",
-                family.label()
-            ),
-            FailFast::Left(why) => errors.push(format!(
-                "{} routing rule that refuses UniFi's connections is still loaded: {why}",
-                family.label()
-            )),
-        }
-    }
-}
-
 pub fn apply_rules(
     cfg: &GuardConfig,
     uids: &ResolvedUids,
@@ -1464,8 +1444,6 @@ pub fn apply_rules(
             errors.push(format!("{} *raw: {err:#}", family.label()));
         }
     }
-    // Only now, so that nothing holds up the chains.
-    sync_fail_fast(cfg, uids, &mut errors);
 
     let load_nat = |errors: &mut Vec<String>| {
         if let Err(err) = apply_table_atomic(
@@ -1648,9 +1626,9 @@ pub fn remove_guard_chains(
     gone: &BTreeSet<Ipv4Addr>,
 ) -> Result<()> {
     let _firewall = fail_fast::lock(state_path);
-    // Before the chains, which stay if this fails: alone, the rules would cut UniFi's application off.
+    // Before the chains, which stay if this fails.
     for family in [Family::V4, Family::V6] {
-        fail_fast::remove(family)?;
+        fail_fast::clear(family, true)?;
     }
     let mut errors = Vec::new();
     for family in [Family::V4, Family::V6] {
