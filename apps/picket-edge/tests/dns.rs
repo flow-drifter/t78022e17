@@ -8003,8 +8003,7 @@ async fn retained_listener_survives_restart_enforces_limits_and_recovers_failed_
     );
     r1.shutdown().await;
 
-    // 1. Restart mid-handover with max_connections = 2 (leaving room for network_dns's TCP probe
-    // on port B): port A must be restored and enforce both client_qps and max_connections.
+    // 1. Restart mid-handover. Port A must be restored and enforce both limits.
     let r2 = service::start(
         Options {
             config: Some(d.config.clone()),
@@ -8030,7 +8029,15 @@ async fn retained_listener_survives_restart_enforces_limits_and_recovers_failed_
         .await,
         "restart mid-handover must restore retained port A"
     );
-    assert_dns_answers_udp_and_tcp(target(port_b), "restarted-b.example").await;
+    // Startup can probe B again before the server releases the previous probe's TCP slot.
+    // Keep new probes out and let their connections drain before using the two-slot listener.
+    let shares = &r2.edge.dns.listeners.shares;
+    {
+        let _no_probes = hold_off_self_tests(&r2.edge).await;
+        let gateway = picket_edge::dns::listeners::share::source_key(&r2.edge, target(port_b));
+        assert!(wait_until(T, || shares.connections(&gateway) == 0).await);
+        assert_dns_answers_udp_and_tcp(target(port_b), "restarted-b.example").await;
+    }
     assert_dns_answers_udp_and_tcp(target(port_a), "restarted-a.example").await;
 
     // Verify restored retained listener enforces configured runtime `client_qps = 1`
@@ -8049,18 +8056,13 @@ async fn retained_listener_survives_restart_enforces_limits_and_recovers_failed_
     // Exchanging one query on each held stream guarantees the listener accepted and admitted it
     // before we open the third connection.
     let open_admitted_tcp = |name: &'static str| async move {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let mut s = tokio::net::TcpStream::connect(target(port_a)).await.unwrap();
-        let q = Q::new(name, 1).bytes();
-        let mut frame = (q.len() as u16).to_be_bytes().to_vec();
-        frame.extend_from_slice(&q);
-        s.write_all(&frame).await.unwrap();
-        let mut len = [0u8; 2];
-        s.read_exact(&mut len).await.unwrap();
-        let mut reply = vec![0u8; usize::from(u16::from_be_bytes(len))];
-        s.read_exact(&mut reply).await.unwrap();
+        stream_queries(&mut s, &[Q::new(name, 1).bytes()]).await.unwrap();
         s
     };
+    // The earlier TCP answer on A can also precede the server releasing its slot.
+    let client = loopback_source();
+    assert!(wait_until(T, || shares.connections(&client) == 0).await);
     let held_1 = open_admitted_tcp("hold1.example").await;
     let held_2 = open_admitted_tcp("hold2.example").await;
     let third = tokio::net::TcpStream::connect(target(port_a)).await;
