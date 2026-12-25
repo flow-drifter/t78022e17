@@ -47,3 +47,49 @@ impl SpecialName {
             || (private_reverse && crate::reverse::is_private_reverse(name))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::name::QName;
+    use crate::types::class;
+
+    /// Which names never leave the edge: the fixed answers, and the names only a matching private
+    /// zone may answer.
+    #[test]
+    fn special_names() {
+        let loopback = Some(Some(LOOPBACK));
+        let nxdomain = Some(None);
+        for (name, fixed, private) in [
+            ("localhost", loopback, false),
+            ("App.LOCALHOST", loopback, false),
+            ("invalid", nxdomain, false),
+            ("hidden.onion", nxdomain, false),
+            ("lab.test", None, true),
+            ("printer.local", None, true),
+            ("home.arpa", None, true),
+            ("nas.home.arpa", None, true),
+            ("arpa", None, false),
+            ("myhome.arpa", None, false),
+            ("localhost.example", None, false),
+            ("local.example", None, false),
+            ("onion.example", None, false),
+        ] {
+            let q = QName::from_text(name).unwrap();
+            let special = SpecialName::of(q.as_name());
+            assert_eq!(special.fixed(), fixed, "{name}");
+            let route = |class, reverse| special.private_route(q.as_name(), class, reverse);
+            assert_eq!(route(class::IN, false), private, "{name}");
+            assert_eq!(route(class::IN, true), private, "{name}");
+        }
+        // `.test` is private in class IN only; a private reverse name only when the profile says so.
+        let route = |name: &str, class, reverse| {
+            let q = QName::from_text(name).unwrap();
+            SpecialName::of(q.as_name()).private_route(q.as_name(), class, reverse)
+        };
+        assert!(!route("lab.test", 3, false));
+        assert!(route("printer.local", 3, false));
+        assert!(route("10.in-addr.arpa", class::IN, true));
+        assert!(!route("10.in-addr.arpa", class::IN, false));
+    }
+}

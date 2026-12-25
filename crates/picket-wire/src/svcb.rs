@@ -358,5 +358,14 @@ mod tests {
             ],
         );
         assert_eq!(rewrite_rdata(1, "pool.example.", &p(&all)), Some(want));
+        // An alias (priority 0) has a target but no hints: its parameters are ignored.
+        let alias = rewrite_rdata(0, "pool.example", &p(&[("ipv4hint", "192.0.2.1")])).unwrap();
+        let f = rdata_facts(rtype::HTTPS, &alias).unwrap();
+        assert_eq!(f.target.unwrap().log_text(), "pool.example");
+        assert!(f.hints.is_empty());
+        // No target and `.` are both the root.
+        for target in ["", "."] {
+            assert_eq!(rewrite_rdata(1, target, &[]), Some(vec![0, 1, 0]), "{target:?}");
+        }
     }
 }

@@ -188,6 +188,7 @@ mod tests {
             ("D.F.ip6.arpa", Some(("fd00::", 8))),
             ("g.ip6.arpa", Some(("::", 0))),
             ("10.ip6.arpa", Some(("::", 0))),
+            ("+10.in-addr.arpa", Some(("0.0.0.0", 0))),
             ("example.com", None),
         ] {
             let want = prefix.map(|(ip, len)| (ip.parse().unwrap(), len));

@@ -8,6 +8,9 @@
 //! each time it moves), as `picket-edge`'s `alloc` and `picket-bundle`'s `alloc` count. Counted
 //! with a counting global allocator; everything runs in one test so no other test thread
 //! allocates during a measurement.
+//!
+//! The same measurement checks the weight the cache counts for each recorded answer against the
+//! heap bytes its value really holds.
 
 #![allow(
     clippy::unwrap_used,
@@ -130,11 +133,20 @@ fn value_for(query: &[u8]) -> CacheValue {
     CacheValue::new(a, SystemTime::now(), Instant::now())
 }
 
-fn count<R>(f: impl FnOnce() -> R) -> usize {
+/// What `f` returns, the allocation operations it made, and the heap bytes its result holds.
+fn measure<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
     let region = Region::new(GLOBAL);
-    black_box(f());
+    let result = black_box(f());
     let s = region.change();
-    s.allocations + s.reallocations
+    (
+        result,
+        s.allocations + s.reallocations,
+        s.bytes_allocated - s.bytes_deallocated,
+    )
+}
+
+fn count<R>(f: impl FnOnce() -> R) -> usize {
+    measure(f).1
 }
 
 #[test]
@@ -268,10 +280,12 @@ fn allocation_budgets() {
             qtype: q.qtype,
             qclass: q.qclass,
         };
-        let n = count(|| {
+        let (value, n, held) = measure(|| {
             let a = check_answer(black_box(&answer), &sent, &AnswerLimits::default()).unwrap();
             CacheValue::new(a, SystemTime::UNIX_EPOCH, Instant::now())
         });
+        // The cache's size limit holds only if an entry's weight is all the memory it takes.
+        assert_eq!(value.weight(), size_of::<CacheValue>() + held, "{name}: weight");
         report.push(format!("{name}: answer pipeline {n} (budget {budget})"));
         failures.extend(
             (n > *budget).then(|| format!("{name}: answer pipeline made {n} allocations, budget {budget}")),
