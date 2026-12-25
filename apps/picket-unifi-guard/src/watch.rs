@@ -293,7 +293,8 @@ impl LiveWatchBackend {
             };
         match sync_gateway_ip_group(cfg, &mut client, local_ips, Some(&self.state_path)) {
             Ok(GroupSyncOutcome::Updated) => ControllerSync::Updated,
-            Ok(GroupSyncOutcome::UpToDate) => ControllerSync::UpToDate,
+            // Nothing to do until an address changes.
+            Ok(GroupSyncOutcome::UpToDate | GroupSyncOutcome::GroupRenamed) => ControllerSync::UpToDate,
             Ok(GroupSyncOutcome::GroupMissing) => ControllerSync::GroupMissing,
             Err(err) => {
                 eprintln!("WARNING: watch failed refreshing UniFi Gateway IPs group: {err:#}");

@@ -79,6 +79,10 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
        `provision-unifi`, `unprovision-unifi` and `cleanup-orphans` keep a firewall group that a
        remaining NAT rule names, such as one you renamed. Rename that group in UniFi before the guard
        needs it again.
+       A WAN SLA or firewall group that you rename in UniFi, without the guard's prefix, is yours: the
+       guard leaves its name and content alone. **Run `provision-unifi` after renaming it, before you use it
+       for anything else:** until then the guard's NAT rules still use a renamed group, and `watch` no
+       longer updates it, so a new gateway address waits for the next `check --repair`.
    - `apply` installs `PICKET-EGRESS-NAT` at IPv4 `*nat POSTROUTING 1` so Picket's UID masquerades
      out WAN and root's DHCPv4 renewals (`68 -> 67`) bypass the SNAT backstop (while skipping `lo`
      and `lan_interfaces`).
