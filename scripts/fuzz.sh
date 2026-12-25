@@ -105,10 +105,13 @@ affected() {
         workspaces
         return
     fi
+    psl=apps/picket-core/data/public_suffix_list.dat
     for ws in $(workspaces); do
         deps=$(path_deps "$ws") || die "cargo metadata failed for fuzz/$ws: can't tell what the change reaches"
         for dir in $deps; do
-            if grep -q "^$dir/" "$list"; then
+            # picket-rules compiles in the suffix list, which is kept with core's data.
+            if grep -q "^$dir/" "$list" ||
+                { [ "$dir" = crates/picket-rules ] && grep -qxF "$psl" "$list"; }; then
                 echo "$ws"
                 break
             fi
