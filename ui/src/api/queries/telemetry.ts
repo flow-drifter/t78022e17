@@ -9,6 +9,8 @@ import type { MetricsTimeRange } from "./metrics";
 export type LogTotalsView = components["schemas"]["LogTotals"];
 export type LogTotalsFilter = Omit<QueryParams<"getLogTotals">, "window">;
 export type LogsPageFilter = Omit<QueryParams<"searchLogs">, "cursor">;
+/** What a list of log records is about, apart from its time window. */
+export type LogsScope = Omit<LogsPageFilter, "from" | "to">;
 export type SeenDevicesFilter = Omit<QueryParams<"listDevices">, "cursor">;
 
 const DISABLED_LOG_TOTALS_KEY = ["logs", "totals", "disabled"] as const;
@@ -33,10 +35,18 @@ export function useLogTotals(
   });
 }
 
-/** Cursor-paginated query log records from `GET /api/ui/v1/logs`. */
+/** A log list filter apart from its time window, to compare. */
+function logsScopeKey(filter: object): string {
+  return JSON.stringify({ ...filter, from: undefined, to: undefined });
+}
+
+/**
+ * Cursor-paginated query log records from `GET /api/ui/v1/logs`. `keepPrevious` shows the earlier
+ * window's records while another window of the same scope loads.
+ */
 export function useLogsPage(
   filter: LogsPageFilter | null,
-  opts: { enabled?: boolean; limit?: number } = {},
+  opts: { enabled?: boolean; limit?: number; keepPrevious?: boolean } = {},
 ) {
   const limit = opts.limit ?? filter?.limit ?? 25;
   return useInfiniteQuery({
@@ -53,6 +63,11 @@ export function useLogsPage(
     },
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.next_cursor ?? undefined,
+    placeholderData: (previous, previousQuery) => {
+      const shown = previousQuery?.queryKey[2];
+      if (!opts.keepPrevious || !filter || typeof shown !== "object") return undefined;
+      return logsScopeKey(shown) === logsScopeKey({ ...filter, limit }) ? previous : undefined;
+    },
   });
 }
 

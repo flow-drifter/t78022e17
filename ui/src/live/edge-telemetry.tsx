@@ -3,7 +3,7 @@ import { ArrowUpRight } from "lucide-react";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEntities } from "@/api/queries/entities";
 import { useMetricsRange } from "@/api/queries/metrics";
-import { useLogsPage, useLogTotals, type LogTotalsView } from "@/api/queries/telemetry";
+import { useLogsPage, useLogTotals, type LogsScope, type LogTotalsView } from "@/api/queries/telemetry";
 import type { ChartLine, EdgeView, LogRecord, TopItem } from "@/api/types";
 import {
   buildEdgePerformance,
@@ -257,6 +257,40 @@ export interface RecentQueriesPaging {
   loading: boolean;
   loadingMore: boolean;
   onLoadMore: () => void;
+  /** Set while the list is held at an earlier window: goes back to the newest queries. */
+  onShowNewest?: () => void;
+}
+
+/**
+ * A scope's recent queries, newest first. The list follows a preset range as it advances until
+ * "Load more queries" is used. Its window then stays put, since every new window starts again at its
+ * first page, until the newest queries are asked for or the scope or preset changes.
+ */
+export function useRecentQueries(scope: LogsScope | null, range: TimeSpan) {
+  const [held, setHeld] = useState<{ key: string; span: ReturnType<typeof metricsRangeParams> } | null>(null);
+  const key = JSON.stringify([scope, range.hours]);
+  const holding = held?.key === key;
+  if (held && !holding) setHeld(null);
+  const span = holding ? held.span : metricsRangeParams(range);
+  const query = useLogsPage(scope ? { ...span, ...scope } : null, {
+    limit: 25,
+    keepPrevious: Boolean(range.hours),
+  });
+  const pages = query.data?.pages;
+  const records = useMemo(() => (pages ?? []).flatMap((p) => p.items), [pages]);
+  const paging: RecentQueriesPaging = {
+    // From the pages shown: the query itself knows of none while it shows the earlier window's.
+    hasNextPage: Boolean(pages?.at(-1)?.next_cursor),
+    loading: query.isFetching,
+    loadingMore: query.isFetchingNextPage,
+    onLoadMore: () => {
+      // A custom range doesn't advance.
+      if (range.hours) setHeld({ key, span });
+      void query.fetchNextPage();
+    },
+    onShowNewest: holding ? () => setHeld(null) : undefined,
+  };
+  return { records, isPending: query.isPending, error: query.error, paging, onRetry: () => void query.refetch() };
 }
 
 export function LiveRecentQueriesSection({
@@ -280,6 +314,13 @@ export function LiveRecentQueriesSection({
 }>) {
   const openAlerts = useOpenAlerts().data;
   const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
+  const { onShowNewest } = paging;
+  const resetRange =
+    onResetRange &&
+    ((next: TimeSpan) => {
+      onShowNewest?.();
+      onResetRange(next);
+    });
   let body: ReactNode;
   if (error && records.length === 0) {
     body = (
@@ -287,7 +328,7 @@ export function LiveRecentQueriesSection({
         error={error}
         title="Could not load recent queries"
         onRetry={onRetry}
-        onResetRange={onResetRange}
+        onResetRange={resetRange}
       />
     );
   } else if (isPending && records.length === 0) {
@@ -335,7 +376,7 @@ export function LiveRecentQueriesSection({
             error={error}
             title="Could not load more queries"
             onRetry={paging.onLoadMore}
-            onResetRange={onResetRange}
+            onResetRange={resetRange}
           />
         )}
         {paging.hasNextPage && (
@@ -354,7 +395,20 @@ export function LiveRecentQueriesSection({
     );
   }
 
-  return <Section title="Recent queries">{body}</Section>;
+  return (
+    <Section
+      title="Recent queries"
+      action={
+        onShowNewest && (
+          <button type="button" className="text-link" onClick={onShowNewest}>
+            Show newest queries
+          </button>
+        )
+      }
+    >
+      {body}
+    </Section>
+  );
 }
 
 export function LiveTopDomainsSection({
@@ -443,7 +497,7 @@ export function LiveEdgeActivity({
   const totalsQuery = useLogTotals(scopeFilter ? { ...rangeParams, ...scopeFilter, most: true } : null, {
     keepPrevious,
   });
-  const logsQuery = useLogsPage(scopeFilter ? { ...rangeParams, ...scopeFilter } : null, { limit: 25 });
+  const recentQueries = useRecentQueries(scopeFilter, range);
   const profilesQuery = useEntities("profiles");
 
   const profileNames = useMemo(() => {
@@ -454,10 +508,6 @@ export function LiveEdgeActivity({
     return map;
   }, [profilesQuery.data]);
 
-  const records = useMemo(
-    () => (logsQuery.data?.pages ?? []).flatMap((p) => p.items),
-    [logsQuery.data],
-  );
   const totals = totalsQuery.data;
   const most = totals?.most ?? null;
   const profilesUsed = most?.profiles ?? [];
@@ -544,16 +594,7 @@ export function LiveEdgeActivity({
         {activityBody}
       </Section>
       <LiveRecentQueriesSection
-        records={records}
-        isPending={logsQuery.isPending}
-        error={logsQuery.error}
-        paging={{
-          hasNextPage: logsQuery.hasNextPage,
-          loading: logsQuery.isFetching,
-          loadingMore: logsQuery.isFetchingNextPage,
-          onLoadMore: () => void logsQuery.fetchNextPage(),
-        }}
-        onRetry={() => void logsQuery.refetch()}
+        {...recentQueries}
         onResetRange={onRangeChange}
         go={go}
         queryFilters={queriesFilters}

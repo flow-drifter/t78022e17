@@ -1,10 +1,14 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
-import { expect, it } from "vitest";
-import { mockApi, reply } from "@/test/mock-api";
-import { makeClientRoutes, makeSeen, renderLive } from "./clients-test-fixtures";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { mockApi, reply, type Call } from "@/test/mock-api";
+import { makeClient, makeClientRoutes, makeSeen, renderLive, T0, T1 } from "./clients-test-fixtures";
 
 const first = makeSeen({ key: "192.0.2.1", dhcp_name: "Office laptop" });
 const second = makeSeen({ key: "192.0.2.2", dhcp_name: "Office printer" });
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 it.each([
   { view: "ordinary", search: null, cursor: "devices-2" },
@@ -110,4 +114,109 @@ it("counts active clients from Core's client-only total while pages remain, as a
   unread = true;
   await qc.invalidateQueries({ queryKey: ["devices"] });
   expect(await screen.findByText(/\(about 3\+ active in/)).toBeInTheDocument();
+});
+
+function queryRecord(qname: string) {
+  return {
+    id: `rec-${qname}`,
+    ts: T0,
+    edge: "e1",
+    boot: "b1",
+    seq: 1,
+    listener: "lan",
+    proto: "udp",
+    source_addr: "192.0.2.20",
+    qname,
+    qtype: "A",
+    rcode: "NOERROR",
+    decision: "allow",
+    answers: [],
+    targets: [],
+    cname: [],
+    truncated: false,
+    tc: false,
+    answer_missing: false,
+    do: false,
+    cold_unchecked: [],
+    incomplete: false,
+  };
+}
+
+it.each([
+  { view: "client", path: "/clients/e1%7Cc1/activity" },
+  { view: "gateway", path: "/unifi/e1/activity" },
+])("a $view's recent queries follow the range until more are loaded, then stay until the newest are asked for", async ({ path }) => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  let newest = "first.example";
+  // A window's own rows don't change; a later window starts at the newest query.
+  const newestAt = new Map<string, string>();
+  const api = mockApi(
+    makeClientRoutes({
+      clients: () => [makeClient()],
+      extra: [
+        {
+          method: "GET",
+          path: "/edges/e1/status",
+          body: { edge: "e1", name: "Office gateway", online: true, last_seen: T1, alert_after_s: 120, conditions: [], requests: [], named: [] },
+        },
+        {
+          method: "GET",
+          path: "/logs/totals",
+          body: {
+            from: T0,
+            to: T1,
+            total: 2,
+            by_decision: { allow: 2, block: 0, refused: 0, rewrite: 0, servfail: 0 },
+            complete: true,
+            step_s: 300,
+            over_time: [],
+            most: { names: [], blocked_names: [], devices: [], profiles: [] },
+          },
+        },
+        {
+          method: "GET",
+          path: "/logs",
+          body: ({ query }: Call) => {
+            if (query.has("cursor")) return { items: [queryRecord("older.example")], next_cursor: null };
+            const to = query.get("to") ?? "";
+            const qname = newestAt.get(to) ?? newest;
+            newestAt.set(to, qname);
+            return { items: [queryRecord(qname)], next_cursor: "page-2" };
+          },
+        },
+        {
+          method: "GET",
+          path: "/devices/c1/protection",
+          body: { device: "02:00:00:00:01:01", complete: true, range: { from: T0, to: T1, clipped: false }, observed: [] },
+        },
+      ],
+    }),
+  );
+  const nextRefresh = async () => {
+    const windows = () => new Set(api.calls.filter((c) => c.path === "/logs/totals").map((c) => c.query.get("to"))).size;
+    const before = windows();
+    await act(async () => {
+      vi.advanceTimersByTime(31_000);
+    });
+    await waitFor(() => expect(windows()).toBeGreaterThan(before));
+  };
+
+  renderLive(path);
+  await screen.findByText("first.example");
+  newest = "second.example";
+  await nextRefresh();
+  await screen.findByText("second.example");
+  expect(screen.queryByRole("button", { name: "Show newest queries" })).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Load more queries" }));
+  await screen.findByText("older.example");
+  newest = "third.example";
+  await nextRefresh();
+  expect(screen.getByText("second.example")).toBeInTheDocument();
+  expect(screen.getByText("older.example")).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Show newest queries" }));
+  await screen.findByText("third.example");
+  expect(screen.queryByText("older.example")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Show newest queries" })).not.toBeInTheDocument();
 });

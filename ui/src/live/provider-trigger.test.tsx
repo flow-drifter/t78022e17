@@ -54,9 +54,19 @@ describe("provider trigger helpers (#1278)", () => {
     const dynErr = validateTriggerDraft({ kind: "dynamic", min_interval: "2m" }, { min_interval: "30s" });
     expect(dynErr["trigger.min_interval"]).toMatch(/1m–7d/);
 
-    const cronErr = validateTriggerDraft({ kind: "cron", cron: "0 * * * *" }, { cron: "bad cron", jitter: "2d" });
-    expect(cronErr["trigger.cron"]).toMatch(/five fields in UTC/);
+    const cronErr = validateTriggerDraft({ kind: "cron", cron: "0 * * * *" }, { cron: "0 0 30 2 *", jitter: "2d" });
+    expect(cronErr["trigger.cron"]).toMatch(/never runs/);
     expect(cronErr["trigger.jitter"]).toMatch(/0s–1d/);
+
+    // Forms the preview can't read are left to Core, which accepts most of them.
+    for (const cron of ["0 0 * * FRI-SUN", "0 0 15W * *", "0 0 * * 5#2", "*/30 * * * * *", "bad cron"]) {
+      expect(validateTriggerDraft({ kind: "cron", cron: "0 * * * *" }, { cron })).toEqual({});
+    }
+    const minutes = `${"0,".repeat(59)}0`;
+    expect(validateTriggerDraft({ kind: "cron", cron: "0 * * * *" }, { cron: `${minutes} * * * *` })).toEqual({});
+    expect(
+      validateTriggerDraft({ kind: "cron", cron: "0 * * * *" }, { cron: `${minutes},0 * * * *` })["trigger.cron"],
+    ).toMatch(/over 128 bytes/);
 
     const sqsErr = validateTriggerDraft(
       { kind: "sqs", queue: "" },
@@ -143,20 +153,21 @@ describe("provider trigger live editor (#1278)", () => {
     expect(screen.getByLabelText("Minimum interval")).toHaveValue("15m");
     expect(screen.getByRole("status", { name: "Schedule preview (UTC)" })).toHaveTextContent(/Next .* UTC/);
 
-    // Invalid cron flags inline and prevents invalid PUT.
-    fireEvent.change(cronInput, { target: { value: "not-a-cron" } });
-    expect(screen.getByText(/Use five fields in UTC/)).toBeVisible();
+    // A schedule that never runs flags inline and isn't sent.
+    fireEvent.change(cronInput, { target: { value: "0 0 30 2 *" } });
+    expect(screen.getByText(/never runs/)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Apply Changes" })).toBeEnabled());
     expect(api.calls.filter((c) => c.method === "PUT")).toHaveLength(0);
 
-    // Valid cron edit: first save rejected by server -> keeps draft & shows field error.
-    fireEvent.change(cronInput, { target: { value: "0 */4 * * *" } });
-    expect(screen.getByRole("status", { name: "Schedule preview (UTC)" })).toHaveTextContent(/Next .* UTC/);
+    // One the preview can't read is Core's to judge: first save rejected -> keeps draft & shows field error.
+    fireEvent.change(cronInput, { target: { value: "0 0 * * FRI-SUN" } });
+    expect(screen.getByRole("status", { name: "Schedule preview (UTC)" })).toHaveTextContent(/No preview/);
+    expect(cronInput).toHaveAttribute("aria-invalid", "false");
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect((await screen.findAllByText("server rejected cron expression")).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByLabelText("Cron expression")).toHaveAttribute("aria-invalid", "true");
-    expect(screen.getByLabelText("Cron expression")).toHaveValue("0 */4 * * *");
+    expect(screen.getByLabelText("Cron expression")).toHaveValue("0 0 * * FRI-SUN");
 
     // Retry succeeds and preserves jitter + min_interval.
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
@@ -165,7 +176,7 @@ describe("provider trigger live editor (#1278)", () => {
       expect(puts).toHaveLength(2);
       expect((puts[1]?.body as FeedProviderDef).trigger).toEqual({
         kind: "cron",
-        cron: "0 */4 * * *",
+        cron: "0 0 * * FRI-SUN",
         jitter: "5m",
         min_interval: "15m",
       });
@@ -175,7 +186,7 @@ describe("provider trigger live editor (#1278)", () => {
     // Reload verifies persisted settings from Core.
     window.history.replaceState(null, "", "/providers/sched-p/settings");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
-    expect(await screen.findByLabelText("Cron expression")).toHaveValue("0 */4 * * *");
+    expect(await screen.findByLabelText("Cron expression")).toHaveValue("0 0 * * FRI-SUN");
     expect(screen.getByLabelText("Jitter")).toHaveValue("5m");
     expect(screen.getByLabelText("Minimum interval")).toHaveValue("15m");
   });
