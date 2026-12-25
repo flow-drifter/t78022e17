@@ -401,6 +401,14 @@ function summarizeRedirectVerification(
   });
 }
 
+/** A redirected network needs a verified NAT rule for IPv4; IPv6 has none, as its DNS is rejected. */
+function missingNatFamiliesOf(policyRow: PolicyRow): readonly "ipv4"[] {
+  const verified = policyRow.nat.some(
+    (n) => n.family === "ipv4" && n.state === "verified" && n.repaired?.fully_verified !== false,
+  );
+  return policyRow.redirect && !verified ? ["ipv4"] : [];
+}
+
 export function networkProtectionSummary(
   policyRow: PolicyRow | undefined,
   opts: { loading: boolean; error: boolean; hasData: boolean },
@@ -420,10 +428,7 @@ export function networkProtectionSummary(
     ? "off"
     : (policyRow.policy.destination ?? "off");
 
-  const natVerified = policyRow.nat.some(
-    (n) => n.family === "ipv4" && n.state === "verified" && n.repaired?.fully_verified !== false,
-  );
-  const missingNatFamilies: readonly "ipv4"[] = policyRow.redirect && !natVerified ? ["ipv4"] : [];
+  const missingNatFamilies = missingNatFamiliesOf(policyRow);
   const helper = checkHelperVerification(policyRow, effectiveDestination);
 
   const fault = summarizeNatFault(policyRow.nat, staleSuffix, missingNatFamilies, helper.missingHelperFamilies);
