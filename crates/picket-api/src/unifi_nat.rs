@@ -38,6 +38,9 @@ pub const MAX_REDIRECTED_NETWORKS: usize = crate::edge_limits::FIREWALL_INTERFAC
 pub const MAX_APPLIED_NETWORKS: usize = MAX_NETWORK_POLICIES + MAX_REDIRECTED_NETWORKS;
 /// Most NAT intents one manifest carries: one for each redirected network.
 pub const MAX_NAT_INTENTS: usize = MAX_REDIRECTED_NETWORKS;
+/// Most NAT results one report carries: one for each intent, and those of removed intents whose
+/// repair Core hasn't acknowledged yet.
+pub const MAX_NAT_RESULTS: usize = 2 * MAX_NAT_INTENTS;
 /// Most rules Picket created that one manifest lists ([`NatRule`]), and one report carries.
 pub const MAX_NAT_RULES: usize = 512;
 /// Most conflicting administrator NAT rule ids reported per intent in [`NatResult::conflicts`].
