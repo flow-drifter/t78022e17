@@ -918,16 +918,8 @@ impl Worker {
                 self.sync_nat_ledger(&cfg, ctx.site.as_deref(), &out.rules, &out.live_descriptions)
                     .await;
             }
-            // The ledger still accounts for released rules that Core has dismissed. Any other rule on
-            // it that neither Core nor this pass knows is left over, from an earlier core.db say.
-            let recorded = self
-                .load_ledger(&cfg, ctx.site.as_deref(), ResourceKind::NatRule)
+            self.set_nat_untracked(&cfg, ctx.site.as_deref(), out.untracked, true)
                 .await;
-            self.nat_untracked = out
-                .untracked
-                .into_iter()
-                .filter(|u| !recorded.iter().any(|r| r.released && r.unifi_id == u.unifi_id))
-                .collect();
         }
         self.set_nat_condition(&out.results, &out.rules);
         let nat_changed =
@@ -1019,7 +1011,23 @@ impl Worker {
             .load_ledger(&cfg, Some(&site.name), ResourceKind::FirewallPolicy)
             .await;
         let gate = DnsFirewallGate(Arc::clone(&self.edge), cfg.clone());
-        let out = dns_firewall::reconcile(&client, &site.name, &existing, &redirects, &gate).await;
+        let out = match &existing {
+            Some(existing) => dns_firewall::reconcile(&client, &site.name, existing, &redirects, &gate).await,
+            // Without its records, Picket would make a second copy of a policy an administrator
+            // took over.
+            None => dns_firewall::Outcome {
+                error: Some(ControllerError::new(
+                    code::INCONSISTENT,
+                    "the console's address changed, and UniFi doesn't show exactly one connected gateway to tell \
+                     whether it is the same console",
+                )),
+                // Their policies may let through only the port in use now: the redirects stay on it.
+                redirects_outdated: redirects.networks.keys().cloned().collect(),
+                retry: true,
+                ..Default::default()
+            },
+        };
+        let existing = existing.unwrap_or_default();
         let now_mono = Instant::now();
         self.dns_fw_gateway_armed = out.read_ok && out.gateway_dns_armed;
         self.dns_fw_verified_at = out.read_ok.then_some(now_mono);
@@ -1096,29 +1104,54 @@ impl Worker {
         read::console(&site.id, &site.devices)
     }
 
-    /// The tracked and released entries of `kind` in `unifi-state.json`, if the ledger belongs to
-    /// `cfg`'s controller and `site`.
+    /// The tracked and released entries of `kind` in `unifi-state.json`, none if the ledger belongs to
+    /// another controller or site than `cfg`'s and `site`. `None` when that can't be told now.
     async fn load_ledger(
         &self,
         cfg: &ControllerConfig,
         site: Option<&str>,
         kind: ResourceKind,
-    ) -> Vec<TrackedResource> {
+    ) -> Option<Vec<TrackedResource>> {
         let path = self.edge.layout.unifi_state_json();
         let url = cfg.url.clone();
         let console = self.console();
         let site = site.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
             let Ok(ledger) = StateLedger::load(&path, ManagedOwner::Edge) else {
-                return Vec::new();
+                return Some(Vec::new());
             };
-            if !ledger_matches_controller(&ledger, &url, site.as_deref(), console.as_ref()) {
-                return Vec::new();
+            let matches = |c| ledger_matches_controller(&ledger, &url, site.as_deref(), c);
+            if !matches(console.as_ref()) {
+                // At another address only the console tells whose the ledger is.
+                let unclear = console.is_none() && matches(ledger.console.as_ref());
+                return (!unclear).then(Vec::new);
             }
-            ledger.resources.into_iter().filter(|r| r.kind == kind).collect()
+            Some(ledger.resources.into_iter().filter(|r| r.kind == kind).collect())
         })
         .await
-        .unwrap_or_default()
+        .unwrap_or_else(|_| Some(Vec::new()))
+    }
+
+    /// Notes the redirect rules in `found` that are left over, from an earlier core.db say: neither Core
+    /// nor this pass knows them, nor does the ledger as released, which it keeps after Core dismissed
+    /// the rule. Unless Core has `told` which rules it knows, any rule on the ledger is accounted for.
+    /// The last list stays while whose the ledger is can't be told.
+    async fn set_nat_untracked(
+        &mut self,
+        cfg: &ControllerConfig,
+        site: Option<&str>,
+        found: Vec<UntrackedResource>,
+        told: bool,
+    ) {
+        let Some(recorded) = self.load_ledger(cfg, site, ResourceKind::NatRule).await else {
+            return;
+        };
+        let accounted = |u: &UntrackedResource| {
+            recorded
+                .iter()
+                .any(|r| (r.released || !told) && r.unifi_id == u.unifi_id)
+        };
+        self.nat_untracked = found.into_iter().filter(|u| !accounted(u)).collect();
     }
 
     /// Persists the edge's tracked and released resources of `kind` to `unifi-state.json`
@@ -1923,15 +1956,8 @@ impl Worker {
         // As in `nat_pass`, but only with Core's grant, which comes with its list of the rules it
         // knows: without one, a rule on the ledger may be missing here because Core is away.
         let told = granted(cfg, req.authority.as_ref());
-        let recorded = self.load_ledger(cfg, site_name, ResourceKind::NatRule).await;
-        self.nat_untracked = nat::find_untracked(nat_rules, &known, site_name)
-            .into_iter()
-            .filter(|u| {
-                !recorded
-                    .iter()
-                    .any(|r| (r.released || !told) && r.unifi_id == u.unifi_id)
-            })
-            .collect();
+        let found = nat::find_untracked(nat_rules, &known, site_name);
+        self.set_nat_untracked(cfg, site_name, found, told).await;
         self.set_nat_condition(&st.applied.controller_nat, &st.applied.controller_nat_rules);
     }
 

@@ -4092,12 +4092,26 @@ mod nat_rules {
     /// so a policy an administrator took over isn't made again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_policy_taken_over_stays_so_under_the_consoles_new_address() {
+        taken_over_at_a_new_address(false).await;
+    }
+
+    /// The same while UniFi reports the gateway as disconnected: whose the ledger is can't be told
+    /// then, so nothing is written until it is back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_new_address_waits_for_the_gateway_before_policies_are_written() {
+        taken_over_at_a_new_address(true).await;
+    }
+
+    async fn taken_over_at_a_new_address(gateway_away: bool) {
         use picket_unifi::ledger::{LedgerConsole, ManagedOwner, ResourceKind, StateLedger, TrackedResource};
 
         let core = MockCore::start().await;
         let d = dirs();
         let f = with_zone_firewall().await;
         f.with(|st| {
+            if gateway_away {
+                st.sites[0].devices[0]["state"] = json!(0);
+            }
             st.sites[0].firewall_policies.push(json!({
                 "id": "fp-taken-over",
                 "enabled": true,
@@ -4133,6 +4147,23 @@ mod nat_rules {
 
         let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
         serve_nat(&core, &env, &f, &[], &[]);
+        if gateway_away {
+            let held = || r.edge.conditions.is_set("unifi_nat", Some("dns_firewall_failed"));
+            assert!(wait_until(T, held).await, "{:?}", r.edge.conditions.snapshot());
+            assert_eq!(firewall_policies(&f).len(), 1, "{:?}", firewall_policies(&f));
+            f.with(|st| st.sites[0].devices[0]["state"] = json!(1));
+            // Read again soon.
+            let mut fast = f.config();
+            fast.refresh_s = 0;
+            let m = core.set_config(&doc(json!({
+                "secrets": {"id": env},
+                "unifi": {"controller": fast},
+                "controller_authority": grant("gen1"),
+                "controller_nat": [],
+                "controller_nat_rules": [],
+            })));
+            core.changed(&m);
+        }
 
         // 4 zones * 3 policies, one of them the administrator's.
         let recorded = || StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
