@@ -1753,7 +1753,12 @@ pub fn print_status(cfg: &GuardConfig, uids: &ResolvedUids, out: &mut impl Write
         uids.ntp_uid
     )?;
     if cfg.basic {
-        writeln!(out, "{}\nNOTE: {}", boots::message(cfg), boots::PROVISION_HINT)?;
+        writeln!(
+            out,
+            "{}\nNOTE: {}",
+            boots::message(cfg).join(" "),
+            boots::PROVISION_HINT
+        )?;
     }
     for family in [Family::V4, Family::V6] {
         let ipt = family.iptables_bin();

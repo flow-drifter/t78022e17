@@ -380,8 +380,9 @@ To go back to the full guard, over SSH:
    /data/picket-unifi-guard/picket-unifi-guard unprovision-unifi --restore-ntp
    ```
 
-2. Reload the guard, or install another version. The files come back with the second unit or the next
-   regular check:
+2. Reload the guard, or install another version. The count starts over at once. The files come back with
+   the second unit here, or else with the next regular check, up to about twelve minutes later. The
+   guard's part in UniFi always waits for that check, and stays out if `backstop.enabled` is `false`:
 
    ```sh
    systemctl reload picket-unifi-guard.service picket-unifi-guard-files.service

@@ -157,18 +157,21 @@ fn has_address(out: &str, lan_interfaces: &[String]) -> bool {
 pub const PROVISION_HINT: &str = "if what the guard set up in UniFi is the cause, also set backstop.enabled \
      to false in egress.json before the reload, or the next check sets it up again";
 
-/// What happened and what to do, for somebody who may have only SSH or the console. The edge cuts
-/// it off after 256 bytes.
-pub fn message(cfg: &GuardConfig) -> String {
+/// What happened and what to do, for somebody who may have only SSH or the console. In two items, as
+/// the edge cuts each after 200 bytes.
+pub fn message(cfg: &GuardConfig) -> [String; 2] {
     let traffic = match cfg.mode {
         Mode::Enforce => "still blocked",
         Mode::Monitor => "only logged, as configured",
     };
-    format!(
-        "Basic rules only, after {LIMIT} boots without a LAN network. The gateway's own traffic is \
-         {traffic}. Next, over SSH: 1. `/data/picket-unifi-guard/picket-unifi-guard unprovision-unifi \
-         --restore-ntp` 2. `systemctl reload picket-unifi-guard`"
-    )
+    [
+        format!(
+            "Basic rules only, after {LIMIT} boots without a LAN network. The gateway's own traffic is {traffic}."
+        ),
+        "Next, over SSH: 1. `/data/picket-unifi-guard/picket-unifi-guard unprovision-unifi --restore-ntp` \
+         2. `systemctl reload picket-unifi-guard`. Its files and its part in UniFi return with the next check."
+            .to_string(),
+    ]
 }
 
 #[cfg(test)]
@@ -317,9 +320,15 @@ mod tests {
     fn the_message_fits_into_the_edges_report() {
         for (mode, traffic) in [("enforce", "still blocked"), ("monitor", "only logged")] {
             let cfg = crate::config::parse_config_str(&format!(r#"{{"mode": "{mode}"}}"#)).unwrap();
-            let text = message(&cfg);
-            assert!(text.len() <= 256, "{} bytes: {text}", text.len());
-            assert!(text.contains(traffic), "{text}");
+            let [what, next] = message(&cfg);
+            assert!(what.contains(traffic), "{what}");
+            for text in [what, next] {
+                assert!(
+                    text.len() <= crate::check::MAX_ITEM_BYTES,
+                    "{} bytes: {text}",
+                    text.len()
+                );
+            }
         }
     }
 }
