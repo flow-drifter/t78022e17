@@ -726,6 +726,54 @@ fn carried(
     }
 }
 
+/// UniFi's chain for the NAT rules an administrator (or Picket) makes.
+const NAT_RULES: &str = "UBIOS_PREROUTING_USER_HOOK";
+
+/// The other port that a NAT rule of UniFi's may send some IPv6 port-53 query from `iface` to, given
+/// the ip6 nat table. The IPv6 DNS reject never sees such a query: it matches port 53 in the filter
+/// table, which comes later. Only [`NAT_RULES`] counts: UniFi's own chains hold rules for packets
+/// with marks of its own, which would always look like a maybe.
+pub fn dns6_moved_to(nat: &Table, iface: &str, addrs: &[IfAddr]) -> Option<String> {
+    // Without addresses every source match is a maybe.
+    let subnets = if addrs.is_empty() {
+        Vec::new()
+    } else {
+        client_subnets(addrs, Family::V6, iface)
+    };
+    let classes = [Proto::Udp, Proto::Tcp].map(|proto| Class {
+        family: Family::V6,
+        iface,
+        proto,
+        dport: DNS_PORT,
+        port: DNS_PORT,
+        subnets: subnets.clone(),
+        own: Vec::new(),
+        redirect_reaches: false,
+        portal_mark: Tri::Maybe,
+    });
+    nat.chain(NAT_RULES)?.rules.iter().find_map(|r| {
+        let s = r.spec()?;
+        let port = target_port(s)?;
+        (port != "53" && classes.iter().any(|c| c.rule_match(s) != Tri::Never)).then(|| port.to_owned())
+    })
+}
+
+/// The port (or ports) a DNAT or REDIRECT rule of the ip6 nat table sends to; `None` when it keeps
+/// the port, or is another kind of rule.
+fn target_port(s: &Spec) -> Option<&str> {
+    let tg = s.target.as_ref()?;
+    match tg.name.as_str() {
+        "DNAT" => tg
+            .opts
+            .iter()
+            .filter(|o| o.name == "--to-destination")
+            .flat_map(|o| &o.args)
+            .find_map(|d| d.split_once("]:").map(|(_, port)| port)),
+        "REDIRECT" => tg.opt("--to-ports")?.args.first().map(String::as_str),
+        _ => None,
+    }
+}
+
 /// Does every NEW packet of `queries` (protocol and destination port) arriving on `iface` from its
 /// clients reach `hook` from the built-in chain `from` of a filter table, or meet a DROP or REJECT
 /// on the way?
@@ -838,6 +886,53 @@ mod tests {
         // A multiport list that leaves out 53 doesn't match.
         let not53 = mp.replace("1:100", "54:100");
         assert!(!present(&nat(&not53), Family::V4, &["br0"], 5335));
+    }
+
+    #[test]
+    fn a_nat_rule_that_moves_ipv6_dns_to_another_port_is_found() {
+        let to = |rules: &str, addrs: &[IfAddr]| {
+            let t = format!("-P PREROUTING ACCEPT\n-N {NAT_RULES}\n-N OTHER\n{rules}");
+            dns6_moved_to(&Table::parse(&t).unwrap(), "br0", addrs)
+        };
+        let moved = |rule: &str| to(&format!("-A {NAT_RULES} {rule}\n"), &addrs());
+        let found = Some("5353".to_owned());
+        assert_eq!(
+            moved("-i br0 -p udp -m udp --dport 53 -j DNAT --to-destination [fd00::9]:5353"),
+            found
+        );
+        assert_eq!(
+            moved("-p tcp -m tcp --dport 1:100 -j DNAT --to-destination [fd00::9]:5353"),
+            found
+        );
+        assert_eq!(
+            moved("-i br0 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353"),
+            found
+        );
+        // It may match some client only, or some destination.
+        let some = "-s fd00::7/128 -d 2001:db8::53/128 -i br0 -p udp -m udp --dport 53";
+        assert_eq!(
+            moved(&format!("{some} -j DNAT --to-destination [fd00::9]:5353")),
+            found
+        );
+        for keeps in [
+            // The port stays, so the reject sees it.
+            "-i br0 -p udp -m udp --dport 53 -j DNAT --to-destination fd00::9",
+            "-i br0 -p udp -m udp --dport 53 -j DNAT --to-destination [fd00::9]:53",
+            "-i br0 -p udp -m udp --dport 53 -j ACCEPT",
+            // Another network, port, protocol or source.
+            "-i br10 -p udp -m udp --dport 53 -j DNAT --to-destination [fd00::9]:5353",
+            "-i br0 -p udp -m udp --dport 443 -j DNAT --to-destination [fd00::9]:5353",
+            "-i br0 -p icmpv6 -j DNAT --to-destination [fd00::9]:5353",
+            "-s fd01::/64 -i br0 -p udp -m udp --dport 53 -j DNAT --to-destination [fd00::9]:5353",
+        ] {
+            assert_eq!(moved(keeps), None, "{keeps}");
+        }
+        // Without addresses, any source may be the network's.
+        let scoped = "-s fd01::/64 -i br0 -p udp -m udp --dport 53 -j DNAT --to-destination [fd00::9]:5353";
+        assert_eq!(to(&format!("-A {NAT_RULES} {scoped}\n"), &[]), found);
+        // A chain of UniFi's own.
+        let own = "-A OTHER -p udp -m udp --dport 53 -m mark --mark 0x1/0x1 -j REDIRECT --to-ports 20201\n";
+        assert_eq!(to(own, &addrs()), None);
     }
 
     #[test]

@@ -959,7 +959,11 @@ fn ucgf_6019_nat_prerouting_order_and_dnsfilter() {
     );
     let resp = g.apply(&r);
     assert_eq!(resp.conditions.unifi_conflict, vec!["dnsfilter".to_string()]);
-    assert_eq!(resp.conditions.redirect_missing, vec!["ipv4".to_string()]);
+    // The IPv6 table still holds DNAT rules for port 53, which get past the reject.
+    assert_eq!(
+        resp.conditions.redirect_missing,
+        vec!["ipv4".to_string(), "ipv6".to_string()]
+    );
 }
 
 #[test]

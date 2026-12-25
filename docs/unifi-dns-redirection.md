@@ -61,6 +61,9 @@ addresses from Picket over IPv4 DNS.
   UniFi policy. A policy can open DoH, and DoT while `unifi_dot_managed` is true, as under
   [Administrator DoH/DoT bypass rules](#administrator-dohdot-bypass-rules). Picket doesn't filter that
   DNS.
+- **An IPv6 NAT rule can get past the reject**: one that sends port 53 to another port acts before the
+  firewall. The network's IPv6 DNS then reports `missing` with the reason, and the edge alerts
+  (`edge_redirect_missing`). Picket leaves the rule alone.
 - **IPv6 DoT** (TCP `853`) to other addresses is rejected too, unless `unifi_dot_managed` is true. The
   edge sets that only while it verifies that UniFi's `PicketEdge:DNS-Ext:*` policies are armed and
   ordered across every zone but `Gateway` and `External`. UniFi's policies then decide, as for IPv4.

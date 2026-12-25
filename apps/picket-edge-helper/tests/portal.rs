@@ -67,8 +67,8 @@ fn gateway(rule: &str) -> Env {
         st.bridge.insert("nat".into(), bridge("PREROUTING", JUMP, GUESTS));
         st.bridge.insert("filter".into(), bridge("INPUT", "", ""));
     }
+    g.b.set_table(Family::V4, TableName::Nat, &nat(Family::V4, rule, 5335));
     for f in Family::BOTH {
-        g.b.set_table(f, TableName::Nat, &nat(f, rule, 5335));
         g.b.set_table(f, TableName::Raw, "-P PREROUTING ACCEPT\n");
         // Policy routing marks other bits.
         g.b.set_table(
@@ -121,14 +121,12 @@ fn the_guest_network_is_redirected_after_sign_in_without_an_alert() {
     assert!(c.redirect_missing.is_empty(), "{c:?}");
 
     // Its own redirect missing is a gap like any other, and only its own.
-    for f in Family::BOTH {
-        let t: String = nat(f, RULE, 5335)
-            .lines()
-            .filter(|l| !l.contains("-i br10"))
-            .map(|l| format!("{l}\n"))
-            .collect();
-        g.b.set_table(f, TableName::Nat, &t);
-    }
+    let t: String = nat(Family::V4, RULE, 5335)
+        .lines()
+        .filter(|l| !l.contains("-i br10"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    g.b.set_table(Family::V4, TableName::Nat, &t);
     let c = g.e.pass(Mode::Reassert).conditions;
     assert_eq!(coverage(&c, "br0"), ("redirect".into(), None));
     assert_eq!(coverage(&c, "br10"), ("missing".into(), None));
@@ -142,9 +140,7 @@ fn a_port_change_is_proven_beside_a_guest_network() {
     g.apply(&check(&["br0", "br10"], 5335));
     let c = g.apply(&check(&["br0", "br10"], 5336)).conditions;
     assert_eq!(c.redirect_missing, ["ipv4"]);
-    for f in Family::BOTH {
-        g.b.set_table(f, TableName::Nat, &nat(f, RULE, 5336));
-    }
+    g.b.set_table(Family::V4, TableName::Nat, &nat(Family::V4, RULE, 5336));
     g.b.st().conntrack_flushes.clear();
     let c = g.e.pass(Mode::Reassert).conditions;
     assert!(c.redirect_missing.is_empty(), "{c:?}");
@@ -272,9 +268,7 @@ fn a_removed_redirect_is_watched_past_an_unreadable_table() {
     g.b.st().bridge_fail.push("nat".into());
     g.apply(&req(&[("br0", FwMode::Enforce)]));
     assert!(g.b.st().conntrack_flushes.is_empty());
-    for f in Family::BOTH {
-        g.b.set_table(f, TableName::Nat, "-P PREROUTING ACCEPT\n");
-    }
+    g.b.set_table(Family::V4, TableName::Nat, "-P PREROUTING ACCEPT\n");
     g.e.pass(Mode::Reassert);
     assert_eq!(g.b.st().conntrack_flushes.len(), 1);
 }
@@ -290,9 +284,7 @@ fn an_undecided_pass_keeps_the_redirect_last_seen() {
     g.e.pass(Mode::Reassert);
     g.apply(&req(&[("br0", FwMode::Enforce)]));
     assert!(g.b.st().conntrack_flushes.is_empty());
-    for f in Family::BOTH {
-        g.b.set_table(f, TableName::Nat, "-P PREROUTING ACCEPT\n");
-    }
+    g.b.set_table(Family::V4, TableName::Nat, "-P PREROUTING ACCEPT\n");
     g.e.pass(Mode::Reassert);
     assert_eq!(g.b.st().conntrack_flushes.len(), 1);
 }
@@ -308,10 +300,8 @@ fn the_guest_state_needs_the_marked_queries_to_reach_unifis_resolver() {
         ("ACCEPT", "missing"),
     ] {
         let mut g = gateway(RULE);
-        for f in Family::BOTH {
-            let t = nat(f, RULE, 5335).replace("REDIRECT --to-ports 53\n", &format!("{target}\n"));
-            g.b.set_table(f, TableName::Nat, &t);
-        }
+        let t = nat(Family::V4, RULE, 5335).replace("REDIRECT --to-ports 53\n", &format!("{target}\n"));
+        g.b.set_table(Family::V4, TableName::Nat, &t);
         let c = g.apply(&check(&["br0", "br10"], 5335)).conditions;
         assert_eq!(coverage(&c, "br0"), ("redirect".into(), None), "{target}");
         assert_eq!(coverage(&c, "br10").0, state, "{target}");
@@ -371,10 +361,8 @@ fn an_empty_portal_chain_leaves_the_guest_network_redirected() {
 fn a_portal_chain_for_one_protocol_leaves_the_guest_network_unproven() {
     for proto in ["udp", "tcp"] {
         let mut g = gateway(RULE);
-        for f in Family::BOTH {
-            let t = nat_portal_chain(f, 5335, |l| l.contains(proto));
-            g.b.set_table(f, TableName::Nat, &t);
-        }
+        let t = nat_portal_chain(Family::V4, 5335, |l| l.contains(proto));
+        g.b.set_table(Family::V4, TableName::Nat, &t);
         let c = g.apply(&check(&["br0", "br10"], 5335)).conditions;
         assert_eq!(coverage(&c, "br0"), ("redirect".into(), None), "{proto}");
         let (state, reason) = coverage(&c, "br10");
@@ -388,9 +376,7 @@ fn a_portal_chain_for_one_protocol_leaves_the_guest_network_unproven() {
 #[test]
 fn a_listener_on_port_53_is_not_told_from_unifis_resolver() {
     let mut g = gateway(RULE);
-    for f in Family::BOTH {
-        g.b.set_table(f, TableName::Nat, &nat(f, RULE, 53));
-    }
+    g.b.set_table(Family::V4, TableName::Nat, &nat(Family::V4, RULE, 53));
     let c = g.apply(&check(&["br0", "br10"], 53)).conditions;
     assert_eq!(coverage(&c, "br10").0, AFTER_SIGN_IN);
 }
@@ -407,14 +393,12 @@ fn the_guest_state_needs_the_mark_to_stay_on() {
         ("MARK --set-xmark 0x1/0x1", AFTER_SIGN_IN),
     ] {
         let mut g = gateway(RULE);
-        for f in Family::BOTH {
-            let t = nat(f, RULE, 5335).replacen(
-                "-A UBIOS_REDIRECTOR",
-                &format!("-A UBIOS_REDIRECTOR -j {rule}\n-A UBIOS_REDIRECTOR"),
-                1,
-            );
-            g.b.set_table(f, TableName::Nat, &t);
-        }
+        let t = nat(Family::V4, RULE, 5335).replacen(
+            "-A UBIOS_REDIRECTOR",
+            &format!("-A UBIOS_REDIRECTOR -j {rule}\n-A UBIOS_REDIRECTOR"),
+            1,
+        );
+        g.b.set_table(Family::V4, TableName::Nat, &t);
         let c = g.apply(&check(&["br0", "br10"], 5335)).conditions;
         assert_eq!(coverage(&c, "br0"), ("redirect".into(), None), "{rule}");
         assert_eq!(coverage(&c, "br10").0, state, "{rule}");
@@ -499,9 +483,7 @@ fn removing_the_portal_flushes_the_guest_networks_flows() {
     let mut g = gateway(RULE);
     g.apply(&check(&["br0", "br10"], 5335));
     g.b.st().conntrack_flushes.clear();
-    for f in Family::BOTH {
-        g.b.set_table(f, TableName::Nat, &nat(f, "", 5335));
-    }
+    g.b.set_table(Family::V4, TableName::Nat, &nat(Family::V4, "", 5335));
     let c = g.e.pass(Mode::Reassert).conditions;
     assert_eq!(coverage(&c, "br10"), ("redirect".into(), None));
     let flushed = std::mem::take(&mut g.b.st().conntrack_flushes);

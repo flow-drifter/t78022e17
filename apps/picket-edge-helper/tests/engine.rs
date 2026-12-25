@@ -1039,6 +1039,41 @@ fn ipv6_dns_is_rejected_on_every_redirected_network() {
     );
 }
 
+/// The reject matches port 53 in the filter table: a NAT rule that moves the queries to another port
+/// comes first, so they get past it. That network alone is reported, until the rule is gone.
+#[test]
+fn a_nat_rule_that_moves_ipv6_dns_past_the_reject_is_reported() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    let nat6 = |rules: &str| {
+        format!(
+            "-P PREROUTING ACCEPT\n-N UBIOS_PREROUTING_USER_HOOK\n\
+             -A PREROUTING -j UBIOS_PREROUTING_USER_HOOK\n{rules}"
+        )
+    };
+    let rule = "-A UBIOS_PREROUTING_USER_HOOK -i br10 -p udp -m udp --dport 53 -j DNAT --to-destination [2001:db8:10::9]:5353\n";
+    let mut r = lan();
+    r.redirect = vec![redirect()];
+    assert!(g.apply(&r).conditions.redirect_missing.is_empty());
+
+    g.b.set_table(Family::V6, TableName::Nat, &nat6(rule));
+    let c = g.e.pass(Mode::Reassert).conditions;
+    assert_eq!(c.redirect_missing, ["ipv6"]);
+    let v6 = |i: &str| {
+        let d = c
+            .dns_coverage
+            .iter()
+            .find(|d| d.interface == i && d.family == "ipv6");
+        d.unwrap().clone()
+    };
+    assert_eq!(v6("br0").coverage, "reject");
+    assert_eq!(v6("br10").coverage, "missing");
+    assert!(v6("br10").reason.unwrap().contains("port 5353"));
+
+    g.b.set_table(Family::V6, TableName::Nat, &nat6(""));
+    assert!(g.e.pass(Mode::Reassert).conditions.redirect_missing.is_empty());
+}
+
 /// Removes the first rule of `chain` in the IPv6 filter table that contains `part`.
 fn remove_v6_rule(g: &Env, chain: &str, part: &str) {
     let mut t = g.b.table(Family::V6, TableName::Filter);
@@ -1302,24 +1337,23 @@ fn nat_read_failure_is_pending_but_not_a_rules_problem() {
         "{:?}",
         rep.pending
     );
-    // Nothing read in this pass proves a redirect: it is reported missing, with why, never with
-    // its last result. The IPv6 reject doesn't depend on a nat table.
-    assert_eq!(rep.conditions.redirect_missing, vec!["ipv4"]);
+    // Nothing read in this pass proves a redirect, nor that no NAT rule sends IPv6 queries past the
+    // reject: each family is reported missing, with why, never with its last result.
+    assert_eq!(rep.conditions.redirect_missing, vec!["ipv4", "ipv6"]);
     for d in &rep.conditions.dns_coverage {
-        let (coverage, why) = match d.family.as_str() {
-            "ipv4" => ("missing", Some("the ipv4 nat table can't be read (exec_timeout)")),
-            _ => ("reject", None),
-        };
-        assert_eq!(
-            (d.coverage.as_str(), d.reason.as_deref()),
-            (coverage, why),
-            "{d:?}"
-        );
+        assert_eq!(d.coverage, "missing", "{d:?}");
+        let why = format!("the {} nat table can't be read (exec_timeout)", d.family);
+        assert_eq!(d.reason.as_deref(), Some(why.as_str()), "{d:?}");
     }
+    // Only IPv6 failing: IPv4 is proven again.
+    g.b.st().save_fail = vec![(Family::V6, TableName::Nat)];
+    let rep = g.e.pass(Mode::Reassert);
+    assert_eq!(rep.conditions.redirect_missing, vec!["ipv6"]);
+    g.b.st().save_fail = vec![(Family::V4, TableName::Nat), (Family::V6, TableName::Nat)];
     // A new listener while the nat table can't be read is never taken as verified.
     let mut moved = r.clone();
     moved.redirect[0].port = 5353;
-    assert_eq!(g.apply(&moved).conditions.redirect_missing, vec!["ipv4"]);
+    assert_eq!(g.apply(&moved).conditions.redirect_missing, vec!["ipv4", "ipv6"]);
     // Recovery: readable again, the redirect (to the old port) is proven for the old listener.
     g.b.st().save_fail.clear();
     let c = g.apply(&r).conditions;

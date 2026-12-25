@@ -25,7 +25,7 @@ use crate::backend::{Backend, kernel_set};
 use crate::ipset::{CreateSpec, SetFamily, SetHeader, SetType};
 use crate::iptables::layout::{self, CatchAll, DNS6, FWD, MON, OUR_CHAINS, Scopes};
 use crate::iptables::model::{Rule, Table};
-use crate::iptables::nat::{Coverage, IfAddr, redirect_coverage};
+use crate::iptables::nat::{Coverage, IfAddr, dns6_moved_to, redirect_coverage};
 use crate::iptables::plan::{self, IfFinding, Obj, ObjState, Want};
 use crate::iptables::portal::{BRIDGE_TABLES, BridgeTable, Marks, uses_portal_mark};
 use crate::iptables::{ExecError, Family, TableName};
@@ -248,6 +248,9 @@ pub struct Engine<B: Backend> {
     /// (`plan::Plan::dns6_reached`), from the last IPv6 filter table read, or why it can't be
     /// verified.
     dns6_reached: Result<BTreeMap<String, bool>, String>,
+    /// Why IPv6 DNS reject interfaces' queries may get past the reject by a NAT rule, from the last
+    /// ip6 nat table read, or why that can't be told.
+    dns6_moved: Result<BTreeMap<String, String>, String>,
     /// The gateway's addresses and when they were read.
     addrs: Option<(Duration, Vec<IfAddr>)>,
     /// Per family, whether its last readable nat table, and its last readable filter table,
@@ -321,6 +324,7 @@ impl<B: Backend> Engine<B> {
             pending_conntrack_flushes: BTreeMap::new(),
             v6_unrouted: BTreeSet::new(),
             dns6_reached: Ok(BTreeMap::new()),
+            dns6_moved: Ok(BTreeMap::new()),
             addrs: None,
             dnsfilter_nat: BTreeMap::new(),
             dnsfilter_filter: BTreeMap::new(),
@@ -959,6 +963,10 @@ impl<B: Backend> Engine<B> {
             self.flush_pending_conntrack(now, pending);
             return nat.restored;
         }
+        self.dns6_moved = match nat.failed.remove(&Family::V6) {
+            Some(e) => Err(e),
+            None => Ok(self.moved_dns6(&nat.tables, now)),
+        };
         // A positive result can retire a working listener. Never use the
         // filter cache to prove a wildcard DNAT target is still local.
         let cov = if addresses_read {
@@ -1436,6 +1444,23 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    /// The IPv6 DNS reject interfaces with a NAT rule that sends queries past the reject, with why.
+    fn moved_dns6(&self, tables: &[(Family, Table)], now: Duration) -> BTreeMap<String, String> {
+        let Some((_, t)) = tables.iter().find(|(f, _)| *f == Family::V6) else {
+            return BTreeMap::new();
+        };
+        let addrs = self.fresh_addrs(now).unwrap_or_default();
+        let interfaces = self.desired.dns6_interfaces().into_iter();
+        interfaces
+            .filter_map(|i| {
+                let port = dns6_moved_to(t, &i, addrs)?;
+                let why =
+                    format!("a NAT rule in UniFi may send IPv6 DNS to port {port}, past Picket's reject");
+                Some((i, why))
+            })
+            .collect()
+    }
+
     fn read_addrs(&mut self, now: Duration, pending: &mut Vec<String>) -> bool {
         match self.b.addresses() {
             Ok(a) => {
@@ -1561,6 +1586,9 @@ impl<B: Backend> Engine<B> {
     fn interception(&self, f: Family, iface: &str) -> Result<Option<&'static str>, &String> {
         if f == Family::V6 {
             let reached = self.dns6_reached.as_ref()?;
+            if let Some(why) = self.dns6_moved.as_ref()?.get(iface) {
+                return Err(why);
+            }
             return Ok((reached.get(iface) == Some(&true)).then_some("reject"));
         }
         let Some(cov) = self.redirect_cov.as_ref() else {
