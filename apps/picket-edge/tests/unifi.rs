@@ -4024,6 +4024,7 @@ mod nat_rules {
             refresh: None,
             authority: Some(picket_api::unifi::ControllerAuthority {
                 generation: "gen1".into(),
+                url: f.config().url,
             }),
             nat: Vec::new(),
             nat_rules: vec![remove],
@@ -4093,6 +4094,93 @@ mod nat_rules {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_policy_taken_over_stays_so_under_the_consoles_new_address() {
         taken_over_at_a_new_address(false).await;
+    }
+
+    /// The console gets another address under the same generation. Until Core has judged it, the edge
+    /// writes nothing there. Then its ledger stays in use, also where it can't tell the console by itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nothing_is_written_at_a_new_address_until_core_has_proven_it() {
+        use picket_unifi::ledger::{ManagedOwner, StateLedger};
+
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_zone_firewall().await;
+        let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+        serve_nat(&core, &env, &f, &[], &[]);
+        let state_path = d.data.join("unifi-state.json");
+        let recorded = || StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+        assert!(
+            wait_until(T, || recorded().resources.len() == 12).await,
+            "{:?}",
+            recorded()
+        );
+        let policies = firewall_policies(&f);
+        // Two connected gateways: the edge can't tell the console by one.
+        f.with(|st| {
+            let mut second = st.sites[0].devices[0].clone();
+            second["mac"] = json!("f0:00:00:00:00:09");
+            st.sites[0].devices.push(second);
+            // What the next pass with a grant puts right.
+            st.sites[0].firewall_policies[0]["enabled"] = json!(false);
+        });
+        let damaged = firewall_policies(&f);
+        let writes = f.writes_seen().len();
+
+        let old = f.config().url;
+        let mut moved = f.config();
+        moved.url = old.replace("127.0.0.1", "localhost");
+        let new = moved.url.clone();
+        assert_ne!(old, new);
+        let serve = |authority: Value| {
+            core.with(|s| s.inventories.clear());
+            let m = core.set_config(&doc(json!({
+                "secrets": {"id": env},
+                "unifi": {"controller": moved},
+                "controller_authority": authority,
+                "controller_nat": [],
+                "controller_nat_rules": [],
+            })));
+            core.changed(&m);
+        };
+        let read_there = || core.with(|s| s.inventories.iter().any(|i| i.complete && i.url == new));
+        // No grant, and one for the address before, as a manifest under way may have it.
+        for (i, authority) in [Value::Null, json!({"generation": "gen1", "url": old})]
+            .into_iter()
+            .enumerate()
+        {
+            serve(authority.clone());
+            if i == 0 {
+                assert!(wait_until(T, read_there).await);
+            }
+            let want = authority["url"].as_str().map(str::to_owned);
+            let has = || {
+                r.edge
+                    .controller
+                    .requests()
+                    .authority
+                    .as_ref()
+                    .map(|a| a.url.clone())
+            };
+            assert!(wait_until(T, || has() == want).await, "{:?}", has());
+            // A read's passes are over once the next read begins.
+            for _ in 0..2 {
+                let reads = f.reads_of("/stat/sta");
+                r.edge.controller.hint();
+                assert!(wait_until(T, || f.reads_of("/stat/sta") > reads).await);
+            }
+            assert_eq!(f.writes_seen().len(), writes, "{:?}", f.writes_seen());
+            assert_eq!(firewall_policies(&f), damaged);
+        }
+
+        serve(json!({"generation": "gen1", "url": new}));
+        assert!(
+            wait_until(T, || recorded().controller_url.as_ref() == Some(&new)).await,
+            "{:?}",
+            recorded()
+        );
+        assert_eq!(recorded().resources.len(), 12);
+        assert_eq!(firewall_policies(&f).len(), policies.len(), "no second copies");
+        r.shutdown().await;
     }
 
     /// The same while UniFi reports the gateway as disconnected: whose the ledger is can't be told
@@ -5306,6 +5394,7 @@ mod nat_rules {
             refresh: None,
             authority: Some(picket_api::unifi::ControllerAuthority {
                 generation: "gen1".into(),
+                url: f_trial.config().url,
             }),
             nat: Vec::new(),
             nat_rules: Vec::new(),

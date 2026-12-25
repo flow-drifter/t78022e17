@@ -558,6 +558,7 @@ pub async fn read_with_nat(
     let mut inv = Inventory {
         read_id,
         generation: cfg.generation.clone(),
+        url: cfg.url.clone(),
         started_at,
         observed_at: started_at,
         ..Default::default()

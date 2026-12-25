@@ -143,6 +143,7 @@ fn controller(edge: &str) -> Controller {
         max_age_s: 3600,
         updated_at: String::new(),
         multi_site_refused: false,
+        proven_url: "https://unifi.example".into(),
     }
 }
 

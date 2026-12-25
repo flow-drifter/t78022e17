@@ -4200,8 +4200,8 @@ mod tests {
         )
         .unwrap();
         tx.execute(
-            "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, refresh_s, max_age_s, updated_at)
-             VALUES ('e1', 'g1', 'https://192.168.1.1', 'u1', 60, 600, '2026-12-19T00:00:00Z')",
+            "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, refresh_s, max_age_s, updated_at, proven_url)
+             VALUES ('e1', 'g1', 'https://192.168.1.1', 'u1', 60, 600, '2026-12-19T00:00:00Z', 'https://192.168.1.1')",
             [],
         )
         .unwrap();
@@ -4304,8 +4304,8 @@ mod tests {
         conn.execute_batch(
             "INSERT INTO edges(id, name, key_sha256, settings_json, created_at)
                  VALUES ('e1', 'Home', 'SHA256:test', '{}', '2026-12-19T00:00:00Z');
-             INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, refresh_s, max_age_s, updated_at)
-                 VALUES ('e1', 'g1', 'https://192.168.1.1', 'u1', 60, 600, '2026-12-19T00:00:00Z');
+             INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, refresh_s, max_age_s, updated_at, proven_url)
+                 VALUES ('e1', 'g1', 'https://192.168.1.1', 'u1', 60, 600, '2026-12-19T00:00:00Z', 'https://192.168.1.1');
              INSERT INTO unifi_bindings(id, edge_id, generation, object_id, profile_id, additional, name_at_bind, created_at, updated_at)
                  VALUES ('b1', 'e1', 'g1', 'lan', 'default', 0, 'LAN', '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z'),
                         ('b2', 'e1', 'g1', 'iot', 'default', 0, 'IoT', '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z');",

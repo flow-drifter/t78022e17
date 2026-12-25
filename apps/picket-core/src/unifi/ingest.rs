@@ -20,9 +20,10 @@
 //! is older (or dated ahead of core, after its clock was set back), and only when it kept every
 //! capability that snapshot's read had (`capability_lost` otherwise): a read sent again, late or
 //! from a clock ahead can't renew a lease, and losing client groups, device tags or adoption
-//! never widens what the snapshot grants. A complete read of another site than the snapshot's
-//! starts a new controller generation (`stale_generation`): what was proven of the old site
-//! never carries over.
+//! never widens what the snapshot grants. A complete read of another console than the
+//! snapshot's ([`super::store::console`]) starts a new controller generation (`stale_generation`):
+//! what was proven of the old one never carries over. After a change of only the address, the first read
+//! there that shows the same console lets the edge write again.
 
 use axum::Extension;
 use axum::Json;
@@ -33,6 +34,8 @@ use axum::response::{IntoResponse, Response};
 use picket_api::unifi::{CLOCK_UNSYNCED, Inventory, InventoryAck, MAX_INVENTORY_BYTES};
 use rusqlite::OptionalExtension;
 use serde_json::json;
+
+use super::store::Console;
 
 use crate::alerts::{RaiseSpec, Severity};
 use crate::edge_api::EdgePeer;
@@ -212,6 +215,7 @@ pub async fn inventory(
             );
         }
     }
+    let complete = inv.complete;
     let is_multi_site = inv
         .error
         .as_ref()
@@ -219,7 +223,8 @@ pub async fn inventory(
     match store(&state, &peer.edge_id, &peer.fingerprint, inv, now, synced).await {
         Ok(Some(ack)) => {
             state.unifi.note_clock_refusal(&peer.edge_id, false);
-            if ack.stored || is_multi_site {
+            // One that isn't stored may still have proven the console.
+            if complete || is_multi_site {
                 state.edges.publisher.trigger(Some(&peer.edge_id));
             }
             if ack.stored {
@@ -265,7 +270,7 @@ async fn store(
     state: &SharedState,
     edge: &str,
     key: &str,
-    inv: Inventory,
+    mut inv: Inventory,
     now: jiff::Timestamp,
     synced: bool,
 ) -> Result<Option<InventoryAck>, CoreError> {
@@ -274,7 +279,7 @@ async fn store(
     let edge = edge.to_owned();
     let key = key.to_owned();
     let alerts = state.alerts.clone();
-    let Some((ack, ch, generation, candidate_deleted, grant_edges, site_changed)) = state
+    let Some((ack, ch, generation, candidate_deleted, grant_edges, console_changed)) = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
@@ -287,13 +292,13 @@ async fn store(
             };
             // The controller as this transaction sees it: one replaced since the read was made
             // never takes it.
-            let Some(controller) = super::store::controller(&tx, &edge)? else {
+            let Some(mut controller) = super::store::controller(&tx, &edge)? else {
                 return Err(CoreError::ConflictCode(NO_CONTROLLER, String::new()));
             };
-            if controller.generation != inv.generation {
+            if controller.generation != inv.generation || controller.url != inv.url {
                 return Err(CoreError::ConflictCode(
                     STALE_GENERATION,
-                    "the read was made under a controller since replaced".into(),
+                    "the read was made under a controller or an address since replaced".into(),
                 ));
             }
             // A snapshot dated ahead of core's clock gives way to any read, since that clock was
@@ -301,14 +306,11 @@ async fn store(
             if !synced && snapshot_time(&tx, &edge)?.is_some_and(|o| ahead_of(o, now)) {
                 return Err(CoreError::ConflictCode(CLOCK_UNSYNCED, String::new()));
             }
-            // Another site under the same settings is another controller: its generation starts
-            // anew, so nothing proven of the old site (snapshot, writes, topology, NAT rules)
-            // carries over, and the edge reads again under the new one.
-            if inv.complete
-                && let Some(s) = &inv.site
-                && super::store::snapshot_site(&tx, &edge)?.is_some_and(|old| old != s.id)
-            {
-                super::store::site_changed(&tx, now, &edge)?;
+            // Another console is another controller: its generation starts anew, so nothing proven of
+            // the old one (snapshot, writes, topology, NAT rules) carries over, and the edge reads
+            // again under the new one.
+            if !judge_console(&tx, &mut controller, &mut inv)? {
+                super::store::console_changed(&tx, now, &edge)?;
                 let grant_edges = crate::edges::grants::recheck_pending_for_stored_model_in(&tx, now)?;
                 tx.commit()?;
                 return Ok(Some((
@@ -368,7 +370,10 @@ async fn store(
                 .as_ref()
                 .is_some_and(|e| e.code == picket_api::unifi::MULTI_SITE)
             {
-                super::store::set_multi_site_refused(&tx, &edge, true)?;
+                // Without proof it may be another console's.
+                if controller.proven() {
+                    super::store::set_multi_site_refused(&tx, &edge, true)?;
+                }
             } else if stored {
                 super::store::set_multi_site_refused(&tx, &edge, false)?;
             }
@@ -396,10 +401,10 @@ async fn store(
         return Ok(None);
     };
     crate::edges::grants::notify_rechecked(state, &grant_edges).await;
-    if site_changed {
+    if console_changed {
         return Err(CoreError::ConflictCode(
             STALE_GENERATION,
-            "the controller reports another site: it is read again under a new generation".into(),
+            "another console answers: it is read again under a new generation".into(),
         ));
     }
     state.alerts.announce(ch);
@@ -407,6 +412,37 @@ async fn store(
         retire_deleted_networks(state, &edge_id, &generation, &candidate_deleted).await;
     }
     Ok(Some(ack))
+}
+
+/// Whether `inv` may be of the console `controller`'s generation is of. A complete read that shows it at a
+/// new address proves that address. One that can't tell counts as incomplete: it says nothing of the
+/// console in force, whose last snapshot stays.
+fn judge_console(
+    tx: &rusqlite::Transaction<'_>,
+    controller: &mut super::Controller,
+    inv: &mut Inventory,
+) -> Result<bool, CoreError> {
+    let Some(site) = inv.site.as_ref().filter(|_| inv.complete) else {
+        return Ok(true);
+    };
+    match super::store::console(tx, controller, site)? {
+        Console::Other => return Ok(false),
+        Console::Same if controller.proven() => {}
+        Console::Same => {
+            super::store::set_proven(tx, &controller.edge)?;
+            controller.proven_url.clone_from(&controller.url);
+        }
+        Console::Unclear => {
+            inv.complete = false;
+            inv.site = None;
+            inv.error = Some(picket_api::unifi::ControllerError::new(
+                "console_unproven",
+                "at the new address UniFi shows no connected gateway, which would tell whether it is the \
+                 same console",
+            ));
+        }
+    }
+    Ok(true)
 }
 
 fn snapshot_time(tx: &rusqlite::Transaction<'_>, edge: &str) -> rusqlite::Result<Option<jiff::Timestamp>> {

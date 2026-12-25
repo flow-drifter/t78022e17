@@ -762,10 +762,10 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     // 1. An open confirmation closes when the session expires and stays closed after signing in again.
     fireEvent.change(urlInput, { target: { value: "https://198.51.100.3" } });
     fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
-    expect(await screen.findByText("Replace UniFi controller?")).toBeInTheDocument();
+    expect(await screen.findByText("Change the console's address?")).toBeInTheDocument();
 
     await auth.expire();
-    expect(screen.queryByText("Replace UniFi controller?")).not.toBeInTheDocument();
+    expect(screen.queryByText("Change the console's address?")).not.toBeInTheDocument();
 
     await auth.signIn();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -776,13 +776,13 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     // 2. A confirmed overwrite whose read finds the confirmed controller unchanged, but only after the
     //    session ended and the same account signed in again, writes nothing and keeps the draft.
     fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Change address" }));
     expect(await within(ctlSection).findByText("Controller changed elsewhere")).toBeInTheDocument();
     expect(controllerPutCount).toBe(1);
 
     // The refused write changed nothing, so the overwrite's read finds the controller it confirms.
     fireEvent.click(within(ctlSection).getByRole("button", { name: "Save mine over it" }));
-    const replace = await screen.findByRole("button", { name: "Replace controller" });
+    const replace = await screen.findByRole("button", { name: "Change address" });
     held = new Promise<void>((resolve) => {
       release = () => {
         held = null;
@@ -793,7 +793,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     await waitFor(() => expect(replace).toBeDisabled());
 
     await auth.expire();
-    expect(screen.queryByText("Replace UniFi controller?")).not.toBeInTheDocument();
+    expect(screen.queryByText("Change the console's address?")).not.toBeInTheDocument();
     await auth.signIn();
     await findController();
     const overwrite = within(ctlSection).getByRole("button", { name: "Save mine over it" });
@@ -801,13 +801,13 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     await waitFor(() => expect(overwrite).toBeEnabled());
     expect((await within(ctlSection).findAllByText(/session ended before this was saved/)).length).toBeGreaterThan(0);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(screen.queryByText("Replace UniFi controller?")).not.toBeInTheDocument();
+    expect(screen.queryByText("Change the console's address?")).not.toBeInTheDocument();
     expect(urlInput).toHaveValue("https://198.51.100.3");
     expect(controllerPutCount).toBe(1);
 
     // 3. Saving again asks for a fresh confirmation, then writes the kept draft.
     fireEvent.click(within(ctlSection).getByRole("button", { name: "Save mine over it" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Change address" }));
     await waitFor(() => expect(controllerPutCount).toBe(2));
     expect(lastPutBody).toMatchObject({ url: "https://198.51.100.3" });
 
@@ -816,12 +816,12 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     await findController();
     fireEvent.change(urlInput, { target: { value: "https://198.51.100.4" } });
     fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Change address" }));
     await waitFor(() => expect(controllerPutCount).toBe(3));
     expect(await within(ctlSection).findByText("Controller changed elsewhere")).toBeInTheDocument();
 
     fireEvent.click(within(ctlSection).getByRole("button", { name: "Save mine over it" }));
-    const replaceAgain = await screen.findByRole("button", { name: "Replace controller" });
+    const replaceAgain = await screen.findByRole("button", { name: "Change address" });
     held = new Promise<void>((resolve) => {
       release = () => {
         held = null;
@@ -838,7 +838,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     release();
     await waitFor(() => expect(overwriteAgain).toBeEnabled());
     expect((await within(ctlSection).findAllByText(/session ended before this was saved/)).length).toBeGreaterThan(0);
-    expect(screen.queryByText("Replace UniFi controller?")).not.toBeInTheDocument();
+    expect(screen.queryByText("Change the console's address?")).not.toBeInTheDocument();
     expect(urlInput).toHaveValue("https://198.51.100.4");
     expect(controllerPutCount).toBe(3);
   });
@@ -890,10 +890,10 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     const urlInput = await screen.findByLabelText("Console URL");
     const section = within(urlInput.closest("section") as HTMLElement);
     const pinInput = section.getByLabelText("Certificate SHA-256 pin");
-    const saveOver = async () => {
+    const saveOver = async (name: string) => {
       fireEvent.click(section.getByRole("button", { name: "Save mine over it" }));
       const dialog = within(await screen.findByRole("dialog"));
-      return { dialog, replace: dialog.getByRole("button", { name: "Replace controller" }) };
+      return { dialog, replace: dialog.getByRole("button", { name }) };
     };
 
     // Only the URL is edited here; the key and the certificate trust change elsewhere.
@@ -906,14 +906,14 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       updated_at: T1,
     });
     fireEvent.click(section.getByRole("button", { name: "Save controller" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Change address" }));
     expect(await section.findByText("Controller changed elsewhere")).toBeInTheDocument();
     // The fields not edited here follow the controller as it is now.
     await waitFor(() => expect(pinInput).toHaveValue(pinB));
     expect(urlInput).toHaveValue("https://198.51.100.3");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
 
-    const first = await saveOver();
+    const first = await saveOver("Change address");
     expect(first.dialog.getByText("unifi-key-2 → unifi-key-2")).toBeInTheDocument();
     expect(first.dialog.getByText("https://198.51.100.3")).toBeInTheDocument();
     fireEvent.click(first.replace);
@@ -938,7 +938,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     await waitFor(() => expect(urlInput).toHaveValue("https://198.51.100.9"));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
 
-    fireEvent.click((await saveOver()).replace);
+    fireEvent.click((await saveOver("Replace controller")).replace);
     await waitFor(() => expect(core.puts).toHaveLength(2));
     expect(core.puts[1]).toMatchObject({ url: "https://198.51.100.9", trust_store: null, pin_sha256: pinA });
   });
@@ -959,7 +959,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     // The next edit starts from the controller as it is now, so it saves without a conflict.
     fireEvent.change(urlInput, { target: { value: "https://198.51.100.4" } });
     fireEvent.click(screen.getByRole("button", { name: "Save controller" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Change address" }));
     await waitFor(() => expect(core.puts).toHaveLength(1));
     expect(core.puts[0]).toMatchObject({ url: "https://198.51.100.4", trust_store: "ca-1" });
   });
@@ -1151,7 +1151,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       const urlInput = within(ctlSection).getByLabelText("Console URL");
       fireEvent.change(urlInput, { target: { value: "https://198.51.100.3" } });
       fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
-      fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Change address" }));
       expect(await within(ctlSection).findByText("Controller changed elsewhere")).toBeInTheDocument();
 
       fireEvent.change(urlInput, { target: { value: "   " } });
@@ -1163,16 +1163,16 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       fireEvent.change(urlInput, { target: { value: "https://198.51.100.3" } });
       controllerPutMode = "500";
       fireEvent.click(within(ctlSection).getByRole("button", { name: "Save mine over it" }));
-      fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Change address" }));
       // Overwrite fetches latest controller (gen-2) and prompts replacement confirmation against latest.
-      fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Change address" }));
       expect(await within(ctlSection).findByText(/Controller write failed/i)).toBeInTheDocument();
       expect(urlInput).toHaveValue("https://198.51.100.3");
 
       // Second conflict on overwrite.
       controllerPutMode = "409";
       fireEvent.click(within(ctlSection).getByRole("button", { name: "Save mine over it" }));
-      fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Change address" }));
       expect(await within(ctlSection).findByText("Controller changed elsewhere")).toBeInTheDocument();
 
       // Failed Reload keeps draft; successful Reload loads latest controller from Core.
@@ -1189,7 +1189,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       controllerPutMode = "ok";
       fireEvent.change(urlInput, { target: { value: "https://198.51.100.4" } });
       fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
-      fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Change address" }));
       expect(await screen.findByText("UniFi controller saved")).toBeInTheDocument();
 
       expect(unhandled).toEqual([]);

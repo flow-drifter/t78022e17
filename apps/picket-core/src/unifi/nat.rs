@@ -300,7 +300,8 @@ pub fn applied(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Vec<AppliedNetw
 /// current controller (`requests` marks them `remove: true` and `proven_now` allows removal).
 /// Rules left for an operator (multi-site refusal withholding NAT requests, released after
 /// external edits, or unproven under another controller generation) and rules intentionally held in
-/// `wanted_keys` do not set this flag so port handovers cannot wedge indefinitely.
+/// `wanted_keys` do not set this flag so port handovers cannot wedge indefinitely. While a new address
+/// isn't proven, a rule still redirects to its port, which must stay open: the flag stays as it is.
 pub fn cleanup_pending(inputs: &Inputs, model: &Model, def: &EdgeDef) -> bool {
     let Some(c) = inputs.controller(&def.id).filter(|c| !c.multi_site_refused) else {
         return false;
@@ -608,9 +609,10 @@ pub async fn gone(
                 return Ok::<_, CoreError>(None);
             }
             let mut rules = report.rules;
-            // A rule missing from another site proves nothing.
-            let same_site = super::store::snapshot_site(&tx, &edge)?.as_deref() == Some(report.site.as_str());
-            rules.retain(|_, r| same_site && r.state == RuleState::Removed);
+            // A rule missing from another console proves nothing.
+            let same_console = super::store::controller(&tx, &edge)?.is_some_and(|c| c.proven())
+                && super::store::snapshot_site(&tx, &edge)?.as_deref() == Some(report.site.as_str());
+            rules.retain(|_, r| same_console && r.state == RuleState::Removed);
             let changed = note_rules(&tx, &edge, &rules, &now)?;
             let mut ch = Changes::default();
             for marker in rules.keys() {
@@ -1195,6 +1197,7 @@ mod tests {
             max_age_s: 86_400,
             updated_at: String::new(),
             multi_site_refused: false,
+            proven_url: String::new(),
         }
     }
 
@@ -1419,8 +1422,8 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(crate::db::schema::CORE.sql).unwrap();
         c.execute(
-            "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, refresh_s, max_age_s, updated_at)
-             VALUES ('a', 'g1', 'https://x', 'k', 300, 86400, 't')",
+            "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, refresh_s, max_age_s, updated_at, proven_url)
+             VALUES ('a', 'g1', 'https://x', 'k', 300, 86400, 't', 'https://x')",
             [],
         )
         .unwrap();
@@ -1496,8 +1499,8 @@ mod tests {
         // Another edge with its own controller can't change or end a's live rule,
         // whatever it claims; a's own report still can.
         tx.execute(
-            "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, refresh_s, max_age_s, updated_at)
-             VALUES ('x', 'g1', 'https://y', 'k', 300, 86400, 't')",
+            "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, refresh_s, max_age_s, updated_at, proven_url)
+             VALUES ('x', 'g1', 'https://y', 'k', 300, 86400, 't', 'https://y')",
             [],
         )
         .unwrap();
@@ -1628,6 +1631,14 @@ mod tests {
         }
         i.nat_rules[1].state = "owned".into();
         if let Some(c) = i.controllers.get_mut("a") {
+            c.proven_url = "https://before.example".into();
+        }
+        assert!(
+            cleanup_pending(&i, &m, &m.edges["a"]),
+            "the rule redirects as long as its removal waits for a new address to be proven"
+        );
+        if let Some(c) = i.controllers.get_mut("a") {
+            c.proven_url.clone_from(&c.url);
             c.multi_site_refused = true;
         }
         assert!(

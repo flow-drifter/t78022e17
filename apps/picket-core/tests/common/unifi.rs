@@ -81,17 +81,27 @@ pub async fn assign_simulated(
     server
 }
 
+/// The address `edge`'s controller has now.
+pub async fn address(c: &Core, edge: &FakeEdge) -> String {
+    let (_, v) = get(c, &format!("/unifi/controllers/{}", edge.id)).await;
+    v["url"].as_str().unwrap_or_default().to_owned()
+}
+
 /// `edge`'s controller generation now.
 pub async fn generation(c: &Core, edge: &FakeEdge) -> String {
     let (_, v) = get(c, &format!("/unifi/controllers/{}", edge.id)).await;
     v["generation"].as_str().unwrap_or_default().to_owned()
 }
 
-/// Posts `body` as `edge`'s read, under its controller's generation now unless it names one.
+/// Posts `body` as `edge`'s read, under its controller's generation and address now unless it names
+/// others.
 pub async fn post_read(c: &Core, edge: &FakeEdge, body: &Value) -> (StatusCode, Value) {
     let mut body = body.clone();
     if body.get("generation").is_none() {
         body["generation"] = json!(generation(c, edge).await);
+    }
+    if body.get("url").is_none() {
+        body["url"] = json!(address(c, edge).await);
     }
     post_read_as(edge, &body).await
 }

@@ -88,6 +88,11 @@ pub async fn controller(subnets: &[&str]) -> Server {
         name: "default".into(),
         role: "admin".into(),
         networks: vec![lan],
+        // Tells the console at another address.
+        devices: vec![
+            json!({"_id": "gateway", "mac": "f0:00:00:00:00:01", "name": "Gateway", "model": "TEST-GW",
+            "type": "udm", "adopted": true, "state": 1}),
+        ],
         ..Default::default()
     };
     Server::start(vec![site], std::time::Duration::ZERO).await

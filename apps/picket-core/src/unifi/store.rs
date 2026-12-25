@@ -63,7 +63,7 @@ pub fn snapshot_reads(c: &Connection) -> rusqlite::Result<BTreeMap<String, Strin
 
 const CONTROLLER_COLUMNS: &str =
     "generation, edge_id, url, api_key_secret, trust_store_id, pin_sha256, refresh_s,
-    max_age_s, updated_at, multi_site_refused";
+    max_age_s, updated_at, multi_site_refused, proven_url";
 
 fn controller_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Controller> {
     Ok(Controller {
@@ -77,6 +77,7 @@ fn controller_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Controller> {
         max_age_s: r.get::<_, i64>(7)?.try_into().unwrap_or(0),
         updated_at: r.get(8)?,
         multi_site_refused: r.get(9)?,
+        proven_url: r.get(10)?,
     })
 }
 
@@ -98,11 +99,69 @@ pub fn controller(c: &Connection, edge: &str) -> rusqlite::Result<Option<Control
     .optional()
 }
 
-/// Whether `a` and `b` reach the same console, with the same key and trust: anything else is
-/// another controller as far as what it said can be believed.
-fn same_controller(a: &Controller, b: &Controller) -> bool {
-    (&a.url, &a.api_key_secret, &a.trust_store, &a.pin_sha256)
-        == (&b.url, &b.api_key_secret, &b.trust_store, &b.pin_sha256)
+/// Whether `a` and `b` are reached with the same key and trust: with others, it is another controller
+/// as far as what it said can be believed.
+fn same_credentials(a: &Controller, b: &Controller) -> bool {
+    (&a.api_key_secret, &a.trust_store, &a.pin_sha256) == (&b.api_key_secret, &b.trust_store, &b.pin_sha256)
+}
+
+/// Which console a complete read shows, against the one recorded of the same generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Console {
+    /// The recorded one, or the first one read.
+    Same,
+    Other,
+    /// At a new address: the same site, but no gateway is connected to tell its console by.
+    Unclear,
+}
+
+/// Judges the read `s` of the controller `c`. Its site must always be the recorded one. At a new address
+/// the recorded gateway must be connected too: a copy of the site, restored on another console, has the
+/// same id.
+pub fn console(tx: &Transaction<'_>, c: &Controller, s: &SiteInventory) -> rusqlite::Result<Console> {
+    let Some((site, gateway)) = recorded_console(tx, &c.edge)? else {
+        return Ok(Console::Same);
+    };
+    if site != s.id {
+        return Ok(Console::Other);
+    }
+    if c.proven() {
+        return Ok(Console::Same);
+    }
+    let mut connected = connected_gateways(s).peekable();
+    Ok(if connected.peek().is_none() {
+        Console::Unclear
+    } else if connected.any(|m| Some(m) == gateway.as_deref()) {
+        Console::Same
+    } else {
+        Console::Other
+    })
+}
+
+fn connected_gateways(s: &SiteInventory) -> impl Iterator<Item = &str> {
+    s.devices
+        .iter()
+        .filter(|d| d.is_gateway && d.connected)
+        .map(|d| d.mac.as_str())
+}
+
+/// The site of `edge`'s snapshot, and the MAC of its console's gateway if one is known.
+fn recorded_console(c: &Connection, edge: &str) -> rusqlite::Result<Option<(String, Option<String>)>> {
+    c.query_row(
+        "SELECT site_id, gateway_mac FROM unifi_sites WHERE edge_id = ?1",
+        [edge],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
+/// The console at `edge`'s address in force is the one its generation is of.
+pub fn set_proven(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE unifi_controllers SET proven_url = url WHERE edge_id = ?1",
+        [edge],
+    )?;
+    Ok(())
 }
 
 /// Forgets what `edge`'s controller said: its snapshot and reads. Bindings and writes stay, under
@@ -127,7 +186,8 @@ fn renew(tx: &Transaction<'_>, now: Timestamp, column: &str, value: &str) -> rus
     for edge in edges {
         forget_controller(tx, &edge)?;
         tx.execute(
-            "UPDATE unifi_controllers SET generation = ?1, multi_site_refused = 0, updated_at = ?2
+            "UPDATE unifi_controllers SET generation = ?1, multi_site_refused = 0, updated_at = ?2,
+                proven_url = url
              WHERE edge_id = ?3",
             params![picket_api::ids::new_id64(), crate::util::ts(&now), edge],
         )?;
@@ -135,9 +195,8 @@ fn renew(tx: &Transaction<'_>, now: Timestamp, column: &str, value: &str) -> rus
     Ok(())
 }
 
-/// `edge`'s controller now reports another site under the same settings: as far as what it said
-/// can be believed, it is another controller, and starts anew.
-pub fn site_changed(tx: &Transaction<'_>, now: Timestamp, edge: &str) -> rusqlite::Result<()> {
+/// `edge`'s controller is another console than the one recorded ([`Console::Other`]): it starts anew.
+pub fn console_changed(tx: &Transaction<'_>, now: Timestamp, edge: &str) -> rusqlite::Result<()> {
     renew(tx, now, "edge_id", edge)
 }
 
@@ -151,29 +210,34 @@ pub fn trust_store_changed(tx: &Transaction<'_>, now: Timestamp, id: &str) -> ru
     renew(tx, now, "trust_store_id", id)
 }
 
-/// Sets `v.edge`'s controller (`v.generation` is ignored): the generation stays when `v` is the
-/// same controller ([`same_controller`]), else a new one starts and the old one's snapshot and
-/// reads go, in one transaction. Returns the controller as stored.
+/// Sets `v.edge`'s controller (`v.generation` is ignored). The generation stays when only its times
+/// change, and when only its address does and it is known which console to expect there: `proven_url`
+/// then stays behind until a read has shown it ([`console`]). Else a new generation starts, and the old
+/// one's snapshot and reads go, in one transaction. Returns the controller as stored.
 pub fn put_controller(tx: &Transaction, v: &Controller) -> CoreResult<Controller> {
-    let (generation, multi_site_refused) = match controller(tx, &v.edge)? {
-        Some(old) if same_controller(&old, v) => (old.generation, old.multi_site_refused),
+    let known = matches!(recorded_console(tx, &v.edge)?, Some((_, Some(_))));
+    let (generation, multi_site_refused, proven_url) = match controller(tx, &v.edge)? {
+        Some(old) if same_credentials(&old, v) && (old.url == v.url || known) => {
+            (old.generation, old.multi_site_refused, old.proven_url)
+        }
         _ => {
             forget_controller(tx, &v.edge)?;
-            (picket_api::ids::new_id64(), false)
+            (picket_api::ids::new_id64(), false, v.url.clone())
         }
     };
     let v = Controller {
         generation,
         multi_site_refused,
+        proven_url,
         ..v.clone()
     };
     tx.execute(
         "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, trust_store_id, pin_sha256,
-            refresh_s, max_age_s, updated_at, multi_site_refused)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            refresh_s, max_age_s, updated_at, multi_site_refused, proven_url)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(edge_id) DO UPDATE SET generation = ?2, url = ?3, api_key_secret = ?4,
             trust_store_id = ?5, pin_sha256 = ?6, refresh_s = ?7, max_age_s = ?8, updated_at = ?9,
-            multi_site_refused = ?10",
+            multi_site_refused = ?10, proven_url = ?11",
         params![
             v.edge,
             v.generation,
@@ -185,6 +249,7 @@ pub fn put_controller(tx: &Transaction, v: &Controller) -> CoreResult<Controller
             crate::util::sat_i64(v.max_age_s),
             v.updated_at,
             v.multi_site_refused,
+            v.proven_url,
         ],
     )?;
     // Shortening the lifetime revokes the tail of every current lease. Only a
@@ -849,7 +914,8 @@ pub fn snapshot_inventory(c: &Connection, edge: &str) -> rusqlite::Result<Option
     Ok(body.and_then(|b| serde_json::from_str(&b).ok()))
 }
 
-/// Stores `s` as `edge`'s snapshot, and the gateway it lists as the edge's.
+/// Stores `s` as `edge`'s snapshot, and the gateway it lists as the edge's. The console's gateway is the
+/// one connected: with none or several, the one known before stays.
 pub fn put_site(
     tx: &Transaction<'_>,
     edge: &str,
@@ -859,11 +925,14 @@ pub fn put_site(
     max_age_s: u64,
 ) -> CoreResult<()> {
     let body = serde_json::to_string(s).map_err(anyhow::Error::from)?;
+    let mut connected = connected_gateways(s);
+    let gateway_mac = connected.next().filter(|_| connected.next().is_none());
     tx.execute(
-        "INSERT INTO unifi_sites(edge_id, site_id, name, descr, read_id, observed_at, max_age_s, body_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO unifi_sites(edge_id, site_id, name, descr, read_id, observed_at, max_age_s, body_json,
+            gateway_mac)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(edge_id) DO UPDATE SET site_id = ?2, name = ?3, descr = ?4, read_id = ?5, observed_at = ?6,
-            max_age_s = ?7, body_json = ?8",
+            max_age_s = ?7, body_json = ?8, gateway_mac = coalesce(?9, gateway_mac)",
         params![
             edge,
             s.id,
@@ -872,7 +941,8 @@ pub fn put_site(
             read_id,
             observed_at,
             crate::util::sat_i64(max_age_s),
-            body
+            body,
+            gateway_mac
         ],
     )?;
     let known = tx

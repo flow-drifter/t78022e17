@@ -222,7 +222,7 @@ fn failed(e: ControllerError) -> WriteResult {
 
 /// Whether `authority` lets the edge write to the controller of `cfg`.
 fn granted(cfg: &ControllerConfig, authority: Option<&ControllerAuthority>) -> bool {
-    authority.is_some_and(|a| a.generation == cfg.generation)
+    authority.is_some_and(|a| a.generation == cfg.generation && a.url == cfg.url)
 }
 
 /// Whether the edge may still write to the controller `built` names, checked right before each
@@ -1098,6 +1098,12 @@ impl Worker {
         }
     }
 
+    /// The generation Core lets the edge write under now, if it is `cfg`'s: Core has then seen that
+    /// `cfg`'s address reaches the console the generation is of.
+    fn proven_generation(&self, cfg: &ControllerConfig) -> Option<String> {
+        granted(cfg, self.edge.controller.requests().authority.as_ref()).then(|| cfg.generation.clone())
+    }
+
     /// The console the last complete read came from.
     fn console(&self) -> Option<LedgerConsole> {
         let site = self.last.as_ref()?.site.as_ref()?;
@@ -1115,12 +1121,13 @@ impl Worker {
         let path = self.edge.layout.unifi_state_json();
         let url = cfg.url.clone();
         let console = self.console();
+        let proven = self.proven_generation(cfg);
         let site = site.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
             let Ok(ledger) = StateLedger::load(&path, ManagedOwner::Edge) else {
                 return Some(Vec::new());
             };
-            let matches = |c| ledger_matches_controller(&ledger, &url, site.as_deref(), c);
+            let matches = |c| ledger_matches_controller(&ledger, &url, site.as_deref(), c, proven.as_deref());
             if !matches(console.as_ref()) {
                 // At another address only the console tells whose the ledger is.
                 let unclear = console.is_none() && matches(ledger.console.as_ref());
@@ -1172,6 +1179,7 @@ impl Worker {
         let path = self.edge.layout.unifi_state_json();
         let url = cfg.url.clone();
         let console = self.console();
+        let proven = self.proven_generation(cfg);
         let generation = cfg.generation.clone();
         let site = site.map(str::to_owned);
         let live_names = live_names.clone();
@@ -1189,7 +1197,13 @@ impl Worker {
                     return Ok(());
                 }
             };
-            if !ledger_matches_controller(&ledger, &url, site.as_deref(), console.as_ref()) {
+            if !ledger_matches_controller(
+                &ledger,
+                &url,
+                site.as_deref(),
+                console.as_ref(),
+                proven.as_deref(),
+            ) {
                 tracing::warn!(
                     "preserving {}: recorded controller/site differs from active controller; run cleanup-unifi against the previous controller first",
                     path.display()
@@ -1992,6 +2006,7 @@ impl Worker {
                 Inventory {
                     read_id,
                     generation: cfg.generation.clone(),
+                    url: cfg.url.clone(),
                     started_at,
                     observed_at: Timestamp::now().max(started_at),
                     error: Some(ControllerError::new(code::TIMEOUT, "the read took too long")),
@@ -2380,17 +2395,20 @@ fn merge_ledger(
 
 /// Whether `ledger` belongs to `(url, site)`: its entries may be used there, and it may be updated
 /// without clobbering resources tracked on a different controller or site. Another origin is the same
-/// controller if it reaches the recorded `console`. Empty ledgers always match.
+/// controller if it reaches the recorded `console`, or if Core has `proven` the generation recorded
+/// there. Empty ledgers always match.
 fn ledger_matches_controller(
     ledger: &StateLedger,
     url: &str,
     site: Option<&str>,
     console: Option<&LedgerConsole>,
+    proven: Option<&str>,
 ) -> bool {
     if ledger.resources.is_empty() {
         return true;
     }
-    let same_console = console.is_some() && console == ledger.console.as_ref();
+    let same_console = console.is_some() && console == ledger.console.as_ref()
+        || proven.is_some() && proven == ledger.controller_generation.as_deref();
     if !same_console && let Some(recorded_url) = ledger.controller_url.as_deref() {
         let want = picket_unifi::client::Origin::parse(url).ok();
         let have = picket_unifi::client::Origin::parse(recorded_url).ok();
@@ -2532,15 +2550,15 @@ mod tests {
         let mut l = StateLedger::new(ManagedOwner::Edge);
         l.controller_url = Some("not an address".into());
         assert!(
-            ledger_matches_controller(&l, url, None, None),
+            ledger_matches_controller(&l, url, None, None, None),
             "nothing is recorded"
         );
         l.resources.push(tracked(ResourceKind::NatRule, "a", &[]));
         l.site = Some("default".into());
-        assert!(!ledger_matches_controller(&l, url, Some("default"), None));
+        assert!(!ledger_matches_controller(&l, url, Some("default"), None, None));
         l.controller_url = Some("https://192.0.2.1:443/".into());
-        assert!(ledger_matches_controller(&l, url, Some("default"), None));
-        assert!(!ledger_matches_controller(&l, url, Some("other"), None));
+        assert!(ledger_matches_controller(&l, url, Some("default"), None, None));
+        assert!(!ledger_matches_controller(&l, url, Some("other"), None, None));
 
         let console = |site_id: &str, gateway_mac: &str| LedgerConsole {
             site_id: site_id.into(),
@@ -2548,7 +2566,7 @@ mod tests {
         };
         let here = console("s1", "f0:00:00:00:00:01");
         let elsewhere = |l: &StateLedger, site: &str, c: Option<&LedgerConsole>| {
-            ledger_matches_controller(l, "https://192.0.2.2", Some(site), c)
+            ledger_matches_controller(l, "https://192.0.2.2", Some(site), c, None)
         };
         assert!(!elsewhere(&l, "default", None));
         assert!(!elsewhere(&l, "default", Some(&here)), "no console is recorded");
@@ -2563,6 +2581,14 @@ mod tests {
             "default",
             Some(&console("s2", "f0:00:00:00:00:01"))
         ));
+
+        // Core has judged the address: the generation it lets the edge write under is recorded.
+        l.controller_generation = Some("g1".into());
+        let proven = |site: &str, generation: &str| {
+            ledger_matches_controller(&l, "https://192.0.2.2", Some(site), None, Some(generation))
+        };
+        assert!(proven("default", "g1"));
+        assert!(!proven("default", "g2") && !proven("other", "g1"));
     }
 
     const TARGET: &str = "192.0.2.1:5353";

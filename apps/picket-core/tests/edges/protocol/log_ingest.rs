@@ -1527,6 +1527,7 @@ async fn key_change_before_unifi_inventory_and_topology_storage_commits_nothing(
         let initial_inv = json!({
             "read_id": "r-init",
             "generation": generation,
+            "url": "https://192.0.2.1",
             "started_at": t0,
             "observed_at": t0,
             "clock_synced": true,
@@ -1609,6 +1610,7 @@ async fn key_change_before_unifi_inventory_and_topology_storage_commits_nothing(
         let revoked_inv = json!({
             "read_id": "r-revoked",
             "generation": generation,
+            "url": "https://192.0.2.1",
             "started_at": t1,
             "observed_at": t1,
             "clock_synced": true,

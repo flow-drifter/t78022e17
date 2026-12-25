@@ -63,6 +63,7 @@ import {
   connectionWords,
   deleteEdgePath,
   isControllerGenerationChange,
+  isControllerTrustChange,
   isNatCleanupDismissible,
   normalizeEdgeKey,
   normalizeSha256Pin,
@@ -2359,6 +2360,22 @@ function buildControllerSecretOptions(
   return [{ value: "", label: "Select secret…" }, ...secretOptions];
 }
 
+function ControllerChangeEffect({ addressOnly }: Readonly<{ addressOnly: boolean }>) {
+  return addressOnly ? (
+    <>
+      If the same console answers at the new address, network assignments and policies stay in force. If another one
+      does, or Core never saw this console's gateway, Core clears prior controller reads and suspends them until you
+      confirm them again in Networks.
+    </>
+  ) : (
+    <>
+      Changing the API key secret or certificate trust starts a new controller generation. Core clears prior controller
+      reads and suspends existing network assignments and policies until you confirm them again in Networks after the
+      first complete read.
+    </>
+  );
+}
+
 function ControllerReplaceDialog({
   replaceConfirm,
   saving,
@@ -2371,6 +2388,8 @@ function ControllerReplaceDialog({
   onConfirm: (state: ControllerReplaceConfirmState) => void;
 }>) {
   const active = useShellOverlay();
+  const addressOnly =
+    replaceConfirm !== null && !isControllerTrustChange(replaceConfirm.body, replaceConfirm.baseline);
   return (
     <Dialog.Root
       open={active && replaceConfirm !== null}
@@ -2382,7 +2401,7 @@ function ControllerReplaceDialog({
         <Dialog.Backdrop className="scrim" />
         <Dialog.Popup className="popup editor" finalFocus={active ? undefined : false}>
           <div className="editor-head">
-            <Dialog.Title>Replace UniFi controller?</Dialog.Title>
+            <Dialog.Title>{addressOnly ? "Change the console's address?" : "Replace UniFi controller?"}</Dialog.Title>
             <Dialog.Close className="icon" aria-label="Close dialog" disabled={saving}>
               <X />
             </Dialog.Close>
@@ -2396,9 +2415,7 @@ function ControllerReplaceDialog({
               }}
             >
               <p>
-                Changing the console URL, API key secret, or certificate trust starts a new controller generation. Core
-                clears prior controller reads and suspends existing network assignments and policies until you confirm
-                them again in Networks after the first complete read.
+                <ControllerChangeEffect addressOnly={addressOnly} />
               </p>
               <FactList
                 rows={[
@@ -2419,7 +2436,7 @@ function ControllerReplaceDialog({
                   Cancel
                 </Dialog.Close>
                 <button type="submit" className="primary action destructive" disabled={saving}>
-                  Replace controller
+                  {addressOnly ? "Change address" : "Replace controller"}
                 </button>
               </div>
             </form>
@@ -2544,19 +2561,16 @@ function ControllerSettingsForm({
   // older revision.
   if (draft !== null && !dirty) setDraft(null);
 
+  const edited = {
+    url: parseControllerOrigin(url) ?? url.trim(),
+    api_key_secret: secretName.trim(),
+    trust_store: trustStore.trim() || null,
+    pin_sha256: normalizedPreviewPin,
+  };
   const isGenerationEdit = Boolean(
-    controller &&
-      !pemDigestPending &&
-      isControllerGenerationChange(
-        {
-          url: parseControllerOrigin(url) ?? url.trim(),
-          api_key_secret: secretName.trim(),
-          trust_store: trustStore.trim() || null,
-          pin_sha256: normalizedPreviewPin,
-        },
-        controller,
-      ),
+    controller && !pemDigestPending && isControllerGenerationChange(edited, controller),
   );
+  const isAddressEdit = Boolean(isGenerationEdit && controller && !isControllerTrustChange(edited, controller));
 
   function resetDraft() {
     setDraft(null);
@@ -2740,10 +2754,14 @@ function ControllerSettingsForm({
       )}
       {!isGenerationEdit && <ControllerReadFeedbackNotes unifiStatus={unifiStatus} controller={controller} go={go} />}
       {dirty && isGenerationEdit && (
-        <Note severity="warning" title="Controller replacement starts a new generation">
+        <Note
+          severity="warning"
+          title={
+            isAddressEdit ? "The same console must answer there" : "Controller replacement starts a new generation"
+          }
+        >
           <p>
-            Changing the console URL, API key secret, or certificate trust clears prior controller reads and suspends
-            network assignments and policies until you confirm them again in Networks.
+            <ControllerChangeEffect addressOnly={isAddressEdit} />
           </p>
         </Note>
       )}

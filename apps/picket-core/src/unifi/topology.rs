@@ -119,7 +119,10 @@ pub async fn ingest(
                 return Ok::<_, CoreError>(Outcome::KeyGone);
             }
             // Read under a controller since replaced: the edge reads again under the new one.
-            if super::store::generation(&tx, &edge)?.as_deref() != Some(t.generation.as_str()) {
+            // So it does while it isn't known which console answers at a new address.
+            if !super::store::controller(&tx, &edge)?
+                .is_some_and(|c| c.generation == t.generation && c.proven())
+            {
                 return Ok(Outcome::StaleGeneration);
             }
             // Only the site the edge's snapshot is of: its controller's one site.

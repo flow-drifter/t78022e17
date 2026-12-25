@@ -66,6 +66,9 @@ async fn request_write(c: &common::Core, edge: &FakeEdge, op: Value) -> Value {
     w
 }
 
+/// The certificate of another console: with another pin, an address is another controller's.
+const OTHER_PIN: &str = "abababababababababababababababababababababababababababababababab";
+
 /// Sets `edge`'s own controller: the default settings with `extra` over them.
 async fn connect(c: &common::Core, edge: &FakeEdge, extra: Value) -> Value {
     let mut body = json!({"url": "https://192.168.1.1", "api_key_secret": "unifi_key"});
@@ -381,7 +384,12 @@ async fn binding_saves_require_the_preview_read() {
     assert_eq!(remaining.as_array().unwrap().len(), 1);
     assert_eq!(remaining[0]["profile"], "home");
     // The binding remains removable once another controller replaced its own.
-    connect(&c, &edge, json!({"url": "https://192.168.9.1"})).await;
+    connect(
+        &c,
+        &edge,
+        json!({"url": "https://192.168.9.1", "pin_sha256": OTHER_PIN}),
+    )
+    .await;
     let (_, inactive) = send_ui(&c, Method::POST, "/unifi/preview", Some(remove.clone())).await;
     assert_eq!(inactive["edges"][0]["read_id"], "");
     assert_eq!(
@@ -570,7 +578,7 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
         );
         assert_eq!(
             e.manifest(None).await.2["requests"]["controller_authority"],
-            json!({"generation": generation(&c, e).await})
+            json!({"generation": generation(&c, e).await, "url": cfg["unifi"]["controller"]["url"]})
         );
     }
     // No read yet: no lease.
@@ -1163,7 +1171,12 @@ async fn a_replaced_controller_inherits_nothing() {
     .await;
 
     // Another console, the same site and object ids.
-    connect(&c, &e1, json!({"url": "https://192.168.1.2"})).await;
+    connect(
+        &c,
+        &e1,
+        json!({"url": "https://192.168.1.2", "pin_sha256": OTHER_PIN}),
+    )
+    .await;
     let new = generation(&c, &e1).await;
     assert_ne!(new, old);
     // Check after the new console configuration has reached the edge.
@@ -1224,7 +1237,12 @@ async fn a_replaced_controller_inherits_nothing() {
     assert_eq!((st, &v[0]["state"]), (StatusCode::OK, &json!("active")), "{v}");
     let (l3, _) = assigned(&e1, |a| a["networks"][0]["profile"] == "home").await;
     // Changing only the refresh period keeps the controller and what it said.
-    connect(&c, &e1, json!({"url": "https://192.168.1.2", "refresh_s": 120})).await;
+    connect(
+        &c,
+        &e1,
+        json!({"url": "https://192.168.1.2", "pin_sha256": OTHER_PIN, "refresh_s": 120}),
+    )
+    .await;
     assert_eq!(generation(&c, &e1).await, new);
     assert_eq!(lease_now(&e1).await["id"], l3["id"]);
 }
@@ -2887,7 +2905,12 @@ async fn an_edge_keeps_its_gateway_while_its_controller_is_replaced() {
     assert_eq!(gateway(&e1).await, "d-1");
     assert_eq!(gateway(&e2).await, Value::Null, "another edge's read");
 
-    connect(&c, &e1, json!({"url": "https://192.168.1.2"})).await;
+    connect(
+        &c,
+        &e1,
+        json!({"url": "https://192.168.1.2", "pin_sha256": OTHER_PIN}),
+    )
+    .await;
     let (_, devices) = get(&c, &format!("/unifi/devices?edge={}", e1.id)).await;
     assert_eq!(devices, json!([]), "the old controller's inventory is gone");
     assert_eq!(gateway(&e1).await, "d-1", "its gateway is not");
@@ -3594,6 +3617,7 @@ async fn an_unsynced_core_refuses_reads_its_clock_disagrees_with() {
     let of = |id: &str, at: Timestamp| {
         let mut r = read(id, at, true, "Emma");
         r["generation"] = json!(g);
+        r["url"] = json!("https://192.168.1.1");
         r
     };
     let inventory = picket_api::edge_api::paths::UNIFI_INVENTORY;
@@ -3907,7 +3931,12 @@ async fn saved_network_policy_can_be_turned_off_before_replacement_controller_re
     assert_eq!(saved["policy"]["destination"], "enforce", "{saved}");
 
     // Replacing the controller drops the snapshot and starts a new generation.
-    connect(&c, &e1, json!({"url": "https://192.168.1.2"})).await;
+    connect(
+        &c,
+        &e1,
+        json!({"url": "https://192.168.1.2", "pin_sha256": OTHER_PIN}),
+    )
+    .await;
     let g2 = generation(&c, &e1).await;
     assert_ne!(g2, g1);
 
@@ -4523,6 +4552,245 @@ async fn deleting_and_recreating_profiles_frees_queued_unifi_writes() {
     );
 }
 
+/// The controller in force of `edge`'s manifest: its generation, and the address the edge may write at.
+async fn writable_at(edge: &FakeEdge) -> Option<(String, String)> {
+    let a = edge.manifest(None).await.2["requests"]["controller_authority"].clone();
+    Some((
+        a["generation"].as_str()?.to_owned(),
+        a["url"].as_str()?.to_owned(),
+    ))
+}
+
+/// Only the console's address changes: bindings, the assignment's lease and the redirects go on. The
+/// edge may write again once a read at the new address has shown the same site and gateway, and at
+/// once when the old address comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_address_of_the_same_console_keeps_everything_in_force() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_800_000_000).unwrap());
+    let (c, e1, _e2) = setup_at(json!({}), &time).await;
+    let render = || async { c.state.edges.publisher.render(&c.state, None).await.unwrap() };
+    let (old, new) = ("https://192.168.1.1", "https://console.example");
+    let ago = |s| time.now() - jiff::SignedDuration::from_secs(s);
+    let with_nat = |id: &str, at| {
+        let mut r = read(id, at, true, "Emma");
+        r["capabilities"]["nat"] = json!(true);
+        r
+    };
+    post_read(&c, &e1, &with_nat("r1", ago(50))).await;
+    bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
+    let g = generation(&c, &e1).await;
+    put_policy(
+        &c,
+        &e1.id,
+        &g,
+        json!({"network": "lan", "destination": "monitor"}),
+    )
+    .await;
+    render().await;
+    let before = e1.manifest(None).await.2;
+    assert!(before["assignment"]["id"].is_string(), "{before}");
+    assert!(before["requests"]["controller_nat"][0].is_object(), "{before}");
+    assert_eq!(writable_at(&e1).await, Some((g.clone(), old.to_owned())));
+    let in_force = |m: &Value| {
+        assert_eq!(m["assignment"]["id"], before["assignment"]["id"], "{m}");
+        assert_eq!(
+            m["requests"]["controller_nat"], before["requests"]["controller_nat"],
+            "{m}"
+        );
+    };
+    let bound = || async {
+        let state = get(&c, "/unifi/bindings").await.1[0]["state"].clone();
+        let rows = policies(&c, &format!("?edge={}", e1.id)).await;
+        let lan = row(&rows, &e1.id, "lan");
+        assert_eq!(
+            (state, &lan["suspended"]),
+            (json!("active"), &Value::Null),
+            "{lan}"
+        );
+    };
+
+    // The new address, before any read there: nothing changes, and the edge may write nothing.
+    connect(&c, &e1, json!({"url": new})).await;
+    assert_eq!(generation(&c, &e1).await, g);
+    render().await;
+    let m = e1.manifest(None).await.2;
+    in_force(&m);
+    assert_eq!(
+        m["assignment"], before["assignment"],
+        "the lease isn't renewed either"
+    );
+    assert_eq!(writable_at(&e1).await, None);
+    assert_eq!(e1.config(None).await.2["unifi"]["controller"]["url"], new);
+    bound().await;
+
+    // What was read at the old address says nothing of the new one, and what may be another console's
+    // refuses nothing.
+    let mut late = with_nat("r2", ago(40));
+    late["url"] = json!(old);
+    assert_error(
+        post_read(&c, &e1, &late).await,
+        StatusCode::CONFLICT,
+        "stale_generation",
+    );
+    let mut several = read("r3", ago(35), false, "Emma");
+    several.as_object_mut().unwrap().remove("site");
+    several["error"] = json!({"code": "multi_site_unsupported", "detail": "two sites"});
+    assert_eq!(post_read(&c, &e1, &several).await.0, StatusCode::OK);
+    // Nor does a read tell the console without a connected gateway.
+    let mut unclear = with_nat("r4", ago(30));
+    unclear["site"]["devices"][0]["connected"] = json!(false);
+    unclear["site"]["networks"] = json!([]);
+    let (st, v) = post_read(&c, &e1, &unclear).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(false)), "{v}");
+    let last = edge_status(&c, &e1).await["last_read"].clone();
+    assert_eq!(last["error"]["code"], "console_unproven", "{last}");
+    render().await;
+    let m = e1.manifest(None).await.2;
+    in_force(&m);
+    assert_eq!(m["assignment"], before["assignment"]);
+    assert_eq!(writable_at(&e1).await, None);
+
+    // The way back needs no read: that address is proven.
+    connect(&c, &e1, json!({})).await;
+    render().await;
+    in_force(&e1.manifest(None).await.2);
+    assert_eq!(writable_at(&e1).await, Some((g.clone(), old.to_owned())));
+
+    // The same site and gateway at the new address prove it.
+    connect(&c, &e1, json!({"url": new})).await;
+    let (st, v) = post_read(&c, &e1, &with_nat("r5", ago(20))).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    until("the edge may write at the new address", || async {
+        writable_at(&e1).await == Some((g.clone(), new.to_owned()))
+    })
+    .await;
+    in_force(&e1.manifest(None).await.2);
+    bound().await;
+
+    // Now the old one is the new one.
+    connect(&c, &e1, json!({})).await;
+    render().await;
+    assert_eq!(writable_at(&e1).await, None);
+    post_read(&c, &e1, &with_nat("r6", ago(10))).await;
+    until("and at the old one again", || async {
+        writable_at(&e1).await == Some((g.clone(), old.to_owned()))
+    })
+    .await;
+    in_force(&e1.manifest(None).await.2);
+    bound().await;
+}
+
+/// A config Core holds back follows the console's address too: without its controller, the edge would
+/// refuse DNS and read nothing that could prove the new address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_config_follows_the_consoles_address() {
+    use picket_api::envelope::{self, KeyPair};
+    use picket_core::edges::publish::HeldReason;
+
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_800_000_000).unwrap());
+    let (c, e1, _e2) = setup_at(json!({}), &time).await;
+    let publisher = &c.state.edges.publisher;
+    let mut h = hello("initial");
+    h["have"]["secrets_key"] = json!(KeyPair::generate().unwrap().report());
+    let (ws, _) = e1.session(h).await;
+    let ago = |s| time.now() - jiff::SignedDuration::from_secs(s);
+    post_read(&c, &e1, &read("r1", ago(20), true, "Emma")).await;
+    bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
+    common::settled(&c).await;
+    publisher.render(&c.state, None).await.unwrap();
+    let before = e1.config(None).await.2["unifi"]["controller"].clone();
+    let lease = e1.manifest(None).await.2["assignment"].clone();
+    assert!(!before["api_key_revision"].as_str().unwrap().is_empty());
+    drop(ws);
+
+    let mut h = hello("unsealable");
+    let unsealable = envelope::PublicKey::new(
+        [0; envelope::X25519_PUBLIC_LEN],
+        [0; envelope::ML_KEM_768_PUBLIC_LEN],
+    );
+    h["have"]["secrets_key"] = json!(unsealable.to_report());
+    let (_ws, _) = e1.session(h).await;
+    for url in ["https://console.example", "https://192.168.1.1"] {
+        connect(&c, &e1, json!({"url": url})).await;
+        publisher.render(&c.state, None).await.unwrap();
+        assert_eq!(
+            publisher.served(&e1.id).1.held.unwrap().reason,
+            HeldReason::CannotSeal
+        );
+        let mut want = before.clone();
+        want["url"] = json!(url);
+        assert_eq!(e1.config(None).await.2["unifi"]["controller"], want);
+        assert_eq!(e1.manifest(None).await.2["assignment"], lease);
+    }
+}
+
+/// Anything but the address of the same console is another controller: its networks wait to be confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_console_or_other_trust_needs_the_networks_confirmed() {
+    let new = "https://console.example";
+    let another_site = |r: &mut Value| r["site"]["id"] = json!("s2");
+    let another_gateway = |r: &mut Value| r["site"]["devices"][0]["mac"] = json!("dd:00:00:00:00:09");
+    type Change = fn(&mut Value);
+    let read_there: [(&str, Change); 2] = [("site", another_site), ("gateway", another_gateway)];
+    for (what, change) in read_there {
+        let time =
+            picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_800_000_000).unwrap());
+        let (c, e1, _e2) = setup_at(json!({}), &time).await;
+        let ago = |s| time.now() - jiff::SignedDuration::from_secs(s);
+        post_read(&c, &e1, &read("r1", ago(20), true, "Emma")).await;
+        bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
+        let g = generation(&c, &e1).await;
+        connect(&c, &e1, json!({"url": new})).await;
+        let mut r = read("r2", ago(10), true, "Emma");
+        change(&mut r);
+        assert_error(
+            post_read(&c, &e1, &r).await,
+            StatusCode::CONFLICT,
+            "stale_generation",
+        );
+        assert_ne!(generation(&c, &e1).await, g, "another {what}");
+        let state = get(&c, "/unifi/bindings").await.1[0]["state"].clone();
+        assert_eq!(state, "controller_changed", "another {what}");
+        // It is the console of the new generation, whose networks can be confirmed.
+        r["read_id"] = json!("r3");
+        let (st, v) = post_read(&c, &e1, &r).await;
+        assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    }
+
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_800_000_000).unwrap());
+    let (c, e1, _e2) = setup_at(json!({}), &time).await;
+    put_secret(&c, "other_key", "k-456").await;
+    put_entity(
+        &c,
+        "trust-stores",
+        "private",
+        json!({"id": "private", "name": "private", "mozilla_roots": true}),
+    )
+    .await;
+    let mut g = generation(&c, &e1).await;
+    // Each also together with a new address; the last has no gateway recorded to know the console by.
+    for (i, extra) in [
+        json!({"pin_sha256": OTHER_PIN}),
+        json!({"url": new, "api_key_secret": "other_key"}),
+        json!({"url": new, "trust_store": "private"}),
+        json!({"url": new, "pin_sha256": OTHER_PIN}),
+        json!({"url": "https://192.168.1.9", "pin_sha256": OTHER_PIN}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut r = read(&format!("t{i}"), time.now(), true, "Emma");
+        if i == 4 {
+            r["site"]["devices"] = json!([]);
+        }
+        post_read(&c, &e1, &r).await;
+        connect(&c, &e1, extra.clone()).await;
+        let now = generation(&c, &e1).await;
+        assert_ne!(now, g, "{extra}");
+        g = now;
+    }
+}
+
 /// #768: A `multi_site_unsupported` read immediately republishes a manifest withholding
 /// `controller_authority`, queued writes and NAT requests while keeping the existing DNS lease;
 /// the refusal survives >20 subsequent failures (pruning) and rejected complete reads, and clears
@@ -4688,7 +4956,12 @@ async fn failed_lease_save_preserves_valid_lease_while_generation_conflict_withd
     assert_eq!(e1.manifest(None).await.2["assignment"]["read_id"], "r-save-2");
 
     // Replacing the controller (new generation) withdraws the old lease cleanly.
-    connect(&c, &e1, json!({"url": "https://192.0.2.99"})).await;
+    connect(
+        &c,
+        &e1,
+        json!({"url": "https://192.0.2.99", "pin_sha256": OTHER_PIN}),
+    )
+    .await;
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
     assert!(
         e1.manifest(None).await.2["assignment"].is_null(),
@@ -5032,7 +5305,12 @@ async fn write_view_exposes_generation_and_edge_deletion_exposes_pending_cleanup
     let w1_id = w1["id"].as_str().unwrap().to_owned();
 
     // Replace the controller (gen2), post a read, and create a write under gen2.
-    connect(&c, &e1, json!({"url": "https://new-console.example"})).await;
+    connect(
+        &c,
+        &e1,
+        json!({"url": "https://new-console.example", "pin_sha256": OTHER_PIN}),
+    )
+    .await;
     let gen2 = generation(&c, &e1).await;
     assert_ne!(gen1, gen2);
     let mut r2 = read("r-809-2", Timestamp::now(), true, "Emma");
@@ -5347,7 +5625,12 @@ async fn inactive_primary_and_additional_bindings_remove_before_read_and_unblock
     let stale_token = old_preview["edges"][0]["token"].as_str().unwrap().to_owned();
 
     // Replace controller without a complete inventory read yet: no network, policy, or NAT row.
-    connect(&c, &e1, json!({"url": "https://192.168.9.1"})).await;
+    connect(
+        &c,
+        &e1,
+        json!({"url": "https://192.168.9.1", "pin_sha256": OTHER_PIN}),
+    )
+    .await;
     assert_eq!(get(&c, "/unifi/networks").await.1, json!([]));
     assert_eq!(get(&c, "/unifi/network-policies").await.1, json!([]));
     let (_, bindings) = get(&c, "/unifi/bindings").await;
