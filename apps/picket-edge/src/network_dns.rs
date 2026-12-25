@@ -13,7 +13,8 @@
 //!   last run left. A controller location never decides,
 //!   and while no fresh read is at hand the last resolution stays (the jumps and IPv6 reject in
 //!   force stay in force), but it proves nothing: no network is reported verified and no
-//!   target is offered until a fresh read resolves it again.
+//!   target is offered until a fresh read resolves it again. Without an assignment only the IPv6
+//!   reject stays ([`Ingress::unassigned`]).
 //! - **Helper** ([`apply_parts`]): each resolved network's destination mode becomes its
 //!   interface's [`FwMode`]; each redirected network gets a redirect check toward the port of the
 //!   edge's `dns` listener, for its IPv4 DNS, and the reject of its IPv6 DNS. The helper alone
@@ -65,6 +66,9 @@ pub struct Ingress {
     /// The last interface read failed: the links are the last resolution, kept for what the
     /// helper enforces but proving nothing ([`Self::verified`]).
     pub stale: bool,
+    /// While the edge has no assignment, the interface each network was last found on
+    /// ([`Self::unassigned`]). Only the redirect checks go by it, for the reject of IPv6 DNS.
+    pub kept: BTreeMap<String, String>,
 }
 
 impl Ingress {
@@ -85,6 +89,22 @@ impl Ingress {
             );
         }
         self.link(network)
+    }
+
+    /// What follows once the edge has no assignment: no network is found, so the jumps that let
+    /// through what lookups opened go, and UniFi's block refuses every destination again. The reject
+    /// of IPv6 DNS is the helper's own, so it stays on the interfaces last found.
+    pub fn unassigned(&self, cfg: &EdgeConfig) -> Self {
+        let found = self
+            .networks
+            .iter()
+            .filter_map(|(n, r)| Some((n, r.as_ref().ok()?)));
+        let mut kept = self.kept.clone();
+        kept.extend(found.map(|(n, l)| (n.clone(), l.interface.clone())));
+        Self {
+            kept,
+            ..ingress(cfg, None, &Table::default())
+        }
     }
 }
 
@@ -195,20 +215,28 @@ fn redirect_proven(cfg: &EdgeConfig, d: &DnsCoverage) -> bool {
 }
 
 /// What the helper applies for the config's networks: interface modes and redirect checks.
+///
+/// `Enforce` blocks nothing: UniFi's own `Block All` does, and the helper's jump above it only lets
+/// through what a lookup or an allow opened. So leaving a mode out closes the network. A redirect
+/// check left out takes the reject of IPv6 DNS away, which opens it.
 pub fn apply_parts(cfg: &EdgeConfig, ing: &Ingress) -> (Vec<InterfaceMode>, Vec<RedirectCheck>) {
     let mut modes = Vec::new();
     let port = dns_listener(cfg).map(|(_, port)| port);
     let mut redirected = BTreeSet::new();
     for p in policies(cfg) {
-        let Ok(link) = ing.link(&p.network) else { continue };
-        if p.destination != FwMode::Off {
+        let link = ing.link(&p.network).ok();
+        if p.destination != FwMode::Off
+            && let Some(link) = link
+        {
             modes.push(InterfaceMode {
                 name: link.interface.clone(),
                 mode: p.destination,
             });
         }
-        if p.redirect {
-            redirected.insert(link.interface.clone());
+        if p.redirect
+            && let Some(interface) = link.map(|l| &l.interface).or_else(|| ing.kept.get(&p.network))
+        {
+            redirected.insert(interface.clone());
         }
     }
     let checks = port

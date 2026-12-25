@@ -628,7 +628,8 @@ fn applied(f: &Fake) -> Vec<Vec<String>> {
 
 /// After a start the helper is asked for nothing until the config's networks could be looked
 /// up, so it keeps the rules of the edge's last run (#746). Once they were, a failed interface
-/// read changes nothing either, but an assignment core withdrew takes the rules out.
+/// read changes nothing either, but an assignment core withdrew takes the jumps out, also while the
+/// interfaces can't be read.
 #[tokio::test]
 async fn networks_that_cant_be_looked_up_leave_the_helpers_rules_alone() {
     let f = fake(Duration::ZERO);
@@ -654,7 +655,6 @@ async fn networks_that_cant_be_looked_up_leave_the_helpers_rules_alone() {
     assert!(c.ingress().verified("lan").unwrap_err().contains("interfaces"));
     c.snapshot().await;
     assert_eq!(applied(&f).len(), 1, "the rules stay: {:?}", applied(&f));
-    c.interfaces.set(links());
     c.refresh_ingress(&Assignments::default());
     assert!(until(T, || applied(&f).last().is_some_and(Vec::is_empty)).await);
 }

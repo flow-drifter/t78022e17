@@ -3387,6 +3387,141 @@ async fn a_restart_keeps_an_enforced_network_and_what_it_opened() {
     r.shutdown().await;
 }
 
+/// An edge that loses its assignment closes its networks (#2413): its fetch fails, its lease can't be
+/// stored, or core withdraws it. DNS refuses, UniFi's block refuses every destination again, those a
+/// lookup had opened too, and the helper goes on rejecting IPv6 DNS. A config without a profile for
+/// the network ends that, and one that gives it a profile again brings the reject back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edge_that_loses_its_assignment_closes_its_networks() {
+    let h = helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let mut tune = links_tuning(&d, &h);
+    // The config's listener is on every address, as core gives it; the test's is on a free port.
+    let bind = "127.0.0.1:0".parse().unwrap();
+    tune.dns.binds.insert("lan-dns", bind);
+    let r = start_service(&d, tune).await;
+    let env = Env { core, up, _d: d, r };
+    let edge = Arc::clone(env.edge());
+    let cfg = |n: u32, profile: bool| {
+        let mut c = config(&env.up, None);
+        c["listeners"][0]["bind"] = "[::]:5335".into();
+        c["logging"]["spool_after_s"] = n.into();
+        let lan = json!({"network": "lan", "destination": "enforce", "redirect": true});
+        c["unifi"]["networks"] = if profile { json!([lan]) } else { json!([]) };
+        c
+    };
+    let site = |n: u8| {
+        let mut a = assignment();
+        a.clients.push(client(100 + n, &["kids"]));
+        a
+    };
+    // What the helper has in a table, by the chain it jumps to.
+    let jumps = |f, to: &str| {
+        let table = h.b.table(f, TableName::Filter).render("filter", false);
+        let to = format!(" -j {to}");
+        let lines = table.lines().filter(|l| l.ends_with(&to));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let opens = || [Family::V4, Family::V6].map(|f| jumps(f, "PICKET-FWD").len());
+    let rejects = || jumps(Family::V6, "PICKET-DNS6");
+    let live = async |m: &str| {
+        let applied = |a: &picket_api::session::ActivationStatus| {
+            a.target.as_deref() == Some(m) && a.state == picket_api::session::ActivationState::Applied
+        };
+        let done = || edge.convergence.load().activation.as_ref().is_some_and(applied);
+        assert!(wait_until(T, done).await, "live, its firewall rules asked for");
+    };
+    let served = async |m: &str| {
+        live(m).await;
+        assert!(
+            wait_until(T, || edge.assignment.held().is_some() && {
+                let st = edge.fw.state.load();
+                st.connected && st.apply_error.is_none()
+            })
+            .await
+        );
+        env.bundles();
+        assert_eq!(ask_lan(&env, "open.example").await, Heard::Answered);
+    };
+    on_lan(&edge);
+    let (_, _, m) = env.publish(&site(0), 3600, cfg(1, true), None);
+    served(&m).await;
+    let open = || h.has("picket4-br10", Some("192.168.10.5"), "93.184.216.34");
+    assert!(wait_until(T, open).await);
+    let (opened, rejected) = (opens(), rejects());
+    assert_eq!(opened, [1, 1]);
+    assert!(
+        rejected
+            .iter()
+            .any(|l| l.contains("-i br10 -p udp") && l.contains("--dport 53 ")),
+        "{rejected:?}"
+    );
+    // What refuses a destination no rule of the helper lets through.
+    let block = h.b.table(Family::V4, TableName::Filter).render("filter", false);
+    assert!(block.contains("Block All\" -j REJECT"), "{block}");
+
+    for (n, way) in (1u8..).zip(["fetch", "store", "withdraw"]) {
+        let mut blocked = None;
+        let next = cfg(1 + u32::from(n), true);
+        let m = match way {
+            "fetch" => env.publish(&site(n), 3600, next, Some(Duration::MAX)).2,
+            "store" => {
+                blocked = Some(crate::support::block_state_writes(&edge));
+                env.publish(&site(n), 3600, next, None).2
+            }
+            _ => {
+                let m = env.core.set_config(&next);
+                env.core.changed(&m);
+                m
+            }
+        };
+        live(&m).await;
+        assert!(
+            wait_until(T, || edge.assignment.held().is_none()).await,
+            "{way}: lost"
+        );
+        assert_eq!(ask_lan(&env, "open.example").await, Heard::Refused, "{way}");
+        // Nothing is let through any more.
+        assert!(wait_until(T, || opens() == [0, 0]).await, "{way}: {:?}", opens());
+        assert_eq!(rejects(), rejected, "{way}: IPv6 DNS stays rejected");
+        if let Some(path) = blocked {
+            std::fs::remove_dir(path).unwrap();
+        }
+        env.core.with(|s| s.unavailable.clear());
+        // Another assignment: it serves again, by the same rules.
+        let (_, _, m) = env.publish(&site(10 + n), 3600, cfg(10 + u32::from(n), true), None);
+        served(&m).await;
+        assert_eq!(
+            (opens(), rejects()),
+            (opened, rejected.clone()),
+            "{way}: and after"
+        );
+    }
+
+    // An administrator takes the network's profile away while there is no assignment, and gives it
+    // one again.
+    let m = env.core.set_config(&cfg(30, true));
+    env.core.changed(&m);
+    live(&m).await;
+    assert!(wait_until(T, || edge.assignment.held().is_none()).await);
+    assert!(wait_until(T, || opens() == [0, 0]).await, "{:?}", opens());
+    assert_eq!(rejects(), rejected);
+    let m = env.core.set_config(&cfg(31, false));
+    env.core.changed(&m);
+    live(&m).await;
+    assert!(wait_until(T, || rejects().is_empty()).await, "{:?}", rejects());
+    let m = env.core.set_config(&cfg(32, true));
+    env.core.changed(&m);
+    live(&m).await;
+    assert!(wait_until(T, || rejects() == rejected).await, "{:?}", rejects());
+    assert_eq!(opens(), [0, 0]);
+    drop(edge);
+    env.r.shutdown().await;
+}
+
 /// A client whose conflicting groups span queries on multiple networks produces one device-scoped
 /// warning whose detail does not pin the conflict to whichever network queried first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

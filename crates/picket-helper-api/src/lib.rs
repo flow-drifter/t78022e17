@@ -26,6 +26,8 @@ pub mod helper;
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum FwMode {
+    // Lets through what a lookup or an allow opened, above UniFi's own `Block All`, which refuses
+    // the rest. Without the helper's rules that block refuses everything.
     Enforce,
     #[default]
     Monitor,
