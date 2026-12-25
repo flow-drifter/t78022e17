@@ -16,6 +16,10 @@ Type=oneshot
 User=picket-core
 Group=picket-core
 ExecStart=/usr/bin/picket-core init --data-dir /var/lib/picket-core
+# init takes seconds, but a oneshot has no limit of its own and picket-core waits for it. If init is
+# ended here before the instance is complete, picket-core exits 78, which systemd doesn't restart. Its
+# next start, at boot or by hand, runs init again, which starts over. So the limit is generous.
+TimeoutStartSec=5min
 StandardOutput=null
 Environment=MALLOC_ARENA_MAX=2
 Environment=SQLITE_TMPDIR=/var/lib/picket-core/tmp
