@@ -915,8 +915,9 @@ pub(crate) fn analyze(msg: &[u8], sent: &SentQuery<'_>, limits: &AnswerLimits) -
         return Err(Invalid::TooManyRecords);
     }
 
-    // Facts. A cache entry keeps `addrs` for its lifetime, so it is sized exactly: one
-    // allocation, no spare capacity.
+    // Facts. A cache entry keeps its lists for its lifetime, so none has spare capacity
+    // ([`AnswerFacts::heap_size`] counts entries only). `addrs` can be long, so it is sized
+    // exactly from the start: one allocation.
     let kept_answer = || {
         answer
             .iter()
@@ -962,6 +963,8 @@ pub(crate) fn analyze(msg: &[u8], sent: &SentQuery<'_>, limits: &AnswerLimits) -
             _ => {}
         }
     }
+    targets.shrink_to_fit();
+    ede.shrink_to_fit();
     let soa_rec = soa_idx.and_then(|i| authority.get(i));
     let negative_ttl = soa_rec.and_then(|r| match &r.rec.data {
         RData::SOA(soa) => Some(normalize_ttl(r.rec.ttl).min(normalize_ttl(soa.minimum))),
