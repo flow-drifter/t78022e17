@@ -10,4 +10,8 @@ Before=picket-edge-helper.service picket-edge.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+# The helper and the edge wait for this unit, and a oneshot has no limit of its own: a hang here,
+# such as on another process's lock on the account files, would keep the edge from ever starting. At
+# the limit they start anyway. Without their accounts they fail, and each restart asks for this unit.
+TimeoutStartSec=1min
 ExecStart=/usr/bin/systemd-sysusers /data/picket/etc/sysusers.conf

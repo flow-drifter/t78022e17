@@ -444,6 +444,8 @@ mod tests {
                 .lines()
                 .any(|l| l == "ExecStart=/usr/bin/systemd-sysusers /data/picket/etc/sysusers.conf")
         );
+        // The helper and edge wait for it, and a oneshot has no limit by default.
+        assert!(units[ACCOUNTS].lines().any(|l| l == "TimeoutStartSec=1min"));
         assert_eq!(
             section_entries(units[TIMESYNC_PATH].as_bytes(), "Path"),
             [
