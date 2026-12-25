@@ -499,16 +499,18 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
             };
             let bypass =
                 "so clients on these networks may use another resolver and bypass Picket's DNS filtering";
+            if family == "ipv6" {
+                return Some(format!(
+                    "Verify the IPv6 DNS reject on the redirected networks{nets}. Check in UniFi that no IPv6 NAT rule \
+                     sends port 53 to another port, and that no firewall policy accepts port 53 or DNS-over-TLS ahead of \
+                     the gateway's user hooks. Picket checks again every few seconds; if a table it couldn't read stays \
+                     unread, see picket-edge-helper's log on the edge."
+                ));
+            }
             if c.detail.as_ref().is_some_and(|d| d["reason"].is_string()) {
                 return Some(format!(
                     "Picket couldn't check {family} DNS interception on the redirected networks{nets} at all, {bypass}. \
                      It checks again every few seconds; if this persists, see picket-edge-helper's log on the edge."
-                ));
-            }
-            if family == "ipv6" {
-                return Some(format!(
-                    "Verify the IPv6 DNS reject on the redirected networks{nets}. Check that no firewall policy accepts \
-                     port 53 or DNS-over-TLS ahead of the gateway's user hooks."
                 ));
             }
             Some(format!(
@@ -3509,9 +3511,9 @@ mod tests {
         let s = condition_steps(&c("ipv6", Some(json!({"interfaces": ["br0"]}))), &dns(5335)).unwrap();
         assert!(s.contains("IPv6 DNS reject") && s.contains("(br0)"), "{s}");
         assert!(!s.contains("Destination NAT"), "{s}");
-        let unread = json!({"interfaces": ["br0"], "reason": "x"});
-        let s = condition_steps(&c("ipv6", Some(unread)), &dns(5335)).unwrap();
-        assert!(s.contains("couldn't check ipv6 DNS interception"), "{s}");
+        let moved = json!({"interfaces": ["br0"], "reason": "a NAT rule"});
+        let s = condition_steps(&c("ipv6", Some(moved)), &dns(5335)).unwrap();
+        assert!(s.contains("no IPv6 NAT rule") && s.contains("(br0)"), "{s}");
         let s = condition_steps(
             &c("ipv4", Some(json!({"interfaces": ["br0"], "reason": "x"}))),
             &dns(5335),
