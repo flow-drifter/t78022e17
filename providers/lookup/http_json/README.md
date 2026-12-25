@@ -31,7 +31,7 @@ Reads a verdict from a JSON API (providers.md §5 `http_json`).
 |---|---|
 | 200 | Parsed. A path that selects nothing or no matching comparison → Unknown; a body that isn't JSON → `Failed` |
 | 404 | Unknown |
-| 429 | `Rejected` with `Retry-After` (seconds or an HTTP date; none or unreadable → `None`): the provider pauses |
+| 429 | `Rejected` with `Retry-After` (seconds or an HTTP date; none or unreadable → `None`): the provider pauses, and a wait of zero counts as none |
 | 5xx, a timeout, a transport error, a body over 256 KiB | `Failed` (counts against health) |
 | Any other status, redirects included | `Other` (doesn't count against health) |
 

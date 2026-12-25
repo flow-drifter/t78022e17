@@ -1019,11 +1019,12 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
 
 /// Every 30 s: per-provider gauges (queue depth, breaker, pause), core's call durations
 /// (`lookup_call_ms`) and `lookup_provider_down` (breaker open, or paused by rejections, for
-/// 15 min; core.md §9): core's own client's breaker and pause (read from the client, whether or
+/// 15 min): core's own client's breaker and pause (read from the client, whether or
 /// not core made a call), and what online edges' heartbeats report: an open breaker, or a pause
 /// (one still running, or `paused` or `rejected` totals that moved within [`EDGE_PAUSE_FRESH`]).
 /// A sample between two pauses, or between two open periods of the breaker, doesn't restart the
-/// 15 minutes: the provider must look up for [`UP_GRACE`] first.
+/// 15 minutes: the provider must look up for [`UP_GRACE`] first. Alerts whose provider or self-test
+/// is gone are resolved here too ([`resolve_orphaned_alerts`]).
 async fn sample(state: SharedState) {
     let mut t = tokio::time::interval(Duration::from_secs(30));
     t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1041,6 +1042,75 @@ async fn sample(state: SharedState) {
 /// One status sample (see [`sample`]).
 pub async fn sample_once(state: &AppState) -> anyhow::Result<()> {
     sample_at(state, tokio::time::Instant::now()).await
+}
+
+/// The open (or resolved by hand) provider alerts nothing evaluates again, and whether the provider
+/// itself is gone. A self-test alert is raised and resolved together with the stored result, so
+/// one without a stored result has lost its test (or its provider).
+const ORPHANED_ALERTS: &str = "SELECT dedupe_key,
+        substr(dedupe_key, length(kind) + 2) NOT IN (SELECT id FROM lookup_providers)
+     FROM alerts
+     WHERE (state = 'open' OR resolved_by_hand = 1)
+       AND ((kind IN ('lookup_provider_down', 'lookup_provider_auth_failed')
+             AND substr(dedupe_key, length(kind) + 2) NOT IN (SELECT id FROM lookup_providers))
+         OR (kind = 'lookup_self_test_failed'
+             AND substr(dedupe_key, length(kind) + 2) NOT IN
+                 (SELECT id FROM lookup_providers WHERE last_self_test_json IS NOT NULL)))";
+
+/// Resolves the alerts of deleted providers, and `lookup_self_test_failed` of a provider whose
+/// config names no self-test any more: no check of theirs runs again, so they would stay open for
+/// good. Such a provider's last result goes too: a test added later starts afresh, and its
+/// failures raise the alert again. Decided from the database, so a restart in between loses nothing.
+async fn resolve_orphaned_alerts(state: &AppState) -> anyhow::Result<()> {
+    let modules = state.lookups.modules();
+    let me = state.alerts.clone();
+    let ch = state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            let tested: Vec<(String, String, String)> = {
+                let mut st = tx.prepare(
+                    "SELECT id, module, config_json FROM lookup_providers WHERE last_self_test_json IS NOT NULL",
+                )?;
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            for (id, module, config) in tested {
+                let Some(module) = modules.get(&module) else {
+                    continue;
+                };
+                let config: serde_json::Value = serde_json::from_str(&config)?;
+                let Ok(config) = picket_lookup::secrets::with_placeholders(&config) else {
+                    continue;
+                };
+                if module.self_test(&config).is_none() {
+                    tx.execute(
+                        "UPDATE lookup_providers SET last_self_test_json = NULL WHERE id = ?1",
+                        [&id],
+                    )?;
+                }
+            }
+            let orphaned: Vec<(String, bool)> = {
+                let mut st = tx.prepare(ORPHANED_ALERTS)?;
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            let mut ch = crate::alerts::Changes::default();
+            for (key, provider_deleted) in orphaned {
+                let detail = if provider_deleted {
+                    serde_json::json!({"provider_deleted": true})
+                } else {
+                    serde_json::json!({"self_test_removed": true})
+                };
+                me.resolve_in(&tx, &key, Some(&detail), &mut ch)?;
+            }
+            tx.commit()?;
+            me.committed(&ch);
+            Ok::<_, anyhow::Error>(ch)
+        })
+        .await?;
+    state.alerts.announce(ch);
+    Ok(())
 }
 
 fn edge_retry_at(
@@ -1089,6 +1159,9 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
         {
             tracing::debug!(error = %format!("{e:#}"), "reconciling lookup flush confirmations failed");
         }
+    }
+    if let Err(e) = resolve_orphaned_alerts(state).await {
+        tracing::debug!(error = %format!("{e:#}"), "resolving the alerts of deleted lookup providers failed");
     }
     if let Ok(mut cache) = state.lookups.core_cache.lock() {
         cache.retain(|p, _| model.lookup_providers.contains_key(p));
@@ -1153,14 +1226,11 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
         let core_breaker = metrics.as_ref().is_some_and(|m| m.breaker_open != 0)
             || core_state == LookupClientState::BreakerOpen;
         let core_auth_failed = core_state == LookupClientState::InvalidCredentials;
-        let core_refused = core_state == LookupClientState::Refused;
         // Core's own pause (rate-limited or repeated refusals), separate from invalid credentials.
-        let core_paused = !core_auth_failed
-            && (client.as_ref().is_some_and(|c| c.paused_until().is_some())
-                || matches!(
-                    core_state,
-                    LookupClientState::RateLimited | LookupClientState::Refused
-                ));
+        // The client's state outlasts it until a call gets an answer, which core may not make for
+        // hours: a pause that ended must not hold the provider down.
+        let core_paused = !core_auth_failed && client.as_ref().is_some_and(|c| c.paused_until().is_some());
+        let core_refused = core_paused && core_state == LookupClientState::Refused;
         let mut edges_open: Vec<String> = Vec::new();
         let mut edges_paused: Vec<String> = Vec::new();
         let mut edges_refused: Vec<String> = Vec::new();

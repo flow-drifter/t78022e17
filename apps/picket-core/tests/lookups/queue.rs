@@ -315,6 +315,42 @@ async fn retries_wait_for_late_answers() {
     assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
 }
 
+/// A retry queued before `retries` was turned off makes no call: it is dropped and counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turning_retries_off_drops_the_queued_ones() {
+    let s = Setup::new(
+        http_json(json!({"after_answer_timeout_ms": 120_000})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        by_name(),
+    )
+    .await;
+    let mut failed = s.query("bad.queued.example");
+    failed["lookups"] = json!([{"provider": "q9", "verdict": "error", "cached": false,
+        "gen": s.generation("q9"), "ms": 150, "timed_out": false, "retry": true}]);
+    s.post(vec![failed]).await;
+    assert_eq!(
+        q::<String>(&s.c, "SELECT reason FROM lookup_queue").await,
+        "retry"
+    );
+    s.update_q9(|p| p.settings.retries = false).await;
+    s.c.state
+        .lookups
+        .simulate_clock_offset(jiff::SignedDuration::from_mins(3));
+    wait_for("the retry to be dropped", 20, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+    })
+    .await;
+    assert_eq!(s.module.calls(), 0);
+    assert_eq!(
+        counter(
+            &s.c,
+            "lookup_dropped",
+            &[("provider", "q9"), ("reason", "retries_off")]
+        ),
+        1.0
+    );
+}
+
 /// Restarts (README §2 Restarts): a queue item persisted by an earlier run is worked after the
 /// start, and a Block whose answer check an earlier run claimed but didn't finish is checked
 /// again.

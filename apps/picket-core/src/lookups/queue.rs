@@ -22,9 +22,10 @@
 //! - **Execution** ([`process`], light lane, keyed per provider): `lookup_verdicts` is checked
 //!   again before every attempt (a live entry settles a need without a call). Before every call
 //!   the name must be within the scope of an asking profile's attachment and of the provider, and
-//!   that profile must still attach the provider ([`super::scope::call_skip`]; core.md §7 Sources
-//!   (b)); otherwise the need is dropped without a call and counted. A due re-check is also
-//!   skipped when the name is in one of the asking profiles' allow bundles or forward zones, or
+//!   that profile must still attach the provider ([`super::scope::call_skip`]), and a retry needs
+//!   the provider's `retries` still on; otherwise the need is dropped without a call and counted.
+//!   A due re-check is also skipped when the provider's re-checks are off by now, when the name is
+//!   in one of the asking profiles' allow bundles or forward zones, or when it
 //!   has been blocked by the provider (current generation) since it was answered; otherwise its
 //!   share of `max_per_day` is reserved in `lookup_recheck_days` before the call, and past it the
 //!   re-check is dropped and counted; a re-check always calls (skipping the cache) and its result
@@ -62,6 +63,7 @@ use std::time::Duration;
 
 use crate::queues::{Backoff, Capacity, Claims, Completion, DropReason, ItemQueue, Refused};
 use jiff::Timestamp;
+use picket_api::edge_config::LookupTiming;
 use picket_lookup::{AsyncResult, ErrorKind};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -916,7 +918,8 @@ pub fn backoff(attempts: i64) -> Duration {
 /// Why a due re-check doesn't call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecheckSkip {
-    /// Skipped (allow bundle, forward zone, blocked since, out of scope, not attached).
+    /// Skipped (re-checks off, allow bundle, forward zone, blocked since, out of scope, not
+    /// attached).
     Skipped(&'static str),
     /// Over `max_per_day`: dropped.
     Dropped,
@@ -932,6 +935,10 @@ pub fn recheck_decision(
     name: &str,
     ctx: &ItemCtx,
 ) -> crate::entries::Result<Option<RecheckSkip>> {
+    // Turned off since the deadline was queued.
+    if !p.settings.recheck.enabled {
+        return Ok(Some(RecheckSkip::Skipped("rechecks_off")));
+    }
     // Blocked by the provider (its current generation) since it was answered.
     if let Some(at) = &ctx.answered_at {
         let blocked: Option<i64> = c
@@ -1685,6 +1692,16 @@ async fn prepare_need(
             p.clone(),
             ctx.profiles.clone(),
         );
+        // Retries turned off since this one was queued. A retry merged with an after-answer lookup
+        // is one need of kind `Retry`, so it still runs for a profile that asks after the answer.
+        let retries_off = need.kind == NeedKind::Retry
+            && !p.settings.retries
+            && !ctx
+                .profiles
+                .iter()
+                .filter_map(|pid| model.profiles.get(pid))
+                .flat_map(|prof| &prof.edge.lookup_providers)
+                .any(|a| a.provider == provider && a.timing == LookupTiming::AfterAnswer);
         let entries = state.entries.clone();
         let (live, skip) = state
             .db
@@ -1700,10 +1717,8 @@ async fn prepare_need(
                 if let Some((v, _)) = store::live_entry(c, &pv, &nm, now)? {
                     return Ok((Some(super::waterfall::cached(v)), None));
                 }
-                Ok((
-                    None,
-                    super::scope::call_skip(c, &entries, &m2, &pid, &p2, &profiles, &nm)?,
-                ))
+                let skip = super::scope::call_skip(c, &entries, &m2, &pid, &p2, &profiles, &nm)?;
+                Ok((None, skip.or(retries_off.then_some("retries_off"))))
             })
             .await?;
         let is_live = live.is_some();

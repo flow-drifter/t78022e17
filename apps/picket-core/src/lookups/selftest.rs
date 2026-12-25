@@ -8,7 +8,8 @@
 //! tested again 5 min later (**Test now** confirms sooner): a right one then raises nothing; a
 //! second failure raises `lookup_self_test_failed` with the answer's detail or the call's error
 //! (one whose failures since the last pass include a wrong verdict offers **Flush cached
-//! verdicts**, a wrong verdict then a failed call too); the next passing test resolves it.
+//! verdicts**, a wrong verdict then a failed call too); the next passing test resolves it, and so
+//! does removing the test or the provider ([`super::sample_once`]).
 //! A test that got nothing it could judge (a rate-limit rejection, a pause, an open breaker,
 //! exhausted limits) is `inconclusive`, not failed; a save's is run again 5 min later. A failed
 //! test changes nothing else.

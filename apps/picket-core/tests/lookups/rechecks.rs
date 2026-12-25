@@ -225,6 +225,36 @@ async fn a_call_between_two_deadlines_meets_only_the_first() {
     assert_eq!(s.module.calls(), 2);
 }
 
+/// A re-check queued before the provider's re-checks were turned off makes no call: it is skipped
+/// and counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turning_rechecks_off_skips_the_queued_ones() {
+    let s = Setup::new(
+        http_json(json!({"recheck": {"enabled": true, "after": ["1h"], "jitter": "0s"}})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        by_name(),
+    )
+    .await;
+    s.post(vec![s.query("queued.example")]).await;
+    assert_eq!(
+        q::<String>(&s.c, "SELECT reason FROM lookup_queue").await,
+        "recheck"
+    );
+    s.update_q9(|p| p.settings.recheck.enabled = false).await;
+    s.c.state
+        .lookups
+        .simulate_clock_offset(jiff::SignedDuration::from_hours(1));
+    wait_for("the re-check to be skipped", 20, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+    })
+    .await;
+    assert_eq!(s.module.calls(), 0);
+    assert_eq!(
+        counter(&s.c, "rechecks", &[("provider", "q9"), ("result", "skipped")]),
+        1.0
+    );
+}
+
 /// L6 — core.md §7 Re-checks ("re-checks over max_per_day are dropped and counted"): the day's
 /// allowance is reserved before the call, so concurrent re-checks can't pass it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

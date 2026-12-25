@@ -576,11 +576,11 @@ async fn provider_down_counts_edge_pauses_and_keeps_its_timer_across_gaps() {
 }
 
 /// A core with `q9` attached before the answer and `lookup_provider_down` raised without delay.
-async fn setup_down_at_once() -> Setup {
+async fn setup_down_at_once(module: Arc<ScriptedModule>) -> Setup {
     let s = Setup::new(
         http_json(json!({})),
         json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
-        by_name(),
+        module,
     )
     .await;
     let r = common::bundles::ui(&s.c, reqwest::Method::PUT, "/settings")
@@ -609,7 +609,7 @@ async fn beat_and_sample(s: &Setup, ws: &mut common::edge::Ws, up: u64, q9: serd
 /// its lookups are refused as paused, though it reports only `invalid_credentials`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_edges_failed_credentials_hide_neither_its_open_breaker_nor_its_pause() {
-    let s = setup_down_at_once().await;
+    let s = setup_down_at_once(by_name()).await;
     let (mut ws, _) = s.edge.session(common::edge::hello("b1")).await;
     let auth_only = json!({"state": "invalid_credentials", "retry_after_s": 60, "auth_errors": 1});
     beat_and_sample(&s, &mut ws, 1_000, auth_only).await;
@@ -641,7 +641,7 @@ async fn an_edges_failed_credentials_hide_neither_its_open_breaker_nor_its_pause
 /// doesn't hold the provider down.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ended_pause_on_a_quiet_edge_does_not_hold_the_provider_down() {
-    let s = setup_down_at_once().await;
+    let s = setup_down_at_once(by_name()).await;
     let (mut ws, _) = s.edge.session(common::edge::hello("b1")).await;
     // The first heartbeat of a boot is the baseline of its totals: only the state tells here.
     let running = json!({"state": "rate_limited", "retry_after_s": 60, "rejected": 1});
@@ -662,6 +662,141 @@ async fn an_ended_pause_on_a_quiet_edge_does_not_hold_the_provider_down() {
         picket_core::alerts::AlertState::Resolved,
         "the pause ended"
     );
+}
+
+/// The same on core, whose client stays `rate_limited` until its next answered call: with the
+/// provider attached before the answer, that may be the next self-test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ended_pause_on_a_quiet_core_does_not_hold_the_provider_down() {
+    let module = ScriptedModule::new("http_json", |_, _, _| {
+        Box::pin(async {
+            Err(LookupError::Rejected {
+                retry_after: Some(Duration::from_secs(1)),
+            })
+        })
+    });
+    let s = setup_down_at_once(module).await;
+    let client = s.c.state.lookups.client("q9").unwrap();
+    client
+        .lookup_async("paused.example", picket_lookup::AsyncOptions::default())
+        .await;
+    assert_eq!(s.module.calls(), 1);
+    wait_for("the pause to end", 20, || async {
+        client.paused_until().is_none()
+    })
+    .await;
+    assert_eq!(
+        client.state().0,
+        picket_api::session::LookupClientState::RateLimited,
+        "no answer since"
+    );
+    let later = tokio::time::Instant::now() + picket_core::lookups::UP_GRACE;
+    picket_core::lookups::sample_at(&s.c.state, later).await.unwrap();
+    assert!(s.c.state.lookups.runtime("q9").down_since.is_none());
+    let open = "SELECT count(*) FROM alerts WHERE dedupe_key = 'lookup_provider_down:q9' AND state = 'open'";
+    assert_eq!(q::<i64>(&s.c, open).await, 0);
+}
+
+/// No check of a deleted provider runs again: its alerts resolve all the same, from what the
+/// database holds, and one resolved by hand is settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_providers_alerts_resolve() {
+    use picket_core::alerts::{RaiseSpec, Severity};
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        by_name(),
+    )
+    .await;
+    s.c.state
+        .config
+        .apply(
+            EntityKind::LookupProvider,
+            Op::Delete("q9".into()),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    for kind in [
+        "lookup_provider_down",
+        "lookup_provider_auth_failed",
+        "lookup_self_test_failed",
+    ] {
+        let spec = RaiseSpec::new(
+            kind,
+            Severity::Warning,
+            format!("{kind}:q9"),
+            "Lookup provider q9".to_string(),
+            json!({"provider": "q9"}),
+        );
+        s.c.state.alerts.raise(spec).await.unwrap();
+    }
+    let down = s.c.state.alerts.get_by_key("lookup_provider_down:q9").await;
+    s.c.state
+        .alerts
+        .resolve_id(down.unwrap().unwrap().id)
+        .await
+        .unwrap();
+    picket_core::lookups::sample_once(&s.c.state).await.unwrap();
+    let unsettled = "SELECT count(*) FROM alerts WHERE dedupe_key LIKE 'lookup_%:q9'
+         AND (state = 'open' OR resolved_by_hand = 1)";
+    assert_eq!(q::<i64>(&s.c, unsettled).await, 0);
+    let noted =
+        "SELECT count(*) FROM alert_history WHERE json_extract(detail_json, '$.provider_deleted') = 1";
+    assert_eq!(q::<i64>(&s.c, noted).await, 3);
+}
+
+/// A failed self-test's alert resolves once the provider names no test, and the last result goes
+/// with it: a test added later starts afresh, so its second failure raises the alert again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_a_failed_self_test_resolves_its_alert() {
+    // Answers Clean where Block is expected.
+    let module = ScriptedModule::with_self_test(
+        "http_json",
+        SelfTest {
+            name: "malware.testcategory.example".into(),
+            expect: Expect::Block,
+            cron: "0 0 1 1 *".into(),
+        },
+        |_cfg, _name, _n| {
+            Box::pin(async {
+                Ok(Answer {
+                    verdict: Verdict::Clean,
+                    detail: None,
+                })
+            })
+        },
+    );
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        module,
+    )
+    .await;
+    self_test_recorded(&s.c, "q9").await;
+    for _ in 0..2 {
+        picket_core::lookups::selftest::run_now(&s.c.state, "q9")
+            .await
+            .unwrap();
+    }
+    let alert = || async {
+        let a = s.c.state.alerts.get_by_key("lookup_self_test_failed:q9").await;
+        a.unwrap().expect("raised by the second failure").state
+    };
+    picket_core::lookups::sample_once(&s.c.state).await.unwrap();
+    assert_eq!(
+        alert().await,
+        picket_core::alerts::AlertState::Open,
+        "the test is still there"
+    );
+    let mut without_test = picket_core::modules::lookup::builtin();
+    without_test.insert(by_name());
+    s.c.state.lookups.set_registry(&s.c.state, without_test).await;
+    picket_core::lookups::sample_once(&s.c.state).await.unwrap();
+    assert_eq!(alert().await, picket_core::alerts::AlertState::Resolved);
+    let results = "SELECT count(*) FROM lookup_providers WHERE last_self_test_json IS NOT NULL";
+    assert_eq!(q::<i64>(&s.c, results).await, 0);
 }
 
 /// L14 — providers.md §4 Self-tests ("when the provider is saved"): a save that changes only
@@ -1083,7 +1218,8 @@ async fn a_saves_refused_self_test_runs_again() {
             Box::pin(async move {
                 if n == 0 {
                     return Err(LookupError::Rejected {
-                        retry_after: Some(Duration::ZERO),
+                        // Over by the next test (zero would pause as if no wait was named).
+                        retry_after: Some(Duration::from_nanos(1)),
                     });
                 }
                 Ok(Answer {
