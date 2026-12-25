@@ -17,7 +17,7 @@ env:
   CARGO_NET_RETRY: '5'
   # A cache part (128 MB) that takes longer counts as a cache miss. The default is 10 minutes.
   SEGMENT_DOWNLOAD_TIMEOUT_MINS: '3'
-  # Per request, tried three times. The default is 5 minutes.
+  # A silent request, tried three times (scripts/npm-ci.sh stops a slow one). The default is 5 minutes.
   npm_config_fetch_timeout: '60000'
   RUST_BACKTRACE: '1'
 jobs:
@@ -217,7 +217,7 @@ jobs:
           cache-dependency-path: ${{ matrix.package }}/package-lock.json
 
       - name: Install dependencies
-        run: npm ci --ignore-scripts --prefer-offline --no-audit --no-fund
+        run: ../scripts/npm-ci.sh
 
       - name: Unit tests with coverage
         run: npm test -- --coverage

@@ -239,7 +239,7 @@ assemble() {
 		unset PICKET_RELEASE_PUB_FILE
 		mkdir -p "$out/next/deb" "$out/next/edge"
 	fi
-	check "UI built (ui/dist)" sh -c 'cd ui && npm ci --ignore-scripts --no-audit --no-fund && npm run build'
+	check "UI built (ui/dist)" sh -c 'cd ui && ../scripts/npm-ci.sh && npm run build'
 	check "browser extension packaged" package_browser_extension "$v"
 	# Core after the UI, so the release binary embeds this ui/dist.
 	if [ -n "${PICKET_CONSUMER_MANIFEST:-}" ]; then
@@ -319,7 +319,7 @@ package_browser_extension() { # version
 	pbe_version=$1
 	(
 		cd "$root/browser-extension" &&
-			npm ci --ignore-scripts --no-audit --no-fund &&
+			../scripts/npm-ci.sh &&
 			PICKET_VERSION="$pbe_version" npm run package
 	)
 }
@@ -2345,7 +2345,7 @@ assemble_edge() {
 	PICKET_RELEASE_PUB=$(sed -n 2p "$keydir/release.pub")
 	export PICKET_RELEASE_PUB
 	unset PICKET_RELEASE_PUB_FILE
-	check "UI built (ui/dist)" sh -c 'cd ui && npm ci --ignore-scripts --no-audit --no-fund && npm run build'
+	check "UI built (ui/dist)" sh -c 'cd ui && ../scripts/npm-ci.sh && npm run build'
 	check "browser extension packaged" package_browser_extension "$v"
 	# One cargo invocation per binary so feature unification never compiles core's features into
 	# the edge binaries or picket-edge's `envelope`/unicode features into picket-edge-helper. Core

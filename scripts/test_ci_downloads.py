@@ -13,7 +13,7 @@ def findings(text: str) -> list[str]:
     for command in re.sub(r"\\\n", " ", "\n".join(lines)).splitlines():
         if re.search(r"\bapt-get\s", command):
             found.append("use scripts/apt-install.sh, which limits the downloads")
-        if re.search(r"\bcurl\s+-", command) and "--max-time" not in command:
+        if re.search(r"\bcurl\s+[\"']?(-|\$|https?:)", command) and "--max-time" not in command:
             found.append("give curl --max-time")
     # A step runs from its "- " to the next line that is indented no deeper.
     for i, line in enumerate(lines):
@@ -42,6 +42,7 @@ class CiDownloadTests(unittest.TestCase):
             "run: sudo apt-get update",
             "run: sudo apt-get -qq install -y minisign",
             "run: curl -fsS https://example.com",
+            "run: curl https://example.com",
             "run: |\n  curl -fsS \\\n    https://example.com",
             "- uses: actions/download-artifact@v8\n- timeout-minutes: 5\n  run: x",
             "- name: x\n  uses: actions/download-artifact@v8\n  with:\n    name: y",
