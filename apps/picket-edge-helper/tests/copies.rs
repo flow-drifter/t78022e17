@@ -10,18 +10,20 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{Env, env};
 use picket_edge_helper::copies::NAMES;
 use picket_edge_helper::engine::Mode;
 use picket_edge_helper::fake::FakeTable;
-use picket_edge_helper::iptables::{Family, TableName};
+use picket_edge_helper::iptables::{ExecError, Family, TableName};
 
 const FILTER: &str = "filter-block-all-reject.rules";
 const FILTER6: &str = "filter6-block-all-reject.rules";
 /// UniFi's own use of the chain, which stays as it is.
-const UNIFI: &str = "*mangle\n:PREROUTING ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:UBIOS_FORWARD_TCPMSS - [0:0]\n\
-                     -A FORWARD -j UBIOS_FORWARD_TCPMSS\n-A UBIOS_FORWARD_TCPMSS -o eth4 -j MARK --set-xmark 0x1/0x1\nCOMMIT\n";
-const JUMP: &str = "-j PICKET-NAMES";
+const UNIFI: &str = "*mangle\n:PREROUTING ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:POSTROUTING ACCEPT [0:0]\n:UBIOS_FORWARD_TCPMSS - [0:0]\n\
+                     -A POSTROUTING -j UBIOS_FORWARD_TCPMSS\n-A UBIOS_FORWARD_TCPMSS -o eth4 -j MARK --set-xmark 0x1/0x1\nCOMMIT\n";
+const JUMP: &str = "-m addrtype ! --src-type LOCAL -j PICKET-NAMES";
 
 fn gateway() -> Env {
     let e = env(FILTER, FILTER6);
@@ -35,20 +37,20 @@ fn mangle(e: &Env, f: Family) -> FakeTable {
     e.b.table(f, TableName::Mangle)
 }
 
-/// `FORWARD`'s rules, and those of Picket's chain, if it is there.
+/// `POSTROUTING`'s rules, and those of Picket's chain, if it is there.
 fn found(e: &Env, f: Family) -> (Vec<String>, Option<Vec<String>>) {
     let rules = |c: &str| {
         mangle(e, f)
             .chain(c)
             .map(|c| c.rules.iter().map(|r| r.0.clone()).collect::<Vec<_>>())
     };
-    (rules("FORWARD").unwrap(), rules(NAMES))
+    (rules("POSTROUTING").unwrap(), rules(NAMES))
 }
 
 fn assert_there(e: &Env) {
     for f in Family::BOTH {
-        let (forward, ours) = found(e, f);
-        assert_eq!(forward, [JUMP, "-j UBIOS_FORWARD_TCPMSS"], "{f:?}");
+        let (hook, ours) = found(e, f);
+        assert_eq!(hook, [JUMP, "-j UBIOS_FORWARD_TCPMSS"], "{f:?}");
         let ours = ours.unwrap();
         assert_eq!(ours.len(), 2);
         assert!(
@@ -84,11 +86,12 @@ fn it_is_there_while_wanted_and_comes_back() {
     e.e.pass(Mode::Reassert);
     assert_eq!(writes(&e), before, "in place, nothing is written");
 
-    // UniFi writes its own table back, and somebody adds a second jump and changes a rule.
+    // UniFi writes its own table back, and somebody adds other jumps and changes a rule.
     e.b.set_table(Family::V4, TableName::Mangle, UNIFI);
     let broken = format!(
-        "*mangle\n:FORWARD ACCEPT [0:0]\n:UBIOS_FORWARD_TCPMSS - [0:0]\n:{NAMES} - [0:0]\n-A FORWARD {JUMP}\n\
-         -A FORWARD -j UBIOS_FORWARD_TCPMSS\n-A FORWARD {JUMP}\n-A {NAMES} -j ACCEPT\nCOMMIT\n"
+        "*mangle\n:FORWARD ACCEPT [0:0]\n:POSTROUTING ACCEPT [0:0]\n:UBIOS_FORWARD_TCPMSS - [0:0]\n:{NAMES} - [0:0]\n\
+         -A FORWARD -j {NAMES}\n-A POSTROUTING {JUMP}\n-A POSTROUTING -j UBIOS_FORWARD_TCPMSS\n-A POSTROUTING {JUMP}\n\
+         -A {NAMES} -j ACCEPT\nCOMMIT\n"
     );
     e.b.set_table(Family::V6, TableName::Mangle, &broken);
     e.e.pass(Mode::Reassert);
@@ -161,5 +164,106 @@ fn a_failure_is_tried_again_and_isnt_the_firewalls() {
     drop(wanted);
     let shared = picket_edge_helper::shared::Shared::new();
     picket_edge_helper::engine::Engine::new(e.b.clone(), shared).startup();
+    assert_gone(&e);
+}
+
+/// Every rule that keeps all packets from the jump is noticed, and none that doesn't.
+#[test]
+fn a_rule_that_takes_every_packet_first_is_noticed() {
+    let with = |chains: &str, before: &str| {
+        let mut e = gateway();
+        let _wanted = e.shared.want_copies();
+        e.e.pass(Mode::Reassert);
+        let ours = mangle(&e, Family::V4).chain(NAMES).unwrap().rules.clone();
+        let ours: String = ours.iter().map(|r| format!("-A {NAMES} {}\n", r.0)).collect();
+        let text = format!(
+            "*mangle\n:POSTROUTING ACCEPT [0:0]\n:{NAMES} - [0:0]\n:X - [0:0]\n:Y - [0:0]\n{chains}{before}\
+             -A POSTROUTING {JUMP}\n{ours}COMMIT\n"
+        );
+        e.b.set_table(Family::V4, TableName::Mangle, &text);
+        e.e.pass(Mode::Reassert);
+        found(&e, Family::V4).0[0] == JUMP
+    };
+    for (chains, before) in [
+        ("", "-A POSTROUTING -j ACCEPT\n"),
+        ("", "-A POSTROUTING -j RETURN\n"),
+        ("", "-A POSTROUTING -m comment --comment all -j ACCEPT\n"),
+        ("", "-A POSTROUTING -g X\n"),
+        ("-A X -j Y\n-A Y -j ACCEPT\n", "-A POSTROUTING -j X\n"),
+        (
+            "-A X -g Y\n-A X -j RETURN\n-A Y -j ACCEPT\n",
+            "-A POSTROUTING -j X\n",
+        ),
+    ] {
+        assert!(with(chains, before), "{chains}{before}");
+    }
+    for (chains, before) in [
+        ("", "-A POSTROUTING -o eth4 -j ACCEPT\n"),
+        ("", "-A POSTROUTING -j MARK --set-xmark 0x1/0x1\n"),
+        ("-A X -j RETURN\n-A X -j ACCEPT\n", "-A POSTROUTING -j X\n"),
+        ("-A X -g Y\n-A X -j ACCEPT\n", "-A POSTROUTING -j X\n"),
+        ("-A X -j X\n", "-A POSTROUTING -j X\n"),
+        (
+            "-A X -o eth4 -j RETURN\n-A X -j ACCEPT\n",
+            "-A POSTROUTING -j X\n",
+        ),
+        ("-A X -o eth4 -g Y\n-A X -j ACCEPT\n", "-A POSTROUTING -j X\n"),
+    ] {
+        assert!(!with(chains, before), "{chains}{before}");
+    }
+}
+
+/// Another program that puts its rule first after each of ours: the state says so, and the rules
+/// don't move past each other at every pass.
+#[test]
+fn two_programs_dont_move_their_rules_past_each_other_at_every_pass() {
+    let mut e = gateway();
+    let _wanted = e.shared.want_copies();
+    e.e.pass(Mode::Reassert);
+    let other_first_in = |e: &Env, f: Family| {
+        let mut st = e.b.st();
+        let t = st.tables.get_mut(&(f, TableName::Mangle)).unwrap();
+        let c = t.chains.iter_mut().find(|c| c.name == "POSTROUTING").unwrap();
+        c.rules.retain(|r| r.0 != "-j ACCEPT");
+        c.rules.insert(0, ("-j ACCEPT".into(), 0));
+    };
+    let other_first = |e: &Env| other_first_in(e, Family::V6);
+    let writes = |e: &Env| e.b.st().restores.len();
+    // The other program comes to IPv4 first, and the helper looks in between.
+    other_first_in(&e, Family::V4);
+    e.e.pass(Mode::Reassert);
+    assert_eq!(found(&e, Family::V4).0[0], JUMP);
+    // A move that fails, as the lock is held, isn't one.
+    other_first(&e);
+    e.b.st()
+        .restore_errors
+        .push_back((TableName::Mangle, ExecError::LockTimeout));
+    e.e.pass(Mode::Reassert);
+    assert_eq!(found(&e, Family::V6).0[0], "-j ACCEPT");
+    let before = writes(&e);
+    e.e.pass(Mode::Reassert);
+    assert_eq!(writes(&e), before + 1, "back in front, once");
+    assert_eq!(found(&e, Family::V6).0[0], JUMP);
+    for _ in 0..5 {
+        other_first(&e);
+        e.b.advance(Duration::from_secs(10));
+        e.e.pass(Mode::Reassert);
+    }
+    assert_eq!(writes(&e), before + 1, "and not again");
+    assert_eq!(found(&e, Family::V6).0[0], "-j ACCEPT");
+    e.b.advance(Duration::from_secs(600));
+    e.e.pass(Mode::Reassert);
+    assert_eq!(writes(&e), before + 2);
+    assert_eq!(found(&e, Family::V6).0[0], JUMP);
+}
+
+/// A stop doesn't wait for the connection that wants the rule.
+#[test]
+fn a_stop_takes_the_rule_away_itself() {
+    let mut e = gateway();
+    let _wanted = e.shared.want_copies();
+    e.e.pass(Mode::Reassert);
+    assert_there(&e);
+    e.e.shutdown();
     assert_gone(&e);
 }

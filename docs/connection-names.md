@@ -22,7 +22,8 @@ name from one that was allowed until just now.
 
 ## What you get
 
-A device that reaches a blocked name raises one alert, **Device reached a blocked name**, with the device, the
+A device that only tries, because the firewall drops the connection, raises nothing. One that reaches a
+blocked name raises one alert, **Device reached a blocked name**, with the device, the
 name, the server, the profile and the rule. Later connections are added to it about once an hour. To end it,
 allow the name for the device, or block the app's way in UniFi.
 
@@ -42,6 +43,7 @@ After about four minutes an alert says so too, also if the reader keeps stopping
 | UniFi doesn't count connections | Switch on Traffic Identification. The reader starts by itself. |
 | The firewall helper doesn't answer | `systemctl status picket-edge-helper` on the gateway |
 | The firewall helper was disabled | `/data/picket/bin/current/picket-edge-helper enable` on the gateway |
+| A rule before Picket's takes every packet | Another program put it into `mangle/POSTROUTING`: see `iptables-save -t mangle` and `ip6tables-save -t mangle`. Picket moves its rule to the front again at most every 10 minutes. |
 | The reader doesn't run | `journalctl -u picket-edge-names` on the gateway. It never contains names. |
 
 To switch Traffic Identification off again, switch the reader off first. Otherwise a change of UniFi's rules

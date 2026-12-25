@@ -787,13 +787,15 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    /// At SIGTERM: write the snapshot (edge-firewall.md §4 "Persistence").
+    /// At SIGTERM: write the snapshot, and take the rule for connection names away. A connection
+    /// that wants it may not have ended yet, and the helper isn't there to look after it any more.
     pub fn shutdown(&mut self) {
         self.persist_if_due();
         match snapshot::write(&*self.b, &self.desired.pair_interfaces()) {
             Ok(n) => tracing::info!(entries = n, "snapshot written"),
             Err(e) => tracing::error!(error = %e, "cannot write the snapshot"),
         }
+        self.set_copies(false);
     }
 
     /// Keys of every object the current rules want.

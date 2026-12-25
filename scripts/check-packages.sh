@@ -2079,19 +2079,27 @@ never_forwarded_blocked() {
 }
 
 # The gateway's reader of connection names, all of it: a connection from the LAN to a public address
-# goes through the helper's rule, the kernel's copy, Suricata and the edge.
+# goes through the helper's rule, the kernel's copy, Suricata and the edge. One that the firewall drops
+# doesn't.
 E2_SERVER=93.184.216.34
+E2_DROPPED=93.184.216.35
 name_rules() { # the number of mangle tables that have the rule
-	(as_root iptables-save -t mangle && as_root ip6tables-save -t mangle) | grep -c -- '-A FORWARD -j PICKET-NAMES' || true
+	(as_root iptables-save -t mangle && as_root ip6tables-save -t mangle) | grep -c -- '-A POSTROUTING .*-j PICKET-NAMES' || true
 }
 e2_forwarding() {
 	as_root sysctl -q -w net.ipv4.ip_forward=1 net.netfilter.nf_conntrack_acct=1 &&
 		as_root ip -n picket-lan route replace default via "$E2_GATEWAY" &&
-		# Nothing leaves this host. The mangle table comes first.
-		as_root iptables -I FORWARD -d "$E2_SERVER" -j DROP
+		# Nothing leaves this host: a dummy link takes what is sent to both addresses and drops it.
+		as_root ip link add picket-wan type dummy &&
+		as_root ip link set picket-wan up &&
+		as_root ip route add "$E2_SERVER/32" dev picket-wan &&
+		as_root ip route add "$E2_DROPPED/32" dev picket-wan &&
+		as_root iptables -I FORWARD -d "$E2_SERVER" -j ACCEPT &&
+		as_root iptables -I FORWARD -d "$E2_DROPPED" -j DROP
 }
-e2_reach() {
-	as_root python3 -I "$root/scripts/package-transitions.py" reach "$E2_CLIENT" "$E2_SERVER" blocked.e2.picket.example.org
+e2_reach() { # address
+	reach_address=$1
+	as_root python3 -I "$root/scripts/package-transitions.py" reach "$E2_CLIENT" "$reach_address" blocked.e2.picket.example.org
 }
 names_off_soon() {
 	off_i=0
@@ -2178,8 +2186,10 @@ core_offline() {
 	check "the LAN's client has a way out" e2_forwarding
 	check "names of connections: switched on, the reader works" e2 read-names "$edge" on
 	check "names of connections: its rule is there for IPv4 and IPv6" test "$(name_rules)" = 2
-	check "a client connects to a blocked name by address" e2_reach
-	check "names of connections: the edge has judged it as blocked" e2 wait-recent "$edge" 1
+	check "a client tries a blocked name at an address the firewall drops" e2_reach "$E2_DROPPED"
+	check "a client connects to a blocked name by address" e2_reach "$E2_SERVER"
+	check "names of connections: the edge has judged the second as blocked, and never saw the first" \
+		e2 wait-recent "$edge" 1
 
 	# The edge loses core, which is then stopped and updated.
 	cut_core "$edge_port"
@@ -2219,7 +2229,7 @@ core_offline() {
 	check "updated: release state same" e2 versions "$edge" "$vn" "$vn" same none
 	e2_answers "core $vn, edge $vn"
 	check "updated: the reader works again" e2 read-names "$edge" on
-	check "updated: a client connects to a blocked name by address" e2_reach
+	check "updated: a client connects to a blocked name by address" e2_reach "$E2_SERVER"
 	check "updated: the edge has judged it as blocked" e2 wait-recent "$edge" 1
 	check "names of connections: switched off" e2 read-names "$edge" off
 	check "names of connections: off, nothing is left" names_off_soon

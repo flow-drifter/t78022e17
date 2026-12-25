@@ -181,14 +181,23 @@ release.
 - **The kernel's default netfilter logger** is left alone: Suricata usually takes it over, which receiving
   copied packets doesn't need.
 
-**The rule.** A chain of its own in `mangle`, IPv4 and IPv6, jumped to from `FORWARD`, copies the first 10
-packets of each connection on TCP 80 and 443 and UDP 443 to NFLOG group 880 (UniFi uses 0 to 4). It never
+**The rule.** A chain of its own in `mangle`, IPv4 and IPv6, jumped to from `POSTROUTING`, copies the first
+10 packets of each connection on TCP 80 and 443 and UDP 443 to NFLOG group 880 (UniFi uses 0 to 4). It never
 decides about a packet, and hardware acceleration, which takes over after 25, isn't affected.
+
+- **Why `POSTROUTING`:** what the firewall drops never gets there. In `FORWARD` a dropped connection was
+  copied too, and the first packet of a QUIC connection already holds the name, so a device that only tried
+  raised an alert. Source NAT comes later, so the client still has its own address. Packets with an address
+  of the gateway's as their source are left out.
+- **A rule before the jump** can take every packet, so that none is copied. The helper notices one without
+  a condition, in chains it leads to as well, and puts the jump back in front. It does so at most every 10
+  minutes in each table, so that two programs don't move their rules past each other all the time. In between the state
+  says that a rule before Picket's takes every packet. A rule that takes only some isn't noticed.
 
 - The edge's helper keeps it, as it does Picket's other rules, so it comes back if something removes it
   (`apps/picket-edge-helper/src/copies.rs`). It is there for as long as a connection of the edge to the
-  helper asks for it. So it needs no stored state, goes when the edge stops, and isn't part of the firewall
-  policy that DNS waits for.
+  helper asks for it, and the helper takes it away when it stops. So it needs no stored state, goes when
+  the edge stops, and isn't part of the firewall policy that DNS waits for.
 - Loading such a rule switches the kernel's counting of packets (`nf_conntrack_acct`) on for the whole
   gateway. The helper therefore looks first, and where it is off neither sets nor keeps the rule. UniFi's
   Traffic Identification switches it on. One gap is left: `iptables` checks all rules of a table at each

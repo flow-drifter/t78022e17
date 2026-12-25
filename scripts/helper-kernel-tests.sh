@@ -34,7 +34,7 @@ summary=${GITHUB_STEP_SUMMARY:-/dev/null}
 # UniFi layouts: comment, conntrack, limit, set, udp, NFLOG, REJECT). Loaded here because a
 # module never loads from inside the test's user namespace.
 common_modules="x_tables nf_conntrack xt_conntrack xt_comment xt_limit xt_tcpudp xt_set xt_NFLOG
-xt_multiport xt_connbytes nfnetlink_log ebt_mark nft_compat nf_reject_ipv4 nf_reject_ipv6 ip_set ip_set_hash_ip ip_set_hash_net ip_set_hash_netnet veth"
+xt_multiport xt_connbytes xt_addrtype nfnetlink_log ebt_mark nft_compat nf_reject_ipv4 nf_reject_ipv6 ip_set ip_set_hash_ip ip_set_hash_net ip_set_hash_netnet veth"
 legacy_modules="ip_tables iptable_filter iptable_mangle ip6_tables ip6table_filter ip6table_mangle ipt_REJECT ip6t_REJECT"
 nft_modules="nf_tables nft_reject nft_reject_inet"
 
