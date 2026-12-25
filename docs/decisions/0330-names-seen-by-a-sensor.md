@@ -44,24 +44,82 @@ Uncertain, so no alert:
 - a block for some query types, profiles or addresses of the client only;
 - a bundle part that couldn't be read, where no other bundle blocks the name;
 - no current read of the network interfaces, as queries are refused then too;
-- a name whose list, profile or temporary allow changed only recently, as the client may still hold
-  an old answer. The edge remembers such changes only since it started, so everything is uncertain
-  for the first minutes after a start. The console says so, so that nobody takes the silence for
-  "nothing found".
+- a name blocked by a recent change, as described under [Recent changes](#recent-changes).
 
 `picket-edge explain` shows the answer as `connection`, for a public server and without the recent
 changes, which only the intake follows.
 
-### The intake, the event and the alert
+### The intake
 
-Planned, and described here as each is built:
+`POST /v1/sensor/names` on an edge's DoH listener takes a JSON array of
+`{time, client, server, port, kind, name}`, `kind` being `tls`, `http` or `quic`
+(`crates/picket-api/src/sensor.rs`). The format is Picket's own, so the tool that reads the names
+can be exchanged.
 
-- the edge takes batches of names over HTTPS with a token of the sensor's own, and its reply says
-  nothing of the decision;
-- names that aren't blocked are dropped at once: never logged, stored or sent to Core;
-- one alert for each device and name, with a count, and with limits whose overflow is counted,
-  whatever the profile's `query_log`: that setting saves traffic and work, and isn't for privacy;
-- the event names its source, so that a later one can feed the same question and the same alert.
+- **Access.** A bearer token of the sensor's own. Core makes it and keeps only its BLAKE3 hash, as
+  does the edge. Without a token the path doesn't exist. A wrong one is refused before the body is
+  read, and counted. It takes nothing from the budget DoH clients share for their bodies, and the
+  number of connections is limited for each source.
+- **Limits.** 256 names and 128 KiB a request, one body at a time, a queue of 1024 names. A
+  request that doesn't fit gets a 503 and is sent again. One task judges the names, at most 200 a
+  second. Reading a batch and judging a name are each followed by a rest ten times as long, so
+  either takes at most about a tenth of a CPU core, whatever one name costs. DNS never waits for it,
+  except for the drive when both read a cold part.
+- **The reply** is empty and doesn't depend on what is decided about any name.
+- **Time.** A name seen more than 5 minutes ago or over 30 seconds ahead is dropped and counted.
+  Without a synchronised clock everything is uncertain.
+- **Allowed names** are dropped at once. Only their number is kept.
+
+The worst a sensor that was taken over can do: raise false alerts in the name of any device on the
+network, up to the limits below, which can crowd out real ones; or keep silent. It can't open,
+block or change anything, and no reply tells it a decision. (How long the queue takes may hint at
+one, but any client can ask the edge by DNS.) So an alert says that a sensor reported it.
+
+### Recent changes
+
+A client may go on using an address it got before its name was blocked. So a block isn't reported
+until the change it could rest on is older than the longest TTL of the profiles asked, plus 5
+minutes: by default 10 minutes in all. Changes are:
+
+- a new version of any allow or block list of a profile the device may use, or a new config;
+- other groups or tags of the device, or another assignment of a network;
+- a temporary allow of the device that ended or was narrowed;
+- the client's address, when another device had it before.
+
+After a new config or network assignment the longest TTL of all profiles counts, as it was before the
+change. So a profile with a TTL of a day holds every block back for a day after such a change.
+
+A list with fast feeds can change every few minutes, which would hide its blocks for good. So the
+edge remembers which names it held back for which device. If the device still reaches the name when
+that time has passed, it is reported although a list changed again. The other changes always hold a
+block back.
+
+What this costs: one single connection right after a list changed isn't reported, only counted as
+uncertain (`recent_change`). The edge knows of changes only since it started, so everything is
+uncertain for the first minutes after a start. The console says so, so that nobody takes the silence
+for "nothing found". A device that moves to a stricter network isn't noticed as a change: an address
+it got on the other network can raise an alert once the old network has forgotten the device.
+
+### The event
+
+A blocked name is a `blocked_name_reached` event with its source, the device, the server, the
+profile, the rule, and the number of connections. A device and name get one at once, then at most
+one an hour with the connections since. A device can have 32 names at a time, all devices together
+512. Connections beyond that are counted as left out.
+
+**Allowing a name silences it.** The next connection is judged with the allow. Connections counted
+before it are judged again when their event is due, so they don't raise the alert again either.
+A connection made while the name is allowed drops them at once. They are also dropped when the
+device can no longer be found at that address by then.
+
+The heartbeat carries the totals since the start, without names: received, blocked, left out,
+uncertain by reason, invalid, late, refused, the time of the last batch, and how long everything
+stays uncertain after the start.
+
+### The alert
+
+Planned. One for each device and name, with a count, whatever the profile's `query_log` says. It
+stays open until someone resolves it, and its text says that another connection opens it again.
 
 ### Later: a source on the gateway
 

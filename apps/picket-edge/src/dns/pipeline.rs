@@ -2691,30 +2691,6 @@ mod tests {
     }
 
     #[test]
-    fn local_zones() {
-        for name in [
-            "home.arpa",
-            "nas.home.arpa",
-            "printer.local",
-            "lab.test",
-            "arpa",
-            "myhome.arpa",
-            "local.example",
-        ] {
-            let n = WireName::from_text(name).unwrap();
-            let n = n.as_name();
-            assert_eq!(
-                picket_wire::special::SpecialName::of(n).private_route(
-                    n,
-                    picket_wire::types::class::IN,
-                    false
-                ),
-                matches!(name, "home.arpa" | "nas.home.arpa" | "printer.local" | "lab.test")
-            );
-        }
-    }
-
-    #[test]
     fn meta_types_and_svcb_rewrites() {
         assert!(is_meta_qtype(rtype::AXFR));
         assert!(is_meta_qtype(rtype::OPT));

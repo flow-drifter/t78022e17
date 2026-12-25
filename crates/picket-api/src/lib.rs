@@ -34,6 +34,7 @@ pub mod logs;
 pub mod names;
 #[cfg(feature = "roots")]
 pub mod roots;
+pub mod sensor;
 pub mod session;
 pub mod time;
 pub mod unifi;

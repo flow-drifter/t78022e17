@@ -313,6 +313,9 @@ const NOT_METRICS: &[&str] = &[
     // The edge's reported DNS endpoints and Picket Guard status are edge status views, not series.
     "dns_endpoints",
     "guard",
+    // The totals of a network sensor's names since the edge started
+    // (docs/decisions/0330-names-seen-by-a-sensor.md): edge status, not a series.
+    "sensor",
 ];
 
 /// Nested heartbeat fields that carry status metadata rather than time-series metrics.

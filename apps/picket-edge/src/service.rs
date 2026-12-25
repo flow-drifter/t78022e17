@@ -876,6 +876,10 @@ impl Running {
         crate::network_dns::warn_stop(&self.edge);
         // Pending `tls_version_refused` counts go out with the buffer (listeners::handshake).
         self.edge.dns.listeners.tls_refusals.drain_and_log(&self.edge);
+        // So do the connections a sensor saw, as far as they are judged in time.
+        let sensor = &self.edge.dns.sensor;
+        let flush = sensor.flush(&self.edge, tokio::time::Instant::now(), true);
+        let (Ok(()) | Err(_)) = tokio::time::timeout(crate::sensor::STOP_WAIT, flush).await;
         #[expect(
             clippy::let_underscore_must_use,
             reason = "best-effort channel send; receiver may have dropped"

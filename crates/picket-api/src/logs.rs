@@ -1156,6 +1156,13 @@ pub mod event_kind {
     /// and no `tls_version_refused` record carried, reported on a clean stop: `{unlogged}`. It
     /// names no device and raises no alert.
     pub const TLS_REFUSALS_UNLOGGED: &str = "tls_refusals_unlogged";
+    /// A client connected to a name Picket blocks for it, over an address that was open
+    /// (`docs/decisions/0330-names-seen-by-a-sensor.md`): `{source, source_addr, device, mac, name,
+    /// server, port, seen_in, last, profile, bundle, head, key, connections}`, for a device and name
+    /// at once and then at most once an hour. `source` says who saw it (`sensor`), `seen_in` where
+    /// the name was read ([`crate::sensor::Kind`]); `connections` counts those since the previous
+    /// record, the latest at `last`; `bundle`, `head` and `key` are the rule that blocks the name.
+    pub const BLOCKED_NAME_REACHED: &str = "blocked_name_reached";
 }
 
 /// Why a client couldn't make a TLS 1.3 handshake (`tls_version_refused` events), as the

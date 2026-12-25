@@ -27,6 +27,7 @@
 //!   for the owner). A GET carries its message in the URL and gets REFUSED as on every transport.
 //! - The bypass API at `/v1/temporary-allows` ([`crate::bypass`]). Each profile decides who may
 //!   use it.
+//! - The names a network sensor saw at `/v1/sensor/names` ([`crate::sensor`]).
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -344,6 +345,13 @@ async fn handle(
     if path == crate::bypass::PATH {
         let b = std::sync::Arc::clone(&edge.bypass);
         return b.handle_http(edge, req, peer).await.map(|inner| ReplyBody {
+            inner,
+            delivery: Default::default(),
+        });
+    }
+    if path == picket_api::sensor::PATH {
+        let r = edge.dns.sensor.handle_http(edge, req).await;
+        return r.map(|inner| ReplyBody {
             inner,
             delivery: Default::default(),
         });

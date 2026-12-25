@@ -496,6 +496,41 @@ pub struct Heartbeat {
     /// Active DNS, DoT and DoH listener endpoints on the gateway.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dns_endpoints: Vec<DnsEndpoint>,
+    /// The names a network sensor sent, in totals; left out while no sensor is set up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensor: Option<SensorStats>,
+}
+
+/// What became of the names a network sensor sent since the edge started
+/// (`docs/decisions/0330-names-seen-by-a-sensor.md`). It holds no names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct SensorStats {
+    /// When the last batch came.
+    #[serde(with = "crate::time::micros_opt")]
+    #[schemars(with = "Option<String>")]
+    pub last_at: Option<Timestamp>,
+    pub received: u64,
+    /// Connections to a name Picket blocks for the client.
+    pub blocked: u64,
+    /// Of those, the ones no event tells of: too many names, for the device or in all.
+    pub left_out: u64,
+    /// Connections that couldn't be judged, by reason.
+    pub uncertain: BTreeMap<String, u64>,
+    /// Entries that can't be read or hold no DNS name.
+    pub invalid: u64,
+    /// Entries too old, or ahead of the edge's clock.
+    pub late: u64,
+    /// Requests without the sensor's token.
+    pub refused: u64,
+    /// Seconds until blocks are reported after the edge's start; 0 once they are.
+    pub settling_s: u64,
+}
+
+impl SensorStats {
+    pub fn uncertain(&mut self, why: &str) {
+        *self.uncertain.entry(why.to_owned()).or_default() += 1;
+    }
 }
 
 /// Installation and health state of `picket-unifi-guard` on a UniFi gateway.

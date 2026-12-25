@@ -201,8 +201,8 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
     // What a connection to the name, seen by a sensor, counts as. The `profile` argument doesn't
     // apply: nobody can see which profile a connection's client asked under.
     out["connection"] = match reached(&edge, src, ingress, None, &qn).await {
-        Reached::NotBlocked => json!({"result": "not_blocked"}),
-        Reached::Blocked { profile, hit } => json!({
+        Reached::NotBlocked(_) => json!({"result": "not_blocked"}),
+        Reached::Blocked { profile, hit, .. } => json!({
             "result": "blocked",
             "profile": &*profile,
             "bundle": &*hit.bundle,

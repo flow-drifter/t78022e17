@@ -66,6 +66,10 @@ pub struct EdgeConfig {
     /// Core's Web UI metadata so local integrations on the edge can link to Picket Core's UI.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub core_ui: Option<CoreUi>,
+    /// The network sensor that may send this edge the names it sees
+    /// (`docs/decisions/0330-names-seen-by-a-sensor.md`); `None`: the edge takes none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensor: Option<SensorConfig>,
     /// The fingerprint (`ids::cert_fingerprint`) of the LAN CA root that signs TLS listener
     /// certificates now. A `lanca.zones` change makes a new root (core.md §11); the edge then
     /// replaces each managed certificate another root issued (edge.md §5). Null: no check.
@@ -73,6 +77,14 @@ pub struct EdgeConfig {
     /// The Chrome major version the `User-Agent` of the edge's lookup requests names: core's
     /// current one. A value the edge's build doesn't accept (0: none given) keeps its own.
     pub chrome_major: u16,
+}
+
+/// A network sensor's access to an edge.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct SensorConfig {
+    /// BLAKE3 of the token it presents, in hex. Core doesn't keep the token.
+    pub token_blake3: String,
 }
 
 /// Core's names and where the LAN reaches it.

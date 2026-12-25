@@ -184,6 +184,7 @@ pub async fn heartbeat(edge: &Edge, helper_cpu: &mut HelperCpu) -> Heartbeat {
         interfaces: None,
         host: Some(picket_api::host::this_host()),
         diag_log: Some(edge.storage.diag_log()),
+        sensor: edge.dns.sensor.stats(edge),
         unifi_networks: crate::network_dns::report_heartbeat(edge, &active),
         guard: edge.guard.load_full().map(|g| (*g).clone()),
         dns_endpoints: edge

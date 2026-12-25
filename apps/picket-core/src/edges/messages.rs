@@ -713,8 +713,12 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
         unifi_networks,
         guard,
         dns_endpoints,
+        sensor,
     } = hb;
     check_boot(boot)?;
+    if let Some(s) = sensor {
+        bounded_map(&mut s.uncertain, MAX_REASONS);
+    }
     sanitize_networks(unifi_networks);
     if let Some(g) = guard {
         cut_opt(&mut g.mode, 32);
