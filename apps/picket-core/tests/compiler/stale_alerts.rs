@@ -15,7 +15,7 @@ use picket_bundle::shard_dir::{ShardDir, ShardEntry};
 use picket_core::alerts::{Alert, AlertFilter, AlertState, RaiseSpec, Severity};
 use picket_core::compiler::BuildEvent;
 use picket_core::compiler::commit::{hot_over_budget_key, large_overrides_key};
-use picket_core::compiler::guard::{PATTERN_AGGREGATES, aggregate_key, incomplete_key};
+use picket_core::compiler::guard::{OTHER_AGGREGATES, PATTERN_AGGREGATES, aggregate_key, incomplete_key};
 use picket_provider_sdk::testkit::{Reply, Seen, TestServer};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -90,7 +90,7 @@ async fn raise(c: &Core, kind: &str, key: &str, bundle: &str) {
 /// Every aggregate `bundle_guardrail` warning of `bundle`, and its hot-tier over-budget warning:
 /// (kind, key).
 fn build_warnings(bundle: &str) -> Vec<(&'static str, String)> {
-    let mut v: Vec<(&'static str, String)> = ["cancel_scan", "cant_split"]
+    let mut v: Vec<(&'static str, String)> = OTHER_AGGREGATES
         .into_iter()
         .chain(PATTERN_AGGREGATES)
         .map(|what| ("bundle_guardrail", aggregate_key(bundle, what)))
@@ -105,9 +105,13 @@ fn build_warnings(bundle: &str) -> Vec<(&'static str, String)> {
 /// longer be reopened), its aggregate warnings and its hot-tier over-budget warning.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deleted_bundles_build_and_broad_alerts_resolve() {
-    let c = core().await;
-    manual_feed(&c, "df", json!({})).await;
-    save(&c, "df", "||com^\n||net^\n||ads.example^\n").await;
+    // Downloaded: a manual list with such an exception is refused, while a build of a downloaded one
+    // leaves the exception out and warns.
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let text =
+        "||com^\n||net^\n||ads.example^\n@@||ok.ads.example^\n@@||ok.ads.example^$dnstype=A,badfilter\n";
+    lists.set(&c, "df", text).await;
     put_entity(
         &c,
         "bundles",
@@ -118,6 +122,8 @@ async fn a_deleted_bundles_build_and_broad_alerts_resolve() {
     build(&c, "db1").await.unwrap();
     let broad = open_keys(&c, "broad_block", "db1").await;
     assert_eq!(broad.len(), 2, "{broad:?}");
+    let left_out = aggregate_key("db1", "too_many_exceptions");
+    assert_eq!(alert_of(&c, &left_out).await.state, AlertState::Open);
     resolve_by_hand(&c, &broad[0]).await;
     let warnings = build_warnings("db1");
     for (kind, key) in &warnings {
@@ -136,7 +142,11 @@ async fn a_deleted_bundles_build_and_broad_alerts_resolve() {
         next_build(&c, &mut events, "db1").await,
         BuildEvent::Retired { bundle: "db1".into() }
     );
-    for key in broad.iter().chain(warnings.iter().map(|(_, k)| k)) {
+    for key in broad
+        .iter()
+        .chain([&left_out])
+        .chain(warnings.iter().map(|(_, k)| k))
+    {
         assert_cleared(&c, key).await;
     }
 }
@@ -426,4 +436,35 @@ async fn a_broad_block_resolved_by_hand_settles_when_its_rule_type_is_dropped() 
         .await
         .unwrap();
     assert_eq!(r.status(), reqwest::StatusCode::CONFLICT);
+}
+
+/// A broad block resolved by hand stays so when a changed definition has the bundle built in full:
+/// the rule was in force all along. It opens again when the rule leaves and comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_broad_block_resolved_by_hand_stays_so_after_a_full_build() {
+    let c = core().await;
+    manual_feed(&c, "sf", json!({})).await;
+    manual_feed(&c, "sg", json!({})).await;
+    save(&c, "sf", "||com^\n||ads.example^\n").await;
+    save(&c, "sg", "||net^\n").await;
+    let def = |feeds: Value| json!({"id": "sr1", "name": "sr1", "feeds": feeds});
+    put_entity(&c, "bundles", "sr1", def(json!([{"feed": "sf"}]))).await;
+    build(&c, "sr1").await.unwrap();
+    let broad = open_keys(&c, "broad_block", "sr1").await;
+    assert_eq!(broad.len(), 1, "{broad:?}");
+    resolve_by_hand(&c, &broad[0]).await;
+    let both = json!([{"feed": "sf"}, {"feed": "sg"}]);
+    put_entity(&c, "bundles", "sr1", def(both)).await;
+    build(&c, "sr1").await.unwrap();
+    let a = alert_of(&c, &broad[0]).await;
+    assert!(a.state == AlertState::Resolved && a.resolved_by_hand, "{a:?}");
+    // Only the new feed's block is a new finding.
+    let added = open_keys(&c, "broad_block", "sr1").await;
+    assert_eq!(added.len(), 1, "{added:?}");
+    save(&c, "sf", "||ads.example^\n").await;
+    build(&c, "sr1").await.unwrap();
+    assert_cleared(&c, &broad[0]).await;
+    save(&c, "sf", "||com^\n||ads.example^\n").await;
+    build(&c, "sr1").await.unwrap();
+    assert_eq!(alert_of(&c, &broad[0]).await.state, AlertState::Open);
 }
