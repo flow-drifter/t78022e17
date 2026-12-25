@@ -24,6 +24,7 @@ use super::{
     Assembled, BuildKeys, ChangedPage, CommitPlan, KeySet, KeyState, Keys, Op, Prepared, Scanned, Seed,
     ShardOps,
 };
+use crate::compiler::tier::HITS_PER_READ;
 use crate::store::StoreError;
 use crate::store::control::{self, Placed, Temp};
 use crate::store::keys::{
@@ -196,11 +197,17 @@ impl KeySet for KvHead<'_> {
 
     fn scan(&self, after: &str, limit: usize) -> Result<Vec<Scanned>> {
         let mut out = Vec::new();
+        let mut hits = None;
         let mut w = self.r(self.view.walk(after))?;
         while out.len() < limit {
             let Some((k, rec)) = self.r(w.pull())? else { break };
             if k.as_str() == after && !after.is_empty() {
                 continue;
+            }
+            if out.len().is_multiple_of(HITS_PER_READ) {
+                // The last one ends first.
+                drop(hits.take());
+                hits = Some(self.c.unchecked_transaction()?);
             }
             let hash = self.view.hash(k.as_bytes());
             let rank = rank_text(self.hit(hash)?, rec.rank_at.as_deref());

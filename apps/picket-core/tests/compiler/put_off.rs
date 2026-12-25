@@ -384,6 +384,24 @@ async fn a_re_rank_for_a_hot_part_over_its_limit_goes_first() {
     assert_eq!(part(&c, &name("u", 1_500)), Some(Part::Hot));
 }
 
+/// No step of a re-rank leaves a read transaction open, which would keep a checkpoint from finishing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkpoint_finishes_between_the_steps_of_a_re_rank() {
+    let c = small(&start_time()).await;
+    c.state.compiler.set_step_rows(Some(5));
+    let mut job = rerank_job(&c).await;
+    for i in 0.. {
+        if job.phase_name() == "ips" {
+            break;
+        }
+        assert_eq!(job.step().await.unwrap(), Step::More);
+        // Something to write back. Another reader of core's may be in the way for a moment.
+        hit(&c, &name("elsewhere", i)).await;
+        let finished = || async { !c.state.db.checkpoint().await.unwrap().busy };
+        common::wait::poll("a checkpoint to finish", finished).await;
+    }
+}
+
 /// What brings a re-rank nothing new doesn't stop it: "Build now", a saved setting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_with_nothing_new_does_not_stop_a_re_rank() {
