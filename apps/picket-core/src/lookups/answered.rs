@@ -61,11 +61,10 @@
 //! to manual block feed"; it keeps that first answer's device context
 //! ([`crate::unifi::topology::capture_in`]), so it outlives the logs. Evidence goes through the
 //! shared capture ([`crate::logs::evidence`]): a new alert's rule (the registrable domain, the
-//! device on its edge, the alerting profiles whose `query_log` isn't `none`, real answers) is
+//! device on its edge, the alerting profiles, real answers) is
 //! stored with its backfill in the transaction that raises the alert, so a stop right after the
 //! commit still copies the window's matching records; then each new one is copied as it is
-//! ingested. When every profile alerting on the provider has `query_log: none` there is no rule
-//! (an empty rule's profiles would mean any profile): the alert holds no evidence. Its details
+//! ingested. Its details
 //! say `evidence_retained` true only when the answer's profile has `query_log: all`: one with
 //! `query_log: blocked_and_problems` keeps only some of its real answers (rewrites, answers whose
 //! sync lookup failed or whose on-disk lookup was unchecked), so its rule may copy a few, but
@@ -306,8 +305,8 @@ fn spec_named(
 
 /// Raises the provider's alert for Block `b` and `answers` newly counted answers of `who`, in
 /// `tx`. A device's alert is seen on its answer's edge, keeps the context of the answer that
-/// raised it first, and gets its evidence rule (and backfill) when a profile alerting on the
-/// provider keeps query records. Answers no record holds name no device and keep no evidence
+/// raised it first, and gets its evidence rule (and backfill) when a profile alerts on the
+/// provider. Answers no record holds name no device and keep no evidence
 /// (module docs). `Some(made_rule)` when raised.
 pub fn raise_in(
     me: &crate::alerts::Alerts,
@@ -338,9 +337,6 @@ pub fn raise_in(
     };
     crate::unifi::topology::capture_in(tx, raised.id, &a.rec(), &me.now_ts())?;
     let rule = evidence_rule(model, &b.provider, &b.name, a);
-    if rule.profiles.is_empty() {
-        return Ok(Some(false));
-    }
     Ok(Some(crate::logs::evidence::insert_rule_in(
         tx,
         raised.id,
@@ -477,12 +473,11 @@ pub fn keeps_answers(model: &Model, provider: &str, profile: Option<&str>) -> bo
     })
 }
 
-/// Profiles whose answers alert on `provider`, with `query_log` not `none`.
+/// Profiles whose answers alert on `provider`.
 pub fn alerting_profiles(model: &Model, provider: &str) -> Vec<String> {
     model
         .profiles
         .values()
-        .filter(|p| p.edge.query_log != picket_api::edge_config::QueryLog::None)
         .filter(|p| {
             super::traffic_lookup_providers(model, p)
                 .iter()

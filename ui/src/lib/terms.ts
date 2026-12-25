@@ -91,14 +91,6 @@ export const LOOKUP_TIMING = {
   after_answer: { label: "After answering", help: "Core asks after the device got its answer, whether or not the query log keeps the query. It can raise an alert but not block.", mode: "observing" },
 } satisfies Terms;
 
-/** What core gets and keeps of a profile's queries that its log does not keep, under either choice that leaves some out. */
-const UNLOGGED = [
-  "For lookups, the edge sends core the name, type and profile of each query they need, never the device. Core asks the lookup providers about the names in their scope and keeps only what the checks need: the names, their verdicts and, per name, profile and edge, how many answers there were and when they were first and last seen.",
-  "An answer a lookup provider marks bad still raises an alert if the profile's traffic alerts name that provider or, with none named, if it is a security provider the profile attaches. The alert gets no evidence from an answer that is not logged.",
-  "During a rule update the edge sends core every query, with the device's address, so core can check the update. Of the queries the log doesn't keep, about 100,000 per update are checked, and the check reports the rest as not kept. Core keeps them only until the update is checked (until the query log retention, while a late report could still change the check), and nothing else can read them.",
-  "An alert that check raises keeps copies of the records it concerns until the alert is deleted.",
-];
-
 /** The colours a profile can be shown in (`ProfileDef.colour`; `index.css` has the values), in the order new profiles take them. */
 export const PROFILE_COLOUR = {
   teal: { label: "Teal" },
@@ -130,18 +122,13 @@ export const QUERY_LOG: Terms = {
     help: "Ordinary allowed queries are not kept. Lookups and rule updates still check them on core.",
     details: [
       "Kept: blocks, rewrites, refusals, answers the firewall replaced with SERVFAIL, queries whose lookup failed or timed out, and queries with an unchecked on-disk lookup.",
-      "The query log, device views, alerts for names a feed lists later and the DNSSEC audit see almost nothing of the others.",
-      "While a trial bundle is active on this profile, edges still forward queries matching the trial bundle so core records them until the trial ends; those records expire under normal short query-log retention.",
-      ...UNLOGGED,
-    ],
-  },
-  none: {
-    label: "No queries",
-    help: "No ordinary queries are kept; active trials record matches. Lookups and rule updates still check them on core.",
-    details: [
+      "The query log and device views don't show the others. Alerts that need their answers miss almost all of them: names a feed lists later, answers that fail DNSSEC validation and answers that differ from other resolvers.",
       "Temporary allows are still recorded on core, with the name, the device and the profile.",
       "While a trial bundle is active on this profile, edges still forward queries matching the trial bundle so core records them until the trial ends; those records expire under normal short query-log retention.",
-      ...UNLOGGED,
+      "For lookups, the edge sends core the name, type and profile of each query they need, never the device. Core asks the lookup providers about the names in their scope and keeps only what the checks need: the names, their verdicts and, per name, profile and edge, how many answers there were and when they were first and last seen.",
+      "An answer a lookup provider marks bad still raises an alert if the profile's traffic alerts name that provider or, with none named, if it is a security provider the profile attaches. The alert gets no evidence from an answer that is not logged.",
+      "During a rule update the edge sends core every query, with the device's address, so core can check the update. Of the queries the log doesn't keep, about 100,000 per update are checked, and the check reports the rest as not kept. Core keeps them only until the update is checked (until the query log retention, while a late report could still change the check), and nothing else can read them.",
+      "An alert that check raises keeps copies of the records it concerns until the alert is deleted.",
     ],
   },
 };

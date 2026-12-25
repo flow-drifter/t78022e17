@@ -327,7 +327,8 @@ mod tests {
         assert!(resolve(&managed("p"), &json!({"bogus": 1})).is_err());
         assert!(resolve(&managed("p"), &json!({"response_checks": {"bogus": 1}})).is_err());
         assert!(resolve(&managed("p"), &json!({"block_response": {"bogus": 1}})).is_err());
-        assert!(resolve(&managed("p"), &json!({"query_log": "sometimes"})).is_err());
+        let e = resolve(&managed("p"), &json!({"query_log": "none"})).unwrap_err();
+        assert!(e.contains("expected `all` or `blocked_and_problems`"), "{e}");
         assert!(resolve(&managed("p"), &json!({"before_answer_budget_ms": null})).is_err());
     }
 

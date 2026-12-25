@@ -4793,8 +4793,8 @@ async fn doh_bodies_are_read_after_admission_and_within_the_source_budget() {
 }
 
 /// edge.md §11 (D12's lazy `q` record): the profile's `query_log` decides which records are kept, and
-/// a kept record carries every field whatever the level: `blocked` keeps blocks (not allowed
-/// answers), `off` keeps nothing, `full` everything.
+/// a kept record carries every field whatever the level: `blocked_and_problems` keeps blocks (not allowed
+/// answers), `all` keeps everything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn log_levels_keep_records_as_their_profile_says() {
     let up = FakeUpstream::plain(ok_upstream()).await;
@@ -4826,14 +4826,6 @@ async fn log_levels_keep_records_as_their_profile_says() {
         !env.q_records().iter().any(|r| r["qname"] == "allowed.example"),
         "blocked: allowed answers aren't kept"
     );
-    // off: nothing; then full: everything.
-    cfg["profiles"]["default"]["query_log"] = "none".into();
-    env.set_config(&cfg).await;
-    set_bundles(
-        env.edge(),
-        vec![("b", bundle("b", BundlePurpose::Block, &["||ads.example^"]))],
-    );
-    udp_q(addr, &Q::new("x.ads.example", 1)).await;
     cfg["profiles"]["default"]["query_log"] = "all".into();
     env.set_config(&cfg).await;
     udp_q(addr, &Q::new("allowed.example", 1)).await;
@@ -4843,10 +4835,6 @@ async fn log_levels_keep_records_as_their_profile_says() {
     assert!(rec["us"].get("trace").is_none());
     assert!(rec["answer_id"].is_string());
     assert_eq!(rec["answers"], json!(["93.184.216.34"]));
-    assert!(
-        !env.q_records().iter().any(|r| r["qname"] == "x.ads.example"),
-        "off keeps nothing"
-    );
     env.shutdown().await;
 }
 
@@ -4932,89 +4920,6 @@ async fn checks_go_for_unlogged_queries_core_still_checks() {
         third.get("late").is_none(),
         "only what the profile's checks take: {third}"
     );
-    env.shutdown().await;
-}
-
-/// #1484: with `query_log: none` and answer checks, a CNAME `$dnsrewrite` whose target resolves
-/// upstream, by default or through a forward zone, sends a `check` record with `answer` like the
-/// other rewrites with records; a target that answers NXDOMAIN sends none.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cname_rewrites_resolved_upstream_send_answer_checks() {
-    let corp = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
-        Act::Answer(Ans::records(vec![a(&m.qname, "10.20.30.40", 60)]))
-    })
-    .await;
-    let ok = ok_upstream();
-    let up = FakeUpstream::plain(move |m: &Msg, q: &[u8]| {
-        if m.qname == "gone.example" {
-            Act::Answer(Ans {
-                rcode: 3,
-                authority: vec![soa(&m.qname, 300, 60)],
-                opt: true,
-                ..Default::default()
-            })
-        } else {
-            ok(m, q)
-        }
-    })
-    .await;
-    let mut cfg = base_config(
-        json!({
-            "g": {"upstreams": ["up1"], "strategy": "failover", "optimistic": true},
-            "corp": {"upstreams": ["corpdns"], "strategy": "failover", "optimistic": false},
-        }),
-        json!({"up1": plain_upstream(&up, "udp"), "corpdns": plain_upstream(&corp, "udp")}),
-    );
-    cfg["profiles"]["default"]["forward_zones"] = json!(["corp"]);
-    cfg["forward_zones"] = json!({"corp": {"zone": "corp.example", "group": "corp"}});
-    cfg["profiles"]["default"]["block"] = json!(["rw"]);
-    cfg["profiles"]["default"]["query_log"] = "none".into();
-    cfg["checks"] = json!({"default": {"answers": true}});
-    let env = start(cfg, |_| {}).await;
-    set_bundles(
-        env.edge(),
-        vec![(
-            "rw",
-            bundle(
-                "rw",
-                BundlePurpose::Block,
-                &[
-                    "||c.example^$dnsrewrite=NOERROR;CNAME;target.example",
-                    "||cz.example^$dnsrewrite=NOERROR;CNAME;host.corp.example",
-                    "||cx.example^$dnsrewrite=NOERROR;CNAME;gone.example",
-                ],
-            ),
-        )],
-    );
-    let addr = env.dns();
-    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
-    let m = udp_q(addr, &Q::new("c.example", 1)).await;
-    assert_eq!(m.types(), vec![5, 1]);
-    assert_eq!(m.ips(), vec![ip("93.184.216.34")]);
-    let m = udp_q(addr, &Q::new("cz.example", 1)).await;
-    assert_eq!(m.types(), vec![5, 1]);
-    assert_eq!(m.ips(), vec![ip("10.20.30.40")]);
-    let m = udp_q(addr, &Q::new("cx.example", 1)).await;
-    assert_eq!(m.rcode, 3);
-    udp_q(addr, &Q::new("marker.example", 1)).await;
-    let checks = || -> Vec<Value> {
-        env.core
-            .with(|s| s.logs.iter().filter(|l| l["t"] == "check").cloned().collect())
-    };
-    // Records ship in order: the marker's check means every earlier one has arrived.
-    assert!(wait_until(T, || checks().iter().any(|r| r["qname"] == "marker.example")).await);
-    let c = checks();
-    let of = |n: &str| c.iter().filter(|r| r["qname"] == n).cloned().collect::<Vec<_>>();
-    for name in ["c.example", "cz.example"] {
-        let got = of(name);
-        assert_eq!(got.len(), 1, "{name}: {c:?}");
-        assert_eq!(got[0]["answer"], true, "{name}: {}", got[0]);
-    }
-    assert!(
-        of("cx.example").is_empty(),
-        "an NXDOMAIN target is no answer: {c:?}"
-    );
-    assert!(env.q_records().is_empty(), "none keeps no q record");
     env.shutdown().await;
 }
 
@@ -8232,10 +8137,9 @@ async fn retained_listener_survives_restart_enforces_limits_and_recovers_failed_
     r3.shutdown().await;
 }
 
-/// Active trials record matching queries across all logging modes (`all`, `blocked_and_problems`,
-/// `none`), overlapping trials, CNAME aliases, answer IPs and HTTPS/SVCB targets/hints without
-/// changing ordinary blocking or logging unrelated unlogged requests, and stop extra collection as
-/// soon as the trial ends.
+/// Active trials record matching queries whatever the `query_log`, with overlapping trials, CNAME
+/// aliases, answer IPs and HTTPS/SVCB targets/hints without changing ordinary blocking or logging
+/// unrelated unlogged requests, and stop extra collection as soon as the trial ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn active_trials_record_matches_across_logging_modes_targets_and_stop() {
     let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| match (m.qname.as_str(), m.qtype) {
@@ -8288,15 +8192,15 @@ async fn active_trials_record_matches_across_logging_modes_targets_and_stop() {
 
     let mut cfg = one_upstream(&up, "udp");
     cfg["profiles"]["default"]["block"] = json!(["b"]);
-    cfg["profiles"]["default"]["query_log"] = "none".into();
+    cfg["profiles"]["default"]["query_log"] = "blocked_and_problems".into();
     cfg["trials"] = json!({"default": ["t1", "t2"]});
     let env = start(cfg.clone(), |_| {}).await;
     set_bundles(env.edge(), make_bundles());
     let addr = env.dns();
 
-    // 1. query_log = none:
+    // 1. query_log = blocked_and_problems:
     //    - unrelated allowed query: answered, NOT logged.
-    //    - ordinary blocked query: still blocked as usual, NOT logged.
+    //    - ordinary blocked query: still blocked as usual, logged with trial_only=false (omitted).
     //    - overlapping trial match on qname: allowed, logged ONCE with trial_only=true and both trials.
     //    - CNAME alias match: allowed, logged with t1 stage=cname.
     //    - Answer IP match: allowed, logged with t2 stage=answer_ip.
@@ -8337,12 +8241,11 @@ async fn active_trials_record_matches_across_logging_modes_targets_and_stop() {
     let recs = env.q_records();
     assert!(
         !recs.iter().any(|r| r["qname"] == "unrelated.example"),
-        "unrelated query must remain private under query_log=none: {recs:?}"
+        "an unrelated allowed query stays unlogged: {recs:?}"
     );
-    assert!(
-        !recs.iter().any(|r| r["qname"] == "blocked.example"),
-        "ordinary blocked query must remain unlogged under query_log=none: {recs:?}"
-    );
+    let blk_rec = env.q_record("blocked.example").await;
+    assert_eq!(blk_rec["decision"], "block");
+    assert!(blk_rec.get("trial_only").is_none_or(|v| v == false), "{blk_rec}");
     let qhit_recs: Vec<_> = recs.iter().filter(|r| r["qname"] == "qhit.example").collect();
     assert_eq!(
         qhit_recs.len(),
@@ -8368,31 +8271,8 @@ async fn active_trials_record_matches_across_logging_modes_targets_and_stop() {
     assert_eq!(ip_rec["trials"][0]["bundle"], "t2");
     assert_eq!(ip_rec["trials"][0]["stage"], "answer_ip");
 
-    // 2. query_log = blocked_and_problems:
-    //    - ordinary blocked query IS logged with trial_only=false (omitted).
-    //    - trial-matching allowed query IS logged with trial_only=true.
-    //    - unrelated allowed query is NOT logged.
-    cfg["profiles"]["default"]["query_log"] = "blocked_and_problems".into();
-    env.set_config(&cfg).await;
-    set_bundles(env.edge(), make_bundles());
-
-    udp_q(addr, &Q::new("unrelated-bp.example", 1)).await;
-    udp_q(addr, &Q::new("blocked.example", 1)).await;
-    udp_q(addr, &Q::new("qhit.example", 1)).await;
-
-    let blk_rec = env.q_record("blocked.example").await;
-    assert_eq!(blk_rec["decision"], "block");
-    assert!(blk_rec.get("trial_only").is_none_or(|v| v == false), "{blk_rec}");
-    assert!(
-        !env.q_records()
-            .iter()
-            .any(|r| r["qname"] == "unrelated-bp.example"),
-        "unrelated allowed query stays unlogged under blocked_and_problems"
-    );
-
-    // 3. Stop trials under query_log = none: extra collection ends immediately, then verify via
+    // 2. Stop the trials: extra collection ends immediately, then verify via
     //    an ordinary logged sentinel query under query_log = all.
-    cfg["profiles"]["default"]["query_log"] = "none".into();
     cfg["trials"] = json!({});
     env.set_config(&cfg).await;
     set_bundles(env.edge(), make_bundles());
@@ -8412,7 +8292,7 @@ async fn active_trials_record_matches_across_logging_modes_targets_and_stop() {
         "stopping a trial must stop extra collection immediately"
     );
 
-    // 4. A `$dnsrewrite` CNAME whose target fails upstream must preserve the deciding bundle
+    // 3. A `$dnsrewrite` CNAME whose target fails upstream must preserve the deciding bundle
     //    reason on the SERVFAIL query record.
     cfg["profiles"]["default"]["query_log"] = "all".into();
     cfg["profiles"]["default"]["block"] = json!(["rw-b"]);

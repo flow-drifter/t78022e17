@@ -160,7 +160,7 @@ export function LiveStartTrial({
       )}
       <p>
         Picket records what this feed would block from the moment the trial starts, even when query logging is
-        restricted or off. Blocking stays the same, earlier queries are never matched retroactively, and extra
+        restricted. Blocking stays the same, earlier queries are never matched retroactively, and extra
         collection stops as soon as the trial ends (records expire under normal short retention).
       </p>
       {selected && logHelp && <p>{logHelp}</p>}

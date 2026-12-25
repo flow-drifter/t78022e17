@@ -1,5 +1,5 @@
 //! Records the query log doesn't keep (`transition_only`, decision record 0043): replayed from their
-//! own partition table under `none` and `blocked_and_problems`, never in `events` or the query log,
+//! own partition table, never in `events` or the query log,
 //! dropped once their window is final and checked (a window with false blocks keeps its blocked
 //! records, and one whose start is late keeps its records until final), and bounded per window.
 
@@ -780,7 +780,7 @@ async fn a_window_with_false_blocks_keeps_its_blocked_records() {
         &s.c,
         "profiles",
         "p-fb",
-        json!({"id": "p-fb", "name": "p-fb", "allow": ["allow-b"], "block": ["b1"], "query_log": "none"}),
+        json!({"id": "p-fb", "name": "p-fb", "allow": ["allow-b"], "block": ["b1"], "query_log": "blocked_and_problems"}),
     )
     .await;
     let (obj_o, _) = publish_now(&s).await;
@@ -835,11 +835,11 @@ async fn a_window_with_false_blocks_keeps_its_blocked_records() {
     assert_eq!(kept, "ok.ads.example");
 }
 
-/// An unlogged (`query_log: none`) query blocked by a MAC-dependent `$client` rule in an older
+/// A query blocked by a MAC-dependent `$client` rule in an older
 /// leftover revision must be reclassified as mixed-state when a late activation report adds that
 /// older revision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unlogged_mac_client_false_block_reclassifies_against_late_leftover_revision() {
+async fn a_mac_client_false_block_reclassifies_against_late_leftover_revision() {
     const MAC1: &str = "02:00:00:00:00:11";
     let s = Setup::new(None).await;
     manual_feed(&s.c, "f-allow", json!({"category": "privacy"})).await;
@@ -870,8 +870,8 @@ async fn unlogged_mac_client_false_block_reclassifies_against_late_leftover_revi
     put_entity(
         &s.c,
         "profiles",
-        "p-mac-none",
-        json!({"id": "p-mac-none", "name": "p-mac-none", "allow": ["allow-b"], "block": ["b-client"], "query_log": "none"}),
+        "p-mac",
+        json!({"id": "p-mac", "name": "p-mac", "allow": ["allow-b"], "block": ["b-client"], "query_log": "blocked_and_problems"}),
     )
     .await;
     common::unifi::connect(&s.c, &s.edge.id).await;
@@ -892,21 +892,22 @@ async fn unlogged_mac_client_false_block_reclassifies_against_late_leftover_revi
     let aid_pred = "cccccccccccc0001";
     let aid_next = "cccccccccccc0002";
     let assignment = "d".repeat(64);
-    let mut blocked = t_only(
+    let mut blocked = q_with(
         &s,
         "boot-1",
         21,
         ms(20),
-        "p-mac-none",
+        "p-mac",
         "kids.example",
         "block",
         json!({"step": 3, "bundle": "b-client", "key": "kids.example", "kind": "subs", "stage": "query"}),
-        aid_next,
+        Some(aid_next),
     );
     blocked["versions"] = json!({"config": short(&cfg_o), "bundles": {}});
     blocked["selected"] = json!("group_profile");
     blocked["assignment"] = json!(assignment);
     blocked["device_key"] = json!(format!("mac:{MAC1}"));
+    blocked["mac"] = json!(MAC1);
 
     // Window aid_next arrives first (O -> T2): neither O nor T2 blocks kids.example -> false block.
     s.post(vec![

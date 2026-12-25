@@ -200,7 +200,7 @@ impl ReplyBuf {
 /// filled only when the record goes to core ([`QLog::records`]): when the profile's `query_log`
 /// keeps it ([`QLog::keeps`]), or the query was served during an activation attempt (core's
 /// transition replay takes every one of those, decision record 0043). Outside an attempt, with
-/// `query_log: none`, or `blocked_and_problems` and an allowed answer, the serving path allocates
+/// `query_log: blocked_and_problems` and an allowed answer, the serving path allocates
 /// nothing for it (build-and-test.md §4). The fields every record carries are filled at the end,
 /// from what the query loaded once ([`QLog::fill`]). A record `log` doesn't keep may still go to
 /// core as a `check` record when one of the profile's checks takes it ([`QLog::check`]; decision
@@ -758,11 +758,7 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
         // for a name the edge answers itself, whatever profile its own address gets.
         return internal_answer(&rt, &q, &to, &rb, &resolved.edge_ips(edge, inb.local));
     }
-    let capture = rt.config.logging.query_waterfall
-        && match &choice {
-            Choice::Profile(pid) => rt.profile(pid).is_some_and(|p| p.cfg.query_log != QueryLog::None),
-            _ => true,
-        };
+    let capture = rt.config.logging.query_waterfall;
     let recorder = capture.then(|| Recorder::new(start));
     let trace = Trace::root(recorder.as_ref());
     let admission = trace.begin("admission", None);

@@ -220,9 +220,6 @@ impl Tally {
         let Some(profile) = rec.profile.as_deref().and_then(|p| model.profiles.get(p)) else {
             return;
         };
-        if matches!(profile.edge.query_log, picket_api::edge_config::QueryLog::None) {
-            return;
-        }
         let Some(cat) = feed_category(model, &run.feed) else {
             return;
         };

@@ -772,13 +772,12 @@ async fn check_records_feed_lookups_and_alerts_without_storing_queries() {
 }
 
 /// #186 (decision record 0042): an answer from a `check` record meets a Block not yet claimed by
-/// the Block scan (in the same batch: a late answer); the answer of a retry a `check` record asks
-/// for is noted without a record, and the late answer that settles the retry raises for it.
+/// the Block scan (in the same batch: a late answer).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn check_answers_meet_unclaimed_blocks_and_late_answers() {
+async fn check_answers_meet_unclaimed_blocks() {
     let s = Setup::new(
         http_json(json!({"after_answer_timeout_ms": 100})),
-        json!({"id": "kids", "name": "Kids", "query_log": "none", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        json!({"id": "kids", "name": "Kids", "query_log": "blocked_and_problems", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
         by_name(),
     )
     .await;
@@ -806,48 +805,11 @@ async fn check_answers_meet_unclaimed_blocks_and_late_answers() {
             == 1
     })
     .await;
-    // A failed sync lookup answered anyway (fail open): the retry is queued and the answer
-    // noted, and the late Block (another batch) raises for it.
-    s.post(vec![s.check("evil.two.org", false, true, &["q9"])]).await;
-    assert_eq!(
-        q::<String>(
-            &s.c,
-            "SELECT reason FROM lookup_queue WHERE name = 'evil.two.org'"
-        )
-        .await,
-        "retry"
-    );
-    assert_eq!(
-        q::<i64>(
-            &s.c,
-            "SELECT count FROM lookup_unrecorded WHERE name = 'evil.two.org'"
-        )
-        .await,
-        1,
-        "the answer is noted"
-    );
-    s.post(vec![s.late("q9", "evil.two.org", "block", &now_ts())])
-        .await;
-    wait_for("the alert from the row", 10, || async {
-        s.alert_count("category_answered:provider:q9:unrecorded:evil.two.org")
-            .await
-            == 1
-    })
-    .await;
-    let a =
-        s.c.state
-            .alerts
-            .get_by_key("category_answered:provider:q9:unrecorded:evil.two.org")
-            .await
-            .unwrap()
-            .unwrap();
-    assert_eq!(a.details["unrecorded_answers"], 1);
-    assert_eq!(a.details["block_source"], json!(id));
-    wait_for("the settled retry", 20, || async {
+    wait_for("no lookup waiting", 20, || async {
         q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
     })
     .await;
-    assert_eq!(s.module.calls(), 0, "the late answers settled every retry");
+    assert_eq!(s.module.calls(), 0);
 }
 
 /// #186 (decision record 0042): a sync-only attachment (no retries, no re-checks) queues

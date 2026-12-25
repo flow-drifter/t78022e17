@@ -256,7 +256,7 @@ function DuplicateTrialsNotice({
       <p>
         {escapeControl(source.name || source.id)} currently trials{" "}
         {source.trialBundles.length === 1 ? "1 bundle" : `${source.trialBundles.length} bundles`}. Trials collect
-        matching queries from gateways even when ordinary query logging is restricted or off, so this duplicate starts
+        matching queries from gateways even when ordinary query logging is restricted, so this duplicate starts
         with no trials selected.
       </p>
       {regular.length > 0 && (
@@ -334,7 +334,7 @@ export function ProfileTrialBundlesField({
       <legend>
         <SettingLabel
           label="Trial bundles"
-          help="Observe what existing block bundles would block without changing DNS replies. Active trials collect matching queries from gateways even when ordinary query logging is restricted or off."
+          help="Observe what existing block bundles would block without changing DNS replies. Active trials collect matching queries from gateways even when ordinary query logging is restricted."
         />
       </legend>
       {duplicateSource && <DuplicateTrialsNotice source={duplicateSource} byId={byId} />}

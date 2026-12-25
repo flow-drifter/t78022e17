@@ -76,8 +76,7 @@ answer and how many were blocked at the query, the time of the last hit and the 
 - One seen only at the query, and every difference of answer policy, is informational. The second
   is expected: it is what checking the answer after an exception means.
 
-The exception's id is the one the build's report gives it. Nothing is raised for a profile whose
-queries aren't logged: the build's warning is all there is.
+The exception's id is the one the build's report gives it.
 
 ## Alternatives
 

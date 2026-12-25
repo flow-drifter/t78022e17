@@ -597,7 +597,6 @@ pub enum QueryLog {
     #[default]
     All,
     BlockedAndProblems,
-    None,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

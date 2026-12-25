@@ -9,7 +9,7 @@
 //!   rustls, no redirects, bounded) whose host names resolve through the edge's own upstreams,
 //!   unfiltered, and a DNS server client over the upstream transports (servers by IP, never an
 //!   upstream group; answers never enter the DNS cache).
-//! - Late answers become `lookup` records, per profile that waited, under that profile's `query_log`.
+//! - Late answers become `lookup` records, one for each profile that waited.
 //! - Heartbeat metrics: each client's running totals, plus those of clients dropped earlier in
 //!   this process, so a provider dropped and attached again never counts backwards.
 //! - The verdict-set tier is attached by [`crate::bundles`] (edge.md §10); a new client starts
@@ -319,8 +319,6 @@ pub struct Lookups {
     clients: ArcSwap<HashMap<String, Arc<LookupClient>>>,
     registry: Arc<Registry>,
     connections: Arc<EdgeConnections>,
-    /// Profile → whether its late answers go to core (`logs::lookup_sent`).
-    levels: Arc<ArcSwap<HashMap<String, bool>>>,
     retired: Mutex<HashMap<String, LookupMetrics>>,
     logs: LogProducer,
     /// The secret values from the edge's envelope (`crate::secrets`), and the definitions the
@@ -350,7 +348,6 @@ impl Lookups {
                 http_roots: http_roots.map(Arc::from),
                 http: Mutex::new(HashMap::new()),
             }),
-            levels: Arc::new(ArcSwap::from_pointee(HashMap::new())),
             retired: Mutex::new(HashMap::new()),
             logs,
             secrets: ArcSwap::from_pointee(BTreeMap::new()),
@@ -381,15 +378,11 @@ impl Lookups {
 
     fn late_sink(&self) -> picket_lookup::LateSink {
         let logs = self.logs.clone();
-        let levels = Arc::clone(&self.levels);
         Arc::new(move |late: LateAnswer| {
-            let lv = levels.load();
             for tag in &late.tags {
-                if lv.get(&**tag).copied().unwrap_or(true) {
-                    logs.emit(LogRecord::Lookup(
-                        late.to_record(placeholder_header(), Some(tag.to_string())),
-                    ));
-                }
+                logs.emit(LogRecord::Lookup(
+                    late.to_record(placeholder_header(), Some(tag.to_string())),
+                ));
             }
         })
     }
@@ -419,15 +412,6 @@ impl Lookups {
         picket_lookup::user_agent::set_chrome_major(cfg.chrome_major);
         let secrets = self.secrets.load_full();
         let mut specs = HashMap::new();
-        self.levels.store(Arc::new(
-            cfg.profiles
-                .iter()
-                .map(|(k, p)| {
-                    let checks = cfg.checks.get(k).cloned().unwrap_or_default();
-                    (k.clone(), crate::logs::lookup_sent(p.query_log, &checks))
-                })
-                .collect(),
-        ));
         let group = cfg
             .upstream_groups
             .contains_key("cloudflare")

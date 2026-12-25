@@ -59,8 +59,8 @@ Planned, and described here as each is built:
 - the edge takes batches of names over HTTPS with a token of the sensor's own, and its reply says
   nothing of the decision;
 - names that aren't blocked are dropped at once: never logged, stored or sent to Core;
-- one alert for each device and name, with a count, and with limits whose overflow is counted, also
-  for a profile with `query_log: none`: that setting saves traffic and work, and isn't for privacy;
+- one alert for each device and name, with a count, and with limits whose overflow is counted,
+  whatever the profile's `query_log`: that setting saves traffic and work, and isn't for privacy;
 - the event names its source, so that a later one can feed the same question and the same alert.
 
 ### Later: a source on the gateway

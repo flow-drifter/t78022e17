@@ -88,24 +88,23 @@ async fn fixture() -> Fixture {
         let head = build(&c, id).await.expect("a head");
         heads.insert(id.into(), json!(short(&head)));
     }
-    for (id, allow, block, log) in [
-        ("p-ab", json!([]), json!(["ab"]), "all"),
-        ("p-a", json!([]), json!(["a"]), "all"),
-        ("p-a2", json!([]), json!(["a"]), "all"),
-        ("p-a-b", json!([]), json!(["a", "b"]), "all"),
-        ("p-a-cold", json!([]), json!(["a", "b-cold"]), "all"),
-        ("p-allow", json!(["al"]), json!(["ab"]), "all"),
-        ("p-checked", json!(["al"]), json!(["a"]), "all"),
-        ("p-checked-cold", json!(["al"]), json!(["a-cold"]), "all"),
-        ("p-rewrite", json!([]), json!(["a", "rw", "b"]), "all"),
-        ("p-d", json!([]), json!(["d"]), "all"),
-        ("p-quiet", json!([]), json!(["a"]), "none"),
+    for (id, allow, block) in [
+        ("p-ab", json!([]), json!(["ab"])),
+        ("p-a", json!([]), json!(["a"])),
+        ("p-a2", json!([]), json!(["a"])),
+        ("p-a-b", json!([]), json!(["a", "b"])),
+        ("p-a-cold", json!([]), json!(["a", "b-cold"])),
+        ("p-allow", json!(["al"]), json!(["ab"])),
+        ("p-checked", json!(["al"]), json!(["a"])),
+        ("p-checked-cold", json!(["al"]), json!(["a-cold"])),
+        ("p-rewrite", json!([]), json!(["a", "rw", "b"])),
+        ("p-d", json!([]), json!(["d"])),
     ] {
         put_entity(
             &c,
             "profiles",
             id,
-            json!({"id": id, "name": id, "allow": allow, "block": block, "query_log": log,
+            json!({"id": id, "name": id, "allow": allow, "block": block,
                    "response_checks": if id.starts_with("p-checked") { "all" } else { "skip_after_allow" }}),
         )
         .await;
@@ -125,7 +124,7 @@ async fn fixture() -> Fixture {
         let cur = c.state.edges.publisher.current(&edge.id);
         let ok = cur
             .as_ref()
-            .is_some_and(|p| p.config.profiles.contains_key("p-quiet"));
+            .is_some_and(|p| p.config.profiles.contains_key("p-d"));
         if let Some(p) = &cur {
             config = p.config_id.clone();
         }
@@ -493,11 +492,10 @@ async fn a_later_block_keeps_the_explanation_and_a_whole_answer_alerts_once() {
 }
 
 /// What the answer can't show stays inconclusive or quiet: a value blocked again at another stage,
-/// another feed's block of the same target, an answer that is missing or truncated, a version that
-/// is gone, and a profile whose queries aren't logged. A query blocked before it was resolved is a
-/// candidate only.
+/// another feed's block of the same target, an answer that is missing or truncated, and a version
+/// that is gone. A query blocked before it was resolved is a candidate only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stages_evidence_history_and_logging_bound_what_is_reported() {
+async fn stages_evidence_and_history_bound_what_is_reported() {
     let mut f = fixture().await;
     let mut lines = Vec::new();
     // The alias is also the service target: the exception is for CNAME only, so A blocks it there.
@@ -565,8 +563,6 @@ async fn stages_evidence_history_and_logging_bound_what_is_reported() {
         ("ok.bf.example", "bf.example"),
         &[Rr::Addr("ok.bf.example", [192, 0, 2, 5])],
     );
-    // Logging is off for the profile.
-    let quiet = f.alias(&mut lines, "p-quiet", "www.quiet.example", &LATER);
     // Blocked at the query: the exception is for type A.
     let reason = json!({"step": 3, "bundle": "a", "key": "cond.example", "kind": "subs", "stage": "query"});
     let query = f.rec(&mut lines, "p-a", "q.cond.example", RecordType::A, reason, None);
@@ -691,13 +687,6 @@ async fn stages_evidence_history_and_logging_bound_what_is_reported() {
         &format!("SELECT status FROM attribution WHERE seq = {gone}"),
     );
     assert_eq!(status, "unavailable");
-    // The comparison is kept with the record; only the build's warning stands.
-    assert_eq!(f.comparison(quiet)["result"], "pass");
-    assert!(
-        f.alert(Cause::UnsupportedException, "p-quiet", "a", OK)
-            .await
-            .is_none()
-    );
     let warnings = open_alerts(&f.s.c, "bundle_guardrail", "a").await;
     assert!(
         warnings

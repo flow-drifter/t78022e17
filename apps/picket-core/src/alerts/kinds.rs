@@ -1478,8 +1478,7 @@ pub struct AlertKindView {
     /// Its alerts keep copies of the records they concern as evidence (`GET
     /// alerts/{id}/evidence`: the copied records with their answers, or `wire_mismatch`'s
     /// examples) until the alert is deleted. A provider's `category_answered` alert keeps none
-    /// when no profile alerting on the provider keeps query records, nor for answers no query
-    /// record holds (its `details.evidence_retained` is false).
+    /// for answers no query record holds (its `details.evidence_retained` is false).
     pub keeps_evidence: bool,
 }
 

@@ -10,7 +10,7 @@ disagreed with both (`apps/picket-core/src/logs/transition_check.rs`). It read o
 and the edge sends only the `q` records a profile's `query_log` keeps (`query_admitted`). So the
 query log decided how much of each update was checked: everything under `all`; under
 `blocked_and_problems` every block but almost no allowed answer, so most false allows went
-unseen; nothing under `none`. The check recorded the gap as flags (`allow_coverage_zero`,
+unseen; nothing under `none`, a value removed since (#2321). The check recorded the gap as flags (`allow_coverage_zero`,
 `allow_coverage_zero_profiles`, `logging_off_profiles`) and its alert texts said a
 `blocked_and_problems` log "gives no allow-side coverage", which overstated it (the few allowed
 answers the log keeps were replayed) and contradicted 0042: the query log decides what core
@@ -100,7 +100,7 @@ it only for the check.
   alert keeps as evidence stay until the alert is deleted or expires after `retention.long_term`
   once resolved." The alert kinds say the replay checks
   about 100,000 of a window's queries the log doesn't keep, and counts the rest as not kept. The
-  `blocked_and_problems` and `none` choices say what crosses during an update (below).
+  `blocked_and_problems` choice says what crosses during an update (below).
 
 ## Consequences
 
@@ -122,7 +122,7 @@ What the operator is told, in the choices' help (decision record 0002):
   rows until the alert is deleted or expires after `retention.long_term` once resolved. There is
   still no standing evidence rule.
 - **Traffic.** One more query record per query the log doesn't keep (with its answer, beside any
-  `check` record), only while an attempt's snapshot serves: during an update under `none`, about
+  `check` record), only while an attempt's snapshot serves: during an update, about
   what `all` sends.
 
 Not done: a series counting transition-only records, as `log_checks` counts `check` records.
