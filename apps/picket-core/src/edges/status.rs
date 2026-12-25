@@ -397,6 +397,7 @@ fn condition_title(c: &Condition, name: &str) -> String {
             match c.detail.as_ref().and_then(|d| d["status"].as_str()) {
                 Some("stale") => format!("external health check {check_name} is stale"),
                 Some("invalid") => format!("external health check {check_name} report is unreadable"),
+                Some("missing") => format!("external health check {check_name} has sent no report"),
                 _ => format!("external health check {check_name} failed"),
             }
         }

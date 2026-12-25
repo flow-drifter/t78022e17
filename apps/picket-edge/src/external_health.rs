@@ -28,7 +28,7 @@ use std::ffi::OsStr;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use picket_api::session::condition_kind::{EXTERNAL_HEALTH_FAILED, EXTERNAL_HEALTH_REPAIRED};
@@ -49,10 +49,16 @@ pub const DEFAULT_DIR: &str = "/run/picket-health";
 pub const GUARD_CHECK_NAME: &str = "picket-unifi-guard";
 /// Default systemd unit directory probed for an independent Guard installation check.
 pub const DEFAULT_GUARD_SYSTEMD_DIR: &str = "/etc/systemd/system";
+/// The guard's unit that makes it report every few minutes. `uninstall` removes it, but not the
+/// binary.
+const GUARD_CHECK_TIMER: &str = "picket-unifi-guard-check.timer";
+/// How long an installed guard may stay without a report. Its first check runs 2 to 3 minutes after
+/// the gateway's start, and a check that hangs is given up on after 10.
+const GUARD_SILENCE: Duration = Duration::from_secs(15 * 60);
 /// Systemd units installed by `picket-unifi-guard`.
 pub const GUARD_UNITS: [&str; 3] = [
     "picket-unifi-guard.service",
-    "picket-unifi-guard-check.timer",
+    GUARD_CHECK_TIMER,
     "picket-unifi-guard-files.service",
 ];
 /// Standard binary install locations probed independently of the health report and controller.
@@ -878,6 +884,44 @@ pub fn scan_guard(t: &ExternalHealthTuning, now_unix: u64, clock_synced: bool) -
     guard_status_from_report(&report, probe, now_unix, clock_synced)
 }
 
+/// What the watcher remembers from one scan to the next.
+#[derive(Default)]
+pub struct Seen {
+    /// Paths already warned about.
+    warned: HashSet<PathBuf>,
+    silent_since: Option<Instant>,
+}
+
+/// The finding for a guard that should report but hasn't since `silent_since`, the first scan that
+/// saw it so. The report lies in `/run`, so there is none after a restart until the guard writes one.
+///
+/// It counts from the edge's own scans, not from the gateway's start: an edge that starts later, or a
+/// guard installed meanwhile, gets the same time.
+fn guard_silence(
+    t: &ExternalHealthTuning,
+    reports: &[ExternalHealthEntry],
+    now: Instant,
+    silent_since: &mut Option<Instant>,
+) -> Option<Finding> {
+    let reported = reports.iter().any(|entry| entry.name == GUARD_CHECK_NAME);
+    let should_report = std::fs::symlink_metadata(t.guard_probe.systemd_dir.join(GUARD_CHECK_TIMER)).is_ok();
+    if reported || !should_report {
+        *silent_since = None;
+        return None;
+    }
+    let since = *silent_since.get_or_insert(now);
+    (now.duration_since(since) >= GUARD_SILENCE).then(|| {
+        (
+            EXTERNAL_HEALTH_FAILED.to_owned(),
+            Some(GUARD_CHECK_NAME.to_owned()),
+            Some(json!({
+                "status": "missing",
+                "summary": "the guard is installed but there is no report from it",
+            })),
+        )
+    })
+}
+
 /// Runs one scan, syncing conditions, updating the positive external health store, and returning
 /// whether the positive health snapshot changed alongside the independent Guard status.
 pub fn check_with_store(
@@ -886,11 +930,14 @@ pub fn check_with_store(
     t: &ExternalHealthTuning,
     now_unix: u64,
     clock_synced: bool,
-    warned: &mut HashSet<PathBuf>,
+    now: Instant,
+    seen: &mut Seen,
 ) -> (bool, GuardStatus) {
+    let Seen { warned, silent_since } = seen;
     let mut warnings = Vec::new();
     let mut changed = false;
-    if let Some((current, summaries)) = scan_all(t, now_unix, clock_synced, &mut warnings) {
+    if let Some((mut current, summaries)) = scan_all(t, now_unix, clock_synced, &mut warnings) {
+        current.extend(guard_silence(t, &summaries, now, silent_since));
         conditions.sync_kinds(
             Source::ExternalHealth,
             &[EXTERNAL_HEALTH_FAILED, EXTERNAL_HEALTH_REPAIRED],
@@ -916,7 +963,20 @@ fn check(
     warned: &mut HashSet<PathBuf>,
 ) {
     let store = ExternalHealthStore::new();
-    let _ = check_with_store(conditions, &store, t, now_unix, clock_synced, warned);
+    let mut seen = Seen {
+        warned: std::mem::take(warned),
+        silent_since: None,
+    };
+    let _ = check_with_store(
+        conditions,
+        &store,
+        t,
+        now_unix,
+        clock_synced,
+        Instant::now(),
+        &mut seen,
+    );
+    *warned = seen.warned;
 }
 
 /// Scans at start, on store wakeups, and every `t.every`, invoking `on_change` after the
@@ -929,17 +989,18 @@ pub async fn run(
     on_change: Arc<dyn Fn() + Send + Sync>,
     t: ExternalHealthTuning,
 ) -> anyhow::Result<()> {
-    let mut warned = HashSet::new();
+    let mut seen = Seen::default();
     loop {
         let now_unix = u64::try_from(Timestamp::now().as_second()).unwrap_or(0);
         let synced = clock.synced();
         let (c, s, tt) = (Arc::clone(&conditions), Arc::clone(&store), t.clone());
-        let (next_warned, store_changed, next_guard) = tokio::task::spawn_blocking(move || {
-            let (changed, status) = check_with_store(&c, &s, &tt, now_unix, synced, &mut warned);
-            (warned, changed, status)
+        let (next_seen, store_changed, next_guard) = tokio::task::spawn_blocking(move || {
+            let (changed, status) =
+                check_with_store(&c, &s, &tt, now_unix, synced, Instant::now(), &mut seen);
+            (seen, changed, status)
         })
         .await?;
-        warned = next_warned;
+        seen = next_seen;
         let prev_guard = guard.load_full();
         let guard_changed = prev_guard.as_deref() != Some(&next_guard);
         guard.store(Some(Arc::new(next_guard)));
@@ -975,6 +1036,53 @@ mod tests {
                 host_marker: None,
             },
         }
+    }
+
+    #[test]
+    fn an_installed_guard_without_a_report_is_a_failure_after_a_while() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut t = tuning(&tmp.path().join("run"));
+        t.guard_probe.systemd_dir = tmp.path().join("systemd");
+        t.guard_probe.binary_paths = vec![tmp.path().join("guard")];
+        std::fs::create_dir_all(&t.guard_probe.systemd_dir).unwrap();
+        std::fs::write(tmp.path().join("guard"), "").unwrap();
+        let timer = t.guard_probe.systemd_dir.join(GUARD_CHECK_TIMER);
+        // `check.status_file` may name another file; what counts is the name in the report.
+        let report = t.dir.join("guard.json");
+        let c = test_conditions();
+        let store = ExternalHealthStore::new();
+        let mut seen = Seen::default();
+        let start = Instant::now();
+        let mut failed_at = |mins: u64| {
+            let now = start + Duration::from_secs(mins * 60);
+            let _ = check_with_store(&c, &store, &t, 2_000, true, now, &mut seen);
+            c.is_set(EXTERNAL_HEALTH_FAILED, Some(GUARD_CHECK_NAME))
+        };
+
+        // Only the binary: `uninstall` leaves it.
+        assert!(!failed_at(0));
+        assert!(!failed_at(60));
+        std::fs::write(&timer, "").unwrap();
+        assert!(!failed_at(61));
+        assert!(!failed_at(75));
+        assert!(failed_at(76));
+        // Not a report, but in its place.
+        std::fs::create_dir_all(t.dir.join("picket-unifi-guard.json")).unwrap();
+        assert!(failed_at(90));
+
+        // Its first report clears it, and the time starts anew without one.
+        std::fs::write(
+            &report,
+            r#"{"version":1,"name":"picket-unifi-guard","status":"ok","checked_at_unix":2000}"#,
+        )
+        .unwrap();
+        assert!(!failed_at(91));
+        std::fs::remove_file(&report).unwrap();
+        assert!(!failed_at(92));
+        assert!(!failed_at(106));
+        assert!(failed_at(107));
+        std::fs::remove_file(&timer).unwrap();
+        assert!(!failed_at(108));
     }
 
     #[test]
@@ -1139,14 +1247,13 @@ mod tests {
 
         let c = test_conditions();
         let store = ExternalHealthStore::new();
-        let mut warned = HashSet::new();
         let t = ExternalHealthTuning {
             dir: gw_dir,
             extra_dirs: vec![ap_dir],
             every: Duration::from_secs(60),
             guard_probe: GuardProbePaths::default(),
         };
-        let _ = check_with_store(&c, &store, &t, 2_000, true, &mut warned);
+        let _ = check_with_store(&c, &store, &t, 2_000, true, Instant::now(), &mut Seen::default());
         assert!(c.snapshot().is_empty(), "ok reports raise no alert conditions");
 
         let snap = store.snapshot();

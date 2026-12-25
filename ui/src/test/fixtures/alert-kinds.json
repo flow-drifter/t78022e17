@@ -1318,7 +1318,7 @@
  {
   "kind": "edge_external_health_failed",
   "title": "External health check failed",
-  "description": "A local health check drop-in reported a failure, became stale, or could not be read on an edge.",
+  "description": "A local health check drop-in reported a failure, became stale, could not be read, or sent no report on an edge.",
   "area": "health",
   "type": "operational",
   "delay": {

@@ -889,7 +889,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "External health check failed",
-        "A local health check drop-in reported a failure, became stale, or could not be read on an edge.",
+        "A local health check drop-in reported a failure, became stale, could not be read, or sent no report on an edge.",
         Waits(delayed::EDGE_EXTERNAL_HEALTH_FAILED),
         edge("external_health_failed"),
         NotRaised,
