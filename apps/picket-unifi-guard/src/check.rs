@@ -2021,9 +2021,10 @@ pub fn run_check(
 ) -> Result<bool> {
     let (probe_uid, probe_gid) = resolve_probe_user(cfg, uids)?;
     let mut chains = check_and_repair_chains(cfg, uids, repair, config_path, state_path)?;
-    chains.rule_failures.extend(rules_left);
     drop(firewall);
     check_and_repair_backstop_snat(cfg, repair, config_path, state_path, &mut chains);
+    // Only now: they don't keep the backstop from being repaired.
+    chains.rule_failures.extend(rules_left);
     let ChainCheckResult {
         rule_failures,
         repaired,

@@ -237,11 +237,13 @@ fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
     // Before the configuration is read, so that a run that waited doesn't load an older one.
     let _firewall = fail_fast::lock(&state_path_for(config_path));
     let cfg = load_config(config_path);
-    if !dry_run && !is_ap(&cfg) {
-        // Not an error: `apply` runs before UniFi's network service, which its retries could hold up.
-        for left in fail_fast::clear_all(true) {
-            eprintln!("WARNING: {left}");
-        }
+    let rules_left = if dry_run || is_ap(&cfg) {
+        Vec::new()
+    } else {
+        fail_fast::clear_all(true)
+    };
+    for left in &rules_left {
+        eprintln!("WARNING: {left}");
     }
     let cfg = match cfg {
         Ok(c) => c,
@@ -285,6 +287,16 @@ fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
             );
         }
         return Err(err);
+    }
+    if !rules_left.is_empty() {
+        let err = format!("apply failed: {}", rules_left.join("; "));
+        record_failure_if_enabled(
+            cfg.check.status_file.as_deref(),
+            cfg.console_badge.enabled,
+            cfg.mode,
+            &err,
+        );
+        bail!("{err}");
     }
     if !dry_run {
         clear_stale_default_status(cfg.check.status_file.as_deref());
