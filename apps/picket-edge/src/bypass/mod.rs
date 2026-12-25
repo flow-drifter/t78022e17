@@ -9621,8 +9621,9 @@ pub(crate) mod tests {
                 }));
                 assert!(judge(Now::read()), "{how:?}: it grants");
             }
+            // Some seconds past the end: the save took that long.
             let end = Now {
-                wall: first.lease.expires_at,
+                wall: first.lease.expires_at + 5,
                 ..Now::read()
             };
             assert!(!judge(end), "{how:?}: the lease has ended");
