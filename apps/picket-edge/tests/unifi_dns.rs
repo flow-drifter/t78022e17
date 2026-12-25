@@ -1740,7 +1740,7 @@ async fn assignments_that_stop_granting_end_their_allows() {
     };
 
     // A lease that lapses while held: refused at its end, allows revoked, conflicts cleared.
-    let id = env.assign(&assignment(), 8).await;
+    let id = env.assign(&assignment(), 3600).await;
     assert_eq!(
         picket_edge::assignment::have(&edge)
             .as_ref()
@@ -1754,9 +1754,17 @@ async fn assignments_that_stop_granting_end_their_allows() {
     assert_eq!(ask("192.168.10.7", "conflict.example").await, Refused);
     let key = format!("group:{}", mac_text(3));
     assert!(edge.conditions.is_set(CONFLICT, Some(&key)));
+    // The same assignment again, ending soon: what is asked above needs no part of that time, and
+    // the revocation has its own from the lease's end.
+    env.assign(&assignment(), 2).await;
+    assert!(
+        wait_until(T, || picket_edge::assignment::have(&edge).is_none()).await,
+        "the lease ends"
+    );
     assert!(
         wait_until(T, || !held("own")).await,
-        "the lapsed lease's allow is revoked"
+        "the lapsed lease's allow is revoked: {:?}",
+        edge.assignment.held().map(|h| h.lease.clone())
     );
     assert!(wait_until(T, || !edge.conditions.is_set(CONFLICT, Some(&key))).await);
     assert!(picket_edge::assignment::have(&edge).is_none());
@@ -1929,7 +1937,13 @@ async fn a_replacement_never_pairs_the_old_assignment_with_a_new_config_or_outli
     cfg["logging"]["spool_after_s"] = 2.into();
     let mut next = assignment();
     next.clients.push(client(60, &["adults"]));
-    let (id, _, m) = env.publish(&next, 3600, cfg.clone(), Some(Duration::from_secs(2)));
+    // Its fetch is held until the state meanwhile is checked.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let next_id = picket_api::ids::object_id(&serde_json::to_vec(&next).unwrap());
+    let key = format!("assignments/{}/{next_id}.json", edge.identity.fp_path());
+    env.core
+        .with(|s| s.object_gates.insert(key.clone(), Arc::clone(&gate)));
+    let (id, _, m) = env.publish(&next, 3600, cfg.clone(), None);
     let c2 = env.core.config_id();
     assert!(
         wait_until(T, || env
@@ -1954,6 +1968,8 @@ async fn a_replacement_never_pairs_the_old_assignment_with_a_new_config_or_outli
         "the superseded lease leaves state.json before the fetch"
     );
     assert_eq!(ask("192.168.10.5", "during-stage.example").await, Answered);
+    env.core.with(|s| s.object_gates.remove(&key));
+    gate.notify_one();
     assert!(
         wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())).await,
         "then the new config activates"
@@ -2775,6 +2791,7 @@ async fn a_stop_around_a_combined_commit_starts_the_config_it_stored() {
         }
     });
     is_held.await.unwrap();
+    env.core.with(|s| s.object_gates.remove(&key));
     gate.notify_one();
 
     // The heads are on disk before the config that needs them is stored.
