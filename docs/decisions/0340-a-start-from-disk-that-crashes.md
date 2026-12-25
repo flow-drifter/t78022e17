@@ -44,7 +44,8 @@ restart.
 ports and certificates are in the config that can't be loaded. The firewall rules, redirects and
 block policies stay: an edge without a config writes nothing to the controller and applies nothing
 to the helper. It may ask the helper what it holds before it tries the stored config. If the config
-that opens the edge again needs no helper, the edge has the helper remove its rules first.
+that opens the edge again needs no helper, the edge then has the helper remove its rules, and asks
+again until it has. The config doesn't wait for that.
 
 **What counts.** `state.json`'s `start` marks a start. It is part of a write every start makes, and
 one small write clears it. An end counts when the mark is still there and the end was a crash's
