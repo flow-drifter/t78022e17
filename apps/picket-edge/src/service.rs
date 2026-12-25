@@ -322,6 +322,9 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     let bundles = crate::bundles::BundleManager::new(Arc::clone(&metrics), tuning.bundles.clone());
     bundles.set_trial(trial.is_some());
     let bypass = crate::bypass::Bypass::new();
+    if trial.is_some() {
+        bypass.hold();
+    }
     // The data path's and the activation layer's; the caller's `install` may still replace them.
     let hooks = Hooks::new(
         Box::new(crate::bundles::EdgeActivator),
@@ -636,6 +639,8 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
     if let Some(t) = trial {
         match t.check(&edge) {
             Ok(t) => {
+                // Before DNS starts, so that it answers under none that isn't permitted.
+                edge.bypass.release(&edge).await;
                 confirm_on_admin.send_replace(t.bound_listeners == 0);
                 edge.dns.listeners.allow_webhook();
                 crate::dns::spawn(&edge, client.clone(), t.bound_listeners);

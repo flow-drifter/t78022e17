@@ -131,8 +131,11 @@ pub struct Bypass {
     ops: tokio::sync::Mutex<()>,
     /// Changes waiting for `ops`, by device.
     waiting: Arc<Mutex<HashMap<String, usize>>>,
-    /// A re-check was skipped on an unsynchronised clock: a full one runs once it syncs.
+    /// A re-check was skipped ([`Self::may_judge`]): a full one runs once the allows can be judged.
     skipped: AtomicBool,
+    /// An update's trial hasn't compared its policy with the one handed over yet: it may run
+    /// without what permits the allows, and a rollback must find them.
+    on_hold: AtomicBool,
     /// Ensures one bounded startup catch-up runs once policy (`active().dns`), a synchronised
     /// clock, and a fresh complete interface inventory (`has_fresh_complete_local_table()`) are
     /// all ready, covering restored allows whose device gained addresses before `run_rechecks`
@@ -765,6 +768,22 @@ impl Judged {
     }
 }
 
+/// Whether an allow that `judged` doesn't permit waits for its device instead of ending. A device
+/// is judged by its MAC on its link. With no neighbour entry of its own (it is asleep or away, or
+/// the table isn't read yet) or no interface known at all (a restart) it can't be: the allow waits
+/// for the device's own neighbour event, or its end. Its queries are refused meanwhile. Without an
+/// assignment that grants, no allow waits.
+fn waits_for_its_device(
+    edge: &Edge,
+    judged: &Judged,
+    snap: &crate::neighbours::NeighbourMap,
+    mac: Option<crate::neighbours::Mac>,
+) -> bool {
+    let unseen = |m| !snap.by_mac.contains_key(&m) || !edge.neighbours.snapshot().by_mac.contains_key(&m);
+    mac.is_some_and(|m| judged.table.addrs.is_empty() || unseen(m))
+        && crate::assignment::in_use(edge).is_some()
+}
+
 /// Judges `a` by a live runtime, neighbour snapshot and the last interface table. Networks and
 /// subnets of the device that table lacks, but may still get, are judged as if they were there; an
 /// address on one isn't in `current`.
@@ -1253,6 +1272,7 @@ impl Bypass {
             ops: tokio::sync::Mutex::new(()),
             waiting: Arc::new(Mutex::new(HashMap::new())),
             skipped: AtomicBool::new(false),
+            on_hold: AtomicBool::new(false),
             startup_catch_up: AtomicBool::new(true),
             deferred_expansion: AtomicBool::new(false),
             deferred_helper_epoch: Mutex::new(None),
@@ -2688,15 +2708,33 @@ impl Bypass {
         Some((key, mac))
     }
 
-    fn ensure_clock_synced_or_mark_skipped(&self, edge: &Edge) -> bool {
-        if edge.clock.synced() {
+    /// Whether allows can be judged now, to end, change or extend them: the clock is synchronised
+    /// and no trial holds them.
+    fn may_judge(&self, edge: &Edge) -> bool {
+        edge.clock.synced() && !self.on_hold.load(Ordering::SeqCst)
+    }
+
+    /// Keeps every allow as it is, from before the edge's tasks start until [`Self::release`].
+    pub(crate) fn hold(&self) {
+        self.on_hold.store(true, Ordering::SeqCst);
+    }
+
+    /// Ends [`Self::hold`]. Every allow has been judged when this returns; what was skipped beside
+    /// that is made up for.
+    pub(crate) async fn release(&self, edge: &Edge) {
+        self.on_hold.store(false, Ordering::SeqCst);
+        self.recheck_all(edge).await;
+    }
+
+    fn may_judge_or_mark_skipped(&self, edge: &Edge) -> bool {
+        if self.may_judge(edge) {
             return true;
         }
         self.skipped.store(true, Ordering::SeqCst);
-        // Synced in between: the clock task may have looked before the flag was set. Both flags
-        // are SeqCst ([`Clock::synced`]), so either this load sees the sync or that task's swap
-        // sees `skipped`.
-        edge.clock.synced()
+        // Possible in between: the task that makes up for it may have looked before the flag was
+        // set. All the flags are SeqCst ([`Clock::synced`]), so either this load sees the change
+        // or that task's swap sees `skipped`.
+        self.may_judge(edge)
     }
 
     fn expand_candidates(edge: &Edge, allow: &StoredAllow, current: &[IpAddr], ip: IpAddr) -> Vec<IpAddr> {
@@ -2742,7 +2780,7 @@ impl Bypass {
     ) -> SourceGrantOutcome {
         #[cfg(test)]
         before_source_grant(&allow.allow_id, x);
-        if !self.ensure_clock_synced_or_mark_skipped(edge) {
+        if !self.may_judge_or_mark_skipped(edge) {
             return SourceGrantOutcome::SkippedClock;
         }
         let live_active = edge.active();
@@ -3184,7 +3222,7 @@ impl Bypass {
         if provisional.is_empty() {
             return;
         }
-        if !self.ensure_clock_synced_or_mark_skipped(edge) {
+        if !self.may_judge_or_mark_skipped(edge) {
             for p in &provisional {
                 Self::drop_invalidated_provisional(edge, p, changes, granted);
             }
@@ -3297,7 +3335,7 @@ impl Bypass {
     ) -> bool {
         // Re-read clock sync, active policy, and wall clock per entry so earlier helper ack
         // waits never apply stale policy, stale max_duration, or stale expiry calculations.
-        if !self.ensure_clock_synced_or_mark_skipped(edge) {
+        if !self.may_judge_or_mark_skipped(edge) {
             return false;
         }
         let active = edge.active();
@@ -3319,18 +3357,11 @@ impl Bypass {
         drop(active);
         let Some(l) = judged.lim else {
             // Judged without the clock, perhaps: then that is no reason to end it.
-            if !self.ensure_clock_synced_or_mark_skipped(edge) {
+            if !self.may_judge_or_mark_skipped(edge) {
                 return false;
             }
-            // A device is judged by its MAC on its link. With no neighbour entry of its own (it is
-            // asleep or away, or the table isn't read yet) or no interface known at all (a restart)
-            // it can't: the allow waits for the device's own neighbour event, or its end. Its
-            // queries are refused meanwhile. Without an assignment that grants, every allow ends.
-            let no_links = judged.table.addrs.is_empty();
-            let unseen =
-                |m| !snap.by_mac.contains_key(&m) || !edge.neighbours.snapshot().by_mac.contains_key(&m);
-            if mac.is_some_and(|m| no_links || unseen(m)) && crate::assignment::in_use(edge).is_some() {
-                if no_links {
+            if waits_for_its_device(edge, &judged, &snap, mac) {
+                if judged.table.addrs.is_empty() {
                     self.defer_to_next_table(edge, &judged.table);
                 }
                 return true;
@@ -3461,7 +3492,7 @@ impl Bypass {
             Some(m) if a.kind == AllowKind::Ip => m,
             _ => return true,
         };
-        if !self.ensure_clock_synced_or_mark_skipped(edge) {
+        if !self.may_judge_or_mark_skipped(edge) {
             return false;
         }
         let active = edge.active();
@@ -3551,16 +3582,23 @@ impl Bypass {
         let active = edge.active();
         let snap = edge.neighbours.snapshot();
         let permitted = |a: &StoredAllow| {
-            let (Some(rt), Some((key, mac))) = (&active.dns, Self::device_key_and_mac(&a.device)) else {
+            let Some(rt) = &active.dns else {
+                // A trial whose config isn't loaded yet: the previous release permitted it.
+                return edge.clock.synced();
+            };
+            let Some((key, mac)) = Self::device_key_and_mac(&a.device) else {
                 return false;
             };
             let src = a.source_addr.parse().ok();
             let judged = self.judge(edge, &active, rt, a, &key, mac, src, &snap);
-            if judged.lim.is_some() {
-                // The addresses that can't be judged yet close; the allow still lists them.
-                judged.close_late(edge, &mut a.clone());
-            }
-            judged.lim.is_some()
+            let Some(l) = &judged.lim else {
+                // Without the clock nothing stays open that isn't known to be permitted.
+                return edge.clock.synced() && waits_for_its_device(edge, &judged, &snap, mac);
+            };
+            // The addresses that can't be judged yet close; the allow still lists them.
+            judged.close_late(edge, &mut a.clone());
+            // One that runs longer than is permitted now opens again once it is shortened.
+            !edge.clock.synced() || a.expires_at <= ends_by(self.now(), l.max_duration)
         };
         let mut closed = 0_usize;
         for a in &edge.allows.snapshot().allows {
@@ -3576,8 +3614,8 @@ impl Bypass {
         }
         if closed > 0 {
             tracing::warn!(
-                "the clock isn't synchronised and {closed} temporary IP allows aren't permitted now: \
-                 closed until it is"
+                "{closed} temporary IP allows aren't permitted now, but can't be judged for good yet (no \
+                 synchronised clock, or an update on trial): closed until they are"
             );
         }
     }
@@ -3593,7 +3631,7 @@ impl Bypass {
         // README §2 Clocks: expiries are wall-clock times. Remembered, so the task that follows
         // the clock runs a full re-check once it syncs.
         // Meanwhile nothing stays open that isn't permitted.
-        if !self.ensure_clock_synced_or_mark_skipped(edge) {
+        if !self.may_judge_or_mark_skipped(edge) {
             self.close_unpermitted(edge);
             return;
         }
@@ -3620,7 +3658,7 @@ impl Bypass {
                 break;
             }
         }
-        if !completed_full_scan && !edge.clock.synced() {
+        if !completed_full_scan && !self.may_judge(edge) {
             self.close_unpermitted(edge);
         }
         if scope == Scope::CatchUp && completed_full_scan && !acc.any_timeout {
@@ -3634,7 +3672,7 @@ impl Bypass {
     }
 
     fn take_skipped_or_ready(&self, edge: &Edge) -> bool {
-        let skipped = edge.clock.synced() && self.skipped.swap(false, Ordering::SeqCst);
+        let skipped = self.may_judge(edge) && self.skipped.swap(false, Ordering::SeqCst);
         let ready = self.take_ready_catch_up(edge);
         skipped || ready
     }
@@ -3694,7 +3732,7 @@ impl Bypass {
         }
         // Without a synchronised clock there is no catch-up, but what is open may not be permitted by
         // the new interfaces, or be known only now (what the last run left).
-        *open && (!edge.clock.synced() || self.take_ready_catch_up(edge))
+        *open && (!self.may_judge(edge) || self.take_ready_catch_up(edge))
     }
 
     /// Runs a requested startup replay of committed IP allows in turn with allow changes, only
@@ -3734,7 +3772,7 @@ impl Bypass {
         // A re-check skipped or deferred before this task subscribed, or the one bounded startup
         // catch-up when clock, policy, and a fresh complete interface inventory are already ready.
         // Before the clock syncs, what the last run left open is judged now, or once the helper tells.
-        let mut catch_up = self.take_skipped_or_ready(&edge) || !edge.clock.synced();
+        let mut catch_up = self.take_skipped_or_ready(&edge) || !self.may_judge(&edge);
         let mut replay_held = false;
         let mut clock_open = true;
         let mut inv_open = true;
@@ -9844,6 +9882,15 @@ pub(crate) mod tests {
         bypass.recheck_all(&edge).await;
         assert!(backend.try_recv().is_err(), "still permitted");
         assert!(edge.fw.holds_allow(dev, &key));
+        // Nothing says whether it permits an allow of a device that is away.
+        edge.neighbours.replace_on(&[]);
+        bypass.recheck_all(&edge).await;
+        let op = backend.try_recv().expect("its device is away: it closes");
+        assert!(op.is_delete() && op.key() == key);
+        op.ack_ok();
+        edge.neighbours
+            .replace_on(&on_br0(&[(src, crate::neighbours::parse_mac(dev).unwrap())]));
+        seed_initial_grants(&edge, &mut backend, dev, src, &[(dst, 1800)]).await;
         hold(Some(0));
         let op = next(&mut backend, "closed as the lease ends").await;
         assert!(op.is_delete());
@@ -9944,6 +9991,160 @@ pub(crate) mod tests {
         assert!(edge.fw.holds_allow(dev, &v4_pair_key(src, shared)));
         let left = edge.allows.list();
         assert_eq!(left.iter().map(|a| &*a.allow_id).collect::<Vec<_>>(), ["a-3"]);
+    }
+
+    /// Holding allows back opens nothing longer: one whose time runs out or that is withdrawn closes
+    /// and ends at once, and what the helper tells of later closes too if nothing permits it.
+    #[tokio::test]
+    async fn an_allow_on_hold_still_expires_and_is_withdrawn() {
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
+            .expect("manual backend available");
+        edge.fw.set_seeded_for_test(true);
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        let dev = "aa:bb:cc:dd:ee:01";
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        edge.neighbours
+            .replace_on(&on_br0(&[(src, crate::neighbours::parse_mac(dev).unwrap())]));
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        let dsts: Vec<IpAddr> = (131..134)
+            .map(|n| format!("93.184.216.{n}").parse().unwrap())
+            .collect();
+        // The last two still run for less than the hour that is permitted once 20 minutes passed.
+        for (dst, secs) in dsts.iter().zip([600, 4000, 4000]) {
+            edge.allows
+                .upsert(test_ip_allow(&format!("a-{dst}"), dev, src, *dst, now, secs))
+                .unwrap();
+            seed_initial_grants(&edge, &mut backend, dev, src, &[(*dst, 7200)]).await;
+        }
+        bypass.hold();
+        let mut closed = |dst: IpAddr, why: &str| {
+            let op = backend.try_recv().unwrap_or_else(|_| panic!("{why}: it closes"));
+            assert!(op.is_delete() && op.key() == v4_pair_key(src, dst), "{why}");
+            op.ack_ok();
+        };
+
+        bypass.clock_skew_s.store(1200, Ordering::SeqCst);
+        bypass.end_expired(&edge).await.unwrap();
+        closed(dsts[0], "its time ran out");
+        bypass
+            .revoke(&edge, &[format!("a-{}", dsts[1])], "core")
+            .await
+            .unwrap();
+        closed(dsts[1], "withdrawn");
+        let left = edge.allows.list();
+        assert_eq!(
+            left.iter().map(|a| a.target.clone()).collect::<Vec<_>>(),
+            [dsts[2].to_string()]
+        );
+
+        // The first check is over before the helper tells what is open.
+        let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while bypass.catchups_completed.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the first check");
+        assert!(backend.try_recv().is_err(), "permitted");
+        // A healthy trial closes nothing: not before its config is loaded, nor for a device that
+        // is asleep.
+        let running = edge.active();
+        edge.active.store(Arc::default());
+        bypass.recheck_all(&edge).await;
+        assert!(backend.try_recv().is_err(), "no config yet");
+        edge.active.store(running);
+        edge.neighbours.replace_on(&[]);
+        bypass.recheck_all(&edge).await;
+        assert!(backend.try_recv().is_err(), "asleep");
+        // A policy that permits only shorter ones: it closes until it is shortened.
+        edge.neighbours
+            .replace_on(&on_br0(&[(src, crate::neighbours::parse_mac(dev).unwrap())]));
+        let running = edge.active();
+        edge.active.store(Arc::new(active(short_bypass_runtime(60))));
+        bypass.recheck_all(&edge).await;
+        let op = backend
+            .try_recv()
+            .expect("it runs longer than is permitted: it closes");
+        assert!(op.is_delete() && op.key() == v4_pair_key(src, dsts[2]));
+        op.ack_ok();
+        edge.active.store(running);
+        seed_initial_grants(&edge, &mut backend, dev, src, &[(dsts[2], 7200)]).await;
+        edge.assignment.slot().store(None);
+        backend.set_connected(true);
+        let op = tokio::time::timeout(Duration::from_secs(10), backend.recv())
+            .await
+            .expect("told by the helper, and nothing permits it: it closes")
+            .unwrap();
+        assert!(op.is_delete() && op.key() == v4_pair_key(src, dsts[2]));
+        op.ack_ok();
+        assert_eq!(edge.allows.list().len(), 1, "it doesn't end");
+        rechecks.abort();
+    }
+
+    /// Until a trial has compared its policy no allow ends, though an entry that nothing permits
+    /// closes. Released, they are judged: opened again, or ended.
+    #[tokio::test]
+    async fn allows_on_hold_close_but_end_only_once_released() {
+        for permitted in [true, false] {
+            let cfg = test_bypass_cfg(true, true);
+            let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
+                .expect("manual backend available");
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            let dev = "aa:bb:cc:dd:ee:01";
+            let src: IpAddr = "192.168.1.10".parse().unwrap();
+            let dst: IpAddr = "93.184.216.131".parse().unwrap();
+            edge.neighbours
+                .replace_on(&on_br0(&[(src, crate::neighbours::parse_mac(dev).unwrap())]));
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            edge.allows
+                .upsert(test_ip_allow("a-1", dev, src, dst, now, 1800))
+                .unwrap();
+            seed_initial_grants(&edge, &mut backend, dev, src, &[(dst, 1800)]).await;
+            let assignment = edge.assignment.slot().load();
+            edge.assignment.slot().store(None);
+
+            bypass.hold();
+            bypass.recheck_all(&edge).await;
+            let op = backend.try_recv().expect("nothing permits it: it closes");
+            assert!(op.is_delete() && op.key() == v4_pair_key(src, dst));
+            op.ack_ok();
+            assert_eq!(edge.allows.list().len(), 1, "it doesn't end");
+
+            if permitted {
+                edge.assignment.slot().store(assignment);
+            }
+            // Released while the re-checks already wait, as in a trial.
+            let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while bypass.catchups_completed.load(Ordering::SeqCst) < 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the first check");
+            assert!(backend.try_recv().is_err() && edge.allows.list().len() == 1);
+            let judged = async {
+                bypass.release(&edge).await;
+                assert_eq!(edge.allows.list().len(), usize::from(permitted), "judged at once");
+                if permitted {
+                    let op = backend.recv().await.unwrap();
+                    assert!(op.is_ensure() && op.key() == v4_pair_key(src, dst));
+                    op.ack_ok();
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), judged)
+                .await
+                .unwrap_or_else(|_| panic!("permitted {permitted}: judged once released"));
+            rechecks.abort();
+        }
     }
 
     #[tokio::test]

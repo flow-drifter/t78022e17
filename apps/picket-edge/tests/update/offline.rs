@@ -141,14 +141,8 @@ async fn trial_waits_for_a_slow_ssd_before_loading_its_only_copy_of_the_filters(
     candidate.shutdown().await;
 }
 
-/// A trial activates its stored config before anything reads the interfaces, so no device can
-/// be placed yet: a running temporary allow waits for that instead of ending (#758).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_running_allow_survives_the_update_trial() {
-    let up =
-        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
-    let d = dirs();
-    let policy = offline_handoff(&d, &up).await;
+/// Stores a running allow of the client at 127.0.0.1.
+fn store_allow(d: &Dirs) {
     let now = picket_api::time::Timestamp::now();
     let client = "127.0.0.1".parse().unwrap();
     let allow = picket_edge::allows::StoredAllow {
@@ -172,6 +166,63 @@ async fn a_running_allow_survives_the_update_trial() {
     picket_edge::allows::AllowsStore::load(&d.data.join("allows.json"), logs)
         .upsert(allow)
         .unwrap();
+}
+
+/// A new release that can't read the stored UniFi assignment runs without any, under which every
+/// allow would end. Its trial fails for that, so the allows stay for the previous release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_trial_ends_no_allow() {
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let d = dirs();
+    let policy = offline_handoff(&d, &up).await;
+    store_allow(&d);
+    let allows = d.data.join("allows.json");
+    let before = fs::read(&allows).unwrap();
+    let assignments: Vec<_> = fs::read_dir(d.data.join("assignments"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let readable: Vec<_> = assignments.iter().map(|p| fs::read(p).unwrap()).collect();
+    assert!(!assignments.is_empty());
+    for p in &assignments {
+        fs::write(p, b"{}").unwrap();
+    }
+
+    trial(&d, policy);
+    let candidate = restart(&d, None).await;
+    let edge = &candidate.edge;
+    assert!(edge.active().config.is_some() && edge.assignment.held().is_none());
+    assert!(
+        edge.dns.listeners.local_addrs("lan").is_empty(),
+        "the trial failed"
+    );
+    edge.bypass.recheck_all(edge).await;
+    candidate.shutdown().await;
+    assert_eq!(fs::read(&allows).unwrap(), before);
+
+    // Rolled back, the previous release reads its assignment and goes on with the allow.
+    fs::remove_dir(d.data.join(NAME)).unwrap();
+    for (p, bytes) in assignments.iter().zip(readable) {
+        fs::write(p, bytes).unwrap();
+    }
+    let previous = restart(&d, None).await;
+    let listeners = &previous.edge.dns.listeners;
+    assert!(wait_until(T, || !listeners.local_addrs("lan").is_empty()).await);
+    let addr = listeners.local_addrs("lan")[0];
+    assert_eq!(udp_q(addr, &Q::new("blocked.example", 1)).await.rcode, 0);
+    previous.shutdown().await;
+}
+
+/// A trial activates its stored config before anything reads the interfaces, so no device can
+/// be placed yet: a running temporary allow waits for that instead of ending (#758).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_allow_survives_the_update_trial() {
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let d = dirs();
+    let policy = offline_handoff(&d, &up).await;
+    store_allow(&d);
 
     trial(&d, policy);
     let mut settings = tuning(&d);
