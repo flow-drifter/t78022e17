@@ -10,8 +10,8 @@
 //! - **Bounded latency** ([`ColdBudget`]): one query waits at most [`QUERY_BUDGET`] on cold
 //!   reads over all its ladder passes (the name, each CNAME, each address). Once that is spent,
 //!   the query makes no more cold reads.
-//! - **Fail open, visibly**: a lookup that couldn't be checked passes as before (edge.md §9),
-//!   the query's record lists the bundle in `cold_unchecked`, and [`ColdHealth`] holds the
+//! - **Refused, visibly** (docs/decisions/0031): a name that couldn't be checked, and that nothing
+//!   else decides, gets SERVFAIL; the query's record lists the bundle in `cold_unchecked`, and [`ColdHealth`] holds the
 //!   `cold_unchecked` condition for the bundle with the reason, so the hello and heartbeats say
 //!   which bundle's cold part isn't being enforced and why.
 
@@ -30,9 +30,12 @@ use std::sync::PoisonError;
 /// Most cold page reads in flight (each occupies a blocking thread).
 pub const COLD_SLOTS: usize = 16;
 /// The longest one query waits on cold reads, over all its ladder passes. A read from a healthy
-/// SSD takes a few milliseconds; a drive that needs longer is spinning up (seconds) or failing,
-/// and waiting on it only delays the answer until the client retries.
-pub const QUERY_BUDGET: Duration = Duration::from_millis(250);
+/// SSD takes a few milliseconds, and up to about a second when many programs write to the drive. A
+/// name that couldn't be read is refused, so waiting for such a read is better; a drive that needs
+/// longer is spinning up or failing.
+pub const QUERY_BUDGET: Duration = Duration::from_millis(1500);
+/// A wait for cold reads counts as slow from here on (`cold.slow`): long before names are refused.
+pub const SLOW: Duration = Duration::from_millis(250);
 /// How long after the last unchecked lookup a bundle's `cold_unchecked` condition holds.
 pub const HOLD: Duration = Duration::from_secs(120);
 /// Most bundles tracked (the config's bundles; README §2 Bounded).
@@ -81,6 +84,11 @@ impl<'a> ColdBudget<'a> {
             cold,
             left_us: AtomicU64::new(picket_api::duration::as_micros_u64(cold.budget)),
         }
+    }
+
+    /// How long this query has waited on cold reads.
+    pub fn spent(&self) -> Duration {
+        self.cold.budget.saturating_sub(self.left())
     }
 
     fn left(&self) -> Duration {

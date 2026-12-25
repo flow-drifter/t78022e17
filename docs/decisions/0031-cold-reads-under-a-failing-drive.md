@@ -16,40 +16,75 @@ a time, in a blocking thread, for the queries that need them. Before this change
   including the internal flash under an SSD's mount point after the drive went away;
 - nothing but a per-query log field said that part of a bundle wasn't being enforced.
 
-## The contract: fail open, visibly, within bounds
+## The contract: refused, visibly, within bounds
 
-A cold lookup that can't be made **passes** (edge.md §9). That stays. A strict profile has the
-firewall confirmation (#133) to enforce what DNS filtering missed; there is no strict cold option
-in this pass. What changes is that failing open is now bounded in time and threads, repaired
-where it can be, and reported.
+This record first said that a lookup that can't be made passes ("fail open, visibly"). #2337 changed
+that: **a name that can't be checked is refused.** Without protection the default is closed, as a
+name that gets through can't be called back. There is no setting for it. It holds on every network,
+also where `destination` isn't `enforce`.
+
+- *Refused* means SERVFAIL with EDE 14 and `cause=unchecked`, before anything is sent upstream. It is
+  neither a block nor an answer, so nothing is kept for the name, and the client asks again.
+- *Only what nothing else decides:* another bundle's block or rewrite, an allow bundle, a temporary
+  allow, and the names the edge answers itself or forwards to a local zone come out as ever.
+- *An answer's aliases and addresses* are checked too, by the same rule. A name that an allow rule let
+  through is the exception: it is answered and logged as unchecked, as the allow is the
+  administrator's own decision.
+- *Which bundles count:* the block bundles of the client's profile whose cold part or page can't be
+  read, or that a start from disk couldn't load. One without a cold part never causes a refusal, nor
+  does one core hasn't built yet: it protects nobody so far.
+- *How many names:* with a cold part loaded, its filter in memory tells which names need a page. Those
+  on the list are refused, and a few that hit the filter by chance. Without the filter every
+  undecided name of the profiles that use the bundle is. That is a restart without the bundle's files
+  from anywhere, and lasts until one of its sources is back.
+- *Public suffixes* are safe from chance hits. A hit belongs to the suffix that is asked about, not to
+  the query: one on `com` would take out every name below it. Core keeps public suffixes and names of
+  one label in memory, and the edge goes on when it can't read a page for one.
+- *A popular site's own domain* can be hit, about 1 in 256 for each bundle with a cold part, and is then
+  refused until the page can be read. That is minutes, until the copy on internal storage is there. It
+  lasts longer without room for the copy, or without core. An allow for the site helps then, because
+  allows decide first. Picking out popular sites when a filter is built was left out: more code for a
+  few minutes after a hardware failure.
+- *A lookup provider without its verdict set* is asked about every type of query, not only those in its
+  scope: nothing else on the edge knows the names in the set.
+- *A bundle whose names a provider must not see* (`exclude_bundles`) keeps every name from it while it
+  can't be loaded.
+- *In the logs*, a listed name that was refused is `refused_listed` in core's own check, not a missed
+  block.
 
 | What happens | The query | Repair | Reported as |
 |---|---|---|---|
-| Cold part not loaded (the edge started without its files) | passes at once, no read | the follower loads it once bundle files have a place | `cold_unchecked` `storage_unavailable`, `versions.not_loaded.cold` |
-| Page file missing or cut short | passes | fetched again, under the same head | `cold_unchecked` `page_file_bad`, `page_file_refetched {missing: true}` |
-| Page fails its checksum or is malformed, and the file on disk isn't the one core names | passes | deleted and fetched again | `cold_unchecked` `page_file_bad`, `page_file_refetched` |
-| A read fails, and the file on disk is the one core names (its BLAKE3) | passes | never deleted or fetched again while it is unchanged (looked at again after a backoff, doubling) | `cold_unchecked` `page_file_bad`; `page_file_refetched {still_bad: true}` once, if reads go on failing |
-| The drive returns an error (EIO) | passes | none: the file may be fine | `cold_unchecked` `read_error` |
-| The read doesn't finish in time | passes after at most 250 ms of waiting | none | `cold_unchecked` `slow` |
-| Every read slot is taken | passes after waiting its budget for a slot; without waiting once a read has gone on for 1 s after its query left | none | `cold_unchecked` `busy` |
-| The file's storage fails the checks | passes | not fetched until the storage is usable again | `cold_unchecked` `page_file_bad` |
-| The file's directory is gone from storage that passes the checks | passes | the cold part is unloaded and placed again by the follower | `cold_unchecked` `storage_unavailable` until it is loaded again |
+| Cold part not loaded (the edge started without its files) | refused at once, no read | the follower loads it once bundle files have a place | `cold_unchecked` `storage_unavailable`, `versions.not_loaded.cold` |
+| Page file missing or cut short | refused | fetched again, under the same head | `cold_unchecked` `page_file_bad`, `page_file_refetched {missing: true}` |
+| Page fails its checksum or is malformed, and the file on disk isn't the one core names | refused | deleted and fetched again | `cold_unchecked` `page_file_bad`, `page_file_refetched` |
+| A read fails, and the file on disk is the one core names (its BLAKE3) | refused | never deleted or fetched again while it is unchanged (looked at again after a backoff, doubling) | `cold_unchecked` `page_file_bad`; `page_file_refetched {still_bad: true}` once, if reads go on failing |
+| The drive returns an error (EIO) | refused | none: the file may be fine | `cold_unchecked` `read_error` |
+| The read doesn't finish in time | refused after at most 1.5 s of waiting | none | `cold_unchecked` `slow` |
+| Every read slot is taken | refused after waiting its budget for a slot; without waiting once a read has gone on for 1 s after its query left | none | `cold_unchecked` `busy` |
+| The file's storage fails the checks | refused | not fetched until the storage is usable again | `cold_unchecked` `page_file_bad` |
+| The file's directory is gone from storage that passes the checks | refused | the cold part is unloaded and placed again by the follower | `cold_unchecked` `storage_unavailable` until it is loaded again |
 
 ## Decisions
 
-**One wait per query: 250 ms.** A query runs the ladder for its name, then for each CNAME and
+**One wait per query: 1.5 s.** A query runs the ladder for its name, then for each CNAME and
 address of the answer, each over every block bundle. A limit per lookup would multiply. Each
-query has one budget of 250 ms of waiting on cold reads over all of that; once it is spent the
+query has one budget of 1.5 s of waiting on cold reads over all of that; once it is spent the
 query makes no more cold reads. The budget counts time spent waiting on reads, not wall time
 from the first read: the upstream's own time between the passes must not use it up, or every
-slow upstream would leave the answer's addresses unchecked. 250 ms and not 1 s: a healthy SSD
-answers in milliseconds; a drive that needs longer is spinning up (5 to 15 s) or failing, and a
-second of waiting buys nothing but latency and client retries.
+slow upstream would leave the answer's addresses unchecked.
+
+It was 250 ms while a late name passed. Refusing one that a healthy drive would have answered is
+worse than waiting. Measured on a virtual machine with other builds on it, 4 KiB reads at random
+places of a 300 MB file with an empty page cache: none of 2,967 took over 250 ms on a quiet disk, 1 of
+1,248 did beside two programs that write and sync, and 9 of 692 (1.3 %) beside eight. The slowest took
+822 ms, and the same page again 1.3 ms at most. A drive that needs over 1.5 s is spinning up (5 to
+15 s) or failing. Only names that hit the filter wait. Waits over 250 ms are counted (`cold.slow`), so a
+drive that gets slower shows before names are refused.
 
 **16 reads at once; a stalled read keeps its slot.** A blocking read can't be cancelled. A read
 that outlives its query keeps one of the 16 slots until the kernel returns. While such reads
 hold every slot, and one of them has gone on for a second since its query left, a new query is
-turned away at once instead of waiting its 250 ms behind a drive that isn't answering. The
+turned away at once instead of waiting its 1.5 s behind a drive that isn't answering. The
 second is there so that one read that only just ran over its query's time doesn't turn every
 other query away: until then a query waits its own budget for a slot. So a stalled drive costs
 at most 16 threads and, after the first second, no latency. A read that panics gives its slot
@@ -138,10 +173,10 @@ raises `edge_cold_unchecked` (warning) once it has held 5 minutes.
 
 ## Consequences
 
-- Worst-case added latency per query from cold reads is 250 ms, and only while the drive is
+- Worst-case added latency per query from cold reads is 1.5 s, and only while the drive is
   slow but not yet stalled.
 - Memory: at most 16 + 8 blocking threads for page reads, whatever the query rate.
 - `PageError::Missing` is new in `picket-bundle`; `needs_refetch()` is true for it.
-- A drive that fails open is no longer silent: the edge's status and an alert name the bundle.
+- A drive that can't be read is not silent: the edge's status and an alert name the bundle.
 - The ladder runs for every query, cached answer or not, so lookups are checked again from the
   first query after the drive recovers; nothing needs flushing.

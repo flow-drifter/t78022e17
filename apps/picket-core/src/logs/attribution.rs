@@ -822,7 +822,7 @@ impl View<'_> {
             .collect();
         // A rule of another version than the hot shard's came with the cold part.
         let from_cold = cands.heads.get(key.version).is_some_and(|h| *h != hot.head_id);
-        let (hottest, _) = self.env.caches.placed(self.env.c, hot, &at_key)?;
+        let (hottest, _) = self.env.caches.placed(self.env.c, hot, &key.key, &at_key)?;
         if hottest == Tier::Hot && !from_cold {
             return Ok(KeyTier::Hot);
         }

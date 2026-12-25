@@ -34,8 +34,9 @@ use crate::entries::{Entries, Snapshot};
 /// version 13 counts combinations of an exclusion and a condition for the limit of version 10; version 14
 /// looks for hostname globs by the longest text between their stars; version 15 doesn't count a pattern
 /// as one that can match an address if the address had to hold both a dot and a hex letter or a colon;
-/// version 16 applies no more than 1,024 wildcard exceptions to a block of one name.
-pub const COMPILER_VERSION: u32 = 16;
+/// version 16 applies no more than 1,024 wildcard exceptions to a block of one name; version 17 keeps
+/// public suffixes and names of one label out of the cold part.
+pub const COMPILER_VERSION: u32 = 17;
 
 /// One feed of a bundle, as the compiler reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]

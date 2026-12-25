@@ -34,6 +34,7 @@ use picket_api::logs::{
     CheckRecord, Decision, LookupItem, MatchKind, Proto, QueryRecord, Reason as LogReason, Stage, Timings,
     UpstreamInfo,
 };
+use picket_lookup::Call;
 use picket_rules::matcher::host_mapping_rewrites;
 use picket_rules::rewrite::{RewriteAnswer, RewriteValue};
 use picket_wire::reply::{self, NegativeKind, RecordData, RecordSpec};
@@ -1101,6 +1102,7 @@ impl<'a> Ctx<'a> {
             Verdict::HostMapping(..) => "host_mapping",
             Verdict::TempAllow(_) | Verdict::Allow(_) => "allow",
             Verdict::Pass(_) => "pass",
+            Verdict::Unchecked => "unchecked",
         });
         self.note_cold(log, &lad);
         let (allowed, temp_allowed, mut temp_allow_cap) = match lad.verdict {
@@ -1121,6 +1123,7 @@ impl<'a> Ctx<'a> {
                 log.pass = exception.map(PassReason::Exception);
                 (false, false, None)
             }
+            Verdict::Unchecked => return self.unchecked(log),
         };
 
         // ANY: no upstream query; a live Block in a lookup tier can still block.
@@ -1147,7 +1150,7 @@ impl<'a> Ctx<'a> {
             && profile.cfg.response_checks.apply(allowed)
             && let Got::Answer { entry, age, .. } = &got
             && let Some(out) = self
-                .response_checks(log, &who, entry, *age, &mut temp_allow_cap)
+                .response_checks(log, &who, entry, *age, allowed, &mut temp_allow_cap)
                 .await
         {
             return out;
@@ -1181,6 +1184,9 @@ impl<'a> Ctx<'a> {
             self.edge.metrics.cold.get(b).unchecked.fetch_add(1, Relaxed);
             // The bundle's `cold_unchecked` condition, with the reason (#120).
             self.edge.dns.cold.health.note(b, *miss);
+        }
+        for b in &lad.slow {
+            self.edge.metrics.cold.get(b).slow.fetch_add(1, Relaxed);
         }
         // Page files that failed their checksum, are missing or cut short are deleted and fetched
         // again, logged as `page_file_refetched` (bundles.md §4 "Reading").
@@ -1560,6 +1566,20 @@ impl<'a> Ctx<'a> {
         let ede = EdeOption::firewall_servfail(why.ede_cause(), why.not_ready());
         let out = self.write_reply(to, 512, |b| reply::write_rcode(b, to, rcode::SERVFAIL, &[ede]));
         log.rec.decision = Decision::Servfail;
+        self.finish_reply(log, out, false)
+    }
+
+    /// The SERVFAIL for a name, or for an answer's alias or address, that a block bundle couldn't be
+    /// asked about: it may be blocked, and neither a block nor the answer may be kept for it. The
+    /// client asks again. EDE 14 *Not Ready*; the record names the bundles in `cold_unchecked`.
+    fn unchecked(&self, log: &mut QLog<'_>) -> Outbound {
+        let ede = EdeOption::unchecked();
+        let out = self.write_reply(&self.to, 512, |b| {
+            reply::write_rcode(b, &self.to, rcode::SERVFAIL, &[ede])
+        });
+        log.rec.decision = Decision::Servfail;
+        // Not an exception the name passed before.
+        log.pass = None;
         self.finish_reply(log, out, false)
     }
 
@@ -1951,14 +1971,20 @@ impl<'a> Ctx<'a> {
             if !included {
                 continue;
             }
-            let calls = call
-                && q.qtype != rtype::ANY
-                && settings
-                    .scope
-                    .qtypes
-                    .iter()
-                    .any(|t| t.eq_ignore_ascii_case(&qtype_text));
-            let deadline = client.sync_deadline(self.tstart, self.profile.cfg.before_answer_budget_ms);
+            let types = &settings.scope.qtypes;
+            let in_scope = types.iter().any(|t| t.eq_ignore_ascii_case(&qtype_text));
+            let calls = if !call || q.qtype == rtype::ANY {
+                Call::Never
+            } else if in_scope || self.active.without_verdict_set(&att.provider) {
+                Call::OnMiss
+            } else {
+                Call::IfUnread
+            };
+            // The provider doesn't pay for the time the query waited on cold reads.
+            let deadline = client.sync_deadline(
+                self.tstart + self.cold.spent(),
+                self.profile.cfg.before_answer_budget_ms,
+            );
             let provider = Arc::clone(&att.provider);
             let fail_mode = settings.fail_mode;
             let tag: Arc<str> = Arc::clone(&self.profile.id);
@@ -2054,6 +2080,7 @@ impl<'a> Ctx<'a> {
         who: &Who<'_>,
         entry: &Arc<Entry>,
         age: u32,
+        allowed: bool,
         temp_allow_cap: &mut Option<u32>,
     ) -> Option<Outbound> {
         let span = self.trace.begin("response_checks", None);
@@ -2066,6 +2093,7 @@ impl<'a> Ctx<'a> {
                 *dst = Some(dst.map_or(c, |cur| cur.min(c)));
             }
         };
+        let mut unchecked = false;
         for name in &facts.chain {
             let Ok(qn) = QName::from_labels(name.as_name().labels()) else {
                 continue;
@@ -2098,6 +2126,8 @@ impl<'a> Ctx<'a> {
                     log.rec.temp_allowed = true;
                     tighten(temp_allow_cap, h.remaining_s);
                 }
+                // The others are still asked: one of them may be blocked.
+                Verdict::Unchecked => unchecked = true,
                 Verdict::Allow(_) | Verdict::Rewrite(_, _) | Verdict::Pass(_) => {}
             }
         }
@@ -2136,6 +2166,8 @@ impl<'a> Ctx<'a> {
                     log.rec.temp_allowed = true;
                     tighten(temp_allow_cap, h.remaining_s);
                 }
+                // The others are still asked: one of them may be blocked.
+                Verdict::Unchecked => unchecked = true,
                 Verdict::Allow(_) | Verdict::Rewrite(_, _) | Verdict::Pass(_) => {}
             }
         }
@@ -2171,8 +2203,15 @@ impl<'a> Ctx<'a> {
                     log.rec.temp_allowed = true;
                     tighten(temp_allow_cap, h.remaining_s);
                 }
+                // The others are still asked: one of them may be blocked.
+                Verdict::Unchecked => unchecked = true,
                 Verdict::Allow(_) | Verdict::Rewrite(_, _) | Verdict::Pass(_) => {}
             }
+        }
+        // An allow rule that let the name through is the administrator's own decision.
+        if unchecked && !allowed {
+            span.end("unchecked");
+            return Some(self.unchecked(log));
         }
         span.end("pass");
         None

@@ -742,8 +742,8 @@
  },
  {
   "kind": "edge_cold_unchecked",
-  "title": "Bundle partly unenforced",
-  "description": "An edge can't read a bundle's rules on its SSD in time, so lookups in them pass unchecked.",
+  "title": "Edge refuses unchecked names",
+  "description": "An edge can't check names against part of a bundle, so it refuses the names that nothing else decides (SERVFAIL) for the profiles that block with it. Names on lists in memory stay blocked, and allowed names work.",
   "area": "health",
   "type": "operational",
   "delay": {

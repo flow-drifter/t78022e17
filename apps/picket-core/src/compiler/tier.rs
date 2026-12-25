@@ -4,7 +4,9 @@
 //!   rules) may go cold; the key takes the hottest tier of the feeds whose rules stand there
 //!   once `$badfilter` is resolved ([`super::compile::standing`]; hot > auto > cold). An auto key is hot without `hot_max_mib`;
 //!   with it, it is hot when it ranks within the last re-rank's cutoff. Until the first
-//!   cutoffs every auto key is hot.
+//!   cutoffs every auto key is hot. A public suffix (`com`, `co.uk`) and any other name of one label
+//!   always stay hot: an edge that can't read its cold files goes on without asking them about one
+//!   ([`is_public_suffix`]).
 //! - **Rank:** the later of the key's `last_hit_at` (`bundle_key_hits`, keyed by the key's
 //!   128-bit hash, big-endian, as the key set keeps it) and its `first_seen` (the earliest
 //!   `first_seen_at` among its auto feeds), most recent first; ties by hash.
@@ -169,6 +171,14 @@ fn tier_rank(t: Tier) -> u8 {
         Tier::Auto => 1,
         Tier::Hot => 2,
     }
+}
+
+/// Whether `key` (labels from the right, as the key set has it) is a public suffix, or a name of one
+/// label. The edge asks the same list (`picket_bundle::matcher`): a cold filter passes a few names
+/// that aren't there, and refusing every name below such a suffix for one would take out `.com`.
+pub fn is_public_suffix(key: &str) -> bool {
+    let labels: Vec<&[u8]> = key.rsplit('.').map(str::as_bytes).collect();
+    labels.len() <= crate::psl::rules_list().trie().public_suffix_labels(&labels).0
 }
 
 /// A key's part, its tier (for cold-eligible keys) and its rank time (auto).
@@ -1025,7 +1035,8 @@ impl<'a> Placer<'a> {
             .iter()
             .filter_map(tier_of)
             .max_by_key(|t| tier_rank(*t));
-        let tier = hottest.filter(|_| kept.plain).unwrap_or(Tier::Hot);
+        let may_go = kept.plain && !is_public_suffix(key);
+        let tier = hottest.filter(|_| may_go).unwrap_or(Tier::Hot);
         let auto = standing.rows.iter().filter(|r| tier_of(r) == Some(Tier::Auto));
         let first_seen = auto.map(|r| r.first_seen_at.as_str()).min();
         let hash = KeyHash::of(self.seed, key.as_bytes());

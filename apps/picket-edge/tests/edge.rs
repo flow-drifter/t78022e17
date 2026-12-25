@@ -2432,7 +2432,7 @@ async fn a_proxied_lookup_provider_restarts_offline_and_follows_a_credential_rot
                 .lookup_sync(SyncRequest {
                     name,
                     deadline: tokio::time::Instant::now() + Duration::from_secs(5),
-                    call: true,
+                    call: picket_lookup::Call::OnMiss,
                     tag: None,
                 })
                 .await

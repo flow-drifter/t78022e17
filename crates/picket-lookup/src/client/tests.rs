@@ -145,7 +145,7 @@ fn req(name: &str, budget: Duration) -> SyncRequest<'_> {
     SyncRequest {
         name,
         deadline: Instant::now() + budget,
-        call: true,
+        call: Call::OnMiss,
         tag: None,
     }
 }
@@ -506,7 +506,7 @@ async fn core_role_has_no_ram_tier_and_no_error_cache() {
 async fn cache_only_lookups_never_call() {
     let f = fixture(json!({"verdict": "block"}));
     let r = SyncRequest {
-        call: false,
+        call: Call::Never,
         ..req("bad.example", Duration::from_secs(1))
     };
     let o = f.client.lookup_sync(r.clone()).await;
@@ -530,13 +530,35 @@ async fn cache_only_lookups_never_call() {
         let o = f
             .client
             .lookup_sync(SyncRequest {
-                call: false,
+                call: Call::Never,
                 ..req(name, Duration::from_secs(1))
             })
             .await;
         assert_eq!(o.result, SyncResult::Miss, "{name}");
         assert!(!o.blocks(FailMode::Closed));
     }
+}
+
+/// A cache-only lookup relies on the verdict set. When that can't be read, the provider is asked.
+#[tokio::test]
+async fn a_cache_only_lookup_calls_when_its_set_cant_be_read() {
+    let f = fixture(json!({"verdict": "block"}));
+    let set = TestSet::new();
+    f.client.set_verdict_set(Some(set.clone()));
+    let r = SyncRequest {
+        call: Call::IfUnread,
+        ..req("bad.example", Duration::from_secs(1))
+    };
+    assert_eq!(f.client.lookup_sync(r.clone()).await.result, SyncResult::Miss);
+    set.fail.store(true, AtomicOrdering::SeqCst);
+    let any = SyncRequest {
+        call: Call::Never,
+        ..r.clone()
+    };
+    assert_eq!(f.client.lookup_sync(any).await.result, SyncResult::Miss);
+    assert_eq!(f.module.calls(), 0);
+    assert!(f.client.lookup_sync(r).await.blocks(FailMode::Open));
+    assert_eq!(f.module.calls(), 1);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -577,7 +599,7 @@ async fn timeout_then_late_answer_logged_and_stored() {
     let mk = |tag: &str| SyncRequest {
         name: "slow.example",
         deadline,
-        call: true,
+        call: Call::OnMiss,
         tag: Some(tag.into()),
     };
     let (a, b, c) = tokio::join!(

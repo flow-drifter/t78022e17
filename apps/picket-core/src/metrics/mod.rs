@@ -162,6 +162,7 @@ pub const HEARTBEAT_SERIES: &[Series] = &[
     s("cold.blocks", Counter, E_BUNDLE),
     s("cold.unchecked", Counter, E_BUNDLE),
     s("cold.page_reads", Counter, E_BUNDLE),
+    s("cold.slow", Counter, E_BUNDLE),
     s("spool.bytes", Gauge, E),
     s("spool.oldest_ts", Gauge, E),
     s("logs.dropped", Counter, E_REASON),

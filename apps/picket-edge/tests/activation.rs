@@ -109,16 +109,35 @@ fn config(up: &FakeUpstream, bundles: Value) -> Value {
 
 /// True when `name` is blocked: NXDOMAIN with EDE 15.
 async fn blocked(r: &Running, name: &str) -> bool {
-    // The listener task binds after each activation, so a restarted edge can be live from disk
-    // before its listener is bound.
+    let (rcode, ede) = reply_to(r, name).await;
+    rcode == 3 && ede.contains(&15)
+}
+
+/// The DNS listener's address. It binds after each activation, so a restarted edge can be live from
+/// disk before.
+async fn dns_addr(r: &Running) -> std::net::SocketAddr {
     let listeners = &r.edge.dns.listeners;
     assert!(
         wait_until(T, || !listeners.local_addrs("lan-dns").is_empty()).await,
         "listener bound"
     );
-    let addr = listeners.local_addrs("lan-dns")[0];
-    let m = udp_q(addr, &Q::new(name, 1)).await;
-    m.rcode == 3 && m.ede_codes().contains(&15)
+    listeners.local_addrs("lan-dns")[0]
+}
+
+/// The response code and EDE codes for an A query from the default client.
+async fn reply_to(r: &Running, name: &str) -> (u16, Vec<u16>) {
+    let m = udp_q(dns_addr(r).await, &Q::new(name, 1)).await;
+    (m.rcode, m.ede_codes())
+}
+
+/// The name couldn't be checked: SERVFAIL and *Not Ready*.
+async fn refused(r: &Running, name: &str) -> bool {
+    let (rcode, ede) = reply_to(r, name).await;
+    rcode == 2 && ede == [14]
+}
+
+async fn answered(r: &Running, name: &str) -> bool {
+    reply_to(r, name).await.0 == 0
 }
 
 async fn wait_live(r: &Running, id: &str) {
@@ -3644,7 +3663,7 @@ async fn a_follower_round_with_nothing_to_move_writes_nothing() {
     let cfg1 = core.set_config(&c1);
     // The config goes live while the SSD fails (verdict sets don't hold it up), then it passes.
     s.set(false);
-    let (_module, reg) = scripted();
+    let (module, reg) = scripted();
     let mut t = tuning(&d, true);
     s.tune(&mut t);
     t.lookup_registry = Some(reg);
@@ -3667,6 +3686,11 @@ async fn a_follower_round_with_nothing_to_move_writes_nothing() {
             .is_empty(),
         "the set still waits"
     );
+    // Its names are unknown for every type, so the provider is asked for one outside its scope too.
+    let addr = r.edge.dns.listeners.local_addrs("lan-dns")[0];
+    let calls = module.calls();
+    udp_q(addr, &Q::new("https.example", 65)).await;
+    assert_eq!(module.calls(), calls + 1);
     assert_eq!(
         std::fs::metadata(&rec).unwrap().ino(),
         ino,
@@ -5812,8 +5836,8 @@ async fn a_short_failure_writes_nothing_and_leaves_only_the_filters_names_unchec
     .await;
     turn_ssd(&r, &s, false).await;
     assert!(blocked(&r, "hot.example").await);
-    assert!(!blocked(&r, "other.example").await);
-    assert!(!blocked(&r, "lost.cold.example").await);
+    assert!(answered(&r, "other.example").await);
+    assert!(refused(&r, "lost.cold.example").await);
     assert_eq!(unchecked_in_log(&core, "lost.cold.example").await, json!(["b"]));
     assert_eq!(unchecked_in_log(&core, "other.example").await, Value::Null);
 
@@ -5833,7 +5857,7 @@ async fn a_short_failure_writes_nothing_and_leaves_only_the_filters_names_unchec
     r.shutdown().await;
 }
 
-/// #2337, from a client's side: the SSD is down for long. A listed name on it passes until the copy
+/// #2337, from a client's side: the SSD is down for long. A listed name on it is refused until the copy
 /// is there, and every other name is answered as ever. The copy serves after a restart with core
 /// away, a drive that comes and goes costs no other, and it goes once the drive is back for good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5852,8 +5876,8 @@ async fn the_files_of_a_lost_drive_are_copied_once_and_go_back_when_it_is_back()
     turn_ssd(&r, &s, false).await;
     assert!(wait_until(T, || off_ssd(&r, "copy")["state"] == "incomplete").await);
     assert!(blocked(&r, "hot.example").await);
-    assert!(!blocked(&r, "cold.example").await);
-    assert!(!blocked(&r, "other.example").await);
+    assert!(refused(&r, "cold.example").await);
+    assert!(answered(&r, "other.example").await);
     withhold(&core, &b1, false);
     assert!(blocked_again(&r, "cold.example").await);
     assert!(wait_until(T, || off_ssd(&r, "copy")["state"] == "in_use").await);
@@ -5877,6 +5901,94 @@ async fn the_files_of_a_lost_drive_are_copied_once_and_go_back_when_it_is_back()
     assert!(wait_until(T, || !copy.exists()).await);
     assert!(blocked(&r, "cold.example").await);
     assert!(wait_until(T, || off_ssd(&r, "copy") == Value::Null).await);
+    r.shutdown().await;
+}
+
+/// #2337: a restart that finds a bundle's files nowhere refuses what nothing else decides. An allow
+/// works, and it ends once core has the files again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bundle_that_loads_from_nowhere_closes_only_what_it_protects() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let b = build_bundle("b", &["||listed.example^"], None);
+    let id = publish(&core, &b.head, &b.blobs);
+    let mut c = config(&up, json!({"b": id}));
+    let allow = built(
+        "ok",
+        picket_rules::matcher::BundlePurpose::Allow,
+        &["||fine.example^".to_owned()],
+        1_000,
+    );
+    let allow_id = publish(&core, &allow.head, &allow.blobs);
+    c["bundles"]["ok"] = json!(allow_id);
+    c["profiles"]["default"]["allow"] = json!(["ok"]);
+    // An allowed name's addresses are checked too, and can't be: the allow counts.
+    c["profiles"]["default"]["response_checks"] = json!("all");
+    let cfg = core.set_config(&c);
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg).await;
+    assert!(answered(&r, "other.example").await && blocked(&r, "listed.example").await);
+    r.shutdown().await;
+
+    std::fs::remove_dir_all(d.data.join("bundles/b")).unwrap();
+    withhold(&core, &b, true);
+    let r = start(&d, tuning(&d, true)).await;
+    assert!(wait_until(T, || r.edge.active().config.is_some()).await);
+    assert!(refused(&r, "other.example").await && refused(&r, "listed.example").await);
+    assert!(answered(&r, "fine.example").await);
+    assert_eq!(unchecked_in_log(&core, "fine.example").await, json!(["b"]));
+    assert_eq!(cold_reason(&r, "b").as_deref(), Some("storage_unavailable"));
+    for (name, decision) in [("other.example", "servfail"), ("fine.example", "allow")] {
+        let e = picket_edge::dns::explain::explain(Arc::clone(&r.edge), json!({"name": name})).await;
+        assert_eq!(e.unwrap()["decision"], decision, "{name}");
+    }
+    withhold(&core, &b, false);
+    let open = async || answered(&r, "other.example").await;
+    for _ in 0..200 {
+        if open().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await; // flaky-ok: asks again until it is open
+    }
+    assert!(open().await && blocked(&r, "listed.example").await);
+    r.shutdown().await;
+}
+
+/// #2337: a provider that must not see the names of a bundle is asked nothing while that bundle can't
+/// be loaded. No profile blocks with the bundle, so its names are answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_exclusion_list_keeps_every_name_from_the_provider() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let b = build_bundle("b", &["||private.example^"], None);
+    let mut c = lookup_config(&up, json!({}));
+    c["bundles"]["b"] = publish(&core, &b.head, &b.blobs).into();
+    c["lookup_providers"]["vp"]["scope"]["exclude_bundles"] = json!(["b"]);
+    let cfg = core.set_config(&c);
+    let (module, reg) = scripted();
+    let tuned = || {
+        let mut t = tuning(&d, true);
+        t.lookup_registry = Some(Arc::clone(&reg));
+        t
+    };
+    let r = start(&d, tuned()).await;
+    wait_live(&r, &cfg).await;
+    assert!(answered(&r, "private.example").await);
+    assert_eq!(module.calls(), 0);
+    assert!(answered(&r, "other.example").await);
+    assert_eq!(module.calls(), 1);
+    r.shutdown().await;
+
+    std::fs::remove_dir_all(d.data.join("bundles/b")).unwrap();
+    withhold(&core, &b, true);
+    let r = start(&d, tuned()).await;
+    assert!(wait_until(T, || r.edge.active().config.is_some()).await);
+    assert!(answered(&r, "private.example").await && answered(&r, "more.example").await);
+    assert_eq!(module.calls(), 1);
     r.shutdown().await;
 }
 
@@ -5985,7 +6097,7 @@ async fn a_first_configuration_starts_without_cold_files_it_cant_have() {
     let r = start(&d, t).await;
     wait_live(&r, &cfg).await;
     assert!(blocked(&r, "hot.example").await);
-    assert!(!blocked(&r, "lost.cold.example").await);
+    assert!(refused(&r, "lost.cold.example").await);
     assert_eq!(unchecked_in_log(&core, "lost.cold.example").await, json!(["b"]));
 
     core.with(|c| c.unavailable.clear());
@@ -6064,7 +6176,7 @@ async fn a_stalled_drive_delays_no_query_beyond_its_budget_and_starts_no_more_re
     let core = MockCore::start().await;
     let d = dirs();
     let (r, _pf, _path) = cold_edge(&d, &core, &up, |t| {
-        t.dns.cold_budget = Duration::from_millis(150);
+        t.dns.cold_budget = Duration::from_millis(300);
         t.dns.cold_stall_floor = Duration::from_millis(100);
     })
     .await;
@@ -6084,21 +6196,24 @@ async fn a_stalled_drive_delays_no_query_beyond_its_budget_and_starts_no_more_re
             read()
         })));
     }
-    // One query: answered after its budget, unchecked.
+    // One query: refused after its budget, and counted as one slow wait.
     let t0 = std::time::Instant::now();
-    assert!(!blocked(&r, "one.cold.example").await, "fails open");
+    assert!(refused(&r, "one.cold.example").await);
+    assert_eq!(r.edge.metrics.cold.get("b").slow.load(SeqCst), 1);
     assert!(t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
     assert_eq!(cold_reason(&r, "b").as_deref(), Some("slow"));
-    // Many at once: each still answered in time, and the reads in flight stay within the slots,
+    // Many at once: each still refused in time, and the reads in flight stay within the slots,
     // however many queries arrive.
     let t0 = std::time::Instant::now();
     let mut qs = Vec::new();
     for i in 0..80 {
         let r = &r;
-        qs.push(async move { blocked(r, &format!("q{i}.cold.example")).await });
+        qs.push(async move { reply_to(r, &format!("q{i}.cold.example")).await });
     }
     let out = futures_util::future::join_all(qs).await;
-    assert!(out.iter().all(|b| !b), "every one fails open");
+    // REFUSED is the limit on the queries one device has open.
+    let closed = |r: &(u16, Vec<u16>)| *r == (2, vec![14]) || *r == (5, vec![]);
+    assert!(out.iter().all(closed), "{out:?}");
     assert!(t0.elapsed() < Duration::from_millis(3000), "{:?}", t0.elapsed());
     let slots = picket_edge::dns::cold::COLD_SLOTS;
     assert_eq!(r.edge.dns.cold.gate.in_flight(), slots);
@@ -6106,7 +6221,7 @@ async fn a_stalled_drive_delays_no_query_beyond_its_budget_and_starts_no_more_re
     // With the slots held by reads that never returned, later queries don't wait at all.
     let t0 = std::time::Instant::now();
     for i in 0..20 {
-        assert!(!blocked(&r, &format!("later{i}.cold.example")).await);
+        assert!(refused(&r, &format!("later{i}.cold.example")).await);
     }
     assert!(t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
     assert_eq!(started.load(SeqCst), slots);

@@ -58,6 +58,7 @@ use crate::compiler::source::{
     LocalByFeed, MAX_LOCAL_EXCEPTIONS, OrderKey, Row, View, badfilter_effects, cuts, matcher_by_feed,
 };
 use crate::compiler::spec::{self, Member, Runs, Spec};
+use crate::compiler::tier::is_public_suffix;
 use crate::config::model::{BundlePurpose, Tier};
 use crate::entries::{Entries, EntrySource, HEAD, Special};
 use crate::logs::record::Rec;
@@ -1157,10 +1158,16 @@ impl ReplayCaches {
         Ok(cut.left_out(v.spec.purpose, rows))
     }
 
-    /// Where version `v` could place a key with the rules `rows`, by the hottest tier of the
-    /// members listing it, and the key's value: `Hot` in the hot part only (a value that isn't a
-    /// plain block too), `Cold` in the cold one only, `Auto` in either.
-    pub fn placed(&self, c: &Connection, v: &VersionInfo, rows: &[Row]) -> Result<(Tier, KeyValue)> {
+    /// Where version `v` could place `key` (reversed) with the rules `rows`, by the hottest tier of
+    /// the members listing it, and the key's value: `Hot` in the hot part only (a value that isn't a
+    /// plain block and a public suffix too), `Cold` in the cold one only, `Auto` in either.
+    pub fn placed(
+        &self,
+        c: &Connection,
+        v: &VersionInfo,
+        key: &str,
+        rows: &[Row],
+    ) -> Result<(Tier, KeyValue)> {
         let local = self.local(c, v)?;
         let past = self.past_limits(c, v, rows)?;
         let kept: Vec<Row> = rows
@@ -1170,7 +1177,7 @@ impl ReplayCaches {
             .map(|(_, r)| r.clone())
             .collect();
         let value = standing(local.as_deref(), &kept);
-        if v.spec.purpose != BundlePurpose::Block || !value.plain {
+        if v.spec.purpose != BundlePurpose::Block || !value.plain || is_public_suffix(key) {
             return Ok((Tier::Hot, value.value));
         }
         let hotness = |t: &Tier| match t {
@@ -2110,7 +2117,7 @@ impl<'a> Gathered<'a> {
             .chain(cold.into_iter().map(|v| (v, false)))
         {
             let own = rows(v, bad)?;
-            let (tier, value) = caches.placed(c, v, &own)?;
+            let (tier, value) = caches.placed(c, v, key, &own)?;
             values.push((tier, value));
             if tier == if is_hot { Tier::Cold } else { Tier::Hot } {
                 continue;

@@ -1262,6 +1262,50 @@ async fn alert(c: &Core, key: &str) -> Option<(String, Value)> {
     })
 }
 
+/// #2337: a listed public suffix, or a name of one label, stays in memory whatever its feed's tier: an
+/// edge that can't read its cold files doesn't refuse the names below one for a chance hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listed_public_suffixes_stay_in_memory() {
+    let c = core().await;
+    manual_feed(&c, "sfx", json!({})).await;
+    let feeds = json!([{"feed": "sfx", "tier": "cold"}]);
+    put_entity(
+        &c,
+        "bundles",
+        "sfx-b",
+        json!({"id": "sfx-b", "name": "sfx-b", "feeds": feeds}),
+    )
+    .await;
+    save(
+        &c,
+        "sfx",
+        "||zip^\n||co.uk^\n||lan^\n||shop.org^\n||a.b.example^\n",
+    )
+    .await;
+    let head = build(&c, "sfx-b").await.unwrap();
+    let (b, pages, _) = load(&c, &head);
+    for (name, cold) in [
+        ("x.zip", false),
+        ("x.co.uk", false),
+        ("x.lan", false),
+        ("shop.org", true),
+        ("a.b.example", true),
+    ] {
+        let q = Q::name(name);
+        assert_eq!(decide(&b, &pages, &q), "block", "{name}");
+        // What memory alone says.
+        let labels: Vec<&[u8]> = name.split('.').map(str::as_bytes).collect();
+        let hot = b.lookup_labels(
+            &labels,
+            &picket_rules::QueryCtx {
+                qtype: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(hot.cold == picket_bundle::ColdCheck::Needed, cold, "{name}");
+    }
+}
+
 /// Names that all start alike share eight of the 256 directory slots. In the hot and the cold
 /// part alike they split eight ways past empty shards, and past that raise `cant_split`; a build
 /// that doesn't change how many names a slot holds keeps the directory, a fresh one included; and

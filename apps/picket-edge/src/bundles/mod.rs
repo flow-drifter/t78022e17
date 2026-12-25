@@ -67,7 +67,7 @@
 //!   BLAKE3, so the same bytes) that still has a bad page is a hard failure, however long after
 //!   the refetch it fails again: logged once more with `still_bad`, and not fetched again while
 //!   the file on disk still matches its BLAKE3 (fetching it again would bring the same bytes),
-//!   checked after a backoff (doubling); reads fail open meanwhile.
+//!   checked after a backoff (doubling); reads go unchecked meanwhile.
 //! - **Verdict sets** of a config load before it goes live and are swapped in with it, so a config
 //!   that fails leaves the running one's sets as they were.
 //! - **Garbage:** after an activation, files neither the active nor the previous head of a bundle
@@ -1206,13 +1206,18 @@ fn cold_ok(edge: &Edge) -> bool {
 }
 
 /// The `cold_unchecked` conditions follow what is active (`ab`): a bundle whose cold part isn't
-/// loaded holds one, a bundle that left ends its own (#120).
+/// loaded, or that isn't loaded at all, holds one, a bundle that left ends its own (#120).
 fn sync_cold(edge: &Edge, ab: &ActiveBundles) {
-    let cold: Vec<(Arc<str>, bool)> = ab
+    let loaded = ab
         .bundles
         .iter()
-        .map(|(id, b)| (Arc::clone(id), b.cold_not_loaded()))
-        .collect();
+        .map(|(id, b)| (Arc::clone(id), b.cold_not_loaded()));
+    let missing = ab
+        .missing
+        .iter()
+        .filter(|(id, blocks)| *blocks && ab.get(id).is_none());
+    let missing = missing.map(|(id, _)| (Arc::clone(id), true));
+    let cold: Vec<(Arc<str>, bool)> = loaded.chain(missing).collect();
     edge.dns.cold.health.sync(&cold);
 }
 
@@ -3513,6 +3518,9 @@ impl BundleManager {
         let prev = edge.active();
         let mut ab = ActiveBundles::clone(&prev.bundles);
         ab.pages = Some(self.pages.clone() as Arc<dyn picket_bundle::page::PageReader>);
+        let blocks = |b: &String| cfg.profiles.values().any(|p| p.block.contains(b));
+        let gone = fallen.iter().filter(|(_, f)| f.serves.is_none());
+        ab.missing = gone.map(|(b, _)| (b.as_str().into(), blocks(b))).collect();
         // Phase 3 (#153 §3.5): the staged group goes live with the config; the versions it
         // replaces are freed once the queries holding them end.
         let mut staged: Vec<(String, Arc<Bundle>)> =
@@ -5917,6 +5925,9 @@ impl BundleManager {
                             x
                         }
                     };
+                    if !cold_ok && head.head.has_cold() && matches!(b.cold(), Cold::None) {
+                        b = b.with_cold(Cold::NotLoaded);
+                    }
                     self.out(bundle, &b, publish);
                     activated("head", without.as_deref());
                 }
@@ -7521,7 +7532,7 @@ impl BundleManager {
             .take()
         else {
             // Restarted by the supervisor after a panic: requests now go nowhere until restart;
-            // reads keep failing open meanwhile.
+            // reads stay unchecked meanwhile.
             std::future::pending::<()>().await;
             return Ok(());
         };
@@ -7559,7 +7570,7 @@ impl BundleManager {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);
         match owner {
-            // Left alone while a journal is pending (#153 §3.7): its reads fail open meanwhile.
+            // Left alone while a journal is pending (#153 §3.7): its reads go unchecked meanwhile.
             Owner::Bundle(_) if self.defer_to_journal() => {}
             Owner::Bundle(k) => {
                 let Some(b) = edge.active().bundles.get(k).cloned() else {

@@ -150,6 +150,11 @@ impl<'a> EdeOption<'a> {
         Self::cause(code, cause)
     }
 
+    /// EDE 14 *Not Ready* with `cause=unchecked`: a block list couldn't be asked about the name.
+    pub fn unchecked() -> Self {
+        Self::cause(ede_code::NOT_READY, "unchecked")
+    }
+
     /// EDE 18 for a client no profile admits.
     pub fn not_permitted() -> Self {
         Self {

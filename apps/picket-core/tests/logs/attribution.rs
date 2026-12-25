@@ -682,12 +682,22 @@ async fn cold_checks_claim_no_miss_after_an_unreadable_shard() {
     let before = unchecked(3, at(3), "p-hit", "a.hit.example");
     let after_miss = unchecked(4, at(4), "p-other", "b.hit.example");
 
+    // 5: the edge refused a listed name: nothing was missed. 6: what it couldn't check may have been
+    // in the answer, which the record doesn't have.
+    let mut listed = unchecked(5, at(5), "p-hit", "c.hit.example");
+    let mut unknown = unchecked(6, at(6), "p-hit", "www.fine.example");
+    for r in [&mut listed, &mut unknown] {
+        r["decision"] = "servfail".into();
+        r["rcode"] = "SERVFAIL".into();
+    }
+
     // A storage error: nothing is settled, though `b-hit` holds the name.
     let (_, _, gone) = common::bundles::load(&s.c, &heads[0]);
     let manifest = picket_core::blobs::path(s.c.dir.path(), &gone.cold_shards[0].base).unwrap();
     tokio::fs::remove_file(&manifest).await.unwrap();
     tokio::fs::create_dir(&manifest).await.unwrap();
-    s.post(vec![bundle, value, before, after_miss]).await;
+    s.post(vec![bundle, value, before, after_miss, listed, unknown])
+        .await;
     let hour = picket_core::logs::partition::hour_start(&at(1));
     assert!(
         picket_core::logs::analysis::run_batch(&s.c.state, hour)
@@ -698,7 +708,7 @@ async fn cold_checks_claim_no_miss_after_an_unreadable_shard() {
     // The shard is gone for good.
     tokio::fs::remove_dir(&manifest).await.unwrap();
     s.drain().await;
-    let checks: Vec<String> = (1..=4)
+    let checks: Vec<String> = (1..=6)
         .map(|seq| {
             s.part(
                 at(seq),
@@ -706,7 +716,9 @@ async fn cold_checks_claim_no_miss_after_an_unreadable_shard() {
             )
         })
         .collect();
-    assert_eq!(checks, ["unavailable", "unavailable", "missed", "missed"]);
+    let refused = ["refused_listed", "unavailable"];
+    assert_eq!(checks[..4], ["unavailable", "unavailable", "missed", "missed"]);
+    assert_eq!(checks[4..], refused);
     assert_eq!(s.metric_total("cold_missed_blocks", "").await, 2.0);
     let keys: String = s
         .scalar_core(

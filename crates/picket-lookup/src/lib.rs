@@ -29,9 +29,9 @@ pub mod selftest;
 pub mod testkit;
 
 pub use client::{
-    AsyncOptions, AsyncOutcome, AsyncResult, ClientOptions, ClientSnapshot, ErrorKind, LateAnswer, LateSink,
-    LookupClient, ProviderSpec, Role, SetRecord, Source, StoredVerdict, SyncOutcome, SyncRequest, SyncResult,
-    UpdateEffect, VerdictSet,
+    AsyncOptions, AsyncOutcome, AsyncResult, Call, ClientOptions, ClientSnapshot, ErrorKind, LateAnswer,
+    LateSink, LookupClient, ProviderSpec, Role, SetRecord, Source, StoredVerdict, SyncOutcome, SyncRequest,
+    SyncResult, UpdateEffect, VerdictSet,
 };
 pub use picket_provider_sdk::lookup::{
     Answer, BatchSettings, Category, Connections, DETAIL_MAX, DnsClientError, DnsServer, DnsServerClient,

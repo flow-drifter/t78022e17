@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { reasonWords, stageText } from "./reason";
+import { reasonWords, stageText, uncheckedWords } from "./reason";
 
 // A record's reason in words.
 
@@ -34,6 +34,15 @@ describe("why a query got its decision", () => {
     expect(reasonWords("allow", { kind: "temp_allow", allow_id: "a-7" })).toMatchObject({ short: "Temporary allow", subject: { kind: "allow", id: "a-7" } });
     expect(reasonWords("allow", { kind: "forward" }).short).toBe("Forward zone");
     expect(reasonWords("allow", { kind: "local" }).short).toBe("Answered by the edge");
+  });
+
+  it("says which bundles a refused name could not be checked against", () => {
+    const r = uncheckedWords("servfail", null, ["b1", "b2"]);
+    expect(r).toMatchObject({ short: "Refused: not checked", subject: { kind: "bundle", id: "b1" } });
+    expect(r?.sentence).toContain("against b1, b2");
+    expect(uncheckedWords("servfail", null, [])).toBeUndefined();
+    expect(uncheckedWords("servfail", { step: 2, bundle: "ok" }, ["b1"])).toBeUndefined();
+    expect(uncheckedWords("allow", null, ["b1"])).toBeUndefined();
   });
 
   it("says what is known when no reason was reported, and never invents a rule", () => {

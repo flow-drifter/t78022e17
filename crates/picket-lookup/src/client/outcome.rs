@@ -134,7 +134,7 @@ pub enum SyncResult {
     BreakerOpen,
     /// `max_inflight` reached or the token bucket empty.
     LimitsExhausted,
-    /// A cache-only lookup ([`crate::SyncRequest::call`] false) found no live Block.
+    /// A cache-only lookup ([`crate::Call`]) found no live Block.
     Miss,
 }
 

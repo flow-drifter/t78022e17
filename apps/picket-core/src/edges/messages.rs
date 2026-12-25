@@ -624,6 +624,7 @@ pub fn sanitize_metrics(m: &mut Metrics) {
         blocks: _,
         unchecked: _,
         page_reads: _,
+        slow: _,
     } in cold.values_mut()
     {}
 }

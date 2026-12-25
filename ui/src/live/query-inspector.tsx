@@ -29,7 +29,7 @@ import type {
   UnifiClientView,
 } from "@/api/types";
 import { PARTIAL_EXPLANATION, REWRITE_ORDER_UNKNOWN } from "@/features/check/preview";
-import { asReason, reasonWords } from "@/features/queries/reason";
+import { asReason, reasonWords, uncheckedWords } from "@/features/queries/reason";
 import { comparisonCause, comparisonOutcome } from "@/features/queries/comparison";
 import { resolverRaces, rowOutcome, words, type Span } from "@/features/queries/waterfall-outcomes";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
@@ -1269,7 +1269,7 @@ function QueryOverviewContent({
       }),
     [detail, allAlerts, dnssecEvidence.exactResult, dnssecEvidence.latestResults],
   );
-  const reason = reasonWords(detail.decision, detail.reason, detail.profile);
+  const reason = uncheckedWords(detail.decision, detail.reason, detail.cold_unchecked) ?? reasonWords(detail.decision, detail.reason, detail.profile);
   const displayQname = displayText(detail.qname, flagged);
   const replyNote = [
     detail.response.incomplete ? "Only a preview was retained for this reply." : null,

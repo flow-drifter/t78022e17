@@ -5726,10 +5726,12 @@ async fn explicit_allows_trials_and_cold_parts_beside_a_blocklist_exception() {
             };
             return Act::Answer(Ans::records(vec![https(&m.qname, 1, target, &[hint], 60)]));
         }
-        Act::Answer(Ans::records(vec![
-            cname(&m.qname, &alias, 60),
-            a(&alias, "192.0.2.1", 60),
-        ]))
+        let ip = if m.qname.starts_with("both.") {
+            "198.51.100.7"
+        } else {
+            "192.0.2.1"
+        };
+        Act::Answer(Ans::records(vec![cname(&m.qname, &alias, 60), a(&alias, ip, 60)]))
     })
     .await;
     let mut cfg = one_upstream(&up, "udp");
@@ -5768,7 +5770,14 @@ async fn explicit_allows_trials_and_cold_parts_beside_a_blocklist_exception() {
             // Its hot exception and the allowed address leave aliases alone to reach its cold part.
             (
                 "cold",
-                cold_bundle("cold", &["||cold.alias.example^", "@@||ok.example^"]),
+                cold_bundle(
+                    "cold",
+                    &[
+                        "||cold.alias.example^",
+                        "@@||ok.example^",
+                        "@@||tried.alias.example^",
+                    ],
+                ),
             ),
             (
                 "t",
@@ -5793,6 +5802,8 @@ async fn explicit_allows_trials_and_cold_parts_beside_a_blocklist_exception() {
             ("fine", 1, false),
             ("tried", 1, false),
             ("cold", 1, false),
+            // Its alias can't be checked, and its address is listed: that block counts.
+            ("both.cold", 1, true),
         ] {
             let m = udp_q(env.dns(), &Q::new(&format!("{name}.ok.example"), qtype)).await;
             assert_eq!(m.ede_codes().contains(&15), blocked, "{name} {policy}");
@@ -5812,13 +5823,21 @@ async fn explicit_allows_trials_and_cold_parts_beside_a_blocklist_exception() {
             "{host}: {recs:?}"
         );
         for r in &recs {
-            assert_eq!(r["reason"]["step"], 3, "{r}");
+            let step = if name == "cold" { Value::Null } else { json!(3) };
+            assert_eq!(r["reason"]["step"], step, "{r}");
             match name {
                 "tried" => {
                     assert_eq!(r["trials"][0]["bundle"], "t", "{r}");
                     assert_eq!(r["trials"][0]["stage"], "cname", "{r}");
                 }
-                "cold" => assert_eq!(r["cold_unchecked"], json!(["cold"]), "{r}"),
+                "cold" => {
+                    assert_eq!(r["cold_unchecked"], json!(["cold"]), "{r}");
+                    assert_eq!(
+                        (&r["decision"], &r["rcode"]),
+                        (&json!("servfail"), &json!("SERVFAIL")),
+                        "{r}"
+                    );
+                }
                 _ => assert!(r["cold_unchecked"].as_array().is_none_or(Vec::is_empty), "{r}"),
             }
         }

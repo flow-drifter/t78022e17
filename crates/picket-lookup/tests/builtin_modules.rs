@@ -208,7 +208,7 @@ async fn sync(c: &LookupClient, name: &str) -> SyncResult {
     c.lookup_sync(SyncRequest {
         name,
         deadline: Instant::now() + Duration::from_secs(5),
-        call: true,
+        call: picket_lookup::Call::OnMiss,
         tag: None,
     })
     .await

@@ -42,7 +42,8 @@ Uncertain, so no alert:
 - a name the edge answers itself or forwards to a zone's resolver;
 - a rewritten name, or one answered with the address a hosts file maps it to;
 - a block for some query types, profiles or addresses of the client only;
-- a bundle part that couldn't be read, where no other bundle blocks the name;
+- a bundle part that couldn't be read, where no other bundle blocks the name: DNS refuses it then
+  (0031), but nothing says that a list has it;
 - no current read of the network interfaces, as queries are refused then too;
 - a name blocked by a recent change, as described under [Recent changes](#recent-changes).
 

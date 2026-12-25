@@ -155,8 +155,8 @@ pub struct SetRecord {
 }
 
 /// The tier between the RAM tier and a call (edge.md §10): on the edge, the provider's verdict
-/// set from core (its RAM overlay, then one page read in a blocking thread). An error or a page
-/// that fails its checks is a miss. The client checks the record's generation and expiry.
+/// set from core (its RAM overlay, then one page read in a blocking thread). An error means that the
+/// set may hold the name ([`Call::IfUnread`]). The client checks the record's generation and expiry.
 #[async_trait::async_trait]
 pub trait VerdictSet: Send + Sync {
     async fn get(&self, name: &str) -> anyhow::Result<Option<SetRecord>>;
@@ -188,12 +188,22 @@ pub struct SyncRequest<'a> {
     pub name: &'a str,
     /// When the reply stops waiting: [`LookupClient::sync_deadline`].
     pub deadline: Instant,
-    /// False for a cache-only lookup: the RAM tier and the verdict set, never a call (a query
-    /// type outside `scope.qtypes`, or `ANY`: a live Block still blocks it, edge.md §10). It
-    /// returns a live Block or [`SyncResult::Miss`], never a fail-mode result.
-    pub call: bool,
+    pub call: Call,
     /// Returned with a late answer (e.g. the query's profile id), so the edge can log it.
     pub tag: Option<Arc<str>>,
+}
+
+/// Whether a sync lookup may ask the provider. Without a call it reads only the RAM tier and the
+/// verdict set, and returns a live Block or [`SyncResult::Miss`], never a fail-mode result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Call {
+    /// When neither tier has an answer.
+    OnMiss,
+    /// Only when the verdict set can't be read (a query type outside `scope.qtypes`): nothing else
+    /// knows whether the name is in it.
+    IfUnread,
+    /// `ANY`, whose answer carries no records.
+    Never,
 }
 
 /// One async lookup (core.md §7).
@@ -318,6 +328,8 @@ enum SetRead {
     /// A live record of the current generation, from the active set.
     Hit(StoredVerdict, Timestamp),
     Miss,
+    /// The set couldn't be read, or not in time: only the provider knows whether the name is in it.
+    Unread,
     /// The generation moved on, or another set became active, while the read ran: start again.
     Stale,
 }
@@ -789,7 +801,9 @@ impl LookupClient {
     ) -> Option<(SyncResult, Arc<str>)> {
         let tiers = pin.map_or_else(|| self.inner.spec.load_full(), |p| Arc::clone(&p.spec));
         let m = &self.inner.metrics;
-        let decided = |result: SyncResult| Some((cache_only(req.call, result), tiers.generation.clone()));
+        let on_miss = req.call == Call::OnMiss;
+        let mut call = on_miss;
+        let decided = |result: SyncResult| Some((cache_only(on_miss, result), tiers.generation.clone()));
 
         let mut cached_error = None;
         // The RAM tier holds the current generation's entries: a snapshot of an older one reads
@@ -827,18 +841,20 @@ impl LookupClient {
             }
             SetRead::Stale => return None,
             SetRead::Miss => {}
+            SetRead::Unread => call = req.call != Call::Never,
         }
         if let Some(kind) = cached_error {
             // Cached errors stop repeated live calls during error_ttl_s without counting as a
             // verdict cache hit.
-            return decided(SyncResult::Error {
+            let result = SyncResult::Error {
                 kind,
                 message: "an error cached in the RAM tier".into(),
                 cached: true,
-            });
+            };
+            return Some((cache_only(call, result), tiers.generation.clone()));
         }
         Metrics::inc(&m.cache_misses);
-        if !req.call {
+        if !call {
             return Some((SyncResult::Miss, tiers.generation.clone()));
         }
 
@@ -1056,7 +1072,10 @@ impl LookupClient {
         if pin.is_none() && (!same_set() || self.inner.spec.load().gen_key != spec.gen_key) {
             return SetRead::Stale;
         }
-        let Some(rec) = read.ok().and_then(Result::ok).flatten() else {
+        let Ok(Ok(rec)) = read else {
+            return SetRead::Unread;
+        };
+        let Some(rec) = rec else {
             return SetRead::Miss;
         };
         if *rec.generation != *spec.generation {
@@ -1236,7 +1255,7 @@ impl LookupClient {
                     return Some((result, tiers.generation.clone()));
                 }
                 SetRead::Stale => return None,
-                SetRead::Miss => {}
+                SetRead::Miss | SetRead::Unread => {}
             }
             Metrics::inc(&m.cache_misses);
         }

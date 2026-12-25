@@ -230,7 +230,6 @@ impl Ask<'_> {
                 &self.cold,
             )
             .await;
-            let unread = !out.cold_unchecked.is_empty();
             let why = match out.verdict {
                 Verdict::Block(hit) => {
                     first.get_or_insert(hit);
@@ -242,7 +241,8 @@ impl Ask<'_> {
                     continue;
                 }
                 Verdict::Rewrite(..) | Verdict::HostMapping(..) => Uncertain::Rewrite,
-                Verdict::Pass(_) if unread => Uncertain::Unread,
+                // DNS refuses it now, but nothing says that a list has it.
+                Verdict::Unchecked => Uncertain::Unread,
                 _ if first.is_some() => Uncertain::QueryType,
                 // One type that isn't blocked is enough to have got an address.
                 _ => return Under::NotBlocked,

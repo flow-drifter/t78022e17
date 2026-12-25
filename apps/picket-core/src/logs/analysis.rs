@@ -1638,8 +1638,9 @@ fn record_items(r: &Rec, res: &RecResult) -> Vec<Item> {
                 ));
             }
         }
-        if let Some(co) = &res.cold {
-            for (bundle, _) in &co.missed {
+        // A name refused with SERVFAIL wasn't let through.
+        if r.decision() != Some(picket_api::logs::Decision::Servfail) {
+            for (bundle, _) in res.cold.iter().flat_map(|co| &co.missed) {
                 metrics.push((
                     "cold_missed_blocks".into(),
                     crate::metrics::labels(&r.edge, &[("bundle", bundle)]),

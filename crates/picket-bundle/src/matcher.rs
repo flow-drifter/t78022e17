@@ -17,7 +17,7 @@
 //! **Cold stage** (block bundles with a cold part): only when the hot part found no rewrite, block
 //! or exception. A cold match then blocks, even over a host-IP mapping. Page reads go through the
 //! edge's [`PageReader`] in a blocking thread ([`Bundle::lookup_cold`]); a failed read, or a cold
-//! part that isn't loaded, fails open and marks the lookup unchecked.
+//! part that isn't loaded, marks the lookup unchecked.
 //!
 //! **Addresses** (rules.md §6): an IPv4-mapped IPv6 address takes the IPv4 lookup. IPv4: first
 //! octet → IP shard → overlay → /16 container → side table. A set hit blocks at once unless the
@@ -163,7 +163,7 @@ pub enum ColdCheck {
     /// The cold part has no match.
     Clear,
     /// The cold check couldn't be made (a page failed to read, or the cold part isn't loaded):
-    /// it failed open; log the bundle in `cold_unchecked`. `refetch` lists page files that
+    /// the edge refuses the name unless something else decides it; log the bundle in `cold_unchecked`. `refetch` lists page files that
     /// failed their checksum (delete, fetch again, log `page_file_refetched`).
     Unchecked { refetch: Vec<String> },
 }
@@ -695,6 +695,13 @@ struct IpHit<'a> {
     shard: &'a IpShard,
 }
 
+/// True when the last `k` labels of `v` are themselves a public suffix. Not every name above one is:
+/// `global.ssl.fastly.net` is on the list, `fastly.net` isn't, and may be in a cold part.
+fn is_public_suffix(v: &NameView<'_>, k: usize) -> bool {
+    let key = v.labels.get(v.n.saturating_sub(k)..v.n).unwrap_or_default();
+    k <= picket_rules::psl::bundled().trie().public_suffix_labels(key).0
+}
+
 impl Bundle {
     /// Assembles a bundle from a head and its loaded parts. Every part named by the head must be
     /// present (hot shards matching the directory; one IP shard per listed id).
@@ -976,7 +983,9 @@ impl Bundle {
     /// are done: the edge then drops it with [`Bundle::drop_previous_cold`], the cold-delete step
     /// of the moves that empty the cold part, so a key moving cold → hot is never in neither part,
     /// however long the swaps take or if one fails (bundles.md §2 "Moves", §6 "Activation";
-    /// edge.md §13 "Order"; review round 1, B1).
+    /// edge.md §13 "Order"; review round 1, B1). A bundle without a cold part has none until the
+    /// head's is loaded: its hot part still holds every name, as the cold step comes before the hot
+    /// swaps.
     pub fn with_head(&self, head: &Head, head_id: Arc<str>) -> Result<Bundle, LoadError> {
         if head.bundle != *self.name || head.hash_seed != self.hash_seed {
             return Err(LoadError::Mismatch("head is for another bundle or format".into()));
@@ -989,9 +998,6 @@ impl Bundle {
         b.head_layout = Arc::new(Layout::of(head));
         b.purpose = head.purpose;
         b.head_rich = None;
-        if head.has_cold() && matches!(b.cold, Cold::None) {
-            b.cold = Cold::NotLoaded;
-        }
         b.refresh_fast_path();
         Ok(b)
     }
@@ -1312,7 +1318,12 @@ impl Bundle {
             let Some(key) = v.suffix(k) else { continue };
             let at_name = k == v.n;
             let h = KeyHash::of(self.hash_seed, key);
-            if let Some((val, s)) = part.probe(key, h, reader, &mut failed, &mut refetch) {
+            let mut unread = false;
+            let hit = part.probe(key, h, reader, &mut unread, &mut refetch);
+            // The filter also passes a few names that aren't there. Refusing every name below a
+            // public suffix for one would take out `.com`; core keeps listed suffixes in memory.
+            failed |= unread && !is_public_suffix(v, k);
+            if let Some((val, s)) = hit {
                 let applying = val.levels().applying(at_name);
                 if let Some(level) = applying.top_level() {
                     return ColdResult {
