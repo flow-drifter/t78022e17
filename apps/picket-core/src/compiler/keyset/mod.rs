@@ -206,9 +206,9 @@ pub trait BuildKeys {
     /// for the whole set.
     fn shard_hashes(&self, part: Part, shards: &[u32], f: &mut dyn FnMut(u32, KeyHash)) -> Result<()>;
 
-    /// Makes ready the head keys of the old shards `sources` of `part` that the build's bases
-    /// read ([`Self::shard_keys`]): one pass over the head for every shard the build rebuilds,
-    /// not one per base. A shard asked for later is read then.
+    /// Makes ready the keys the old shards `sources` of `part` hold after the build, which its bases
+    /// read ([`Self::shard_keys`]): one pass over the head and the ops for up to
+    /// 32 shards the build rebuilds, not one per base. A shard asked for later is read then.
     fn prefetch_bases(&self, part: Part, sources: &[u32]) -> Result<()>;
 
     /// Calls `f` with every key (and its value) the old shards `sources` of `part` hold after

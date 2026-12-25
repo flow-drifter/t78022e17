@@ -593,7 +593,7 @@ order comes from the store's external sorter.
   and the files with the same random builds (fresh, incremental, full, dropping the cold part,
   splits) and compares every read and the counts after each, and `tests/compiler/builds.rs` keeps the
   head ids the table store gave.
-- The seam gained `BuildKeys::prefetch_bases` (the head keys of every shard the build rebuilds
+- The seam gained `BuildKeys::prefetch_bases` (the keys, after the ops, of every shard the build rebuilds
   as a base, staged in one pass), `shard_hashes` takes a set of shards and makes one pass for
   all of them, and `KeySet::rank_of` takes the key rather than its hash.
 - There is no shared block cache with a budget: each open file keeps eight decoded blocks, and
