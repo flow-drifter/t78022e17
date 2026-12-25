@@ -301,6 +301,16 @@ describe('the block page', () => {
     expect($('back').hidden).toBe(true);
   });
 
+  it('goes back before the background has answered, from a place that nothing shown later moves', () => {
+    background({ getState: () => new Promise(() => undefined) });
+    const e = env(DNS);
+    void startBlockPage(e);
+    expect($('back').hidden).toBe(false);
+    expect($('back').closest('header')?.nextElementSibling?.id).toBe('title');
+    $('back').click();
+    expect(e.back).toHaveBeenCalledWith(2);
+  });
+
   it('works for a long URL kept by the background, and reloads it after the allow', async () => {
     const long = `https://sso.example/saml?SAMLRequest=${'A'.repeat(20_000)}`;
     const ref = newRef();

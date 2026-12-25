@@ -11,6 +11,14 @@
       <span>Picket</span>
     </header>
 
+    <!-- Above the lists, so that they don't move it as they load. -->
+    <nav id="links" class="row" hidden>
+      <button type="button" id="refresh" class="link">Refresh</button>
+      <button type="button" id="options" class="link">Options</button>
+      <button type="button" id="core" class="link" hidden>Core UI</button>
+      <button type="button" id="update" class="link" hidden>Update extension</button>
+    </nav>
+
     <section id="setup" hidden>
       <p>Picket isn't set up in this browser yet.</p>
       <button type="button" id="open-options">Set up</button>
@@ -37,12 +45,5 @@
         <output id="allows-status" class="status" aria-live="polite" hidden></output>
       </section>
     </div>
-
-    <footer class="row">
-      <button type="button" id="refresh" class="link">Refresh</button>
-      <button type="button" id="options" class="link">Options</button>
-      <button type="button" id="core" class="link" hidden>Core UI</button>
-      <button type="button" id="update" class="link" hidden>Update extension</button>
-    </footer>
   </body>
 </html>

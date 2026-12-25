@@ -72,6 +72,24 @@ describe('the popup', () => {
     expect(e.openTab).toHaveBeenCalledWith('https://core.home.arpa:8443/browser');
   });
 
+  it("shows its buttons once this tab's hosts are listed, without waiting for the edge", async () => {
+    let listed: (v: unknown) => void = () => undefined;
+    const hosts = new Promise((resolve) => {
+      listed = resolve;
+    });
+    const got = background({ getState: () => state({ detection: true }), listAllows: () => new Promise(() => undefined), tabBlocks: () => hosts });
+    void startPopup(env());
+    await vi.waitFor(() => {
+      expect(got.map((r) => r.type)).toEqual(expect.arrayContaining(['listAllows', 'tabBlocks']));
+    });
+    expect([$('links').hidden, $('main').hidden]).toEqual([true, true]);
+    listed({ ok: true, value: blocks });
+    await vi.waitFor(() => {
+      expect([$('links').hidden, $('main').hidden]).toEqual([false, false]);
+    });
+    expect(rows('blocks')).toHaveLength(3);
+  });
+
   it('hides the update link without a core UI URL', async () => {
     background({ getState: () => state({ coreUrl: null }), listAllows: () => list([]), tabBlocks: () => ({ ok: true, value: [] }) });
     await startPopup(env());

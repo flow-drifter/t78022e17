@@ -65,6 +65,7 @@ function showStatus(el: HTMLElement, text: string, kind: 'info' | 'error' | 'ok'
 
 export async function startPopup(env: PopupEnv = defaultEnv()): Promise<void> {
   const setup = byId('setup', HTMLElement);
+  const links = byId('links', HTMLElement);
   const main = byId('main', HTMLElement);
   const blocksList = byId('blocks', HTMLElement);
   const blocksHint = byId('blocks-hint', HTMLElement);
@@ -103,10 +104,10 @@ export async function startPopup(env: PopupEnv = defaultEnv()): Promise<void> {
     });
   }
   if (state?.edgeUrl === null || state === null) {
+    links.hidden = false;
     setup.hidden = false;
     return;
   }
-  main.hidden = false;
   const tabId = await env.activeTabId();
 
   // Active allows, and the edge's clock minus this device's (ms).
@@ -342,5 +343,10 @@ export async function startPopup(env: PopupEnv = defaultEnv()): Promise<void> {
   setInterval(() => {
     void loadAllows();
   }, 30_000);
-  await Promise.all([loadBlocks(), loadAllows()]);
+  const allowsLoaded = loadAllows();
+  await loadBlocks();
+  // Shown only now: this tab's hosts, listed late, would move the buttons below them.
+  links.hidden = false;
+  main.hidden = false;
+  await allowsLoaded;
 }

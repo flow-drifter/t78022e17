@@ -28,8 +28,13 @@ describe('setup', () => {
   it('fills the form from the stored settings', async () => {
     background({ getState: () => state({ detection: true }) });
     startOptions(env());
+    // What the settings show above the later sections would move them.
+    expect($('rest').hidden).toBe(true);
     await vi.waitFor(() => {
       expect($<HTMLInputElement>('edge-url').value).toBe('https://dns.home.arpa:9853');
+    });
+    await vi.waitFor(() => {
+      expect($('rest').hidden).toBe(false);
     });
     expect($<HTMLInputElement>('core-url').value).toBe('https://core.home.arpa:8443/');
     expect($<HTMLInputElement>('detection').checked).toBe(true);
