@@ -388,6 +388,8 @@ mod tests {
             "192.0.2.0/24\n||192.0.2.1^\n||192.0.2.10^\n/ads/\n@@192.0.2.1\n",
             "2001:db8::/32\n||2001:db8::1^\n||192.0.2.1^\n/ads/\n@@||2001:db8::1^\n",
             "||a.example.com^$dnstype=AAAA\n@@||a.example.com^$dnstype=A\n",
+            "||192.0.2.1^$client=192.0.2.2\n@@||192.0.2.1^$client=192.0.2.3\n",
+            "||track*.example.com^\n@@||ads*.example.net^$dnstype=A\n",
             "@@/^anything/\n@@||x.example.com^$client=kid\n",
             "||direct.example\n/^ads[0-9]+\\./\n@@||ok.example.com^|\n@@||ok.example.org^\n",
             // Only an address range may meet these, which no scan decides.

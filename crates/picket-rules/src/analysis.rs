@@ -73,9 +73,10 @@ pub fn compiling<T: Send>(regexes: &[impl AsRef<str>], compile: impl FnOnce() ->
     })
 }
 
-/// Bytes of ordinary names and IP text: `a-z0-9-_.` plus `:` for IPv6 (used to tell DNS rules
-/// from URL-path rules, rules.md §2).
-pub const ORDINARY_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-_.:";
+/// Bytes of ordinary names, and so of IPv4 text.
+pub const ORDINARY_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-_.";
+/// Bytes of IPv6 text as Go writes it. No ordinary name holds a `:`, which `^` matches.
+pub(crate) const IPV6_TEXT: &[u8] = b"0123456789abcdef:";
 
 /// Can `regex` (Rust syntax, unanchored search) match some string made only of `alphabet` bytes?
 /// `None` when undecided (the DFA is over the limits).
@@ -431,10 +432,9 @@ impl Budget {
     }
 }
 
-/// What an overlap proof can say about a pattern (bundles.md §2 cross-feed guardrail). Proofs run
-/// over [`ORDINARY_ALPHABET`]: names with other bytes are rules.md §3's listed exception, and a
-/// pattern only names with `#` or `/` bytes can trigger (`@@/\.(gif|png)#…/`) cancels nothing a
-/// resolver sees (review round 2, CC3).
+/// What an overlap proof can say about a pattern. Proofs run over [`ORDINARY_ALPHABET`], and over
+/// [`IPV6_TEXT`] for addresses. Names with other bytes are left out: a pattern that only names with `#` or
+/// `/` bytes can trigger (`@@/\.(gif|png)#…/`) cancels nothing a resolver sees.
 pub enum Overlap {
     /// The pattern matches no ordinary text (Go refuses its regex, or a bare `^`).
     Never,
@@ -869,9 +869,18 @@ impl KeyMatcher {
     }
 }
 
-/// True when two patterns can both match one ordinary name's text (an over-approximation: any
-/// ordinary text stands for a name's text form). Over the proof limits: true.
+/// True when two patterns can both match the text of one ordinary name or address (an
+/// over-approximation: any text of their bytes stands for one). Over the proof limits: true.
 pub fn patterns_overlap(a: &mut Overlap, b: &mut Overlap, budget: &mut Budget) -> Result<bool, Exhausted> {
+    Ok(overlap_over(a, b, ORDINARY_ALPHABET, budget)? || overlap_over(a, b, IPV6_TEXT, budget)?)
+}
+
+fn overlap_over(
+    a: &mut Overlap,
+    b: &mut Overlap,
+    alphabet: &[u8],
+    budget: &mut Budget,
+) -> Result<bool, Exhausted> {
     let (a, b) = match (a, b) {
         (Overlap::Never, _) | (_, Overlap::Never) => return Ok(false),
         (Overlap::Always, _) | (_, Overlap::Always) => return Ok(true),
@@ -892,7 +901,7 @@ pub fn patterns_overlap(a: &mut Overlap, b: &mut Overlap, budget: &mut Budget) -
                 return Ok(true);
             }
         }
-        for &byte in ORDINARY_ALPHABET {
+        for &byte in alphabet {
             let (Some(ta), Some(tb)) = (next(a, sa, byte, budget)?, next(b, sb, byte, budget)?) else {
                 return Ok(true);
             };
