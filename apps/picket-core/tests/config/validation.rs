@@ -864,8 +864,9 @@ fn a_problem_left_by_an_older_release_doesnt_block_other_saves() {
     );
 }
 
-/// `GET /edges/pending` is an operation of its own: an edge with the id `pending` could never be
-/// read, replaced or deleted under its own path, so it can't be saved.
+/// `GET /edges/pending` and `POST /feeds/import` are operations of their own: an edge with the id
+/// `pending` or a feed with the id `import` could never be read, replaced or deleted under its own
+/// path, so it can't be saved, and neither can a provider whose one feed would take that id.
 #[test]
 fn ids_the_api_uses_for_its_own_paths_are_refused() {
     let mut c = Cfg::new();
@@ -877,8 +878,39 @@ fn ids_the_api_uses_for_its_own_paths_are_refused() {
         ),
         "reserved_id",
     );
+    refused(c.create(EntityKind::Feed, feed("import")), "reserved_id");
+    let mut import = fp("import", "http", json!({"url": "https://lists.example/a.txt"}));
+    refused(c.create(EntityKind::FeedProvider, import.clone()), "reserved_id");
+    // Without a feed of that name, the provider itself is reachable.
+    import["exclude"] = json!(["response"]);
+    c.ok(EntityKind::FeedProvider, import);
+    // A provider of an archive names its feeds after their files, and never one `import`, which
+    // is what is left for a file without a letter an id can have.
+    let mut c = Cfg::new();
+    let mut import = fp(
+        "import",
+        "http",
+        json!({"url": "https://lists.example/a.tar", "archive": "tar"}),
+    );
+    c.ok(EntityKind::FeedProvider, import.clone());
+    stored_listing(&c, "import", &["a.txt", "名.txt"]);
+    import["files"] = json!([{"match": "*.txt", "feed": {"format": "plain"}}]);
+    let out = c
+        .update(EntityKind::FeedProvider, "import", import.clone())
+        .unwrap();
+    assert_eq!(out.feeds_added, ["import-a", "import-2"]);
+    // Those feeds don't let an edit to one fixed file add the feed `import`.
+    import["config"] = json!({"url": "https://lists.example/a.txt", "archive": "auto"});
+    import["files"] = json!([{"match": "response", "feed": {"format": "plain"}}]);
+    refused(
+        c.update(EntityKind::FeedProvider, "import", import),
+        "reserved_id",
+    );
     // Every literal segment the API routes beside an entity's `{id}` is reserved for it.
-    assert_eq!(picket_core::config::validate::RESERVED_IDS, [("edge", "pending")]);
+    assert_eq!(
+        picket_core::config::validate::RESERVED_IDS,
+        [("edge", "pending"), ("feed", "import")]
+    );
 }
 
 /// #172: core accepts exactly what an edge runs. A configuration at every bound the edge counts

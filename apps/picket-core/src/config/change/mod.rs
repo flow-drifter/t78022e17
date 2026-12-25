@@ -607,9 +607,19 @@ fn journal_value(m: &Model, kind: EntityKind, id: &str) -> Option<Value> {
     let intent = match kind {
         EntityKind::Profile => m.profiles.get(id).map(super::profile_live::stored_of),
         EntityKind::Edge => m.edges.get(id).map(super::edge_live::stored_of),
+        EntityKind::Feed => m.feeds.get(id).map(super::feed_live::stored_of_feed),
+        EntityKind::FeedProvider => m.feed_providers.get(id).map(super::feed_live::stored_of_provider),
+        EntityKind::LookupProvider => m.lookup_providers.get(id).map(super::live::stored_of),
+        EntityKind::Upstream => m.upstreams.get(id).map(super::net_live::stored_of_upstream),
+        EntityKind::UpstreamGroup => m.upstream_groups.get(id).map(super::net_live::stored_of_group),
         _ => None,
     };
-    if let (Some(intent), Some(o)) = (intent, v.as_object_mut()) {
+    if let (Some(mut intent), Some(o)) = (intent, v.as_object_mut()) {
+        // One that can't be read is kept as its text, where masking by field name (`journal`) finds
+        // no field: a credential in it would show.
+        if !intent.is_object() {
+            intent = Value::String("<redacted>".into());
+        }
         o.insert("intent".into(), intent);
     }
     Some(v)
