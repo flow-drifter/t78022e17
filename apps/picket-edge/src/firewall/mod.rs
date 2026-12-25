@@ -1575,14 +1575,12 @@ impl FwClient {
         let held = assignments.held();
         let last = self.ingress.load();
         let snap = self.interfaces.snapshot();
-        let ing = match snap.fresh_table() {
-            Some(_) if held.is_none() && last.networks.is_empty() => return,
-            Some(table) => {
-                let assignment = held.as_ref().map(|h| h.assignment.as_ref());
-                crate::network_dns::ingress(cfg, assignment, table)
-            }
+        let ing = match (&held, snap.fresh_table()) {
+            (None, _) if last.networks.is_empty() && last.kept.is_empty() => return,
+            (None, _) => last.unassigned(cfg),
+            (Some(h), Some(table)) => crate::network_dns::ingress(cfg, Some(&h.assignment), table),
             // The helper keeps the last resolution; nothing is proven from it.
-            None => crate::network_dns::Ingress {
+            (Some(_), None) => crate::network_dns::Ingress {
                 stale: true,
                 ..(**last).clone()
             },

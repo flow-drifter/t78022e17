@@ -42,7 +42,8 @@ queried domain name).
 
 An edge also sets the destination access of each UniFi network, by the network's controller id:
 `destination` is `off` (default), `monitor` or `enforce`. Monitor counts misses without opening
-destinations; Enforce opens destinations only above a verified UniFi block.
+destinations; Enforce opens destinations only above a verified UniFi block. Picket itself blocks no
+destination: UniFi's `Block All` does, and Enforce lets through what a lookup opened.
 
 An edge sets at most 64 network policies and redirects at most 64 networks; each redirected network
 is one NAT intent in that edge's own manifest. A routed (VPN) network is never redirected over
@@ -215,6 +216,11 @@ assignment change. While it can't read its interfaces, each network stays on the
 found for it, and the status reports it as unverified. After a start, the helper keeps the rules
 of the edge's earlier run until the first lookup, so a restart doesn't interrupt an enforced
 network.
+
+An edge that loses its assignment, because it can't fetch or store the next one or core withdraws
+it, refuses DNS. The helper then lets nothing through any more, so UniFi's block, where it is in
+place, refuses every destination of an enforced network, those a lookup had opened included. Where
+it rejected IPv6 DNS it goes on doing so, until a configuration or another assignment ends that.
 
 For a LAN using IPv6 prefix delegation, a controller read can omit the
 current prefix. For queries that reach the edge, it uses a connected global
