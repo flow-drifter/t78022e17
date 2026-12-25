@@ -13,7 +13,7 @@
 //!
 //! Modules:
 //! - [`query`]: the query check (edge.md §4 "Parsing", §16).
-//! - [`name`]: query names in a stack buffer, owned names, reversed-label keys, log text.
+//! - [`name`]: query names in a stack buffer, owned names, log text.
 //! - [`reply`]: reply writers: rcode-only, negative with a synthesised SOA, sinkhole, generic
 //!   records, RFC 8482 ANY, local answers (edge.md §4), sized to the client and the listener's
 //!   `limits.udp_payload` (edge.md §5), padded to 468-byte blocks for padded DoT/DoH queries
@@ -83,7 +83,7 @@ pub use answer::{
 pub use cache::{CacheValue, ServeParams, StaleServe, rebuild_reply, serve_hit};
 pub use ede::EdeOption;
 pub use edns::EdnsOptions;
-pub use name::{NameError, NameRef, QName, ReversedName, WireName};
+pub use name::{NameError, NameRef, QName, WireName};
 pub use query::{Edns, FormErr, NoReply, Query, QueryError, check_query, write_query_error};
 pub use reply::{RecordData, RecordSpec, Reply, ReplyTo, Transport};
 pub use wire::WriteError;

@@ -229,6 +229,7 @@ impl RecordData<'_> {
                 text.len().saturating_add(strings)
             }
             Self::Hinfo { cpu, os } => {
+                // Here too, as a truncated reply never gets to `write`.
                 if cpu.len() > 255 || os.len() > 255 {
                     return Err(WriteError::TooLong);
                 }

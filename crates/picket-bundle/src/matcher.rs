@@ -477,7 +477,7 @@ struct NameView<'a> {
 }
 
 impl<'a> NameView<'a> {
-    fn new(src: impl DoubleEndedIterator<Item = &'a [u8]> + ExactSizeIterator) -> Option<NameView<'a>> {
+    fn new(src: impl ExactSizeIterator<Item = &'a [u8]>) -> Option<NameView<'a>> {
         let n = src.len();
         if n == 0 || n > MAX_LABELS {
             return None;

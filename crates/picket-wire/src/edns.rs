@@ -180,18 +180,13 @@ pub(crate) fn read_item(dec: &mut BinDecoder<'_>) -> Result<Item, ItemError> {
 /// NSEC3 or NSEC3PARAM data hickory refused only for its hash algorithm or flags, kept as opaque
 /// bytes. hickory 0.26 knows only hash algorithm 1 and refuses undefined flag bits, but a
 /// validator ignores such records (RFC 5155 §8.1, §8.2, §4.1.2) and a forwarder passes them
-/// through (RFC 3597). The format is still checked: a copy with algorithm 1 and only the defined
-/// flag (opt-out, bit 0) must decode, filling the data exactly. The data holds no names, so the
-/// bytes are safe to copy (edge.md §7 step 1). `None` when the data is malformed anyway.
+/// through (RFC 3597). The format is still checked: a copy with algorithm 1 and no flags must
+/// decode, filling the data exactly, so data refused for its format is refused again. The data
+/// holds no names, so the bytes are safe to copy. `None` when the data is malformed.
 fn nsec3_unknown_values(rtype: u16, data: &[u8]) -> Option<RData> {
-    let (alg, flags) = (*data.first()?, *data.get(1)?);
-    let known_flags = if rtype == rtype::NSEC3 { flags & 0x01 } else { 0 };
-    if alg == 1 && flags == known_flags {
-        return None; // refused for another reason
-    }
     let mut copy = data.to_vec();
     *copy.first_mut()? = 1;
-    *copy.get_mut(1)? = known_flags;
+    *copy.get_mut(1)? = 0;
     let len = u16::try_from(copy.len()).ok()?;
     let mut d = BinDecoder::new(&copy);
     RData::read(&mut d, RecordType::from(rtype), Restrict::new(len)).ok()?;

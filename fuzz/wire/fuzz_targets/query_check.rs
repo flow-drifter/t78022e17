@@ -45,8 +45,7 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(question.len(), name_len + 4);
     assert!(question[..name_len].eq_ignore_ascii_case(q.qname().wire()));
     assert!(!q.qname().wire().iter().any(u8::is_ascii_uppercase));
-    // Labels, the reversed form, the log text and the reverse-name tests are total.
-    let _ = q.qname().reversed().suffixes().count();
+    // The log text and the reverse-name tests are total.
     let _ = q.qname().log_text();
     let _ = picket_wire::reverse::is_private_reverse(q.qname().as_name());
     let _ = q.client_options(data).count();
