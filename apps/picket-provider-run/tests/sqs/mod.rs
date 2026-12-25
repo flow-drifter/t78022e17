@@ -1764,7 +1764,8 @@ async fn a_cooldown_holds_across_restarts_without_sqs() {
         "--db",
         s(&db),
     ];
-    let time = ManualTime::new();
+    // Far from the host's clock, so a time read from that one shows.
+    let time = ManualTime::starting_at("2026-06-01T12:00:00Z".parse().unwrap());
     let runner = || runner_with_time(&srv, modules(), &[], time.clone());
     let out = run(&runner(), &once).await.unwrap();
     assert!(out.contains("response: rate-limited"), "{out}");
@@ -1773,7 +1774,7 @@ async fn a_cooldown_holds_across_restarts_without_sqs() {
 
     let out = run(&runner(), &once).await.unwrap();
     assert!(
-        out.contains("no check: the server's cooldown lasts until"),
+        out.contains("no check: the server's cooldown lasts until 2026-06-01T13:00:00Z"),
         "{out}"
     );
     assert_eq!((srv.seen().len(), run_count(&db)), (0, 1));
@@ -1785,7 +1786,7 @@ async fn a_cooldown_holds_across_restarts_without_sqs() {
     })
     .await;
     assert_eq!(srv.seen().len(), 0);
-    time.advance(Duration::from_secs(3601));
+    time.advance(Duration::from_secs(3600));
     wait_until("the check after the pause", || run_count(&db) == 2).await;
     proc.stop().await;
 

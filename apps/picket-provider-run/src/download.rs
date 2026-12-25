@@ -101,13 +101,14 @@ impl Provider {
     fn ctx(
         &self,
         staging: &Path,
-        clock: &Clock,
+        clock: &Arc<Clock>,
         cancel: CancellationToken,
         last_ok: Option<Timestamp>,
         store: Option<&Arc<RunStore>>,
     ) -> Ctx {
         let ctx = Ctx::new(self.http.clone(), &self.id, staging, self.max_download, cancel)
-            .with_now(clock.now(), last_ok);
+            .with_now(clock.now(), last_ok)
+            .with_clock(clock.clone());
         match store {
             Some(s) => ctx.with_store(s.clone()),
             None => ctx,
@@ -437,7 +438,7 @@ async fn wait_until(
     p: &Provider,
     staging: &Path,
     store: &Arc<RunStore>,
-    clock: &Clock,
+    clock: &Arc<Clock>,
     shutdown: &CancellationToken,
     next: Timestamp,
     out: &mut (dyn Write + Send),
@@ -686,7 +687,7 @@ async fn maintain_due(
     p: &Provider,
     staging: &Path,
     store: &Arc<RunStore>,
-    clock: &Clock,
+    clock: &Arc<Clock>,
     cancel: CancellationToken,
     out: &mut (dyn Write + Send),
 ) -> Result<Option<Timestamp>> {
@@ -744,7 +745,7 @@ async fn run_once(
     mut conn: rusqlite::Connection,
     staging: &Path,
     store: &Arc<RunStore>,
-    clock: &Clock,
+    clock: &Arc<Clock>,
     cancel: CancellationToken,
     sqs_triggered: bool,
     out: &mut (dyn Write + Send),

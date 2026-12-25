@@ -2332,6 +2332,7 @@ pub(super) async fn prepare(
         state.shutdown.child_token(),
     )
     .with_now(state.clock.now(), last_ok)
+    .with_clock(state.clock.clone())
     .with_store(provider_store);
     if !cooldown_gate {
         // A maintenance task: a cooldown it meets leaves the provider's checks alone.
