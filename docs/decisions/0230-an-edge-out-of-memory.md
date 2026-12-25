@@ -51,6 +51,9 @@ The edge learns how its previous run ended from two sources.
   or the note gives a plain `SIGKILL`, which is how cgroup v1 reports an out-of-memory kill. Then
   a count that grew in the same boot says the kill was for memory. A watchdog stop or a crash
   stays what the note says, whatever else the kernel killed meanwhile.
+- **A trial.** While an update is on trial, `state.json` isn't written, so a start leaves the note
+  in place. After a rollback the previous release reads and reports it. If the trial is confirmed,
+  the note is removed right after `state.json` is saved with what it said.
 - **A rollback.** A start sets aside a note or mark that another release outlived. A rollback to
   a release without them leaves them behind and lives on. A note records the release that had
   bound its listeners when the run stopped (`ready_version`). It doesn't record the release of

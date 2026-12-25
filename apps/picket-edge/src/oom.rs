@@ -7,8 +7,9 @@
 //! - **How the last run ended.** systemd runs `picket-edge note-exit` after every stop of the
 //!   unit (`ExecStopPost`). It writes `exit.json` with systemd's `SERVICE_RESULT`, `EXIT_CODE` and
 //!   `EXIT_STATUS` ([`ExitNote`]); the next start reads and removes it, and a later stop never
-//!   replaces one still there (a start that failed early). `oom-kill` is a kill for memory,
-//!   whether or not an attempt ran.
+//!   replaces one still there (a start that failed early). A start on trial after an update leaves
+//!   it until the trial is confirmed, so that after a rollback the previous release reports it.
+//!   `oom-kill` is a kill for memory, whether or not an attempt ran.
 //! - **The attempt under way.** `state.json`'s `attempt` ([`AttemptMark`]) names the activation
 //!   attempt under way, with the kernel's out-of-memory kill counts at its start. It is written
 //!   before the attempt and cleared when the attempt ends or the edge stops cleanly, so one found
@@ -331,9 +332,20 @@ fn why_ended(note: Option<&ExitNote>, then: &Kernel, now: &Kernel) -> (Option<&'
     (oom, why)
 }
 
+/// Removes the note a start has read, once `state.json` holds what it said.
+pub(crate) fn remove_note(layout: &DataLayout) {
+    if let Err(e) = std::fs::remove_file(layout.exit_note())
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!("removing {}: {e}", layout.exit_note().display());
+    }
+}
+
 /// Startup (before anything else runs): reads how the previous run ended, counts the attempt it
 /// cut short against its targets, records a kill for memory, and clears the mark. The note is
-/// removed only once `state.json` holds what it said.
+/// removed only once `state.json` holds what it said: on trial after an update, where nothing is
+/// saved, it stays until the trial is confirmed ([`remove_note`]) or a start that isn't on trial,
+/// after a rollback, reads it.
 ///
 /// `ran`: the release whose listeners were last bound (`ready_version` before this start cleared
 /// it). A note or mark another release wrote is set aside: a rollback to a release without them
@@ -417,10 +429,8 @@ pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> a
         }
     })?;
     // Read (or unreadable, or set aside): gone either way.
-    if let Err(e) = std::fs::remove_file(layout.exit_note())
-        && e.kind() != io::ErrorKind::NotFound
-    {
-        tracing::warn!("removing {}: {e}", layout.exit_note().display());
+    if !state.is_trial() {
+        remove_note(layout);
     }
     if let Some(source) = ended.oom {
         tracing::warn!("the previous run was killed for want of memory ({source})");
@@ -683,6 +693,44 @@ mod tests {
         assert_eq!((e.oom, e.attempt), (Some("systemd"), None));
         assert_eq!(state.get().oom_kill.clone().unwrap().during, None);
         assert_eq!(state.get().killed.clone().unwrap().kills, 1);
+    }
+
+    /// A kill for memory during an update's trial is reported once: by the release that comes back
+    /// after a rollback, or by the one that was on trial if it is kept.
+    #[test]
+    fn a_kill_during_a_trial_is_reported_once_after_it() {
+        for kept in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let layout = DataLayout::new(d.path());
+            let load = || StateStore::load(&layout.state_json()).unwrap();
+            load().mark_ready("1.0.0").unwrap();
+            let start = |state: &StateStore| {
+                let ran = state.get().ready_version.clone();
+                at_start(&layout, state, ran.as_deref()).unwrap().oom
+            };
+            // The previous release's clean stop, then the candidate's kill.
+            assert!(note_exit(&layout, &note("success")).unwrap());
+            let mut candidate = load();
+            candidate.begin_trial("r".into());
+            assert_eq!(start(&candidate), None);
+            assert!(note_exit(&layout, &note("oom-kill")).unwrap());
+            let mut candidate = load();
+            candidate.begin_trial("r".into());
+            assert_eq!(start(&candidate), Some("systemd"));
+            assert_eq!(load().get().oom_kill, None, "a trial saves nothing");
+
+            if kept {
+                candidate.confirm_trial(&layout).unwrap();
+                assert!(load().get().oom_kill.is_some());
+            }
+            // The stop that ends the trial, or a later one.
+            note_exit(&layout, &note("success")).unwrap();
+            let after = load();
+            assert_eq!(start(&after), (!kept).then_some("systemd"), "kept: {kept}");
+            assert!(after.get().oom_kill.is_some());
+            note_exit(&layout, &note("success")).unwrap();
+            assert_eq!(start(&load()), None, "once");
+        }
     }
 
     #[test]
