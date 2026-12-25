@@ -615,8 +615,8 @@ pub fn sync_providers(model: &Model) -> Vec<String> {
 /// of (`EdgeConfig.checks`; decision record 0042), derived from what the profile enables, so an
 /// operator has nothing to set: async attachments and re-checks take queries allowed at step 3 or
 /// later of the types in their providers' `scope.qtypes`, alerting on Blocks of providers the
-/// profile attaches or names takes real answers ([`unrecorded_alert_providers`]), sync attachments
-/// with `retries` take failed sync lookups. Only providers that exist count. Nothing for a
+/// profile attaches or names takes real answers ([`unrecorded_alert_providers`]). A query whose
+/// sync lookup failed needs none: every `query_log` keeps its record. Only providers that exist count. Nothing for a
 /// profile whose `query_log` is `all` (every record is sent and kept).
 pub fn profile_checks(model: &Model, profile: &crate::config::model::ProfileDef) -> ProfileChecks {
     use picket_api::edge_config::{LookupTiming, QueryLog};
@@ -633,7 +633,6 @@ pub fn profile_checks(model: &Model, profile: &crate::config::model::ProfileDef)
             // The types core's lookups take (`scope::calls_for`, ASCII case-insensitive).
             late.extend(p.settings.scope.qtypes.iter().map(|t| t.to_ascii_uppercase()));
         }
-        c.retries |= a.timing == LookupTiming::BeforeAnswer && p.settings.retries;
     }
     c.allowed_late = late.into_iter().collect();
     c.answers = !unrecorded_alert_providers(model, profile).is_empty();

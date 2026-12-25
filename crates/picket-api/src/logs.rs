@@ -951,10 +951,6 @@ pub struct CheckRecord {
     /// core checks it against lookup providers' Blocks (the profile's `checks.answers`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answer: bool,
-    /// Providers whose sync lookup asked for a retry (`lookups[].retry`), which core makes after
-    /// the answer (the profile's `checks.retries`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub retry: Vec<String>,
 }
 
 /// An upstream answer `q` records reference by `answer_id`.
@@ -1406,7 +1402,7 @@ mod tests {
             r#"{"t":"lookup","ts":"2026-11-13T10:22:01.874213Z","boot":"7f3a91","seq":1052,"profile":"adults","qname":"bad.example.org","provider":"q9","verdict":"block","reason":"blocked","obtained_at":"2026-11-13T10:22:02.118204Z","gen":"b71e4d09a2c63f58","ms":171,"detail":{"server":"9.9.9.9"}}"#,
             r#"{"t":"event","ts":"2026-11-13T10:22:01.874213Z","boot":"7f3a91","seq":1053,"kind":"activation_failed","bundle":"block-common","head":"c02f7a9e1b4d6e83","part":"shards/1","stage":"verify","reason":"blake3 mismatch"}"#,
             r#"{"t":"condition","ts":"2026-11-13T10:22:01.874213Z","boot":"7f3a91","seq":1054,"kind":"upstream_down","key":"cloudflare","change":"appeared","time":"2026-11-13T10:22:00.000000Z"}"#,
-            r#"{"t":"check","ts":"2026-11-13T10:22:01.874213Z","boot":"7f3a91","seq":1055,"profile":"adults","qname":"new.example.org","qtype":"A","late":true,"answer":true,"retry":["q9"]}"#,
+            r#"{"t":"check","ts":"2026-11-13T10:22:01.874213Z","boot":"7f3a91","seq":1055,"profile":"adults","qname":"new.example.org","qtype":"A","late":true,"answer":true}"#,
         ] {
             let r = parse_line(line).unwrap();
             assert!(r.header().is_some(), "{line}");
@@ -1557,7 +1553,7 @@ mod tests {
         q.decision = Allow;
         q.reason = None;
         assert!(q.allowed_late());
-        // A check record without flags or retries is short.
+        // A check record without flags is short.
         let c = CheckRecord {
             h: RecordHeader {
                 ts: Timestamp::UNIX_EPOCH,
@@ -1569,10 +1565,9 @@ mod tests {
             qtype: "A".into(),
             late: false,
             answer: false,
-            retry: vec![],
         };
         let line = serde_json::to_string(&LogRecord::Check(c.clone())).unwrap();
-        assert!(!line.contains("late") && !line.contains("retry"), "{line}");
+        assert!(!line.contains("late") && !line.contains("answer"), "{line}");
         assert_eq!(parse_line(&line).unwrap(), LogRecord::Check(c));
     }
 

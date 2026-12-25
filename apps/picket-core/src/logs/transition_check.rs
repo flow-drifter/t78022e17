@@ -2328,7 +2328,7 @@ fn commit_page(
 ) -> Result<()> {
     let t = PageTotals::of(w, outcome, cx.has_more);
     write_progress(tx, cx, w, outcome, &t)?;
-    p.drop_after = mark_transition_drop(tx, w, outcome, t.false_blocks)?;
+    p.drop_after = mark_transition_drop(tx, w, outcome)?;
     // Reconcile stale alerts and evidence produced before late-arriving endpoints reset the scan;
     // any genuine violations in the corrected replay are raised below.
     if w.reset_alerts && delete_window_alerts(tx, cx.alerts, w, &mut p.ch)? {
@@ -2413,12 +2413,7 @@ fn write_progress(
 /// final (decision record 0043). The status is read here, in the same transaction, so a late
 /// record that re-dirtied the window keeps them; and what to delete is recorded with it, so a
 /// failure or a restart can't forget it. Whether they are to go.
-fn mark_transition_drop(
-    tx: &Transaction<'_>,
-    w: &WindowRow,
-    outcome: &CheckOutcome,
-    false_blocks: i64,
-) -> Result<bool> {
+fn mark_transition_drop(tx: &Transaction<'_>, w: &WindowRow, outcome: &CheckOutcome) -> Result<bool> {
     let checked = tx
         .query_row(
             "SELECT status FROM activation_windows WHERE edge_id = ?1 AND attempt_id = ?2",
@@ -2435,19 +2430,14 @@ fn mark_transition_drop(
     if !checked || !window_is_final(w) || to_drop.is_empty() {
         return Ok(false);
     }
-    // A window with false blocks keeps its blocked records: a late predecessor's leftover
-    // revision re-reads them to tell a mixed state ([`reclassify_window_leftovers`]), whenever it
-    // arrives.
     tx.execute(
         "UPDATE activation_windows
-         SET transition_drop_json = ?3, transition_dropped = 1,
-             transition_keep_blocks = ?4
+         SET transition_drop_json = ?3, transition_dropped = 1
          WHERE edge_id = ?1 AND attempt_id = ?2",
         params![
             w.edge_id,
             w.attempt_id,
-            serde_json::to_string(&to_drop).unwrap_or_else(|_| "{}".into()),
-            i64::from(false_blocks > 0)
+            serde_json::to_string(&to_drop).unwrap_or_else(|_| "{}".into())
         ],
     )?;
     Ok(true)
@@ -2569,11 +2559,11 @@ const DROP_WINDOWS: i64 = 32;
 /// reads the rows meanwhile. Each delete runs on the log writer.
 pub async fn drop_pending_transition_only(state: &AppState, only: Option<(&str, &str)>) {
     let only = only.map(|(e, a)| (e.to_string(), a.to_string()));
-    let pending: Vec<(String, String, String, bool)> = match state
+    let pending: Vec<(String, String, String)> = match state
         .db
         .read(move |c| {
             let mut st = c.prepare_cached(
-                "SELECT edge_id, attempt_id, transition_drop_json, transition_keep_blocks
+                "SELECT edge_id, attempt_id, transition_drop_json
                  FROM activation_windows
                  WHERE transition_drop_json IS NOT NULL
                    AND (?1 IS NULL OR (edge_id = ?1 AND attempt_id = ?2))
@@ -2583,7 +2573,7 @@ pub async fn drop_pending_transition_only(state: &AppState, only: Option<(&str, 
             let (e, a) = only.unzip();
             let rows = st
                 .query_map(params![e, a, DROP_WINDOWS], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok::<_, anyhow::Error>(rows)
@@ -2596,7 +2586,7 @@ pub async fn drop_pending_transition_only(state: &AppState, only: Option<(&str, 
             return;
         }
     };
-    for (edge_id, attempt_id, json, keep_blocks) in pending {
+    for (edge_id, attempt_id, json) in pending {
         let cursor: BTreeMap<String, i64> = serde_json::from_str(&json).unwrap_or_default();
         let mut done = true;
         for (key, &max_rowid) in &cursor {
@@ -2614,9 +2604,8 @@ pub async fn drop_pending_transition_only(state: &AppState, only: Option<(&str, 
                     if p.has_table(super::partition::TRANSITION_ONLY) {
                         p.conn.execute(
                             "DELETE FROM transition_only
-                             WHERE edge_id = ?1 AND attempt_id = ?2 AND rowid <= ?3
-                               AND (NOT ?4 OR decision IS NOT 'block')",
-                            params![edge, attempt, max_rowid, keep_blocks],
+                             WHERE edge_id = ?1 AND attempt_id = ?2 AND rowid <= ?3",
+                            params![edge, attempt, max_rowid],
                         )?;
                     }
                     Ok(true)
@@ -2854,13 +2843,14 @@ async fn reclassify_window_records(
 
 /// One bounded page of already-processed block records for leftover mixed-state reclassification.
 struct ReclassifyPage {
-    records: Vec<(String, bool, Rec)>,
+    records: Vec<(String, Rec)>,
     completed_hours: Vec<(String, i64)>,
     has_more: bool,
 }
 
 /// Loads up to `limit` already-processed block records (`leftover_cursor < rowid <= max_cursor`)
-/// across at most `max_partitions` hourly partitions for leftover mixed-state reclassification,
+/// across at most `max_partitions` hourly partitions for leftover mixed-state reclassification
+/// (from `events`: every `query_log` keeps blocks, so none is transition-only),
 /// reusing `cache`'s bounded LRU of opened partitions.
 fn load_window_reclassify_page(
     cache: &mut PartitionCache,
@@ -2878,17 +2868,11 @@ fn load_window_reclassify_page(
     let hours: Vec<Timestamp> = cache.hours.iter().map(|(h, _)| *h).collect();
     'hours: for hour in hours {
         let hour_key = super::partition::hour_key(&hour);
-        // Each source of the partition with block records past the leftover cursor.
-        let sources: Vec<(&str, bool, String, i64, i64)> = SOURCES
-            .iter()
-            .filter_map(|&(table, transition)| {
-                let key = cursor_key(&hour_key, transition);
-                let max_rowid = max_cursor.get(&key).copied().filter(|&id| id > 0)?;
-                let after_rowid = leftover_cursor.get(&key).copied().unwrap_or(0);
-                (after_rowid < max_rowid).then_some((table, transition, key, after_rowid, max_rowid))
-            })
-            .collect();
-        if sources.is_empty() {
+        let Some(max_rowid) = max_cursor.get(&hour_key).copied().filter(|&id| id > 0) else {
+            continue;
+        };
+        let after_rowid = leftover_cursor.get(&hour_key).copied().unwrap_or(0);
+        if after_rowid >= max_rowid {
             continue;
         }
         if visited >= max_partitions {
@@ -2897,33 +2881,31 @@ fn load_window_reclassify_page(
         }
         visited += 1;
         let Some(part) = cache.open(hour)? else {
-            completed_hours.extend(sources.into_iter().map(|(_, _, key, _, max)| (key, max)));
+            completed_hours.push((hour_key, max_rowid));
             continue;
         };
-        for (table, transition, key, after_rowid, max_rowid) in sources {
-            if !part.has_column(table, "attempt_id") {
-                completed_hours.push((key, max_rowid));
-                continue;
-            }
-            let remaining = limit.saturating_sub(records.len());
-            let fetch = i64::try_from(remaining.saturating_add(1)).unwrap_or(i64::MAX);
-            let rows = record::load_from(
-                part,
-                table,
-                "WHERE e.edge_id = ?1 AND e.attempt_id = ?2 AND e.decision = 'block'
-                   AND e.rowid > ?3 AND e.rowid <= ?4
-                 ORDER BY e.rowid LIMIT ?5",
-                params![edge_id, attempt_id, after_rowid, max_rowid, fetch],
-            )?;
-            for r in rows {
-                if records.len() >= limit {
-                    has_more = true;
-                    break 'hours;
-                }
-                records.push((key.clone(), transition, r));
-            }
-            completed_hours.push((key, max_rowid));
+        if !part.has_column("events", "attempt_id") {
+            completed_hours.push((hour_key, max_rowid));
+            continue;
         }
+        let remaining = limit.saturating_sub(records.len());
+        let fetch = i64::try_from(remaining.saturating_add(1)).unwrap_or(i64::MAX);
+        let rows = record::load_from(
+            part,
+            "events",
+            "WHERE e.edge_id = ?1 AND e.attempt_id = ?2 AND e.decision = 'block'
+               AND e.rowid > ?3 AND e.rowid <= ?4
+             ORDER BY e.rowid LIMIT ?5",
+            params![edge_id, attempt_id, after_rowid, max_rowid, fetch],
+        )?;
+        for r in rows {
+            if records.len() >= limit {
+                has_more = true;
+                break 'hours;
+            }
+            records.push((hour_key.clone(), r));
+        }
+        completed_hours.push((hour_key, max_rowid));
     }
     Ok(ReclassifyPage {
         records,
@@ -2945,7 +2927,7 @@ fn evaluate_leftover_reclassify(
     data_dir: &Path,
     w: &WindowRow,
     lcursor: &BTreeMap<String, i64>,
-    records: Vec<(String, bool, Rec)>,
+    records: Vec<(String, Rec)>,
     completed_hours: Vec<(String, i64)>,
 ) -> Result<ReclassifyOutcome> {
     let mut out = ReclassifyOutcome {
@@ -2994,8 +2976,7 @@ fn evaluate_leftover_reclassify(
         data_dir: data_dir.to_path_buf(),
     };
 
-    for (hour_key, transition, mut r) in records {
-        restore_transition_identity(&mut r, transition);
+    for (hour_key, r) in records {
         let rowid = r.rowid;
         match check_record(
             &env,

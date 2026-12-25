@@ -35,9 +35,10 @@
 //!
 //! **`check` records** (decision record 0042): the queries a profile's `query_log` keeps no `q` record
 //! of, sent only for what its checks take. They count as `q` records here (allowed at step 3 or
-//! later, a real answer, retries; [`picket_api::logs::allowed_late`] and
+//! later, a real answer; [`picket_api::logs::allowed_late`] and
 //! [`picket_api::logs::real_answer`], the rules the edge chose them by), with no client and no
-//! verdicts (their sync lookups' verdicts stay on the edge), and share the ledger below.
+//! lookups (a query whose sync lookup failed is always a `q` record; other verdicts stay on the
+//! edge), and share the ledger below.
 //!
 //! **Once per record:** re-check deadlines and answer checks are applied once for each `q` record.
 //! Which records' effects are applied is kept in `lookup_ingested` (seq ranges per edge and boot),
@@ -150,8 +151,7 @@ impl QueryInfo {
         }
     }
 
-    /// A `check` record (module docs): its retries are `lookups[]` items asking for a retry, with
-    /// no verdict.
+    /// A `check` record (module docs).
     pub fn of_check(c: &CheckRecord) -> Self {
         Self {
             waterfall: false,
@@ -165,16 +165,7 @@ impl QueryInfo {
             answer: c.answer,
             client: None,
             asker: super::answered::Asker::default(),
-            lookups: c
-                .retry
-                .iter()
-                .map(|p| LookupItem {
-                    provider: p.clone(),
-                    verdict: LookupVerdict::Timeout,
-                    retry: true,
-                    ..LookupItem::default()
-                })
-                .collect(),
+            lookups: vec![],
             unrecorded: true,
             stored: false,
         }
@@ -1018,10 +1009,10 @@ mod tests {
         assert!(QueryInfo::of(&public_ptr, false).real_answer());
     }
 
-    /// Decision record 0042: a `check` record is an unrecorded query with no client, whose
-    /// retries are verdict-less items asking for a retry.
+    /// Decision record 0042: a `check` record is an unrecorded query with no client and no
+    /// lookups.
     #[test]
-    fn check_records_carry_flags_and_retries_only() {
+    fn check_records_carry_flags_only() {
         let c = CheckRecord {
             h: picket_api::logs::RecordHeader {
                 ts: picket_api::time::Timestamp::UNIX_EPOCH,
@@ -1033,14 +1024,11 @@ mod tests {
             qtype: "A".into(),
             late: true,
             answer: false,
-            retry: vec!["q9".into()],
         };
         let i = QueryInfo::of_check(&c);
         assert!(i.allowed_late() && !i.real_answer() && i.unrecorded);
         assert_eq!(i.client, None);
-        assert_eq!(i.lookups.len(), 1);
-        assert!(i.lookups[0].retry && i.lookups[0].obtained_at.is_none());
-        assert_eq!(verdict_of(i.lookups[0].verdict), None, "no verdict to store");
+        assert!(i.lookups.is_empty());
     }
 
     /// L5 (README §2 Restarts): the ledger of applied records merges adjacent seqs, answers

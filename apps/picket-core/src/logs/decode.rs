@@ -538,9 +538,7 @@ fn check_check(mut r: CheckRecord, ctx: &Context) -> Result<CheckRecord, DropRea
         && short(&r.profile, MAX_SHORT)
         && !r.qname.is_empty()
         && short(&r.qname, MAX_NAME)
-        && short(&r.qtype, 16)
-        && r.retry.len() <= MAX_LOOKUPS
-        && r.retry.iter().all(|p| !p.is_empty() && short(p, MAX_ID));
+        && short(&r.qtype, 16);
     if !ok {
         return Err(DropReason::Invalid);
     }
@@ -887,8 +885,7 @@ mod tests {
         assert_eq!(b.ack(), Default::default());
     }
 
-    /// Decision record 0042: a `check` record needs a profile and a name, no client; bounded
-    /// retries; older than the window it is `too_old` like any record.
+    /// Decision record 0042: a `check` record needs a profile and a name, no client; older than the window it is `too_old` like any record.
     #[test]
     fn check_records() {
         let c = ctx();
@@ -897,14 +894,11 @@ mod tests {
                 r#"{{"t":"check","ts":"2026-11-13T10:22:01.123456Z","boot":"7f3a91","seq":9,"profile":"kids","qname":"x.example","qtype":"A"{extra}}}"#
             )
         };
-        let Ok(Record::Check(r)) = decode_record(line(r#","late":true,"retry":["q9"]"#).as_bytes(), &c)
-        else {
+        let Ok(Record::Check(r)) = decode_record(line(r#","late":true"#).as_bytes(), &c) else {
             panic!("not a check record")
         };
-        assert!(r.late && !r.answer && r.retry == ["q9"]);
+        assert!(r.late && !r.answer);
         for bad in [
-            line(r#","retry":[""]"#),
-            line(&format!(r#","retry":[{}]"#, vec!["\"p\""; 33].join(","))),
             line("").replace("\"profile\":\"kids\"", "\"profile\": \"\""),
             line("").replace("\"qname\":\"x.example\"", "\"qname\": \"\""),
         ] {

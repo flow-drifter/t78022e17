@@ -11,8 +11,8 @@
 //!   `buffer_full`.
 //! - A `check` record (a query the profile's `query_log` keeps no `q` record of that core still checks
 //!   after the answer; decision record 0042) is sent at most once per profile, name, query type
-//!   and window ([`CHECK_WINDOW`]) for what it asks, a retry once per provider: traffic is what it
-//!   saves ([`LogProducer::emit_check`]). Core's lookups take only the query types the profile's
+//!   and window ([`CHECK_WINDOW`]) for what it asks: traffic is what it saves
+//!   ([`LogProducer::emit_check`]). Core's lookups take only the query types the profile's
 //!   `checks.allowed_late` names ([`CheckRules`]), so another type neither asks for them nor
 //!   holds them back.
 
@@ -30,7 +30,6 @@ use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
 
 use picket_api::edge_config::{LoggingConfig, ProfileChecks, QueryLog};
-use picket_api::logs::LookupItem;
 use picket_api::logs::{
     AnswerRecord, CheckRecord, Decision, EventRecord, LogRecord, LookupVerdict, MAX_ANSWER_WIRE,
     MAX_RESPONSE_WIRE, QueryRecord, RecordHeader,
@@ -44,9 +43,8 @@ pub const BUFFER_MAX: usize = 10_000;
 /// what it asks (module docs). Policy choice: re-checks wait hours and async lookups hit core's
 /// verdict cache, so a repeat within minutes adds only a count to an alert.
 pub const CHECK_WINDOW: Duration = Duration::from_secs(600);
-/// Entries the check window remembers (a profile, name and query type, or that and a retried
-/// provider; README §2 Bounded): past it the entries out of the window go, then all of them (a few
-/// repeats more).
+/// Entries the check window remembers (a profile, name and query type), a bound on memory: past it
+/// the entries out of the window go, then all of them (a few repeats more).
 pub const MAX_CHECK_KEYS: usize = 4096;
 /// Longest record line kept (README §2 Bounded): far above any record the edge makes, and what
 /// bounds how far one spool member can carry a segment past [`spool::SEGMENT_RAW`]. A longer
@@ -137,15 +135,13 @@ impl Class {
 
 /// The spool class of a record (edge.md §11). Only a plain allowed query is `bulk`: one with a
 /// lookup hit or failure, or an unchecked cold lookup, is `security`, and so is every other
-/// decision (blocks, rewrites, REFUSED and SERVFAIL). A `check` is bulk unless it asks for a
-/// retry. Delivery observations are bulk. All other records are security.
+/// decision (blocks, rewrites, REFUSED and SERVFAIL). `check` records and delivery
+/// observations are bulk. All other records are security.
 pub fn classify(rec: &LogRecord) -> Class {
     match rec {
         LogRecord::Query(q) | LogRecord::Transition(q) => classify_query(q),
-        LogRecord::Check(c) if c.retry.is_empty() => Class::Bulk,
-        LogRecord::Delivery(_) => Class::Bulk,
-        LogRecord::Check(_)
-        | LogRecord::Answer(_)
+        LogRecord::Check(_) | LogRecord::Delivery(_) => Class::Bulk,
+        LogRecord::Answer(_)
         | LogRecord::Allow(_)
         | LogRecord::Lookup(_)
         | LogRecord::Condition(_)
@@ -200,7 +196,6 @@ pub struct CheckRules {
     /// The query types `allowed_late` names, sorted (a name the edge can't read is left out).
     late: Box<[u16]>,
     answers: bool,
-    retries: bool,
 }
 
 impl CheckRules {
@@ -215,7 +210,6 @@ impl CheckRules {
         Self {
             late: late.into(),
             answers: c.answers,
-            retries: c.retries,
         }
     }
 
@@ -224,7 +218,6 @@ impl CheckRules {
         QueryChecks {
             late: self.late.binary_search(&qtype).is_ok(),
             answers: self.answers,
-            retries: self.retries,
         }
     }
 }
@@ -236,13 +229,11 @@ pub struct QueryChecks {
     pub late: bool,
     /// Core checks real answers against providers' Blocks.
     pub answers: bool,
-    /// Core retries failed sync lookups.
-    pub retries: bool,
 }
 
 impl QueryChecks {
     pub fn any(self) -> bool {
-        self.late || self.answers || self.retries
+        self.late || self.answers
     }
 }
 
@@ -253,27 +244,21 @@ pub struct CheckWant {
     pub late: bool,
     /// A real answer.
     pub answer: bool,
-    /// A sync lookup asked for a retry.
-    pub retry: bool,
 }
 
 impl CheckWant {
     pub fn any(self) -> bool {
-        self.late || self.answer || self.retry
+        self.late || self.answer
     }
 
-    /// What the window keys on (profile, name, query type): late and answer. A retry keys on its
-    /// provider too ([`CheckWindow::key`]).
+    /// What the window keys on (profile, name, query type): late and answer.
     fn bits(self) -> u8 {
         u8::from(self.late) | (u8::from(self.answer) << 1)
     }
 }
 
-/// The window bit of a retry, kept under the key of its provider.
-const RETRY_BIT: u8 = 1 << 2;
-
 /// The `check` records sent within [`CHECK_WINDOW`], by a keyed hash of (profile, name, query
-/// type), or that and a retried provider, with what they asked: no name is copied to remember it.
+/// type), with what they asked: no name is copied to remember it.
 #[derive(Default)]
 pub(crate) struct CheckWindow {
     hasher: std::hash::RandomState,
@@ -281,8 +266,8 @@ pub(crate) struct CheckWindow {
 }
 
 impl CheckWindow {
-    fn key(&self, profile: &str, qname_wire: &[u8], qtype: u16, retried: Option<&str>) -> u64 {
-        self.hasher.hash_one((profile, qname_wire, qtype, retried))
+    fn key(&self, profile: &str, qname_wire: &[u8], qtype: u16) -> u64 {
+        self.hasher.hash_one((profile, qname_wire, qtype))
     }
 
     /// True when records for `key` asking at least `bits` went out within the window before
@@ -656,45 +641,32 @@ impl LogProducer {
     }
 
     /// Emits a `check` record (module docs) unless records for `profile`, `qname_wire` (the
-    /// lowercase wire name) and `qtype` asking at least `want` went out within [`CHECK_WINDOW`]
-    /// (a retry: for each provider in `lookups` that asked for one): `build` makes it only when it
-    /// goes. The window notes it only once it is in the buffer, so a dropped record holds nothing
-    /// back. False when it didn't go (a repeat, or dropped).
+    /// lowercase wire name) and `qtype` asking at least `want` went out within [`CHECK_WINDOW`]:
+    /// `build` makes it only when it goes. The window notes it only once it is in the buffer, so a
+    /// dropped record holds nothing back. False when it didn't go (a repeat, or dropped).
     pub fn emit_check(
         &self,
         profile: &str,
         qname_wire: &[u8],
         qtype: u16,
         want: CheckWant,
-        lookups: &[LookupItem],
         build: impl FnOnce() -> CheckRecord,
     ) -> bool {
-        let retried = || {
-            lookups
-                .iter()
-                .filter(|l| want.retry && l.retry)
-                .map(|l| l.provider.as_str())
-        };
         let lock = || self.inner.checks.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         let bits = want.bits();
-        let asks_more = {
+        let key = {
             let w = lock();
-            (bits != 0 && !w.covered(w.key(profile, qname_wire, qtype, None), bits, now))
-                || retried().any(|p| !w.covered(w.key(profile, qname_wire, qtype, Some(p)), RETRY_BIT, now))
+            let key = w.key(profile, qname_wire, qtype);
+            if w.covered(key, bits, now) {
+                return false;
+            }
+            key
         };
-        if !asks_more || !self.emit(LogRecord::Check(build())) {
+        if !self.emit(LogRecord::Check(build())) {
             return false;
         }
-        let mut w = lock();
-        if bits != 0 {
-            let key = w.key(profile, qname_wire, qtype, None);
-            w.note(key, bits, now);
-        }
-        for p in retried() {
-            let key = w.key(profile, qname_wire, qtype, Some(p));
-            w.note(key, RETRY_BIT, now);
-        }
+        lock().note(key, bits, now);
         true
     }
 
@@ -1079,25 +1051,7 @@ pub(crate) mod tests {
         assert!(query_admitted(QueryLog::BlockedAndProblems, &cold));
     }
 
-    /// Decision record 0042: a `check` record is `bulk` unless it asks for a retry (a lookup
-    /// failure), as a `q` record would be.
-    #[test]
-    fn check_records_classify_as_their_query_would() {
-        let mut c = CheckRecord {
-            h: placeholder_header(),
-            profile: "kids".into(),
-            qname: "x.example".into(),
-            qtype: "A".into(),
-            late: true,
-            answer: true,
-            retry: vec![],
-        };
-        assert_eq!(classify(&LogRecord::Check(c.clone())), Class::Bulk);
-        c.retry.push("q9".into());
-        assert_eq!(classify(&LogRecord::Check(c)), Class::Security);
-    }
-
-    /// Decision record 0042: per (profile, name, query type), and per retried provider, a record
+    /// Decision record 0042: per (profile, name, query type), a record
     /// within the window that asks nothing more is covered; one asking more isn't; the window
     /// ends; past the bound the window forgets (out-of-window entries first, then all).
     #[test]
@@ -1105,17 +1059,9 @@ pub(crate) mod tests {
         let mut w = CheckWindow::default();
         let t0 = Instant::now();
         let s = Duration::from_secs;
-        let (a, b) = (
-            w.key("kids", b"\x01a\x00", 1, None),
-            w.key("kids", b"\x01b\x00", 1, None),
-        );
-        assert_ne!(a, w.key("adults", b"\x01a\x00", 1, None));
-        assert_ne!(a, w.key("kids", b"\x01a\x00", 16, None), "another query type");
-        assert_ne!(
-            w.key("kids", b"\x01a\x00", 1, Some("q9")),
-            w.key("kids", b"\x01a\x00", 1, Some("q8")),
-            "another retried provider"
-        );
+        let (a, b) = (w.key("kids", b"\x01a\x00", 1), w.key("kids", b"\x01b\x00", 1));
+        assert_ne!(a, w.key("adults", b"\x01a\x00", 1));
+        assert_ne!(a, w.key("kids", b"\x01a\x00", 16), "another query type");
         assert!(!w.covered(a, 0b001, t0));
         w.note(a, 0b001, t0);
         assert!(w.covered(a, 0b001, t0 + s(60)));
@@ -1150,7 +1096,6 @@ pub(crate) mod tests {
         let r = CheckRules::new(&ProfileChecks {
             allowed_late: vec!["A".into(), "https".into(), "TYPE99".into(), "NOT-A-TYPE".into()],
             answers: true,
-            retries: false,
         });
         assert!(r.for_qtype(1).late && r.for_qtype(65).late && r.for_qtype(99).late);
         assert!(!r.for_qtype(16).late, "TXT isn't named");
@@ -1176,12 +1121,11 @@ pub(crate) mod tests {
                 qtype: "A".into(),
                 late: true,
                 answer: false,
-                retry: vec![],
             }
         };
         let wire = b"\x01x\x07example\x00";
-        assert!(p.emit_check("kids", wire, 1, want, &[], make));
-        assert!(!p.emit_check("kids", wire, 1, want, &[], make));
+        assert!(p.emit_check("kids", wire, 1, want, make));
+        assert!(!p.emit_check("kids", wire, 1, want, make));
         assert_eq!(built.get(), 1);
         let e = rx.rx.try_recv().unwrap();
         assert!(
@@ -1191,37 +1135,8 @@ pub(crate) mod tests {
         );
         assert_eq!(e.class, Class::Bulk);
         // Another query type of the name goes: a TXT never holds back the A.
-        assert!(p.emit_check("kids", wire, 16, want, &[], make));
+        assert!(p.emit_check("kids", wire, 16, want, make));
         assert_eq!(built.get(), 2);
-    }
-
-    /// A retry is held back per provider: another provider's retry of the name goes.
-    #[test]
-    fn emit_check_holds_a_retry_back_per_provider() {
-        let (p, _rx) = LogProducer::new("b00t".into(), Arc::default());
-        let want = CheckWant {
-            retry: true,
-            ..CheckWant::default()
-        };
-        let failed = |provider: &str| LookupItem {
-            provider: provider.into(),
-            retry: true,
-            ..LookupItem::default()
-        };
-        let make = || CheckRecord {
-            h: placeholder_header(),
-            profile: "kids".into(),
-            qname: "x.example".into(),
-            qtype: "A".into(),
-            late: false,
-            answer: false,
-            retry: vec![],
-        };
-        let wire = b"\x01x\x07example\x00";
-        assert!(p.emit_check("kids", wire, 1, want, &[failed("q9")], make));
-        assert!(!p.emit_check("kids", wire, 1, want, &[failed("q9")], make));
-        assert!(p.emit_check("kids", wire, 1, want, &[failed("q8")], make));
-        assert!(!p.emit_check("kids", wire, 1, want, &[failed("q8"), failed("q9")], make));
     }
 
     /// A `check` record the full buffer drops isn't noted: the next one for the name goes.
@@ -1242,16 +1157,15 @@ pub(crate) mod tests {
             qtype: "A".into(),
             late: true,
             answer: false,
-            retry: vec![],
         };
         let wire = b"\x01x\x07example\x00";
         assert!(
-            !p.emit_check("kids", wire, 1, want, &[], make),
+            !p.emit_check("kids", wire, 1, want, make),
             "dropped: the buffer is full"
         );
         rx.release(BUFFER_MAX);
         assert!(
-            p.emit_check("kids", wire, 1, want, &[], make),
+            p.emit_check("kids", wire, 1, want, make),
             "the dropped one noted nothing"
         );
     }

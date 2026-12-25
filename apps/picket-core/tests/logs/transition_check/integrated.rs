@@ -73,9 +73,7 @@ async fn integrated_window_replays_each_records_own_choice_and_tags() {
     };
     let tag_block =
         json!({"step": 3, "bundle": "b-tag", "key": "kids.example", "kind": "subs", "stage": "query"});
-    let mut tagged = tag_block.clone();
-    tagged["key"] = json!("tagged.example");
-    let mut check = rec(25, "tagged.example", "block", tagged, None);
+    let mut check = rec(25, "tagged.example", "allow", Value::Null, None);
     check["device_key"] = json!(format!("mac:{MAC1}"));
     s.post(vec![
         ev("boot-1", 20, t0, "activation_started", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 20})),
@@ -87,7 +85,7 @@ async fn integrated_window_replays_each_records_own_choice_and_tags() {
         rec(23, "kids.example", "allow", Value::Null, None),
         // Transition-only, no rule on who asked: a false allow.
         rec(24, "ads.example", "allow", Value::Null, None),
-        // Transition-only and blocked for its profile's tag, which the record does say.
+        // Transition-only, and a rule on its profile's tag, which the record does say: another.
         check,
         ev("boot-1", 26, t0, "activation_completed", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 20, "seq_end": 26})),
     ])
@@ -100,10 +98,16 @@ async fn integrated_window_replays_each_records_own_choice_and_tags() {
     assert_eq!(w["determined_count"], 4, "{w}");
     assert_eq!(w["indeterminate_count"], 1, "{w}");
     assert_eq!(w["false_blocks"], 0, "{w}");
-    assert_eq!(w["false_allows"], 1, "{w}");
+    assert_eq!(w["false_allows"], 2, "{w}");
     let fa = alerts_of_kind(&s, "transition_false_allow").await;
     assert_eq!(fa.len(), 1, "{fa:?}");
     let items = evidence_of(&s, fa[0].0).await["items"].clone();
-    assert_eq!(items.as_array().map(Vec::len), Some(1), "{items}");
-    assert_eq!(items[0]["qname"], "ads.example", "{items}");
+    let mut names: Vec<&str> = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["qname"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["ads.example", "tagged.example"], "{items}");
 }
