@@ -2010,6 +2010,26 @@ pub fn run_check_ap(cfg: &GuardConfig, repair: bool, config_path: &Path, state_p
     }
 }
 
+/// What UniFi's Network application asks for after firewall and NAT changes.
+const UNIFI_CONFIG_HOST: &str = "config.ubnt.com";
+
+/// Whether UniFi may wait for blocked connections, because the gateway resolves the name they go to.
+fn unifi_changes_wait() -> bool {
+    system_command("timeout")
+        .args(["-k", "1", "2", "getent", "ahosts", UNIFI_CONFIG_HOST])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|out| resolves(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Whether `getent ahosts` lists an address that isn't a block's `0.0.0.0` or the gateway itself.
+fn resolves(getent: &str) -> bool {
+    getent
+        .lines()
+        .filter_map(|line| line.split_whitespace().next()?.parse::<IpAddr>().ok())
+        .any(|ip| ip != Ipv4Addr::UNSPECIFIED && ip != Ipv6Addr::UNSPECIFIED && !ip.is_loopback())
+}
+
 pub fn run_check(
     cfg: &GuardConfig,
     uids: &ResolvedUids,
@@ -2072,6 +2092,14 @@ pub fn run_check(
         failures.push(f);
     }
     let persisted = persist_status_best_effort(cfg, repaired, &repaired_issues, &failures, &warnings);
+    // Only now, so that a slow DNS server doesn't hold up the report.
+    if cfg.mode == Mode::Enforce && unifi_changes_wait() {
+        println!(
+            "HINT: changes made in UniFi can take minutes to reach the gateway, because it resolves \
+             {UNIFI_CONFIG_HOST}. Let its DNS server answer that name with NXDOMAIN or 0.0.0.0; see \"UniFi's \
+             own changes can be slow\" in the guard's README."
+        );
+    }
 
     if failures.is_empty() {
         if persisted {
@@ -2140,6 +2168,21 @@ mod tests {
             .len(),
             1
         );
+    }
+
+    #[test]
+    fn only_an_address_of_another_host_makes_unifi_wait() {
+        assert!(resolves(
+            "192.0.2.7      STREAM config.ubnt.com\n192.0.2.7      DGRAM\n"
+        ));
+        assert!(resolves("2001:db8::7     STREAM config.ubnt.com\n"));
+        for blocked in [
+            "",
+            "0.0.0.0 STREAM config.ubnt.com\n:: STREAM\n",
+            "127.0.0.1 STREAM\n",
+        ] {
+            assert!(!resolves(blocked), "{blocked}");
+        }
     }
 
     fn default_routes(ifaces: &[&str], unresolved: &[&str]) -> DefaultRoutes {
