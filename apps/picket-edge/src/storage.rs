@@ -8,7 +8,8 @@
 //!    children, nested directories such as `/volume/<uuid>/.srv/picket`, and symlinked parents
 //!    such as `/srv/picket -> /volume/<uuid>/.srv/picket`), and it isn't `data_dir`'s
 //!    (`unmounted`, `stale_mount`); a table that can't be read fails as `unmounted`;
-//! 2. the marker `<ssd_dir>/.picket-ssd` matches `<data_dir>/ssd-id` (`no_marker`, `foreign`);
+//! 2. the marker `<ssd_dir>/.picket-ssd`, dropped from the page cache before it is read, matches
+//!    `<data_dir>/ssd-id` (`no_marker`, `foreign`);
 //! 3. `bundles/`, `spool/` and `verdicts/` there are writable (`not_writable`);
 //! 4. at least max(1 GiB, 1 %) of the drive is free to `picket` (`f_bavail`), counting Picket's
 //!    own files there as free (`low_space`).
@@ -39,9 +40,9 @@ use crate::place::{BundlePlace, Limits};
 use std::sync::PoisonError;
 
 /// The longest an SSD check may take. A healthy drive answers in milliseconds and one that spins up
-/// in 5 to 15 s, but UniFi keeps its drive in use; one that takes longer than this has stopped
-/// answering, and the kernel may hold the check's thread for as long as it does.
-pub const CHECK_LIMIT: Duration = Duration::from_secs(10);
+/// in 5 to 15 s; one that takes longer than this has stopped answering, and the kernel may hold the
+/// check's thread for as long as it does.
+pub const CHECK_LIMIT: Duration = Duration::from_secs(20);
 const GIB: u64 = 1 << 30;
 
 /// Why the SSD fails its checks (api.md §3 `ssd_unavailable` detail).
@@ -379,8 +380,8 @@ impl SsdChecker {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(SsdFailure::NoMarker),
             Err(_) => return Err(SsdFailure::NotWritable),
         }
-        // 2. The marker.
-        let marker = match fsutil::read_nofollow_bounded(&self.ssd.marker(), 256) {
+        // 2. The marker. All else here can come from memory while the drive hangs.
+        let marker = match fsutil::read_nofollow_uncached(&self.ssd.marker(), 256) {
             Ok(b) => String::from_utf8_lossy(&b).trim().to_owned(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(SsdFailure::NoMarker),
             Err(_) => return Err(SsdFailure::NotWritable),

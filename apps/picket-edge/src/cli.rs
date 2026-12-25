@@ -212,6 +212,9 @@ fn parse_explain_client(raw: &str) -> std::result::Result<String, String> {
     crate::dns::explain::parse_client(raw).map(|_| raw.to_owned())
 }
 
+/// How long a stop waits for blocking work that is still running.
+const RUNTIME_SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The binary's entry point.
 pub fn main() -> ExitCode {
     main_with_modules(crate::modules::builtin_lookups())
@@ -248,6 +251,9 @@ pub fn main_with(tuning: Tuning) -> ExitCode {
                 }
             };
             let code = rt.block_on(service::run(common.options(), tuning));
+            // Everything to be kept is saved. Dropping the runtime would wait for a read on a drive
+            // that hangs, and nobody gets DNS until systemd kills the edge.
+            rt.shutdown_timeout(RUNTIME_SHUTDOWN);
             u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from)
         }
         // Never fails the unit's stop: a note it can't write is said on stderr (the journal).
