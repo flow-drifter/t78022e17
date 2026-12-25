@@ -1304,8 +1304,8 @@ fn queue_tasks(a: &mut Assembly) {
     }
 }
 
-/// The head keys every base reads, in one pass over the head per part rather than one per base
-/// (decision 0060 §8). Skip prefetching when a part has only one base task (single direct walk,
+/// The keys every base reads, in one pass over the head and the ops per part rather than one per
+/// base (decision 0060 §8). Skip prefetching when a part has only one base task (single direct walk,
 /// zero spool disk).
 async fn prefetch_bases(cx: &BuildCx, bundle: &str, a: &Assembly) -> Result<()> {
     let wanted: Vec<(Part, Vec<u32>)> = [a.hot.as_ref(), a.cold.as_ref()]

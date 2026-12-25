@@ -70,6 +70,8 @@ struct World {
     universe: Vec<String>,
     /// Names only the builds of every key have, for a base much larger than a small build's delta.
     rest: Vec<String>,
+    /// How often a fresh build splits the hot part (0: a few times).
+    splits: usize,
     /// Commits that merged the deltas and kept the base.
     merges: usize,
     /// The hits stored so far.
@@ -155,6 +157,7 @@ impl World {
             seed: bundle_hash_seed(B),
             universe,
             rest: Vec::new(),
+            splits: 0,
             merges: 0,
             hits: 0,
             built: false,
@@ -214,8 +217,12 @@ impl World {
         if fresh {
             self.hot = ShardDir::single(0);
             self.next_shard = 2;
-            for _ in 0..self.rng.below(4) {
-                let at = self.rng.below(16);
+            let splits = match self.splits {
+                0 => self.rng.below(4),
+                n => n,
+            };
+            for _ in 0..splits {
+                let at = self.rng.below(16.max(splits));
                 self.hot = split(&self.hot, at, &mut self.next_shard).0;
             }
         } else if self.rng.chance(4) {
@@ -609,6 +616,30 @@ fn compare_build(
             dup_all.push(all[0]);
             kv.prefetch_bases(part, &dup_all).unwrap();
             assert_eq!(keys_of(oracle, &all), keys_of(kv, &dup_all));
+            for s in &all {
+                assert_eq!(
+                    keys_of(oracle, &[*s]),
+                    keys_of(kv, &[*s]),
+                    "sorted keys of {part:?} {s}"
+                );
+            }
+        }
+    }
+}
+
+/// More rebuilt shards than one walk sorts, with names that move between the parts, go and come.
+#[test]
+fn many_rebuilt_shards_read_what_the_tables_read() {
+    for seed in [5u64, 77] {
+        let mut w = World::with_limits(seed, small(4096, 8));
+        w.splits = 90;
+        w.rest = (0..1200u64)
+            .map(|i| format!("net.{:x}", i.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+            .collect();
+        w.build(Kind::Fresh);
+        assert!(w.hot.entries().len() > 40, "{}", w.hot.entries().len());
+        for kind in [Kind::Full, Kind::Incremental, Kind::DropCold, Kind::Full] {
+            w.build(kind);
         }
     }
 }
@@ -1634,6 +1665,32 @@ fn tiered_compaction_scan_counts_and_safety_guards() {
             !reg.is_damaged(B),
             "staging EIO in prefetch_bases must never mark healthy bundle damaged: {err:#}"
         );
+
+        // Sorted once, the bases read their own shards' files alone, not the ops again.
+        let shards: Vec<u32> = dir20.entries().iter().map(|e| e.shard).collect();
+        kv.prefetch_bases(Part::Hot, &shards).unwrap();
+        let held = |shards: &[u32]| {
+            let mut n = 0;
+            kv.shard_keys(Part::Hot, shards, &mut |_, _| {
+                n += 1;
+                Ok(())
+            })
+            .map(|()| n)
+        };
+        let in_all = held(&shards).unwrap();
+        for p in mem.files() {
+            if p.to_string_lossy().contains("keyset-scratch-ops") {
+                let mut bytes = mem.read(&p).unwrap();
+                bytes[64] ^= 0xff;
+                mem.overwrite(&p, &bytes);
+            }
+        }
+        let one_by_one: usize = shards.iter().map(|s| held(&[*s]).unwrap()).sum();
+        assert_eq!(one_by_one, in_all);
+        assert!(one_by_one >= 2000, "{one_by_one}");
+        // Ops written after it are not left out: the keys are merged again.
+        kv.write(&ops[..1]).unwrap_or(());
+        assert!(held(&shards).is_err(), "the damaged ops are read again");
     }
     keys.end_build(B);
 

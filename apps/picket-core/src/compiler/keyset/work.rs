@@ -2068,7 +2068,8 @@ impl OpCursor {
 
 // --- BaseSpools --------------------------------------------------------------------------------
 
-/// Per-shard compressed front-coded head spools (replaces `bundle_build_base` / `bundle_build_based`).
+/// Per-shard compressed front-coded spools of the keys the old shards hold after the build's ops
+/// (replaces `bundle_build_base` / `bundle_build_based`): a base reads its own shards' alone.
 /// Populated when `prefetch_bases` is called (multi-shard assembly in `build.rs`), bounded to
 /// [`MAX_BASE_SPOOL_WRITERS`] simultaneous open writers per walk.
 #[derive(Default)]
@@ -2162,65 +2163,6 @@ impl MergedSpools {
 }
 
 impl BaseSpools {
-    fn prefetch(
-        &mut self,
-        fs: &FsRef,
-        staging: &Path,
-        view: &KeySetView,
-        part: Part,
-        sources: &[u32],
-        map_head_err: impl Fn(StoreError) -> anyhow::Error,
-    ) -> Result<()> {
-        let pi = part_idx(part);
-        let missing: Vec<u32> = sources
-            .iter()
-            .copied()
-            .filter(|s| !self.spools[pi].contains_key(s))
-            .collect::<BTreeSet<u32>>()
-            .into_iter()
-            .collect();
-        if missing.is_empty() {
-            return Ok(());
-        }
-        fs.create_dir_all(staging)
-            .map_err(StoreError::from)
-            .map_err(StoreError::scratch)?;
-        let tag = format!("{PREFIX}-base");
-        // Bound simultaneous open spool writers per walk to cap FDs and buffer RAM on large
-        // reshards while keeping head walks O(ceil(shards / MAX_BASE_SPOOL_WRITERS)).
-        for batch in missing.chunks(MAX_BASE_SPOOL_WRITERS) {
-            let mut writers: BTreeMap<u32, (SpoolWriter, Vec<u8>)> = BTreeMap::new();
-            for &s in batch {
-                let path = staging.join(temp_name(&tag));
-                let sw = SpoolWriter::create(fs, path, true).map_err(StoreError::scratch)?;
-                writers.insert(s, (sw, Vec::new()));
-            }
-            let mut w = view.walk("").map_err(&map_head_err)?;
-            let mut buf = Vec::with_capacity(128);
-            while let Some((k, rec)) = w.pull().map_err(&map_head_err)? {
-                if rec.part != part {
-                    continue;
-                }
-                let s = view.shard_of(part, view.hash(k.as_bytes()));
-                if let Some((sw, last_key)) = writers.get_mut(&s) {
-                    let kb = k.as_bytes();
-                    let shared = last_key.iter().zip(kb).take_while(|(a, b)| a == b).count();
-                    buf.clear();
-                    put_var(&mut buf, shared as u64);
-                    put_bytes(&mut buf, &kb[shared..]);
-                    put_var(&mut buf, rec.value);
-                    sw.push(&buf).map_err(StoreError::scratch)?;
-                    last_key.clear();
-                    last_key.extend_from_slice(kb);
-                }
-            }
-            for (s, (sw, _)) in writers {
-                self.spools[pi].insert(s, sw.finish().map_err(StoreError::scratch)?);
-            }
-        }
-        Ok(())
-    }
-
     fn has_all(&self, part: Part, want: &BTreeSet<u32>) -> bool {
         let pi = part_idx(part);
         !want.is_empty() && want.iter().all(|s| self.spools[pi].contains_key(s))
@@ -2771,6 +2713,9 @@ impl BuildWork {
         if fresh {
             g.fresh.write(&self.fs, &self.staging, ops)
         } else {
+            if !ops.is_empty() {
+                g.bases = BaseSpools::default();
+            }
             g.ops.write(&self.fs, &self.staging, ops)
         }
     }
@@ -2822,6 +2767,8 @@ impl BuildWork {
         lock(&self.inner).ops.cursor(&self.fs, &self.staging)
     }
 
+    /// Sorts the keys the old shards `sources` of `part` hold after the ops into a spool per shard,
+    /// for the bases that read them ([`Self::merged_shard_keys`]).
     pub(crate) fn prefetch_bases(
         &self,
         view: &KeySetView,
@@ -2829,9 +2776,63 @@ impl BuildWork {
         sources: &[u32],
         map_head_err: impl Fn(StoreError) -> anyhow::Error,
     ) -> Result<()> {
-        lock(&self.inner)
-            .bases
-            .prefetch(&self.fs, &self.staging, view, part, sources, map_head_err)
+        let mut g = lock(&self.inner);
+        let WorkInner { bases, ops, .. } = &mut *g;
+        let pi = part_idx(part);
+        let missing: Vec<u32> = sources
+            .iter()
+            .copied()
+            .filter(|s| !bases.spools[pi].contains_key(s))
+            .collect::<BTreeSet<u32>>()
+            .into_iter()
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let (fs, staging) = (&self.fs, self.staging.as_path());
+        fs.create_dir_all(staging)
+            .map_err(StoreError::from)
+            .map_err(StoreError::scratch)?;
+        let tag = format!("{PREFIX}-base");
+        // Bound simultaneous open spool writers per walk to cap FDs and buffer RAM on large
+        // reshards while keeping head walks O(ceil(shards / MAX_BASE_SPOOL_WRITERS)).
+        for batch in missing.chunks(MAX_BASE_SPOOL_WRITERS) {
+            let mut writers: BTreeMap<u32, (SpoolWriter, Vec<u8>)> = BTreeMap::new();
+            for &s in batch {
+                let path = staging.join(temp_name(&tag));
+                let sw = SpoolWriter::create(fs, path, true).map_err(StoreError::scratch)?;
+                writers.insert(s, (sw, Vec::new()));
+            }
+            let want: BTreeSet<u32> = batch.iter().copied().collect();
+            let mut cursor = ops.cursor(fs, staging)?;
+            let mut buf = Vec::with_capacity(128);
+            merge_head_with_ops(
+                view,
+                &mut cursor,
+                part,
+                &want,
+                &map_head_err,
+                &mut |k, s, value| {
+                    let Some((sw, last_key)) = writers.get_mut(&s) else {
+                        return Ok(());
+                    };
+                    let kb = k.as_bytes();
+                    let shared = last_key.iter().zip(kb).take_while(|(a, b)| a == b).count();
+                    buf.clear();
+                    put_var(&mut buf, shared as u64);
+                    put_bytes(&mut buf, &kb[shared..]);
+                    put_var(&mut buf, value);
+                    sw.push(&buf).map_err(StoreError::scratch)?;
+                    last_key.clear();
+                    last_key.extend_from_slice(kb);
+                    Ok(())
+                },
+            )?;
+            for (s, (sw, _)) in writers {
+                bases.spools[pi].insert(s, sw.finish().map_err(StoreError::scratch)?);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn fresh_shard_keys(
@@ -2845,8 +2846,8 @@ impl BuildWork {
             .shard_keys(&self.fs, &self.staging, part, sources, f)
     }
 
-    /// Streams `(key, value)` for `sources` of `part` after applying ops. Uses prefetched base
-    /// spools when available; otherwise streams a 2-way merge directly over `view.walk("")`.
+    /// Streams `(key, value)` for `sources` of `part` after applying ops: from the spools
+    /// [`Self::prefetch_bases`] made of them, else from a walk over the head and the ops.
     pub(crate) fn merged_shard_keys(
         &self,
         view: &KeySetView,
@@ -2860,30 +2861,18 @@ impl BuildWork {
         }
         let want: BTreeSet<u32> = sources.iter().copied().collect();
         let mut g = lock(&self.inner);
-        let mut ops = g.ops.cursor(&self.fs, &self.staging)?;
         if g.bases.has_all(part, &want) {
             let pi = part_idx(part);
             let sp_refs: Vec<&Spool> = want.iter().filter_map(|s| g.bases.spools[pi].get(s)).collect();
             let mut rows = MergedSpools::new(&sp_refs)?;
-            merge_rows_with_ops(&mut || rows.next(), &mut ops, part, &want, f)
-        } else {
-            drop(g);
-            let mut walk = view.walk("").map_err(&map_err)?;
-            merge_rows_with_ops(
-                &mut || loop {
-                    let Some((k, rec)) = walk.pull().map_err(&map_err)? else {
-                        return Ok(None);
-                    };
-                    if rec.part == part && want.contains(&view.shard_of(part, view.hash(k.as_bytes()))) {
-                        return Ok(Some((k, rec.value)));
-                    }
-                },
-                &mut ops,
-                part,
-                &want,
-                f,
-            )
+            while let Some((k, v)) = rows.next()? {
+                f(&k, v)?;
+            }
+            return Ok(());
         }
+        let mut ops = g.ops.cursor(&self.fs, &self.staging)?;
+        drop(g);
+        merge_head_with_ops(view, &mut ops, part, &want, map_err, &mut |k, _, v| f(k, v))
     }
 
     pub(crate) fn shard_changes(&self, part: Part, shard: u32) -> Result<Vec<KeyChange>> {
@@ -3045,53 +3034,46 @@ impl BuildWork {
     }
 }
 
-fn merge_rows_with_ops(
-    next_row: &mut dyn FnMut() -> Result<Option<(String, u64)>>,
+/// Calls `f` with every key, its shard and its value that the shards `want` of `part` hold after the
+/// ops, in key order: one walk over the head beside the ops. The shards are those of the head's
+/// directory, which the ops name too.
+fn merge_head_with_ops(
+    view: &KeySetView,
     ops: &mut OpCursor,
     part: Part,
     want: &BTreeSet<u32>,
-    f: &mut dyn FnMut(&str, u64) -> Result<()>,
+    map_err: impl Fn(StoreError) -> anyhow::Error,
+    f: &mut dyn FnMut(&str, u32, u64) -> Result<()>,
 ) -> Result<()> {
-    let mut row = next_row()?;
-    let mut op = ops.next()?;
-    let stays = |o: &CompactOp| -> Option<u64> {
-        o.new
-            .filter(|(p, s, _)| *p == part && want.contains(s))
-            .map(|(_, _, v)| v)
-    };
-    loop {
-        match (&row, &op) {
-            (None, None) => break,
-            (Some((rk, rv)), None) => {
-                f(rk, *rv)?;
-                row = next_row()?;
+    let mut walk = view.walk("").map_err(&map_err)?;
+    let mut next_row = || -> Result<Option<(String, u32, u64)>> {
+        while let Some((k, rec)) = walk.pull().map_err(&map_err)? {
+            if rec.part != part {
+                continue;
             }
-            (None, Some((ok, o))) => {
-                if let Some(v) = stays(o) {
-                    f(ok, v)?;
-                }
-                op = ops.next()?;
+            let shard = view.shard_of(part, view.hash(k.as_bytes()));
+            if want.contains(&shard) {
+                return Ok(Some((k, shard, rec.value)));
             }
-            (Some((rk, rv)), Some((ok, o))) => match rk.cmp(ok) {
-                Ordering::Less => {
-                    f(rk, *rv)?;
-                    row = next_row()?;
-                }
-                Ordering::Greater => {
-                    if let Some(v) = stays(o) {
-                        f(ok, v)?;
-                    }
-                    op = ops.next()?;
-                }
-                Ordering::Equal => {
-                    if let Some(v) = stays(o) {
-                        f(ok, v)?;
-                    }
-                    row = next_row()?;
-                    op = ops.next()?;
-                }
-            },
         }
+        Ok(None)
+    };
+    let mut row = next_row()?;
+    while let Some((key, op)) = ops.next()? {
+        while let Some((k, s, v)) = row.take_if(|(k, _, _)| *k < key) {
+            f(&k, s, v)?;
+            row = next_row()?;
+        }
+        if row.as_ref().is_some_and(|(k, _, _)| *k == key) {
+            row = next_row()?;
+        }
+        if let Some((_, s, v)) = op.new.filter(|(p, s, _)| *p == part && want.contains(s)) {
+            f(&key, s, v)?;
+        }
+    }
+    while let Some((k, s, v)) = row {
+        f(&k, s, v)?;
+        row = next_row()?;
     }
     Ok(())
 }
