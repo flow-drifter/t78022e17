@@ -77,16 +77,12 @@ pub enum GoRegexError {
     NestingDepth,
 }
 
-// Parse flags (Go `syntax.Flags`); urlfilter compiles with `syntax.Perl`.
+// Parse flags (Go `syntax.Flags`). urlfilter compiles with `syntax.Perl`: `ONE_LINE`, and three flags
+// that nothing in a pattern can change, so the parser takes them as set.
 const FOLD_CASE: u16 = 1;
-const CLASS_NL: u16 = 4;
 const DOT_NL: u16 = 8;
 const ONE_LINE: u16 = 16;
 const NON_GREEDY: u16 = 32;
-const PERL_X: u16 = 64;
-const UNICODE_GROUPS: u16 = 128;
-const WAS_DOLLAR: u16 = 256;
-const PERL: u16 = CLASS_NL | ONE_LINE | PERL_X | UNICODE_GROUPS;
 
 /// Go's `syntax.Op`, in Go's order (the parser compares them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -163,8 +159,8 @@ struct Node {
     sub: Vec<usize>,
     min: i32,
     max: i32,
-    cap: u32,
-    name: Option<String>,
+    /// Of a `LeftParen`: it opens a capture.
+    capture: bool,
     /// Go's `calcSize` and `calcHeight` of the node as last computed.
     size: i64,
     height: usize,
@@ -180,8 +176,7 @@ impl Node {
             sub: Vec::new(),
             min: 0,
             max: 0,
-            cap: 0,
-            name: None,
+            capture: false,
             size: 1,
             height: 1,
         }
@@ -206,7 +201,7 @@ fn write_rust(go: &str, ascii: bool) -> Result<String, GoRegexError> {
         return Err(GoRegexError::Large);
     }
     let mut p = Parser {
-        flags: PERL,
+        flags: ONE_LINE,
         ascii,
         ..Parser::default()
     };
@@ -224,7 +219,6 @@ struct Parser {
     ascii: bool,
     nodes: Vec<Node>,
     stack: Vec<usize>,
-    num_cap: u32,
     /// Go's `numRegexp` (nodes allocated, not reused) and the free list's length.
     num_regexp: usize,
     free: usize,
@@ -474,14 +468,7 @@ impl Parser {
 
     /// Go `maybeConcat`: merges the top two literals; with `r`, reuses the merged node for it.
     fn maybe_concat(&mut self, r: Option<(char, u16)>) -> bool {
-        let n = self.stack.len();
-        if n < 2 {
-            return false;
-        }
-        let (Some(&re1), Some(&re2)) = (
-            self.stack.get(n.saturating_sub(1)),
-            self.stack.get(n.saturating_sub(2)),
-        ) else {
+        let &[.., re2, re1] = self.stack.as_slice() else {
             return false;
         };
         let (a, b) = (self.n(re1), self.n(re2));
@@ -501,7 +488,7 @@ impl Parser {
             self.calc_size(re1);
             return true;
         }
-        self.stack.truncate(n.saturating_sub(1));
+        self.stack.pop();
         self.reuse(re1);
         false
     }
@@ -540,11 +527,9 @@ impl Parser {
                     if t.as_bytes().get(1) == Some(&b'?') {
                         t = self.parse_perl_flags(t)?;
                     } else {
-                        self.num_cap = self.num_cap.saturating_add(1);
                         let id = self.push_op(Op::LeftParen)?;
-                        let cap = self.num_cap;
                         if let Some(n) = self.nm(id) {
-                            n.cap = cap;
+                            n.capture = true;
                         }
                         t = rest_after(t, 1);
                     }
@@ -566,14 +551,11 @@ impl Parser {
                     t = rest_after(t, 1);
                 }
                 '$' => {
-                    if self.flags & ONE_LINE != 0 {
-                        let id = self.push_op(Op::EndText)?;
-                        if let Some(n) = self.nm(id) {
-                            n.flags |= WAS_DOLLAR;
-                        }
+                    self.push_op(if self.flags & ONE_LINE != 0 {
+                        Op::EndText
                     } else {
-                        self.push_op(Op::EndLine)?;
-                    }
+                        Op::EndLine
+                    })?;
                     t = rest_after(t, 1);
                 }
                 '.' => {
@@ -692,24 +674,16 @@ impl Parser {
 
     /// Go `parsePerlFlags`: `(?flags)`, `(?flags:`, `(?P<name>`, `(?<name>`.
     fn parse_perl_flags<'a>(&mut self, s: &'a str) -> PResult<&'a str> {
-        let b = s.as_bytes();
-        let starts_with_p = b.len() > 4 && b.get(2) == Some(&b'P') && b.get(3) == Some(&b'<');
-        let starts_with_name = b.len() > 3 && b.get(2) == Some(&b'<');
-        if starts_with_p || starts_with_name {
-            let expr_start = if starts_with_name { 3 } else { 4 };
-            let end = s.find('>').ok_or(GoRegexError::InvalidNamedCapture)?;
-            let name = s.get(expr_start..end).unwrap_or("");
+        if let Some(named) = s.strip_prefix("(?P<").or_else(|| s.strip_prefix("(?<")) {
+            let (name, rest) = named.split_once('>').ok_or(GoRegexError::InvalidNamedCapture)?;
             if name.is_empty() || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()) {
                 return Err(GoRegexError::InvalidNamedCapture);
             }
-            self.num_cap = self.num_cap.saturating_add(1);
             let id = self.push_op(Op::LeftParen)?;
-            let cap = self.num_cap;
             if let Some(n) = self.nm(id) {
-                n.cap = cap;
-                n.name = Some(name.to_string());
+                n.capture = true;
             }
-            return Ok(rest_after(s, end.saturating_add(1)));
+            return Ok(rest);
         }
         let mut t = rest_after(s, 2);
         let mut flags = self.flags;
@@ -854,16 +828,10 @@ impl Parser {
 
     /// Index of the first stack entry above the topmost pseudo-op.
     fn pseudo_floor(&self) -> usize {
-        let mut i = self.stack.len();
-        while i > 0
-            && self
-                .stack
-                .get(i.saturating_sub(1))
-                .is_some_and(|&s| self.op(s) < Op::LeftParen)
-        {
-            i = i.saturating_sub(1);
-        }
-        i
+        self.stack
+            .iter()
+            .rposition(|&s| self.op(s) >= Op::LeftParen)
+            .map_or(0, |i| i.saturating_add(1))
     }
 
     fn collapse(&mut self, subs: Vec<usize>, op: Op) -> PResult<usize> {
@@ -1004,11 +972,7 @@ impl Parser {
             if let Some(&si) = f.sub.get(f.i) {
                 ifirst = self.leading_regexp(si);
                 if let (Some(first), Some(fi)) = (f.first, ifirst)
-                    && self.equal(first, fi)
-                    && (self.is_char_class(first)
-                        || (self.op(first) == Op::Repeat
-                            && self.n(first).min == self.n(first).max
-                            && self.n(first).sub.first().is_some_and(|&s| self.is_char_class(s))))
+                    && self.same_class_prefix(first, fi)
                 {
                     f.i = f.i.saturating_add(1);
                     continue;
@@ -1197,39 +1161,27 @@ impl Parser {
         self.new_node(Op::EmptyMatch)
     }
 
-    /// Go `Regexp.Equal`.
-    fn equal(&self, x: usize, y: usize) -> bool {
+    /// Go's test for a prefix that `factor` takes out: a class or a fixed repeat of one, the same
+    /// (`Regexp.Equal`) in both branches.
+    fn same_class_prefix(&self, x: usize, y: usize) -> bool {
         let (a, b) = (self.n(x), self.n(y));
-        if a.op != b.op {
-            return false;
-        }
-        let same_fold = (a.flags & FOLD_CASE) == (b.flags & FOLD_CASE);
-        match a.op {
-            Op::EndText => (a.flags & WAS_DOLLAR) == (b.flags & WAS_DOLLAR),
-            Op::Literal => same_fold && a.runes == b.runes,
-            Op::CharClass => same_fold && a.class.shape_eq(&b.class),
-            Op::Alternate | Op::Concat => {
-                a.sub.len() == b.sub.len() && a.sub.iter().zip(&b.sub).all(|(&p, &q)| self.equal(p, q))
+        let same = |flag: u16| (a.flags & flag) == (b.flags & flag);
+        a.op == b.op
+            && match a.op {
+                Op::Literal => same(FOLD_CASE) && a.runes.len() == 1 && a.runes == b.runes,
+                Op::CharClass => same(FOLD_CASE) && a.class.shape_eq(&b.class),
+                Op::AnyCharNotNl | Op::AnyChar => true,
+                Op::Repeat => {
+                    same(NON_GREEDY)
+                        && a.min == a.max
+                        && (a.min, a.max) == (b.min, b.max)
+                        && a.sub
+                            .iter()
+                            .zip(&b.sub)
+                            .all(|(&p, &q)| self.is_char_class(p) && self.same_class_prefix(p, q))
+                }
+                _ => false,
             }
-            Op::Star | Op::Plus | Op::Quest => {
-                (a.flags & NON_GREEDY) == (b.flags & NON_GREEDY) && self.equal_first_sub(a, b)
-            }
-            Op::Repeat => {
-                (a.flags & NON_GREEDY) == (b.flags & NON_GREEDY)
-                    && a.min == b.min
-                    && a.max == b.max
-                    && self.equal_first_sub(a, b)
-            }
-            Op::Capture => a.cap == b.cap && a.name == b.name && self.equal_first_sub(a, b),
-            _ => true,
-        }
-    }
-
-    fn equal_first_sub(&self, a: &Node, b: &Node) -> bool {
-        match (a.sub.first(), b.sub.first()) {
-            (Some(&p), Some(&q)) => self.equal(p, q),
-            _ => false,
-        }
     }
 
     /// Go `isCharClass`: a one-rune literal, a class, `.` or `(?s:.)`.
@@ -1395,14 +1347,14 @@ impl Parser {
             return Err(GoRegexError::UnexpectedParen);
         }
         self.flags = self.n(re2).flags;
-        if self.n(re2).cap == 0 {
-            self.push(re1)?;
-        } else {
+        if self.n(re2).capture {
             if let Some(node) = self.nm(re2) {
                 node.op = Op::Capture;
                 node.sub = vec![re1];
             }
             self.push(re2)?;
+        } else {
+            self.push(re1)?;
         }
         Ok(())
     }
@@ -1637,8 +1589,7 @@ static NO_NODE: Node = Node {
     sub: Vec::new(),
     min: 0,
     max: 0,
-    cap: 0,
-    name: None,
+    capture: false,
     size: 1,
     height: 1,
 };
@@ -1805,17 +1756,6 @@ fn min_fold(c: char) -> char {
     }
 }
 
-/// The ASCII-reaching fold orbit of `c` (Go `unicode.SimpleFold` cycle), `None` when unknown.
-fn ascii_orbit(c: u32) -> Option<&'static [u32]> {
-    const K: &[u32] = &[0x4B, 0x6B, 0x212A];
-    const S: &[u32] = &[0x53, 0x73, 0x17F];
-    match c {
-        0x4B | 0x6B | 0x212A => Some(K),
-        0x53 | 0x73 | 0x17F => Some(S),
-        _ => None,
-    }
-}
-
 /// True for an ASCII letter pair `[Aa]` Go reads as one folded rune.
 fn fold_pair(a: u32, b: u32) -> bool {
     let (Some(x), Some(y)) = (char::from_u32(a), char::from_u32(b)) else {
@@ -1845,21 +1785,16 @@ fn literal_fold_unknown(c: char, flags: u16) -> bool {
 /// Go `appendFoldedRange`, exact for ASCII.
 fn append_folded_range(r: &mut Vec<(u32, u32)>, lo: u32, hi: u32) {
     r.push((lo, hi));
-    for (a, b, delta) in [(0x41u32, 0x5Au32, 0x20u32), (0x61, 0x7A, 0)] {
+    for (a, b, delta) in [(0x41u32, 0x5Au32, 0x20i32), (0x61, 0x7A, -0x20)] {
         let (l, h) = (lo.max(a), hi.min(b));
         if l <= h {
-            if delta == 0x20 {
-                r.push((l.saturating_add(0x20), h.saturating_add(0x20)));
-            } else {
-                r.push((l.saturating_sub(0x20), h.saturating_sub(0x20)));
-            }
+            r.push((l.saturating_add_signed(delta), h.saturating_add_signed(delta)));
         }
     }
-    for c in [0x4Bu32, 0x6B, 0x212A, 0x53, 0x73, 0x17F] {
-        if (lo..=hi).contains(&c)
-            && let Some(orbit) = ascii_orbit(c)
-        {
-            r.extend(orbit.iter().map(|&o| (o, o)));
+    // The Kelvin sign and `ſ` fold to ASCII too.
+    for orbit in [[0x4Bu32, 0x6B, 0x212A], [0x53, 0x73, 0x17F]] {
+        if orbit.iter().any(|c| (lo..=hi).contains(c)) {
+            r.extend(orbit.map(|c| (c, c)));
         }
     }
 }
