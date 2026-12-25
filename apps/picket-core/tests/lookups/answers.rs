@@ -662,9 +662,9 @@ async fn quiet_default_profile(c: &Core) {
 
 impl Setup {
     /// A `check` record of profile `kids` (decision record 0042).
-    fn check(&self, qname: &str, late: bool, answer: bool, retry: &[&str]) -> Value {
+    fn check(&self, qname: &str, late: bool, answer: bool) -> Value {
         json!({"t": "check", "ts": now_ts(), "boot": "b1", "seq": self.next(), "profile": "kids",
-               "qname": qname, "qtype": "A", "late": late, "answer": answer, "retry": retry})
+               "qname": qname, "qtype": "A", "late": late, "answer": answer})
     }
 
     async fn alert_count(&self, key: &str) -> i64 {
@@ -703,7 +703,7 @@ async fn check_records_feed_lookups_and_alerts_without_storing_queries() {
         s.c.state.edges.publisher.current(&id).is_some_and(|p| {
             let c = &p.config.checks;
             c.get("kids")
-                .is_some_and(|k| k.allowed_late == ["A", "AAAA", "CNAME", "HTTPS"] && k.answers && !k.retries)
+                .is_some_and(|k| k.allowed_late == ["A", "AAAA", "CNAME", "HTTPS"] && k.answers)
                 && !c.contains_key("default")
         })
     })
@@ -716,7 +716,7 @@ async fn check_records_feed_lookups_and_alerts_without_storing_queries() {
     })
     .await;
 
-    let first = vec![s.check("bad.example.org", true, true, &[])];
+    let first = vec![s.check("bad.example.org", true, true)];
     s.post(first.clone()).await;
     let key = "category_answered:provider:q9:unrecorded:bad.example.org";
     // The alert commits with the Block; the lookup's row goes once its result is stored.
@@ -761,8 +761,8 @@ async fn check_records_feed_lookups_and_alerts_without_storing_queries() {
     // A later answer counts against the Block as it arrives (in the batch's transaction); a name
     // that isn't late (allowed by an allow bundle, say) queues nothing.
     s.post(vec![
-        s.check("bad.example.org", true, true, &[]),
-        s.check("other.example.net", false, true, &[]),
+        s.check("bad.example.org", true, true),
+        s.check("other.example.net", false, true),
     ])
     .await;
     assert_eq!(s.alert_count(key).await, 2, "the second answer counted");
@@ -788,7 +788,7 @@ async fn check_answers_meet_unclaimed_blocks() {
             p.config
                 .checks
                 .get("kids")
-                .is_some_and(|k| k.retries && k.answers && k.allowed_late.is_empty())
+                .is_some_and(|k| k.answers && k.allowed_late.is_empty())
         })
     })
     .await;
@@ -796,7 +796,7 @@ async fn check_answers_meet_unclaimed_blocks() {
     // checked, and no scan would find the answer.
     s.post(vec![
         s.late("q9", "evil.one.org", "block", &now_ts()),
-        s.check("evil.one.org", false, true, &[]),
+        s.check("evil.one.org", false, true),
     ])
     .await;
     wait_for("the alert from the unclaimed Block", 10, || async {
@@ -830,11 +830,11 @@ async fn an_answer_without_a_record_meets_a_sync_attachments_later_block() {
             p.config
                 .checks
                 .get("kids")
-                .is_some_and(|k| k.answers && !k.retries && k.allowed_late.is_empty())
+                .is_some_and(|k| k.answers && k.allowed_late.is_empty())
         })
     })
     .await;
-    s.post(vec![s.check("evil.three.org", false, true, &[])]).await;
+    s.post(vec![s.check("evil.three.org", false, true)]).await;
     assert_eq!(
         q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await,
         0,
@@ -902,13 +902,13 @@ async fn an_answer_without_a_record_meets_a_block_after_a_clean() {
     })
     .await;
     let key = "category_answered:provider:q9:unrecorded:flip.example.org";
-    s.post(vec![s.check("flip.example.org", true, true, &[])]).await;
+    s.post(vec![s.check("flip.example.org", true, true)]).await;
     wait_for("core's first lookup (Clean) to settle its row", 20, || async {
         s.module.calls() == 1 && q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
     })
     .await;
     assert_eq!(s.alert_count(key).await, 0);
-    s.post(vec![s.check("flip.example.org", true, true, &[])]).await;
+    s.post(vec![s.check("flip.example.org", true, true)]).await;
     wait_for("the alert from core's second lookup (Block)", 20, || async {
         s.alert_count(key).await == 2
     })
@@ -938,11 +938,11 @@ async fn an_answer_without_a_record_alerts_on_a_provider_the_profile_only_names(
             p.config
                 .checks
                 .get("kids")
-                .is_some_and(|k| k.answers && !k.retries && k.allowed_late.is_empty())
+                .is_some_and(|k| k.answers && k.allowed_late.is_empty())
         })
     })
     .await;
-    s.post(vec![s.check("evil.four.org", false, true, &[])]).await;
+    s.post(vec![s.check("evil.four.org", false, true)]).await;
     // q9's Block from a sync lookup of the default profile (its late answer).
     let mut other = s.late("q9", "evil.four.org", "block", &now_ts());
     other["profile"] = json!("default");
@@ -1034,7 +1034,7 @@ async fn provider_alerts_each_device_and_keep_unrecorded_answers_apart() {
         .await;
     blocks_checked(&s.c).await;
     let check = json!({"t": "check", "ts": at(3), "boot": "b1", "seq": s.next(), "profile": "nolog",
-                       "qname": "bad.first.example", "qtype": "A", "late": false, "answer": true, "retry": []});
+                       "qname": "bad.first.example", "qtype": "A", "late": false, "answer": true});
     s.post(vec![
         first("bad.first.example", 1),
         second("bad.first.example", 2),
@@ -1163,9 +1163,9 @@ async fn unrecorded_names_under_one_domain_local_and_private_reverse_answers_and
     blocks_checked(&s.c).await;
     s.post(vec![
         json!({"t": "check", "ts": at(5), "boot": "b1", "seq": s.next(), "profile": "nolog",
-               "qname": "a.shared.example", "qtype": "A", "late": false, "answer": true, "retry": []}),
+               "qname": "a.shared.example", "qtype": "A", "late": false, "answer": true}),
         json!({"t": "check", "ts": at(4), "boot": "b1", "seq": s.next(), "profile": "nolog",
-               "qname": "b.shared.example", "qtype": "A", "late": false, "answer": true, "retry": []}),
+               "qname": "b.shared.example", "qtype": "A", "late": false, "answer": true}),
     ])
     .await;
     let key_a = picket_core::alerts::category_answered_key(

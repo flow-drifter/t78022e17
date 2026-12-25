@@ -414,16 +414,12 @@ pub struct ProfileChecks {
     /// (`category_answered`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub answers: bool,
-    /// Sync lookups that asked for a retry (`lookups[].retry`): the profile attaches a provider
-    /// `before_answer` with `retries` on. Also sends that profile's late answers (`lookup` records).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub retries: bool,
 }
 
 impl ProfileChecks {
     /// Some check takes queries.
     pub fn any(&self) -> bool {
-        !self.allowed_late.is_empty() || self.answers || self.retries
+        !self.allowed_late.is_empty() || self.answers
     }
 }
 

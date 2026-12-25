@@ -18,7 +18,7 @@ use rusqlite::{Connection, OpenFlags, ToSql};
 pub const LOGS_DIR: &str = "logs";
 
 /// The log schema version of partitions this release creates (`PRAGMA user_version`).
-pub const LOG_SCHEMA_VERSION: u32 = 14;
+pub const LOG_SCHEMA_VERSION: u32 = 15;
 
 /// The table of `q` records only core's transition replay takes (decision record 0043): the
 /// profile's `query_log` doesn't keep them. Nothing but the replay reads it; its rows go once
@@ -45,7 +45,8 @@ pub const TRANSITION_ONLY: &str = "transition_only";
 /// replay. v10 drops `events.ctags`: a query's `$ctag` follows from its profile. v11 adds
 /// `events.link` for the ingress link index recorded on kept queries. v13 adds `events.ttl_cap`,
 /// for the TTLs of an answer passed by a temporary allow. v14 leaves [`CLOSED_INDEXES`] to the
-/// hour's close. Core's progress through a
+/// hour's close. v15 drops `block_id` and `cold_unchecked_json` from [`TRANSITION_ONLY`]: a query
+/// with either is always in `events`. Core's progress through a
 /// partition (the analysis, retro-match) is kept in core.db, never here, so it works on
 /// partitions of every version. Later versions only add tables and nullable or defaulted columns.
 pub const LOG_SCHEMA: &str = r#"
@@ -181,7 +182,6 @@ CREATE TABLE IF NOT EXISTS transition_only (
     rule_key TEXT,
     match_kind TEXT,
     stage TEXT,
-    block_id TEXT,
     answers_json TEXT,
     targets_json TEXT,
     truncated INTEGER NOT NULL DEFAULT 0,
@@ -195,7 +195,6 @@ CREATE TABLE IF NOT EXISTS transition_only (
     client_do INTEGER,
     cname_json TEXT,
     lookups_json TEXT,
-    cold_unchecked_json TEXT,
     upstream_json TEXT,
     fw_json TEXT,
     timings_json TEXT,

@@ -254,8 +254,6 @@ struct QLog<'a> {
     /// The profile's checks that take a query of this type (`EdgeConfig.checks`; none until a
     /// profile is chosen).
     checks: QueryChecks,
-    /// A rewrite answered with records (a `check` record's real answer, `logs::real_answer`).
-    rewrote: bool,
     inb: &'a Inbound<'a>,
     q: &'a Query,
     active: &'a ActiveState,
@@ -361,7 +359,6 @@ impl<'a> QLog<'a> {
             slot: AnswerSlot::None,
             level: QueryLog::All,
             checks: QueryChecks::default(),
-            rewrote: false,
             inb,
             q,
             active,
@@ -406,10 +403,10 @@ impl<'a> QLog<'a> {
                     d,
                     reason,
                     self.rcode == Some(rcode::NOERROR),
-                    self.rewrote,
+                    // Only a rewrite's answer depends on it, and every `query_log` keeps those.
+                    false,
                     self.q.qname().as_name(),
                 ),
-            retry: c.retries && self.rec.lookups.iter().any(|l| l.retry),
         };
         want.any().then_some(want)
     }
@@ -420,26 +417,15 @@ impl<'a> QLog<'a> {
         let Some(profile) = self.profile.as_deref() else {
             return;
         };
-        let (q, lookups) = (self.q, &self.rec.lookups);
+        let q = self.q;
         edge.logs
-            .emit_check(profile, q.qname().wire(), q.qtype, want, lookups, || {
-                CheckRecord {
-                    h: crate::logs::placeholder_header(),
-                    profile: profile.to_owned(),
-                    qname: q.qname().as_name().log_text(),
-                    qtype: picket_wire::types::TypeText(q.qtype).to_string(),
-                    late: want.late,
-                    answer: want.answer,
-                    retry: if want.retry {
-                        lookups
-                            .iter()
-                            .filter(|l| l.retry)
-                            .map(|l| l.provider.clone())
-                            .collect()
-                    } else {
-                        Vec::new()
-                    },
-                }
+            .emit_check(profile, q.qname().wire(), q.qtype, want, || CheckRecord {
+                h: crate::logs::placeholder_header(),
+                profile: profile.to_owned(),
+                qname: q.qname().as_name().log_text(),
+                qtype: picket_wire::types::TypeText(q.qtype).to_string(),
+                late: want.late,
+                answer: want.answer,
             });
     }
 
@@ -1612,12 +1598,10 @@ impl<'a> Ctx<'a> {
             self.edge.metrics.cold.get(&h.bundle).blocks.fetch_add(1, Relaxed);
         }
         log.rec.decision = Decision::Block;
-        if log.records() {
-            log.rec.reason = Some(filter::log_reason(h, step, stage, Some(&bid), value));
-            if let Some((e, age, ip, t)) = checked {
-                log.answer(e, age);
-                log.preview(e.value.facts(), ip, t);
-            }
+        log.rec.reason = Some(filter::log_reason(h, step, stage, Some(&bid), value));
+        if let Some((e, age, ip, t)) = checked {
+            log.answer(e, age);
+            log.preview(e.value.facts(), ip, t);
         }
         self.block_reply(log, ede)
     }
@@ -1627,7 +1611,7 @@ impl<'a> Ctx<'a> {
         let br = &self.profile.cfg.block_response;
         let out = self.write_reply(to, 768, |b| reply::write_block(b, to, br, ede));
         log.rec.decision = Decision::Block;
-        if reply::block_has_records(br, self.q.qtype) && log.rec.answers.is_empty() && log.records() {
+        if reply::block_has_records(br, self.q.qtype) && log.rec.answers.is_empty() {
             let ip = match (br.kind, self.q.qtype) {
                 (BlockResponseType::CustomIp, rtype::A) => br.ipv4.map(IpAddr::V4),
                 (BlockResponseType::CustomIp, _) => br.ipv6.map(IpAddr::V6),
@@ -1653,9 +1637,7 @@ impl<'a> Ctx<'a> {
         let to = &self.to;
         let ttl = self.ttl(self.profile.cfg.block_response.ttl);
         log.rec.decision = Decision::Rewrite;
-        if log.records() || !self.profile.trials.is_empty() {
-            log.rec.reason = Some(filter::log_reason(h, 3, Stage::Query, None, None));
-        }
+        log.rec.reason = Some(filter::log_reason(h, 3, Stage::Query, None, None));
         match ans {
             RewriteAnswer::Rcode(rc) => {
                 let out = self.write_reply(to, 512, |b| reply::write_rcode(b, to, rc, &[]));
@@ -1670,7 +1652,6 @@ impl<'a> Ctx<'a> {
                 });
                 let (ips, targets) = response_values(&owned);
                 let made = !specs.is_empty();
-                log.rewrote = made;
                 let refused = if self.wants_firewall() {
                     let addrs = served_addrs(out.as_ref(), ips.iter().map(|ip| (*ip, ttl)));
                     self.firewall(log, &addrs, None).await
@@ -1685,23 +1666,21 @@ impl<'a> Ctx<'a> {
                     };
                     self.eval_trials_if_needed(log, who, targets);
                 }
-                if log.records() {
-                    log.rec.answers = ips
-                        .iter()
-                        .take(picket_api::logs::MAX_PREVIEW)
-                        .map(|ip| picket_wire::log::ip_text(*ip))
-                        .collect();
-                    // The targets too: a reply cut off (TC) isn't logged, and without them core would
-                    // take one that holds no address for a reply without records.
-                    log.rec.targets = targets
-                        .iter()
-                        .take(picket_api::logs::MAX_PREVIEW)
-                        .map(WireName::log_text)
-                        .collect();
-                    // All core has of such a reply is this preview: say so when it is cut.
-                    log.rec.truncated = out.as_ref().is_some_and(|(_, r)| r.tc)
-                        && ips.len().max(targets.len()) > picket_api::logs::MAX_PREVIEW;
-                }
+                log.rec.answers = ips
+                    .iter()
+                    .take(picket_api::logs::MAX_PREVIEW)
+                    .map(|ip| picket_wire::log::ip_text(*ip))
+                    .collect();
+                // The targets too: a reply cut off (TC) isn't logged, and without them core would
+                // take one that holds no address for a reply without records.
+                log.rec.targets = targets
+                    .iter()
+                    .take(picket_api::logs::MAX_PREVIEW)
+                    .map(WireName::log_text)
+                    .collect();
+                // All core has of such a reply is this preview: say so when it is cut.
+                log.rec.truncated = out.as_ref().is_some_and(|(_, r)| r.tc)
+                    && ips.len().max(targets.len()) > picket_api::logs::MAX_PREVIEW;
                 if let Some(why) = refused {
                     return self.fw_servfail(log, why);
                 }
@@ -1729,15 +1708,12 @@ impl<'a> Ctx<'a> {
             let out = self.write_reply(to, 1024, |b| {
                 reply::write_records(b, to, rcode::NOERROR, &[alias], &[], &[])
             });
-            log.rewrote = true;
             let targets = filter::TrialTargets {
                 extra_cname: Some(&tname),
                 ..Default::default()
             };
             self.eval_trials_if_needed(log, who, targets);
-            if log.records() {
-                log.rec.cname = vec![tname.log_text()];
-            }
+            log.rec.cname = vec![tname.log_text()];
             return self.finish_reply(log, out, true);
         }
         let got = match self.rt.route(self.profile, target, self.q.qclass) {
@@ -1784,9 +1760,6 @@ impl<'a> Ctx<'a> {
                         &params,
                     )
                 });
-                // The reply carries the alias and the target's records: an answer core checks,
-                // as for the other rewrites with records.
-                log.rewrote = true;
                 // The target's addresses go to the firewall like any rewrite's, each with the TTL
                 // the client got for it: its record's remaining TTL clamped, or `stale_ttl`.
                 let refused = if self.wants_firewall() {
@@ -1811,14 +1784,12 @@ impl<'a> Ctx<'a> {
                     };
                     self.eval_trials_if_needed(log, who, targets);
                 }
-                if log.records() {
-                    log.answer(&entry, age);
-                    log.preview(entry.value.facts(), None, None);
-                    let mut chain = vec![tname.log_text()];
-                    chain.append(&mut log.rec.cname);
-                    log.rec.cname = chain;
-                    log.rec.upstream = Some(self.answered_by(&group, &entry, ms, cached, stale));
-                }
+                log.answer(&entry, age);
+                log.preview(entry.value.facts(), None, None);
+                let mut chain = vec![tname.log_text()];
+                chain.append(&mut log.rec.cname);
+                log.rec.cname = chain;
+                log.rec.upstream = Some(self.answered_by(&group, &entry, ms, cached, stale));
                 if let Some(why) = refused {
                     return self.fw_servfail(log, why);
                 }
@@ -1873,7 +1844,6 @@ impl<'a> Ctx<'a> {
         let out = self.write_reply(&self.to, 1024 + answers.len() * (32 + target.wire_len()), |b| {
             reply::write_records(b, &self.to, rc, &answers, authority, &[])
         });
-        log.rewrote = true;
         let refused = if self.wants_firewall() {
             let addrs = served_addrs(out.as_ref(), addresses.iter().copied().map(|ip| (ip, local_ttl)));
             self.firewall(log, &addrs, None).await
@@ -1888,15 +1858,13 @@ impl<'a> Ctx<'a> {
             };
             self.eval_trials_if_needed(log, who, targets);
         }
-        if log.records() {
-            log.rec.cname = vec![target.log_text()];
-            log.rec.answers = addresses
-                .iter()
-                .take(picket_api::logs::MAX_PREVIEW)
-                .copied()
-                .map(picket_wire::log::ip_text)
-                .collect();
-        }
+        log.rec.cname = vec![target.log_text()];
+        log.rec.answers = addresses
+            .iter()
+            .take(picket_api::logs::MAX_PREVIEW)
+            .copied()
+            .map(picket_wire::log::ip_text)
+            .collect();
         if let Some(why) = refused {
             return self.fw_servfail(log, why);
         }
@@ -1925,7 +1893,6 @@ impl<'a> Ctx<'a> {
         let v4 = self.q.qtype == rtype::A;
         let shown: Vec<IpAddr> = ips.iter().copied().filter(|ip| ip.is_ipv4() == v4).collect();
         log.rec.decision = Decision::Rewrite;
-        log.rewrote = true;
         // Mapped addresses go to the firewall like a rewrite's.
         let refused = if self.wants_firewall() {
             let addrs = served_addrs(out.as_ref(), shown.iter().copied().map(|ip| (ip, ttl)));
@@ -1940,15 +1907,13 @@ impl<'a> Ctx<'a> {
             };
             self.eval_trials_if_needed(log, who, targets);
         }
-        if log.records() {
-            log.rec.reason = Some(filter::log_reason(h, 3, Stage::Query, None, None));
-            log.rec.answers = shown
-                .iter()
-                .take(picket_api::logs::MAX_PREVIEW)
-                .copied()
-                .map(picket_wire::log::ip_text)
-                .collect();
-        }
+        log.rec.reason = Some(filter::log_reason(h, 3, Stage::Query, None, None));
+        log.rec.answers = shown
+            .iter()
+            .take(picket_api::logs::MAX_PREVIEW)
+            .copied()
+            .map(picket_wire::log::ip_text)
+            .collect();
         if let Some(why) = refused {
             return self.fw_servfail(log, why);
         }
@@ -2072,16 +2037,14 @@ impl<'a> Ctx<'a> {
             },
         );
         log.rec.decision = Decision::Block;
-        if log.records() {
-            log.rec.reason = Some(LogReason {
-                step: 4,
-                kind: MatchKind::Lookup,
-                stage: Stage::Query,
-                block_id: Some(bid.as_str().to_owned()),
-                provider: Some(first.provider.to_string()),
-                ..Default::default()
-            });
-        }
+        log.rec.reason = Some(LogReason {
+            step: 4,
+            kind: MatchKind::Lookup,
+            stage: Stage::Query,
+            block_id: Some(bid.as_str().to_owned()),
+            provider: Some(first.provider.to_string()),
+            ..Default::default()
+        });
         Some(self.block_reply(log, ede))
     }
 

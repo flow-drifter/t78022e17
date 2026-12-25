@@ -54,34 +54,35 @@ record of their own that carries only what the checks use.
   0043).
 
 - **Derived checks** (`lookups::profile_checks`, rendered as `EdgeConfig.checks`, profile →
-  `{allowed_late, answers, retries}`): `allowed_late` lists the query types core's lookups take,
+  `{allowed_late, answers}`): `allowed_late` lists the query types core's lookups take,
   the `scope.qtypes` of the providers the profile attaches `after_answer` or with re-checks on (empty:
   none); `answers` when it alerts on the Blocks of a provider it attaches or names in its
   `traffic_alerts.lookup_providers` (`lookups::unrecorded_alert_providers`: while that list is unset, the
   `security` providers it attaches; never every security provider there is, which would send
-  every real answer of a profile as soon as one security provider exists); `retries` when it
-  attaches a provider `before_answer` with `retries` on. Nothing for `query_log: all` (every record goes
+  every real answer of a profile as soon as one security provider exists). Nothing for `query_log: all` (every record goes
   anyway).
   A separate map rather than a field of `EdgeConfig.Profile`, because that struct is also the
   operator's profile entity (flattened into `ProfileDef`): a field there would show in the profile
   API as if it were a setting.
 - **The `check` record** (api.md §5 `t: "check"`): `profile`, `qname`, `qtype`, and what is asked:
-  `late`, `answer`, `retry` (providers). No client, device or listener: nothing needs them. The
+  `late`, `answer`. No client, device or listener: nothing needs them. The
   edge sends one only when `query_log` doesn't keep the `q` record and a check of the profile takes the
   query, by picket-api's `allowed_late` and picket-wire's `checked_answer` (see Answers below),
   the rules core applies; `late` only
   for a query type `allowed_late` lists. A profile without checks costs one read of a `Copy` value
   per query, and the record is built only when it goes. One per (profile, name, query type) and
-  what it asks per 10 minutes (`CHECK_WINDOW`, a bounded map of keyed hashes), a retry once per
-  provider, so a TXT query never holds back the A's lookup, nor one provider's retry another's.
+  what it asks per 10 minutes (`CHECK_WINDOW`, a bounded map of keyed hashes), so a TXT query
+  never holds back the A's lookup.
   The window notes a record only once it is in the buffer: one the full buffer drops holds
-  nothing back. Spool class `bulk` unless it asks for a retry.
+  nothing back. Spool class `bulk`.
+- **Retries of failed sync lookups** need no `check` record: a query with one is a problem, so its
+  `q` record is always kept. The same goes for blocked and rewritten queries.
 - **Late answers** (`lookup` records) go for every profile: a late answer settles core's retry and
   may be the Block an answer meets.
 - **Sync lookup verdicts** stay on the edge: a `check` record carries no `lookups[]` verdicts.
   Sharing them is not a check, and the query they decided is either blocked (no answer to check)
   or allowed (checked as above).
-- **Core** applies a `check` record like a `q` record to lookups (queue, re-checks, retries),
+- **Core** applies a `check` record like a `q` record to lookups (queue, re-checks),
   under the same once-per-record ledger, and stores it nowhere else: no partition, so no search,
   no evidence copy, no `log_records` or `queries_by_transport`; it counts in its own series,
   `log_checks{edge}`, once (a resent batch's records count no more).

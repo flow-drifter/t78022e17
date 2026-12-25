@@ -60,9 +60,9 @@ it only for the check.
   turn, windows picked at random so ones whose deletes keep failing can't hold back the others. It
   skips once a config restore has begun or committed since (the restore deletes the
   windows and the partitions). Only rows up to the cursor go: a late record past it re-opens the
-  window and goes in turn. A window with false blocks keeps its blocked records
-  (`transition_keep_blocks`, until retention): a late predecessor naming a leftover revision
-  re-reads them to tell whether a false block was a mixed state, whenever it arrives. Rows of a
+  window and goes in turn. A late predecessor naming a leftover revision re-reads a window's
+  blocks to tell whether a false block was a mixed state; those are `q` records, which every
+  `query_log` keeps, so nothing here has to stay for it. Rows of a
   window that never becomes checked and final (open, `unavailable`, its start never seen,
   `start_from_disk`, an edge's first attempt with no previous revision) go with their partition
   under `query_logs` retention.
@@ -114,8 +114,7 @@ What the operator is told, in the choices' help (decision record 0002):
   them in alert evidence copies if replay raises `transition_false_allow` or
   `transition_false_block` (below)—never in the query log or external requests. See
   [what external services can receive](0042-checks-without-query-records.md#internal-processing-and-external-privacy).
-- **Retention.** Held until the window is checked, at most for `retention.short_term` (a window with
-  false blocks keeps its blocked records that long, for a late mixed-state reclassification), where
+- **Retention.** Held until the window is checked, at most for `retention.short_term`, where
   nothing else reads them. The keys (edge, boot, seq) stay with their partition.
 - **Evidence.** A `transition_false_allow` or `transition_false_block` alert copies the records it
   concerns as evidence (`logs/evidence.rs`), transition-only ones included; the copies outlive the

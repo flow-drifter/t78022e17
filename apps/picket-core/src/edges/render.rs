@@ -2276,7 +2276,6 @@ mod tests {
                 .contains("\"checks\"")
         );
         let mut m = model();
-        let am_retries = m.lookup_providers["am-rt"].settings.retries;
         m.profiles.get_mut("adults").unwrap().edge.query_log = QueryLog::BlockedAndProblems;
         let kids = m.profiles.get_mut("kids").unwrap();
         kids.edge.query_log = QueryLog::BlockedAndProblems;
@@ -2288,10 +2287,8 @@ mod tests {
             Some(&ProfileChecks {
                 allowed_late: types(&["A", "AAAA", "CNAME", "HTTPS"]),
                 answers: true,
-                retries: am_retries,
             }),
-            "an async attachment's types, attached security providers alerting, a sync one with \
-             retries"
+            "an async attachment's types, attached security providers alerting"
         );
         assert!(!c.contains_key("kids"), "no attachment, alerting on none");
         // Alerting on a provider that is gone counts for nothing; on one that exists, answers.
@@ -2309,8 +2306,8 @@ mod tests {
         assert_eq!(
             render(&m, "e-01", &s).unwrap().config.checks.get("kids"),
             Some(&ProfileChecks {
+                allowed_late: vec![],
                 answers: true,
-                ..ProfileChecks::default()
             })
         );
         // Unset, the alerting set is every security provider, but only those the profile
