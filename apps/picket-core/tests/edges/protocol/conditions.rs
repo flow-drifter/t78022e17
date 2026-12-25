@@ -223,6 +223,39 @@ async fn conditions_raise_after_their_threshold_and_resolve_when_cleared() {
     assert!(eventually(|| async { !alert_open(&c, &offline).await }).await);
 }
 
+/// A session outlives a rename: an alert its next heartbeat raises has the edge's new name.
+#[tokio::test(flavor = "multi_thread")]
+async fn alerts_of_an_open_session_use_the_edges_new_name() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
+    let c = common::start_core_at(plain(), &time).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let mut def = c.state.config.model().await.unwrap().edges[&a.id].clone();
+    def.name = "edge-renamed".into();
+    c.state
+        .config
+        .apply(
+            EntityKind::Edge,
+            Op::Update(a.id.clone(), serde_json::to_value(&def).unwrap()),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        eventually(|| async { c.state.edges.hub.name_of(&a.id).as_deref() == Some("edge-renamed") }).await
+    );
+
+    let mut hb = heartbeat("b1", time.now(), 1000, 0);
+    hb["guard"] = json!({"state": "not_installed", "installed": false});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    let key = format!("guard_missing:{}", a.id);
+    assert!(eventually(|| alert_open(&c, &key)).await);
+    let alert = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert_eq!(alert.title, "Picket Guard is not installed on edge-renamed");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn update_outcomes_raise_once_and_only_a_later_success_resolves() {
     let c = common::start_core(plain()).await;

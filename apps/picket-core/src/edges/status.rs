@@ -800,58 +800,85 @@ fn apply_snapshot_in(
     Ok(())
 }
 
-/// True when `applied.controller_nat` affirmatively reports at least one intent and every one is
-/// verified with no unverified repair gap outstanding.
+/// Whether the edge reports the redirect verified, with no unverified repair gap outstanding.
+fn nat_verified(res: &picket_api::unifi_nat::NatResult) -> bool {
+    res.state == picket_api::unifi_nat::NatState::Verified
+        && res.repaired.as_ref().is_none_or(|r| r.fully_verified)
+}
+
+/// True when `applied.controller_nat` reports at least one redirect verified and none that isn't.
+/// A network without a target (none of its gateway addresses is on this edge) has no redirect to
+/// verify, so it says nothing either way.
 fn affirmatively_verified(applied: &picket_api::session::Applied) -> bool {
-    !applied.controller_nat.is_empty()
-        && applied.controller_nat.values().all(|res| {
-            res.state == picket_api::unifi_nat::NatState::Verified
-                && res.repaired.as_ref().is_none_or(|r| r.fully_verified)
-        })
+    let mut redirects = applied
+        .controller_nat
+        .values()
+        .filter(|res| res.state != picket_api::unifi_nat::NatState::NoTarget)
+        .peekable();
+    redirects.peek().is_some() && redirects.all(nat_verified)
 }
 
-/// Whether `edge_id` still has a desired UniFi NAT redirect: a network with a profile under its
-/// active controller generation. When none is wanted any more, an unverified repair-gap flag can
-/// clear cleanly.
-fn edge_wants_nat_in(tx: &Transaction<'_>, edge_id: &str) -> rusqlite::Result<bool> {
-    tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM unifi_bindings b
-            JOIN unifi_controllers c ON c.edge_id = b.edge_id AND c.generation = b.generation
-           WHERE b.edge_id = ?1 AND b.additional = 0)",
-        [edge_id],
-        |r| r.get(0),
-    )
+/// The keys of the UniFi NAT redirects `edge_id` still wants: one for each network with a profile
+/// under its active controller generation.
+fn wanted_nat_keys_in(tx: &Transaction<'_>, edge_id: &str) -> rusqlite::Result<BTreeSet<String>> {
+    let mut st = tx.prepare_cached(
+        "SELECT b.object_id FROM unifi_bindings b
+           JOIN unifi_controllers c ON c.edge_id = b.edge_id AND c.generation = b.generation
+          WHERE b.edge_id = ?1 AND b.additional = 0",
+    )?;
+    let networks = st.query_map([edge_id], |r| r.get::<_, String>(0))?;
+    networks
+        .map(|n| n.map(|n| picket_api::unifi_nat::nat_key(edge_id, &n, picket_api::unifi_nat::Family::Ipv4)))
+        .collect()
 }
 
-/// Updates the typed `edge_status.nat_repair_unverified` column and returns the
-/// `edge_redirect_missing` dedupe key that must stay open because the report still carries an
-/// unverified repair gap or lacks affirmative verification while a UniFi redirect is still wanted.
+/// Updates the edge's unverified repair gaps (`edge_nat_unverified`) and returns the
+/// `edge_redirect_missing` dedupe key that must stay open because of them. A gap ends when its own
+/// network's redirect is reported verified or is no longer wanted. The edge reports all the
+/// redirects it is asked for together, so one missing beside a verified one isn't asked for any more
+/// (its network was disabled, say, and keeps its profile). A report that verifies nothing, or that
+/// has no target for the redirect, keeps the gap. A hello also keeps the alert while a wanted
+/// redirect isn't verified.
 fn nat_retain_keys_in(
     tx: &Transaction<'_>,
     edge_id: &str,
     applied: &picket_api::session::Applied,
     is_hello: bool,
 ) -> rusqlite::Result<std::collections::HashSet<String>> {
-    let unverified_now = applied
-        .controller_nat
-        .values()
-        .any(|res| res.repaired.as_ref().is_some_and(|r| !r.fully_verified));
-    let prev: bool = tx
-        .query_row(
-            "SELECT nat_repair_unverified FROM edge_status WHERE edge_id = ?1",
-            [edge_id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or(false);
-    let unmet = edge_wants_nat_in(tx, edge_id)? && !affirmatively_verified(applied);
-    let keep_flag = unverified_now || (prev && unmet);
-    let mut retain = std::collections::HashSet::new();
-    if keep_flag || (is_hello && unmet) {
-        retain.insert(format!("edge_redirect_missing:{edge_id}:ipv4"));
+    let wanted = wanted_nat_keys_in(tx, edge_id)?;
+    let before: BTreeSet<String> = {
+        let mut st = tx.prepare_cached("SELECT intent_key FROM edge_nat_unverified WHERE edge_id = ?1")?;
+        st.query_map([edge_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let any_verified = applied.controller_nat.values().any(nat_verified);
+    let mut gaps = before.clone();
+    gaps.retain(|key| {
+        let ended = applied.controller_nat.get(key).map_or(any_verified, nat_verified);
+        wanted.contains(key) && !ended
+    });
+    gaps.extend(
+        applied
+            .controller_nat
+            .iter()
+            .filter(|(_, res)| res.repaired.as_ref().is_some_and(|r| !r.fully_verified))
+            .map(|(key, _)| key.clone()),
+    );
+    for key in before.difference(&gaps) {
+        tx.execute(
+            "DELETE FROM edge_nat_unverified WHERE edge_id = ?1 AND intent_key = ?2",
+            params![edge_id, key],
+        )?;
     }
-    if keep_flag != prev {
-        upsert_status(tx, edge_id, &[("nat_repair_unverified", &i64::from(keep_flag))])?;
+    for key in gaps.difference(&before) {
+        tx.execute(
+            "INSERT INTO edge_nat_unverified(edge_id, intent_key) VALUES (?1, ?2)",
+            params![edge_id, key],
+        )?;
+    }
+    let mut retain = std::collections::HashSet::new();
+    if !gaps.is_empty() || (is_hello && !wanted.is_empty() && !affirmatively_verified(applied)) {
+        retain.insert(format!("edge_redirect_missing:{edge_id}:ipv4"));
     }
     Ok(retain)
 }
@@ -859,13 +886,15 @@ fn nat_retain_keys_in(
 #[derive(Default)]
 struct CleanupGroup<'a> {
     failed: Option<&'a picket_api::unifi_nat::NatRule>,
-    removed_marker: Option<&'a str>,
+    /// The marker of a rule that is gone, or that a network wants again.
+    settled_marker: Option<&'a str>,
 }
 
 /// Processes UniFi NAT cleanup failures and repair verification outcomes reported in a hello or
 /// stored heartbeat:
 /// - Routine successful cleanup stays silent; failed cleanup raises/updates `network_cleanup_failed`
-///   and clears only once no marker for that network and family still reports a cleanup error.
+///   and clears once no marker for that network and family still reports a cleanup error and one
+///   is gone or wanted again (the network got its profile back before the cleanup succeeded).
 /// - Verified repairs with uninterrupted gateway firewall coverage log an auto-resolved
 ///   `dns_redirect_repaired` operational notice.
 /// - Unexpected gaps with confirmed or possible exposure raise a `dns_redirect_exposure` security
@@ -885,8 +914,10 @@ fn apply_nat_cleanup_alerts_in(
             if entry.failed.is_none_or(|prev| r.marker < prev.marker) {
                 entry.failed = Some(r);
             }
-        } else if r.state == picket_api::unifi_nat::RuleState::Removed && entry.removed_marker.is_none() {
-            entry.removed_marker = Some(r.marker.as_str());
+        } else if (r.state == picket_api::unifi_nat::RuleState::Removed || !r.remove)
+            && entry.settled_marker.is_none()
+        {
+            entry.settled_marker = Some(r.marker.as_str());
         }
     }
 
@@ -935,7 +966,7 @@ fn apply_nat_cleanup_alerts_in(
             {
                 ctx.alerts.refresh_open_in(tx, &spec, ch)?;
             }
-        } else if let Some(marker) = group.removed_marker {
+        } else if let Some(marker) = group.settled_marker {
             ctx.alerts.resolve_in(
                 tx,
                 &key,
@@ -964,7 +995,8 @@ fn apply_nat_alerts_in(
         let rule = crate::util::sanitize_for_message(rule_raw, 64);
         let fam = res.family.as_str();
         if !rep.fully_verified {
-            // Retain a critical condition while protection is still missing or unverified.
+            // At once, without the kind's delay: the rule went missing unexpectedly, so queries
+            // may be bypassing Picket now.
             let crit_key = format!("edge_redirect_missing:{}:{fam}", ctx.edge_id);
             let steps = vec![
                 format!(
@@ -1412,7 +1444,12 @@ pub async fn on_hello(
     let hub = state.edges.hub.clone();
     let alerts = state.alerts.clone();
     let coalesced = state.events.coalesced().clone();
-    let (edge_id, edge_name, fp) = (edge.id.clone(), edge.name.clone(), edge.fingerprint.clone());
+    let (edge_id, edge_name, fp) = (
+        edge.id.clone(),
+        // A session outlives a rename: the name it began with is only the fallback.
+        hub.name_of(&edge.id).unwrap_or_else(|| edge.name.clone()),
+        edge.fingerprint.clone(),
+    );
     let (h, inf) = (hello.clone(), info.clone());
     let clock = state.clock.clone();
     let window_start =
@@ -1802,7 +1839,12 @@ pub async fn on_heartbeat(
     let alerts = state.alerts.clone();
     let coalesced = state.events.coalesced().clone();
     let fw_ack_late = state.edges.fw_ack_late.clone();
-    let (edge_id, edge_name, fp) = (edge.id.clone(), edge.name.clone(), edge.fingerprint.clone());
+    let (edge_id, edge_name, fp) = (
+        edge.id.clone(),
+        // A session outlives a rename: the name it began with is only the fallback.
+        hub.name_of(&edge.id).unwrap_or_else(|| edge.name.clone()),
+        edge.fingerprint.clone(),
+    );
     let hb2 = hb.clone();
     let clock = state.clock.clone();
     let out = state
@@ -4012,7 +4054,7 @@ mod tests {
     #[tokio::test]
     async fn nat_alerts_aggregate_cleanup_emit_array_steps_and_retain_on_hello() {
         use picket_api::unifi::ControllerError;
-        use picket_api::unifi_nat::{Family, NatRepair, NatResult, NatRule, NatState, RuleState};
+        use picket_api::unifi_nat::{Family, NatRepair, NatResult, NatRule, NatState, RuleState, nat_key};
 
         let dir = tempfile::tempdir().unwrap();
         let opts = crate::db::DbOptions::core(dir.path());
@@ -4061,7 +4103,7 @@ mod tests {
             },
         );
         applied.controller_nat.insert(
-            "e1:lan:ipv4".into(),
+            nat_key("e1", "lan", Family::Ipv4),
             NatResult {
                 key: "e1:lan:ipv4".into(),
                 generation: "g1".into(),
@@ -4119,14 +4161,14 @@ mod tests {
         assert!(parsed["steps"].is_array(), "steps must be an array: {parsed}");
 
         // On reconnect (`is_hello = true`) or a later heartbeat with empty `applied.controller_nat`,
-        // the typed `nat_repair_unverified` flag retains `edge_redirect_missing:e1:ipv4`.
+        // the stored gap (`edge_nat_unverified`) retains `edge_redirect_missing:e1:ipv4`.
         let empty = picket_api::session::Applied::default();
         let retained_hello = nat_retain_keys_in(&tx, "e1", &empty, true).unwrap();
         assert!(retained_hello.contains("edge_redirect_missing:e1:ipv4"));
         let retained_hb = nat_retain_keys_in(&tx, "e1", &empty, false).unwrap();
         assert!(retained_hb.contains("edge_redirect_missing:e1:ipv4"));
 
-        // If the network is unmanaged (no longer wanted), the unverified flag clears instead of
+        // If the network is unmanaged (no longer wanted), the stored gap clears instead of
         // stranding `edge_redirect_missing` open forever.
         tx.execute("DELETE FROM unifi_bindings WHERE id = 'b1'", [])
             .unwrap();
@@ -4147,7 +4189,7 @@ mod tests {
         // Once affirmatively verified, it is no longer retained.
         let mut verified = picket_api::session::Applied::default();
         verified.controller_nat.insert(
-            "e1:lan:ipv4".into(),
+            nat_key("e1", "lan", Family::Ipv4),
             NatResult {
                 key: "e1:lan:ipv4".into(),
                 generation: "g1".into(),
@@ -4176,5 +4218,133 @@ mod tests {
             .unwrap();
         let exp: serde_json::Value = serde_json::from_str(&exposure_details).unwrap();
         assert!(exp["steps"].is_array(), "exposure steps must be an array: {exp}");
+    }
+
+    /// Edge `e1` with a controller and a profile on the networks `lan` and `iot`.
+    fn nat_alerts_db() -> (tempfile::TempDir, Alerts, rusqlite::Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = crate::db::Db::open(opts).unwrap();
+        let alerts = Alerts::new(db, crate::state::UiEvents::new(), Arc::default());
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut conn, &crate::db::schema::CORE).unwrap();
+        conn.execute_batch(
+            "INSERT INTO edges(id, name, key_sha256, settings_json, created_at)
+                 VALUES ('e1', 'Home', 'SHA256:test', '{}', '2026-12-19T00:00:00Z');
+             INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, refresh_s, max_age_s, updated_at)
+                 VALUES ('e1', 'g1', 'https://192.168.1.1', 'u1', 60, 600, '2026-12-19T00:00:00Z');
+             INSERT INTO unifi_bindings(id, edge_id, generation, object_id, profile_id, additional, name_at_bind, created_at, updated_at)
+                 VALUES ('b1', 'e1', 'g1', 'lan', 'default', 0, 'LAN', '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z'),
+                        ('b2', 'e1', 'g1', 'iot', 'default', 0, 'IoT', '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z');",
+        )
+        .unwrap();
+        (dir, alerts, conn)
+    }
+
+    /// A cleanup that failed is settled when the network gets its profile back: its rule is wanted
+    /// again, so nothing is left to remove.
+    #[tokio::test]
+    async fn a_failed_cleanup_is_settled_once_its_rule_is_wanted_again() {
+        use picket_api::unifi_nat::{Family, NatRule, RuleState};
+
+        let (_dir, alerts, mut conn) = nat_alerts_db();
+        let tx = conn.transaction().unwrap();
+        let ctx = AlertApply {
+            alerts: &alerts,
+            edge_id: "e1",
+            edge_name: "Home",
+            now: Timestamp::from_second(1_800_000_000).unwrap(),
+        };
+        let state_after = |remove: bool, failed: bool| -> String {
+            let mut applied = picket_api::session::Applied::default();
+            applied.controller_nat_rules.insert(
+                "aaaa000000000001".into(),
+                NatRule {
+                    marker: "aaaa000000000001".into(),
+                    edge: "e1".into(),
+                    network: "lan".into(),
+                    family: Family::Ipv4,
+                    remove,
+                    state: RuleState::Owned,
+                    error: failed
+                        .then(|| picket_api::unifi::ControllerError::new("unavailable", "restarting")),
+                    ..Default::default()
+                },
+            );
+            let mut ch = Changes::default();
+            apply_nat_alerts_in(&ctx, &tx, &applied, &mut ch).unwrap();
+            tx.query_row(
+                "SELECT state FROM alerts WHERE dedupe_key = 'network_cleanup_failed:e1:lan:ipv4'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(state_after(true, true), "open");
+        assert_eq!(state_after(true, false), "open", "still to be removed");
+        assert_eq!(state_after(false, false), "resolved");
+    }
+
+    /// A redirect gap is held for its own network: another network that never gets a target doesn't
+    /// keep it, and a report that verifies nothing doesn't end it. One that verifies another network
+    /// and leaves this one out does: the edge isn't asked for its redirect any more.
+    #[tokio::test]
+    async fn a_redirect_gap_ends_with_its_own_network_only() {
+        use picket_api::unifi_nat::{Family, NatRepair, NatResult, NatState, nat_key};
+
+        let (_dir, _alerts, mut conn) = nat_alerts_db();
+        let tx = conn.transaction().unwrap();
+        let held_beside = |iot: NatState, lan: Option<(NatState, Option<bool>)>, is_hello: bool| -> bool {
+            let mut applied = picket_api::session::Applied::default();
+            let mut add = |network: &str, state: NatState, gap_verified: Option<bool>| {
+                let key = nat_key("e1", network, Family::Ipv4);
+                applied.controller_nat.insert(
+                    key.clone(),
+                    NatResult {
+                        key,
+                        generation: "g1".into(),
+                        network: Some(network.into()),
+                        state,
+                        repaired: gap_verified.map(|fully_verified| NatRepair {
+                            detected_at: "2026-12-19T00:00:00Z".into(),
+                            fully_verified,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                );
+            };
+            add("iot", iot, None);
+            if let Some((state, gap_verified)) = lan {
+                add("lan", state, gap_verified);
+            }
+            nat_retain_keys_in(&tx, "e1", &applied, is_hello)
+                .unwrap()
+                .contains("edge_redirect_missing:e1:ipv4")
+        };
+        let held = |lan: Option<(NatState, Option<bool>)>, is_hello: bool| {
+            held_beside(NatState::NoTarget, lan, is_hello)
+        };
+        assert!(!held(Some((NatState::Verified, None)), false), "no gap yet");
+        assert!(held(Some((NatState::Verified, Some(false))), false));
+        assert!(held(None, false), "nothing reported about lan");
+        assert!(held(Some((NatState::NoTarget, None)), false), "not verified");
+        assert!(held(Some((NatState::NoTarget, None)), true), "not verified");
+        assert!(!held(Some((NatState::Verified, Some(true))), false));
+        assert!(!held(None, false), "the gap is over");
+        assert!(held(None, true), "a hello that verifies nothing ends nothing");
+        assert!(!held(Some((NatState::Verified, None)), true));
+
+        assert!(held(Some((NatState::Verified, Some(false))), false));
+        assert!(
+            held_beside(NatState::Verified, Some((NatState::NoTarget, None)), false),
+            "still asked for"
+        );
+        assert!(
+            !held_beside(NatState::Verified, None, false),
+            "lan is no longer asked for"
+        );
+        assert!(!held(None, false), "the gap is over");
     }
 }
