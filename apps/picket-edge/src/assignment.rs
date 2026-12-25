@@ -229,6 +229,9 @@ pub struct Assignments {
     base: AtomicI64,
     /// Set as the edge stops ([`Self::stop_judging`]): no lease grants after.
     stopping: AtomicBool,
+    /// Whether a lease was judged to grant since [`run`] last looked: an allow may rest on it, also
+    /// when that lease came and ended while `run` was busy.
+    granted: AtomicBool,
     /// This boot's id, stored with the floor.
     boot_id: Option<String>,
     /// Complete controller reads started in this boot (`(read_id, started_boot_s)`), in memory only.
@@ -254,6 +257,7 @@ impl Default for Assignments {
             changed: Notify::new(),
             base: AtomicI64::new(i64::MIN),
             stopping: AtomicBool::new(false),
+            granted: AtomicBool::new(false),
             boot_id: None,
             boot_reads: Mutex::new(VecDeque::new()),
             in_flight: AtomicUsize::new(0),
@@ -431,7 +435,10 @@ impl Assignments {
             }
             return match h.boot_expires {
                 Some(boot_exp) if now.boot >= boot_exp => Err((refusal::EXPIRED, Some(h))),
-                Some(_) => Ok(h),
+                Some(_) => {
+                    self.note_granted();
+                    Ok(h)
+                }
                 None => Err((refusal::UNVERIFIABLE, None)),
             };
         }
@@ -447,7 +454,15 @@ impl Assignments {
         if judged >= h.lease.expires_at {
             return Err((refusal::EXPIRED, Some(h)));
         }
+        self.note_granted();
         Ok(h)
+    }
+
+    /// Notes that a lease grants. On the query path: a load, not a write per query.
+    fn note_granted(&self) {
+        if !self.granted.load(SeqCst) {
+            self.granted.store(true, SeqCst);
+        }
     }
 
     /// Stops granting leases, as the edge stops: a [`Self::floor_mark`] read after this, with the
@@ -1132,9 +1147,9 @@ fn should_persist_floor(held: Option<&Held>, stored: i64, floor: i64) -> bool {
 }
 
 /// Keeps `unifi_assignment` current: on every change, clock change, when the lease ends and
-/// every [`CHECK_EVERY`]. An assignment that stops granting while held (its lease ended, the
-/// clock can't be trusted, its controller generation is no longer the active one) has its temporary allows
-/// checked again; a change of the assignment itself is [`converge_and_recheck`]'s. The time it
+/// every [`CHECK_EVERY`]. Once none grants and one did since the last look (its lease ended, the
+/// clock can't be trusted, it was dropped), the temporary allows are checked again; a change to
+/// another assignment that grants is [`converge_and_recheck`]'s. The time it
 /// was judged at is stored when the lease ends, every [`FLOOR_EVERY`] and when the wall clock moves
 /// it past what a restart would load.
 pub async fn run(edge: Arc<Edge>) -> Result<()> {
@@ -1142,6 +1157,9 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
     let mut seen: Option<(AssignmentLease, bool)> = None;
     let mut stored = edge.state.get().unifi_clock_floor.clone();
     loop {
+        // Taken before the check, which notes it again while a lease grants: what is judged to grant
+        // after this is seen by the next look.
+        let granted = edge.assignment.granted.swap(false, SeqCst);
         // Release the ActiveState snapshot before awaiting so replaced bundles can free promptly.
         let (grants, held) = {
             let active = edge.active();
@@ -1151,9 +1169,7 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
         if seen != now_seen {
             edge.heartbeat_now.notify_one();
         }
-        if let (Some((was, true)), Some((cur, false))) = (&seen, &now_seen)
-            && was.id == cur.id
-        {
+        if granted && !grants {
             edge.bypass.recheck_all(&edge).await;
         }
         seen = now_seen;
@@ -1167,7 +1183,9 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
                 Err(e) => tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e)),
             }
         }
-        // Wake when the lease ends, not up to a check later.
+        // Wake when the lease ends, not up to a check later. By the time now: saving takes as long as
+        // the disk does, and the lease may have ended meanwhile.
+        let now = Now::read();
         let judged = edge.assignment.time(now);
         let synced = edge.clock.synced();
         let wait = held
@@ -1178,7 +1196,7 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
                 } else {
                     h.boot_expires?.saturating_sub(now.boot)
                 };
-                u64::try_from(left).ok()
+                Some(u64::try_from(left).unwrap_or(0))
             })
             .map_or(CHECK_EVERY, |s| CHECK_EVERY.min(Duration::from_secs(s)));
         tokio::select! {

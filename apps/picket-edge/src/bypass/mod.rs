@@ -9564,6 +9564,83 @@ pub(crate) mod tests {
         assert_eq!(edge.allows.list().len(), 1);
     }
 
+    /// How a lease stops granting while the lease check is busy saving.
+    #[derive(Clone, Copy, Debug)]
+    enum Stops {
+        /// The lease it saw granting ends.
+        Ends,
+        /// Another assignment takes over, grants and ends.
+        AnotherEnds,
+        /// The lease ends and the assignment is dropped.
+        Dropped,
+    }
+
+    /// An allow goes as soon as the lease check is free again, however its lease ended while the
+    /// check waited for the disk: neither a full check later nor never. The time is paused, so what
+    /// passes is only what the check sleeps.
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_that_ends_during_a_save_ends_its_allows_at_once() {
+        use crate::assignment::{Held, Now, Paired};
+        for how in [Stops::Ends, Stops::AnotherEnds, Stops::Dropped] {
+            let (_dir, edge, _bypass, _rt) = build_offline_test_edge(&test_bypass_cfg(true, false));
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            let src: IpAddr = "192.168.1.10".parse().unwrap();
+            let dst: IpAddr = "203.0.113.7".parse().unwrap();
+            edge.allows
+                .upsert(test_ip_allow("a-1", "aa:bb:cc:dd:ee:11", src, dst, now, 3600))
+                .unwrap();
+            let first = edge.assignment.held().unwrap();
+            let judge = |at: Now| {
+                edge.assignment
+                    .usable(Some(&first.assignment.generation), Some(CONFIG), true, at)
+                    .is_ok()
+            };
+
+            // Another save holds `state.json` as the check, which just saw the lease grant, saves.
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let (locked, is_locked) = tokio::sync::oneshot::channel();
+            let state = Arc::clone(&edge.state);
+            let save = tokio::task::spawn_blocking(move || {
+                state.update(|_| {
+                    locked.send(()).unwrap();
+                    released.recv().unwrap();
+                })
+            });
+            is_locked.await.unwrap();
+            let check = tokio::spawn(crate::assignment::run(Arc::clone(&edge)));
+            edge.heartbeat_now.notified().await;
+
+            if matches!(how, Stops::AnotherEnds) {
+                let mut lease = first.lease.clone();
+                lease.id = "another".into();
+                edge.assignment.store(Some(Held {
+                    lease,
+                    assignment: Arc::clone(&first.assignment),
+                    paired: Paired::with(CONFIG),
+                    boot_expires: None,
+                }));
+                assert!(judge(Now::read()), "{how:?}: it grants");
+            }
+            let end = Now {
+                wall: first.lease.expires_at,
+                ..Now::read()
+            };
+            assert!(!judge(end), "{how:?}: the lease has ended");
+            if matches!(how, Stops::Dropped) {
+                edge.assignment.store(None);
+            }
+            release.send(()).unwrap();
+            save.await.unwrap().unwrap();
+            // Paused time stands still while a save runs, so this is the check's own sleep alone.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(
+                edge.allows.list().is_empty(),
+                "{how:?}: the allow outlives its lease"
+            );
+            check.abort();
+        }
+    }
+
     #[tokio::test]
     async fn lifting_same_block_id_under_second_profile_keeps_first_profile_allow() {
         use crate::dns::BlockSource;
