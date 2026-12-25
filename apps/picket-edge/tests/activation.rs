@@ -5277,6 +5277,9 @@ async fn cold_edge(
     // The activation has ended, its garbage collection included: page files a test registers
     // from here on aren't forgotten by it.
     assert!(wait_until(T, || r.edge.convergence.load().in_progress.is_none()).await);
+    // Finish the follower's first placement before a test damages the file. The lookup
+    // must find the damage itself for the test to exercise read-triggered recovery.
+    r.edge.bundles.follow_locations(&r.edge).await;
     assert!(blocked(&r, "cold.example").await);
     assert_eq!(cold_reason(&r, "b"), None);
     let pf = page_files(&b1.head, &b1.blobs).remove(0);
@@ -5690,7 +5693,11 @@ async fn concurrent_page_replacements_download_and_charge_the_file_once() {
     let repair = || {
         picket_edge::bundles::store::ensure_page_file(&edge, &path, &id, &key, Some(good.len() as u64), false)
     };
-    let (first, second) = tokio::join!(repair(), repair());
+    // The storage follower can also discover the damage while a repair is in flight.
+    let placement =
+        picket_edge::bundles::store::place(&edge, &[], &path, &id, &key, good.len() as u64, false);
+    let (first, second, placed) = tokio::join!(repair(), repair(), placement);
+    placed.unwrap();
     first.unwrap();
     second.unwrap();
     assert_eq!(gets(), before + 1);
