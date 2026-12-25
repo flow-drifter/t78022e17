@@ -576,10 +576,10 @@ async fn breaker_admission_and_probes_are_scoped_to_the_route() {
     // Once open long enough, the routed actor's half-open probe is held by one lookup; while
     // held, that route refuses a second lookup, and the others still admit.
     let later = Instant::now() + BREAKER_OPEN_MAX + Duration::from_secs(1);
-    let probe = routed.breaker.admit(later);
+    let probe = routed.breaker.admit(later, BREAKER_OPEN_MAX);
     assert_eq!(probe, Some(true), "the half-open probe");
     assert_eq!(
-        routed.breaker.admit(later),
+        routed.breaker.admit(later, BREAKER_OPEN_MAX),
         None,
         "one probe at a time on this route"
     );

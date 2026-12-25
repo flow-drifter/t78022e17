@@ -133,6 +133,7 @@ impl DnsServerClient for EdgeDnsClient {
         t.query(query, timeout, None).await.map_err(|e| match e {
             TxError::Timeout => DnsClientError::Timeout,
             TxError::Connect(m) => DnsClientError::Connect(m),
+            TxError::BackingOff => DnsClientError::Connect("reconnect backing off".into()),
             TxError::Transport(m) => DnsClientError::Transport(m),
             TxError::TooLarge => DnsClientError::TooLarge,
             TxError::Mismatch => DnsClientError::Transport("answer for another question".into()),

@@ -29,12 +29,9 @@ use rustls_pki_types::ServerName;
 use tokio::net::TcpStream;
 
 use super::route::{Opened, Route};
-use super::stream::{CONNECT_TIMEOUT, SUSPECT_IDLE, SUSPECT_MAX};
+use super::stream::{BACKOFF_MAX, BACKOFF_MIN, CONNECT_TIMEOUT, SUSPECT_IDLE, SUSPECT_MAX};
 use super::transport::{MAX_ANSWER, TxError};
 use std::sync::PoisonError;
-
-const BACKOFF_MIN: Duration = Duration::from_millis(100);
-const BACKOFF_MAX: Duration = Duration::from_secs(10);
 
 pub const DNS_MESSAGE: &str = "application/dns-message";
 
@@ -139,7 +136,7 @@ impl DohTransport {
         {
             let b = self.backoff.lock().unwrap_or_else(PoisonError::into_inner);
             if b.next_allowed.is_some_and(|t| Instant::now() < t) {
-                return Err(TxError::Connect("reconnect backing off".into()));
+                return Err(TxError::BackingOff);
             }
         }
         let limit = Instant::now() + CONNECT_TIMEOUT;

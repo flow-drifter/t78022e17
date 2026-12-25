@@ -15,7 +15,7 @@
 //!   traffic well before the socket buffer fills. A query it was carrying is retried once on a
 //!   fresh connection within its deadline (as is one whose connection closed under it for any
 //!   other reason); one that still fails fails over, counting against the upstream's health.
-//! - Connects back off with jitter (100 ms → 10 s) while they fail.
+//! - Connects back off with jitter (100 ms → 2 s) while they fail.
 //! - Every write is bounded ([`WRITE_TIMEOUT`]), and so is handing a query to the connection
 //!   (the query's deadline): a server that stops reading can't wedge the connection.
 //! - Each query's ID is replaced by one unique on the connection and restored in the answer, so
@@ -62,8 +62,10 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// A query nobody answered is forgotten after this, freeing its ID.
 const PENDING_MAX_AGE: Duration = Duration::from_secs(15);
-const BACKOFF_MIN: Duration = Duration::from_millis(100);
-const BACKOFF_MAX: Duration = Duration::from_secs(10);
+pub const BACKOFF_MIN: Duration = Duration::from_millis(100);
+/// Short, since it also bounds how long DNS stays refused once a dead network is back. While
+/// another upstream answers, the failed one's breaker spaces its connects further apart.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(2);
 
 /// TLS for a DoT server.
 #[derive(Clone)]
@@ -199,7 +201,7 @@ impl StreamTransport {
         {
             let b = self.backoff.lock().unwrap_or_else(PoisonError::into_inner);
             if b.next_allowed.is_some_and(|t| Instant::now() < t) {
-                return Err(TxError::Connect("reconnect backing off".into()));
+                return Err(TxError::BackingOff);
             }
         }
         let limit = deadline.min(Instant::now() + CONNECT_TIMEOUT);

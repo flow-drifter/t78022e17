@@ -282,3 +282,46 @@ async fn a_query_on_a_stalled_connection_recovers_on_a_fresh_one() {
     assert!(third.took < Duration::from_millis(500), "{:?}", third.took);
     assert_eq!(server.accepts.load(SeqCst), 2, "the fresh connection is reused");
 }
+
+/// Queries sent together on an upstream whose connect fails: each failed connect counts as one
+/// failure, not one for every query that found it backing off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_connect_counts_once_for_the_queries_waiting_on_it() {
+    for protocol in ["dot", "doh"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = Server {
+            addr: listener.local_addr().unwrap(),
+            pem: identity(UPSTREAM).2,
+            accepts: Arc::new(AtomicUsize::new(0)),
+        };
+        let counted = Arc::clone(&server.accepts);
+        tokio::spawn(async move {
+            // Closed before the TLS handshake: the connect fails.
+            while let Ok((tcp, _)) = listener.accept().await {
+                counted.fetch_add(1, SeqCst);
+                drop(tcp);
+            }
+        });
+        let pool = pool();
+        let mut upstream = dot_json(&server);
+        upstream["protocol"] = protocol.into();
+        let cfg = edge_config(
+            serde_json::json!({"u": upstream}),
+            serde_json::json!({"g": {"upstreams": ["u"], "strategy": "failover"}}),
+            serde_json::json!({}),
+        );
+        assert_eq!(pool.configure(&cfg), Vec::<String>::new());
+
+        let seen = futures_util::future::join_all((0..8).map(|_| query(&pool, "g"))).await;
+        for s in &seen {
+            assert_eq!(s.result, Err("connect"), "{protocol}: {:?}", s.attempts);
+        }
+        let member = Arc::clone(&pool.upstreams.load()[&("u".to_owned(), None)]);
+        let failures = member.breaker.lock().failures;
+        assert_eq!(
+            usize::try_from(failures).unwrap(),
+            server.accepts.load(SeqCst),
+            "{protocol}"
+        );
+    }
+}
