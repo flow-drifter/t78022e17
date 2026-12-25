@@ -291,17 +291,6 @@ impl PslTrieBuilder {
         }
     }
 
-    /// Heap bytes currently held by the builder's scratch buffers.
-    pub fn scratch_bytes(&self) -> usize {
-        vec_bytes::<BuildNode>(self.nodes.capacity())
-            .saturating_add(vec_bytes::<u8>(self.labels.capacity()))
-            .saturating_add(vec_bytes::<u32>(self.table.capacity()))
-            .saturating_add(vec_bytes::<u32>(self.counts.capacity()))
-            .saturating_add(vec_bytes::<u32>(self.starts.capacity()))
-            .saturating_add(vec_bytes::<u32>(self.cursor.capacity()))
-            .saturating_add(vec_bytes::<u32>(self.order.capacity()))
-    }
-
     fn node_label(&self, idx: usize) -> &[u8] {
         let Some(node) = self.nodes.get(idx) else {
             return &[];
@@ -566,51 +555,6 @@ fn cmp_trie_vs_wire_label(trie_label: &[u8], wire_label: &[u8]) -> Ordering {
     trie_label.len().cmp(&wire_label.len())
 }
 
-/// True when wire labels spell a Go-parseable IP address without a `%` zone (zero heap
-/// allocations), including IPv4 (`192.0.2.1`), IPv6 (`::1`), and IPv4-mapped/embedded IPv6
-/// (`::ffff:192.0.2.1`).
-fn labels_are_go_ip(tail: &[&[u8]]) -> bool {
-    if let &[l] = tail {
-        if !(l.contains(&b':') || l.contains(&b'.')) || l.contains(&b'%') || l.len() > 64 {
-            return false;
-        }
-        let Ok(s) = std::str::from_utf8(l) else {
-            return false;
-        };
-        return crate::ip::parse_go_ip(s).is_some();
-    }
-    if let &[first, b1, b2, b3] = tail {
-        let is_octet = |l: &[u8]| !l.is_empty() && l.len() <= 3 && l.iter().all(u8::is_ascii_digit);
-        if !is_octet(b1) || !is_octet(b2) || !is_octet(b3) {
-            return false;
-        }
-        if first.is_empty() || first.contains(&b'%') || !(is_octet(first) || first.contains(&b':')) {
-            return false;
-        }
-        let mut buf = [0u8; 64];
-        let mut pos = 0usize;
-        for (i, &l) in tail.iter().enumerate() {
-            if i > 0 {
-                let Some(slot) = buf.get_mut(pos) else {
-                    return false;
-                };
-                *slot = b'.';
-                pos = pos.saturating_add(1);
-            }
-            let Some(dst) = buf.get_mut(pos..pos.saturating_add(l.len())) else {
-                return false;
-            };
-            dst.copy_from_slice(l);
-            pos = pos.saturating_add(l.len());
-        }
-        let Ok(s) = std::str::from_utf8(buf.get(..pos).unwrap_or(&[])) else {
-            return false;
-        };
-        return crate::ip::parse_go_ip(s).is_some();
-    }
-    false
-}
-
 /// Result of matching a domain against a [`PublicSuffixTrie`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PublicSuffixMatch<'a> {
@@ -695,54 +639,62 @@ impl PublicSuffixTrie {
         self.labels.get(start..end).unwrap_or(&[])
     }
 
-    fn find_child(&self, start: usize, count: usize, label: &[u8]) -> Option<usize> {
-        let end = start.saturating_add(count).min(self.nodes.len());
-        if start >= end {
-            return None;
-        }
-        if end.saturating_sub(start) <= 8 {
-            for idx in start..end {
-                if self.node_label(idx) == label {
-                    return Some(idx);
-                }
-            }
-            return None;
-        }
-        let (mut lo, mut hi) = (start, end);
+    /// The child of `node` whose label `order` finds equal.
+    fn find_child(&self, node: FlatNode, order: impl Fn(&[u8]) -> Ordering) -> Option<FlatNode> {
+        let mut lo = usize::try_from(node.child_start).unwrap_or(self.nodes.len());
+        let mut hi = lo.saturating_add(node.child_count());
         while lo < hi {
             let mid = lo.midpoint(hi);
-            match self.node_label(mid).cmp(label) {
+            match order(self.node_label(mid)) {
                 Ordering::Less => lo = mid.saturating_add(1),
                 Ordering::Greater => hi = mid,
-                Ordering::Equal => return Some(mid),
+                Ordering::Equal => return self.nodes.get(mid).copied(),
             }
         }
         None
     }
 
-    fn find_child_ascii_ci(&self, start: usize, count: usize, wire_label: &[u8]) -> Option<usize> {
-        let end = start.saturating_add(count).min(self.nodes.len());
-        if start >= end {
-            return None;
-        }
-        if end.saturating_sub(start) <= 8 {
-            for idx in start..end {
-                if cmp_trie_vs_wire_label(self.node_label(idx), wire_label) == Ordering::Equal {
-                    return Some(idx);
+    /// The public suffix of the name with these labels, the last first: how many labels it has and
+    /// how many bytes with a dot before each (`None` when no rule matches), and whether the deciding
+    /// rule is in the ICANN section.
+    fn walk<'l>(
+        &self,
+        labels: impl Iterator<Item = &'l [u8]>,
+        order: impl Fn(&[u8], &[u8]) -> Ordering,
+    ) -> (Option<(usize, usize)>, bool) {
+        let (mut matched, mut wildcard) = (None, false);
+        let (mut icann, mut icann_node) = (false, false);
+        let mut node = self.nodes.first().copied();
+        let mut above = (0usize, 0usize);
+        for label in labels {
+            let here = (
+                above.0.saturating_add(1),
+                above.1.saturating_add(label.len()).saturating_add(1),
+            );
+            if wildcard {
+                icann = icann_node;
+                matched = Some(here);
+            }
+            let Some(found) = node.and_then(|n| self.find_child(n, |l| order(l, label))) else {
+                break;
+            };
+            icann_node = found.icann();
+            match found.node_type() {
+                NodeType::Normal => matched = Some(here),
+                NodeType::Exception => {
+                    matched = Some(above);
+                    break;
                 }
+                NodeType::ParentOnly => {}
             }
-            return None;
-        }
-        let (mut lo, mut hi) = (start, end);
-        while lo < hi {
-            let mid = lo.midpoint(hi);
-            match cmp_trie_vs_wire_label(self.node_label(mid), wire_label) {
-                Ordering::Less => lo = mid.saturating_add(1),
-                Ordering::Greater => hi = mid,
-                Ordering::Equal => return Some(mid),
+            wildcard = found.wildcard();
+            if !wildcard {
+                icann = icann_node;
             }
+            node = Some(found);
+            above = here;
         }
-        None
+        (matched, icann)
     }
 
     /// `golang.org/x/net/publicsuffix.PublicSuffix` on a lowercased name (dotted text, as urlfilter
@@ -764,68 +716,16 @@ impl PublicSuffixTrie {
                 known: false,
             };
         }
-        let mut s = domain;
-        let mut suffix = domain.len();
-        let mut matched = false;
-        let mut icann_node = false;
-        let mut wildcard = false;
-        let mut icann = false;
-        let mut node = 0usize;
-        loop {
-            let dot = s.rfind('.');
-            let after_dot = dot.map_or(0, |d| d.saturating_add(1));
-            if wildcard {
-                icann = icann_node;
-                suffix = after_dot;
-                matched = true;
-            }
-            let Some(&cur) = self.nodes.get(node) else { break };
-            let child_count = cur.child_count();
-            if child_count == 0 {
-                break;
-            }
-            let label = s.get(after_dot..).unwrap_or("").as_bytes();
-            let start = usize::try_from(cur.child_start).unwrap_or(self.nodes.len());
-            let Some(f) = self.find_child(start, child_count, label) else {
-                break;
-            };
-            let Some(&found) = self.nodes.get(f) else { break };
-            icann_node = found.icann();
-            match found.node_type() {
-                NodeType::Normal => {
-                    suffix = after_dot;
-                    matched = true;
-                }
-                NodeType::Exception => {
-                    suffix = s.len().saturating_add(1);
-                    matched = true;
-                    break;
-                }
-                NodeType::ParentOnly => {}
-            }
-            wildcard = found.wildcard();
-            if !wildcard {
-                icann = icann_node;
-            }
-            node = f;
-            match dot {
-                None => break,
-                Some(d) => s = s.get(..d).unwrap_or(""),
-            }
-        }
-        if !matched {
+        let (matched, icann) = self.walk(domain.as_bytes().rsplit(|b| *b == b'.'), Ord::cmp);
+        let start = match matched {
+            Some((_, bytes)) => domain.len().saturating_add(1).saturating_sub(bytes),
             // No rule matched: the prevailing rule is "*".
-            let start = domain.rfind('.').map_or(0, |d| d.saturating_add(1));
-            return PublicSuffixMatch {
-                suffix: domain.get(start..).unwrap_or(""),
-                icann,
-                known: false,
-            };
-        }
+            None => domain.rfind('.').map_or(0, |d| d.saturating_add(1)),
+        };
         PublicSuffixMatch {
-            suffix: domain.get(suffix.min(domain.len())..).unwrap_or(""),
+            suffix: domain.get(start..).unwrap_or(""),
             icann,
-            known: true,
+            known: matched.is_some(),
         }
     }
 
@@ -863,67 +763,12 @@ impl PublicSuffixTrie {
         })
     }
 
-    /// Zero-allocation [`PublicSuffixTrie::public_suffix`] directly on wire labels that hold no
-    /// `.` byte (most specific label first): returns `(suffix_label_count, icann)`.
-    ///
-    /// Matches `public_suffix(&tail.join("."))` on ASCII-lowercased labels (returning `(0, icann)`
-    /// when the suffix string would be empty).
+    /// [`PublicSuffixTrie::public_suffix`] of wire labels that hold no `.` byte (most specific
+    /// first) as `(labels of the suffix, icann)`, without allocating. An address isn't told apart: no
+    /// rule of the list has its last label, so that is the suffix, and not ICANN either.
     pub fn public_suffix_labels(&self, tail: &[&[u8]]) -> (usize, bool) {
-        if tail.is_empty() {
-            return (0, false);
-        }
-        if labels_are_go_ip(tail) {
-            return (tail.len(), false);
-        }
-        let mut matched: Option<usize> = None;
-        let mut icann_node = false;
-        let mut wildcard = false;
-        let mut icann = false;
-        let mut node = 0usize;
-        for depth in 1..=tail.len() {
-            let Some(&label) = tail.get(tail.len().saturating_sub(depth)) else {
-                break;
-            };
-            if wildcard {
-                icann = icann_node;
-                matched = Some(depth);
-            }
-            let Some(&cur) = self.nodes.get(node) else { break };
-            let child_count = cur.child_count();
-            if child_count == 0 {
-                break;
-            }
-            let start = usize::try_from(cur.child_start).unwrap_or(self.nodes.len());
-            let Some(f) = self.find_child_ascii_ci(start, child_count, label) else {
-                break;
-            };
-            let Some(&found) = self.nodes.get(f) else { break };
-            icann_node = found.icann();
-            match found.node_type() {
-                NodeType::Normal => matched = Some(depth),
-                NodeType::Exception => {
-                    matched = Some(depth.saturating_sub(1));
-                    break;
-                }
-                NodeType::ParentOnly => {}
-            }
-            wildcard = found.wildcard();
-            if !wildcard {
-                icann = icann_node;
-            }
-            node = f;
-        }
-        match matched {
-            None => {
-                // Prevailing rule is "*": last label (empty if the last label itself is empty).
-                if tail.last().is_some_and(|l| l.is_empty()) {
-                    (0, icann)
-                } else {
-                    (1, icann)
-                }
-            }
-            Some(count) => (count, icann),
-        }
+        let (matched, icann) = self.walk(tail.iter().rev().copied(), cmp_trie_vs_wire_label);
+        (matched.map_or(1, |(labels, _)| labels), icann)
     }
 }
 
@@ -1006,16 +851,6 @@ impl PublicSuffixList {
         self.trie.len()
     }
 
-    /// Deterministic 64-bit digest of the compiled lookup trie.
-    pub fn trie_digest(&self) -> u64 {
-        self.trie.trie_digest()
-    }
-
-    /// True when both lists compile to the exact same lookup trie.
-    pub fn trie_eq(&self, other: &Self) -> bool {
-        self.trie.trie_eq(&other.trie)
-    }
-
     /// Heap bytes the list holds: its compact lookup trie plus its rules and their text.
     pub fn memory_usage(&self) -> usize {
         let rules = self
@@ -1027,11 +862,6 @@ impl PublicSuffixList {
         self.trie.arc_memory_usage().saturating_add(rules)
     }
 
-    /// Nodes of the lookup trie (the root and one per distinct label path).
-    pub fn trie_nodes(&self) -> usize {
-        self.trie.trie_nodes()
-    }
-
     /// True for an empty list.
     pub fn is_empty(&self) -> bool {
         self.trie.is_empty()
@@ -1040,11 +870,6 @@ impl PublicSuffixList {
     /// [`PublicSuffixTrie::public_suffix`].
     pub fn public_suffix<'a>(&self, domain: &'a str) -> (&'a str, bool) {
         self.trie.public_suffix(domain)
-    }
-
-    /// [`PublicSuffixTrie::public_suffix_labels`].
-    pub fn public_suffix_labels(&self, tail: &[&[u8]]) -> (usize, bool) {
-        self.trie.public_suffix_labels(tail)
     }
 
     /// Whether `name` (normalised, dotted) is itself a public suffix (excluding children matched
@@ -1134,7 +959,7 @@ mod tests {
         let lo = PublicSuffixTrie::from_rules(l.rules().iter().map(|r| (r.rule.as_str(), r.icann)));
         assert_eq!(lo.len(), l.len());
         assert!(lo.trie_eq(l.trie()));
-        assert_eq!(lo.trie_digest(), l.trie_digest());
+        assert_eq!(lo.trie_digest(), l.trie().trie_digest());
         assert!(lo.memory_usage() < l.memory_usage());
         for d in [
             "example.com",
@@ -1148,7 +973,6 @@ mod tests {
             "a.city.kawasaki.jp",
             "a.b.kawasaki.jp",
             "x.xn--p1ai",
-            "1.2.3.4",
             "::1",
             "t.r.blogspot.com",
             "a.b.compute.example.com",
@@ -1237,14 +1061,14 @@ mod tests {
         ]);
         assert_eq!(psl.public_suffix("a.co.uk"), ("co.uk", false));
         assert_eq!(psl.trie().public_suffix_labels(&[b"a", b"co", b"uk"]), (2, false));
-        // IPv4-mapped and IPv4-embedded IPv6 addresses match full text vs label parity.
+        // Neither form finds an address below an ICANN suffix; only the text form takes it whole.
         for addr in ["::ffff:192.0.2.1", "2001:db8::192.0.2.1", "192.0.2.1", "::1"] {
             let (ps, icann) = psl.public_suffix(addr);
             assert_eq!((ps, icann), (addr, false), "text {addr}");
             let labels: Vec<&[u8]> = addr.split('.').map(str::as_bytes).collect();
             assert_eq!(
                 psl.trie().public_suffix_labels(&labels),
-                (labels.len(), false),
+                (1, false),
                 "labels {addr}"
             );
         }
