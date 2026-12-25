@@ -400,7 +400,10 @@ fn retires_unlisted_units_but_not_core_or_masks_and_deletes_a_leftover_snapshot(
         mutating(&w.sys.calls()),
         [
             "systemctl disable --now picket-edge-old.timer",
-            "systemctl daemon-reload"
+            "systemctl daemon-reload",
+            // The edge may be on the trial the snapshot belonged to.
+            "systemctl restart picket-edge-helper.service",
+            "systemctl restart picket-edge.service"
         ]
     );
     assert!(!w.exists("/etc/systemd/system/picket-edge-old.timer"));

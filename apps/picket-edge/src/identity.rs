@@ -117,10 +117,13 @@ pub fn load_or_create(layout: &DataLayout) -> Result<Identity> {
     match read_key(&dir)? {
         Some(key) => {
             match read_cert(&dir)? {
-                Some(cert) if spki_of_cert(&cert)? == key.subject_public_key_info() => build(&key, cert),
+                Some(cert) if spki_of_cert(&cert).is_ok_and(|s| s == key.subject_public_key_info()) => {
+                    build(&key, cert)
+                }
                 existing => {
-                    // A missing certificate (a stop between the two writes) or one for another
-                    // key: issue it again from the key, keeping the old name if there was one.
+                    // A missing certificate (a stop between the two writes), a damaged one or
+                    // one for another key: issue it again from the key, which is all core pins,
+                    // keeping the old name if it can be read.
                     let name = existing
                         .as_ref()
                         .and_then(|c| cert_cn(c).ok())
@@ -443,6 +446,24 @@ mod tests {
         std::fs::remove_file(layout.identity_dir().join(CERT_FILE)).unwrap();
         let b = load_or_create(&layout).unwrap();
         assert_eq!(a.fingerprint, b.fingerprint);
+    }
+
+    #[test]
+    fn damaged_cert_is_reissued_from_the_key() {
+        let d = tempfile::tempdir().unwrap();
+        let layout = DataLayout::new(d.path());
+        let a = load_or_create(&layout).unwrap();
+        // Still PEM, but what it holds isn't a certificate.
+        std::fs::write(
+            layout.identity_dir().join(CERT_FILE),
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let b = load_or_create(&layout).unwrap();
+        assert_eq!(a.fingerprint, b.fingerprint);
+        assert_eq!(b.name, default_name());
+        let stored = load_existing(&layout).unwrap();
+        assert_eq!(cert_fingerprint(&stored.cert_der).unwrap(), a.fingerprint);
     }
 
     #[test]

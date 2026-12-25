@@ -171,7 +171,8 @@ release or restart either required service (helper or edge), it keeps
 Systemd retries recovery from the snapshot without replacing the rollback
 result, and the path unit sees the request again after a reboot.
 If recovery keeps failing, an operator must repair the
-local installation. A running trial can still serve its verified offline policy
+local installation. `install` deletes the snapshot and restarts the helper and the
+edge, which ends the trial. A running trial can still serve its verified offline policy
 but cannot change that policy until confirmed. Success retains the previous
 version in place for a later verified downgrade. Both releases must support
 offline trials. Downgrading to a development build from before this protocol
