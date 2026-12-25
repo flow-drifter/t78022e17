@@ -32,10 +32,11 @@ export const DEFAULT_CRON = "0 * * * *";
 export const DEFAULT_JITTER = "0s";
 export const DEFAULT_BACKSTOP = "1h";
 export const MAX_SQS_MATCH = 16;
-const MAX_CRON_BYTES = 256;
+const MAX_CRON_BYTES = 128;
 const MIN_INTERVAL_SECS = 60;
 const MAX_INTERVAL_SECS = 7 * 86_400;
 const MAX_JITTER_SECS = 86_400;
+const CRON_NEVER_RUNS = "This schedule never runs: no date matches it.";
 
 const utcPreviewDate = new Intl.DateTimeFormat("en-GB", {
   timeZone: "UTC",
@@ -172,10 +173,8 @@ function validateCronExpression(expr: string): string | null {
   if (new TextEncoder().encode(expr).length > MAX_CRON_BYTES) {
     return `Cron expression is over ${MAX_CRON_BYTES} bytes.`;
   }
-  const runs = nextRuns(expr, 2);
-  if (!runs) return "Use five fields in UTC, e.g. 0 4 * * *.";
-  if (runs.length === 0) return "No runs in the next two years.";
-  return null;
+  // Core reads more forms than the preview does, so one without a preview is core's to judge.
+  return nextRuns(expr, 1)?.length === 0 ? CRON_NEVER_RUNS : null;
 }
 
 function validateCronFields(eff: EffectiveTriggerFields, errors: Record<string, string>) {
@@ -288,10 +287,10 @@ function formatUtcCronPreview(expr: string): { valid: boolean; content: ReactNod
   }
   const runs = nextRuns(trimmed, 2);
   if (!runs) {
-    return { valid: false, content: "Use five fields in UTC, e.g. 0 4 * * *" };
+    return { valid: true, content: "No preview for this schedule. Core checks it when you save." };
   }
   if (runs.length === 0) {
-    return { valid: false, content: "No runs in the next two years." };
+    return { valid: false, content: CRON_NEVER_RUNS };
   }
   return {
     valid: true,

@@ -1,5 +1,6 @@
-// A small 5-field cron reader (UTC) for the self-test form (providers.md §5): it shows the next
-// run times and flags expressions it can't read. Core (croner) stays the judge on save.
+// A small 5-field cron reader (UTC) that previews a feed provider's next run times. Core accepts more
+// forms (seconds, `L`, `W`, `#`, `FRI-SUN`), so an expression this can't read has no preview but may
+// be right: core judges it on save.
 
 interface Field {
   min: number;
@@ -139,7 +140,7 @@ function matchesDay(c: Cron, d: Date): boolean {
 }
 
 /** The next `count` run times after `from`, in UTC (bounded search: nine years, since 29
- * February can be eight away). */
+ * February can be eight away); null when this reader can't read the expression. */
 export function nextRuns(expr: string, count = 3, from = new Date()): Date[] | null {
   const c = parseCron(expr);
   if (!c) return null;

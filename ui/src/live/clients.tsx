@@ -16,11 +16,10 @@ import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import {
   useDeviceProtection,
-  useLogsPage,
   useLogTotals,
   useSeenDevices,
   useSeenDevicesPages,
-  type LogsPageFilter,
+  type LogsScope,
   type LogTotalsFilter,
 } from "@/api/queries/telemetry";
 import {
@@ -103,6 +102,7 @@ import {
   LiveRecentQueriesSection,
   LiveTopDomainsSection,
   scopedQueriesFilters,
+  useRecentQueries,
 } from "./edge-telemetry";
 import { shouldSelectLiveRow } from "./helpers";
 import { encodeNetworkKey } from "./network-model";
@@ -1430,17 +1430,16 @@ function ObservedProtectionHistorySection({
 function buildActivityLogFilters(
   logFilter: ReturnType<typeof resolveClientLogFilter>,
   rangeParams: ReturnType<typeof metricsRangeParams>,
-): { totalsFilter: LogTotalsFilter | null; logsFilter: LogsPageFilter | null } {
-  if (!logFilter) return { totalsFilter: null, logsFilter: null };
-  const base: LogsPageFilter = {
-    ...rangeParams,
+): { totalsFilter: LogTotalsFilter | null; logsScope: LogsScope | null } {
+  if (!logFilter) return { totalsFilter: null, logsScope: null };
+  const logsScope = {
     ...(logFilter.edge ? { edge: logFilter.edge } : {}),
     ...(logFilter.device ? { device: logFilter.device } : {}),
     ...(logFilter.source_addr ? { source_addr: logFilter.source_addr } : {}),
   };
   return {
-    totalsFilter: { ...base, most: true },
-    logsFilter: base,
+    totalsFilter: { ...rangeParams, ...logsScope, most: true },
+    logsScope,
   };
 }
 
@@ -1554,18 +1553,14 @@ function ClientActivityTab({
     return scopedQueriesFilters(range, selectedDecisions, scope);
   }, [logFilter, range, selectedDecisions]);
 
-  const { totalsFilter, logsFilter } = buildActivityLogFilters(logFilter, rangeParams);
+  const { totalsFilter, logsScope } = buildActivityLogFilters(logFilter, rangeParams);
   const totalsQuery = useLogTotals(totalsFilter, { keepPrevious });
-  const logsQuery = useLogsPage(logsFilter, { limit: 25 });
+  const recentQueries = useRecentQueries(logsScope, range);
   const protectionQuery = useDeviceProtection(controllerId ?? undefined, rangeParams, resolvedEdge, {
     enabled: Boolean(controllerId),
     keepPrevious,
   });
 
-  const records = useMemo(
-    () => (logsQuery.data?.pages ?? []).flatMap((p) => p.items),
-    [logsQuery.data],
-  );
   const profilesUsed = totalsQuery.data?.most?.profiles ?? [];
   const knownProfileIds = useMemo(
     () => new Set(profiles.map((p) => p.id).filter((id): id is string => Boolean(id))),
@@ -1643,19 +1638,7 @@ function ClientActivityTab({
       />
 
       {logFilter && (
-        <LiveRecentQueriesSection
-          records={records}
-          isPending={logsQuery.isPending}
-          error={logsQuery.error}
-          paging={{
-            hasNextPage: logsQuery.hasNextPage,
-            loading: logsQuery.isFetching,
-            loadingMore: logsQuery.isFetchingNextPage,
-            onLoadMore: () => void logsQuery.fetchNextPage(),
-          }}
-          onRetry={() => void logsQuery.refetch()}
-          onResetRange={onRangeChange}
-        />
+        <LiveRecentQueriesSection {...recentQueries} onResetRange={onRangeChange} />
       )}
 
       {logFilter && totalsQuery.data?.most && (
