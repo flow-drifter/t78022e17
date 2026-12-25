@@ -918,14 +918,15 @@ impl Worker {
                 self.sync_nat_ledger(&cfg, ctx.site.as_deref(), &out.rules, &out.live_descriptions)
                     .await;
             }
-            // Released rules Core has dismissed too: the ledger still accounts for them.
+            // The ledger still accounts for released rules that Core has dismissed. Any other rule on
+            // it that neither Core nor this pass knows is left over, from an earlier core.db say.
             let recorded = self
                 .load_ledger(&cfg, ctx.site.as_deref(), ResourceKind::NatRule)
                 .await;
             self.nat_untracked = out
                 .untracked
                 .into_iter()
-                .filter(|u| !recorded.iter().any(|r| r.unifi_id == u.unifi_id))
+                .filter(|u| !recorded.iter().any(|r| r.released && r.unifi_id == u.unifi_id))
                 .collect();
         }
         self.set_nat_condition(&out.results, &out.rules);
@@ -1910,10 +1911,17 @@ impl Worker {
             self.sync_nat_ledger(cfg, site_name, &BTreeMap::new(), &live_descriptions)
                 .await;
         }
+        // As in `nat_pass`, but only with Core's grant, which comes with its list of the rules it
+        // knows: without one, a rule on the ledger may be missing here because Core is away.
+        let told = granted(cfg, req.authority.as_ref());
         let recorded = self.load_ledger(cfg, site_name, ResourceKind::NatRule).await;
         self.nat_untracked = nat::find_untracked(nat_rules, &known, site_name)
             .into_iter()
-            .filter(|u| !recorded.iter().any(|r| r.unifi_id == u.unifi_id))
+            .filter(|u| {
+                !recorded
+                    .iter()
+                    .any(|r| (r.released || !told) && r.unifi_id == u.unifi_id)
+            })
             .collect();
         self.set_nat_condition(&st.applied.controller_nat, &st.applied.controller_nat_rules);
     }

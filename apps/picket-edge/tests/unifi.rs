@@ -3850,6 +3850,98 @@ mod nat_rules {
         r.shutdown().await;
     }
 
+    /// The `PicketEdge:` rules reported as left over, by id.
+    fn left_over(r: &Running) -> Vec<String> {
+        let conditions = r.edge.conditions.snapshot();
+        let held = conditions
+            .iter()
+            .find(|c| c.kind == "unifi_nat" && c.key.as_deref() == Some("untracked"));
+        let Some(detail) = held.and_then(|c| c.detail.as_ref()) else {
+            return vec![];
+        };
+        let resources = detail["resources"].as_array().unwrap();
+        resources
+            .iter()
+            .map(|r| r["unifi_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// A rule this edge made that Core doesn't know any more (a new core.db) is reported, and left
+    /// alone. While Core is only away, also over a restart of the edge, it isn't.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_recorded_rule_core_does_not_know_is_reported_as_left_over() {
+        use picket_unifi::ledger::{ManagedOwner, StateLedger};
+
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_nat(vec![]).await;
+        let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+        let mut i = managed("k4", "192.0.2.1:5353");
+        i.generation = "gen1".into();
+        let owned = reserve_and_own_nat(&core, &r, &env, &f, &i).await;
+        let id = owned.rule_id.clone().unwrap();
+        // Core records it, so that it isn't the edge's to keep any more.
+        serve_nat(&core, &env, &f, &[i], &[owned]);
+        let acknowledged = || {
+            let st = r.edge.state.get();
+            st.unifi_nat.is_empty() && !st.applied.controller_nat_rules.is_empty()
+        };
+        assert!(wait_until(T, acknowledged).await);
+        let ledger = d.data.join("unifi-state.json");
+        let recorded = || {
+            StateLedger::load(&ledger, ManagedOwner::Edge)
+                .is_ok_and(|l| l.resources.iter().any(|x| x.unifi_id == id))
+        };
+        assert!(wait_until(T, recorded).await);
+        let active = r.edge.active().config_hash.clone().unwrap();
+        let stored = || {
+            let st = r.edge.state.get();
+            st.configs.iter().any(|c| c.hash == active)
+        };
+        assert!(wait_until(T, stored).await);
+        let edge = Arc::clone(&r.edge);
+        r.shutdown().await;
+        // A restart can clear the edge's list of rules before its stored config is live.
+        edge.state
+            .update(|s| s.applied.controller_nat_rules.clear())
+            .unwrap();
+        drop(edge);
+
+        // Core answers neither sessions nor manifests; it only takes the read.
+        let reads = core.with(|s| {
+            s.config_unavailable = true;
+            s.session_status = Some(503);
+            s.inventories.len()
+        });
+        let r = start(&d, tuning(&d)).await;
+        let read = || core.with(|s| s.inventories[reads..].iter().any(|i| i.complete));
+        assert!(wait_until(T, read).await);
+        assert_eq!(left_over(&r), Vec::<String>::new());
+
+        // Back, with a new database: it grants writes, but knows neither the network nor the rule.
+        core.with(|s| {
+            s.config_unavailable = false;
+            s.session_status = None;
+        });
+        serve_nat(&core, &env, &f, &[], &[]);
+        let gone_from_requests = || {
+            let req = r.edge.controller.requests();
+            req.authority.is_some() && req.nat_rules.is_empty()
+        };
+        assert!(wait_until(T, gone_from_requests).await);
+        let reported = || {
+            r.edge.controller.hint();
+            left_over(&r) == [id.clone()]
+        };
+        assert!(
+            wait_until(T, reported).await,
+            "{:?}",
+            r.edge.conditions.snapshot()
+        );
+        assert_eq!(count(&f, Method::DELETE), 0);
+        r.shutdown().await;
+    }
+
     /// During an unconfirmed update trial, `picket-edge` must neither apply controller writes nor
     /// delete/reconcile NAT rules or sweep `unifi-state.json`; once confirmed, deferred writes and
     /// NAT cleanup proceed immediately.

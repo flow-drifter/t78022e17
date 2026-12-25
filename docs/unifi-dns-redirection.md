@@ -432,7 +432,8 @@ they go on bypassing the filter after the edge is back:
 - **Untracked rules and explicit cleanup.** Live UniFi NAT rules and firewall policies carrying
   the `PicketEdge:` prefix without matching a tracked or released id in `<data_dir>/unifi-state.json`
   raise the alert-only conditions `unifi_nat:untracked` / `unifi_nat:dns_firewall_untracked`
-  (never auto-deleted). Editing a managed policy to remove its `PicketEdge:` prefix or description
+  (never auto-deleted). So does a NAT rule tracked there that Core doesn't know, after a new `core.db`
+  say, unless it was released. Editing a managed policy to remove its `PicketEdge:` prefix or description
   marker (`PicketEdge:DNSFW[<kind>:<zone_id>]`) hands ownership to the administrator (`released: true`)
   so Picket stops modifying or recreating it while it remains in UniFi. `picket-edge-update uninstall`
   ([edge-uninstall.md](edge-uninstall.md)) runs the cleanup itself. To disconnect a stopped edge without uninstalling it, run `picket-edge cleanup-unifi` (read-only preview by default) and
