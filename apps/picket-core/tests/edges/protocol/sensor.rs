@@ -163,3 +163,97 @@ async fn a_sensors_token_reaches_the_edge_as_a_hash_until_it_is_taken_away() {
     let r = common::feeds::ui(&c, Method::DELETE, "/edges/none/sensor-token");
     assert_eq!(r.send().await.unwrap().status(), StatusCode::NOT_FOUND);
 }
+
+/// The reader on the gateway: the edge's setting switches it on in its config, its state and totals
+/// are on the edge's page, a reader that doesn't work raises an alert that says why, and an alert
+/// for a name it saw names no sensor.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gateways_reader_is_switched_on_for_an_edge_and_shows_whether_it_works() {
+    let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let path = format!("/edges/{}", a.id);
+    let status = || async {
+        let (st, v) = common::bundles::get(&c, &format!("{path}/status")).await;
+        assert_eq!(st, StatusCode::OK);
+        v
+    };
+    let set = |on: bool| {
+        let (c, path) = (&c, &path);
+        async move {
+            let (_, now) = common::bundles::get(c, &format!("{path}/resolved")).await;
+            let mut body = now["stored"].clone();
+            body["name_reader"] = on.into();
+            let r = common::feeds::ui(c, Method::PUT, path)
+                .header("if-match", now["revision"].as_str().unwrap())
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = r.status();
+            assert!(status.is_success(), "{status}: {}", r.text().await.unwrap());
+        }
+    };
+    let served = |on: Value| {
+        let a = &a;
+        async move {
+            let is = || async {
+                let (status, _, config) = a.config(None).await;
+                status == 200 && config["config_id"].is_string() && config["name_reader"] == on
+            };
+            assert!(eventually(is).await, "the edge's config has {on}");
+        }
+    };
+    served(Value::Null).await;
+    assert_eq!(status().await["name_reader"], Value::Null, "off by default");
+    set(true).await;
+    served(json!(true)).await;
+    let page = status().await;
+    assert_eq!(page["name_reader"]["status"], Value::Null, "no heartbeat yet");
+    assert_eq!(page["sensor"], Value::Null);
+
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", now(), 1000, 0);
+    let since = ts(now() - jiff::SignedDuration::from_mins(10));
+    hb["sensor"] = json!({"received": 9, "blocked": 2});
+    hb["name_reader"] = json!({"reason": "accounting_off", "names": 9, "dropped": 1});
+    hb["conditions"] =
+        json!([{"kind": "name_reader_down", "since": since, "detail": {"reason": "accounting_off"}}]);
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(eventually(|| async { !status().await["name_reader"]["status"].is_null() }).await);
+    let reader = status().await["name_reader"].clone();
+    assert_eq!(
+        (
+            &reader["status"]["reason"],
+            &reader["status"]["dropped"],
+            &reader["names"]["blocked"]
+        ),
+        (&json!("accounting_off"), &json!(1), &json!(2)),
+        "{reader}"
+    );
+    let down = || async {
+        let key = format!("edge_name_reader_down:{}", a.id);
+        c.state.alerts.get_by_key(&key).await.unwrap()
+    };
+    assert!(eventually(|| async { down().await.is_some() }).await);
+    let alert = down().await.unwrap();
+    assert_eq!(
+        (alert.state, alert.severity),
+        (AlertState::Open, Severity::Warning)
+    );
+    assert!(alert.title.contains("Traffic Identification"), "{}", alert.title);
+
+    let seen = reached(1, json!({"source": "gateway"}));
+    assert_eq!(a.post_logs(&[seen]).await.status(), 200);
+    let key = format!("blocked_name_reached:{}:{MAC}:ads.example", a.id);
+    let alert = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert_eq!(
+        alert.title,
+        format!("{MAC} reached ads.example, which Picket blocks for it")
+    );
+    assert_eq!(status().await["name_reader"]["alerts"], 1);
+
+    set(false).await;
+    served(Value::Null).await;
+    assert_eq!(status().await["name_reader"], Value::Null);
+}

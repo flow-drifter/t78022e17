@@ -13,6 +13,7 @@ import {
   isControllerTrustChange,
   isNatCleanupDismissible,
   KEY_RE,
+  nameReaderWords,
   normalizeEdgeKey,
   normalizeSha256Pin,
   offeredRelease,
@@ -73,6 +74,13 @@ describe("edge facts and release wording", () => {
     const journalLost = diagLogWords({ destination: "journal", reason: "full", lost: 2 });
     expect(journalLost?.tone).toBe("attention");
     expect(journalLost?.text).toContain("2 lines lost");
+
+    const reader = (reason: string | null) => ({ status: { reason }, names: null, alerts: 0, max_alerts: 1000 });
+    expect(nameReaderWords(reader(null), true)).toEqual({ tone: "green", word: "Working" });
+    expect(nameReaderWords(reader("helper"), true).help).toContain("firewall helper");
+    expect(nameReaderWords(reader("something new"), true).help).toBe("something new");
+    expect(nameReaderWords(reader(null), false).tone).toBe("gray");
+    expect(nameReaderWords({ ...reader(null), status: null }, true).word).toBe("Waiting for the gateway");
 
     expect(connectionWords(true, null)).toEqual({ tone: "ok", word: "Online" });
     expect(connectionWords(false, null)).toEqual({ tone: "attention", word: "Never connected" });

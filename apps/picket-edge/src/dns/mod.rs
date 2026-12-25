@@ -511,6 +511,12 @@ pub fn spawn(edge: &Arc<Edge>, core: Option<Arc<CoreClient>>, required_listeners
     }
     {
         let e = Arc::clone(edge);
+        sup.spawn("name-reader", Kind::Background, move || {
+            crate::sensor::run_local(Arc::clone(&e))
+        });
+    }
+    {
+        let e = Arc::clone(edge);
         sup.spawn("dns-watchdog-query", Kind::Background, move || {
             pipeline::watchdog_loop(Arc::clone(&e))
         });

@@ -181,8 +181,36 @@ release.
 - **The kernel's default netfilter logger** is left alone: Suricata usually takes it over, which receiving
   copied packets doesn't need.
 
-Nothing opens the socket yet, so the reader never starts. The rule that copies the packets, the switch in
-Core and the alert when the reader doesn't work come next.
+**The rule.** A chain of its own in `mangle`, IPv4 and IPv6, jumped to from `FORWARD`, copies the first 10
+packets of each connection on TCP 80 and 443 and UDP 443 to NFLOG group 880 (UniFi uses 0 to 4). It never
+decides about a packet, and hardware acceleration, which takes over after 25, isn't affected.
+
+- The edge's helper keeps it, as it does Picket's other rules, so it comes back if something removes it
+  (`apps/picket-edge-helper/src/copies.rs`). It is there for as long as a connection of the edge to the
+  helper asks for it. So it needs no stored state, goes when the edge stops, and isn't part of the firewall
+  policy that DNS waits for.
+- Loading such a rule switches the kernel's counting of packets (`nf_conntrack_acct`) on for the whole
+  gateway. The helper therefore looks first, and where it is off neither sets nor keeps the rule. UniFi's
+  Traffic Identification switches it on. One gap is left: `iptables` checks all rules of a table at each
+  change. If UniFi switches the counting off and changes `mangle` before the helper's next look, up to 10
+  seconds later, the rule still there switches it on again.
+
+**The edge** (`apps/picket-edge/src/sensor/local.rs`) opens the socket once the rule is there. No token is
+needed: only the edge's user and root can enter the directory, systemd shows the reader this one socket,
+and each side checks the user of the other. The names go into the queue of the intake above, with the time
+at which they came, and are judged alike. A full queue drops a name instead of making the reader wait, and
+the number is shown. An event and alert from this source say `gateway`, and the alert doesn't mention a
+sensor.
+
+**Core.** The edge's setting `name_reader` switches it, off by default, also
+while Core holds a newer config back, with the same exception as for a sensor's token. The edge's page shows whether it works
+and its totals. If it hasn't worked steadily for two minutes, the edge reports `name_reader_down` with the reason, which
+raises `edge_name_reader_down` two minutes later. One that keeps stopping counts as not working. So silence isn't taken for "nothing found".
+
+**Names under load.** The trial lost up to 21% of the names at 1,000 connections a second, because the client
+used the same source ports again within the 5 seconds for which Suricata remembers a connection whose end it
+can't see. With the change to Suricata a new SYN begins a new connection. In a network namespace all
+25,000 names of 2,800 connections a second came, with 76 MB of memory.
 
 ## What can't be seen
 
@@ -193,13 +221,21 @@ Core and the alert when the reader doesn't work come next.
 - A browser using an open connection for another host.
 - A name DNS would block only by its answer (an alias or an address) or by a lookup provider. It
   counts as not blocked.
-- A device connected directly to the gateway, unless the mirror port covers its port.
+- A device connected directly to the gateway, unless the mirror port covers its port. The reader on the
+  gateway sees it.
+- For the reader on the gateway: traffic within one network, which isn't routed, other ports than 80 and
+  443, and a QUIC connection that uses the same ports as another within a few seconds.
+- More than about 200 names a second for long: the rest is counted as not judged.
 
 ## Alternatives
 
 - **Give Suricata the block lists as rules.** It knows neither the device nor its profile, allow
   lists and temporary allows.
 - **Link Suricata into the edge.** A fault in it would stop DNS, and its licence would cover the edge.
+- **A proxy, or a parser of Picket's own.** The first is in the way of the traffic, the second is a new
+  parser of hostile input with elevated rights.
+- **Close the connection.** In the trial the hardware had taken 39 of 40 downloads over before the name was
+  judged.
 - **Ask Core.** Every name a client reached would go to Core, the allowed ones too.
 - **Report a block under the ordinary profile alone.** A device using its laxer profile as intended
   would raise alerts all day.

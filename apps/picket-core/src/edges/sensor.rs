@@ -1,4 +1,5 @@
-//! A network sensor's access to an edge, and the alert for a blocked name it saw a device reach
+//! A network sensor's access to an edge, the state of the gateway's own reader of names, and the
+//! alert for a blocked name one of them saw a device reach
 //! (`docs/decisions/0330-names-seen-by-a-sensor.md`).
 //!
 //! An edge takes names from one sensor, off while it has no token. Core makes the token, shows it
@@ -6,7 +7,7 @@
 
 use base64::Engine as _;
 use picket_api::logs::EventRecord;
-use picket_api::session::SensorStats;
+use picket_api::session::{NameReaderStatus, SensorStats};
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -34,6 +35,20 @@ pub struct SensorView {
     pub since: String,
     /// What became of the names it sent, as the edge's last heartbeat says; null before one that
     /// says.
+    pub names: Option<SensorStats>,
+    /// The edge's `blocked_name_reached` alerts, resolved ones included. At `max_alerts` no name
+    /// gets a new one until some are deleted.
+    pub alerts: i64,
+    pub max_alerts: i64,
+}
+
+/// The reader of connection names on an edge's gateway (`EdgeStatusView.name_reader`).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct NameReaderView {
+    /// How it is, as the edge's last heartbeat says; null before one that says.
+    pub status: Option<NameReaderStatus>,
+    /// What became of the names, those of a network sensor included if there is one; null before a
+    /// heartbeat that says.
     pub names: Option<SensorStats>,
     /// The edge's `blocked_name_reached` alerts, resolved ones included. At `max_alerts` no name
     /// gets a new one until some are deleted.
@@ -108,17 +123,35 @@ pub fn view(c: &Connection, edge: &str, names: Option<SensorStats>) -> rusqlite:
         .optional()?
         .flatten();
     let Some(since) = since else { return Ok(None) };
-    let alerts = c.query_row(
-        "SELECT count(*) FROM alerts WHERE kind = ?1 AND edge_id = ?2",
-        [KIND, edge],
-        |r| r.get(0),
-    )?;
     Ok(Some(SensorView {
         since,
         names,
-        alerts,
+        alerts: alerts(c, edge)?,
         max_alerts: MAX_PER_EDGE_KIND,
     }))
+}
+
+/// The state of `edge`'s own reader, which is switched on.
+pub fn reader_view(
+    c: &Connection,
+    edge: &str,
+    status: Option<NameReaderStatus>,
+    names: Option<SensorStats>,
+) -> rusqlite::Result<NameReaderView> {
+    Ok(NameReaderView {
+        status,
+        names,
+        alerts: alerts(c, edge)?,
+        max_alerts: MAX_PER_EDGE_KIND,
+    })
+}
+
+fn alerts(c: &Connection, edge: &str) -> rusqlite::Result<i64> {
+    c.query_row(
+        "SELECT count(*) FROM alerts WHERE kind = ?1 AND edge_id = ?2",
+        [KIND, edge],
+        |r| r.get(0),
+    )
 }
 
 /// The alert a `blocked_name_reached` event raises: one per edge, device and name, its count going
@@ -148,16 +181,19 @@ pub fn alert(tx: &Transaction<'_>, edge: &str, e: &EventRecord) -> rusqlite::Res
             ..Default::default()
         },
     )?;
+    let device = crate::util::sanitize_for_message(device.as_deref().unwrap_or(mac), 128);
+    let reached = crate::util::sanitize_for_message(name, 256);
+    let title = if text("source") == Some("gateway") {
+        format!("{device} reached {reached}, which Picket blocks for it")
+    } else {
+        format!("A sensor saw {device} reach {reached}, which Picket blocks for it")
+    };
     let connections = number("connections").map_or(1, |n| u32::try_from(n).unwrap_or(u32::MAX));
     let spec = RaiseSpec::new(
         KIND,
         Severity::Warning,
         format!("{KIND}:{edge}:{mac}:{name}"),
-        format!(
-            "A sensor saw {} reach {}, which Picket blocks for it",
-            crate::util::sanitize_for_message(device.as_deref().unwrap_or(mac), 128),
-            crate::util::sanitize_for_message(name, 256),
-        ),
+        title,
         json!({
             "edge": edge, "device": mac, "mac": mac, "device_key": format!("mac:{mac}"),
             "source_addr": source_addr, "name": name,

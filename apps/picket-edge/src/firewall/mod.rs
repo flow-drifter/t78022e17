@@ -1370,6 +1370,11 @@ impl Drop for ReleaseHold<'_> {
 }
 
 impl FwClient {
+    /// Where picket-edge-helper listens.
+    pub fn helper_socket(&self) -> &std::path::Path {
+        &self.tuning.socket
+    }
+
     pub fn new(
         tuning: FwTuning,
         neighbours: Arc<Neighbours>,

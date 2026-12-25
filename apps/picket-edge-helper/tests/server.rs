@@ -595,3 +595,37 @@ async fn dump_pages_a_large_set_within_the_frame_limit() {
         .await;
     assert_eq!(r["data"]["code"], "cursor_expired");
 }
+
+/// The rule for connection names lasts as long as the connections that asked for it.
+#[tokio::test]
+async fn copies_last_as_long_as_the_connection() {
+    let h = harness(admin_cfg());
+    let there = |h: &H| {
+        h.b.table(Family::V4, TableName::Mangle)
+            .chain(picket_edge_helper::copies::NAMES)
+            .is_some()
+    };
+    let mut a = Client::connect(&h).await;
+    let mut b = Client::connect(&h).await;
+    for c in [&mut a, &mut b] {
+        let r = c.call("copy_packets", json!({})).await;
+        assert_eq!(r["data"], json!({"in_place": true}), "{r}");
+    }
+    assert!(there(&h));
+    drop(a);
+    assert_eq!(b.call("copy_packets", json!({})).await["data"]["in_place"], true);
+    h.b.st().conntrack_accounting = false;
+    let r = b.call("copy_packets", json!({})).await;
+    assert_eq!(r["data"], json!({"in_place": false, "reason": "accounting_off"}));
+    h.b.st().conntrack_accounting = true;
+    b.call("copy_packets", json!({})).await;
+    assert!(there(&h));
+    drop(b);
+    timeout(Duration::from_secs(30), async {
+        while there(&h) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the rule goes with the last connection");
+}

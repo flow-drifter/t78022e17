@@ -104,9 +104,10 @@ pub fn run(o: &Options) -> anyhow::Result<()> {
             let Some(mut report) = report(line) else { return };
             if let Report::Alive(c) = &mut report {
                 c.lost = overruns(pid);
-                if life.shows(*c) {
-                    alive = Instant::now();
+                if !life.shows(*c) {
+                    return;
                 }
+                alive = Instant::now();
             }
             if serde_json::to_writer(&mut reports, &report).is_ok() {
                 reports.push(b'\n');

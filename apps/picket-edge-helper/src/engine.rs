@@ -19,9 +19,11 @@ use picket_helper_api::helper::{
     HelperError, IfName, ListenerTarget, LocalDst, MAX_LOCAL_DST_NETS, MAX_LOCAL_DST_TOTAL, RedirectCheck,
     RulesRepaired, SetStatus, error_code, sets,
 };
+use picket_helper_api::names::RuleResponse;
 use tokio::sync::oneshot;
 
 use crate::backend::{Backend, kernel_set};
+use crate::copies::{Copies, NAMES};
 use crate::ipset::{CreateSpec, SetFamily, SetHeader, SetType};
 use crate::iptables::layout::{self, CatchAll, DNS6, FWD, MON, OUR_CHAINS, Scopes};
 use crate::iptables::model::{Rule, Table};
@@ -204,8 +206,9 @@ struct LocalSetWalk {
 }
 
 pub struct Engine<B: Backend> {
-    b: Arc<B>,
-    shared: Arc<Shared>,
+    pub(crate) b: Arc<B>,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) copies: Copies,
     desired: Desired,
     has_rules: bool,
     /// The bytes of `rules.json` as last read or written: an unchanged file isn't rewritten
@@ -313,6 +316,7 @@ impl<B: Backend> Engine<B> {
         Self {
             b,
             shared,
+            copies: Copies::default(),
             desired: Desired::default(),
             has_rules: false,
             disabled: false,
@@ -668,6 +672,9 @@ impl<B: Backend> Engine<B> {
         self.disabled = true;
         self.dns_bypass = false;
         let mut left = self.pass(Mode::Apply).pending;
+        if self.copies.failed {
+            left.push(format!("the chain {NAMES} in the mangle tables"));
+        }
         for f in Family::BOTH {
             for t in [TableName::Filter, TableName::Nat] {
                 if let Err(e) = self.remove_chains(f, t) {
@@ -1996,6 +2003,8 @@ impl<B: Backend> Engine<B> {
             rep.pending.push("persist".into());
         }
         restored |= self.check_nat(now, force_nat, addresses_read, &mut rep.pending);
+        // Last, so that it holds up nothing that filtering needs, and never among what is pending.
+        restored |= self.sync_copies();
         self.last_pass_restored = restored;
         // An incomplete `disable` (jumps still seen on read-back) clears `tables_ok` even when
         // `pending` is empty, keeping the 2 s retry interval until removal is confirmed.
@@ -2435,6 +2444,9 @@ pub enum Cmd {
     Disable(oneshot::Sender<ApplyResponse>),
     Enable(oneshot::Sender<ApplyResponse>),
     DnsBypass(bool, oneshot::Sender<ApplyResponse>),
+    /// A connection asked for the rule for connection names, or no longer does
+    /// ([`Shared::copies_wanted`]).
+    Copies(oneshot::Sender<RuleResponse>),
     /// Coalesced wake for external triggers stored in [`Shared::take_wake`].
     Trigger,
     Shutdown(oneshot::Sender<()>),
@@ -2752,6 +2764,13 @@ pub fn run_with_watcher<B: Backend>(
                     reason = "best-effort channel send; receiver may have dropped"
                 )]
                 let _ = tx.send(resp);
+            }
+            Ok(Cmd::Copies(tx)) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort channel send; receiver may have dropped"
+                )]
+                let _ = tx.send(engine.copies());
             }
             Ok(Cmd::Shutdown(tx)) => {
                 engine.shutdown();

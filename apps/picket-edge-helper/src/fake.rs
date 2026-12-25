@@ -315,6 +315,7 @@ pub struct FakeState {
     pub conntrack_errors: VecDeque<ExecError>,
     /// While set, every `flush_dns_conntrack` call fails with a timeout.
     pub conntrack_fail: bool,
+    pub conntrack_accounting: bool,
 }
 
 pub struct FakeBackend {
@@ -341,6 +342,7 @@ impl FakeBackend {
         for f in Family::BOTH {
             tables.insert((f, TableName::Filter), FakeTable::from_text(FILTER_BASE));
             tables.insert((f, TableName::Nat), FakeTable::from_text(NAT_BASE));
+            tables.insert((f, TableName::Mangle), FakeTable::from_text(FILTER_BASE));
         }
         Self {
             state: Mutex::new(FakeState {
@@ -377,6 +379,7 @@ impl FakeBackend {
                 conntrack_answering: Vec::new(),
                 conntrack_errors: VecDeque::new(),
                 conntrack_fail: false,
+                conntrack_accounting: true,
             }),
             gate: Arc::new((Mutex::new(None), Condvar::new())),
             probe_hang: AtomicBool::new(false),
@@ -775,6 +778,10 @@ impl Backend for FakeBackend {
             .unwrap_or_default())
     }
 
+    fn conntrack_accounting(&self) -> io::Result<bool> {
+        Ok(self.st().conntrack_accounting)
+    }
+
     fn bridge_table(&self, table: &str) -> Result<String, ExecError> {
         let mut st = self.st();
         st.bridge_reads.push(table.into());
@@ -802,6 +809,8 @@ impl Backend for FakeBackend {
         // The table its `*table` line names, as iptables-restore reads it.
         let name = if text.lines().any(|l| l.trim() == "*nat") {
             TableName::Nat
+        } else if text.lines().any(|l| l.trim() == "*mangle") {
+            TableName::Mangle
         } else {
             TableName::Filter
         };

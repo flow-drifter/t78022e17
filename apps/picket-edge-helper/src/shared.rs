@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use picket_helper_api::helper::{ApplyResponse, Conditions, InterfaceMode, RulesRepaired, SetStatus};
@@ -151,6 +151,17 @@ pub struct Shared {
     /// `Apply` that creates one still emits `rules_repaired` so the edge resends the refused
     /// grant. Bounded by [`MAX_NO_SET_NAMES`].
     no_set_seen: Mutex<HashSet<String>>,
+    /// Connections that want the rule for connection names ([`CopiesWanted`]).
+    copies: AtomicUsize,
+}
+
+/// A connection's wish for the rule for connection names (`copies.rs`), as long as it lasts.
+pub struct CopiesWanted(Arc<Shared>);
+
+impl Drop for CopiesWanted {
+    fn drop(&mut self) {
+        self.0.copies.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 const MAX_NO_SET_NAMES: usize = 256;
@@ -168,6 +179,15 @@ pub struct PendingApply {
 impl Shared {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub fn want_copies(self: &Arc<Self>) -> CopiesWanted {
+        self.copies.fetch_add(1, Ordering::SeqCst);
+        CopiesWanted(Arc::clone(self))
+    }
+
+    pub fn copies_wanted(&self) -> bool {
+        self.copies.load(Ordering::SeqCst) > 0
     }
 
     /// Leaves `desired` for the engine, replacing (and freeing) any apply still waiting. True

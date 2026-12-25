@@ -113,6 +113,7 @@ function edgeDefaults(): Rec {
     firewall: { ack_wait_ms: 20 },
     limits: { client_inflight: 64, client_qps: 100, max_rrset_records: 256 },
     logging: { batch_max: 1000, spool_after_s: 5, spool_max_mib: 256, ssd_spool_max_mib: null, query_waterfall: false },
+    name_reader: false,
     overlay_budget_mib: 16,
     verdict_budget_mib: 16,
   };

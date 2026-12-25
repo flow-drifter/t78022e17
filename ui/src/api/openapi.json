@@ -992,7 +992,7 @@
               "$ref": "#/components/schemas/Duration"
             },
             "default": {},
-            "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd`, `edge_bundles_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `feed_files_failing`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.\nA redirect rule that went missing unexpectedly raises `edge_redirect_missing` at once,\nwhatever its delay, until the edge verifies the redirect again.",
+            "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown`, `edge_fw_catch_all` and `edge_name_reader_down` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd`, `edge_bundles_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `feed_files_failing`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.\nA redirect rule that went missing unexpectedly raises `edge_redirect_missing` at once,\nwhatever its delay, until the edge verifies the redirect again.",
             "type": "object"
           },
           "evidence_per_alert": {
@@ -5915,6 +5915,11 @@
             "default": "",
             "type": "string"
           },
+          "name_reader": {
+            "default": false,
+            "description": "Read the names of new connections on the gateway, and alert when a device reaches one that\nPicket blocks for it (`docs/decisions/0330-names-seen-by-a-sensor.md`).",
+            "type": "boolean"
+          },
           "overlay_budget_mib": {
             "default": 16,
             "description": "Per-edge total of bundle and verdict-set overlays in MiB.",
@@ -6518,6 +6523,17 @@
           "name": {
             "type": "string"
           },
+          "name_reader": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NameReaderView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The reader of connection names on the gateway; null while it is switched off."
+          },
           "named": {
             "items": {
               "$ref": "#/components/schemas/NamedVersion"
@@ -6722,6 +6738,11 @@
           "name": {
             "default": "",
             "type": "string"
+          },
+          "name_reader": {
+            "default": false,
+            "description": "Read the names of new connections on the gateway, and alert when a device reaches one that\nPicket blocks for it (`docs/decisions/0330-names-seen-by-a-sensor.md`).",
+            "type": "boolean"
           },
           "overlay_budget_mib": {
             "default": 16,
@@ -15015,6 +15036,89 @@
         ],
         "type": "object"
       },
+      "NameReaderStatus": {
+        "description": "The reader of connection names on the gateway (`docs/decisions/0330-names-seen-by-a-sensor.md`).\n`names` and `dropped` count since the edge started or the reader was switched on.",
+        "properties": {
+          "dropped": {
+            "default": 0,
+            "description": "Of those, the ones not judged, as too many came at once.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lost": {
+            "default": 0,
+            "description": "How often since then the kernel had no room for more packets.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "names": {
+            "default": 0,
+            "description": "Names it read.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "packets": {
+            "default": 0,
+            "description": "Packets it has read since it last started. Brought up to date only when another one comes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "default": null,
+            "description": "Why it isn't working: `accounting_off` (the kernel doesn't count the packets of connections),\n`helper` (the firewall helper doesn't answer), `helper_disabled` (it was disabled by hand),\n`not_running` (the reader doesn't run or keeps stopping), or a text. Null while it works.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "NameReaderView": {
+        "description": "The reader of connection names on an edge's gateway (`EdgeStatusView.name_reader`).",
+        "properties": {
+          "alerts": {
+            "description": "The edge's `blocked_name_reached` alerts, resolved ones included. At `max_alerts` no name\ngets a new one until some are deleted.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "max_alerts": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "names": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SensorStats"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What became of the names, those of a network sensor included if there is one; null before a\nheartbeat that says."
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NameReaderStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How it is, as the edge's last heartbeat says; null before one that says."
+          }
+        },
+        "required": [
+          "alerts",
+          "max_alerts"
+        ],
+        "type": "object"
+      },
       "NamedState": {
         "enum": [
           "active",
@@ -22377,14 +22481,14 @@
                       "$ref": "#/components/schemas/Duration"
                     },
                     "default": {},
-                    "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd`, `edge_bundles_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `feed_files_failing`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.\nA redirect rule that went missing unexpectedly raises `edge_redirect_missing` at once,\nwhatever its delay, until the edge verifies the redirect again.",
+                    "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown`, `edge_fw_catch_all` and `edge_name_reader_down` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd`, `edge_bundles_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `feed_files_failing`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.\nA redirect rule that went missing unexpectedly raises `edge_redirect_missing` at once,\nwhatever its delay, until the edge verifies the redirect again.",
                     "type": "object"
                   },
                   {
                     "type": "null"
                   }
                 ],
-                "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd`, `edge_bundles_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `feed_files_failing`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.\nA redirect rule that went missing unexpectedly raises `edge_redirect_missing` at once,\nwhatever its delay, until the edge verifies the redirect again."
+                "description": "Alert kind → how long its condition must hold before it fires, 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown`, `edge_fw_catch_all` and `edge_name_reader_down` 2 min;\n`edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,\n`edge_spool_off_ssd`, `edge_bundles_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `feed_files_failing`, `sqs_queue_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.\nA redirect rule that went missing unexpectedly raises `edge_redirect_missing` at once,\nwhatever its delay, until the edge verifies the redirect again."
               },
               "evidence_per_alert": {
                 "anyOf": [
@@ -27202,6 +27306,7 @@
                 "edge_fw_drift",
                 "edge_helper_unreachable",
                 "edge_ssd_unavailable",
+                "edge_name_reader_down",
                 "edge_diag_off_ssd",
                 "edge_spool_off_ssd",
                 "edge_bundles_off_ssd",

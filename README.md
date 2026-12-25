@@ -164,6 +164,8 @@ Browsers share cookies across ports on a host. Give Core a dedicated hostname in
 
 Core serves the rules of its Suricata feeds as their publishers wrote them, for `suricata-update`:
 see [Giving a Suricata sensor Picket's rules](docs/suricata-sensor.md).
+The gateway can also alert when a device reaches a blocked name by its address: see
+[Alerts for blocked names reached by address](docs/connection-names.md).
 
 ## Uploading a feed file from a script
 

@@ -496,9 +496,44 @@ pub struct Heartbeat {
     /// Active DNS, DoT and DoH listener endpoints on the gateway.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dns_endpoints: Vec<DnsEndpoint>,
-    /// The names a network sensor sent, in totals; left out while no sensor is set up.
+    /// What became of the names a network sensor sent and the gateway's reader saw, in totals; left
+    /// out while there is neither.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sensor: Option<SensorStats>,
+    /// The reader of connection names on the gateway; left out while it is switched off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_reader: Option<NameReaderStatus>,
+}
+
+/// The reader of connection names on the gateway (`docs/decisions/0330-names-seen-by-a-sensor.md`).
+/// `names` and `dropped` count since the edge started or the reader was switched on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct NameReaderStatus {
+    /// Why it isn't working: `accounting_off` (the kernel doesn't count the packets of connections),
+    /// `helper` (the firewall helper doesn't answer), `helper_disabled` (it was disabled by hand),
+    /// `not_running` (the reader doesn't run or keeps stopping), or a text. Null while it works.
+    pub reason: Option<String>,
+    /// Names it read.
+    pub names: u64,
+    /// Of those, the ones not judged, as too many came at once.
+    pub dropped: u64,
+    /// Packets it has read since it last started. Brought up to date only when another one comes.
+    pub packets: u64,
+    /// How often since then the kernel had no room for more packets.
+    pub lost: u64,
+}
+
+/// Why the reader of connection names isn't working.
+pub mod name_reader_reason {
+    /// The kernel doesn't count the packets of connections.
+    pub use picket_helper_api::names::ACCOUNTING_OFF;
+    /// The firewall helper was disabled by hand.
+    pub use picket_helper_api::names::DISABLED;
+    /// The firewall helper doesn't answer.
+    pub const HELPER: &str = "helper";
+    /// It doesn't run, hasn't shown that it is alive, or keeps stopping.
+    pub const NOT_RUNNING: &str = "not_running";
 }
 
 /// What became of the names a network sensor sent since the edge started
@@ -935,6 +970,9 @@ pub const MEMORY_LOW_HYSTERESIS: u64 = 32 << 20;
 
 /// Condition kinds (api.md §3).
 pub mod condition_kind {
+    /// The reader of connection names is switched on but hasn't worked steadily for two minutes. Detail
+    /// `{"reason": …}` ([`super::NameReaderStatus::reason`]).
+    pub const NAME_READER_DOWN: &str = "name_reader_down";
     pub const UPSTREAM_DOWN: &str = "upstream_down";
     pub const REDIRECT_MISSING: &str = "redirect_missing";
     pub const HELPER_UNREACHABLE: &str = "helper_unreachable";

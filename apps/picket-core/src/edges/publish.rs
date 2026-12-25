@@ -936,6 +936,7 @@ impl Publisher {
             unifi_networks: crate::unifi::nat::applied(&shared.unifi, &shared.model, def),
             dns_cleanup_pending: crate::unifi::nat::cleanup_pending(&shared.unifi, &shared.model, def),
             sensor_token: super::sensor::token_hash(state, edge).await?,
+            name_reader: def.settings.name_reader,
             chrome_major: shared.chrome_major,
         })
     }

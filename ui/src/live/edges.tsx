@@ -130,6 +130,7 @@ import {
 import { relativeTime, timestamp } from "../../console/time";
 import type { TimeSpan } from "../../console/time-span";
 import { corePortDefaults } from "./defaults";
+import { ConnectionNamesSection } from "./connection-names";
 import { connectedClientsForDevice } from "./client-model";
 import {
   EdgeConditionsAndAlertsSection,
@@ -1422,6 +1423,19 @@ const EDGE_SETTING_GROUPS: readonly EdgeSettingGroupDef[] = [
         path: "auto_update",
         label: "Install Picket edge updates automatically",
         help: "The gateway installs eligible Picket releases from Core. This setting does not update UniFi firmware.",
+        kind: "bool",
+      },
+    ],
+  },
+  {
+    title: "Names of connections",
+    description:
+      "An app can reach a blocked name without asking DNS, if it knows the address and an allowed name shares it.",
+    settings: [
+      {
+        path: "name_reader",
+        label: "Alert when a device reaches a blocked name",
+        help: "The gateway reads the name in the first packets of each new web connection and compares it with the device's lists. It only alerts, it blocks nothing. Allowed names are neither stored nor sent. Needs Traffic Identification in UniFi, and up to 128 MB of the gateway's memory.",
         kind: "bool",
       },
     ],
@@ -3516,6 +3530,8 @@ function EdgeOverviewBody({
         openAlerts={openAlerts}
         go={go}
       />
+
+      <ConnectionNamesSection online={online} status={status} />
 
       <EdgeOperationalDetailsSection online={online} hasReported={hasReported} status={status} />
 

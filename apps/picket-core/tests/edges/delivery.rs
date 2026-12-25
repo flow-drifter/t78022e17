@@ -1261,6 +1261,27 @@ async fn too_many_secrets_hold_one_edge_and_the_others_still_converge() {
     let held = decision.held.expect("edge-a is held");
     assert_eq!(held.reason, HeldReason::TooLarge);
     assert!(held.message.contains("271 secrets"), "{}", held.message);
+    // The switch of the gateway's reader of names reaches it all the same, both ways.
+    let model = c.state.config.model_of(EntityKind::Edge).await.unwrap();
+    for on in [true, false] {
+        let mut def = model.edges[&a.id].clone();
+        def.settings.name_reader = on;
+        def.stored = None;
+        c.state
+            .db
+            .write(move |db| {
+                let tx = db.transaction()?;
+                picket_core::config::store::write_edge(&tx, &def)?;
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        c.state.edges.publisher.render(&c.state, None).await.unwrap();
+        let (served, decision) = c.state.edges.publisher.served(&a.id);
+        assert_eq!(decision.held.map(|h| h.reason), Some(HeldReason::TooLarge));
+        assert_eq!(served.unwrap().config.name_reader, on);
+    }
     // edge-b, which reported no key (nothing to seal), runs the new configuration.
     let (served_b, decision_b) = c.state.edges.publisher.served(&b.id);
     assert_eq!(decision_b.held, None);

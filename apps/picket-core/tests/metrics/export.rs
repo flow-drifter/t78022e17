@@ -314,8 +314,10 @@ const NOT_METRICS: &[&str] = &[
     "dns_endpoints",
     "guard",
     // The totals of a network sensor's names since the edge started
-    // (docs/decisions/0330-names-seen-by-a-sensor.md): edge status, not a series.
+    // (docs/decisions/0330-names-seen-by-a-sensor.md), and the gateway's own reader: edge status, not
+    // a series.
     "sensor",
+    "name_reader",
 ];
 
 /// Nested heartbeat fields that carry status metadata rather than time-series metrics.

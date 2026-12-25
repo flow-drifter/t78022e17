@@ -417,6 +417,7 @@ fn kernel_inner() {
     assert_eq!(rep.repaired, vec!["jump4:lo".to_string()]);
 
     unifi_layouts();
+    copies(&b, &shared, &mut e);
 
     // Per-device grants against real forwarding, in a network namespace of their own.
     let exe = std::env::current_exe().unwrap();
@@ -428,6 +429,38 @@ fn kernel_inner() {
         .status()
         .unwrap();
     assert!(st.success(), "the per-device grant scenario failed ({st})");
+}
+
+/// The rule for connection names, as the real `iptables-save` prints it: set once, put back, taken
+/// away, and never at the price of switching the kernel's counting of packets on.
+fn copies(b: &RealBackend, shared: &Arc<Shared>, e: &mut Engine<RealBackend>) {
+    use picket_edge_helper::copies::NAMES;
+    const ACCOUNTING: &str = "/proc/sys/net/netfilter/nf_conntrack_acct";
+    let there = || {
+        Family::BOTH.map(|f| {
+            let t = Table::parse(&b.save(f, TableName::Mangle).unwrap()).unwrap();
+            let jumps = t.chain("FORWARD").map_or(0, |c| c.rules.len());
+            (jumps, t.chain(NAMES).map(|c| c.rules.len()))
+        })
+    };
+    let (gone, set) = ([(0, None); 2], [(1, Some(2)); 2]);
+    let wanted = shared.want_copies();
+    std::fs::write(ACCOUNTING, "0").unwrap();
+    e.pass(Mode::Reassert);
+    assert_eq!(there(), gone);
+    assert_eq!(std::fs::read_to_string(ACCOUNTING).unwrap().trim(), "0");
+    std::fs::write(ACCOUNTING, "1").unwrap();
+    e.pass(Mode::Reassert);
+    assert_eq!(there(), set);
+    e.pass(Mode::Reassert);
+    assert!(!e.last_pass_restored(), "read back, it is as wanted");
+    b.restore(Family::V6, "*mangle\n-D FORWARD -j PICKET-NAMES\nCOMMIT\n")
+        .unwrap();
+    e.pass(Mode::Reassert);
+    assert_eq!(there(), set);
+    drop(wanted);
+    e.pass(Mode::Reassert);
+    assert_eq!(there(), gone);
 }
 
 const GRANTS: &str = "PICKET_HELPER_KERNEL_GRANTS";

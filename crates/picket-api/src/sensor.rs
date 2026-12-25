@@ -30,4 +30,27 @@ pub struct Observation {
     pub port: u16,
     pub kind: Kind,
     pub name: String,
+    /// Who saw it. A sensor doesn't say.
+    #[serde(skip)]
+    pub source: Source,
+}
+
+/// Who saw a connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    /// A sensor on the network, with its token.
+    #[default]
+    Sensor,
+    /// The reader on the gateway ([`picket_helper_api::names`]).
+    Gateway,
+}
+
+impl Source {
+    /// As a `blocked_name_reached` event names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Source::Sensor => "sensor",
+            Source::Gateway => "gateway",
+        }
+    }
 }
