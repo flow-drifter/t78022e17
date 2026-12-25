@@ -41,6 +41,7 @@ Each `LookupClient` reports an explicit runtime state (`LookupClientState`) alon
   `RateLimited`). Enters a timed pause honoring `Retry-After` (bounded) or exponential backoff
   (`FIRST_PAUSE`, doubling up to `MAX_PAUSE`). When the pause expires, a single probe call is
   admitted; a normal `Answer` restores `active`, while another rejection extends the pause.
+  A `Retry-After` of zero, or a date already past, backs off as if none came.
 - **`refused`**: triggered by HTTP `403` or an unmatched DNS `REFUSED` response (a DNS rule that
   explicitly matches `rcode = REFUSED` still evaluates as a normal verdict rule first). Repeated
   refusals reaching `breaker.failures` enter the same timed pause + single-probe recovery loop

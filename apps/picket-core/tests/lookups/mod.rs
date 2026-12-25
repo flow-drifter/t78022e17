@@ -205,6 +205,27 @@ impl Setup {
         }
     }
 
+    /// Saves provider q9 with `change` and waits until the lookups runtime uses it.
+    async fn update_q9(&self, change: impl FnOnce(&mut picket_core::config::model::LookupProviderDef)) {
+        let mut p = self.c.state.config.model().await.unwrap().lookup_providers["q9"].clone();
+        change(&mut p);
+        self.c
+            .state
+            .config
+            .apply(
+                EntityKind::LookupProvider,
+                Op::Update("q9".into(), serde_json::to_value(&p).unwrap()),
+                Actor::cli(),
+                Some(false),
+            )
+            .await
+            .unwrap();
+        wait_for("the lookups runtime to use the saved q9", 10, || async {
+            self.c.state.lookups.model().lookup_providers["q9"].settings == p.settings
+        })
+        .await;
+    }
+
     fn generation(&self, p: &str) -> String {
         self.c.state.lookups.model().lookup_providers[p]
             .cache_generation

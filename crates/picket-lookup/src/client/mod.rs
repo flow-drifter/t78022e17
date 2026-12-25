@@ -1643,13 +1643,19 @@ fn error_result(e: LookupError, redactor: &Redactor) -> CallResult {
         let text = redactor.redact(&format!("{e:#}"));
         cut(&text, MAX_MESSAGE).into()
     };
+    // A wait of zero (`Retry-After: 0`, or a date already past) asks for no pause at all: the
+    // same call would go out again at once, for as long as the provider rejects it. Back off as
+    // if it had named none.
+    let named = |wait: Option<Duration>| wait.filter(|d| !d.is_zero());
     match e {
-        LookupError::Rejected { retry_after } => CallResult::Rejected { retry_after },
+        LookupError::Rejected { retry_after } => CallResult::Rejected {
+            retry_after: named(retry_after),
+        },
         LookupError::Refused {
             retry_after,
             message: msg,
         } => CallResult::Refused {
-            retry_after,
+            retry_after: named(retry_after),
             message: cut(&redactor.redact(&msg), MAX_MESSAGE).into(),
         },
         LookupError::InvalidCredentials(e) => CallResult::InvalidCredentials { message: message(&e) },

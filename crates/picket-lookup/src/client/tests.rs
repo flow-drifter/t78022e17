@@ -813,6 +813,41 @@ async fn rejection_pauses_the_provider_then_one_probe() {
     assert_eq!((m.rejected, m.paused, m.breaker_open), (2, 3, 0));
 }
 
+/// A rejection that asks for a wait of zero pauses like one that names none, doubling, and the
+/// queue is told the same.
+#[tokio::test(start_paused = true)]
+async fn a_zero_retry_after_still_pauses() {
+    let f = fixture_with(
+        Role::Edge,
+        configurable(),
+        json!({"mode": "reject", "retry_after_s": 0}),
+        no_cache(),
+        &BTreeMap::new(),
+    );
+    for (calls, base) in [(1, 60), (2, 120)] {
+        match f
+            .client
+            .lookup_async("a.example", AsyncOptions::default())
+            .await
+            .result
+        {
+            AsyncResult::Rejected { retry_after } => assert_eq!(retry_after, None),
+            other => panic!("{other:?}"),
+        }
+        let left = f.client.paused_until().expect("paused") - Instant::now();
+        assert!(
+            left >= Duration::from_secs(base * 4 / 5) && left <= Duration::from_secs(base * 6 / 5),
+            "{left:?}"
+        );
+        assert_eq!(
+            sync(&f.client, "b.example").await.result,
+            SyncResult::Rejected { paused: true }
+        );
+        assert_eq!(f.module.calls(), calls);
+        tokio::time::advance(left).await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn limits_exhausted_apply_the_fail_mode() {
     let mut s = no_cache();
