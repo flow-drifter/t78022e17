@@ -502,6 +502,15 @@ impl StateLedger {
                 use std::os::unix::fs::PermissionsExt;
                 // Enforce exact mode regardless of process umask.
                 f.set_permissions(fs::Permissions::from_mode(mode))?;
+                // A command an administrator runs as root must leave the edge its own ledger. Another
+                // user may only do this within its own groups, so there a failure is no error.
+                if let Some(old) = &existing_meta {
+                    use std::os::unix::fs::MetadataExt;
+                    let kept = std::os::unix::fs::fchown(&f, Some(old.uid()), Some(old.gid()));
+                    if rustix::process::geteuid().is_root() {
+                        kept?;
+                    }
+                }
             }
             f.write_all(content.as_bytes())?;
             f.sync_all()?;
@@ -1498,6 +1507,38 @@ mod tests {
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Run as root, `picket-edge cleanup-unifi` must leave the edge its ledger.
+    #[cfg(unix)]
+    #[test]
+    fn save_atomic_keeps_the_owner_of_the_ledger_it_replaces() {
+        use std::os::unix::fs::{MetadataExt, chown};
+        let dir = tmp_dir("keep-owner");
+        let path = dir.join("unifi-state.json");
+        let mut ledger = StateLedger::new(ManagedOwner::Edge);
+        ledger.controller_url = Some("https://192.0.2.1".into());
+        ledger.save_atomic(&path, 0o640).unwrap();
+        let own = fs::metadata(&path).unwrap().gid();
+        let given = if rustix::process::geteuid().is_root() {
+            chown(&path, Some(1), Some(1)).is_ok()
+        } else {
+            let groups = rustix::process::getgroups().unwrap();
+            groups
+                .into_iter()
+                .any(|g| g.as_raw() != own && chown(&path, None, Some(g.as_raw())).is_ok())
+        };
+        if !given {
+            eprintln!("skipped: this user can't give a file another owner");
+            return;
+        }
+        let before = fs::metadata(&path).unwrap();
+        ledger.controller_url = Some("https://192.0.2.2".into());
+        ledger.save_atomic(&path, 0o640).unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_ne!(after.ino(), before.ino(), "replaced");
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
         let _ = fs::remove_dir_all(&dir);
     }
 

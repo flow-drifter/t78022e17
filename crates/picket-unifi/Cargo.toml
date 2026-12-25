@@ -33,7 +33,7 @@ url.workspace = true
 rcgen = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix.workspace = true
+rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 picket-unifi = { path = ".", features = ["testkit"] }
