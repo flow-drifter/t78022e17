@@ -714,13 +714,11 @@ impl<'a> View<'a> {
         for (feed, e) in out.feeds() {
             for key in e.crowded() {
                 // A name that has too many itself leaves any block below it only part of them.
-                if self.is_cut(&src, feed, &key, &out, bad)?
-                    || e.restrict(&format!("{key}.x"), Level::Block, Flags::B_SUBS)
-                        .cut
-                        .is_some()
-                        && self.cut_below(&src, feed, &key, &out, bad)?
+                if self.is_cut(&src, feed, key, &out, bad)?
+                    || e.cut(&format!("{key}.x"), Level::Block, Flags::B_SUBS).is_some()
+                        && self.cut_below(&src, feed, key, &out, bad)?
                 {
-                    too_many.blocks.push((feed.to_string(), key));
+                    too_many.blocks.push((feed.to_string(), key.to_string()));
                 }
             }
         }

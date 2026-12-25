@@ -138,6 +138,14 @@ both parts, and would take up to about 25 seconds there. A change of a feed or b
 configuration's lock for as long while it checks a manual file. A build does its part in short steps, about
 40 seconds in all.
 
+A list made for it can still take longer than its charge says. Known cases, on a busy machine:
+
+- Many exceptions beside blocks that match every name (`*$denyallow=…`): some 50 seconds for a manual file.
+- Many different blocks below a name with as many wildcard exceptions as a block carries: some 40 seconds
+  for 400,000 blocks, and several minutes if the names or the wildcards are very long.
+- Rewrites and rewrite exceptions of different feeds whose long values differ only at the end. The size of the
+  lists bounds these.
+
 The checks that look at one pattern alone, once each, count the same way: whether it can match an address,
 and whether it is broad, which counts only the running. One that passes its limit there is taken to match.
 
