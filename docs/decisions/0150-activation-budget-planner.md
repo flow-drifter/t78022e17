@@ -180,7 +180,4 @@ it named.
   - `BundleHave` reporting `R` and the held heads, which §3.7 introduces (step 6);
   - `BundleParts` leaving out per-shard maps (an API change, not made here);
   - streaming verdict deltas to disk. Verdict deltas are still read into memory, in runs that
-    close once they list `CHAIN_RUN` decompressed bytes;
-  - core's `key_chain_live` (`assemble.rs`) reads and decompresses every delta of a shard's chain
-    at each build, since the live key set can't be derived from counts alone. Since #2265 core keeps
-    the set of each chain in memory, and reads the chain only when it has none, as after a start.
+    close once they list `CHAIN_RUN` decompressed bytes.

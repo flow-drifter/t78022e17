@@ -528,13 +528,19 @@ async fn an_update_reads_none_of_the_earlier_deltas() {
         json!({"id": "chain", "name": "chain", "feeds": feeds}),
     )
     .await;
+    // The build of the new bundle, whose feeds are still empty, comes first.
+    common::idle(&c).await;
     // Of each part some entries stay, one goes, one comes, and one that went comes back.
     let update = async |c: &Core, i: u32| {
         let names = |p: &str| -> String {
             let own = (i..i + 60)
                 .map(|n| format!("||{p}{n}.example^\n"))
                 .collect::<String>();
-            own + if i % 2 == 0 { "||back.example^\n" } else { "" }
+            own + if i.is_multiple_of(2) {
+                "||back.example^\n"
+            } else {
+                ""
+            }
         };
         save(c, "hf", &names("h")).await;
         save(c, "cf", &names("c")).await;
