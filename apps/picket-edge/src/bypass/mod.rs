@@ -2221,6 +2221,38 @@ impl Bypass {
         Ok(ended)
     }
 
+    /// Ends the allows whose end has passed by the synchronised clock. An IP allow's firewall entry
+    /// has a timeout of its own, by the monotonic clock: if the wall clock stepped forward past the
+    /// end, the entry closes here, unless another of the device's allows still opens it.
+    pub async fn end_expired(&self, edge: &Edge) -> anyhow::Result<()> {
+        // In turn with the changes, so none extends an allow meanwhile.
+        let _g = self.ops.lock().await;
+        // Nor before the helper has told what is open: an entry whose allow is gone by then would
+        // count as a DNS answer's. An allow past its end grants nothing meanwhile.
+        if !edge.clock.synced() || (edge.fw.needed() && !edge.fw.seeded()) {
+            return Ok(());
+        }
+        let now = self.now();
+        let stored = edge.allows.snapshot();
+        let (ended, kept): (Vec<_>, Vec<_>) = stored
+            .allows
+            .iter()
+            .filter(|a| a.kind == AllowKind::Ip)
+            .partition(|a| a.expires_at <= now);
+        for a in ended {
+            let mut keys = allow_keys(a);
+            keys.retain(|k| {
+                !kept
+                    .iter()
+                    .any(|o| o.device == a.device && allow_keys(o).contains(k))
+            });
+            edge.fw.revoke_allow(&a.device, &keys);
+        }
+        let allows = Arc::clone(&edge.allows);
+        tokio::task::spawn_blocking(move || allows.expire(now)).await??;
+        Ok(())
+    }
+
     /// Judges one grant of core's, before anything is written: the allow to make, `Some(Ok(None))`
     /// when `existing` holds it already, a refusal code, or `None` when it has expired.
     fn evaluate_single_grant(
@@ -9868,6 +9900,52 @@ pub(crate) mod tests {
         rechecks.abort();
     }
 
+    /// A clock that stepped past an IP allow's end closes its firewall entry with it, but not one
+    /// that another allow of the device still opens.
+    #[tokio::test]
+    async fn an_ip_allow_the_clock_stepped_past_closes_as_it_ends() {
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
+            .expect("manual backend available");
+        let dev = "aa:bb:cc:dd:ee:01";
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        let (alone, shared): (IpAddr, IpAddr) = (
+            "93.184.216.131".parse().unwrap(),
+            "93.184.216.132".parse().unwrap(),
+        );
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        for (id, dst, secs) in [("a-1", alone, 1800), ("a-2", shared, 1800), ("a-3", shared, 7200)] {
+            edge.allows
+                .upsert(test_ip_allow(id, dev, src, dst, now, secs))
+                .unwrap();
+        }
+        seed_initial_grants(&edge, &mut backend, dev, src, &[(alone, 1800), (shared, 7200)]).await;
+        edge.fw.set_seeded_for_test(true);
+        bypass.end_expired(&edge).await.unwrap();
+        assert_eq!(edge.allows.list().len(), 3);
+
+        bypass.clock_skew_s.store(3600, Ordering::SeqCst);
+        edge.fw.set_seeded_for_test(false);
+        bypass.end_expired(&edge).await.unwrap();
+        assert_eq!(
+            edge.allows.list().len(),
+            3,
+            "not before the helper told what is open"
+        );
+        edge.fw.set_seeded_for_test(true);
+        bypass.end_expired(&edge).await.unwrap();
+        let op = backend.try_recv().expect("the ended allow's entry closes");
+        assert!(op.is_delete() && op.key() == v4_pair_key(src, alone));
+        op.ack_ok();
+        assert!(backend.try_recv().is_err(), "the other stays");
+        assert!(edge.fw.holds_allow(dev, &v4_pair_key(src, shared)));
+        let left = edge.allows.list();
+        assert_eq!(left.iter().map(|a| &*a.allow_id).collect::<Vec<_>>(), ["a-3"]);
+    }
+
     #[tokio::test]
     async fn lifting_same_block_id_under_second_profile_keeps_first_profile_allow() {
         use crate::dns::BlockSource;
@@ -10657,6 +10735,15 @@ pub(crate) mod tests {
         bypass.recheck_all(&edge).await;
         assert!(open(old), "still permitted");
         let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+        // It has checked once, and follows the tables from now on.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while bypass.catchups_completed_for_test() < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the first check");
+        assert!(open(old));
         edge.dns.interfaces.set(br0_with(&[]));
         let op = tokio::time::timeout(Duration::from_secs(10), backend.recv())
             .await

@@ -2015,6 +2015,16 @@ impl FwClient {
         (self.seeded.load(Relaxed) && self.fast_hello.load(Relaxed)).then_some(Seeding::Seeded)
     }
 
+    /// Whether the helper has told which entries are open: the shadow map knows them.
+    pub(crate) fn seeded(&self) -> bool {
+        self.seeded.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_seeded_for_test(&self, seeded: bool) {
+        self.seeded.store(seeded, std::sync::atomic::Ordering::Release);
+    }
+
     /// Why the helper is incompatible, once a connection found it speaking another protocol.
     pub fn incompatible(&self) -> Option<String> {
         if !self.mismatch.load(Relaxed) {
