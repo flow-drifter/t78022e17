@@ -33,31 +33,17 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      terminated VPN/tunnel outer packets (WireGuard, IPsec ESP, GRE, IPIP) do traverse `OUTPUT` and
      must be explicitly allowed via `unifi.extra_allow` with `"kernel": true`.
 
-   - **UniFi's blocked connections fail at once** (`ip rule`, enforce mode only): a dropped connection
-     attempt otherwise waits for its timeout. UniFi's Network application makes such attempts after
-     firewall and NAT changes if the gateway can resolve its cloud's names, and sends the gateway no new
-     configuration meanwhile, for minutes at a time. `apply` and `check --repair` therefore add one
-     routing rule per IP family. It refuses TCP connections to port 443 that the user `unifi` opens on
-     the gateway itself, with the action `unreachable`, so that `connect()` fails before there is a packet.
-     - It stands right after UniFi's rule that looks up the `main` table for all traffic. UniFi keeps no
-       default route there, so LAN addresses, the gateway's own and static routes are decided before it,
-       and what is left could only leave through a WAN.
-     - It only refuses. It never picks another route, and `*raw` has no exception for it. Where it is
-       missing, the same connections are dropped as before, only slower.
-     - It holds no addresses, and never matches forwarded traffic or another user's.
-     - It isn't added in monitor mode, when `unifi.extra_allow` allows the user `unifi` TCP to port 443 in
-       that family, when `check.probe_user` is `unifi`, or when there is no such user or it is root.
-     - At boot UniFi's rules don't exist yet. The first `check --repair` that finds them puts the rule in
-       its place, two minutes after the start or ten minutes later.
-     - `check` says whether it is loaded and in its place, and warns if there is no such place or the
-       kernel or `ip` doesn't support it. `check --repair` puts it back.
-     - `remove` and `uninstall` delete it before the chains, and stop if that fails or
-       `ip` can't list the rules. A reboot clears it.
-       Its `protocol` value is 88, and only a rule that is the same in every part is deleted.
-     - A network in `lan_interfaces` whose route is only in a table that UniFi looks up after `main` is
-       refused too.
-     - An address in a WAN's own subnet, or a default route in `main`, isn't covered: those connections
-       are still dropped without an answer.
+   - **UniFi's own changes can be slow.** A dropped connection attempt waits for its timeout. After
+     firewall and NAT changes UniFi's Network application makes such attempts if the gateway can resolve
+     its cloud's names, and meanwhile sends the gateway no new configuration, for minutes at a time.
+   - **No routing rule (`ip rule`).** Earlier builds refused these connections at once with one routing
+     rule per IP family and the action `unreachable`. UniFi's network service, `udapi-server`, stops at
+     its start when it finds such a rule, and the gateway then has no network at all. For IPv6 the rule
+     was already there at boot, before `udapi-server` started.
+     - The guard adds none any more. `apply`, `check --repair`, `remove` and `uninstall` delete one that
+       an earlier build left (`protocol` 88, and the same in every part). `check` fails while there is one.
+     - **Before you restart a gateway with such a build,** run `picket-unifi-guard uninstall`, or install
+       this build and run `check --repair`.
 
 2. **Layer 2 (Backstop, IPv4-only) — Persistent UniFi SNAT + Custom WAN SLA + `*nat POSTROUTING` exemption:**
    - `provision-unifi` talks to the local UniFi controller with `X-API-KEY` (loopback-only for
