@@ -60,7 +60,7 @@ use picket_rules::compile::{KeyValue, Part};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::BuildCx;
-use super::keyset::KeySet;
+use super::keyset::{KeySet, on_files};
 use super::source::Row;
 use super::spec::Spec;
 use super::store::{Rank, TierCutoffs};
@@ -338,13 +338,6 @@ fn rank_of_rec(rec: &[u8]) -> Result<Rank> {
     })
 }
 
-/// Runs `f`, which reads or writes a re-rank's files, on a blocking thread.
-async fn on_files<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| anyhow!("a re-rank's step on its files stopped: {e}"))?
-}
-
 /// The re-rank's first phase, one step: the ranks of the head's `auto` keys go to `sorter`, and
 /// the hot keys that aren't `auto` count toward the budget. `Some(cutoffs)` when those alone
 /// fill it.
@@ -365,7 +358,7 @@ async fn rerank_fill(
             let n = scanned.len();
             let mut sorter = match sorter {
                 Some(s) => s,
-                None => keys.rank_sorter()?,
+                None => keys.sorter("rank", <[u8]>::cmp)?,
             };
             let (mut base, mut hot, mut last) = (0u64, 0u64, None);
             for s in scanned {

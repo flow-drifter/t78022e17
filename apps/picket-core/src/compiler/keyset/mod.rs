@@ -11,7 +11,7 @@
 //! The head is in key-set files ([`crate::store::keys`], merge B): a base, the deltas after it
 //! and the address runs, named by the bundle's `bundle_store` row, read through the view the
 //! registry holds. A build's work lives in its per-build [`work::BuildWork`] ([`scratch`]), with
-//! bounded-RAM file-backed staging and a lazily opened SQLite work file for `ipfold`;
+//! bounded-RAM file-backed staging;
 //! the reads that join the head with the work walk the head in key order beside an ordered read of
 //! the work, once for every shard they need ([`files`]).
 //!
@@ -36,7 +36,6 @@ mod work;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 
 use anyhow::Result;
 use picket_bundle::hash::KeyHash;
@@ -50,7 +49,8 @@ use crate::store::control::Placed;
 use crate::store::keys::{KeyRegistry, KeySetView, StoreRow};
 
 pub use files::Staged;
-use scratch::{Scratch, WorkDb};
+use scratch::Scratch;
+pub(crate) use scratch::on_files;
 pub use work::SpillLimits;
 
 /// A key's compiled state in the head: where it is, its value, and the placement kept beside it.
@@ -275,9 +275,9 @@ pub struct Keys {
 }
 
 impl Keys {
-    /// The key sets of `reg`; builds' work files under `work_dir` (`<data dir>/staging`).
-    pub fn new(reg: KeyRegistry, work_dir: &Path) -> Keys {
-        let scratch = Scratch::new_on(work_dir, reg.fs().clone(), reg.staging());
+    /// The key sets of `reg`; builds' work files are in its staging directory.
+    pub fn new(reg: KeyRegistry) -> Keys {
+        let scratch = Scratch::new(reg.fs().clone(), reg.staging());
         Keys { reg, scratch }
     }
 
@@ -296,39 +296,26 @@ impl Keys {
     }
 
     /// The keys of `bundle`'s build in progress: the head's view now, the work in the build's
-    /// work file. `fresh`: the build stages its keys apart from the head.
+    /// work files. `fresh`: the build stages its keys apart from the head.
     pub fn build<'c>(&self, c: &'c Connection, bundle: &'c str, fresh: bool) -> impl BuildKeys + 'c {
         files::KvBuild::new(c, bundle, fresh, self.clone())
     }
 
-    /// A sorter for a re-rank's ranks, whose files go with it.
-    pub(crate) fn rank_sorter(&self) -> Result<crate::store::sort::Sorter> {
-        self.scratch.rank_sorter()
+    /// A sorter for a build's records in `cmp`'s order, whose files (named after `tag`) go with it.
+    pub(crate) fn sorter(
+        &self,
+        tag: &str,
+        cmp: crate::store::sort::Cmp,
+    ) -> Result<crate::store::sort::Sorter> {
+        self.scratch.sorter(tag, cmp)
     }
 
-    /// The work file of `bundle`'s build (the IP rules' table is in it).
-    pub fn work(&self, bundle: &str) -> Result<Arc<WorkDb>> {
-        self.scratch.get(bundle)
-    }
-
-    /// Runs `f` with the work file of `bundle`'s build, on a blocking thread.
-    pub async fn with_work<T, F>(&self, bundle: &str, f: F) -> Result<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
-    {
-        let work = self.work(bundle)?;
-        tokio::task::spawn_blocking(move || work.with(f))
-            .await
-            .map_err(|e| anyhow::anyhow!("a step on a build's work file stopped: {e}"))?
-    }
-
-    /// `bundle`'s build ended (or starts over): its work file goes.
+    /// `bundle`'s build ended (or starts over): its work files go.
     pub fn end_build(&self, bundle: &str) {
         self.scratch.end(bundle);
     }
 
-    /// Builds with a work file now.
+    /// Builds with work state now.
     pub fn work_files(&self) -> usize {
         self.scratch.len()
     }
@@ -418,7 +405,7 @@ impl Keys {
         let Some(work) = self.scratch.existing_work(bundle) else {
             return Ok(0);
         };
-        work.table_rows(bundle, table)
+        work.table_rows(table)
     }
 }
 

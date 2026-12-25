@@ -284,14 +284,14 @@ pub fn incarnation(c: &Connection, bundle: &str) -> rusqlite::Result<Option<i64>
 }
 
 /// The work tables of a build in progress in `core.db` (scratch: emptied when a build ends and at
-/// start). The rest of a build's work is in its work file ([`super::keyset::scratch`]).
+/// start). The rest of a build's work is in its work files ([`super::keyset::scratch`]).
 pub const WORK_TABLES: &[&str] = &["bundle_build_blobs"];
 
 /// Empties a bundle's work tables in `core.db` and returns the pages that released to the
 /// freelist: the build's working set there, which sizes the free pages retention keeps for the
 /// next build (`retention::reserve_pages`, #149). The blobs it registered as pending lose their
-/// protection: retention collects those no version names (storage.md §4). The build's work file
-/// goes with [`super::keyset::Keys::end_build`].
+/// protection: retention collects those no version names (storage.md §4). The build's work files
+/// go with [`super::keyset::Keys::end_build`].
 pub fn clear_work(c: &Connection, bundle: &str) -> rusqlite::Result<i64> {
     let free = || c.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0));
     let before = free()?;

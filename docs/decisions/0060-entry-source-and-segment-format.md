@@ -115,8 +115,8 @@ As built (`compiler/keyset.rs`), with today's statements behind all three:
   `bundle_build_ip_rules` (the address pass's staging), each private to its module,
   `bundle_key_hits`, and the emptying of the work tables (`store::clear_work`). Merge B
   replaces the first two with the store's sorter and the merge of the members' address
-  sections. (As built, Merge B moved both to the build's work file instead: §8. The re-rank's sort left it
-  for the store's sorter with #2209.)
+  sections. (As built, Merge B moved both to a SQLite work file per build instead. Both now go through
+  the store's sorter: the re-rank's sort since #2209, the address rules since #2237. §8.)
 
 ### 3. The segment file as built (`PKSEG001`)
 
@@ -550,30 +550,32 @@ head's keys writes the new base without a delta. The run file is written again, 
 shards copied from the old one, when the build is fresh or changed an address shard; otherwise it
 is kept. It is written as it is read, one run at
 a time: the changed shards' names are in key order, so the old file's cursor and one query of
-the work file per changed shard, in name order, are merged as they go. What the commit holds for
-it is the writer's (its filter hashes up to 8 MiB, spilled past that, and the filter, 10 bits a
-run: 2.5 MiB at the 2,000,000 address rules a build takes at most), one decoded block of the old
-file and the work file's page cache (8 MiB): about 19 MiB at that size, and nearly all of it
-fixed. Before the code review of this step it held every new run of every changed shard at once,
-which a fresh build makes every shard (110 to 160 MB per million runs, by the review's count).
+the build's new runs per changed shard, in name order, are merged as they go. What the commit holds for
+it is the writer's (its filter hashes up to 8 MiB, spilled past that, and the filter, 10 bits a run: 5
+MiB when the 2,000,000 address rules a build takes at most overlap so that they make 4,000,000 runs) and
+one decoded block of the old file, beside the new runs the build holds in memory (at most 65,536): about
+16 MiB at that size, and nearly all of it fixed. Before the code review of this step it held every new
+run of every changed shard at once, which a fresh build makes every shard (110 to 160 MB per million
+runs, by the review's count).
 `Prepared::commit` writes the row in the transaction, and the publication (§9) keeps the files
 and installs the view once it committed. Replaced files are unlinked when their last reader
 lets them go; a file the old row named that no view holds (the rest of a set a start found
 damaged) is unlinked right after the swap.
 
-**The work tables** moved to a work file per build (`compiler/keyset/scratch.rs`):
-`staging/keyset-scratch-<pid>-<n>.tmp`, a SQLite file with neither a journal nor syncs, created on the
-build's first use, removed when the build ends (committed, failed, ended by a restore, its
-bundle retired), and every one a stop left is removed at start. Two builds of different
-bundles never share one. Its tables are `STRICT`, as they were in `core.db`, and a file whose
-setup fails (a full disk) is removed at once. It holds the changed keys, the ops or a fresh
-build's staged keys, the head keys of the shards the build rebuilds as bases, and the address rules
-and new runs. A re-rank's order comes from the store's sorter, whose runs are files of their own in
-`staging/` that go with the re-rank (#2209). Only `bundle_build_blobs` stays in `core.db`, because
-retention reads it. The reserve of free pages retention keeps in `core.db` (#149) therefore no
-longer grows with a large build: a build of 30,000 keys releases next to nothing there. A step
-that writes only the work file holds a reader of `core.db` (for the hits), never its writer, so
-a full build's seed, a pass over the whole head, holds up no publication.
+**The work tables** moved to files of the build (`compiler/keyset/work.rs`, `scratch.rs`): the changed
+keys, the ops or a fresh build's staged keys, the head keys of the shards the build rebuilds as bases,
+and the new address runs. The staged keys and the head keys are in files, the others in memory up to a
+limit each and past it in files. The files are `staging/keyset-scratch-<what>-<pid>-<n>.tmp` and are
+removed when the build ends (committed, failed, ended by a restore, its bundle retired); every one a stop
+left is removed at start. Two builds never share one. The address rules and a re-rank's order come from
+the store's sorter (`store/sort.rs`), which holds 8 MiB of records and writes sorted runs to files of the
+same names; they go with the address pass or the re-rank. A SQLite work file per build held all of this
+at first, and the address rules last: many feeds' rules came to a table sorted by address out of order, a
+page write for almost every rule (#2237). Only `bundle_build_blobs` stays in `core.db`, because retention
+reads it. The reserve of free pages retention keeps in `core.db` (#149) therefore no longer grows with a
+large build: a build of 30,000 keys releases next to nothing there. A step that writes only these files
+holds a reader of `core.db` (for the hits), never its writer, so a full build's seed, a pass over the
+whole head, holds up no publication.
 
 **Reads** (`KvHead`, `KvBuild`). A point read goes through the filter and the block cache, a
 range through a seek. A pass over the head serves the reads that are not in key order: the
@@ -585,11 +587,9 @@ order comes from the store's external sorter.
 **Differences from 0003.**
 
 - 0003 replaces the work tables with external sorts and a merge of the members' address
-  sections, and allows a scratch SQLite file "if that lowers the risk". As built, every work
-  table is in that file, and the build's statements on them are the ones that ran in `core.db`
-  (`compiler/keyset/sql.rs`, which keeps `bundle_id` in every table so they read the same). The
-  bases of a full build are read from the work file's index by (part, shard, key), not from an
-  external sort. The SQL key set stays as the test oracle: `compiler/keyset/tests.rs` drives it
+  sections. As built, the address rules go through the store's sorter, a page of one feed at a
+  time, rather than a merge that keeps every feed open. The SQL key set
+  (`compiler/keyset/sql.rs`) stays as the test oracle: `compiler/keyset/tests.rs` drives it
   and the files with the same random builds (fresh, incremental, full, dropping the cold part,
   splits) and compares every read and the counts after each, and `tests/compiler/builds.rs` keeps the
   head ids the table store gave.
@@ -660,7 +660,7 @@ order comes from the store's external sorter.
    stays the mark's, in memory as in the row.
 5. *`publish()` swaps the view before subscribers hear of it; a subscriber cannot undo or hold
    up a publication; the dropped publication stays in the crash matrix.* Done: §9.
-6. *A work file per build, emptied at start, removed at the build's end or cancel; two builds of
+6. *A build's work files are its own, emptied at start, removed at the build's end or cancel; two builds of
    different bundles never share one.* Done, as above (`scratch.rs` has the test).
 
 **The storage benchmark's `core` layout** (0003, Measured again after the build) was not part of
@@ -693,9 +693,10 @@ or unlinks fails once as an error the job sees and once as a power cut; readers 
 before or after, a failed job leaves no file, and a start finds nothing damaged and no file the
 rows do not name. Two things are outside them. No matrix interrupts a bundle's retirement
 (`compiler::retire`), whose publication only deletes rows and lets the files go after the
-commit, as a replaced file does. And a build's work file is on the data directory's own file
-system, not the fault-injecting one, so no write to it is interrupted: nothing in it is durable
-or read after a restart, and a start removes it.
+commit, as a replaced file does. And the matrix's builds are too small for the
+files a build writes once it passes its limits in memory (changed keys, ops, address runs and the sorter's
+runs), so no write of those is interrupted: nothing in them is durable or read after a restart, and a start
+removes them. A test of its own fills the disk while a build writes changed keys and ops.
 
 Three things do not go through it. A feed's deletion commits in the configuration's
 transaction; the store's view closes at the next reload, on the writer
@@ -734,7 +735,7 @@ restore replaces every store at once and drops every view (`forget_stores`, `for
 - A build that changes one address writes the bundle's whole run file again (§8, note 2).
 - A key-set delta below a quarter of a small base's bytes is rare (the file's fixed parts
   count), so a small bundle's set is mostly a base and its run file.
-- A build's work file is outside `core.db`, so a large build's work no longer shows in the
-  database's size or its reserve, and it is under `staging/`, which the disk watch counts.
+- A build's work files are outside `core.db`, so a large build's work no longer shows in the
+  database's size or its reserve, and they are under `staging/`, which the disk watch counts.
 - The SQL key set and the head-id oracle are test code; a change to how keys compile changes
   both or fails the differential test.

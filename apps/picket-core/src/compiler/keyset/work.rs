@@ -23,7 +23,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use picket_bundle::Value;
 use picket_bundle::hash::{KeyHash, bundle_hash_seed};
 use picket_bundle::ips::{IpShardId, Run};
@@ -32,7 +32,6 @@ use picket_rules::compile::Part;
 
 use super::super::build::PROVISIONAL;
 use super::files::IT;
-use super::scratch::WorkDb;
 use super::{ChangedPage, Op, ShardOps, TouchedKeys};
 use crate::store::codec::{Reader, put_bytes, put_var, unzigzag, zigzag};
 use crate::store::control::Temp;
@@ -42,8 +41,8 @@ use crate::store::kv::{KvCursor, KvFile, KvKind, KvMeta, KvWriter};
 use crate::store::sort::{Sorted, Sorter, Spool, SpoolReader, SpoolWriter, temp_name};
 use crate::store::{StoreError, corrupt};
 
-/// Prefix shared by every disposable build scratch file (SQLite work DB and file-backed spills)
-/// so start-up cleanup removes all of them uniformly.
+/// Prefix shared by every disposable build scratch file so start-up cleanup removes
+/// all of them uniformly.
 pub(crate) const PREFIX: &str = "keyset-scratch";
 
 /// What a build keeps in memory of each kind before it spills to compressed files.
@@ -55,8 +54,8 @@ pub struct SpillLimits {
     pub ops_bytes: usize,
     /// Staged IP runs, before a shard is spilled.
     pub ip_runs: usize,
-    /// Bytes of a re-rank's ranks.
-    pub rank_bytes: usize,
+    /// Bytes of the records one sorter orders (a re-rank's ranks, the IP rules).
+    pub sort_bytes: usize,
 }
 
 impl Default for SpillLimits {
@@ -65,7 +64,7 @@ impl Default for SpillLimits {
             changed_bytes: 8 << 20,
             ops_bytes: 2 << 20,
             ip_runs: 65_536,
-            rank_bytes: 8 << 20,
+            sort_bytes: 8 << 20,
         }
     }
 }
@@ -2674,11 +2673,9 @@ struct WorkInner {
     ops: OpStage,
     bases: BaseSpools,
     ip_runs: IpRunsStage,
-    sql: Option<Arc<WorkDb>>,
 }
 
-/// All disposable per-build state for one bundle: file-backed key/op/base/IP-run staging plus an
-/// optional lazily created SQLite [`WorkDb`] for callers (`ipfold`, `tier`) that still use SQL.
+/// All disposable per-build state for one bundle: file-backed key/op/base/IP-run staging.
 ///
 /// Callback-accepting methods (`fresh_shard_keys`, `merged_shard_keys` on the prefetched path,
 /// `for_each_op`, `for_each_ip_run`) hold `self.inner` across callback invocations; callbacks must
@@ -2686,7 +2683,6 @@ struct WorkInner {
 pub(crate) struct BuildWork {
     fs: FsRef,
     staging: PathBuf,
-    work_dir: PathBuf,
     inner: Mutex<WorkInner>,
 }
 
@@ -2699,45 +2695,19 @@ impl std::fmt::Debug for BuildWork {
 }
 
 impl BuildWork {
-    pub(crate) fn new(
-        bundle: &str,
-        fs: FsRef,
-        staging: PathBuf,
-        work_dir: PathBuf,
-        limits: SpillLimits,
-    ) -> BuildWork {
+    pub(crate) fn new(bundle: &str, fs: FsRef, staging: PathBuf, limits: SpillLimits) -> BuildWork {
         let seed = bundle_hash_seed(bundle);
         BuildWork {
             fs,
             staging,
-            work_dir,
             inner: Mutex::new(WorkInner {
                 changed: ChangedKeys::new(limits.changed_bytes),
                 fresh: FreshStage::new(seed),
                 ops: OpStage::new(limits.ops_bytes),
                 bases: BaseSpools::default(),
                 ip_runs: IpRunsStage::new(limits.ip_runs),
-                sql: None,
             }),
         }
-    }
-
-    /// Returns the lazily created SQLite [`WorkDb`] (used by `ipfold` and `tier`).
-    pub(crate) fn sql_db(&self) -> Result<Arc<WorkDb>> {
-        let mut g = lock(&self.inner);
-        if let Some(db) = g.sql.as_ref() {
-            return Ok(db.clone());
-        }
-        std::fs::create_dir_all(&self.work_dir)
-            .with_context(|| format!("creating {}", self.work_dir.display()))?;
-        let db = Arc::new(WorkDb::create_at(self.work_dir.join(temp_name(PREFIX)))?);
-        g.sql = Some(db.clone());
-        Ok(db)
-    }
-
-    /// Returns the SQLite [`WorkDb`] only if it was already opened (never creates one).
-    pub(crate) fn existing_sql_db(&self) -> Option<Arc<WorkDb>> {
-        lock(&self.inner).sql.clone()
     }
 
     pub(crate) fn add_changed(&self, keys: &[String]) -> Result<usize> {
@@ -2958,7 +2928,7 @@ impl BuildWork {
     }
 
     #[cfg(any(test, feature = "testkit"))]
-    pub(crate) fn table_rows(&self, bundle: &str, table: &str) -> Result<i64> {
+    pub(crate) fn table_rows(&self, table: &str) -> Result<i64> {
         let mut g = lock(&self.inner);
         match table {
             "bundle_build_keys" => {
@@ -2979,22 +2949,8 @@ impl BuildWork {
             "bundle_build_ip_runs" => Ok(crate::util::sat_i64(
                 usize::try_from(g.ip_runs.total_runs).unwrap_or(usize::MAX),
             )),
-            _ => match g.sql.as_ref() {
-                Some(db) => db.with(|c| {
-                    Ok(c.query_row(
-                        &format!("SELECT count(*) FROM {table} WHERE bundle_id = ?1"),
-                        [bundle],
-                        |r| r.get(0),
-                    )?)
-                }),
-                None => Ok(0),
-            },
+            _ => bail!("no work table {table}"),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_sql_db(&self) -> bool {
-        lock(&self.inner).sql.is_some()
     }
 
     #[cfg(test)]
