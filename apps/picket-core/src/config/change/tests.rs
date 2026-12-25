@@ -454,6 +454,100 @@ fn a_proxy_s_new_route_reaches_the_providers_that_use_it() {
     assert!(matches!(e, CoreError::Conflict(_)), "{e}");
 }
 
+/// The newest journal row of one entity.
+fn last_diff(c: &Connection, kind: EntityKind, id: &str) -> Value {
+    let raw: String = c
+        .query_row(
+            "SELECT diff_json FROM config_changes WHERE entity = ?1 AND entity_id = ?2 ORDER BY id DESC LIMIT 1",
+            [kind.as_str(), id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+/// Setting a field to the default it already runs with changes nothing that runs, but it no longer
+/// follows a release's default: the journal says so, and says when it follows again.
+#[test]
+fn pinning_a_default_is_journaled_as_a_change_of_the_intent() {
+    use crate::config::model::{LookupProviderDef, Trigger, UpstreamGroupDef};
+
+    let (_dir, mut c) = db();
+    let trigger = serde_json::to_value(Trigger::default()).unwrap();
+    let category = serde_json::to_value(LookupProviderDef::default().category).unwrap();
+    let optimistic = json!(UpstreamGroupDef::default().optimistic);
+    for (kind, body, field, default) in [
+        (
+            EntityKind::Feed,
+            json!({"id": "f", "name": "f", "format": "plain"}),
+            "update_gates",
+            json!({"max_change_ratio": 0.5}),
+        ),
+        (
+            EntityKind::FeedProvider,
+            json!({"id": "p", "name": "p", "module": "http", "enabled": false,
+                "config": {"url": "https://lists.example/a.txt"}, "exclude": ["response"]}),
+            "trigger",
+            trigger,
+        ),
+        (
+            EntityKind::LookupProvider,
+            json!({"id": "l", "name": "l", "module": "http_json",
+                "config": {"url": "https://x/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}}}),
+            "category",
+            category,
+        ),
+        (
+            EntityKind::Upstream,
+            json!({"id": "u", "name": "u", "ip": "192.0.2.53", "port": 853,
+                "tls_host": "dns.example", "operator": "example"}),
+            "protocol",
+            json!("dot"),
+        ),
+        (
+            EntityKind::UpstreamGroup,
+            json!({"id": "g", "name": "g", "upstreams": ["u"]}),
+            "optimistic",
+            optimistic,
+        ),
+    ] {
+        let id = body["id"].as_str().unwrap().to_string();
+        ok(&mut c, kind, Op::Create(body.clone()));
+        // A new feed also stores its starting options: saved again, it holds the body's alone.
+        ok(&mut c, kind, Op::Update(id.clone(), body.clone()));
+        let mut pinned = body.clone();
+        pinned[field] = default.clone();
+        ok(&mut c, kind, Op::Update(id.clone(), pinned));
+        let pin = last_diff(&c, kind, &id)["changes"].clone();
+        assert_eq!(
+            pin.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["intent"],
+            "{kind:?}: {pin}"
+        );
+        assert_eq!(pin["intent"]["before"].get(field), None, "{kind:?}: {pin}");
+        assert_eq!(pin["intent"]["after"][field], default, "{kind:?}: {pin}");
+        ok(&mut c, kind, Op::Update(id.clone(), body));
+        let reset = last_diff(&c, kind, &id)["changes"].clone();
+        assert_eq!(reset["intent"]["before"][field], default, "{kind:?}: {reset}");
+        assert_eq!(reset["intent"]["after"].get(field), None, "{kind:?}: {reset}");
+    }
+
+    // A provider's intent that can't be read is kept as its text, which may hold a credential.
+    for (kind, table, id) in [
+        (EntityKind::FeedProvider, "feed_providers", "p"),
+        (EntityKind::LookupProvider, "lookup_providers", "l"),
+    ] {
+        c.execute(
+            &format!("UPDATE {table} SET intent_json = ?1 WHERE id = ?2"),
+            [r#"{"config": {"token": "in-clear""#, id],
+        )
+        .unwrap();
+        ok(&mut c, kind, Op::Delete(id.into()));
+        let deleted = last_diff(&c, kind, id);
+        assert_eq!(deleted["before"]["intent"], "<redacted>", "{kind:?}: {deleted}");
+    }
+}
+
 #[test]
 fn deleting_a_feed_rewrites_and_journals_what_it_leaves() {
     let (_dir, mut c) = db();

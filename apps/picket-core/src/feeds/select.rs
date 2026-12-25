@@ -292,9 +292,9 @@ pub fn unique_id(base: &str, taken: &dyn Fn(&str) -> bool) -> String {
         .unwrap_or_else(|| fit(&format!("-{}", crate::util::random_hex(4))))
 }
 
-/// The id and default name of a new feed of provider `p` for `file` (feeds.md §1): for a module
-/// whose providers have one fixed file ([`DownloadModule::fixed_file`]), the provider's id and
-/// name, or `None` when another feed has that id (validation refuses that, `id_taken`); else
+/// The id and default name of a new feed of provider `p` for `file`: for a module whose
+/// providers have one fixed file ([`DownloadModule::fixed_file`]), the provider's id and name, or
+/// `None` when that id is `taken` (validation refuses that, `id_taken` or `reserved_id`); else
 /// `<provider id>-<file>` ([`feed_id`]) and the file, cut to a name's length.
 pub fn new_feed_identity(
     p: &FeedProviderDef,
@@ -711,10 +711,10 @@ fn apply_selection(
             continue;
         }
         // A deleted feed's id is free again: its purge runs before the new feed's first check.
-        let Some((id, name)) =
-            new_feed_identity(&p, m.as_ref(), &s.file, &|c: &str| model.feeds.contains_key(c))
-        else {
-            tracing::warn!(provider = %provider, "no feed for the provider's one file: another feed has its id");
+        // An id the API uses for a path of its own is never free.
+        let taken = |c: &str| model.feeds.contains_key(c) || validate::RESERVED_IDS.contains(&("feed", c));
+        let Some((id, name)) = new_feed_identity(&p, m.as_ref(), &s.file, &taken) else {
+            tracing::warn!(provider = %provider, "no feed for the provider's one file: another feed has its id, or the API reserves it");
             continue;
         };
         // An error or an empty file tells nothing about the one that comes.

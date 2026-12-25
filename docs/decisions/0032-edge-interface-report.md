@@ -100,6 +100,7 @@ stored or shown, and it is not in exports, events or metric labels.
   doesn't exist, and an answer only while the edge is online.
 - The check has a path of its own, not `listeners/validate`: a literal segment beside
   `listeners/{id}` takes every method of the listener with that id (reading, replacing or
-  deleting a listener named `validate` would answer 405). The two paths that already do this,
-  `edges/pending` and `clients/order`, keep their place; the edge id `pending` and the client
-  name `order` are reserved instead, refused with `reserved_id` when saved.
+  deleting a listener named `validate` would answer 405). The paths that already do this,
+  `edges/pending`, `feeds/import` and `clients/order`, keep their place; the edge id `pending`,
+  the feed id `import` and the client name `order` are reserved instead, refused with
+  `reserved_id` when saved.

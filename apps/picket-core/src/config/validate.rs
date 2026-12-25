@@ -600,10 +600,11 @@ pub fn is_operator(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
 
-/// Ids the API's own paths take. `GET /edges/pending` lists the keys waiting for approval, so an
-/// edge so named couldn't be read, replaced or deleted at `/edges/{id}`: those requests would
-/// reach the other operation. Refused when the entity is saved.
-pub const RESERVED_IDS: &[(&str, &str)] = &[("edge", "pending")];
+/// Ids the API's own paths take. `GET /edges/pending` lists the keys waiting for approval and
+/// `POST /feeds/import` makes a feed from a file, so an edge or a feed so named couldn't be read,
+/// replaced or deleted at `/edges/{id}` or `/feeds/{id}`: those requests would reach the other
+/// operation. Refused when the entity is saved.
+pub const RESERVED_IDS: &[(&str, &str)] = &[("edge", "pending"), ("feed", "import")];
 
 /// Why `id` can't name an `entity`, when the API uses it for a path of its own.
 fn check_reserved(o: &mut Out, entity: &str, id: &str, field: &str) {
@@ -2959,27 +2960,44 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
                 ),
             );
         }
-        // feeds.md §1: the feed of a provider of one fixed file (http, alphaMountain) takes the
-        // provider's id, so another feed can't have it while that feed is still to be added.
+        // The feed of a provider of one fixed file (http, alphaMountain) takes the provider's id,
+        // so while that feed is still to be added, the id must be one a feed can take and no other
+        // feed may have it.
         if let Some(md) = &module
             && let Some(file) = md.fixed_file_for(&p.config)
             && crate::feeds::select::selects(p, md.as_ref(), file).is_some()
-            && !m
+        {
+            let mut own = m
                 .feeds
                 .values()
-                .any(|f| f.provider.as_deref() == Some(p.id.as_str()))
-            && let Some(other) = m.feeds.get(&p.id)
-        {
-            o.err(
-                e,
-                id,
-                Some("id"),
-                "id_taken",
-                format!(
-                    "feed {:?} exists and isn't this provider's: a {} provider's feed takes the provider's id; pick another id, or delete that feed",
-                    other.id, p.module
-                ),
-            );
+                .filter(|f| f.provider.as_deref() == Some(p.id.as_str()))
+                .peekable();
+            let has_feeds = own.peek().is_some();
+            // Its other feeds are an archive's files, from before an edit left it one fixed file.
+            let has_file = own.any(|f| f.file.as_deref() == Some(file));
+            if !has_file && RESERVED_IDS.contains(&("feed", id.as_str())) {
+                o.err(
+                    e,
+                    id,
+                    Some("id"),
+                    "reserved_id",
+                    format!(
+                        "{id:?} can't be used as the id of a {} provider: its feed takes the provider's id, and the API uses /feeds/{id} for something else",
+                        p.module
+                    ),
+                );
+            } else if !has_feeds && let Some(other) = m.feeds.get(&p.id) {
+                o.err(
+                    e,
+                    id,
+                    Some("id"),
+                    "id_taken",
+                    format!(
+                        "feed {:?} exists and isn't this provider's: a {} provider's feed takes the provider's id; pick another id, or delete that feed",
+                        other.id, p.module
+                    ),
+                );
+            }
         }
     }
 }
