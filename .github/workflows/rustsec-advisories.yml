@@ -16,6 +16,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   CARGO_NET_RETRY: '5'
+  # A cache part (128 MB) that takes longer counts as a cache miss. The default is 10 minutes.
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: '3'
 jobs:
   advisories:
     name: cargo deny and OSV-Scanner advisories

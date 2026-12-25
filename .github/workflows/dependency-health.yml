@@ -16,6 +16,12 @@ permissions:
 concurrency:
   group: dependency-health-${{ github.event_name }}-${{ github.event.schedule || inputs.mode }}
 
+env:
+  # A cache part (128 MB) that takes longer counts as a cache miss. The default is 10 minutes.
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: '3'
+  # Per request, tried three times. The default is 5 minutes.
+  npm_config_fetch_timeout: '60000'
+
 jobs:
   check:
     if: github.event.schedule == '37 5 * * 2' || inputs.mode == 'weekly'

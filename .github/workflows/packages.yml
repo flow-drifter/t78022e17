@@ -35,6 +35,7 @@ on:
       - apps/picket-unifi-guard/egress.ap.example.json
       - 'apps/picket-unifi-guard/systemd/**'
       - 'crates/picket-release/**'
+      - scripts/apt-install.sh
       - scripts/ci-versions.env
       - scripts/install-ci-tool.sh
       - scripts/check-packages.sh
@@ -46,6 +47,7 @@ on:
       - scripts/test_check_packages.py
       - scripts/download-packages.sh
       - scripts/test_download_packages.py
+      - scripts/test_apt_install.py
       - scripts/core-curl.sh
       - .github/workflows/packages.yml
       - scripts/check-image.sh
@@ -67,6 +69,10 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: '0'
   CARGO_NET_RETRY: '5'
+  # A cache part (128 MB) that takes longer counts as a cache miss. The default is 10 minutes.
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: '3'
+  # Per request, tried three times. The default is 5 minutes.
+  npm_config_fetch_timeout: '60000'
   PICKET_PACKAGES_OUT: ${{ github.workspace }}/target/packages
   # Runs by hand and the weekly run optimise picket-edge with a profile (#476), which takes each
   # build job about ten minutes more; a push to main doesn't wait for it.
@@ -90,7 +96,7 @@ jobs:
 
       - name: Package script unit tests
         # -B: no __pycache__, which would leave the tree dirty for A.
-        run: python3 -B -m unittest scripts/test_package_transitions.py scripts/test_check_packages.py scripts/test_download_packages.py -v
+        run: python3 -B -m unittest scripts/test_package_transitions.py scripts/test_check_packages.py scripts/test_download_packages.py scripts/test_apt_install.py -v
 
       - name: Install the pinned Rust toolchain
         run: |
@@ -144,7 +150,7 @@ jobs:
               "https://pkg.hexops.org/zig/$tarball" \
               "https://zig.linus.dev/zig/$tarball" \
               "https://ziglang.org/download/$ZIG_VERSION/$tarball"; do
-              if curl --proto '=https' --proto-redir '=https' -sSfL --connect-timeout 20 --retry 2 -o "$tmp/$tarball" "$url" \
+              if curl --proto '=https' --proto-redir '=https' -sSfL --connect-timeout 20 --max-time 180 --speed-limit 50000 --speed-time 30 --retry 2 --retry-max-time 20 -o "$tmp/$tarball" "$url" \
                 && echo "$ZIG_SHA256  $tmp/$tarball" | sha256sum -c --quiet -; then
                 break
               fi
@@ -164,9 +170,7 @@ jobs:
         run: scripts/install-ci-tool.sh cargo-zigbuild
 
       - name: minisign (the run's release key for the adjacent pair)
-        run: |
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+        run: scripts/apt-install.sh minisign gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - name: Rust target for the bundled arm64 edge
         run: rustup target add aarch64-unknown-linux-gnu
@@ -265,9 +269,7 @@ jobs:
         run: scripts/check-packages.sh core-lifecycle
 
       - name: Tools for the Debian 13 (trixie) booted container
-        run: |
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends systemd-container mmdebstrap debian-archive-keyring
+        run: scripts/apt-install.sh systemd-container mmdebstrap debian-archive-keyring
 
       - name: C reboot. Real reboot in a Debian 13 (trixie) container
         run: scripts/check-packages.sh core-reboot
@@ -307,9 +309,7 @@ jobs:
         run: scripts/download-packages.sh
 
       - name: minisign (signs the test releases with a key made for this run)
-        run: |
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign b3sum ipset
+        run: scripts/apt-install.sh minisign b3sum ipset
 
       - name: D. Install on a host set up as a UniFi gateway
         env:
@@ -404,7 +404,7 @@ jobs:
               "https://pkg.hexops.org/zig/$tarball" \
               "https://zig.linus.dev/zig/$tarball" \
               "https://ziglang.org/download/$ZIG_VERSION/$tarball"; do
-              if curl --proto '=https' --proto-redir '=https' -sSfL --connect-timeout 20 --retry 2 -o "$tmp/$tarball" "$url" \
+              if curl --proto '=https' --proto-redir '=https' -sSfL --connect-timeout 20 --max-time 180 --speed-limit 50000 --speed-time 30 --retry 2 --retry-max-time 20 -o "$tmp/$tarball" "$url" \
                 && echo "$ZIG_AARCH64_SHA256  $tmp/$tarball" | sha256sum -c --quiet -; then
                 break
               fi
@@ -424,9 +424,7 @@ jobs:
         run: scripts/install-ci-tool.sh cargo-zigbuild
 
       - name: Tools (minisign, systemd-nspawn, mmdebstrap, Debian keyring)
-        run: |
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign b3sum ipset systemd-container mmdebstrap debian-archive-keyring gcc-x86-64-linux-gnu libc6-dev-amd64-cross
+        run: scripts/apt-install.sh minisign b3sum ipset systemd-container mmdebstrap debian-archive-keyring gcc-x86-64-linux-gnu libc6-dev-amd64-cross
 
       - name: Rust target for the bundled x86_64 edge
         run: rustup target add x86_64-unknown-linux-gnu
@@ -537,6 +535,8 @@ jobs:
           persist-credentials: false
 
       - name: Build the image
+        # Usually 7 minutes, 9 at most.
+        timeout-minutes: 25
         run: docker build -f packaging/docker/provider-run/Dockerfile -t picket-provider-run:ci .
 
       - name: Proxy test (HTTP CONNECT, SOCKS5, and no proxy)
