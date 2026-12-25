@@ -3276,14 +3276,6 @@ impl Bypass {
             return false;
         };
         let now = self.now();
-        if a.expires_at <= now {
-            // Its end takes it, unless the clock only stepped past that end and is set back: without
-            // an assignment that grants it goes now, as nothing checks it again.
-            if crate::assignment::in_use(edge).is_none() {
-                acc.revoke.push(a);
-            }
-            return true;
-        }
         let Some((key, mac)) = Self::device_key_and_mac(&a.device) else {
             acc.revoke.push(a);
             return true;
@@ -3310,6 +3302,11 @@ impl Bypass {
             acc.revoke.push(a);
             return true;
         };
+        // Only now, as the clock may have just stepped past its end and be set back: one that isn't
+        // permitted goes above, since nothing may check it again.
+        if a.expires_at <= now {
+            return true;
+        }
         let mut n = a.clone();
         judged.close_late(edge, &mut n);
         let mut expanded = false;
@@ -9656,10 +9653,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// An allow whose end the clock has only stepped past goes with its assignment: the clock set
-    /// back would bring it to life again with nothing left to end it.
+    /// An allow the clock has stepped past goes once it isn't permitted: the clock set back would
+    /// bring it to life again with nothing left to end it.
     #[tokio::test]
-    async fn a_recheck_without_an_assignment_ends_an_allow_the_clock_stepped_past() {
+    async fn a_recheck_ends_an_allow_the_clock_stepped_past_once_it_is_not_permitted() {
         let (_dir, edge, bypass, _rt) = build_offline_test_edge(&test_bypass_cfg(true, false));
         let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
         let src: IpAddr = "192.168.1.10".parse().unwrap();
