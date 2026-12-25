@@ -326,6 +326,38 @@ async fn a_config_without_the_helper_replaces_one_with_it_only_after_an_empty_ap
     r.shutdown().await;
 }
 
+/// After a start that can't read the stored config, core's config without the helper goes live only
+/// once the rules of the unread one are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_config_without_the_helper_removes_the_rules_of_a_stored_one_that_cannot_be_read() {
+    let h = helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let id = core.set_config(&config(&up, Some("enforce")));
+    let r = start(&d, tuning(&d, h.path.clone())).await;
+    live(&r, &id).await;
+    stored(&r).await;
+    let enforces = || h.rules(WAN).iter().any(|x| x.contains("PICKET-FWD"));
+    assert!(wait_until(T, enforces).await);
+    let hash = r.edge.active().config_hash.clone().unwrap();
+    r.shutdown().await;
+    assert!(enforces(), "the helper keeps its rules without the edge");
+
+    std::fs::write(d.data.join(format!("config/{hash}.json")), b"{").unwrap();
+    let id = core.set_config(&config(&up, None));
+    let r = start(&d, tuning(&d, h.path.clone())).await;
+    live(&r, &id).await;
+    assert!(
+        !h.rules(WAN).iter().any(|x| x.contains("PICKET")),
+        "{:#?}",
+        h.rules(WAN)
+    );
+    assert!(!r.edge.fw.needed());
+    r.shutdown().await;
+}
+
 /// The edge's own activator, behind what the config `newest` can wait for or lack. Any other config
 /// would run.
 #[derive(Clone, Default)]
