@@ -195,6 +195,8 @@ enum SetCheck {
 
 struct LocalSetWalk {
     family: SetFamily,
+    /// Pass over `hash:mac` sets as holding no network, rather than fail on them.
+    skip_macs: bool,
     visiting: HashSet<String>,
     visited: HashSet<String>,
     sets_seen: usize,
@@ -1551,7 +1553,7 @@ impl<B: Backend> Engine<B> {
             for name in layout::source_sets(table, iface) {
                 if let std::collections::hash_map::Entry::Vacant(e) = sc.sets.entry(name) {
                     let members = self
-                        .read_local_set(f, e.key())
+                        .read_local_set(f, e.key(), true)
                         .map(|v| v.iter().filter_map(|n| n.parse::<IpNet>().ok()).collect());
                     e.insert(members);
                 }
@@ -1727,7 +1729,9 @@ impl<B: Backend> Engine<B> {
             let (set, res) = match found {
                 Err(e) => (String::new(), Err(format!("layout:{e}"))),
                 Ok(name) => {
-                    let r = read.entry(name).or_insert_with(|| self.read_local_set(f, name));
+                    let r = read
+                        .entry(name)
+                        .or_insert_with(|| self.read_local_set(f, name, false));
                     (name.clone(), r.clone())
                 }
             };
@@ -1743,20 +1747,26 @@ impl<B: Backend> Engine<B> {
         out
     }
 
-    /// Reads one of UniFi's `…local_zoned_subnets` sets as networks. Only what a plain lookup
-    /// means can be used: a `hash:net` or `hash:ip` set of the table's family, or a bounded
-    /// `list:set` (as on UCG-Fiber 6.0.19, wrapping `UBIOS4local_zoned_subnets` and
-    /// `UBIOS6local_zoned_subnets`) whose child sets of the requested family are `hash:net` /
-    /// `hash:ip` (child sets of the other address family are ignored, as the kernel ignores them).
-    /// Every member must decode and none may be `nomatch` (an exception inside a wider member),
-    /// with at most [`MAX_LOCAL_DST_NETS`] networks. Anything else is reported, never partly used.
-    fn read_local_set(&self, f: Family, name: &str) -> Result<Vec<String>, String> {
+    /// Reads one of UniFi's sets as networks: a `…local_zoned_subnets` set, or a deny's source
+    /// set. Only what a plain lookup means can be used: a `hash:net` or `hash:ip` set of the
+    /// table's family, or a bounded `list:set` (as on UCG-Fiber 6.0.19, wrapping
+    /// `UBIOS4local_zoned_subnets` and `UBIOS6local_zoned_subnets`) whose child sets of the
+    /// requested family are `hash:net` / `hash:ip` (child sets of the other address family are
+    /// ignored, as the kernel ignores them). Every member must decode and none may be `nomatch`
+    /// (an exception inside a wider member), with at most [`MAX_LOCAL_DST_NETS`] networks.
+    /// Anything else is reported, never partly used.
+    ///
+    /// `skip_macs` is for source sets: a `hash:mac` set names single devices, so it is known to
+    /// cover no network, and a deny on it is one for part of a network. Local destinations must be
+    /// complete, so there such a set is reported.
+    fn read_local_set(&self, f: Family, name: &str, skip_macs: bool) -> Result<Vec<String>, String> {
         let family = match f {
             Family::V4 => SetFamily::Inet,
             Family::V6 => SetFamily::Inet6,
         };
         let mut state = LocalSetWalk {
             family,
+            skip_macs,
             visiting: HashSet::new(),
             visited: HashSet::new(),
             sets_seen: 0,
@@ -1793,6 +1803,10 @@ impl<B: Backend> Engine<B> {
         // Inside a `list:set`, a child set of the other address family can never match packets of
         // `state.family` in the kernel (`ip_set_test`), so ignore it without listing it.
         if depth > 0 && h.family.is_some_and(|fam| fam != state.family) {
+            state.visited.insert(name.to_string());
+            return Ok(());
+        }
+        if state.skip_macs && h.type_name == "hash:mac" {
             state.visited.insert(name.to_string());
             return Ok(());
         }

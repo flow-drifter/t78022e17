@@ -19,6 +19,7 @@ use std::net::IpAddr;
 use common::*;
 use ipnet::IpNet;
 use picket_edge_helper::engine::Mode;
+use picket_edge_helper::fake::FakeListSet;
 use picket_edge_helper::ipset::{Elem, SetFamily, SetType};
 use picket_edge_helper::iptables::model::{Spec, Table};
 use picket_edge_helper::iptables::plan::chain_rules;
@@ -958,6 +959,60 @@ fn several_source_sets_each_verified() {
             verdict(&g, x, &[x.other_host], "br0", unlisted, x.other_host, 443),
             Verdict::Accept
         );
+    }
+}
+
+/// A policy for single devices, by MAC address (a `hash:mac` set, or a `list:set` holding one),
+/// covers no network: both networks keep their jumps. It runs before br10's jump by itself, and
+/// br0, whose block is above it, re-checks it.
+#[test]
+fn a_block_for_single_devices_is_no_networks_block() {
+    let devices = format!(
+        "-A {WAN} -m set --match-set DEVICES src -m comment --comment \"FIREWALL_POLICY 20008 Block devices\" -j DROP\n"
+    );
+    for nested in [false, true] {
+        let mut g = gateway(&devices, &devices, [true, true]);
+        let macs = if nested { "DEVICES_mac" } else { "DEVICES" };
+        g.b.st().list_sets.insert(
+            macs.into(),
+            FakeListSet {
+                type_name: "hash:mac".into(),
+                family: None,
+                members: vec![],
+                undecoded: 0,
+            },
+        );
+        if nested {
+            g.b.put_list_set("DEVICES", &[macs]);
+        }
+        let r = g.apply(&both_enforce());
+        assert!(r.conditions.fw_layout_unknown.is_empty(), "{:?}", r.conditions);
+        for x in [&V4, &V6] {
+            for (iface, block) in [
+                ("br0", "FIREWALL_POLICY 20001 Block Home"),
+                ("br10", "FIREWALL_POLICY 20002 Block IoT"),
+            ] {
+                let n = net(&r.conditions, iface, x.f);
+                assert_eq!(
+                    (n.state.as_str(), n.block.as_deref()),
+                    ("active", Some(block)),
+                    "{n:?}"
+                );
+            }
+            let fwd = g.chain(x.f, FWD);
+            assert!(
+                fwd.contains(&"-i br0 -m set --match-set DEVICES src -j RETURN".to_string()),
+                "{fwd:#?}"
+            );
+        }
+    }
+
+    // A listed child that can't be read may hold br10's subnet, so br10 has no place.
+    let mut g = gateway(&devices, &devices, [true, true]);
+    g.b.put_list_set("DEVICES", &["DEVICES_gone"]);
+    let r = g.apply(&both_enforce());
+    for x in [&V4, &V6] {
+        assert_eq!(net(&r.conditions, "br10", x.f).state, "unavailable");
     }
 }
 

@@ -961,7 +961,8 @@ pub struct Scopes {
     /// Per interface: its on-link subnets, link-local excluded (a link-local source is never
     /// forwarded, so it never meets a block on the way out).
     pub subnets: HashMap<String, Vec<IpNet>>,
-    /// Source sets of deny rules ([`source_sets`]): their members, or why they can't be used.
+    /// Source sets of deny rules ([`source_sets`]): the networks they hold (none for a set of MAC
+    /// addresses), or why they can't be used.
     pub sets: HashMap<String, Result<Vec<IpNet>, String>>,
     /// Why the interfaces' subnets aren't known now (the gateway's addresses can't be read, or
     /// the last read is too old): a rule scoped by source can't be placed against them.
