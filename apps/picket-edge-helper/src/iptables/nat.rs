@@ -774,8 +774,9 @@ fn target_port(s: &Spec) -> Option<&str> {
             .filter(|o| o.name == "--to-destination")
             .flat_map(|o| &o.args)
             .find_map(|d| match d.strip_prefix(':') {
-                Some(port) => Some(port),
-                None => d.split_once("]:").map(|(_, port)| port),
+                // Not an address such as `::1`.
+                Some(port) if !port.contains(':') => Some(port),
+                _ => d.split_once("]:").map(|(_, port)| port),
             }),
         "REDIRECT" => tg.opt("--to-ports")?.args.first().map(String::as_str),
         _ => None,
@@ -932,6 +933,7 @@ mod tests {
         for keeps in [
             // The port stays, so the reject sees it.
             "-i br0 -p udp -m udp --dport 53 -j DNAT --to-destination fd00::9",
+            "-i br0 -p udp -m udp --dport 53 -j DNAT --to-destination ::1",
             "-i br0 -p udp -m udp --dport 53 -j DNAT --to-destination [fd00::9]:53",
             "-i br0 -p udp -m udp --dport 53 -j ACCEPT",
             // Another network, port, protocol or source.
