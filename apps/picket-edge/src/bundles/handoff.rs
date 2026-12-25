@@ -432,8 +432,7 @@ impl Trial {
         loop {
             let trial = self.clone();
             if tokio::task::spawn_blocking(move || trial.confirmed()).await?? {
-                let state = Arc::clone(&edge.state);
-                tokio::task::spawn_blocking(move || state.confirm_trial()).await??;
+                edge.state.confirm_trial_async().await?;
                 edge.bundles.set_trial(false);
                 edge.controller.wake();
                 return Ok(());
