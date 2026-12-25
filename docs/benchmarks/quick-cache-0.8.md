@@ -43,3 +43,5 @@ Medians, % against A (all ranges between A, B and C overlap):
 | DNS p99 latency | +0.7% | −3.7% | −2.7% | +3.5% |
 
 Baseline (A) medians: log off 210.8 µs CPU/query, 12,931 q/s, 46.2 MiB RSS; log on 328.0 µs CPU/query, 8,933 q/s, 106.5 MiB RSS. At full DNS load the cache operation rate is ~0.3% of the microbenchmark's, so the microbenchmark's eviction-tail cost does not appear end to end.
+
+The share of the cache for new entries was changed later: see [new names in a full cache](cache-new-names.md).

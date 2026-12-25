@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use super::ram::{RamEntry, RamTier};
+use super::ram::{RamEntry, RamLookup, RamTier};
 use super::*;
 use crate::Connections;
 use crate::selftest::SelfTestResult;
@@ -1382,6 +1382,47 @@ async fn verdict_set_activation_drops_only_older_or_equal_entries() {
     assert_eq!(dropped, 1);
     assert_eq!(f.client.metrics().entries, 1);
     assert_eq!(source(&sync(&f.client, "c.example").await), Some(Source::Ram));
+}
+
+/// A full tier keeps a new verdict until its second use, also after dropped ones came back and
+/// took their room from the new ones.
+#[test]
+fn a_full_ram_tier_keeps_a_new_verdict_for_its_second_use() {
+    let mut c = LookupSettings::default().cache;
+    // Large enough that a shard has room for several new verdicts, however many cores there are.
+    c.max_mib = 16;
+    let ram = RamTier::new(&c);
+    let now = Instant::now();
+    let entry = RamEntry {
+        result: RamResult::Verdict(StoredVerdict::Clean),
+        obtained_at: t0(),
+        obtained_mono: now,
+        gen_key: 1,
+        epoch: 0,
+    };
+    // Looks a name up as the client does: a miss is asked for and stored.
+    let ask = |i: u64| {
+        let name = format!("name-{i}.example.com");
+        let hit = !matches!(ram.get(&name, &c, 1, 0, now), RamLookup::Miss);
+        if !hit {
+            ram.insert(&name, entry.clone(), &c);
+        }
+        hit
+    };
+    // Full of names used once: the last ones are still new, those before them dropped.
+    let mut asked = 0;
+    while asked < 2 * ram.len().max(1000) {
+        ask(asked);
+        asked += 1;
+    }
+    let full = ram.len();
+    let dropped = asked - full * 3 / 10;
+    let back = (dropped - full / 25..dropped).filter(|i| !ask(*i)).count() as u64;
+    assert!(back > full / 30, "{back} of {full} came back");
+
+    let new = asked..asked + 50;
+    assert_eq!(new.clone().filter(|i| ask(*i)).count(), 0);
+    assert_eq!(new.filter(|i| ask(*i)).count(), 50);
 }
 
 #[test]
