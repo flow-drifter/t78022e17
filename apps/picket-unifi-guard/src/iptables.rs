@@ -711,6 +711,20 @@ pub fn nat_exemption_active(cfg: &GuardConfig, uids: &ResolvedUids) -> bool {
     verify_table_snapshot("IPv4 *nat", "POSTROUTING", &[NAT_CHAIN], &dump, &rendered_nat).is_empty()
 }
 
+/// Whether the backstop's SNAT rules are loaded without the exception for Picket, so that Picket on
+/// this gateway reaches nothing over IPv4 through a WAN. False if it can't tell.
+pub fn picket_is_cut_off(blackhole_ipv4: Ipv4Addr) -> bool {
+    dump_live_table(Family::V4, "nat", Some("POSTROUTING"))
+        .is_ok_and(|dump| snat_without_exemption(&dump, blackhole_ipv4))
+}
+
+fn snat_without_exemption(nat_dump: &TableDump, blackhole_ipv4: Ipv4Addr) -> bool {
+    let jump = format!("-A POSTROUTING -j {NAT_CHAIN}");
+    let exempt =
+        nat_dump.declared_chains.contains(NAT_CHAIN) && nat_dump.chain_rules("POSTROUTING").contains(&jump);
+    !exempt && table_has_active_backstop_snat(nat_dump, blackhole_ipv4)
+}
+
 /// Returns true iff a parsed IPv4 `*nat` snapshot contains any SNAT rule targeting `blackhole_ipv4`.
 pub fn table_has_active_backstop_snat(nat_dump: &TableDump, blackhole_ipv4: Ipv4Addr) -> bool {
     nat_dump
@@ -3085,5 +3099,26 @@ COMMIT
         let gaps = gaps_for(&stale_ppp0, &["eth8", "eth9"], 2);
         assert_eq!(gaps.missing, missing(&[(Some("eth9"), &[GW_A, GW_B])]));
         assert_eq!(gaps.unknown, None);
+    }
+
+    #[test]
+    fn picket_is_cut_off_only_by_the_backstop_without_the_exemption() {
+        let snat = "-A UBIOS_POSTROUTING_USER_HOOK -o eth4 -j SNAT --to-source 192.0.2.1\n";
+        let jump = "-A POSTROUTING -j PICKET-EGRESS-NAT\n";
+        let blackhole = Ipv4Addr::new(192, 0, 2, 1);
+        for (exempt_chain, exempt_jump, backstop, expected) in [
+            ("", "", snat, true),
+            (":PICKET-EGRESS-NAT - [0:0]\n", "", snat, true),
+            (":PICKET-EGRESS-NAT - [0:0]\n", jump, snat, false),
+            ("", "", "", false),
+        ] {
+            let save = format!(
+                "*nat\n:POSTROUTING ACCEPT [0:0]\n:UBIOS_POSTROUTING_USER_HOOK - [0:0]\n{exempt_chain}\
+                 {exempt_jump}-A POSTROUTING -j UBIOS_POSTROUTING_USER_HOOK\n{backstop}COMMIT\n"
+            );
+            let dump = parse_table_save(&save, "nat", Some("POSTROUTING")).unwrap();
+            assert_eq!(snat_without_exemption(&dump, blackhole), expected, "{save}");
+            assert!(!snat_without_exemption(&dump, Ipv4Addr::new(192, 0, 2, 2)));
+        }
     }
 }

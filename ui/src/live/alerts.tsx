@@ -2411,6 +2411,14 @@ function AlertRelatedItems({
   );
 }
 
+/** What the check behind an `edge_external_health_failed` alert reported: its failures, else its summary. */
+function reportedFailures(alert: Alert): string[] {
+  if (alert.kind !== "edge_external_health_failed") return [];
+  const report = asRecord(asRecord(alert.details).detail);
+  const failures = Array.isArray(report.failures) && report.failures.length > 0 ? report.failures : [report.summary];
+  return [...new Set(failures.filter((f): f is string => typeof f === "string" && f.length > 0))];
+}
+
 function GenericAlertSummary({
   alert,
   edges,
@@ -2427,6 +2435,7 @@ function GenericAlertSummary({
   const edge = edges?.find((e) => e.id === alert.edge);
   const d = asAlertDetails(alert.details);
   const lastError = typeof d.last_error === "string" && d.last_error.length > 0 ? d.last_error : undefined;
+  const failures = reportedFailures(alert);
   const lookupProviderId = lookupProviderIdOf(alert, d);
   const isCrosscheckPaused = alert.kind === "crosscheck_paused";
   const networkId = alertNetworkId(alert.details);
@@ -2454,6 +2463,15 @@ function GenericAlertSummary({
       {lastError && (
         <Note severity={alert.state === "open" ? "warning" : undefined} title="Last error">
           <p>{escapeControl(lastError)}</p>
+        </Note>
+      )}
+      {failures.length > 0 && (
+        <Note severity={alert.state === "open" ? "warning" : undefined} title="What the check reported">
+          <ul>
+            {failures.map((failure) => (
+              <li key={failure}>{escapeControl(failure)}</li>
+            ))}
+          </ul>
         </Note>
       )}
       <Section

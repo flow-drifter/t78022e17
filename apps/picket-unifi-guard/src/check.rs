@@ -28,7 +28,7 @@ use crate::install::WATCH_UNIT;
 use crate::iptables::{
     BackstopSnatGaps, TableDump, apply_rules, backstop_snat_coverage, backstop_snat_coverage_from_dump,
     backstop_snat_gaps, detect_local_gateway_ipv4s, forget_live_converged_snat_targets,
-    live_active_snat_targets, nat_exemption_active, verify_applied_rules_with_nat,
+    live_active_snat_targets, nat_exemption_active, picket_is_cut_off, verify_applied_rules_with_nat,
 };
 use crate::state::{
     ControllerLock, acquire_controller_lock, load_ledger, replaced_snat_targets, try_acquire_controller_lock,
@@ -971,12 +971,18 @@ pub fn clear_stale_default_status(status_file: Option<&str>) {
     }
 }
 
-pub fn write_startup_failure_status(path: Option<&Path>, write_public: bool, mode: Mode, message: &str) {
+pub fn write_startup_failure_status(
+    path: Option<&Path>,
+    write_public: bool,
+    mode: Mode,
+    blackhole_ipv4: Ipv4Addr,
+    message: &str,
+) {
     let public_path = write_public.then_some(Path::new(DEFAULT_PUBLIC_STATUS_FILE));
     if path.is_none() && public_path.is_none() {
         return;
     }
-    let failures = [message.to_string()];
+    let failures = explain_cut_off(&[message.to_string()], || picket_is_cut_off(blackhole_ipv4));
     let edge = detect_picket_edge_status();
     // Only startup failures come here, and their summary is the failure itself on either role.
     let input = HealthStatusInput {
@@ -1161,6 +1167,24 @@ pub fn push_health_report(cfg: &HealthReportConfig, report: &HealthStatusReport)
     Ok(())
 }
 
+/// What a failure of the guard means for DNS while [`picket_is_cut_off`], and what ends it. In two
+/// items, as the edge cuts each after 200 bytes.
+const CUT_OFF: [&str; 2] = [
+    "UniFi's backstop rules cut Picket on this gateway off from IPv4 upstreams on the WANs they cover, as \
+     the guard's exception for Picket isn't loaded. Allowed names that need one don't resolve.",
+    "The guard tries again by itself. Restarting picket-unifi-guard.service ends it once the cause is \
+     gone; 'picket-unifi-guard unprovision-unifi' ends it by removing the backstop.",
+];
+
+/// `failures` with [`CUT_OFF`] right after the first, which is the cause.
+fn explain_cut_off(failures: &[String], cut_off: impl FnOnce() -> bool) -> Vec<String> {
+    let mut explained = failures.to_vec();
+    if !explained.is_empty() && cut_off() {
+        explained.splice(1..1, CUT_OFF.map(str::to_string));
+    }
+    explained
+}
+
 fn persist_status_best_effort(
     cfg: &GuardConfig,
     repaired: bool,
@@ -1168,6 +1192,9 @@ fn persist_status_best_effort(
     failures: &[String],
     warnings: &[String],
 ) -> bool {
+    let failures = &explain_cut_off(failures, || {
+        cfg.role == Role::Gateway && picket_is_cut_off(cfg.backstop.blackhole_ipv4)
+    });
     let status_path = cfg.check.status_file.as_deref().map(Path::new);
     let public_path = cfg
         .console_badge
@@ -1295,7 +1322,8 @@ fn check_and_repair_chains(
     let repaired_issues = rule_failures.clone();
     if let Err(err) = apply_rules(cfg, uids, config_path, state_path, false) {
         let msg = format!("repair apply failed: {err:#}");
-        rule_failures.push(msg.clone());
+        // First, as it is the cause of the others, and the edge keeps only 8 of them.
+        rule_failures.insert(0, msg.clone());
         persist_status_best_effort(cfg, false, &[], &rule_failures, &[]);
         bail!("{msg}");
     }
@@ -2127,6 +2155,19 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    #[test]
+    fn a_failure_explains_the_missing_dns_right_after_its_cause() {
+        let failures = ["cause".to_string(), "other".to_string()];
+        let explained = explain_cut_off(&failures, || true);
+        assert_eq!(explained, ["cause", CUT_OFF[0], CUT_OFF[1], "other"]);
+        assert_eq!(explain_cut_off(&failures, || false), failures);
+        // Nothing failed, so there is nothing to explain, and no table to read.
+        assert!(explain_cut_off(&[], || panic!("read the table")).is_empty());
+        for line in CUT_OFF {
+            assert!(line.len() <= 200, "the edge cuts it: {line}");
+        }
+    }
 
     #[test]
     fn evaluates_enforce_and_monitor_verdicts_strictly() {
