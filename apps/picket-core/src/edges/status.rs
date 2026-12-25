@@ -211,6 +211,10 @@ fn bundles_off_ssd_title(key: &str, detail: Option<&Value>) -> String {
     }
 }
 
+/// The key of `ap_guard_deploy_failed` when the edge can't take the guards' reports at all, instead of
+/// an access point's MAC address.
+const AP_GUARD_RECEIVER: &str = "receiver";
+
 fn condition_title(c: &Condition, name: &str) -> String {
     let key = c.key.as_deref().unwrap_or("");
     let what = match c.kind.as_str() {
@@ -420,6 +424,13 @@ fn condition_title(c: &Condition, name: &str) -> String {
             "external health check {} repaired drift",
             crate::util::sanitize_for_message(key, 64)
         ),
+        "ap_guard_deploy_failed" if key == AP_GUARD_RECEIVER => {
+            let why = c.detail.as_ref().and_then(|d| d["error"].as_str());
+            format!(
+                "it can't manage picket-unifi-guard on any access point: {}",
+                crate::util::sanitize_for_message(why.unwrap_or("no reason reported"), 200)
+            )
+        }
         "ap_guard_deploy_failed" | "ap_guard_left_behind" => {
             let ap = c
                 .detail
@@ -539,6 +550,14 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
              {}'s zone → External chain in the UniFi Network app.",
             format_catch_all_subject(c.key.as_deref())
         )),
+        "ap_guard_deploy_failed" if c.key.as_deref() == Some(AP_GUARD_RECEIVER) => Some(
+            "The cause is on the gateway, not on an access point, and the title says what it is. After a \
+             \"Permission denied\", give the edge's user back what it keeps about the access points, as root: \
+             chown -R picket:picket <data_dir>/ap-guards, which is /data/picket/var/ap-guards on a UniFi gateway. \
+             If the address can't be used, stop the process that holds it, or set another ap_guard.listen in \
+             edge.json. Then restart picket-edge."
+                .into(),
+        ),
         "ap_guard_deploy_failed" => Some(
             "Verify that Device SSH Authentication is enabled in UniFi Network (or configure \
              ap_guard.ssh_key_path in edge.json) and that the access point is reachable from the gateway."
@@ -3585,6 +3604,36 @@ mod tests {
             let steps = condition_steps(&c(key), &dns(5400)).unwrap();
             assert!(steps.contains(&format!("holds port {port}")), "{steps}");
         }
+    }
+
+    #[test]
+    fn an_edge_that_cannot_manage_any_ap_guard_names_the_cause_on_the_gateway() {
+        let c = |key: &str, detail: Value| Condition {
+            kind: "ap_guard_deploy_failed".into(),
+            key: Some(key.into()),
+            since: Timestamp::UNIX_EPOCH,
+            detail: Some(detail),
+        };
+        let own = c(
+            "receiver",
+            json!({"error": "reading state.json: Permission denied (os error 13)"}),
+        );
+        assert_eq!(
+            condition_title(&own, "gw"),
+            "Edge gw: it can't manage picket-unifi-guard on any access point: reading state.json: Permission \
+             denied (os error 13)"
+        );
+        let steps = condition_steps(&own, &dns(5335)).unwrap();
+        assert!(
+            steps.contains("chown -R picket:picket") && !steps.contains("SSH"),
+            "{steps}"
+        );
+        let ap = c("02:00:00:00:00:01", json!({"name": "Hall"}));
+        assert_eq!(
+            condition_title(&ap, "gw"),
+            "Edge gw: AP guard deployment failed for Hall"
+        );
+        assert!(condition_steps(&ap, &dns(5335)).unwrap().contains("SSH"));
     }
 
     #[test]
