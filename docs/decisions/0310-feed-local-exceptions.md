@@ -151,8 +151,8 @@ when it would leave out an exception
 - past what its block carries.
 
 Rules for different query types meet nowhere, nor do rules for different single clients, both given by address
-or both by name. Any two clients count as meeting in a scan that stopped, and where an exception pattern may
-match an address in a blocked range.
+or both by name. Any two clients count as meeting in a scan that stopped. So do any two clients and query
+types where an exception pattern may match an address in a blocked range.
 
 A file is also refused when it has more exceptions than a feed applies (100,000), or has exceptions and more
 rules than are checked (500,000).
