@@ -128,8 +128,7 @@ impl Default for EdgeFirewall {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct UnifiSettings {
-    /// IPv6 DNS and destination access per network, by controller id. One with no entry has its
-    /// IPv6 DNS rejected while it has a DNS profile, and its destination access off.
+    /// Destination access per network, by controller id. One with no entry has it off.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub networks: Vec<picket_api::unifi_nat::NetworkPolicy>,
 }

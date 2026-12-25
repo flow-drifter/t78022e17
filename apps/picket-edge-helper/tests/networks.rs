@@ -601,7 +601,7 @@ fn assert_states(c: &Conditions, f: Family, state: &str, reason: Option<&str>) {
     }
 }
 
-/// Both networks enforce, with the IPv6 DNS reject on both (a redirect without IPv6), and an
+/// Both networks enforce, with the IPv6 DNS reject on both, and an
 /// Object Manager rule below IPv6's Block All only (an IPv6-only `shadowed_rules`).
 fn with_reject() -> (Env, picket_helper_api::helper::ApplyRequest) {
     let g = gateway("", "", [true, true]);

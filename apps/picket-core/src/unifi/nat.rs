@@ -852,7 +852,7 @@ fn cleanup(r: &RuleRow, wanted: bool, generation: Option<&str>) -> NatResult {
         ),
         _ => (
             "remove_pending",
-            "its network has no DNS profile any more, or its IPv6 DNS is rejected: its edge removes it",
+            "its network has no DNS profile any more: its edge removes it",
         ),
     };
     NatResult {

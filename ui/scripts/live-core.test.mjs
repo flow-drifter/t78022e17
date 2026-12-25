@@ -2706,7 +2706,7 @@ async function exerciseControllerAndSafeDelete(page, adminUrl, edgePort, approve
     edge: approvedEdgeId,
     generation: activeCtl.generation,
     base: { network: "net-lan-1" },
-    policy: { network: "net-lan-1", destination: "monitor", add_entries: true, ipv6: "reject" },
+    policy: { network: "net-lan-1", destination: "monitor", add_entries: true },
   });
   await page.reload();
 

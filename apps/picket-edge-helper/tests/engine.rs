@@ -2075,8 +2075,7 @@ fn list_set_local_networks_fail_closed_on_unusable_children_cycles_and_limits() 
 
 // ---- per-network checks, DNSFILTER reads and the local DNS bypass (#729 §5) -------------------
 
-/// Two networks with their own IPv6 choice: br0 redirects IPv6, br10 rejects it. Each interface
-/// reports its own coverage, and only br10 gets the IPv6 reject.
+/// Each interface reports its own coverage: IPv4's redirect and IPv6's reject.
 #[test]
 fn each_network_reports_its_redirect_and_ipv6_reject() {
     let mut g = unifi("filter-block-all-reject.rules");
