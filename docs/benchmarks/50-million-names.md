@@ -2,7 +2,8 @@
 
 How much memory do Core and an edge need with 50 million blocked names, and what gets slow? Measured with generated
 names on `1fd7ab025`, in the services' own limits: 2 GB for Core, and for the edge a 512 MiB bundle budget,
-`MemoryHigh` 720 MiB, `MemoryMax` 810 MiB and no swap.
+`MemoryHigh` 720 MiB, `MemoryMax` 810 MiB and no swap. The full replacement of 50 million names, the daily re-rank and
+the saved rules were measured again on `599408e14`, after #2303, #2310 and #2345.
 
 **Conclusion.**
 
@@ -60,13 +61,13 @@ that a `hot` feed lists too, or that has a rule with conditions, stays in memory
 | Names in memory | 25 million | 17 million |
 | Names on the SSD | 26 million | 33 million |
 | Edge at rest, before | 301 MiB | does not fit |
-| Edge after a restart | 184, 191 MiB | 289 MiB |
+| Edge after a restart | 184 to 196 MiB | 289 MiB |
 | Edge at most, during the first split | 484 MiB | not loaded yet |
 | Edge at most, in any change after it | 372 MiB | 352 MiB |
 | Pages on the SSD | 277 to 289 MiB | 699 MiB |
 | All Picket files on the SSD | 460 to 795 MiB | 983 to 1,024 MiB |
 | Memory for a cold name | 1.2 bytes | 1.2 bytes |
-| DNS away in a restart | 0.4 to 2.7 s | 1.3 to 2.4 s |
+| DNS away in a restart | 0.4 to 3.2 s | 1.3 to 2.4 s |
 
 - **The median lookup of a listed name stays under half a millisecond** on the runners, the p99 at about 1 ms. With
   the costly mix, where two of three names are cold, the median was 0.29 and 0.35 ms with the page cache dropped and
@@ -87,15 +88,19 @@ million names.
 | 20 million | typical | 190 | 182 | 166 | 785 | 367 MiB |
 | 35 million | typical | 331 | 449 | | 2,174 | 383 MiB |
 | 50 million | cheap | 425, 445 | 422, 433 | 470, 469 | | 312 MiB |
-| 50 million | typical | 477 to 531 | 486 to 653 | 626, 732 | 3,109 | 307 MiB |
+| 50 million | typical | 477 to 685 | 486 to 669 | 626, 732 | 2,498, 2,209 | 378 MiB |
 | 50 million | typical, arm64 | 413, 419 | 669, 672 | 711, 716 | | 308 MiB |
 | 75 million | typical | 770 | 965 | 1,022 | | 377 MiB |
 | 32 million | costly | 351, 355 | 422, 425 | 444, 471 | | 290 MiB |
 | 50 million | costly | 525, 655 | 730, 782 | | | 300 MiB |
 
-- **The replacement** is the build after all 12 feeds changed completely. It leaves out 200 to 610 s in which the
-  build waited for the other feeds. With 50 million names one feed came too late and took a build of its own, 296 of
-  the 3,109 s.
+- **The replacement** is the build after all 12 feeds changed completely. It leaves out 200 to 830 s in which the
+  build waited for the other feeds. With 50 million names the last feeds took a build of their own, which is included.
+- **A replacement of 50 million names takes about a third less than before, measured against the first build of the
+  same run:** 3.8 and 3.9 times as long, where one run before took 5.7 times (3,109 s). Writing the shards went from
+  1,331 s to 67 and 63 s with #2310, while the phase before it went from 72 to 173 and 151 s. Unlike before, rules
+  were saved beside the new runs, and the feeds fell into two builds in another way. The figures for 20 and 35 million
+  names are from before.
 - **The runners are not equally fast.** The same build took up to 1.6 times as long on one as on another.
 - **An update of one list** with 50 million typical names, 5,000 names exchanged in a feed of 8.6 million: 70 to 90 s
   to read the list, 10 s of quiet time and 6 to 12 s to build. 100,000 names: 22 to 28 s to build. A feed that changed
@@ -113,24 +118,35 @@ Both runs of each mix.
 
 | 50 million names | Typical | Costly |
 |---|---:|---:|
-| First split: the full build | 646, 766 s | 881, 947 s |
-| First split: ranking and moving the names | 1,504, 2,003 s | 2,469, 2,802 s |
-| Daily re-rank | 881, 1,100 s | 927, 1,165 s |
+| First split, `1fd7ab025`: full build, then ranking and moving | 646 + 1,504, 766 + 2,003 s | 881 + 2,469, 947 + 2,802 s |
+| First split, `599408e14` | 744 + 1,254, 871 + 1,319 s | not repeated |
+| Daily re-rank, `1fd7ab025` | 881, 1,100 s | 927, 1,165 s |
+| Daily re-rank, `599408e14` | 998, 1,027 s | not repeated |
 | Build after 5,000 names exchanged | 24, 16 s | 24, 26 s |
 | Build after 100,000 names exchanged | 41, 61 s | 53, 59 s |
-| Core's highest memory | 417, 472 MiB | 438, 449 MiB |
+| Core's highest memory, `1fd7ab025` | 417, 472 MiB | 438, 449 MiB |
+| Core's highest memory, `599408e14` | 386, 382 MiB | not repeated |
 
-- **The daily re-rank compiles every `auto` name again** although few move (#2240). In these runs an update of
-  the same bundle waited for it; since #2345 the update goes first.
-- **Writing the shards** takes 36 to 48 % of the second build of a first split and about 40 % of a full replacement,
-  mostly because every shard reads all changes again (#2310).
+- **The daily re-rank compiles every `auto` name again** although few move (#2240). That is half of its time, the
+  ranking a quarter. It is hardly faster than before: 1.5 and 1.8 times the first build of the same run, before 1.8
+  and 2.0.
+- **An update goes first now (#2345).** Sent a minute into the ranking or into the compiling, it was published 22 to
+  27 s later, 9 to 12 s of which were for reading the list and 10 for the quiet time. Before, it waited until the
+  re-rank ended, up to 15 to 18 minutes. It still waits when all names are compiled, for the last 40 to 100 s, and for
+  a re-rank that brings the names back within `hot_max_mib`.
+- **The re-rank then starts again from the beginning.** That cost 80 s when the update came in the ranking and 470 s
+  when it came in the compiling. At most five updates in a row go first. After that the re-rank runs to its end, and
+  updates wait. This was not reached here.
+- **Writing the shards** took 542 and 769 s of the typical first split, because every shard read all changes again.
+  With #2310 it takes 151 and 173 s. #2382, which changes the first split, came later and was not measured.
 
 ### A rule saved during a build
 
-954 rules were saved to a manual list during builds of the 50 million names: changed definitions, first splits and
-re-ranks. 933 were published within 11 s, 10 of which are the quiet time after a save. Three waited 12 to 23 s for a
-long step of the build. Twelve waited 70 s and six 315 to 340 s, because Core panicked in a sort and tried again
-later. #2303 has fixed that since.
+914 rules were saved to a manual list one after another while the large bundle was built: during the replacement and
+the re-ranks of 50 million names. All were published within 16.1 s and 95 % within 11 s, 10 of which are the quiet
+time after a save.
+
+Before #2303 was fixed, 18 of 954 waited 70 s or 315 to 340 s, because Core panicked in a sort and tried again later.
 
 ### A higher limit for key filters showed no gain
 
@@ -167,8 +183,8 @@ There is no limit on the number of names in a list or a bundle as such. The shar
 
 - **Runs:** each case on a GitHub runner of its own, x86-64 unless stated, with four CPUs and 16 GB. The real Core and
   the real edge ran as systemd services with their units' limits and environment, the edge on a simulated network.
-  Core had one more log line for each build phase. All cases with 50 million names, except the full replacement, and
-  the one with 32 million were run twice.
+  Core had one more log line for each build phase. All cases with 50 million names, except the full replacement on
+  `1fd7ab025`, and the one with 32 million were run twice.
 - **Memory** is anonymous memory of the one process, sampled every 20 ms. The generator, the script that uploaded the
   lists and the DNS client were other processes. No run had an out-of-memory kill.
 - **Names:** 12 lists of different sizes, a tenth of the names in two of them, and 4,300 wildcard and regex rules.
@@ -177,6 +193,8 @@ There is no limit on the number of names in a list or a bundle as such. The shar
   ([packed names](packed-names.md)). *Costly:* random hosts of 16 to 32 characters and random domains.
 - **Answers:** in every bundle up to 20,000 listed names were all blocked, and none of 20,000 unlisted ones, also
   after updates, replacements, restarts and with cold storage.
+- **On `599408e14`** the daily re-rank was started by hand, with the same request as the daily job. The shard files of
+  the first build were byte for byte those of `1fd7ab025`, in all runs of the typical mix in 12 lists.
 - **Not on `1fd7ab025`:** the 720 MiB budget and the check without an SSD ran on `d42c716e7`, on another machine. The
   false hits were counted with Picket's filter code outside the edge.
 - **Earlier commits did not get this far.** Before #2157 no build with 50 million names finished. Before #2209 the
