@@ -928,10 +928,13 @@ impl BuildJob {
         let first_cutoffs = first_cutoffs.filter(|_| {
             mode == Mode::Full && state.tier.is_none() && all_hot && old_runs.keys().eq(runs.keys())
         });
+        // Without cutoffs so far, the version's names may have no tiers either, and all would count as always
+        // hot. This build gives them theirs, and its commit asks for the re-rank if they don't fit.
+        let can_rank = mode == Mode::Incremental || state.tier.is_some();
         let rerank = if first_cutoffs.is_some() {
             state.tier = first_cutoffs;
             None
-        } else if (request.rerank || rank_first) && spec.cold_capable() {
+        } else if (can_rank && request.rerank || rank_first) && spec.cold_capable() {
             super::tier::Rerank::new(&spec, tiers, hot_cost.for_rank(state.tier.as_ref(), &spec))
         } else {
             None

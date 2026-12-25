@@ -105,13 +105,11 @@ async fn a_name_hit_lately_stays_hot_in_the_first_split() {
     assert!(hot_bytes(&c, &head) <= 1 << 20);
 }
 
-/// A daily re-rank that waits behind the dry run joins the split. It has nothing to rank there: no name
-/// has a tier yet.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_re_rank_that_joins_the_first_split_leaves_it_alone() {
-    let c = unsplit(&start_time()).await;
-    let lane = hold_lane(&c).await;
-    put_entity(&c, "bundles", B, definition(Some(1), "auto")).await;
+/// Sets `definition` with a daily re-rank waiting behind its dry run, so that it joins the split, and
+/// returns how many versions the builds publish.
+async fn split_joined(c: &Core, definition: Value) -> usize {
+    let lane = hold_lane(c).await;
+    put_entity(c, "bundles", B, definition).await;
     let queued = || async {
         let waiting = c.state.scheduler.heavy.queue_view(None).waiting;
         waiting
@@ -122,14 +120,33 @@ async fn a_re_rank_that_joins_the_first_split_leaves_it_alone() {
         .until("the dry run to be queued", queued)
         .await;
     let mut events = c.state.compiler.events();
-    request(&c, true, Priority::P2);
+    request(c, true, Priority::P2);
     lane.send(()).unwrap();
-    settle(&c, B).await;
-    idle(&c).await;
-    let builds = std::iter::from_fn(|| events.try_recv().ok());
-    let builds = builds.filter(|e| matches!(e, BuildEvent::Built { published: true, .. }));
-    assert_eq!(builds.filter(|e| e.bundle() == B).count(), 1);
+    settle(c, B).await;
+    idle(c).await;
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|e| e.bundle() == B && matches!(e, BuildEvent::Built { published: true, .. }))
+        .count()
+}
+
+/// A daily re-rank that joins the first split has nothing to rank there: no name has a tier yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_rank_that_joins_the_first_split_leaves_it_alone() {
+    let c = unsplit(&start_time()).await;
+    assert_eq!(split_joined(&c, definition(Some(1), "auto")).await, 1);
     assert_eq!(part(&c, &name("u", 0)), Some(Part::Hot));
+    assert_eq!(part(&c, &name("old", 5)), Some(Part::Cold));
+}
+
+/// Nor does it send every `auto` name cold when a split takes no cutoff, as with a cold feed. All other
+/// names fit here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_rank_that_joins_a_split_without_a_cutoff_sends_no_name_cold() {
+    let c = unsplit(&start_time()).await;
+    let mut cold = definition(Some(1), "auto");
+    cold["feeds"][1]["tier"] = json!("cold");
+    assert_eq!(split_joined(&c, cold).await, 1);
+    assert_eq!(part(&c, &name("new", 0)), Some(Part::Hot));
     assert_eq!(part(&c, &name("old", 5)), Some(Part::Cold));
 }
 
