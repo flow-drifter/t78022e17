@@ -6,8 +6,8 @@
 //!
 //! **Metric:** allocation operations, allocations plus reallocations (a buffer that grows counts
 //! each time it moves), as `picket-edge`'s `alloc` and `picket-bundle`'s `alloc` count. Counted
-//! with a counting global allocator; everything runs in one test so no other test thread
-//! allocates during a measurement.
+//! with a counting global allocator, which counts every thread: the usual test harness's main
+//! thread allocates now and then while a test runs, so this file has its own `main` and one thread.
 //!
 //! The same measurement checks the weight the cache counts for each recorded answer against the
 //! heap bytes its value really holds.
@@ -149,7 +149,16 @@ fn count<R>(f: impl FnOnce() -> R) -> usize {
     measure(f).1
 }
 
-#[test]
+/// Answers `cargo nextest`, which first asks for the names of the tests, then runs each by name.
+fn main() {
+    let has = |arg: &str| std::env::args().any(|a| a == arg);
+    if !has("--list") {
+        allocation_budgets();
+    } else if !has("--ignored") {
+        println!("allocation_budgets: test");
+    }
+}
+
 fn allocation_budgets() {
     let queries = queries();
     let mut out = vec![0u8; 65_535];
