@@ -654,12 +654,23 @@ mod tests {
             }
         }
         let sys = Retrying(real);
+        // Check the environment with shell builtins. A separate pipeline of tools can
+        // exhaust the short command deadline on a busy runner.
+        const RESPONSE: &str = r#"{"format":1,"units":{}}"#;
         let ok = write(
             "ok",
-            "#!/bin/sh\n[ \"$*\" = \"units --data-dir /data/x\" ] || exit 9\nprintf '{\"format\":1,\"units\":{}}'\n",
+            &format!(
+                r#"#!/bin/sh
+[ "$*" = "units --data-dir /data/x" ] || exit 9
+[ "$PATH" = "{SAFE_PATH}" ] || exit 10
+[ "$LC_ALL" = C ] || exit 11
+[ -z "${{HOME+x}}" ] || exit 12
+printf '%s' '{RESPONSE}'
+"#,
+            ),
         );
-        assert_eq!(sys.run_units(&ok).unwrap(), br#"{"format":1,"units":{}}"#);
-        let big = write("big", "#!/bin/sh\nhead -c 4096 /dev/zero\n");
+        assert_eq!(sys.run_units(&ok).unwrap(), RESPONSE.as_bytes());
+        let big = write("big", "#!/bin/sh\nprintf '%4096s' x\n");
         assert!(matches!(sys.run_units(&big), Err(RunError::OutputTooLarge)));
         let slow = write("slow", "#!/bin/sh\nexec sleep 30\n");
         assert!(matches!(sys.run_units(&slow), Err(RunError::Timeout)));
@@ -669,15 +680,6 @@ mod tests {
             sys.run_units(&tmp.path().join("missing")),
             Err(RunError::Spawn(_))
         ));
-        // The environment is clean: only the fixed PATH and locale.
-        let env = write(
-            "env",
-            "#!/bin/sh\nenv | grep -v '^PWD=' | grep -v '^SHLVL=' | grep -v '^_=' | sort | tr '\\n' ' '\n",
-        );
-        let out = sys.run_units(&env).unwrap();
-        let out = String::from_utf8(out).unwrap();
-        assert!(out.contains("PATH=/usr/local/sbin"), "{out}");
-        assert!(!out.contains("HOME="), "{out}");
     }
 
     #[test]
