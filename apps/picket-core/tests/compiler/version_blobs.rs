@@ -403,6 +403,41 @@ async fn the_blobs_of_every_version_are_those_its_head_names_in_another_order() 
     random_core(2).await;
 }
 
+/// A retention that fails while it collects has removed no file of a version it keeps, and the next
+/// one ends its work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_collection_that_fails_loses_no_file_of_a_version() {
+    let time = ManualTime::new();
+    let r = start(&time, None).await;
+    let c = &r.c;
+    let mut rng = StdRng::seed_from_u64(4);
+    manual_feed(c, "vf", json!({})).await;
+    save(c, "vf", &text(&mut rng)).await;
+    define(c, "va", 224).await;
+    save(c, "vf", &text(&mut rng)).await;
+    build(c, "va").await.unwrap();
+    let fail = |sql: &'static str| alone(c, move |db, _| db.execute_batch(sql).unwrap());
+    let hook = BundleRetention::of(&c.state);
+    let cx = || RetentionCx::of(&c.state);
+    time.advance(Duration::from_secs(80 * 3600));
+    // First the versions can't go, then their blobs.
+    for table in ["bundle_versions", "blobs"] {
+        let sql = match table {
+            "blobs" => "CREATE TRIGGER fails AFTER DELETE ON blobs BEGIN SELECT RAISE(ABORT, 'x'); END",
+            _ => "CREATE TRIGGER fails AFTER DELETE ON bundle_versions BEGIN SELECT RAISE(ABORT, 'x'); END",
+        };
+        fail(sql).await;
+        assert!(hook.step(&cx()).await.is_err(), "{table}");
+        fail("DROP TRIGGER fails").await;
+        check(c).await;
+        // Versions that went stay gone when their blobs can't: files go only after that commit.
+        let sql = "SELECT head_id FROM bundle_versions WHERE bundle_id = 'va'";
+        let left = alone(c, |db, _| strings(db, sql)).await.len();
+        assert_eq!(left, if table == "blobs" { 1 } else { 2 }, "{table}");
+    }
+    retain(c).await;
+}
+
 /// What the tables have to say, kept the simple way: each version's blobs in full.
 #[derive(Clone, Default)]
 struct Model {

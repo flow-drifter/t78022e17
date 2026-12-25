@@ -222,23 +222,11 @@ impl RetentionHook for FeedRetention {
                            LIMIT ?2)",
                         params![runs_cut, CHUNK, recorded_json],
                     )?;
-                    // The downloads retained runs no longer keep, then the raw downloads and
-                    // manual files nothing names: no run, manual file, import, restore or last
-                    // check, nor a row of another kind naming the same bytes (`crate::blobs`
-                    // Collection).
+                    // The downloads retained runs no longer keep.
                     let released = tx.execute(
                         RELEASE_DOWNLOADS,
                         params![blobs_cut, recorded_json, blobs_previous, CHUNK],
                     )?;
-                    let blobs = crate::blobs::unreferenced(
-                        &tx,
-                        &[crate::blobs::kind::DOWNLOAD, crate::blobs::kind::MANUAL_FILE],
-                        None,
-                        CHUNK,
-                    )?;
-                    for b in &blobs {
-                        tx.execute("DELETE FROM blobs WHERE blake3 = ?1", [b])?;
-                    }
                     // Resolved policy drops past their window (README §2 Bounded).
                     let drops_deleted = tx.execute(
                         "DELETE FROM policy_drops WHERE id IN (SELECT id FROM policy_drops
@@ -291,13 +279,14 @@ impl RetentionHook for FeedRetention {
                         }
                     }
                     tx.commit()?;
-                    // The blob files go after their rows (a file without a row is harmless).
-                    for b in &blobs {
-                        crate::blobs::remove(&data_dir, b);
-                    }
+                    // The raw downloads and manual files nothing names: no run, manual file, import,
+                    // restore or last check, nor a row of another kind naming the same bytes
+                    // (`crate::blobs` Collection).
+                    let kinds = [crate::blobs::kind::DOWNLOAD, crate::blobs::kind::MANUAL_FILE];
+                    let blobs = crate::blobs::collect(c, &data_dir, &kinds, None, CHUNK)?;
                     let more = crate::util::sat_i64(runs_deleted) >= CHUNK
                         || crate::util::sat_i64(released) >= CHUNK
-                        || crate::util::sat_i64(blobs.len()) >= CHUNK
+                        || blobs
                         || crate::util::sat_i64(drops_deleted) >= CHUNK
                         || crate::util::sat_i64(summaries_deleted) >= CHUNK
                         || gone_rows >= CHUNK;

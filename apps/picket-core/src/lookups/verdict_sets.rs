@@ -1533,27 +1533,12 @@ impl crate::retention::RetentionHook for SetRetention {
                             params![p, h],
                         )?;
                     }
+                    tx.commit()?;
                     // Verdict-set blobs nothing names: no retained version, nor a row of another
                     // kind naming the same bytes (`crate::blobs` Collection).
-                    let blobs = crate::blobs::unreferenced(
-                        &tx,
-                        &[crate::blobs::kind::VERDICT_SET],
-                        Some(&grace),
-                        1000,
-                    )?;
-                    for b in &blobs {
-                        tx.execute("DELETE FROM blobs WHERE blake3 = ?1", [b])?;
-                    }
-                    tx.commit()?;
-                    // In the writer's turn: no publish can register one of these between the
-                    // commit and the removal (as for bundle blobs).
-                    for b in &blobs {
-                        if let Ok(p) = crate::blobs::path(&data_dir, b) {
-                            #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-                            let _ = std::fs::remove_file(p);
-                        }
-                    }
-                    Ok::<_, anyhow::Error>(crate::util::sat_i64(gone.len()) >= crate::retention::CHUNK || blobs.len() >= 1000)
+                    let kinds = [crate::blobs::kind::VERDICT_SET];
+                    let blobs = crate::blobs::collect(c, &data_dir, &kinds, Some(&grace), 1000)?;
+                    Ok::<_, anyhow::Error>(blobs || crate::util::sat_i64(gone.len()) >= crate::retention::CHUNK)
                 })
                 .await?;
             Ok(if more {

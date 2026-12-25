@@ -86,9 +86,7 @@ pub fn unreferenced_sql(alias: &str) -> String {
 }
 
 /// Up to `limit` blobs of `kinds` registered before `before` (any time with `None`) that nothing
-/// names (module docs): what a collector of those kinds may delete, in its transaction, removing
-/// their files after its commit while still in the writer's turn, so no registration can come
-/// in between.
+/// names (module docs): what a collector of those kinds may delete ([`collect`]).
 pub fn unreferenced(
     c: &rusqlite::Connection,
     kinds: &[&str],
@@ -214,12 +212,46 @@ pub fn open_text(data_dir: &Path, b3: &str) -> std::io::Result<Text> {
     })
 }
 
-/// Removes both forms of blob `b3` (its row is gone).
-pub fn remove(data_dir: &Path, b3: &str) {
-    for p in [path(data_dir, b3), gz_path(data_dir, b3)].into_iter().flatten() {
-        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-        let _ = std::fs::remove_file(p);
+/// Removes up to `limit` blobs of `kinds` that nothing names ([`unreferenced`]): each file, then its
+/// row, so the next run tries a file again that can't be removed now. True when there may be more.
+///
+/// It commits a transaction of its own. Call it on the writer after the commit that deletes what
+/// named the blobs, never before: were that undone, its rows would name files already gone. Undoing
+/// this one, or a stop before it commits, leaves rows without files that nothing names, which the
+/// next run deletes. Until then a writer of the same bytes finds no file and writes it again. It must
+/// be called in the same writer's turn as that commit, so that no registration comes in between.
+pub fn collect(
+    c: &mut rusqlite::Connection,
+    data_dir: &Path,
+    kinds: &[&str],
+    before: Option<&str>,
+    limit: i64,
+) -> Result<bool> {
+    let tx = c.transaction()?;
+    let found = unreferenced(&tx, kinds, before, limit)?;
+    let mut removed = 0usize;
+    for b3 in &found {
+        if let Err(e) = remove_files(data_dir, b3) {
+            tracing::warn!(blob = %b3, error = %e, "an unused blob's file can't be removed; retention tries again");
+            continue;
+        }
+        tx.execute("DELETE FROM blobs WHERE blake3 = ?1", [b3])?;
+        removed += 1;
     }
+    tx.commit()?;
+    // Files that can't be removed are found again: a step that removes none is the last.
+    Ok(removed > 0 && crate::util::sat_i64(found.len()) >= limit)
+}
+
+/// Removes both forms of blob `b3`; one that isn't there is no error.
+fn remove_files(data_dir: &Path, b3: &str) -> std::io::Result<()> {
+    for p in [path(data_dir, b3), gz_path(data_dir, b3)].into_iter().flatten() {
+        match std::fs::remove_file(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Moves the finished file `tmp` (under `staging/`, synced) into the store at `dst`, one of
@@ -759,6 +791,63 @@ pub fn read(tx: &rusqlite::Connection, data_dir: &Path, b3: &str) -> Result<Opti
 mod tests {
     use super::*;
 
+    /// Collects bundle blobs until a step says that there are no more, and returns those left.
+    fn collected(c: &mut rusqlite::Connection, dir: &Path) -> Vec<String> {
+        while collect(c, dir, &[kind::BUNDLE], None, 2).unwrap() {}
+        let mut st = c.prepare("SELECT blake3 FROM blobs ORDER BY size").unwrap();
+        st.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_blob_whose_file_cannot_be_removed_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut c = rusqlite::Connection::open(&opts.path).unwrap();
+        let ids: Vec<String> = (1..=7)
+            .map(|n| write_file(dir.path(), &vec![b'x'; n]).unwrap())
+            .collect();
+        let tx = c.transaction().unwrap();
+        for (n, id) in (1..).zip(&ids) {
+            register(&tx, id, kind::BUNDLE, n, "2026-01-01T00:00:00.000000Z").unwrap();
+        }
+        tx.commit().unwrap();
+        let file = |n: usize| path(dir.path(), &ids[n]).unwrap();
+        // One is named, one is lost already, and one can't be removed: a directory in its place.
+        c.execute(
+            "INSERT INTO bundle_version_blobs(blake3, bundle_id, first) VALUES (?1, 'b', 1)",
+            [&ids[0]],
+        )
+        .unwrap();
+        std::fs::remove_file(file(1)).unwrap();
+        std::fs::remove_file(file(2)).unwrap();
+        std::fs::create_dir(file(2)).unwrap();
+
+        // A collection that can't commit has removed files, and only of blobs that nothing names.
+        c.execute_batch(
+            "CREATE TRIGGER fails BEFORE DELETE ON blobs WHEN old.size > 3 BEGIN SELECT RAISE(ABORT, 'x'); END",
+        )
+        .unwrap();
+        assert!(collect(&mut c, dir.path(), &[kind::BUNDLE], None, 100).is_err());
+        assert!(file(0).exists());
+        c.execute_batch("DROP TRIGGER fails").unwrap();
+        let rows: i64 = c
+            .query_row("SELECT count(*) FROM blobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 7, "all or none of the rows go");
+        assert!((3..7).any(|n| !file(n).exists()));
+
+        assert_eq!(collected(&mut c, dir.path()), [ids[0].clone(), ids[2].clone()]);
+        assert!(file(0).exists() && (3..7).all(|n| !file(n).exists()));
+        std::fs::remove_dir(file(2)).unwrap();
+        std::fs::write(file(2), b"xxx").unwrap();
+        assert_eq!(collected(&mut c, dir.path()), [ids[0].clone()]);
+        assert!(file(0).exists() && !file(2).exists());
+    }
+
     #[test]
     fn rewriting_a_blob_repairs_corruption_at_its_content_address() {
         let dir = tempfile::tempdir().unwrap();
@@ -1244,7 +1333,7 @@ mod tests {
             .unwrap();
         assert_eq!(back, b"same bytes");
 
-        remove(d.path(), &b3);
+        remove_files(d.path(), &b3).unwrap();
         assert!(!has_text(d.path(), &b3));
     }
 

@@ -794,7 +794,10 @@ pub(crate) async fn store_blobs(cx: &BuildCx, bundle: &str, blobs: Vec<Blob>) ->
         })
         .await?;
     let dd = cx.data_dir.clone();
+    // Held until the last file is there, also when a stop drops the build that waits for them.
+    let lock = std::sync::Arc::clone(&cx.lock);
     tokio::task::spawn_blocking(move || {
+        let _lock = lock;
         let mut seen = BTreeSet::new();
         for b in &blobs {
             if seen.insert(b.id.as_str()) {
