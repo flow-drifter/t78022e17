@@ -227,6 +227,31 @@ fn a_glob_with_a_star_for_a_label_covers_what_is_below() {
     }
 }
 
+/// A name above a public suffix isn't one itself: the list has `app.render.com` and not `render.com`. A
+/// glob that matches such a name covers what is below it, as the name alone does.
+#[test]
+fn a_glob_covers_what_is_below_a_name_above_a_suffix() {
+    let cfg = config(Format::Plain, DomainsAs::Subdomains);
+    for line in ["render.com", "rend*.com"] {
+        for name in ["render.com", "www.render.com"] {
+            assert_eq!(decide(read(&cfg, line), name), Outcome::Block, "{line} {name}");
+        }
+    }
+    // A listed suffix keeps both to the name.
+    for line in ["app.render.com", "ap*.render.com"] {
+        assert_eq!(
+            decide(read(&cfg, line), "app.render.com"),
+            Outcome::Block,
+            "{line}"
+        );
+        assert_eq!(
+            decide(read(&cfg, line), "site.app.render.com"),
+            Outcome::None,
+            "{line}"
+        );
+    }
+}
+
 /// One builder makes the suffix lists of all of a bundle's entities, each of its own rules only.
 #[test]
 fn a_suffix_list_holds_nothing_of_the_one_built_before() {
