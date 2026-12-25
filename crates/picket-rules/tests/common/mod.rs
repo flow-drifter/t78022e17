@@ -9,11 +9,13 @@ use std::fmt::Write as _;
 use std::net::IpAddr;
 
 use jiff::Timestamp;
+use picket_rules::adguard;
+use picket_rules::classify::{Item, Line, WarnReason, classify_adblock_line};
 use picket_rules::formats::{DomainsAs, Format, ParseConfig, parse_lines};
 use picket_rules::ip::{go_ip_string, netip_string};
 use picket_rules::matcher::{BundleMatcher, MatchResult, Outcome};
 use picket_rules::rewrite::RewriteAnswer;
-use picket_rules::{QueryCtx, Rule};
+use picket_rules::{Kind, QueryCtx, Rule, RuleType};
 
 /// Which tally a case counts in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1249,11 +1251,7 @@ impl Alternatives {
         });
         let keyed_as_text = block_matcher(rules.iter().map(keyed_as_pattern).collect());
         let mut with_paths = rules;
-        with_paths.extend(
-            rule_lines
-                .iter()
-                .filter_map(|l| picket_rules::classify::path_rule_as_pattern(l.trim())),
-        );
+        with_paths.extend(rule_lines.iter().filter_map(|l| path_rule_as_pattern(l.trim())));
         Alternatives {
             has_extension,
             without_extension,
@@ -1278,4 +1276,71 @@ impl Alternatives {
             Explained::No
         }
     }
+}
+
+/// AdGuard's DNS reading of a network rule that Picket gives to browsers alone or to nobody, for its
+/// URL path (`/ads/banner`, `||example.com/ads/*`) or since it matches no hostname and no address
+/// (`&ad=`, `/^ads:/`, `a.example,b.example`): the same rule as a pattern over the name's text form,
+/// which matches only names with other bytes. `None` when the line isn't such a rule, or has a port or
+/// another scheme than `http`, which no name has.
+pub fn path_rule_as_pattern(line: &str) -> Option<Rule> {
+    let first = |line: &str| match classify_adblock_line(line, false) {
+        Line::Items(items) => items.into_iter().next(),
+        Line::Skipped => None,
+    };
+    match first(line)? {
+        Item::Rule(r) if r.kind == Kind::Network => {}
+        Item::Warning {
+            reason: WarnReason::Unusable,
+            ..
+        } => {}
+        _ => return None,
+    }
+    // The options and the exception, read on a pattern for names.
+    let text = adguard::split_network(line)?;
+    let pattern = adguard::normalize_pattern(&text.pattern);
+    if !adguard::is_regex_pattern(&pattern) && has_port_or_scheme(&pattern) {
+        return None;
+    }
+    let mark = if text.exception { "@@" } else { "" };
+    let options = text.options.replace('$', "\\$");
+    let Item::Rule(mut rule) = first(&format!("{mark}||picket*probe.example^${options}"))? else {
+        return None;
+    };
+    if rule.rule_type == RuleType::Browser {
+        return None;
+    }
+    let kind = if adguard::is_regex_pattern(&pattern) {
+        Kind::Regex
+    } else {
+        Kind::Pattern
+    };
+    if rule.is_badfilter() {
+        rule.spec.target = Some(kind);
+        rule.spec.pattern = Some(pattern.clone());
+    } else {
+        rule.kind = kind;
+    }
+    rule.key = pattern;
+    Some(rule)
+}
+
+/// True when a pattern's host has a port, or a scheme other than `http` before it.
+fn has_port_or_scheme(pattern: &str) -> bool {
+    let rest = pattern.trim_start_matches('|');
+    let is_scheme = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+    };
+    let (scheme, rest) = rest
+        .split_once("://")
+        .filter(|(scheme, _)| is_scheme(scheme) && !pattern.starts_with("||"))
+        .unwrap_or(("", rest));
+    let host_end = rest.find(['^', '/', ':', '|', '?', '#']).unwrap_or(rest.len());
+    let port = rest[host_end..].strip_prefix(':').is_some_and(|after| {
+        let digits = after.find(|c: char| !c.is_ascii_digit()).unwrap_or(after.len());
+        let next = &after[digits..];
+        after[..digits].parse::<u16>().is_ok() && (next.is_empty() || next.starts_with(['^', '/', '|']))
+    });
+    port || !matches!(scheme.to_ascii_lowercase().as_str(), "" | "http")
 }

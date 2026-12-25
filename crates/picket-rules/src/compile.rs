@@ -219,9 +219,6 @@ pub const PROBE_NAMES: &[&str] = &[
 /// or an IP rule covering at least a /8 of public IPv4 or a /16 of global unicast IPv6. The
 /// caller applies it to blocks (`broad_block`) or allows (`broad_allow`).
 pub fn is_broad(rule: &Rule) -> bool {
-    if rule.is_badfilter() || rule.kind.is_browser() {
-        return false;
-    }
     match rule.kind {
         Kind::Name => is_whole_tld(rule),
         Kind::IpRange | Kind::IpLiteral => rule.ip_range().is_some_and(|r| is_broad_range(&r)),

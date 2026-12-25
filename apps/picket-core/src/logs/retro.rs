@@ -2176,6 +2176,7 @@ mod tests {
         let feed = OneFeed::new(&["||wide.example^$denyallow=one.*|two.*".to_string()]);
         let (env, matcher) = (feed.env(), feed.matcher());
         let list = picket_rules::entity::EntityExpansion::expand("one", crate::psl::rules_list());
+        let bytes = list.len() * std::mem::size_of::<picket_rules::psl::SuffixRule>();
         let matched = |max_bytes: usize| {
             let mut sm = StepMatch::new(&env, &matcher);
             sm.max_bytes = max_bytes;
@@ -2187,12 +2188,8 @@ mod tests {
         };
         let (whole, hits, kept) = matched(usize::MAX);
         assert_eq!((whole, hits), (true, 2));
-        assert!(
-            kept >= 4 * list.memory_usage(),
-            "{kept} bytes kept, a list takes {}",
-            list.memory_usage()
-        );
-        let (whole, hits, _) = matched(list.memory_usage());
+        assert!(kept >= 4 * bytes, "{kept} bytes kept, a list takes {bytes}");
+        let (whole, hits, _) = matched(bytes);
         assert_eq!((whole, hits), (false, 0), "one name doesn't fit");
     }
 

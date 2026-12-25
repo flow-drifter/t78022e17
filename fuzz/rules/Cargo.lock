@@ -415,7 +415,6 @@ dependencies = [
  "jiff",
  "libfuzzer-sys",
  "picket-rules",
- "serde_json",
 ]
 
 [[package]]

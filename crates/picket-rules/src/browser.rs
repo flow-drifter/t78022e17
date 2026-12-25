@@ -3,7 +3,7 @@
 //! lists need (`||host` anchors, `$domain=`/`from=` names, `$redirect-rule` → `$redirect`,
 //! `$popup`/`$all`).
 
-use crate::adguard::split_escaped;
+use crate::adguard::{is_regex_pattern, split_escaped};
 use crate::name::RuleName;
 use crate::rule::Kind;
 
@@ -211,7 +211,7 @@ fn parse_cosmetic_domains(s: &str) -> Vec<CosmeticDomain> {
                 None => (false, d),
             };
             // uBlock Origin's regex domains (`/[a-z]+\.example/##.ad`) keep their case.
-            let name = if is_regex_domain(d) {
+            let name = if is_regex_pattern(d) {
                 d.to_string()
             } else {
                 d.to_ascii_lowercase()
@@ -226,11 +226,6 @@ fn parse_cosmetic_domains(s: &str) -> Vec<CosmeticDomain> {
     out.sort();
     out.dedup();
     out
-}
-
-/// A `/regex/` domain entry.
-fn is_regex_domain(d: &str) -> bool {
-    d.len() > 1 && d.starts_with('/') && d.ends_with('/')
 }
 
 /// Splits a cosmetic rule's domain list at commas, keeping a `/regex/` entry whole even when its
@@ -452,7 +447,7 @@ impl BrowserOption {
                 .into_iter()
                 .map(|p| {
                     let bare = p.strip_prefix('~').unwrap_or(p);
-                    if name == "client" || is_regex_domain(bare) {
+                    if name == "client" || is_regex_pattern(bare) {
                         p.to_string()
                     } else {
                         p.to_ascii_lowercase()
@@ -517,15 +512,12 @@ pub fn parse_network(text: &str) -> NetworkRule {
     let options = split_escaped(&options, ',', '\\')
         .into_iter()
         .map(|o| {
-            let (name, value) = match o.find('=') {
-                Some(i) if i > 0 => (
-                    o.get(..i).unwrap_or("").to_string(),
-                    Some(o.get(i.saturating_add(1)..).unwrap_or("").to_string()),
-                ),
-                _ => (o.clone(), None),
+            let (name, value) = match o.split_once('=') {
+                Some((name, value)) if !name.is_empty() => (name, Some(value.to_string())),
+                _ => (o.as_str(), None),
             };
             let (negated, name) = match name.strip_prefix('~') {
-                Some(n) => (true, n.to_string()),
+                Some(n) => (true, n),
                 None => (false, name),
             };
             BrowserOption {
@@ -586,7 +578,7 @@ impl NetworkRule {
                 };
                 // A `/regex/` entry is kept whole and keeps its case.
                 out.push((
-                    if is_regex_domain(d) {
+                    if is_regex_pattern(d) {
                         d.to_string()
                     } else {
                         d.to_ascii_lowercase()
@@ -663,9 +655,6 @@ pub fn host_anchor(pattern: &str) -> Option<String> {
     let rest = pattern.strip_prefix("||")?;
     let end = rest.find(['^', '/', ':'])?;
     let host = rest.get(..end)?;
-    if host.is_empty() || host.contains(['*', '|']) {
-        return None;
-    }
     RuleName::parse_kept(host).ok().map(String::from)
 }
 
@@ -1125,8 +1114,8 @@ mod tests {
                 assert_eq!(got, split_searching_each_time(&text, sep), "{text:?}");
                 for d in got {
                     let d = d.strip_prefix('~').unwrap_or(d);
-                    closed += u32::from(is_regex_domain(d));
-                    open += u32::from(d.starts_with('/') && !is_regex_domain(d));
+                    closed += u32::from(is_regex_pattern(d));
+                    open += u32::from(d.starts_with('/') && !is_regex_pattern(d));
                 }
             }
         }

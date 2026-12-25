@@ -141,7 +141,8 @@ impl Default for Compiled {
     }
 }
 
-fn class_of(r: &Rule) -> IpPatternClass {
+/// The class of a rule that can match an address's text ([`can_match_ip_text`]).
+pub fn class_of(r: &Rule) -> IpPatternClass {
     if r.is_rewrite() {
         return IpPatternClass::Rewrite;
     }
