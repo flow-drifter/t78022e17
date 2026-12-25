@@ -37,9 +37,10 @@
 //! 6. **Ack** only after every write above is durable (`synchronous=FULL`). A failure that isn't
 //!    a record's own gets `503`.
 //!
-//! Analysis never delays the ack: the wire check, attribution,
-//!    retro-match, trial checks and lookups find their work in the partitions (`wire_check` and
-//!    `trial_check` null, no `attribution` row) and are woken through [`IngestSeams`].
+//! Analysis never delays the ack: the wire check, attribution, retro-match, trial checks, lookups
+//! and the counts of stored queries (`log_records`, `queries_by_transport`) find their work in the
+//! partitions (`wire_check` and `trial_check` null, no `attribution` row) and are woken through
+//! [`IngestSeams`].
 //!
 //! `lookup` records and the sync lookups on `q` records feed `lookup_verdicts`, `lookup_blocks`
 //! and `lookup_queue` in step 5b, before the ack ([`crate::lookups::ingest`], core.md §7), and so
@@ -342,7 +343,6 @@ impl Ingest {
             lookups,
             mut lookup_q,
             checks,
-            q_meta,
             q_attempts,
             t_by_hour,
             batch_boots,
@@ -350,13 +350,11 @@ impl Ingest {
         let answers = Arc::new(answers);
         let queries = QueryMeta {
             attempts: &q_attempts,
-            meta: &q_meta,
             lookup_q: &mut lookup_q,
         };
         let QueriesStored {
             hours: stored_hours,
             mut attempts,
-            transports,
         } = self
             .store_queries(peer, by_hour, &answers, queries, &mut report, &mut batch.dropped)
             .await?;
@@ -420,7 +418,6 @@ impl Ingest {
             &effects,
             check_count,
             &batch.dropped,
-            transports,
             state.clock.now(),
         );
         state.metrics.count(&state.metrics_db, items).await;
@@ -441,7 +438,7 @@ impl Ingest {
     }
 
     /// Stores the query records, hour by hour, and notes what each stored record means for the
-    /// async lookups, the transports' counts and the transition replay's windows.
+    /// async lookups and the transition replay's windows.
     async fn store_queries(
         &self,
         peer: EdgeKey<'_>,
@@ -453,7 +450,6 @@ impl Ingest {
     ) -> Result<QueriesStored, IngestError> {
         let mut stored = QueriesStored::default();
         for (hour, rows) in by_hour {
-            let n = rows.len();
             let out = self
                 .writer
                 .write(StoreJob {
@@ -472,7 +468,7 @@ impl Ingest {
             if out.failed > 0 {
                 *dropped.entry(DropReason::StoreFailed).or_insert(0) += out.failed as u64;
             }
-            stored.note(hour, n, &out, &mut q);
+            stored.note(hour, &out, &mut q);
         }
         Ok(stored)
     }
@@ -906,12 +902,10 @@ struct Sorted {
     lookup_q: BTreeMap<Timestamp, Vec<Option<crate::lookups::ingest::QueryInfo>>>,
     /// And of each `check` record (stored nowhere else, so not in the hours' row order).
     checks: Vec<crate::lookups::ingest::QueryInfo>,
-    /// Each q record's transport and time, per hour in row order (`None` for `trial_only`).
-    q_meta: BTreeMap<Timestamp, Vec<Option<(String, i64)>>>,
-    /// Each q record's attempt and time, per hour in row order.
+    /// Each q record's attempt and time, per hour in row order (`None` for `trial_only`).
     q_attempts: BTreeMap<Timestamp, Vec<Option<(String, String)>>>,
     /// Records only the transition replay takes (decision record 0043), per hour, with their
-    /// attempt and time: none feeds lookups, transports or the analysis.
+    /// attempt and time: none feeds lookups or the analysis.
     t_by_hour: BTreeMap<Timestamp, Vec<EventRow>>,
     /// Per boot seen in this batch (excluding answer records), the latest record timestamp.
     batch_boots: BTreeMap<String, String>,
@@ -968,20 +962,10 @@ impl Sorted {
     fn query(&mut self, edge: &str, q: decode::Query) {
         self.note_boot(&q.q.h);
         let hour = super::partition::hour_start(&q.q.h.ts);
-        let transport = match q.q.proto {
-            picket_api::logs::Proto::Udp | picket_api::logs::Proto::Tcp => "dns",
-            picket_api::logs::Proto::Dot => "dot",
-            picket_api::logs::Proto::Doh => "doh",
-        };
         if q.q.trial_only {
-            self.q_meta.entry(hour).or_default().push(None);
             self.q_attempts.entry(hour).or_default().push(None);
             self.lookup_q.entry(hour).or_default().push(None);
         } else {
-            self.q_meta
-                .entry(hour)
-                .or_default()
-                .push(Some((transport.to_string(), q.q.h.ts.as_millisecond())));
             let q_ts = crate::util::ts(&q.q.h.ts);
             self.q_attempts
                 .entry(hour)
@@ -998,7 +982,6 @@ impl Sorted {
 /// What the stored query records change beside their partitions ([`Sorted`]'s per-hour lists).
 struct QueryMeta<'a> {
     attempts: &'a BTreeMap<Timestamp, Vec<Option<(String, String)>>>,
-    meta: &'a BTreeMap<Timestamp, Vec<Option<(String, i64)>>>,
     lookup_q: &'a mut BTreeMap<Timestamp, Vec<Option<crate::lookups::ingest::QueryInfo>>>,
 }
 
@@ -1009,13 +992,11 @@ struct QueriesStored {
     hours: Vec<Timestamp>,
     /// The activation windows' attempts the stored records dirty.
     attempts: BTreeMap<String, super::transition_check::AttemptQueries>,
-    /// Stored queries by transport and time (`queries_by_transport`).
-    transports: BTreeMap<(String, i64), u64>,
 }
 
 impl QueriesStored {
-    /// Notes what an hour's `n` query records stored (`out`) mean beside their partition.
-    fn note(&mut self, hour: Timestamp, n: usize, out: &super::writer::StoreOutcome, q: &mut QueryMeta<'_>) {
+    /// Notes what an hour's query records stored (`out`) mean beside their partition.
+    fn note(&mut self, hour: Timestamp, out: &super::writer::StoreOutcome, q: &mut QueryMeta<'_>) {
         if !out.stored.is_empty() {
             self.hours.push(hour);
         }
@@ -1038,13 +1019,6 @@ impl QueriesStored {
             for i in out.stored.iter().chain(&out.duplicate_indices) {
                 if let Some(Some(q)) = qs.get_mut(*i) {
                     q.stored = true;
-                }
-            }
-        }
-        if let Some(meta) = q.meta.get(&hour) {
-            for i in out.stored.iter().filter(|i| **i < n) {
-                if let Some(Some((t, ms))) = meta.get(*i) {
-                    *self.transports.entry((t.clone(), *ms)).or_insert(0) += 1;
                 }
             }
         }
@@ -1104,7 +1078,6 @@ fn batch_metrics(
     effects: &Effects,
     check_count: usize,
     dropped: &BTreeMap<DropReason, u64>,
-    transports: BTreeMap<(String, i64), u64>,
     now: Timestamp,
 ) -> Vec<(String, crate::metrics::Labels, i64, f64)> {
     let now_ms = now.as_millisecond();
@@ -1120,7 +1093,8 @@ fn batch_metrics(
         })
     };
     let mut items: Vec<_> = [
-        now("log_records", report.stored + effects.stored),
+        // The query records are counted by the analysis.
+        now("log_records", effects.stored),
         now("log_checks", check_count),
     ]
     .into_iter()
@@ -1135,14 +1109,6 @@ fn batch_metrics(
         ));
     }
     items.extend(now("log_answer_missing", report.answer_missing));
-    for ((t, ms), n) in transports {
-        items.push((
-            "queries_by_transport".to_string(),
-            crate::metrics::labels(edge, &[("transport", &t)]),
-            ms,
-            n as f64,
-        ));
-    }
     for (kind, ms) in &effects.activation_failures {
         items.push((
             "activations_failed".to_string(),

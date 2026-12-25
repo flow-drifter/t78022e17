@@ -45,7 +45,7 @@ use crate::tls;
 
 /// The harness's own version, recorded with every result (bump with any change to what a
 /// scenario does or how a figure is computed).
-pub const HARNESS: &str = "picket-workload/6";
+pub const HARNESS: &str = "picket-workload/7";
 
 /// How long the drain waits for the edge's next heartbeat (sent every 30 s).
 const HEARTBEAT_WAIT_S: f64 = 40.0;
@@ -118,7 +118,8 @@ pub struct Profile {
     pub saturate_s: f64,
     pub saturate_concurrency: usize,
     pub upstream_ttl: u32,
-    /// Seconds without a new ingested log record that end the drain.
+    /// Seconds without a new counted log record that end the drain: core updates that count
+    /// every 15 s, or after a longer turn of its analysis.
     pub drain_quiet_s: f64,
     pub drain_max_s: f64,
     /// Edges on the one core, each answering at an address of its own. The loads go to the
@@ -163,7 +164,7 @@ pub fn profile(name: &str) -> Result<Profile> {
         saturate_s: 5.0,
         saturate_concurrency: 32,
         upstream_ttl: 300,
-        drain_quiet_s: 3.0,
+        drain_quiet_s: 30.0,
         drain_max_s: 60.0,
         edges: 1,
         control_s: 3.0,
@@ -188,7 +189,7 @@ pub fn profile(name: &str) -> Result<Profile> {
             steady_s: 30.0,
             saturate_s: 15.0,
             saturate_concurrency: 64,
-            drain_quiet_s: 5.0,
+            drain_quiet_s: 30.0,
             drain_max_s: 180.0,
             control_s: 5.0,
             ..quick

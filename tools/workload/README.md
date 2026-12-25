@@ -129,7 +129,7 @@ The phases (`src/scenario.rs`):
    online. (Not in `fanout` and `tls`.)
 6. **saturate**: closed-loop load with `saturate_concurrency` queries always outstanding. Its
    `answered_qps` is the throughput ceiling of the whole machine (see below).
-7. **drain**: no load. It waits until core has ingested no new log record for `drain_quiet_s`
+7. **drain**: no load. It waits until core has counted no new log record for `drain_quiet_s`
    and has received the edge's first heartbeat after the load. The edge's own counts, such as
    records dropped from its 10,000-record buffer, reach core only in heartbeats (every 30 s).
 
@@ -185,7 +185,7 @@ A summary records everything needed to rerun it or to tell two runs apart:
   command with toolchain and `RUSTFLAGS` when given. Where the binary was built isn't recorded:
   the hash identifies it.
 - **Harness**: its version (`HARNESS`, bumped whenever a scenario or a figure changes; now
-  `picket-workload/6`) and its commit.
+  `picket-workload/7`) and its commit.
 - **Inputs**: the generator version, the seed, and each feed's rule count, size and SHA-256. The
   inputs are deterministic (splitmix64 from the seed), so the same seed and generator version give
   identical bytes. A changed generator shows up as different hashes, never as a performance
@@ -199,7 +199,9 @@ A summary records everything needed to rerun it or to tell two runs apart:
 
 Version 4 adds publication attribution before each edge's answer and records its evidence; a
 latest-status read after all edges answered could select a replacement publication. Version 6
-runs `picket-test-edge`, whose profile comes from a UniFi assignment. Use fresh runs of one version
+runs `picket-test-edge`, whose profile comes from a UniFi assignment. Version 7 waits longer for the
+drain, since core counts log records when it has analysed them and updates the count every 15 s;
+`drain.s` is that coarse. Use fresh runs of one version
 on both sides of a comparison.
 
 ## Noise and regressions
