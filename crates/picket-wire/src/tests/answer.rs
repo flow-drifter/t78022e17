@@ -151,6 +151,13 @@ fn hickory_decode_failures() {
         check(&m, "example.com", rtype::A).unwrap_err(),
         Invalid::Undecodable
     );
+    // A TXT string longer than the data.
+    let mut m = Msg::response(ID, "example.com", rtype::TXT, 0);
+    m.rr(1, &ptr(12), rtype::TXT, 300, &[5, b'x']);
+    assert_eq!(
+        check(&m, "example.com", rtype::TXT).unwrap_err(),
+        Invalid::Undecodable
+    );
     // A forward pointer.
     let mut m = Msg::response(ID, "example.com", rtype::A, 0);
     m.rr(1, &ptr(200), rtype::A, 300, &a("192.0.2.1"));
@@ -1473,6 +1480,19 @@ fn section_bound_is_1024_records() {
         check(&m, "many.example", rtype::A).unwrap_err(),
         Invalid::TooManyRecords
     );
+    for section in [2, 3] {
+        let mut m = Msg::response(ID, "many.example", rtype::A, 0);
+        for i in 0..1024u16 {
+            m.rr(section, &ptr(12), rtype::A, 60, &nth_a(i));
+        }
+        assert!(check(&m, "many.example", rtype::A).is_ok(), "section {section}");
+        m.rr(section, &ptr(12), rtype::A, 60, &a("192.0.2.1"));
+        assert_eq!(
+            check(&m, "many.example", rtype::A).unwrap_err(),
+            Invalid::TooManyRecords,
+            "section {section}"
+        );
+    }
 }
 
 /// The per-RRset limit counts kept answer records after duplicates are removed; unset (the

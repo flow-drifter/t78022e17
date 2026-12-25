@@ -440,5 +440,10 @@ mod tests {
         assert_eq!(p.kept(), 1); // EDE 4 dropped first, EDE 15 (empty) kept
         assert!(p.shrink_to(&opts, 0));
         assert_eq!(p.kept(), 0);
+        // A fixed sentence goes whole; the option stays.
+        let opts = [EdeOption::not_permitted()];
+        let mut p = EdePlan::new(&opts);
+        assert!(p.shrink_to(&opts, 6));
+        assert_eq!((p.kept(), p.size(&opts)), (1, 6));
     }
 }

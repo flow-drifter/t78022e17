@@ -153,6 +153,16 @@ mod tests {
         assert_eq!(p.answers[0], IpAddr::from([192, 0, 2, 6]));
         assert_eq!(p.answers.len(), 4);
         assert!(p.cut);
+        // Target names likewise.
+        let t = |i: u8| WireName::from_text(&format!("t{i}.example")).unwrap();
+        let mut f = facts(1);
+        f.targets = (1..=6).map(t).collect();
+        let p = Preview::of(&f, None, Some(&t(6)));
+        assert_eq!(p.targets, [t(6), t(1), t(2), t(3)]);
+        assert!(p.cut);
+        f.targets.truncate(4);
+        let p = Preview::of(&f, None, None);
+        assert_eq!((p.targets, p.cut), (f.targets, false));
     }
 
     #[test]

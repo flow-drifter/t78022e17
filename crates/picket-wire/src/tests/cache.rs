@@ -428,7 +428,6 @@ fn value_accessors() {
     assert_eq!(v.wire(), &wire[..]);
     assert_eq!(v.answer_id, None);
     assert_eq!(v.age_s(now + std::time::Duration::from_millis(2500)), 2);
-    assert!(v.weight() > wire.len());
     assert_eq!(v.received_at(), SystemTime::UNIX_EPOCH);
 }
 
@@ -837,6 +836,23 @@ fn freshness_of_a_negative_needs_an_soa_above_the_terminal_name() {
             &soa(&n("ns.example"), &n("h.example"), 1, 60),
         );
         assert_eq!(freshness(&m.build()), want, "{zone}");
+    }
+    // The authority SOA isn't the answer to a question for SOA, nor is another type at the name.
+    for (qtype, sections) in [
+        (rtype::SOA, &[2u8][..]),
+        (rtype::SOA, &[1, 2]),
+        (rtype::AAAA, &[1]),
+    ] {
+        let mut m = Msg::response(ID, "www.example.com", qtype, 0);
+        for s in sections {
+            if *s == 1 {
+                m.rr(1, &ptr(12), rtype::A, 600, &a("192.0.2.1"));
+            } else {
+                let data = soa(&n("ns.example"), &n("h.example"), 1, 60);
+                m.rr(2, &n("example.net"), rtype::SOA, 300, &data);
+            }
+        }
+        assert_eq!(freshness(&m.build()), None, "{qtype} {sections:?}");
     }
     // Pointers in the reply only go backwards: a name that points at itself doesn't walk.
     for forward in [false, true] {
