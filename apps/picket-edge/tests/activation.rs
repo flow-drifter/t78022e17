@@ -384,18 +384,8 @@ async fn a_page_failing_its_checksum_fails_open_and_is_refetched() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let core = MockCore::start().await;
     let d = dirs();
-    write_edge_json(&d.config, Some(&core), json!({}));
-    let p1 = cold_if(&["cold"]);
-    let b1 = build_bundle("b", &["||hot.example^", "||cold.example^"], Some(&p1));
-    let id1 = publish(&core, &b1.head, &b1.blobs);
-    let cfg_id = core.set_config(&config(&up, json!({"b": id1})));
-    let r = start(&d, tuning(&d, true)).await;
-    wait_live(&r, &cfg_id).await;
-    wait_head(&r, "b", &id1).await;
-    assert!(blocked(&r, "cold.example").await);
+    let (r, pf, path) = cold_edge(&d, &core, &up, |_| {}).await;
     // Corrupt the record page on disk.
-    let pf = page_files(&b1.head, &b1.blobs).remove(0);
-    let path = d.data.join(format!("bundles/b/cold/{pf}"));
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[4096 + 40] ^= 0xff;
     std::fs::write(&path, &bytes).unwrap();
@@ -5309,6 +5299,8 @@ async fn cold_edge(
     let cfg_id = core.set_config(&config(up, json!({"b": id1})));
     let mut t = tuning(d, true);
     t.dns.cold_hold = Duration::from_millis(1500);
+    // A lookup that runs out of time under load can't check its name either, but asks for no repair.
+    t.dns.cold_budget = T;
     tune(&mut t);
     let r = start(d, t).await;
     wait_live(&r, &cfg_id).await;
