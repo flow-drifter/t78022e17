@@ -1091,7 +1091,7 @@ fn build_health_status_report(input: HealthStatusInput<'_>) -> (HealthStatusRepo
         last_repair_at_unix,
         repair_count,
         repaired_issues: repaired_issues.to_vec(),
-        failures: failures.to_vec(),
+        failures: failures.iter().flat_map(|f| split_for_edge(f)).collect(),
         warnings: warnings.to_vec(),
         healthy: verdict.healthy,
         guard_ok: verdict.guard_ok,
@@ -1176,6 +1176,28 @@ const CUT_OFF: [&str; 2] = [
     "The guard tries again by itself. Restarting picket-unifi-guard.service ends it once the cause is \
      gone; 'picket-unifi-guard unprovision-unifi' ends it by removing the backstop.",
 ];
+
+/// What the edge shows of one failure in a report (`MAX_ITEM_BYTES` there).
+pub(crate) const MAX_ITEM_BYTES: usize = 200;
+
+/// `failure` in parts that the edge shows in full, as a command to run often comes last. Split where a
+/// sentence or a part of it ends, if there is such a place.
+fn split_for_edge(failure: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut rest = failure.trim();
+    while rest.len() > MAX_ITEM_BYTES {
+        let head = &rest[..rest.floor_char_boundary(MAX_ITEM_BYTES)];
+        let end = [". ", "; "].iter().filter_map(|end| head.rfind(end)).max();
+        let at = end
+            .map(|at| at + 1)
+            .or_else(|| head.rfind(' '))
+            .unwrap_or(head.len());
+        parts.push(rest[..at].to_string());
+        rest = rest[at..].trim_start();
+    }
+    parts.push(rest.to_string());
+    parts
+}
 
 /// `failures` with [`CUT_OFF`] right after the first, which is the cause.
 fn explain_cut_off(failures: &[String], cut_off: impl FnOnce() -> bool) -> Vec<String> {
@@ -2127,7 +2149,7 @@ pub fn run_check(
     }
     if cfg.basic {
         // Last: the reports show the first failure, and this one says that the traffic is blocked.
-        failures.push(boots::message(cfg));
+        failures.extend(boots::message(cfg));
     }
     let persisted = persist_status_best_effort(cfg, repaired, &repaired_issues, &failures, &warnings);
     // Only now, so that a slow DNS server doesn't hold up the report.
@@ -2165,6 +2187,33 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    #[test]
+    fn a_long_failure_reaches_the_edge_in_full() {
+        assert_eq!(split_for_edge("short: run 'apply'"), ["short: run 'apply'"]);
+        let long = "cannot confirm Layer 2 SNAT backstop coverage on every WAN: cannot tell which kernel \
+                    interfaces are the 2 provisioned WAN uplink(s) (Layer 2 SNAT coverage checked on [eth4, \
+                    eth5]); list each WAN's kernel interface in wan_interfaces, and run 'provision-unifi' if a \
+                    WAN's SNAT rule is missing";
+        let parts = split_for_edge(long);
+        assert_eq!(parts.join(" "), long);
+        assert_eq!(parts.len(), 2);
+        assert!(parts[1].starts_with("list each WAN's"), "{}", parts[1]);
+        let role = "unifi-state.json still records gateway state that only the gateway configuration can remove \
+                    (6 tracked UniFi controller resource(s)); set \"role\": \"gateway\" again, run \
+                    'picket-unifi-guard unprovision-unifi', then switch to \"role\": \"ap\" and retry";
+        assert!(split_for_edge(role)[1].starts_with("set \"role\": \"gateway\" again"));
+        // Without a place to split, and with characters of more than one byte.
+        for text in ["é".repeat(500), "word ".repeat(100)] {
+            let parts = split_for_edge(&text);
+            assert!(
+                parts
+                    .iter()
+                    .all(|part| part.len() <= MAX_ITEM_BYTES && !part.is_empty())
+            );
+            assert_eq!(parts.concat().replace(' ', ""), text.replace(' ', ""));
+        }
+    }
 
     #[test]
     fn a_failure_explains_the_missing_dns_right_after_its_cause() {

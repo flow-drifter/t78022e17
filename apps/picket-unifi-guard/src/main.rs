@@ -283,7 +283,7 @@ fn apply_and_clear(config_path: &Path, dry_run: bool) -> Result<bool> {
         return Ok(true);
     }
     if let Some(basic) = cfg.as_ref().ok().filter(|cfg| cfg.basic) {
-        eprintln!("WARNING: {}", boots::message(basic));
+        eprintln!("WARNING: {}", boots::message(basic).join(" "));
     }
     let applied = match &cfg {
         Ok(cfg) => apply_firewall(cfg, config_path, dry_run),
