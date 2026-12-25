@@ -1176,10 +1176,13 @@ async fn private_test_zone_and_rewrite_targets_use_the_same_preview_route() {
     let mut alias = body(&edge, "alias.example.com");
     let answer = preview(&c, alias.clone()).await;
     assert_eq!(answer["before"]["response"]["target"], zone);
-    alias["qtype"] = json!("CNAME");
-    let answer = preview(&c, alias).await;
-    assert_eq!(answer["before"]["response"]["source"], "rewrite");
-    assert!(answer["before"]["response"].get("target").is_none());
+    for qtype in ["CNAME", "ANY"] {
+        alias["qtype"] = json!(qtype);
+        let answer = preview(&c, alias.clone()).await;
+        assert_eq!(answer["before"]["outcome"], "answer", "{qtype}: {answer}");
+        assert_eq!(answer["before"]["response"]["source"], "rewrite", "{qtype}");
+        assert!(answer["before"]["response"].get("target").is_none(), "{qtype}");
+    }
 
     // A root forward in an already stored configuration cannot capture private names.
     p["forward_zones"] = json!(["root", "lab"]);
