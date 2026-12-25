@@ -90,6 +90,7 @@ import { put } from "@/features/lists/inherit";
 import { useReadAgainWhenSilent } from "@/features/network/freshness";
 import { NEW_KEY, keyRefused } from "@/features/unifi/reasons";
 import { filterEdgeDeviceWrites } from "@/features/unifi/writes";
+import { wholeFailures } from "@/lib/guard-failures";
 import { deepEqual } from "@/lib/merge";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt, deviceKind } from "../../console/art";
@@ -1028,7 +1029,7 @@ function GuardOverviewSection({
           {summary.failures.length > 0 && (
             <Note severity="warning" title="Guard self-test failures">
               <ul>
-                {summary.failures.map((f, i) => (
+                {wholeFailures(summary.failures).map((f, i) => (
                   <li key={`${i}:${f}`}>{escapeControl(f)}</li>
                 ))}
               </ul>

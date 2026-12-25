@@ -69,6 +69,7 @@ describe("Alert catalogue fixture sync (#1332 check 2)", () => {
 describe("A failed health check", () => {
   it.each([
     ["its failures", { status: "failed", summary: "cause", failures: ["cause", "what it means for DNS", "cause"] }, ["cause", "what it means for DNS"]],
+    ["a failure that came in parts as one", { status: "failed", failures: ["apply failed: it did not end", "… in time and was given up on", "other"] }, ["apply failed: it did not end in time and was given up on", "other"]],
     ["its summary without any", { status: "missing", summary: "there is no report from it" }, ["there is no report from it"]],
   ])("shows %s", async (_, report, lines) => {
     const detail = makeDetail({
