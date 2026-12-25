@@ -271,11 +271,11 @@ fn settle_failed_update(bin: &Dir, sys: &dyn System, rep: &mut InstallReport) {
 }
 
 /// `bin/.install-owed`: the restarts an `install` owes running units, recorded before the step
-/// that creates them (copying a binary, which the switch makes current, or writing or retiring a
-/// unit) and deleted once step 6 has made them. A run cut short (a crash, a failed restart, a
-/// refusal after the switch) leaves them to the re-run, which would otherwise find binaries and
-/// units already right and restart nothing while the old processes run on (edge-unifi.md §2: a
-/// re-run repairs an install; README §2 Restarts).
+/// that creates them (copying a binary, which the switch makes current, writing or retiring a
+/// unit, or deleting an unfinished update's snapshot) and deleted once step 6 has made them. A run
+/// cut short (a crash, a failed restart, a refusal after the switch) leaves them to the re-run,
+/// which would otherwise find binaries and units already right and restart nothing while the old
+/// processes run on.
 pub const OWED: &str = ".install-owed";
 const OWED_MAX: u64 = 64 * 1024;
 
@@ -523,7 +523,16 @@ fn write_units(
     for name in snapshot::delete_leftovers(bin)? {
         rep.actions.push(format!("deleted leftover bin/{name}"));
     }
-    if bin.remove(snapshot::NAME)? {
+    if bin.lstat(snapshot::NAME)?.is_some() {
+        // The update may have stopped before its restarts, or left the edge on trial, waiting for
+        // a result nobody will write now. Without the snapshot a restarted edge runs normally.
+        owed.add(
+            bin,
+            sys,
+            ["picket-edge", "picket-edge-helper"].map(String::from),
+            [],
+        )?;
+        bin.remove(snapshot::NAME)?;
         rep.actions
             .push(format!("deleted leftover bin/{}", snapshot::NAME));
     }
