@@ -3277,6 +3277,11 @@ impl Bypass {
         };
         let now = self.now();
         if a.expires_at <= now {
+            // Its end takes it, unless the clock only stepped past that end and is set back: without
+            // an assignment that grants it goes now, as nothing checks it again.
+            if crate::assignment::in_use(edge).is_none() {
+                acc.revoke.push(a);
+            }
             return true;
         }
         let Some((key, mac)) = Self::device_key_and_mac(&a.device) else {
@@ -9569,10 +9574,10 @@ pub(crate) mod tests {
     enum Stops {
         /// The lease it saw granting ends.
         Ends,
-        /// Another assignment takes over, grants and ends.
-        AnotherEnds,
-        /// The lease ends and the assignment is dropped.
+        /// That lease ends and the assignment is dropped.
         Dropped,
+        /// It saw one that had ended; another comes, grants and ends.
+        AnotherEnds,
     }
 
     /// An allow goes as soon as the lease check is free again, however its lease ended while the
@@ -9581,8 +9586,10 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_lease_that_ends_during_a_save_ends_its_allows_at_once() {
         use crate::assignment::{Held, Now, Paired};
-        for how in [Stops::Ends, Stops::AnotherEnds, Stops::Dropped] {
+        for how in [Stops::Ends, Stops::Dropped, Stops::AnotherEnds] {
             let (_dir, edge, _bypass, _rt) = build_offline_test_edge(&test_bypass_cfg(true, false));
+            // The assignment the edge was built with has been noticed.
+            edge.assignment.changed.notified().await;
             let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
             let src: IpAddr = "192.168.1.10".parse().unwrap();
             let dst: IpAddr = "203.0.113.7".parse().unwrap();
@@ -9590,13 +9597,19 @@ pub(crate) mod tests {
                 .upsert(test_ip_allow("a-1", "aa:bb:cc:dd:ee:11", src, dst, now, 3600))
                 .unwrap();
             let first = edge.assignment.held().unwrap();
-            let judge = |at: Now| {
+            let grants_at = |wall: i64| {
+                let at = Now { wall, ..Now::read() };
                 edge.assignment
                     .usable(Some(&first.assignment.generation), Some(CONFIG), true, at)
                     .is_ok()
             };
+            // Judged some seconds past its end, so that the end isn't the check's next moment.
+            let first_ended = first.lease.expires_at + 5;
+            if matches!(how, Stops::AnotherEnds) {
+                assert!(!grants_at(first_ended));
+            }
 
-            // Another save holds `state.json` as the check, which just saw the lease grant, saves.
+            // Another save holds `state.json` as the check saves what it just saw.
             let (release, released) = std::sync::mpsc::channel::<()>();
             let (locked, is_locked) = tokio::sync::oneshot::channel();
             let state = Arc::clone(&edge.state);
@@ -9610,26 +9623,27 @@ pub(crate) mod tests {
             let check = tokio::spawn(crate::assignment::run(Arc::clone(&edge)));
             edge.heartbeat_now.notified().await;
 
-            if matches!(how, Stops::AnotherEnds) {
-                let mut lease = first.lease.clone();
-                lease.id = "another".into();
-                edge.assignment.store(Some(Held {
-                    lease,
-                    assignment: Arc::clone(&first.assignment),
-                    paired: Paired::with(CONFIG),
-                    boot_expires: None,
-                }));
-                assert!(judge(Now::read()), "{how:?}: it grants");
+            match how {
+                Stops::Ends => assert!(!grants_at(first_ended)),
+                Stops::Dropped => {
+                    assert!(!grants_at(first_ended));
+                    edge.assignment.store(None);
+                }
+                Stops::AnotherEnds => {
+                    let mut lease = first.lease.clone();
+                    lease.id = "another".into();
+                    lease.expires_at = first_ended + 3600;
+                    edge.assignment.store(Some(Held {
+                        lease,
+                        assignment: Arc::clone(&first.assignment),
+                        paired: Paired::with(CONFIG),
+                        boot_expires: None,
+                    }));
+                    assert!(grants_at(first_ended), "it grants");
+                    assert!(!grants_at(first_ended + 3605));
+                }
             }
-            // Some seconds past the end: the save took that long.
-            let end = Now {
-                wall: first.lease.expires_at + 5,
-                ..Now::read()
-            };
-            assert!(!judge(end), "{how:?}: the lease has ended");
-            if matches!(how, Stops::Dropped) {
-                edge.assignment.store(None);
-            }
+            assert_eq!(edge.allows.list().len(), 1, "{how:?}: the check is still busy");
             release.send(()).unwrap();
             save.await.unwrap().unwrap();
             // Paused time stands still while a save runs, so this is the check's own sleep alone.
@@ -9640,6 +9654,24 @@ pub(crate) mod tests {
             );
             check.abort();
         }
+    }
+
+    /// An allow whose end the clock has only stepped past goes with its assignment: the clock set
+    /// back would bring it to life again with nothing left to end it.
+    #[tokio::test]
+    async fn a_recheck_without_an_assignment_ends_an_allow_the_clock_stepped_past() {
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&test_bypass_cfg(true, false));
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        let dst: IpAddr = "203.0.113.7".parse().unwrap();
+        let past = test_ip_allow("a-1", "aa:bb:cc:dd:ee:11", src, dst, now, -5);
+        edge.allows.upsert(past).unwrap();
+        let stored = || edge.allows.snapshot().allows.len();
+        bypass.recheck_all(&edge).await;
+        assert_eq!(stored(), 1, "with an assignment, the allow's own end takes it");
+        edge.assignment.store(None);
+        bypass.recheck_all(&edge).await;
+        assert_eq!(stored(), 0);
     }
 
     #[tokio::test]
