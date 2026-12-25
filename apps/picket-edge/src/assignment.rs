@@ -133,7 +133,6 @@ impl Slot {
 pub struct Staged {
     pub lease: AssignmentLease,
     pub assignment: Arc<Assignment>,
-    pub config_canonical: Arc<Vec<u8>>,
 }
 
 /// The configs (by id, `config_version`) a held lease may grant under: the one a manifest
@@ -934,7 +933,6 @@ pub(crate) async fn prepare_for_activation(
     client: &CoreClient,
     lease: &AssignmentLease,
     generation: &str,
-    config_canonical: Arc<Vec<u8>>,
 ) -> Result<Option<Staged>> {
     let before = in_use(edge);
     if !lease_ok(lease) {
@@ -965,7 +963,6 @@ pub(crate) async fn prepare_for_activation(
             Ok(()) => Ok(Some(Staged {
                 lease: lease.clone(),
                 assignment: Arc::new(a),
-                config_canonical,
             })),
             Err(e) => {
                 edge.assignment.store(None);
@@ -981,7 +978,8 @@ pub(crate) async fn prepare_for_activation(
     }
 }
 
-/// Commits the assignment slot for an activating target right before publishing `ActiveState`.
+/// Stores an activating target's config and commits its assignment slot right before publishing
+/// `ActiveState`.
 ///
 /// Persists a pre-staged replacement's lease and pairing together with the incoming config in one
 /// `state.json` update before returning a new config-local [`Slot`]; fails closed (`Slot(None)`)
@@ -991,13 +989,13 @@ pub(crate) async fn commit_for_activation(
     t: &ActivationTarget,
     prev: &ActiveState,
 ) -> Arc<Slot> {
-    if let Some(staged) = &t.assignment {
+    if let (Some(staged), Some(canonical)) = (&t.assignment, &t.canonical) {
         return match persist_lease_with_config(
             edge,
             &staged.lease,
             &t.config_version,
             &t.config_hash,
-            &staged.config_canonical,
+            canonical,
         )
         .await
         {
@@ -1015,6 +1013,12 @@ pub(crate) async fn commit_for_activation(
                 Arc::new(Slot::new(None))
             }
         };
+    }
+    if let Some(canonical) = &t.canonical
+        && let Err(e) = crate::convergence::store_config(edge, &t.config_hash, canonical).await
+    {
+        // The convergence loop tries again.
+        tracing::warn!("persisting config: {}", crate::diag::cap_chain(&e));
     }
     if !t.config_changed {
         return prev.assignment.clone().unwrap_or_else(|| edge.assignment.slot());

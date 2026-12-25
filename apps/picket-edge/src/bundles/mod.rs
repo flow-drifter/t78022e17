@@ -3607,8 +3607,8 @@ impl BundleManager {
         // The record has the publication before anything can observe it.
         let (later, ran) = last_batch;
         self.count_publication(|| ran);
-        // The heads the config runs with, which a start from disk needs. A staged assignment stores
-        // its config in `state.json` right below, so they are saved first: a stop between the two
+        // The heads the config runs with, which a start from disk needs. A new config is stored in
+        // `state.json` right below, so they are saved first: a stop between the two
         // still starts the running config, whose own heads and files the record keeps until the
         // config swap.
         let on_disk = edge.state.get();
@@ -3621,7 +3621,7 @@ impl BundleManager {
             },
             on_disk.configs.first().map(|c| c.hash.as_str()),
         );
-        if t.assignment.is_some() {
+        if t.canonical.is_some() {
             self.persist(edge).await;
         }
         let assignment = crate::assignment::commit_for_activation(edge, t, &prev).await;
@@ -7313,9 +7313,8 @@ impl BundleManager {
         true
     }
 
-    /// The config `state.json` names first, which a restart runs, unless it is the running one:
-    /// the running one isn't stored yet (the write comes after the activation, and may fail), or
-    /// a start from disk couldn't run the newest.
+    /// The config `state.json` names, which a restart runs, unless it is the running one: storing
+    /// the running one failed, or none runs.
     fn stored_config(&self, edge: &Edge) -> Option<ConfigMaps> {
         let state = edge.state.get();
         let first = &state.configs.first()?.hash;
@@ -8303,6 +8302,7 @@ mod tests {
             from_disk: false,
             attempt_id: None,
             cautious: false,
+            canonical: None,
             assignment: None,
         };
         let heads = HashMap::from([(c_id, c_built.head.clone())]);

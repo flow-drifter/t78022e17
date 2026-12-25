@@ -164,6 +164,7 @@ fn bench(workers: usize, log: &str, upstream: Option<SocketAddr>, inline_run: u3
             from_disk: false,
             attempt_id: None,
             cautious: false,
+            canonical: None,
             assignment: None,
         };
         assert_eq!(

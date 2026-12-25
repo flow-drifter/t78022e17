@@ -6639,6 +6639,7 @@ fn cancelled_activation_keeps_its_record_write_in_order() {
                 from_disk: false,
                 attempt_id: None,
                 cautious: false,
+                canonical: None,
                 assignment: None,
             };
             let first = target(1);
@@ -6697,6 +6698,7 @@ async fn unavailable_sync_module_preserves_the_active_dns_configuration() {
         from_disk: false,
         attempt_id: None,
         cautious: false,
+        canonical: None,
         assignment: None,
     };
     let activator = picket_edge::dns::activation::DnsActivator;
@@ -8387,6 +8389,7 @@ fn an_edge_at_60_percent_of_its_overlay_budget_plans_a_routine_delta_as_normal()
         from_disk: false,
         attempt_id: None,
         cautious: false,
+        canonical: None,
         assignment: None,
     };
     let p = plan_object(&Start {

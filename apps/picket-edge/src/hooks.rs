@@ -42,6 +42,9 @@ pub struct ActivationTarget {
     /// plan is its own batch, and its revert undoes one publication at a time, for the smallest
     /// peaks the plan has.
     pub cautious: bool,
+    /// The config's bytes as core served them, when it is another one than runs. They are stored
+    /// right before it goes live, so no start finds the config before it stored ([`crate::starts`]).
+    pub canonical: Option<Arc<Vec<u8>>>,
     /// Replacement UniFi assignment fetched, verified, and written to disk for this configuration,
     /// committed atomically when the configuration goes live.
     pub assignment: Option<crate::assignment::Staged>,

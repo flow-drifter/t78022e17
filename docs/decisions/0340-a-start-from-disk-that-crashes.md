@@ -1,6 +1,6 @@
 # 0340: A start from disk that crashes or can't run
 
-Issues: #2304, #2392. Related: [0230](0230-an-edge-out-of-memory.md) (crashes during an activation).
+Issues: #2304, #2392, #2403. Related: [0230](0230-an-edge-out-of-memory.md) (crashes during an activation).
 
 ## Context
 
@@ -23,6 +23,14 @@ config would let it grant profiles that config defines differently. An older con
 the firewall helper rules the newest one replaced: it could let through destinations that the newest
 leaves to UniFi's block, or drop an IPv6 DNS reject. The edge stores one config. Core has any it
 goes back to.
+
+**A config is stored right before it goes live** (#2403), with the bundle heads it names, once
+everything it needs is loaded. Stored afterwards, a crash in between would bring the config before
+it back, without a block list that only the new one has. A new version of a bundle under the same
+config is still recorded just after it goes live: a crash in between starts with the version before
+it, and core's is loaded again. A config that can't be stored, as on a full disk, goes live all the
+same, since it is the newest, and the write is tried again. A crash before that works brings the
+config before it back.
 
 **A stored config that can't run** without a crash closes the edge in the same way. It is tried
 again after five seconds, then less often, up to once a minute, and whenever the SSD's state
@@ -60,9 +68,10 @@ bundle's load, and more state. Leaving bundles out would open what they block.
 
 ## What this doesn't end
 
-- A crash right after the config is live, in opening the listeners or loading their certificates. It
-  may come before core is reached. No case is known. Counting it would let clients cause counted
-  crashes.
+- A crash right after the config is live, in opening the listeners, loading their certificates or
+  anything else it brings about there. It may come before core is reached, and as the config is
+  stored by then, every start ends there again. Before #2403 the first such crash still brought the
+  config before it back. No case is known. Counting it would let clients cause counted crashes.
 - A crash before the mark is written, while `state.json` or the edge's own settings are read, or in
   what a closed edge reads too: its keys, `active.json`, `allows.json` and the UniFi assignment.
 - A crash of a closed edge in what it does with core before the attempt on the config is marked:
