@@ -1454,8 +1454,7 @@ impl<B: Backend> Engine<B> {
         interfaces
             .filter_map(|i| {
                 let port = dns6_moved_to(t, &i, addrs)?;
-                let why =
-                    format!("a NAT rule in UniFi may send IPv6 DNS to port {port}, past Picket's reject");
+                let why = format!("UniFi's NAT rules may send IPv6 DNS to port {port}, past Picket's reject");
                 Some((i, why))
             })
             .collect()

@@ -728,11 +728,13 @@ fn carried(
 
 /// UniFi's chain for the NAT rules an administrator (or Picket) makes.
 const NAT_RULES: &str = "UBIOS_PREROUTING_USER_HOOK";
+/// UniFi's chain for Content Filtering.
+const CONTENT_FILTER: &str = "DNSFILTER";
 
 /// The other port that a NAT rule of UniFi's may send some IPv6 port-53 query from `iface` to, given
 /// the ip6 nat table. The IPv6 DNS reject never sees such a query: it matches port 53 in the filter
-/// table, which comes later. Only [`NAT_RULES`] counts: UniFi's own chains hold rules for packets
-/// with marks of its own, which would always look like a maybe.
+/// table, which comes later. Only [`NAT_RULES`] and [`CONTENT_FILTER`] count: another chain of UniFi's
+/// holds a rule for packets with a mark of its own, which would always look like a maybe.
 pub fn dns6_moved_to(nat: &Table, iface: &str, addrs: &[IfAddr]) -> Option<String> {
     // Without addresses every source match is a maybe.
     let subnets = if addrs.is_empty() {
@@ -751,7 +753,10 @@ pub fn dns6_moved_to(nat: &Table, iface: &str, addrs: &[IfAddr]) -> Option<Strin
         redirect_reaches: false,
         portal_mark: Tri::Maybe,
     });
-    nat.chain(NAT_RULES)?.rules.iter().find_map(|r| {
+    let chains = [NAT_RULES, CONTENT_FILTER]
+        .into_iter()
+        .filter_map(|c| nat.chain(c));
+    chains.flat_map(|c| &c.rules).find_map(|r| {
         let s = r.spec()?;
         let port = target_port(s)?;
         (port != "53" && classes.iter().any(|c| c.rule_match(s) != Tri::Never)).then(|| port.to_owned())
@@ -768,7 +773,10 @@ fn target_port(s: &Spec) -> Option<&str> {
             .iter()
             .filter(|o| o.name == "--to-destination")
             .flat_map(|o| &o.args)
-            .find_map(|d| d.split_once("]:").map(|(_, port)| port)),
+            .find_map(|d| match d.strip_prefix(':') {
+                Some(port) => Some(port),
+                None => d.split_once("]:").map(|(_, port)| port),
+            }),
         "REDIRECT" => tg.opt("--to-ports")?.args.first().map(String::as_str),
         _ => None,
     }
@@ -908,6 +916,13 @@ mod tests {
             moved("-i br0 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353"),
             found
         );
+        assert_eq!(
+            moved("-i br0 -p udp -m udp --dport 53 -j DNAT --to-destination :5353"),
+            found
+        );
+        let filtering = "-N DNSFILTER\n-A DNSFILTER -i br0 -p udp -m udp --dport 53 \
+                         -m set --match-set dnsfilter6 src -j DNAT --to-destination [fd00::9]:1053\n";
+        assert_eq!(to(filtering, &addrs()), Some("1053".to_owned()));
         // It may match some client only, or some destination.
         let some = "-s fd00::7/128 -d 2001:db8::53/128 -i br0 -p udp -m udp --dport 53";
         assert_eq!(
