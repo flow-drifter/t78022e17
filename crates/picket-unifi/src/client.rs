@@ -1,11 +1,12 @@
 //! HTTPS to the UniFi console: one HTTP/1.1 connection at a time, the API key in `X-API-KEY`,
-//! every call bounded in time and bytes, no redirect followed and no proxy used.
+//! every call bounded in time and bytes, no redirect followed and no proxy used. The guard on an
+//! access point reports to the edge with it too, over mutual TLS instead of with a key.
 //!
 //! Trust is what the caller says ([`Trust`]), never less. A certificate it doesn't trust is
 //! `tls_untrusted`, and nothing is sent. Plain HTTP and an unverified certificate are for the
 //! controller on this host only ([`Trust::Loopback`]): the key never leaves the machine then.
 //!
-//! The API key never reaches a log, an error or `Debug`.
+//! Neither the API key nor a client certificate's key ever reaches a log, an error or `Debug`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +20,8 @@ use hyper_util::rt::TokioIo;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, SignatureScheme};
-use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use serde::de::DeserializeOwned;
 use tokio::net::TcpStream;
 
@@ -219,28 +221,52 @@ impl ServerCertVerifier for LeafVerifier {
     }
 }
 
+/// A certificate and its key, for client authentication.
+struct Identity {
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+}
+
+impl Identity {
+    fn from_pem(pem: &[u8]) -> Result<Self, Error> {
+        // The parser's own messages may quote the file.
+        let bad = |what: &str| Error::new(code::NO_SECRET, format!("no usable client {what} in the PEM"));
+        let chain: Vec<_> = CertificateDer::pem_slice_iter(pem)
+            .collect::<Result<_, _>>()
+            .map_err(|_| bad("certificate"))?;
+        if chain.is_empty() {
+            return Err(bad("certificate"));
+        }
+        let key = PrivateKeyDer::from_pem_slice(pem).map_err(|_| bad("key"))?;
+        Ok(Self { chain, key })
+    }
+}
+
 /// TLS 1.2 or 1.3, ALPN `http/1.1`.
-fn tls_config(trust: Trust) -> Result<Arc<ClientConfig>, Error> {
+fn tls_config(trust: Trust, identity: Option<Identity>) -> Result<Arc<ClientConfig>, Error> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| Error::new(code::INVALID, format!("TLS versions: {e}")))?;
-    let want = match trust {
-        Trust::Roots(roots) => {
-            let mut c = builder.with_root_certificates(roots).with_no_client_auth();
-            c.alpn_protocols = vec![b"http/1.1".to_vec()];
-            return Ok(Arc::new(c));
-        }
-        Trust::Pin(want) => Some(want),
-        Trust::Loopback => None,
-    };
-    let mut c = builder
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(LeafVerifier {
+    let leaf = |want| {
+        Arc::new(LeafVerifier {
             want,
             algs: provider.signature_verification_algorithms,
-        }))
-        .with_no_client_auth();
+        })
+    };
+    let builder = match trust {
+        Trust::Roots(roots) => builder.with_root_certificates(roots),
+        Trust::Pin(want) => builder
+            .dangerous()
+            .with_custom_certificate_verifier(leaf(Some(want))),
+        Trust::Loopback => builder.dangerous().with_custom_certificate_verifier(leaf(None)),
+    };
+    let mut c = match identity {
+        Some(id) => builder
+            .with_client_auth_cert(id.chain, id.key)
+            .map_err(|e| Error::new(code::NO_SECRET, format!("client certificate: {e}")))?,
+        None => builder.with_no_client_auth(),
+    };
     c.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(c))
 }
@@ -273,44 +299,12 @@ pub struct Reply {
     pub body: Result<Bytes, Error>,
 }
 
-/// Authentication header attached to outbound requests, kept out of `Debug`.
-#[derive(Clone)]
-struct AuthHeader {
-    name: header::HeaderName,
-    value: HeaderValue,
-}
-
-impl AuthHeader {
-    fn api_key(value: &str) -> Result<Self, Error> {
-        let key = ApiKey::new(value)?;
-        Ok(Self {
-            name: header::HeaderName::from_static(API_KEY_HEADER),
-            value: key.0,
-        })
-    }
-
-    fn bearer(token: &str) -> Result<Self, Error> {
-        if token.is_empty() || token.len() > 512 {
-            return Err(Error::new(
-                code::NO_SECRET,
-                "the bearer token isn't a usable header value",
-            ));
-        }
-        let mut v = HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| Error::new(code::NO_SECRET, "the bearer token isn't a usable header value"))?;
-        v.set_sensitive(true);
-        Ok(Self {
-            name: header::AUTHORIZATION,
-            value: v,
-        })
-    }
-}
-
 /// A client for one controller or pinned HTTP endpoint, with at most one connection: calls wait
 /// for each other.
 pub struct Client {
     origin: Origin,
-    auth: AuthHeader,
+    /// `None` for a client that authenticates with a certificate.
+    api_key: Option<ApiKey>,
     tls: Arc<ClientConfig>,
     user_agent: HeaderValue,
     conn: tokio::sync::Mutex<Option<SendRequest<Full<Bytes>>>>,
@@ -340,15 +334,31 @@ fn untrusted(e: &std::io::Error) -> bool {
 impl Client {
     /// `user_agent` is the program and its version.
     pub fn new(url: &str, api_key: &str, trust: Trust, user_agent: &str) -> Result<Self, Error> {
-        Self::with_auth(url, AuthHeader::api_key(api_key)?, trust, user_agent)
+        Self::with_auth(url, Some(ApiKey::new(api_key)?), None, trust, user_agent)
     }
 
-    /// Client authenticating with `Authorization: Bearer <token>` instead of `X-API-KEY`.
-    pub fn new_bearer(url: &str, token: &str, trust: Trust, user_agent: &str) -> Result<Self, Error> {
-        Self::with_auth(url, AuthHeader::bearer(token)?, trust, user_agent)
+    /// A client that authenticates with the certificate and key in `identity_pem`, over HTTPS only,
+    /// instead of an API key.
+    pub fn with_certificate(
+        url: &str,
+        identity_pem: &[u8],
+        trust: Trust,
+        user_agent: &str,
+    ) -> Result<Self, Error> {
+        if !Origin::parse(url)?.https {
+            return Err(Error::new(code::INVALID, "a client certificate needs https"));
+        }
+        let identity = Identity::from_pem(identity_pem)?;
+        Self::with_auth(url, None, Some(identity), trust, user_agent)
     }
 
-    fn with_auth(url: &str, auth: AuthHeader, trust: Trust, user_agent: &str) -> Result<Self, Error> {
+    fn with_auth(
+        url: &str,
+        api_key: Option<ApiKey>,
+        identity: Option<Identity>,
+        trust: Trust,
+        user_agent: &str,
+    ) -> Result<Self, Error> {
         let origin = Origin::parse(url)?;
         let loopback = matches!(trust, Trust::Loopback);
         if loopback && !origin.is_loopback() {
@@ -362,8 +372,8 @@ impl Client {
         }
         Ok(Self {
             origin,
-            auth,
-            tls: tls_config(trust)?,
+            api_key,
+            tls: tls_config(trust, identity)?,
             user_agent: HeaderValue::from_str(user_agent)
                 .map_err(|_| Error::new(code::INVALID, "unusable user agent"))?,
             conn: tokio::sync::Mutex::new(None),
@@ -471,8 +481,10 @@ impl Client {
             .uri(path)
             .header(header::HOST, self.origin.authority.as_str())
             .header(header::ACCEPT, "application/json")
-            .header(header::USER_AGENT, self.user_agent.clone())
-            .header(self.auth.name.clone(), self.auth.value.clone());
+            .header(header::USER_AGENT, self.user_agent.clone());
+        if let Some(key) = &self.api_key {
+            b = b.header(API_KEY_HEADER, key.0.clone());
+        }
         let bytes = match body {
             Some(v) => {
                 b = b.header(header::CONTENT_TYPE, "application/json");
@@ -1073,35 +1085,30 @@ mod tests {
         assert!(parse_pin_sha256(&"g".repeat(64)).is_err());
     }
 
-    #[tokio::test]
-    async fn bearer_client_sends_authorization_header() {
-        use std::io::{Read, Write};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = [0_u8; 4096];
-            let n = sock.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-                .unwrap();
-            req
-        });
-        let client = Client::new_bearer(
-            &format!("http://{addr}"),
-            "tok-secret-1234",
-            Trust::Loopback,
-            "test/1",
-        )
-        .unwrap();
-        let reply = client
-            .post_json("/ap-guard/report", &serde_json::json!({"ok": true}), MAX_SMALL)
-            .await
-            .unwrap();
-        assert_eq!(reply.status, StatusCode::OK);
-        let raw_req = handle.join().unwrap().to_ascii_lowercase();
-        assert!(raw_req.contains("authorization: bearer tok-secret-1234\r\n"));
-        assert!(!raw_req.contains("x-api-key:"));
+    #[test]
+    fn a_client_certificate_needs_https_and_an_unusable_one_is_never_quoted() {
+        let made = rcgen::generate_simple_self_signed(vec!["ap".to_owned()]).unwrap();
+        let (cert, key) = (made.cert.pem(), made.signing_key.serialize_pem());
+        let new =
+            |url: &str, pem: &str| Client::with_certificate(url, pem.as_bytes(), Trust::Loopback, "t/1");
+        new("https://127.0.0.1", &format!("{cert}{key}")).unwrap();
+        assert_eq!(
+            new("http://127.0.0.1", &format!("{cert}{key}")).unwrap_err().code,
+            code::INVALID
+        );
+        let other = rcgen::KeyPair::generate().unwrap().serialize_pem();
+        let broken = key.replace("-----END", "!!-----END");
+        for pem in [
+            String::new(),
+            cert.clone(),
+            key.clone(),
+            format!("{cert}{other}"),
+            format!("{cert}{broken}"),
+        ] {
+            let e = new("https://127.0.0.1", &pem).unwrap_err();
+            assert_eq!(e.code, code::NO_SECRET);
+            let secret = key.lines().nth(1).unwrap();
+            assert!(!format!("{e} {e:?}").contains(secret));
+        }
     }
 }

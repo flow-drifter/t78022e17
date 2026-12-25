@@ -33,7 +33,7 @@ server first and add `--ignore-gateway-guard`, or remove the guard as
    It then tells Core which NAT rules UniFi no longer lists, so that Core forgets them.
 4. `picket-edge remove-ap-guards --yes`: on each access point the edge put `picket-unifi-guard` on,
    the guard's own `uninstall` over SSH, then `/data/picket-unifi-guard`. The access point must be
-   connected, still adopted as the same device, and have the SSH host key and the report token the
+   connected, still adopted as the same device, and have the SSH host key and the certificate the
    edge recorded: a guard somebody else installed there stays. The guard turned Bluetooth off, and
    it stays off until the access point is restarted; uninstalling restarts nothing. An access point
    that needed the guard once, and that the edge couldn't clean since, is named here too.

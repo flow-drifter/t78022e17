@@ -426,7 +426,7 @@ pub fn ap_guard_report_name(mac: &str) -> String {
 /// Single source of truth for whether a UniFi device is an adopted, tested AP-mode UniFi OS
 /// target for automated `picket-unifi-guard` deployment and updates. Offline adopted APs remain
 /// included (with `connected = false` on `ApGuardTarget`) so edges keep their host-key pins,
-/// bearer tokens, and health reports across reboots or brief disconnects.
+/// certificates, and health reports across reboots or brief disconnects.
 pub fn is_tested_ap_guard_device(d: &DeviceInfo) -> bool {
     d.adoption == Adoption::Adopted
         && !d.is_gateway
@@ -2008,7 +2008,7 @@ mod tests {
         mips.architecture = Some("mips".into());
         assert!(!is_tested_ap_guard_device(&mips));
 
-        // Offline adopted UX stays eligible so edges keep its pin/token/report across reboots.
+        // Offline adopted UX stays eligible so edges keep its pin/certificate/report across reboots.
         let mut offline = base.clone();
         offline.connected = false;
         assert!(is_tested_ap_guard_device(&offline));

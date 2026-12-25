@@ -221,7 +221,7 @@ pub struct Requests {
     /// Supported AP-mode UniFi OS devices core authorizes this edge to deploy or update
     /// `picket-unifi-guard` onto, at most [`MAX_AP_GUARD_TARGETS`].
     /// `None` means controller authority is unavailable or the snapshot is expired/unverified;
-    /// edges pause deploys without revoking pins, tokens, or reports. `Some(targets)` is the
+    /// edges pause deploys without revoking pins, certificates, or reports. `Some(targets)` is the
     /// authoritative set of adopted tested APs (each carrying its `connected` state).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ap_guard_targets: Option<Vec<ApGuardTarget>>,
@@ -257,7 +257,7 @@ pub struct ApGuardTarget {
     pub model: String,
     pub ip: Ipv4Addr,
     /// Whether the controller currently reports the AP online (`connected`); edges skip SSH
-    /// deploys while `false` without revoking its host-key pin, bearer token, or health report.
+    /// deploys while `false` without revoking its host-key pin, certificate, or health report.
     pub connected: bool,
 }
 

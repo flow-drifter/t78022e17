@@ -10,7 +10,7 @@ use anyhow::{Result, anyhow, bail};
 use picket_unifi::api::WDevice;
 
 use super::{
-    ApDeployStateFile, ApGuardConfig, DIR_NAME, SshAuth, TokenStore, host_key_alias, known_hosts_has_alias,
+    ApDeployStateFile, ApGuardConfig, CertStore, DIR_NAME, SshAuth, host_key_alias, known_hosts_has_alias,
     read_devices, read_mgmt, run_ssh_command, ssh_auth,
 };
 use crate::paths::DataLayout;
@@ -27,8 +27,9 @@ pub struct Removal {
 
 /// What an access point runs. `uninstall` comes first: only once it has succeeded are the guard's
 /// files deleted, the config before the rest, so a run cut short there is finished by the next one
-/// without the program. A token is recorded before a deploy reaches the access point, so a guard
-/// there is ours only if it holds that token, which comes on stdin. `dir` and `systemd_dir` hold no characters the shell would read.
+/// without the program. A certificate is recorded before a deploy reaches the access point, so
+/// a guard there is ours only if it holds that certificate, which comes on stdin without its key.
+/// `dir` and `systemd_dir` hold no characters the shell would read.
 fn removal_cmd(dir: &str, systemd_dir: &str) -> String {
     format!(
         "set -e; want=$(cat); d={dir}; b=\"$d/picket-unifi-guard\"; c=\"$d/egress.json\"; \
@@ -36,7 +37,8 @@ fn removal_cmd(dir: &str, systemd_dir: &str) -> String {
            echo \"$d is a link or holds a mount; left alone\" >&2; exit 1; \
          fi; \
          if [ -e \"$c\" ] || ls {systemd_dir}/picket-unifi-guard* >/dev/null 2>&1; then \
-           if [ -z \"$want\" ] || [ \"$(cat \"$d/ap-report-token\" 2>/dev/null)\" != \"$want\" ]; then \
+           have=$(sed -n '/BEGIN CERTIFICATE/,/END CERTIFICATE/p' \"$d/ap-report.pem\" 2>/dev/null) || true; \
+           if [ -z \"$want\" ] || [ \"$have\" != \"$want\" ]; then \
              echo \"the picket-unifi-guard there wasn't installed by this edge\" >&2; exit 1; \
            fi; \
            if [ ! -x \"$b\" ]; then echo \"$b is missing, so its uninstall can't run\" >&2; exit 1; fi; \
@@ -49,13 +51,14 @@ fn removal_cmd(dir: &str, systemd_dir: &str) -> String {
 #[derive(Debug)]
 struct Recorded {
     device_id: Option<String>,
-    token: String,
+    /// The certificate installed there, as PEM; empty if none is known.
+    certificate: String,
     /// Its name when the guard was deployed.
     name: String,
 }
 
-/// The access points this edge deployed to, or began to (a token is stored before a deploy, its
-/// record after it), with their UniFi device IDs. A file that can't be read is an error, never an
+/// The access points this edge deployed to, or began to (a certificate is stored before a deploy,
+/// its record after it), with their UniFi device IDs. A file that can't be read is an error, never an
 /// empty list.
 fn recorded(layout: &DataLayout) -> Result<BTreeMap<String, Recorded>> {
     let base = layout.root.join(DIR_NAME);
@@ -66,23 +69,23 @@ fn recorded(layout: &DataLayout) -> Result<BTreeMap<String, Recorded>> {
         .map(|(mac, rec)| {
             let r = Recorded {
                 device_id: rec.device_id,
-                // A former target's token is kept here.
-                token: rec
+                // A former target's certificate is kept here.
+                certificate: rec
                     .former
-                    .and_then(|f| f.token)
-                    .map_or_else(String::new, |t| t.token),
+                    .and_then(|f| f.cert)
+                    .map_or_else(String::new, |c| c.certificate_pem),
                 name: rec.name,
             };
             (mac, r)
         })
         .collect();
-    // The token is the newer of the two after a re-adoption, and `known_hosts` goes with it.
-    let tokens = TokenStore::load(base.join("tokens.json"))?;
-    for (mac, rec) in tokens.by_mac {
+    // The certificate is the newer of the two after a re-adoption, and `known_hosts` goes with it.
+    let certs = CertStore::load(base.join(super::CERTS_FILE))?;
+    for (mac, rec) in certs.by_mac {
         let name = aps.remove(&mac).map_or_else(String::new, |r| r.name);
         let r = Recorded {
             device_id: rec.device_id,
-            token: rec.token,
+            certificate: rec.certificate_pem,
             name,
         };
         aps.insert(mac, r);
@@ -93,9 +96,9 @@ fn recorded(layout: &DataLayout) -> Result<BTreeMap<String, Recorded>> {
 /// Drops an access point from the records, so the next run doesn't return to it.
 fn forget(layout: &DataLayout, mac: &str) -> Result<()> {
     let base = layout.root.join(DIR_NAME);
-    let mut tokens = TokenStore::load(base.join("tokens.json"))?;
-    let keep: Vec<String> = tokens.by_mac.keys().filter(|m| *m != mac).cloned().collect();
-    tokens.retain_macs(&keep.iter().map(String::as_str).collect())?;
+    let mut certs = CertStore::load(base.join(super::CERTS_FILE))?;
+    let keep: Vec<String> = certs.by_mac.keys().filter(|m| *m != mac).cloned().collect();
+    certs.retain_macs(&keep.iter().map(String::as_str).collect())?;
     let state_path = base.join("state.json");
     let mut state = ApDeployStateFile::load(&state_path)?;
     if state.by_mac.remove(mac).is_some() {
@@ -152,10 +155,12 @@ pub async fn run(layout: &DataLayout, cfg: &ApGuardConfig, yes: bool) -> Result<
         Err(e) => return Ok(none_reached(aps, &e)),
     };
     let known_hosts = layout.root.join(DIR_NAME).join("known_hosts");
-    Ok(remove_each(layout, &devices, aps, yes, async |ip, alias, token| {
-        uninstall_over_ssh(ip, alias, &auth, &known_hosts, token).await
-    })
-    .await)
+    Ok(
+        remove_each(layout, &devices, aps, yes, async |ip, alias, certificate| {
+            uninstall_over_ssh(ip, alias, &auth, &known_hosts, certificate).await
+        })
+        .await,
+    )
 }
 
 pub(super) async fn uninstall_over_ssh(
@@ -163,10 +168,10 @@ pub(super) async fn uninstall_over_ssh(
     alias: &str,
     auth: &SshAuth,
     known_hosts: &Path,
-    token: &str,
+    certificate: &str,
 ) -> Result<()> {
     let cmd = removal_cmd("/data/picket-unifi-guard", "/etc/systemd/system");
-    run_ssh_command(ip, alias, auth, known_hosts, &cmd, token.as_bytes()).await
+    run_ssh_command(ip, alias, auth, known_hosts, &cmd, certificate.as_bytes()).await
 }
 
 fn none_reached(aps: BTreeMap<String, Recorded>, why: &anyhow::Error) -> Vec<Removal> {
@@ -192,7 +197,7 @@ async fn remove_each(
     for (mac, rec) in aps {
         let device = devices.iter().find(|d| d.mac.trim().eq_ignore_ascii_case(&mac));
         let result = match locate(device, &mac, rec.device_id.as_deref(), &known_hosts) {
-            Ok((ip, alias)) if yes => match uninstall(ip, &alias, &rec.token).await {
+            Ok((ip, alias)) if yes => match uninstall(ip, &alias, &rec.certificate).await {
                 Ok(()) => forget(layout, &mac),
                 Err(e) => Err(e),
             },
@@ -219,6 +224,7 @@ mod tests {
     use picket_unifi::testkit::{KEY, Server, Site};
     use serde_json::json;
 
+    use super::super::CERTS_FILE;
     use super::*;
 
     const AP1: &str = "02:00:00:00:00:01";
@@ -229,9 +235,9 @@ mod tests {
     fn layout(dir: &Path) -> DataLayout {
         let base = dir.join(DIR_NAME);
         std::fs::create_dir_all(&base).unwrap();
-        let token = |id: &str| json!({ "token": "t", "device_id": id, "report_name": "r" });
-        let tokens = json!({ AP1: token("d1"), AP3: token("d3") });
-        std::fs::write(base.join("tokens.json"), tokens.to_string()).unwrap();
+        let cert = |id: &str| json!({ "fingerprint": "f", "certificate_pem": "c", "key_pem": "k", "device_id": id, "report_name": "r" });
+        let certs = json!({ AP1: cert("d1"), AP3: cert("d3") });
+        std::fs::write(base.join(CERTS_FILE), certs.to_string()).unwrap();
         let state = json!({ "by_mac": { AP1: { "device_id": "d1" }, AP2: { "device_id": "d2" } } });
         std::fs::write(base.join("state.json"), state.to_string()).unwrap();
         let hosts: String = [(AP1, "d1"), (AP2, "d2"), (AP3, "d3")]
@@ -371,10 +377,10 @@ mod tests {
             );
             std::fs::write(d.join("picket-unifi-guard"), body).unwrap();
         }
-        let token = std::fs::File::open(root.join("token")).unwrap();
+        let certificate = std::fs::File::open(root.join("certificate")).unwrap();
         std::process::Command::new("sh")
             .args(["-c", &removal_cmd(d.to_str().unwrap(), units.to_str().unwrap())])
-            .stdin(token)
+            .stdin(certificate)
             .output()
             .unwrap()
     }
@@ -384,11 +390,12 @@ mod tests {
         let d = t.path().join("guard");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::create_dir_all(t.path().join("units")).unwrap();
-        for f in ["picket-unifi-guard", "egress.json", "ap-report-token"] {
+        for f in ["picket-unifi-guard", "egress.json", "ap-report.pem"] {
             std::fs::write(d.join(f), "").unwrap();
         }
-        std::fs::write(t.path().join("token"), "ours").unwrap();
-        std::fs::write(d.join("ap-report-token"), "ours\n").unwrap();
+        let ours = super::super::CertRecord::generate(None, "r").unwrap();
+        std::fs::write(t.path().join("certificate"), &ours.certificate_pem).unwrap();
+        std::fs::write(d.join("ap-report.pem"), ours.certificate_pem + &ours.key_pem).unwrap();
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         std::fs::set_permissions(d.join("picket-unifi-guard"), mode).unwrap();
         std::fs::write(t.path().join("units/picket-unifi-guard.service"), "").unwrap();
@@ -402,7 +409,7 @@ mod tests {
         let out = on_ap(t.path(), 1);
         assert!(!out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stderr), "why it failed\n");
-        assert!(guard.join("ap-report-token").exists());
+        assert!(guard.join("ap-report.pem").exists());
 
         assert!(on_ap(t.path(), 0).status.success());
         assert!(!guard.exists());
@@ -411,19 +418,29 @@ mod tests {
 
         // Cut short while the files were being deleted: the program and config are gone.
         std::fs::create_dir(&guard).unwrap();
-        std::fs::write(guard.join("ap-report-token"), "").unwrap();
+        std::fs::write(guard.join("ap-report.pem"), "").unwrap();
         assert!(on_ap(t.path(), 0).status.success());
         assert!(!guard.exists());
     }
 
     #[test]
     fn a_link_a_foreign_guard_or_one_without_its_program_is_left_alone() {
-        for (recorded, there) in [("ours", Some("theirs")), ("ours", None), ("", Some(""))] {
+        let theirs = super::super::CertRecord::generate(None, "r")
+            .unwrap()
+            .certificate_pem;
+        for (recorded, there) in [
+            (None, Some(theirs.as_str())),
+            (None, None),
+            (Some(""), Some("")),
+            (Some(""), None),
+        ] {
             let t = installed_ap();
-            std::fs::write(t.path().join("token"), recorded).unwrap();
-            let file = t.path().join("guard/ap-report-token");
+            if let Some(recorded) = recorded {
+                std::fs::write(t.path().join("certificate"), recorded).unwrap();
+            }
+            let file = t.path().join("guard/ap-report.pem");
             match there {
-                Some(token) => std::fs::write(&file, token).unwrap(),
+                Some(pem) => std::fs::write(&file, pem).unwrap(),
                 None => std::fs::remove_file(&file).unwrap(),
             }
             let out = on_ap(t.path(), 0);
@@ -434,12 +451,12 @@ mod tests {
         let t = installed_ap();
         std::fs::remove_file(t.path().join("guard/picket-unifi-guard")).unwrap();
         assert!(!on_ap(t.path(), 0).status.success());
-        assert!(t.path().join("guard/ap-report-token").exists());
+        assert!(t.path().join("guard/ap-report.pem").exists());
 
         let t = installed_ap();
         std::fs::rename(t.path().join("guard"), t.path().join("elsewhere")).unwrap();
         std::os::unix::fs::symlink(t.path().join("elsewhere"), t.path().join("guard")).unwrap();
         assert!(!on_ap(t.path(), 0).status.success());
-        assert!(t.path().join("elsewhere/ap-report-token").exists());
+        assert!(t.path().join("elsewhere/ap-report.pem").exists());
     }
 }

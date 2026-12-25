@@ -30,6 +30,7 @@ object = { workspace = true, optional = true }
 
 [dev-dependencies]
 picket-unifi = { workspace = true, features = ["testkit"] }
+rcgen.workspace = true
 tempfile.workspace = true
 
 [features]
