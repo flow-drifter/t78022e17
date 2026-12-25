@@ -2,7 +2,8 @@
 
 - `released-port`: a listener bound, asked for its port and dropped in one statement, or in
   two. Anything on the machine can take the port before the test uses it.
-- `rust-sleep`: a wall-clock sleep in a Rust test. Core's integration tests are not counted here:
+- `rust-sleep`: a wall-clock sleep in a Rust test, `#[cfg(test)] mod` blocks in source files
+  included. Core's integration tests are not counted here:
   `check-core-test-sleeps.py` allows them none.
 - `rust-clock`: a read of the real clock in a Core integration test, which can cross an hour or a
   day between two steps.
@@ -44,15 +45,18 @@ class Pattern(NamedTuple):
     regex: re.Pattern
     hint: str
     exclude: str = ""  # a path prefix
+    inline: tuple[str, ...] = ()  # files searched only inside their `#[cfg(test)] mod` blocks
 
 
+RUST = ("apps/**/*.rs", "crates/**/*.rs", "providers/**/*.rs")
+RUST_PACKAGES = ("apps/*", "crates/*", "providers/*/*")
 UI_UNIT = tuple(
     f"{d}/**/*.test.{ext}" for d in ("ui", "browser-extension/test") for ext in ("ts", "tsx")
 )
 
 PATTERNS = {
     "released-port": Pattern(
-        ("apps/**/*.rs", "crates/**/*.rs"),
+        RUST,
         re.compile(r"\bbind\s*\([^;{}]*\blocal_addr\s*\(\)[^;{}]*\bport\s*\(\)"
                    r"|\bport\s*\(\)\s*;\s*drop\s*\("),
         "the port is free again at the end of the statement. Bind port 0 in the server under test "
@@ -61,12 +65,13 @@ PATTERNS = {
     "rust-sleep": Pattern(
         tuple(
             f"{d}/{files}"
-            for d in ("apps/*", "crates/*")
+            for d in RUST_PACKAGES
             for files in ("tests/**/*.rs", "src/**/tests.rs", "src/**/*_tests.rs", "src/**/tests/**/*.rs")
         ),
         re.compile(r"\b(?:sleep|sleep_until)\s*\("),
         "wait for the condition itself, with a deadline",
         exclude="apps/picket-core/tests/",
+        inline=tuple(f"{d}/src/**/*.rs" for d in RUST_PACKAGES),
     ),
     "rust-clock": Pattern(
         ("apps/picket-core/tests/**/*.rs",),
@@ -74,7 +79,7 @@ PATTERNS = {
         "start core on a ManualTime (start_core_at) and use its time, or a fixed time",
     ),
     "rust-blocking-handler": Pattern(
-        ("apps/**/*.rs", "crates/**/*.rs"),
+        RUST,
         # A handler is a plain closure, so the call's own `.await` is the first one after it.
         re.compile(r"\bTestServer::start\s*\((?:(?!\.await\b).)*?"
                    r"(?:\brecv\s*\(\s*\)|\brecv_timeout\s*\(|\bsleep\s*\(|\.wait\s*\()", re.DOTALL),
@@ -96,9 +101,34 @@ PATTERNS = {
 }
 
 
-def hits(pattern: Pattern, src: str, rust: bool) -> list[int]:
-    """The lines of `src` that use the pattern without a `flaky-ok` reason."""
+# `#[cfg(test)]` or `#[cfg(all(test, ...))]` on a module with a body, up to its opening brace.
+TEST_MOD = re.compile(
+    r"#\[cfg\(\s*(?:test|all\(\s*test\b[^\]]*\))\s*\)\]"
+    r"(?:\s*#\[[^\]]*\])*\s*(?:pub\s*(?:\([^)]*\)\s*)?)?mod\s+\w+\s*\{"
+)
+
+
+def test_mods(code: str) -> str:
+    """Stripped Rust `code` with everything outside its test modules blanked, newlines kept."""
+    out, pos = [], 0
+    while (m := TEST_MOD.search(code, pos)) is not None:
+        depth, end = 1, len(code)
+        for brace in re.compile(r"[{}]").finditer(code, m.end()):
+            depth += 1 if brace[0] == "{" else -1
+            if depth == 0:
+                end = brace.end()
+                break
+        out += [re.sub(r"[^\n]", " ", code[pos : m.start()]), code[m.start() : end]]
+        pos = end
+    return "".join(out) + re.sub(r"[^\n]", " ", code[pos:])
+
+
+def hits(pattern: Pattern, src: str, rust: bool, inline: bool = False) -> list[int]:
+    """The lines of `src` that use the pattern without a `flaky-ok` reason; with `inline`, only
+    those in its test modules."""
     code = core_sleeps.strip(src) if rust else src
+    if inline:
+        code = test_mods(code)
     lines = src.splitlines()
     found = []
     for m in pattern.regex.finditer(code):
@@ -114,12 +144,14 @@ def scan(root: Path) -> dict[str, dict[str, list[int]]]:
     found: dict[str, dict[str, list[int]]] = {}
     for name, pattern in PATTERNS.items():
         files = {p for g in pattern.globs for p in root.glob(g) if "node_modules" not in p.parts}
+        inline = {p for g in pattern.inline for p in root.glob(g)} - files
         found[name] = {}
-        for path in sorted(files):
+        for path in sorted(files | inline):
             rel = path.relative_to(root).as_posix()
             if pattern.exclude and rel.startswith(pattern.exclude):
                 continue
-            lines = hits(pattern, path.read_text(encoding="utf-8"), path.suffix == ".rs")
+            src = path.read_text(encoding="utf-8")
+            lines = hits(pattern, src, path.suffix == ".rs", path in inline)
             if lines:
                 found[name][rel] = lines
     return found

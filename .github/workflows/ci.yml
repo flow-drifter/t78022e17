@@ -143,6 +143,8 @@ jobs:
               - 'crates/**'
               # The edge links the lookup modules, not the download ones.
               - 'providers/lookup/**'
+              # picket-rules compiles it in, and only the edge job runs that crate's tests.
+              - apps/picket-core/data/public_suffix_list.dat
               - 'build-support/**'
               - 'fixtures/**'
               - 'packaging/**'

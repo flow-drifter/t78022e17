@@ -78,6 +78,47 @@ class Files(unittest.TestCase):
                 path.write_text("sleep(d);\n")
             self.assertEqual(set(check.scan(root)["rust-sleep"]), {f"{src}/{name}" for name in tests})
 
+    def test_only_the_test_modules_of_a_source_file_are_searched(self):
+        src = (
+            "async fn run() { sleep(d).await; }\n"
+            "#[cfg(test)]\n"
+            "#[allow(dead_code)]\n"
+            "mod tests {\n"
+            '    fn a() { let s = "}"; } // }\n'
+            "    async fn b() { sleep(d).await; }\n"
+            "    // flaky-ok: paces the load\n"
+            "    async fn c() { sleep(d).await; }\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod more_tests;\n"
+            "async fn retry() { sleep(d).await; }\n"
+            "#[cfg(all(test, unix))]\n"
+            "pub(crate) mod testutil { fn d() { sleep(d); } }\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = ("apps/picket-edge/src/run.rs", "crates/picket-lookup/src/lib.rs",
+                     "providers/lookup/dns/src/lib.rs")
+            for name in files:
+                path = root / name
+                path.parent.mkdir(parents=True)
+                path.write_text(src)
+            self.assertEqual(check.scan(root)["rust-sleep"], {name: [6, 14] for name in files})
+
+    def test_providers_are_searched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            name = "providers/lookup/dns/src/tests/mod.rs"
+            path = root / name
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                "sleep(d);\nlet p = l.local_addr().unwrap().port();\ndrop(l);\n"
+                "TestServer::start(&[HOST], move |_| rx.recv()).await;\n"
+            )
+            found = check.scan(root)
+            for pattern in ("rust-sleep", "released-port", "rust-blocking-handler"):
+                self.assertEqual(set(found[pattern]), {name}, pattern)
+
 
 class Baseline(unittest.TestCase):
     def test_a_count_may_fall_but_not_rise(self):
