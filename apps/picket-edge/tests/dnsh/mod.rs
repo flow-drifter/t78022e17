@@ -801,34 +801,28 @@ pub async fn udp_q(addr: SocketAddr, q: &Q) -> Msg {
     m
 }
 
-async fn stream_queries<S>(mut s: S, qs: &[Vec<u8>]) -> Vec<Vec<u8>>
+pub async fn stream_queries<S>(mut s: S, qs: &[Vec<u8>]) -> std::io::Result<Vec<Vec<u8>>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     for q in qs {
         let mut f = (q.len() as u16).to_be_bytes().to_vec();
         f.extend_from_slice(q);
-        s.write_all(&f).await.unwrap();
+        s.write_all(&f).await?;
     }
     let mut out = vec![];
     for _ in qs {
-        let mut len = [0u8; 2];
-        if tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut len))
-            .await
-            .is_err()
-        {
-            break;
-        }
-        let mut r = vec![0u8; usize::from(u16::from_be_bytes(len))];
-        s.read_exact(&mut r).await.unwrap();
+        let len = tokio::time::timeout(Duration::from_secs(5), s.read_u16()).await??;
+        let mut r = vec![0u8; usize::from(len)];
+        s.read_exact(&mut r).await?;
         out.push(r);
     }
-    out
+    Ok(out)
 }
 
 pub async fn tcp(addr: SocketAddr, qs: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let s = TcpStream::connect(addr).await.unwrap();
-    stream_queries(s, qs).await
+    stream_queries(s, qs).await.expect("TCP DNS replies")
 }
 
 pub fn client_tls(ca_pem: &str, alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
@@ -889,7 +883,7 @@ pub async fn dot(addr: SocketAddr, sni: &str, ca_pem: &str, qs: &[Vec<u8>]) -> s
     let tls = tokio_rustls::TlsConnector::from(client_tls(ca_pem, &[]))
         .connect(ServerName::try_from(sni.to_owned()).unwrap(), tcp)
         .await?;
-    Ok(stream_queries(tls, qs).await)
+    stream_queries(tls, qs).await
 }
 
 /// A DoH exchange: (status, headers, body).
