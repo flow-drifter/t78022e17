@@ -32,6 +32,11 @@
 //! and run when it ends ([`RunGuard`]). Builds of different bundles may interleave step by step in
 //! the heavy lane; each has its own work rows.
 //!
+//! **A daily re-rank gives way.** It takes minutes where an update takes seconds, so an update with
+//! new feed runs is built before it, and one that arrives while it runs stops it: the re-rank keeps
+//! nothing and starts again after the update. That happens at most [`build::MAX_PUT_OFF`] times, then
+//! it runs to its end.
+//!
 //! **Failures** keep the previous version (nothing is published), raise `bundle_build_failed`
 //! (resolved by the next good build), and retry after [`RETRY_AFTER`].
 //!
@@ -645,6 +650,15 @@ impl Compiler {
         })
     }
 
+    /// True when more than background work waits for the running build of `bundle` to end.
+    pub(crate) fn update_waits(&self, bundle: &str) -> bool {
+        self.inner.lock().is_ok_and(|g| {
+            g.requests.contains_key(bundle)
+                && !g.waits(bundle)
+                && g.priorities.get(bundle).is_some_and(|p| *p < Priority::P2)
+        })
+    }
+
     /// Takes the merged request for `bundle`.
     pub(crate) fn take_request(&self, bundle: &str) -> Request {
         self.inner
@@ -738,8 +752,9 @@ impl Drop for RunGuard {
 }
 
 /// Records a failed build: the previous version stays, `bundle_build_failed` is raised, the work
-/// rows go, and a retry is scheduled (bundles.md §2; core.md §9).
-pub async fn fail(cx: &BuildCx, bundle: &str, error: &str, incarnation: Option<i64>) {
+/// rows go, and a retry is scheduled. The retry doesn't rank: a re-rank that failed (`ranked`) waits
+/// for the next one asked for, so that one that always fails isn't tried again all the time.
+pub async fn fail(cx: &BuildCx, bundle: &str, error: &str, incarnation: Option<i64>, ranked: bool) {
     let b = bundle.to_string();
     let msg = crate::util::sanitize_for_message(error, 1000);
     let alerts = cx.alerts.clone();
@@ -755,6 +770,9 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str, incarnation: Option<i
             let now = clock.now_ts();
             let published = crate::store::publish::publish(c, Vec::new(), |tx, swaps| {
                 let previous = store::record_failure(tx, &b, incarnation, &msg, &now)?;
+                if ranked && let Some(incarnation) = incarnation {
+                    store::put_rerank_off(tx, &b, incarnation, 0)?;
+                }
                 store::clear_work(tx, &b)?;
                 let mut ch = Changes::default();
                 // A bundle deleted meanwhile raises nothing: its retirement follows.
@@ -947,7 +965,10 @@ pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize>
                     }
                 };
                 if behind {
-                    due.push(s.id.clone());
+                    due.push((s.id.clone(), Priority::P0));
+                } else if row.is_some_and(|r| r.reranks_put_off > 0) {
+                    // Only its re-rank is due, which feed runs go before.
+                    due.push((s.id.clone(), Priority::P2));
                 }
             }
             let ids: HashSet<&str> = specs2.iter().map(|s| s.id.as_str()).collect();
@@ -962,7 +983,7 @@ pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize>
     for (b, inc) in &gone {
         retire_deleted(cx, b, *inc).await?;
     }
-    for b in &due {
+    for (b, priority) in &due {
         cx.compiler.request(
             cx,
             b,
@@ -970,7 +991,7 @@ pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize>
                 reasons: [reason.to_string()].into(),
                 ..Request::default()
             },
-            Priority::P0,
+            *priority,
         );
     }
     // A changed tier or `hot_max_mib` is dry run as soon as it is seen (bundles.md §2 Tiering).

@@ -132,13 +132,15 @@ pub struct BuildRow {
     /// The hits the last successful build saw: those with a higher `bundle_key_hits.stored_seq` join
     /// the next build.
     pub hits_read: u64,
+    /// How many builds went ahead of a re-rank that is still due ([`super::build::MAX_PUT_OFF`]).
+    pub reranks_put_off: u32,
     pub state: BuildState,
 }
 
 pub fn build_row(c: &Connection, bundle: &str) -> rusqlite::Result<Option<BuildRow>> {
     c.query_row(
         "SELECT feed_runs_json, definition_hash, head_id, built_at, status, error, stats_json, state_json,
-                incarnation, attempt, failed_at, hits_read
+                incarnation, attempt, failed_at, hits_read, reranks_put_off
          FROM bundle_builds WHERE bundle_id = ?1",
         [bundle],
         |r| {
@@ -147,6 +149,7 @@ pub fn build_row(c: &Connection, bundle: &str) -> rusqlite::Result<Option<BuildR
                 attempt: r.get(9)?,
                 failed_at: r.get(10)?,
                 hits_read: crate::util::nonneg(r.get(11)?),
+                reranks_put_off: r.get(12)?,
                 feed_runs: super::spec::parse_runs(&r.get::<_, String>(0)?),
                 definition_hash: r.get(1)?,
                 head_id: r.get(2)?,
@@ -271,6 +274,16 @@ pub fn record_failure(
         params![bundle, inc, error, now],
     )?;
     Ok(Some(previous))
+}
+
+/// Records that builds went ahead of a re-rank `times` times, before anything can stop or fail the last
+/// of them. A build that ranks sets it back to 0 when it ends.
+pub fn put_rerank_off(c: &Connection, bundle: &str, incarnation: i64, times: u32) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE bundle_builds SET reranks_put_off = ?3 WHERE bundle_id = ?1 AND incarnation = ?2",
+        params![bundle, incarnation, times],
+    )?;
+    Ok(())
 }
 
 /// The incarnation of the bundle defined as `bundle` now (`bundles.incarnation`: drawn when its

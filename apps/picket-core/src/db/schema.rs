@@ -252,9 +252,10 @@ pub struct Schema {
 /// Version 104: bundle versions are numbered, and `bundle_version_blobs` has a row for each unbroken
 /// stretch of versions that name a blob, not for each blob of each version (#2239).
 /// Version 105: `activation_windows.transition_keep_blocks` is gone; every block is a kept record.
+/// Version 106: how often updates went ahead of a re-rank that is still due (`bundle_builds.reranks_put_off`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 105,
+    version: 106,
     sql: CORE_SQL,
 };
 
@@ -2204,7 +2205,9 @@ CREATE TABLE bundle_builds (
     stats_json TEXT,
     state_json TEXT,
     -- The last hit (bundle_key_hits.stored_seq) the last successful build saw.
-    hits_read INTEGER NOT NULL DEFAULT 0
+    hits_read INTEGER NOT NULL DEFAULT 0,
+    -- How many builds went ahead of a re-rank since the last build that ranked. Above 0, one is due.
+    reranks_put_off INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 -- The blobs each bundle version names (its head, every base and its files, every delta and segment,

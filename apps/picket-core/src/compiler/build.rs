@@ -186,12 +186,19 @@ fn layout_seed(c: &rusqlite::Connection, data_dir: &std::path::Path, bundle: &st
     }))
 }
 
+/// How many times builds go ahead of a re-rank before it runs to its end with updates waiting. It
+/// bounds both how late a re-rank gets and the work lost to re-ranks that gave up.
+pub const MAX_PUT_OFF: u32 = 5;
+
 /// What a build requests besides its feeds (the runtime merges requests while one waits).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Request {
     pub reasons: BTreeSet<String>,
     /// Re-rank auto keys (bundles.md §2 Tiering).
     pub rerank: bool,
+    /// The re-rank gave up for what this request asks for, which is counted already
+    /// ([`BuildJob::give_way`]).
+    pub gave_way: bool,
     /// Build even when nothing changed (the UI's "Build now").
     pub force: bool,
     /// Parts to rebuild as bases (`hot/<shard>`, `cold/<shard>`, `ip/<ip shard>`): another
@@ -204,9 +211,21 @@ impl Request {
     pub fn merge(&mut self, o: Request) {
         self.reasons.extend(o.reasons);
         self.rerank |= o.rerank;
+        self.gave_way |= o.gave_way;
         self.force |= o.force;
         self.compact.extend(o.compact);
     }
+}
+
+/// What a build does about a re-rank it is asked for ([`BuildJob::rerank_turn`]).
+#[derive(Clone, Copy, Default)]
+struct RerankTurn {
+    /// The update goes first: this build doesn't rank.
+    update_first: bool,
+    /// This build ranks, and gives up when an update waits.
+    gives_way: bool,
+    /// How many builds went ahead of the re-rank that is due, this one included.
+    put_off: u32,
 }
 
 /// Everything a build carries between steps.
@@ -238,6 +257,12 @@ pub struct Ctx {
     pub state: BuildState,
     /// The last hit this build saw (the last build's until this one collects its keys).
     pub hits_read: u64,
+    /// This build ranks the keys.
+    pub ranks: bool,
+    /// The build is a re-rank that gives up when an update waits ([`BuildJob::gives_way`]).
+    pub gives_way: bool,
+    /// How many builds went ahead of the re-rank that is due, this one included.
+    pub reranks_put_off: u32,
     pub touched: Touched,
     pub request: Request,
     /// The hot and cold directories keys are placed with during the key pass, and the counters
@@ -386,6 +411,8 @@ pub struct BuildJob {
     /// The bundle's incarnation the build set up for, kept past the commit's taking of `ctx`: a
     /// failure is recorded for it only.
     incarnation: Option<i64>,
+    /// The build ranks, kept likewise: a re-rank that failed isn't due any more.
+    ranks: bool,
     started: std::time::Instant,
     /// Set by [`BuildJob::start_fresh`]: what the build it gave up was asked for.
     fresh: Option<Request>,
@@ -395,6 +422,8 @@ pub struct BuildJob {
     large: bool,
     /// The request the first setup took, for the next one.
     asked: Request,
+    /// An update that is built before a re-rank ([`BuildJob::rerank_turn`]).
+    goes_first: bool,
     /// Holds the bundle's "building" mark; dropping it (end, failure, panic) clears it.
     guard: Option<super::RunGuard>,
 }
@@ -407,10 +436,12 @@ impl BuildJob {
             phase: Phase::Setup,
             ctx: None,
             incarnation: None,
+            ranks: false,
             started: std::time::Instant::now(),
             fresh: None,
             large: false,
             asked: Request::default(),
+            goes_first: false,
             guard: None,
         }
     }
@@ -455,6 +486,9 @@ impl BuildJob {
     }
 
     async fn run_step(&mut self) -> Result<Step> {
+        if self.gives_way().await? {
+            return self.give_way().await;
+        }
         let phase = std::mem::replace(&mut self.phase, Phase::Done);
         self.phase = match phase {
             Phase::Setup => match self.setup().await? {
@@ -545,6 +579,66 @@ impl BuildJob {
         } else {
             Step::More
         })
+    }
+
+    /// True when this build is a re-rank that can be put off, and an update waits for it that has
+    /// something new. After the key pass little is left to do, so it goes on.
+    async fn gives_way(&self) -> Result<bool> {
+        let before_shards = matches!(
+            self.phase,
+            Phase::Rank
+                | Phase::Wide
+                | Phase::Order
+                | Phase::Collect(_)
+                | Phase::Above
+                | Phase::Expand(_)
+                | Phase::Keys { .. }
+        );
+        let Some(ctx) = self.ctx.as_deref().filter(|c| before_shards && c.gives_way) else {
+            return Ok(false);
+        };
+        if !self.cx.compiler.update_waits(&self.bundle) {
+            return Ok(false);
+        }
+        // A request can also come from a saved setting that changes nothing here.
+        let (entries, spec) = (self.cx.entries.clone(), ctx.spec.clone());
+        let changed = self
+            .cx
+            .db
+            .read(move |_| Ok::<_, anyhow::Error>(spec::snapshot(&entries, &spec).changed_runs))
+            .await?;
+        Ok(!spec::feeds_up_to_date(&ctx.runs, &changed)
+            || super::commit::current_hash(&self.cx, &self.bundle)
+                .await
+                .is_some_and(|h| h != ctx.spec.def_hash))
+    }
+
+    /// Ends this re-rank with nothing published. The end of the job submits the request that waits,
+    /// which takes the re-rank along; its setup decides which goes first.
+    /// Counted first: a stop, or a change taken back, neither loses the re-rank nor its count.
+    async fn give_way(&mut self) -> Result<Step> {
+        let phase = self.phase_name();
+        let ctx = self.ctx()?;
+        ctx.reranks_put_off += 1;
+        let (incarnation, put_off) = (ctx.incarnation, ctx.reranks_put_off);
+        let bundle = self.bundle.clone();
+        self.cx
+            .db
+            .write(move |c| Ok::<_, anyhow::Error>(store::put_rerank_off(c, &bundle, incarnation, put_off)?))
+            .await?;
+        let ctx = self.ctx.take().ok_or_else(|| anyhow!("build context missing"))?;
+        self.phase = Phase::Done;
+        tracing::info!(bundle = %self.bundle, phase, put_off, ms = picket_api::duration::as_millis_u64(self.started.elapsed()), "the re-rank gives up for an update that waits");
+        let request = Request {
+            gave_way: true,
+            ..ctx.request.clone()
+        };
+        drop(ctx);
+        self.cx.keys.end_build(&self.bundle);
+        self.cx
+            .compiler
+            .request(&self.cx, &self.bundle, request, Priority::P2);
+        Ok(Step::Done)
     }
 
     /// Starts the build again as a fresh one, which numbers the rules of `rich.json` anew.
@@ -779,8 +873,13 @@ impl BuildJob {
         // for this re-rank, but a stop can have lost its request.
         request.rerank |=
             mode == Mode::Incremental && state.tier.as_ref().is_some_and(|t| !t.hold_for(&spec));
+        let up_to_date = spec::feeds_up_to_date(&old_runs, &changed_runs);
+        let hot_bytes = prev.as_ref().map_or(0, |p| {
+            p.head.shards.iter().fold(0u64, |n, r| n.saturating_add(r.ram))
+        });
+        let turn = self.rerank_turn(&mut request, row.as_ref(), &spec, mode, up_to_date, hot_bytes);
         if mode == Mode::Incremental
-            && spec::feeds_up_to_date(&old_runs, &changed_runs)
+            && up_to_date
             && !request.force
             && !request.rerank
             && request.compact.is_empty()
@@ -824,6 +923,8 @@ impl BuildJob {
         } else {
             None
         };
+        let ranks = rerank.is_some();
+        self.ranks = ranks;
         // The bundle-wide inputs (rewrite orders, the entity table) are read in the wide phase;
         // the exact orders follow in the order phase.
         let last_digest = state_digest(&row);
@@ -895,6 +996,9 @@ impl BuildJob {
             rich: Some(rich),
             state,
             hits_read,
+            ranks,
+            gives_way: turn.gives_way,
+            reranks_put_off: turn.put_off,
             touched,
             request,
             hot_dir,
@@ -925,13 +1029,76 @@ impl BuildJob {
         self.cx.keys.end_build(&self.bundle);
         self.cx
             .db
-            .write(move |c| Ok::<_, anyhow::Error>(store::clear_work(c, &bundle)?))
+            .write(move |c| {
+                if turn.update_first {
+                    store::put_rerank_off(c, &bundle, incarnation, turn.put_off)?;
+                }
+                Ok::<_, anyhow::Error>(store::clear_work(c, &bundle)?)
+            })
             .await?;
         Ok(Some(if self.ctx()?.rerank.is_some() {
             Phase::Rank
         } else {
             Phase::Wide
         }))
+    }
+
+    /// Decides whether a build that is asked for a re-rank does it, or builds the update first and
+    /// leaves the re-rank to the build its commit asks for. Only incremental builds do that: the others
+    /// go through every key anyway.
+    fn rerank_turn(
+        &mut self,
+        request: &mut Request,
+        row: Option<&store::BuildRow>,
+        spec: &Spec,
+        mode: Mode,
+        up_to_date: bool,
+        hot_bytes: u64,
+    ) -> RerankTurn {
+        let Some(row) = row else {
+            return RerankTurn::default();
+        };
+        let mut turn = RerankTurn {
+            put_off: row.reranks_put_off,
+            ..RerankTurn::default()
+        };
+        if mode != Mode::Incremental {
+            return turn;
+        }
+        if self.goes_first {
+            // Set up again, as a large build is: it is counted already.
+            request.rerank = false;
+            return turn;
+        }
+        // One that is due: a stop can have lost its request. After a failed build it waits for one
+        // that succeeds, whose commit asks for it.
+        request.rerank |= turn.put_off > 0 && row.status == "ok";
+        // Before the first re-rank every auto key is hot, however many: that one isn't put off. Nor is
+        // one that brings the hot part back within its limit, which protects the edge's memory. When
+        // the hot-tier keys alone pass it (no last hot key), a re-rank can't.
+        let tier = row.state.tier.as_ref().filter(|_| spec.cold_capable());
+        let can_wait = tier
+            .zip(spec.hot_max_mib)
+            .is_some_and(|(t, mib)| t.last_hot.is_none() || hot_bytes <= super::tier::limit_bytes(mib));
+        if !request.rerank || !can_wait {
+            return turn;
+        }
+        let update_first = !up_to_date && (request.gave_way || turn.put_off < MAX_PUT_OFF);
+        if update_first {
+            request.rerank = false;
+            self.goes_first = true;
+            turn.update_first = true;
+            // Until a failed build is followed by one that succeeds, it is the same update.
+            if !request.gave_way && (row.status == "ok" || turn.put_off == 0) {
+                turn.put_off += 1;
+            }
+            tracing::info!(bundle = %self.bundle, put_off = turn.put_off, "an update is built before the re-rank");
+        } else if turn.put_off >= MAX_PUT_OFF {
+            tracing::info!(bundle = %self.bundle, put_off = turn.put_off, "the re-rank was put off as often as it may be; it runs to its end, and updates wait");
+        } else {
+            turn.gives_way = true;
+        }
+        turn
     }
 
     /// The entries of the member feeds now.
@@ -2378,7 +2545,7 @@ impl HeavyJob for BuildJob {
                 Err(e) => {
                     let msg = format!("{e:#}");
                     tracing::warn!(bundle = %self.bundle, error = %msg, "bundle build failed; the previous version stays");
-                    super::fail(&self.cx, &self.bundle, &msg, self.incarnation).await;
+                    super::fail(&self.cx, &self.bundle, &msg, self.incarnation, self.ranks).await;
                     self.ctx = None;
                     self.phase = Phase::Done;
                     Ok(Step::Done)
