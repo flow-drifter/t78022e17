@@ -1528,14 +1528,21 @@ fn patterns_of(
     Ok(blocks)
 }
 
-/// The bundle's IP rules, or `None` past [`MAX_RELATED`].
+/// The bundle's IP rules, or `None` past [`MAX_RELATED`]. A block bundle's come without those that a
+/// `$badfilter` rule of their feed removes, so that no removed one is taken as a sample
+/// ([`range_samples`]).
 fn ip_rules_of(
     c: &rusqlite::Connection,
     view: &View<'_>,
     cached: &mut Option<Option<Arc<Vec<Row>>>>,
 ) -> Result<Option<Arc<Vec<Row>>>> {
     if cached.is_none() {
-        *cached = Some(view.ip_rules(c, MAX_RELATED, &mut 0)?.ok().map(Arc::new));
+        let rows = view.ip_rules(c, MAX_RELATED, &mut 0)?.ok();
+        let rows = rows.map(|rows| match view.spec.isolates_feeds() {
+            true => super::source::standing_rows(true, rows),
+            false => rows,
+        });
+        *cached = Some(rows.map(Arc::new));
     }
     Ok(cached.clone().flatten())
 }

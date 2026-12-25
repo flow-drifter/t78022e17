@@ -159,6 +159,9 @@ rules than are checked (500,000).
 
 A bundle with any exception left out can't be a lookup exclusion: it would keep names from lookups
 that its feeds don't block. One with more exceptions than the scan takes (20,000) counts as such.
+So does one with an exception pattern that no block can carry and that may match an address, if its feed blocks
+a range of the same family (IPv4 or IPv6) with a lower priority, whatever the range, and the clients and
+query types of the two.
 A build that would make an exclusion one is refused. The refusal names the first few exceptions. No
 feed's changes reach the bundle until a build passes again.
 

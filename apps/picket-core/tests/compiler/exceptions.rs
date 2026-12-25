@@ -216,12 +216,20 @@ async fn unsupported_exceptions_keep_the_block_and_are_reported() {
     assert_eq!(count(&c, sql).await, 2);
     // A wildcard exception ending in octets meets the address too; one that meets only a block its
     // own feed cancels leaves nothing out.
-    let octets =
-        "||192.0.2.1^\n@@||1*.2.1^|\n||gone.example^\n||gone.example^$badfilter\n@@/^gone\\.example$/\n";
+    let octets = "||192.0.2.1^\n@@||1*.2.1^|\n||gone.example^\n||gone.example^$badfilter\n@@/^gone\\.example$/\n\
+         ||[2001:db8::1]^\n||[2001:db8::1]^$badfilter\n@@||2001:db8::1^$dnstype=AAAA\n";
     lists.set(&c, "lw", octets).await;
     build(&c, "uw").await.unwrap();
     let found = left_out(&c, "uw").await;
     assert_eq!(found.keys().collect::<Vec<_>>(), ["@@||1*.2.1^|"]);
+    // Any range of the family that stands is met, also after a cancelled one.
+    lists.set(&c, "lw", &format!("{octets}||[2001:db8::2]^\n")).await;
+    build(&c, "uw").await.unwrap();
+    assert!(
+        left_out(&c, "uw")
+            .await
+            .contains_key("@@||2001:db8::1^$dnstype=AAAA")
+    );
 }
 
 async fn count(c: &Core, sql: String) -> i64 {
