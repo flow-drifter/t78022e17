@@ -12,7 +12,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{AtFlags, Gid, Mode, OFlags, Uid};
+use rustix::fs::{AtFlags, FileType, Gid, Mode, OFlags, Uid};
 
 /// Marker every temporary file name carries: `.<name>.tmp.<random>`.
 pub const TMP_MARK: &str = ".tmp.";
@@ -77,7 +77,26 @@ pub fn chown_fd(fd: &impl AsFd, owner: Owner) -> io::Result<()> {
     Ok(())
 }
 
-/// Options for [`atomic_write_at`].
+/// Gives `fd` the owner of the file `name` it is about to replace, if there is one: a command an
+/// administrator runs as root must leave the edge its own files. Another user may only do this within
+/// its own groups, so there a failure is no error.
+fn keep_owner(fd: &impl AsFd, dir: &OwnedFd, name: &str) -> io::Result<()> {
+    let old = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(s) if FileType::from_raw_mode(s.st_mode).is_file() => s,
+        Ok(_) | Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let kept = chown_fd(
+        fd,
+        Owner {
+            uid: Some(old.st_uid),
+            gid: Some(old.st_gid),
+        },
+    );
+    if crate::users::is_root() { kept } else { Ok(()) }
+}
+
+/// Options for [`atomic_write_at`]. Without an `owner`, a file that is replaced keeps the one it has.
 #[derive(Clone, Copy, Debug)]
 pub struct WriteOpts {
     pub mode: u32,
@@ -107,7 +126,11 @@ pub fn atomic_write_at(dir: &OwnedFd, name: &str, bytes: &[u8], opts: WriteOpts)
     )?;
     let result = (|| -> io::Result<()> {
         rustix::fs::fchmod(&fd, Mode::from_raw_mode(opts.mode))?;
-        chown_fd(&fd, opts.owner)?;
+        if opts.owner.is_none() {
+            keep_owner(&fd, dir, name)?;
+        } else {
+            chown_fd(&fd, opts.owner)?;
+        }
         let mut f = File::from(fd);
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -398,7 +421,7 @@ pub fn resolve(base: &Path, rel: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -422,6 +445,61 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.to_string(), "directory sync failed");
         assert_eq!(charged, Some(byte_delta(0, before)));
+    }
+
+    /// Gives `path` an owner that a new file of this process wouldn't have, and returns it: another user
+    /// as root, else a supplementary group. `None` where there is none to give, in some containers too.
+    pub(crate) fn give_away(path: &Path) -> Option<(u32, u32)> {
+        use std::os::unix::fs::{MetadataExt, chown};
+        let before = std::fs::metadata(path).unwrap();
+        let given = if crate::users::is_root() {
+            chown(path, Some(1), Some(1)).is_ok()
+        } else {
+            let groups = rustix::process::getgroups().unwrap();
+            groups
+                .into_iter()
+                .any(|g| g.as_raw() != before.gid() && chown(path, None, Some(g.as_raw())).is_ok())
+        };
+        if !given {
+            eprintln!("skipped: this user can't give a file another owner");
+            return None;
+        }
+        let m = std::fs::metadata(path).unwrap();
+        Some((m.uid(), m.gid()))
+    }
+
+    #[test]
+    fn atomic_write_keeps_the_owner_of_the_file_it_replaces() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let owner = |name: &str| {
+            let m = std::fs::metadata(d.path().join(name)).unwrap();
+            (m.uid(), m.gid())
+        };
+        let p = d.path().join("state.json");
+        atomic_write(&p, b"1", WriteOpts::mode(0o600)).unwrap();
+        let me = owner("state.json");
+        let Some(given) = give_away(&p) else { return };
+        assert_ne!(given, me);
+        atomic_write(&p, b"2", WriteOpts::mode(0o600)).unwrap();
+        assert_eq!(owner("state.json"), given);
+        assert_eq!(std::fs::read(&p).unwrap(), b"2");
+        // An owner that is asked for counts more, and a new file or a replaced link takes none over.
+        let opts = WriteOpts {
+            mode: 0o600,
+            owner: Owner {
+                uid: Some(me.0),
+                gid: Some(me.1),
+            },
+        };
+        std::os::unix::fs::symlink(&p, d.path().join("link")).unwrap();
+        for name in ["new", "link"] {
+            atomic_write(&d.path().join(name), b"3", WriteOpts::mode(0o600)).unwrap();
+            assert_eq!(owner(name), me, "{name}");
+        }
+        assert_eq!(owner("state.json"), given);
+        atomic_write(&p, b"4", opts).unwrap();
+        assert_eq!(owner("state.json"), me);
     }
 
     #[test]

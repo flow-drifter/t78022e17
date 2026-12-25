@@ -322,6 +322,27 @@ mod tests {
         assert_eq!(recorded(&l).unwrap().into_keys().collect::<Vec<_>>(), [AP2]);
     }
 
+    /// Run as root, the command must leave the edge the files it reads at its next start.
+    #[test]
+    fn forgetting_an_ap_keeps_the_owner_of_the_edges_files() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let l = layout(dir.path());
+        for file in [CERTS_FILE, "state.json"] {
+            let path = dir.path().join(DIR_NAME).join(file);
+            let Some(owner) = crate::fsutil::tests::give_away(&path) else {
+                return;
+            };
+            let before = std::fs::read(&path).unwrap();
+            forget(&l, AP1).unwrap();
+            assert_ne!(std::fs::read(&path).unwrap(), before, "{file}");
+            let m = std::fs::metadata(&path).unwrap();
+            assert_eq!((m.uid(), m.gid()), owner, "{file}");
+            // The next file is to be written again too.
+            layout(dir.path());
+        }
+    }
+
     #[tokio::test]
     async fn an_ap_that_unifi_is_provisioning_is_cleaned() {
         let dir = tempfile::tempdir().unwrap();
