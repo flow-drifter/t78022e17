@@ -7921,8 +7921,13 @@ fn read_manifest(
     let mut failed = None;
     for root in roots {
         let path = store::blob_path(root, tree, bundle, base);
-        let read = crate::fsutil::read_nofollow_bounded(&path, store::MAX_MANIFEST)
-            .and_then(|b| picket_bundle::head::Manifest::from_bytes(&b).map_err(std::io::Error::other));
+        // A copy whose bytes changed may still parse, and would then name the wrong files.
+        let read = crate::fsutil::read_nofollow_bounded(&path, store::MAX_MANIFEST).and_then(|b| {
+            if picket_api::ids::object_id(&b) != base {
+                return Err(std::io::Error::other("it fails its BLAKE3 check"));
+            }
+            picket_bundle::head::Manifest::from_bytes(&b).map_err(std::io::Error::other)
+        });
         match read {
             Ok(m) => return Ok(Some(m)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -8066,6 +8071,16 @@ mod tests {
         assert_eq!(read().unwrap(), None);
         put(&roots[0], b"{");
         assert!(read().is_err(), "there, but cut short");
+        let names = &m.files[DOMAINS_NAMES].blake3;
+        let changed = format!(
+            "{}{}",
+            if names.starts_with('0') { "1" } else { "0" },
+            &names[1..]
+        );
+        let changed = String::from_utf8(bytes.clone()).unwrap().replace(names, &changed);
+        assert!(Manifest::from_bytes(changed.as_bytes()).is_ok());
+        put(&roots[0], changed.as_bytes());
+        assert!(read().is_err(), "it parses, but names another file");
         put(&roots[1], &bytes);
         assert_eq!(read().unwrap(), Some(m), "the next root's copy");
     }
