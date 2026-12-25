@@ -436,12 +436,19 @@ impl Rec {
     }
 
     /// The values of the record's complete logged answer: the answer its `answer_id` names, else
-    /// its `response`, else the preview (core.md §6 "Values").
+    /// its `response`, else the preview. For a CNAME rewrite that upstream answered, `answer_id`
+    /// names the answer about the rewrite's target, which doesn't hold the edge's own alias to it:
+    /// the target comes first in the chain, as the edge checks it.
     pub fn answer_values(&self) -> AnswerValues {
         if let Some(w) = &self.answer_wire
             && let Some(mut v) = facts_of(w)
         {
             v.source = Some(ValueSource::Answer);
+            if self.decision() == Some(Decision::Rewrite)
+                && let Some(target) = self.cname.first().and_then(|n| Value::name_from_log(n))
+            {
+                v.cname.insert(0, target);
+            }
             return v;
         }
         if let Some(w) = &self.response
@@ -620,6 +627,51 @@ mod tests {
             assert_eq!(got, want, "{qtype}");
             assert_eq!(r.checked_values(false).len(), 1, "the query name alone");
         }
+    }
+
+    /// A CNAME rewrite's `answer_id` names the upstream answer about its target: the target is a
+    /// checked value too, before the answer's own chain. An allowed answer's chain is as it is.
+    #[test]
+    fn a_cname_rewrite_checks_its_target() {
+        let mut r = Rec {
+            qname: "www.example.com".into(),
+            qtype: "A".into(),
+            decision: "rewrite".into(),
+            cname: vec!["safe.example".into(), "cdn.example".into()],
+            answer_wire: Some(crate::logs::wire::tests::answer(
+                "safe.example",
+                &["cdn.example"],
+                &[[198, 51, 100, 7]],
+            )),
+            ..Default::default()
+        };
+        let checked = |r: &Rec| {
+            r.checked_values(true)
+                .into_iter()
+                .map(|(s, v, _)| (s, v.text()))
+                .collect::<Vec<_>>()
+        };
+        let want = [
+            (Stage::Query, "www.example.com"),
+            (Stage::Cname, "safe.example"),
+            (Stage::Cname, "cdn.example"),
+            (Stage::AnswerIp, "198.51.100.7"),
+        ]
+        .map(|(s, v)| (s, v.to_string()));
+        assert_eq!(checked(&r), want);
+        assert_eq!(r.answer_values().source, Some(ValueSource::Answer));
+
+        r.decision = "allow".into();
+        r.qname = "safe.example".into();
+        r.cname.remove(0);
+        assert_eq!(
+            checked(&r),
+            [
+                (Stage::Query, "safe.example".to_string()),
+                want[2].clone(),
+                want[3].clone()
+            ]
+        );
     }
 
     #[test]
