@@ -243,6 +243,8 @@ mod mem {
         /// Paths whose write failed with `StorageFull` due to `quota`.
         quota_failures: Vec<PathBuf>,
         log: Vec<(Op, PathBuf)>,
+        /// Bytes written to and read from each path, by the name the file was opened under.
+        traffic: BTreeMap<(Op, PathBuf), u64>,
     }
 
     impl Mem {
@@ -344,6 +346,12 @@ mod mem {
         /// The counted calls so far, in order.
         pub fn log(&self) -> Vec<(Op, PathBuf)> {
             lock(&self.mem).log.clone()
+        }
+
+        /// The bytes written ([`Op::Write`]) and read ([`Op::Read`]) since the last call, by the
+        /// path the file was opened under: a file renamed later keeps its first name here.
+        pub fn take_traffic(&self) -> BTreeMap<(Op, PathBuf), u64> {
+            std::mem::take(&mut lock(&self.mem).traffic)
         }
 
         /// Paths whose `write_all` failed with `StorageFull` because of `quota`, in order.
@@ -464,6 +472,7 @@ mod mem {
             if let Some(n) = m.nodes.get_mut(&self.node) {
                 n.data.extend_from_slice(buf);
             }
+            *m.traffic.entry((Op::Write, self.path.clone())).or_default() += buf.len() as u64;
             let cur = m.used();
             if cur > m.peak_used {
                 m.peak_used = cur;
@@ -522,6 +531,7 @@ mod mem {
                 .and_then(|end| n.data.get(start..end))
                 .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
             buf.copy_from_slice(src);
+            *m.traffic.entry((Op::Read, self.path.clone())).or_default() += buf.len() as u64;
             Ok(())
         }
 
