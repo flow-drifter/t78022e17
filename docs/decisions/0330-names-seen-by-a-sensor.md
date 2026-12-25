@@ -166,8 +166,9 @@ release.
 - **On and off.** `picket-edge-names.path` starts it while the edge's socket `/run/picket/names.sock` is
   there, and it ends when the edge lets go of the connection. So the edge needs no right over systemd,
   and nothing runs once the edge is gone.
-- **A frozen Suricata** prints no counters any more. After a minute without them it is killed, and
-  the service starts again.
+- **A frozen Suricata** prints no counters any more. One that hangs on a packet goes on printing them,
+  but reads nothing while the kernel drops new packets. After a minute of either it is killed, and the
+  service starts again.
 - **What goes on to the edge** is the client, the server, its port, the kind and the name. Suricata's events
   also have the path and the browser of a plain HTTP request. They end here.
 - **Confinement.** A user that systemd makes for the run, `CAP_NET_ADMIN` only, no network sockets but
