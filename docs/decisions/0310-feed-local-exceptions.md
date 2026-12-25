@@ -124,8 +124,9 @@ them:
   Few need a hundredth of that, but nothing tells which.
 - **Looking at a pattern** that the matcher's index gives for a name costs 20 units in the scan, and for a
   wildcard its length times the name's, divided by 64. The lookup itself costs two for each character.
-- **Comparing two** costs one unit for each step of the proof, and half their states more where the step was
-  not worked out before.
+- **Comparing two** costs two units each time a pair of an exception and a block is looked at, also where their
+  levels, clients or query types rule it out. Where they don't, it costs one for each step of the proof, and
+  half their states more where the step was not worked out before.
 
 The look at own names also counts one step for each pair of an exception and a block with a wildcard or a
 regular expression, but for those that the matcher's index or the rules' levels and query types already rule
