@@ -819,9 +819,10 @@ pub fn totals_with_bg(
         };
         let trace_sql = record::trace_present_sql(&p, "events");
         let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+        // Not `AS step`: GROUP BY would take the column of that name, the rule step.
         let mut st = p.conn.prepare(&format!(
-            "SELECT e.decision, count(*), sum(CASE WHEN {trace_sql} THEN 1 ELSE 0 END), CAST(strftime('%s', substr(e.ts, 1, 19)) AS INTEGER) / {step_s} AS step
-             FROM events e {clause} GROUP BY e.decision, step"
+            "SELECT e.decision, count(*), sum(CASE WHEN {trace_sql} THEN 1 ELSE 0 END), CAST(strftime('%s', substr(e.ts, 1, 19)) AS INTEGER) / {step_s} AS time_step
+             FROM events e {clause} GROUP BY e.decision, time_step"
         ))?;
         let mut rows = st.query(refs.as_slice())?;
         while let Some(r) = rows.next()? {
@@ -4279,6 +4280,47 @@ mod totals_tests {
         let scan = devices(&store, &clients_only).unwrap();
         assert!(!scan.complete);
         assert_eq!(scan.items.len(), MAX_DEVICES);
+    }
+
+    /// Each record counts at its own time, also when one rule step decided them all.
+    #[test]
+    fn totals_over_time_count_each_record_in_its_step() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let hour: Timestamp = "2026-11-13T10:00:00Z".parse().unwrap();
+        let p = store.open(&hour, true).unwrap().unwrap();
+        // The latest first, so that the order of storing isn't that of time.
+        for (seq, min) in [(1, 45), (2, 5), (3, 20), (4, 20)] {
+            let ts = crate::util::ts(&(hour + SignedDuration::from_mins(min)));
+            p.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, qname, decision, step) VALUES ('e', 'b', ?1, ?2, 'a.example', 'allow', 6)",
+                    params![seq, ts],
+                )
+                .unwrap();
+        }
+        let end = hour + SignedDuration::from_hours(1);
+        let q = LogFilters {
+            from: Some(crate::util::ts(&hour)),
+            to: Some(crate::util::ts(&end)),
+            ..LogFilters::default()
+        };
+        let retention = std::time::Duration::from_secs(24 * 3600);
+        let t = totals(&store, &q, false, retention, end).unwrap();
+        let allowed = t
+            .over_time
+            .iter()
+            .find(|l| l.labels["decision"] == "allow")
+            .unwrap();
+        let counted: Vec<(i64, f64)> = allowed
+            .points
+            .iter()
+            .filter_map(|p| {
+                p.1.filter(|n| *n > 0.0)
+                    .map(|n| ((p.0 - hour.as_second()) / 60, n))
+            })
+            .collect();
+        assert_eq!(counted, [(5, 1.0), (20, 2.0), (45, 1.0)]);
     }
 
     #[test]
