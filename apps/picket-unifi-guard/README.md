@@ -33,9 +33,23 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      terminated VPN/tunnel outer packets (WireGuard, IPsec ESP, GRE, IPIP) do traverse `OUTPUT` and
      must be explicitly allowed via `unifi.extra_allow` with `"kernel": true`.
 
-   - **UniFi's own changes can be slow.** A dropped connection attempt waits for its timeout. After
-     firewall and NAT changes UniFi's Network application makes such attempts if the gateway can resolve
-     its cloud's names, and meanwhile sends the gateway no new configuration, for minutes at a time.
+   - **UniFi's own changes can be slow.** After firewall, NAT and port forward changes UniFi's Network
+     application may want something from `config.ubnt.com`, for example after its own restart. If the
+     gateway can resolve that name, each blocked connection waits for its timeout, and meanwhile UniFi
+     sends the gateway no new configuration. On a Cloud Gateway Fiber the last of three changes took 37 to
+     149 s to arrive, and 5 to 6 s when the lookup failed.
+     - **When it happens:** the guard enforces, and the WAN's DNS server is a resolver on the LAN that
+       answers this name. With the WAN's DNS on automatic, the guard blocks the lookup itself. `check`
+       prints a hint while the gateway gets a real address for the name.
+     - **What to do:** block `config.ubnt.com` on that resolver, best with "no such name" (`NXDOMAIN`). With
+       `0.0.0.0` it is as quick, but the application then connects to the gateway itself, probably to the
+       console, and refuses its certificate. Connections already waiting need up to about three minutes to
+       go.
+     - **Don't make a Picket edge the WAN's DNS server for this.** An edge that chooses profiles by UniFi's
+       networks refuses what the gateway's own resolver forwards, because it can't tell who asked. Networks
+       that use that resolver then have no DNS. Those whose DNS is redirected to Picket aren't affected.
+     - Either way the connections stay blocked, unless `unifi.extra_allow` lets them through: then leave the
+       name alone. The name only decides how soon UniFi gives up.
    - **No routing rule (`ip rule`).** Earlier builds refused these connections at once with one routing
      rule per IP family and the action `unreachable`. UniFi's network service, `udapi-server`, stops at
      its start when it finds such a rule, and the gateway then has no network at all. For IPv6 the rule
