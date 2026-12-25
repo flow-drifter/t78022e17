@@ -89,7 +89,10 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
        only tracked IDs and unmodified tracked files; externally modified retired files are never
        blindly deleted, and any untracked `PicketGuard:` controller objects or prefixed host files
        are surfaced as alert-only warnings in `check` / `status` (removable via
-       `picket-unifi-guard cleanup-orphans --yes`).
+       `picket-unifi-guard cleanup-orphans --unifi --yes` for controller objects and
+       `picket-unifi-guard cleanup-orphans --files --yes` for host files). The installed guard's own systemd
+       units and drop-in are never removed that way while a unit is enabled. If `unifi-state.json` was
+       cleared, `check` asks you to run `install` again, which records them again.
        `provision-unifi`, `unprovision-unifi` and `cleanup-orphans` keep a firewall group that a
        remaining NAT rule names, such as one you renamed. Rename that group in UniFi before the guard
        needs it again.
@@ -190,7 +193,9 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      than the served mirror, subsequent hourly checks return `304 Not Modified` with zero disk
      writes, while external update jobs can atomically refresh `source_path`. Unmanaged
      `production.yaml` files without the `# Managed by picket-unifi-guard;` header are never
-     overwritten or deleted.
+     overwritten or deleted. If another process already uses `listen_port`, `apply-files` and
+     `check --repair` report it and leave the site and the override out, because nginx would then reject
+     every reload and could not start again. `check` also fails when nginx does not listen on the port.
    - **UniFi Core `pre-start` recovery:** because `unifi-core.service`'s `hooks/pre-start` wipes
      `/data/unifi-core/config/http/*` on every start/reboot, `install` adds
      `/etc/systemd/system/unifi-core.service.d/picket-unifi-guard-files.conf` with

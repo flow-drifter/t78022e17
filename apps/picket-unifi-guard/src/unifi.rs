@@ -872,7 +872,8 @@ fn ensure_ledger_controller_matches(ledger: &StateLedger, cfg: &GuardConfig) -> 
     {
         bail!(
             "unifi-state.json belongs to controller {prev_url:?}, not configured {:?}; \
-             unprovision against the previous controller or clear unifi-state.json after verifying it",
+             unprovision against the previous controller or clear unifi-state.json after verifying it, \
+             then run 'picket-unifi-guard install' again",
             cfg.backstop.controller_url
         );
     }
@@ -881,7 +882,8 @@ fn ensure_ledger_controller_matches(ledger: &StateLedger, cfg: &GuardConfig) -> 
     {
         bail!(
             "unifi-state.json belongs to site {prev_site:?}, not configured {:?}; \
-             unprovision against the previous site or clear unifi-state.json after verifying it",
+             unprovision against the previous site or clear unifi-state.json after verifying it, \
+             then run 'picket-unifi-guard install' again",
             cfg.backstop.site
         );
     }
@@ -1277,7 +1279,7 @@ fn reconcile_firewall_group(
             bail!(
                 "untracked UniFi Firewall Group named '{group_name}' already exists on the controller \
                  (not tracked in unifi-state.json); inspect it, then rename it in UniFi if a NAT rule of \
-                 yours uses it, or else run 'picket-unifi-guard cleanup-orphans --yes', before re-running \
+                 yours uses it, or else run 'picket-unifi-guard cleanup-orphans --unifi --yes', before re-running \
                  'provision-unifi'"
             );
         }
@@ -1896,7 +1898,9 @@ fn warn_untracked_unifi_resources(untracked: &[UntrackedResource]) {
             item.kind, item.unifi_id, item.name
         );
     }
-    eprintln!("  Inspect these objects and run 'picket-unifi-guard cleanup-orphans --yes' to remove them.");
+    eprintln!(
+        "  Inspect these objects and run 'picket-unifi-guard cleanup-orphans --unifi --yes' to remove them."
+    );
 }
 
 /// Explicit opt-in cleanup for untracked UniFi resources reported by Pass 2.

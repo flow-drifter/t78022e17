@@ -4,6 +4,8 @@ use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use picket_unifi::ledger::{
@@ -26,10 +28,10 @@ use crate::config::{
 };
 use crate::csp::{
     CspPaths, MANAGED_HEADER, MIN_NGINX_VERSION, NginxControl, SystemNginx, atomic_write_0644,
-    atomic_write_bytes_0644, csp_config_path, read_existing_file, render_csp_nginx_conf, rollback_file,
-    supports_add_header_inherit,
+    atomic_write_bytes_0644, csp_config_path, loopback_port_in_use, read_existing_file,
+    render_csp_nginx_conf, rollback_file, supports_add_header_inherit,
 };
-use crate::install::{ApConversion, unfinished_ap_conversion};
+use crate::install::{ApConversion, enabled_guard_systemd_files, unfinished_ap_conversion};
 use crate::iptables::{GuardChainScan, scan_guard_chains};
 use crate::state::{
     StateFileLock, acquire_state_file_lock, load_ledger, load_ledger_unlocked, save_ledger_unlocked,
@@ -945,6 +947,18 @@ fn reconcile_badge_script(
     }
 }
 
+/// Whether nginx opens `port` after a reload, which only sends it a signal. An nginx that can't open a
+/// port gives up after about 2.5 seconds and keeps its old configuration.
+fn nginx_opens_port(nginx: &dyn NginxControl, port: u16) -> Result<bool> {
+    for _ in 0..50 {
+        if nginx.listens_on(port)? {
+            return Ok(true);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(false)
+}
+
 fn reconcile_nginx_files(
     csp_cfg: Option<&ConsoleCspConfig>,
     badge_cfg: Option<&GuardConfig>,
@@ -1046,7 +1060,10 @@ fn reconcile_nginx_files(
         return Err(err);
     }
 
-    if batch.nginx_config_changed && reload && nginx_running {
+    // An earlier reload may have failed inside nginx, for example while the port was taken.
+    let reload_needed = batch.nginx_config_changed
+        || uidb_cfg.is_some_and(|uidb| !nginx.listens_on(uidb.listen_port).unwrap_or(true));
+    if reload_needed && reload && nginx_running {
         if let Err(err) = nginx.test_config() {
             rollback_all(&batch.backups);
             return Err(err.context("nginx rejected managed config; rolled back"));
@@ -1054,6 +1071,19 @@ fn reconcile_nginx_files(
         if let Err(err) = nginx.reload() {
             rollback_all(&batch.backups);
             return Err(err.context("nginx reload failed after updating managed config; rolled back"));
+        }
+        if let Some(uidb) = uidb_cfg {
+            let port = uidb.listen_port;
+            let opened = nginx_opens_port(nginx, port).and_then(|opened| {
+                if !opened {
+                    bail!("nginx did not listen on 127.0.0.1:{port} after the reload; see its error log");
+                }
+                Ok(())
+            });
+            if let Err(err) = opened {
+                rollback_all(&batch.backups);
+                return Err(err.context("nginx did not take over the managed config; rolled back"));
+            }
         }
         summary.nginx_reloaded = true;
     }
@@ -1945,6 +1975,7 @@ pub(crate) fn repair_managed_files_with(
 fn resolve_uidb_active(
     cfg: &GuardConfig,
     paths: ManagedFilePaths<'_>,
+    nginx: &dyn NginxControl,
     opts: ApplyFilesOptions,
     summary: &mut ApplyFilesSummary,
     errors: &mut Vec<String>,
@@ -1982,7 +2013,24 @@ fn resolve_uidb_active(
         }
         return false;
     }
+    if let Err(err) = check_uidb_port_available(nginx, cfg.uidb_loopback.listen_port) {
+        errors.push(format!("{err:#}"));
+        return false;
+    }
     true
+}
+
+/// Refuses a port that a process other than nginx holds. nginx's own listener is no conflict: it stays
+/// open while unifi-core's pre-start wipes the site file and the guard writes it again.
+fn check_uidb_port_available(nginx: &dyn NginxControl, port: u16) -> Result<()> {
+    if !nginx.listens_on(port)? && loopback_port_in_use(port)? {
+        bail!(
+            "uidb_loopback.listen_port {port} is already used by another process: nginx would reject every \
+             reload and could not start again. Not setting up uidb_loopback; choose another port or \
+             set uidb_loopback.enabled=false"
+        );
+    }
+    Ok(())
 }
 
 fn apply_gateway_host_files(
@@ -2058,7 +2106,7 @@ fn apply_managed_files_inner(
 
     let mut summary = ApplyFilesSummary::default();
     let mut errors: Vec<String> = Vec::new();
-    let uidb_active = resolve_uidb_active(cfg, paths, opts, &mut summary, &mut errors);
+    let uidb_active = resolve_uidb_active(cfg, paths, controls.nginx, opts, &mut summary, &mut errors);
 
     let csp_cfg = cfg.console_csp.enabled.then_some(&cfg.console_csp);
     let badge_cfg = cfg.console_badge.enabled.then_some(cfg);
@@ -2200,8 +2248,33 @@ pub fn remove_managed_files(state_path: &Path) -> Result<ApplyFilesSummary> {
     })
 }
 
+/// The installed guard's own systemd files that `ledger` does not list, for example because
+/// unifi-state.json was cleared.
+fn unregistered_guard_systemd_files(
+    paths: ManagedFilePaths<'_>,
+    ledger: &StateLedger,
+) -> Result<Vec<String>> {
+    let Some(systemd_dir) = paths.systemd_dir else {
+        return Ok(Vec::new());
+    };
+    let mut files = enabled_guard_systemd_files(&crate::install::normalize_absolute(systemd_dir)?)
+        .context("cannot tell whether the guard's systemd units are enabled")?;
+    files.retain(|path| {
+        fs::symlink_metadata(path).is_ok() && !ledger.host_files.iter().any(|file| file.path == *path)
+    });
+    Ok(files.into_iter().collect())
+}
+
+fn unregistered_guard_file_message(path: &str) -> String {
+    format!(
+        "systemd file {path} of the installed guard is not registered in unifi-state.json \
+         (run 'picket-unifi-guard install' again to register it)"
+    )
+}
+
 /// Pass 2: scans watched host directories for untracked prefixed files absent from `ledger`.
-/// Never deletes anything.
+/// Never deletes anything. The installed guard's own systemd files are not orphans, even when the
+/// ledger lost them: without them nothing loads the firewall at the next boot.
 pub fn scan_untracked_host_files(
     paths: ManagedFilePaths<'_>,
     ledger: &StateLedger,
@@ -2250,6 +2323,10 @@ pub fn scan_untracked_host_files(
         .into_iter()
         .map(|u| u.path)
         .collect();
+
+    for path in unregistered_guard_systemd_files(paths, ledger)? {
+        found.remove(&path);
+    }
 
     let tracked_paths: BTreeSet<&str> = ledger.host_files.iter().map(|f| f.path.as_str()).collect();
 
@@ -2364,6 +2441,9 @@ pub fn cleanup_untracked_host_files_with(
     let lock = acquire_state_file_lock(paths.state_path)?;
     let ledger = load_ledger_unlocked(paths.state_path)?;
     let untracked = scan_untracked_host_files(paths, &ledger)?;
+    for path in unregistered_guard_systemd_files(paths, &ledger)? {
+        eprintln!("WARNING: kept {}.", unregistered_guard_file_message(&path));
+    }
     if untracked.is_empty() || dry_run {
         return Ok(untracked);
     }
@@ -2535,6 +2615,21 @@ impl VerifyTracker<'_> {
     }
 }
 
+/// The files alone don't show that nginx uses them: a reload that fails inside nginx keeps the old
+/// configuration.
+fn verify_uidb_listener(nginx: &dyn NginxControl, port: u16, out: &mut ManagedFilesVerification) {
+    match nginx.listens_on(port) {
+        Ok(true) => {}
+        Ok(false) => out.failures.push(format!(
+            "nginx does not listen on 127.0.0.1:{port} for uidb_loopback, so it runs with an old configuration \
+             or another process has the port (run 'apply-files' or 'check --repair')"
+        )),
+        Err(err) => out.failures.push(format!(
+            "cannot check whether nginx listens on 127.0.0.1:{port} for uidb_loopback: {err:#}"
+        )),
+    }
+}
+
 fn verify_log_filter_files(
     cfg: &GuardConfig,
     paths: ManagedFilePaths<'_>,
@@ -2680,7 +2775,7 @@ fn verify_retired_and_untracked_files(
                 }
                 tracker.out.warnings.push(format!(
                     "untracked host file matching picket-unifi-guard prefix: {} \
-                     (inspect and run 'picket-unifi-guard cleanup-orphans --yes' to remove)",
+                     (inspect and run 'picket-unifi-guard cleanup-orphans --files --yes' to remove)",
                     item.path
                 ));
             }
@@ -2691,6 +2786,10 @@ fn verify_retired_and_untracked_files(
                 .warnings
                 .push(format!("cannot scan watched host directories: {err:#}"));
         }
+    }
+    // The scan above has already reported a failure to read the directory.
+    for path in unregistered_guard_systemd_files(paths, ledger).unwrap_or_default() {
+        tracker.out.warnings.push(unregistered_guard_file_message(&path));
     }
 }
 
@@ -2795,11 +2894,15 @@ pub fn verify_managed_files_with(
             true,
         );
 
-        if (cfg.console_csp.enabled || badge_active || uidb_active) && !controls.nginx.is_running() {
-            tracker
-                .out
-                .failures
-                .push("managed nginx integration enabled, but nginx is not running".to_string());
+        if cfg.console_csp.enabled || badge_active || uidb_active {
+            if !controls.nginx.is_running() {
+                tracker
+                    .out
+                    .failures
+                    .push("managed nginx integration enabled, but nginx is not running".to_string());
+            } else if uidb_active {
+                verify_uidb_listener(controls.nginx, cfg.uidb_loopback.listen_port, &mut tracker.out);
+            }
         }
 
         verify_log_filter_files(cfg, paths, controls, &mut tracker);
@@ -3159,6 +3262,7 @@ mod tests {
         sub_filter: Result<bool, String>,
         test_ok: bool,
         reload_ok: bool,
+        listening: Cell<bool>,
         calls: RefCell<Vec<&'static str>>,
     }
 
@@ -3170,6 +3274,7 @@ mod tests {
                 sub_filter: Ok(true),
                 test_ok: true,
                 reload_ok: true,
+                listening: Cell::new(true),
                 calls: RefCell::new(Vec::new()),
             }
         }
@@ -3208,10 +3313,15 @@ mod tests {
         fn reload(&self) -> Result<()> {
             self.calls.borrow_mut().push("reload");
             if self.reload_ok {
+                self.listening.set(true);
                 Ok(())
             } else {
                 bail!("simulated nginx -s reload failure")
             }
+        }
+
+        fn listens_on(&self, _port: u16) -> Result<bool> {
+            Ok(self.listening.get())
         }
     }
 
@@ -5001,6 +5111,158 @@ mod tests {
         assert_eq!(removed.len(), 1);
         assert!(tracked_unit.try_exists().unwrap(), "tracked unit must remain");
         assert!(!orphan_unit.try_exists().unwrap(), "orphan unit must be removed");
+    }
+
+    #[test]
+    fn orphan_cleanup_keeps_the_units_of_an_installed_guard_whose_ledger_was_cleared() {
+        let env = TestEnv::new();
+        let unit_dir = &env.etc_systemd_dir;
+        let own = [
+            unit_dir.join("picket-unifi-guard.service"),
+            unit_dir.join("picket-unifi-guard-files.service"),
+            unit_dir.join("picket-unifi-guard-check.service"),
+            unit_dir.join("picket-unifi-guard-check.timer"),
+            unit_dir.join("picket-unifi-guard-watch.service"),
+            unit_dir.join("unifi-core.service.d/picket-unifi-guard-files.conf"),
+        ];
+        fs::create_dir_all(unit_dir.join("unifi-core.service.d")).unwrap();
+        for path in &own {
+            fs::write(path, "[Unit]\n").unwrap();
+        }
+        let wants = unit_dir.join("sysinit.target.wants");
+        fs::create_dir_all(&wants).unwrap();
+        let link = wants.join("picket-unifi-guard.service");
+        std::os::unix::fs::symlink(&own[0], &link).unwrap();
+        let orphan = unit_dir.join("picket-unifi-guard-old.service");
+        fs::write(&orphan, "[Unit]\n").unwrap();
+
+        let nginx = FakeNginx::healthy(true);
+        let systemd = FakeSystemd::healthy(257);
+        let syslog_ng = FakeSyslogNg::healthy(true);
+        let controls = ManagedFileControls {
+            nginx: &nginx,
+            systemd: &systemd,
+            syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
+        };
+        let paths = env.paths_with_etc_systemd();
+
+        let warnings = verify_managed_files_with(&env.default_cfg(), paths, &controls).warnings;
+        for path in &own {
+            let path = path.to_str().unwrap();
+            let about: Vec<_> = warnings.iter().filter(|w| w.contains(path)).collect();
+            assert_eq!(about.len(), 1, "{warnings:?}");
+            assert!(
+                about[0].contains("'picket-unifi-guard install' again"),
+                "{about:?}"
+            );
+            assert!(!about[0].contains("cleanup-orphans"), "{about:?}");
+        }
+
+        let removed = cleanup_untracked_host_files_with(paths, &controls, false).unwrap();
+        assert_eq!(removed.len(), 1);
+        assert!(!orphan.try_exists().unwrap());
+        for path in &own {
+            assert!(path.try_exists().unwrap(), "{} must remain", path.display());
+        }
+
+        // `uninstall` disables the units. What it could not remove without the ledger is left over.
+        fs::remove_file(&link).unwrap();
+        let removed = cleanup_untracked_host_files_with(paths, &controls, false).unwrap();
+        assert_eq!(removed.len(), own.len());
+        for path in &own {
+            assert!(!path.try_exists().unwrap(), "{} must be gone", path.display());
+        }
+    }
+
+    #[test]
+    fn a_uidb_port_of_another_process_is_refused_and_leaves_the_other_files_in_place() {
+        let env = TestEnv::new();
+        env.write_seed(r#"{"devices":[]}"#);
+        let other_process = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut cfg = env.default_cfg();
+        cfg.uidb_loopback.listen_port = other_process.local_addr().unwrap().port();
+        let nginx = FakeNginx::healthy(true);
+        let systemd = FakeSystemd::healthy(257);
+        let syslog_ng = FakeSyslogNg::healthy(true);
+        let controls = ManagedFileControls {
+            nginx: &nginx,
+            systemd: &systemd,
+            syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
+        };
+        let site = uidb_nginx_config_path(&env.http_dir);
+        let apply = |http_only: bool| {
+            let opts = ApplyFilesOptions {
+                dry_run: false,
+                reload: !http_only,
+                http_only,
+            };
+            apply_managed_files_with(&cfg, env.paths(), &controls, opts)
+        };
+
+        for http_only in [true, false] {
+            nginx.listening.set(false);
+            let err = format!("{:#}", apply(http_only).unwrap_err());
+            assert!(err.contains("already used by another process"), "{err}");
+            assert!(!site.try_exists().unwrap());
+            assert!(!uidb_override_path(&env.overrides_dir).try_exists().unwrap());
+            assert!(csp_config_path(&env.http_dir).try_exists().unwrap());
+        }
+
+        // The listener is nginx's own: unifi-core's pre-start wipes the site file while nginx runs.
+        nginx.listening.set(true);
+        apply(true).unwrap();
+        assert!(site.try_exists().unwrap());
+    }
+
+    #[test]
+    fn check_reports_a_uidb_site_that_nginx_does_not_serve_and_a_repair_reloads_nginx() {
+        let env = TestEnv::new();
+        env.write_seed(r#"{"devices":[]}"#);
+        let cfg = env.default_cfg();
+        let nginx = FakeNginx::healthy(true);
+        let systemd = FakeSystemd::healthy(257);
+        let syslog_ng = FakeSyslogNg::healthy(true);
+        let controls = ManagedFileControls {
+            nginx: &nginx,
+            systemd: &systemd,
+            syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
+        };
+        let opts = ApplyFilesOptions {
+            dry_run: false,
+            reload: true,
+            http_only: false,
+        };
+        apply_managed_files_with(&cfg, env.paths(), &controls, opts).unwrap();
+
+        nginx.listening.set(false);
+        let failures = verify_managed_files_with(&cfg, env.paths(), &controls).failures;
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].contains("nginx does not listen on 127.0.0.1:11440"),
+            "{failures:?}"
+        );
+
+        // The files are unchanged, but nginx has to read them again.
+        let mut summary = ApplyFilesSummary::default();
+        reconcile_nginx_files(
+            Some(&cfg.console_csp),
+            Some(&cfg),
+            Some(&cfg.uidb_loopback),
+            env.paths(),
+            &nginx,
+            true,
+            &mut summary,
+        )
+        .unwrap();
+        assert!(summary.nginx_reloaded);
+        assert!(summary.changed_paths.is_empty());
+        assert!(verify_managed_files_with(&cfg, env.paths(), &controls).is_empty());
     }
 
     #[test]
