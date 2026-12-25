@@ -871,14 +871,17 @@ async fn a_paused_analysis_loop_waits_with_work_ready() {
 }
 
 /// The loop moves a batch's counts to metrics.db with its tick, not with the batch, and neither a
-/// turn in between nor events it skips over put the tick off. On a core without feeds: their runs
-/// and builds would start a tick's work themselves.
+/// turn in between nor events it skips over put the tick off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_tick_moves_the_counts_of_the_batches() {
     let time = picket_core::clock::ManualTime::new();
     let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
-    common::wait::park_analysis(&c).await;
     let edge = common::edge::FakeEdge::registered(&c, "e1").await;
+    // System feed runs and bundle builds also trigger a metrics flush. Finish setup and
+    // send any coalesced feed_run now, before parking analysis for the first timed tick.
+    common::settled(&c).await;
+    c.state.events.flush_coalesced();
+    common::wait::park_analysis(&c).await;
     let st = c.state.clone();
     let total = |name: &'static str| {
         let db = st.metrics_db.clone();
