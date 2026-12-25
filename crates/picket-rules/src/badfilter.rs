@@ -30,7 +30,10 @@ use std::sync::Arc;
 use crate::analysis::{
     Budget, Exhausted, IPV4_TEXT, IPV6_TEXT, KeyMatcher, Overlap, may_match, patterns_overlap,
 };
-use crate::exclusion::{address_text, carries, is_below, is_local_exception, misses_address};
+use crate::exclusion::{
+    address_text, carries_at, exempt_addresses, is_below, is_local_exception, misses_address, related,
+    reversed_name,
+};
 use crate::flags::{Flags, Level};
 use crate::ip::{IpRange, go_ip_string};
 use crate::matcher::{BundleMatcher, BundlePurpose, IpIndex, REGEX_CACHE_BUDGET};
@@ -684,6 +687,10 @@ struct Pairs<'a, F> {
     clients: Vec<Option<ClientId>>,
     /// The query types of each rule, where they decide whether a pair [`Self::counts`]; else empty.
     types: Vec<TypeSet>,
+    /// The [`reversed_name`] of each rule, where a bundle's blocks can carry exceptions; else empty.
+    names: Vec<Option<String>>,
+    /// Whether each rule has [`exempt_addresses`], likewise.
+    exempts: Vec<bool>,
 }
 
 /// A client that a rule names, by its place among those of the scan.
@@ -720,12 +727,21 @@ impl<'a, F: PartialEq> Pairs<'a, F> {
             Relation::LeftOut | Relation::Rewrites(_) => rules.iter().map(types).collect(),
             Relation::OtherFeeds => Vec::new(),
         };
+        let (names, exempts) = match relation {
+            Relation::LeftOut => rules
+                .iter()
+                .map(|r| (reversed_name(r), exempt_addresses(r).is_some()))
+                .unzip(),
+            Relation::OtherFeeds | Relation::Rewrites(_) => Default::default(),
+        };
         Pairs {
             rules,
             feeds,
             relation,
             clients,
             types,
+            names,
+            exempts,
         }
     }
 
@@ -792,13 +808,18 @@ impl<'a, F: PartialEq> Pairs<'a, F> {
     /// [`Self::counts`] if the clients and the query types of the two meet.
     fn counts_for_a_query(&self, a: usize, b: usize, by_address: bool) -> bool {
         let same = self.feeds.get(a) == self.feeds.get(b);
+        let name = |i: usize| self.names.get(i).and_then(Option::as_deref);
+        let names = name(a).zip(name(b));
+        let names_meet = || names.is_some_and(|(e, b)| related(e, b));
+        let exempts = || self.exempts.get(a) == Some(&true);
         match self.relation {
             Relation::OtherFeeds => !same,
             Relation::LeftOut => {
                 same && self.rules.get(a).zip(self.rules.get(b)).is_some_and(|(e, b)| {
                     is_local_exception(e)
                         && !b.is_rewrite()
-                        && (!carries(e, b, by_address) || misses_address(e, b))
+                        && (!carries_at(e, b, by_address, exempts, names_meet)
+                            || names.is_some_and(|(at, key)| misses_address(b, at, key)))
                 })
             }
             Relation::Rewrites(values) => {

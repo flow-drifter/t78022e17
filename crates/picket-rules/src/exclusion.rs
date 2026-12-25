@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use picket_api::names::is_ordinary_label;
 use serde::{Deserialize, Serialize};
@@ -410,7 +410,7 @@ pub fn unsupported_cause(e: &Rule) -> Unsupported {
 }
 
 /// True when `a` and `b` (reversed names) are one name or one is below the other.
-fn related(a: &str, b: &str) -> bool {
+pub(crate) fn related(a: &str, b: &str) -> bool {
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     long.strip_prefix(short)
         .is_some_and(|r| r.is_empty() || r.starts_with('.'))
@@ -420,37 +420,51 @@ fn related(a: &str, b: &str) -> bool {
 /// key or as an address range (`by_address`): both of one feed, `e` without a `$badfilter` that
 /// touches it. The caller checks that both match the name or address.
 pub fn carries(e: &Rule, b: &Rule, by_address: bool) -> bool {
-    if !e
+    let exempts = || exempt_addresses(e).is_some();
+    carries_at(e, b, by_address, exempts, || {
+        let (at, key) = (reversed_name(e), reversed_name(b));
+        at.zip(key).is_some_and(|(at, key)| related(&at, &key))
+    })
+}
+
+/// The reversed name by which [`carries`] and [`misses_address`] compare a rule: the anchor of an
+/// exception that a block can carry, and the name of a block's key.
+pub(crate) fn reversed_name(r: &Rule) -> Option<String> {
+    if r.is_exception() {
+        return Some(Reach::of(r).ok()??.anchor().reversed());
+    }
+    matches!(r.key_kind(), Kind::Name | Kind::HostMapping | Kind::IpLiteral)
+        .then(|| r.name())?
+        .map(|n| n.reversed())
+}
+
+/// [`carries`] for a caller that compares many pairs: `exempts` tells whether `e` has
+/// [`exempt_addresses`], and `names_meet` whether the [`reversed_name`]s of the two are [`related`].
+pub(crate) fn carries_at(
+    e: &Rule,
+    b: &Rule,
+    by_address: bool,
+    exempts: impl FnOnce() -> bool,
+    names_meet: impl FnOnce() -> bool,
+) -> bool {
+    let outranks = e
         .level()
         .zip(b.level())
-        .is_some_and(|(el, bl)| el.is_allow() && !bl.is_allow() && el < bl)
-    {
-        return false;
-    }
-    if by_address {
-        return exempt_addresses(e).is_some();
-    }
-    if same_pattern(e, b) {
-        return true;
-    }
-    if !matches!(b.key_kind(), Kind::Name | Kind::HostMapping | Kind::IpLiteral) {
-        return false;
-    }
-    let Some(key) = b.name() else { return false };
-    Reach::of(e)
-        .ok()
-        .flatten()
-        .is_some_and(|r| related(&r.anchor().reversed(), &key.reversed()))
+        .is_some_and(|(el, bl)| el.is_allow() && !bl.is_allow() && el < bl);
+    outranks
+        && if by_address {
+            exempts()
+        } else {
+            same_pattern(e, b) || names_meet()
+        }
 }
 
 /// True when `b` blocks one address, which exception `e` names by its last octets: `@@||3.4^`
 /// exempts the name `1.2.3.4`, but the address stays blocked.
-pub fn misses_address(e: &Rule, b: &Rule) -> bool {
-    b.kind == Kind::IpLiteral
-        && b.name().zip(Reach::of(e).ok().flatten()).is_some_and(|(n, r)| {
-            let (at, key) = (r.anchor().reversed(), n.reversed());
-            at.len() < key.len() && related(&at, &key)
-        })
+///
+/// `at` and `key`: the [`reversed_name`]s of the two.
+pub(crate) fn misses_address(b: &Rule, at: &str, key: &str) -> bool {
+    b.kind == Kind::IpLiteral && at.len() < key.len() && related(at, key)
 }
 
 /// What the exceptions leave of one block.
@@ -480,6 +494,16 @@ pub struct LocalExceptions {
     exempt_important: Arc<[IpRange]>,
     /// The highest of each pattern's exceptions, by its kind and text.
     patterns: HashMap<(Kind, String), Level>,
+    /// What [`Self::apply`] found last.
+    last: Arc<Mutex<LastRestricted>>,
+}
+
+/// What is left of the blocks of one key, by level and forms. A list can have many blocks there, and many
+/// exceptions below it that each would have to look at.
+#[derive(Debug, Default)]
+struct LastRestricted {
+    key: String,
+    left: Vec<((Level, Flags), Restricted)>,
 }
 
 impl LocalExceptions {
@@ -570,7 +594,7 @@ impl LocalExceptions {
 
     /// The keys whose blocks, or the blocks below them, may have more than [`MAX_EXCLUSIONS`]: every
     /// other block carries all of its feed's exceptions.
-    pub fn crowded(&self) -> Vec<String> {
+    pub fn crowded(&self) -> Vec<&str> {
         if self.by_name.values().map(Vec::len).sum::<usize>() <= MAX_EXCLUSIONS {
             return Vec::new();
         }
@@ -591,7 +615,7 @@ impl LocalExceptions {
                     .sum::<usize>();
                 n.saturating_add(above) > MAX_EXCLUSIONS
             })
-            .map(|(k, _)| k.to_string())
+            .map(|(k, _)| k)
             .collect()
     }
 
@@ -646,10 +670,26 @@ impl LocalExceptions {
 
     /// What is left of a block at `key` (a reversed name) with `flags`, given at `level`.
     pub fn restrict(&self, key: &str, level: Level, flags: Flags) -> Restricted {
-        let mut out = Restricted {
+        let (flags, kept, cut) = self.kept(key, level, flags);
+        let mut except = Exclusions::default();
+        for r in kept {
+            except.push(r);
+        }
+        except.normalise();
+        Restricted {
             flags,
-            ..Restricted::default()
-        };
+            except,
+            cut: cut.map(str::to_owned),
+        }
+    }
+
+    /// [`Restricted::cut`] of such a block alone, which copies no exception.
+    pub fn cut(&self, key: &str, level: Level, flags: Flags) -> Option<&str> {
+        self.kept(key, level, flags).2
+    }
+
+    /// The forms left of such a block, the exceptions it carries and its cut.
+    fn kept(&self, key: &str, level: Level, mut left: Flags) -> (Flags, Vec<&Reach>, Option<&str>) {
         let above = ancestors(key).filter_map(|k| self.by_name.get_key_value(k));
         let (lo, hi) = (format!("{key}."), format!("{key}/"));
         let below = self
@@ -658,10 +698,15 @@ impl LocalExceptions {
         // Subtrees and ordinary subtrees kept, by reversed name.
         let mut subtrees: HashSet<&str> = HashSet::new();
         let mut ordinary: HashSet<&str> = HashSet::new();
+        let mut kept: Vec<&Reach> = Vec::new();
         for (at, named) in above.chain(below) {
-            let mut flags = out.flags;
-            let mut kept: Vec<Reach> = Vec::new();
+            let mut flags = left;
+            let before = kept.len();
             for n in named.iter().filter(|n| n.level < level) {
+                // Nothing more can change that these don't fit, or that nothing of the block is left.
+                if kept.len() > MAX_EXCLUSIONS || flags.is_empty() {
+                    break;
+                }
                 if at.len() <= key.len() {
                     // Any ordinary subtree the key is in exempts the same names of the block.
                     if !matches!(n.reach, Reach::Ordinary(_)) || ordinary.insert(key) {
@@ -683,23 +728,18 @@ impl LocalExceptions {
                     Reach::Exact(_) if under(at, &ordinary) => continue,
                     _ => {}
                 }
-                kept.push(n.reach.clone());
+                kept.push(&n.reach);
             }
-            if out.except.len().saturating_add(kept.len()) > MAX_EXCLUSIONS {
-                out.cut = Some(at.clone());
-                break;
+            if kept.len() > MAX_EXCLUSIONS {
+                kept.truncate(before);
+                return (left, kept, Some(at));
             }
-            out.flags = flags;
-            for r in &kept {
-                out.except.push(r);
-            }
-            if flags.is_empty() {
-                out.except = Exclusions::default();
-                return out;
+            left = flags;
+            if left.is_empty() {
+                return (left, Vec::new(), None);
             }
         }
-        out.except.normalise();
-        out
+        (left, kept, None)
     }
 
     /// What is left of `rule`, a block or a mapping at `key`, whose conditions so far are `rich`:
@@ -714,7 +754,7 @@ impl LocalExceptions {
         let Some(level) = rule.level().filter(|_| !rule.is_rewrite()) else {
             return Some((flags, rich, None));
         };
-        let left = self.restrict(key, level, flags);
+        let left = self.restricted(key, level, flags);
         if left.flags.is_empty() {
             return None;
         }
@@ -727,6 +767,23 @@ impl LocalExceptions {
             }),
         };
         Some((left.flags, rich, left.cut))
+    }
+
+    /// [`Self::restrict`], which blocks of one key, level and forms share.
+    fn restricted(&self, key: &str, level: Level, flags: Flags) -> Restricted {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.key != key {
+            *last = LastRestricted {
+                key: key.to_owned(),
+                left: Vec::new(),
+            };
+        }
+        if let Some((_, left)) = last.left.iter().find(|(of, _)| *of == (level, flags)) {
+            return left.clone();
+        }
+        let left = self.restrict(key, level, flags);
+        last.left.push(((level, flags), left.clone()));
+        left
     }
 
     /// The addresses exempt from a block at `level`, for [`next_left`].
@@ -793,7 +850,7 @@ fn under(at: &str, names: &HashSet<&str>) -> bool {
 }
 
 /// Applies an exception at a block's own key (`same`) or above it.
-fn narrow(reach: &Reach, same: bool, key: &str, flags: &mut Flags, kept: &mut Vec<Reach>) {
+fn narrow<'a>(reach: &'a Reach, same: bool, key: &str, flags: &mut Flags, kept: &mut Vec<&'a Reach>) {
     match reach {
         Reach::Subtree(_) => *flags = Flags::NONE,
         Reach::Below(_) if same => *flags = flags.without(Flags::ALL_SUBS),
@@ -806,15 +863,15 @@ fn narrow(reach: &Reach, same: bool, key: &str, flags: &mut Flags, kept: &mut Ve
         Reach::Ordinary(_) => {
             *flags = flags.without(Flags::ALL_EXACT);
             if flags.intersects(Flags::ALL_SUBS) {
-                kept.push(reach.clone());
+                kept.push(reach);
             }
         }
         Reach::Glob { glob, .. } => {
-            if glob_matches(glob, &reverse_dotted(key)) {
+            if flags.intersects(Flags::ALL_EXACT) && glob_matches(glob, &reverse_dotted(key)) {
                 *flags = flags.without(Flags::ALL_EXACT);
             }
             if flags.intersects(Flags::ALL_SUBS) {
-                kept.push(reach.clone());
+                kept.push(reach);
             }
         }
     }
@@ -1176,6 +1233,36 @@ mod tests {
         assert_eq!(out("n01024.b.c"), Outcome::Block);
     }
 
+    /// Blocks of one key share an answer only if their level and forms are the same.
+    #[test]
+    fn blocks_of_one_key_get_what_is_left_of_each() {
+        let e = ["@@||x.b.c^", "@@|b.c^", "@@.y.b.c^$important"].map(rule);
+        let index = LocalExceptions::of(e.iter().map(|r| (r, &BadfilterEffect::Kept)));
+        let blocks = [
+            "||b.c^",
+            "|b.c^",
+            "||b.c^$important",
+            "||x.b.c^",
+            "||b.c^",
+            "||y.b.c^$important",
+        ]
+        .map(rule);
+        for block in blocks.iter().chain(&blocks) {
+            let (level, key) = (block.level().unwrap(), block.name().unwrap().reversed());
+            let left = index.restrict(&key, level, block.flags.and(Flags::ALL_LEVELS));
+            let got = index.apply(block, &key, None);
+            assert_eq!(got.is_none(), left.flags.is_empty(), "{block:?}");
+            if let Some((flags, rich, cut)) = got {
+                assert_eq!((flags, cut), (left.flags, left.cut), "{block:?}");
+                assert_eq!(
+                    rich.map(|r| r.except).unwrap_or_default(),
+                    left.except,
+                    "{block:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn address_ranges_lose_their_exempt_parts() {
         let range = |s: &str| IpRange::parse(s).unwrap();
@@ -1338,8 +1425,9 @@ mod tests {
         // Two above `b.a.test` and 1,023 below it: more than its block carries.
         let mut lines = vec!["@@||v*.a.test^|".to_string(), "@@||w*.a.test^|".into()];
         lines.extend((1..MAX_EXCLUSIONS).map(|i| format!("@@||x{i}.b.a.test^")));
-        let crowded = index(&lines).crowded();
-        assert_eq!(crowded.iter().map(String::as_str).collect::<BTreeSet<_>>(), above);
+        let all = index(&lines);
+        let crowded = all.crowded();
+        assert_eq!(crowded.into_iter().collect::<BTreeSet<_>>(), above);
         assert!(index(&lines[1..]).crowded().is_empty());
     }
 

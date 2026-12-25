@@ -15,7 +15,7 @@
 //! rules an aggregating feed keeps from earlier files. Such a scan still checks each exception's own
 //! name; a file with too many exceptions and wildcard blocks for that is refused.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 
 use picket_rules::badfilter::{
@@ -24,7 +24,7 @@ use picket_rules::badfilter::{
 use picket_rules::exclusion::{
     LocalExceptions, Reach, Unsupported, exempt_addresses, is_local_exception, unsupported_cause,
 };
-use picket_rules::{Kind, Rule, RuleType};
+use picket_rules::{Flags, Rule, RuleType};
 
 use super::types::IngestParams;
 use crate::compiler::source::{MAX_LOCAL_EXCEPTIONS, domain_key};
@@ -191,16 +191,27 @@ fn find(rules: Vec<Rule>, lines: &[(u64, String)], limits: ScanLimits) -> Result
         .collect();
     // Blocks with more exceptions than they carry: the first one that falls off.
     let crowded = !index.crowded().is_empty();
+    // By reversed name, the first exception there.
+    let mut first_at = HashMap::new();
+    if crowded {
+        for (e, r) in kept.iter().enumerate() {
+            if let Ok(Some(reach)) = Reach::of(r) {
+                first_at.entry(reach.anchor().reversed()).or_insert(e);
+            }
+        }
+    }
+    // By a block's reversed name and its forms, which decide it.
+    let mut cuts: HashMap<_, Option<&str>> = HashMap::new();
     for (b, r) in kept.iter().enumerate().filter(|_| crowded) {
-        if r.is_exception() || r.kind == Kind::Badfilter {
+        // A block that doesn't match the names below its own carries no exceptions, so none falls off.
+        if r.is_exception() || r.is_badfilter() || r.is_rewrite() || !r.flags.intersects(Flags::ALL_SUBS) {
             continue;
         }
         if let Some(key) = domain_key(r)
-            && let Some((_, _, Some(cut))) = index.apply(r, &key, None)
-            && let Some(e) = kept.iter().position(|e| {
-                let at = Reach::of(e).ok().flatten().map(|r| r.anchor().reversed());
-                at.as_deref() == Some(cut.as_str())
-            })
+            && let Some(cut) = cuts
+                .entry((key.clone(), r.flags.bits()))
+                .or_insert_with(|| index.cut(&key, r.level()?, r.flags.and(Flags::ALL_LEVELS)))
+            && let Some(&e) = first_at.get(*cut)
         {
             out.extend(pair(e, b, Unsupported::TooMany));
         }
