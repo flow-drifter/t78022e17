@@ -18,8 +18,7 @@
 // An "observer" extension page (the block page without a query, which does nothing) records the
 // webNavigation events the browser reports and runs extension API calls for the tests.
 
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type AddressInfo } from 'node:net';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -160,14 +159,6 @@ export interface LaunchOptions {
 }
 
 const HEADLESS = process.env.PICKET_HEADED !== '1';
-
-async function freePort(): Promise<number> {
-  const s = createServer();
-  await new Promise<void>((resolve) => s.listen(0, '127.0.0.1', resolve));
-  const port = (s.address() as AddressInfo).port;
-  await new Promise<void>((resolve) => s.close(() => { resolve(); }));
-  return port;
-}
 
 /** Polls `fn` until it returns something other than null, undefined, false or ''. */
 async function poll<R>(what: string, fn: () => Promise<R>, timeoutMs: number): Promise<Exclude<R, null | undefined | false | ''>> {
@@ -665,16 +656,19 @@ class FirefoxSession implements Session {
   static async launch(opts: LaunchOptions): Promise<FirefoxSession> {
     const profile = mkdtempSync(path.join(tmpdir(), 'picket-firefox-'));
     let ctx: BrowserContext;
-    let port: number;
     try {
-      port = await freePort();
-      ctx = await FirefoxSession.start(profile, port, opts);
+      ctx = await FirefoxSession.start(profile, opts);
     } catch (e) {
       await removeProfile(profile, Promise.resolve());
       throw e;
     }
     let bidi: Bidi | null = null;
     try {
+      // Let Firefox bind its own port. A port released before launch can be taken by another worker.
+      const port = await poll('the Firefox BiDi port', async () => {
+        const server = JSON.parse(readFileSync(path.join(profile, 'WebDriverBiDiServer.json'), 'utf8')) as { ws_port: number };
+        return server.ws_port;
+      }, WAIT_MS);
       bidi = await Bidi.connect(port);
       await bidi.send('session.new', { capabilities: {} });
       const [win] = await bidi.tree('chrome');
@@ -693,11 +687,11 @@ class FirefoxSession implements Session {
     }
   }
 
-  private static start(profile: string, port: number, opts: LaunchOptions): Promise<BrowserContext> {
+  private static start(profile: string, opts: LaunchOptions): Promise<BrowserContext> {
     return firefox.launchPersistentContext(profile, {
       headless: HEADLESS,
       ...(opts.nativeResolvConf === undefined ? {} : { executablePath: nativeDnsWrapper(profile, opts.nativeResolvConf) }),
-      args: [`--remote-debugging-port=${String(port)}`],
+      args: ['--remote-debugging-port=0'],
       // BiDi may evaluate script in extension pages only with this set.
       env: { ...process.env, MOZ_REMOTE_ALLOW_SYSTEM_ACCESS: '1' },
       firefoxUserPrefs: {
