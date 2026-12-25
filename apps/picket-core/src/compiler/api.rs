@@ -341,6 +341,11 @@ pub struct ExplainQuery {
     /// The name in the line that `block_cancelled_in` and `allow_cancelled_by` judge: `name` (the default)
     /// or a parent.
     pub block: Option<String>,
+    /// The profile whose blocked query `answer` is from, for `allow_leaves_answer`.
+    pub profile: Option<String>,
+    /// The name or address in the answer that the query was blocked for.
+    #[schemars(length(max = MAX_EXPLAIN_NAME + 1))]
+    pub answer: Option<String>,
     /// The query type (default A).
     pub qtype: Option<String>,
     /// The client's address ($client).
@@ -398,6 +403,10 @@ pub struct Explanation {
     /// Allow bundles: the `$badfilter` rules, of any feed, that cancel a new line `@@||block^` for the name
     /// (as in `block_cancelled_in`, but an address too).
     pub allow_cancelled_by: Vec<CancellingRule>,
+    /// Allow bundles, with `profile` and `answer`: true when a new line `@@||block^` leaves `answer` to the
+    /// rest of the policy. The profile then checks every answer (`response_checks: all`), and the line doesn't
+    /// allow that value itself; another rule may.
+    pub allow_leaves_answer: bool,
     /// The feed runs read (the feeds as they stand now, or the version's with `head=`).
     pub feed_runs: BTreeMap<String, i64>,
     /// True when two or more matching rewrites could answer and it isn't known which does, so the
@@ -1207,6 +1216,44 @@ fn cancel_allow(
     named.collect()
 }
 
+/// The query's `answer`, if its `profile` checks an answer even after an allow.
+fn checked_answer(model: &crate::config::model::Model, q: &ExplainQuery) -> ApiResult<Option<String>> {
+    let answer = q
+        .answer
+        .as_deref()
+        .map(|a| a.trim_end_matches('.').to_ascii_lowercase());
+    if answer.as_ref().is_some_and(|a| a.len() > MAX_EXPLAIN_NAME) {
+        return Err(ApiError::bad_request("answer: a DNS name or an address"));
+    }
+    let profile = q.profile.as_ref().and_then(|p| model.profiles.get(p));
+    Ok(answer.filter(|_| profile.is_some_and(|p| p.edge.response_checks.apply(true))))
+}
+
+/// True when a line `@@||name^` in a bundle of `purpose`, an allow bundle, doesn't allow `answer`, a name or an
+/// address.
+fn leaves_answer(
+    purpose: crate::config::model::BundlePurpose,
+    name: &str,
+    answer: Option<&str>,
+    ctx: &picket_rules::QueryCtx<'_>,
+) -> bool {
+    let allows = purpose == crate::config::model::BundlePurpose::Allow;
+    let Some(answer) = answer.filter(|_| allows) else {
+        return false;
+    };
+    let rule = rule_of_line(&format!("@@||{name}^"));
+    let rows: Vec<Row> = rule
+        .map(|r| Row::alone(String::new(), r, 0))
+        .into_iter()
+        .collect();
+    let matcher = super::source::reference_matcher(purpose, &rows);
+    let found = match answer.parse::<IpAddr>() {
+        Ok(ip) => matcher.match_ip(ip, ctx),
+        Err(_) => matcher.match_dotted(answer, ctx),
+    };
+    found.outcome != picket_rules::Outcome::Allow
+}
+
 /// The feeds of a block bundle whose own rules would cancel `||block^` for `name` if it were added
 /// to them: the reference matcher's answer with the line in each feed that has an exception or a
 /// `$badfilter` rule among `rows`, the bundle's rules that can meet the name.
@@ -1296,6 +1343,7 @@ async fn explain(
         ),
         None => name.parse().ok(),
     };
+    let checked_answer = checked_answer(&model, &q)?;
     let entries = s.entries.clone();
     let head = q.head.clone().filter(|h| !h.is_empty());
     // A record's 16 characters at least: a shorter prefix could name any of several versions.
@@ -1407,6 +1455,7 @@ async fn explain(
                 _ => vec![],
             };
             let allow_cancelled_by = cancel_allow(&view, c, &block, &rows, decide)?;
+            let allow_leaves_answer = leaves_answer(spec.purpose, &block, checked_answer.as_deref(), &ctx);
             let mut matches = Vec::new();
             for m in &r.matches {
                 let Some(row) = rows.get(m.rule) else { continue };
@@ -1429,6 +1478,7 @@ async fn explain(
                 rewrite_order_unknown,
                 block_cancelled_in,
                 allow_cancelled_by,
+                allow_leaves_answer,
                 feed_runs: runs.clone(),
                 built,
                 represents,

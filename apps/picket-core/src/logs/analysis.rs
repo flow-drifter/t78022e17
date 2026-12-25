@@ -1988,6 +1988,11 @@ fn raise_category_blocked_in(
         "record": record::record_id(&r.ts, &r.edge, &r.boot, r.seq),
     });
     details[source.0] = serde_json::Value::Array(source.1);
+    // What of the answer it was blocked for, if not for its own name.
+    if let Some(reason) = r.reason.as_ref().filter(|x| x.value.is_some()) {
+        details["value"] = json!(reason.value);
+        details["stage"] = json!(reason.stage);
+    }
     record_details(r, &mut details);
     let spec = RaiseSpec::new(
         "category_blocked",

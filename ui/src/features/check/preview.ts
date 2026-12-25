@@ -29,6 +29,10 @@ import { isIpAddress, isIpv4Address, isIpv6Address } from "@/lib/ip";
 
 export type StepKind = "special_name" | "forward_zone" | "allow_bundle" | "block_bundle" | "trial_bundle" | "lookup";
 
+/** What `response_checks: all` means for an allow. */
+export const CHECKS_EVERY_ANSWER =
+  "This profile checks every answer: names the answer points to and its addresses are still checked against the block lists, even after an allow.";
+
 /** What to say of an Explain answer that is `partial`. */
 export const PARTIAL_EXPLANATION =
   "This bundle has too many wildcard and regular expression rules to check here. None of them was checked, so the result can be wrong.";
@@ -377,7 +381,7 @@ export function previewFromLists(input: PreviewInput, lookups: LookupScope[] = [
   }
 
   // Step 5: checks of the answer.
-  if (decision.kind === "allow" && profile.response_checks === "all") could.push("This profile checks every answer: names the answer points to and its addresses are still checked against the block lists, even after an allow.");
+  if (decision.kind === "allow" && profile.response_checks === "all") could.push(CHECKS_EVERY_ANSWER);
   if (decision.kind === "none" && decision.exception) could.push("The exception does not cover the answer: names it points to and its addresses are still checked against the block lists.");
   if (decision.kind === "none" && !decision.exception) could.push("The answer is checked too: a rule can match a name the answer points to, or an address in it.");
   // A pattern rule Explain did not read can be an exception or a block: it can change any of these statements.

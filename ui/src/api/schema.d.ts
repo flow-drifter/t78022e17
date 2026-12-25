@@ -3944,6 +3944,12 @@ export type Explanation = {
      */
     allow_cancelled_by: Array<CancellingRule>;
     /**
+     * Allow bundles, with `profile` and `answer`: true when a new line `@@||block^` leaves `answer` to the
+     * rest of the policy. The profile then checks every answer (`response_checks: all`), and the line doesn't
+     * allow that value itself; another rule may.
+     */
+    allow_leaves_answer: boolean;
+    /**
      * Block bundles: the feeds in which a new line `||block^` (the query's `block`, by default the
      * name) would not block the name, since an exception or a `$badfilter` rule of the same feed
      * that is in force cancels it. Empty for an address.
@@ -13376,6 +13382,10 @@ export type ExplainBundleData = {
     };
     query: {
         /**
+         * The name or address in the answer that the query was blocked for.
+         */
+        answer?: string;
+        /**
          * The name in the line that `block_cancelled_in` and `allow_cancelled_by` judge: `name` (the default)
          * or a parent.
          */
@@ -13395,6 +13405,10 @@ export type ExplainBundleData = {
          * A DNS name, or an address (matched as an answer address).
          */
         name: string;
+        /**
+         * The profile whose blocked query `answer` is from, for `allow_leaves_answer`.
+         */
+        profile?: string;
         /**
          * The query type (default A).
          */
