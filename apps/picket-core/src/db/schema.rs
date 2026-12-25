@@ -255,9 +255,11 @@ pub struct Schema {
 /// Version 106: how often updates went ahead of a re-rank that is still due (`bundle_builds.reranks_put_off`).
 /// Version 107: a network sensor's token (`edges.sensor_token_blake3`, `sensor_token_at`).
 /// Version 108: a dry run keeps the last rank that stays hot (`tier_dry_runs.cutoff_at`, `cutoff_hash`).
+/// Version 109: IPv6 DNS is always rejected, so `unifi_network_approvals.ipv6` is gone, and
+/// `edge_status` has one flag for unverified NAT repairs (`nat_repair_unverified`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 108,
+    version: 109,
     sql: CORE_SQL,
 };
 
@@ -1349,8 +1351,7 @@ CREATE TABLE edge_status (
     guard_repaired_issues_json TEXT,
     guard_failures_json TEXT,
     dns_endpoints_json TEXT,
-    nat_repair_unverified_ipv4 INTEGER NOT NULL DEFAULT 0 CHECK (nat_repair_unverified_ipv4 IN (0, 1)),
-    nat_repair_unverified_ipv6 INTEGER NOT NULL DEFAULT 0 CHECK (nat_repair_unverified_ipv6 IN (0, 1))
+    nat_repair_unverified INTEGER NOT NULL DEFAULT 0 CHECK (nat_repair_unverified IN (0, 1))
 ) STRICT;
 
 -- Positive external health reports (local gateway guard and managed AP guards) last reported by
@@ -2695,7 +2696,6 @@ CREATE TABLE unifi_network_approvals (
     edge_id TEXT NOT NULL,
     network_id TEXT NOT NULL,
     generation TEXT NOT NULL,
-    ipv6 TEXT NOT NULL,
     destination TEXT NOT NULL,
     add_entries INTEGER NOT NULL DEFAULT 1,
     granularity TEXT NOT NULL DEFAULT 'per_device',

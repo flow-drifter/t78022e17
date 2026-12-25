@@ -10217,21 +10217,6 @@
         ],
         "type": "object"
       },
-      "Ipv6Dns": {
-        "description": "What happens to a network's IPv6 DNS while its IPv4 DNS is redirected.",
-        "oneOf": [
-          {
-            "const": "reject",
-            "description": "The helper rejects IPv6 port-53 traffic on the network (no IPv6 redirect needed).",
-            "type": "string"
-          },
-          {
-            "const": "redirect",
-            "description": "IPv6 port-53 traffic is redirected too; without an IPv6 gateway address on the network,\ncoverage stays incomplete and is reported so.",
-            "type": "string"
-          }
-        ]
-      },
       "Issue": {
         "description": "One problem found in the configuration.",
         "properties": {
@@ -15283,7 +15268,7 @@
       },
       "NetworkPolicy": {
         "additionalProperties": false,
-        "description": "One UniFi network's IPv6 DNS and destination firewall policy in an edge's settings.",
+        "description": "One UniFi network's destination firewall policy in an edge's settings.",
         "properties": {
           "add_entries": {
             "default": true,
@@ -15304,11 +15289,6 @@
             "$ref": "#/components/schemas/FwGranularity",
             "default": "per_device",
             "description": "Requesting-device (`per_device`) or gateway-wide (`global`) destination firewall scope."
-          },
-          "ipv6": {
-            "$ref": "#/components/schemas/Ipv6Dns",
-            "default": "reject",
-            "description": "What happens to its IPv6 DNS while the network has a DNS profile."
           },
           "network": {
             "description": "The network's controller id (`_id`): a rename keeps the policy.",
@@ -15384,10 +15364,6 @@
               "string",
               "null"
             ]
-          },
-          "ipv6": {
-            "$ref": "#/components/schemas/Ipv6Dns",
-            "default": "reject"
           },
           "network": {
             "default": "",

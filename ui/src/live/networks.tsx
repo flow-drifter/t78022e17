@@ -79,10 +79,8 @@ import {
   decodeNetworkKey,
   destinationStateLabel,
   displayedFirewallText,
-  displayedIpv6Text,
   dnsStateLabel,
   formatFirewallSummary,
-  formatIpv6Policy,
   isDefaultNetworkPolicy,
   isRoutedNetworkPurpose,
   natStateLabel,
@@ -232,7 +230,6 @@ function NetworksTableRow({
   const statusBadge = bindingsUnavailable
     ? null
     : assignmentStatusBadge(row.primary, row.additional, row.edgeUnifi);
-  const ipv6Text = displayedIpv6Text(row.policyRow, policyState);
   const firewallText = displayedFirewallText(row.policyRow, policyState);
 
   return (
@@ -282,7 +279,6 @@ function NetworksTableRow({
           </>
         )}
       </td>
-      <td className="col-secondary">{escapeControl(ipv6Text)}</td>
       <td className="col-secondary">{escapeControl(firewallText)}</td>
       <td className="col-secondary">
         <State tone={protection.tone}>{protection.label}</State>
@@ -550,7 +546,6 @@ export function LiveNetworksPage({
               <SortableHeader column="network" label="Network" sort={sort} onSort={toggleSort} />
               <SortableHeader column="gateway" label="Gateway" sort={sort} onSort={toggleSort} />
               <SortableHeader column="profile" label="Default profile" sort={sort} onSort={toggleSort} />
-              <SortableHeader column="ipv6" label="IPv6 DNS" sort={sort} onSort={toggleSort} />
               <SortableHeader column="firewall" label="Firewall" sort={sort} onSort={toggleSort} />
               <SortableHeader column="redirect" label="Redirect" sort={sort} onSort={toggleSort} />
             </tr>
@@ -1641,7 +1636,6 @@ interface NetworkPolicyDraft {
 function policyFields(policy: NetworkPolicy): PolicyFields {
   return {
     network: policy.network,
-    ipv6: policy.ipv6 ?? "reject",
     destination: policy.destination ?? "off",
     add_entries: policy.add_entries ?? true,
     granularity: policy.granularity ?? "per_device",
@@ -1657,7 +1651,6 @@ function normalizePolicy(p: PolicyFields): PolicyFields {
   const confirm = enforcing && p.confirm_before_answer;
   return {
     network: p.network,
-    ipv6: p.ipv6,
     destination: p.destination,
     add_entries: p.destination === "off" || p.add_entries,
     granularity: entries ? p.granularity : "per_device",
@@ -1668,7 +1661,7 @@ function normalizePolicy(p: PolicyFields): PolicyFields {
 
 /** Whether the form shows this setting, so that the draft can hold an edit of it. */
 function applies(key: keyof PolicyFields, p: PolicyFields): boolean {
-  if (key === "ipv6" || key === "destination") return true;
+  if (key === "destination") return true;
   if (p.destination === "off") return false;
   if (key === "add_entries") return true;
   if (!p.add_entries) return false;
@@ -1697,7 +1690,7 @@ function policyOver(draft: NetworkPolicyDraft, saved: PolicyFields): PolicyField
 
 function describePolicy(p: PolicyFields): string {
   const full = p.destination !== "off" && p.on_full === "servfail" ? " · SERVFAIL when set is full" : "";
-  return `IPv6 DNS: ${formatIpv6Policy(p.ipv6)}; firewall: ${formatFirewallSummary(p)}${full}`;
+  return `Firewall: ${formatFirewallSummary(p)}${full}`;
 }
 
 function NetworkPolicyEditor({
@@ -1739,7 +1732,6 @@ function NetworkPolicyEditor({
   }
 
   const {
-    ipv6,
     destination,
     add_entries: addEntries,
     granularity,
@@ -1807,11 +1799,11 @@ function NetworkPolicyEditor({
     );
 
   return (
-    <Section title="IPv6 DNS and destination firewall">
+    <Section title="Destination firewall">
       {policyRow.suspended && (
         <Note severity="warning" title="Policy suspended">
           <p>
-            {escapeControl(policyRow.suspended)} Saved firewall and IPv6 settings are inactive until confirmed under
+            {escapeControl(policyRow.suspended)} Saved firewall settings are inactive until confirmed under
             the current controller generation.
           </p>
           {canFullEdit && !hasLocalEdits && (
@@ -1891,19 +1883,6 @@ function NetworkPolicyEditor({
         submit={needsReconfirm ? "Save and confirm policy" : "Save policy"}
       >
         <fieldset disabled={!canFullEdit}>
-          <div className="field">
-            IPv6 DNS
-            <Choice
-              label="IPv6 DNS"
-              value={ipv6}
-              disabled={!canFullEdit}
-              options={[
-                { value: "reject", label: "Reject IPv6 DNS" },
-                { value: "redirect", label: "Redirect IPv6 DNS to Picket" },
-              ]}
-              onChange={(v) => patchDraft({ ipv6: v === "redirect" ? "redirect" : "reject" })}
-            />
-          </div>
           <div className="field">
             Destination firewall
             <Choice
@@ -2055,11 +2034,6 @@ function GlobalFirewallGraceReference({
 
 type HelperFamilyStatus = NonNullable<NonNullable<PolicyRow["status"]>["families"]>[number];
 
-function requiredDnsFamiliesLabel(redirect: boolean, effectiveIpv6: NetworkPolicy["ipv6"]): string {
-  if (!redirect) return "None";
-  return effectiveIpv6 === "redirect" ? "IPv4 redirect, IPv6 redirect" : "IPv4 redirect, IPv6 reject";
-}
-
 function HelperFamilyCard({ fam }: Readonly<{ fam: HelperFamilyStatus }>) {
   return (
     <div className="live-card">
@@ -2099,7 +2073,6 @@ function HelperVerificationSection({
   protection: NetworkProtectionSummary;
 }>) {
   const status = policyRow.status;
-  const effectiveIpv6 = policyRow.suspended ? "reject" : (policyRow.policy.ipv6 ?? "reject");
   const effectiveDest = policyRow.suspended ? "off" : (policyRow.policy.destination ?? "off");
 
   if (!policyRow.redirect && effectiveDest === "off" && !status) return null;
@@ -2139,7 +2112,7 @@ function HelperVerificationSection({
             rows={[
               ...(status.interface ? [{ label: "Verified interface", value: <code>{escapeControl(status.interface)}</code> }] : []),
               ...(status.ingress_reason ? [{ label: "Ingress status", value: escapeControl(status.ingress_reason) }] : []),
-              { label: "Required DNS families", value: requiredDnsFamiliesLabel(policyRow.redirect, effectiveIpv6) },
+              { label: "Required DNS families", value: policyRow.redirect ? "IPv4 redirect, IPv6 reject" : "None" },
             ]}
           />
           {(status.families ?? []).map((fam, idx) => (
@@ -2513,10 +2486,6 @@ function buildNetworkInspectorFacts(params: {
     { label: "Default profile", value: formatDefaultProfileFact(profiles, primary, statusBadge, bindingsState) },
     { label: "Additional profiles", value: formatAdditionalProfilesFact(profiles, additional, bindingsState) },
     {
-      label: "IPv6 DNS",
-      value: formatPolicyFact(policyRow, (p) => formatIpv6Policy(p.ipv6), policiesState),
-    },
-    {
       label: "Destination firewall",
       value: formatPolicyFact(policyRow, (p) => formatFirewallSummary(p), policiesState),
     },
@@ -2664,8 +2633,8 @@ function NetworkInspectorNotices({
       {policyRow?.suspended && (
         <Note severity="warning" title="Network policy suspended">
           <p>
-            {escapeControl(policyRow.suspended)} Saved IPv6 DNS and destination firewall settings are not active until
-            confirmed in Settings.
+            {escapeControl(policyRow.suspended)} Saved destination firewall settings are not active until confirmed in
+            Settings.
           </p>
         </Note>
       )}

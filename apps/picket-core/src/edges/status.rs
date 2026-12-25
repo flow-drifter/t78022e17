@@ -163,11 +163,9 @@ fn redirect_blocked_title(detail: Option<&Value>) -> String {
             let networks = join(&b["networks"], &|n| text(n, 64));
             let ports = join(&b["ports"], &|p| p.as_u64().map(|p| p.to_string()));
             let zone = text(&b["zone"], 64);
-            let family = text(&b["family"], 8);
-            let place = zone.as_ref().map_or_else(String::new, |z| {
-                let family = family.as_ref().map(|f| format!(", {f}")).unwrap_or_default();
-                format!(" (zone {z}{family})")
-            });
+            let place = zone
+                .as_ref()
+                .map_or_else(String::new, |z| format!(" (zone {z}, IPv4)"));
             // Without a zone, the controller may have no zone policies at all.
             let rule = zone.map_or_else(
                 || "firewall rule in UniFi".to_owned(),
@@ -501,35 +499,17 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
             };
             let bypass =
                 "so clients on these networks may use another resolver and bypass Picket's DNS filtering";
-            let rejects = reported_links(c, "reject_interfaces");
-            let redirects: Vec<_> = links.into_iter().filter(|i| !rejects.contains(i)).collect();
-            let unread = c.detail.as_ref().is_some_and(|d| d["reason"].is_string());
-            // The failed read may concern only the rejects or only the redirects: with both, each
-            // keeps its own advice.
-            if unread && (rejects.is_empty() || redirects.is_empty()) {
+            if c.detail.as_ref().is_some_and(|d| d["reason"].is_string()) {
                 return Some(format!(
                     "Picket couldn't check {family} DNS interception on the redirected networks{nets} at all, {bypass}. \
                      It checks again every few seconds; if this persists, see picket-edge-helper's log on the edge."
                 ));
             }
-            if family == "ipv6" && !rejects.is_empty() {
-                let mut steps = format!(
-                    "Verify the IPv6 DNS reject on {}. Check that no firewall policy accepts port 53 or DNS-over-TLS ahead of the gateway's user hooks.",
-                    rejects.join(", ")
-                );
-                if !redirects.is_empty() {
-                    steps.push_str(&format!(
-                        " Check that the IPv6 Destination NAT rule on {} sends TCP and UDP port 53 to the gateway's own IPv6 address on that network at port {dns_port}.",
-                        redirects.join(", ")
-                    ));
-                }
-                if unread {
-                    steps.push_str(
-                        " Part of the gateway's rules couldn't be read, so some of this may be in place. Picket checks \
-                         again every few seconds; if this persists, see picket-edge-helper's log on the edge.",
-                    );
-                }
-                return Some(steps);
+            if family == "ipv6" {
+                return Some(format!(
+                    "Verify the IPv6 DNS reject on the redirected networks{nets}. Check that no firewall policy accepts \
+                     port 53 or DNS-over-TLS ahead of the gateway's user hooks."
+                ));
             }
             Some(format!(
                 "Picket couldn't verify that every TCP and UDP port-53 flow on the redirected networks{nets} \
@@ -796,66 +776,31 @@ fn apply_snapshot_in(
     Ok(())
 }
 
-/// True when `applied.controller_nat` affirmatively reports at least one intent for `fam` and
-/// every intent for `fam` is verified with no unverified repair gap outstanding.
-fn family_affirmatively_verified(applied: &picket_api::session::Applied, fam: &str) -> bool {
-    let mut saw = false;
-    for res in applied.controller_nat.values() {
-        if res.family.as_str() != fam {
-            continue;
-        }
-        saw = true;
-        if res.state != picket_api::unifi_nat::NatState::Verified
-            || res.repaired.as_ref().is_some_and(|r| !r.fully_verified)
-        {
-            return false;
-        }
-    }
-    saw
-}
-
-/// Which address families (`[ipv4, ipv6]`) still have a desired UniFi NAT redirect on `edge_id`
-/// (under its active controller generation and own bindings). When a family is no longer wanted
-/// (last network unmanaged, or IPv6 switched to `reject`), an unverified repair-gap flag for that
-/// family can clear cleanly.
-fn edge_wants_nat_families_in(tx: &Transaction<'_>, edge_id: &str) -> rusqlite::Result<[bool; 2]> {
-    let Some(gen_id): Option<String> = tx
-        .query_row(
-            "SELECT generation FROM unifi_controllers WHERE edge_id = ?1",
-            [edge_id],
-            |r| r.get(0),
-        )
-        .optional()?
-    else {
-        return Ok([false, false]);
-    };
-    let mut st = tx.prepare_cached(
-        "SELECT object_id FROM unifi_bindings
-           WHERE edge_id = ?1 AND generation = ?2 AND additional = 0",
-    )?;
-    let bound_nets: std::collections::HashSet<String> = st
-        .query_map(params![edge_id, gen_id], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    if bound_nets.is_empty() {
-        return Ok([false, false]);
-    }
-    let settings_json: Option<String> = tx
-        .query_row("SELECT settings_json FROM edges WHERE id = ?1", [edge_id], |r| {
-            r.get(0)
+/// True when `applied.controller_nat` affirmatively reports at least one intent and every one is
+/// verified with no unverified repair gap outstanding.
+fn affirmatively_verified(applied: &picket_api::session::Applied) -> bool {
+    !applied.controller_nat.is_empty()
+        && applied.controller_nat.values().all(|res| {
+            res.state == picket_api::unifi_nat::NatState::Verified
+                && res.repaired.as_ref().is_none_or(|r| r.fully_verified)
         })
-        .optional()?;
-    let ipv6 = settings_json
-        .and_then(|s| serde_json::from_str::<crate::config::model::EdgeSettings>(&s).ok())
-        .is_some_and(|s| {
-            s.unifi.networks.iter().any(|p| {
-                bound_nets.contains(&p.network) && p.ipv6 == picket_api::unifi_nat::Ipv6Dns::Redirect
-            })
-        });
-    Ok([true, ipv6])
 }
 
-/// Updates the typed `edge_status.nat_repair_unverified_{ipv4,ipv6}` columns and returns the
-/// `edge_redirect_missing` dedupe keys that must stay open because the report still carries an
+/// Whether `edge_id` still has a desired UniFi NAT redirect: a network with a profile under its
+/// active controller generation. When none is wanted any more, an unverified repair-gap flag can
+/// clear cleanly.
+fn edge_wants_nat_in(tx: &Transaction<'_>, edge_id: &str) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM unifi_bindings b
+            JOIN unifi_controllers c ON c.edge_id = b.edge_id AND c.generation = b.generation
+           WHERE b.edge_id = ?1 AND b.additional = 0)",
+        [edge_id],
+        |r| r.get(0),
+    )
+}
+
+/// Updates the typed `edge_status.nat_repair_unverified` column and returns the
+/// `edge_redirect_missing` dedupe key that must stay open because the report still carries an
 /// unverified repair gap or lacks affirmative verification while a UniFi redirect is still wanted.
 fn nat_retain_keys_in(
     tx: &Transaction<'_>,
@@ -863,46 +808,26 @@ fn nat_retain_keys_in(
     applied: &picket_api::session::Applied,
     is_hello: bool,
 ) -> rusqlite::Result<std::collections::HashSet<String>> {
-    let mut unverified_now = [false, false];
-    for res in applied.controller_nat.values() {
-        if res.repaired.as_ref().is_some_and(|r| !r.fully_verified) {
-            match res.family {
-                picket_api::unifi_nat::Family::Ipv4 => unverified_now[0] = true,
-                picket_api::unifi_nat::Family::Ipv6 => unverified_now[1] = true,
-            }
-        }
-    }
-    let prev: (i64, i64) = tx
+    let unverified_now = applied
+        .controller_nat
+        .values()
+        .any(|res| res.repaired.as_ref().is_some_and(|r| !r.fully_verified));
+    let prev: bool = tx
         .query_row(
-            "SELECT nat_repair_unverified_ipv4, nat_repair_unverified_ipv6 FROM edge_status WHERE edge_id = ?1",
+            "SELECT nat_repair_unverified FROM edge_status WHERE edge_id = ?1",
             [edge_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .optional()?
-        .unwrap_or((0, 0));
-    let wants = edge_wants_nat_families_in(tx, edge_id)?;
-    let mut next_flags = [false, false];
+        .unwrap_or(false);
+    let unmet = edge_wants_nat_in(tx, edge_id)? && !affirmatively_verified(applied);
+    let keep_flag = unverified_now || (prev && unmet);
     let mut retain = std::collections::HashSet::new();
-    for (idx, fam) in [(0usize, "ipv4"), (1usize, "ipv6")] {
-        let verified = family_affirmatively_verified(applied, fam);
-        let was_unverified = if idx == 0 { prev.0 != 0 } else { prev.1 != 0 };
-        let keep_flag = unverified_now[idx] || (was_unverified && wants[idx] && !verified);
-        next_flags[idx] = keep_flag;
-        if keep_flag || (is_hello && wants[idx] && !verified) {
-            retain.insert(format!("edge_redirect_missing:{edge_id}:{fam}"));
-        }
+    if keep_flag || (is_hello && unmet) {
+        retain.insert(format!("edge_redirect_missing:{edge_id}:ipv4"));
     }
-    let f4 = i64::from(next_flags[0]);
-    let f6 = i64::from(next_flags[1]);
-    if (f4, f6) != prev {
-        upsert_status(
-            tx,
-            edge_id,
-            &[
-                ("nat_repair_unverified_ipv4", &f4),
-                ("nat_repair_unverified_ipv6", &f6),
-            ],
-        )?;
+    if keep_flag != prev {
+        upsert_status(tx, edge_id, &[("nat_repair_unverified", &i64::from(keep_flag))])?;
     }
     Ok(retain)
 }
@@ -3581,30 +3506,12 @@ mod tests {
             since: Timestamp::UNIX_EPOCH,
             detail,
         };
-        let reject_only = condition_steps(
-            &c(
-                "ipv6",
-                Some(json!({"interfaces": ["br0"], "reject_interfaces": ["br0"]})),
-            ),
-            &dns(5335),
-        )
-        .unwrap();
-        assert!(reject_only.contains("IPv6 DNS reject on br0"), "{reject_only}");
-        assert!(!reject_only.contains("Destination NAT"), "{reject_only}");
-        let detail = json!({"interfaces":["br0","br1"], "reject_interfaces":["br0"]});
-        let mixed = condition_steps(&c("ipv6", Some(detail)), &dns(5400)).unwrap();
-        assert!(
-            mixed.contains("reject on br0")
-                && mixed.contains("NAT rule on br1")
-                && mixed.contains("own IPv6 address on that network at port 5400"),
-            "{mixed}"
-        );
-        let detail = json!({"interfaces":["br0","br1"], "reject_interfaces":["br0"], "reason": "x"});
-        let mixed = condition_steps(&c("ipv6", Some(detail)), &dns(5400)).unwrap();
-        assert!(
-            mixed.contains("at port 5400") && mixed.contains("couldn't be read"),
-            "{mixed}"
-        );
+        let s = condition_steps(&c("ipv6", Some(json!({"interfaces": ["br0"]}))), &dns(5335)).unwrap();
+        assert!(s.contains("IPv6 DNS reject") && s.contains("(br0)"), "{s}");
+        assert!(!s.contains("Destination NAT"), "{s}");
+        let unread = json!({"interfaces": ["br0"], "reason": "x"});
+        let s = condition_steps(&c("ipv6", Some(unread)), &dns(5335)).unwrap();
+        assert!(s.contains("couldn't check ipv6 DNS interception"), "{s}");
         let s = condition_steps(
             &c("ipv4", Some(json!({"interfaces": ["br0"], "reason": "x"}))),
             &dns(5335),
@@ -3701,7 +3608,7 @@ mod tests {
                 key: Some("dns_firewall_redirect_blocked".into()),
                 since: Timestamp::UNIX_EPOCH,
                 detail: Some(json!({"count": 1, "blocked": [
-                    {"zone": "Hotspot", "family": "IPv4", "networks": ["Guest", "Cafe"], "ports": [5335], "why": "refused (http_400)"},
+                    {"zone": "Hotspot", "networks": ["Guest", "Cafe"], "ports": [5335], "why": "refused (http_400)"},
                 ]})),
             },
             "edge-1",
@@ -4188,7 +4095,7 @@ mod tests {
         assert!(parsed["steps"].is_array(), "steps must be an array: {parsed}");
 
         // On reconnect (`is_hello = true`) or a later heartbeat with empty `applied.controller_nat`,
-        // the typed `nat_repair_unverified_ipv4` flag retains `edge_redirect_missing:e1:ipv4`.
+        // the typed `nat_repair_unverified` flag retains `edge_redirect_missing:e1:ipv4`.
         let empty = picket_api::session::Applied::default();
         let retained_hello = nat_retain_keys_in(&tx, "e1", &empty, true).unwrap();
         assert!(retained_hello.contains("edge_redirect_missing:e1:ipv4"));

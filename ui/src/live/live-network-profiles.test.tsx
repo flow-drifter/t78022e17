@@ -182,7 +182,6 @@ describe("live console #997 and #998 flows", () => {
             generation: "g1",
             policy: {
               network: "lan",
-              ipv6: "reject",
               destination: "off",
               add_entries: true,
               granularity: "per_device",

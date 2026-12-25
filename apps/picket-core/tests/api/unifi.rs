@@ -2401,7 +2401,7 @@ async fn network_policies_are_listed_changed_and_followed() {
     assert_eq!(st, StatusCode::NOT_FOUND);
 
     // Stale or wrong requests change nothing.
-    let monitor = json!({"network": "lan", "ipv6": "reject", "destination": "monitor"});
+    let monitor = json!({"network": "lan", "destination": "monitor"});
     for (generation, policy, code) in [
         ("0000000000000000", monitor.clone(), "controller_changed"),
         (g1.as_str(), monitor.clone(), "controller_changed"),
@@ -2630,8 +2630,8 @@ async fn a_new_controller_suspends_network_policies_until_confirmed() {
     r["capabilities"]["nat"] = json!(true);
     post_read(&c, &e2, &r).await;
     let g = generation(&c, &e2).await;
-    let lan = json!({"network": "lan", "ipv6": "reject", "destination": "enforce"});
-    let iot = json!({"network": "iot", "ipv6": "reject", "destination": "monitor"});
+    let lan = json!({"network": "lan", "destination": "enforce"});
+    let iot = json!({"network": "iot", "destination": "monitor"});
     let binding = bind(&c, &e2, json!({"object": "lan", "profile": "home"})).await;
     let v = put_policy(&c, &id2, &g, lan.clone()).await;
     assert!(v["suspended"].is_null(), "{v}");
@@ -2700,7 +2700,7 @@ async fn a_new_controller_suspends_network_policies_until_confirmed() {
     // An unrelated save of the edge, then its settings saved directly with a policy changed.
     let mut def = c.state.config.model().await.unwrap().edges[&id2].clone();
     for d in [def.clone(), {
-        def.settings.unifi.networks[0].ipv6 = picket_api::unifi_nat::Ipv6Dns::Redirect;
+        def.settings.unifi.networks[0].on_full = picket_api::edge_config::OnFull::Servfail;
         def.clone()
     }] {
         update_edge(&c, &id2, &d).await;
@@ -3102,7 +3102,7 @@ async fn live_network_status_updates_policy_ui_without_extra_db_write() {
 
     let (mut ws1, _) = e1.session(hello("b1")).await;
     let initial_nets = json!([{
-        "network": "lan", "generation": g, "redirect": true, "ipv6": "reject", "destination": "off",
+        "network": "lan", "generation": g, "redirect": true, "destination": "off",
         "interface": "br0",
         "families": [{"family": "ipv4", "dns": "missing", "target": "192.168.1.1:5353", "destination": "off"}]
     }]);
@@ -3129,7 +3129,7 @@ async fn live_network_status_updates_policy_ui_without_extra_db_write() {
     // reporting that DNAT is now active (`dns: "redirect"`).
     let mut hb1 = heartbeat("b1", Timestamp::now(), 1000, 0);
     hb1["unifi_networks"] = json!([{
-        "network": "lan", "generation": g, "redirect": true, "ipv6": "reject", "destination": "off",
+        "network": "lan", "generation": g, "redirect": true, "destination": "off",
         "interface": "br0",
         "families": [{"family": "ipv4", "dns": "redirect", "target": "192.168.1.1:5353", "destination": "off"}]
     }]);
@@ -3190,7 +3190,7 @@ async fn nat_results_and_status_at_survive_core_restart() {
     let skewed_ts = Timestamp::from_second(now - 3600).unwrap();
     let mut hb = heartbeat("b1", skewed_ts, 1000, 0);
     hb["unifi_networks"] = json!([{
-        "network": "lan", "generation": g, "redirect": true, "ipv6": "reject", "destination": "off",
+        "network": "lan", "generation": g, "redirect": true, "destination": "off",
         "interface": "br0",
         "families": [{"family": "ipv4", "dns": "redirect", "target": "192.168.1.1:5353", "destination": "off"}]
     }]);
@@ -3836,7 +3836,7 @@ async fn saved_network_policy_can_be_turned_off_before_replacement_controller_re
         &c,
         &e1.id,
         &g1,
-        json!({"network": "lan", "ipv6": "reject", "destination": "enforce"}),
+        json!({"network": "lan", "destination": "enforce"}),
     )
     .await;
     assert_eq!(saved["policy"]["destination"], "enforce", "{saved}");
@@ -3858,7 +3858,7 @@ async fn saved_network_policy_can_be_turned_off_before_replacement_controller_re
             &c,
             &e1.id,
             &g2,
-            json!({"network": "lan", "ipv6": "reject", "destination": "monitor"}),
+            json!({"network": "lan", "destination": "monitor"}),
         )
         .await,
         StatusCode::CONFLICT,
@@ -5158,7 +5158,7 @@ async fn a_network_policy_save_from_an_outdated_base_is_refused() {
     let enforce = json!({"network": "lan", "destination": "enforce"});
     let (st, v) = send_policy_from(&c, &id, &g, unset.clone(), enforce).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    refused(&unset, json!({"network": "lan", "ipv6": "redirect"})).await;
+    refused(&unset, json!({"network": "lan", "on_full": "servfail"})).await;
     refused(&unset, json!({"network": "lan"})).await;
 
     // Another network's policy and the edge's report leave the row's policy as a valid base.
@@ -5172,7 +5172,7 @@ async fn a_network_policy_save_from_an_outdated_base_is_refused() {
     stored_heartbeat(&c, &e1, &mut ws, json!({"type": "heartbeat", "data": hb})).await;
     let rows = policies(&c, &format!("?edge={id}")).await;
     assert!(row(&rows, &id, "lan")["status"].is_object(), "{rows:?}");
-    let both = json!({"network": "lan", "ipv6": "redirect", "destination": "enforce"});
+    let both = json!({"network": "lan", "on_full": "servfail", "destination": "enforce"});
     let (st, v) = send_policy_from(&c, &id, &g, enforced.clone(), both).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     refused(&enforced, json!({"network": "lan", "destination": "monitor"})).await;
@@ -5197,7 +5197,6 @@ async fn network_policy_firewall_scopes_and_modes_round_trip() {
         &g,
         json!({
             "network": "lan",
-            "ipv6": "reject",
             "destination": "enforce",
             "add_entries": true,
             "granularity": "whole_network",
@@ -5222,8 +5221,7 @@ async fn network_policy_firewall_scopes_and_modes_round_trip() {
             &g,
             json!({
                 "network": "lan",
-                "ipv6": "reject",
-                "destination": dest,
+                    "destination": dest,
                 "add_entries": add_entries,
                 "granularity": gran,
                 "on_full": on_full,

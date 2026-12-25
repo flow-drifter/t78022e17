@@ -99,7 +99,6 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
         generation: "g1",
         policy: {
           network: "vpn-1",
-          ipv6: "redirect",
           destination: "monitor",
           add_entries: true,
           granularity: "per_device",
@@ -119,7 +118,6 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
         generation: "g1",
         policy: {
           network: "disabled-1",
-          ipv6: "reject",
           destination: "off",
           add_entries: true,
           granularity: "per_device",
@@ -139,7 +137,6 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
         generation: null,
         policy: {
           network: "old-lan",
-          ipv6: "reject",
           destination: "off",
           add_entries: true,
           granularity: "per_device",
@@ -232,7 +229,6 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
                       ...p,
                       policy: {
                         network: "vpn-1",
-                        ipv6: "reject",
                         destination: "off",
                         add_entries: true,
                         granularity: "per_device",
@@ -279,7 +275,6 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     expect(await screen.findByText("Disabled network cannot be assigned")).toBeInTheDocument();
     expect(screen.getByText("Policy read-only")).toBeInTheDocument();
     expect(screen.getByText("the network is disabled in UniFi")).toBeInTheDocument();
-    expect(screen.getByRole("combobox", { name: "IPv6 DNS" })).toBeDisabled();
     expect(screen.getByRole("combobox", { name: "Destination firewall" })).toBeDisabled();
     v2.unmount();
 
@@ -298,7 +293,7 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     expect(putPolicyCalls[0]).toMatchObject({
       edge: "e1",
       generation: "g1",
-      policy: { network: "vpn-1", ipv6: "reject", destination: "off" },
+      policy: { network: "vpn-1", destination: "off" },
     });
     v3.unmount();
 
@@ -519,7 +514,6 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
               generation: "g1",
               policy: {
                 network: "lan-v6",
-                ipv6: "redirect",
                 destination: "off",
                 add_entries: true,
                 granularity: "per_device",
@@ -533,7 +527,7 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
                 families: [
                   { family: "ipv4", dns: "redirect", target: "192.168.10.1:5353", destination: "off" },
                   ...(ipv6Verified
-                    ? [{ family: "ipv6", dns: "redirect", target: "[fd00:10::1]:5353", destination: "off" }]
+                    ? [{ family: "ipv6", dns: "reject", destination: "off" }]
                     : []),
                 ],
               },
@@ -547,18 +541,6 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
                   target: "192.168.10.1:5353",
                   at: 1_766_145_600,
                 },
-                ...(ipv6Verified
-                  ? [
-                      {
-                        key: "e1:lan-v6:ipv6",
-                        generation: "g1",
-                        family: "ipv6",
-                        state: "verified",
-                        target: "[fd00:10::1]:5353",
-                        at: 1_766_145_600,
-                      },
-                    ]
-                  : []),
               ],
               editable: true,
               off_only: false,
@@ -570,7 +552,6 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
               generation: "g1",
               policy: {
                 network: "lan-conflict",
-                ipv6: "reject",
                 destination: "off",
                 add_entries: true,
                 granularity: "per_device",
@@ -601,7 +582,6 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
               generation: "g1",
               policy: {
                 network: "lan-helper-fail",
-                ipv6: "reject",
                 destination: "off",
                 add_entries: true,
                 granularity: "per_device",
@@ -676,7 +656,6 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
             generation: "g1",
             policy: {
               network: "guest",
-              ipv6: "reject",
               destination: "off",
               add_entries: true,
               granularity: "per_device",
@@ -891,7 +870,6 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
             generation: "g1",
             policy: {
               network: "lan-live",
-              ipv6: "reject",
               destination: "off",
               add_entries: true,
               granularity: "per_device",
@@ -903,7 +881,6 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
               network: "lan-live",
               generation: "g1",
               redirect: true,
-              ipv6: "reject",
               destination: "off",
               interface: "br0",
               // IPv6 family erroneously reports "redirect" instead of "reject" — must NOT verify as green.

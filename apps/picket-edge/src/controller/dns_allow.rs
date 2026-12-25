@@ -4,27 +4,21 @@
 //! A redirect rewrites port 53 to the edge's DNS port before the zone firewall sees the query. A
 //! zone that doesn't allow everything to the gateway (`Hotspot` and `Dmz` by default, or any zone
 //! with an administrator's `Block All`) then drops it, though it allows port 53. The edge keeps
-//! one `ALLOW` policy ([`super::dns_firewall::PolicyKind::RedirectDns`]) per address family in each
-//! zone that holds a redirected network, limited to those networks and to the ports redirects go to.
+//! one IPv4 `ALLOW` policy ([`super::dns_firewall::PolicyKind::RedirectDns`]) in each zone that holds
+//! a redirected network, limited to those networks and to the ports redirects go to.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use picket_api::unifi_nat::{Family, NatIntent, NatRule, RuleState};
+use picket_api::unifi_nat::{NatIntent, NatRule, RuleState};
 use picket_unifi::api::{FirewallPolicy, FirewallZone, WNetwork};
 use serde_json::Value;
 
 /// The networks Picket redirects and the ports their DNS arrives on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Redirects {
-    /// By the network's `_id`.
-    pub networks: BTreeMap<String, RedirectedNetwork>,
+    /// By the network's `_id`: its name, when known.
+    pub networks: BTreeMap<String, Option<String>>,
     pub ports: BTreeSet<u16>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RedirectedNetwork {
-    pub name: Option<String>,
-    pub families: BTreeSet<Family>,
 }
 
 impl Redirects {
@@ -39,9 +33,8 @@ impl Redirects {
     ) -> Self {
         let mut out = Self::default();
         for i in intents.iter().filter(|i| i.generation == generation) {
-            let n = out.networks.entry(i.network.clone()).or_default();
-            n.name = n.name.take().or_else(|| i.network_name.clone());
-            n.families.insert(i.family);
+            let name = out.networks.entry(i.network.clone()).or_default();
+            *name = name.take().or_else(|| i.network_name.clone());
             out.ports.extend(i.target.map(|t| t.port()));
         }
         for r in rules.filter(|r| {
@@ -52,8 +45,7 @@ impl Redirects {
                     RuleState::Owned | RuleState::Creating | RuleState::Unknown
                 )
         }) {
-            let n = out.networks.entry(r.network.clone()).or_default();
-            n.families.insert(r.family);
+            out.networks.entry(r.network.clone()).or_default();
             out.ports.extend(r.target.map(|t| t.port()));
         }
         if !out.networks.is_empty() {
@@ -65,7 +57,7 @@ impl Redirects {
     fn name_of(&self, id: &str) -> String {
         self.networks
             .get(id)
-            .and_then(|n| n.name.clone())
+            .and_then(Clone::clone)
             .unwrap_or_else(|| id.to_owned())
     }
 
@@ -76,7 +68,6 @@ impl Redirects {
         }
         vec![Blocked {
             zone: None,
-            family: None,
             networks: self.networks.keys().map(|id| self.name_of(id)).collect(),
             ports: self.ports.clone(),
             why: why.to_owned(),
@@ -89,19 +80,16 @@ impl Redirects {
 pub struct Blocked {
     /// The zone's name, when known.
     pub zone: Option<String>,
-    pub family: Option<Family>,
     /// The networks' names.
     pub networks: Vec<String>,
     pub ports: BTreeSet<u16>,
     pub why: String,
 }
 
-/// The networks of one zone redirected in one address family: a network that rejects IPv6 DNS gets
-/// no way to the port over IPv6 from another that redirects it.
+/// The redirected networks of one zone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZoneRedirects {
     pub zone: FirewallZone,
-    pub family: Family,
     /// The networks' `_id`s.
     pub ids: BTreeSet<String>,
     /// The networks' names by their Integration API id.
@@ -113,17 +101,9 @@ impl ZoneRedirects {
     pub fn blocked(&self, why: &str) -> Blocked {
         Blocked {
             zone: Some(self.zone.name.clone()),
-            family: Some(self.family),
             networks: self.networks.values().cloned().collect(),
             ports: self.ports.clone(),
             why: why.to_owned(),
-        }
-    }
-
-    pub fn ip_version(&self) -> &'static str {
-        match self.family {
-            Family::Ipv4 => "IPV4",
-            Family::Ipv6 => "IPV6",
         }
     }
 }
@@ -136,9 +116,9 @@ pub fn by_zone(
     listed: &[WNetwork],
     zones: &[FirewallZone],
 ) -> (Vec<ZoneRedirects>, Vec<Blocked>) {
-    let mut found: BTreeMap<(&str, Family), ZoneRedirects> = BTreeMap::new();
+    let mut found: BTreeMap<&str, ZoneRedirects> = BTreeMap::new();
     let mut lost = redirects.clone();
-    for (id, r) in &redirects.networks {
+    for id in redirects.networks.keys() {
         let live = listed.iter().find(|n| n.id == *id);
         let ids = [Some(id.as_str()), live.and_then(|n| n.external_id.as_deref())];
         let Some((zone, api_id)) = zones.iter().find_map(|z| {
@@ -152,19 +132,14 @@ pub fn by_zone(
             .map(|n| n.name.clone())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| redirects.name_of(id));
-        for family in &r.families {
-            let entry = found
-                .entry((zone.id.as_str(), *family))
-                .or_insert_with(|| ZoneRedirects {
-                    zone: zone.clone(),
-                    family: *family,
-                    ids: BTreeSet::new(),
-                    networks: BTreeMap::new(),
-                    ports: redirects.ports.clone(),
-                });
-            entry.ids.insert(id.clone());
-            entry.networks.insert(api_id.clone(), name.clone());
-        }
+        let entry = found.entry(zone.id.as_str()).or_insert_with(|| ZoneRedirects {
+            zone: zone.clone(),
+            ids: BTreeSet::new(),
+            networks: BTreeMap::new(),
+            ports: redirects.ports.clone(),
+        });
+        entry.ids.insert(id.clone());
+        entry.networks.insert(api_id.clone(), name);
     }
     let lost = lost.all_blocked("UniFi lists them in no firewall zone Picket manages");
     (found.into_values().collect(), lost)
@@ -253,12 +228,12 @@ fn matched_protocols(p: &FirewallPolicy) -> (bool, bool) {
 
 /// Whether `p`'s source and IP version match any of `z`'s traffic.
 pub fn touches(p: &FirewallPolicy, z: &ZoneRedirects) -> bool {
-    matches_family(p, z) && !matched_networks(p, z).is_empty()
+    matches_ipv4(p) && !matched_networks(p, z).is_empty()
 }
 
-fn matches_family(p: &FirewallPolicy, z: &ZoneRedirects) -> bool {
+fn matches_ipv4(p: &FirewallPolicy) -> bool {
     let scope = p.ip_protocol_scope.ip_version.as_str();
-    scope.eq_ignore_ascii_case("IPV4_AND_IPV6") || scope.eq_ignore_ascii_case(z.ip_version())
+    scope.eq_ignore_ascii_case("IPV4_AND_IPV6") || scope.eq_ignore_ascii_case("IPV4")
 }
 
 /// The redirected DNS of `z` that the administrators' policies ordered above Picket's (`own`)
@@ -289,7 +264,7 @@ pub fn blocked_above(
         .iter()
         .take_while(|id| Some(id.as_str()) != own)
         .filter_map(|id| policies.get(id.as_str()))
-        .filter(|p| p.enabled && matches_family(p, z))
+        .filter(|p| p.enabled && matches_ipv4(p))
     {
         let networks = matched_networks(p, z);
         let ports = matched_ports(p, z);

@@ -169,7 +169,9 @@ after ordinary query history expires.
   cannot replace a complete snapshot. Failure to read adoption state cannot
   turn infrastructure into an ungrouped client. Reconcile after reconnects.
   Webhook delivery cannot prove a membership or port change.
-- Verify redirects separately for each address family. Leave owned redirects in
+- Redirect IPv4 DNS and always reject IPv6 DNS, and verify each separately. IPv6 DNS isn't redirected:
+  any IPv6 NAT rule makes UniFi switch the gateway's hardware acceleration off, and it stays off
+  (#2395; `docs/unifi-dns-redirection.md`, "IPv6 DNS"). Leave owned redirects in
   place on an unexpected stop. A planned decommission must account for each
   owned rule. Never remove a rule solely because its name looks familiar.
 - An existing UniFi block still applies in Monitor and Off. Enforce requires a

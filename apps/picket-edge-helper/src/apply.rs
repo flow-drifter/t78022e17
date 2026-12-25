@@ -67,7 +67,6 @@ struct Redirect {
     #[serde(deserialize_with = "interfaces")]
     interfaces: Vec<IfName>,
     port: u16,
-    ipv6: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -99,7 +98,6 @@ impl Apply {
                 .map(|r| RedirectCheck {
                     interfaces: r.interfaces.iter().map(IfName::to_string).collect(),
                     port: r.port,
-                    ipv6: r.ipv6,
                 })
                 .collect(),
             unifi_dot_managed: self.unifi_dot_managed,

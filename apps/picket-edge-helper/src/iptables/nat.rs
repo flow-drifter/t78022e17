@@ -675,8 +675,8 @@ fn redirect_coverage_within(
                 Ok(Carried::BeforeSignIn) if covered(&classes(DNS_PORT, Tri::Always)) => {
                     Coverage::AfterSignIn
                 }
-                // UniFi's chain for them is empty (IPv6): they go on to Picket's redirect. Asked
-                // second, as a listener on port 53 can't be told from UniFi's resolver.
+                // UniFi's chain for them is empty: they go on to Picket's redirect. Asked second,
+                // as a listener on port 53 can't be told from UniFi's resolver.
                 Ok(Carried::BeforeSignIn) if covered(&classes(port, Tri::Always)) => Coverage::Redirect,
                 Ok(Carried::BeforeSignIn) => Coverage::Missing(Some(format!(
                     "DNS with UniFi's hotspot mark {:#x} isn't shown to reach UniFi's resolver on port 53 or Picket's port {port}",

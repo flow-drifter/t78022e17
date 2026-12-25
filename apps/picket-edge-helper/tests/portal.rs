@@ -86,23 +86,20 @@ fn check(interfaces: &[&str], port: u16) -> ApplyRequest {
         redirect: vec![RedirectCheck {
             interfaces: interfaces.iter().map(|s| s.to_string()).collect(),
             port,
-            ipv6: true,
         }],
         ..req(&[("br0", FwMode::Enforce)])
     }
 }
 
-/// `coverage` and `reason` of `iface`, the same in both families.
+/// `coverage` and `reason` of `iface`'s IPv4 redirect.
 fn coverage(c: &Conditions, iface: &str) -> (String, Option<String>) {
-    let found: Vec<_> = c
+    let mut found = c
         .dns_coverage
         .iter()
-        .filter(|d| d.interface == iface)
-        .map(|d| (d.coverage.clone(), d.reason.clone()))
-        .collect();
-    assert_eq!(found.len(), 2, "{c:?}");
-    assert_eq!(found[0].0, found[1].0, "{c:?}");
-    found[0].clone()
+        .filter(|d| d.interface == iface && d.family == "ipv4");
+    let d = found.next().unwrap();
+    assert!(found.next().is_none(), "{c:?}");
+    (d.coverage.clone(), d.reason.clone())
 }
 
 #[test]
@@ -135,7 +132,7 @@ fn the_guest_network_is_redirected_after_sign_in_without_an_alert() {
     let c = g.e.pass(Mode::Reassert).conditions;
     assert_eq!(coverage(&c, "br0"), ("redirect".into(), None));
     assert_eq!(coverage(&c, "br10"), ("missing".into(), None));
-    assert_eq!(c.redirect_missing, ["ipv4", "ipv6"]);
+    assert_eq!(c.redirect_missing, ["ipv4"]);
 }
 
 /// A port change is confirmed for both networks once their rules move, and conntrack is flushed.
@@ -144,7 +141,7 @@ fn a_port_change_is_proven_beside_a_guest_network() {
     let mut g = gateway(RULE);
     g.apply(&check(&["br0", "br10"], 5335));
     let c = g.apply(&check(&["br0", "br10"], 5336)).conditions;
-    assert_eq!(c.redirect_missing, ["ipv4", "ipv6"]);
+    assert_eq!(c.redirect_missing, ["ipv4"]);
     for f in Family::BOTH {
         g.b.set_table(f, TableName::Nat, &nat(f, RULE, 5336));
     }
@@ -154,10 +151,11 @@ fn a_port_change_is_proven_beside_a_guest_network() {
     assert!(
         c.dns_coverage
             .iter()
+            .filter(|d| d.family == "ipv4")
             .all(|d| d.listener.is_some_and(|l| l.port == 5336) && !d.conntrack_pending),
         "{c:?}"
     );
-    assert_eq!(g.b.st().conntrack_flushes.len(), 4);
+    assert_eq!(g.b.st().conntrack_flushes.len(), 2);
 }
 
 #[test]
@@ -191,7 +189,7 @@ fn an_unknown_mark_stays_unproven() {
             reason.as_deref().unwrap().contains(why),
             "{reason:?} without {why}"
         );
-        assert_eq!(c.redirect_missing, ["ipv4", "ipv6"]);
+        assert_eq!(c.redirect_missing, ["ipv4"]);
     };
     for (table, rule) in [
         (
@@ -278,7 +276,7 @@ fn a_removed_redirect_is_watched_past_an_unreadable_table() {
         g.b.set_table(f, TableName::Nat, "-P PREROUTING ACCEPT\n");
     }
     g.e.pass(Mode::Reassert);
-    assert_eq!(g.b.st().conntrack_flushes.len(), 2);
+    assert_eq!(g.b.st().conntrack_flushes.len(), 1);
 }
 
 /// The redirect stays known while a table can't be read: a network unbound in that time is still
@@ -296,7 +294,7 @@ fn an_undecided_pass_keeps_the_redirect_last_seen() {
         g.b.set_table(f, TableName::Nat, "-P PREROUTING ACCEPT\n");
     }
     g.e.pass(Mode::Reassert);
-    assert_eq!(g.b.st().conntrack_flushes.len(), 2);
+    assert_eq!(g.b.st().conntrack_flushes.len(), 1);
 }
 
 /// Marked queries that may reach a port other than UniFi's resolver (an old Picket port, say)
@@ -329,54 +327,41 @@ fn nat_portal_chain(f: Family, port: u16, keep: impl Fn(&str) -> bool) -> String
         .collect()
 }
 
-/// What br10 reports in one family.
-fn guest_state(c: &Conditions, family: &str) -> String {
-    let mut found = c
-        .dns_coverage
-        .iter()
-        .filter(|d| d.interface == "br10" && d.family == family);
-    let state = found.next().unwrap().coverage.clone();
-    assert!(found.next().is_none(), "{c:?}");
-    state
-}
-
-/// UniFi's IPv6 chain for guests who haven't signed in is empty (issue #2123): their queries go on
-/// to Picket's redirect, so IPv6 is redirected for everyone, and a port change is confirmed.
+/// UniFi's chain for guests who haven't signed in is empty: their queries go on to Picket's
+/// redirect, so everyone is redirected, and a port change is confirmed.
 #[test]
 fn an_empty_portal_chain_leaves_the_guest_network_redirected() {
     let mut g = gateway(RULE);
-    let v6 = |port| nat_portal_chain(Family::V6, port, |_| false);
-    g.b.set_table(Family::V6, TableName::Nat, &v6(5335));
+    let empty = |port| nat_portal_chain(Family::V4, port, |_| false);
+    g.b.set_table(Family::V4, TableName::Nat, &empty(5335));
     let c = g.apply(&check(&["br0", "br10"], 5335)).conditions;
     assert_eq!(coverage(&c, "br0"), ("redirect".into(), None));
-    assert_eq!(guest_state(&c, "ipv4"), AFTER_SIGN_IN);
-    assert_eq!(guest_state(&c, "ipv6"), "redirect");
+    assert_eq!(coverage(&c, "br10"), ("redirect".into(), None));
     assert!(c.redirect_missing.is_empty(), "{c:?}");
 
     // The rules still lead to the old port: nothing is confirmed.
     let c = g.apply(&check(&["br0", "br10"], 5336)).conditions;
-    assert_eq!(guest_state(&c, "ipv6"), "missing");
-    assert_eq!(c.redirect_missing, ["ipv4", "ipv6"]);
-    g.b.set_table(Family::V4, TableName::Nat, &nat(Family::V4, RULE, 5336));
-    g.b.set_table(Family::V6, TableName::Nat, &v6(5336));
+    assert_eq!(coverage(&c, "br10").0, "missing");
+    assert_eq!(c.redirect_missing, ["ipv4"]);
+    g.b.set_table(Family::V4, TableName::Nat, &empty(5336));
     g.b.st().conntrack_flushes.clear();
     let c = g.e.pass(Mode::Reassert).conditions;
-    assert_eq!(guest_state(&c, "ipv4"), AFTER_SIGN_IN);
-    assert_eq!(guest_state(&c, "ipv6"), "redirect");
+    assert_eq!(coverage(&c, "br10"), ("redirect".into(), None));
     assert!(c.redirect_missing.is_empty(), "{c:?}");
     assert!(
         c.dns_coverage
             .iter()
+            .filter(|d| d.family == "ipv4")
             .all(|d| d.listener.is_some_and(|l| l.port == 5336) && !d.conntrack_pending),
         "{c:?}"
     );
-    assert_eq!(g.b.st().conntrack_flushes.len(), 4);
+    assert_eq!(g.b.st().conntrack_flushes.len(), 2);
 
     // UniFi's resolver takes the marked queries once the chain has its rules: flows are flushed.
     g.b.st().conntrack_flushes.clear();
-    g.b.set_table(Family::V6, TableName::Nat, &nat(Family::V6, RULE, 5336));
+    g.b.set_table(Family::V4, TableName::Nat, &nat(Family::V4, RULE, 5336));
     let c = g.e.pass(Mode::Reassert).conditions;
-    assert_eq!(guest_state(&c, "ipv6"), AFTER_SIGN_IN);
+    assert_eq!(coverage(&c, "br10").0, AFTER_SIGN_IN);
     assert_eq!(g.b.st().conntrack_flushes.len(), 1);
 }
 
@@ -395,7 +380,7 @@ fn a_portal_chain_for_one_protocol_leaves_the_guest_network_unproven() {
         let (state, reason) = coverage(&c, "br10");
         assert_eq!(state, "missing", "{proto}");
         assert!(reason.unwrap().contains("Picket's port 5335"), "{proto}");
-        assert_eq!(c.redirect_missing, ["ipv4", "ipv6"], "{proto}");
+        assert_eq!(c.redirect_missing, ["ipv4"], "{proto}");
     }
 }
 
@@ -474,7 +459,7 @@ fn a_redirect_proven_again_after_an_undecided_pass_flushes() {
     for _ in 0..2 {
         let c = g.e.pass(Mode::Reassert).conditions;
         assert_eq!(coverage(&c, "br0"), ("redirect".into(), None));
-        assert_eq!(g.b.st().conntrack_flushes.len(), 2);
+        assert_eq!(g.b.st().conntrack_flushes.len(), 1);
     }
 }
 
@@ -493,7 +478,7 @@ fn a_redirect_proven_again_after_a_failed_read_flushes() {
     for _ in 0..2 {
         g.e.pass(Mode::Reassert);
         let st = g.b.st();
-        assert_eq!(st.conntrack_flushes.len(), 1, "once, the failed family alone");
+        assert_eq!(st.conntrack_flushes.len(), 1, "once");
         assert_eq!(st.conntrack_flushes[0].0, Family::V4);
     }
 
@@ -504,7 +489,7 @@ fn a_redirect_proven_again_after_a_failed_read_flushes() {
     g.b.st().addr_fail = false;
     for _ in 0..2 {
         g.e.pass(Mode::Reassert);
-        assert_eq!(g.b.st().conntrack_flushes.len(), 2, "once in both families");
+        assert_eq!(g.b.st().conntrack_flushes.len(), 1, "once");
     }
 }
 
@@ -520,7 +505,7 @@ fn removing_the_portal_flushes_the_guest_networks_flows() {
     let c = g.e.pass(Mode::Reassert).conditions;
     assert_eq!(coverage(&c, "br10"), ("redirect".into(), None));
     let flushed = std::mem::take(&mut g.b.st().conntrack_flushes);
-    assert_eq!(flushed.len(), 2, "br10 alone, in both families: {flushed:?}");
+    assert_eq!(flushed.len(), 1, "br10 alone: {flushed:?}");
 }
 
 /// A VLAN on a bridge may get packets the bridge's rules marked under the bridge's name.
@@ -555,7 +540,8 @@ fn a_long_rule_is_cut_in_the_reason() {
     );
 }
 
-/// Without the rule nothing more is read; with it, `ebtables` once a pass for both families.
+/// Without the rule nothing more is read; with it, `ebtables` and IPv4's
+/// tables, once a pass.
 #[test]
 fn the_extra_tables_are_read_only_beside_a_guest_network() {
     let mut g = gateway("");
@@ -572,5 +558,5 @@ fn the_extra_tables_are_read_only_beside_a_guest_network() {
     assert_eq!(extra(&g), (0, 0));
     let mut g = gateway(RULE);
     g.apply(&check(&["br0", "br10"], 5335));
-    assert_eq!(extra(&g), (3, 4));
+    assert_eq!(extra(&g), (3, 2));
 }

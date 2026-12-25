@@ -224,10 +224,11 @@ pub struct Engine<B: Backend> {
     /// in place: an object that still holds them was changed on request, not by something else.
     last_rules: HashMap<(Family, Obj), Vec<String>>,
     counter_last: HashMap<(Family, &'static str), u64>,
-    /// Per family checked: each redirect interface and what is proven of its redirect, or why
-    /// nothing can be proven (its nat table or the gateway's addresses can't be read). A failed
-    /// read never keeps an earlier result: the redirect or its listener may have changed since.
-    redirect_cov: BTreeMap<Family, Result<BTreeMap<String, Coverage>, String>>,
+    /// Each redirect interface and what is proven of its (IPv4) redirect, or why nothing can be
+    /// proven (the nat table or the gateway's addresses can't be read); `None` without a check. A
+    /// failed read never keeps an earlier result: the redirect or its listener may have changed
+    /// since.
+    redirect_cov: Option<Result<BTreeMap<String, Coverage>, String>>,
     /// Last verified redirect per `(family, interface)` (`Some` when redirecting,
     /// `None` when missing), used to detect bind/unbind/port-move/portal transitions for conntrack flush.
     redirect_seen: BTreeMap<(Family, String), Option<SeenRedirect>>,
@@ -314,7 +315,7 @@ impl<B: Backend> Engine<B> {
             last_ok: HashMap::new(),
             last_rules: HashMap::new(),
             counter_last: HashMap::new(),
-            redirect_cov: BTreeMap::new(),
+            redirect_cov: None,
             redirect_seen: BTreeMap::new(),
             removed_redirects: BTreeMap::new(),
             pending_conntrack_flushes: BTreeMap::new(),
@@ -954,43 +955,35 @@ impl<B: Backend> Engine<B> {
             self.check_removed_redirects(&nat.tables, &marks, now);
         }
         if checks.is_empty() {
-            self.redirect_cov.clear();
+            self.redirect_cov = None;
             self.flush_pending_conntrack(now, pending);
             return nat.restored;
         }
         // A positive result can retire a working listener. Never use the
         // filter cache to prove a wildcard DNAT target is still local.
-        let mut cov = if addresses_read {
+        let cov = if addresses_read {
             self.redirect_check(&nat.tables, &checks, &marks, now)
         } else {
-            BTreeMap::new()
+            None
         };
-        let any_v6 = checks.iter().any(|r| r.ipv6);
-        for f in Family::BOTH {
-            if f == Family::V6 && !any_v6 {
-                self.redirect_cov.remove(&f);
-                continue;
+        // Only this pass's read proves anything: a failed one reports the redirect unverified,
+        // never its last result (the redirect or the listener it must reach may have changed).
+        let f = Family::V4;
+        let v = match (nat.failed.remove(&f), cov) {
+            (Some(e), _) => Err(e),
+            (None, Some(m)) => {
+                self.note_redirect_coverage(f, &m, &desired_keys, now);
+                Ok(m)
             }
-            // Only this pass's read proves anything: a failed one reports the family unverified,
-            // never its last result (the redirect or the listener it must reach may have changed).
-            let v = match (nat.failed.remove(&f), cov.remove(&f)) {
-                (Some(e), _) => Err(e),
-                (None, Some(m)) => {
-                    self.note_redirect_coverage(f, &m, &desired_keys, now);
-                    Ok(m)
-                }
-                (None, None) => Err(self.missing_addrs_reason(now)),
-            };
-            if v.is_err() {
-                // Queries may go elsewhere until the redirects are proven again.
-                for (_, seen) in self.redirect_seen.iter_mut().filter(|((k, _), _)| *k == f) {
-                    if let Some(seen) = seen {
-                        seen.undecided = true;
-                    }
-                }
+            (None, None) => Err(self.missing_addrs_reason(now)),
+        };
+        if v.is_err() {
+            // Queries may go elsewhere until the redirects are proven again.
+            for seen in self.redirect_seen.values_mut().flatten() {
+                seen.undecided = true;
             }
-            self.redirect_cov.insert(f, v);
         }
+        self.redirect_cov = Some(v);
         self.flush_pending_conntrack(now, pending);
         nat.restored
     }
@@ -1320,10 +1313,9 @@ fn desired_redirect_keys(checks: &[RedirectCheck]) -> BTreeMap<(Family, String),
     checks
         .iter()
         .flat_map(|r| {
-            Family::BOTH
-                .into_iter()
-                .filter(move |f| *f == Family::V4 || r.ipv6)
-                .flat_map(move |f| r.interfaces.iter().map(move |i| ((f, i.clone()), r.port)))
+            r.interfaces
+                .iter()
+                .map(move |i| ((Family::V4, i.clone()), r.port))
         })
         .collect()
 }
@@ -1464,26 +1456,15 @@ impl<B: Backend> Engine<B> {
         checks: &[RedirectCheck],
         marks: &BTreeMap<Family, Result<Marks, String>>,
         now: Duration,
-    ) -> BTreeMap<Family, BTreeMap<String, Coverage>> {
-        let Some((_, addrs)) = self.addrs.as_ref().filter(|(at, _)| *at == now) else {
-            return BTreeMap::new();
-        };
+    ) -> Option<BTreeMap<String, Coverage>> {
+        let (_, addrs) = self.addrs.as_ref().filter(|(at, _)| *at == now)?;
+        let (f, t) = tables.iter().find(|(f, _)| *f == Family::V4)?;
         let none = Ok(Marks::default());
-        let mut out: BTreeMap<Family, BTreeMap<String, Coverage>> = BTreeMap::new();
-        for (f, t) in tables {
-            let marks = marks.get(f).unwrap_or(&none);
-            for r in checks.iter().filter(|r| *f == Family::V4 || r.ipv6) {
-                out.entry(*f).or_default().extend(redirect_coverage(
-                    t,
-                    *f,
-                    &r.interfaces,
-                    r.port,
-                    addrs,
-                    marks,
-                ));
-            }
-        }
-        out
+        let marks = marks.get(f).unwrap_or(&none);
+        let cov = checks
+            .iter()
+            .flat_map(|r| redirect_coverage(t, *f, &r.interfaces, r.port, addrs, marks));
+        Some(cov.collect())
     }
 
     /// The gateway's cached interface addresses for filter-scope verification (source-scoped
@@ -1576,14 +1557,13 @@ impl<B: Backend> Engine<B> {
     }
 
     /// What the last pass proved of `iface`'s port-53 traffic ([`DnsCoverage::coverage`]), if
-    /// anything, or why it couldn't tell. `redirect`: a redirect is wanted, else IPv6's reject.
-    fn interception(&self, f: Family, redirect: bool, iface: &str) -> Result<Option<&'static str>, &String> {
-        if !redirect {
-            // No IPv6 redirect asked for: only a verified reject counts.
+    /// anything, or why it couldn't tell: IPv4's redirect, or IPv6's reject.
+    fn interception(&self, f: Family, iface: &str) -> Result<Option<&'static str>, &String> {
+        if f == Family::V6 {
             let reached = self.dns6_reached.as_ref()?;
             return Ok((reached.get(iface) == Some(&true)).then_some("reject"));
         }
-        let Some(cov) = self.redirect_cov.get(&f) else {
+        let Some(cov) = self.redirect_cov.as_ref() else {
             return Ok(None);
         };
         match cov.as_ref()?.get(iface) {
@@ -1598,8 +1578,7 @@ impl<B: Backend> Engine<B> {
         for f in Family::BOTH {
             for r in &self.desired.redirect {
                 for iface in &r.interfaces {
-                    let redirect = f == Family::V4 || r.ipv6;
-                    let proven = self.interception(f, redirect, iface);
+                    let proven = self.interception(f, iface);
                     // While the bypass is wanted neither redirect nor IPv6 reject coverage counts,
                     // even if read back in place (insertion may have failed): recovery promises
                     // none is reported while bypass is active.
@@ -1624,7 +1603,7 @@ impl<B: Backend> Engine<B> {
                     let flush = self
                         .pending_conntrack_flushes
                         .get(&(f, iface.clone()))
-                        .filter(|_| redirect);
+                        .filter(|_| f == Family::V4);
                     let conntrack_pending = flush.is_some();
                     let redirected = matches!(coverage, "redirect" | AFTER_SIGN_IN);
                     let stuck = flush.and_then(|e| e.stuck).filter(|_| redirected).map(|s| {

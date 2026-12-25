@@ -284,7 +284,6 @@ const PROFILE_SETTINGS: readonly ResourceSettingSpec[] = [
 
 const NETWORK_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "networks", field: "Default profile", aliases: "network profile dns assignment" },
-  { page: "networks", field: "IPv6 DNS", aliases: "network ipv6 policy" },
   { page: "networks", field: "Destination firewall", aliases: "network firewall monitor enforce" },
   { page: "networks", field: "Admit entries from DNS answers", aliases: "network firewall destination" },
   { page: "networks", field: "Firewall scope", aliases: "network firewall granularity global all devices gateway" },
@@ -495,7 +494,7 @@ function addProfileSettingHits(map: Map<string, LiveSettingHit>, profiles: reado
 
 function networkSettingVisible(field: string, policyRow: PolicyRow | undefined): boolean {
   const policy = policyRow?.policy;
-  if (field === "IPv6 DNS" || field === "Destination firewall") {
+  if (field === "Destination firewall") {
     return Boolean(policyRow && policyRow.editable && !policyRow.off_only);
   }
   const firewallOn = Boolean(policyRow && policyRow.editable && !policyRow.off_only && policy && policy.destination !== "off");

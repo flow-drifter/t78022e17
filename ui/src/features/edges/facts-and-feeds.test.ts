@@ -159,7 +159,7 @@ describe("edge facts and release wording", () => {
         network: "lan",
         name: "Home LAN",
         generation: "gen-1",
-        policy: { network: "lan", ipv6: "redirect", destination: "enforce" },
+        policy: { network: "lan", destination: "enforce" },
         redirect: true,
         suspended: null,
         status: {

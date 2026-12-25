@@ -31,7 +31,6 @@ use http::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use picket_api::unifi::{ControllerError, is_object_id};
-use picket_api::unifi_nat::Family;
 use picket_unifi::api::{
     DpiApplication, FirewallIpProtocolScope, FirewallPolicy, FirewallPolicyAction, FirewallPolicyEndpoint,
     FirewallPolicyOrdering, FirewallPolicyOrderingEnvelope, FirewallPolicyRequest, FirewallZone,
@@ -75,7 +74,7 @@ pub enum PolicyKind {
     ExternalDns,
     ExternalDpiDns,
     /// Lets the DNS of redirected networks reach the edge's port; the others block.
-    RedirectDns(Family),
+    RedirectDns,
 }
 
 impl PolicyKind {
@@ -84,8 +83,7 @@ impl PolicyKind {
             Self::GatewayDns => "gw",
             Self::ExternalDns => "ext",
             Self::ExternalDpiDns => "app",
-            Self::RedirectDns(Family::Ipv4) => "redirect4",
-            Self::RedirectDns(Family::Ipv6) => "redirect6",
+            Self::RedirectDns => "redirect4",
         }
     }
 
@@ -94,8 +92,7 @@ impl PolicyKind {
             Self::GatewayDns => "DNS-GW",
             Self::ExternalDns => "DNS-Ext",
             Self::ExternalDpiDns => "DNS-App",
-            Self::RedirectDns(Family::Ipv4) => "DNS-Allow4",
-            Self::RedirectDns(Family::Ipv6) => "DNS-Allow6",
+            Self::RedirectDns => "DNS-Allow4",
         }
     }
 
@@ -104,7 +101,7 @@ impl PolicyKind {
             Self::GatewayDns => format!("dns_fw:gateway_dns:{zone_id}"),
             Self::ExternalDns => format!("dns_fw:external_dns:{zone_id}"),
             Self::ExternalDpiDns => format!("dns_fw:external_dpi_dns:{zone_id}"),
-            Self::RedirectDns(f) => format!("dns_fw:redirect_dns_{}:{zone_id}", f.as_str()),
+            Self::RedirectDns => format!("dns_fw:redirect_dns_ipv4:{zone_id}"),
         }
     }
 
@@ -262,7 +259,7 @@ impl DesiredPolicy {
     }
 
     fn redirect_dns(z: &ZoneRedirects, gateway_zone_id: &str) -> Self {
-        let kind = z.kind();
+        let kind = PolicyKind::RedirectDns;
         let zone = &z.zone;
         let ports: Vec<u16> = z.ports.iter().copied().collect();
         let networks: BTreeSet<String> = z.networks.keys().cloned().collect();
@@ -282,7 +279,7 @@ impl DesiredPolicy {
             "type": "NETWORK",
             "networkFilter": {"networkIds": &networks, "matchOpposite": false},
         }));
-        request.ip_protocol_scope.ip_version = z.ip_version().into();
+        request.ip_protocol_scope.ip_version = "IPV4".into();
         // Every query would be logged.
         request.logging_enabled = false;
         Self {
@@ -1080,12 +1077,8 @@ fn build_desired_policies(
 }
 
 impl ZoneRedirects {
-    fn kind(&self) -> PolicyKind {
-        PolicyKind::RedirectDns(self.family)
-    }
-
     fn key(&self) -> String {
-        self.kind().logical_key(&self.zone.id)
+        PolicyKind::RedirectDns.logical_key(&self.zone.id)
     }
 }
 
@@ -1306,7 +1299,7 @@ impl<'a> ReconcileCtx<'a> {
                 Ok(None) => self.create_managed_policy(want).await,
                 Err(()) => None,
             };
-            if matches!(want.kind, PolicyKind::RedirectDns(_))
+            if matches!(want.kind, PolicyKind::RedirectDns)
                 && managed_id.is_none()
                 && let Some(e) = &self.last_error
             {
@@ -1605,7 +1598,7 @@ impl<'a> ReconcileCtx<'a> {
         let own = self.tracked.iter().find(|t| t.logical_key == z.key());
         let released = own.is_some_and(|t| t.released);
         let own = own.filter(|t| !t.released).map(|t| t.unifi_id.as_str());
-        let written = self.verified(desired, live_by_id, z.kind(), zone);
+        let written = self.verified(desired, live_by_id, PolicyKind::RedirectDns, zone);
         let placed = written && self.ordered_gw_zones.contains(zone);
         let outdated = if !written && own.is_some_and(|id| live_by_id.contains_key(id)) {
             z.ids.clone()
@@ -1754,7 +1747,7 @@ pub async fn reconcile(
         keep_keys.extend(
             site.target_zones
                 .iter()
-                .flat_map(|z| Family::BOTH.map(|f| PolicyKind::RedirectDns(f).logical_key(&z.id))),
+                .map(|z| PolicyKind::RedirectDns.logical_key(&z.id)),
         );
     }
     if !ctx.aborted {

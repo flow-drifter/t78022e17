@@ -77,7 +77,6 @@ impl Desired {
             redirect.push(RedirectCheck {
                 interfaces: names.into_iter().collect(),
                 port: rd.port,
-                ipv6: rd.ipv6,
             });
         }
         Ok(Self {
@@ -103,12 +102,11 @@ impl Desired {
         }
     }
 
-    /// Redirect interfaces that get the IPv6 DNS reject (`redirect.ipv6: false`), sorted.
+    /// Redirect interfaces that get the IPv6 DNS reject (all of them), sorted.
     pub fn dns6_interfaces(&self) -> Vec<String> {
         let mut v: Vec<String> = self
             .redirect
             .iter()
-            .filter(|r| !r.ipv6)
             .flat_map(|r| r.interfaces.iter().cloned())
             .collect();
         v.sort();

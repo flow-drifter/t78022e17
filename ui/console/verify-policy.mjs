@@ -29,7 +29,7 @@ try {
   const home = "networks/17ead656-8770-4e69-9b67-0a8b415df2e7";
   const guest = "networks/7a01a071-f262-4116-8224-626ffecb7141";
   await show(home + "/settings");
-  assert.equal(await field("IPv6 DNS").innerText(), "Reject");
+  assert.equal(await field("IPv6 DNS").count(), 0);
   await button("Enforce");
   await expand("Advanced");
   const help = field("Help for Allow addresses from DNS answers");

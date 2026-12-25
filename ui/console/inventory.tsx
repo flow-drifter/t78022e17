@@ -939,28 +939,13 @@ function NetworkPreviewSection({
 
 function NetworkPolicySection({
   draft,
-  savedPolicy,
   setDraft,
 }: Readonly<{
   draft: DemoPolicy;
-  savedPolicy: NetworkPolicy;
   setDraft: (next: DemoPolicy) => void;
 }>) {
   return (
     <Section title="Network policy" icon={BrickWallShield}>
-      <div className="field">
-        <SettingLabel label="IPv6 DNS" help="Redirect sends DNS requests made over IPv6 to Picket. Reject refuses them. Devices can still look up IPv6 addresses over IPv4." />
-        <Choice
-          label="IPv6 DNS"
-          edited={(draft.ipv6 ?? "reject") !== (savedPolicy.ipv6 ?? "reject")}
-          options={[
-            { value: "reject", label: "Reject" },
-            { value: "redirect", label: "Redirect" },
-          ]}
-          value={draft.ipv6 ?? "reject"}
-          onChange={(ipv6) => setDraft({ ...draft, ipv6: ipv6 === "redirect" ? "redirect" : "reject" })}
-        />
-      </div>
       <div className="field">
         <SettingLabel label="Destination firewall" help="Controls which IP addresses devices can connect to. Monitor records connections that Enforce would block. Off leaves DNS filtering in place." />
         <fieldset className="segments traffic-scope" aria-label="Destination firewall">
@@ -1033,7 +1018,6 @@ function NetworkAccess({ n, ctx, rule }: Readonly<{ n: Net; ctx: DetailProps; ru
     rule?.editable &&
     draft &&
     (JSON.stringify(firewall) !== JSON.stringify(savedFirewall) ||
-      (draft.ipv6 ?? "reject") !== (rule.policy.ipv6 ?? "reject") ||
       (draft.destination ?? "off") !== (rule.policy.destination ?? "off"));
   const paused = !!rule?.suspended || n.bindings.some((b) => b.state === "controller_changed");
   const current =
@@ -1160,7 +1144,7 @@ function NetworkAccess({ n, ctx, rule }: Readonly<{ n: Net; ctx: DetailProps; ru
         </Note>
       )}
       {error && <Note severity="warning">{error}</Note>}
-      {draft && rule?.editable && <NetworkPolicySection draft={draft} savedPolicy={rule.policy} setDraft={setDraft} />}
+      {draft && rule?.editable && <NetworkPolicySection draft={draft} setDraft={setDraft} />}
       {rule?.editable && draft?.destination && draft.destination !== "off" && (
         <FirewallAdvancedSection destination={draft.destination} firewall={firewall} configure={configure} />
       )}

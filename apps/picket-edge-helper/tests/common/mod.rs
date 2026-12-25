@@ -168,11 +168,10 @@ pub fn pair(v4: bool, iface: &str) -> String {
     picket_helper_api::helper::sets::pair_set(v4, &ifn(iface))
 }
 
-pub fn redirect(ipv6: bool) -> RedirectCheck {
+pub fn redirect() -> RedirectCheck {
     RedirectCheck {
         interfaces: vec!["br0".into(), "br10".into()],
         port: 5335,
-        ipv6,
     }
 }
 

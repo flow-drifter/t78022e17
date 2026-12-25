@@ -24,13 +24,14 @@ Picket enforces a fail-closed DNS posture on UniFi gateways using two complement
      match IP-literal DoH (for example `https://198.51.100.53/dns-query`); blocking IP-literal DoH
      requires `destination = enforce`.
 2. **Per-network port-53 DNAT redirection (active when a network has a DNS profile).** Picket
-   redirects the port-53 traffic of every network that has a DNS profile to its own listener (DNAT
+   redirects the IPv4 port-53 traffic of every network that has a DNS profile to its own listener (DNAT
    in `nat PREROUTING` rewrites port `53` to `edge_dns.port` before the filter table sees it, so
    the `<Zone> → Gateway :53` reject doesn't apply to redirected networks; the zone's other policies
    do, see [Letting redirected DNS through the firewall](#letting-redirected-dns-through-the-firewall)). There is no
    separate switch: assign the network a profile to redirect it, and take the profile away to stop.
-   For each address family the edge keeps one DNAT rule of its own in UniFi and proves on the
-   gateway that queries reach it.
+   The edge keeps one DNAT rule of its own per network in UniFi and proves on the gateway that
+   queries reach it. IPv6 port 53 is rejected on these networks instead, see
+   [IPv6 DNS](#ipv6-dns).
 
 Unassigned networks and routed VPN/Teleport networks have no port-53 DNAT redirect, so the
 zone-wide firewall policies intentionally fail closed on them: unassigned networks cannot fall back
@@ -39,17 +40,40 @@ as a safeguard until dedicated VPN DNS redirection is implemented. Because all m
 `loggingEnabled: true`, blocked attempts are recorded in UniFi Flows (client IP and port, not the
 queried domain name).
 
-An edge also sets two things for each UniFi network, by the network's controller id:
+An edge also sets the destination access of each UniFi network, by the network's controller id:
+`destination` is `off` (default), `monitor` or `enforce`. Monitor counts misses without opening
+destinations; Enforce opens destinations only above a verified UniFi block.
 
-| Setting | Values | Effect |
-| --- | --- | --- |
-| `ipv6` | `reject` (default), `redirect` | What happens to IPv6 port-53 DNS while the network has a profile. With `reject`, the helper rejects IPv6 `:53` via `PICKET-DNS6` and keeps IPv6 `:853/tcp` blocked by default (`unifi_dot_managed: false`). Only while `picket-edge` verifies that UniFi's managed `PicketEdge:DNS-Ext:*` policies are armed and ordered across every non-Gateway/non-External zone does it set `unifi_dot_managed: true` so `PICKET-DNS6` omits `:853/tcp` and administrator DoT `ALLOW` rules in UniFi work symmetrically for IPv4 and IPv6; on unsupported controllers, missing authority, or reconciliation failure, `:853/tcp` stays blocked in `PICKET-DNS6` and the edge alerts via `unifi_nat:dns_firewall_unsupported` / `dns_firewall_failed`. With `redirect`, it needs its own rule and an IPv6 gateway address on the network. |
-| `destination` | `off` (default), `monitor`, `enforce` | Monitor counts misses without opening destinations; Enforce opens destinations only above a verified UniFi block. |
-
-An edge sets at most 64 network policies and redirects at most 64 networks; each redirected family
+An edge sets at most 64 network policies and redirects at most 64 networks; each redirected network
 is one NAT intent in that edge's own manifest. A routed (VPN) network is never redirected over
 DNAT; its zone (`Vpn`) is still covered by the managed DNS/DoT/DoH block policies until VPN DNS
 redirection is built.
+
+### IPv6 DNS
+
+On a network with a DNS profile the helper rejects IPv6 port 53 at once (`PICKET-DNS6`), to the
+gateway and to any other address, so that a client can't skip Picket over IPv6. Clients are expected
+to ask over IPv4 then. IPv6 addresses and traffic work as usual: a client gets a site's IPv6
+addresses from Picket over IPv4 DNS.
+
+- **A device that can only ask for DNS over IPv6 gets none from Picket on port 53.**
+- **A UniFi policy can't open IPv6 port 53** on such a network: Picket's reject comes before every
+  UniFi policy. A policy can open DoH, and DoT while `unifi_dot_managed` is true, as under
+  [Administrator DoH/DoT bypass rules](#administrator-dohdot-bypass-rules). Picket doesn't filter that
+  DNS.
+- **IPv6 DoT** (TCP `853`) to other addresses is rejected too, unless `unifi_dot_managed` is true. The
+  edge sets that only while it verifies that UniFi's `PicketEdge:DNS-Ext:*` policies are armed and
+  ordered across every zone but `Gateway` and `External`. UniFi's policies then decide, as for IPv4.
+  On an unsupported controller, without authority or after a failed reconciliation, the port stays
+  rejected and the edge alerts via `unifi_nat:dns_firewall_unsupported` / `dns_firewall_failed`.
+
+Picket doesn't redirect IPv6 DNS, because **any IPv6 NAT rule makes UniFi switch the gateway's hardware
+acceleration off**, also one an administrator makes. All routed traffic then goes through the CPU.
+UniFi switches it off each time such a rule is created or enabled, and doesn't switch it on again, not
+even when the rule is deleted. To get it back, remove every IPv6 NAT rule, then open **UniFi Devices**,
+the gateway, **Settings** in UniFi Network and tick **Hardware Acceleration**. According to the
+interface files of UniFi Network 10.6.111 (read, not tried on a gateway), the checkbox can't be used
+while an IPv6 NAT rule exists.
 
 ### Letting redirected DNS through the firewall
 
@@ -58,11 +82,10 @@ default), not 53. UniFi's default policies let the `Hotspot` and `Dmz` zones rea
 the gateway's ports, 53 among them, so they would drop it. An administrator's `Block All` towards
 the gateway does the same in any zone.
 
-In each zone that holds a redirected network the edge therefore keeps one more policy per
-redirected address family, `PicketEdge:DNS-Allow4:<zone>` for IPv4 and `PicketEdge:DNS-Allow6:<zone>`
-for IPv6 (`<Zone> → Gateway`, `ALLOW`, TCP/UDP, not logged):
+In each zone that holds a redirected network the edge therefore keeps one more policy,
+`PicketEdge:DNS-Allow4:<zone>` (`<Zone> → Gateway`, `ALLOW`, IPv4, TCP/UDP, not logged):
 
-- **Only the zone's networks redirected in that family** are its source. Other networks there don't gain a way to the port, and the edge refuses queries from a
+- **Only the zone's redirected networks** are its source. Other networks there don't gain a way to the port, and the edge refuses queries from a
   network without a profile anyway.
 - **Only the ports redirects go to.** On a port change it holds the new port before the redirect
   moves, and the old one until the edge releases it (see "Port change" under
@@ -82,37 +105,6 @@ the networks, the reason and the policy to add in UniFi. So it does when an
 administrator took over its policy and none of theirs allows the port, even in a zone that UniFi
 opens by default. The edge doesn't recognise every block: one that matches single addresses or
 devices, names a port list or runs on a schedule raises no alert.
-
-**Known limitation: IPv6 clients that ask the gateway's link-local address.** In a zone that drops
-by default (`Dmz` and `Hotspot`), or that has a `Block All`, they get no answer on a network whose
-IPv6 DNS is redirected. UniFi turns the networks in `PicketEdge:DNS-Allow6:<zone>` into their IPv6
-prefixes. Such a client sends from its own link-local address (`fe80::…`), which is in none of them,
-so the policy doesn't match. Picket raises no alert for it, and the network still reports
-`redirect`: that proof reads the NAT rules only.
-
-Few clients do this, because the gateway advertises its address on the network as DNS server. What
-is left is a link-local DNS server entered by hand or advertised by something else. Give those
-clients the gateway's address on the network, or add this policy in UniFi for each such zone. It may
-not help guests, whose IPv6 UniFi can drop before the firewall (see [Guest networks](#guest-networks)).
-
-| Field | Value |
-| --- | --- |
-| Action | `ALLOW` |
-| Source zone and address | The network's zone, `fe80::/10` |
-| Destination zone and port | `Gateway`, `edge_dns.port` (5335 by default) |
-| Protocol | TCP and UDP |
-| IP version | IPv6 |
-| Position | Above any enabled `Block All` for the zone or for one of its networks |
-
-Picket doesn't change this policy: when `edge_dns.port` changes, allow the new port too before the
-change, and remove the old one once the redirects have moved. A rule like it was tried on a gateway
-by hand, but not yet as a UniFi policy.
-
-The policy opens the port to every network of the zone, also to those without a profile or with
-IPv6 DNS set to `reject`. That gives no one unfiltered DNS. The edge finds the network by the
-interface the query came in on and applies the same rules as for any other address: it answers a
-client with the profile of its group or network and a UniFi device with that of its tag, and
-refuses one that has none.
 
 ### Administrator DoH/DoT bypass rules
 
@@ -152,8 +144,7 @@ at the end of `beforeSystemDefined` when there is none. A rule created afterward
 them and has no effect until you move it up. After the first complete read, check that the rule
 sits above `PicketEdge:DNS-Ext:<zone>` and `PicketEdge:DNS-App:<zone>` for Core's zone. Keep the source to Core's addresses and the destinations to those members: add a
 rule or widen it when you add a member, and remove it when Core no longer needs it. On a network
-with a profile and `ipv6 = reject`, IPv6 DoT also depends on `unifi_dot_managed` (see `ipv6`
-above).
+with a profile, IPv6 DoT also depends on `unifi_dot_managed` (see [IPv6 DNS](#ipv6-dns)).
 
 Alternatively, route those groups through an outbound proxy reachable from Core
 (`docs/decisions/0210-outbound-proxies.md`, "Upstream groups"). Core then connects only to the
@@ -170,9 +161,9 @@ devices their own.
 Monitor and Off leave UniFi blocks in effect. Moving from Enforce to either mode can therefore
 interrupt traffic.
 
-Saving the two settings confirms them for the edge and its controller generation.
+Saving the setting confirms it for the edge and its controller generation.
 [Replacing the controller or its credentials](unifi-controller.md#replacing-the-controller)
-suspends them, and the network's profile with them. A direct edge settings change cannot confirm a
+suspends it, and the network's profile with them. A direct edge settings change cannot confirm a
 policy. Removing a policy and restoring the same settings does not restore its approval. During
 suspension Picket withholds the policy and keeps the existing redirects. Inspect those redirects
 before disconnecting an edge. After a complete read, review and confirm each profile and policy in
@@ -218,10 +209,7 @@ For a LAN using IPv6 prefix delegation, a controller read can omit the
 current prefix. For queries that reach the edge, it uses a connected global
 IPv6 /64 from the fresh interface table only when the LAN gateway uniquely
 identifies the link. The source still needs a neighbour binding on that link.
-Renumbering takes effect on the next interface read. This does not establish a
-fixed gateway address for a managed IPv6 redirect. Use **Reject** for IPv6
-DNS interception when the controller cannot verify a target. A requested
-redirect without a verified address reports incomplete coverage.
+Renumbering takes effect on the next interface read.
 
 ## Status
 
@@ -239,8 +227,7 @@ leaves the family unverified. A missing helper makes every family unavailable.
 
 With a guest network, UniFi puts a rule ahead of its NAT rules that sends IPv4 port 53 to its own
 resolver for packets with the firewall mark `0x80000000`. `ebtables` sets that mark on guests who
-haven't signed in at the hotspot portal. For IPv6 the rule is there too, but the chain it leads to
-is empty, so marked queries go on to the NAT rules like any others.
+haven't signed in at the hotspot portal.
 
 **Known limitation: the hotspot portal's sign-in page doesn't open by itself.** The zone's
 `PicketEdge:DNS-GW` policy also rejects the queries UniFi sends to its own resolver, because it stands
@@ -257,18 +244,13 @@ which Picket doesn't filter (#2096).
   bridges, and the `ebtables` rule that sets it must be found. If a table can't be read, or some
   other rule may set the bit, the network is `missing` and the reason names the table or rule.
   The same goes for an interface that sits on another device, such as a VLAN on a bridge.
-- **The guest network**, with a profile, reports `redirect_after_sign_in` for IPv4: UniFi's rule takes
+- **The guest network**, with a profile, reports `redirect_after_sign_in`: UniFi's rule takes
   the queries of guests who haven't signed in, and Picket answers everyone else. The helper checks
   that the marked queries go to the gateway's port 53. It can't check that UniFi marks only guests
   who haven't signed in, nor that they get an answer (see the limitation above). The state raises no
   alert, because it is how UniFi's portal works and stays for as long as the network has one. It
   doesn't delay a port change either: the marked queries never reach a Picket port. If the network's own
   redirect is missing, it is `missing` and raises the usual alert.
-- **IPv6 on the guest network**, set to `redirect`, reports `redirect` once the marked queries are
-  proven to reach Picket's current port over both UDP and TCP. If UniFi's chain sends both to its
-  own resolver, it reports `redirect_after_sign_in`, as for IPv4. If only one goes there, or they may
-  reach another port, it is `missing`. The check covers the NAT rules only: on the gateway
-  where this was seen, UniFi's `ebtables` rules dropped all IPv6 from guests.
 - Any other mark, or the same one with another mask, isn't understood: a rule that matches one and
   sends port 53 elsewhere leaves the networks it applies to `missing`.
 
@@ -293,7 +275,7 @@ an administrator's conflicting redirect, or Picket's own rule that a create woul
 On Network 11.1.61 the rule is a DNAT with the network's id as ingress, any source and
 destination address, TCP and UDP to port 53, translated to the network's gateway address and
 the port every edge answers plain DNS on (`edge_dns.port`, 5335 by default). UniFi OS holds
-port 53 itself. The rule's description is `PicketEdge:DNS:<network>:IPv4` or `:IPv6`, with the
+port 53 itself. The rule's description is `PicketEdge:DNS:<network>:IPv4`, with the
 network's name cut to fit 32 characters. Picket changes only rules it proves its own, with `PUT`
 under the same id. Outside an unconfirmed update trial, the edge also mirrors its tracked and
 released NAT rule ids to `<data_dir>/unifi-state.json` (mode `0640`) for offline inspection and
@@ -335,7 +317,7 @@ then**, so open it for as few devices as possible.
 
 1. Create an `ALLOW` Firewall Policy: source the device or network, destination zone `External` and the
    IPv4 addresses of a public resolver, TCP `443` for DoH or TCP `853` for DoT. IPv6 DoT can stay blocked
-   (see `ipv6` in the settings at the top).
+   (see [IPv6 DNS](#ipv6-dns)).
 2. Move it above `PicketEdge:DNS-Ext:<zone>`, `PicketEdge:DNS-App:<zone>` and any `Block All` for the
    zone. UniFi adds a new policy below them, where it has no effect.
 3. Set the device or its browser to that resolver over DoH or DoT, **by address**, for example
@@ -386,20 +368,17 @@ they go on bypassing the filter after the edge is back:
   worked. It retries a failing flush for as long as it fails, once a minute after the first 180
   seconds, and then says so on the network's DNS status; only an interface that has held no
   client subnet for 180 seconds is given up. The edge releases the old port only
-  after a fresh interface read, listener probes and helper checks prove every redirected family on
-  every network reaches the current port with no conntrack flush or rule cleanup pending. Held
+  after a fresh interface read, listener probes and helper checks prove every
+  redirected network reaches the current port with no conntrack flush or rule cleanup pending. Held
   targets and retained listeners are saved in `state.json` so a restart mid-handover rebinds the
   previous port until handover completes or redirection ends. At most eight unconfirmed retained
   ports are kept concurrently (confirmed redirect ports and active bind-failure fallbacks are never
   evicted); any long-lived TCP connection still pinned to a closed old port resets and reconnects
   to the new port.
-- **IPv6 link-local clients.** Their prefix is the same on every network, so the helper flushes
-  their entries by the gateway address that answers them, and only by addresses no other
-  interface holds. A redirected query is answered by the network's own gateway address, so those
-  are found. Two limits remain, each for as long as the client keeps the same socket busy: where
-  several networks share the gateway's link-local address, a client that queried UniFi's resolver
-  there before the redirect was added keeps using it; and one redirected to a gateway address the
-  network has since lost keeps being sent there.
+- **IPv6 link-local clients.** Their prefix is the same on every network, so when the local bypass goes
+  on or off, the helper flushes their entries by the gateway address that answers them, and only by
+  addresses no other interface holds. Where several networks share the gateway's link-local address,
+  a client that keeps using the same socket isn't found.
 - **Outage.** Core keeps the last target of an edge that stops reporting, so the redirect stays
   and DNS on that network fails closed. A helper that is unavailable makes coverage
   `unavailable`, never a proof.
@@ -464,9 +443,6 @@ they go on bypassing the filter after the edge is back:
 
 ## Limits
 
-- The IPv6 rule body was not tried on a live controller with this release's rule
-  ([benchmarks](benchmarks/unifi-network-api.md)). Verification relies on the read-back and on the
-  edge's coverage check.
 - On a live gateway, UniFi's default policies dropped redirected DNS of a `Hotspot` and a `Dmz`
   network, and a policy made by hand that allows TCP/UDP 5335 from `Hotspot` to `Gateway` brought it
   back. The policy Picket makes itself, with its network filter, was not tried on one yet.

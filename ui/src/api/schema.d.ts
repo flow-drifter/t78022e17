@@ -5227,11 +5227,6 @@ export type IpShardView = {
 };
 
 /**
- * What happens to a network's IPv6 DNS while its IPv4 DNS is redirected.
- */
-export type Ipv6Dns = 'reject' | 'redirect';
-
-/**
  * One problem found in the configuration.
  */
 export type Issue = {
@@ -7076,7 +7071,7 @@ export type Neighbour = {
 };
 
 /**
- * One UniFi network's IPv6 DNS and destination firewall policy in an edge's settings.
+ * One UniFi network's destination firewall policy in an edge's settings.
  */
 export type NetworkPolicy = {
     /**
@@ -7095,10 +7090,6 @@ export type NetworkPolicy = {
      * Requesting-device (`per_device`) or gateway-wide (`global`) destination firewall scope.
      */
     granularity?: FwGranularity;
-    /**
-     * What happens to its IPv6 DNS while the network has a DNS profile.
-     */
-    ipv6?: Ipv6Dns;
     /**
      * The network's controller id (`_id`): a rename keeps the policy.
      */
@@ -7150,7 +7141,6 @@ export type NetworkStatus = {
      * fresh interface read. `None` with `ingress_reason`.
      */
     interface?: string | null;
-    ipv6?: Ipv6Dns;
     network?: string;
     redirect?: boolean;
 };
@@ -22575,7 +22565,6 @@ export interface components {
     InterfacesView: InterfacesView;
     InventoryState: InventoryState;
     IpShardView: IpShardView;
-    Ipv6Dns: Ipv6Dns;
     Issue: Issue;
     IssuePage: IssuePage;
     IssueSeverity: IssueSeverity;

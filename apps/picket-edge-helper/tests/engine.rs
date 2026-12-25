@@ -617,7 +617,6 @@ fn redirects_to_the_edge_are_seen_behind_the_bypass_until_they_go() {
     r.redirect = vec![RedirectCheck {
         interfaces: vec!["br0".into()],
         port: 5335,
-        ipv6: false,
     }];
     g.apply(&r);
     g.b.st().addrs = vec![IfAddr {
@@ -917,107 +916,49 @@ fn set_full_event_from_fill() {
 
 // ---- redirect ------------------------------------------------------------------------------------
 
-fn with_nat(nat4: &str, nat6: &str, ipv6: bool) -> Vec<String> {
+fn with_nat(nat4: &str) -> Vec<String> {
     let mut g = unifi("filter-block-all-reject.rules");
     g.b.set_table(Family::V4, TableName::Nat, &fx(nat4));
-    g.b.set_table(Family::V6, TableName::Nat, &fx(nat6));
     let mut r = lan();
-    r.redirect = vec![redirect(ipv6)];
+    r.redirect = vec![redirect()];
     g.apply(&r).conditions.redirect_missing
 }
 
 #[test]
 fn redirect_present_and_missing() {
-    assert!(with_nat("nat-redirect-present.rules", "nat6-redirect-present.rules", true).is_empty());
-    assert_eq!(
-        with_nat("nat-redirect-missing.rules", "nat6-redirect-present.rules", true),
-        vec!["ipv4"]
-    );
-    assert_eq!(
-        with_nat("nat-redirect-present.rules", "nat6-redirect-missing.rules", true),
-        vec!["ipv6"]
-    );
-    // With ipv6: false only IPv4 is checked.
-    assert!(with_nat("nat-redirect-present.rules", "nat6-redirect-missing.rules", false).is_empty());
+    assert!(with_nat("nat-redirect-present.rules").is_empty());
+    assert_eq!(with_nat("nat-redirect-missing.rules"), vec!["ipv4"]);
 }
 
 #[test]
 fn redirect_aimed_elsewhere_is_missing() {
-    assert_eq!(
-        with_nat(
-            "nat-redirect-elsewhere.rules",
-            "nat6-redirect-present.rules",
-            true
-        ),
-        vec!["ipv4"]
-    );
+    assert_eq!(with_nat("nat-redirect-elsewhere.rules"), vec!["ipv4"]);
 }
 
 #[test]
 fn redirect_shadowing_in_both_directions() {
     // An earlier DNAT to another resolver shadows the correct rule: missing.
-    assert_eq!(
-        with_nat("nat-redirect-shadowed.rules", "nat6-redirect-present.rules", true),
-        vec!["ipv4"]
-    );
+    assert_eq!(with_nat("nat-redirect-shadowed.rules"), vec!["ipv4"]);
     // A wrong rule after the correct one is shadowed by it: present.
-    assert!(
-        with_nat(
-            "nat-redirect-shadowing.rules",
-            "nat6-redirect-present.rules",
-            true
-        )
-        .is_empty()
-    );
+    assert!(with_nat("nat-redirect-shadowing.rules").is_empty());
 }
 
 #[test]
 fn redirect_source_matches_are_honoured() {
-    assert_eq!(
-        with_nat(
-            "nat-redirect-source-limited.rules",
-            "nat6-redirect-present.rules",
-            true
-        ),
-        vec!["ipv4"]
-    );
-    assert!(
-        with_nat(
-            "nat-redirect-subnet-scoped.rules",
-            "nat6-redirect-present.rules",
-            true
-        )
-        .is_empty()
-    );
-    // IPv6 rules scoped to the networks' prefixes miss link-local clients (br0 holds fe80::1/64;
-    // edge-unifi.md §3).
-    assert_eq!(
-        with_nat(
-            "nat-redirect-subnet-scoped.rules",
-            "nat6-redirect-subnet-scoped.rules",
-            true
-        ),
-        vec!["ipv6"]
-    );
+    assert_eq!(with_nat("nat-redirect-source-limited.rules"), vec!["ipv4"]);
+    assert!(with_nat("nat-redirect-subnet-scoped.rules").is_empty());
 }
 
 #[test]
 fn redirect_check_of_a_fanned_out_nat_table_is_quick() {
     // 12 chains each jumping 6 times to the next (README "Untrusted input": never stalls).
     let start = std::time::Instant::now();
-    assert!(
-        with_nat(
-            "nat-redirect-jump-fan-out.rules",
-            "nat6-redirect-present.rules",
-            true
-        )
-        .is_empty()
-    );
+    assert!(with_nat("nat-redirect-jump-fan-out.rules").is_empty());
     assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
 }
 
 #[test]
-fn ipv6_dns_reject_installed_with_ipv6_false() {
+fn ipv6_dns_is_rejected_on_every_redirected_network() {
     let mut g = unifi("filter-block-all-reject.rules");
     // UniFi's hook chains in ip6tables.
     let mut six = fx("filter6-block-all-reject.rules");
@@ -1025,7 +966,7 @@ fn ipv6_dns_reject_installed_with_ipv6_false() {
     g.b.set_table(Family::V6, TableName::Filter, &six);
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
     let mut r = lan();
-    r.redirect = vec![redirect(false)];
+    r.redirect = vec![redirect()];
     let resp = g.apply(&r);
     assert!(resp.rules_ok, "{resp:?}");
     assert_eq!(g.chain(Family::V6, DNS6), chain_rules(Family::V6, DNS6, &[]));
@@ -1082,8 +1023,8 @@ fn ipv6_dns_reject_installed_with_ipv6_false() {
         input[..4].iter().all(|x| x.ends_with("-j PICKET-DNS6")),
         "{input:#?}"
     );
-    // Back to ipv6: true: the reject and its chain go.
-    r.redirect = vec![redirect(true)];
+    // No redirected network any more: the reject and its chain go.
+    r.redirect.clear();
     g.apply(&r);
     assert!(
         !g.b.table(Family::V6, TableName::Filter)
@@ -1114,7 +1055,7 @@ fn a_requested_ipv6_dot_reject_is_not_a_repair() {
     let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
     let mut r = lan();
-    r.redirect = vec![redirect(false)];
+    r.redirect = vec![redirect()];
     // What the edge asks for while it runs, restarts and verifies the UniFi policies again.
     for managed in [true, false, true, false, false] {
         r.unifi_dot_managed = managed;
@@ -1150,7 +1091,7 @@ fn a_requested_ipv6_dot_reject_is_not_a_repair() {
 fn a_dot_reject_added_after_a_failed_write_is_not_a_repair() {
     let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
     let mut r = lan();
-    r.redirect = vec![redirect(false)];
+    r.redirect = vec![redirect()];
     r.unifi_dot_managed = true;
     assert!(g.apply(&r).rules_ok);
     r.unifi_dot_managed = false;
@@ -1171,7 +1112,7 @@ fn a_jump_removed_while_the_dot_reject_is_added_is_a_repair() {
     ] {
         let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
         let mut r = lan();
-        r.redirect = vec![redirect(false)];
+        r.redirect = vec![redirect()];
         r.unifi_dot_managed = true;
         assert!(g.apply(&r).rules_ok);
         r.unifi_dot_managed = false;
@@ -1235,7 +1176,7 @@ fn a_verified_dot_jump_removed_after_a_failed_write_is_a_repair() {
     let forward = "UBIOS_FORWARD_USER_HOOK";
     let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
     let mut r = lan();
-    let mut red = redirect(false);
+    let mut red = redirect();
     red.interfaces = vec!["br0".into()];
     r.redirect = vec![red.clone()];
     assert!(g.apply(&r).rules_ok);
@@ -1259,7 +1200,7 @@ fn a_verified_dot_jump_removed_after_a_failed_write_is_a_repair() {
 fn a_dot_reject_added_after_its_removal_was_not_read_back_is_not_a_repair() {
     let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
     let mut r = lan();
-    r.redirect = vec![redirect(false)];
+    r.redirect = vec![redirect()];
     assert!(g.apply(&r).rules_ok);
     r.unifi_dot_managed = true;
     g.b.st().fail_reads_after_restore = vec![(Family::V6, TableName::Filter)];
@@ -1275,7 +1216,7 @@ fn a_dot_reject_added_after_its_removal_was_not_read_back_is_not_a_repair() {
 fn a_jump_removed_while_the_dot_reject_is_dropped_is_a_repair() {
     let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
     let mut r = lan();
-    r.redirect = vec![redirect(false)];
+    r.redirect = vec![redirect()];
     assert!(g.apply(&r).rules_ok);
     r.unifi_dot_managed = true;
     let change = "*filter\n-D UBIOS_INPUT_USER_HOOK -i br0 -p udp -m udp --dport 53 -j PICKET-DNS6\nCOMMIT\n";
@@ -1292,7 +1233,7 @@ fn a_dot_jump_moved_after_its_removal_failed_is_a_repair() {
     let forward = "UBIOS_FORWARD_USER_HOOK";
     let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
     let mut r = lan();
-    r.redirect = vec![redirect(false)];
+    r.redirect = vec![redirect()];
     assert!(g.apply(&r).rules_ok);
     r.unifi_dot_managed = true;
     g.b.push_restore_error(TableName::Filter, ExecError::LockTimeout);
@@ -1308,7 +1249,7 @@ fn a_dot_jump_moved_after_its_removal_failed_is_a_repair() {
 fn a_dns6_chain_flushed_while_disabled_is_a_repair_after_a_bypass() {
     let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
     let mut r = lan();
-    r.redirect = vec![redirect(false)];
+    r.redirect = vec![redirect()];
     assert!(g.apply(&r).rules_ok);
     // Disabling keeps the chain, so the bypass doesn't remove it.
     g.e.disable();
@@ -1325,7 +1266,7 @@ fn a_dns6_chain_flushed_while_disabled_is_a_repair_after_a_bypass() {
 fn removing_the_ipv6_dns_reject_for_a_bypass_is_not_a_repair() {
     let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
     let mut r = lan();
-    r.redirect = vec![redirect(false)];
+    r.redirect = vec![redirect()];
     assert!(g.apply(&r).rules_ok);
     g.e.dns_bypass(true);
     g.e.dns_bypass(false);
@@ -1350,9 +1291,8 @@ fn unchanged_rules_are_not_rewritten() {
 fn nat_read_failure_is_pending_but_not_a_rules_problem() {
     let mut g = unifi("filter-block-all-reject.rules");
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
-    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
     let mut r = lan();
-    r.redirect = vec![redirect(true)];
+    r.redirect = vec![redirect()];
     assert!(g.apply(&r).conditions.redirect_missing.is_empty());
     g.b.st().save_fail = vec![(Family::V4, TableName::Nat), (Family::V6, TableName::Nat)];
     let rep = g.e.pass(Mode::Reassert);
@@ -1362,58 +1302,44 @@ fn nat_read_failure_is_pending_but_not_a_rules_problem() {
         "{:?}",
         rep.pending
     );
-    // Nothing read in this pass proves a redirect: each family is reported missing, with why,
-    // never with its last result.
-    assert_eq!(rep.conditions.redirect_missing, vec!["ipv4", "ipv6"]);
+    // Nothing read in this pass proves a redirect: it is reported missing, with why, never with
+    // its last result. The IPv6 reject doesn't depend on a nat table.
+    assert_eq!(rep.conditions.redirect_missing, vec!["ipv4"]);
     for d in &rep.conditions.dns_coverage {
-        assert_eq!(d.coverage, "missing", "{d:?}");
-        let why = format!("the {} nat table can't be read (exec_timeout)", d.family);
-        assert_eq!(d.reason.as_deref(), Some(why.as_str()), "{d:?}");
+        let (coverage, why) = match d.family.as_str() {
+            "ipv4" => ("missing", Some("the ipv4 nat table can't be read (exec_timeout)")),
+            _ => ("reject", None),
+        };
+        assert_eq!(
+            (d.coverage.as_str(), d.reason.as_deref()),
+            (coverage, why),
+            "{d:?}"
+        );
     }
-    // Only IPv6 failing: IPv4 is proven again, IPv6 stays unverified.
-    g.b.st().save_fail = vec![(Family::V6, TableName::Nat)];
-    let rep = g.e.pass(Mode::Reassert);
-    assert_eq!(rep.conditions.redirect_missing, vec!["ipv6"]);
-    assert!(
-        rep.conditions
-            .dns_coverage
-            .iter()
-            .all(|d| (d.family == "ipv4") == (d.coverage == "redirect")
-                && (d.family == "ipv4") == d.reason.is_none()),
-        "{:?}",
-        rep.conditions.dns_coverage
-    );
     // A new listener while the nat table can't be read is never taken as verified.
-    g.b.st().save_fail = vec![(Family::V4, TableName::Nat), (Family::V6, TableName::Nat)];
     let mut moved = r.clone();
     moved.redirect[0].port = 5353;
-    assert_eq!(g.apply(&moved).conditions.redirect_missing, vec!["ipv4", "ipv6"]);
+    assert_eq!(g.apply(&moved).conditions.redirect_missing, vec!["ipv4"]);
     // Recovery: readable again, the redirect (to the old port) is proven for the old listener.
     g.b.st().save_fail.clear();
-    assert!(g.apply(&r).conditions.redirect_missing.is_empty());
-    assert!(
-        g.apply(&r)
-            .conditions
-            .dns_coverage
-            .iter()
-            .all(|d| d.coverage == "redirect" && d.reason.is_none())
-    );
+    let c = g.apply(&r).conditions;
+    assert!(c.redirect_missing.is_empty(), "{c:?}");
+    assert!(c.dns_coverage.iter().all(|d| d.reason.is_none()), "{c:?}");
 }
 
 #[test]
 fn a_failed_address_read_immediately_withholds_redirect_proof() {
     let mut g = unifi("filter-block-all-reject.rules");
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
-    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
     let mut r = lan();
-    r.redirect = vec![redirect(true)];
+    r.redirect = vec![redirect()];
     assert!(g.apply(&r).conditions.redirect_missing.is_empty());
     g.b.st().addr_fail = true;
     // Keep the same clock tick: freshness requires a successful read.
     let rep = g.e.pass(Mode::Reassert);
     assert!(rep.pending.contains(&"addresses:exec_timeout".to_string()));
-    assert_eq!(rep.conditions.redirect_missing, vec!["ipv4", "ipv6"]);
-    for d in &rep.conditions.dns_coverage {
+    assert_eq!(rep.conditions.redirect_missing, vec!["ipv4"]);
+    for d in rep.conditions.dns_coverage.iter().filter(|d| d.family == "ipv4") {
         assert_eq!(
             d.reason.as_deref(),
             Some("the gateway's addresses can't be read (the last read is 0 s old)")
@@ -1577,7 +1503,7 @@ fn disable_removes_the_ipv6_dns_reject_too() {
     let mut g = unifi("filter-block-all-reject.rules");
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
     let mut r = lan();
-    r.redirect = vec![redirect(false)];
+    r.redirect = vec![redirect()];
     g.apply(&r);
     let hooks = ["UBIOS_INPUT_USER_HOOK", "UBIOS_FORWARD_USER_HOOK"];
     for h in hooks {
@@ -1613,9 +1539,8 @@ fn disable_removes_the_ipv6_dns_reject_too() {
 fn a_wildcard_redirect_loses_coverage_when_its_target_leaves_the_gateway() {
     let mut g = unifi("filter-block-all-reject.rules");
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
-    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
     let mut r = lan();
-    r.redirect = vec![redirect(true)];
+    r.redirect = vec![redirect()];
     assert!(g.apply(&r).conditions.redirect_missing.is_empty());
     let reads = g.b.st().addr_reads;
     for a in g.b.st().addrs.iter_mut() {
@@ -2153,67 +2078,29 @@ fn list_set_local_networks_fail_closed_on_unusable_children_cycles_and_limits() 
 /// Two networks with their own IPv6 choice: br0 redirects IPv6, br10 rejects it. Each interface
 /// reports its own coverage, and only br10 gets the IPv6 reject.
 #[test]
-fn each_network_has_its_own_check_and_ipv6_choice() {
+fn each_network_reports_its_redirect_and_ipv6_reject() {
     let mut g = unifi("filter-block-all-reject.rules");
-    let mut six = fx("filter6-block-all-reject.rules");
-    six.push_str("-A UBIOS_INPUT_USER_HOOK -p udp -m udp --dport 67 -j ACCEPT\n");
-    g.b.set_table(Family::V6, TableName::Filter, &six);
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
-    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
     let mut r = lan();
-    let one = |i: &str, ipv6: bool| picket_helper_api::helper::RedirectCheck {
-        interfaces: vec![i.into()],
-        ..redirect(ipv6)
-    };
-    r.redirect = vec![one("br0", true), one("br10", false)];
+    r.redirect = vec![redirect()];
     let c = g.apply(&r).conditions;
-    let cov = |i: &str, f: &str| {
-        c.dns_coverage
-            .iter()
-            .find(|d| d.interface == i && d.family == f)
-            .map(|d| d.coverage.clone())
-            .unwrap()
+    let of = |c: &picket_helper_api::helper::Conditions, i: &str, f: &str| {
+        let d = c.dns_coverage.iter().find(|d| d.interface == i && d.family == f);
+        let d = d.unwrap();
+        (d.coverage.clone(), d.listener.map(|l| l.port))
     };
-    assert_eq!(cov("br0", "ipv4"), "redirect");
-    assert_eq!(cov("br10", "ipv4"), "redirect");
-    assert_eq!(cov("br0", "ipv6"), "redirect");
-    assert_eq!(cov("br10", "ipv6"), "reject");
-    let fwd = g.chain(Family::V6, "UBIOS_FORWARD_USER_HOOK");
-    assert!(
-        fwd.iter()
-            .any(|x| x.starts_with("-i br10 ") && x.ends_with("-j PICKET-DNS6"))
-    );
-    assert!(!fwd.iter().any(|x| x.starts_with("-i br0 ")), "{fwd:#?}");
     // A proven redirect names the listener it reaches, so the edge never takes it for another.
-    let l = picket_helper_api::helper::ListenerTarget { port: 5335 };
-    let proven = |c: &picket_helper_api::helper::Conditions, i: &str, f: &str| {
-        c.dns_coverage
-            .iter()
-            .find(|d| d.interface == i && d.family == f)
-            .and_then(|d| d.listener)
-    };
-    assert_eq!(proven(&c, "br0", "ipv4"), Some(l));
-    assert_eq!(proven(&c, "br0", "ipv6"), Some(l));
-    assert_eq!(proven(&c, "br10", "ipv6"), None, "a reject names none");
-    // Another port: the redirects in place reach the old one.
-    r.redirect = vec![picket_helper_api::helper::RedirectCheck {
-        port: 5300,
-        ..one("br0", true)
-    }];
-    let c = g.apply(&r).conditions;
-    for f in ["ipv4", "ipv6"] {
-        assert_eq!(proven(&c, "br0", f), None, "{f}");
-        assert_eq!(
-            c.dns_coverage
-                .iter()
-                .find(|d| d.interface == "br0" && d.family == f)
-                .map(|d| d.coverage.as_str()),
-            Some("missing"),
-            "{f}"
-        );
+    for i in ["br0", "br10"] {
+        assert_eq!(of(&c, i, "ipv4"), ("redirect".into(), Some(5335)), "{i}");
+        assert_eq!(of(&c, i, "ipv6"), ("reject".into(), None), "{i}");
     }
+    // Another port: the redirects in place reach the old one. The reject stays.
+    r.redirect[0].port = 5300;
+    let c = g.apply(&r).conditions;
+    assert_eq!(of(&c, "br0", "ipv4"), ("missing".into(), None));
+    assert_eq!(of(&c, "br0", "ipv6"), ("reject".into(), None));
     // An interface in two checks is refused whole.
-    r.redirect = vec![one("br0", true), one("br0", false)];
+    r.redirect.push(redirect());
     assert!(g.e.apply(&r).is_err());
 }
 
@@ -2224,7 +2111,7 @@ fn a_failed_nat_read_keeps_the_dnsfilter_finding() {
     let mut g = unifi("filter-block-all-reject.rules");
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-dnsfilter.rules"));
     let mut r = lan();
-    r.redirect = vec![redirect(false)];
+    r.redirect = vec![redirect()];
     let c = g.apply(&r).conditions;
     assert!(c.unifi_conflict.contains(&"dnsfilter".to_string()), "{c:?}");
     g.b.st().save_fail.push((Family::V4, TableName::Nat));
@@ -2260,9 +2147,8 @@ fn a_failed_nat_read_keeps_the_dnsfilter_finding() {
 fn the_local_dns_bypass_skips_every_redirect_until_off() {
     let mut g = unifi("filter-block-all-reject.rules");
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
-    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
     let mut r = lan();
-    r.redirect = vec![redirect(true)];
+    r.redirect = vec![redirect()];
     assert!(g.apply(&r).conditions.redirect_missing.is_empty());
     let a = g.e.dns_bypass(true);
     assert!(a.conditions.dns_bypass);
@@ -2330,7 +2216,6 @@ fn the_local_dns_bypass_skips_every_redirect_until_off() {
     assert!(file.dns_bypass);
     // Wipe the in-table bypass chains to verify startup restores them from RULES_FILE.
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
-    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
     g.b.set_table(
         Family::V4,
         TableName::Filter,
@@ -2377,7 +2262,6 @@ fn the_local_dns_bypass_skips_every_redirect_until_off() {
 fn a_failed_bypass_removal_is_retried_at_the_next_pass() {
     let mut g = unifi("filter-block-all-reject.rules");
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
-    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
     g.apply(&lan());
     g.e.dns_bypass(true);
     let has_bypass = |g: &Env, f: Family, tbl: TableName| {
@@ -2413,9 +2297,8 @@ fn a_failed_bypass_removal_is_retried_at_the_next_pass() {
 fn no_redirect_is_reported_while_the_bypass_is_wanted() {
     let mut g = unifi("filter-block-all-reject.rules");
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
-    g.b.set_table(Family::V6, TableName::Nat, &fx("nat6-redirect-present.rules"));
     let mut r = lan();
-    r.redirect = vec![redirect(true)];
+    r.redirect = vec![redirect()];
     assert!(g.apply(&r).conditions.redirect_missing.is_empty());
     for tbl in [TableName::Filter, TableName::Nat] {
         for _ in 0..2 {
@@ -2452,7 +2335,7 @@ fn dns_bypass_bypasses_ipv6_reject_and_filter_dns_blocks() {
     );
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
     let mut r = lan();
-    r.redirect = vec![redirect(false)];
+    r.redirect = vec![redirect()];
     let before = g.apply(&r);
     assert!(
         before
@@ -2610,7 +2493,7 @@ fn a_redirect_only_network_gets_its_ipv6_reject_proven() {
     let mut r = req(&[("br0", FwMode::Enforce)]);
     r.redirect = vec![picket_helper_api::helper::RedirectCheck {
         interfaces: vec!["br10".into()],
-        ..redirect(false)
+        ..redirect()
     }];
     let c = g.apply(&r).conditions;
     let d = c

@@ -892,7 +892,6 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
       generation: "g1",
       policy: {
         network,
-        ipv6: "reject" as const,
         destination: overrides.destination ?? ("off" as const),
         add_entries: overrides.add_entries ?? true,
         granularity: overrides.granularity ?? ("per_device" as const),

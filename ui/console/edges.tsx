@@ -709,7 +709,7 @@ export function EdgeSettings({
                   )}
                   {clear && (
                     <Note severity="warning">
-                      Redirected networks will reject IPv6 DNS and stop destination access. UniFi blocks stay in place.
+                      Networks will stop destination access. UniFi blocks stay in place.
                     </Note>
                   )}
                 </>

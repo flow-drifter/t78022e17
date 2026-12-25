@@ -678,15 +678,13 @@ fn ids_unknown_layout() {
     );
 }
 
-fn ids_redirect(nat4: &str, nat6: &str, interfaces: &[&str], ipv6: bool, port: u16) -> Vec<String> {
+fn ids_redirect(nat4: &str, interfaces: &[&str], port: u16) -> Vec<String> {
     let mut g = ids("filter-block-all-reject.rules");
     g.b.set_table(Family::V4, TableName::Nat, &fx(&format!("id-tags/{nat4}")));
-    g.b.set_table(Family::V6, TableName::Nat, &fx(&format!("id-tags/{nat6}")));
     let r = ApplyRequest {
         redirect: vec![RedirectCheck {
             interfaces: interfaces.iter().map(|s| s.to_string()).collect(),
             port,
-            ipv6,
         }],
         ..req(&[("br0", FwMode::Enforce)])
     };
@@ -695,27 +693,23 @@ fn ids_redirect(nat4: &str, nat6: &str, interfaces: &[&str], ipv6: bool, port: u
 
 #[test]
 fn ids_redirect_check() {
-    const P4: &str = "nat-redirect-present.rules";
-    const P6: &str = "nat6-redirect-present.rules";
-    assert!(ids_redirect(P4, P6, &["br0"], true, 5335).is_empty());
-    // IPv6 covers only br0 in this rendering.
-    assert_eq!(ids_redirect(P4, P6, &["br0", "br10"], true, 5335), vec!["ipv6"]);
-    assert!(ids_redirect(P4, P6, &["br0", "br10"], false, 5335).is_empty());
+    const PRESENT: &str = "nat-redirect-present.rules";
+    assert!(ids_redirect(PRESENT, &["br0", "br10"], 5335).is_empty());
     // Only br0's UDP rule is left.
     assert_eq!(
-        ids_redirect("nat-redirect-missing.rules", P6, &["br0"], true, 5335),
+        ids_redirect("nat-redirect-missing.rules", &["br0"], 5335),
         vec!["ipv4"]
     );
     // br0 to dnsmasq's port on the gateway; br10 to another host at the listener's port.
     for i in ["br0", "br10"] {
         assert_eq!(
-            ids_redirect("nat-redirect-elsewhere.rules", P6, &[i], false, 5335),
+            ids_redirect("nat-redirect-elsewhere.rules", &[i], 5335),
             vec!["ipv4"],
             "{i}"
         );
     }
-    // A listener on another port: neither family's rule targets it.
-    assert_eq!(ids_redirect(P4, P6, &["br0"], true, 5353), vec!["ipv4", "ipv6"]);
+    // A listener on another port: the rule doesn't target it.
+    assert_eq!(ids_redirect(PRESENT, &["br0"], 5353), vec!["ipv4"]);
 }
 
 // ---- UCG-Fiber 6.0.19 fixtures reconstructed from issue #254 (fixtures/unifi/ucgf-6.0.19) -------
@@ -736,7 +730,6 @@ fn ucgf_6019_block_all_reject_all_three_logging_modes() {
     with_dns6.redirect = vec![RedirectCheck {
         interfaces: vec!["br0".into(), "br99".into()],
         port: 5335,
-        ipv6: false,
     }];
     g.b.set_table(
         Family::V4,
@@ -940,16 +933,10 @@ fn ucgf_6019_nat_prerouting_order_and_dnsfilter() {
         TableName::Nat,
         &fx("ucgf-6.0.19/nat-redirect-present.rules"),
     );
-    g.b.set_table(
-        Family::V6,
-        TableName::Nat,
-        &fx("ucgf-6.0.19/nat6-redirect-present.rules"),
-    );
     let r = ApplyRequest {
         redirect: vec![RedirectCheck {
             interfaces: vec!["br0".into(), "br99".into()],
             port: 5335,
-            ipv6: true,
         }],
         ..req(&[("br0", FwMode::Enforce), ("br99", FwMode::Enforce)])
     };
@@ -972,10 +959,7 @@ fn ucgf_6019_nat_prerouting_order_and_dnsfilter() {
     );
     let resp = g.apply(&r);
     assert_eq!(resp.conditions.unifi_conflict, vec!["dnsfilter".to_string()]);
-    assert_eq!(
-        resp.conditions.redirect_missing,
-        vec!["ipv4".to_string(), "ipv6".to_string()]
-    );
+    assert_eq!(resp.conditions.redirect_missing, vec!["ipv4".to_string()]);
 }
 
 #[test]
@@ -1075,7 +1059,6 @@ fn redirect_transitions_and_dns_bypass_flush_conntrack() {
     r5335.redirect = vec![RedirectCheck {
         interfaces: vec!["br0".into()],
         port: 5335,
-        ipv6: false,
     }];
     g.apply(&r5335);
     assert!(g.b.st().conntrack_flushes.is_empty());
@@ -1098,7 +1081,6 @@ fn redirect_transitions_and_dns_bypass_flush_conntrack() {
     r5336.redirect = vec![RedirectCheck {
         interfaces: vec!["br0".into()],
         port: 5336,
-        ipv6: false,
     }];
     g.apply(&r5336);
     let flushes = std::mem::take(&mut g.b.st().conntrack_flushes);
@@ -1134,40 +1116,21 @@ fn conntrack_flush_retries_missing_subnets_and_failures_until_it_works() {
     let nat_5335 = fx("ucgf-6.0.19/nat-redirect-present.rules");
     let nat_5336 = nat_5335.replace("5335", "5336");
     let nat_5337 = nat_5335.replace("5335", "5337");
-    let nat6_5335 = "*nat\n:PREROUTING ACCEPT [0:0]\n:UBIOS_PREROUTING_USER_HOOK - [0:0]\n\
-        -A PREROUTING -j UBIOS_PREROUTING_USER_HOOK\n\
-        -A UBIOS_PREROUTING_USER_HOOK -i br0 -p udp -m udp --dport 53 -j DNAT --to-destination [2001:db8:1::1]:5335\n\
-        -A UBIOS_PREROUTING_USER_HOOK -i br0 -p tcp -m tcp --dport 53 -j DNAT --to-destination [2001:db8:1::1]:5335\n\
-        COMMIT\n";
-    let nat6_5336 = nat6_5335.replace("5335", "5336");
 
-    // 1. Port move with both IPv4 and IPv6 redirects flushes both families' client subnets.
+    // 1. The redirect's first proof flushes the network's client subnet.
     g.b.set_table(Family::V4, TableName::Nat, &nat_5335);
-    g.b.set_table(Family::V6, TableName::Nat, nat6_5335);
     let mut r = req(&[("br0", FwMode::Enforce)]);
     r.redirect = vec![RedirectCheck {
         interfaces: vec!["br0".into()],
         port: 5335,
-        ipv6: true,
     }];
+    let br0 = || vec![(Family::V4, vec!["192.0.2.0/24".parse().unwrap()])];
     let resp = g.apply(&r);
     assert!(resp.conditions.dns_coverage.iter().all(|d| !d.conntrack_pending));
-    let flushes = std::mem::take(&mut g.b.st().conntrack_flushes);
-    assert_eq!(flushes.len(), 2, "{flushes:?}");
-    assert!(
-        flushes
-            .iter()
-            .any(|(f, n)| *f == Family::V4 && n == &["192.0.2.0/24".parse().unwrap()])
-    );
-    assert!(
-        flushes
-            .iter()
-            .any(|(f, n)| *f == Family::V6 && n == &["2001:db8:1::/64".parse().unwrap()])
-    );
+    assert_eq!(std::mem::take(&mut g.b.st().conntrack_flushes), br0());
 
     // 2. Port move where `conntrack` fails marks `conntrack_pending`, stays unsettled, and retries.
     g.b.set_table(Family::V4, TableName::Nat, &nat_5336);
-    g.b.set_table(Family::V6, TableName::Nat, &nat6_5336);
     g.b.st()
         .conntrack_errors
         .push_back(ExecError::Permission("test".into()));
@@ -1187,39 +1150,26 @@ fn conntrack_flush_retries_missing_subnets_and_failures_until_it_works() {
         .unwrap();
     assert_eq!(v4.coverage, "redirect");
     assert!(v4.conntrack_pending, "IPv4 flush failed and must remain pending");
-    let v6 = resp
-        .conditions
-        .dns_coverage
-        .iter()
-        .find(|d| d.interface == "br0" && d.family == "ipv6")
-        .unwrap();
-    assert_eq!(v6.coverage, "redirect");
-    assert!(!v6.conntrack_pending, "IPv6 flush succeeded");
-    assert_eq!(
-        std::mem::take(&mut g.b.st().conntrack_flushes),
-        vec![(Family::V6, vec!["2001:db8:1::/64".parse().unwrap()])]
-    );
+    assert!(g.b.st().conntrack_flushes.is_empty());
 
     // Next pass retries and clears `conntrack_pending`.
     let rep = g.e.pass(Mode::Reassert);
     assert!(g.e.settled(), "pending={:?}", rep.pending);
     assert!(rep.conditions.dns_coverage.iter().all(|d| !d.conntrack_pending));
-    assert_eq!(
-        std::mem::take(&mut g.b.st().conntrack_flushes),
-        vec![(Family::V4, vec!["192.0.2.0/24".parse().unwrap()])]
-    );
+    assert_eq!(std::mem::take(&mut g.b.st().conntrack_flushes), br0());
 
-    // A flush that hangs ends the pass's flushes: the other family isn't tried until the next one.
-    g.b.set_table(Family::V4, TableName::Nat, &nat_5337);
-    g.b.set_table(Family::V6, TableName::Nat, &nat6_5335.replace("5335", "5337"));
+    // A flush that hangs ends the pass's flushes: the other family's, which the bypass needs too,
+    // isn't tried until the next one.
     g.b.st().conntrack_errors.push_back(ExecError::Timeout);
-    r.redirect[0].port = 5337;
-    let c = g.apply(&r).conditions;
-    assert!(c.dns_coverage.iter().all(|d| d.conntrack_pending));
+    g.e.dns_bypass(true);
     assert!(g.b.st().conntrack_flushes.is_empty());
-    let c = g.e.pass(Mode::Reassert).conditions;
-    assert!(c.dns_coverage.iter().all(|d| !d.conntrack_pending));
+    g.e.pass(Mode::Reassert);
     assert_eq!(std::mem::take(&mut g.b.st().conntrack_flushes).len(), 2);
+    g.e.dns_bypass(false);
+    g.b.set_table(Family::V4, TableName::Nat, &nat_5337);
+    r.redirect[0].port = 5337;
+    g.apply(&r);
+    g.b.st().conntrack_flushes.clear();
 
     // 3. Missing client subnet on a redirected interface (e.g. DNAT hits gateway IP on another
     //    link while br10 has no subnet yet) keeps `conntrack_pending` until subnet appears.
@@ -1229,7 +1179,6 @@ fn conntrack_flush_retries_missing_subnets_and_failures_until_it_works() {
     r_br10.redirect = vec![RedirectCheck {
         interfaces: vec!["br10".into()],
         port: 5336,
-        ipv6: false,
     }];
     let resp = g.apply(&r_br10);
     assert!(!g.e.settled());
@@ -1272,20 +1221,12 @@ fn conntrack_flush_retries_missing_subnets_and_failures_until_it_works() {
 
     // 4. A flush that keeps failing stays pending past 180 s: a client that keeps using its socket
     //    renews the old mapping. It says so, and is then tried once a minute.
-    //    The IPv6 rule, no longer wanted, goes first: it would be watched for.
-    g.b.set_table(
-        Family::V6,
-        TableName::Nat,
-        "*nat\n:PREROUTING ACCEPT [0:0]\nCOMMIT\n",
-    );
-    g.e.pass(Mode::Reassert);
     g.b.st().conntrack_flushes.clear();
     g.b.set_table(Family::V4, TableName::Nat, &nat_5337);
     g.b.st().conntrack_fail = true;
     r.redirect = vec![RedirectCheck {
         interfaces: vec!["br0".into()],
         port: 5337,
-        ipv6: false,
     }];
     let v4 = |c: &Conditions| {
         let d = c
@@ -1380,18 +1321,8 @@ fn link_local_clients_are_flushed_by_the_address_that_answers_them() {
         addr("br10", "2001:db8:10::1"),
         addr("br10", "fe80::1"),
     ];
-    let nat6 = "*nat\n:PREROUTING ACCEPT [0:0]\n\
-        -A PREROUTING -i br0 -p udp -m udp --dport 53 -j DNAT --to-destination [2001:db8:1::1]:5335\n\
-        -A PREROUTING -i br0 -p tcp -m tcp --dport 53 -j DNAT --to-destination [2001:db8:1::1]:5335\n\
-        COMMIT\n";
-    g.b.set_table(Family::V6, TableName::Nat, nat6);
-    let mut r = req(&[("br0", FwMode::Enforce)]);
-    r.redirect = vec![RedirectCheck {
-        interfaces: vec!["br0".into()],
-        port: 5335,
-        ipv6: true,
-    }];
-    g.apply(&r);
+    g.apply(&req(&[("br0", FwMode::Enforce)]));
+    g.e.dns_bypass(true);
     assert_eq!(
         g.b.st().conntrack_flushes,
         vec![(Family::V6, vec!["2001:db8:1::/64".parse().unwrap()])]
