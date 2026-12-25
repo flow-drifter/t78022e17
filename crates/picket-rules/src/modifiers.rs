@@ -79,20 +79,6 @@ impl DnsTypeCond {
         };
         permitted & !type_set(&self.restricted)
     }
-
-    /// True when some query type meets both conditions: [`Self::types`] of both without looking up
-    /// each type, for a caller that compares many pairs.
-    pub fn overlaps(&self, other: &DnsTypeCond) -> bool {
-        match (self.permitted.is_empty(), other.permitted.is_empty()) {
-            // Neither names every type.
-            (true, true) => true,
-            (false, _) => self
-                .permitted
-                .iter()
-                .any(|t| self.matches(*t) && other.matches(*t)),
-            (true, false) => other.overlaps(self),
-        }
-    }
 }
 
 /// One side of `$client`: client names and address ranges (urlfilter `clients`).
@@ -465,7 +451,8 @@ mod tests {
         let conditions = conditions.map(|c| DnsTypeCond::parse(c).unwrap());
         for a in &conditions {
             for b in &conditions {
-                assert_eq!(a.types() & b.types() != 0, a.overlaps(b), "{a:?} {b:?}");
+                let meet = (0..=u16::MAX).any(|t| a.matches(t) && b.matches(t));
+                assert_eq!(a.types() & b.types() != 0, meet, "{a:?} {b:?}");
             }
         }
         assert_eq!(DnsTypeCond::default().types(), ALL_TYPES);

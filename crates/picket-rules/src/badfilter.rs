@@ -680,6 +680,8 @@ struct Pairs<'a, F> {
     /// The client of each rule that is for one client only, where it decides whether a pair
     /// [`Self::counts`]; else empty.
     clients: Vec<Option<ClientId>>,
+    /// The query types of each rule, where they decide whether a pair [`Self::counts`]; else empty.
+    types: Vec<TypeSet>,
 }
 
 /// A client that a rule names, by its place among those of the scan.
@@ -710,11 +712,18 @@ impl<'a, F: PartialEq> Pairs<'a, F> {
             Relation::LeftOut => rules.iter().map(&mut id_of).collect(),
             Relation::OtherFeeds | Relation::Rewrites(_) => Vec::new(),
         };
+        // One without `$dnstype` meets every condition, even one that no type does (`$dnstype=A|~A`).
+        let types = |r: &Rule| r.spec.dnstype.as_ref().map_or(TypeSet::MAX, DnsTypeCond::types);
+        let types = match relation {
+            Relation::LeftOut | Relation::Rewrites(_) => rules.iter().map(types).collect(),
+            Relation::OtherFeeds => Vec::new(),
+        };
         Pairs {
             rules,
             feeds,
             relation,
             clients,
+            types,
         }
     }
 
@@ -722,14 +731,8 @@ impl<'a, F: PartialEq> Pairs<'a, F> {
         self.clients.get(i).copied().flatten()
     }
 
-    /// The query types of a rule, where they decide whether a pair [`Self::counts`]. A rule without
-    /// `$dnstype` meets every condition, even one that no type does (`$dnstype=A|~A`).
-    fn types_of(&self, r: &Rule) -> TypeSet {
-        let types = r.spec.dnstype.as_ref().map(DnsTypeCond::types);
-        match self.relation {
-            Relation::OtherFeeds => TypeSet::MAX,
-            Relation::LeftOut | Relation::Rewrites(_) => types.unwrap_or(TypeSet::MAX),
-        }
+    fn types_of(&self, i: usize) -> TypeSet {
+        self.types.get(i).copied().unwrap_or(TypeSet::MAX)
     }
 
     /// The kind and level of a rule.
@@ -761,8 +764,7 @@ impl<'a, F: PartialEq> Pairs<'a, F> {
 
     /// False when exception `e` meets none of these blocks, whatever names both match.
     fn may_meet(&self, e: usize, alike: &Alike) -> bool {
-        let types = self.rules.get(e).map(|r| self.types_of(r));
-        types.is_some_and(|types| types_meet(types, alike.types))
+        types_meet(self.types_of(e), alike.types)
             && alike
                 .kept
                 .first()
@@ -782,10 +784,7 @@ impl<'a, F: PartialEq> Pairs<'a, F> {
 
     /// [`Self::counts`] if the clients of the two meet.
     fn counts_for_a_client(&self, a: usize, b: usize, by_address: bool) -> bool {
-        let types = |i: usize| self.rules.get(i).and_then(|r| r.spec.dnstype.as_ref());
-        let types_meet = || types(a).zip(types(b)).is_none_or(|(a, b)| a.overlaps(b));
-        (matches!(self.relation, Relation::OtherFeeds) || types_meet())
-            && self.counts_for_a_query(a, b, by_address)
+        types_meet(self.types_of(a), self.types_of(b)) && self.counts_for_a_query(a, b, by_address)
     }
 
     /// [`Self::counts`] if the clients and the query types of the two meet.
@@ -972,7 +971,7 @@ impl<F: PartialEq> BlocksByName<'_, F> {
     /// [`Self::met_among`] for the blocks of names above the exception's, or below it: what one block
     /// answers there, all of its kind and level do whose feed and query types can count.
     fn met_elsewhere<'b>(&self, e: usize, mut places: impl Iterator<Item = &'b Alike>) -> Option<usize> {
-        let types = self.pairs.types_of(self.pairs.rules.get(e)?);
+        let types = self.pairs.types_of(e);
         let mut unmet = Vec::new();
         places.find_map(|a| {
             let (first, _) = *a.kept.first()?;
@@ -990,7 +989,7 @@ impl<F: PartialEq> BlocksByName<'_, F> {
 
     /// One of these blocks that exception `e` meets.
     fn met_among(&self, e: usize, alike: &Alike) -> Option<usize> {
-        let types = self.pairs.types_of(self.pairs.rules.get(e)?);
+        let types = self.pairs.types_of(e);
         if !types_meet(types, alike.types) {
             return None;
         }
@@ -1014,9 +1013,7 @@ impl<F: PartialEq> BlocksByName<'_, F> {
 
 /// Adds block `b` to those of its place, unless one kept there does for it.
 fn keep<F: PartialEq>(pairs: &Pairs<'_, F>, place: &mut Vec<Alike>, b: usize, form: Form) {
-    let Some(types) = pairs.rules.get(b).map(|r| pairs.types_of(r)) else {
-        return;
-    };
+    let types = pairs.types_of(b);
     let is_alike = |a: &Alike| a.kept.first().is_some_and(|&(f, _)| pairs.are_alike(f, b));
     let alike = place.iter_mut().find(|a| a.form == form && is_alike(a));
     let Some(alike) = alike else {
@@ -1926,10 +1923,17 @@ fn keyed_pattern_cancellations<F: PartialEq>(
         .iter()
         .filter_map(|&e| Some((e, spelled_name(rules.get(e)?)?)))
         .collect();
-    if pat_exc
-        .iter()
-        .any(|&e| pat_block.iter().any(|&b| pairs.cancels(e, b, false)))
-    {
+    // A pair costs two units each time it is looked at, also one that the rules' levels, clients or query types rule out.
+    let pairs_with = |some: &[usize]| u64::try_from(some.len()).unwrap_or(u64::MAX).saturating_mul(2);
+    let mut any = false;
+    for &b in &pat_block {
+        budget.spend(pairs_with(&pat_exc))?;
+        any = pat_exc.iter().any(|&e| pairs.cancels(e, b, false));
+        if any {
+            break;
+        }
+    }
+    if any {
         passes(
             rules,
             &pat_exc,
@@ -1938,15 +1942,16 @@ fn keyed_pattern_cancellations<F: PartialEq>(
             budget,
             |chunk, auto, budget| {
                 for &b in &pat_block {
-                    if !chunk.iter().any(|&e| pairs.cancels(e, b, false)) {
+                    budget.spend(pairs_with(chunk))?;
+                    let Some(first) = chunk.iter().position(|&e| pairs.cancels(e, b, false)) else {
                         continue;
-                    }
+                    };
                     let mut ob = match rules.get(b).and_then(Rule::pattern_spec) {
                         Some(spec) => Overlap::of(&spec, budget)?,
                         None => Overlap::Never,
                     };
                     let mut block: Option<(BundleMatcher, Arc<ScanRegexes>)> = None;
-                    for (ci, &e) in chunk.iter().enumerate() {
+                    for (ci, &e) in chunk.iter().enumerate().skip(first) {
                         if !pairs.cancels(e, b, false) {
                             continue;
                         }
@@ -3515,6 +3520,39 @@ mod tests {
                 let c = left_out_exceptions_within(&r, &[(); 3], ScanLimits::default());
                 assert_eq!(c.cancellers.len(), 1, "{lines:?}");
                 lines.swap(0, 1);
+            }
+        }
+    }
+
+    /// Exceptions and blocks that can't meet cost work for each pair, also beside a block that all of the
+    /// exceptions meet.
+    #[test]
+    fn the_scan_charges_pairs_of_patterns() {
+        for (block, exception) in [
+            ("$important", ""),
+            ("$dnstype=A", "$dnstype=AAAA"),
+            ("$client=pc", "$client=tv"),
+        ] {
+            let work = |first: &str, n: usize| {
+                let blocks = (0..n).map(|i| format!("||b{i}*.example.com^{block}"));
+                let exceptions = (0..200).map(|i| format!("@@||e{i}*.example.com^{exception}"));
+                let lines: Vec<String> = [first.to_string()]
+                    .into_iter()
+                    .chain(blocks)
+                    .chain(exceptions)
+                    .collect();
+                let r = rules(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+                assert_eq!(r.len(), 201 + n);
+                let c = left_out_exceptions_within(&r, &vec![(); r.len()], ScanLimits::default());
+                assert_eq!(
+                    (c.cancellers.is_empty(), c.capped),
+                    (first.starts_with("||x."), false)
+                );
+                c.work
+            };
+            for first in ["||x.example.org^", "||e*.example.com^"] {
+                let of_pairs = work(first, 200) - work(first, 100);
+                assert!((40_000..42_000).contains(&of_pairs), "{first} {block} {of_pairs}");
             }
         }
     }
