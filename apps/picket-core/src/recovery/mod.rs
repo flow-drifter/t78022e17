@@ -1335,6 +1335,69 @@ mod tests {
         assert_eq!(boots(&d.path().join("core.db")), ["e1/now", "e2/then"]);
     }
 
+    /// A carried grant links only to its own refusal's alert: an id that is another alert's in the
+    /// backup, or that the backup doesn't have, goes, so the next start raises the refusal again.
+    #[test]
+    fn a_carried_grant_never_links_to_another_alert() {
+        let d = tempfile::tempdir().unwrap();
+        let id = accepted(d.path());
+        let cand = candidate_dir(d.path(), &id).join(archive::DATA).join("core.db");
+        let grant = |g: &str, alert: &str| {
+            format!(
+                "INSERT INTO edge_grants(edge_id, grant_id, record_id, client, target, subdomains,
+                     requested_at, expires_at, state, refusal, refused_by, alert_id)
+                 VALUES ('e1', '{g}', 'r-{g}', '192.0.2.7', 'example.com', 0, 'x', 'x', 'refused',
+                     'bypass_off', 'edge', {alert});"
+            )
+        };
+        exec(
+            &d.path().join("core.db"),
+            &[
+                EDGES.to_string(),
+                grant("g-kept", "1"),
+                grant("g-other", "2"),
+                grant("g-missing", "500"),
+                grant("g-unlinked", "NULL"),
+            ]
+            .concat(),
+        );
+        let alert = |alert_id: i64, key: &str| {
+            format!(
+                "INSERT INTO alerts(id, type, severity, kind, dedupe_key, title, details_json,
+                     first_seen, last_seen, count, state)
+                 VALUES ({alert_id}, 'x', 'warning', 'x', '{key}', 'x', '{{}}', 'x', 'x', 1, 'open');"
+            )
+        };
+        exec(
+            &cand,
+            &[
+                EDGES.to_string(),
+                alert(1, &crate::edges::grants::refusal_key("e1", "g-kept")),
+                alert(2, "core_disk_low"),
+            ]
+            .concat(),
+        );
+        at_start(d.path()).unwrap();
+        let c = rusqlite::Connection::open(d.path().join("core.db")).unwrap();
+        let mut st = c
+            .prepare("SELECT grant_id, alert_id FROM edge_grants ORDER BY grant_id")
+            .unwrap();
+        let links: Vec<(String, Option<i64>)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            links,
+            [
+                ("g-kept".to_string(), Some(1)),
+                ("g-missing".to_string(), None),
+                ("g-other".to_string(), None),
+                ("g-unlinked".to_string(), None),
+            ]
+        );
+    }
+
     /// A candidate the carried state can't be written into (here: it refuses the admin account,
     /// or has no edges to compare with) fails the install before anything moves.
     #[test]
