@@ -6,9 +6,9 @@
 // - custom_ip targets on 127.0.0.1: one that resets each connection, one that closes it without
 //   a reply, one whose TLS handshake fails, one with a certificate for another name, one with a
 //   certificate nobody trusts, and a port nobody listens on;
-// - on a local non-loopback IPv4 (the extension never probes loopback: `isProbeableIp`): a port
-//   nobody listens on, a server that resets connections right after accepting them, one that
-//   closes them, one with an untrusted certificate, and the "gate", which behaves like UniFi's
+// - on a local non-loopback IPv4 (the extension never probes loopback: `isProbeableIp`): a server
+//   that resets connections right after accepting them, one that closes them, one with an
+//   untrusted certificate, and the "gate", which behaves like UniFi's
 //   Block All policy with Picket's check: while the edge holds no IP allow for the address it
 //   refuses new connections (a reject: RST to the SYN); an allow opens it; when the allow ends,
 //   connections still open are reset and new ones refused again.
@@ -85,35 +85,38 @@ async function listen(server: Server, host: string, port = 0): Promise<number> {
   return (server.address() as AddressInfo).port;
 }
 
-/** A port on `host` that nobody listens on (bound, then released). */
-async function freePort(host: string): Promise<number> {
-  const s = createTcp();
-  const port = await listen(s, host);
-  await new Promise<void>((resolve) => s.close(() => { resolve(); }));
-  return port;
-}
-
 const WORKER_PORTS = 8;
 
+/** Prefer ports below the ephemeral range. Use the upper gap if the lower one is too small. */
+function testPortRange(): [first: number, endExclusive: number] {
+  const first = 10_081;
+  try {
+    const [low, high] = readFileSync('/proc/sys/net/ipv4/ip_local_port_range', 'utf8').trim().split(/\s+/).map(Number);
+    if (low !== undefined && high !== undefined && low <= high) {
+      return low - first >= WORKER_PORTS ? [first, low] : [Math.max(first, high + 1), 65_536];
+    }
+  } catch {
+    // Without procfs, stay below the usual Linux range.
+  }
+  return [first, 32_768];
+}
+
 /**
- * A free port below the kernel's ephemeral range, for a listener that closes and opens again:
- * a port from that range (`listen(0)`) can meanwhile become the source port of a connection.
- * Above 10080, the last port browsers refuse to connect to: Firefox then reports no request at
- * all. Each Playwright worker (up to `WORKER_PORTS`) draws from its own ports, so another
- * worker's listener can't answer on this one while it is closed.
+ * Keep the refusal target and the closed gate outside the kernel's ephemeral range.
+ * Otherwise another worker's web server can get the port from listen(0) and serve a real
+ * page or pixel there, or an outgoing connection can take it before the gate opens.
+ * Stay above 10080, the last port browsers refuse to connect to. Give each Playwright
+ * worker its own ports so another worker's gate can't answer on a closed one.
  */
 async function stablePort(host: string): Promise<number> {
-  let low = 32768;
-  try {
-    low = Number(readFileSync('/proc/sys/net/ipv4/ip_local_port_range', 'utf8').trim().split(/\s+/)[0]) || low;
-  } catch {
-    // Not Linux: the usual start of the range.
+  const [min, end] = testPortRange();
+  const perWorker = Math.floor((end - min) / WORKER_PORTS);
+  if (perWorker < 1) {
+    throw new Error('no browser test ports outside the ephemeral range');
   }
-  const min = 10_081;
-  const span = Math.max(1000, low - min);
   const worker = Number(process.env.TEST_PARALLEL_INDEX ?? '0') % WORKER_PORTS;
   for (let i = 0; i < 100; i++) {
-    const port = min + Math.floor(Math.random() * Math.floor(span / WORKER_PORTS)) * WORKER_PORTS + worker;
+    const port = min + Math.floor(Math.random() * perWorker) * WORKER_PORTS + worker;
     const s = createTcp();
     const ok = await listen(s, host, port).then(
       () => true,
@@ -124,7 +127,7 @@ async function stablePort(host: string): Promise<number> {
       return port;
     }
   }
-  throw new Error(`no free port below ${String(low)} on ${host}`);
+  throw new Error('no free browser test port outside the ephemeral range');
 }
 
 /** Resets every connection (RST, no data): a firewall reject with a TCP reset, or a custom_ip that resets. */
@@ -236,7 +239,6 @@ export interface Endpoints {
 
 export interface IpEndpoints {
   ip: string;
-  refused: number;
   reset: number;
   close: number;
   tlsUntrusted: number;
@@ -317,13 +319,12 @@ export class Targets {
     l.tlsAbort = await listen(this.track(tlsAborter()), lo);
     l.tlsWrongName = await listen(this.track(createHttps({ key: this.certs.wrongName.key, cert: this.certs.wrongName.chain }, site)), lo);
     l.tlsUntrusted = await listen(this.track(createHttps({ key: this.certs.untrusted.key, cert: this.certs.untrusted.chain }, site)), lo);
-    l.refused = await freePort(lo);
+    l.refused = await stablePort(lo);
     const ip = localIpv4();
     if (ip !== null) {
       this.gate = new Gate(ip, await stablePort(ip));
       this.ipTargets = {
         ip,
-        refused: await freePort(ip),
         reset: await listen(this.track(resetter()), ip),
         close: await listen(this.track(closer()), ip),
         tlsUntrusted: await listen(this.track(createHttps({ key: this.certs.untrusted.key, cert: this.certs.untrusted.chain }, site)), ip),
