@@ -999,6 +999,53 @@ fn remove_tracked_wan_slas(
     Ok(())
 }
 
+/// Stops tracking the guard's WAN SLAs that an administrator renamed: they are the administrator's now,
+/// and so is their use on a WAN.
+fn release_renamed_wan_slas(
+    cfg: &GuardConfig,
+    slas: &[WanSla],
+    networks: &[WNetwork],
+    ctx: &mut WanSlaLedger<'_>,
+) -> Result<()> {
+    let renamed: Vec<&WanSla> = ctx
+        .ledger
+        .resources
+        .iter()
+        .filter(|res| res.kind == ResourceKind::WanSla)
+        .filter_map(|res| {
+            let live = slas.iter().find(|sla| sla.id == res.unifi_id)?;
+            let owned = live.name.is_empty() || is_guard_owned_name(&live.name, res.name.as_deref(), cfg);
+            (!owned).then_some(live)
+        })
+        .collect();
+    for live in &renamed {
+        eprintln!(
+            "WARNING: skipping tracked WAN SLA {} because it was renamed externally to {:?}",
+            live.id, live.name
+        );
+        let _ = ctx.ledger.remove_resource(ResourceKind::WanSla, &live.id);
+        let uses_it = |wan_id: &str| {
+            networks
+                .iter()
+                .any(|wan| wan.id == wan_id && wan.wan_sla.as_deref() == Some(live.id.as_str()))
+        };
+        let forgotten: BTreeMap<String, String> = ctx
+            .ledger
+            .prior
+            .wan_slas
+            .extract_if(.., |wan_id, _| uses_it(wan_id))
+            .collect();
+        for note in describe_forgotten_wan_slas(&forgotten, slas, networks) {
+            eprintln!("WARNING: {note}");
+        }
+    }
+    // A dry run only forgets them for the rest of its plan.
+    if !renamed.is_empty() && !ctx.dry_run {
+        save_unifi_ledger(ctx.state_path, ctx.ledger)?;
+    }
+    Ok(())
+}
+
 fn reconcile_wan_sla(
     cfg: &GuardConfig,
     client: &mut dyn UnifiTransport,
@@ -1010,17 +1057,19 @@ fn reconcile_wan_sla(
 ) -> Result<()> {
     let site = &cfg.backstop.site;
     let slas = list_wan_slas(site, client)?;
-    let live_sla_ids: BTreeSet<&str> = slas.iter().map(|s| s.id.as_str()).collect();
-    let existing_sla = ledger
-        .resources_for_key(KEY_WAN_SLA, ResourceKind::WanSla)
-        .into_iter()
-        .find_map(|t| slas.iter().find(|s| s.id == t.unifi_id));
-
     let mut ctx = WanSlaLedger {
         ledger,
         state_path,
         dry_run,
     };
+    release_renamed_wan_slas(cfg, &slas, networkconfs, &mut ctx)?;
+
+    let live_sla_ids: BTreeSet<&str> = slas.iter().map(|s| s.id.as_str()).collect();
+    let existing_sla = ctx
+        .ledger
+        .resources_for_key(KEY_WAN_SLA, ResourceKind::WanSla)
+        .into_iter()
+        .find_map(|t| slas.iter().find(|s| s.id == t.unifi_id));
 
     if let Some(desired) = plan_wan_sla(cfg) {
         let sla_id = ensure_managed_wan_sla(cfg, client, existing_sla, &desired, dry_run)?;
@@ -2093,22 +2142,21 @@ fn describe_forgotten_wan_slas(
     networks: &[WNetwork],
 ) -> Vec<String> {
     let name = |id: &str| match slas.iter().find(|sla| sla.id == id) {
-        _ if id.is_empty() => Some("UniFi's default".to_string()),
-        sla => sla.map(|sla| format!("'{}'", sla.name)),
+        _ if id.is_empty() => "UniFi's default".to_string(),
+        Some(sla) => format!("'{}'", sla.name),
+        None => format!("one that UniFi no longer has ({id})"),
     };
     networks
         .iter()
         .filter_map(|wan| {
             let (now, before) = (wan.wan_sla.as_deref().unwrap_or(""), forgotten.get(&wan.id)?);
             (now != before).then(|| {
-                let now = name(now).unwrap_or_else(|| now.to_string());
-                let before = match name(before) {
-                    Some(before) => format!("{before}; set that in UniFi if you want it back"),
-                    None => format!("one that UniFi no longer has ({before})"),
-                };
                 format!(
-                    "WAN '{}' keeps its WAN SLA, {now}. Before the guard it had {before}",
-                    wan.name
+                    "WAN '{}' has another WAN SLA, {}, than before the guard. The guard no longer restores the \
+                     earlier one, {}",
+                    wan.name,
+                    name(now),
+                    name(before)
                 )
             })
         })
@@ -3925,5 +3973,59 @@ mod tests {
         // A WAN that has its earlier SLA again needs no word.
         let same = BTreeMap::from([("wan1".to_string(), tracked_sla_id)]);
         assert!(describe_forgotten_wan_slas(&same, &slas, &networks).is_empty());
+    }
+
+    #[test]
+    fn provisioning_leaves_a_renamed_wan_sla_to_the_administrator() {
+        for icmp in ["[]", r#"["1.1.1.1"]"#] {
+            let dir = tempfile::tempdir().unwrap();
+            let state_path = dir.path().join("unifi-state.json");
+            let mut client = FakeUnifi::new(
+                vec![json!({
+                    "_id": "wan1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": "isp-sla"
+                })],
+                vec![],
+            );
+            client.0.sites[0]
+                .wan_slas
+                .push(json!({"_id": "isp-sla", "name": "ISP"}));
+            let ips = vec!["198.51.100.10".parse().unwrap()];
+            let cfg = parse_config_str("{}").unwrap();
+            provision_unifi(&cfg, &mut client, ready_opts(), &ips, Some(&state_path)).unwrap();
+            let renamed = client.0.sites[0].networks[0]["wan_sla"].clone();
+            for sla in &mut client.0.sites[0].wan_slas {
+                if sla["_id"] == renamed {
+                    sla["name"] = json!("Mine");
+                }
+            }
+
+            let cfg = parse_config_str(&format!(r#"{{"unifi": {{"wan_sla_icmp": {icmp}}}}}"#)).unwrap();
+            let dry_run = ProvisionOptions {
+                dry_run: true,
+                ..ready_opts()
+            };
+            let before = std::fs::read(&state_path).unwrap();
+            provision_unifi(&cfg, &mut client, dry_run, &ips, Some(&state_path)).unwrap();
+            assert_eq!(std::fs::read(&state_path).unwrap(), before);
+
+            provision_unifi(&cfg, &mut client, ready_opts(), &ips, Some(&state_path)).unwrap();
+            let site = &client.0.sites[0];
+            assert!(
+                site.wan_slas
+                    .iter()
+                    .any(|sla| sla["_id"] == renamed && sla["name"] == "Mine")
+            );
+            let ledger = crate::state::load_ledger(&state_path).unwrap();
+            assert!(ledger.resources.iter().all(|res| renamed != res.unifi_id));
+            if icmp == "[]" {
+                assert_eq!(site.networks[0]["wan_sla"], renamed);
+                assert!(ledger.prior.wan_slas.is_empty());
+            } else {
+                // The guard has a new one, and gives the WAN the administrator's back afterwards.
+                assert_ne!(site.networks[0]["wan_sla"], renamed);
+                unprovision_unifi(&cfg, &mut client, false, Some(&state_path)).unwrap();
+                assert_eq!(client.0.sites[0].networks[0]["wan_sla"], renamed);
+            }
+        }
     }
 }
