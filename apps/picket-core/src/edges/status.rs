@@ -342,14 +342,14 @@ fn condition_title(c: &Condition, name: &str) -> String {
         "fw_drift" => "kernel firewall entries differ from the edge's own".into(),
         "firmware_check_failed" => "the self-check after a firmware change failed".into(),
         "cold_unchecked" => format!(
-            "part of bundle {key} isn't enforced: lookups in its rules on the SSD pass unchecked ({})",
+            "it REFUSES names it can't check against bundle {key} ({})",
             match c.detail.as_ref().and_then(|d| d["reason"].as_str()) {
-                Some("storage_unavailable") => "the SSD isn't usable",
-                Some("page_file_bad") => "a file on the SSD is missing or damaged and is being fetched again",
-                Some("read_error") => "the SSD returns read errors",
-                Some("slow") => "the SSD answers too slowly",
-                Some("busy") => "the SSD has more reads waiting than it serves in time",
-                _ => "the SSD can't be read",
+                Some("storage_unavailable") => "the bundle's files aren't loaded or can't be read",
+                Some("page_file_bad") => "a file is missing or damaged and is being fetched again",
+                Some("read_error") => "the drive returns read errors",
+                Some("slow") => "the drive answers too slowly",
+                Some("busy") => "the drive has more reads waiting than it serves in time",
+                _ => "its files can't be read",
             }
         ),
         "secrets_unavailable" => format!(
@@ -538,6 +538,13 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
              rm -rf /data/picket-unifi-guard"
                 .into(),
         ),
+        "cold_unchecked" => Some(
+            "Devices get SERVFAIL for these names and ask again, so that no blocked name gets through. Names \
+             that a list in memory blocks, that a rule allows or that the edge answers itself work as ever. The \
+             edge gets the files back from its SSD, or from core onto the gateway's own storage. If it lasts, \
+             see whether the edge reaches core and has free space. Until then, allow a name that must work."
+                .into(),
+        ),
         "bundles_off_ssd" if c.key.as_deref() == Some("update") => Some(
             "The edge goes on with the lists and settings it had when this began. Every other change in the \
              new configuration waits too. The edge takes it by itself once it fits. Sooner than that: free \
@@ -722,10 +729,26 @@ fn condition_alert_in(
     } else {
         since
     };
-    if alerts.condition_in(tx, &a.spec, Some(since), a.threshold, now, ch)? {
-        alerts.refresh_open_in(tx, &a.spec, ch)?;
+    let mut spec = a.spec.clone();
+    if a.kind == condition_kind::COLD_UNCHECKED
+        && let Some(bundle) = &a.key
+    {
+        spec.details["profiles"] = json!(profiles_blocking_with(tx, bundle)?);
+    }
+    if alerts.condition_in(tx, &spec, Some(since), a.threshold, now, ch)? {
+        alerts.refresh_open_in(tx, &spec, ch)?;
     }
     Ok(())
+}
+
+/// The names of the profiles that block with `bundle`.
+fn profiles_blocking_with(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Result<Vec<String>> {
+    tx.prepare_cached(
+        "SELECT name FROM profiles WHERE ?1 IN (SELECT value FROM json_each(body_json, '$.block'))
+          ORDER BY name LIMIT 50",
+    )?
+    .query_map([bundle], |r| r.get(0))?
+    .collect()
 }
 
 /// Context shared across condition and NAT alert application inside one status transaction.

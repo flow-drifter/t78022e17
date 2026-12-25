@@ -5,7 +5,7 @@
 //! Page files are registered by id (their BLAKE3) with their path and owner (a bundle or a
 //! lookup provider, for the `cold.page_reads` metric and the `page_file_refetched` event). A
 //! read of an unregistered file, a file being fetched again, or a file that isn't there fails:
-//! the caller fails open and marks the lookup unchecked (edge.md §9).
+//! the caller marks the lookup unchecked, and the name is refused.
 //!
 //! The error kind says which (#120): only a file that is registered and readable but **gone or
 //! cut short on disk** fails with `NotFound` / `UnexpectedEof`, which the readers turn into

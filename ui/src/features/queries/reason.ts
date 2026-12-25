@@ -44,6 +44,20 @@ export interface ReasonWords {
 }
 
 /**
+ * The words for a name the edge refused because it could not check it. With a reason, an allow rule
+ * decided, and the SERVFAIL is the firewall's or an upstream's.
+ */
+export function uncheckedWords(decision: string | undefined, reason: unknown, unchecked: readonly string[]): ReasonWords | undefined {
+  const [first] = unchecked;
+  if (decision !== "servfail" || first === undefined || asReason(reason)) return undefined;
+  return {
+    short: "Refused: not checked",
+    subject: { kind: "bundle", id: first },
+    sentence: `The edge could not check the name, or an address or alias in its answer, against ${unchecked.join(", ")}, so it refused it with SERVFAIL. It is not known to be blocked.`,
+  };
+}
+
+/**
  * Why a query got its decision. `decision` is the record's; the reason alone does not say whether
  * a bundle allowed or blocked.
  */

@@ -223,7 +223,7 @@ async fn replay_places_a_key_with_a_rule_past_the_cap_as_the_build_does() {
                     let v = caches.version(db, "eb", &head)?;
                     let v = v.as_ref().as_ref().unwrap();
                     let rows = View::new(&entries, &v.spec, &v.runs).key_rules(db, key, &mut 0)?;
-                    caches.placed(db, v, &rows)
+                    caches.placed(db, v, key, &rows)
                 }
             })
             .await

@@ -73,7 +73,7 @@ const ACCOUNTED_NON_CONSOLE_SERIES = new Set([
   "lookup_verdicts", "lookup_dropped", "lookup_queue",
   "lookup_breaker_open", "lookup_paused", "rechecks", "recheck_blocks", "lookup_call_ms",
   // Cold storage, spool, bundle RAM & edge disk/cgroup/swap (Prometheus / retired walls)
-  "cold.blocks", "cold.unchecked", "cold.page_reads", "spool.bytes", "spool.oldest_ts",
+  "cold.blocks", "cold.unchecked", "cold.page_reads", "cold.slow", "spool.bytes", "spool.oldest_ts",
   "bundle_mem", "cgroup_mem.unit", "disk.data_dir.used", "disk.data_dir.free",
   "disk.ssd_dir.used", "disk.ssd_dir.free", "disk.data_dir.size", "disk.data_dir.reserved",
   "disk.ssd_dir.size", "disk.ssd_dir.reserved", "disk.data_dir.floor", "disk.ssd_dir.floor",

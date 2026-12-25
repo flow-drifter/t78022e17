@@ -9,7 +9,8 @@
 //! - Cold parts: only when a block bundle's hot part found no rewrite, block or exception; one
 //!   blocking page read per probe the cold filter passes, in a blocking thread, bounded in
 //!   number and in the time a query waits for them ([`super::cold`]). A page that fails to read
-//!   or doesn't come in time, or a cold part that isn't loaded, fails open and marks the bundle
+//!   or doesn't come in time, or a cold part that isn't loaded, leaves the target unchecked, which
+//!   DNS refuses unless a later step decides ([`Verdict::Unchecked`]), and marks the bundle
 //!   unchecked, with the reason.
 //!
 //! Each bundle is matched with picket-bundle's [`Bundle`] from the active state ([`ActiveBundles`],
@@ -42,6 +43,9 @@ pub struct ActiveBundles {
     /// Reads cold page files (on the SSD; edge-unifi.md §1). `None`: cold parts can't be read and
     /// every cold check is unchecked.
     pub pages: Option<Arc<dyn PageReader>>,
+    /// Bundles a start from disk couldn't load, and whether a profile blocks with them. One that core
+    /// hasn't built yet isn't here: it protects nobody so far.
+    pub missing: Vec<(Arc<str>, bool)>,
 }
 
 impl std::fmt::Debug for ActiveBundles {
@@ -154,14 +158,20 @@ pub enum Verdict {
     /// No step decided. The exception of the first block bundle that had one for the target, if
     /// any: the query record names it as its `reason`.
     Pass(Option<BundleHit>),
+    /// No step decided, and a block bundle couldn't be asked ([`LadderOut::cold_unchecked`]): it may
+    /// block the target.
+    Unchecked,
 }
 
 /// The ladder's result plus the bundles whose cold check couldn't be made.
 #[derive(Clone, Debug)]
 pub struct LadderOut {
     pub verdict: Verdict,
-    /// The block bundles whose cold check couldn't be made, each with why.
+    /// The block bundles that couldn't be asked, each with why: a cold part or a page that couldn't
+    /// be read, or a bundle that isn't loaded.
     pub cold_unchecked: Vec<(Arc<str>, Miss)>,
+    /// The bundle at whose cold read the query's waits came to over [`super::cold::SLOW`].
+    pub slow: Vec<Arc<str>>,
     /// Page files that failed their checksum (deleted and fetched again: [`crate::bundles`]).
     pub refetch: Vec<String>,
 }
@@ -368,6 +378,7 @@ pub async fn ladder(
     let mut out = LadderOut {
         verdict: Verdict::Pass(None),
         cold_unchecked: vec![],
+        slow: vec![],
         refetch: vec![],
     };
     // Step 1.
@@ -407,9 +418,17 @@ pub async fn ladder(
     let mut exception: Option<BundleHit> = None;
     for id in &profile.cfg.block {
         let Some((id, b)) = bundles.entry(id) else {
+            let missing = bundles.missing.iter().find(|(m, _)| **m == **id);
+            out.cold_unchecked
+                .extend(missing.map(|(id, _)| (Arc::clone(id), Miss::NotLoaded)));
             continue;
         };
+        let start = budget.spent();
         let (d, miss) = decide(b, target, &ctx, pages, budget).await;
+        // Once for a query, at the bundle whose read passes the limit.
+        if start <= super::cold::SLOW && budget.spent() > super::cold::SLOW {
+            out.slow.push(Arc::clone(id));
+        }
         if let ColdCheck::Unchecked { refetch } = &d.cold {
             out.cold_unchecked
                 .push((Arc::clone(id), miss.unwrap_or(Miss::ReadError)));
@@ -439,7 +458,11 @@ pub async fn ladder(
             _ => {}
         }
     }
-    out.verdict = Verdict::Pass(exception);
+    out.verdict = if out.cold_unchecked.is_empty() {
+        Verdict::Pass(exception)
+    } else {
+        Verdict::Unchecked
+    };
     out
 }
 
@@ -453,10 +476,11 @@ pub fn in_bundle(bundles: &ActiveBundles, id: &str, name: &QName, who: &Who<'_>,
 /// True when bundle `id` excludes `name` from a lookup scope (an `exclude_bundles` entry, edge.md
 /// §10): `name` is in it ([`in_bundle`]), or, while the bundle is in union mode (a degraded
 /// transition swapping it part by part, #153 §3.9), in the version it ran before, so a name either
-/// version excludes stays excluded until phase 3 drops that version.
+/// version excludes stays excluded until phase 3 drops that version. One that couldn't be loaded
+/// excludes every name: none of its own may reach the provider.
 pub fn excluded_by(bundles: &ActiveBundles, id: &str, name: &QName, who: &Who<'_>, qtype: u16) -> bool {
     let Some(b) = bundles.get(id) else {
-        return false;
+        return bundles.missing.iter().any(|(m, _)| **m == *id);
     };
     let ctx = who.ctx(qtype);
     holds(b, name, &ctx) || b.previous().is_some_and(|p| holds(p, name, &ctx))

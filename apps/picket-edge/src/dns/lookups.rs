@@ -767,7 +767,7 @@ mod tests {
             .lookup_sync(picket_lookup::SyncRequest {
                 name,
                 deadline: tokio::time::Instant::now() + Duration::from_millis(300),
-                call: true,
+                call: picket_lookup::Call::OnMiss,
                 tag: None,
             })
             .await;
@@ -980,7 +980,7 @@ mod tests {
                     .lookup_sync(SyncRequest {
                         name: &name,
                         deadline: tokio::time::Instant::now() + Duration::from_secs(5),
-                        call: true,
+                        call: picket_lookup::Call::OnMiss,
                         tag: None,
                     })
                     .await

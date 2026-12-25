@@ -3820,16 +3820,19 @@ fn replay_endpoint(
                 ScopeResult::Unavailable(why) => return Ok(EndpointOutcome::Unavailable(why)),
             }
 
-            let calls_live = qtype != rtype::ANY
-                && pcfg
-                    .settings
-                    .scope
-                    .qtypes
-                    .iter()
-                    .any(|t| t.eq_ignore_ascii_case(&r.qtype));
             let logged = logged_lookups
                 .iter()
                 .find(|l| l.provider == att.provider && l.generation == pcfg.cache_generation);
+            // An answer that isn't from a cache is a call's, also for a type outside the scope: the
+            // edge asks then when it can't read the verdict set.
+            let calls_live = qtype != rtype::ANY
+                && (logged.is_some_and(|l| !l.cached)
+                    || pcfg
+                        .settings
+                        .scope
+                        .qtypes
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&r.qtype)));
 
             // Look up this endpoint's verdict-set head, if the manifest names one and the edge
             // did not report the set as not loaded (SSD-less edge, `unload_sets`, pending SSD

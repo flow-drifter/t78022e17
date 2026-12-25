@@ -129,6 +129,34 @@ impl PageReader for FailingDrive {
     }
 }
 
+/// #2337: a filter that passes a public suffix doesn't leave every name below it unchecked. The
+/// suffixes are on the list here, so the filter passes them for certain, as it does others by chance.
+#[test]
+fn a_filter_that_passes_a_public_suffix_leaves_the_names_below_it_checked() {
+    let lines = ["||com^", "||co.uk^", "||lan^", "||listed.org^", "||fastly.net^"];
+    let l = compile_and_load(BundlePurpose::Block, &rules(&lines), 0, Tiering::AllCold);
+    for (name, unchecked) in [
+        ("www.shop.com", false),
+        ("shop.co.uk", false),
+        ("printer.lan", false),
+        ("com", false),
+        ("listed.org", true),
+        ("www.listed.org", true),
+        // Below a public suffix that is longer than the listed name.
+        ("x.global.ssl.fastly.net", true),
+    ] {
+        let d = bundle_decision(&l.bundle, &FailingDrive, &Query::name(name));
+        assert_eq!(
+            matches!(d.cold, ColdCheck::Unchecked { .. }),
+            unchecked,
+            "{name}: {d:?}"
+        );
+        // With the drive the list decides.
+        let d = compiled_decision(&l, &Query::name(name));
+        assert_eq!(d.outcome, picket_rules::matcher::Outcome::Block, "{name}");
+    }
+}
+
 #[test]
 fn corrupted_page_is_unchecked_and_refetched() {
     let l = compile_and_load(

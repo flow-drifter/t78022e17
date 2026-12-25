@@ -180,8 +180,8 @@ pub struct SetAdapter {
 /// Most verdict-set page reads in flight (#120), apart from the cold lookups' own slots: a
 /// lookup storm never takes the bundles' reads, nor the other way round.
 pub const SET_READ_SLOTS: usize = 8;
-/// The longest a lookup waits for a verdict-set read; past it the set has no answer and the
-/// lookup goes on to the provider, as for a miss.
+/// The longest a lookup waits for a verdict-set read; past it the lookup goes on to
+/// the provider.
 pub const SET_READ_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// During activation, verify a cached file that returned EIO. An intact file can be reused.
@@ -215,14 +215,14 @@ impl picket_lookup::VerdictSet for SetAdapter {
         let set = Arc::clone(&self.set);
         let pages = Arc::clone(&self.pages);
         let name = name.to_owned();
-        // Bounded (#120): a slow or stalled drive makes the set miss, never a pile of threads.
+        // Bounded (#120): a slow or stalled drive fails the read, never piles up threads.
         let r = match self
             .gate
             .run(self.budget, move || set.lookup(&name, &*pages))
             .await
         {
             super::pages::Gated::Done(r) => r,
-            _ => return Ok(None),
+            _ => anyhow::bail!("the page wasn't read in time"),
         };
         match r {
             Ok(Some(rec)) => Ok(Some(self.set_record(&rec))),
@@ -231,7 +231,7 @@ impl picket_lookup::VerdictSet for SetAdapter {
                 if e.needs_refetch() {
                     self.refetch.request(self.set.base_id());
                 }
-                Ok(None)
+                Err(e.into())
             }
         }
     }
@@ -748,7 +748,7 @@ mod tests {
             .await;
         assert!(matches!(stalled, Gated::Slow));
 
-        // A read that runs past the production budget answers as a miss, and a loaded runner
+        // A read that runs past the production budget fails, and a loaded runner
         // can take that long to schedule the blocking read of the lookup below that is meant to
         // succeed (seen on arm64). A stalled slot still turns a lookup away at once: the floor
         // is zero, so the gate is stalled as soon as the read above is abandoned.
@@ -770,8 +770,8 @@ mod tests {
             "overlay tombstone answers from memory"
         );
         assert!(
-            synced.get("base.example").await.unwrap().is_none(),
-            "base lookup misses while the sole read slot is stalled"
+            synced.get("base.example").await.is_err(),
+            "a base lookup says it couldn't read while the sole read slot is stalled"
         );
         assert_eq!(
             page_reads.load(Ordering::Relaxed),

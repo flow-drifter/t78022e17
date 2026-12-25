@@ -154,6 +154,7 @@ pub struct ColdCounters {
     pub blocks: AtomicU64,
     pub unchecked: AtomicU64,
     pub page_reads: AtomicU64,
+    pub slow: AtomicU64,
 }
 
 /// Every metric `heartbeat.metrics` carries (api.md §3).
@@ -246,6 +247,7 @@ impl Metrics {
                 blocks: g(&c.blocks),
                 unchecked: g(&c.unchecked),
                 page_reads: g(&c.page_reads),
+                slow: g(&c.slow),
             }),
         }
     }

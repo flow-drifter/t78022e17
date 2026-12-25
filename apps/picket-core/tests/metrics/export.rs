@@ -264,7 +264,7 @@ fn full_heartbeat(ts: Timestamp) -> Value {
                               "evictions": next(), "entries": next(), "bytes": next(),
                               "inflight": next(), "state": "active", "retry_after_s": next(),
                               "cache_generation": "gen-1"}},
-            "cold": {KEY: {"blocks": next(), "unchecked": next(), "page_reads": next()}}
+            "cold": {KEY: {"blocks": next(), "unchecked": next(), "page_reads": next(), "slow": next()}}
         },
         "spool": {"bytes": next(), "oldest_ts": picket_api::time::format_micros(&(ts - jiff::SignedDuration::from_mins(5)))},
         "logs": {"dropped": {KEY: next()}},

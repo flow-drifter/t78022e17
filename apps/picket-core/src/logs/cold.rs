@@ -34,7 +34,9 @@
 //!
 //! A hit is a missed block: core counts it (`cold_missed_blocks{edge, bundle}`), sets the key's
 //! `last_hit_at`, which promotes an auto key at the bundle's next build
-//! (bundles.md §2 Tiering), and records `cold_check = missed` on the record.
+//! (bundles.md §2 Tiering), and records `cold_check = missed` on the record. A name the edge refused
+//! because it couldn't check it wasn't let through: a hit is `refused_listed`, counts no missed block,
+//! and still sets `last_hit_at`.
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -752,7 +754,12 @@ pub fn check(
             }
         }
     }
-    if !out.missed.is_empty() {
+    let listed = !out.missed.is_empty();
+    if decision == Some(Decision::Servfail) {
+        // Refused, so nothing was let through. It may have been for an alias or an address, which
+        // the record doesn't have.
+        out.result = if listed { "refused_listed" } else { "unavailable" }.into();
+    } else if listed {
         out.result = "missed".into();
     }
     Ok(Some(out))

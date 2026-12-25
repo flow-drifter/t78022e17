@@ -988,6 +988,7 @@ pub fn set_bundles(edge: &Edge, list: Vec<(&str, Arc<Bundle>)>) {
             .map(|(k, b)| (std::sync::Arc::<str>::from(k), b))
             .collect(),
         pages: None,
+        ..Default::default()
     };
     let v = picket_edge::dns::activation::versions(prev.config_version.as_deref().unwrap_or(""), &ab);
     let mut next = ActiveState::clone(&prev);

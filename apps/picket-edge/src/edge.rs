@@ -67,6 +67,15 @@ pub struct ActiveState {
     pub assignment: Option<Arc<crate::assignment::Slot>>,
 }
 
+impl ActiveState {
+    /// Whether `provider`'s verdict set isn't loaded. The set holds for every query type, so nothing
+    /// but the provider knows its names then.
+    pub fn without_verdict_set(&self, provider: &str) -> bool {
+        let v = self.versions.as_ref();
+        v.is_some_and(|v| v.not_loaded.verdict_sets.iter().any(|p| **p == *provider))
+    }
+}
+
 /// The core session's state for `status` and reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

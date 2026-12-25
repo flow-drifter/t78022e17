@@ -110,7 +110,7 @@ async fn lookup(l: &Lookups, provider: &str, name: &str) {
         .lookup_sync(SyncRequest {
             name,
             deadline: Instant::now() + Duration::from_millis(500),
-            call: true,
+            call: picket_lookup::Call::OnMiss,
             tag: None,
         })
         .await;

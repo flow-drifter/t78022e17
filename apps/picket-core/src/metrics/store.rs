@@ -288,6 +288,7 @@ pub fn flatten(edge: &str, hb: &Heartbeat) -> Vec<(String, Labels, Value)> {
         num("cold.blocks", &l, Some(c.blocks));
         num("cold.unchecked", &l, Some(c.unchecked));
         num("cold.page_reads", &l, Some(c.page_reads));
+        num("cold.slow", &l, Some(c.slow));
     }
     num("spool.bytes", &base, Some(hb.spool.bytes));
     num(

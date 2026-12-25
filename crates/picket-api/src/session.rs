@@ -825,6 +825,9 @@ pub struct ColdMetrics {
     pub blocks: u64,
     pub unchecked: u64,
     pub page_reads: u64,
+    /// Queries that waited over 250 ms for the bundle's cold reads: the drive is slow, though names
+    /// are refused only after 1.5 s.
+    pub slow: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

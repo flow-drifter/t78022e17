@@ -102,7 +102,7 @@ pub struct LogRecord {
     pub wire_check: Option<String>,
     /// When the trial check ran (null before it, or for a record it doesn't check).
     pub trial_check: Option<String>,
-    /// Core's check of unchecked cold lookups: `ok`, `missed` or `unavailable`.
+    /// Core's check of unchecked cold lookups: `ok`, `missed`, `refused_listed` or `unavailable`.
     pub cold_check: Option<String>,
     /// Only the preview is known (`truncated` or `answer_missing`).
     pub incomplete: bool,

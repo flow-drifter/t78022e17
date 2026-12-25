@@ -15,7 +15,7 @@ use picket_core::config::model::EntityKind;
 use picket_core::config::{Actor, Op};
 use picket_core::lookups::store::{Incoming, ProviderView};
 use picket_edge::service::{self, Tuning};
-use picket_lookup::{Source, StoredVerdict, SyncRequest, SyncResult};
+use picket_lookup::{Call, Source, StoredVerdict, SyncRequest, SyncResult};
 use serde_json::json;
 
 struct Dirs {
@@ -113,7 +113,7 @@ async fn lookup(edge: &picket_edge::edge::Edge, name: &str, call: bool) -> SyncR
         .lookup_sync(SyncRequest {
             name,
             deadline: tokio::time::Instant::now() + Duration::from_secs(2),
-            call,
+            call: if call { Call::OnMiss } else { Call::Never },
             tag: None,
         })
         .await

@@ -2414,6 +2414,10 @@ impl<'a, B: BuildKeys> Placer<'a, B> {
                 p.wide.local.as_deref(),
                 hash,
             )?;
+            let (part, tier, rank_at) = match part {
+                Part::Cold if super::tier::is_public_suffix(key) => (Part::Hot, None, None),
+                part => (part, tier, rank_at),
+            };
             // Ancestors' kept state (bundles.md §2 subsumption pruning).
             let mut ancestors: Vec<(Flags, Part)> = Vec::new();
             let mut s = key;

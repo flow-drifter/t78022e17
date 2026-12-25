@@ -311,8 +311,13 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
             steps.push(s);
         }
     }
+    // The block bundles that can't be asked: DNS refuses the name when nothing decides it.
+    let mut unchecked: Vec<&str> = vec![];
     for id in &profile.cfg.block {
         let Some(b) = active.bundles.get(id) else {
+            if active.bundles.missing.iter().any(|(m, _)| **m == **id) {
+                unchecked.push(id);
+            }
             steps.push(json!({"step": 3, "bundle": id, "loaded": false}));
             continue;
         };
@@ -329,6 +334,9 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
                 }
                 None => cold = json!("unchecked (cold part not readable)"),
             }
+        }
+        if !cold.is_null() || matches!(d.cold, picket_bundle::ColdCheck::Unchecked { .. }) {
+            unchecked.push(id);
         }
         let s = json!({
             "step": 3, "bundle": id, "head": picket_api::ids::short_id(b.head()),
@@ -381,7 +389,8 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
             "provider": &*att.provider,
             "in_scope": !allowed && excluded.is_none() && included,
             "excluded_by": excluded,
-            "calls_for_type": s.scope.qtypes.iter().any(|t| t.eq_ignore_ascii_case(&qt)),
+            "calls_for_type": s.scope.qtypes.iter().any(|t| t.eq_ignore_ascii_case(&qt))
+                || active.without_verdict_set(&att.provider),
             "fail_mode": s.fail_mode,
         }));
     }
@@ -390,8 +399,10 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
         Some(d) if d["step"] == 1 || d["step"] == 2 => json!("allow"),
         Some(_) if blocked => json!("block"),
         Some(_) => json!("rewrite"),
+        None if !unchecked.is_empty() => json!("servfail"),
         None => json!("resolve"),
     };
+    out["unchecked"] = json!(unchecked);
     out["decided_by"] = decided.unwrap_or(Value::Null);
     out["upstream_group"] = json!(&*profile.group);
     Ok(out)

@@ -371,6 +371,11 @@ async fn fail_closed_unknown_and_newer_ram_verdict_vs_verdict_set() {
     );
     q_live_unk["lookups"] = lookup_item("unknown", false, q_at);
 
+    // The same on TXT: the edge couldn't read the set, and asked the provider -> Equal.
+    let mut q_live_unk_txt = q_live_unk.clone();
+    q_live_unk_txt["seq"] = json!(107);
+    q_live_unk_txt["qtype"] = json!("TXT");
+
     // 2. Verdict-set Unknown on A (`calls_live == true`) under fail_mode = closed -> legitimate block (Equal).
     let mut q_vs_unk_a = q_with(
         &s,
@@ -540,8 +545,9 @@ async fn fail_closed_unknown_and_newer_ram_verdict_vs_verdict_set() {
         q_ram_clean,
         q_ram_block,
         q_stale_clean,
-        ev("boot-1", 107, q_at, "activation_completed", json!({
-            "attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 100, "seq_end": 107
+        q_live_unk_txt,
+        ev("boot-1", 108, q_at, "activation_completed", json!({
+            "attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 100, "seq_end": 108
         })),
         ev("boot-1", 200, q_at, "activation_started", json!({
             "attempt_id": aid_step3_txt, "previous_object": obj_o, "target_object": obj_t, "seq_start": 200
@@ -584,10 +590,10 @@ async fn fail_closed_unknown_and_newer_ram_verdict_vs_verdict_set() {
 
     let w = window_row(&s, aid).await;
     assert_eq!(w["status"], "checked", "{w}");
-    assert_eq!(w["checked_count"], 6, "{w}");
+    assert_eq!(w["checked_count"], 7, "{w}");
     assert_eq!(
-        w["determined_count"], 4,
-        "live/set Unknown A + TXT false block + stale Clean false allow: {w}"
+        w["determined_count"], 5,
+        "live/set Unknown A + live Unknown TXT + TXT false block + stale Clean false allow: {w}"
     );
     assert_eq!(
         w["indeterminate_count"], 2,

@@ -7284,7 +7284,7 @@
             "type": "array"
           },
           "cold_check": {
-            "description": "Core's check of unchecked cold lookups: `ok`, `missed` or `unavailable`.",
+            "description": "Core's check of unchecked cold lookups: `ok`, `missed`, `refused_listed` or `unavailable`.",
             "type": [
               "string",
               "null"
@@ -11254,7 +11254,7 @@
             "type": "array"
           },
           "cold_check": {
-            "description": "Core's check of unchecked cold lookups: `ok`, `missed` or `unavailable`.",
+            "description": "Core's check of unchecked cold lookups: `ok`, `missed`, `refused_listed` or `unavailable`.",
             "type": [
               "string",
               "null"
@@ -11599,7 +11599,7 @@
             "type": "array"
           },
           "cold_check": {
-            "description": "Core's check of unchecked cold lookups: `ok`, `missed` or `unavailable`.",
+            "description": "Core's check of unchecked cold lookups: `ok`, `missed`, `refused_listed` or `unavailable`.",
             "type": [
               "string",
               "null"
@@ -13463,6 +13463,7 @@
           "cold.blocks",
           "cold.unchecked",
           "cold.page_reads",
+          "cold.slow",
           "spool.bytes",
           "spool.oldest_ts",
           "logs.dropped",
@@ -13836,6 +13837,14 @@
           },
           "cold.page_reads": {
             "family": "picket_cold_page_reads_total",
+            "kind": "counter",
+            "labels": [
+              "edge",
+              "bundle"
+            ]
+          },
+          "cold.slow": {
+            "family": "picket_cold_slow_total",
             "kind": "counter",
             "labels": [
               "edge",

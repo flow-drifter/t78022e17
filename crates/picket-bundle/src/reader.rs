@@ -472,7 +472,7 @@ impl HotShard {
 pub enum ColdProbe {
     Hit(Value),
     Miss,
-    /// The page read failed: the cold lookup fails open and is unchecked.
+    /// The page read failed: the cold lookup is unchecked.
     Failed(PageError),
 }
 
