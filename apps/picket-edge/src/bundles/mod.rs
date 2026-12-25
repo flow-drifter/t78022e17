@@ -7396,27 +7396,8 @@ impl BundleManager {
                     keep_cold.entry(bundle.clone()).or_default().insert("*".into());
                     continue;
                 };
-                let mut ids = Vec::new();
-                hot_files(&head, &mut ids, |base| {
-                    hot_roots.iter().find_map(|root| {
-                        crate::fsutil::read_nofollow_bounded(
-                            &store::blob_path(root, store::Tree::Hot, bundle, base),
-                            store::MAX_MANIFEST,
-                        )
-                        .ok()
-                    })
-                });
+                let (ids, cids) = head_files(bundle, &head, &hot_roots, cold_root.as_slice());
                 keep_hot.entry(bundle.clone()).or_default().extend(ids);
-                let mut cids = Vec::new();
-                cold_files_of(&head, &mut cids, |base| {
-                    cold_root.as_ref().and_then(|root| {
-                        crate::fsutil::read_nofollow_bounded(
-                            &store::blob_path(root, store::Tree::Cold, bundle, base),
-                            store::MAX_MANIFEST,
-                        )
-                        .ok()
-                    })
-                });
                 keep_cold.entry(bundle.clone()).or_default().extend(cids);
             }
         }
@@ -7474,6 +7455,9 @@ impl BundleManager {
         storage.recount();
     }
 
+    /// Deletes the files under `root` that `keep` (by bundle or provider) and `in_use` don't name.
+    /// Temporary files of a scope that stays are left alone: a page file may be downloading again
+    /// right now. The next start removes leftovers.
     fn sweep_files(
         root: &Path,
         sub: &str,
@@ -7490,6 +7474,7 @@ impl BundleManager {
                 continue;
             }
             let Some(k) = keep.get(&scope) else {
+                // Nothing uses this scope, so a download still running for it isn't needed either.
                 #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
                 let _ = std::fs::remove_dir_all(e.path().join(sub));
                 #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
@@ -7506,6 +7491,9 @@ impl BundleManager {
                 let Some(name) = f.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
+                if crate::fsutil::is_tmp_name(&name) {
+                    continue;
+                }
                 let id = if heads {
                     name.strip_suffix(".json").unwrap_or(&name).to_owned()
                 } else {
@@ -7922,13 +7910,74 @@ impl Refetch {
     }
 }
 
+/// A shard manifest from the first of `roots` with a copy that can be read. `None` when none has
+/// one; an error when one does but it can't be read or parsed.
+fn read_manifest(
+    roots: &[PathBuf],
+    tree: store::Tree,
+    bundle: &str,
+    base: &str,
+) -> std::io::Result<Option<picket_bundle::head::Manifest>> {
+    let mut failed = None;
+    for root in roots {
+        let path = store::blob_path(root, tree, bundle, base);
+        let read = crate::fsutil::read_nofollow_bounded(&path, store::MAX_MANIFEST)
+            .and_then(|b| picket_bundle::head::Manifest::from_bytes(&b).map_err(std::io::Error::other));
+        match read {
+            Ok(m) => return Ok(Some(m)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => failed = Some(e),
+        }
+    }
+    failed.map_or(Ok(None), Err)
+}
+
+/// The hot and the cold files a head uses, each with `*` (keep them all) when a manifest is there
+/// but can't be read.
+fn head_files(
+    bundle: &str,
+    head: &Head,
+    hot_roots: &[PathBuf],
+    cold_root: &[PathBuf],
+) -> (Vec<String>, Vec<String>) {
+    let manifest = |roots: &[PathBuf], tree, base: &str, keep_all: &mut bool| {
+        read_manifest(roots, tree, bundle, base).unwrap_or_else(|e| {
+            tracing::warn!(
+                "bundle {bundle}: shard manifest {} can't be read, unused files stay: {e}",
+                short(base)
+            );
+            *keep_all = true;
+            None
+        })
+    };
+    let (mut hot, mut keep_all) = (Vec::new(), false);
+    hot_files(head, &mut hot, |base| {
+        manifest(hot_roots, store::Tree::Hot, base, &mut keep_all)
+    });
+    if keep_all {
+        hot.push("*".into());
+    }
+    let (mut cold, mut keep_all) = (Vec::new(), false);
+    cold_files_of(head, &mut cold, |base| {
+        manifest(cold_root, store::Tree::Cold, base, &mut keep_all)
+    });
+    if keep_all {
+        cold.push("*".into());
+    }
+    (hot, cold)
+}
+
 /// The hot files a head uses (shard bases with their files, IP bases, deltas, segments,
 /// `overrides.bin`).
 /// `manifest` reads a hot shard manifest held locally (its listed files are kept too).
-fn hot_files(head: &Head, out: &mut Vec<String>, manifest: impl Fn(&str) -> Option<Vec<u8>>) {
+fn hot_files(
+    head: &Head,
+    out: &mut Vec<String>,
+    mut manifest: impl FnMut(&str) -> Option<picket_bundle::head::Manifest>,
+) {
     for s in &head.shards {
         out.push(s.base.clone());
-        if let Some(m) = manifest(&s.base).and_then(|b| picket_bundle::head::Manifest::from_bytes(&b).ok()) {
+        if let Some(m) = manifest(&s.base) {
             out.extend(m.files.values().map(|f| f.blake3.clone()));
         }
         out.extend(s.deltas.iter().map(|d| d.blake3.clone()));
@@ -7948,10 +7997,14 @@ fn hot_files(head: &Head, out: &mut Vec<String>, manifest: impl Fn(&str) -> Opti
 }
 
 /// The cold files a head uses.
-fn cold_files_of(head: &Head, out: &mut Vec<String>, manifest: impl Fn(&str) -> Option<Vec<u8>>) {
+fn cold_files_of(
+    head: &Head,
+    out: &mut Vec<String>,
+    mut manifest: impl FnMut(&str) -> Option<picket_bundle::head::Manifest>,
+) {
     for s in &head.cold_shards {
         out.push(s.base.clone());
-        if let Some(m) = manifest(&s.base).and_then(|b| picket_bundle::head::Manifest::from_bytes(&b).ok()) {
+        if let Some(m) = manifest(&s.base) {
             out.extend(m.files.values().map(|f| f.blake3.clone()));
         }
         out.extend(s.deltas.iter().map(|d| d.blake3.clone()));
@@ -7961,6 +8014,61 @@ fn cold_files_of(head: &Head, out: &mut Vec<String>, manifest: impl Fn(&str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sweep_leaves_a_running_download_of_a_kept_bundle() {
+        let d = tempfile::tempdir().unwrap();
+        let put = |scope: &str, name: &str| {
+            let dir = d.path().join(scope).join("cold");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), b"x").unwrap();
+            dir.join(name)
+        };
+        let kept = put("b", "kept");
+        let unused = put("b", "unused");
+        let download = put("b", &crate::fsutil::tmp_name("kept"));
+        put("dropped", &crate::fsutil::tmp_name("other"));
+        let keep = HashMap::from([("b".to_owned(), HashSet::from(["kept".to_owned()]))]);
+        BundleManager::sweep_files(d.path(), "cold", &keep, false, &HashSet::new());
+        assert!(kept.exists());
+        assert!(download.exists(), "still being written");
+        assert!(!unused.exists());
+        assert!(!d.path().join("dropped").exists(), "nothing uses this bundle");
+    }
+
+    #[test]
+    fn a_manifest_that_cant_be_read_is_not_a_missing_one() {
+        use picket_bundle::head::{DOMAINS_BF8, DOMAINS_NAMES, FileRef, Manifest, PartKind};
+
+        let file = |name: &str| {
+            let blake3 = picket_api::ids::object_id(name.as_bytes());
+            (name.to_owned(), FileRef { blake3, size: 1 })
+        };
+        let m = Manifest {
+            format: picket_bundle::FORMAT,
+            bundle: "b".into(),
+            part: PartKind::Hot,
+            shard: 0,
+            keys: 1,
+            checksum: picket_bundle::checksum::SetChecksum::default(),
+            files: BTreeMap::from([file(DOMAINS_NAMES), file(DOMAINS_BF8)]),
+            pages: None,
+        };
+        let (bytes, base) = m.to_blob();
+        let d = tempfile::tempdir().unwrap();
+        let roots = [d.path().join("internal"), d.path().join("ssd")];
+        let read = || read_manifest(&roots, store::Tree::Hot, "b", &base);
+        let put = |root: &Path, bytes: &[u8]| {
+            let path = store::blob_path(root, store::Tree::Hot, "b", &base);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        assert_eq!(read().unwrap(), None);
+        put(&roots[0], b"{");
+        assert!(read().is_err(), "there, but cut short");
+        put(&roots[1], &bytes);
+        assert_eq!(read().unwrap(), Some(m), "the next root's copy");
+    }
 
     #[test]
     fn failed_placement_writes_wait_longer_each_time_in_one_place() {

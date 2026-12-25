@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 
 use anyhow::{Context, Result, ensure};
 use picket_api::logs::BundleVersion;
-use picket_bundle::head::Head;
+use picket_bundle::head::{Head, Manifest};
 use picket_bundle::matcher::Cold;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -314,7 +314,10 @@ fn stored_files(edge: &Edge, head: &Head, name: &str, roots: &[PathBuf], tree: T
             .map(|r| store::blob_path(r, tree, name, id))
             .find(|p| stored(p))
     };
-    let manifest = |base: &str| read_nofollow_bounded(&path(base)?, store::MAX_MANIFEST).ok();
+    let manifest = |base: &str| {
+        let bytes = read_nofollow_bounded(&path(base)?, store::MAX_MANIFEST).ok()?;
+        Manifest::from_bytes(&bytes).ok()
+    };
     let mut ids = Vec::new();
     if tree == Tree::Hot {
         hot_files(head, &mut ids, manifest);

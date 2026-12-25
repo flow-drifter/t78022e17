@@ -1756,6 +1756,45 @@ async fn unreadable_delta(lost: bool) {
     r.shutdown().await;
 }
 
+/// The clean-up after an activation can't read a shard manifest of the previous head: the files the
+/// manifest lists can't be told from unused ones, so they stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_of_a_previous_head_with_an_unreadable_manifest_stay() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let b1 = build_bundle("b", &["||one.example^"], None);
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    activation_ended(&r).await;
+
+    let blobs = d.data.join("bundles/b/blobs");
+    let base = &b1.head.shards[0].base;
+    let manifest = picket_bundle::head::Manifest::from_bytes(&b1.blobs[base]).unwrap();
+    assert!(manifest.files.values().all(|f| blobs.join(&f.blake3).exists()));
+    std::fs::write(blobs.join(base), b"{").unwrap();
+
+    let b2 = build_bundle("b", &["||two.example^"], None);
+    let id2 = publish(&core, &b2.head, &b2.blobs);
+    let cfg2 = core.set_config(&config(&up, json!({"b": id2})));
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    wait_head(&r, "b", &id2).await;
+    activation_ended(&r).await;
+    assert_eq!(
+        r.edge.bundles.record().heads["b"].previous.as_deref(),
+        Some(id1.as_str())
+    );
+    for (name, f) in &manifest.files {
+        assert!(blobs.join(&f.blake3).exists(), "{name} is gone");
+    }
+    r.shutdown().await;
+}
+
 /// The SSD fails its checks and passes them again while a file is being downloaded to it: the
 /// download keeps its temporary file and finishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
