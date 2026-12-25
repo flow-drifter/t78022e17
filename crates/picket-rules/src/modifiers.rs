@@ -195,6 +195,13 @@ fn net_sort_key(n: &str) -> (u8, u8, u128) {
     }
 }
 
+/// One client, as a rule names it. A device has one name, its MAC, and a query one address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum OnlyClient<'a> {
+    Name(&'a str),
+    Address(&'a str),
+}
+
 /// `$client=…` (urlfilter `parseClients`): permitted and restricted (`~`) clients.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ClientCond {
@@ -249,6 +256,21 @@ impl ClientCond {
         c.permitted.finish();
         c.restricted.finish();
         Some(c)
+    }
+
+    /// The one client the condition permits, where it names just one and restricts none.
+    pub(crate) fn only_client(&self) -> Option<OnlyClient<'_>> {
+        if !self.restricted.is_empty() {
+            return None;
+        }
+        match (self.permitted.names.as_slice(), self.permitted.nets.as_slice()) {
+            ([name], []) => Some(OnlyClient::Name(name)),
+            ([], [net]) => {
+                let single = if net.contains(':') { "/128" } else { "/32" };
+                net.ends_with(single).then_some(OnlyClient::Address(net))
+            }
+            _ => None,
+        }
     }
 
     /// urlfilter `matchClient`.

@@ -148,10 +148,14 @@ when it would leave out an exception
 
 - of a kind no block can carry (`conditional`, `regex`, `wildcard`) that meets a block,
 - whose own name a wildcard or regex still blocks, or
-- past what its block carries,
+- past what its block carries.
 
-or when the file has more exceptions than a feed applies (100,000), or has exceptions and more rules
-than are checked (500,000).
+Rules for different query types meet nowhere, nor do rules for different single clients, both given by address
+or both by name. Any two clients count as meeting in a scan that stopped, and where an exception pattern may
+match an address in a blocked range.
+
+A file is also refused when it has more exceptions than a feed applies (100,000), or has exceptions and more
+rules than are checked (500,000).
 
 A bundle with any exception left out can't be a lookup exclusion: it would keep names from lookups
 that its feeds don't block. One with more exceptions than the scan takes (20,000) counts as such.

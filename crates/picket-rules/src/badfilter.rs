@@ -27,12 +27,12 @@ use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use crate::analysis::{Budget, Exhausted, KeyMatcher, Overlap, patterns_overlap};
+use crate::analysis::{Budget, Exhausted, IPV6_TEXT, KeyMatcher, Overlap, patterns_overlap};
 use crate::exclusion::{address_text, carries, is_below, is_local_exception, misses_address};
 use crate::flags::{Flags, Level};
 use crate::ip::{IpRange, go_ip_string};
 use crate::matcher::IpIndex;
-use crate::modifiers::{ClientCond, DnsTypeCond, TagCond};
+use crate::modifiers::{ClientCond, DnsTypeCond, OnlyClient, TagCond};
 use crate::rewrite::{RewriteCandidate, exception_cancels};
 use crate::rrtype::TypeSet;
 use crate::rule::{Kind, PatternSpec, Rule, SourceOption, Suppressor};
@@ -696,9 +696,51 @@ struct Pairs<'a, F> {
     rules: &'a [Rule],
     feeds: &'a [F],
     relation: Relation<'a>,
+    /// The client of each rule that is for one client only, where it decides whether a pair
+    /// [`Self::counts`]; else empty.
+    clients: Vec<Option<ClientId>>,
 }
 
-impl<F: PartialEq> Pairs<'_, F> {
+/// A client that a rule names, by its place among those of the scan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ClientId {
+    id: usize,
+    is_address: bool,
+}
+
+/// False when no query is from both. A name and an address can be those of one device.
+fn clients_meet(a: Option<ClientId>, b: Option<ClientId>) -> bool {
+    a.zip(b)
+        .is_none_or(|(a, b)| a.is_address != b.is_address || a.id == b.id)
+}
+
+impl<'a, F: PartialEq> Pairs<'a, F> {
+    fn new(rules: &'a [Rule], feeds: &'a [F], relation: Relation<'a>) -> Self {
+        let mut ids = HashMap::new();
+        let mut id_of = |r: &'a Rule| {
+            let client = r.spec.client.as_ref()?.only_client()?;
+            let next = ids.len();
+            Some(ClientId {
+                id: *ids.entry(client).or_insert(next),
+                is_address: matches!(client, OnlyClient::Address(_)),
+            })
+        };
+        let clients = match relation {
+            Relation::LeftOut => rules.iter().map(&mut id_of).collect(),
+            Relation::OtherFeeds | Relation::Rewrites(_) => Vec::new(),
+        };
+        Pairs {
+            rules,
+            feeds,
+            relation,
+            clients,
+        }
+    }
+
+    fn client(&self, i: usize) -> Option<ClientId> {
+        self.clients.get(i).copied().flatten()
+    }
+
     /// The query types of a rule, where they decide whether a pair [`Self::counts`]. A rule without
     /// `$dnstype` meets every condition, even one that no type does (`$dnstype=A|~A`).
     fn types_of(&self, r: &Rule) -> TypeSet {
@@ -730,9 +772,10 @@ impl<F: PartialEq> Pairs<'_, F> {
         level(e).zip(level(b)).is_some_and(|(e, b)| b > e)
     }
 
-    /// True when exception `e` cancelling block `b`, of a lower level, counts.
+    /// True when exception `e` cancelling block `b`, of a lower level, counts, if their clients meet: `b` can
+    /// be kept for blocks for other clients ([`Alike`]).
     fn meets(&self, e: usize, b: usize) -> bool {
-        self.is_lower(e, b) && self.counts(e, b, false)
+        self.is_lower(e, b) && self.counts_for_a_client(e, b, false)
     }
 
     /// False when exception `e` meets none of these blocks, whatever names both match.
@@ -748,6 +791,11 @@ impl<F: PartialEq> Pairs<'_, F> {
     /// True when `a`, an exception or a `$badfilter` rule, cancelling `b` counts; `by_address`: `b`
     /// is met as an address range.
     fn counts(&self, a: usize, b: usize, by_address: bool) -> bool {
+        clients_meet(self.client(a), self.client(b)) && self.counts_for_a_client(a, b, by_address)
+    }
+
+    /// [`Self::counts`] if the clients of the two meet.
+    fn counts_for_a_client(&self, a: usize, b: usize, by_address: bool) -> bool {
         let same = self.feeds.get(a) == self.feeds.get(b);
         let types_meet = |e: &Rule, b: &Rule| {
             let types = e.spec.dnstype.as_ref().zip(b.spec.dnstype.as_ref());
@@ -785,11 +833,7 @@ fn scan_within<F: PartialEq>(
     relation: Relation<'_>,
     limits: ScanLimits,
 ) -> CrossFeedReport {
-    let pairs = Pairs {
-        rules,
-        feeds,
-        relation,
-    };
+    let pairs = Pairs::new(rules, feeds, relation);
     let mut c = Collector::default();
     let mut budget = Budget::new(limits.work);
     let mut done = Done::default();
@@ -1394,9 +1438,8 @@ fn exception_suffix(r: &Rule, eff: Option<&(crate::name::RuleName, Flags)>) -> O
     Some((bits, value))
 }
 
-/// The bytes of an address's text as the matcher meets it: dotted IPv4, and IPv6 as Go writes it.
+/// The bytes of an IPv4 address's text as the matcher meets it.
 const IPV4_TEXT: &[u8] = b"0123456789.";
-const IPV6_TEXT: &[u8] = b"0123456789abcdef:";
 
 /// True when pattern rule `r` may match the text of some address of a family asked for (`v4`:
 /// dotted IPv4; `v6`: IPv6 as Go writes it, lowercase hex digits and `:`), as the matcher meets an
@@ -1581,7 +1624,8 @@ fn unproven_patterns<F: PartialEq>(
         return Ok(());
     }
     let (rules, feeds) = (pairs.rules, pairs.feeds);
-    // Per address family and level, one range of each feed that has some.
+    // Per address family and level, one range of each feed that has some. It stands for those for other
+    // clients too.
     let mut feeds_at: BTreeMap<(bool, Level), Vec<usize>> = BTreeMap::new();
     for &(b, range) in ranges {
         let Some(bl) = rules.get(b).and_then(Rule::level) else {
@@ -1597,7 +1641,7 @@ fn unproven_patterns<F: PartialEq>(
         let Some(el) = er.level() else { continue };
         let (mut v4, mut v6) = (false, false);
         for (&(fam, bl), of) in &feeds_at {
-            if bl > el && of.iter().any(|&b| pairs.counts(e, b, true)) {
+            if bl > el && of.iter().any(|&b| pairs.counts_for_a_client(e, b, true)) {
                 v4 |= fam;
                 v6 |= !fam;
             }
@@ -3406,6 +3450,108 @@ mod tests {
         assert_eq!(own_names_with(&lines, DEFAULT_OWN_NAMES).0, [2]);
     }
 
+    /// Two patterns that no name or address matches both don't meet. Nor do rules for different clients.
+    #[test]
+    fn what_no_query_can_match_does_not_meet() {
+        for (block, exception, meets) in [
+            ("||track*.example.com^", "@@||ads*.example.net^$dnstype=A", false),
+            ("||track*.example.com^", "@@|ads*.example.net^", false),
+            ("||track*.example.com^", r"@@/^ads.*\.example\.net$/", false),
+            ("||track*.example.com^", "@@|track*.com^", true),
+            ("/^2001:db8:/", r"@@/::1$/", true),
+            ("||2001:db8:*^", "@@|2001:*:1|", true),
+            (r"/^192\.0\./", r"@@/\.2\.1$/", true),
+            (
+                "||a.example.com^$client=192.0.2.1",
+                "@@||a.example.com^$client=192.0.2.2",
+                false,
+            ),
+            (
+                "||a.example.com^$client=192.0.2.1",
+                "@@||a.example.com^$client=192.0.2.1",
+                true,
+            ),
+            (
+                "||a.example.com^$client=192.0.2.1",
+                "@@||a.example.com^$client=2001:db8::1",
+                false,
+            ),
+            (
+                "||a.example.com^$client=2001:db8::/32",
+                "@@||a.example.com^$client=2001:db8::1",
+                true,
+            ),
+            (
+                "||a.example.com^$client=192.0.2.0/24",
+                "@@||a.example.com^$client=198.51.100.1",
+                true,
+            ),
+            (
+                "||a.example.com^$client=pc",
+                "@@||a.example.com^$client=tv",
+                false,
+            ),
+            // They can be the name and the address of one device.
+            (
+                "||a.example.com^$client=pc",
+                "@@||a.example.com^$client=192.0.2.1",
+                true,
+            ),
+            (
+                "||a.example.com^$client=~pc",
+                "@@||a.example.com^$client=tv",
+                true,
+            ),
+            (
+                "||a.example.com^$client=pc|tv",
+                "@@||a.example.com^$client=kid",
+                true,
+            ),
+            ("||a.example.com^", "@@||a.example.com^$client=tv", true),
+            ("||192.0.2.1^$client=pc", "@@||192.0.2.1^$client=tv", false),
+            ("||192.0.2.1^$client=pc", "@@||192.0.2.1^$client=pc", true),
+            (
+                "||a*.example.com^$client=pc",
+                "@@||a1.example.com^$client=tv",
+                false,
+            ),
+            (
+                "||a*.example.com^$client=pc",
+                "@@||a1.example.com^$client=pc",
+                true,
+            ),
+        ] {
+            let r = rules(&[block, exception]);
+            assert_eq!(r.len(), 2, "{block} {exception}");
+            let c = left_out_exceptions_within(&r, &[(), ()], ScanLimits::default());
+            assert_eq!(!c.cancellers.is_empty(), meets, "{block} {exception}");
+        }
+    }
+
+    /// An exception meets the block for its client among those for others, also where one block stands for
+    /// all of them.
+    #[test]
+    fn an_exception_meets_the_block_for_its_client() {
+        let mut lines: Vec<String> = (0..50).map(|i| format!("||a.example.com^$client=c{i}")).collect();
+        for (client, meets) in [("c49", true), ("other", false)] {
+            lines.push(format!("@@||a.example.com^$client={client}"));
+            let r = rules(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+            let c = left_out_exceptions_within(&r, &vec![(); r.len()], ScanLimits::default());
+            assert_eq!(!c.cancellers.is_empty(), meets, "{client}");
+            // The look at own names doesn't tell clients apart.
+            assert_eq!(own_names_with(&lines, DEFAULT_OWN_NAMES).0, [50]);
+            lines.pop();
+        }
+        let r = rules(&[
+            "||[2001:db8::1]^$client=192.0.2.1",
+            "||[2001:db8::2]^$client=192.0.2.2",
+            "@@||2001:db8::2^$client=192.0.2.2",
+        ]);
+        assert_eq!(r.iter().filter(|r| is_range_block(r)).count(), 2);
+        let c = left_out_exceptions_within(&r, &[(); 3], ScanLimits::default());
+        assert_eq!(c.cancellers.len(), 1);
+    }
+
     /// However many blocks one name has, an exception is compared with a few.
     #[test]
     fn few_blocks_are_kept_at_a_name() {
@@ -3421,11 +3567,7 @@ mod tests {
             .collect();
         let r = rules(&lines.iter().map(String::as_str).collect::<Vec<_>>());
         let feeds = vec![(); r.len()];
-        let pairs = Pairs {
-            rules: &r,
-            feeds: &feeds,
-            relation: Relation::LeftOut,
-        };
+        let pairs = Pairs::new(&r, &feeds, Relation::LeftOut);
         let mut place = Vec::new();
         for i in 0..r.len() {
             keep(&pairs, &mut place, i, Form::ANY);
