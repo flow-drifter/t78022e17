@@ -3,8 +3,8 @@
 //! - **Placement** ([`place`]): only plain block keys (`B_EXACT` and/or `B_SUBS` alone, no rich
 //!   rules) may go cold; the key takes the hottest tier of the feeds whose rules stand there
 //!   once `$badfilter` is resolved ([`super::compile::standing`]; hot > auto > cold). An auto key is hot without `hot_max_mib`;
-//!   with it, it is hot when it ranks within the last re-rank's cutoff. Until the first re-rank
-//!   every auto key is hot.
+//!   with it, it is hot when it ranks within the last re-rank's cutoff. Until the first
+//!   cutoffs every auto key is hot.
 //! - **Rank:** the later of the key's `last_hit_at` (`bundle_key_hits`, keyed by the key's
 //!   128-bit hash, big-endian, as the key set keeps it) and its `first_seen` (the earliest
 //!   `first_seen_at` among its auto feeds), most recent first; ties by hash.
@@ -22,6 +22,8 @@
 //!   applies other tiers can't: a re-rank goes by the tiers the version's keys have, and they get
 //!   the new ones in this build, whose commit then asks for the re-rank. A build without a limit
 //!   drops the cutoffs.
+//! - **First split:** its build has no re-rank's cutoffs and goes by those of its dry run
+//!   ([`first_cutoffs`]).
 //! - **Promotions:** a hit on a cold auto key makes it a changed key of the next build, which ranks
 //!   it by the hit's time ([`super::keyset::Seed::ColdHitAfter`]). Which hits a build has seen goes by
 //!   the order core stored them in (`bundle_key_hits.stored_seq`), not by their time: a hit during a
@@ -827,7 +829,7 @@ async fn register(cx: &BuildCx, spec: &Spec) -> Result<()> {
                     definition_hash = excluded.definition_hash, proposed_json = excluded.proposed_json,
                     status = 'running', started_at = excluded.started_at, finished_at = NULL, window_from = NULL,
                     window_to = NULL, blocks = NULL, cold_blocks = NULL, detail_json = NULL, error = NULL,
-                    progress_json = NULL, incarnation = excluded.incarnation,
+                    progress_json = NULL, cutoff_at = NULL, cutoff_hash = NULL, incarnation = excluded.incarnation,
                     released_json = CASE WHEN tier_dry_runs.incarnation = excluded.incarnation
                         THEN tier_dry_runs.released_json END
                  WHERE tier_dry_runs.proposed_json <> excluded.proposed_json
@@ -1064,6 +1066,56 @@ async fn proposed_cutoff(cx: &BuildCx, spec: &Spec, from: &str) -> Result<Cutoff
             Ok(cutoff_among(fixed, auto, (total, sampled), budget))
         })
         .await
+}
+
+/// A dry run's cutoff places the names for this long, as a re-rank's does until the next daily one.
+const CUTOFF_KEPT: std::time::Duration = std::time::Duration::from_secs(86_400);
+
+/// The cutoffs a bundle's first split goes by: those its dry run found for `spec`'s proposal, so that
+/// the build that gives the names their tiers also moves them. They come from a sample, and leave out
+/// the hits in the dry run's window; the next re-rank corrects them. `None` when there are none, or
+/// they are too old, or `cost` doesn't tell what a name takes. Nor does it when a feed goes cold: the
+/// names left to compete for the hot part are then others than the version's. Without cutoffs every
+/// `auto` name stays hot, and the commit asks for a re-rank if they don't fit.
+pub fn first_cutoffs(
+    c: &Connection,
+    spec: &Spec,
+    incarnation: i64,
+    cost: HotCost,
+    now: jiff::Timestamp,
+) -> Result<Option<TierCutoffs>> {
+    let tells = cost.tells() && spec.members.iter().all(|m| m.tier != Tier::Cold);
+    let Some(mib) = spec.hot_max_mib.filter(|_| tells) else {
+        return Ok(None);
+    };
+    let last_hot = c
+        .query_row(
+            "SELECT cutoff_at, cutoff_hash FROM tier_dry_runs
+             WHERE bundle_id = ?1 AND incarnation = ?2 AND proposed_json = ?3 AND window_to >= ?4
+               AND cutoff_at IS NOT NULL",
+            params![
+                spec.id,
+                incarnation,
+                proposed(spec).to_string(),
+                crate::util::ts(&crate::util::window_start(now, CUTOFF_KEPT))
+            ],
+            |r| {
+                Ok(Rank {
+                    at: r.get(0)?,
+                    hash: r.get(1)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(last_hot.map(|last| TierCutoffs {
+        hot_max_mib: mib,
+        tiers: spec.tiers(),
+        last_hot: Some(last),
+        all_fit: false,
+        cost,
+        fill: cost.budget(mib).fill,
+        left: None,
+    }))
 }
 
 /// Where a re-rank within `budget` cuts, with `fixed` always hot keys and the `auto` ones among the
@@ -1330,6 +1382,10 @@ async fn start_run(
         window_to: Some(crate::util::ts(&now)),
         ..Default::default()
     };
+    let last_hot = match &cutoff {
+        Cutoff::Rank(r) => Some(r.clone()),
+        Cutoff::AllHot | Cutoff::AllCold => None,
+    };
     let prog = Progress {
         cutoff: Some(cutoff),
         ..Default::default()
@@ -1354,13 +1410,14 @@ async fn start_run(
                 .unwrap_or(1);
             tx.execute(
                 "INSERT INTO tier_dry_runs(bundle_id, incarnation, run_id, definition_hash, proposed_json, status,
-                    started_at, window_from, window_to, progress_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    started_at, window_from, window_to, progress_json, cutoff_at, cutoff_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(bundle_id) DO UPDATE SET definition_hash = excluded.definition_hash,
                     proposed_json = excluded.proposed_json, status = excluded.status, started_at = excluded.started_at,
                     finished_at = NULL, window_from = excluded.window_from, window_to = excluded.window_to,
                     blocks = NULL, cold_blocks = NULL, detail_json = NULL, error = NULL,
                     progress_json = excluded.progress_json, run_id = excluded.run_id,
+                    cutoff_at = excluded.cutoff_at, cutoff_hash = excluded.cutoff_hash,
                     released_json = CASE WHEN tier_dry_runs.incarnation = excluded.incarnation
                         THEN tier_dry_runs.released_json END,
                     incarnation = excluded.incarnation",
@@ -1374,7 +1431,9 @@ async fn start_run(
                     o.started_at,
                     o.window_from,
                     o.window_to,
-                    j
+                    j,
+                    last_hot.as_ref().map(|r| &r.at),
+                    last_hot.as_ref().map(|r| &r.hash)
                 ],
             )?;
             tx.commit()?;

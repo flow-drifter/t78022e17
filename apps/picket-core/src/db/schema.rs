@@ -254,9 +254,10 @@ pub struct Schema {
 /// Version 105: `activation_windows.transition_keep_blocks` is gone; every block is a kept record.
 /// Version 106: how often updates went ahead of a re-rank that is still due (`bundle_builds.reranks_put_off`).
 /// Version 107: a network sensor's token (`edges.sensor_token_blake3`, `sensor_token_at`).
+/// Version 108: a dry run keeps the last rank that stays hot (`tier_dry_runs.cutoff_at`, `cutoff_hash`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 107,
+    version: 108,
     sql: CORE_SQL,
 };
 
@@ -2186,7 +2187,11 @@ CREATE TABLE tier_dry_runs (
     detail_json TEXT,
     error TEXT,
     progress_json TEXT,
-    released_json TEXT
+    released_json TEXT,
+    -- The last `auto` name that stays hot by a sample of the names: when it was last hit or first
+    -- seen, and its hash. Null: all stay hot, or none. The first split goes by it.
+    cutoff_at TEXT,
+    cutoff_hash TEXT
 ) STRICT;
 
 -- One row per bundle the compiler has built (warn and browser-only bundles included, which

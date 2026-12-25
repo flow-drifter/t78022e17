@@ -19,14 +19,14 @@ use picket_rules::compile::Part;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-const B: &str = "po";
+pub(super) const B: &str = "po";
 /// The names of the feed that is always hot, and of the two `auto` ones. They are so long that they
 /// pass the limit of 1 MiB.
-const HOT: usize = 6_000;
-const AUTO: usize = 3_000;
+pub(super) const HOT: usize = 6_000;
+pub(super) const AUTO: usize = 3_000;
 
 /// The `i`th name of `feed`.
-fn name(feed: &str, i: usize) -> String {
+pub(super) fn name(feed: &str, i: usize) -> String {
     let labels: Vec<String> = (0..6)
         .map(|l| random_name(&format!("{feed}{l}"), i).replace(".example", ""))
         .collect();
@@ -44,26 +44,26 @@ fn definition(max_shard_keys: u32) -> Value {
         {"feed": "new", "tier": "auto"}, {"feed": "u", "tier": "auto"}]})
 }
 
-fn start_time() -> ManualTime {
+pub(super) fn start_time() -> ManualTime {
     ManualTime::starting_at("2030-06-01T12:00:00Z".parse().unwrap())
 }
 
 /// A core with a ranked bundle [`B`]: the oldest of its `auto` names are cold.
 async fn ranked(time: &ManualTime) -> Core {
-    let c = bundle(time, HOT, AUTO).await;
+    let c = bundle(time, HOT, AUTO, definition(2_000)).await;
     assert_eq!(part(&c, &name("old", 0)), Some(Part::Cold));
     c
 }
 
 /// The same with a few names, which all fit.
 async fn small(time: &ManualTime) -> Core {
-    let c = bundle(time, 10, 10).await;
+    let c = bundle(time, 10, 10, definition(2_000)).await;
     alone(&c, true).await;
     assert!(row(&c).await.state.tier.is_some());
     c
 }
 
-async fn bundle(time: &ManualTime, hot: usize, auto: usize) -> Core {
+pub(super) async fn bundle(time: &ManualTime, hot: usize, auto: usize, definition: Value) -> Core {
     let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), time).await;
     common::wait::park_analysis(&c).await;
     c.state
@@ -74,7 +74,7 @@ async fn bundle(time: &ManualTime, hot: usize, auto: usize) -> Core {
         save_only(&c, feed, &rules(feed, n), &[]).await;
         time.advance(Duration::from_secs(1));
     }
-    put_entity(&c, "bundles", B, definition(2_000)).await;
+    put_entity(&c, "bundles", B, definition).await;
     settle(&c, B).await;
     idle(&c).await;
     assert_eq!(part(&c, &name("u", 0)), Some(Part::Hot));
@@ -82,13 +82,13 @@ async fn bundle(time: &ManualTime, hot: usize, auto: usize) -> Core {
 }
 
 /// The part that holds `name` in the published version.
-fn part(c: &Core, name: &str) -> Option<Part> {
+pub(super) fn part(c: &Core, name: &str) -> Option<Part> {
     let key = picket_rules::name::reverse_dotted(name);
     let rows = c.state.keys.head_rows(B).unwrap();
     rows.into_iter().find(|r| r.0 == key).map(|r| r.1)
 }
 
-async fn row(c: &Core) -> store::BuildRow {
+pub(super) async fn row(c: &Core) -> store::BuildRow {
     let read = |db: &rusqlite::Connection| Ok::<_, anyhow::Error>(store::build_row(db, B)?);
     c.state.db.read(read).await.unwrap().unwrap()
 }
@@ -106,23 +106,28 @@ async fn save_quietly(c: &Core, feed: &str, text: &str) {
     c.state.feeds.dirty().take(B);
 }
 
-/// Stores a hit of the name, later than every name was first seen, as the log analysis does.
-async fn hit(c: &Core, name: &str) {
+/// Stores a hit of the name, as the log analysis does.
+pub(super) async fn hit_at(c: &Core, name: &str, at: &'static str) {
     let key = picket_rules::name::reverse_dotted(name);
     let hash = KeyHash::of(picket_bundle::hash::bundle_hash_seed(B), key.as_bytes());
     let write = move |db: &mut rusqlite::Connection| {
         let seq = picket_core::store::control::next_hit(db)?;
         db.execute(
             "INSERT INTO bundle_key_hits(bundle_id, hash128, last_hit_at, key, stored_seq)
-             VALUES (?1, ?2, '2030-07-01T00:00:00.000000Z', ?3, ?4)",
-            rusqlite::params![B, &hash.0.to_be_bytes()[..], key, seq],
+             VALUES (?1, ?2, ?5, ?3, ?4)",
+            rusqlite::params![B, &hash.0.to_be_bytes()[..], key, seq, at],
         )?;
         Ok::<_, anyhow::Error>(())
     };
     c.state.db.write(write).await.unwrap();
 }
 
-fn request(c: &Core, rerank: bool, priority: Priority) {
+/// A hit later than every name was first seen.
+async fn hit(c: &Core, name: &str) {
+    hit_at(c, name, "2030-07-01T00:00:00.000000Z").await;
+}
+
+pub(super) fn request(c: &Core, rerank: bool, priority: Priority) {
     let reason = if rerank { "rerank" } else { "update" };
     c.state.compiler.request(
         &BuildCx::of(&c.state),
@@ -148,14 +153,14 @@ fn heads(events: &mut tokio::sync::broadcast::Receiver<BuildEvent>) -> Vec<Strin
 }
 
 /// Builds what is asked for alone, and returns the head.
-async fn alone(c: &Core, rerank: bool) -> String {
+pub(super) async fn alone(c: &Core, rerank: bool) -> String {
     request(c, rerank, Priority::P0);
     idle(c).await;
     head(c).await.0
 }
 
 /// Keeps the heavy lane to itself until the returned sender is used.
-async fn hold_lane(c: &Core) -> oneshot::Sender<()> {
+pub(super) async fn hold_lane(c: &Core) -> oneshot::Sender<()> {
     let (entered, held) = queue_hold(c);
     entered.await.unwrap();
     held
@@ -276,7 +281,7 @@ async fn an_update_in_any_phase_of_a_re_rank_is_built_first() {
 }
 
 /// The published version decides every sampled name as its feeds' rules do.
-async fn decides_right(c: &Core, at: &str) {
+pub(super) async fn decides_right(c: &Core, at: &str) {
     let (b, pages, _) = load(c, &head(c).await.0);
     let rules = reference(c, B).await;
     for feed in ["h", "old", "new", "u"] {

@@ -732,6 +732,7 @@ impl BuildJob {
         let spec2 = spec.clone();
         let entries = self.cx.entries.clone();
         let force = request.force;
+        let now = self.cx.clock.now();
         let read = self
             .cx
             .db
@@ -776,6 +777,7 @@ impl BuildJob {
                     None => layout_seed(c, &dd, &bundle)?,
                 };
                 let hot_cost = store::hot_cost(c, &bundle)?;
+                let first_cutoffs = super::tier::first_cutoffs(c, &spec2, incarnation, hot_cost, now)?;
                 Ok(Some((
                     snapshot,
                     row,
@@ -784,6 +786,7 @@ impl BuildJob {
                     incarnation,
                     lost_file,
                     hot_cost,
+                    first_cutoffs,
                 )))
             })
             .await?;
@@ -799,6 +802,7 @@ impl BuildJob {
             incarnation,
             lost_file,
             hot_cost,
+            first_cutoffs,
         )) = read
         else {
             // Deleted since the model was read: as above.
@@ -918,7 +922,16 @@ impl BuildJob {
                 .tier
                 .as_ref()
                 .is_some_and(|t| Some(t.hot_max_mib) != spec.hot_max_mib);
-        let rerank = if (request.rerank || rank_first) && spec.cold_capable() {
+        // A first split goes by its dry run's cutoff. There is nothing to rank: no name has a tier yet.
+        // What a name takes, the cutoff has from the hot part, so that must hold all names of these feeds.
+        let all_hot = prev.as_ref().is_some_and(|p| p.head.cold_shards.is_empty());
+        let first_cutoffs = first_cutoffs.filter(|_| {
+            mode == Mode::Full && state.tier.is_none() && all_hot && old_runs.keys().eq(runs.keys())
+        });
+        let rerank = if first_cutoffs.is_some() {
+            state.tier = first_cutoffs;
+            None
+        } else if (request.rerank || rank_first) && spec.cold_capable() {
             super::tier::Rerank::new(&spec, tiers, hot_cost.for_rank(state.tier.as_ref(), &spec))
         } else {
             None
