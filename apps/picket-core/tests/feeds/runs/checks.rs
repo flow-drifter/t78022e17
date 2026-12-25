@@ -571,6 +571,40 @@ async fn a_cron_providers_check_leaves_out_a_feed_before_its_expires_floor() {
     assert_eq!(checks(&c, "p").await, cr + 1);
 }
 
+/// A scheduled cron check covers a feed whose `! Expires:` floor ends moments after it starts: left
+/// out, the feed would wait for the provider's next cron time, a day away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cron_check_moments_before_an_expires_floor_covers_the_feed() {
+    let srv = TestServer::start(&[HOST], |_s: &Seen| {
+        Reply::ok("! Expires: 1 day\n||a.example^\n||b.example^\n")
+    })
+    .await;
+    let time = picket_core::clock::ManualTime::starting_at("2026-11-21T10:00:00Z".parse().unwrap());
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    create_feed(
+        &c,
+        json!({"id": "cr", "name": "CR", "provider": "http", "provider_config": {"url": format!("https://{HOST}/cr.txt")},
+               "format": "adblock", "schedule": {"kind": "cron", "cron": "0 3 * * *", "jitter": "0s"}}),
+    )
+    .await;
+    first_run(&c, "cr").await;
+    wait_until("the provider to be free", || async {
+        !c.state.feeds.is_checking("cr")
+    })
+    .await;
+    let before = checks(&c, "cr").await;
+    let check =
+        || picket_core::feeds::check::run(c.state.clone(), "cr".into(), picket_core::feeds::Cause::Trigger);
+    // The floor is 10:00 tomorrow: two minutes before it, the feed still waits.
+    time.advance(Duration::from_secs(86_400 - 120));
+    check().await;
+    assert_eq!(checks(&c, "cr").await, before, "before its floor");
+    // Half a minute before it, the check covers the feed.
+    time.advance(Duration::from_secs(90));
+    check().await;
+    assert_eq!(checks(&c, "cr").await, before + 1, "at its floor");
+}
+
 /// FR6 (feeds.md §1 "a save is the download"): a manual save whose run can't be queued (the
 /// heavy lane is full) runs later, without another save.
 #[tokio::test(flavor = "multi_thread")]

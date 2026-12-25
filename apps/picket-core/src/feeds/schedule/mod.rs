@@ -8,7 +8,7 @@
 pub use picket_schedule::{backtest, learner};
 
 use jiff::{SignedDuration, Timestamp};
-use picket_api::time::saturating_add;
+use picket_api::time::{saturating_add, saturating_sub};
 
 use crate::config::model::Trigger;
 use learner::{Learner, Obs};
@@ -67,6 +67,16 @@ pub fn expires_floor(last_download: Option<Timestamp>, expires_s: Option<u64>) -
     Some(saturating_add(last_download?, d))
 }
 
+/// How long before the end of a wait counted from the last check's start (`min_interval`, or a
+/// list's `! Expires:`) a cron time still counts as the one that ends it. That start lay after
+/// its own cron time by the jitter and by what starting took, so the cron time one period later
+/// comes that much too early for a wait of exactly one period.
+pub fn cron_slack(jitter: picket_api::DurationStr) -> SignedDuration {
+    SignedDuration::from_mins(1).saturating_add(SignedDuration::from_secs(crate::util::sat_i64(
+        jitter.as_secs().min(86_400),
+    )))
+}
+
 /// When a feed is next due by itself: its ask under a `dynamic` trigger, the trigger's next time
 /// under `cron` or `sqs` (the `sqs` backstop), the error backoff after a failed check. Sums
 /// with stored times and configured intervals saturate at the end of the timestamp range.
@@ -86,7 +96,12 @@ pub fn next_check(i: &Inputs<'_>) -> Timestamp {
             saturating_add(last, backstop).max(floor)
         }
         Trigger::Cron { cron, jitter, .. } => {
-            let after = floor.max(i.now) - jiff::SignedDuration::from_secs(1);
+            // A cron time shortly before the floor is moved to it, not skipped: with
+            // `min_interval` as long as the cron period, every one of them is.
+            let after = match i.last_check {
+                Some(last) if floor > i.now => saturating_sub(floor, cron_slack(*jitter)).max(last),
+                _ => i.now - SignedDuration::from_secs(1),
+            };
             // None: the schedule's years are over (one that never occurs is refused at save time).
             let mut next = cron_next(cron, after).unwrap_or(Timestamp::MAX);
             let j = jitter.as_secs();
@@ -471,6 +486,67 @@ mod tests {
                 "{n}"
             );
         }
+    }
+
+    /// A `min_interval` as long as the cron period skips no cron time, however long a check
+    /// takes, a little late as it starts and whatever its jitter; checks start no closer together.
+    #[test]
+    fn a_min_interval_of_one_cron_period_skips_no_time() {
+        let first = utc("2026-11-21T03:00:00Z");
+        for (cron, period_s, jitter_s) in [
+            ("0 * * * *", 3_600, 0),
+            ("0 * * * *", 3_600, 300),
+            ("*/2 * * * *", 120, 0),
+            ("0 3 * * *", 86_400, 600),
+        ] {
+            let s = Trigger::Cron {
+                cron: cron.into(),
+                jitter: DurationStr::secs(jitter_s),
+                min_interval: DurationStr::secs(period_s),
+            };
+            let period = SignedDuration::from_secs(crate::util::sat_i64(period_s));
+            let jitter = SignedDuration::from_secs(crate::util::sat_i64(jitter_s));
+            let late = SignedDuration::from_millis(1);
+            let (mut due, mut latest, mut start) = (first, first + jitter, first);
+            for _ in 0..200 {
+                due += period;
+                latest += period + late;
+                let ended = start + SignedDuration::from_secs(5);
+                let next = trigger_next(&s, ended, Some(start)).unwrap();
+                assert!(next >= start + period, "{cron}: {next} is too soon after {start}");
+                assert!(due <= next && next <= latest, "{cron}: {next} for {due}");
+                start = next + late;
+            }
+        }
+    }
+
+    /// A check well off the schedule ("Check now") doesn't move the schedule to its own time of
+    /// day, and a cron time that passed during a long check isn't made up for.
+    #[test]
+    fn cron_keeps_its_times_after_an_off_schedule_or_long_check() {
+        let cron = |cron: &str, min_interval| Trigger::Cron {
+            cron: cron.into(),
+            jitter: DurationStr::secs(0),
+            min_interval,
+        };
+        let daily = cron("0 3 * * *", DurationStr::hours(24));
+        assert_eq!(
+            trigger_next(
+                &daily,
+                utc("2026-11-21T15:00:05Z"),
+                Some(utc("2026-11-21T15:00:00Z"))
+            ),
+            Some(utc("2026-11-23T03:00:00Z"))
+        );
+        let hourly = cron("0 * * * *", DurationStr::minutes(2));
+        assert_eq!(
+            trigger_next(
+                &hourly,
+                utc("2026-11-21T13:10:00Z"),
+                Some(utc("2026-11-21T12:00:00Z"))
+            ),
+            Some(utc("2026-11-21T14:00:00Z"))
+        );
     }
 
     #[test]
