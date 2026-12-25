@@ -796,18 +796,21 @@ impl<'a, F: PartialEq> Pairs<'a, F> {
 
     /// [`Self::counts`] if the clients of the two meet.
     fn counts_for_a_client(&self, a: usize, b: usize, by_address: bool) -> bool {
+        let types = |i: usize| self.rules.get(i).and_then(|r| r.spec.dnstype.as_ref());
+        let types_meet = || types(a).zip(types(b)).is_none_or(|(a, b)| a.overlaps(b));
+        (matches!(self.relation, Relation::OtherFeeds) || types_meet())
+            && self.counts_for_a_query(a, b, by_address)
+    }
+
+    /// [`Self::counts`] if the clients and the query types of the two meet.
+    fn counts_for_a_query(&self, a: usize, b: usize, by_address: bool) -> bool {
         let same = self.feeds.get(a) == self.feeds.get(b);
-        let types_meet = |e: &Rule, b: &Rule| {
-            let types = e.spec.dnstype.as_ref().zip(b.spec.dnstype.as_ref());
-            types.is_none_or(|(e, b)| e.overlaps(b))
-        };
         match self.relation {
             Relation::OtherFeeds => !same,
             Relation::LeftOut => {
                 same && self.rules.get(a).zip(self.rules.get(b)).is_some_and(|(e, b)| {
                     is_local_exception(e)
                         && !b.is_rewrite()
-                        && types_meet(e, b)
                         && (!carries(e, b, by_address) || misses_address(e, b))
                 })
             }
@@ -817,11 +820,6 @@ impl<'a, F: PartialEq> Pairs<'a, F> {
                     && value(b)
                         .zip(value(a))
                         .is_some_and(|(b, e)| exception_cancels(b, e))
-                    && self
-                        .rules
-                        .get(a)
-                        .zip(self.rules.get(b))
-                        .is_some_and(|(e, b)| types_meet(e, b))
             }
         }
     }
@@ -1625,7 +1623,7 @@ fn unproven_patterns<F: PartialEq>(
     }
     let (rules, feeds) = (pairs.rules, pairs.feeds);
     // Per address family and level, one range of each feed that has some. It stands for those for other
-    // clients too.
+    // clients and query types too.
     let mut feeds_at: BTreeMap<(bool, Level), Vec<usize>> = BTreeMap::new();
     for &(b, range) in ranges {
         let Some(bl) = rules.get(b).and_then(Rule::level) else {
@@ -1641,7 +1639,7 @@ fn unproven_patterns<F: PartialEq>(
         let Some(el) = er.level() else { continue };
         let (mut v4, mut v6) = (false, false);
         for (&(fam, bl), of) in &feeds_at {
-            if bl > el && of.iter().any(|&b| pairs.counts_for_a_client(e, b, true)) {
+            if bl > el && of.iter().any(|&b| pairs.counts_for_a_query(e, b, true)) {
                 v4 |= fam;
                 v6 |= !fam;
             }
@@ -3542,14 +3540,28 @@ mod tests {
             assert_eq!(own_names_with(&lines, DEFAULT_OWN_NAMES).0, [50]);
             lines.pop();
         }
-        let r = rules(&[
-            "||[2001:db8::1]^$client=192.0.2.1",
-            "||[2001:db8::2]^$client=192.0.2.2",
-            "@@||2001:db8::2^$client=192.0.2.2",
-        ]);
-        assert_eq!(r.iter().filter(|r| is_range_block(r)).count(), 2);
-        let c = left_out_exceptions_within(&r, &[(); 3], ScanLimits::default());
-        assert_eq!(c.cancellers.len(), 1);
+    }
+
+    /// An address pattern beside ranges is reported whichever range comes first.
+    #[test]
+    fn a_range_stands_for_those_of_other_queries() {
+        for [one, other] in [
+            ["$dnstype=A", "$dnstype=AAAA"],
+            ["$client=192.0.2.1", "$client=192.0.2.2"],
+        ] {
+            let mut lines = [
+                format!("||[2001:db8::1]^{one}"),
+                format!("||[2001:db8::2]^{other}"),
+                format!("@@||2001:db8::2^{other}"),
+            ];
+            for _ in 0..2 {
+                let r = rules(&lines.each_ref().map(String::as_str));
+                assert_eq!(r.iter().filter(|r| is_range_block(r)).count(), 2);
+                let c = left_out_exceptions_within(&r, &[(); 3], ScanLimits::default());
+                assert_eq!(c.cancellers.len(), 1, "{lines:?}");
+                lines.swap(0, 1);
+            }
+        }
     }
 
     /// However many blocks one name has, an exception is compared with a few.
