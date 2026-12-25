@@ -1358,6 +1358,7 @@ fn known_event(kind: &str) -> bool {
             | event_kind::PAGE_FILE_REFETCHED
             | event_kind::TLS_VERSION_REFUSED
             | event_kind::TLS_REFUSALS_UNLOGGED
+            | event_kind::BLOCKED_NAME_REACHED
             | event_kind::HELPER_PROTOCOL_MISMATCH
             | event_kind::UNIFI_REDIRECT_STOP
     )
@@ -1630,6 +1631,11 @@ fn store_one(
                 // A clean stop's count no refusal record carried: counted, attributed to no
                 // device, so no alert.
                 event_kind::TLS_REFUSALS_UNLOGGED => fx.tls_unlogged += tls_unlogged(e),
+                event_kind::BLOCKED_NAME_REACHED => {
+                    if let Some(spec) = crate::edges::sensor::alert(tx, edge, e)? {
+                        ctx.alerts.raise_in(tx, &spec, &mut fx.alerts)?;
+                    }
+                }
                 _ => {}
             }
             Ok(Stored::New)

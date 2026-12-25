@@ -356,6 +356,16 @@ pub const KINDS: &[KindDef] = &[
         KeepsEvidence,
     ),
     k(
+        "blocked_name_reached",
+        S,
+        T,
+        "Device reached a blocked name",
+        "A network sensor reported that a device connected to a name Picket blocks for it, for example an app with a hard-coded address that an allowed name shares. After it is resolved, another connection opens it again, usually within an hour. Allowing the name ends it.",
+        EVENT,
+        ByHand,
+        NotRaised,
+    ),
+    k(
         "broad_allow",
         S,
         L,
@@ -1740,7 +1750,7 @@ mod tests {
             .filter(|d| d.resolves == ByHand)
             .map(|d| d.kind)
             .collect();
-        assert_eq!(by_hand.len(), 19, "{by_hand:?}");
+        assert_eq!(by_hand.len(), 20, "{by_hand:?}");
     }
 
     /// Every edge condition's alert waits for its delay (`edges::status::condition_alerts`

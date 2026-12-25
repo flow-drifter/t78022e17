@@ -3303,6 +3303,11 @@ export type EdgeStatusView = {
      * sealed to: none are sent until it does.
      */
     secrets_waiting_for_key: boolean;
+    /**
+     * The network sensor set up for the edge; null while none is. The edge follows a change once it
+     * runs the config that has it.
+     */
+    sensor?: SensorView | null;
     session?: SessionInfo | null;
     /**
      * Secrets the edge's config references whose source can't answer now: the edge keeps the
@@ -10235,6 +10240,79 @@ export type SelfTestView = {
 };
 
 /**
+ * What became of the names a network sensor sent since the edge started
+ * (`docs/decisions/0330-names-seen-by-a-sensor.md`). It holds no names.
+ */
+export type SensorStats = {
+    /**
+     * Connections to a name Picket blocks for the client.
+     */
+    blocked?: number;
+    /**
+     * Entries that can't be read or hold no DNS name.
+     */
+    invalid?: number;
+    /**
+     * When the last batch came.
+     */
+    last_at?: string | null;
+    /**
+     * Entries too old, or ahead of the edge's clock.
+     */
+    late?: number;
+    /**
+     * Of those, the ones no event tells of: too many names, for the device or in all.
+     */
+    left_out?: number;
+    received?: number;
+    /**
+     * Requests without the sensor's token.
+     */
+    refused?: number;
+    /**
+     * Seconds until blocks are reported after the edge's start; 0 once they are.
+     */
+    settling_s?: number;
+    /**
+     * Connections that couldn't be judged, by reason.
+     */
+    uncertain?: {
+        [key: string]: number;
+    };
+};
+
+/**
+ * A new token, shown this once.
+ */
+export type SensorToken = {
+    /**
+     * What the sensor presents as a bearer token.
+     */
+    token: string;
+};
+
+/**
+ * An edge's sensor (`EdgeStatusView.sensor`).
+ */
+export type SensorView = {
+    /**
+     * The edge's `blocked_name_reached` alerts, resolved ones included. At `max_alerts` no name
+     * gets a new one until some are deleted.
+     */
+    alerts: number;
+    max_alerts: number;
+    /**
+     * What became of the names it sent, as the edge's last heartbeat says; null before one that
+     * says.
+     */
+    names?: SensorStats | null;
+    /**
+     * When its token was made.
+     */
+    since: string;
+};
+
+/**
  * The base URLs of the service ports this run listens on, for the UI to link downloads and the
  * metrics export (`GET identity`). Paths the API gives for downloads (`/lists/…`,
  * `/browser-extension/…`) are relative to `downloads`, and `/lanca/ca.crt` to `root` (it and lists
@@ -12400,7 +12478,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'edge_ap_guard_left_behind' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_files_failing' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_parser_replay' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'safety_check_incomplete' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'possible_overblock' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'blocked_name_reached' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'edge_ap_guard_left_behind' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_files_failing' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_parser_replay' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'safety_check_incomplete' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'possible_overblock' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -14918,6 +14996,98 @@ export type GetEdgeResolvedResponses = {
 };
 
 export type GetEdgeResolvedResponse = GetEdgeResolvedResponses[keyof GetEdgeResolvedResponses];
+
+export type RemoveSensorTokenData = {
+    body?: never;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/edges/{id}/sensor-token';
+};
+
+export type RemoveSensorTokenErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type RemoveSensorTokenError = RemoveSensorTokenErrors[keyof RemoveSensorTokenErrors];
+
+export type RemoveSensorTokenResponses = {
+    /**
+     * Success
+     */
+    204: void;
+};
+
+export type RemoveSensorTokenResponse = RemoveSensorTokenResponses[keyof RemoveSensorTokenResponses];
+
+export type CreateSensorTokenData = {
+    body: Empty;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/edges/{id}/sensor-token';
+};
+
+export type CreateSensorTokenErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type CreateSensorTokenError = CreateSensorTokenErrors[keyof CreateSensorTokenErrors];
+
+export type CreateSensorTokenResponses = {
+    /**
+     * Success
+     */
+    200: SensorToken;
+};
+
+export type CreateSensorTokenResponse = CreateSensorTokenResponses[keyof CreateSensorTokenResponses];
 
 export type GetEdgeStatusData = {
     body?: never;
@@ -22665,6 +22835,9 @@ export interface components {
     SecretView: SecretView;
     SecretViewPage: SecretViewPage;
     SelfTestView: SelfTestView;
+    SensorStats: SensorStats;
+    SensorToken: SensorToken;
+    SensorView: SensorView;
     ServiceUrls: ServiceUrls;
     SessionInfo: SessionInfo;
     SessionView: SessionView;
@@ -22823,6 +22996,8 @@ export interface operations {
   previewEdgeConfig: { method: "GET"; data: PreviewEdgeConfigData; response: PreviewEdgeConfigResponse };
   flushEdge: { method: "POST"; data: FlushEdgeData; response: FlushEdgeResponse };
   getEdgeResolved: { method: "GET"; data: GetEdgeResolvedData; response: GetEdgeResolvedResponse };
+  removeSensorToken: { method: "DELETE"; data: RemoveSensorTokenData; response: RemoveSensorTokenResponse };
+  createSensorToken: { method: "POST"; data: CreateSensorTokenData; response: CreateSensorTokenResponse };
   getEdgeStatus: { method: "GET"; data: GetEdgeStatusData; response: GetEdgeStatusResponse };
   updateEdge: { method: "POST"; data: UpdateEdgeData; response: UpdateEdgeResponse };
   uiEvents: { method: "GET"; data: UiEventsData; response: UiEventsResponse };

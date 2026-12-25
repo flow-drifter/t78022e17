@@ -252,9 +252,10 @@ pub struct Schema {
 /// Version 104: bundle versions are numbered, and `bundle_version_blobs` has a row for each unbroken
 /// stretch of versions that name a blob, not for each blob of each version (#2239).
 /// Version 105: `activation_windows.transition_keep_blocks` is gone; every block is a kept record.
+/// Version 107: a network sensor's token (`edges.sensor_token_blake3`, `sensor_token_at`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 105,
+    version: 107,
     sql: CORE_SQL,
 };
 
@@ -672,7 +673,11 @@ CREATE TABLE edges (
     key_sha256 TEXT NOT NULL UNIQUE,
     settings_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    intent_json TEXT
+    intent_json TEXT,
+    -- The BLAKE3 of the token the edge's network sensor presents, and when it was made; both null
+    -- while the edge takes no names from one.
+    sensor_token_blake3 TEXT,
+    sensor_token_at TEXT
 ) STRICT;
 
 -- claimed_name: the CN of the unknown key's certificate (core.md §4: "claimed name").

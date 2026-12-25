@@ -976,6 +976,22 @@ async fn edge_flush(
     Ok(Json(RequestMade { request_id }))
 }
 
+async fn create_sensor_token(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(_): ApiJson<Value>,
+) -> ApiResult<Json<crate::edges::sensor::SensorToken>> {
+    Ok(Json(crate::edges::sensor::create(&s, &id).await?))
+}
+
+async fn remove_sensor_token(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<StatusCode> {
+    crate::edges::sensor::remove(&s, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn edge_revoke_allow(
     State(s): State<SharedState>,
     ApiPath((id, allow)): ApiPath<(String, String)>,
@@ -2375,6 +2391,27 @@ pub fn routes() -> Routes {
             .body::<FlushRequest>()
             .ok::<RequestMade>(),
             edge_flush,
+        )
+        .route(
+            Op::post(
+                "/edges/{id}/sensor-token",
+                "createSensorToken",
+                "Make a token for the network sensor that sends the edge the names it sees, shown this once; one made before stops working once the edge runs the new config",
+                "edges",
+            )
+            .body_with(openapi::empty)
+            .ok::<crate::edges::sensor::SensorToken>(),
+            create_sensor_token,
+        )
+        .route(
+            Op::delete(
+                "/edges/{id}/sensor-token",
+                "removeSensorToken",
+                "Take the edge's network sensor its access: the edge takes no names once it runs the new config",
+                "edges",
+            )
+            .no_content(),
+            remove_sensor_token,
         )
         .route(
             Op::post(

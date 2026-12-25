@@ -118,8 +118,27 @@ stays uncertain after the start.
 
 ### The alert
 
-Planned. One for each device and name, with a count, whatever the profile's `query_log` says. It
-stays open until someone resolves it, and its text says that another connection opens it again.
+The event raises a `blocked_name_reached` alert: one for each edge, device and name, whatever the
+profile's `query_log` says, with the number of connections and when the events came. It names the
+server, the profile, the rule and the time of the latest connection, and says that a sensor reported
+it. It copies no DNS records.
+
+It stays open until someone resolves it, and another connection opens it again, which its
+description says. That usually takes up to an hour, and the connection can be one from before it was
+resolved, as the edge sends the later ones of a name hourly. Core has no mute: allowing the name is what ends it. Core keeps at most 1,000 of
+them for an edge, resolved ones included. The edge's status shows how many there are, so that a full
+table is noticed.
+
+### The token
+
+Core makes a token for an edge's sensor (`POST edges/{id}/sensor-token`), shows it once and keeps its
+hash. Having a token is what turns the sensor on. A new token replaces the old one, and taking it
+away (`DELETE`) turns the sensor off, also while Core holds a newer config back from the edge. Only an
+edge that Core offers nothing but an update, as its release is no longer supported, keeps the old
+token until it is updated. An offline edge keeps it until it is back, and one that falls back to an
+older stored config after a restart takes that config's token until it has Core's again. All a token
+allows is reporting names. Restoring a backup restores the token's hash with it, so make a new token
+if the old one had leaked.
 
 ### Later: a source on the gateway
 
