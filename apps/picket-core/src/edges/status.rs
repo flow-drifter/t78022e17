@@ -329,11 +329,15 @@ fn condition_title(c: &Condition, name: &str) -> String {
                     ))
                 })
                 .collect();
-            if why.is_empty() {
-                format!("no place for the firewall check on {key}")
+            let why = if why.is_empty() {
+                String::new()
             } else {
-                format!("no place for the firewall check on {key} ({})", why.join("; "))
-            }
+                format!(" ({})", why.join("; "))
+            };
+            format!(
+                "no place for the firewall check on {key}{why}; where UniFi blocks this network by default, \
+                 its clients may not be able to open new connections"
+            )
         }
         "fw_catch_all" => format!(
             "{}'s catch-all isn't a Block All policy with action Reject",
@@ -521,6 +525,15 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
                  NAT rules, so a long chain of earlier rules can also stop it verifying the redirect."
             ))
         }
+        "fw_layout_unknown" => Some(
+            "DNS goes on answering, but Picket may not be able to let this network's clients through a Block All \
+             policy, so they can't open new connections there. If the reason in the title is about a rule, look in \
+             the UniFi Network app, under Settings → Policy Table, at the firewall policies of the network's zone, \
+             above and below its Block All, and change, move or remove that one: usually the one changed last. \
+             Picket checks again every few seconds. If the reason is another one, such as a table that can't be \
+             read, and it stays so, see picket-edge-helper's log on the edge."
+                .into(),
+        ),
         "fw_catch_all" => Some(format!(
             "Add a Block All policy with action Reject for every connection state as the catch-all of \
              {}'s zone → External chain in the UniFi Network app.",
@@ -3534,8 +3547,18 @@ mod tests {
         );
         assert_eq!(
             t,
-            "Edge gw: no place for the firewall check on br0 (ipv6: the ipv6 filter table can't be read (exec_timeout))"
+            "Edge gw: no place for the firewall check on br0 (ipv6: the ipv6 filter table can't be read (exec_timeout)); \
+             where UniFi blocks this network by default, its clients may not be able to open new connections"
         );
+        let c = cond(
+            "fw_layout_unknown",
+            "br0",
+            Some(json!({"ipv4": "set_type:hash:mac"})),
+        );
+        assert!(condition_title(&c, "gw").contains("br0 (ipv4: set_type:hash:mac); where"));
+        let steps = condition_steps(&c, &dns(5335)).unwrap();
+        assert!(steps.contains("DNS goes on answering"), "{steps}");
+        assert!(steps.contains("change, move or remove"), "{steps}");
     }
 
     fn dns(port: u16) -> crate::settings::EdgeDnsSettings {
