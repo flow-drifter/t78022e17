@@ -3201,6 +3201,28 @@
         ],
         "type": "object"
       },
+      "CancellingRule": {
+        "properties": {
+          "feed": {
+            "type": "string"
+          },
+          "line": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "rule": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "feed",
+          "rule"
+        ],
+        "type": "object"
+      },
       "Capabilities": {
         "description": "What this controller supports, found at the read (not assumed from a version).",
         "properties": {
@@ -7684,6 +7706,13 @@
       "Explanation": {
         "description": "How the bundle's rules decide.",
         "properties": {
+          "allow_cancelled_by": {
+            "description": "Allow bundles: the `$badfilter` rules, of any feed, that cancel a new line `@@||block^` for the name\n(as in `block_cancelled_in`, but an address too).",
+            "items": {
+              "$ref": "#/components/schemas/CancellingRule"
+            },
+            "type": "array"
+          },
           "block_cancelled_in": {
             "description": "Block bundles: the feeds in which a new line `||block^` (the query's `block`, by default the\nname) would not block the name, since an exception or a `$badfilter` rule of the same feed\nthat is in force cancels it. Empty for an address.",
             "items": {
@@ -7743,6 +7772,7 @@
           "matches",
           "partial",
           "block_cancelled_in",
+          "allow_cancelled_by",
           "feed_runs",
           "rewrite_order_unknown",
           "built",
@@ -28619,7 +28649,7 @@
             }
           },
           {
-            "description": "The name in the line that `block_cancelled_in` judges: `name` (the default) or a parent.",
+            "description": "The name in the line that `block_cancelled_in` and `allow_cancelled_by` judge: `name` (the default)\nor a parent.",
             "in": "query",
             "name": "block",
             "required": false,

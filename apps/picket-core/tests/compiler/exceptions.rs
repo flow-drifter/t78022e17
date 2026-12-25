@@ -745,6 +745,109 @@ async fn explain_says_where_a_new_block_would_be_cancelled() {
     }
 }
 
+/// The feeds of an allow bundle act as one list, so a `$badfilter` rule of any of them cancels a new allow
+/// line of its text: explain names it, and says what adding the line then does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_names_what_cancels_a_new_allow() {
+    let c = start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    manual_feed(&c, "mine", json!({})).await;
+    manual_feed(&c, "other", json!({})).await;
+    let feeds = json!([{"feed": "mine"}, {"feed": "other"}]);
+    let ok = json!({"id": "ok", "name": "ok", "purpose": "allow", "feeds": feeds});
+    put_entity(&c, "bundles", "ok", ok).await;
+    let cancelled = "@@||ads.example.com^$badfilter";
+    for (other, query, line, cancels) in [
+        (cancelled, "name=ads.example.com", "@@||ads.example.com^", true),
+        (
+            cancelled,
+            "name=www.ads.example.com&block=ads.example.com",
+            "@@||ads.example.com^",
+            true,
+        ),
+        (
+            cancelled,
+            "name=www.ads.example.com",
+            "@@||www.ads.example.com^",
+            false,
+        ),
+        // Another text: the bundle's block lines allow too, but this is not one.
+        (
+            "||ads.example.com^$badfilter",
+            "name=ads.example.com",
+            "@@||ads.example.com^",
+            false,
+        ),
+        (
+            "@@||ads.example.com^$badfilter,dnstype=AAAA",
+            "name=ads.example.com",
+            "@@||ads.example.com^",
+            false,
+        ),
+        (
+            "@@||ads.example.com^$badfilter,dnstype=AAAA",
+            "name=ads.example.com&qtype=AAAA",
+            "@@||ads.example.com^",
+            true,
+        ),
+        // `$denyallow` keeps the names it lists.
+        (
+            "@@||ads.example.com^$badfilter,denyallow=ads.example.*",
+            "name=ads.example.com",
+            "@@||ads.example.com^",
+            false,
+        ),
+        // Of another text, though it matches the name too.
+        (
+            "@@||ads*.example.com^$badfilter",
+            "name=ads.example.com",
+            "@@||ads.example.com^",
+            false,
+        ),
+        // An exception allows in an allow bundle, as every line.
+        (
+            "@@||ads.example.com^$important",
+            "name=ads.example.com",
+            "@@||ads.example.com^",
+            false,
+        ),
+        (
+            "@@||192.0.2.1^$badfilter",
+            "name=192.0.2.1",
+            "@@||192.0.2.1^",
+            true,
+        ),
+    ] {
+        save(&c, "mine", "||unrelated.example^\n").await;
+        save(&c, "other", &format!("! a comment\n{other}\n")).await;
+        let path = format!("/bundles/ok/explain?{query}");
+        let (_, e) = get(&c, &path).await;
+        let want = match cancels {
+            true => json!([{"feed": "other", "rule": other, "line": 2}]),
+            false => json!([]),
+        };
+        assert_eq!(e["allow_cancelled_by"], want, "{other}: {e}");
+        save(&c, "mine", &format!("{line}\n")).await;
+        let (_, e) = get(&c, &path).await;
+        assert_eq!(e["outcome"] == "allow", !cancels, "{other}: {e}");
+    }
+
+    // Only those that cancel it for the query are named.
+    let both = "@@||ads.example.com^$badfilter,dnstype=A\n@@||ads.example.com^$badfilter,dnstype=AAAA\n";
+    save(&c, "other", both).await;
+    let (_, e) = get(&c, "/bundles/ok/explain?name=ads.example.com&qtype=AAAA").await;
+    let named = e["allow_cancelled_by"].as_array().unwrap();
+    assert_eq!(
+        named.iter().map(|r| &r["line"]).collect::<Vec<_>>(),
+        [&json!(2)],
+        "{e}"
+    );
+
+    // A block bundle's feeds don't cancel each other's rules.
+    bundle(&c, "all", &[("mine", "hot"), ("other", "hot")]).await;
+    let (_, e) = get(&c, "/bundles/all/explain?name=192.0.2.1").await;
+    assert_eq!(e["allow_cancelled_by"], json!([]), "{e}");
+}
+
 /// The rules of `bundle`'s open `broad_block` alerts.
 async fn broad(c: &Core, bundle: &str) -> Vec<String> {
     let open = open_alerts(c, "broad_block", bundle).await;

@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { applyEvent } from "@/api/events";
 import type { BundleDef, Explanation, FeedDef, ProfileDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
@@ -42,6 +43,7 @@ function makeExplanation(
     partial: false,
     rewrite_order_unknown: false,
     block_cancelled_in: blockCancelledIn,
+    allow_cancelled_by: [],
   };
 }
 
@@ -396,6 +398,96 @@ describe("permanent block in a feed that an allow bundle holds too", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add block rule" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/use the allow bundle Names changed.*allows the name/);
     expect(api.calls.some((c) => c.method === "POST")).toBe(false);
+  });
+});
+
+describe("permanent allow that another feed's $badfilter rule cancels", () => {
+  const feeds: FeedDef[] = [
+    { id: "mine", name: "My allows", format: "adblock", enabled: true },
+    { id: "shared", name: "Shared allows", format: "adblock", enabled: true, provider: "http" },
+  ];
+  const bundles: BundleDef[] = [
+    { id: "ok", name: "Allowed", purpose: "allow", feeds: [{ feed: "mine" }, { feed: "shared" }] },
+  ];
+  const profiles: ProfileDef[] = [{ id: "home", name: "Home", allow: ["ok"], block: [] }];
+  const rule = { feed: "shared", rule: "@@||shop.example^$badfilter", line: 7 };
+
+  async function openDialog(explain: unknown, content = "") {
+    const api = mockApi([
+      { method: "GET", path: "/feeds", body: { items: feeds, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: profiles, next_cursor: null } },
+      { method: "GET", path: "/bundles/ok/explain", body: explain },
+      { method: "GET", path: "/feeds/mine/file", body: { content, version: "v1" } },
+      { method: "POST", path: "/feeds/mine/file/lines", body: { changed: true, version: "v2" } },
+    ]);
+    const qc = makeQueryClient({ retry: false });
+    render(
+      <LiveProvider queryClient={qc}>
+        <ToastProbe />
+        <LivePermanentRule
+          action="allow"
+          name="shop.example"
+          log={{ profile: "home", decision: "block", qname: "www.shop.example", qtype: "AAAA" }}
+        />
+      </LiveProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Allow permanently" })).toHaveAttribute("aria-haspopup", "dialog"),
+    );
+    expect(api.calls.some((c: Call) => c.path.endsWith("/explain"))).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Allow permanently" }));
+    await waitFor(() => expect(screen.queryByText(/^Checking/)).toBeNull());
+    return { api, qc };
+  }
+
+  it("names the rule before the save, and still adds the allow", async () => {
+    const explanation = makeExplanation("ok", "www.shop.example", "none");
+    const { api } = await openDialog({ ...explanation, allow_cancelled_by: [rule] });
+    expect(await screen.findByText("Another rule cancels this one")).toBeInTheDocument();
+    expect(screen.getByText("You can still add the rule.")).toBeInTheDocument();
+    expect(screen.getByRole("listitem")).toHaveTextContent("@@||shop.example^$badfilter in Shared allows (line 7)");
+    const asked = api.calls.find((c: Call) => c.path.endsWith("/explain"));
+    expect(Object.fromEntries(asked?.query ?? [])).toEqual({
+      name: "www.shop.example",
+      block: "shop.example",
+      qtype: "AAAA",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add allow rule" }));
+    expect(await screen.findByText("Rule added to My allows")).toBeInTheDocument();
+    const saved = api.calls.find((c: Call) => c.method === "POST");
+    expect(saved?.body).toEqual({ lines: ["@@||shop.example^"] });
+  });
+
+  it("asks again when a feed changes, without holding the save", async () => {
+    const explanation = makeExplanation("ok", "www.shop.example", "none");
+    let rules: Explanation["allow_cancelled_by"] = [];
+    const { qc } = await openDialog(() => ({ ...explanation, allow_cancelled_by: rules }));
+    rules = [rule];
+    act(() => applyEvent(qc, { type: "feed_run", data: { runs: [{ feed: "shared", run: 2 }], runs_truncated: false } }));
+    expect(screen.getByRole("button", { name: "Add allow rule" })).toBeEnabled();
+    expect(await screen.findByText("Another rule cancels this one")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Another rule cancels this one");
+  });
+
+  it("says nothing when no rule cancels it", async () => {
+    await openDialog(makeExplanation("ok", "www.shop.example", "none"));
+    expect(screen.getByRole("button", { name: "Add allow rule" })).toBeEnabled();
+    expect(screen.queryByText("Another rule cancels this one")).toBeNull();
+  });
+
+  it("doesn't offer to add a rule that is there already", async () => {
+    const explanation = makeExplanation("ok", "www.shop.example", "none");
+    await openDialog({ ...explanation, allow_cancelled_by: [rule] }, "@@||shop.example^\n");
+    expect(await screen.findByText("Rule already in this feed")).toBeInTheDocument();
+    expect(screen.getByText("Another rule cancels this one")).toBeInTheDocument();
+    expect(screen.queryByText("You can still add the rule.")).toBeNull();
+  });
+
+  it("says that it could not check, and still offers the save", async () => {
+    await openDialog(() => reply(500, { error: { code: "internal", message: "no database" } }));
+    expect(await screen.findByText("Could not check whether another rule cancels this one")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add allow rule" })).toBeEnabled();
   });
 });
 

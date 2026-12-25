@@ -1649,6 +1649,12 @@ export type CancellerView = {
     sample: Array<string>;
 };
 
+export type CancellingRule = {
+    feed: string;
+    line?: number | null;
+    rule: string;
+};
+
 /**
  * What this controller supports, found at the read (not assumed from a version).
  */
@@ -3932,6 +3938,11 @@ export type ExplainValueType = 'name' | 'address';
  * How the bundle's rules decide.
  */
 export type Explanation = {
+    /**
+     * Allow bundles: the `$badfilter` rules, of any feed, that cancel a new line `@@||block^` for the name
+     * (as in `block_cancelled_in`, but an address too).
+     */
+    allow_cancelled_by: Array<CancellingRule>;
     /**
      * Block bundles: the feeds in which a new line `||block^` (the query's `block`, by default the
      * name) would not block the name, since an exception or a `$badfilter` rule of the same feed
@@ -13376,7 +13387,8 @@ export type ExplainBundleData = {
     };
     query: {
         /**
-         * The name in the line that `block_cancelled_in` judges: `name` (the default) or a parent.
+         * The name in the line that `block_cancelled_in` and `allow_cancelled_by` judge: `name` (the default)
+         * or a parent.
          */
         block?: string;
         /**
@@ -22404,6 +22416,7 @@ export interface components {
     CancellationWarning: CancellationWarning;
     Cancellations: Cancellations;
     CancellerView: CancellerView;
+    CancellingRule: CancellingRule;
     Capabilities: Capabilities;
     Category: Category;
     CertificateSummary: CertificateSummary;

@@ -190,7 +190,7 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
             step: "query",
             built: { status: "same" },
             feed_runs: { "allow-manual": 1 },
-            represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [],
+            represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [],
             matches:
               c.query.get("name") === "allowed.example"
                 ? [{ feed: "allow-manual", line: 2, role: "decisive", rule: "@@||allowed.example^" }]
@@ -207,7 +207,7 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
             step: "query",
             built: { status: "same" },
             feed_runs: { "block-manual": 4 },
-            represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [],
+            represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [],
             matches: [{ feed: "block-manual", line: 9, role: "decisive", rule: "||allowed.example^" }],
           }),
         },
@@ -280,7 +280,7 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
         step: "query",
         built: { status: "same" },
         feed_runs: {},
-        represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [],
+        represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [],
         matches: [],
       }),
     });
@@ -317,7 +317,7 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
         const [outcome, rule] = rules[name] ?? ["none", ""];
         return {
           bundle, name, outcome, step: "query", built: "same", feed_runs: {},
-          represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [],
+          represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [],
           matches: rule ? [{ feed: "block-manual", line: 1, role: "decisive", rule }] : [],
         };
       },
@@ -347,7 +347,7 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
           refuses: true,
           body: (c: Call) =>
             c.query.get("name") === "www.example"
-              ? { bundle: "c", name: "www.example", outcome: "none", step: null, built: "same", feed_runs: {}, represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], matches: [] }
+              ? { bundle: "c", name: "www.example", outcome: "none", step: null, built: "same", feed_runs: {}, represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], matches: [] }
               : reply(503, { error: { code: "busy", message: "busy" } }),
         },
       ]),
@@ -398,7 +398,7 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
           step: matched ? "network" : null,
           built: "same",
           feed_runs: {},
-          represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [],
+          represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [],
           matches: matched ? [{ feed: "block-manual", line: 3, role: "decisive", rule }] : [],
         };
       },
@@ -448,7 +448,7 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
               step: "query",
               built: { status: "same" },
               feed_runs: {},
-              represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [],
+              represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [],
               matches: [],
             },
           },
@@ -1407,7 +1407,7 @@ describe("Query inspector deciding-bundle explain question type (#1508)", () => 
               step: matched ? "network" : null,
               built: "same",
               feed_runs: { "block-manual": 4 },
-              represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [],
+              represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [],
               matches: matched ? [{ feed: "block-manual", line: 3, role: "decisive", rule: range }] : [],
             };
           },
