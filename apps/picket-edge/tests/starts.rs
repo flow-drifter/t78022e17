@@ -15,6 +15,8 @@ use std::time::Duration;
 use rustix::process::Signal;
 use serde_json::{Value, json};
 
+use picket_edge::bundles::PublicationObserver;
+use picket_edge::edge::{ActiveState, Edge};
 use picket_edge::oom::{ExitNote, note_exit};
 use picket_edge::paths::DataLayout;
 use picket_edge::service::{self, Running};
@@ -394,6 +396,60 @@ pub fn crashed(d: &Dirs, times: u32) {
     }
 }
 
+/// Copies the edge's data the moment a config goes live, as a power cut then would leave it.
+#[derive(Debug)]
+struct Snapshots(tempfile::TempDir);
+
+impl PublicationObserver for Snapshots {
+    fn published(&self, edge: &Edge, state: &ActiveState) {
+        let Some(config) = &state.config_hash else { return };
+        let to = self.0.path().join(config);
+        if !to.exists() {
+            std::fs::create_dir(&to).unwrap();
+            // What the activation writes: other tasks may be writing the rest now.
+            let files = ["state.json", "config", "assignments", "bundles"].map(|f| edge.layout.root.join(f));
+            let copied = Command::new("cp").arg("-a").args(files).arg(&to).status();
+            assert!(copied.unwrap().success());
+        }
+    }
+}
+
+/// A crash or power cut right after a config went live brings back that config, with its bundle
+/// heads, and not the one before it: a client gets what the newest asks for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_config_is_stored_before_it_goes_live() {
+    let (up, core, d) = (upstream().await, MockCore::start().await, dirs());
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let older = config(&up, Some(&publish_list(&core, "||other.example^")), false);
+    let mut newest = config(&up, Some(&publish_list(&core, "||blocked.example^")), false);
+    newest["logging"] = json!({"spool_after_s": 7});
+    let snapshots = Arc::new(Snapshots(tempfile::tempdir().unwrap()));
+    let mut t = simulated_tuning(&d.data);
+    t.firewall.socket = d.run.join("no-helper.sock");
+    t.bundles.observe = Some(Arc::clone(&snapshots) as Arc<dyn PublicationObserver>);
+    let object = core.set_config(&older);
+    let r = service::start(d.options(), t, |_| {}).await.unwrap();
+    assert!(wait_until(T, || crate::support::live(&r.edge, &object)).await);
+    let object = core.set_config(&newest);
+    core.changed(&object);
+    assert!(wait_until(T, || crate::support::live(&r.edge, &object)).await);
+    answers(&r).await;
+    r.shutdown().await;
+
+    let mut cut = dirs();
+    cut.data = snapshots.0.path().join(core.config_id());
+    write_edge_json(&cut.config, None, json!({}));
+    let r = start(&cut).await;
+    assert_eq!(r.edge.active().config_hash, Some(core.config_id()));
+    answers(&r).await;
+    r.shutdown().await;
+}
+
+fn publish_list(core: &MockCore, rule: &str) -> String {
+    let b = build_bundle("b", &[rule], None);
+    publish(core, &b.head, &b.blobs)
+}
+
 /// A damaged stored config closes the edge, which says so again after a restart. `cleanup-unifi`
 /// still finds a config named that it can't read, instead of none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -418,6 +474,11 @@ async fn a_damaged_stored_config_closes_the_edge_until_core_sends_one() {
     let r = start(&d).await;
     answers(&r).await;
     assert!(wait_until(T, || !r.edge.conditions.is_set("start_fallback", None)).await);
+    r.shutdown().await;
+    // The file is whole again.
+    write_edge_json(&d.config, None, json!({}));
+    let r = start(&d).await;
+    answers(&r).await;
     r.shutdown().await;
 }
 

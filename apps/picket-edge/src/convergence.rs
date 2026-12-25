@@ -818,6 +818,7 @@ async fn run_stored(edge: &Edge) -> Option<String> {
             from_disk: true,
             attempt_id: None,
             cautious: false,
+            canonical: None,
             assignment: None,
         };
         let outcome = edge.hooks.activator().activate(edge, &target).await;
@@ -1707,15 +1708,7 @@ impl Convergence {
             && let Some(lease) = f.assignment.as_ref()
         {
             assignment_transition = Some(edge.assignment.begin_transition());
-            match crate::assignment::prepare_for_activation(
-                &edge,
-                &self.client,
-                lease,
-                target_gen,
-                Arc::clone(&f.canonical),
-            )
-            .await
-            {
+            match crate::assignment::prepare_for_activation(&edge, &self.client, lease, target_gen).await {
                 Ok(staged) => staged_assignment = staged,
                 Err(e) => {
                     tracing::warn!("UniFi assignment: {}", crate::diag::cap_chain(&e));
@@ -1749,6 +1742,7 @@ impl Convergence {
             from_disk: false,
             attempt_id: Some(attempt_id.clone()),
             cautious,
+            canonical: config_changed.then(|| Arc::clone(&f.canonical)),
             assignment: staged_assignment,
         };
         let outcome = edge.hooks.activator().activate(&edge, &target).await;
@@ -1756,12 +1750,11 @@ impl Convergence {
         let done = matches!(outcome, Activation::Active);
         match outcome {
             Activation::Active => {
-                // `state.json` may not name it yet, after a write that failed. When a staged assignment
-                // was committed with this activation, both the config file and `state.json` entry
-                // were already persisted together in the same transaction.
+                // It was stored right before it went live. This makes sure of its file and of
+                // `state.json`, writing only what isn't there, and is tried again until it works.
                 // Either way an earlier config's write that still waits is off: this one runs.
-                let store = (config_changed && target.assignment.is_none())
-                    || edge.state.get().configs.first().is_none_or(|c| c.hash != f.hash);
+                let store =
+                    config_changed || edge.state.get().configs.first().is_none_or(|c| c.hash != f.hash);
                 self.pending_write = store.then(|| (f.hash.clone(), Arc::clone(&f.canonical)));
                 self.ensure_persisted().await;
                 if config_changed {
@@ -2096,23 +2089,9 @@ impl Convergence {
         }
     }
 
-    async fn persist(&self, hash: String, canonical: Arc<Vec<u8>>) -> Result<()> {
-        let layout = self.edge.layout.clone();
-        let id = hash.clone();
-        tokio::task::spawn_blocking(move || store_config_file(&layout, &id, &canonical)).await??;
-        self.edge
-            .state
-            .update_async(move |s| push_config(s, &hash))
-            .await?;
-        let layout = self.edge.layout.clone();
-        let state = self.edge.state.get();
-        tokio::task::spawn_blocking(move || delete_unreferenced_configs(&layout, &state)).await?;
-        Ok(())
-    }
-
     async fn ensure_persisted(&mut self) {
         if let Some((hash, bytes)) = self.pending_write.clone() {
-            match self.persist(hash, bytes).await {
+            match store_config(&self.edge, &hash, &bytes).await {
                 Ok(()) => {
                     self.pending_write = None;
                     self.clean_up = true;
@@ -2124,6 +2103,19 @@ impl Convergence {
             self.clean_up = !self.edge.bundles.config_stored(&self.edge).await;
         }
     }
+}
+
+/// Stores config `hash`: its file, then its name in `state.json`, then the file before it goes.
+pub(crate) async fn store_config(edge: &Edge, hash: &str, canonical: &Arc<Vec<u8>>) -> Result<()> {
+    let layout = edge.layout.clone();
+    let (id, bytes) = (hash.to_owned(), Arc::clone(canonical));
+    tokio::task::spawn_blocking(move || store_config_file(&layout, &id, &bytes)).await??;
+    let id = hash.to_owned();
+    edge.state.update_async(move |s| push_config(s, &id)).await?;
+    let layout = edge.layout.clone();
+    let state = edge.state.get();
+    tokio::task::spawn_blocking(move || delete_unreferenced_configs(&layout, &state)).await?;
+    Ok(())
 }
 
 /// `have.config`: the active config's id first, then the other stored ones, newest first.

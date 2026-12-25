@@ -28,8 +28,8 @@ impl BundleManager {
     /// The updater has synced the binaries. Keep the activation lock until it
     /// closes the socket on failure or restarts this service.
     pub(crate) async fn handoff(&self, edge: &Arc<Edge>, mut stream: UnixStream) -> Result<()> {
-        // Convergence publishes a new config under the activation lock and persists
-        // it right after, and assignment transitions clear the stored lease while
+        // A new config is stored right before it goes live, but that write can fail and
+        // is tried again, and assignment transitions clear the stored lease while
         // fetching or staging a replacement. Drop the activation lock while waiting
         // so an in-flight pre-staged activation can finish and persist its pair.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
