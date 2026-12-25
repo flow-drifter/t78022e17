@@ -86,6 +86,8 @@
 //!   interfaces. From the moment that `apply` is asked for, the running config's rules are held
 //!   back ([`ReleaseHold`]): a re-apply still due (a wake taken late, a reconnect) can't put the
 //!   jumps back behind it. If the empty `apply` fails, the running config's rules go out again.
+//!   After a start that read no stored config, the helper may still enforce one: the first config
+//!   without the helper empties it over a connection of its own ([`FwClient::policy_unread`]).
 //! - **Helper unreachable:** answers go out after `ack_wait_ms` (new IPs then hit the firewall,
 //!   failing closed) and `helper_unreachable` holds while the helper can't be reached. It is
 //!   temporary: the connections retry with backoff, a config still goes live after `seed_wait`
@@ -96,8 +98,8 @@
 //!   ends at once with [`Seeding::Incompatible`]: startup returns that error before binding
 //!   anything ([`HelperIncompatible`]), and [`FwClient::prepare`] refuses the config, so a
 //!   config that needs the helper never goes live and `ready_version` is never written
-//!   ([`FwClient::incompatible`] guards that write too). A config without the helper never talks
-//!   to it, so it runs whatever the helper speaks.
+//!   ([`FwClient::incompatible`] guards that write too). A config without the helper runs
+//!   whatever the helper speaks.
 
 pub mod conn;
 pub mod local_dst;
@@ -1122,6 +1124,9 @@ pub struct FwClient {
     inflight: Mutex<Flights>,
     view: ArcSwap<View>,
     needed: AtomicBool,
+    /// This start read no stored config, so the helper may still enforce one
+    /// ([`Self::policy_unread`]).
+    unread: AtomicBool,
     wake: Notify,
     fast_tx: mpsc::Sender<Op>,
     fast_rx: Mutex<Option<mpsc::Receiver<Op>>>,
@@ -1389,6 +1394,7 @@ impl FwClient {
             publish: Mutex::new(()),
             unifi_dot_managed: AtomicBool::new(false),
             needed: AtomicBool::new(false),
+            unread: AtomicBool::new(false),
             wake: Notify::new(),
             fast_tx: ftx,
             fast_rx: Mutex::new(Some(frx)),
@@ -1884,6 +1890,61 @@ impl FwClient {
     // ------------------------------------------------------------------------------------------
     // Config and startup
 
+    /// The edge started without reading its stored config (a closed start, or a damaged file). The
+    /// helper keeps enforcing the last policy it got by itself, so the first config that doesn't
+    /// need the helper has to empty it.
+    pub fn policy_unread(&self) {
+        self.unread.store(true, Relaxed);
+    }
+
+    /// Empties the policy the helper still has from a config this run didn't read. It uses a
+    /// connection of its own: the control task talks to the helper only while a config needs it,
+    /// and would raise the helper's conditions and stop the edge at a protocol mismatch.
+    async fn clear_unread_policy(&self) -> Result<(), String> {
+        // The socket is there only while a helper runs. Without one, nobody can be asked, and a
+        // machine that never had one must still get its config.
+        if matches!(tokio::fs::try_exists(&self.tuning.socket).await, Ok(false)) {
+            return Ok(());
+        }
+        let failed = |e: ConnError| format!("removing the earlier firewall rules first: {e}");
+        let mut ignore = |_f: Frame| {};
+        let mut c = Conn::connect(&self.tuning.socket, self.tuning.connect_timeout)
+            .await
+            .map_err(failed)?;
+        let hello: HelloResponse = c
+            .request(
+                kind::HELLO,
+                &HelloRequest {
+                    proto_version: PROTO_VERSION,
+                    events: false,
+                },
+                self.tuning.request_timeout,
+                &mut ignore,
+            )
+            .await
+            .map_err(failed)?;
+        if hello.proto_version != PROTO_VERSION {
+            tracing::warn!(
+                "picket-edge-helper speaks protocol {} (this edge: {PROTO_VERSION}): firewall rules of an \
+                 earlier config may still be in force",
+                hello.proto_version
+            );
+            return Ok(());
+        }
+        let r: ApplyResponse = c
+            .request(
+                kind::APPLY,
+                &ApplyRequest::default(),
+                self.tuning.apply_timeout,
+                &mut ignore,
+            )
+            .await
+            .map_err(failed)?;
+        check_emptied(&r)?;
+        self.unread.store(false, Relaxed);
+        Ok(())
+    }
+
     /// Before a config goes live (edge.md §3 step 2, §9).
     pub async fn prepare(&self, cfg: &EdgeConfig) -> Result<(), String> {
         if cfg.needs_helper() {
@@ -1906,6 +1967,9 @@ impl FwClient {
             };
         }
         if !self.needed() {
+            if self.unread.load(Relaxed) {
+                self.clear_unread_policy().await?;
+            }
             let _publish = self.publishing();
             self.view.store(Arc::new(View::with_dot_managed(
                 cfg,
@@ -1930,18 +1994,8 @@ impl FwClient {
             Ok(out) => {
                 let r: ApplyResponse = serde_json::from_value(out.raw)
                     .map_err(|e| format!("reading the helper's reply to the empty apply: {e}"))?;
-                if !r.ok {
-                    return Err("the helper didn't take the apply with no interfaces".into());
-                }
-                if r.pending.iter().any(|p| p == "persist") {
-                    return Err("the helper didn't save the empty firewall policy".into());
-                }
-                if !r.rules_ok && !r.conditions.helper_disabled {
-                    return Err(format!(
-                        "the helper didn't finish removing the firewall rules: {}",
-                        r.pending.join(", ")
-                    ));
-                }
+                check_emptied(&r)?;
+                self.unread.store(false, Relaxed);
                 {
                     let _publish = self.publishing();
                     self.view.store(Arc::new(View::with_dot_managed(
@@ -5716,6 +5770,11 @@ impl FwClient {
                             // Up before startup is told: a config that goes live on this
                             // `hello` finds the connection its answers' ops go out on.
                             self.fast_up.store(true, std::sync::atomic::Ordering::Release);
+                            // Both connections work again. The control session says so only when
+                            // it connects, which it doesn't do again if only this one failed.
+                            if self.state.load().connected {
+                                self.note_reachable(true);
+                            }
                             self.bump_helper_ready();
                             if !self.fast_hello.swap(true, Relaxed) {
                                 self.seed_done.notify_waiters();
@@ -6200,6 +6259,23 @@ impl SelfCheck for RedirectSelfCheck {
     }
 }
 
+/// Whether the helper took an `apply` with no interfaces, saved it and removed its rules.
+fn check_emptied(r: &ApplyResponse) -> Result<(), String> {
+    if !r.ok {
+        return Err("the helper didn't take the apply with no interfaces".into());
+    }
+    if r.pending.iter().any(|p| p == "persist") {
+        return Err("the helper didn't save the empty firewall policy".into());
+    }
+    if !r.rules_ok && !r.conditions.helper_disabled {
+        return Err(format!(
+            "the helper didn't finish removing the firewall rules: {}",
+            r.pending.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 /// An ipset timeout of `secs`, capped at [`MAX_TIMEOUT_S`].
 fn timeout_s(secs: u64) -> u32 {
     u32::try_from(secs).map_or(MAX_TIMEOUT_S, |s| s.min(MAX_TIMEOUT_S))
@@ -6351,6 +6427,8 @@ mod tests {
         fail_dst: Vec<(IpAddr, String)>,
         /// Hold the next ensure's acknowledgement after recording the installed entries.
         pause_ensure: Option<Arc<Notify>>,
+        /// Close the connection the next ensure comes on instead of answering it.
+        drop_ensure: bool,
         dumps: usize,
         /// `dump`s held by `pause_dump` so far.
         dumps_held: usize,
@@ -6548,6 +6626,11 @@ mod tests {
                                 })
                             }
                             kind::ENSURE | kind::DELETE => {
+                                if f.kind == kind::ENSURE
+                                    && std::mem::take(&mut st.lock().unwrap().drop_ensure)
+                                {
+                                    return;
+                                }
                                 let r: EnsureRequest = f.parse_data().unwrap();
                                 let (delay, fail_src, fail_dst, pause) = {
                                     let mut g = st.lock().unwrap();
@@ -10044,6 +10127,76 @@ mod tests {
         assert!(w.c.incompatible().is_none());
         assert!(w.mismatch_events().is_empty());
         assert!(!w.ctl.is_finished() && !w.fast.is_finished());
+    }
+
+    /// After a start that read no stored config, the first config without the helper goes live
+    /// only once the helper took an `apply` with no interfaces. Later ones ask nothing.
+    #[tokio::test]
+    async fn a_config_without_the_helper_empties_a_policy_this_run_never_read() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        let none: EdgeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        c.policy_unread();
+        f.st().refuse_empty_apply = true;
+        assert!(
+            c.prepare(&none).await.is_err(),
+            "the old rules may still be there"
+        );
+        f.st().refuse_empty_apply = false;
+        c.prepare(&none).await.unwrap();
+        c.config_active(&none, &Assignments::default());
+        c.prepare(&none).await.unwrap();
+        let st = f.st();
+        assert_eq!(st.applies.len(), 2, "one refused, one taken, none after it");
+        assert!(st.applies.iter().all(|a| a.interfaces.is_empty()));
+        drop(st);
+        assert!(!c.needed());
+    }
+
+    /// Nothing to empty, or nobody to ask: a config without the helper still goes live.
+    #[tokio::test]
+    async fn an_unread_policy_never_holds_a_config_back_without_a_compatible_helper() {
+        let none: EdgeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        let f = fake(Duration::ZERO);
+        f.st().proto = PROTO_VERSION + 1;
+        let w = client_w(&f.path, |_| {});
+        w.c.policy_unread();
+        w.c.prepare(&none).await.unwrap();
+        assert!(f.st().applies.is_empty(), "nothing is sent to another protocol");
+        assert!(w.c.incompatible().is_none() && !w.ctl.is_finished());
+
+        f.stop();
+        let c = client(&f.path);
+        c.policy_unread();
+        c.prepare(&none).await.unwrap();
+        assert!(!c.needed());
+    }
+
+    /// `helper_unreachable` ends when the fast connection is back, though the control connection
+    /// never went away.
+    #[tokio::test]
+    async fn a_fast_connection_that_is_back_clears_helper_unreachable() {
+        let f = fake(Duration::ZERO);
+        let c = client_t(&f.path, |t| {
+            t.seed_wait = Duration::from_secs(5);
+            t.unreachable_after = Duration::ZERO;
+        })
+        .0;
+        c.prepare(&cfg(50)).await.unwrap();
+        assert_eq!(c.seeding(), Some(Seeding::Seeded));
+        activate_br0(&c, &cfg(50));
+        let unreachable = || c.conditions.is_set(condition_kind::HELPER_UNREACHABLE, None);
+        assert!(!unreachable());
+        // The fast connection breaks, and the next one's `hello` is held.
+        let hello = Arc::new(Notify::new());
+        f.st().pause_fast_hello = Some(Arc::clone(&hello));
+        f.st().drop_ensure = true;
+        let _ = ensure(&c, &ProfileFirewall::default(), "4.4.4.4", 300).await;
+        assert!(until(Duration::from_secs(5), unreachable).await);
+        hello.notify_one();
+        assert!(until(Duration::from_secs(5), || !unreachable()).await);
+        assert!(c.state.load().connected);
+        assert_eq!(f.st().hellos, 3, "the control connection said hello once");
     }
 
     /// The flake in tests/firewall.rs (`a_config_without_the_helper_replaces_one_with_it_only_
