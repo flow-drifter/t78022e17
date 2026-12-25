@@ -18,6 +18,31 @@
 #       --log-driver local --log-opt max-size=50m --log-opt max-file=5 \
 #       --restart on-failure:5 picket-core:<version>
 #
+# After a clean reboot or a restart of the Docker daemon the container stays stopped: core exited
+# with 0, and `on-failure` restarts only a failure. (`unless-stopped` would start it, but would also
+# keep restarting a core that refuses to run, which the entry point stops by exiting 0.) Run
+# `docker start picket-core`, or let the host do it whenever Docker starts: put this in
+# /etc/systemd/system/picket-core-container.service, then `systemctl daemon-reload` and
+# `systemctl enable picket-core-container.service`.
+#
+#   [Unit]
+#   Description=Start the picket-core container
+#   After=docker.service
+#
+#   [Service]
+#   Type=oneshot
+#   ExecStart=/usr/bin/docker start picket-core
+#
+#   [Install]
+#   WantedBy=docker.service
+#
+# Core runs without capabilities here, so with host networking it can't bind a port below 1024: set
+# to one, such as 443, it doesn't start. Allow it on the host first (Docker refuses `--sysctl net.*`
+# with host networking). This lets every user on the host bind ports from that number up:
+#
+#   echo net.ipv4.ip_unprivileged_port_start=443 > /etc/sysctl.d/50-picket-core.conf
+#   sysctl --system
+#
 # Core logs to stderr at `info`. Docker's default json-file driver never rotates, so the run above
 # caps the container's log at 5 × 50 MiB; `--log-driver journald` hands it to the host's journal
 # instead. A daemon-wide default in /etc/docker/daemon.json ("log-driver", "log-opts") works too.
