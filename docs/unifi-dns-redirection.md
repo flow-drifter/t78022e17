@@ -62,7 +62,7 @@ addresses from Picket over IPv4 DNS.
   [Administrator DoH/DoT bypass rules](#administrator-dohdot-bypass-rules). Picket doesn't filter that
   DNS.
 - **An IPv6 NAT rule can get past the reject**: one that sends port 53 to another port acts before the
-  firewall. The network's IPv6 DNS then reports `missing` with the reason, and the edge alerts
+  firewall. UniFi's Content Filtering makes such rules too. The network's IPv6 DNS then reports `missing` with the reason, and the edge alerts
   (`edge_redirect_missing`). Picket leaves the rule alone.
 - **IPv6 DoT** (TCP `853`) to other addresses is rejected too, unless `unifi_dot_managed` is true. The
   edge sets that only while it verifies that UniFi's `PicketEdge:DNS-Ext:*` policies are armed and
@@ -220,7 +220,8 @@ Renumbering takes effect on the next interface read.
 Each family reports DNS interception (`redirect`, `redirect_after_sign_in`, `reject`, `missing` or `unavailable`) and
 destination access (`active`, `no_block`, `partial` or `unavailable`) with a reason. Redirect
 proofs require a fresh NAT table and gateway address read on the helper's current pass: any
-failed NAT table or address read immediately withholds redirect proof. Filter scopes
+failed NAT table or address read immediately withholds redirect proof. The IPv6 reject also needs the
+IPv6 NAT table, to show that no rule there sends port 53 past it. Filter scopes
 (source-scoped destination blocks and IPv6 DNS reject proofs) refresh gateway addresses every
 60 seconds on filter-only re-assert passes and may reuse cached addresses for at most 180 seconds
 (inclusive) after a failed refresh while reporting the address failure as pending; once the cache

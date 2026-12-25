@@ -457,8 +457,8 @@ pub struct DnsCoverage {
     /// still reach the previous port.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub conntrack_pending: bool,
-    /// Why coverage can't be checked at all (a table or the gateway's addresses can't be read),
-    /// when that is why it is `missing`, whose queries don't reach Picket, or that old
+    /// Why coverage can't be checked at all (a table or the gateway's addresses can't be read), or
+    /// that a NAT rule may send IPv6 queries past the reject, when that is why it is `missing`, whose queries don't reach Picket, or that old
     /// connections can't be flushed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
