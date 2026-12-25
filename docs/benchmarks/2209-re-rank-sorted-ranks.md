@@ -32,8 +32,8 @@ The whole re-rank that first splits the names:
   stayed in the page cache: before, 537 and 895 MiB of the ranking's writes went to the disk. Core's service has a
   2 GiB limit that counts page cache, so more can there.
 - **Memory** is the peak of the whole process, which includes the test server.
-- **Addresses don't have this problem.** 1.9 million IP rules in one feed, in a table sorted by address, wrote 232 MiB:
-  a feed's rules are read in address order.
+- **Addresses had the same problem with many feeds** (#2237, `2237-sorted-ip-rules.md`). 1.9 million IP rules in one feed,
+  in a table sorted by address, wrote only 232 MiB, because a feed's rules are read in address order.
 - **The full build after a change to `auto`** takes 2.2 to 2.3 times as long as the bundle's first build, at both
   sizes. Its reads and writes are spread over its phases, and none wrote a page per name.
 
