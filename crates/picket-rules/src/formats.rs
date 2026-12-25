@@ -23,7 +23,7 @@ pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 /// and what core's feed ingest adds to them. Core then reads each feed's accepted file again. A
 /// change of what a bundle makes of stored rules bumps the compiler version instead. A new Public
 /// Suffix List is such a change too: it decides which bare names cover their subdomains.
-pub const PARSER_VERSION: i64 = 14;
+pub const PARSER_VERSION: i64 = 15;
 /// How many parse errors a run keeps as samples.
 pub const MAX_ERROR_SAMPLES: usize = 20;
 /// How many parse warnings of each reason a run keeps as samples ([`ParseStats::warning_samples`]).
@@ -54,9 +54,10 @@ pub enum DomainsAs {
     /// The exact name (AdGuard semantics), the default.
     #[default]
     Exact,
-    /// The name and its subdomains, as `||name^`. A single label or a public suffix (`com`,
-    /// `github.io`) stays exact: nobody lists every site below one by naming it. `*.name` covers
-    /// the name too then, unless it is one of those.
+    /// The name and its subdomains, as `||name^`. A single label, a public suffix (`com`,
+    /// `github.io`) or the parent of an ICANN wildcard (`sch.uk` of `*.sch.uk`) stays exact:
+    /// nobody lists every site below one by naming it. `*.name` covers the name too then, unless it is
+    /// one of those.
     Subdomains,
 }
 
@@ -937,7 +938,7 @@ mod tests {
         let list = crate::psl::BUNDLED_TEXT
             .lines()
             .find_map(|l| l.strip_prefix("// VERSION: "));
-        assert_eq!((PARSER_VERSION, list), (14, Some("2026-11-19_08-30-20_UTC")));
+        assert_eq!((PARSER_VERSION, list), (15, Some("2026-11-19_08-30-20_UTC")));
     }
 
     fn downloaded() -> ReadOptions {
@@ -1529,6 +1530,12 @@ mod tests {
             (Format::Plain, "co.uk", EXACT),
             (Format::Plain, "GitHub.io", EXACT),
             (Format::Plain, "foo.ck", EXACT),
+            (Format::Plain, "sch.uk", EXACT),
+            (Format::Plain, "a.sch.uk", EXACT),
+            (Format::Plain, "b.a.sch.uk", both),
+            (Format::Plain, "city.kawasaki.jp", both),
+            (Format::Hosts, "0.0.0.0 kawasaki.jp", EXACT),
+            (Format::Adblock, "nom.br", EXACT),
             (Format::Hosts, "0.0.0.0 0-0-1.xyz", both),
             (Format::Hosts, "single.example.com", both),
             (Format::Hosts, "0.0.0.0 github.io", EXACT),
@@ -1586,6 +1593,7 @@ mod tests {
                 ("*.exaapi.com", "com.exaapi", both),
                 ("*.exaapi.com # note", "com.exaapi", both),
                 ("*.github.io", "io.github", Flags::B_SUBS),
+                ("*.sch.uk", "uk.sch", Flags::B_SUBS),
                 ("*.com", "com", Flags::B_SUBS),
             ] {
                 for (domains_as, want) in [

@@ -732,7 +732,8 @@ impl PublicSuffixTrie {
     /// True when a listed suffix may be one of the names a glob matches (its labels, most specific
     /// first, `*` for any text inside one, or for one label or more where it is a whole label). It
     /// looks at what stands before a label's first star and after its last, so it errs towards true;
-    /// exceptions to a wildcard suffix count as suffixes.
+    /// exceptions to a wildcard suffix count as suffixes, and so does the parent of an ICANN one
+    /// (`sch.uk` of `*.sch.uk`).
     pub fn may_hold_suffix(&self, labels: &[String]) -> bool {
         self.holds_suffix_below(0, labels)
     }
@@ -742,7 +743,7 @@ impl PublicSuffixTrie {
             return false;
         };
         let Some((label, rest)) = labels.split_last() else {
-            return cur.node_type() != NodeType::ParentOnly;
+            return cur.node_type() != NodeType::ParentOnly || cur.wildcard() && cur.icann();
         };
         if rest.is_empty() && cur.wildcard() {
             return true;
@@ -901,8 +902,11 @@ impl PublicSuffixList {
     /// True when an ICANN wildcard makes every name directly below `name` a public suffix, exceptions
     /// aside: `*.np` for `np`, `*.sch.uk` for `sch.uk`. The name itself may not be listed.
     pub fn is_icann_wildcard_parent(&self, name: &str) -> bool {
-        let below = format!("*.{name}");
-        self.trie.public_suffix(&below) == (below.as_str(), true)
+        let labels = name.as_bytes().rsplit(|b| *b == b'.');
+        // The suffix has to reach the star: a label more than the name.
+        let depth = labels.clone().count().saturating_add(1);
+        let (matched, icann) = self.trie.walk(labels.chain([b"*".as_slice()]), Ord::cmp);
+        icann && matched.is_some_and(|(labels, _)| labels == depth)
     }
 
     /// True when `name` is itself a public suffix (excluding private-section wildcard children).

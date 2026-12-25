@@ -111,7 +111,7 @@ fn named(view: &View<'_>) -> Result<Vec<Row>> {
     if dns.contains(&true) {
         let mut src = view.open_ordered()?;
         let (names, wildcards) = public_suffix_names();
-        let mut keys: BTreeSet<String> = names.iter().map(|n| reverse_dotted(n)).collect();
+        let mut keys: BTreeSet<String> = names.iter().chain(wildcards).map(|n| reverse_dotted(n)).collect();
         children(&mut src, &dns, "", &mut keys)?;
         for parent in wildcards {
             children(&mut src, &dns, &reverse_dotted(parent), &mut keys)?;

@@ -50,13 +50,14 @@ address may be noise in a list of names. Two format options decide, for each fee
 
 - `subdomains` never widens a single label or a public suffix. `com`, `co.uk` and `github.io` stay
   exact, since a list that names one does not mean every site below it. The bundled Public Suffix
-  List decides, private suffixes included.
+  List decides, private suffixes included. A name that the list has only as an ICANN wildcard, as
+  `*.sch.uk` for `sch.uk`, stays exact too.
 - A rule that says what it covers keeps that with either setting: `||example.com^`, `*.example.com^`,
   `.example.com`, a hosts line that maps a name to another address, and hosts lines in an Adblock
   list. `||192.0.2.1^` and sinkhole lines are no bare addresses. `modes.ip: drop` still drops every
   IP rule.
 - `*.example.com` by itself covers everything below the name. With `subdomains` it covers the name
-  too, unless that is a single label or a public suffix (`*.github.io`). It ends with the name:
+  too, unless a bare one would stay exact (`*.github.io`, `*.sch.uk`). It ends with the name:
   `a.example.com.evil.net` does not match. In an Adblock list this takes a name that ends in a known
   public suffix, since `*.min.js` is part of a URL.
 - A feed that sets neither option reads as `exact` and `keep`. A new feed stores what it starts
@@ -88,7 +89,7 @@ and are no parse errors, however many there are.
 
 - `domains_as` applies as to a bare name: `www.ad1.bigmir.net` matches only with `subdomains`. A glob
   that may match a public suffix itself (`c*.uk` matches `co.uk`, `pvt.*.us` matches `pvt.k12.ma.us`)
-  never covers what is below.
+  or a name like `sch.uk` never covers what is below.
 - It must be a hostname from end to end, start with text, and have a fixed ending in a known public
   suffix. Other text with a star keeps its Adblock meaning in an Adblock list and is an unreadable
   line in a Plain one: `*-ad.sm.cn*`, `*-ad.sm.cn`, `*norgeskosalg.`, `.histats.*.js`, `lurkmore.*`,
