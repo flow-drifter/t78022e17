@@ -513,6 +513,10 @@ fn cmd_check(config_path: &Path, repair: bool, allow_untested_model: bool) -> Re
     } else {
         fail_fast::clear_all(repair)
     };
+    // Here too, as the check may stop before its verdict.
+    for left in &rules_left {
+        eprintln!("WARNING: {left}");
+    }
     let cfg = match cfg {
         Ok(c) => c,
         Err(err) => {

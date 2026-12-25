@@ -37,8 +37,7 @@ fn guard_rule(v: &Value) -> Option<String> {
     })
 }
 
-/// Removes the guard's rule of `family`, or fails if there is one unless `change`.
-pub fn clear(family: Family, change: bool) -> Result<()> {
+fn clear(family: Family, change: bool) -> Result<()> {
     let flag = if family == Family::V4 { "-4" } else { "-6" };
     let mut ip = |args: &str| run_ip(&[flag].into_iter().chain(args.split(' ')).collect::<Vec<_>>());
     clear_with(&mut ip, change).with_context(|| {
@@ -65,7 +64,7 @@ fn clear_with(ip: &mut dyn FnMut(&str) -> Result<String>, change: bool) -> Resul
     Ok(())
 }
 
-/// [`clear`] for both families. Returns what failed.
+/// Removes the guard's rules, or only looks for them unless `change`. Returns those that may be left.
 pub fn clear_all(change: bool) -> Vec<String> {
     [Family::V4, Family::V6]
         .into_iter()

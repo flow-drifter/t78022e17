@@ -1627,8 +1627,9 @@ pub fn remove_guard_chains(
 ) -> Result<()> {
     let _firewall = fail_fast::lock(state_path);
     // Before the chains, which stay if this fails.
-    for family in [Family::V4, Family::V6] {
-        fail_fast::clear(family, true)?;
+    let left = fail_fast::clear_all(true);
+    if !left.is_empty() {
+        bail!("{}", left.join("\n- "));
     }
     let mut errors = Vec::new();
     for family in [Family::V4, Family::V6] {

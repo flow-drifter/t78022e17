@@ -42,8 +42,8 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      was already there at boot, before `udapi-server` started.
      - The guard adds none any more. `apply`, `check --repair`, `remove` and `uninstall` delete one that
        an earlier build left (`protocol` 88, and the same in every part). `check` fails while there is one.
-     - **Before you restart a gateway with such a build,** run `picket-unifi-guard uninstall`, or install
-       this build and run `check --repair`.
+     - **If a gateway runs such a build,** install this one and run `check --repair` at once, before the
+       gateway or `udapi-server` restarts. `install` alone leaves the rule until the next regular check.
 
 2. **Layer 2 (Backstop, IPv4-only) — Persistent UniFi SNAT + Custom WAN SLA + `*nat POSTROUTING` exemption:**
    - `provision-unifi` talks to the local UniFi controller with `X-API-KEY` (loopback-only for
@@ -252,7 +252,7 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
 5. **AP / Host-Only Mode (`"role": "ap"`, `egress.ap.example.json`):**
    - Uses the same `aarch64` binary (built against glibc `2.31` so it also runs on Debian 11
      AP-mode UniFi OS devices such as UniFi Express `UX`).
-   - Skips gateway firewall (`*raw`/`*nat`) and its routing rule, Layer 2 SNAT backstop, `watch`, and local console UI
+   - Skips gateway firewall (`*raw`/`*nat`), Layer 2 SNAT backstop, `watch`, and local console UI
      injections; installs only `picket-unifi-guard-files.service` (wired into both
      `multi-user.target` and `mesh-mode.target`, ordered `Before=bt.service ...`),
      `picket-unifi-guard-check.service`, and `picket-unifi-guard-check.timer`.
