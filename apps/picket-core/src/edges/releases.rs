@@ -660,37 +660,13 @@ impl RetentionHook for ReleaseRetention {
                               AND version NOT IN (SELECT value FROM json_each(?2)) LIMIT ?3)",
                         params![cutoff, offered, RETENTION_ROWS],
                     )?;
-                    let blobs = crate::blobs::unreferenced(
-                        &tx,
-                        &[crate::blobs::kind::RELEASE],
-                        None,
-                        RETENTION_BLOBS,
-                    )?;
-                    // The file first, then its row (#197): a file that can't be removed keeps its
-                    // row, and the next run tries again, where a row deleted first would leave the
-                    // file outside any collection. Nothing names these blobs and nothing serves
-                    // them by id (release bytes are served through `edge_releases` rows only), and
-                    // this is the writer's turn, so no registration comes in between; should the
-                    // commit fail, the next run finds the file gone and deletes the row.
-                    let mut gone = 0usize;
-                    for b in &blobs {
-                        let removed = match crate::blobs::path(&data_dir, b).map(std::fs::remove_file) {
-                            Ok(Ok(())) | Err(_) => true,
-                            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => true,
-                            Ok(Err(e)) => {
-                                tracing::warn!(blob = %b, error = %e, "a release blob's file can't be removed; retention tries again");
-                                false
-                            }
-                        };
-                        if removed {
-                            tx.execute("DELETE FROM blobs WHERE blake3 = ?1", [b])?;
-                            gone += 1;
-                        }
-                    }
                     tx.commit()?;
+                    // Nothing serves these by id: release bytes are served through
+                    // `edge_releases` rows only.
+                    let kinds = [crate::blobs::kind::RELEASE];
+                    let blobs = crate::blobs::collect(c, &data_dir, &kinds, None, RETENTION_BLOBS)?;
                     Ok::<_, anyhow::Error>(
-                        crate::util::sat_i64(rows.saturating_add(guard_rows)) >= RETENTION_ROWS
-                            || crate::util::sat_i64(gone) >= RETENTION_BLOBS,
+                        blobs || crate::util::sat_i64(rows.saturating_add(guard_rows)) >= RETENTION_ROWS,
                     )
                 })
                 .await?;
