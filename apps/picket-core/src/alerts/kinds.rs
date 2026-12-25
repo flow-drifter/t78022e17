@@ -775,7 +775,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "Edge can't start with its configuration",
-        "Starting from what it had stored crashed an edge at least three times in a row. It then runs an older stored configuration, whole, or, when that crashes it too or there is none, answers no DNS: DNS is off on purpose because the filter can't be loaded. Meanwhile it tries the current configuration, and stops after three more crashes until core sends a different one.",
+        "Starting from what it had stored crashed an edge at least three times in a row, so it answers no DNS: DNS is off on purpose because the filter can't be loaded. Meanwhile it tries the current configuration, and gives up on it after three attempts that crash too, until core sends a different one.",
         Waits(delayed::EDGE_START_FALLBACK),
         edge("start_fallback"),
         NotRaised,

@@ -1,13 +1,12 @@
 //! Starts from disk the edge doesn't live through (`picket_edge::starts`, decision record 0340):
 //! the real binary, killed by a crash's signal at points of its start, with `note-exit` run after
-//! each end as the unit's `ExecStopPost` does; and what an edge that fell back does.
+//! each end as the unit's `ExecStopPost` does; and what a closed edge does.
 //!
 //! A config that needs the firewall helper, on a machine without one, holds the binary for 5 s
 //! before it opens its admin socket (seeding) and for 5 s after its bundles are loaded, right
 //! before the config goes live: that is where these tests end it.
 
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -19,7 +18,7 @@ use serde_json::{Value, json};
 use picket_edge::oom::{ExitNote, note_exit};
 use picket_edge::paths::DataLayout;
 use picket_edge::service::{self, Running};
-use picket_edge::starts::{StartMark, Step};
+use picket_edge::starts::StartMark;
 use picket_edge::state::{State, StateStore};
 
 use crate::bundlekit::*;
@@ -33,7 +32,7 @@ fn config(up: &FakeUpstream, head: Option<&str>, needs_helper: bool) -> Value {
         "edge": {"id": "e-01", "name": "test-edge"},
         "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
         "lan": "default",
-        "profiles": {"default": {"upstream_group": "g"}},
+        "profiles": {"default": {"upstream_group": "g", "block_response": {"type": "nxdomain", "ttl": 10}}},
         "upstreams": {"up1": plain_upstream(up, "udp")},
         "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
         "logging": {"spool_after_s": 1},
@@ -50,7 +49,8 @@ fn config(up: &FakeUpstream, head: Option<&str>, needs_helper: bool) -> Value {
 }
 
 async fn upstream() -> FakeUpstream {
-    FakeUpstream::plain(|_: &Msg, _: &[u8]| Act::Answer(Ans::records(vec![]))).await
+    FakeUpstream::plain(|m: &Msg, _: &[u8]| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)])))
+        .await
 }
 
 async fn start(d: &Dirs) -> Running {
@@ -173,7 +173,7 @@ impl<'a> Process<'a> {
             .then(|| serde_json::from_slice(&out.stdout).unwrap())
     }
 
-    /// Waits until it runs `config` and its listener is open to clients, and returns its status.
+    /// Waits until it runs `config` and replies to a client, and returns its status.
     async fn serving(&self, config: &str) -> Value {
         let mut last = None;
         let short = picket_api::ids::short_id(config);
@@ -187,10 +187,10 @@ impl<'a> Process<'a> {
             "{last:?}"
         );
         let s = last.unwrap();
-        let addr = s["listeners"][0]["local"][0].as_str().unwrap();
-        tokio::net::TcpStream::connect(addr)
-            .await
-            .expect("a client gets in");
+        // A reply, whatever it says: this machine's own interfaces aren't on the test's networks.
+        // `answers` checks what a client with an assignment gets.
+        let addr = s["listeners"][0]["local"][0].as_str().unwrap().parse().unwrap();
+        udp_q(addr, &Q::new("allowed.example", 1)).await;
         s
     }
 
@@ -216,27 +216,26 @@ impl<'a> Process<'a> {
     }
 }
 
-/// `start_fallback` as `status` has it: its key and detail.
-fn fallback(status: &Value) -> Option<(&Value, &Value)> {
-    status["conditions"]
-        .as_array()
-        .unwrap()
-        .iter()
+/// `start_fallback`'s detail, as `status` has it.
+fn fallback(status: &Value) -> Option<&Value> {
+    let c = status["conditions"].as_array().unwrap();
+    c.iter()
         .find(|c| c["kind"] == "start_fallback")
-        .map(|c| (&c["key"], &c["detail"]))
+        .map(|c| &c["detail"])
 }
 
-/// Three crashes before the newest config is live, wherever they come, lead to the older one,
-/// whole. The start after that one tries the newest again, and one crash leads back.
+/// Three crashes before the stored config is live, wherever they come, close the edge. The start
+/// after a closed one tries the config again, and one crash closes it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn crashes_in_a_start_from_disk_lead_to_the_older_config() {
+async fn three_crashes_in_a_start_from_disk_close_the_edge() {
     let (up, core, d) = (upstream().await, MockCore::start().await, dirs());
     let b = build_bundle("b", &["||blocked.example^"], None);
     let head = publish(&core, &b.head, &b.blobs);
-    let ids = store(
+    // An older config is stored too: it isn't tried either.
+    store(
         &core,
         &d,
-        &[config(&up, Some(&head), false), config(&up, Some(&head), true)],
+        &[config(&up, None, false), config(&up, Some(&head), true)],
     )
     .await;
 
@@ -257,60 +256,117 @@ async fn crashes_in_a_start_from_disk_lead_to_the_older_config() {
     assert_eq!(state(&d).failed_starts.as_ref().unwrap().crashes, 2);
     p.end(Signal::ABORT);
 
-    let p = Process::run(&d);
-    let s = p.serving(&ids[0]).await;
-    let (step, f) = fallback(&s).expect("reported");
-    assert_eq!((step, &f["crashes"]), (&json!("older_config"), &json!(3)), "{f}");
-    assert_eq!(f["running"], picket_api::ids::short_id(&ids[0]));
-    assert!(f["running_stored_at"].is_string(), "{f}");
-    assert_eq!(s["bundles"].as_object().unwrap().len(), 1, "with its bundle: {s}");
-    assert_eq!(
-        state(&d).configs.first().unwrap().hash,
-        ids[1],
-        "the newest is kept"
-    );
-    p.end(Signal::TERM);
-
-    let p = Process::run(&d);
-    p.seeding().await;
-    assert_eq!(state(&d).start.as_ref().unwrap().step, Step::Full);
-    p.end(Signal::ABORT);
-    let p = Process::run(&d);
-    p.serving(&ids[0]).await;
-}
-
-/// With no older config the edge is closed: it answers no DNS and says so to core, whose
-/// config then ends that.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_closed_edge_answers_nothing_until_core_sends_a_config_that_runs() {
-    let (up, core, d) = (upstream().await, MockCore::start().await, dirs());
-    store(&core, &d, &[config(&up, None, true)]).await;
-    for _ in 0..3 {
+    for crashes in [3, 4] {
+        let p = Process::run(&d);
+        let mut s = None;
+        assert!(
+            wait_until(T, || {
+                s = p.status();
+                s.is_some() && state(&d).failed_starts.as_ref().is_some_and(|f| f.settled)
+            })
+            .await
+        );
+        let s = s.unwrap();
+        assert_eq!(fallback(&s).expect("reported")["crashes"], crashes);
+        assert_eq!(
+            (&s["closed"], &s["config"], &s["listeners"]),
+            (&json!(true), &Value::Null, &json!([]))
+        );
+        assert_eq!(state(&d).configs.len(), 2, "nothing stored is dropped");
+        p.end(Signal::TERM);
         let p = Process::run(&d);
         p.seeding().await;
         p.end(Signal::ABORT);
     }
+}
+
+/// What a client with an assignment gets: the address of a name that passes, and no such name for
+/// one on the block list.
+async fn answers(r: &Running) -> std::net::SocketAddr {
+    let l = &r.edge.dns.listeners;
+    assert!(wait_until(T, || !l.local_addrs("lan-dns").is_empty()).await);
+    let addr = l.local_addrs("lan-dns")[0];
+    let passes = udp_q(addr, &Q::new("allowed.example", 1)).await;
+    assert_eq!(
+        passes.ips(),
+        ["93.184.216.34".parse::<std::net::IpAddr>().unwrap()]
+    );
+    let blocked = udp_q(addr, &Q::new("blocked.example", 1)).await;
+    assert_eq!((blocked.rcode, blocked.ips().len()), (3, 0));
+    addr
+}
+
+/// Whether a client's query to `addr` finds nobody there.
+async fn no_answer(addr: std::net::SocketAddr) -> bool {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.connect(addr).await.unwrap();
+    let query = Q::new("allowed.example", 1).bytes();
+    socket.send(&query).await.unwrap();
+    let reply = tokio::time::timeout(T, socket.recv(&mut [0; 512])).await.unwrap();
+    reply.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+}
+
+/// A client's queries before the crashes, while the edge is closed, and once core sent a config
+/// that runs. Core hears of it in the closed edge's first hello.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_edge_answers_no_client_until_core_sends_a_config_that_runs() {
+    let (up, core, d) = (upstream().await, MockCore::start().await, dirs());
+    let b = build_bundle("b", &["||blocked.example^"], None);
+    let mut cfg = config(&up, Some(&publish(&core, &b.head, &b.blobs)), false);
+    // The same port in every run, so the query goes where the stored config would listen, on an
+    // address no other test uses.
+    cfg["listeners"][0]["bind"] = json!("127.0.77.1:5377");
+    store(&core, &d, std::slice::from_ref(&cfg)).await;
+    let r = start(&d).await;
+    let addr = answers(&r).await;
+    r.shutdown().await;
+
+    // Without core: the start after a closed one tries what is stored again, and it runs.
+    crashed(&d, 3);
+    let r = start(&d).await;
+    assert!(
+        wait_until(T, || r
+            .edge
+            .state
+            .get()
+            .failed_starts
+            .as_ref()
+            .is_some_and(|f| f.settled))
+        .await
+    );
+    assert!(no_answer(addr).await);
+    r.shutdown().await;
+    let r = start(&d).await;
+    answers(&r).await;
+    assert_eq!(r.edge.state.get().failed_starts, None);
+    assert!(!r.edge.conditions.is_set("start_fallback", None));
+    r.shutdown().await;
+
+    crashed(&d, 3);
     core.with(|s| {
         s.config = None;
         s.hellos.clear();
     });
     write_edge_json(&d.config, Some(&core), json!({}));
-    let p = Process::run(&d);
+    let r = start(&d).await;
     assert!(wait_until(T, || core.with(|s| !s.hellos.is_empty())).await);
     let told = core.with(|s| s.hellos[0].conditions.clone());
-    let told = told
-        .iter()
-        .find(|c| c.kind == "start_fallback")
-        .expect("in its first hello");
-    assert_eq!(told.key.as_deref(), Some("closed"));
-    let s = p.status().unwrap();
-    assert_eq!((&s["config"], &s["listeners"]), (&Value::Null, &json!([])));
+    assert!(told.iter().any(|c| c.kind == "start_fallback"), "{told:?}");
+    assert!(r.edge.dns.listeners.status().is_empty());
+    assert!(no_answer(addr).await);
 
-    let object = core.set_config(&config(&up, None, false));
+    let object = core.set_config(&cfg);
     core.changed(&object);
-    p.serving(&core.config_id()).await;
-    assert!(wait_until(T, || state(&d).failed_starts.is_none()).await);
-    assert!(wait_until(T, || p.status().is_some_and(|s| fallback(&s).is_none())).await);
+    assert!(wait_until(T, || crate::support::live(&r.edge, &object)).await);
+    answers(&r).await;
+    assert!(wait_until(T, || r.edge.state.get().failed_starts.is_none()).await);
+    assert!(wait_until(T, || !r.edge.conditions.is_set("start_fallback", None)).await);
+    r.shutdown().await;
+    // And from its disk again.
+    write_edge_json(&d.config, None, json!({}));
+    let r = start(&d).await;
+    answers(&r).await;
+    r.shutdown().await;
 }
 
 /// Once the config is live nothing counts, or a client that finds a query that crashes the edge
@@ -318,7 +374,7 @@ async fn a_closed_edge_answers_nothing_until_core_sends_a_config_that_runs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn crashes_once_the_config_is_live_never_count() {
     let (up, core, d) = (upstream().await, MockCore::start().await, dirs());
-    let ids = store(&core, &d, &[config(&up, None, false), config(&up, None, false)]).await;
+    let ids = store(&core, &d, &[config(&up, None, false)]).await;
     for _ in 0..7 {
         let p = Process::run(&d);
         let s = p.serving(ids.last().unwrap()).await;
@@ -329,12 +385,12 @@ async fn crashes_once_the_config_is_live_never_count() {
     }
 }
 
-/// Leaves the state a run at `step` that crashed for the `CRASHES_PER_STEP`-th time leaves.
-pub fn crash_at(d: &Dirs, step: Step, times: u32) {
+/// Leaves the state `times` starts that crashed leave.
+pub fn crashed(d: &Dirs, times: u32) {
     let layout = DataLayout::new(&d.data);
     for _ in 0..times {
         let store = StateStore::load(&layout.state_json()).unwrap();
-        store.record_start(Some(StartMark::now(step))).unwrap();
+        store.record_start(Some(StartMark::now())).unwrap();
         let note = ExitNote {
             result: "core-dump".into(),
             ..Default::default()
@@ -342,72 +398,6 @@ pub fn crash_at(d: &Dirs, step: Step, times: u32) {
         assert!(note_exit(&layout, &note).unwrap());
         picket_edge::oom::at_start(&layout, &store, None).unwrap();
     }
-}
-
-/// The keys of the `start_fallback` conditions the edge holds.
-fn steps_of(r: &Running) -> Vec<String> {
-    let c = r.edge.conditions.snapshot();
-    c.into_iter()
-        .filter(|c| c.kind == "start_fallback")
-        .filter_map(|c| c.key)
-        .collect()
-}
-
-fn delete_all(dir: &Path, within: &str) -> usize {
-    let mut n = 0;
-    for e in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
-        if e.file_type().unwrap().is_dir() {
-            n += delete_all(&e.path(), within);
-        } else if dir.ends_with(within) {
-            std::fs::remove_file(e.path()).unwrap();
-            n += 1;
-        }
-    }
-    n
-}
-
-/// An older config that lacks a bundle runs without it in an ordinary start (it is left out),
-/// but not in a fallback: the edge is closed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_fallback_never_runs_an_older_config_without_a_bundle() {
-    let (up, core, d) = (upstream().await, MockCore::start().await, dirs());
-    let b = build_bundle("b", &["||blocked.example^"], None);
-    let head = publish(&core, &b.head, &b.blobs);
-    let ids = store(
-        &core,
-        &d,
-        &[config(&up, Some(&head), false), config(&up, Some(&head), true)],
-    )
-    .await;
-    crash_at(&d, Step::Full, 3);
-    let r = start(&d).await;
-    assert_eq!(r.edge.active().config_hash.as_ref(), Some(&ids[0]));
-    assert_eq!(steps_of(&r), ["older_config"]);
-    r.shutdown().await;
-
-    assert!(delete_all(&d.data.join("bundles"), "heads") > 0);
-    crash_at(&d, Step::Full, 1);
-    let r = start(&d).await;
-    assert_eq!(r.edge.active().config, None, "closed");
-    assert_eq!(steps_of(&r), ["closed"]);
-    assert!(r.edge.dns.listeners.status().is_empty());
-    r.shutdown().await;
-}
-
-/// Core lists no head for a bundle it hasn't built, though the config's profiles name it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_fallback_never_runs_an_older_config_whose_bundle_was_never_built() {
-    let (up, core, d) = (upstream().await, MockCore::start().await, dirs());
-    let b = build_bundle("b", &["||blocked.example^"], None);
-    let head = publish(&core, &b.head, &b.blobs);
-    let mut older = config(&up, Some(&head), false);
-    older["profiles"]["default"]["block"] = json!(["b", "unbuilt"]);
-    store(&core, &d, &[older, config(&up, Some(&head), false)]).await;
-    crash_at(&d, Step::Full, 3);
-    let r = start(&d).await;
-    assert_eq!(r.edge.active().config, None);
-    assert_eq!(steps_of(&r), ["closed"]);
-    r.shutdown().await;
 }
 
 /// A closed edge leaves the firewall as its last config left it: it doesn't even connect to the
@@ -441,7 +431,7 @@ async fn a_closed_edge_sends_nothing_to_the_helper() {
     );
     r.shutdown().await;
 
-    crash_at(&d, Step::Full, 3);
+    crashed(&d, 3);
     // Core has no config for it, so it stays closed.
     core.with(|s| {
         s.config = None;
@@ -449,7 +439,7 @@ async fn a_closed_edge_sends_nothing_to_the_helper() {
     });
     seen.store(0, SeqCst);
     let r = run().await;
-    assert_eq!(steps_of(&r), ["closed"]);
+    assert!(r.edge.conditions.is_set("start_fallback", None));
     // Several rounds of every worker: the heartbeats come after them.
     assert!(wait_until(T, || core.with(|s| s.heartbeats.len() >= 5)).await);
     assert_eq!(seen.load(SeqCst), 0, "the helper was never asked anything");
@@ -464,7 +454,7 @@ fn old_marks_and_a_cut_write_count_nothing() {
     let layout = DataLayout::new(tmp.path());
     let crashes = |change: &dyn Fn(&mut StartMark), note: Option<(&str, &str)>| {
         let store = StateStore::load(&layout.state_json()).unwrap();
-        let mut mark = StartMark::now(Step::Full);
+        let mut mark = StartMark::now();
         change(&mut mark);
         store.update(|s| s.start = Some(mark)).unwrap();
         if let Some((result, status)) = note {

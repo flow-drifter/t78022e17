@@ -365,7 +365,7 @@ pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> a
                 why = cause::PANIC;
             }
             ended.oom = ended.oom.or(oom);
-            crate::starts::counts(note.as_ref(), why).then_some((m.step, why))
+            crate::starts::counts(note.as_ref(), why).then_some(why)
         });
     let at = Timestamp::now();
     let e = ended.clone();
@@ -378,8 +378,8 @@ pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> a
         s.attempt = None;
         s.start = None;
         s.failed_starts.take_if(|f| f.version != release);
-        if let Some((step, why)) = crashed {
-            crate::starts::count(s, step, why, at);
+        if let Some(why) = crashed {
+            crate::starts::count(s, why, at);
         }
         if let Some(r) = &outlived
             && s.killed
@@ -488,17 +488,13 @@ pub async fn begin(edge: &Edge, mark: AttemptMark) {
     }
 }
 
-/// The attempt ended (`done`: its targets run, so their count of killed attempts ends, and with
-/// it a fallback this run started on, [`crate::starts`]).
+/// The attempt ended (`done`: its targets run, so their count of killed attempts ends).
 pub async fn end(edge: &Edge, target: &str, done: bool) {
     let target = target.to_owned();
     let r = edge
         .state
         .update_async(move |s| {
             s.attempt = None;
-            if done {
-                s.failed_starts = None;
-            }
             if done && s.killed.as_ref().is_some_and(|k| k.target == target) {
                 s.killed = None;
             }
@@ -506,9 +502,6 @@ pub async fn end(edge: &Edge, target: &str, done: bool) {
         .await;
     if let Err(e) = r {
         tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-    }
-    if done {
-        crate::starts::over(edge);
     }
 }
 

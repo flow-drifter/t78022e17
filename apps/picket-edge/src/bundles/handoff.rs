@@ -130,7 +130,7 @@ fn check_restart(edge: &Edge, active: &ActiveState, state: &State) -> Result<()>
         return Ok(());
     };
     let mut selected = None;
-    for (sc, cfg, _) in crate::convergence::load_stored(&edge.layout, &state.configs) {
+    for (sc, cfg, _) in crate::convergence::load_stored(&edge.layout, state) {
         let Ok(target) = BundleManager::disk_config(&disk, &sc.hash, &cfg) else {
             continue;
         };

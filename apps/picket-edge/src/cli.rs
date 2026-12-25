@@ -1000,10 +1000,10 @@ async fn status(common: &Common, raw: bool) -> Result<()> {
             f.get("crashes").map(Value::to_string).unwrap_or_default(),
             text("cause"),
             text("at"),
-            match text("step") {
-                "older_config" => "; fell back to an older stored config",
-                "closed" => "; NO DNS is answered, on purpose, until core sends a config that runs",
-                _ => "",
+            if v.pointer("/closed") == Some(&Value::Bool(true)) {
+                "; NO DNS is answered, on purpose, until core sends a config that runs"
+            } else {
+                ""
             }
         );
     }

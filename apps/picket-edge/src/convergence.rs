@@ -51,7 +51,6 @@ use crate::fsutil::{self, WriteOpts};
 use crate::hooks::{Activation, ActivationTarget, Component};
 use crate::logs::fields;
 use crate::paths::DataLayout;
-use crate::starts::{self, Step};
 use crate::state::{KEEP_CONFIGS, State, StoredConfig};
 use crate::update::{InstallDecision, decide_install};
 
@@ -602,12 +601,9 @@ pub fn unusable_stored(layout: &DataLayout, state: &State) -> Vec<String> {
 /// The stored configs that verify (BLAKE3 of the file = its id) and parse, newest first
 /// (edge.md §3 step 1), without targets (`active.json` keeps the heads each ran with). A failing
 /// one is reported and skipped.
-pub fn load_stored(
-    layout: &DataLayout,
-    configs: &[StoredConfig],
-) -> Vec<(StoredConfig, Arc<Desired>, Arc<Vec<u8>>)> {
+pub fn load_stored(layout: &DataLayout, state: &State) -> Vec<(StoredConfig, Arc<Desired>, Arc<Vec<u8>>)> {
     let mut out = vec![];
-    for sc in configs {
+    for sc in &state.configs {
         let path = layout.config_dir().join(format!("{}.json", sc.hash));
         let bytes = match fsutil::read_nofollow_bounded(&path, MAX_CONFIG) {
             Ok(b) => b,
@@ -801,8 +797,8 @@ const FIRST_SSD_CHECK: Duration = Duration::from_secs(2);
 /// Startup, the bundle follower and core can race to activate the first config.
 pub async fn start_from_disk(edge: &Edge) -> Option<String> {
     // Neither a config nor its secrets are read.
-    if edge.start_step == Step::Closed {
-        starts::closed(edge).await;
+    if edge.closed {
+        crate::starts::closed(edge).await;
         return None;
     }
     run_stored(edge).await
@@ -832,8 +828,7 @@ async fn run_stored(edge: &Edge) -> Option<String> {
     secrets_from_disk(edge).await;
     let layout = edge.layout.clone();
     let state = edge.state.get();
-    let step = edge.start_step;
-    let stored = tokio::task::spawn_blocking(move || load_stored(&layout, step.candidates(&state.configs)))
+    let stored = tokio::task::spawn_blocking(move || load_stored(&layout, &state))
         .await
         .ok()?;
     let newest = stored.first().map(|(sc, _, _)| sc.hash.clone());
@@ -889,7 +884,6 @@ async fn run_stored(edge: &Edge) -> Option<String> {
                 }
             }
         }
-        starts::none_ran(edge).await;
         return None;
     }
 }
@@ -2592,7 +2586,7 @@ mod tests {
             b"{\"tampered\":1}",
         )
         .unwrap();
-        let loaded = load_stored(&layout, &state.configs);
+        let loaded = load_stored(&layout, &state);
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].0.hash, hashes[2]);
         // The tampered one and a missing one can never run; an unreadable one might.
