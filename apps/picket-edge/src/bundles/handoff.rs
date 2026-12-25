@@ -15,13 +15,14 @@ use tokio::net::UnixStream;
 
 use super::{
     BundleManager, cold_files_of, hot_files,
+    record::Record,
     store::{self, Tree},
 };
 use crate::edge::{ActiveState, Edge};
 use crate::fsutil::read_nofollow_bounded;
 use crate::state::{State, StateStore};
 
-/// Reserved for a first enrolment with no stored policy.
+/// Reserved for an edge that runs no policy: a first enrolment, or one closed after crashes.
 pub(crate) const EMPTY: [u8; 32] = [0; 32];
 
 impl BundleManager {
@@ -118,16 +119,22 @@ fn should_wait_for_disk(edge: &Edge, before: &State) -> bool {
             .is_some_and(|hash| state.configs.first().is_none_or(|c| c.hash != *hash))
 }
 
+/// Whether an edge without a running config is meant to have none: nothing is stored, or it is closed
+/// because what is stored crashed it.
+fn runs_nothing(edge: &Edge, state: &State, record: &Record) -> Result<()> {
+    ensure!(
+        edge.closed || (state.configs.is_empty() && record.configs.is_empty()),
+        "stored policy has not loaded"
+    );
+    Ok(())
+}
+
 /// Check that a restart would run what runs now, even if a failed write left another config stored.
 /// Leave payload validation to the trial.
 fn check_restart(edge: &Edge, active: &ActiveState, state: &State) -> Result<()> {
     let disk = BundleManager::disk_record(&edge.storage);
     let Some(config) = &active.config_hash else {
-        ensure!(
-            state.configs.is_empty() && disk.configs.is_empty(),
-            "stored policy has not loaded"
-        );
-        return Ok(());
+        return runs_nothing(edge, state, &disk);
     };
     let (newest, cfg) = crate::convergence::load_stored(&edge.layout, state)
         .context("reading the stored configuration")?
@@ -201,10 +208,7 @@ pub(crate) fn policy(edge: &Edge, check_disk: bool) -> Result<[u8; 32]> {
         check_restart(edge, &active, &state)?;
     }
     let Some(config) = &active.config_hash else {
-        ensure!(
-            edge.state.get().configs.is_empty() && edge.bundles.record().configs.is_empty(),
-            "stored policy has not loaded"
-        );
+        runs_nothing(edge, &edge.state.get(), &edge.bundles.record())?;
         return Ok(EMPTY);
     };
     ensure!(
@@ -367,6 +371,13 @@ impl Trial {
             version: handoff.version,
         };
         Ok((!trial.confirmed()?).then_some(trial))
+    }
+
+    /// Whether the release before this one was closed after crashes, so the trial is too. If that one
+    /// started again after its handoff and ran what is stored, it says so no more: the trial then
+    /// runs it as well, which isn't what was handed over, and is rolled back.
+    pub(crate) fn closed(&self, state: &State) -> bool {
+        self.policy == EMPTY && state.failed_starts.is_some()
     }
 
     pub(crate) fn load_state(&self, path: &Path) -> Result<crate::state::StateStore> {

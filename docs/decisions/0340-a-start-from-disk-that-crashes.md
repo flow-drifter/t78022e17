@@ -63,6 +63,13 @@ activation, with 0230's limits; once it runs, the edge is open again. Without co
 closed one tries the stored config once more, and one crash closes the edge again. A closed edge
 doesn't restart itself for that try: it would drop the connection it waits for.
 
+**A closed edge takes an update.** A release that crashes with every configuration is replaced from
+core, as nobody may be at the gateway. The updater checks that the new release runs what the old one
+ran. Here that is nothing, so the trial is closed as well and loads nothing it has stored. Once the
+updater confirms it, it tries core's configuration, and counts crashes and killed attempts from zero.
+A trial that fails brings the old release back. An edge closed because its stored config can't run,
+without a crash, doesn't take one: there a configuration that can run helps.
+
 **Why no finer steps.** Finding the one bundle that crashes the edge needs a write before each
 bundle's load, and more state. Leaving bundles out would open what they block.
 

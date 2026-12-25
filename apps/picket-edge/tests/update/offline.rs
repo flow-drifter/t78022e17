@@ -1285,3 +1285,64 @@ async fn handoff_refuses_after_failed_assignment_save_until_repaired() {
     answers(&candidate).await;
     candidate.shutdown().await;
 }
+
+/// An edge closed after crashes takes a release from core (#2304): the trial is closed too, whatever is
+/// stored. Core's config runs once the update is confirmed. An edge that recovered after its handoff
+/// isn't taken for a closed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_edge_takes_a_release() {
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let first = serving(&d, &core, &up, false).await;
+    wait_saved(&first).await;
+    // Core's object, which a config from the disk doesn't name.
+    let object = first.edge.active().object_id.clone();
+    let offer = json!(first.edge.convergence.load().release);
+    let policy = core.with(|s| s.config.clone());
+    first.shutdown().await;
+
+    crate::starts::crashed(&d, 3);
+    // Core offers the release, and nothing to run.
+    core.update_only(offer, Value::Null);
+    let source = restart(&d, None).await;
+    assert!(wait_until(T, || source.edge.convergence.load().release.is_some()).await);
+    assert!(source.edge.closed && source.edge.active().config.is_none());
+    let done = picket_edge::release::update_command(&source.edge, true)
+        .await
+        .unwrap();
+    assert_eq!(done["handed_off"], true, "{done}");
+    source.shutdown().await;
+    // As the release before the candidate left it.
+    let state = picket_edge::state::StateStore::load(&d.data.join("state.json")).unwrap();
+    state
+        .update(|s| s.failed_starts.as_mut().unwrap().version = "0.0.1".into())
+        .unwrap();
+
+    let handed_over: [u8; 40] = fs::read(d.data.join("complete")).unwrap().try_into().unwrap();
+    trial(&d, handed_over);
+    let candidate = restart(&d, None).await;
+    let edge = &candidate.edge;
+    assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
+    assert!(edge.closed && edge.active().config.is_none());
+    assert!(edge.dns.listeners.status().is_empty());
+    assert!(edge.conditions.is_set("start_fallback", None));
+
+    core.with(|s| s.config = policy);
+    confirm(&d);
+    assert!(wait_until(T, || edge.active().object_id == object).await);
+    answers(&candidate).await;
+    assert!(wait_until(T, || edge.state.get().failed_starts.is_none()).await);
+    assert!(wait_until(T, || !edge.conditions.is_set("start_fallback", None)).await);
+    candidate.shutdown().await;
+
+    fs::remove_file(tuning(&d).update_result.unwrap()).unwrap();
+    trial(&d, handed_over);
+    let refused = restart(&d, None).await;
+    assert!(!refused.edge.closed && refused.edge.active().config.is_some());
+    assert!(refused.edge.dns.listeners.local_addrs("lan").is_empty());
+    assert!(!d.data.join(READY_FILE).exists());
+    refused.shutdown().await;
+    assert!(up.seen().iter().all(|q| !q.msg.qname.starts_with("blocked.")));
+}

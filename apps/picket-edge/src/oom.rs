@@ -200,8 +200,7 @@ pub struct KilledAttempts {
     /// change, so serving them says nothing about what kills it.
     #[serde(default)]
     pub served: bool,
-    /// The release that counted it: a release that ran since (a rollback) may have run other
-    /// targets, which ends the count, without knowing to clear it, so [`at_start`] does.
+    /// The release that counted it: another one starts its own count.
     #[serde(default)]
     pub version: String,
 }
@@ -381,26 +380,20 @@ pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> a
         });
     let at = Timestamp::now();
     let e = ended.clone();
-    // A count another release outlived: one that ran since, neither this release nor the one
-    // that counted (a rollback), may have run other targets without knowing to end the count.
-    let outlived = ran
-        .filter(|r| *r != picket_api::release_version())
-        .map(str::to_owned);
+    // The trial of a closed edge's update is closed too, and goes on saying why.
+    let trial = state.is_trial();
     state.update(move |s| {
         s.attempt = None;
         s.start = None;
-        s.failed_starts.take_if(|f| f.version != release);
+        // What killed another release says nothing about this one.
+        s.failed_starts.take_if(|f| f.version != release && !trial);
+        s.killed.take_if(|k| k.version != release);
         if let Some(why) = crashed {
             crate::starts::count(s, why, at);
         }
-        if let Some(r) = &outlived
-            && s.killed
-                .as_ref()
-                .is_some_and(|k| !k.version.is_empty() && k.version != *r)
+        if let Some((m, why)) = &e.attempt
+            && m.version == release
         {
-            s.killed = None;
-        }
-        if let Some((m, why)) = &e.attempt {
             let before = s
                 .killed
                 .as_ref()
@@ -414,8 +407,6 @@ pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> a
                 cause: (*why).to_owned(),
                 at,
                 served: m.served,
-                // The release counting it, not the one that made the attempt: that one may be
-                // an update ago, and an upgrade mustn't take this count for a rollback's.
                 version: picket_api::release_version().to_owned(),
             });
         }
@@ -802,46 +793,37 @@ mod tests {
     }
 
     #[test]
-    fn a_kill_count_another_release_outlived_is_set_aside() {
+    fn another_release_counts_from_zero() {
         let d = tempfile::tempdir().unwrap();
         let layout = DataLayout::new(d.path());
         let state = StateStore::load(&layout.state_json()).unwrap();
-        let seed = |state: &StateStore| {
-            state
-                .update(|s| {
-                    s.killed = Some(KilledAttempts {
-                        target: "t".into(),
-                        object: "o".into(),
-                        config: "c".into(),
-                        kills: 2,
-                        cause: cause::OOM_KILL.into(),
-                        at: Timestamp::now(),
-                        served: false,
-                        version: "1.0.0".into(),
-                    });
-                })
-                .unwrap();
-        };
-        // The release that counted ran last, or this one did, or none bound its listeners: kept.
-        for ran in [Some("1.0.0"), Some(picket_api::release_version()), None] {
-            seed(&state);
-            at_start(&layout, &state, ran).unwrap();
-            assert_eq!(state.get().killed.as_ref().map(|k| k.kills), Some(2), "{ran:?}");
+        let release = picket_api::release_version();
+        // This release's count stays, whichever bound its listeners last.
+        for (counted, kept) in [(release, true), ("0.0.1", false)] {
+            for ran in [Some(release), Some("0.0.1"), None] {
+                let killed = KilledAttempts {
+                    target: "t".into(),
+                    object: "o".into(),
+                    config: "c".into(),
+                    kills: KILLED_REFUSE_AFTER,
+                    cause: cause::OOM_KILL.into(),
+                    at: Timestamp::now(),
+                    served: false,
+                    version: counted.into(),
+                };
+                state.update(|s| s.killed = Some(killed)).unwrap();
+                at_start(&layout, &state, ran).unwrap();
+                assert_eq!(state.get().killed.is_some(), kept, "{counted} {ran:?}");
+            }
         }
-        // Another release (rolled back to) ran since: it may have run other targets.
-        seed(&state);
-        at_start(&layout, &state, Some("0.9.0")).unwrap();
-        assert_eq!(state.get().killed, None);
-        // An attempt 0.9.0 made and this release counted: the count is this release's, so an
-        // upgrade after this release ran keeps it.
+        // An attempt another release made is reported, and not counted.
         let mut m = mark("b", 5, None);
-        m.version = "0.9.0".into();
+        m.version = "0.0.1".into();
         state.update(move |s| s.attempt = Some(m)).unwrap();
-        at_start(&layout, &state, Some("0.9.0")).unwrap();
-        let k = state.get().killed.clone().unwrap();
-        assert_eq!((k.kills, k.version.as_str()), (1, picket_api::release_version()));
-        at_start(&layout, &state, Some(picket_api::release_version())).unwrap();
-        assert_eq!(state.get().killed.as_ref().map(|k| k.kills), Some(1));
+        write_exit_note(&layout, &note("oom-kill")).unwrap();
+        let e = at_start(&layout, &state, None).unwrap();
+        assert_eq!((e.oom, e.attempt.is_some()), (Some("systemd"), true));
+        assert_eq!(state.get().killed, None);
     }
 
     #[test]
