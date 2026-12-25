@@ -29,8 +29,9 @@
 //!   `answers_digest` and `has_answers` (#153 §6.6) from the side index ([`super::side_index`],
 //!   the previous head's with the build's changes applied), the head.
 //! - **Blobs** ([`store_blobs`]): registered as pending, as the build's (`bundle_build_blobs`),
-//!   before their files move into the store; the head's other blobs are marked too, but for those
-//!   of the published version, so retention never collects what a build in progress names.
+//!   those of several shards in one transaction ([`keep_blob`]), before their files move into the
+//!   store; the head's other blobs are marked too, but for those of the published version, so
+//!   retention never collects what a build in progress names.
 //!
 //! [`ips`]: picket_bundle::ips
 //! [`fold_runs`]: picket_bundle::runs::fold_runs
@@ -180,6 +181,8 @@ pub struct Assembly {
     pub head_blob: Option<Blob>,
     /// Blobs this build wrote.
     pub written: Vec<(String, u64)>,
+    /// The deltas and address bases still to write ([`keep_blob`]).
+    pub kept: Vec<Blob>,
     /// Every blob the new head names.
     pub named: BTreeSet<String>,
     pub shard_rows: HashMap<(Part, u32), ShardRow>,
@@ -803,6 +806,20 @@ pub(crate) async fn store_blobs(cx: &BuildCx, bundle: &str, blobs: Vec<Blob>) ->
     .await
     .map_err(|e| anyhow!("blob writer: {e}"))??;
     Ok(rows)
+}
+
+/// Keeps a small blob for the segments' [`store_blobs`], so that the shards a build changes don't
+/// each take a transaction to register one. Writes those kept so far once they reach
+/// [`BLOB_BATCH_BYTES`].
+async fn keep_blob(cx: &BuildCx, ctx: &mut Ctx, blob: Blob) -> Result<()> {
+    let bundle = ctx.spec.id.clone();
+    let a = ctx.assembly.as_mut().ok_or_else(|| anyhow!("no plan"))?;
+    a.kept.push(blob);
+    if a.kept.iter().map(Blob::size).sum::<u64>() >= BLOB_BATCH_BYTES {
+        let written = store_blobs(cx, &bundle, std::mem::take(&mut a.kept)).await?;
+        a.written.extend(written);
+    }
+    Ok(())
 }
 
 /// Blobs a finishing build produces, written in batches.
@@ -1874,7 +1891,6 @@ async fn delta_step(cx: &BuildCx, ctx: &mut Ctx, i: usize) -> Result<()> {
         .db
         .read(move |c| keyset.build(c, &b2, fresh).shard_changes(part, s))
         .await?;
-    let mut written = Vec::new();
     let mut delta_bytes = 0;
     if !changes.is_empty() {
         let d = match key_delta(
@@ -1913,7 +1929,7 @@ async fn delta_step(cx: &BuildCx, ctx: &mut Ctx, i: usize) -> Result<()> {
         row.deltas += 1;
         row.overlay_entries = live.entries();
         row.overlay_key_bytes = live.key_bytes();
-        written = store_blobs(cx, &bundle, vec![d.blob]).await?;
+        keep_blob(cx, ctx, d.blob).await?;
     }
     let a = ctx.assembly.as_mut().ok_or_else(|| anyhow!("no plan"))?;
     let pp = match part {
@@ -1922,7 +1938,6 @@ async fn delta_step(cx: &BuildCx, ctx: &mut Ctx, i: usize) -> Result<()> {
     };
     row.keys = pp.and_then(|pp| pp.counts.get(&s).copied()).unwrap_or(row.keys);
     a.delta_bytes += delta_bytes;
-    a.written.extend(written);
     a.shard_rows.insert((part, s), row);
     a.delta_refs.insert((part, s), r);
     Ok(())
@@ -2042,11 +2057,7 @@ async fn ip_step(cx: &BuildCx, ctx: &mut Ctx, i: usize) -> Result<()> {
             b.blob
         }
     };
-    let written = store_blobs(cx, &bundle, vec![blob]).await?;
-    if let Some(a) = ctx.assembly.as_mut() {
-        a.written.extend(written);
-    }
-    Ok(())
+    keep_blob(cx, ctx, blob).await
 }
 
 /// Reuse unchanged segments. Building whole automata can take seconds at a
@@ -2134,6 +2145,8 @@ async fn segments(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     };
     let index_id = index_blob.id.clone();
     blobs.push(index_blob);
+    let a = ctx.assembly.as_mut().ok_or_else(|| anyhow!("no plan"))?;
+    blobs.append(&mut a.kept);
     let written = store_blobs(cx, &bundle, blobs).await?;
     let a = ctx.assembly.as_mut().ok_or_else(|| anyhow!("no plan"))?;
     a.written.extend(written);

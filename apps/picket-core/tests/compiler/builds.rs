@@ -892,6 +892,67 @@ async fn blobs_of_a_build_in_progress_are_kept_and_its_leftovers_collected() {
     assert!(files > 0);
 }
 
+/// An update that changes many shards registers their deltas together, not each in a transaction of its
+/// own, and before their files are there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_deltas_of_many_shards_are_registered_together() {
+    let c = core().await;
+    // Only the builds the test asks for.
+    let _held = c.state.feeds.dirty().suppress_dispatch();
+    manual_feed(&c, "tf", json!({})).await;
+    let def = json!({"id": "tb", "name": "tb", "feeds": [{"feed": "tf"}], "max_shard_keys": 4});
+    put_entity(&c, "bundles", "tb", def).await;
+    let text = |n: usize| {
+        let names: String = (0..n).map(|i| format!("||n{i}.example^\n")).collect();
+        names + "10.0.0.0/8\n"
+    };
+    save(&c, "tf", &text(60)).await;
+    build(&c, "tb").await.unwrap();
+    save_only(&c, "tf", &(text(90) + "11.0.0.0/8\n"), &["tb"]).await;
+    let mut job =
+        picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "tb");
+    // The blobs the build has marked, and whether each of its files has a row.
+    let marked = || async {
+        let dir = c.state.data_dir.clone();
+        let read = c.state.db.read(move |db| {
+            for fan in std::fs::read_dir(dir.join("blobs"))? {
+                for f in std::fs::read_dir(fan?.path())? {
+                    let name = f?.file_name().to_string_lossy().into_owned();
+                    let id = name.strip_suffix(".gz").unwrap_or(&name);
+                    assert!(
+                        picket_core::blobs::info(db, id)?.is_some(),
+                        "{id} has a file and no row"
+                    );
+                }
+            }
+            let sql = "SELECT count(*) FROM bundle_build_blobs WHERE bundle_id = 'tb'";
+            Ok::<_, anyhow::Error>(db.query_row(sql, [], |r| r.get::<_, i64>(0))?)
+        });
+        read.await.unwrap()
+    };
+    let mut counts = vec![0];
+    while job.phase_name() != "commit" {
+        assert_ne!(job.phase_name(), "done");
+        job.step().await.unwrap();
+        let n = marked().await;
+        if counts.last() != Some(&n) {
+            counts.push(n);
+        }
+    }
+    job.step().await.unwrap();
+    drop(job);
+    let (_, _, head) = load(&c, &build_row(&c, "tb").await.unwrap().1.unwrap());
+    let deltas = head.shards.iter().filter(|s| !s.deltas.is_empty()).count();
+    assert!(deltas >= 4, "{deltas} shards got a delta");
+    // The new bases of shards that split are written one by one.
+    let seq = head.shards.iter().map(|s| s.seq).max();
+    let bases = head.shards.iter().filter(|s| Some(s.base_seq) == seq).count();
+    assert!(
+        counts.len() <= bases + 3,
+        "{deltas} deltas, {bases} bases: {counts:?}"
+    );
+}
+
 /// Descendant expansion runs in bounded steps (review round 1, CP8; core.md §3) with the same
 /// result: a new subdomain rule above 30,000 listed names prunes them all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
