@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, anyhow};
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
+use tokio_util::task::TaskTracker;
 
 use picket_api::session::{Applied, UpdateOutcome};
 use picket_api::time::Timestamp;
@@ -298,6 +299,9 @@ pub struct StateStore {
     /// During a trial, keep changes in memory and publish only readiness.
     /// The original state stays byte-for-byte readable by the rollback release.
     trial: Mutex<Option<String>>,
+    /// The saves handed to blocking threads, which go on when the task that waits for them is
+    /// aborted ([`StateStore::saved`]).
+    saves: TaskTracker,
 }
 
 impl StateStore {
@@ -341,6 +345,7 @@ impl StateStore {
             path: path.to_path_buf(),
             current: ArcSwap::from_pointee(state),
             trial: Mutex::new(None),
+            saves: TaskTracker::new(),
         }
     }
 
@@ -409,10 +414,30 @@ impl StateStore {
         self: &Arc<Self>,
         f: impl FnOnce(&mut State) -> R + Send + 'static,
     ) -> Result<R> {
+        self.blocking(move |me| me.update(f)).await
+    }
+
+    /// [`Self::confirm_trial`] off the async worker threads.
+    pub(crate) async fn confirm_trial_async(self: &Arc<Self>) -> Result<()> {
+        self.blocking(Self::confirm_trial).await
+    }
+
+    async fn blocking<R: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&Self) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
         let me = Arc::clone(self);
-        tokio::task::spawn_blocking(move || me.update(f))
+        self.saves
+            .spawn_blocking(move || f(&me))
             .await
             .map_err(|e| anyhow!("state update task: {e}"))?
+    }
+
+    /// Waits for the saves under way. Once the tasks that make them have stopped, none of theirs is
+    /// left to land after what the stopping edge stores last, or after the stop.
+    pub(crate) async fn saved(&self) {
+        self.saves.close();
+        self.saves.wait().await;
     }
 
     /// Startup step 1 (edge.md §3): `ready_version` null and one more start since the last
@@ -445,6 +470,34 @@ impl StateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A save goes on when its task is aborted: [`StateStore::saved`] waits until it landed.
+    #[tokio::test]
+    async fn a_save_whose_task_was_aborted_is_waited_for() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state.json");
+        let s = Arc::new(StateStore::load(&p).unwrap());
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let saving = Arc::clone(&s);
+        let task = tokio::spawn(async move {
+            let save = saving.update_async(move |s| {
+                started.send(()).unwrap();
+                released.recv().unwrap();
+                s.starts = 99;
+            });
+            save.await
+        });
+        has_started.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        let mut saved = std::pin::pin!(s.saved());
+        assert!(futures_util::poll!(&mut saved).is_pending());
+        release.send(()).unwrap();
+        saved.await;
+        assert_eq!(StateStore::load(&p).unwrap().get().starts, 99);
+    }
 
     #[test]
     fn start_sets_ready_version_null_and_counts_starts() {

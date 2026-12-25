@@ -903,6 +903,7 @@ impl Running {
         self.edge.dns.listeners.stop_all().await;
         // A pending allow recheck would mistake the shutdown refusal for a lost lease.
         self.edge.supervisor.wait_for_shutdown().await;
+        self.edge.state.saved().await;
         // No lease grants from here: the next boot needn't count time past this lease clock floor.
         crate::assignment::keep_floor_on_stop(&self.edge).await;
         if tokio::time::timeout(Duration::from_secs(20), self.shipper)
