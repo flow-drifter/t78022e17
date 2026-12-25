@@ -294,13 +294,30 @@ fn allocation_budgets() {
             CacheValue::new(a, SystemTime::UNIX_EPOCH, Instant::now())
         });
         // The cache's size limit holds only if an entry's weight is all the memory it takes.
-        // No answer here has a target name or an EDE, whose weight is a little low (#2311).
         assert_eq!(value.weight(), size_of::<CacheValue>() + held, "{name}: weight");
         report.push(format!("{name}: answer pipeline {n} (budget {budget})"));
         failures.extend(
             (n > *budget).then(|| format!("{name}: answer pipeline made {n} allocations, budget {budget}")),
         );
     }
+    // The lists no recorded answer has: a target name and an EDE.
+    let mut answer = vec![0xAB, 0xCD, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 1];
+    answer.extend_from_slice(b"\x07example\x03com\0\0\x41\0\x01");
+    // HTTPS 1 pool.example.
+    answer.extend_from_slice(b"\xC0\x0C\0\x41\0\x01\0\0\x01\x2C\0\x10\0\x01\x04pool\x07example\0");
+    // OPT with EDE 0 "abc".
+    answer.extend_from_slice(b"\0\0\x29\x04\xD0\0\0\0\0\0\x09\0\x0F\0\x05\0\0abc");
+    let sent = SentQuery { qtype: 65, ..sent };
+    let (value, _, held) = measure(|| {
+        let a = check_answer(&answer, &sent, &AnswerLimits::default()).unwrap();
+        CacheValue::new(a, SystemTime::UNIX_EPOCH, Instant::now())
+    });
+    assert_eq!((value.facts().targets.len(), value.facts().ede.len()), (1, 1));
+    assert_eq!(
+        value.weight(),
+        size_of::<CacheValue>() + held,
+        "target and EDE: weight"
+    );
     println!("{}", report.join("\n"));
     assert!(failures.is_empty(), "over budget:\n{}", failures.join("\n"));
 }
