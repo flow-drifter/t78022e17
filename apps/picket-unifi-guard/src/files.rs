@@ -1646,6 +1646,25 @@ const AP_LEDGER_UNREADABLE: &str =
 /// administrator are no longer Picket's to remove. A prior NTP setting is restored (and forgotten)
 /// only by `unprovision-unifi --restore-ntp`.
 pub(crate) fn ap_role_gateway_blocker(ledger: &StateLedger) -> Option<String> {
+    let (held, unprovision) = left_in_unifi(ledger)?;
+    Some(format!(
+        "unifi-state.json still records gateway state that only the gateway configuration can remove \
+         ({held}); set \"role\": \"gateway\" again, run '{unprovision}', \
+         then switch to \"role\": \"ap\" and retry"
+    ))
+}
+
+/// What `uninstall` says about the guard's objects and settings that stay in UniFi, if any do.
+pub(crate) fn left_in_unifi_warning(ledger: &StateLedger) -> Option<String> {
+    let (held, unprovision) = left_in_unifi(ledger)?;
+    Some(format!(
+        "UniFi still has what the guard set up there ({held}). To take it back, run '{unprovision}' \
+         before you delete the guard's directory"
+    ))
+}
+
+/// What `ledger` records that is still in UniFi, and the command that takes it back.
+fn left_in_unifi(ledger: &StateLedger) -> Option<(String, String)> {
     let resources = ledger.resources.iter().filter(|r| !r.released).count();
     let mut held = Vec::new();
     if resources > 0 {
@@ -1661,11 +1680,9 @@ pub(crate) fn ap_role_gateway_blocker(ledger: &StateLedger) -> Option<String> {
         return None;
     }
     let restore_ntp = ledger.prior.ntp.as_ref().map_or("", |_| " --restore-ntp");
-    Some(format!(
-        "unifi-state.json still records gateway state that only the gateway configuration can remove \
-         ({}); set \"role\": \"gateway\" again, run 'picket-unifi-guard unprovision-unifi{restore_ntp}', \
-         then switch to \"role\": \"ap\" and retry",
-        held.join(" and ")
+    Some((
+        held.join(" and "),
+        format!("picket-unifi-guard unprovision-unifi{restore_ntp}"),
     ))
 }
 
@@ -3487,6 +3504,35 @@ mod tests {
             );
             parse_config_str(&json).unwrap()
         }
+    }
+
+    #[test]
+    fn uninstall_names_what_the_guard_set_up_in_unifi() {
+        use picket_unifi::ledger::{ResourceKind, TrackedResource};
+
+        let mut ledger = StateLedger::new(ManagedOwner::Guard);
+        assert_eq!(left_in_unifi_warning(&ledger), None);
+
+        // Neither keeps `uninstall` from succeeding: it refuses only for NAT rules and groups.
+        ledger.record_resource(TrackedResource {
+            logical_key: "wan_sla".into(),
+            kind: ResourceKind::WanSla,
+            unifi_id: "sla-1".into(),
+            name: None,
+            site: None,
+            marker: None,
+            released: false,
+            extra: BTreeMap::new(),
+        });
+        let sla = left_in_unifi_warning(&ledger).unwrap();
+        assert!(sla.contains("1 tracked UniFi controller resource(s)"), "{sla}");
+        assert!(sla.contains("'picket-unifi-guard unprovision-unifi'"), "{sla}");
+
+        ledger.resources.clear();
+        ledger.prior.ntp = Some(picket_unifi::api::NtpSetting::default());
+        let ntp = left_in_unifi_warning(&ledger).unwrap();
+        assert!(ntp.contains("a prior NTP setting"), "{ntp}");
+        assert!(ntp.contains("unprovision-unifi --restore-ntp"), "{ntp}");
     }
 
     #[test]
