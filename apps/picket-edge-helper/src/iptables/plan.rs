@@ -85,7 +85,10 @@ pub fn chain_rules(family: Family, chain: &str, pairs: &[IfName]) -> Vec<String>
         }
         DNS6 => vec![
             "-p tcp -j REJECT --reject-with tcp-reset".into(),
-            "-j REJECT --reject-with icmp6-adm-prohibited".into(),
+            // Not `icmp6-adm-prohibited`: Linux gives that to the program as `EACCES`, for which
+            // `systemd-resolved` (Ubuntu, Fedora) ends the lookup and keeps this server, so it goes
+            // on failing. For `ECONNREFUSED`, from this one, it asks its next server.
+            "-j REJECT --reject-with icmp6-port-unreachable".into(),
         ],
         _ => Vec::new(),
     }
