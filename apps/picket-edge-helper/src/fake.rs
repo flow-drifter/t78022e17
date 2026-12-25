@@ -333,6 +333,7 @@ impl Default for FakeBackend {
 }
 
 const FILTER_BASE: &str = ":INPUT ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n";
+const MANGLE_BASE: &str = ":PREROUTING ACCEPT [0:0]\n:FORWARD ACCEPT [0:0]\n:POSTROUTING ACCEPT [0:0]\n";
 const NAT_BASE: &str =
     ":PREROUTING ACCEPT [0:0]\n:INPUT ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n:POSTROUTING ACCEPT [0:0]\n";
 
@@ -342,7 +343,7 @@ impl FakeBackend {
         for f in Family::BOTH {
             tables.insert((f, TableName::Filter), FakeTable::from_text(FILTER_BASE));
             tables.insert((f, TableName::Nat), FakeTable::from_text(NAT_BASE));
-            tables.insert((f, TableName::Mangle), FakeTable::from_text(FILTER_BASE));
+            tables.insert((f, TableName::Mangle), FakeTable::from_text(MANGLE_BASE));
         }
         Self {
             state: Mutex::new(FakeState {

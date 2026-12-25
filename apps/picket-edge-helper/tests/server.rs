@@ -620,6 +620,23 @@ async fn copies_last_as_long_as_the_connection() {
     h.b.st().conntrack_accounting = true;
     b.call("copy_packets", json!({})).await;
     assert!(there(&h));
+    // Put first twice: the second time it stays, and the answer says that nothing arrives.
+    for in_place in [true, false] {
+        h.b.st()
+            .tables
+            .get_mut(&(Family::V4, TableName::Mangle))
+            .unwrap()
+            .chains
+            .iter_mut()
+            .find(|c| c.name == "POSTROUTING")
+            .unwrap()
+            .rules
+            .insert(0, ("-j ACCEPT".into(), 0));
+        let r = b.call("copy_packets", json!({})).await;
+        assert_eq!(r["data"]["in_place"], in_place, "{r}");
+        let why = r["data"]["reason"].as_str().unwrap_or_default();
+        assert_eq!(why.contains("takes every packet"), !in_place, "{r}");
+    }
     drop(b);
     timeout(Duration::from_secs(30), async {
         while there(&h) {

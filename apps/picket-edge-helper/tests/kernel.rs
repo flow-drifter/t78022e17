@@ -439,7 +439,7 @@ fn copies(b: &RealBackend, shared: &Arc<Shared>, e: &mut Engine<RealBackend>) {
     let there = || {
         Family::BOTH.map(|f| {
             let t = Table::parse(&b.save(f, TableName::Mangle).unwrap()).unwrap();
-            let jumps = t.chain("FORWARD").map_or(0, |c| c.rules.len());
+            let jumps = t.chain("POSTROUTING").map_or(0, |c| c.rules.len());
             (jumps, t.chain(NAMES).map(|c| c.rules.len()))
         })
     };
@@ -454,10 +454,22 @@ fn copies(b: &RealBackend, shared: &Arc<Shared>, e: &mut Engine<RealBackend>) {
     assert_eq!(there(), set);
     e.pass(Mode::Reassert);
     assert!(!e.last_pass_restored(), "read back, it is as wanted");
-    b.restore(Family::V6, "*mangle\n-D FORWARD -j PICKET-NAMES\nCOMMIT\n")
-        .unwrap();
+    b.restore(
+        Family::V6,
+        "*mangle\n-D POSTROUTING -m addrtype ! --src-type LOCAL -j PICKET-NAMES\nCOMMIT\n",
+    )
+    .unwrap();
     e.pass(Mode::Reassert);
     assert_eq!(there(), set);
+    // A rule that takes every packet first.
+    b.restore(Family::V4, "*mangle\n-I POSTROUTING 1 -j ACCEPT\nCOMMIT\n")
+        .unwrap();
+    e.pass(Mode::Reassert);
+    let t = Table::parse(&b.save(Family::V4, TableName::Mangle).unwrap()).unwrap();
+    let first = &t.chain("POSTROUTING").unwrap().rules[0];
+    assert_eq!(first.target_name(), Some(NAMES));
+    b.restore(Family::V4, "*mangle\n-D POSTROUTING -j ACCEPT\nCOMMIT\n")
+        .unwrap();
     drop(wanted);
     e.pass(Mode::Reassert);
     assert_eq!(there(), gone);

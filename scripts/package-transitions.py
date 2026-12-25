@@ -11,7 +11,7 @@ systemd and the packages; this file talks to core and to the edge's DNS listener
                              (root) asks the edge for NAME (A) from that client and checks the answer
   reach CLIENT SERVER NAME   (root) sends the start of a TLS connection for NAME from that client to SERVER
   read-names EDGE on|off     switches the edge's reader of connection names, and waits until it works
-  wait-recent EDGE COUNT     until the reader saw COUNT connections to a blocked name, which the edge
+  wait-recent EDGE COUNT     until the reader saw COUNT connections to a blocked name, and no more, which the edge
                              holds back as recent changes for minutes after its start
   enroll NAME                approves the one pending edge as NAME; prints its id
   policy EDGE UPSTREAM_PORT CONTROLLER
@@ -480,11 +480,14 @@ def read_names(edge: str, want: str) -> None:
 
 
 def wait_recent(edge: str, count: int) -> None:
-    def probe():
+    def seen() -> int:
         names = (status(edge).get("name_reader") or {}).get("names") or {}
-        return names.get("uncertain", {}).get("recent_change", 0) >= count
+        return names.get("uncertain", {}).get("recent_change", 0)
 
-    until(120, f"{count} connections to a blocked name seen", probe)
+    # They are judged in the order in which they came.
+    got = until(120, f"{count} connections to a blocked name seen", lambda: (n := seen()) >= count and n)
+    if got != count:
+        fail(f"{got} connections to a blocked name seen, expected {count}")
 
 
 def edge_id(name: str) -> None:
