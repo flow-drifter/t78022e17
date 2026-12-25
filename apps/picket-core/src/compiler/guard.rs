@@ -1313,9 +1313,9 @@ fn left_out_condition(ctx: &mut Ctx) {
     }
     if !many.blocks.is_empty() {
         parts.push(format!(
-            "only the first {} apply to {} block(s)",
-            picket_rules::exclusion::MAX_EXCLUSIONS,
-            many.blocks.len()
+            "blocks at or below {} name(s) have more than the {} one takes, and stay for names that later ones exempt",
+            many.blocks.len(),
+            picket_rules::exclusion::MAX_EXCLUSIONS
         ));
     }
     if !many.conditional.is_empty() {

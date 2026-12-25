@@ -191,27 +191,31 @@ fn find(rules: Vec<Rule>, lines: &[(u64, String)], limits: ScanLimits) -> Result
         .collect();
     // Blocks with more exceptions than they carry: the first one that falls off.
     let crowded = !index.crowded().is_empty();
-    // By reversed name, the first exception there.
+    // By reversed name, the first exception there: a wildcard, if it has one, since only those are too many
+    // for a block of one name.
     let mut first_at = HashMap::new();
     if crowded {
         for (e, r) in kept.iter().enumerate() {
             if let Ok(Some(reach)) = Reach::of(r) {
-                first_at.entry(reach.anchor().reversed()).or_insert(e);
+                let wildcard = matches!(reach, Reach::Glob { .. });
+                let first = first_at.entry(reach.anchor().reversed()).or_insert((wildcard, e));
+                if wildcard && !first.0 {
+                    *first = (true, e);
+                }
             }
         }
     }
     // By a block's reversed name and its forms, which decide it.
     let mut cuts: HashMap<_, Option<&str>> = HashMap::new();
     for (b, r) in kept.iter().enumerate().filter(|_| crowded) {
-        // A block that doesn't match the names below its own carries no exceptions, so none falls off.
-        if r.is_exception() || r.is_badfilter() || r.is_rewrite() || !r.flags.intersects(Flags::ALL_SUBS) {
+        if r.is_exception() || r.is_badfilter() || r.is_rewrite() {
             continue;
         }
         if let Some(key) = domain_key(r)
             && let Some(cut) = cuts
                 .entry((key.clone(), r.flags.bits()))
                 .or_insert_with(|| index.cut(&key, r.level()?, r.flags.and(Flags::ALL_LEVELS)))
-            && let Some(&e) = first_at.get(*cut)
+            && let Some(&(_, e)) = first_at.get(*cut)
         {
             out.extend(pair(e, b, Unsupported::TooMany));
         }
@@ -529,10 +533,16 @@ mod tests {
         // A block below the name they all share.
         let globs = |i| format!("@@||x{i:05}*.example.com^|\n");
         let text: String = (0..=picket_rules::exclusion::MAX_EXCLUSIONS).map(globs).collect();
-        let l = check(&format!("||www.example.com^\n{text}"));
-        assert_eq!(
-            l.iter().map(|l| l.cause).collect::<Vec<_>>(),
-            [Unsupported::TooMany]
-        );
+        for block in ["||www.example.com^", "|www.example.com^"] {
+            let l = check(&format!("{block}\n{text}"));
+            assert_eq!(
+                l.iter().map(|l| l.cause).collect::<Vec<_>>(),
+                [Unsupported::TooMany],
+                "{block}"
+            );
+        }
+        // An exception that isn't a wildcard doesn't fall off.
+        let l = check(&format!("|www.example.com^\n@@|example.com^\n{text}"));
+        assert_eq!(l.iter().map(|l| l.line).collect::<Vec<_>>(), [3]);
     }
 }

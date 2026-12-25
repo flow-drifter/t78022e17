@@ -879,12 +879,33 @@ async fn exceptions_past_the_cap_are_reported_where_a_block_has_them() {
             .collect()
     };
     let (names, octets) = (globs("example.com"), globs("2.1"));
+    // The first exempts ordinary blocks below the name, so that only important ones have too many.
+    let important = format!("@@||example.com^\n{}", names.replace("^|\n", "^|$important\n"));
     let bad = "||www.example.com^\n||www.example.com^$badfilter\n";
     for (feed, globs, blocks, want) in [
         ("names", &names, "||other.test^\n", 0),
         ("names", &names, "||www.example.com^\n||other.test^\n", 1),
-        ("names", &names, "|www.example.com^\n||other.test^\n", 0),
+        ("names", &names, "|www.example.com^\n||other.test^\n", 1),
+        // An exception for its own name exempts the block however many wildcards there are.
+        (
+            "names",
+            &names,
+            "|www.example.com^\n@@|www.example.com^\n||other.test^\n",
+            0,
+        ),
         ("names", &names, bad, 0),
+        (
+            "important",
+            &important,
+            "|www.example.com^$important\n||other.test^\n",
+            1,
+        ),
+        (
+            "important",
+            &important,
+            "||www.example.com^$important\n||other.test^\n",
+            1,
+        ),
         ("octets", &octets, "||other.test^\n", 0),
         ("octets", &octets, "||x.2.1^\n", 1),
     ] {
@@ -895,6 +916,20 @@ async fn exceptions_past_the_cap_are_reported_where_a_block_has_them() {
         assert_eq!(count(&c, sql).await, want, "{blocks}");
         let alerts = open_alerts(&c, "bundle_guardrail", "mb").await;
         assert_eq!(alerts.len() as i64, want, "{blocks}: {alerts:?}");
+        let blocks_name = blocks.contains("www.") && !blocks.contains("@@") && !blocks.contains("$badfilter");
+        assert_eq!(
+            blocked(&c, "mb", &["www.example.com"]).await,
+            [blocks_name],
+            "{blocks}"
+        );
+        for a in alerts {
+            assert!(
+                a.title
+                    .contains("blocks at or below 1 name(s) have more than the 1024 one takes"),
+                "{}",
+                a.title
+            );
+        }
     }
 }
 
