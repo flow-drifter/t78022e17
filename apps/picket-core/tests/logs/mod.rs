@@ -5,6 +5,7 @@
 mod analysis;
 mod attribution;
 mod closed_indexes;
+mod damaged_partition;
 mod evidence;
 mod evidence_capture;
 mod integrated_replay;

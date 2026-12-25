@@ -32,6 +32,10 @@
 //! - **Progress outlives no partition it could belong to:** a partition's progress rows go with it
 //!   when retention deletes it ([`forget_hour`]), and [`prune_progress`] drops only rows of hours
 //!   past the retention window that have no file, never those of an hour that may still get one.
+//! - **A damaged partition is set aside** ([`set_aside_damaged`]): a store, a read or a pass that
+//!   SQLite tells a partition is corrupt names its hour ([`Analysis::suspect`]), and the loop's
+//!   next turn checks it. The hour's progress is dropped with it, since rowids start again in
+//!   the partition that takes its place.
 //! - **Retro-match and hour closes** ([`super::retro`]) and the **evidence budget**
 //!   ([`super::evidence`]) run from the same loop.
 //!
@@ -50,7 +54,7 @@ use serde_json::json;
 use super::attribution::{self, Effects as AttrEffects, Env, MatchRole};
 use super::cold::{ColdCache, ColdOutcome};
 use super::evidence::{self, Capture, EvidenceRule};
-use super::partition::hour_key;
+use super::partition::{hour_key, is_damage};
 use super::record::{self, Rec};
 use super::replay::ReplayCaches;
 use super::trial::{self, TrialOutcome};
@@ -143,6 +147,8 @@ pub struct Analysis {
     batch_locks: Mutex<HashMap<Timestamp, Arc<tokio::sync::Mutex<()>>>>,
     model: Mutex<Option<(u64, Arc<Model>)>>,
     pending: Mutex<BTreeSet<Timestamp>>,
+    /// Hours whose partitions may be damaged ([`set_aside_damaged`]).
+    suspects: Mutex<BTreeSet<Timestamp>>,
     wake: tokio::sync::Notify,
     /// Records awaiting analysis, as last counted (`queue_depth{queue=attribution}`).
     backlog: AtomicU64,
@@ -211,6 +217,7 @@ impl Default for Analysis {
             batch_locks: Mutex::new(HashMap::new()),
             model: Mutex::new(None),
             pending: Mutex::new(BTreeSet::new()),
+            suspects: Mutex::new(BTreeSet::new()),
             wake: tokio::sync::Notify::new(),
             backlog: AtomicU64::new(0),
             #[cfg(feature = "testkit")]
@@ -278,6 +285,16 @@ impl Analysis {
     /// Queues hours whose partitions may hold records awaiting analysis, and wakes the loop.
     pub fn wake(&self, hours: impl IntoIterator<Item = Timestamp>) {
         self.queue(hours);
+        self.wake.notify_one();
+    }
+
+    /// Has the loop check the partitions of `hours`, after SQLite reported one of them as damaged
+    /// ([`set_aside_damaged`]).
+    pub(super) fn suspect(&self, hours: impl IntoIterator<Item = Timestamp>) {
+        self.suspects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(hours);
         self.wake.notify_one();
     }
 
@@ -583,7 +600,8 @@ pub fn progress_set(c: &Connection, hour_key: &str, kind: &str, value: i64) -> r
 /// The `core.db` tables that keep per-partition progress, keyed by the partition's `hour`.
 const PROGRESS_TABLES: [&str; 4] = ["log_progress", "retro_progress", "retro_values", "trial_pending"];
 
-/// Drops the progress rows of partition `hour`, deleted just now (retention, storage.md §4).
+/// Drops the progress rows of partition `hour`: deleted just now (retention), or about to be set
+/// aside.
 pub async fn forget_hour(db: &crate::db::Db, hour: Timestamp) -> anyhow::Result<()> {
     let hk = hour_key(&hour);
     db.write(move |c| {
@@ -595,6 +613,59 @@ pub async fn forget_hour(db: &crate::db::Db, hour: Timestamp) -> anyhow::Result<
         Ok::<_, anyhow::Error>(())
     })
     .await
+}
+
+/// Sets the suspected partitions that are damaged aside, so their hours take records again and the
+/// reads over them work; returns how many. The records in them are lost to the log. Run by the
+/// analysis loop between its batches, so none moves the progress of an hour while it is dropped.
+pub async fn set_aside_damaged(state: &AppState) -> usize {
+    let an = &state.analysis;
+    let suspects = std::mem::take(&mut *an.suspects.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut set_aside = 0;
+    for hour in suspects {
+        match set_aside_if_damaged(state, hour).await {
+            Ok(true) => {
+                tracing::error!(hour = %hour, "a damaged log partition was set aside; its records are lost to the log");
+                an.backoff.ok(hour);
+                an.retro_backoff.ok(hour);
+                an.queue([hour]);
+                set_aside += 1;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(hour = %hour, error = %format!("{e:#}"), "cannot set a log partition aside");
+            }
+        }
+    }
+    set_aside
+}
+
+async fn set_aside_if_damaged(state: &AppState, hour: Timestamp) -> anyhow::Result<bool> {
+    let store = state.logs.writer().store().clone();
+    if !tokio::task::spawn_blocking(move || store.damaged(&hour)).await?? {
+        return Ok(false);
+    }
+    // The progress first: a stop in between must not leave a new partition whose records lie
+    // below the old one's progress. The transition replay keeps its own per window, by hour.
+    forget_hour(&state.db, hour).await?;
+    let hk = hour_key(&hour);
+    state
+        .db
+        .write(move |c| {
+            let suffix = super::transition_check::TRANSITION_KEY_SUFFIX;
+            c.execute(
+                "UPDATE activation_windows
+                 SET cursor_json = json_remove(cursor_json, ?1, ?2),
+                     leftover_cursor_json = json_remove(leftover_cursor_json, ?1, ?2),
+                     transition_drop_json = json_remove(transition_drop_json, ?1, ?2)
+                 WHERE instr(cursor_json, ?3) > 0",
+                params![format!("$.\"{hk}\""), format!("$.\"{hk}{suffix}\""), hk],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    state.logs.writer().set_aside(hour).await?;
+    Ok(true)
 }
 
 /// Drops the progress rows of hours that ended before the retention window and have no partition
@@ -716,6 +787,7 @@ pub fn start(state: &SharedState) {
                 let now = super::partition::hour_start(&st.clock.now());
                 an.queue([now, now - jiff::SignedDuration::from_hours(1)]);
             }
+            set_aside_damaged(&st).await;
             again = match batches(&st).await {
                 Ok(more) => more,
                 Err(e) => {
@@ -845,6 +917,9 @@ pub async fn batches(state: &SharedState) -> anyhow::Result<bool> {
             }
             Ok(Err(e)) => {
                 tracing::warn!(error = %format!("{e:#}"), hour = %hour, "log analysis of a partition failed; it backs off");
+                if is_damage(&e) {
+                    an.suspect([hour]);
+                }
                 an.backoff.failed(hour);
                 tried.insert(hour);
             }
@@ -971,8 +1046,7 @@ async fn read_scan_counts(state: &AppState) -> anyhow::Result<[crate::queues::re
                     ))
                 })?
                 .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-            let newest: i64 =
-                c.query_row("SELECT coalesce(max(run_id),0) FROM retro_runs", [], |r| r.get(0))?;
+            let newest: i64 = c.query_row("SELECT coalesce(max(seq),0) FROM retro_runs", [], |r| r.get(0))?;
             Ok::<_, anyhow::Error>((analysis, retro, newest))
         })
         .await?;
@@ -2106,19 +2180,14 @@ fn wire_mismatch_in(
     Ok(())
 }
 
-/// One retro turn: new runs, then the due steps on the partitions in the window, from the one after
-/// the last turn's on, oldest first, and around; returns (hits, whether to go on at once). It ends
+/// One retro turn: the due steps on the partitions in the window, from the one after the last
+/// turn's on, oldest first, and around; returns (hits, whether to go on at once). It ends
 /// after [`TURN_RETRO_STEPS`], so each partition gets its turn however many there are and however
 /// much is due on one. After a step that did something, the turns go on until every partition had
 /// nothing due; a turn that only found that out leaves the rest to the next tick, so an idle core
 /// rests. A partition whose step fails backs off and the others go on; `strict` (tests) ignores
 /// back-offs, returns the first failure and runs every step due.
 async fn retro_turn(state: &SharedState, strict: bool) -> anyhow::Result<(usize, bool)> {
-    let clock = state.clock.clone();
-    state
-        .db
-        .write(move |c| Ok::<_, anyhow::Error>(super::retro::record_new_runs(c, &clock)?))
-        .await?;
     let store = state.logs.writer().store().clone();
     let mut list = tokio::task::spawn_blocking(move || store.list()).await??;
     let model = state.analysis.model(state).await?;
@@ -2167,6 +2236,9 @@ async fn retro_turn(state: &SharedState, strict: bool) -> anyhow::Result<(usize,
                 Ok(Err(e)) if strict => return Err(e),
                 Ok(Err(e)) => {
                     tracing::warn!(error = %format!("{e:#}"), hour = %hour, "retro-match of a partition failed; it backs off");
+                    if is_damage(&e) {
+                        an.suspect([hour]);
+                    }
                     an.retro_backoff.failed(hour);
                     break;
                 }

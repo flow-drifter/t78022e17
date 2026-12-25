@@ -722,6 +722,59 @@ async fn retro_match_raises_category_answered_for_the_enforcing_profile() {
     assert_eq!(s.alert(&key).await.unwrap()["count"], 3);
 }
 
+/// A run is matched however late it is applied: a large download takes its id when it starts, and a
+/// small save of another feed can take a higher one, be applied and be matched before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retro_match_takes_a_run_that_a_newer_one_overtook() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    let then = time.now() - jiff::SignedDuration::from_mins(150);
+    s.post(vec![s.q("b-o", 1, then, "later.example", "allow", Value::Null)])
+        .await;
+    s.drain().await;
+    let state = &s.c.state;
+    // The next run ids, moved while no run is open.
+    let move_ids = |by: i64| {
+        state.db.write(move |c| {
+            c.execute(
+                "UPDATE sqlite_sequence SET seq = seq + ?1 WHERE name = 'feed_run_ids'",
+                [by],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+    };
+    move_ids(1000).await.unwrap();
+    save(
+        &s.c,
+        "f-priv",
+        "||ads.example^\n|tracker.example^\n||other.example^\n",
+    )
+    .await;
+    assert_eq!(picket_core::logs::analysis::drain_retro(state).await.unwrap(), 0);
+    move_ids(-500).await.unwrap();
+    save(
+        &s.c,
+        "f-sec",
+        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n||later.example^\n",
+    )
+    .await;
+    assert!(
+        s.scalar_core::<bool>(
+            "SELECT (SELECT max(id) FROM feed_runs WHERE feed_id = 'f-sec')
+                  < (SELECT max(id) FROM feed_runs WHERE feed_id = 'f-priv')"
+        )
+        .await,
+        "f-sec's run has the lower id"
+    );
+    assert_eq!(picket_core::logs::analysis::drain_retro(state).await.unwrap(), 1);
+    assert_eq!(s.metric_total("retro_hits", "\"feed\":\"f-sec\"").await, 1.0);
+    assert_eq!(
+        picket_core::logs::analysis::drain_retro(state).await.unwrap(),
+        0,
+        "matched once"
+    );
+}
+
 /// An added rule doesn't count where its own feed lifts it: a name under an exception, exact or with
 /// a wildcard, an address, and a rule the feed cancels. A `$badfilter` on another rule changes
 /// nothing, whoever the client was.

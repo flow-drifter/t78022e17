@@ -17,6 +17,10 @@ use rusqlite::{Connection, OpenFlags, ToSql};
 
 pub const LOGS_DIR: &str = "logs";
 
+/// What the name of a damaged partition set aside ends in ([`LogStore::set_aside`]), before the
+/// `-wal` or `-shm` of the files beside it.
+const DAMAGED: &str = ".damaged";
+
 /// The log schema version of partitions this release creates (`PRAGMA user_version`).
 pub const LOG_SCHEMA_VERSION: u32 = 15;
 
@@ -271,9 +275,33 @@ pub fn parse_partition_name(name: &str) -> Option<Timestamp> {
     Offset::UTC.to_timestamp(dt).ok()
 }
 
-/// The hour a partition's `-wal` or `-shm` file stands for, if it is one.
-fn parse_sidecar_name(name: &str) -> Option<Timestamp> {
-    parse_partition_name(name.strip_suffix("-wal").or_else(|| name.strip_suffix("-shm"))?)
+/// The hour a file of a partition stands for, if it is one: the partition, its `-wal` or `-shm`
+/// file, or any of the three set aside.
+fn parse_file_name(name: &str) -> Option<Timestamp> {
+    let main = name
+        .strip_suffix("-wal")
+        .or_else(|| name.strip_suffix("-shm"))
+        .unwrap_or(name);
+    parse_partition_name(main.strip_suffix(DAMAGED).unwrap_or(main))
+}
+
+/// Whether SQLite reported a file's content as damaged. A busy or unreadable file or a full disk
+/// is not that.
+pub(super) fn is_damage(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<rusqlite::Error>()
+            .is_some_and(crate::db::evidence::is_corruption)
+    })
+}
+
+/// Removes `p`, if it exists.
+fn remove_if_exists(p: &Path) -> Result<()> {
+    match std::fs::remove_file(p) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("remove {}", p.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The start of `t`'s hour.
@@ -336,7 +364,7 @@ impl LogStore {
 
     /// Every hour with a file on disk, oldest first: its partition, or a `-wal` or `-shm` file
     /// that a crash, or a reader opening the partition as [`Self::delete`] removed it, left
-    /// without one.
+    /// without one, or a damaged partition set aside.
     pub fn hours_on_disk(&self) -> Result<Vec<Timestamp>> {
         let mut out = BTreeSet::new();
         let rd = match std::fs::read_dir(&self.dir) {
@@ -346,25 +374,72 @@ impl LogStore {
         };
         for ent in rd {
             let name = ent?.file_name().to_string_lossy().into_owned();
-            if let Some(h) = parse_partition_name(&name).or_else(|| parse_sidecar_name(&name)) {
+            if let Some(h) = parse_file_name(&name) {
                 out.insert(h);
             }
         }
         Ok(out.into_iter().collect())
     }
 
-    /// Deletes a whole partition with its WAL and SHM (retention, storage.md §4).
-    pub fn delete(&self, hour: &Timestamp) -> Result<()> {
+    /// The partition file of `hour`, its WAL and its SHM, each with the name it has when set aside.
+    fn files(&self, hour: &Timestamp) -> [(PathBuf, PathBuf); 3] {
         let path = self.path_for(hour);
-        for p in [
-            path.clone(),
-            PathBuf::from(format!("{}-wal", path.display())),
-            PathBuf::from(format!("{}-shm", path.display())),
-        ] {
-            match std::fs::remove_file(&p) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("remove {}", p.display())),
+        ["", "-wal", "-shm"].map(|side| {
+            (
+                PathBuf::from(format!("{}{side}", path.display())),
+                PathBuf::from(format!("{}{DAMAGED}{side}", path.display())),
+            )
+        })
+    }
+
+    /// Deletes a whole partition with its WAL and SHM, and a damaged one set aside for its hour
+    /// (retention).
+    pub fn delete(&self, hour: &Timestamp) -> Result<()> {
+        for (file, aside) in self.files(hour) {
+            remove_if_exists(&file)?;
+            remove_if_exists(&aside)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the partition of `hour` is damaged: reads all of it. A file that can't be opened
+    /// or read says nothing about its content: an error.
+    pub fn damaged(&self, hour: &Timestamp) -> Result<bool> {
+        let check = || -> Result<Option<String>> {
+            let Some(p) = self.open(hour, false)? else {
+                return Ok(None);
+            };
+            let found = p.conn.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
+            Ok(Some(found))
+        };
+        let found = match check() {
+            Ok(Some(found)) if found != "ok" => found,
+            Ok(_) => return Ok(false),
+            Err(e) if is_damage(&e) => return Ok(true),
+            Err(e) => return Err(e),
+        };
+        // The check reports a page the disk didn't give as a finding too, with SQLite's code.
+        let unread = found
+            .rsplit_once("error code=")
+            .and_then(|(_, code)| code.trim().parse::<i32>().ok())
+            .is_some_and(|code| code & 0xff != rusqlite::ffi::SQLITE_CORRUPT);
+        if unread {
+            bail!("check {}: {found}", self.path_for(hour).display());
+        }
+        Ok(true)
+    }
+
+    /// Renames the damaged partition of `hour`, its WAL and its SHM, so that the next record of
+    /// the hour starts a new partition. Retention deletes them with the hour; an earlier one set
+    /// aside for the same hour goes now.
+    pub fn set_aside(&self, hour: &Timestamp) -> Result<()> {
+        for (file, aside) in self.files(hour) {
+            remove_if_exists(&aside)?;
+            match std::fs::rename(&file, &aside) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).with_context(|| format!("set {} aside", file.display()));
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -622,6 +697,48 @@ mod tests {
         assert_eq!(store.list().unwrap().len(), 1);
         store.delete(&hour).unwrap();
         assert!(store.list().unwrap().is_empty());
+    }
+
+    /// Damage inside a partition that still opens is found, and the hour starts anew; retention
+    /// finds what was set aside. A path that can't be opened isn't called damaged.
+    #[test]
+    fn a_damaged_partition_is_told_from_one_that_cannot_be_opened() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let hour = hour_start(&"2026-11-13T10:22:01Z".parse::<Timestamp>().unwrap());
+        assert!(!store.damaged(&hour).unwrap(), "no partition");
+        let p = store.open(&hour, true).unwrap().unwrap();
+        p.conn
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+                 INSERT INTO events(edge_id, boot, seq, ts) SELECT 'e', 'b', i, 't' FROM n",
+            )
+            .unwrap();
+        // The last connection to close moves the WAL into the file.
+        drop(p);
+        assert!(!store.damaged(&hour).unwrap());
+
+        let path = store.path_for(&hour);
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(SeekFrom::End(-4096)).unwrap();
+        f.write_all(&[0xff; 4096]).unwrap();
+        drop(f);
+        assert!(store.open(&hour, false).unwrap().is_some());
+        assert!(store.damaged(&hour).unwrap());
+
+        store.set_aside(&hour).unwrap();
+        assert!(store.open(&hour, false).unwrap().is_none());
+        assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.hours_on_disk().unwrap(), [hour]);
+        drop(store.open(&hour, true).unwrap().unwrap());
+        assert!(!store.damaged(&hour).unwrap());
+        store.delete(&hour).unwrap();
+        assert!(store.hours_on_disk().unwrap().is_empty());
+
+        std::fs::create_dir(&path).unwrap();
+        assert!(store.damaged(&hour).is_err());
     }
 
     #[test]

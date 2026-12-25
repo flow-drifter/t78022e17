@@ -2579,6 +2579,7 @@ impl IngestJob {
                         ],
                     )?;
                 }
+                crate::logs::retro::record_run(tx, run_id, &clock.now_ts())?;
                 // A re-ingest runs only where no bundle needs a replay's approval any more.
                 if replayed.is_some() || (applied && source_run) || kind == RunKind::Reingest {
                     let (how, by) = match (approved, applied) {
