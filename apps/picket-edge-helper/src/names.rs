@@ -7,8 +7,8 @@
 //! name go on to the edge ([`picket_helper_api::names`]).
 //!
 //! - It ends when the edge lets go of the connection.
-//! - Suricata prints its counters every few seconds. If none come for [`FROZEN`] it is killed, and
-//!   the service starts again.
+//! - Suricata prints its counters every few seconds. If none come for [`FROZEN`], or it reads no
+//!   more packets while the kernel drops new ones, it is killed, and the service starts again.
 //! - Nothing here can hold up a connection: the kernel drops copies nobody reads.
 
 use std::io::{self, Read as _, Write as _};
@@ -23,7 +23,7 @@ use picket_helper_api::names::{Connection, Counters, Kind, NFLOG_GROUP, Report};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::Deserialize;
 
-/// Suricata counts as frozen after this long without its counters. It runs at the lowest priority,
+/// Suricata counts as frozen after this long without a sign of life ([`Life`]). It runs at the lowest priority,
 /// so a busy gateway can delay them.
 pub const FROZEN: Duration = Duration::from_secs(60);
 /// The edge must take a report within this.
@@ -63,6 +63,7 @@ pub fn run(o: &Options) -> anyhow::Result<()> {
     let mut lines = Lines::default();
     let mut buf = vec![0u8; 64 << 10];
     let mut alive = Instant::now();
+    let mut life = Life::default();
     loop {
         let left = o.frozen.saturating_sub(alive.elapsed());
         if left.is_zero() {
@@ -94,14 +95,18 @@ pub fn run(o: &Options) -> anyhow::Result<()> {
             Err(e) => return Err(e).context("can't read from Suricata"),
         };
         if n == 0 {
+            // Should it only have closed its output. One that ended keeps its status.
+            suricata.0.kill()?;
             bail!("Suricata ended: {}", suricata.0.wait()?);
         }
         let mut reports = Vec::new();
         lines.push(&buf[..n], |line| {
             let Some(mut report) = report(line) else { return };
             if let Report::Alive(c) = &mut report {
-                alive = Instant::now();
                 c.lost = overruns(pid);
+                if life.shows(*c) {
+                    alive = Instant::now();
+                }
             }
             if serde_json::to_writer(&mut reports, &report).is_ok() {
                 reports.push(b'\n');
@@ -109,6 +114,24 @@ pub fn run(o: &Options) -> anyhow::Result<()> {
         });
         edge.write_all(&reports)
             .context("the edge doesn't take the names")?;
+    }
+}
+
+/// Tells Suricata at work from one whose reading thread hangs, say on a packet made for it: its
+/// counters come from another thread. The packets it has read then stand still while the kernel
+/// drops new ones. On a quiet network they stand still too, but nothing is dropped.
+#[derive(Default)]
+struct Life {
+    /// The counters when packets were last read.
+    last: Counters,
+}
+
+impl Life {
+    fn shows(&mut self, now: Counters) -> bool {
+        if now.packets != self.last.packets {
+            self.last = now;
+        }
+        now.lost == self.last.lost
     }
 }
 
@@ -237,8 +260,9 @@ pub fn report(line: &[u8]) -> Option<Report> {
         .or_else(|| Some((Kind::Quic, sni(e.quic)?)))
         .or_else(|| Some((Kind::Http, e.http?.hostname?)))?;
     let flow = e.flow?;
-    // DNS has no longer name.
-    if name.len() > 253 {
+    // DNS has no longer name, and one with other characters is none. As JSON it could pass the
+    // longest line.
+    if name.len() > 253 || !name.bytes().all(|b| b.is_ascii_graphic()) {
         return None;
     }
     Some(Report::Name(Connection {
@@ -307,8 +331,11 @@ mod tests {
             .next()
             .unwrap()
             .replace("tls.example", &"a".repeat(300));
+        let other_name = |name: &str| EVENTS.lines().next().unwrap().replace("tls.example", name);
         for other in [
             &long,
+            &other_name(r"\u0001"),
+            &other_name(r"\n"),
             "",
             "no JSON",
             "{}",
@@ -328,6 +355,20 @@ mod tests {
             lines.push(piece, |l| got.push(String::from_utf8_lossy(l).into_owned()));
         }
         assert_eq!(got, ["one", "two", "four"]);
+    }
+
+    #[test]
+    fn a_hanging_thread_shows_no_life_and_a_quiet_network_does() {
+        let mut life = Life::default();
+        let mut shows = |packets, lost| life.shows(Counters { packets, lost });
+        assert!(shows(0, 0));
+        assert!(shows(10, 0));
+        assert!(shows(10, 0), "no traffic");
+        assert!(shows(20, 5), "too much at once");
+        assert!(shows(20, 5));
+        assert!(!shows(20, 6), "nothing is read, and more is dropped");
+        assert!(!shows(20, 6));
+        assert!(shows(21, 9), "it goes on");
     }
 
     #[test]

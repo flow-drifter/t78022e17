@@ -85,7 +85,8 @@ host=(--host="$triplet" --build="$(uname -m)-pc-linux-gnu")
 library() { # its folder, then its options for configure
 	local dir=$1
 	shift
-	(cd "$work/$dir"-[0-9]* && ./configure "$@" --prefix="$prefix" && make -j"$jobs" && make install) \
+	(cd "$work/$dir"-[0-9]* && ./configure "$@" --prefix="$prefix" &&
+		{ [[ ! -f src/build-info.h ]] || sed -i -E 's#[^ ="]*/bin/#bin/#g'" ; s#$work/##g" src/build-info.h; } && make -j"$jobs" && make install) \
 		>"$work/$dir.log" 2>&1 || { tail -n 40 "$work/$dir.log" >&2 && return 1; }
 }
 library zlib --static
@@ -100,6 +101,7 @@ export CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_LTO=true CARGO_PR
 	CARGO_PROFILE_RELEASE_DEBUG=false CARGO_BUILD_JOBS="$jobs" CARGO_NET_OFFLINE=true
 RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$root/rust-toolchain.toml")
 linker=CARGO_TARGET_$(echo "$triplet" | tr 'a-z-' 'A-Z_')_LINKER
+export RUSTFLAGS="--remap-path-prefix=$work/=" # no path of this machine in the program
 # For its tools, which are built but not used.
 rustup target add --toolchain "$RUSTUP_TOOLCHAIN" "$triplet"
 export RUSTUP_TOOLCHAIN "$linker=rust-lld"
@@ -117,7 +119,13 @@ if readelf -dW "$out/suricata" | grep -E 'NEEDED|RPATH|RUNPATH'; then
 	echo "suricata isn't static" >&2
 	exit 1
 fi
-# What it is made of has to be passed on with its licences. musl comes with zig.
+if grep -qF -e "$work" -e "$HOME" "$out/suricata"; then
+	echo "suricata names the folder it was built in" >&2
+	exit 1
+fi
+
+# What it is made of has to be passed on with its licences. musl and libunwind come with zig.
+zig_lib=$(dirname "$(readlink -f "$(command -v zig)")")/lib
 {
 	echo "Suricata $version, changed by packaging/suricata/gateway.patch and linked with the libraries below."
 	echo "It is under the GNU General Public License, version 2 only. Its complete source is"
@@ -128,7 +136,10 @@ fi
 		printf '\n\n===== %s =====\n\n' "${file#./}"
 		cat "$file"
 	done
-	printf '\n\n===== musl =====\n\n'
-	cat "$(dirname "$(readlink -f "$(command -v zig)")")/lib/libc/musl/COPYRIGHT"
+	for file in "$zig_lib/libc/musl/COPYRIGHT" "$zig_lib/libunwind/LICENSE.TXT" \
+		"$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html"; do
+		printf '\n\n===== %s =====\n\n' "$(basename "$(dirname "$file")")"
+		cat "$file"
+	done
 } >"$out/suricata-licenses.txt"
 echo "$inputs" >"$out/inputs"
