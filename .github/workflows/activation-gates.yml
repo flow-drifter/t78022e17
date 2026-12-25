@@ -31,6 +31,8 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: '0'
   CARGO_NET_RETRY: '5'
+  # A cache part (128 MB) that takes longer counts as a cache miss. The default is 10 minutes.
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: '3'
   RUST_BACKTRACE: '1'
 jobs:
   # Read-only: this job builds and runs the workspace's code, so it gets no write authority. The

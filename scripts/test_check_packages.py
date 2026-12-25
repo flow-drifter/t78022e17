@@ -599,41 +599,13 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn(error, res.stderr)
 
-    def test_packages_workflow_executes_apt_update_before_minisign_install(self) -> None:
-        # Execute each minisign-installing step's actual `run:` shell block under bash with a
-        # stand-in `sudo` that logs executed commands (so commented-out updates cannot pass).
+    def test_packages_workflow_installs_minisign_with_the_apt_script(self) -> None:
+        # test_apt_install.py checks that the script updates the package lists first.
         steps = extract_workflow_run_steps(PACKAGES_WORKFLOW.read_text(encoding="utf-8"))
-        minisign_steps = [
-            (job, body) for job, body in steps if "apt-get" in body and "minisign" in body
-        ]
         self.assertCountEqual(
-            [job for job, _ in minisign_steps],
+            [job for job, body in steps if re.match(r"scripts/apt-install\.sh .*\bminisign\b", body)],
             ["assemble", "edge", "edge-arm64"],
         )
-        for job, body in minisign_steps:
-            self.sudo_log.unlink(missing_ok=True)
-            res = subprocess.run(
-                ["/bin/bash", "-euo", "pipefail", "-c", body],
-                env=self._base_env({"FAKE_SUDO_EXIT": "0"}),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(res.returncode, 0, f"{job}: {res.stderr}")
-            cmds = self.sudo_log.read_text(encoding="utf-8").splitlines()
-            update_idxs = [
-                i for i, c in enumerate(cmds) if re.search(r"\bapt-get\b.*\bupdate\b", c)
-            ]
-            install_idxs = [
-                i for i, c in enumerate(cmds) if re.search(r"\bapt-get\b.*\binstall\b.*\bminisign\b", c)
-            ]
-            self.assertTrue(update_idxs, f"{job}: no apt-get update executed (cmds={cmds})")
-            self.assertTrue(install_idxs, f"{job}: no apt-get install minisign executed (cmds={cmds})")
-            self.assertLess(
-                update_idxs[0],
-                install_idxs[0],
-                f"{job}: apt-get update must execute before installing minisign (cmds={cmds})",
-            )
 
     def test_check_guard_elf_enforces_glibc_231_and_guard_needed_allowlist(self) -> None:
         gdir = self.root / "guard-bin"

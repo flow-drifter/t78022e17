@@ -2601,7 +2601,8 @@ prepare_reboot_rootfs() {
 		# Noble's debian-archive-keyring (2023.4ubuntu1) predates trixie's own keys; verification
 		# passes because Debian also signs trixie with the bookworm key. When that stops, mmdebstrap
 		# fails to verify the Release file and the bootstrap fails closed: install a newer keyring.
-		if as_root env DEBIAN_FRONTEND=noninteractive setsid -w mmdebstrap --variant=minbase --components=main \
+		# It takes 13 to 76 s; the limit is for a mirror that sends slowly.
+		if as_root env DEBIAN_FRONTEND=noninteractive setsid -w timeout --kill-after=30s 5m mmdebstrap --variant=minbase --components=main \
 			--keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
 			--include=apt,systemd,systemd-sysv,dbus,adduser,ca-certificates,curl,openssl,python3,iproute2,iptables,ipset,util-linux,mount \
 			trixie "$rootfs" https://deb.debian.org/debian < /dev/null > "$work/mmdebstrap.log" 2>&1; then
