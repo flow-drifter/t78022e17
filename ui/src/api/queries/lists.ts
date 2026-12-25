@@ -33,7 +33,7 @@ import type {
   TrialOutcome,
   TrialResults,
 } from "../types";
-import { withSubdomainsReview } from "../subdomains-review";
+import { withSubdomainsReview, withSubdomainsReviewPerFeed } from "../subdomains-review";
 import { entityWrite, invalidateConfig, invalidateProviders, refreshConfig } from "./entities";
 import { qk } from "./keys";
 
@@ -475,11 +475,13 @@ export function useReviewProviderDiscoveries() {
   return useMutation({
     mutationFn: ({ id, body }: { id: string; body: ReviewBody }): Promise<Reviewed> =>
       entityWrite("feed-providers", id, () =>
-        unwrap(
-          client.POST("/api/ui/v1/feed-providers/{id}/discoveries/review", {
-            params: { path: { id } },
-            body,
-          }),
+        withSubdomainsReviewPerFeed(body, (reviewed) =>
+          unwrap(
+            client.POST("/api/ui/v1/feed-providers/{id}/discoveries/review", {
+              params: { path: { id } },
+              body: reviewed,
+            }),
+          ),
         ),
       ),
     onSettled: async (_data, _err, vars) => {

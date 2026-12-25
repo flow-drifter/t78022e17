@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Dialog } from "@base-ui/react/dialog";
-import { onSubdomainsReview, type SubdomainsReview, type WidePlace } from "@/api/subdomains-review";
+import { onSubdomainsReview, type WideFeeds, type WidePlace } from "@/api/subdomains-review";
 import { allRulesOf } from "@/lib/feed-formats";
 import { escapeControl } from "@/lib/text";
 import { useEntities } from "@/api/queries/entities";
@@ -14,7 +14,7 @@ function placeText(place: WidePlace, name: (kind: "bundles" | "providers" | "pro
   return `Not looked up by ${name("providers", place.provider)}${where} (excludes bundle ${bundle})`;
 }
 
-type WideFeed = SubdomainsReview["feeds"][number];
+type WideFeed = WideFeeds["feeds"][number];
 
 function sampleText(count: number, what: string, sample: string | undefined): string {
   const text = `${fmt(count)} ${what}`;
@@ -47,7 +47,7 @@ export function SubdomainsReviewDialog() {
 }
 
 function ReviewDialog() {
-  const [review, setReview] = useState<(SubdomainsReview & { again: boolean }) | null>(null);
+  const [review, setReview] = useState<(WideFeeds & { again: boolean }) | null>(null);
   const answer = useRef<((accepted: boolean) => void) | null>(null);
   const open = review !== null;
   const feeds = useEntities("feeds", { enabled: open }).data;
@@ -93,7 +93,7 @@ function ReviewDialog() {
             <Dialog.Title>Let subdomains through?</Dialog.Title>
           </div>
           <div className="nested-create-body">
-            {review?.again && <p>What this save lets through changed since you accepted it. Nothing is saved yet.</p>}
+            {review?.again && <p>What this save lets through changed since you accepted it, so it is not saved yet.</p>}
             <p>
               {review?.total === 1 ? "This feed matches" : `These ${fmt(review?.total ?? 0)} feeds match`} each listed name and
               everything under it. Here that allows names, or skips a check of them, that the list never gave.
