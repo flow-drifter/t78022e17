@@ -396,6 +396,65 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
     expect(unavailableBtn).toHaveAttribute("aria-disabled", "true");
   });
 
+  it("shows what a sensor saw and offers to allow the name", async () => {
+    const reached = makeTrafficDetail({
+      id: 206,
+      kind: "blocked_name_reached",
+      severity: "warning",
+      title: "A sensor saw Tablet reach ads.shop.example, which Picket blocks for it",
+      details: {
+        name: "ads.shop.example",
+        domain: "shop.example",
+        profile: "kids",
+        device: "02:11:22:33:44:55",
+        source_addr: "192.0.2.21",
+        server: "192.0.2.80",
+        port: 443,
+        seen_in: "quic",
+        source: "sensor",
+        last: "2026-12-19T10:04:00Z",
+        bundle: "b-block",
+        key: "shop.example",
+      },
+    });
+    const api = mockApi([
+      { method: "GET", path: "/alerts", body: { items: [reached.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/206", body: reached },
+      { method: "GET", path: "/feeds", body: { items: SHARED_FEEDS, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: SHARED_BUNDLES, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: SHARED_PROFILES, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feed-status",
+        body: { items: [{ feed: "manual-allow", name: "Manual Allow", manual: true, version: "v1" }], next_cursor: null },
+      },
+      { method: "GET", path: "/feeds/manual-allow/file", body: { content: "", version: "v1" } },
+      {
+        method: "POST",
+        path: "/feeds/manual-allow/file/lines",
+        body: { saved_at: "2026-12-19T10:10:00Z", version: "v2", changed: true },
+      },
+      { method: "GET", path: "/edges", body: { items: [{ id: "e-home", name: "Home gateway" }], next_cursor: null } },
+    ]);
+
+    renderLive("/alerts/206");
+    expect(await screen.findByText("192.0.2.80, port 443")).toBeInTheDocument();
+    expect(screen.getByText("QUIC")).toBeInTheDocument();
+    expect(screen.getByText("Network sensor")).toBeInTheDocument();
+    expect(screen.getByText(/takes about 10 minutes/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /b-block.*Bundle/i })).toHaveAttribute("href", "/bundles/b-block");
+
+    fireEvent.click(await screen.findByRole("button", { name: /Allow permanently/i }));
+    const add = await screen.findByRole("button", { name: "Add allow rule" });
+    await waitFor(() => expect(add).not.toBeDisabled());
+    fireEvent.click(add);
+    await waitFor(() => {
+      const post = api.calls.find((c) => c.method === "POST");
+      expect(post?.path).toBe("/feeds/manual-allow/file/lines");
+      expect(JSON.stringify(post?.body)).toContain("ads.shop.example");
+    });
+  });
+
   it("offers only the name asked for when the matched target reads like an address", async () => {
     const detail = makeTrafficDetail({
       id: 205,

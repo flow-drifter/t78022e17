@@ -1735,8 +1735,9 @@ export function TrafficAlertPolicyActions({
   flagged: ReadonlySet<string>;
 }>) {
   const isAnswered = alert.kind === "category_answered";
-  const isBlocked = alert.kind === "category_blocked";
-  const needsBundleInference = isBlocked && !alert.bundle;
+  const isReached = alert.kind === "blocked_name_reached";
+  const isBlocked = isReached || alert.kind === "category_blocked";
+  const needsBundleInference = isBlocked && !isReached && !alert.bundle;
   const bundlesQuery = useEntities("bundles", { enabled: needsBundleInference });
   const profilesQuery = useEntities("profiles", { enabled: needsBundleInference });
 
@@ -1755,6 +1756,7 @@ export function TrafficAlertPolicyActions({
   const blockingFeedIds = isBlocked ? trafficAlertFeedIds(alert, d) : [];
   const blockingBundleId = isBlocked
     ? (alert.bundle ??
+      strVal(d, "bundle") ??
       inferBlockingBundle(strVal(d, "profile"), blockingFeedIds, profilesQuery.data ?? [], bundlesQuery.data ?? []))
     : undefined;
   // What a rule has to block: the name a rule matched, which can be a CNAME target of the one asked for, but no address.

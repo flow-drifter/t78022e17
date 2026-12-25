@@ -161,7 +161,8 @@ Browsers share cookies across ports on a host. Give Core a dedicated hostname in
 ## Feeding a Suricata sensor
 
 Core serves the rules of its Suricata feeds as their publishers wrote them, for `suricata-update`:
-see [Giving a Suricata sensor Picket's rules](docs/suricata-sensor.md).
+see [Giving a Suricata sensor Picket's rules](docs/suricata-sensor.md). A sensor can also report the
+names devices connect to, see [Reporting the names devices reach](docs/sensor-names.md).
 
 ## Uploading a feed file from a script
 

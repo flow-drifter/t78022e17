@@ -136,6 +136,7 @@ import {
   EdgeStatusAndRolloutSections,
 } from "./edge-status-sections";
 import { LiveEdgeActivity, LiveEdgePerformance } from "./edge-telemetry";
+import { EdgeSensorSection } from "./edge-sensor";
 import { EquipmentTemporaryAccessSection } from "./equipment-temp-access";
 import { NestedCreateDialog } from "./nested-create";
 import { cleanupOwnershipKind, encodeNetworkKey } from "./network-model";
@@ -3438,6 +3439,7 @@ function EdgeOverviewBody({
       <ExternalHealthSection entries={otherExternal} />
       <ApGuardRolloutSection status={status} />
       <DnsEndpointsSection endpoints={status.dns_endpoints} />
+      <EdgeSensorSection edgeId={edgeId} displayName={displayName} online={online} sensor={status.sensor} />
       {!hasReported && <CoreEnrolmentSection awaitingFirstReport go={go} />}
       <EdgeControllerSummarySection
         unifiStatus={unifiStatus}

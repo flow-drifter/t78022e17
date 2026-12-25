@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Alert, AllowGrant, EdgeStatusView, TempAllowView, UnifiDeviceView } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Route } from "@/test/mock-api";
+import { expirableSession } from "@/test/helpers";
 import { openSocket, socket } from "@/test/sockets";
 import { LiveApp } from "./app";
 
@@ -311,6 +312,118 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     expect(screen.getByText(/Reverted version cfg-rev-1234: helper busy/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Show more events \(4 remaining\)/ }));
     expect(screen.queryByRole("button", { name: /Show more events/ })).toBeNull();
+  });
+
+  it("sets a network sensor up, shows its token once and its totals, and removes it", async () => {
+    let status = makeEdgeStatus({ sensor: null });
+    const sensor = { since: T0, names: null, alerts: 0, max_alerts: 1000 };
+    let made = 0;
+    mockApi(
+      makeGatewayRoutes({
+        status: () => status,
+        extraRoutes: [
+          {
+            method: "POST",
+            path: "/edges/e1/sensor-token",
+            body: () => {
+              made += 1;
+              status = makeEdgeStatus({ sensor });
+              return { token: `pks_token-${made}` };
+            },
+          },
+          {
+            method: "DELETE",
+            path: "/edges/e1/sensor-token",
+            body: () => {
+              status = makeEdgeStatus({ sensor: null });
+              return reply(204, null);
+            },
+          },
+        ],
+      }),
+    );
+    const view = renderLive("/unifi/e1");
+    fireEvent.click(await screen.findByRole("button", { name: "Set up a sensor" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Make token" }));
+    expect(await screen.findByText("pks_token-1")).toBeInTheDocument();
+    expect(await screen.findByText("Not known yet")).toBeInTheDocument();
+    expect(screen.getByText(/Encrypted DNS hostname is empty/)).toBeInTheDocument();
+
+    // Another visit doesn't show it; the totals say why there may be no alerts.
+    status = makeEdgeStatus({
+      sensor: {
+        ...sensor,
+        alerts: 1000,
+        names: { last_at: T1, received: 1234, blocked: 5, uncertain: { client: 7, a_new_reason: 2 }, settling_s: 301 },
+      },
+    });
+    view.unmount();
+    const again = renderLive("/unifi/e1");
+    expect(await screen.findByText("1,234")).toBeInTheDocument();
+    expect(screen.queryByText(/pks_token/)).toBeNull();
+    expect(screen.getByText(/again in about 6 minutes/)).toBeInTheDocument();
+    expect(screen.getByText("No room for more alerts")).toBeInTheDocument();
+    expect(screen.getByText("Not judged: the device is not known on its network")).toBeInTheDocument();
+    expect(screen.getByText(/Not judged: a new reason/i)).toBeInTheDocument();
+    expect(screen.queryByText("Not readable")).toBeNull();
+    expect(screen.getByText(/takes about 10 minutes/)).toBeInTheDocument();
+
+    // An offline edge's last heartbeat says nothing of now, and it keeps the token for a while.
+    status = { ...status, online: false };
+    again.unmount();
+    renderLive("/unifi/e1");
+    expect(await screen.findByText("1,234")).toBeInTheDocument();
+    expect(screen.queryByText("Nothing is reported yet")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Remove sensor" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/An offline edge keeps it until it is back/)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove sensor" }));
+    expect(await screen.findByRole("button", { name: "Set up a sensor" })).toBeInTheDocument();
+    expect(made).toBe(1);
+  });
+
+  it("forgets a sensor's token when it is replaced and when the session ends", async () => {
+    const session = expirableSession();
+    const sensor = { since: T0, names: null, alerts: 0, max_alerts: 1000 };
+    let made = 0;
+    mockApi([
+      ...session.routes,
+      ...makeGatewayRoutes({
+        status: () => makeEdgeStatus({ sensor }),
+        extraRoutes: [
+          {
+            method: "POST",
+            path: "/edges/e1/sensor-token",
+            // Core makes the second one, but its answer is lost.
+            body: () => {
+              made += 1;
+              return made === 2 ? reply(502, "") : { token: `pks_token-${made}` };
+            },
+          },
+        ],
+      }),
+    ]);
+    const { qc } = renderLive("/unifi/e1");
+    const kept = () => JSON.stringify([qc.getMutationCache().getAll(), qc.getQueryCache().getAll()].map((c) => c.map((x) => x.state)));
+    const replace = async () => {
+      fireEvent.click(await screen.findByRole("button", { name: "Replace token" }));
+      fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Make token" }));
+    };
+    await replace();
+    expect(await screen.findByText("pks_token-1")).toBeInTheDocument();
+    expect(kept()).not.toContain("pks_token");
+
+    await replace();
+    await waitFor(() => expect(made).toBe(2));
+    await waitFor(() => expect(document.body.textContent).not.toContain("pks_token-1"));
+    fireEvent.click(await within(await screen.findByRole("dialog")).findByRole("button", { name: "Make token" }));
+    expect(await screen.findByText("pks_token-3")).toBeInTheDocument();
+
+    await session.expire();
+    expect(document.body.textContent).not.toContain("pks_token");
+    await session.signIn();
+    expect(document.body.textContent).not.toContain("pks_token");
+    expect(kept()).not.toContain("pks_token");
   });
 
   it("confirms DNS cache flush, prevents duplicates across reload and offline transitions, handles failure/retry, acknowledgement, and retirement (#1228)", async () => {

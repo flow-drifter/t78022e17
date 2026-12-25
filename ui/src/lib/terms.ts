@@ -461,6 +461,21 @@ export const EDGE_EVENT: Terms = {
   unifi_redirect_stop: { label: "Stopped a UniFi redirect", help: "The edge stopped or tore down a managed UniFi port-53 redirect." },
 };
 
+/** Why an edge couldn't judge a connection a network sensor saw (`SensorStats.uncertain`). */
+export const SENSOR_UNCERTAIN: Terms = {
+  recent_change: { label: "a list, profile or allow changed just before" },
+  client: { label: "the device is not known on its network" },
+  private_server: { label: "the server is on a private network" },
+  local_name: { label: "a name the edge answers itself or forwards" },
+  block_page: { label: "the connection went to the block page" },
+  rewrite: { label: "the name is rewritten" },
+  query_type: { label: "blocked for some query types only" },
+  other_way: { label: "allowed under another profile or address of the device" },
+  unread: { label: "part of a list could not be read" },
+  not_ready: { label: "the edge was not ready" },
+  clock: { label: "the edge's clock was not set" },
+};
+
 /** Why a request stopped applying before the edge did it (`RequestView.retired_reason`). */
 export const REQUEST_RETIRED: Terms = {
   provider_not_on_edge: {

@@ -133,6 +133,27 @@ export function useFlushEdgeCache() {
   });
 }
 
+/** Makes a token for the edge's network sensor; the answer holds it, this once. */
+export function useMakeSensorToken() {
+  const qc = useQueryClient();
+  return useMutation({
+    // The token isn't kept in the cache once the page that asked is gone.
+    gcTime: 0,
+    mutationFn: (id: string) =>
+      unwrap(client.POST("/api/ui/v1/edges/{id}/sensor-token", { params: { path: { id } }, body: {} })),
+    onSettled: (_data, _err, id) => qc.invalidateQueries({ queryKey: qk.edgeStatus(id) }),
+  });
+}
+
+export function useRemoveSensorToken() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      unwrap(client.DELETE("/api/ui/v1/edges/{id}/sensor-token", { params: { path: { id } } })),
+    onSettled: (_data, _err, id) => qc.invalidateQueries({ queryKey: qk.edgeStatus(id) }),
+  });
+}
+
 /**
  * Any mutation that changes edges; invalidates the edge views, also when it failed: a save
  * refused because the edge changed elsewhere (`saveEdgeComposed`) is followed by what it is now, and a

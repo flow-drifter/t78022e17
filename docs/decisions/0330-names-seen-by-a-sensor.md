@@ -81,7 +81,8 @@ A client may go on using an address it got before its name was blocked. So a blo
 until the change it could rest on is older than the longest TTL of the profiles asked, plus 5
 minutes: by default 10 minutes in all. Changes are:
 
-- a new version of any allow or block list of a profile the device may use, or a new config;
+- a new version of any allow or block list of a profile the device may use, or a new config, which
+  the sensor's token is part of;
 - other groups or tags of the device, or another assignment of a network;
 - a temporary allow of the device that ended or was narrowed;
 - the client's address, when another device had it before.
@@ -139,6 +140,13 @@ token until it is updated. An offline edge keeps it until it is back, and one th
 older stored config after a restart takes that config's token until it has Core's again. All a token
 allows is reporting names. Restoring a backup restores the token's hash with it, so make a new token
 if the old one had leaked.
+
+### The sensor
+
+[sensor-names.md](../sensor-names.md) sets up Suricata, with its ordinary `tls`, `http` and `quic`
+events, and Vector. A `tls` event is written once the server has answered, so it stands for a
+connection that got through. Signatures on the names would also report attempts, but raise alerts of
+their own in Suricata, and only inline mode makes them quicker.
 
 ### Later: a source on the gateway
 

@@ -111,6 +111,7 @@ import {
   UiAuthFailuresSection,
   UpstreamInvalidSpikeSection,
 } from "./alert-findings";
+import { BlockedNameReachedSection } from "./edge-sensor";
 import { asRecord, lookupStateLabel, shouldSelectLiveRow, strField } from "./helpers";
 import { alertNetworkId, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
@@ -2643,6 +2644,21 @@ function AlertKindBody({
           <GenericAlertSummary alert={a} edges={edges} kindInfo={kindInfo} go={go} omitSteps />
         </>
       );
+    case "blocked_name_reached": {
+      const d = asRecord(a.details);
+      return (
+        <>
+          <GenericAlertSummary alert={a} edges={edges} kindInfo={kindInfo} go={go} />
+          <BlockedNameReachedSection alert={a} go={go} />
+          <TrafficAlertPolicyActions
+            alert={a}
+            exactName={normalizeDomainOrRoot(strField(d, "name"))}
+            groupedDomain={normalizeDomainOrRoot(strField(d, "domain"))}
+            flagged={flagged}
+          />
+        </>
+      );
+    }
     default:
       if (SECURITY_TRAFFIC_KINDS.has(a.kind)) {
         return (
