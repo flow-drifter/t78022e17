@@ -18,7 +18,8 @@
 // An "observer" extension page (the block page without a query, which does nothing) records the
 // webNavigation events the browser reports and runs extension API calls for the tests.
 
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -666,7 +667,7 @@ class FirefoxSession implements Session {
     try {
       // Let Firefox bind its own port. A port released before launch can be taken by another worker.
       const port = await poll('the Firefox BiDi port', async () => {
-        const server = JSON.parse(readFileSync(path.join(profile, 'WebDriverBiDiServer.json'), 'utf8')) as { ws_port: number };
+        const server = JSON.parse(await readFile(path.join(profile, 'WebDriverBiDiServer.json'), 'utf8')) as { ws_port: number };
         return server.ws_port;
       }, WAIT_MS);
       bidi = await Bidi.connect(port);

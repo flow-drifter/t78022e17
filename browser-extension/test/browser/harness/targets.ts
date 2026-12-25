@@ -87,6 +87,20 @@ async function listen(server: Server, host: string, port = 0): Promise<number> {
 
 const WORKER_PORTS = 8;
 
+/** Prefer ports below the ephemeral range. Use the upper gap if the lower one is too small. */
+function testPortRange(): [first: number, endExclusive: number] {
+  const first = 10_081;
+  try {
+    const [low, high] = readFileSync('/proc/sys/net/ipv4/ip_local_port_range', 'utf8').trim().split(/\s+/).map(Number);
+    if (low !== undefined && high !== undefined && low <= high) {
+      return low - first >= WORKER_PORTS ? [first, low] : [Math.max(first, high + 1), 65_536];
+    }
+  } catch {
+    // Without procfs, stay below the usual Linux range.
+  }
+  return [first, 32_768];
+}
+
 /**
  * Keep the refusal target and the closed gate outside the kernel's ephemeral range.
  * Otherwise another worker's web server can get the port from listen(0) and serve a real
@@ -95,19 +109,7 @@ const WORKER_PORTS = 8;
  * worker its own ports so another worker's gate can't answer on a closed one.
  */
 async function stablePort(host: string): Promise<number> {
-  let min = 10_081;
-  let end = 32768;
-  try {
-    const [low = end, high = 65535] = readFileSync('/proc/sys/net/ipv4/ip_local_port_range', 'utf8').trim().split(/\s+/).map(Number);
-    if (low - min >= WORKER_PORTS) {
-      end = low;
-    } else {
-      min = Math.max(min, high + 1);
-      end = 65536;
-    }
-  } catch {
-    // Without procfs, stay below the usual Linux range.
-  }
+  const [min, end] = testPortRange();
   const perWorker = Math.floor((end - min) / WORKER_PORTS);
   if (perWorker < 1) {
     throw new Error('no browser test ports outside the ephemeral range');
