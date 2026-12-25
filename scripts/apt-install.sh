@@ -7,8 +7,8 @@
 # The install has no limit, because stopping dpkg can leave the system half configured. With
 # --no-download it can't wait for a mirror either.
 set -euo pipefail
-as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }
-[ $# -gt 0 ] || { echo "usage: $0 PACKAGE..." >&2; exit 2; }
+as_root() { if [[ "$(id -u)" -eq 0 ]]; then "$@"; else sudo "$@"; fi; }
+[[ $# -gt 0 ]] || { echo "usage: $0 PACKAGE..." >&2; exit 2; }
 
 for try in 1 2 3; do
     # shellcheck disable=SC2016  # the inner shell expands it
