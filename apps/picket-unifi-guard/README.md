@@ -246,7 +246,8 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      forwards positive status + `guard_version` entries to `picket-core` in `hello`/heartbeats,
      and raises native Picket System Health alerts (`edge_external_health_failed`,
      `edge_external_health_repaired`, `edge_ap_guard_deploy_failed`,
-     `edge_ap_guard_left_behind`) on failures, staleness, drift repair, AP deployment errors, or a
+     `edge_ap_guard_left_behind`) on failures, staleness, no report
+     within 15 minutes from an installed guard, drift repair, AP deployment errors, or a
      guard that may be left on an AP that is no longer a target. When no guards are installed, Picket stays quiet.
 
 5. **AP / Host-Only Mode (`"role": "ap"`, `egress.ap.example.json`):**
