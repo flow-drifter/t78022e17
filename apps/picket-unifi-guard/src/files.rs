@@ -257,8 +257,8 @@ pub struct ManagedFilePaths<'a> {
     pub bluetooth: BluetoothPaths<'a>,
     pub systemd_dir: Option<&'a Path>,
     pub state_path: &'a Path,
-    /// Where the configuration being applied was read, to stop if it changed since.
-    pub config_path: Option<&'a Path>,
+    /// The configuration being applied and where it was read, to stop if it changed since.
+    pub config: Option<(&'a Path, &'a GuardConfig)>,
 }
 
 impl<'a> ManagedFilePaths<'a> {
@@ -274,8 +274,13 @@ impl<'a> ManagedFilePaths<'a> {
             bluetooth: BluetoothPaths::default(),
             systemd_dir: Some(Path::new(DEFAULT_SYSTEMD_DIR)),
             state_path,
-            config_path: None,
+            config: None,
         }
+    }
+
+    fn ensure_config_unchanged(&self) -> Result<()> {
+        self.config
+            .map_or(Ok(()), |(path, cfg)| ensure_config_unchanged(path, cfg))
     }
 }
 
@@ -560,6 +565,14 @@ fn lock_and_load_ledger_best_effort(state_path: &Path) -> Result<LockedLedger> {
         })
         .ok();
     Ok(LockedLedger { _lock: lock, ledger })
+}
+
+/// Like [`lock_and_load_ledger_best_effort`], for files that restrict something: the wait for the
+/// lock has no limit, and an older configuration must not remove those of a newer one.
+fn lock_and_load_ledger_for_config(paths: ManagedFilePaths<'_>) -> Result<LockedLedger> {
+    let locked = lock_and_load_ledger_best_effort(paths.state_path)?;
+    paths.ensure_config_unchanged()?;
+    Ok(locked)
 }
 
 fn commit_host_file_updates_locked(
@@ -941,7 +954,7 @@ fn reconcile_nginx_files(
     reload: bool,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
-    let mut locked = lock_and_load_ledger_best_effort(paths.state_path)?;
+    let mut locked = lock_and_load_ledger_for_config(paths)?;
     let csp_path = csp_config_path(paths.csp.http_config_dir);
     let ui_nginx_path = ui_nginx_config_path(paths.csp.http_config_dir);
     let uidb_path = uidb_nginx_config_path(paths.csp.http_config_dir);
@@ -1408,17 +1421,17 @@ fn reconcile_syslog_ng_filter(
 
 fn reconcile_bluetooth_modprobe(
     enabled: bool,
-    modprobe_dir: &Path,
-    state_path: &Path,
+    paths: ManagedFilePaths<'_>,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
+    let modprobe_dir = paths.bluetooth.modprobe_dir;
     if enabled {
         fs::create_dir_all(modprobe_dir)
             .with_context(|| format!("cannot create {}", modprobe_dir.display()))?;
     } else if !path_is_dir(modprobe_dir) {
         return Ok(());
     }
-    let mut locked = lock_and_load_ledger_best_effort(state_path)?;
+    let mut locked = lock_and_load_ledger_for_config(paths)?;
     let target = modprobe_bluetooth_path(modprobe_dir);
     let desired = enabled.then(render_modprobe_bluetooth_conf);
 
@@ -1439,7 +1452,7 @@ fn reconcile_bluetooth_modprobe(
     )?;
 
     commit_host_file_updates_locked(
-        state_path,
+        paths.state_path,
         &mut locked,
         &batch.upserts,
         &batch.removed_ledger_paths,
@@ -1452,19 +1465,19 @@ fn reconcile_bluetooth_modprobe(
 
 fn reconcile_bluetooth_udev(
     enabled: bool,
-    udev_rules_dir: &Path,
+    paths: ManagedFilePaths<'_>,
     bluetooth: &dyn BluetoothControl,
     reload: bool,
-    state_path: &Path,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
+    let udev_rules_dir = paths.bluetooth.udev_rules_dir;
     if enabled {
         fs::create_dir_all(udev_rules_dir)
             .with_context(|| format!("cannot create {}", udev_rules_dir.display()))?;
     } else if !path_is_dir(udev_rules_dir) {
         return Ok(());
     }
-    let mut locked = lock_and_load_ledger_best_effort(state_path)?;
+    let mut locked = lock_and_load_ledger_for_config(paths)?;
     let target = udev_bluetooth_path(udev_rules_dir);
     let desired = enabled.then(render_udev_bluetooth_rules);
 
@@ -1493,7 +1506,7 @@ fn reconcile_bluetooth_udev(
     }
 
     commit_host_file_updates_locked(
-        state_path,
+        paths.state_path,
         &mut locked,
         &batch.upserts,
         &batch.removed_ledger_paths,
@@ -1506,21 +1519,19 @@ fn reconcile_bluetooth_udev(
 
 fn reconcile_bluetooth_systemd_dropins(
     enabled: bool,
-    systemd_dir: Option<&Path>,
-    systemd_runtime_dir: &Path,
+    paths: ManagedFilePaths<'_>,
     systemd: &dyn SystemdControl,
     reload: bool,
-    state_path: &Path,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
-    let Some(raw_systemd_dir) = systemd_dir else {
+    let Some(raw_systemd_dir) = paths.systemd_dir else {
         return Ok(());
     };
     let abs_systemd = crate::install::normalize_absolute(raw_systemd_dir)?;
     if !path_is_dir(&abs_systemd) {
         return Ok(());
     }
-    let mut locked = lock_and_load_ledger_best_effort(state_path)?;
+    let mut locked = lock_and_load_ledger_for_config(paths)?;
 
     let mut batch = ReconcileBatch::new();
     let mut known = BTreeSet::new();
@@ -1558,7 +1569,7 @@ fn reconcile_bluetooth_systemd_dropins(
         drop(remove_empty_dir_best_effort(dir));
     }
 
-    if !batch.backups.is_empty() && reload && path_is_dir(systemd_runtime_dir) {
+    if !batch.backups.is_empty() && reload && path_is_dir(paths.systemd_runtime_dir) {
         if let Err(err) = systemd.daemon_reload() {
             rollback_systemd_dropins(&batch);
             return Err(err.context(
@@ -1569,7 +1580,7 @@ fn reconcile_bluetooth_systemd_dropins(
     }
 
     commit_host_file_updates_locked(
-        state_path,
+        paths.state_path,
         &mut locked,
         &batch.upserts,
         &batch.removed_ledger_paths,
@@ -1588,38 +1599,21 @@ fn reconcile_bluetooth_block(
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
     let mut errors = Vec::new();
-    if let Err(err) =
-        reconcile_bluetooth_modprobe(enabled, paths.bluetooth.modprobe_dir, paths.state_path, summary)
-    {
+    if let Err(err) = reconcile_bluetooth_modprobe(enabled, paths, summary) {
         errors.push(format!("{err:#}"));
     }
-    if let Err(err) = reconcile_bluetooth_udev(
-        enabled,
-        paths.bluetooth.udev_rules_dir,
-        controls.bluetooth,
-        reload,
-        paths.state_path,
-        summary,
-    ) {
+    if let Err(err) = reconcile_bluetooth_udev(enabled, paths, controls.bluetooth, reload, summary) {
         errors.push(format!("{err:#}"));
     }
-    if let Err(err) = reconcile_bluetooth_systemd_dropins(
-        enabled,
-        paths.systemd_dir,
-        paths.systemd_runtime_dir,
-        controls.systemd,
-        reload,
-        paths.state_path,
-        summary,
-    ) {
+    if let Err(err) = reconcile_bluetooth_systemd_dropins(enabled, paths, controls.systemd, reload, summary) {
         errors.push(format!("{err:#}"));
     }
     if enabled && reload {
-        match enforce_bluetooth_runtime(
-            paths.bluetooth,
-            path_is_dir(paths.systemd_runtime_dir),
-            controls.bluetooth,
-        ) {
+        let systemd_running = path_is_dir(paths.systemd_runtime_dir);
+        match paths
+            .ensure_config_unchanged()
+            .and_then(|()| enforce_bluetooth_runtime(paths.bluetooth, systemd_running, controls.bluetooth))
+        {
             Ok(enforced) => summary.bluetooth_enforced = enforced,
             Err(err) => errors.push(format!("{err:#}")),
         }
@@ -2038,13 +2032,8 @@ fn apply_managed_files_inner(
         }
     }
 
-    let config_unchanged = || {
-        paths
-            .config_path
-            .map_or(Ok(()), |path| ensure_config_unchanged(path, cfg))
-    };
     // A check reaches this only after its repairs of the chains and the backstop.
-    config_unchanged()?;
+    paths.ensure_config_unchanged()?;
 
     let mut summary = ApplyFilesSummary::default();
     let mut errors: Vec<String> = Vec::new();
@@ -2082,16 +2071,13 @@ fn apply_managed_files_inner(
             &mut errors,
         );
 
-        // Again, as the steps before may have hung: an older configuration could lift the block.
-        if let Err(err) = config_unchanged().and_then(|()| {
-            reconcile_bluetooth_block(
-                cfg.bluetooth_block.enabled,
-                paths,
-                controls,
-                opts.reload,
-                &mut summary,
-            )
-        }) {
+        if let Err(err) = reconcile_bluetooth_block(
+            cfg.bluetooth_block.enabled,
+            paths,
+            controls,
+            opts.reload,
+            &mut summary,
+        ) {
             errors.push(format!("{err:#}"));
         }
     }
@@ -2131,7 +2117,7 @@ pub fn apply_managed_files(
 ) -> Result<ApplyFilesSummary> {
     let state_path = state_path_for(config_path);
     let paths = ManagedFilePaths {
-        config_path: Some(config_path),
+        config: Some((config_path, cfg)),
         ..ManagedFilePaths::for_state(&state_path)
     };
     with_system_controls(|controls| apply_managed_files_with(cfg, paths, controls, opts))
@@ -3483,7 +3469,7 @@ mod tests {
                 },
                 systemd_dir: None,
                 state_path: &self.state_path,
-                config_path: None,
+                config: None,
             }
         }
 
@@ -4963,13 +4949,13 @@ mod tests {
     }
 
     #[test]
-    fn an_older_config_does_not_lift_the_bluetooth_block() {
+    fn an_older_config_does_not_remove_the_files_of_a_newer_one() {
         let env = TestEnv::new();
         env.enable_bluetooth_host_dirs();
         let config_path = env.http_dir.join("egress.json");
         let read = |block: bool| {
             let json = format!(
-                r#"{{"bluetooth_block": {{"enabled": {block}}}, "uidb_loopback": {{"enabled": false}}}}"#
+                r#"{{"bluetooth_block": {{"enabled": {block}}}, "console_csp": {{"enabled": {block}}}, "uidb_loopback": {{"enabled": false}}}}"#
             );
             fs::write(&config_path, json).unwrap();
             crate::config::load_config(&config_path).unwrap()
@@ -4985,38 +4971,54 @@ mod tests {
             bluetooth: &bluetooth,
             guard_chains: &GuardChainScan::default,
         };
-        let paths = ManagedFilePaths {
-            config_path: Some(&config_path),
-            ..env.paths()
+        let paths = |cfg| ManagedFilePaths {
+            config: Some((&config_path, cfg)),
+            ..env.paths_with_etc_systemd()
         };
         let opts = ApplyFilesOptions {
             dry_run: false,
             reload: true,
             http_only: false,
         };
-        let rules = udev_bluetooth_path(&env.udev_rules_dir);
+        let files = [
+            udev_bluetooth_path(&env.udev_rules_dir),
+            modprobe_bluetooth_path(&env.modprobe_dir),
+            bluetooth_systemd_dropin_path(&env.etc_systemd_dir, "bluetooth.service"),
+            csp_config_path(&env.http_dir),
+        ];
+        let present = || files.iter().filter(|f| f.try_exists().unwrap()).count();
 
         // Another command applies the new configuration while this one hangs with the old one.
         let old = read(false);
         let new = read(true);
-        apply_managed_files_with(&new, paths, &controls, opts).unwrap();
-        assert!(rules.try_exists().unwrap());
+        apply_managed_files_with(&new, paths(&new), &controls, opts).unwrap();
+        assert_eq!(present(), files.len());
 
-        let err = apply_managed_files_with(&old, paths, &controls, opts).unwrap_err();
+        let err = apply_managed_files_with(&old, paths(&old), &controls, opts).unwrap_err();
         assert!(format!("{err:#}").contains("changed since"), "{err:#}");
         let mut state = ManagedFileCheckState::default();
-        check_and_repair_managed_files_with(&old, true, paths, &controls, &mut state);
+        check_and_repair_managed_files_with(&old, true, paths(&old), &controls, &mut state);
         assert!(!state.repaired);
         assert!(
             state.rule_failures.iter().any(|f| f.contains("changed since")),
             "{:?}",
             state.rule_failures
         );
-        assert!(rules.try_exists().unwrap());
+        assert_eq!(present(), files.len());
+
+        // The same when it changed while a part waited for the lock of the ledger.
+        let mut summary = ApplyFilesSummary::default();
+        reconcile_bluetooth_block(false, paths(&old), &controls, true, &mut summary).unwrap_err();
+        reconcile_nginx_files(None, None, None, paths(&old), &nginx, true, &mut summary).unwrap_err();
+        let service = vec!["bluetooth.service".to_string()];
+        bluetooth.active_services.replace(service.clone());
+        reconcile_bluetooth_block(true, paths(&old), &controls, true, &mut summary).unwrap_err();
+        assert_eq!(*bluetooth.active_services.borrow(), service);
+        assert_eq!(present(), files.len());
 
         let old = read(false);
-        apply_managed_files_with(&old, paths, &controls, opts).unwrap();
-        assert!(!rules.try_exists().unwrap());
+        apply_managed_files_with(&old, paths(&old), &controls, opts).unwrap();
+        assert_eq!(present(), 0);
     }
 
     #[test]

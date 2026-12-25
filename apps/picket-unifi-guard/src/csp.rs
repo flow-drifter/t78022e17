@@ -227,6 +227,7 @@ pub(crate) fn atomic_write_bytes_with_mode(
     content: &[u8],
     mode: u32,
     owner: Option<(u32, u32)>,
+    before_rename: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let parent = path
         .parent()
@@ -258,6 +259,10 @@ pub(crate) fn atomic_write_bytes_with_mode(
         return Err(err).with_context(|| format!("cannot write {}", tmp.display()));
     }
     drop(file);
+    if let Err(err) = before_rename() {
+        drop(fs::remove_file(&tmp));
+        return Err(err);
+    }
     if let Err(err) = fs::rename(&tmp, path) {
         drop(fs::remove_file(&tmp));
         return Err(err).with_context(|| format!("cannot rename {} to {}", tmp.display(), path.display()));
@@ -270,7 +275,7 @@ pub(crate) fn atomic_write_bytes_with_mode(
 
 pub(crate) fn atomic_write_bytes_0644(path: &Path, content: &[u8]) -> Result<()> {
     // NOSONAR: managed host integration files must be readable by nginx/unifi-core/systemd/syslog-ng
-    atomic_write_bytes_with_mode(path, content, 0o644, None)
+    atomic_write_bytes_with_mode(path, content, 0o644, None, || Ok(()))
 }
 
 pub(crate) fn atomic_write_0644(path: &Path, content: &str) -> Result<()> {
