@@ -365,6 +365,70 @@ async fn a_closed_edge_answers_no_client_until_core_sends_a_config_that_runs() {
     r.shutdown().await;
 }
 
+/// A closed edge reaches core, which names the stored config, held back after three killed attempts
+/// (#2393). The stored assignment stays while core names the same one, so a start without core serves
+/// again. One that core replaced meanwhile doesn't come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_edge_keeps_its_assignment_while_core_names_the_same_one() {
+    use picket_api::session::ActivationState::Blocked;
+    use picket_edge::oom::{KILLED_REFUSE_AFTER, KilledAttempts, cause, target_key};
+    for replaced in [false, true] {
+        let (up, core, d) = (upstream().await, MockCore::start().await, dirs());
+        let b = build_bundle("b", &["||blocked.example^"], None);
+        let head = publish(&core, &b.head, &b.blobs);
+        let mut cfg = config(&up, Some(&head), false);
+        store(&core, &d, std::slice::from_ref(&cfg)).await;
+        let stored = StateStore::load(&d.data.join("state.json")).unwrap();
+        let id = core.config_id();
+        let killed = KilledAttempts {
+            target: target_key(&id, &[("b".to_owned(), head)].into(), &Default::default()),
+            object: id.clone(),
+            config: id.clone(),
+            kills: KILLED_REFUSE_AFTER,
+            cause: cause::OOM_KILL.into(),
+            at: picket_api::time::Timestamp::now(),
+            served: true,
+            version: picket_api::release_version().to_owned(),
+        };
+        stored.update(|s| s.killed = Some(killed)).unwrap();
+        crashed(&d, 3);
+        if replaced {
+            cfg["lan"] = json!({"profile": "default", "clients": {"127.0.0.9": {"profiles": ["default"]}}});
+            core.set_config(&cfg);
+            assert_eq!(core.config_id(), id, "the same config");
+        }
+
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let r = start(&d).await;
+        let edge = Arc::clone(&r.edge);
+        let blocked = |a: &picket_api::session::ActivationStatus| a.state == Blocked;
+        let held_back = || edge.convergence.load().activation.as_ref().is_some_and(blocked);
+        assert!(wait_until(T, held_back).await);
+        assert!(!replaced || wait_until(T, || edge.assignment.held().is_none()).await);
+        // Nor does naming it all again change that. Rounds run one after the other, so a round is over
+        // once the next one fetches.
+        for again in ["again", "and again"] {
+            let n = core.with(|s| s.fetches.len());
+            core.changed(again);
+            assert!(wait_until(T, || core.with(|s| s.fetches.len()) > n).await);
+        }
+        assert_eq!(edge.assignment.held().is_some(), !replaced);
+        assert_eq!(edge.active().config, None);
+        drop(edge);
+        r.shutdown().await;
+
+        write_edge_json(&d.config, None, json!({}));
+        let r = start(&d).await;
+        if replaced {
+            assert!(wait_until(T, || r.edge.active().config.is_some()).await);
+            assert!(r.edge.assignment.held().is_none());
+        } else {
+            answers(&r).await;
+        }
+        r.shutdown().await;
+    }
+}
+
 /// Once the config is live nothing counts, or a client that finds a query that crashes the edge
 /// could take its newest config away.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
