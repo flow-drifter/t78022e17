@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use ipnet::{IpNet, Ipv4Net};
 use picket_unifi::ledger::{ResourceKind, StateLedger};
 
+use crate::boots;
 use crate::command::{system_command, timed_out};
 use crate::config::{GuardConfig, Mode, Proto, ResolvedUids, ensure_config_unchanged, iface_pattern_matches};
 use crate::fail_fast;
@@ -1751,6 +1752,9 @@ pub fn print_status(cfg: &GuardConfig, uids: &ResolvedUids, out: &mut impl Write
         uids.picket_uid,
         uids.ntp_uid
     )?;
+    if cfg.basic {
+        writeln!(out, "{}\nNOTE: {}", boots::message(cfg), boots::PROVISION_HINT)?;
+    }
     for family in [Family::V4, Family::V6] {
         let ipt = family.iptables_bin();
         writeln!(out, "\n=== {} *raw OUTPUT ===", family.label())?;

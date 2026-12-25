@@ -3,6 +3,7 @@
 mod stderr;
 
 mod bluetooth;
+mod boots;
 mod check;
 mod command;
 mod config;
@@ -78,6 +79,9 @@ enum Commands {
         /// Print rendered iptables-restore rules without applying them.
         #[arg(long)]
         dry_run: bool,
+        /// Go back from the basic rules to the full guard, and count boots without a LAN network anew.
+        #[arg(long, conflicts_with = "dry_run")]
+        reset_boots: bool,
     },
     /// Reconcile add-only UniFi OS integration files (nginx CSP/badge/UIDB, Core override, log filters, Bluetooth block).
     ApplyFiles {
@@ -250,13 +254,36 @@ fn is_ap(cfg: &Result<GuardConfig>) -> bool {
     cfg.as_ref().is_ok_and(|cfg| cfg.role == Role::Ap)
 }
 
-fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
+fn cmd_apply(config_path: &Path, dry_run: bool, reset_boots: bool) -> Result<bool> {
     // Before the configuration is read, so that a run that waited doesn't load an older one.
     let _firewall = fail_fast::lock(&state_path_for(config_path));
+    let reset = if reset_boots {
+        load_config(config_path)
+            .and_then(|cfg| boots::reset(config_path, &cfg.lan_interfaces, false))
+            .context("the guard may still load its basic rules only")
+    } else {
+        Ok(())
+    };
+    let applied = apply_and_clear(config_path, dry_run);
+    // Only now, so that writing to a slow disk doesn't hold up the chains.
+    if !dry_run
+        && !reset_boots
+        && load_config(config_path).is_ok_and(|cfg| cfg.role == Role::Gateway)
+        && let Err(err) = boots::count(config_path)
+    {
+        eprintln!("WARNING: cannot count boots without a LAN network: {err:#}");
+    }
+    applied.and_then(|ok| reset.map(|()| ok))
+}
+
+fn apply_and_clear(config_path: &Path, dry_run: bool) -> Result<bool> {
     let cfg = load_config(config_path);
     if is_ap(&cfg) {
         println!("Skipping gateway iptables firewall apply (role=ap).");
         return Ok(true);
+    }
+    if let Some(basic) = cfg.as_ref().ok().filter(|cfg| cfg.basic) {
+        eprintln!("WARNING: {}", boots::message(basic));
     }
     let applied = match &cfg {
         Ok(cfg) => apply_firewall(cfg, config_path, dry_run),
@@ -481,11 +508,14 @@ fn cmd_console_ui(config_path: &Path, enabled: bool, target: ConsoleUiTarget) ->
         bail!("console-ui is only supported on gateway role (config specifies role=ap)");
     }
     let cfg = set_console_ui_enabled(config_path, enabled, target.update_badge(), target.update_csp())?;
+    if existing.basic {
+        println!("NOTE: the guard has only its basic rules now. The CSP comes back with the full guard.");
+    }
     if !cfg.console_badge.enabled {
         remove_public_status_file(Path::new(DEFAULT_PUBLIC_STATUS_FILE))?;
     }
     let summary = apply_managed_files(
-        &cfg,
+        &load_config(config_path)?,
         config_path,
         ApplyFilesOptions {
             dry_run: false,
@@ -563,6 +593,9 @@ fn cmd_check(config_path: &Path, repair: bool, allow_untested_model: bool) -> Re
             return Err(err);
         }
         return run_check_ap(&cfg, repair, config_path, &state_path);
+    }
+    if repair && let Err(err) = boots::check(config_path, &cfg.lan_interfaces) {
+        eprintln!("WARNING: cannot tell whether a LAN network has an address: {err:#}");
     }
     let uids = match resolve_uids(&cfg) {
         Ok(u) => u,
@@ -959,7 +992,22 @@ fn cmd_uninstall(config_path: &Path, systemd_dir: &Path, force: bool) -> Result<
         role,
         &state_path,
     )?;
+    if let Err(err) = boots::remove(config_path) {
+        eprintln!("WARNING: {err:#}");
+    }
     Ok(true)
+}
+
+/// Starts to count boots anew for the version just installed, with the full guard.
+fn reset_boots_after_install(config_path: &Path) {
+    let _firewall = fail_fast::lock(&state_path_for(config_path));
+    let reset = load_config(config_path).and_then(|cfg| match cfg.role {
+        Role::Gateway => boots::reset(config_path, &cfg.lan_interfaces, true),
+        Role::Ap => Ok(()),
+    });
+    if let Err(err) = reset {
+        eprintln!("WARNING: cannot count boots anew; the guard may still load its basic rules only: {err:#}");
+    }
 }
 
 /// The time for all waits of the commands that UniFi's services or systemd wait for: less than their
@@ -1020,6 +1068,7 @@ fn run(cli: Cli) -> Result<bool> {
                 effective_role,
                 effective_allow_untested,
             )?;
+            reset_boots_after_install(&cli.config);
             Ok(true)
         }
         Commands::Uninstall { systemd_dir, force } => cmd_uninstall(&cli.config, &systemd_dir, force),
@@ -1029,7 +1078,7 @@ fn run(cli: Cli) -> Result<bool> {
             println!("{}", format_probe_outcome_line(&outcome));
             Ok(true)
         }
-        Commands::Apply { dry_run } => cmd_apply(&cli.config, dry_run),
+        Commands::Apply { dry_run, reset_boots } => cmd_apply(&cli.config, dry_run, reset_boots),
         Commands::ApplyFiles {
             dry_run,
             no_reload,

@@ -348,6 +348,57 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
   systemd-timesyncd when a default route comes up with the clock unsynchronised, with or without
   the guard (`packaging/edge/picket-edge-timesync.service`).
 
+## Boots without networks
+
+A fault in the guard could keep UniFi from setting its networks up, as #2357 did, and then nobody can
+log in to repair it. So the guard counts boots and steps back by itself.
+
+- **What counts:** a boot in which no interface of `lan_interfaces` got an IPv4 address. A cable or a
+  connected device doesn't matter. `apply` counts each boot after it has loaded the chains, or tried to, and `check --repair`, first
+  about two minutes later, sets the count to zero when it finds an address. So a boot that hangs or is
+  cut short in between counts too, and three quick restarts in a row are enough.
+- **After three in a row** the next boot starts with the **basic rules**: the `*raw` chains, which block
+  the gateway's own traffic as before, and `PICKET-EGRESS-NAT`, which Picket needs while the SNAT rules are
+  in UniFi. The guard removes its other files (Bluetooth block, log filters, CSP, `uidb_loopback`)
+  except the console badge. `check --repair` and `watch` change nothing in UniFi. systemd and the kernel
+  may have read the removed files already, so for those it helps from the boot after.
+- **`check` fails meanwhile** and says why, as do `status`, Core and, once you are signed in, the console
+  badge. A good boot or a change to `egress.json` doesn't end it, but the reload that puts such a change
+  into effect does.
+- **In monitor mode** only the SNAT rules in UniFi block anything. They aren't updated meanwhile, so a new
+  WAN address isn't covered.
+- **It can't help if the cause is what the guard set up in UniFi** (NAT rules, firewall groups, WAN SLA,
+  NTP servers). They are stored in UniFi's own configuration and stay there, even without the guard.
+
+To go back to the full guard, over SSH:
+
+1. If the guard has set up its part in UniFi and that may be the cause, take it back. This needs UniFi's
+   Network application, but no LAN network. Also set `backstop.enabled` to `false` in `egress.json`,
+   or `check --repair` provisions it again:
+
+   ```sh
+   /data/picket-unifi-guard/picket-unifi-guard unprovision-unifi --restore-ntp
+   ```
+
+2. Reload the guard, or install another version. The files come back with the second unit or the next
+   regular check:
+
+   ```sh
+   systemctl reload picket-unifi-guard.service picket-unifi-guard-files.service
+   ```
+
+   If systemd refuses the reload because the guard's unit isn't active, run
+   `/data/picket-unifi-guard/picket-unifi-guard apply --reset-boots`.
+
+**A gateway without a LAN network** isn't counted: the count starts only once an address was found since
+the last reload. If you remove the last LAN network on purpose, the guard falls back once,
+after three boots. Reload it, and it stays with the full guard. So after a reload without any LAN network
+it doesn't step back again until it has found one; after an install it still does.
+
+The count is in `boots.json` next to `egress.json`. `apply` writes it to the disk last. That write has no
+limit of its own: if the disk hangs, UniFi's services wait until systemd gives up on the guard's unit, after
+about two minutes.
+
 ## Building
 
 Host tests and lint:
