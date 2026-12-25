@@ -311,6 +311,8 @@ pub struct GuardConfig {
     pub bluetooth_block: BluetoothBlockConfig,
     pub health_report: HealthReportConfig,
     pub check: CheckConfig,
+    /// The guard fell back to its basic rules (see [`crate::boots`]). Not part of the file.
+    pub basic: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1444,13 +1446,22 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
         bluetooth_block,
         health_report,
         check,
+        basic: false,
     })
 }
 
 pub fn load_config(path: &Path) -> Result<GuardConfig> {
     let text =
         fs::read_to_string(path).with_context(|| format!("cannot read config file {}", path.display()))?;
-    let cfg = parse_config_str(&text)?;
+    let mut cfg = parse_config_str(&text)?;
+    if cfg.role == Role::Gateway && crate::boots::basic(path) {
+        cfg.basic = true;
+        cfg.console_csp.enabled = false;
+        cfg.uidb_loopback.enabled = false;
+        cfg.log_filters.systemd = false;
+        cfg.log_filters.syslog_ng = false;
+        cfg.bluetooth_block.enabled = false;
+    }
     if let Some(status_file) = cfg.check.status_file.as_deref() {
         let state_path = crate::state::state_path_for(path);
         if crate::check::is_reserved_state_or_lock_path(Path::new(status_file), Some(&state_path)) {

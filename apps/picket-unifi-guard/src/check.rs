@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::boots;
 use crate::command::{SystemCommand, deadline, ensure_time_for_unifi, system_command};
 use crate::config::{
     DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, GuardConfig, HealthReportConfig,
@@ -2042,7 +2043,9 @@ pub fn run_check(
     let (probe_uid, probe_gid) = resolve_probe_user(cfg, uids)?;
     let mut chains = check_and_repair_chains(cfg, uids, repair, config_path, state_path)?;
     drop(firewall);
-    check_and_repair_backstop_snat(cfg, repair, config_path, state_path, &mut chains);
+    if !cfg.basic {
+        check_and_repair_backstop_snat(cfg, repair, config_path, state_path, &mut chains);
+    }
     // Only now: they don't keep the backstop from being repaired.
     chains.rule_failures.extend(rules_left);
     let ChainCheckResult {
@@ -2065,6 +2068,9 @@ pub fn run_check(
         repaired_issues,
     } = file_state;
     check_untracked_unifi_resources(cfg, state_path, &mut warnings);
+    if cfg.basic {
+        warnings.push(boots::PROVISION_HINT.to_string());
+    }
 
     let (route_failures, has_v6_default) = collect_route_failures(cfg);
     let (targets, outcomes) = run_probe_suite(cfg, probe_uid, probe_gid, has_v6_default);
@@ -2090,6 +2096,10 @@ pub fn run_check(
     let mut failures = evaluate_check_results(cfg.mode, &rule_failures, &route_failures, &paired);
     if let WatchCheckOutcome::Failed(f) = watch_outcome {
         failures.push(f);
+    }
+    if cfg.basic {
+        // Last: the reports show the first failure, and this one says that the traffic is blocked.
+        failures.push(boots::message(cfg));
     }
     let persisted = persist_status_best_effort(cfg, repaired, &repaired_issues, &failures, &warnings);
     // Only now, so that a slow DNS server doesn't hold up the report.

@@ -337,7 +337,7 @@ impl LiveWatchBackend {
                 return ReconcileStatus::RetryableError;
             }
         };
-        if !cfg.backstop.enabled || !cfg.backstop.gateway_ips.is_empty() {
+        if cfg.basic || !cfg.backstop.enabled || !cfg.backstop.gateway_ips.is_empty() {
             self.group_missing_for = None;
             return ReconcileStatus::NoChange;
         }
@@ -383,7 +383,7 @@ impl WatchBackend for LiveWatchBackend {
                 return ReconcileStatus::RetryableError;
             }
         };
-        if !cfg.backstop.enabled || !cfg.backstop.gateway_ips.is_empty() {
+        if cfg.basic || !cfg.backstop.enabled || !cfg.backstop.gateway_ips.is_empty() {
             self.group_missing_for = None;
             return ReconcileStatus::NoChange;
         }

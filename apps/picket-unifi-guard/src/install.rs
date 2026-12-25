@@ -133,7 +133,7 @@ pub fn render_unit_guard(install_dir: &Path, config_path: &Path) -> Result<Strin
          Restart=on-failure\n\
          RestartSec=5\n\
          ExecStart={bin} --config {cfg} apply\n\
-         ExecReload={bin} --config {cfg} apply\n\
+         ExecReload={bin} --config {cfg} apply --reset-boots\n\
          {GUARD_TIMEOUTS}\
          Environment=MALLOC_ARENA_MAX=2\n\
          MemoryHigh=48M\n\
