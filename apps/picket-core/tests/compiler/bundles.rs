@@ -279,7 +279,7 @@ fn decisions(c: &Core, head: &str) -> BTreeMap<String, String> {
 }
 
 /// A bundle's key-set files as its row names them.
-async fn key_files(c: &Core, bundle: &str) -> Vec<picket_core::store::keys::FileRow> {
+pub(super) async fn key_files(c: &Core, bundle: &str) -> Vec<picket_core::store::keys::FileRow> {
     let b = bundle.to_string();
     c.state
         .db
