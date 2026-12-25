@@ -8,12 +8,12 @@
 //! use goes once `last_used_at` is older than `retention.short_term`.
 //! The `bundle_version_blobs` rows that no other retained version lies in go with it, and a bundle
 //! blob nothing names (`crate::blobs::unreferenced`: no retained version, nor a row of another kind)
-//! is deleted (its row, then its file) once it is an hour old and no build in progress names it
+//! is deleted once it is an hour old and no build in progress names it
 //! (`bundle_build_blobs`: a build registers its blobs there before writing their files, and marks the
 //! older ones its head reuses that its bundle's published version doesn't name. So a build between
 //! writing its files and its commit never loses one; a failed or interrupted build's mark goes and
 //! its files are collected like any).
-//! The files go in the same writer turn as their rows, right after the commit: a build that
+//! The files go in the same writer turn as their rows ([`crate::blobs::collect`]): a build that
 //! registers the same content meanwhile (its registration is a write) comes after the file is
 //! gone, so it writes the file again rather than finding it present and then losing it.
 //!
@@ -225,22 +225,12 @@ impl RetentionHook for BundleRetention {
                     };
                     gone.retain(|bh| !pinned.bundles.contains(bh));
                     super::store::drop_versions(&tx, &gone)?;
+                    tx.commit()?;
                     // Bundle blobs nothing names: no retained version or build in progress, nor
                     // a row of another kind naming the same bytes (`crate::blobs` Collection).
-                    let blobs = crate::blobs::unreferenced(
-                        &tx,
-                        &[crate::blobs::kind::BUNDLE],
-                        Some(&grace),
-                        BLOB_CHUNK,
-                    )?;
-                    for b in &blobs {
-                        tx.execute("DELETE FROM blobs WHERE blake3 = ?1", [b])?;
-                    }
-                    tx.commit()?;
-                    // Still in the writer's turn (module docs): no build can register one of
-                    // these between the commit and the removal.
-                    remove_unreferenced_blobs(&data_dir, &blobs);
-                    let more = crate::util::sat_i64(gone.len()) >= CHUNK || crate::util::sat_i64(blobs.len()) >= BLOB_CHUNK;
+                    let kinds = [crate::blobs::kind::BUNDLE];
+                    let blobs = crate::blobs::collect(c, &data_dir, &kinds, Some(&grace), BLOB_CHUNK)?;
+                    let more = blobs || crate::util::sat_i64(gone.len()) >= CHUNK;
                     Ok::<_, anyhow::Error>(more)
                 })
                 .await?;
@@ -316,20 +306,4 @@ fn stamp_in_use(
         stamp.execute(params![b, h, now])?;
     }
     Ok(())
-}
-
-fn remove_unreferenced_blobs(data_dir: &std::path::Path, blobs: &[String]) {
-    for b in blobs {
-        if let Ok(p) = crate::blobs::path(data_dir, b)
-            && let Err(e) = std::fs::remove_file(&p)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                blob = %b,
-                path = %p.display(),
-                error = %e,
-                "cannot remove unreferenced bundle blob"
-            );
-        }
-    }
 }
