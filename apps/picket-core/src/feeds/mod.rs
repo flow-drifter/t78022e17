@@ -369,6 +369,7 @@ struct ProviderRt {
     /// A first check is wanted (a new provider, or a feed created again once its purge is done):
     /// it carries no `min_interval` over, whatever other cause joins it, until a check is taken.
     first: bool,
+    /// When the last check started, as `feed_provider_state.last_check_at` stores it.
     last_check: Option<Timestamp>,
     /// The error backoff after a failed check. It counts while the provider has no enabled feed,
     /// whose ask holds the backoff otherwise.
@@ -1031,12 +1032,13 @@ impl Feeds {
         self.with(|i| i.feeds.get(feed).and_then(|f| f.floor)).flatten()
     }
 
-    /// Sets what a provider check that started under trigger `used` left: its time, the
-    /// consecutive failed checks up to it, and the trigger's next time, from the provider's
-    /// current definition (a trigger edited during the check decides at once), and makes the
-    /// provider's due time follow its feeds' asks. Returns the trigger's next time, and whether
-    /// the trigger is no longer `used` (the feeds' asks the check stored are then the old
-    /// trigger's: [`Feeds::trigger_edited`] derives them again).
+    /// Sets what a provider check that started under trigger `used` left: its start (`started`:
+    /// `min_interval` counts from there, or every check would run later than the one before by the
+    /// time that one took), the consecutive failed checks up to its end (`at`), and the trigger's
+    /// next time, from the provider's current definition (a trigger edited during the check decides
+    /// at once), and makes the provider's due time follow its feeds' asks. Returns the trigger's next
+    /// time, and whether the trigger is no longer `used` (the feeds' asks the check stored are then
+    /// the old trigger's: [`Feeds::trigger_edited`] derives them again).
     ///
     /// `source_gen` is the provider source generation the check ran under. An edit of the source
     /// while it ran (a newer generation: a source, module, config or proxy change) reset the
@@ -1047,6 +1049,7 @@ impl Feeds {
     pub(crate) fn provider_checked(
         &self,
         provider: &str,
+        started: Timestamp,
         at: Timestamp,
         failures: u32,
         used: &Trigger,
@@ -1058,8 +1061,8 @@ impl Feeds {
                 let trigger = p.def.as_ref().map_or(used, |d| &d.trigger);
                 let changed = trigger != used;
                 if p.generations.source == source_gen {
-                    p.trigger_next = schedule::trigger_next(trigger, at, Some(at));
-                    p.last_check = Some(at);
+                    p.trigger_next = schedule::trigger_next(trigger, at, Some(started));
+                    p.last_check = Some(started);
                     p.ask = failure_ask(at, failures);
                 }
                 p.cause = None;
@@ -3905,6 +3908,24 @@ mod lifecycle_tests {
         assert!(tick(&f, now + secs(121)).is_empty(), "once");
     }
 
+    /// `min_interval` counts from a check's start: the time a check takes doesn't delay the next.
+    #[test]
+    fn min_interval_counts_from_the_start_of_a_check() {
+        let f = feeds_with(120);
+        let now = "2026-11-21T12:00:00Z".parse::<Timestamp>().unwrap();
+        let cron = Trigger::Cron {
+            cron: "*/2 * * * *".into(),
+            jitter: DurationStr::secs(0),
+            min_interval: DurationStr::minutes(2),
+        };
+        rt(&f, |p| p.def.as_mut().unwrap().trigger = cron.clone());
+        claimed(&f, now);
+        let source = rt(&f, |p| p.generations.source);
+        let r = f.provider_checked(P, now, now + secs(30), 0, &cron, source);
+        assert_eq!(r.trigger_next, Some(now + secs(120)));
+        assert_eq!(f.last_check(P), Some(now));
+    }
+
     /// Issue #65: a weekly choice finished after its feed's learner was dropped (a new model
     /// epoch) doesn't bring the learner back.
     #[test]
@@ -4275,7 +4296,7 @@ mod lifecycle_tests {
         });
         let used = rt(&f, |p| p.def.as_ref().unwrap().trigger.clone());
         let source = rt(&f, |p| p.generations.source);
-        f.provider_checked(P, now, 0, &used, source);
+        f.provider_checked(P, now, now, 0, &used, source);
         let _ = f.complete(P, now);
         assert_eq!(
             tick(&f, now + secs(1)),

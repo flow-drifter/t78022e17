@@ -448,7 +448,15 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         .get(&pdef.module)
         .ok_or_else(|| anyhow!("{:?} is not a download module", pdef.module))?;
     let now = state.clock.now();
-    let cron = matches!(pdef.trigger, Trigger::Cron { .. });
+    // A feed whose `! Expires:` floor ends moments from now is covered too: the provider's next
+    // cron time, when it would be checked otherwise, is a whole period away.
+    let floors_from = match &pdef.trigger {
+        Trigger::Cron { jitter, .. } => Some(picket_api::time::saturating_add(
+            now,
+            schedule::cron_slack(*jitter),
+        )),
+        _ => None,
+    };
     // The feeds this check covers (step 1).
     let mut candidates: Vec<FeedDef> = state
         .feeds
@@ -457,7 +465,8 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         .filter(|f| f.enabled)
         // "Check now" bypasses the trigger, a cron feed's `! Expires:` floor included.
         .filter(|f| {
-            cause == Cause::CheckNow || !(cron && state.feeds.floor(&f.id).is_some_and(|fl| fl > now))
+            cause == Cause::CheckNow
+                || floors_from.is_none_or(|t| state.feeds.floor(&f.id).is_none_or(|fl| fl <= t))
         })
         .collect();
     // A first check that starts within `min_interval` of the provider's last check (the new feeds
@@ -1598,7 +1607,7 @@ async fn finish_feeds(
         trigger_commit_gen: expected_trigger_gen,
     } = state
         .feeds
-        .provider_checked(&provider, now_done, failures, &pdef.trigger, provider_gen);
+        .provider_checked(&provider, now, now_done, failures, &pdef.trigger, provider_gen);
     if let Some(retry_at) = sqs_retry_at {
         state.feeds.retry_at(&provider, retry_at);
     }
