@@ -113,6 +113,7 @@ pub fn condition_alert(kind: &str) -> Option<(crate::alerts::Delayed, Severity)>
         c::START_FALLBACK => (delayed::EDGE_START_FALLBACK, Severity::Critical),
         c::DIAG_OFF_SSD => (delayed::EDGE_DIAG_OFF_SSD, Severity::Warning),
         c::SPOOL_OFF_SSD => (delayed::EDGE_SPOOL_OFF_SSD, Severity::Warning),
+        c::BUNDLES_OFF_SSD => (delayed::EDGE_BUNDLES_OFF_SSD, Severity::Warning),
         c::PROXY_UNREACHABLE => (delayed::EDGE_PROXY_UNREACHABLE, Severity::Warning),
         c::UNIFI_ASSIGNMENT => (delayed::EDGE_UNIFI_ASSIGNMENT, Severity::Critical),
         c::UNIFI_CONTROLLER => (delayed::EDGE_UNIFI_CONTROLLER, Severity::Warning),
@@ -192,6 +193,24 @@ fn redirect_blocked_title(detail: Option<&Value>) -> String {
         "UniFi's firewall may block DNS of networks redirected to Picket. {}{more}",
         zones.join(". ")
     )
+}
+
+/// What an edge says of its bundle files off the SSD (`bundles_off_ssd`).
+fn bundles_off_ssd_title(key: &str, detail: Option<&Value>) -> String {
+    let field = |name: &str| detail.and_then(|d| d[name].as_str());
+    let why = match field("reason") {
+        Some("no_room") => "too little space is free there",
+        Some("write_limit") => "it has written as much there today as it allows itself",
+        Some("fetch") => "core doesn't send a file",
+        _ => "a file can't be read or written",
+    };
+    if key == "update" {
+        format!("a new configuration waits, as its lists don't fit on the gateway's own storage ({why})")
+    } else if field("state") == Some("in_use") {
+        "it keeps its lists on the gateway's own storage while its SSD is down".into()
+    } else {
+        format!("its lists aren't all on the gateway's own storage yet ({why})")
+    }
 }
 
 fn condition_title(c: &Condition, name: &str) -> String {
@@ -379,6 +398,7 @@ fn condition_title(c: &Condition, name: &str) -> String {
                 _ => "writes to the SSD fail",
             }
         ),
+        "bundles_off_ssd" => bundles_off_ssd_title(key, c.detail.as_ref()),
         "external_health_failed" => {
             let check_name = crate::util::sanitize_for_message(key, 64);
             match c.detail.as_ref().and_then(|d| d["status"].as_str()) {
@@ -532,6 +552,12 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
              rm -rf /data/picket-unifi-guard"
                 .into(),
         ),
+        "bundles_off_ssd" if c.key.as_deref() == Some("update") => Some(
+            "The edge goes on with the lists and settings it had when this began. Every other change in the \
+             new configuration waits too. The edge takes it by itself once it fits. Sooner than that: free \
+             space on the gateway, bring its SSD back, or take the bundle with the large lists out of the profiles."
+                .into(),
+        ),
         "unifi_nat" => Some(format!(
             "Check the gateway's UniFi controller write permissions and Policy Table NAT rules for port 53 \
              (target port {dns_port}). Remove any conflicting administrator rule or dismiss released entries once checked."
@@ -562,6 +588,7 @@ pub const CONDITION_ALERT_KINDS: &[&str] = &[
     "edge_start_fallback",
     "edge_diag_off_ssd",
     "edge_spool_off_ssd",
+    "edge_bundles_off_ssd",
     "edge_proxy_unreachable",
     "edge_unifi_assignment",
     "edge_unifi_controller",
@@ -3612,6 +3639,7 @@ mod tests {
             "start_fallback",
             "diag_off_ssd",
             "spool_off_ssd",
+            "bundles_off_ssd",
             "proxy_unreachable",
             "unifi_assignment",
             "unifi_controller",
@@ -3628,7 +3656,7 @@ mod tests {
             assert!(CONDITION_ALERT_KINDS.contains(&alert), "{alert}");
         }
         assert!(condition_alert("future_kind").is_none());
-        assert_eq!(CONDITION_ALERT_KINDS.len(), 29);
+        assert_eq!(CONDITION_ALERT_KINDS.len(), 30);
 
         let closed = condition_title(
             &Condition {

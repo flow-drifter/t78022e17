@@ -130,6 +130,17 @@ impl FilePages {
         });
     }
 
+    /// The files under `from` are read under `to` from now on.
+    pub fn moved(&self, from: &std::path::Path, to: &std::path::Path) {
+        self.update(|m| {
+            for f in m.values_mut() {
+                if let Ok(rest) = f.path.strip_prefix(from) {
+                    f.path = to.join(rest);
+                }
+            }
+        });
+    }
+
     /// Forgets every file not in `keep`.
     pub fn retain(&self, keep: &dyn Fn(&str) -> bool) {
         self.update(|m| m.retain(|k, _| keep(k)));
@@ -141,12 +152,13 @@ impl FilePages {
     }
 
     /// Marks a file as being fetched again (reads fail meanwhile); returns its entry when it was
-    /// registered and not already being fetched.
-    pub fn begin_refetch(&self, id: &str) -> Option<PageFile> {
+    /// registered at `path` and not already being fetched.
+    pub fn begin_refetch(&self, id: &str, path: &std::path::Path) -> Option<PageFile> {
         let mut out = None;
         self.update(|m| {
             if let Some(f) = m.get_mut(id)
                 && !f.refetching
+                && f.path == path
             {
                 f.refetching = true;
                 out = Some(f.clone());
@@ -632,8 +644,8 @@ mod tests {
         // Past the end (a file cut short), and a file gone from the disk: missing.
         assert_eq!(kind(pages.read_page("f", 2, &mut buf)), PageError::Missing);
         assert_eq!(m.cold.get("b").page_reads.load(Relaxed), 2);
-        assert!(pages.begin_refetch("f").is_some());
-        assert!(pages.begin_refetch("f").is_none(), "one refetch at a time");
+        assert!(pages.begin_refetch("f", &p).is_some());
+        assert!(pages.begin_refetch("f", &p).is_none(), "one refetch at a time");
         // Held back while it is fetched again: not missing.
         assert!(matches!(
             kind(pages.read_page("f", 1, &mut buf)),

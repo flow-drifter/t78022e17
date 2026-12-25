@@ -25,7 +25,7 @@ where it can be, and reported.
 
 | What happens | The query | Repair | Reported as |
 |---|---|---|---|
-| Cold part not loaded (no usable SSD) | passes at once, no read | the follower loads it when the SSD passes its checks | `cold_unchecked` `storage_unavailable`, `versions.not_loaded.cold` |
+| Cold part not loaded (the edge started without its files) | passes at once, no read | the follower loads it once bundle files have a place | `cold_unchecked` `storage_unavailable`, `versions.not_loaded.cold` |
 | Page file missing or cut short | passes | fetched again, under the same head | `cold_unchecked` `page_file_bad`, `page_file_refetched {missing: true}` |
 | Page fails its checksum or is malformed, and the file on disk isn't the one core names | passes | deleted and fetched again | `cold_unchecked` `page_file_bad`, `page_file_refetched` |
 | A read fails, and the file on disk is the one core names (its BLAKE3) | passes | never deleted or fetched again while it is unchanged (looked at again after a backoff, doubling) | `cold_unchecked` `page_file_bad`; `page_file_refetched {still_bad: true}` once, if reads go on failing |
@@ -62,6 +62,30 @@ lookup goes on to the provider.
 clears is decided there, without a thread or a read slot, so a drive that holds every slot leaves
 only the names unchecked that need a page: the listed ones, and a few that hit the filter by chance.
 A rule in memory still blocks when a page it was looked up beside can't be read.
+
+**One place for all bundle files (#2337).** Hot and cold files are kept together: on the SSD, or on
+internal storage while the SSD is down for long and on an edge without one. Internal storage is for a
+failure only, because the lists change often, every write wears its flash, and UniFi OS writes there
+too. Rejected: keeping all bundle files there always.
+
+- *Down* means failing for 5 minutes without a break. Until then nothing is written, and filtering
+  goes on from memory. A drive that comes and goes costs no write, and a gateway mounts its drive
+  within a minute of its start, before the edge runs.
+- *Back* means passing for 10 minutes without a break. The files the SSD lacks are copied to it first,
+  then it is their place again, then the copy is deleted. So the place never lacks a file for good.
+- *What is copied:* what a restart of the running configuration needs, from files that can still be
+  read, else from core. Afterwards activations write there as they do on the SSD.
+- *A loaded cold part stays* throughout, with its filter in memory. Only the names the filter passes
+  need a page, and go unchecked until the copy has it.
+- *A configuration that needs other cold files* waits while there is no place for them, and the
+  running one goes on. The old part can't answer for a name that moved from memory to disk.
+- *Room and wear:* before each file, 2 GiB or a tenth of the file system must stay free beside it, and
+  at most 2 GiB is written in 24 hours. The count starts again with the edge; files that are there are
+  never written again. A configuration that doesn't fit waits as a whole, and one without the bundle
+  gets through. An edge that runs nothing yet starts from memory instead.
+- *Reported* as `bundles_off_ssd`: key `copy` while the edge runs from the copy or it isn't complete,
+  key `update` while a configuration waits. Core raises `edge_bundles_off_ssd` after 10 minutes.
+- Verdict sets stay on the SSD: without them a lookup asks the provider.
 
 **A check that doesn't end is a failure (#2337).** A drive that stops answering holds the check's
 thread in the kernel. After 10 s the SSD fails as `stalled`. No second check starts until the first
@@ -107,10 +131,7 @@ intact file and reported it as bad as served.
 **The condition.** `cold_unchecked`, key the bundle, detail `{"reason": …}`. It appears with a
 bundle's first unchecked lookup, or when its cold part isn't loaded; it clears when the part is
 loaded again, 2 minutes after the last unchecked lookup, or when the bundle is no longer active
-(a query that began before the bundle left starts no new one). An edge with nowhere to keep
-cold parts by its configuration (no SSD, not Debian) raises none for a part that isn't loaded:
-that is how it runs, and the rollout lists the part as not loaded all the same.
-Within one episode the reason only moves towards the more telling one (`storage_unavailable`,
+(a query that began before the bundle left starts no new one). Within one episode the reason only moves towards the more telling one (`storage_unavailable`,
 `page_file_bad`, `read_error`, `slow`, `busy`, in that order), so the detail doesn't flap; each
 change of a condition is a spooled record, and this bounds them to a handful per episode. Core
 raises `edge_cold_unchecked` (warning) once it has held 5 minutes.

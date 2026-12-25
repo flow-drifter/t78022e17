@@ -1450,7 +1450,7 @@ async fn a_unifi_edge_uses_the_ssd_install_recorded() {
         assert_eq!(v["ssd"].is_null(), want.is_none());
         let reason = r.edge.storage.diag_log().reason;
         assert_eq!(reason.as_deref() == Some("not_configured"), want.is_none());
-        let waits = r.edge.storage.bundles_location() == picket_edge::storage::BundlesLocation::MemoryOnly;
+        let waits = r.edge.storage.bundles_root().is_none();
         assert_eq!(waits, want.is_some());
         r.shutdown().await;
     }
@@ -1634,6 +1634,7 @@ async fn downloads_verify_blake3_and_size_and_csr_posts() {
             &dir,
             &good_id,
             1 << 20,
+            &|_| Ok(()),
             move |delta| {
                 send.send((std::thread::current().id(), delta)).unwrap();
             },
@@ -1648,12 +1649,26 @@ async fn downloads_verify_blake3_and_size_and_csr_posts() {
         picket_edge::fsutil::allocated_bytes(&std::fs::metadata(&p).unwrap()) as i64
     );
     let e = client
-        .download_object(&format!("blobs/{bad_id}"), &dir, &bad_id, 1 << 20, |_| {})
+        .download_object(
+            &format!("blobs/{bad_id}"),
+            &dir,
+            &bad_id,
+            1 << 20,
+            &|_| Ok(()),
+            |_| {},
+        )
         .await
         .unwrap_err();
     assert!(e.to_string().contains("blake3"), "{e}");
     let e = client
-        .download_object(&format!("blobs/{good_id}"), &dir, &good_id, 1000, |_| {})
+        .download_object(
+            &format!("blobs/{good_id}"),
+            &dir,
+            &good_id,
+            1000,
+            &|_| Ok(()),
+            |_| {},
+        )
         .await
         .unwrap_err();
     assert!(e.to_string().contains("over"), "{e}");
@@ -1668,7 +1683,7 @@ async fn downloads_verify_blake3_and_size_and_csr_posts() {
     );
     assert!(matches!(
         client
-            .download_object("blobs/missing", &dir, &good_id, 1 << 20, |_| {})
+            .download_object("blobs/missing", &dir, &good_id, 1 << 20, &|_| Ok(()), |_| {})
             .await,
         Err(picket_edge::core_client::ClientError::NotFound)
     ));

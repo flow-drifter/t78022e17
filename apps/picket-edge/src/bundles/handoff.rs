@@ -220,7 +220,7 @@ pub(crate) fn policy(edge: &Edge, check_disk: bool) -> Result<[u8; 32]> {
     let active = edge.active();
     if check_disk {
         ensure!(
-            active.bundles.bundles.is_empty() || store::hot_write_root(edge).is_some(),
+            active.bundles.bundles.is_empty() || edge.storage.bundles_root().is_some(),
             "active bundles are in memory only"
         );
         let state = StateStore::load(&edge.layout.state_json())?.get();
@@ -321,7 +321,7 @@ fn stored_bundle(edge: &Edge, name: &str, id: &str, cold: bool) -> Result<()> {
     let head = Head::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
     stored_files(edge, &head, name, &roots, Tree::Hot)?;
     if cold {
-        let root = store::cold_root(edge).context("cold store unavailable")?;
+        let root = edge.storage.bundles_root().context("cold store unavailable")?;
         stored_files(edge, &head, name, &[root], Tree::Cold)?;
     }
     Ok(())

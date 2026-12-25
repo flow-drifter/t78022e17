@@ -100,14 +100,6 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
         .map_err(|e| StepError::retry("load", crate::diag::cap(e)))
 }
 
-async fn hot_write_root(edge: &Edge) -> Result<Option<std::path::PathBuf>, StepError> {
-    if edge.storage.ssd.is_none() {
-        return Ok(store::hot_write_root(edge));
-    }
-    let storage = Arc::clone(&edge.storage);
-    blocking(move || store::resolve_hot_root(&storage)).await
-}
-
 /// What a loader needs for one bundle head.
 pub struct Loader<'a> {
     pub edge: &'a Edge,
@@ -263,7 +255,7 @@ impl Loader<'_> {
 
     /// Fetches blob `id` (at most `max` bytes: a size reserved ahead, or a [`Self::cap`]).
     async fn hot_blob(&self, id: &str, max: u64) -> Result<Vec<u8>, StepError> {
-        let write = hot_write_root(self.edge).await?;
+        let write = self.edge.storage.bundles_root();
         let read = store::hot_read_roots(self.edge);
         store::fetch_bytes(
             self.edge,
@@ -278,9 +270,13 @@ impl Loader<'_> {
         .await
     }
 
+    fn cold_root(&self) -> Result<std::path::PathBuf, StepError> {
+        let root = self.edge.storage.bundles_root();
+        root.ok_or_else(|| StepError::retry("fetch", "the SSD is unavailable"))
+    }
+
     async fn cold_blob(&self, id: &str, max: u64) -> Result<Vec<u8>, StepError> {
-        let root = store::cold_root(self.edge)
-            .ok_or_else(|| StepError::retry("fetch", "no usable SSD for cold parts"))?;
+        let root = self.cold_root()?;
         store::fetch_bytes(
             self.edge,
             std::slice::from_ref(&root),
@@ -355,8 +351,7 @@ impl Loader<'_> {
             }
             let max = self.bound(d.size.max(1), &format!("delta {}", d.seq))?;
             let local = if cold {
-                let root = store::cold_root(self.edge)
-                    .ok_or_else(|| StepError::retry("fetch", "no usable SSD for cold parts"))?;
+                let root = self.cold_root()?;
                 store::fetch_local(
                     self.edge,
                     std::slice::from_ref(&root),
@@ -369,7 +364,7 @@ impl Loader<'_> {
                 )
                 .await?
             } else {
-                let write = hot_write_root(self.edge).await?;
+                let write = self.edge.storage.bundles_root();
                 let read = store::hot_read_roots(self.edge);
                 store::fetch_local(
                     self.edge,
@@ -477,7 +472,7 @@ impl Loader<'_> {
         if self.mgr.in_trial() {
             return;
         }
-        let Ok(Some(write)) = hot_write_root(self.edge).await else {
+        let Some(write) = self.edge.storage.bundles_root() else {
             return;
         };
         let dest = store::blob_path(&write, Tree::Hot, self.bundle, id);
@@ -516,7 +511,7 @@ impl Loader<'_> {
         let Some(o) = &self.head.head.overrides else {
             return;
         };
-        let Ok(Some(write)) = hot_write_root(self.edge).await else {
+        let Some(write) = self.edge.storage.bundles_root() else {
             return;
         };
         let read = store::hot_read_roots(self.edge);
@@ -615,7 +610,7 @@ impl Loader<'_> {
         rich: &Arc<RichSegment>,
     ) -> Result<Result<PatternsPart, LoadError>, StepError> {
         let max = self.cap(self.caps.file);
-        let write = hot_write_root(self.edge).await?;
+        let write = self.edge.storage.bundles_root();
         let key = store::blob_key(id);
         let at = |root: &std::path::Path| store::blob_path(root, Tree::Hot, self.bundle, id);
         for root in store::hot_read_roots(self.edge) {
@@ -973,8 +968,7 @@ impl Loader<'_> {
                 self.replan_base(&what, r.ram, r.scratch)?;
             }
         }
-        let root = store::cold_root(self.edge)
-            .ok_or_else(|| StepError::retry("fetch", "no usable SSD for cold parts"))?;
+        let root = self.cold_root()?;
         let manifest = self.cold_blob(&r.base, self.cap(MAX_MANIFEST)).await?;
         let manifest_held = self.hold(u64::try_from(manifest.len()).unwrap_or(u64::MAX), "a manifest")?;
         let m = Manifest::from_bytes(&manifest)
@@ -1299,7 +1293,7 @@ pub async fn admit_whole(
 
 /// Fetches and parses a bundle head (`bundles/<bundle>/heads/<id>.json`), verifying its id.
 pub async fn fetch_head(edge: &Edge, bundle: &str, id: &str) -> Result<HeadInfo, StepError> {
-    let write = hot_write_root(edge).await?;
+    let write = edge.storage.bundles_root();
     let read = store::hot_read_roots(edge);
     let bytes = store::fetch_bytes(
         edge,

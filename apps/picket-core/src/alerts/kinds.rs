@@ -108,6 +108,8 @@ delayed_kinds! {
     EDGE_DIAG_OFF_SSD = "edge_diag_off_ssd", 600, EDGE_CONDITION;
     // An SSD at its floor, not one write that failed and worked again.
     EDGE_SPOOL_OFF_SSD = "edge_spool_off_ssd", 600, EDGE_CONDITION;
+    // A copy takes a minute or two, and what waits may fit the next moment.
+    EDGE_BUNDLES_OFF_SSD = "edge_bundles_off_ssd", 600, EDGE_CONDITION;
     // Held for as long as lookups keep going unchecked (the edge ends it two minutes after the
     // last one): a drive's one slow moment raises nothing.
     EDGE_COLD_UNCHECKED = "edge_cold_unchecked", 300, EDGE_CONDITION;
@@ -619,6 +621,16 @@ pub const KINDS: &[KindDef] = &[
         "An edge's SSD passes its checks, but the edge's log spool writes its records to the gateway's own storage (the eMMC on UniFi) instead. The detail says why: the SSD is down to its free-space floor and evicting older records can't make room, or writes to it fail.",
         Waits(delayed::EDGE_SPOOL_OFF_SSD),
         edge("spool_off_ssd"),
+        NotRaised,
+    ),
+    k(
+        "edge_bundles_off_ssd",
+        O,
+        H,
+        "Edge lists off its SSD",
+        "An edge keeps its lists on the gateway's own storage instead of its SSD, and something needs attention: the SSD is down and the edge runs from a copy, the copy isn't complete, or a new configuration waits because it doesn't fit.",
+        Waits(delayed::EDGE_BUNDLES_OFF_SSD),
+        edge("bundles_off_ssd"),
         NotRaised,
     ),
     k(
@@ -1714,10 +1726,11 @@ mod tests {
         // `edge_unifi_nat` (1 min), #1410's `edge_unifi_assignment` (1 min), #729's
         // `edge_unifi_assignment_conflict` (at once), #735's `edge_external_health_failed` and
         // `edge_external_health_repaired` (at once), #991's `edge_ap_guard_deploy_failed`
-        // and #1895's `edge_ap_guard_left_behind` (at once), and #2152's `feed_files_failing` (60 min).
+        // and #1895's `edge_ap_guard_left_behind` (at once), #2152's `feed_files_failing` (60 min), and
+        // #2337's `edge_bundles_off_ssd` (10 min).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (22, 18));
+        assert_eq!((stated.len(), immediate.len()), (23, 18));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises
