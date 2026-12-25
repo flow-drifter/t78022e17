@@ -6499,7 +6499,8 @@ async fn a_provider_without_feeds_backs_off_after_a_failed_check() {
         }
     })
     .await;
-    let time = picket_core::clock::ManualTime::new();
+    // Keep the yearly trigger clear of all three retries, even across the restart.
+    let time = picket_core::clock::ManualTime::starting_at("2026-06-15T12:00:00Z".parse().unwrap());
     let opts = picket_core::run::StartOptions {
         release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
         feed_http: picket_download::testkit::http_options(&srv),
@@ -6523,17 +6524,19 @@ async fn a_provider_without_feeds_backs_off_after_a_failed_check() {
         })
         .await;
         settle(c, "m").await;
-        // Rounded: the restart reads the last check back with microseconds.
-        (c.state.feeds.next_due("m").unwrap() - c.state.clock.now())
-            .round(jiff::Unit::Millisecond)
-            .unwrap()
+        c.state.feeds.next_due("m").unwrap() - c.state.clock.now()
     };
     let minutes = |m| jiff::SignedDuration::from_mins(m);
-    let wait = |m: u64| std::time::Duration::from_secs(60 * m);
+    // The clock can jump between the scheduler checking what is due and starting
+    // its sleep. Run a turn at the new time before waiting with the clock stopped.
+    let advance = |c: &Core, m: u64| {
+        time.advance(std::time::Duration::from_secs(60 * m));
+        let _ = picket_core::feeds::check_turn(&c.state);
+    };
     assert_eq!(checked(&c, 1).await, minutes(1));
-    time.advance(wait(1));
+    advance(&c, 1);
     assert_eq!(checked(&c, 2).await, minutes(2));
-    time.advance(wait(2));
+    advance(&c, 2);
     assert_eq!(checked(&c, 3).await, minutes(4));
 
     c.stop.cancel();
@@ -6545,8 +6548,8 @@ async fn a_provider_without_feeds_backs_off_after_a_failed_check() {
     assert_eq!(checked(&c, 3).await, minutes(4));
 
     up.store(true, std::sync::atomic::Ordering::SeqCst);
-    time.advance(wait(4));
-    let cron = picket_core::feeds::schedule::cron_next("0 0 1 1 *", c.state.clock.now()).unwrap();
+    advance(&c, 4);
+    let cron: Timestamp = "2027-01-01T00:00:00Z".parse().unwrap();
     checked(&c, 4).await;
     assert_eq!(c.state.feeds.next_due("m"), Some(cron));
 }
