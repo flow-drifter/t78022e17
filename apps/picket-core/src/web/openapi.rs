@@ -1704,7 +1704,10 @@ mod tooltip_tests {
             ("would_block", 128),
         ];
         let expected = [
-            ("/bundles/{id}/explain", vec![("head", 64), ("name", 254)]),
+            (
+                "/bundles/{id}/explain",
+                vec![("answer", 254), ("head", 64), ("name", 254)],
+            ),
             ("/config-changes", vec![("entity", 64), ("entity_id", 256)]),
             ("/diagnostics/core", vec![("q", 256)]),
             ("/diagnostics/core/export", vec![("q", 256)]),

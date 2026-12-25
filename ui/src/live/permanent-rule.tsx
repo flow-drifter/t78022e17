@@ -10,7 +10,15 @@ import { useAppendFeedLines, useFeedFile, useFeedStatuses } from "@/api/queries/
 import type { BundlePurpose } from "@/api/schema";
 import type { BundleDef, BundleFeed, Explanation, FeedDef, LogRecord, ProfileDef } from "@/api/types";
 import { ruleFor, ruleReach, ruleSafe, type Action, type RuleReach } from "@/features/bundles/rule";
-import { hostMappingRewrites, outcomeName, PARTIAL_EXPLANATION, underZone } from "@/features/check/preview";
+import {
+  CHECKS_EVERY_ANSWER,
+  hostMappingRewrites,
+  outcomeName,
+  PARTIAL_EXPLANATION,
+  underZone,
+} from "@/features/check/preview";
+import { asReason, stageText } from "@/features/queries/reason";
+import { displayText } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { Choice, FactList, Note, PanelAction, UnavailableAction } from "../../console/primitives";
 import { timestamp } from "../../console/time";
@@ -499,34 +507,62 @@ interface CancelledAllow {
   bundleId: string;
   bundleName: string;
   rules: Explanation["allow_cancelled_by"];
+  leavesAnswer: boolean;
+}
+
+interface BlockedAnswer {
+  value: string;
+  stage?: string;
+}
+
+/** What of the answer a query was blocked for; null when it was blocked for its own name. */
+function blockedAnswer(log: PermanentRuleLogContext | undefined): BlockedAnswer | null {
+  const reason = asReason(log?.reason);
+  return reason?.value && reason.stage !== "query" ? { value: reason.value, stage: reason.stage } : null;
 }
 
 interface CancelledAllowState {
   checking: boolean;
+  /** The blocked part of the answer that the block lists still check after the allow. */
+  answer: BlockedAnswer | null;
   cancelled: readonly CancelledAllow[];
   error: unknown;
 }
 
-/** Asks Core which allow bundles of `choice` have a `$badfilter` rule that would cancel the new allow line. */
+/**
+ * Asks Core which allow bundles of `choice` have a `$badfilter` rule that would cancel the new allow line, and
+ * whether the block lists would still check what the query was blocked for.
+ */
 function useCancelledAllow(
   choice: ManualRuleDestination | undefined,
   key: RewriteExplainKey,
+  log: PermanentRuleLogContext | undefined,
+  profile: ProfileDef | undefined,
   { action, safe, opened }: Readonly<{ action: Action; safe: boolean; opened: boolean }>,
 ): CancelledAllowState {
   const bundles = (choice?.reach.bundles ?? []).flatMap((b) =>
     b.id ? [{ id: b.id, name: b.name || b.id, feeds: b.feeds }] : [],
   );
-  const query = explainQueryParamsOf(key);
+  const answer = blockedAnswer(log);
+  const query = {
+    ...explainQueryParamsOf(key),
+    ...(answer && log?.profile ? { profile: log.profile, answer: answer.value } : {}),
+  };
   const active = opened && safe && action === "allow" && bundles.length > 0;
   const result = useQuery({
-    queryKey: qk.allowCancelled({ bundles, query }),
+    queryKey: qk.allowCancelled({ bundles, query, checks: profile?.response_checks }),
     queryFn: ({ signal }) =>
       Promise.all(
         bundles.map(async ({ id, name }): Promise<CancelledAllow> => {
           const explanation = await unwrap(
             client.GET("/api/ui/v1/bundles/{id}/explain", { params: { path: { id }, query }, signal }),
           );
-          return { bundleId: id, bundleName: name, rules: explanation.allow_cancelled_by };
+          return {
+            bundleId: id,
+            bundleName: name,
+            rules: explanation.allow_cancelled_by,
+            leavesAnswer: explanation.allow_leaves_answer,
+          };
         }),
       ),
     enabled: active,
@@ -536,6 +572,7 @@ function useCancelledAllow(
   return {
     // The first check only: feeds can change every second, and each run asks again.
     checking: active && result.isPending,
+    answer: active && result.data?.some((b) => b.leavesAnswer) ? answer : null,
     cancelled: active ? (result.data ?? []).filter((b) => b.rules.length > 0) : [],
     error: active ? result.error : null,
   };
@@ -545,7 +582,13 @@ function CancelledAllowNotice({
   state,
   feeds,
   exists,
-}: Readonly<{ state: CancelledAllowState; feeds: readonly FeedDef[]; exists: boolean }>) {
+  flagged,
+}: Readonly<{
+  state: CancelledAllowState;
+  feeds: readonly FeedDef[];
+  exists: boolean;
+  flagged: ReadonlySet<string> | undefined;
+}>) {
   if (state.checking) return <p>Checking whether another rule cancels this one…</p>;
   if (state.error) {
     return (
@@ -554,10 +597,31 @@ function CancelledAllowNotice({
       </Note>
     );
   }
-  if (state.cancelled.length === 0) return null;
+  return (
+    <>
+      <CancellingRules cancelled={state.cancelled} feeds={feeds} />
+      {state.answer && (
+        <Note severity="warning" title="This rule doesn't allow the answer">
+          <p>{CHECKS_EVERY_ANSWER}</p>
+          <p>
+            This query was blocked for {displayText(state.answer.value, flagged ?? new Set())}
+            {state.answer.stage ? `, ${stageText(state.answer.stage)}` : ""}. It stays blocked unless another rule allows that.
+          </p>
+        </Note>
+      )}
+      {!exists && (state.cancelled.length > 0 || state.answer) && <p>You can still add the rule.</p>}
+    </>
+  );
+}
+
+function CancellingRules({
+  cancelled,
+  feeds,
+}: Readonly<{ cancelled: readonly CancelledAllow[]; feeds: readonly FeedDef[] }>) {
+  if (cancelled.length === 0) return null;
   return (
     <Note severity="warning" title="Another rule cancels this one">
-      {state.cancelled.map(({ bundleId, bundleName, rules }) => (
+      {cancelled.map(({ bundleId, bundleName, rules }) => (
         <div key={bundleId}>
           <p>In the allow bundle {escapeControl(bundleName)}, it doesn't allow this query because of:</p>
           <ul>
@@ -570,7 +634,6 @@ function CancelledAllowNotice({
           </ul>
         </div>
       ))}
-      {!exists && <p>You can still add the rule.</p>}
     </Note>
   );
 }
@@ -1027,6 +1090,7 @@ function PermanentRuleDialogBody({
   existingState,
   cancelledAllow,
   feeds,
+  flagged,
   activeChoice,
   choices,
   choosing,
@@ -1049,6 +1113,7 @@ function PermanentRuleDialogBody({
   existingState: ExistingRuleState;
   cancelledAllow: CancelledAllowState;
   feeds: readonly FeedDef[];
+  flagged: ReadonlySet<string> | undefined;
   activeChoice: ManualRuleDestination | undefined;
   choices: readonly ManualRuleDestination[];
   choosing: boolean;
@@ -1120,7 +1185,7 @@ function PermanentRuleDialogBody({
           />
           {action === "allow" && (
             <div role="status" aria-live="polite">
-              <CancelledAllowNotice state={cancelledAllow} feeds={feeds} exists={existingState.exists} />
+              <CancelledAllowNotice state={cancelledAllow} feeds={feeds} exists={existingState.exists} flagged={flagged} />
             </div>
           )}
           <RuleReachSummary action={action} reach={activeChoice.reach} uncovered={activeChoice.uncovered} />
@@ -1181,6 +1246,7 @@ export function LivePermanentRule({
   log,
   blockingReach,
   expiresAt,
+  flagged,
 }: Readonly<{
   action: Action;
   name: string;
@@ -1194,6 +1260,8 @@ export function LivePermanentRule({
   blockingReach?: RuleReach;
   /** Optional expiry timestamp of a temporary allow being promoted, revalidated before write. */
   expiresAt?: string | null;
+  /** The domains whose names are shown defanged. */
+  flagged?: ReadonlySet<string>;
 }>) {
   const { notify } = useLiveSession();
   const qc = useQueryClient();
@@ -1264,7 +1332,7 @@ export function LivePermanentRule({
   // to another feed if background refreshes invalidate the chosen one.
   const activeChoice = reviewed ? choices.find((c) => c.feed.id === reviewed.feedId) : choices[0];
   const existingState = useExistingFeedRuleCheck(activeChoice?.feed.id, line, opened);
-  const cancelledAllow = useCancelledAllow(activeChoice, explainKey, { action, safe, opened });
+  const cancelledAllow = useCancelledAllow(activeChoice, explainKey, log, targetProfile, { action, safe, opened });
   const reachChanged = hasReachChanged(reviewed, activeChoice);
   const loading = feedsQuery.isPending || bundlesQuery.isPending || profilesQuery.isPending;
   const overriddenReason = reviewed && !activeChoice ? lostChoiceReason(reviewed, resolved) : null;
@@ -1379,6 +1447,7 @@ export function LivePermanentRule({
         existingState={existingState}
         cancelledAllow={cancelledAllow}
         feeds={feeds}
+        flagged={flagged}
         activeChoice={activeChoice}
         choices={choices}
         choosing={choosing}

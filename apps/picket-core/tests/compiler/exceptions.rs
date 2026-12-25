@@ -848,6 +848,45 @@ async fn explain_names_what_cancels_a_new_allow() {
     assert_eq!(e["allow_cancelled_by"], json!([]), "{e}");
 }
 
+/// A profile that checks every answer still blocks a query for what its answer points to, also after an
+/// allow for the name asked for, unless the allow covers that value too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_says_whether_a_new_allow_leaves_the_answer() {
+    let c = start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    manual_feed(&c, "mine", json!({})).await;
+    save(&c, "mine", "||unrelated.example^\n").await;
+    for (id, purpose) in [("ok", "allow"), ("no", "block")] {
+        let feeds = json!([{"feed": "mine"}]);
+        let def = json!({"id": id, "name": id, "purpose": purpose, "feeds": feeds});
+        put_entity(&c, "bundles", id, def).await;
+    }
+    for (id, checks) in [("every", json!("all")), ("skip", json!("skip_after_allow"))] {
+        let def = json!({"id": id, "name": id, "allow": ["ok"], "block": [], "response_checks": checks});
+        put_entity(&c, "profiles", id, def).await;
+    }
+    for (bundle, query, want) in [
+        ("ok", "profile=every&answer=tracker.example", true),
+        ("ok", "profile=every&answer=192.0.2.1", true),
+        ("ok", "profile=every&answer=cdn.shop.example.", false),
+        ("ok", "profile=skip&answer=tracker.example", false),
+        ("ok", "profile=gone&answer=tracker.example", false),
+        ("ok", "profile=every", false),
+        ("no", "profile=every&answer=tracker.example", false),
+    ] {
+        let (_, e) = get(
+            &c,
+            &format!("/bundles/{bundle}/explain?name=shop.example&{query}"),
+        )
+        .await;
+        assert_eq!(e["allow_leaves_answer"], want, "{bundle} {query}: {e}");
+    }
+    let parent = "/bundles/ok/explain?name=www.shop.example&profile=every&answer=cdn.shop.example";
+    for (block, want) in [("shop.example", false), ("www.shop.example", true)] {
+        let (_, e) = get(&c, &format!("{parent}&block={block}")).await;
+        assert_eq!(e["allow_leaves_answer"], want, "{block}: {e}");
+    }
+}
+
 /// The rules of `bundle`'s open `broad_block` alerts.
 async fn broad(c: &Core, bundle: &str) -> Vec<String> {
     let open = open_alerts(c, "broad_block", bundle).await;

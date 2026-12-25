@@ -1199,6 +1199,7 @@ function QueryQuickActions({
           key={detail.id}
           action={action}
           name={detail.qname}
+          flagged={flagged}
           log={{
             profile: detail.profile,
             reason: detail.reason,

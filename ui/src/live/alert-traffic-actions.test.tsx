@@ -106,7 +106,7 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
           feed_runs: {},
           represents: { kind: "current_feeds", head: null, built_at: null },
           matches: [],
-          block_cancelled_in: [], allow_cancelled_by: [],
+          block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
         },
       },
       {
@@ -203,7 +203,7 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
           feed_runs: {},
           represents: { kind: "current_feeds", head: null, built_at: null },
           matches: [],
-          block_cancelled_in: c.query.get("name") === "tracker.badcdn.example" ? ["custom-block"] : [], allow_cancelled_by: [],
+          block_cancelled_in: c.query.get("name") === "tracker.badcdn.example" ? ["custom-block"] : [], allow_cancelled_by: [], allow_leaves_answer: false,
         }),
       },
     ]);
@@ -241,7 +241,7 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
         path: "/bundles/b-block/explain",
         body: {
           bundle: "b-block", name: "www.example.com", outcome: "none", step: null, built: "same", feed_runs: {},
-          represents: { kind: "current_feeds", head: null, built_at: null }, matches: [], block_cancelled_in: [], allow_cancelled_by: [],
+          represents: { kind: "current_feeds", head: null, built_at: null }, matches: [], block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
         },
       },
     ]);
@@ -316,10 +316,21 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
         device: "02:11:22:33:44:55",
         source_addr: "192.0.2.21",
         feeds: [{ feed: "ads-list", category: "security" }],
+        value: "tracker.example",
+        stage: "cname",
       },
     });
 
-    mockApi([
+    const api = mockApi([
+      {
+        method: "GET",
+        path: /^\/bundles\/[^/]+\/explain$/,
+        body: {
+          bundle: "b", name: "sub.shop.example", outcome: "none", step: null, built: "same", feed_runs: {},
+          represents: { kind: "current_feeds", head: null, built_at: null }, matches: [], partial: false,
+          rewrite_order_unknown: false, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: true,
+        },
+      },
       { method: "GET", path: "/alerts", body: { items: [blockedDetail.alert], next_cursor: null } },
       { method: "GET", path: "/alerts/203", body: blockedDetail },
       { method: "GET", path: "/feeds", body: { items: SHARED_FEEDS, next_cursor: null } },
@@ -347,6 +358,12 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
     // Existing rule is detected and disables duplicate submission.
     fireEvent.click(await screen.findByRole("button", { name: /Allow permanently/i }));
     expect(await screen.findByText("Rule already in this feed")).toBeInTheDocument();
+    // Core is asked about the part of the answer that the query was blocked for.
+    expect(await screen.findByText(/blocked for tracker\.example, a name the answer pointed to/)).toBeInTheDocument();
+    const asked = api.calls.find((c) => c.path.endsWith("/explain"));
+    expect(asked?.query.get("name")).toBe("sub.shop.example");
+    expect(asked?.query.get("profile")).toBe("kids");
+    expect(asked?.query.get("answer")).toBe("tracker.example");
     expect(screen.getByRole("button", { name: "Add allow rule" })).toBeDisabled();
 
     // A manual feed beside the blocking one in the same block bundle is no fix: its exception lifts

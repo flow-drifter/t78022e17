@@ -7713,6 +7713,10 @@
             },
             "type": "array"
           },
+          "allow_leaves_answer": {
+            "description": "Allow bundles, with `profile` and `answer`: true when a new line `@@||block^` leaves `answer` to the\nrest of the policy. The profile then checks every answer (`response_checks: all`), and the line doesn't\nallow that value itself; another rule may.",
+            "type": "boolean"
+          },
           "block_cancelled_in": {
             "description": "Block bundles: the feeds in which a new line `||block^` (the query's `block`, by default the\nname) would not block the name, since an exception or a `$badfilter` rule of the same feed\nthat is in force cancels it. Empty for an address.",
             "items": {
@@ -7773,6 +7777,7 @@
           "partial",
           "block_cancelled_in",
           "allow_cancelled_by",
+          "allow_leaves_answer",
           "feed_runs",
           "rewrite_order_unknown",
           "built",
@@ -28634,6 +28639,16 @@
             }
           },
           {
+            "description": "The name or address in the answer that the query was blocked for.",
+            "in": "query",
+            "name": "answer",
+            "required": false,
+            "schema": {
+              "maxLength": 254,
+              "type": "string"
+            }
+          },
+          {
             "description": "The name in the line that `block_cancelled_in` and `allow_cancelled_by` judge: `name` (the default)\nor a parent.",
             "in": "query",
             "name": "block",
@@ -28668,6 +28683,15 @@
             "required": true,
             "schema": {
               "maxLength": 254,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The profile whose blocked query `answer` is from, for `allow_leaves_answer`.",
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
               "type": "string"
             }
           },

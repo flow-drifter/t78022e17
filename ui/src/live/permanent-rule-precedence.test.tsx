@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { applyEvent } from "@/api/events";
 import type { BundleDef, Explanation, FeedDef, ProfileDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
+import { CHECKS_EVERY_ANSWER } from "@/features/check/preview";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import {
   LivePermanentRule,
@@ -44,6 +45,7 @@ function makeExplanation(
     rewrite_order_unknown: false,
     block_cancelled_in: blockCancelledIn,
     allow_cancelled_by: [],
+    allow_leaves_answer: false,
   };
 }
 
@@ -412,7 +414,7 @@ describe("permanent allow that another feed's $badfilter rule cancels", () => {
   const profiles: ProfileDef[] = [{ id: "home", name: "Home", allow: ["ok"], block: [] }];
   const rule = { feed: "shared", rule: "@@||shop.example^$badfilter", line: 7 };
 
-  async function openDialog(explain: unknown, content = "") {
+  async function openDialog(explain: unknown, content = "", reason?: unknown) {
     const api = mockApi([
       { method: "GET", path: "/feeds", body: { items: feeds, next_cursor: null } },
       { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
@@ -428,7 +430,8 @@ describe("permanent allow that another feed's $badfilter rule cancels", () => {
         <LivePermanentRule
           action="allow"
           name="shop.example"
-          log={{ profile: "home", decision: "block", qname: "www.shop.example", qtype: "AAAA" }}
+          log={{ profile: "home", decision: "block", qname: "www.shop.example", qtype: "AAAA", reason }}
+          flagged={new Set(["bad.example"])}
         />
       </LiveProvider>,
     );
@@ -474,6 +477,20 @@ describe("permanent allow that another feed's $badfilter rule cancels", () => {
     await openDialog(makeExplanation("ok", "www.shop.example", "none"));
     expect(screen.getByRole("button", { name: "Add allow rule" })).toBeEnabled();
     expect(screen.queryByText("Another rule cancels this one")).toBeNull();
+  });
+
+  it("says that it doesn't allow a checked answer, and which (#2433)", async () => {
+    const explanation = { ...makeExplanation("ok", "www.shop.example", "none"), allow_leaves_answer: true };
+    const { api } = await openDialog(explanation, "", { step: 5, stage: "cname", value: "tracker.bad.example" });
+    expect(screen.getByText("This rule doesn't allow the answer")).toBeInTheDocument();
+    expect(screen.getByText(CHECKS_EVERY_ANSWER)).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "blocked for tracker[.]bad[.]example, a name the answer pointed to (CNAME). It stays blocked unless another rule",
+    );
+    expect(screen.getByRole("button", { name: "Add allow rule" })).toBeEnabled();
+    const asked = api.calls.find((c: Call) => c.path.endsWith("/explain"));
+    expect(asked?.query.get("profile")).toBe("home");
+    expect(asked?.query.get("answer")).toBe("tracker.bad.example");
   });
 
   it("doesn't offer to add a rule that is there already", async () => {

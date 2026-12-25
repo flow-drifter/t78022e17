@@ -5,7 +5,7 @@
 use crate::common;
 use common::logs::Setup;
 use jiff::Timestamp;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// core.md §9 Evidence: "then each new one as it is ingested". Record 1 (allowed,
 /// cdn.ads.example, tablet) and record 2 (blocked, ads.example, tablet) are analysed in one batch;
@@ -48,6 +48,37 @@ async fn a_rule_raised_mid_batch_captures_the_batchs_earlier_records() {
         ))
         .await;
     assert_eq!(clients, 2, "both are counted per client");
+}
+
+/// The alert on a query that was blocked for its answer says for what of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blocked_answer_is_named_in_the_alert() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    let now = s.c.state.clock.now() - jiff::SignedDuration::from_secs(30);
+    let mut answer = s.block("b-ans", 1, now, "shop.example", "ads.example");
+    answer["cname"] = json!(["ads.example"]);
+    answer["reason"]["step"] = json!(5);
+    answer["reason"]["stage"] = json!("cname");
+    answer["reason"]["value"] = json!("ads.example");
+    s.post(vec![
+        answer,
+        s.block("b-ans", 2, now, "ads.example", "ads.example"),
+    ])
+    .await;
+    s.drain().await;
+    let details = async |domain: &str| {
+        let key = picket_core::alerts::category_blocked_key("tablet", domain);
+        s.alert(&key).await.expect("raised")["details"].clone()
+    };
+    let d = details("shop.example").await;
+    assert_eq!(
+        (&d["value"], &d["stage"]),
+        (&json!("ads.example"), &json!("cname")),
+        "{d}"
+    );
+    let d = details("ads.example").await;
+    assert!(d["value"].is_null() && d["stage"].is_null(), "{d}");
 }
 
 /// Every ingested record related to an alert is copied (core.md §9), one whose effects were

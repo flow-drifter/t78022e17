@@ -1715,7 +1715,7 @@ function buildTrafficLogContext(
   return {
     profile: profileId,
     decision: isBlocked ? "block" : (strVal(d, "decision") ?? "allow"),
-    ...(isBlocked && blockingBundleId ? { reason: { bundle: blockingBundleId } } : {}),
+    ...(isBlocked ? { reason: { bundle: blockingBundleId, value: strVal(d, "value"), stage: strVal(d, "stage") } } : {}),
     ...(qname ? { qname } : {}),
     ...(qtype ? { qtype } : {}),
     ...(sourceAddr ? { source_addr: sourceAddr } : {}),
@@ -1758,7 +1758,7 @@ export function TrafficAlertPolicyActions({
       inferBlockingBundle(strVal(d, "profile"), blockingFeedIds, profilesQuery.data ?? [], bundlesQuery.data ?? []))
     : undefined;
   // What a rule has to block: the name a rule matched, which can be a CNAME target of the one asked for, but no address.
-  const matched = strVal(d, "value");
+  const matched = isAnswered ? strVal(d, "value") : undefined;
   const observed = matched && groupedDomain && underZone(matched, groupedDomain) ? matched : exactName;
   const log = buildTrafficLogContext(d, isBlocked, blockingBundleId, observed);
   const contextNote = log
@@ -1777,6 +1777,7 @@ export function TrafficAlertPolicyActions({
         buttonLabel={isAnswered ? "Block domain" : "Allow permanently"}
         contextNote={contextNote}
         log={log}
+        flagged={flagged}
       />
     </QuickActions>
   );

@@ -1355,6 +1355,7 @@ async function installLiveCoreStub(
         rewrite_order_unknown: false,
         block_cancelled_in: [],
         allow_cancelled_by: [],
+        allow_leaves_answer: false,
         feed_runs: {},
         built: "same",
         represents: { kind: "current_feeds", head: null, built_at: null },
