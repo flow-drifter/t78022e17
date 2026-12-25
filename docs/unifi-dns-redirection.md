@@ -57,6 +57,14 @@ to ask over IPv4 then. IPv6 addresses and traffic work as usual: a client gets a
 addresses from Picket over IPv4 DNS.
 
 - **A device that can only ask for DNS over IPv6 gets none from Picket on port 53.**
+- **Only the first few queries of a burst are refused at once.** The gateway's kernel limits how many
+  refusals it sends to one client. On a gateway, about 6 queries sent together were refused at once, and the
+  rest of a burst of 20 or 50 got no answer within 1.5 seconds. At one query every 200 ms each was refused at
+  once. TCP attempts made at the same time waited about a second too. A device that asks over IPv6 first can
+  therefore be slow when it opens several sites at once. How much a phone or laptop shows of that wasn't
+  tested. UniFi's form for a network with IPv6 has no choice to hand out no IPv6 DNS server: **Auto DNS
+  Server** is on, or at least one address is required (read in the interface files of UniFi Network
+  10.6.111). Switching IPv6 off for the network in UniFi avoids the wait.
 - **A UniFi policy can't open IPv6 port 53** on such a network: Picket's reject comes before every
   UniFi policy. A policy can open DoH, and DoT while `unifi_dot_managed` is true, as under
   [Administrator DoH/DoT bypass rules](#administrator-dohdot-bypass-rules). Picket doesn't filter that
@@ -75,8 +83,7 @@ Picket doesn't redirect IPv6 DNS, because **any IPv6 NAT rule makes UniFi switch
 acceleration off**, also one an administrator makes. All routed traffic then goes through the CPU.
 UniFi switches it off each time such a rule is created or enabled, and doesn't switch it on again, not
 even when the rule is deleted. To get it back, remove every IPv6 NAT rule, then open **UniFi Devices**,
-the gateway, **Settings** in UniFi Network and tick **Hardware Acceleration**. According to the
-interface files of UniFi Network 10.6.111 (read, not tried on a gateway), the checkbox can't be used
+the gateway, **Settings** in UniFi Network and tick **Hardware Acceleration**. The checkbox can't be used
 while an IPv6 NAT rule exists.
 
 ### Letting redirected DNS through the firewall
@@ -413,6 +420,14 @@ they go on bypassing the filter after the edge is back:
   open until removal completes. Deleting the edge in Core deletes its controller with it, and
   leaves its rules for a person to remove in UniFi and dismiss: remove the edge from its gateway
   first ([edge-uninstall.md](edge-uninstall.md)), or run `picket-edge cleanup-unifi` there.
+- **A new `core.db`.** The new Core doesn't know the redirect rules that an edge made for the old one. On a
+  network with a profile each is a conflict that names the rule. Remove it in UniFi, IPv4 and IPv6 alike.
+  Until then the old IPv4 rule keeps redirecting. **Once it is gone, clients of the network have no DNS
+  until the edge has made its own rule**, up to one refresh period later (5 minutes by default), as the block
+  policies stay. To shorten that, remove the rules of all networks together and restart Core at once: the
+  edge reads UniFi again as soon as it is connected to Core. Restarting the edge does the same, but it
+  answers no DNS while it starts. A hint ([Optional refresh hints](unifi-controller.md#optional-refresh-hints))
+  works too.
 - **Untracked rules and explicit cleanup.** Live UniFi NAT rules and firewall policies carrying
   the `PicketEdge:` prefix without matching a tracked or released id in `<data_dir>/unifi-state.json`
   raise the alert-only conditions `unifi_nat:untracked` / `unifi_nat:dns_firewall_untracked`
