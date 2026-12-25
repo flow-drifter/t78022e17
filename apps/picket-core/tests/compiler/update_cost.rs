@@ -1,6 +1,7 @@
 //! What the build after a small update costs doesn't grow with the bundle. The same updates, with few
 //! names and with four times as many, from one list and from many, have builds that write the same
-//! and read about the same.
+//! and read about the same. Nor does the cost of a bundle's address rules grow with the number of lists
+//! they come from.
 //!
 //! The feeds' segments, the key sets and the builds' work files are on [`MemFs`], which counts the
 //! bytes of each file: the figures are the same in every run. Not seen here are `core.db`, the blobs of
@@ -31,6 +32,8 @@ const OWN: &str = "own";
 /// four times as many names in [`LISTS`] lists.
 const NAMES: usize = 1_000;
 const LISTS: usize = 40;
+/// The files a build sorts its address rules in.
+const RULE_FILES: &str = "keyset-scratch-rules";
 /// A key set merges its deltas at the ninth and the seventeenth.
 const UPDATES: usize = 18;
 /// Fewer for the bundle of many lists, which takes longest: past the first merge.
@@ -43,8 +46,12 @@ const CHANGED: usize = 3;
 const WRITE_ALLOWANCE: u64 = 64;
 /// Bytes a build may read more in the larger bundle, of the key set and of one list's store: a block,
 /// about 4 KiB in the file, for each name of the update. In the smaller bundle the names share blocks,
-/// or the blocks are in memory. A pass over either takes over 80 KiB.
+/// or the blocks are in memory. A pass over the key set or the store of the one list takes over 80 KiB.
+/// Each of many lists has about one block, so there a lookup and a pass read the same.
 const READ_ALLOWANCE: u64 = 2 * CHANGED as u64 * 4096;
+/// Address rules of all lists together: more than a sorter holds, which is 64 KiB at least.
+const ADDRESSES: usize = 2_000;
+
 /// The most files a key set's names are in: a base and eight deltas, and the merged delta that the
 /// next build opens.
 const KEY_FILES: usize = 1 + 8 + 1;
@@ -99,6 +106,18 @@ fn options(mem: &MemFs) -> StartOptions {
     }
 }
 
+async fn new_core() -> (Core, MemFs) {
+    let mem = MemFs::new();
+    mem.create_dir_all(Path::new(ROOT)).unwrap();
+    // What is durable has this directory too.
+    mem.sync_dir(Path::new("/")).unwrap();
+    let (dir, init, _, _) = common::init_dir();
+    common::set_settings(dir.path(), json!({"web": {"tls": "off"}}));
+    let c = common::start_core_in(dir, init, options(&mem)).await;
+    common::wait::park_analysis(&c).await;
+    (c, mem)
+}
+
 /// A bundle of lists, and a short list of the user's own names.
 struct World {
     c: Core,
@@ -109,14 +128,7 @@ struct World {
 
 impl World {
     async fn new(names: usize, lists: usize) -> World {
-        let mem = MemFs::new();
-        mem.create_dir_all(Path::new(ROOT)).unwrap();
-        // Core starts again from what is durable.
-        mem.sync_dir(Path::new("/")).unwrap();
-        let (dir, init, _, _) = common::init_dir();
-        common::set_settings(dir.path(), json!({"web": {"tls": "off"}}));
-        let c = common::start_core_in(dir, init, options(&mem)).await;
-        common::wait::park_analysis(&c).await;
+        let (c, mem) = new_core().await;
         let mut w = World {
             c,
             mem,
@@ -293,4 +305,53 @@ async fn a_small_update_costs_the_same_in_a_larger_bundle() {
     // A re-rank reads every name. One that moves nothing doesn't copy them.
     assert!(small_rerank.walks > 0 && large_rerank.walks > 0);
     assert_eq!(large_rerank.written, small_rerank.written);
+}
+
+/// The bytes a build writes and reads to put the address rules of `lists` lists in order: the same
+/// rules, spread over the lists.
+async fn rules_sorted(lists: usize) -> (u64, u64) {
+    let (c, mem) = new_core().await;
+    c.state.keys.set_spill_limits(SpillLimits {
+        sort_bytes: 1,
+        ..SpillLimits::default()
+    });
+    let _test_builds_only = c.state.feeds.dirty().suppress_dispatch();
+    let mut feeds = Vec::new();
+    for l in 0..lists {
+        let id = format!("list-{l:02}");
+        let text: String = (l..ADDRESSES)
+            .step_by(lists)
+            .map(|i| format!("10.{}.{}.7\n", i / 256, i % 256))
+            .collect();
+        manual_feed(&c, &id, json!({"format": "plain"})).await;
+        save(&c, &id, &text).await;
+        feeds.push(json!({"feed": id}));
+    }
+    mem.take_traffic();
+    let def = json!({"id": BUNDLE, "name": BUNDLE, "feeds": feeds});
+    put_entity(&c, "bundles", BUNDLE, def).await;
+    build(&c, BUNDLE).await.unwrap();
+    let files = key_files(&c, BUNDLE).await;
+    let runs = files.iter().find(|f| f.kind == "runs").unwrap();
+    assert_eq!(runs.records, ADDRESSES as u64, "one run per address");
+    let traffic = mem.take_traffic();
+    let sum = |of: Op| {
+        let files = traffic
+            .iter()
+            .filter(|((op, path), _)| *op == of && kind(path) == RULE_FILES);
+        files.map(|(_, n)| n).sum()
+    };
+    (sum(Op::Write), sum(Op::Read))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn address_rules_of_many_lists_are_sorted_for_the_cost_of_one() {
+    let (one, many) = tokio::join!(rules_sorted(1), rules_sorted(LISTS));
+    for (written, read) in [one, many] {
+        assert!(written > 0 && read > 0, "the rules are sorted in files");
+    }
+    // An eighth more: the addresses in a file are further apart, and compress less.
+    let note = format!("{one:?} from one list, {many:?} from {LISTS}");
+    assert!(many.0 <= one.0 + one.0 / 8, "written: {note}");
+    assert!(many.1 <= one.1 + one.1 / 8, "read: {note}");
 }
