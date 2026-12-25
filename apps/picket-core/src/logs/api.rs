@@ -38,6 +38,16 @@ fn map_err(e: anyhow::Error) -> ApiError {
     }
 }
 
+/// [`map_err`] of a read of the partitions. One that is damaged fails every read over its hour: the
+/// analysis checks them all and sets it aside, and the next request goes without it.
+fn read_err(s: &SharedState, e: anyhow::Error) -> ApiError {
+    if super::partition::is_damage(&e) {
+        let hours = s.logs.writer().store().list().unwrap_or_default();
+        s.analysis.suspect(hours.into_iter().map(|(hour, _)| hour));
+    }
+    map_err(e)
+}
+
 /// The MAC of the device a filter names by its controller's ID; the log names devices by MAC.
 async fn filter_mac(s: &SharedState, field: &str, edge: Option<&str>, id: &str) -> ApiResult<String> {
     let edge = edge.filter(|e| !e.is_empty() && *e != "all");
@@ -167,7 +177,7 @@ async fn search(
         tokio::task::spawn_blocking(move || query::search_with_bg(&store, &q, retention, now, bg.as_ref()))
             .await
             .map_err(|e| ApiError::from(anyhow::anyhow!("search task: {e}")))?
-            .map_err(map_err)?;
+            .map_err(|e| read_err(&s, e))?;
     if page.items.iter().any(|r| r.has_trace) {
         let mut items = std::mem::take(&mut page.items);
         items =
@@ -206,7 +216,7 @@ async fn totals(
     })
     .await
     .map_err(|e| ApiError::from(anyhow::anyhow!("totals task: {e}")))?
-    .map_err(map_err)?;
+    .map_err(|e| read_err(&s, e))?;
     if let Some(m) = &mut t.most {
         set_device_ids(&s, edge.as_deref(), &mut m.devices).await?;
     }
@@ -222,7 +232,7 @@ async fn detail(
     let mut d =
         s.db.read(move |c| query::detail(&store, c, &id, now))
             .await
-            .map_err(map_err)?
+            .map_err(|e| read_err(&s, e))?
             .ok_or_else(|| ApiError::not_found("no such record (it may have aged out of the log)"))?;
     d.device_id = crate::unifi::known_devices(&s)
         .await?
@@ -271,7 +281,7 @@ async fn top(
     let mut t = tokio::task::spawn_blocking(move || query::top(&store, &kind, &sc, limit))
         .await
         .map_err(|e| ApiError::from(anyhow::anyhow!("top task: {e}")))?
-        .map_err(map_err)?;
+        .map_err(|e| read_err(&s, e))?;
     if q.kind == "clients" {
         set_device_ids(&s, q.edge.as_deref(), &mut t.items).await?;
     }
@@ -367,7 +377,7 @@ async fn devices(
     } = tokio::task::spawn_blocking(move || query::devices(&store, &f))
         .await
         .map_err(|e| ApiError::from(anyhow::anyhow!("devices task: {e}")))?
-        .map_err(map_err)?;
+        .map_err(|e| read_err(&s, e))?;
     let total = items.len() as u64;
     let page: Vec<query::Device> = items.into_iter().skip(offset).take(limit + 1).collect();
     let more = page.len() > limit;
@@ -410,7 +420,7 @@ async fn device(
         tokio::task::spawn_blocking(move || query::device(&store, &mac, q.edge.filter(|e| e != "all")))
             .await
             .map_err(|e| ApiError::from(anyhow::anyhow!("device task: {e}")))?
-            .map_err(map_err)?;
+            .map_err(|e| read_err(&s, e))?;
     device.id = Some(id);
     Ok(Json(device))
 }
@@ -441,7 +451,7 @@ async fn device_protection(
     let seen = tokio::task::spawn_blocking(move || super::protection::observed(&store, &m, &sc2))
         .await
         .map_err(|e| ApiError::from(anyhow::anyhow!("protection task: {e}")))?
-        .map_err(map_err)?;
+        .map_err(|e| read_err(&s, e))?;
     let mut used = used;
     if !seen.complete {
         used.cut("row_cap");
@@ -469,7 +479,7 @@ async fn profile_reach(
     let (devices, complete) = tokio::task::spawn_blocking(move || super::protection::reach(&store, &p, &sc))
         .await
         .map_err(|e| ApiError::from(anyhow::anyhow!("reach task: {e}")))?
-        .map_err(map_err)?;
+        .map_err(|e| read_err(&s, e))?;
     let (by_reason, devices_total) = super::protection::by_reason(&devices);
     let mut used = used;
     if !complete {
@@ -535,7 +545,7 @@ async fn summary(
     let (mut out, devices) = tokio::task::spawn_blocking(move || query::summary(&store, &sub, &sc2, allows))
         .await
         .map_err(|e| ApiError::from(anyhow::anyhow!("summary task: {e}")))?
-        .map_err(map_err)?;
+        .map_err(|e| read_err(&s, e))?;
     // A profile's devices are known once the partitions are read: their allows come after, in a
     // read of their own (core.md §12 per-profile view).
     if matches!(subject, Subject::Profile(_)) {
@@ -766,7 +776,7 @@ async fn trial_results(
     })
     .await
     .map_err(|e| ApiError::from(anyhow::anyhow!("trial task: {e}")))?
-    .map_err(map_err)?;
+    .map_err(|e| read_err(&s, e))?;
     set_device_ids(&s, edge.as_deref(), &mut out.devices).await?;
     out.range = Some(used);
     Ok(Json(out))

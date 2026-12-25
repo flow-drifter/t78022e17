@@ -89,16 +89,15 @@ impl RetentionHook for LogRetention {
             // Progress a stop left behind for partitions already deleted.
             analysis::prune_progress(&self.db, &cx.settings, self.writer.store(), now).await?;
             // Retro-match's record of feed runs: a run older than the window follows no
-            // retained answer (core.md §6).
+            // retained answer. The newest stays, so numbers (`seq`) are never given out twice.
             let c = crate::util::ts(&picket_api::time::saturating_sub(
                 cutoff,
                 jiff::SignedDuration::from_hours(1),
             ));
-            self
-                .db
+            self.db
                 .write(move |db| {
                     db.execute(
-                        "DELETE FROM retro_runs WHERE at < ?1 AND run_id < (SELECT max(run_id) FROM retro_runs)",
+                        "DELETE FROM retro_runs WHERE at < ?1 AND seq < (SELECT max(seq) FROM retro_runs)",
                         [c],
                     )?;
                     Ok::<_, anyhow::Error>(())

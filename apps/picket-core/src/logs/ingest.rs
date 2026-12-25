@@ -356,7 +356,15 @@ impl Ingest {
             hours: stored_hours,
             mut attempts,
         } = self
-            .store_queries(peer, by_hour, &answers, queries, &mut report, &mut batch.dropped)
+            .store_queries(
+                state,
+                peer,
+                by_hour,
+                &answers,
+                queries,
+                &mut report,
+                &mut batch.dropped,
+            )
             .await?;
 
         // 4b. Records only the transition replay takes (decision record 0043), up to the bound
@@ -439,8 +447,13 @@ impl Ingest {
 
     /// Stores the query records, hour by hour, and notes what each stored record means for the
     /// async lookups and the transition replay's windows.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the batch's parts, each changed in place"
+    )]
     async fn store_queries(
         &self,
+        state: &AppState,
         peer: EdgeKey<'_>,
         by_hour: BTreeMap<Timestamp, Vec<EventRow>>,
         answers: &Arc<HashMap<String, Vec<u8>>>,
@@ -461,7 +474,7 @@ impl Ingest {
                     room: HashMap::new(),
                 })
                 .await
-                .map_err(store_err)?;
+                .map_err(|e| store_err(state, hour, e))?;
             report.stored += out.stored.len();
             report.duplicates += out.duplicates;
             report.answer_missing += out.answer_missing;
@@ -529,7 +542,7 @@ impl Ingest {
                     room: room.clone(),
                 })
                 .await
-                .map_err(store_err)?;
+                .map_err(|e| store_err(state, hour, e))?;
             report.transition_only += out.stored.len();
             report.duplicates += out.duplicates;
             if out.failed > 0 {
@@ -547,8 +560,12 @@ struct EdgeKey<'a> {
     key: &'a str,
 }
 
-fn store_err(e: StoreError) -> IngestError {
+fn store_err(state: &AppState, hour: Timestamp, e: StoreError) -> IngestError {
     match e {
+        StoreError::Damaged(e) => {
+            state.analysis.suspect([hour]);
+            IngestError::Unavailable(e)
+        }
         StoreError::KeyGone => IngestError::KeyGone,
         StoreError::System(e) => IngestError::Unavailable(e),
     }

@@ -12,7 +12,9 @@
 //!   wire in its own row and nothing in `answers` (decision record 0043).
 //! - **Failures:** a batch that fails to store is retried record by record; a record that still
 //!   fails is dropped and counted. A failure that isn't the record's (disk full, I/O, a locked or
-//!   unreadable file) is returned as [`StoreError::System`], and the edge retries the batch.
+//!   unreadable file) is returned as [`StoreError::System`], and the edge retries the batch. A
+//!   partition SQLite finds damaged is [`StoreError::Damaged`]: retries work once the analysis
+//!   has set it aside ([`super::analysis::set_aside_damaged`]).
 //! - Bounded: a few partitions are kept open (an LRU), and the job queue is bounded.
 
 use std::collections::{HashMap, VecDeque};
@@ -24,8 +26,9 @@ use jiff::Timestamp;
 use rusqlite::{ErrorCode, OptionalExtension, ToSql};
 use tokio::sync::{mpsc, oneshot};
 
-use super::partition::{LogStore, Partition};
+use super::partition::{LogStore, Partition, is_damage};
 use crate::config::EdgeKeyLocks;
+use crate::db::evidence::is_corruption;
 use crate::instance::DataDirLock;
 use std::sync::PoisonError;
 
@@ -149,6 +152,9 @@ pub enum StoreError {
     /// Not the records' fault (disk full, I/O, …): the batch is retried by the edge.
     #[error("log storage unavailable: {0}")]
     System(String),
+    /// SQLite reported the partition as damaged: no batch fits in until it is set aside.
+    #[error("damaged log partition: {0}")]
+    Damaged(String),
     /// The submitting edge key was replaced, or the edge deleted, before this commit.
     #[error("edge key is no longer registered")]
     KeyGone,
@@ -158,9 +164,12 @@ pub enum StoreError {
 /// `None` when the partition doesn't exist (retention deleted it, or nothing was stored there).
 type PartitionFn = Box<dyn FnOnce(Option<&mut Partition>) + Send>;
 
+/// Work on the files of one partition, run on the writer thread once it closed the partition.
+type FilesFn = fn(&LogStore, &Timestamp) -> anyhow::Result<()>;
+
 enum Job {
     Store(StoreJob, oneshot::Sender<Result<StoreOutcome, StoreError>>),
-    Delete(Timestamp, oneshot::Sender<anyhow::Result<()>>),
+    Files(Timestamp, FilesFn, oneshot::Sender<anyhow::Result<()>>),
     Exec(Timestamp, PartitionFn),
     Delivery(Timestamp, PartitionFn),
 }
@@ -287,13 +296,13 @@ impl LogWriter {
                             )]
                             let _ = reply.send(r);
                         }
-                        Job::Delete(hour, reply) => {
+                        Job::Files(hour, f, reply) => {
                             open.retain(|o| o.hour != hour);
                             #[expect(
                                 clippy::let_underscore_must_use,
                                 reason = "best-effort channel send; receiver may have dropped"
                             )]
-                            let _ = reply.send(s2.delete(&hour));
+                            let _ = reply.send(f(&s2, &hour));
                         }
                         Job::Exec(hour, f) | Job::Delivery(hour, f) => {
                             // A panic in `f` drops its reply sender: the caller sees an error.
@@ -383,9 +392,18 @@ impl LogWriter {
 
     /// Deletes a whole partition (retention), closing it first.
     pub async fn delete(&self, hour: Timestamp) -> anyhow::Result<()> {
+        self.files_job(hour, LogStore::delete).await
+    }
+
+    /// Sets a damaged partition aside ([`LogStore::set_aside`]), closing it first.
+    pub(super) async fn set_aside(&self, hour: Timestamp) -> anyhow::Result<()> {
+        self.files_job(hour, LogStore::set_aside).await
+    }
+
+    async fn files_job(&self, hour: Timestamp, f: FilesFn) -> anyhow::Result<()> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(Job::Delete(hour, tx))
+            .send(Job::Files(hour, f, tx))
             .await
             .map_err(|_| anyhow::anyhow!("the log writer stopped"))?;
         rx.await.map_err(|_| anyhow::anyhow!("the log writer stopped"))?
@@ -402,7 +420,14 @@ fn open_partition<'a>(
     }
     let part = store
         .open(&hour, true)
-        .map_err(|e| StoreError::System(format!("{e:#}")))?
+        .map_err(|e| {
+            let msg = format!("{e:#}");
+            if is_damage(&e) {
+                StoreError::Damaged(msg)
+            } else {
+                StoreError::System(msg)
+            }
+        })?
         .ok_or_else(|| StoreError::System("partition missing".into()))?;
     Ok(push_open(open, hour, part))
 }
@@ -445,7 +470,11 @@ fn open_existing<'a>(
 }
 
 fn sys(e: rusqlite::Error) -> StoreError {
-    StoreError::System(e.to_string())
+    if is_corruption(&e) {
+        StoreError::Damaged(e.to_string())
+    } else {
+        StoreError::System(e.to_string())
+    }
 }
 
 enum RowOutcome {
@@ -746,6 +775,7 @@ fn insert_row(
 enum TxError {
     KeyGone,
     System { msg: String, close_part: bool },
+    Damaged(String),
     Row(rusqlite::Error),
 }
 
@@ -759,7 +789,9 @@ fn rollback(o: &mut Open) {
 }
 
 fn classify_part_err(e: rusqlite::Error) -> TxError {
-    if is_system_error(&e) {
+    if is_corruption(&e) {
+        TxError::Damaged(e.to_string())
+    } else if is_system_error(&e) {
         TxError::System {
             msg: e.to_string(),
             close_part: true,
@@ -890,6 +922,10 @@ fn store_rows(
     match whole {
         Ok(out) => Ok(out),
         Err(TxError::KeyGone) => Err(StoreError::KeyGone),
+        Err(TxError::Damaged(msg)) => {
+            open.retain(|x| x.hour != job.hour);
+            Err(StoreError::Damaged(msg))
+        }
         Err(TxError::System { msg, close_part }) => {
             if close_part {
                 // A cached handle may be broken; reopen next time.
@@ -912,6 +948,10 @@ fn store_rows(
                         out.record(i, result);
                     }
                     Err(TxError::KeyGone) => return Err(StoreError::KeyGone),
+                    Err(TxError::Damaged(msg)) => {
+                        open.retain(|x| x.hour != job.hour);
+                        return Err(StoreError::Damaged(msg));
+                    }
                     Err(TxError::System { msg, close_part }) => {
                         if close_part {
                             open.retain(|x| x.hour != job.hour);

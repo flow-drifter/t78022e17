@@ -39,11 +39,6 @@ async fn retro_steps_count_every_pattern_probe_in_both_phases() {
     }
     text.push_str("/wide\\.example$/\n");
     common::bundles::save(&s.c, "f-sec", &text).await;
-    s.c.state
-        .db
-        .write(|c| Ok::<_, anyhow::Error>(picket_core::logs::retro::record_new_runs(c, &Default::default())?))
-        .await
-        .unwrap();
     s.c.state.analysis.set_retro_work(50);
     let hour = picket_core::logs::partition::hour_start(&then);
     let (mut total, mut most_hits, mut most_values, mut values) = (0, 0, 0i64, 0i64);

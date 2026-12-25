@@ -257,11 +257,6 @@ async fn retro_steps_are_capped_by_work_and_count_every_match() {
         text.push_str(&format!("/wide{i}|wide\\.example$/\n"));
     }
     save(&s.c, "f-sec", &text).await;
-    s.c.state
-        .db
-        .write(|c| Ok::<_, anyhow::Error>(picket_core::logs::retro::record_new_runs(c, &Default::default())?))
-        .await
-        .unwrap();
     s.c.state.analysis.set_retro_work(100);
     let mut steps_with_hits = 0;
     let mut total = 0;

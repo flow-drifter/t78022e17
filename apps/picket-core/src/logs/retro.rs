@@ -7,8 +7,9 @@
 //! names and IPs each hourly partition stores when it closes (`answered_names`,
 //! `answered_ips`). An open hour is matched when it closes.
 //!
-//! - **Runs:** each applied run is recorded in `retro_runs` with the time core first saw it (an
-//!   entry counts only for answers before it).
+//! - **Runs:** each applied run is recorded in `retro_runs` with the time it was applied (an entry
+//!   counts only for answers before it), numbered in that order. Progress goes by that number,
+//!   not by run ids, which two feeds' runs can finish out of order.
 //! - **Progress** (README §2 Restarts): each partition's progress is a `core.db` row
 //!   (`retro_progress`), committed in the same transaction as the alert effects and the metric
 //!   increments ([`crate::metrics::outbox`]) of the step that made it; the partition's own writes
@@ -82,7 +83,6 @@ use super::partition::{CLOSED_INDEXES, Partition, hour_key};
 use super::record::Rec;
 use super::replay::{ClientCtx, ReplayCaches, Value, names_client, row_bytes};
 use crate::alerts::{self as alerts_mod, Changes, RaiseSpec};
-use crate::clock::Clock;
 use crate::compiler::source::{Row, cuts};
 use crate::compiler::spec::rule_type;
 use crate::config::model::{BundleDef, BundlePurpose, Model};
@@ -284,61 +284,49 @@ impl Tally {
     }
 }
 
-/// Records every applied run newer than the newest seen (`retro_runs`), at the time core saw it
-/// (within a tick of its application). The first time (an empty table: a new instance, or the
-/// first start of this release) existing runs are recorded at their own download or source time,
-/// so entries that predate the window's answers aren't matched as new. A `rebuild` run is never
-/// recorded: the entries it gave back are not new (docs/decisions/0003-feed-storage.md, Rebuild).
-/// Nor is a `replay` run: its source listed them when it was read.
-pub fn record_new_runs(c: &mut Connection, clock: &Clock) -> rusqlite::Result<usize> {
-    let tx = c.transaction()?;
-    let newest: Option<i64> = tx.query_row("SELECT max(run_id) FROM retro_runs", [], |r| r.get(0))?;
-    let now = clock.now_ts();
-    let n = match newest {
-        Some(newest) => tx.execute(
-            "INSERT OR IGNORE INTO retro_runs(run_id, feed_id, at)
-             SELECT id, feed_id, ?2 FROM feed_runs
-             WHERE id > ?1 AND status = 'accepted' AND coalesce(kind, 'download') NOT IN ('rebuild', 'replay')
-             ORDER BY id LIMIT 1000",
-            params![newest, now],
-        )?,
-        None => tx.execute(
-            "INSERT OR IGNORE INTO retro_runs(run_id, feed_id, at)
-             SELECT id, feed_id, min(?1, coalesce(downloaded_at, updated_at, ?1)) FROM feed_runs
-             WHERE status = 'accepted' AND coalesce(kind, 'download') NOT IN ('rebuild', 'replay') ORDER BY id DESC LIMIT 1000",
-            params![now],
-        )?,
-    };
-    tx.commit()?;
-    Ok(n)
+/// Records run `run`, just stored in `feed_runs` by the caller's transaction, as seen at `now`, if
+/// it was applied. In that transaction, so a run is recorded once and in the order runs were
+/// applied: ids are reserved when a run starts, and a small save can overtake a large download.
+/// A `replay` run is not recorded, since its source listed its entries when it was read. A
+/// `rebuild` run is stored elsewhere and must not be either: the entries it gave back are not new
+/// (docs/decisions/0003-feed-storage.md, Rebuild).
+pub fn record_run(c: &Connection, run: i64, now: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO retro_runs(run_id, feed_id, at)
+         SELECT id, feed_id, ?2 FROM feed_runs WHERE id = ?1 AND status = 'accepted' AND kind IS NOT 'replay'",
+        params![run, now],
+    )?;
+    Ok(())
 }
 
-/// The runs seen after `after` (by id), oldest first, at most `limit`.
-pub fn runs_after(c: &Connection, after: i64, limit: usize) -> rusqlite::Result<Vec<SeenRun>> {
+/// The runs after number `after` (`retro_runs.seq`) with their numbers, oldest first, at most
+/// `limit`.
+pub fn runs_after(c: &Connection, after: i64, limit: usize) -> rusqlite::Result<Vec<(i64, SeenRun)>> {
     let mut st = c.prepare_cached(
-        "SELECT run_id, feed_id, at FROM retro_runs WHERE run_id > ?1 ORDER BY run_id LIMIT ?2",
+        "SELECT seq, run_id, feed_id, at FROM retro_runs WHERE seq > ?1 ORDER BY seq LIMIT ?2",
     )?;
     let rows = st.query_map(params![after, limit], |r| {
         Ok((
             r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
+            r.get::<_, i64>(1)?,
             r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, feed, at) = row?;
+        let (seq, id, feed, at) = row?;
         if let Some(at) = crate::util::parse_ts(&at) {
-            out.push(SeenRun { id, feed, at });
+            out.push((seq, SeenRun { id, feed, at }));
         }
     }
     Ok(out)
 }
 
-/// The newest run seen before `t`.
+/// The number (`retro_runs.seq`) of the newest run seen before `t`.
 pub fn newest_run_before(c: &Connection, t: &Timestamp) -> rusqlite::Result<i64> {
     c.query_row(
-        "SELECT coalesce(max(run_id), 0) FROM retro_runs WHERE at < ?1",
+        "SELECT coalesce(max(seq), 0) FROM retro_runs WHERE at < ?1",
         [crate::util::ts(t)],
         |r| r.get(0),
     )
@@ -1097,6 +1085,7 @@ pub struct RunCursor {
 pub struct Progress {
     pub seen: i64,
     pub closed: bool,
+    /// The newest run done here, by its number (`retro_runs.seq`).
     pub run: i64,
     pub phase: Option<String>,
     pub cursor: Option<RunCursor>,
@@ -1291,8 +1280,8 @@ fn late_runs(
 ) -> rusqlite::Result<Vec<SeenRun>> {
     let mut runs: Vec<SeenRun> = Vec::new();
     let mut st = c.prepare_cached(
-        "SELECT run_id, feed_id, at FROM retro_runs WHERE run_id <= ?1 AND at > ?2
-         ORDER BY run_id DESC LIMIT ?3",
+        "SELECT run_id, feed_id, at FROM retro_runs WHERE seq <= ?1 AND at > ?2
+         ORDER BY seq DESC LIMIT ?3",
     )?;
     let rows = st.query_map(params![run_limit, crate::util::ts(since), LATE_RUNS], |r| {
         Ok((
@@ -1308,7 +1297,7 @@ fn late_runs(
         }
     }
     if in_progress
-        && let Some(next) = runs_after(c, run_limit, 1)?.into_iter().next()
+        && let Some((_, next)) = runs_after(c, run_limit, 1)?.into_iter().next()
         && next.at > *oldest
     {
         runs.push(next);
@@ -1544,18 +1533,18 @@ async fn run_step(
         .db
         .read(move |c| Ok::<_, anyhow::Error>(runs_after(c, after_run, 1)?.into_iter().next()))
         .await?;
-    let Some(run) = run else {
+    let Some((run_seq, run)) = run else {
         return Ok(StepOutcome::default());
     };
-    let finish = |mut next: Progress, run_id: i64| {
-        next.run = run_id;
+    let finish = |mut next: Progress| {
+        next.run = run_seq;
         next.phase = None;
         next.cursor = None;
         next
     };
     // A run older than the window, or seen before the hour began, follows none of its answers.
     if run.at <= oldest || run.at <= hour {
-        let next = finish(prog.clone(), run.id);
+        let next = finish(prog.clone());
         let commit = Commit {
             drop_values: prog.phase.is_some(),
             ..Default::default()
@@ -1576,7 +1565,7 @@ async fn run_step(
     let mut next = prog.clone();
     let mut commit = Commit::default();
     if !matcher.adds {
-        let next = finish(prog.clone(), run.id);
+        let next = finish(prog.clone());
         commit.drop_values = prog.phase.is_some();
         commit_step(state, hk, &prog, next, false, hour, commit).await?;
         return Ok(StepOutcome { hits: 0, more: true });
@@ -1691,7 +1680,7 @@ async fn run_step(
                         })
                         .await?;
                     if stored == 0 && commit.hit_values.is_empty() {
-                        next = finish(next, run.id);
+                        next = finish(next);
                     } else {
                         next.phase = Some("records".into());
                         next.cursor = Some(RunCursor {
@@ -1788,7 +1777,7 @@ async fn run_step(
                     rowid: stopped.or(last).unwrap_or(from),
                 });
             } else {
-                next = finish(next, run.id);
+                next = finish(next);
                 commit.drop_values = true;
             }
             let hits = commit.tally.hits;
@@ -1811,6 +1800,9 @@ async fn run_matcher(state: &AppState, run: &SeenRun) -> anyhow::Result<Arc<RunM
     {
         return Ok(m.clone());
     }
+    // The run's row is visible from its commit, and its feed's view is swapped right after that in
+    // the same writer job (`store::publish`): behind that job, the view has the run's entries.
+    state.db.write(|_| Ok::<_, anyhow::Error>(())).await?;
     let r = run.clone();
     let entries = an.caches.entries.clone();
     let m = Arc::new(
