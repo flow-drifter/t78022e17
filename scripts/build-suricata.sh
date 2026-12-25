@@ -24,7 +24,7 @@ cache=$(cd "$cache" && pwd)
 # The archives, Suricata's first.
 sources=()
 while read -r sum url; do
-	case $sum in '#'* | '') continue ;; esac
+	[[ -n $sum && $sum != '#'* ]] || continue
 	file="$cache/${url##*/}"
 	if ! echo "$sum  $file" | sha256sum --check --status 2>/dev/null; then
 		curl --proto '=https' --proto-redir '=https' -fsSL --retry 4 --connect-timeout 20 --max-time 300 \
@@ -37,7 +37,7 @@ done <"$packaging/sources.txt"
 version=$(basename "${sources[0]}" .tar.gz)
 version=${version#suricata-}
 
-if [ "$what" = source ]; then
+if [[ $what = source ]]; then
 	tar -cf "$out/suricata-$version-source.tar" --owner=0 --group=0 --sort=name \
 		--transform="s,^,suricata-$version-source/," \
 		-C "$cache" "${sources[@]##*/}" \
@@ -48,7 +48,7 @@ case $what in x86_64 | aarch64) ;; *) echo "unknown architecture $what" >&2 && e
 
 inputs=$(cd "$root" && sha256sum packaging/suricata/sources.txt packaging/suricata/gateway.patch \
 	scripts/build-suricata.sh scripts/ci-versions.env rust-toolchain.toml)
-if [ -x "$out/suricata" ] && [ "$(cat "$out/inputs" 2>/dev/null)" = "$inputs" ]; then exit; fi
+if [[ -x $out/suricata && "$(cat "$out/inputs" 2>/dev/null)" = "$inputs" ]]; then exit; fi
 
 target=$what-linux-musl
 triplet=$what-unknown-linux-musl
@@ -105,8 +105,8 @@ rustup target add --toolchain "$RUSTUP_TOOLCHAIN" "$triplet"
 export RUSTUP_TOOLCHAIN "$linker=rust-lld"
 # configure can't run a test program, and would replace malloc() and realloc(). Rust's library
 # needs an unwinder, libnetfilter_log needs libmnl.
-export ac_cv_func_malloc_0_nonnull=yes ac_cv_func_realloc_0_nonnull=yes
-library suricata "${host[@]}" LIBS="-lmnl -lunwind" LDFLAGS="$LDFLAGS -pie -s" --sysconfdir=/etc --localstatedir=/run/picket-names \
+library suricata "${host[@]}" ac_cv_func_malloc_0_nonnull=yes ac_cv_func_realloc_0_nonnull=yes \
+	LIBS="-lmnl -lunwind" LDFLAGS="$LDFLAGS -pie -s" --sysconfdir=/etc --localstatedir=/run/picket-names \
 	--disable-shared --enable-static --disable-gccmarch-native --enable-nflog --disable-nfqueue \
 	--disable-af-packet --disable-af-xdp --disable-dpdk --disable-ebpf --disable-ebpf-build \
 	--disable-pfring --disable-netmap --disable-hiredis --disable-geoip --disable-libmagic \
