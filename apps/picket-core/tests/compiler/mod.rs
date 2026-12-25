@@ -6,6 +6,7 @@ mod builds;
 mod bundles;
 mod entity_cap;
 mod exceptions;
+mod first_split;
 mod incremental_exceptions;
 mod ip_rules;
 mod lifecycle;
