@@ -1772,7 +1772,7 @@ fn format_untracked_unifi_warnings(
         .map(|item| {
             format!(
                 "untracked UniFi {} matching PicketGuard prefix: _id={} name={:?} \
-                 (inspect and run 'picket-unifi-guard cleanup-orphans --yes' to remove)",
+                 (inspect and run 'picket-unifi-guard cleanup-orphans --unifi --yes' to remove)",
                 item.kind, item.unifi_id, item.name
             )
         })
@@ -2530,6 +2530,9 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
             }
             fn reload(&self) -> Result<()> {
                 Ok(())
+            }
+            fn listens_on(&self, _port: u16) -> Result<bool> {
+                Ok(true)
             }
         }
 
@@ -3478,11 +3481,9 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
 
         let warnings = format_untracked_unifi_warnings(&cfg, &mut client, &empty).unwrap();
         assert_eq!(warnings.len(), 2);
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("nat_rule") && w.contains("orphan-nat-1"))
-        );
+        assert!(warnings.iter().any(|w| w.contains("nat_rule")
+            && w.contains("orphan-nat-1")
+            && w.contains("cleanup-orphans --unifi --yes")));
         assert!(
             warnings
                 .iter()
@@ -3517,6 +3518,9 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
             }
             fn reload(&self) -> Result<()> {
                 Ok(())
+            }
+            fn listens_on(&self, _port: u16) -> Result<bool> {
+                Ok(true)
             }
         }
 

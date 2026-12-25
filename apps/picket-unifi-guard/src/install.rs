@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::net::Ipv4Addr;
@@ -42,6 +43,51 @@ const CHECK_TIMER: &str = "picket-unifi-guard-check.timer";
 pub const WATCH_UNIT: &str = "picket-unifi-guard-watch.service";
 const UNIFI_CORE_DROPIN_DIR: &str = "unifi-core.service.d";
 const UNIFI_CORE_FILES_DROPIN: &str = "picket-unifi-guard-files.conf";
+
+/// The systemd files a gateway install writes to `abs_systemd`. An access point has some of them.
+fn own_systemd_files(abs_systemd: &Path) -> [PathBuf; 6] {
+    [
+        abs_systemd.join(GUARD_UNIT),
+        abs_systemd.join(FILES_UNIT),
+        abs_systemd.join(CHECK_UNIT),
+        abs_systemd.join(CHECK_TIMER),
+        abs_systemd.join(WATCH_UNIT),
+        abs_systemd
+            .join(UNIFI_CORE_DROPIN_DIR)
+            .join(UNIFI_CORE_FILES_DROPIN),
+    ]
+}
+
+/// The guard's own systemd files in `abs_systemd` while one of its units is enabled there, else none.
+/// `uninstall` disables the units first, so files it had to leave behind are not among them.
+pub(crate) fn enabled_guard_systemd_files(abs_systemd: &Path) -> io::Result<BTreeSet<String>> {
+    let absent =
+        |err: &io::Error| matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory);
+    let entries = match fs::read_dir(abs_systemd) {
+        Ok(entries) => entries,
+        Err(err) if absent(&err) => return Ok(BTreeSet::new()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let dir = entry?.path();
+        if dir.extension() != Some(OsStr::new("wants")) {
+            continue;
+        }
+        for unit in [GUARD_UNIT, FILES_UNIT, CHECK_TIMER, WATCH_UNIT] {
+            match fs::symlink_metadata(dir.join(unit)) {
+                Ok(_) => {
+                    return Ok(own_systemd_files(abs_systemd)
+                        .iter()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .collect());
+                }
+                Err(err) if absent(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(BTreeSet::new())
+}
 
 pub(crate) fn normalize_absolute(path: &Path) -> Result<PathBuf> {
     let abs = if path.is_absolute() {
@@ -941,18 +987,7 @@ fn remove_tracked_systemd_files(
     let _lock = acquire_state_file_lock(state_path)?;
     let mut ledger = load_ledger_unlocked(state_path)?;
 
-    let mut candidate_paths: BTreeSet<PathBuf> = [
-        abs_systemd.join(GUARD_UNIT),
-        abs_systemd.join(FILES_UNIT),
-        abs_systemd.join(CHECK_UNIT),
-        abs_systemd.join(CHECK_TIMER),
-        abs_systemd.join(WATCH_UNIT),
-        abs_systemd
-            .join(UNIFI_CORE_DROPIN_DIR)
-            .join(UNIFI_CORE_FILES_DROPIN),
-    ]
-    .into_iter()
-    .collect();
+    let mut candidate_paths = BTreeSet::from(own_systemd_files(&abs_systemd));
     for entry in &ledger.host_files {
         if entry.logical_key.starts_with("systemd_unit:") || entry.logical_key.starts_with("systemd_dropin:")
         {

@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{ErrorKind, Write as _};
+use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -49,6 +50,8 @@ pub trait NginxControl {
     fn supports_sub_filter(&self) -> Result<bool>;
     fn test_config(&self) -> Result<()>;
     fn reload(&self) -> Result<()>;
+    /// Whether the running nginx listens on TCP `port` of 127.0.0.1.
+    fn listens_on(&self, port: u16) -> Result<bool>;
 }
 
 pub struct SystemNginx {
@@ -111,6 +114,60 @@ impl NginxControl for SystemNginx {
     fn reload(&self) -> Result<()> {
         run_nginx(&["-s", "reload"]).map(drop)
     }
+
+    fn listens_on(&self, port: u16) -> Result<bool> {
+        nginx_pid(&self.pid_path).map_or(Ok(false), |pid| process_listens_on(pid, port))
+    }
+}
+
+/// Whether some process has TCP `port` of 127.0.0.1, so that nginx could not open it. `nginx -t`
+/// accepts such a port, and `nginx -s reload` exits 0 although nginx then keeps its old configuration.
+pub fn loopback_port_in_use(port: u16) -> Result<bool> {
+    match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == ErrorKind::AddrInUse => Ok(true),
+        Err(err) => Err(err).with_context(|| format!("cannot test whether TCP port {port} is free")),
+    }
+}
+
+/// Whether process `pid` holds a listening IPv4 socket that takes connections to 127.0.0.1:`port`.
+fn process_listens_on(pid: u32, port: u16) -> Result<bool> {
+    const TCP_TABLE: &str = "/proc/net/tcp";
+    let table = fs::read_to_string(TCP_TABLE).with_context(|| format!("cannot read {TCP_TABLE}"))?;
+    let sockets: Vec<String> = table
+        .lines()
+        .filter_map(|line| loopback_listener_inode(line, port))
+        .map(|inode| format!("socket:[{inode}]"))
+        .collect();
+    if sockets.is_empty() {
+        return Ok(false);
+    }
+    let fd_dir = format!("/proc/{pid}/fd");
+    let entries = match fs::read_dir(&fd_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err).with_context(|| format!("cannot read {fd_dir}")),
+    };
+    // A descriptor closed meanwhile is not a listener.
+    Ok(entries
+        .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+        .any(|target| sockets.iter().any(|socket| target == Path::new(socket))))
+}
+
+/// The socket inode in a line of `/proc/net/tcp`, if it listens on `port` of 127.0.0.1 or 0.0.0.0.
+fn loopback_listener_inode(line: &str, port: u16) -> Option<&str> {
+    const LISTEN: &str = "0A";
+    let mut fields = line.split_whitespace();
+    let (addr, local_port) = fields.nth(1)?.split_once(':')?;
+    // The kernel prints the address as a number in the machine's own byte order.
+    let addr = Ipv4Addr::from(u32::from_str_radix(addr, 16).ok()?.to_ne_bytes());
+    if fields.nth(1)? != LISTEN
+        || u16::from_str_radix(local_port, 16).ok()? != port
+        || ![Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED].contains(&addr)
+    {
+        return None;
+    }
+    fields.nth(5)
 }
 
 pub fn csp_config_path(http_config_dir: &Path) -> PathBuf {
@@ -204,14 +261,13 @@ pub fn render_csp_nginx_conf(cfg: &ConsoleCspConfig, paths: CspPaths<'_>) -> Str
     out
 }
 
+fn nginx_pid(pid_path: &Path) -> Option<u32> {
+    let text = fs::read_to_string(pid_path).ok()?;
+    text.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
+}
+
 fn nginx_pid_is_alive(pid_path: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(pid_path) else {
-        return false;
-    };
-    let Ok(pid) = text.trim().parse::<u32>() else {
-        return false;
-    };
-    pid > 0 && fs::symlink_metadata(format!("/proc/{pid}")).is_ok()
+    nginx_pid(pid_path).is_some_and(|pid| fs::symlink_metadata(format!("/proc/{pid}")).is_ok())
 }
 
 pub(crate) fn read_existing_file(path: &Path) -> Result<Option<String>> {
@@ -345,6 +401,50 @@ mod tests {
         assert!(!parse_nginx_supports_sub_filter(
             "nginx version: nginx/1.30.7\nconfigure arguments: --with-http_ssl_module --with-http_v2_module\n"
         ));
+    }
+
+    #[test]
+    fn a_port_belongs_to_nginx_only_while_its_process_listens_there() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_path = tmp.path().join("nginx.pid");
+        let nginx = SystemNginx {
+            pid_path: pid_path.clone(),
+        };
+
+        // Without a running nginx the port is another process's.
+        assert!(loopback_port_in_use(port).unwrap());
+        assert!(!nginx.listens_on(port).unwrap());
+
+        fs::write(&pid_path, format!("{}\n", std::process::id())).unwrap();
+        assert!(nginx.listens_on(port).unwrap());
+    }
+
+    #[test]
+    fn finds_loopback_listeners_in_the_tcp_table() {
+        let line = |addr: [u8; 4], state: &str| {
+            format!(
+                "   0: {:08X}:2CB0 00000000:0000 {state} 00000000:00000000 00:00000000 00000000     0        0 4711 1 0 100 0 0 10 0",
+                u32::from_ne_bytes(addr)
+            )
+        };
+        assert_eq!(
+            loopback_listener_inode(&line([127, 0, 0, 1], "0A"), 11440),
+            Some("4711")
+        );
+        assert_eq!(
+            loopback_listener_inode(&line([0, 0, 0, 0], "0A"), 11440),
+            Some("4711")
+        );
+        assert_eq!(loopback_listener_inode(&line([127, 0, 0, 1], "0A"), 11441), None);
+        assert_eq!(loopback_listener_inode(&line([127, 0, 0, 1], "01"), 11440), None);
+        assert_eq!(
+            loopback_listener_inode(&line([192, 168, 1, 1], "0A"), 11440),
+            None
+        );
+        let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode";
+        assert_eq!(loopback_listener_inode(header, 11440), None);
     }
 
     fn test_paths(http_config_dir: &Path) -> CspPaths<'_> {
