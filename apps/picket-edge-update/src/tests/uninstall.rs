@@ -121,6 +121,8 @@ fn it_restores_the_state_before_the_install_in_an_order_that_keeps_dns_working()
             "systemctl start picket-edge-helper.service",
             "picket-edge-helper dns-bypass on",
             "systemctl disable --now picket-edge-accounts.service",
+            "systemctl disable --now picket-edge-names.path",
+            "systemctl disable --now picket-edge-names.service",
             "systemctl disable --now picket-edge-timesync.path",
             "systemctl disable --now picket-edge-timesync.service",
             "systemctl disable --now picket-edge-update.path",
@@ -134,8 +136,9 @@ fn it_restores_the_state_before_the_install_in_an_order_that_keeps_dns_working()
             "chown /run/xtables.lock 0:0",
             "systemctl daemon-reload",
             "systemctl reset-failed picket-edge-accounts.service picket-edge-helper.service \
-             picket-edge-timesync.path picket-edge-timesync.service picket-edge-update.path \
-             picket-edge-update.service picket-edge.service",
+             picket-edge-names.path picket-edge-names.service picket-edge-timesync.path \
+             picket-edge-timesync.service picket-edge-update.path picket-edge-update.service \
+             picket-edge.service",
             "userdel picket-helper",
             "userdel picket",
         ]

@@ -1,0 +1,12 @@
+# What scripts/build-suricata.sh builds Suricata from: SHA-256 and address of each archive.
+# Take a checksum from a signed release where there is one: Suricata's is signed by the OISF key
+# B36F DAF2 607E 10E8 FFA8 9E5E 2BA9 C98C CDF1 E93A.
+fcf4f12278cce0670633b91c9dd87b73d1939cdc86a08572e0f7632d56dcf518 https://www.openinfosecfoundation.org/download/suricata-8.0.9.tar.gz
+7fab184d17d8f24f52deb4eb3782af7484541913cbc75295c5d292b1cf9e1a1d https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.50/pcre2-10.50.tar.bz2
+0c7114dc0b2d22a670724a1f95922029d7077c19dbf79a584cb8084d2f267f2f https://github.com/akheron/jansson/releases/download/v2.15.1/jansson-2.15.1.tar.gz
+0c39256b8be0fc689f5c7bfdea1bc9f3fb1fd648468fd3cc6fd375e09ffb6f13 https://github.com/yaml/libyaml/releases/download/0.2.7/yaml-0.2.7.tar.gz
+02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584 https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz
+ac3b1ee6c6b3a52f77d530b4b54d08f8adcb9929c2c47ac5bfd3db70e73df6da https://www.tcpdump.org/release/libpcap-1.11.1.tar.xz
+274b9b919ef3152bfb3da3a13c950dd60d6e2bcd54230ffeca298d03b40d0525 https://www.netfilter.org/projects/libmnl/files/libmnl-1.0.5.tar.bz2
+b064c7c3d426efb4786e60a8e6859b82ee2f2c5e49ffeea640cfe4fe33cbc376 https://www.netfilter.org/projects/libnfnetlink/files/libnfnetlink-1.0.2.tar.bz2
+e3f408575614d849e4726b45e90c7ebb0e6744b04859555a9ce6ec40744ffeea https://www.netfilter.org/projects/libnetfilter_log/files/libnetfilter_log-1.0.2.tar.bz2

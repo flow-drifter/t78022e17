@@ -15,10 +15,14 @@ pub const UPDATE_PATH: &str = "picket-edge-update.path";
 /// picket-edge's requests for a systemd-timesyncd restart start the root oneshot.
 pub const TIMESYNC_PATH: &str = "picket-edge-timesync.path";
 pub const TIMESYNC_SERVICE: &str = "picket-edge-timesync.service";
+/// Starts [`NAMES_SERVICE`] while the edge has its socket for names open.
+pub const NAMES_PATH: &str = "picket-edge-names.path";
+/// The reader of connection names.
+pub const NAMES_SERVICE: &str = "picket-edge-names.service";
 /// The updater's own service: nothing here ever starts, stops or restarts it.
 pub const UPDATE_SERVICE: &str = "picket-edge-update.service";
 
-const TEMPLATES: [(&str, &str); 7] = [
+const TEMPLATES: [(&str, &str); 9] = [
     (
         ACCOUNTS,
         include_str!("../../../packaging/edge/picket-edge-accounts.service"),
@@ -27,6 +31,14 @@ const TEMPLATES: [(&str, &str); 7] = [
     (
         HELPER,
         include_str!("../../../packaging/edge/picket-edge-helper.service"),
+    ),
+    (
+        NAMES_PATH,
+        include_str!("../../../packaging/edge/picket-edge-names.path"),
+    ),
+    (
+        NAMES_SERVICE,
+        include_str!("../../../packaging/edge/picket-edge-names.service"),
     ),
     (
         TIMESYNC_PATH,
@@ -304,6 +316,8 @@ mod tests {
             [
                 ACCOUNTS,
                 HELPER,
+                NAMES_PATH,
+                NAMES_SERVICE,
                 TIMESYNC_PATH,
                 TIMESYNC_SERVICE,
                 UPDATE_PATH,
@@ -313,9 +327,9 @@ mod tests {
         );
         for (name, text) in &units {
             assert!(!text.contains("{{"), "{name}: {text}");
-            // The clock sync units touch only /run.
+            // These touch only /run, and the reader the programs.
             assert!(
-                [TIMESYNC_PATH, TIMESYNC_SERVICE].contains(&name.as_str())
+                [TIMESYNC_PATH, TIMESYNC_SERVICE, NAMES_PATH, NAMES_SERVICE].contains(&name.as_str())
                     || text.contains("RequiresMountsFor=/data/picket /data/picket/var"),
                 "{name}"
             );
@@ -457,6 +471,32 @@ mod tests {
             ]
         );
         assert!(has_install_section(units[TIMESYNC_PATH].as_bytes()));
+        // The reader of names runs only while the edge has the socket, with a user of its own, one
+        // capability, and nothing it reads can reach the drive.
+        let reader = section_entries(units[NAMES_SERVICE].as_bytes(), "Service");
+        for (k, v) in [
+            (
+                "ExecStart",
+                "/data/picket/bin/current/picket-edge-helper read-names --suricata /data/picket/bin/current/suricata",
+            ),
+            ("DynamicUser", "yes"),
+            ("AmbientCapabilities", "CAP_NET_ADMIN"),
+            ("CapabilityBoundingSet", "CAP_NET_ADMIN"),
+            ("RestrictAddressFamilies", "AF_UNIX AF_NETLINK"),
+            ("MemoryMax", "128M"),
+            ("MemorySwapMax", "0"),
+            ("LimitMEMLOCK", "infinity"),
+            ("LimitCORE", "0"),
+        ] {
+            let found: Vec<_> = reader.iter().filter(|(key, _)| key == k).collect();
+            assert_eq!(found, [&(k.to_string(), v.to_string())], "{k}");
+        }
+        assert!(reader.iter().all(|(k, _)| k != "SupplementaryGroups"));
+        assert!(!has_install_section(units[NAMES_SERVICE].as_bytes()));
+        let socket = "/run/picket/names.sock";
+        assert!(units[NAMES_SERVICE].contains(&format!("\nExecCondition=/usr/bin/test -S {socket}\n")));
+        assert!(units[NAMES_PATH].contains(&format!("\nPathExists={socket}\n")));
+        assert!(has_install_section(units[NAMES_PATH].as_bytes()));
         // Root, but no Picket code runs as root: one fixed restart, only while timesyncd's flag
         // is absent, at most once per 15 s; the capabilities limited to removing the request.
         let timesync = section_entries(units[TIMESYNC_SERVICE].as_bytes(), "Service");
@@ -566,7 +606,7 @@ mod tests {
     #[test]
     fn units_output_checks() {
         let good = serde_json::to_vec(&units_output(&settings(None))).unwrap();
-        assert_eq!(parse_units_output(&good).unwrap().len(), 7);
+        assert_eq!(parse_units_output(&good).unwrap().len(), 9);
         let cases: [(&str, &str); 7] = [
             (r#"{"format": 2, "units": {}}"#, "unknown units format"),
             (

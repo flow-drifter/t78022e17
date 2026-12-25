@@ -7,7 +7,10 @@ use super::{mode, mutating};
 use crate::accounts::{PICKET_GID, PICKET_UID, SYSUSERS_CONF};
 use crate::system::System;
 use crate::testing::World;
-use crate::units::{ACCOUNTS, EDGE, HELPER, TIMESYNC_PATH, TIMESYNC_SERVICE, UPDATE_PATH, UPDATE_SERVICE};
+use crate::units::{
+    ACCOUNTS, EDGE, HELPER, NAMES_PATH, NAMES_SERVICE, TIMESYNC_PATH, TIMESYNC_SERVICE, UPDATE_PATH,
+    UPDATE_SERVICE,
+};
 
 fn ssd_world() -> World {
     let w = World::new();
@@ -22,13 +25,13 @@ fn fresh_unifi_install_every_step() {
     assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
 
     // The same service group can run both a fresh install and a streamed release.
-    assert_eq!(mode(&w.real("/data/picket/bin/1.4.0")), 0o750);
+    assert_eq!(mode(&w.real("/data/picket/bin/1.4.0")), 0o755);
     assert_eq!(w.sys.owner_of("/data/picket/bin/1.4.0"), (0, PICKET_GID));
     assert_eq!(w.current().as_deref(), Some("1.4.0"));
     for b in crate::release::BINARIES {
         let p = w.real(format!("/data/picket/bin/1.4.0/{b}"));
         assert_eq!(std::fs::read_to_string(&p).unwrap(), format!("#!{b} 1.4.0\n"));
-        assert_eq!(mode(&p), 0o750);
+        assert_eq!(mode(&p), 0o755);
         assert_eq!(
             w.sys.owner_of(&format!("/data/picket/bin/1.4.0/{b}")),
             (0, PICKET_GID)
@@ -80,7 +83,7 @@ fn fresh_unifi_install_every_step() {
         assert_eq!(mode(&p), 0o644);
     }
     assert!(w.unit_text(EDGE).unwrap().contains("ReadWritePaths=-/volume1\n"));
-    for u in [HELPER, EDGE, UPDATE_PATH, TIMESYNC_PATH] {
+    for u in [HELPER, EDGE, UPDATE_PATH, TIMESYNC_PATH, NAMES_PATH] {
         assert_eq!(
             w.sys.links(u).into_iter().collect::<Vec<_>>(),
             [format!("multi-user.target.wants/{u}")]
@@ -89,6 +92,7 @@ fn fresh_unifi_install_every_step() {
     assert!(w.sys.links(ACCOUNTS).is_empty());
     assert!(w.sys.links(UPDATE_SERVICE).is_empty());
     assert!(w.sys.links(TIMESYNC_SERVICE).is_empty());
+    assert!(w.sys.links(NAMES_SERVICE).is_empty());
 
     // Step 6: reload, enable, then start the helper, the edge, the path units. The clock sync
     // oneshot only runs when its path unit starts it.
@@ -97,12 +101,14 @@ fn fresh_unifi_install_every_step() {
         [
             "systemctl daemon-reload",
             "systemctl enable picket-edge-helper.service",
+            "systemctl enable picket-edge-names.path",
             "systemctl enable picket-edge-timesync.path",
             "systemctl enable picket-edge-update.path",
             "systemctl enable picket-edge.service",
             "systemctl start picket-edge-helper.service",
             "systemctl start picket-edge.service",
             "systemctl start picket-edge-update.path",
+            "systemctl start picket-edge-names.path",
             "systemctl start picket-edge-timesync.path",
         ]
     );
@@ -112,6 +118,7 @@ fn fresh_unifi_install_every_step() {
         "pulled in by the helper and edge"
     );
     assert_eq!(w.sys.state(UPDATE_SERVICE), "inactive");
+    assert_eq!(w.sys.state(NAMES_SERVICE), "inactive");
     w.assert_own_service_untouched();
 }
 

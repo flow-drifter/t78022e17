@@ -1,4 +1,4 @@
-//! A signed manifest for the three executable files in an edge release.
+//! A signed manifest for the four executable files in an edge release.
 //! Only packaging opens files by path. Runtime callers supply readers so they
 //! can use the updater's existing directory handles and ownership checks.
 
@@ -9,7 +9,13 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// The only permitted names, in manifest order.
-pub const BINARIES: [&str; 3] = ["picket-edge", "picket-edge-helper", "picket-edge-update"];
+/// `suricata` is packaging/suricata's build of it, which `picket-edge-helper` runs.
+pub const BINARIES: [&str; 4] = [
+    "picket-edge",
+    "picket-edge-helper",
+    "picket-edge-update",
+    "suricata",
+];
 /// Executable name carried by a signed AP guard release manifest.
 pub const GUARD_BINARY: &str = "picket-unifi-guard";
 pub const MAX_BINARY: u64 = 256 << 20;
@@ -126,7 +132,7 @@ pub fn generate<R: Read>(
     mut open: impl FnMut(&str) -> io::Result<R>,
 ) -> io::Result<Vec<u8>> {
     check_target(version, arch)?;
-    let [edge, helper, updater] = BINARIES.map(|name| {
+    let [edge, helper, updater, suricata] = BINARIES.map(|name| {
         let (size, hash) = digest(open(name)?, MAX_BINARY)?;
         if !(1..=MAX_BINARY).contains(&size) {
             return Err(invalid("empty or oversized edge executable"));
@@ -141,7 +147,7 @@ pub fn generate<R: Read>(
         format: FORMAT,
         version: version.to_owned(),
         arch: arch.to_owned(),
-        binaries: [edge?, helper?, updater?],
+        binaries: [edge?, helper?, updater?, suricata?],
     };
     Ok(serde_json::to_vec(&document)?)
 }

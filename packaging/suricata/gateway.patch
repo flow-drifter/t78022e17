@@ -1,0 +1,60 @@
+--- a/src/source-nflog.c
++++ b/src/source-nflog.c
+@@ -23,6 +23,7 @@
+  *  Netfilter's netfilter_log support
+  */
+ #include "suricata-common.h"
++#include <sys/mman.h>
+ #include "suricata.h"
+ #include "decode.h"
+ #include "packet-queue.h"
+@@ -240,15 +241,13 @@
+         return TM_ECODE_FAILED;
+     }
+ 
+-    SCLogDebug("binding netfilter_log as nflog handler for AF_INET and AF_INET6");
+-
+-    if (nflog_bind_pf(ntv->h, AF_INET) < 0) {
+-        FatalError("nflog_bind_pf() for AF_INET failed");
+-    }
+-    if (nflog_bind_pf(ntv->h, AF_INET6) < 0) {
+-        FatalError("nflog_bind_pf() for AF_INET6 failed");
++    /* Picket: nothing read from here may reach a swap device. */
++    if (mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) != 0) {
++        FatalError("mlockall() failed: %s", strerror(errno));
+     }
+ 
++    /* Picket: nflog_bind_pf() isn't called. It would make this the kernel's default logger, which
++     * receiving a group's packets doesn't need. */
+     ntv->gh = nflog_bind_group(ntv->h, ntv->group);
+     if (!ntv->gh) {
+         SCLogError("nflog_bind_group() failed");
+@@ -350,14 +349,6 @@
+     NFLOGThreadVars *ntv = (NFLOGThreadVars *)data;
+ 
+     SCLogDebug("closing nflog group %d", ntv->group);
+-    if (nflog_unbind_pf(ntv->h, AF_INET) < 0) {
+-        FatalError("nflog_unbind_pf() for AF_INET failed");
+-    }
+-
+-    if (nflog_unbind_pf(ntv->h, AF_INET6) < 0) {
+-        FatalError("nflog_unbind_pf() for AF_INET6 failed");
+-    }
+-
+     if (ntv->gh) {
+         nflog_unbind_group(ntv->gh);
+         ntv->gh = NULL;
+--- a/src/stream-tcp.c
++++ b/src/stream-tcp.c
+@@ -6327,8 +6327,9 @@
+             SCLogDebug("steam starter packet %"PRIu64", ssn %p state == TCP_NONE (%u). Reuse.", p->pcap_cnt, ssn, ssn->state);
+             return true;
+         } else { // < TCP_LAST_ACK
+-            SCLogDebug("steam starter packet %"PRIu64", ssn %p state < TCP_LAST_ACK (%u). Don't reuse.", p->pcap_cnt, ssn, ssn->state);
+-            return false;
++            /* Picket: only the first packets of each connection come here, so its end is never seen.
++             * A SYN with another number begins a new connection on the same ports. */
++            return true;
+         }
+ 
+     } else {

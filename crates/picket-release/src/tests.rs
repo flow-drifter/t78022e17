@@ -77,6 +77,7 @@ fn kinds() -> [Kind; 2] {
                 ("/binaries/0", "picket-edge"),
                 ("/binaries/1", "picket-edge-helper"),
                 ("/binaries/2", "picket-edge-update"),
+                ("/binaries/3", "suricata"),
             ],
             verify: |doc, sig, keys, version, arch| {
                 Manifest::verify(doc, sig, keys, version, arch).map(|m| m.id())
@@ -238,6 +239,7 @@ fn signed_but_invalid_documents_are_rejected() {
                 "picket-edge",
                 "picket-edge-helper",
                 "picket-edge-update",
+                "suricata",
                 "picket-unifi-guard",
             ] {
                 if other != *name {
@@ -264,7 +266,7 @@ fn signed_but_invalid_documents_are_rejected() {
         assert!(!accepted(duplicate.as_bytes()));
     }
     let original: Value = serde_json::from_slice(&generate(VERSION, ARCH, payload).unwrap()).unwrap();
-    for count in [2, 4] {
+    for count in [BINARIES.len() - 1, BINARIES.len() + 1] {
         let mut changed = original.clone();
         changed["binaries"]
             .as_array_mut()

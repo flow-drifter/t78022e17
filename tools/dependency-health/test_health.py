@@ -215,7 +215,8 @@ exclude (
             return {finding.split(" update")[0] for finding in upstream.daily(pins)}
 
         pins = report.pins()
-        self.assertEqual(scan(5), {"Rust", "cargo-deny"})
+        self.assertEqual(scan(5), {"Rust", "cargo-deny", *upstream.SURICATA})
+        self.assertEqual(scan(1), {"suricata"})
         self.assertLessEqual({"Rust", "cargo-deny", "typos", "cargo-nextest", "Zig", "cargo-deb"}, scan(15))
 
     def test_yanked_crate_is_not_an_update(self):

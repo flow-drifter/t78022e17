@@ -43,6 +43,8 @@ def pins():
         "cargo-deb": ci["CARGO_DEB_VERSION"],
     }
     pins_file = Path("scripts/install-ci-tool.sh").read_text()
+    sources = Path("packaging/suricata/sources.txt").read_text()
+    versions.update(re.findall(r"/([a-z_]+\d?)-(\d[\d.]*)\.tar", sources))
     versions.update(re.findall(r"^ {4}([\w-]+):Linux-x86_64\)\s+tag=[a-z-]*(\S+)", pins_file, re.MULTILINE))
     return versions
 

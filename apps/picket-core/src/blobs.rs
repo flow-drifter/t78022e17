@@ -72,6 +72,7 @@ pub const REFERENCES: &[(&str, &str)] = &[
     ("edge_releases", "edge_blob"),
     ("edge_releases", "helper_blob"),
     ("edge_releases", "updater_blob"),
+    ("edge_releases", "suricata_blob"),
     ("edge_guard_releases", "blob"),
     ("edge_guard_releases", "binary_blob"),
 ];

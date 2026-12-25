@@ -33,7 +33,7 @@
 //!   result retires the request. Transport and local staging failures are retryable. See
 //!   docs/edge-release.md for the socket protocol and the difference between starting a download
 //!   and completing a handoff.
-//! - `/data/picket/bin/<version>/` and the three binaries inside it are `root:picket` 0750.
+//! - `/data/picket/bin/<version>/` and the four binaries inside it are `root:picket` 0755.
 //!   The root-owned `bin/current` symlink points to `<version>`. Only the current and
 //!   previous versions are kept.
 //! - The units in `/etc/systemd/system` ([`units`]): the edge runs as

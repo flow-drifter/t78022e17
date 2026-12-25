@@ -83,9 +83,9 @@ fn success() {
     let edge = w.real("/data/picket/bin/1.5.0/picket-edge");
     assert_eq!(std::fs::read_to_string(&edge).unwrap(), "#!picket-edge 1.5.0\n");
     let published = edge.parent().unwrap();
-    assert_eq!(mode(published), 0o750);
+    assert_eq!(mode(published), 0o755);
     for name in crate::release::BINARIES {
-        assert_eq!(mode(&published.join(name)), 0o750);
+        assert_eq!(mode(&published.join(name)), 0o755);
     }
     assert!(!w.snapshot_exists());
     assert!(!w.pending_path().exists());
@@ -603,12 +603,14 @@ fn readiness_timeout_rolls_back() {
             // Rollback: nothing added, files unchanged; reload, reenable, restart.
             "systemctl daemon-reload",
             "systemctl reenable picket-edge-helper.service",
+            "systemctl reenable picket-edge-names.path",
             "systemctl reenable picket-edge-timesync.path",
             "systemctl reenable picket-edge-update.path",
             "systemctl reenable picket-edge.service",
             "systemctl restart picket-edge-helper.service",
             "systemctl restart picket-edge.service",
             "systemctl restart picket-edge-accounts.service",
+            "systemctl restart picket-edge-names.path",
             "systemctl restart picket-edge-timesync.path",
             "systemctl restart picket-edge-update.path",
         ]
@@ -640,16 +642,18 @@ fn an_edge_refusing_an_incompatible_helper_never_reads_ready_and_rolls_back() {
     assert_eq!(w.version_dirs(), ["1.4.0"]);
     let calls = mutating(&w.sys.calls());
     assert_eq!(
-        calls[calls.len() - 10..],
+        calls[calls.len() - 12..],
         [
             "systemctl daemon-reload",
             "systemctl reenable picket-edge-helper.service",
+            "systemctl reenable picket-edge-names.path",
             "systemctl reenable picket-edge-timesync.path",
             "systemctl reenable picket-edge-update.path",
             "systemctl reenable picket-edge.service",
             "systemctl restart picket-edge-helper.service",
             "systemctl restart picket-edge.service",
             "systemctl restart picket-edge-accounts.service",
+            "systemctl restart picket-edge-names.path",
             "systemctl restart picket-edge-timesync.path",
             "systemctl restart picket-edge-update.path",
         ],

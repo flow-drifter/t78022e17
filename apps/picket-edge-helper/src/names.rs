@@ -1,0 +1,342 @@
+//! `picket-edge-helper read-names`: reads the names of new connections on the gateway and passes
+//! them to the edge (`docs/decisions/0330-names-seen-by-a-sensor.md`).
+//!
+//! It is the main process of `picket-edge-names.service`, apart from the firewall helper and with a
+//! user of its own. Suricata, its child, gets the first packets of each connection from the kernel
+//! and prints a line of JSON for each name. Of that only the client, the server, the kind and the
+//! name go on to the edge ([`picket_helper_api::names`]).
+//!
+//! - It ends when the edge lets go of the connection.
+//! - Suricata prints its counters every few seconds. If none come for [`FROZEN`] it is killed, and
+//!   the service starts again.
+//! - Nothing here can hold up a connection: the kernel drops copies nobody reads.
+
+use std::io::{self, Read as _, Write as _};
+use std::net::IpAddr;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, bail};
+use picket_helper_api::names::{Connection, Counters, Kind, NFLOG_GROUP, Report};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use serde::Deserialize;
+
+/// Suricata counts as frozen after this long without its counters. It runs at the lowest priority,
+/// so a busy gateway can delay them.
+pub const FROZEN: Duration = Duration::from_secs(60);
+/// The edge must take a report within this.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest line read from Suricata; a longer one is passed over. Its counters take about 10 KiB.
+const MAX_EVENT: usize = 256 << 10;
+
+const CONFIG: &str = include_str!("../../../packaging/suricata/suricata.yaml");
+const RULES: &str = include_str!("../../../packaging/suricata/names.rules");
+
+pub struct Options {
+    /// The edge's socket.
+    pub socket: PathBuf,
+    /// Who must be listening there.
+    pub edge_uid: u32,
+    pub suricata: PathBuf,
+    /// A private folder in memory for Suricata's configuration.
+    pub dir: PathBuf,
+    /// [`FROZEN`].
+    pub frozen: Duration,
+}
+
+/// Runs until the edge lets go of the connection. An error is for the service to start again.
+pub fn run(o: &Options) -> anyhow::Result<()> {
+    let mut edge =
+        UnixStream::connect(&o.socket).with_context(|| format!("can't connect to {}", o.socket.display()))?;
+    let peer = rustix::net::sockopt::socket_peercred(&edge)?.uid.as_raw();
+    if peer != o.edge_uid {
+        bail!("{} belongs to user {peer}, not the edge", o.socket.display());
+    }
+    edge.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    let mut suricata = Suricata(start(o)?);
+    let pid = suricata.0.id();
+    let mut out = suricata.0.stdout.take().context("Suricata has no output")?;
+    tracing::info!("reading the names of connections");
+
+    let mut lines = Lines::default();
+    let mut buf = vec![0u8; 64 << 10];
+    let mut alive = Instant::now();
+    loop {
+        let left = o.frozen.saturating_sub(alive.elapsed());
+        if left.is_zero() {
+            bail!(
+                "Suricata showed no sign of life for {} s and was stopped",
+                o.frozen.as_secs()
+            );
+        }
+        let mut fds = [
+            PollFd::new(&edge, PollFlags::IN),
+            PollFd::new(&out, PollFlags::IN),
+        ];
+        match poll(&mut fds, Some(&Timespec::try_from(left)?)) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e).context("poll"),
+        }
+        let [from_edge, from_suricata] = fds.map(|f| !f.revents().is_empty());
+        // The edge never writes, so this is the end of the connection.
+        if from_edge {
+            tracing::info!("the edge wants no more names");
+            return Ok(());
+        }
+        if !from_suricata {
+            continue;
+        }
+        let n = match out.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).context("can't read from Suricata"),
+        };
+        if n == 0 {
+            bail!("Suricata ended: {}", suricata.0.wait()?);
+        }
+        let mut reports = Vec::new();
+        lines.push(&buf[..n], |line| {
+            let Some(mut report) = report(line) else { return };
+            if let Report::Alive(c) = &mut report {
+                alive = Instant::now();
+                c.lost = overruns(pid);
+            }
+            if serde_json::to_writer(&mut reports, &report).is_ok() {
+                reports.push(b'\n');
+            }
+        });
+        edge.write_all(&reports)
+            .context("the edge doesn't take the names")?;
+    }
+}
+
+/// Suricata, which doesn't outlive this.
+struct Suricata(Child);
+
+impl Drop for Suricata {
+    fn drop(&mut self) {
+        #[expect(clippy::let_underscore_must_use, reason = "it may have ended by itself")]
+        let _ = self.0.kill();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "nothing is left to do with its status"
+        )]
+        let _ = self.0.wait();
+    }
+}
+
+fn start(o: &Options) -> anyhow::Result<Child> {
+    let config = o.dir.join("suricata.yaml");
+    let put = |path: &Path, text: &str| {
+        std::fs::write(path, text).with_context(|| format!("can't write {}", path.display()))
+    };
+    put(&config, &CONFIG.replace("{{DIR}}", &o.dir.to_string_lossy()))?;
+    put(&o.dir.join("names.rules"), RULES)?;
+    put(&o.dir.join("empty"), "")?;
+    Command::new(&o.suricata)
+        .arg("-c")
+        .arg(&config)
+        .arg("-l")
+        .arg(&o.dir)
+        .arg(format!("--nflog={NFLOG_GROUP}"))
+        .args(["--runmode", "single", "-k", "none"])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("can't run {}", o.suricata.display()))
+}
+
+/// Puts lines together from the pieces a pipe gives.
+#[derive(Default)]
+struct Lines {
+    rest: Vec<u8>,
+    /// The line being read is too long.
+    skip: bool,
+}
+
+impl Lines {
+    fn push(&mut self, mut bytes: &[u8], mut line: impl FnMut(&[u8])) {
+        while let Some(end) = bytes.iter().position(|b| *b == b'\n') {
+            self.keep(&bytes[..end]);
+            if !std::mem::take(&mut self.skip) {
+                line(&self.rest);
+            }
+            self.rest.clear();
+            bytes = &bytes[end + 1..];
+        }
+        self.keep(bytes);
+    }
+
+    fn keep(&mut self, bytes: &[u8]) {
+        self.skip |= self.rest.len() + bytes.len() > MAX_EVENT;
+        if self.skip {
+            self.rest = Vec::new();
+        } else {
+            self.rest.extend_from_slice(bytes);
+        }
+    }
+}
+
+/// What is read of a line of Suricata's `eve-log`.
+#[derive(Deserialize)]
+struct Event {
+    event_type: String,
+    flow: Option<Flow>,
+    tls: Option<Tls>,
+    quic: Option<Tls>,
+    http: Option<Http>,
+    stats: Option<Stats>,
+}
+
+/// The connection as its first packet had it. The event's own addresses are those of the packet that
+/// completed the name, which can be the server's.
+#[derive(Deserialize)]
+struct Flow {
+    src_ip: IpAddr,
+    dest_ip: IpAddr,
+    dest_port: u16,
+}
+
+#[derive(Deserialize)]
+struct Tls {
+    sni: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Http {
+    hostname: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Stats {
+    #[serde(default)]
+    decoder: Decoder,
+}
+
+#[derive(Default, Deserialize)]
+struct Decoder {
+    #[serde(default)]
+    pkts: u64,
+}
+
+/// The report for a line of Suricata's, if it is one for the edge.
+pub fn report(line: &[u8]) -> Option<Report> {
+    let e: Event = serde_json::from_slice(line).ok()?;
+    if e.event_type == "stats" {
+        return Some(Report::Alive(Counters {
+            packets: e.stats?.decoder.pkts,
+            lost: 0,
+        }));
+    }
+    let sni = |t: Option<Tls>| t.and_then(|t| t.sni);
+    let (kind, name) = None
+        .or_else(|| Some((Kind::Tls, sni(e.tls)?)))
+        .or_else(|| Some((Kind::Quic, sni(e.quic)?)))
+        .or_else(|| Some((Kind::Http, e.http?.hostname?)))?;
+    let flow = e.flow?;
+    // DNS has no longer name.
+    if name.len() > 253 {
+        return None;
+    }
+    Some(Report::Name(Connection {
+        client: flow.src_ip,
+        server: flow.dest_ip,
+        port: flow.dest_port,
+        kind,
+        name,
+    }))
+}
+
+/// How often the kernel found no room in the socket on which the process `pid` gets packets.
+fn overruns(pid: u32) -> u64 {
+    std::fs::read_to_string("/proc/net/netlink").map_or(0, |t| overruns_in(&t, pid))
+}
+
+fn overruns_in(table: &str, pid: u32) -> u64 {
+    const NETFILTER: &str = "12";
+    let pid = pid.to_string();
+    table
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .filter(|f| f.get(1) == Some(&NETFILTER) && f.get(2) == Some(&pid.as_str()))
+        .filter_map(|f| f.get(8)?.parse::<u64>().ok())
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What packaging/suricata's build prints for fixtures/suricata/names.pcap.
+    const EVENTS: &str = include_str!("../../../fixtures/suricata/names.json");
+
+    #[test]
+    fn only_client_server_kind_and_name_go_on() {
+        let reports: Vec<Report> = EVENTS.lines().map(|l| report(l.as_bytes()).unwrap()).collect();
+        let name = |client: &str, server: &str, port, kind, name: &str| {
+            Report::Name(Connection {
+                client: client.parse().unwrap(),
+                server: server.parse().unwrap(),
+                port,
+                kind,
+                name: name.into(),
+            })
+        };
+        let (c4, s4, c6, s6) = ("192.0.2.10", "198.51.100.20", "2001:db8::10", "2001:db8:1::20");
+        assert_eq!(
+            reports,
+            [
+                name(c4, s4, 443, Kind::Tls, "tls.example.com"),
+                name(c6, s6, 443, Kind::Tls, "tls6.example.com"),
+                name(c4, s4, 80, Kind::Http, "http.example.com"),
+                name(c4, s4, 443, Kind::Quic, "example.com"),
+                name(c4, s4, 443, Kind::Tls, "again.example.com"),
+                Report::Alive(Counters { packets: 27, lost: 0 }),
+            ]
+        );
+        // The request's address and browser are in the event.
+        assert!(EVENTS.contains("/private?x=1") && EVENTS.contains("secret"));
+        let sent = serde_json::to_string(&reports).unwrap();
+        assert!(!sent.contains("private") && !sent.contains("secret"));
+
+        let long = EVENTS
+            .lines()
+            .next()
+            .unwrap()
+            .replace("tls.example", &"a".repeat(300));
+        for other in [
+            &long,
+            "",
+            "no JSON",
+            "{}",
+            r#"{"event_type":"stats"}"#,
+            r#"{"event_type":"alert"}"#,
+        ] {
+            assert_eq!(report(other.as_bytes()), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn lines_are_put_together_and_one_that_is_too_long_is_left_out() {
+        let mut lines = Lines::default();
+        let mut got = Vec::new();
+        let long = vec![b'x'; MAX_EVENT + 1];
+        for piece in [b"on".as_slice(), b"e\ntwo\nth", &long, b"y\n", b"four\n"] {
+            lines.push(piece, |l| got.push(String::from_utf8_lossy(l).into_owned()));
+        }
+        assert_eq!(got, ["one", "two", "four"]);
+    }
+
+    #[test]
+    fn overruns_are_those_of_suricatas_own_socket() {
+        let table = "sk               Eth Pid        Groups   Rmem     Wmem     Dump  Locks    Drops    Inode\n\
+                     0000000000000000 0   77         00000000 0        0        0     2        5        1\n\
+                     0000000000000000 12  77         00000000 0        0        0     2        3        2\n\
+                     0000000000000000 12  78         00000000 0        0        0     2        9        3\n";
+        assert_eq!(overruns_in(table, 77), 3);
+        assert_eq!(overruns_in(table, 1), 0);
+    }
+}

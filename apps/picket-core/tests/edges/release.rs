@@ -412,7 +412,7 @@ async fn releases_nothing_offers_go_72_hours_after_they_stop_being_offered() {
             let orphan = picket_core::blobs::put(&tx, jiff::Timestamp::now(), &dir, kind, b"a replaced edge release")?;
             for (version, blob) in [("0.0.1", &old), ("0.0.2", &b3_core)] {
                 tx.execute(
-                    "INSERT INTO edge_releases(version, arch, blob, minisig, added_at, edge_blob, helper_blob, updater_blob) VALUES (?1, 'x86_64', ?2, 'sig', ?3, ?2, ?2, ?2)",
+                    "INSERT INTO edge_releases(version, arch, blob, minisig, added_at, edge_blob, helper_blob, updater_blob, suricata_blob) VALUES (?1, 'x86_64', ?2, 'sig', ?3, ?2, ?2, ?2, ?2)",
                     rusqlite::params![version, blob, long_ago],
                 )?;
             }

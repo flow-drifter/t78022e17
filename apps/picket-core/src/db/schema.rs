@@ -261,9 +261,10 @@ pub struct Schema {
 /// flag for unverified NAT repairs is kept per redirect (`edge_nat_unverified`).
 /// Version 111: the address a controller was last proven at (`unifi_controllers.proven_url`), and its
 /// console's gateway (`unifi_sites.gateway_mac`).
+/// Version 112: an edge release has Suricata too (`edge_releases.suricata_blob`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 111,
+    version: 112,
     sql: CORE_SQL,
 };
 
@@ -1533,6 +1534,7 @@ CREATE TABLE edge_releases (
     edge_blob TEXT NOT NULL,
     helper_blob TEXT NOT NULL,
     updater_blob TEXT NOT NULL,
+    suricata_blob TEXT NOT NULL,
     minisig TEXT NOT NULL,
     added_at TEXT NOT NULL,
     -- unoffered_at: when retention first found no config core may still serve offering the release

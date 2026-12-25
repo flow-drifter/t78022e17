@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::time::Timestamp;
 
+pub use picket_helper_api::names::Kind;
+
 /// The path on an edge's DoH listeners. A `POST` carries a JSON array of [`Observation`]s and the
 /// sensor's token as a bearer token.
 pub const PATH: &str = "/v1/sensor/names";
@@ -28,26 +30,4 @@ pub struct Observation {
     pub port: u16,
     pub kind: Kind,
     pub name: String,
-}
-
-/// Where the name was read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    /// The SNI of a TLS handshake over TCP.
-    Tls,
-    /// The Host of an HTTP request without TLS.
-    Http,
-    /// The SNI of a QUIC handshake.
-    Quic,
-}
-
-impl Kind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Kind::Tls => "tls",
-            Kind::Http => "http",
-            Kind::Quic => "quic",
-        }
-    }
 }
