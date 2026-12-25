@@ -1678,10 +1678,23 @@ fn tiered_compaction_scan_counts_and_safety_guards() {
             .map(|()| n)
         };
         let in_all = held(&shards).unwrap();
+        // An op written after the sorting shows.
+        let mut later = ops[0].clone();
+        later.new = later.new.map(|(part, shard, _)| (part, shard, 7));
+        kv.write(&[later]).unwrap();
+        let mut value = None;
+        kv.shard_keys(Part::Hot, &shards, &mut |k, v| {
+            value = value.or((k == ops[0].key).then_some(v));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(value, Some(7));
+        kv.prefetch_bases(Part::Hot, &shards).unwrap();
         for p in mem.files() {
             if p.to_string_lossy().contains("keyset-scratch-ops") {
+                // Every block: a lookup above keeps one in memory.
                 let mut bytes = mem.read(&p).unwrap();
-                bytes[64] ^= 0xff;
+                bytes[8..].iter_mut().step_by(256).for_each(|b| *b ^= 0xff);
                 mem.overwrite(&p, &bytes);
             }
         }
