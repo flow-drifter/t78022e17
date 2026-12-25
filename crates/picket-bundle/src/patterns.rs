@@ -64,7 +64,7 @@ use std::sync::Mutex;
 use aho_corasick::AhoCorasick;
 use picket_rules::Flags;
 use picket_rules::adguard::{MatchTarget, is_regex_pattern, match_target};
-use picket_rules::analysis::{NFA_SIZE_LIMIT, syntax_config};
+use picket_rules::analysis::{NFA_SIZE_LIMIT, compiling, syntax_config};
 use picket_rules::matcher::pattern_admission_limit;
 use picket_rules::rule::{PatternForm, PatternSpec};
 use picket_rules::wildcard::{TextPattern, indexed, shortcut_index};
@@ -197,26 +197,19 @@ fn build_one(form: &PatternForm, cost: usize) -> Result<(Built, usize), PatternF
 
 /// The automaton for a resident regex (see the module docs) and the bytes it holds.
 fn build_automaton(regex: &str, cost: usize) -> Result<(Built, usize), PatternFate> {
-    let dfa = dense::Builder::new()
-        .syntax(syntax_config())
-        .thompson(nfa_config())
-        .configure(
-            dense::Config::new()
-                .start_kind(StartKind::Unanchored)
-                .unicode_word_boundary(true)
-                .minimize(false)
-                .dfa_size_limit(Some(DFA_CAP))
-                .determinize_size_limit(Some(DETERMINIZE_CAP)),
-        )
-        .build(regex);
-    let dfa = match dfa {
-        Ok(d) => d
-            .to_sparse()
-            .ok()
-            .map(|s| s.to_bytes_little_endian())
-            .filter(|b| b.len() <= DFA_CAP),
-        Err(_) => None,
-    };
+    let mut builder = dense::Builder::new();
+    builder.syntax(syntax_config()).thompson(nfa_config()).configure(
+        dense::Config::new()
+            .start_kind(StartKind::Unanchored)
+            .unicode_word_boundary(true)
+            .minimize(false)
+            .dfa_size_limit(Some(DFA_CAP))
+            .determinize_size_limit(Some(DETERMINIZE_CAP)),
+    );
+    let dfa = compiling(&[regex], move || builder.build(regex).ok())
+        .and_then(|d| d.to_sparse().ok())
+        .map(|s| s.to_bytes_little_endian())
+        .filter(|b| b.len() <= DFA_CAP);
     if let Some(b) = &dfa
         && b.len() <= cost
     {
@@ -240,11 +233,14 @@ fn build_automaton(regex: &str, cost: usize) -> Result<(Built, usize), PatternFa
 /// A lazy DFA for `regex` whose fixed cache is `cost` less its NFA (at most [`LAZY_CACHE`], at
 /// least the lazy DFA's minimum), and the bytes it can hold: the NFA plus that cache.
 fn build_lazy(regex: &str, cost: usize) -> Result<(hybrid::dfa::DFA, usize), String> {
-    let nfa = thompson::Compiler::new()
-        .syntax(syntax_config())
-        .configure(nfa_config())
-        .build(regex)
-        .map_err(|e| e.to_string())?;
+    let compile = || {
+        thompson::Compiler::new()
+            .syntax(syntax_config())
+            .configure(nfa_config())
+            .build(regex)
+            .map_err(|e| e.to_string())
+    };
+    let nfa = compiling(&[regex], compile)?;
     let heap = nfa.memory_usage();
     let capacity = cost.saturating_sub(heap).min(LAZY_CACHE);
     let cfg = hybrid::dfa::Config::new()
@@ -1041,10 +1037,10 @@ mod tests {
         assert_eq!(seg.get(0).unwrap().source(), "||ads*.example^");
     }
 
-    /// Regexes as high as Go allows, read from a list, built and loaded as an edge does. The regex
-    /// compiler recurses into each level, on the 2 MiB stack that a Rust thread has.
+    /// Regexes as high as Go allows, read from a list, built and loaded as an edge does, on half the
+    /// stack that a Rust thread has.
     #[test]
-    fn the_highest_regexes_fit_the_stack_of_a_thread() {
+    fn the_highest_regexes_fit_half_the_stack_of_a_thread() {
         // Too many states for a DFA, so the edge compiles the regex itself.
         let inner = "[ab][^x]{20}c";
         let nested = |open: &str, close: &str, n| format!("{}{inner}{}", open.repeat(n), close.repeat(n));
@@ -1067,7 +1063,7 @@ mod tests {
                 matches(&seg, "ads.example");
                 assert_eq!(spec(&format!("/{higher}/")).form, PatternForm::Nothing);
             };
-            let thread = std::thread::Builder::new().stack_size(2 << 20).spawn(read);
+            let thread = std::thread::Builder::new().stack_size(1 << 20).spawn(read);
             thread.unwrap().join().unwrap();
         }
     }

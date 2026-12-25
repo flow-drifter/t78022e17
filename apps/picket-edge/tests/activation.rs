@@ -4771,6 +4771,41 @@ async fn a_bad_local_patterns_file_is_fetched_again_and_replaced() {
     }
 }
 
+/// The regex that takes its compiler the most stack of those found within Go's limits, on threads with
+/// half the usual stack: loaded into a running edge, and again when it starts from disk.
+#[test]
+fn the_deepest_regex_loads_with_half_the_stack() {
+    let regex = format!("/{}a{}[ab][^x]{{20}}c/", "(?:$b".repeat(332), "|$c)?".repeat(332));
+    let hit = "a01234567890123456789c.example";
+    let b = build_bundle("b", &[&regex], None);
+    let test = async move {
+        let up = FakeUpstream::plain(ok_upstream()).await;
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let id = publish(&core, &b.head, &b.blobs);
+        let cfg = core.set_config(&config(&up, json!({"b": id})));
+        for _ in 0..2 {
+            let r = start(&d, tuning(&d, true)).await;
+            wait_live(&r, &cfg).await;
+            wait_head(&r, "b", &id).await;
+            assert!(blocked(&r, hit).await);
+            assert!(!blocked(&r, "one.example").await);
+            r.shutdown().await;
+        }
+        // The second start read its own copy.
+        let patterns = format!("blobs/{}", b.head.segment(picket_bundle::head::PATTERNS).unwrap());
+        assert_eq!(core.with(|s| s.object_gets.get(&patterns).copied()), Some(1));
+    };
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_stack_size(1 << 20)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async { tokio::spawn(test).await.unwrap() });
+}
+
 /// With core unable to give it, a `patterns.bin` that can't be read on the eMMC is loaded from the
 /// SSD's copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

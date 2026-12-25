@@ -38,6 +38,41 @@ pub fn syntax_config() -> syntax::Config {
         .nest_limit(NEST_LIMIT)
 }
 
+/// The groups and repetitions a regex may have for its compiler to run on the caller's stack.
+const FEW_LEVELS: usize = 100;
+/// The stack of the thread that compiles any other regex. The deepest regex Go accepts needs under
+/// 2 MiB (`docs/benchmarks/regex-compile-stack.md`). Only what is used takes memory.
+const COMPILE_STACK: usize = 8 * 1024 * 1024;
+
+/// Runs `compile`, which compiles `regexes`. regex-automata recurses into each level of a regex, and a
+/// stack that is too small ends the process. A nested regex is therefore compiled on a thread of its
+/// own, whatever stack the caller has left. Only groups and repetitions nest, so a regex is at most a few
+/// levels deep for each `(`, `*`, `+`, `?` and `{` in it.
+///
+/// Every pattern regex is compiled in here, on core and edge alike.
+///
+/// # Panics
+/// When the system gives no thread: the job fails, and the regex isn't taken for one too large to
+/// build.
+pub fn compiling<T: Send>(regexes: &[impl AsRef<str>], compile: impl FnOnce() -> T + Send) -> T {
+    let levels = |r: &str| r.bytes().filter(|b| b"(*+?{".contains(b)).count();
+    if regexes.iter().all(|r| levels(r.as_ref()) <= FEW_LEVELS) {
+        return compile();
+    }
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("regex".into())
+            .stack_size(COMPILE_STACK)
+            .spawn_scoped(scope, compile);
+        match thread.map(std::thread::ScopedJoinHandle::join) {
+            Ok(Ok(compiled)) => compiled,
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            #[expect(clippy::panic, reason = "as std::thread::spawn does")]
+            Err(e) => panic!("no thread to compile a regex on: {e}"),
+        }
+    })
+}
+
 /// Bytes of ordinary names and IP text: `a-z0-9-_.` plus `:` for IPv6 (used to tell DNS rules
 /// from URL-path rules, rules.md §2).
 pub const ORDINARY_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-_.:";
@@ -172,7 +207,8 @@ fn nfa_reachable(nfa: &thompson::NFA, prefix: &[u8], alphabet: &[u8]) -> bool {
 
 /// The dense-DFA proof (exact for look-around), within the proof limits.
 fn dfa_can_match_after(regex: &str, prefix: &[u8], alphabet: &[u8]) -> Option<bool> {
-    let dfa = dense::Builder::new()
+    let mut builder = dense::Builder::new();
+    builder
         .configure(
             dense::Config::new()
                 .start_kind(StartKind::Unanchored)
@@ -180,9 +216,8 @@ fn dfa_can_match_after(regex: &str, prefix: &[u8], alphabet: &[u8]) -> Option<bo
                 .determinize_size_limit(Some(PROOF_DFA_LIMIT)),
         )
         .syntax(syntax_config())
-        .thompson(thompson::Config::new().nfa_size_limit(Some(NFA_SIZE_LIMIT)))
-        .build(regex)
-        .ok()?;
+        .thompson(thompson::Config::new().nfa_size_limit(Some(NFA_SIZE_LIMIT)));
+    let dfa = compiling(&[regex], move || builder.build(regex).ok())?;
     let cfg = start::Config::new().anchored(Anchored::No).look_behind(None);
     let mut state = dfa.start_state(&cfg).ok()?;
     for &b in prefix {
@@ -341,11 +376,14 @@ pub(crate) fn can_match_text(
 
 /// Builds the NFA of `regex` within `nfa_limit` bytes.
 pub(crate) fn build_nfa(regex: &str, nfa_limit: usize) -> Option<thompson::NFA> {
-    thompson::Compiler::new()
-        .syntax(syntax_config())
-        .configure(thompson::Config::new().nfa_size_limit(Some(nfa_limit)))
-        .build(regex)
-        .ok()
+    let config = thompson::Config::new().nfa_size_limit(Some(nfa_limit));
+    compiling(&[regex], || {
+        thompson::Compiler::new()
+            .syntax(syntax_config())
+            .configure(config)
+            .build(regex)
+            .ok()
+    })
 }
 
 /// Bounds for one overlap proof (states explored); past them the proof answers "overlaps".
@@ -790,23 +828,20 @@ impl KeyMatcher {
         let re = if srcs.is_empty() {
             None
         } else {
-            let built = regex_automata::meta::Regex::builder()
-                .syntax(syntax_config())
-                .configure(
-                    regex_automata::meta::Config::new()
-                        .match_kind(regex_automata::MatchKind::All)
-                        .nfa_size_limit(Some(NFA_SIZE_LIMIT.saturating_mul(8)))
-                        .hybrid_cache_capacity(OVERLAP_CACHE_BYTES.saturating_mul(8)),
-                )
-                .build_many(&srcs);
-            match built {
-                Ok(r) => Some(r),
-                Err(_) => {
-                    // Too large together: every one is taken as matching (sound).
-                    always.append(&mut ids);
-                    None
-                }
+            let mut builder = regex_automata::meta::Regex::builder();
+            builder.syntax(syntax_config()).configure(
+                regex_automata::meta::Config::new()
+                    .match_kind(regex_automata::MatchKind::All)
+                    .nfa_size_limit(Some(NFA_SIZE_LIMIT.saturating_mul(8)))
+                    .hybrid_cache_capacity(OVERLAP_CACHE_BYTES.saturating_mul(8)),
+            );
+            let regexes = &srcs;
+            let built = compiling(regexes, move || builder.build_many(regexes).ok());
+            if built.is_none() {
+                // Too large together: every one is taken as matching (sound).
+                always.append(&mut ids);
             }
+            built
         };
         let set = regex_automata::PatternSet::new(re.as_ref().map_or(0, |r| r.pattern_len()));
         Ok(KeyMatcher { re, ids, always, set })
@@ -894,15 +929,13 @@ pub(crate) fn build_regex_within(
     regex: &str,
     nfa_limit: usize,
 ) -> Result<regex_automata::meta::Regex, Box<regex_automata::meta::BuildError>> {
-    regex_automata::meta::Regex::builder()
-        .syntax(syntax_config())
-        .configure(
-            regex_automata::meta::Config::new()
-                .nfa_size_limit(Some(nfa_limit))
-                .hybrid_cache_capacity(2 * 1024 * 1024),
-        )
-        .build(regex)
-        .map_err(Box::new)
+    let mut builder = regex_automata::meta::Regex::builder();
+    builder.syntax(syntax_config()).configure(
+        regex_automata::meta::Config::new()
+            .nfa_size_limit(Some(nfa_limit))
+            .hybrid_cache_capacity(2 * 1024 * 1024),
+    );
+    compiling(&[regex], move || builder.build(regex).map_err(Box::new))
 }
 
 #[cfg(test)]
