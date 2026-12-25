@@ -182,5 +182,5 @@ it named.
   - streaming verdict deltas to disk. Verdict deltas are still read into memory, in runs that
     close once they list `CHAIN_RUN` decompressed bytes;
   - core's `key_chain_live` (`assemble.rs`) reads and decompresses every delta of a shard's chain
-    at each build. The live key set it counts can't be derived from counts alone, so caching it
-    per shard is left for later.
+    at each build, since the live key set can't be derived from counts alone. Since #2265 core keeps
+    the set of each chain in memory, and reads the chain only when it has none, as after a start.

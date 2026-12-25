@@ -62,6 +62,7 @@ use serde_json::json;
 
 use super::BuildCx;
 use super::build::{Ctx, MAX_PATTERN_RULES, Mode, PROVISIONAL};
+use super::chains::Chain;
 use super::keyset::{BuildKeys, KeySet};
 use super::side_index::{self, SideIndex};
 use super::source::{Row, View};
@@ -1355,7 +1356,7 @@ async fn prefetch_bases(cx: &BuildCx, bundle: &str, a: &Assembly) -> Result<()> 
 
 /// A part of a bundle as overlay compaction names it: `hot/<shard>`, `cold/<shard>` or
 /// `ip/<ip shard>`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PartId {
     Shard(Part, u32),
     Ip(IpShardId),
@@ -1919,7 +1920,12 @@ async fn delta_step(cx: &BuildCx, ctx: &mut Ctx, i: usize) -> Result<()> {
         let listed = d.reference();
         // The live overlay after the chain (#153 §5.1): one entry per key the chain touches,
         // however later deltas overwrite or delete it, so `ram` equals what the edge builds.
-        let (base, mut live) = key_chain_live(cx, &r.base, &r.deltas).await?;
+        let id = PartId::Shard(part, s);
+        let kept = cx.compiler.chains().take(&bundle, &id, &r.base, &r.deltas);
+        let (base, mut live) = match kept {
+            Some(Chain::Keys(base, live)) => (base, live),
+            _ => key_chain_live(cx, &r.base, &r.deltas).await?,
+        };
         live.add_delta(DeltaInput::listed(&d.blob.bytes, &listed))
             .map_err(|e| anyhow!("{} shard {s}: {e}", part_text(part)))?;
         r.deltas.push(listed);
@@ -1932,6 +1938,10 @@ async fn delta_step(cx: &BuildCx, ctx: &mut Ctx, i: usize) -> Result<()> {
         row.deltas += 1;
         row.overlay_entries = live.entries();
         row.overlay_key_bytes = live.key_bytes();
+        let chain = Chain::Keys(base, live);
+        cx.compiler
+            .chains()
+            .keep(&bundle, id, &now, &r.base, &r.deltas, chain);
         keep_blob(cx, ctx, d.blob).await?;
     }
     let a = ctx.assembly.as_mut().ok_or_else(|| anyhow!("no plan"))?;
@@ -2010,7 +2020,12 @@ async fn ip_step(cx: &BuildCx, ctx: &mut Ctx, i: usize) -> Result<()> {
             a.delta_bytes += d.blob.size();
             let listed = d.reference();
             // The live runs after the chain (#153 §5.1), painted as the edge's stage paints them.
-            let (base, mut live) = ip_chain_live(cx, &r.base, &r.deltas).await?;
+            let part = PartId::Ip(id);
+            let kept = cx.compiler.chains().take(&bundle, &part, &r.base, &r.deltas);
+            let (base, mut live) = match kept {
+                Some(Chain::Runs(base, live)) => (base, live),
+                _ => ip_chain_live(cx, &r.base, &r.deltas).await?,
+            };
             live.add_delta(DeltaInput::listed(&d.blob.bytes, &listed))
                 .map_err(|e| anyhow!("IP shard {id}: {e}"))?;
             r.deltas.push(listed);
@@ -2025,6 +2040,10 @@ async fn ip_step(cx: &BuildCx, ctx: &mut Ctx, i: usize) -> Result<()> {
             row.deltas += 1;
             row.mem_bytes = base.ram;
             row.overlay_entries = live.runs();
+            let chain = Chain::Runs(base, live);
+            cx.compiler
+                .chains()
+                .keep(&bundle, part, &now, &r.base, &r.deltas, chain);
             a.ip_rows.insert(id, row);
             a.ip_refs.insert(id, r);
             d.blob
