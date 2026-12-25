@@ -490,6 +490,9 @@ already gone; that is harmless.
 remoteprocs and modules, and its udev rules turn USB devices off without a record of which. With
 `bluetooth_block` enabled (the default), reboot the device after `uninstall` to get Bluetooth back.
 
+`uninstall` changes nothing in UniFi. If the WAN SLA, the NTP servers or anything else that the guard
+set up there is still recorded, it says so and names the command that takes it back.
+
 `uninstall` keeps `/data/picket-unifi-guard`, including the configuration and `unifi-api-key`. For a
 full removal, finish with these steps once `uninstall` has succeeded:
 

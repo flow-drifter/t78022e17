@@ -23,7 +23,7 @@ use crate::config::{
 use crate::csp::atomic_write_0644;
 use crate::files::{
     ManagedFilePaths, TrackedRemoveAction, ap_role_gateway_blocker, check_remove_tracked_file,
-    remove_empty_dir_best_effort, remove_managed_files, scan_untracked_host_files,
+    left_in_unifi_warning, remove_empty_dir_best_effort, remove_managed_files, scan_untracked_host_files,
 };
 use crate::iptables::{GuardChainScan, ensure_safe_to_remove_nat, loaded_guard_chains, remove_guard_chains};
 use crate::state::{
@@ -1190,6 +1190,10 @@ pub fn run_uninstall(
             eprintln!("  {}", item.path);
         }
         eprintln!("  Run 'picket-unifi-guard cleanup-orphans --files --yes' to remove them.");
+    }
+
+    if let Some(left) = left_in_unifi_warning(&scan_ledger) {
+        eprintln!("WARNING: {left}.");
     }
 
     cleanup_lock_files_if_ledger_absent(state_path, &errors);
