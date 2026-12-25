@@ -324,6 +324,50 @@ cleanup.
   The rule must still be the recorded redirect, target included. A missing intent removes
   nothing, so a manifest cut short or out of date can't.
 
+## While Picket is down
+
+DNS stays closed on purpose when the edge doesn't run: the redirects, the block policies and the
+helper's rules stay in force, so a device on a network they cover doesn't fall back to an unfiltered
+resolver by itself. An administrator can open DNS by hand until the edge is back. **Nothing is filtered
+then**, so open it for as few devices as possible.
+
+**One or a few devices, in UniFi.** This needs only the UniFi console.
+
+1. Create an `ALLOW` Firewall Policy: source the device or network, destination zone `External` and the
+   IPv4 addresses of a public resolver, TCP `443` for DoH or TCP `853` for DoT. IPv6 DoT can stay blocked
+   (see `ipv6` in the settings at the top).
+2. Move it above `PicketEdge:DNS-Ext:<zone>`, `PicketEdge:DNS-App:<zone>` and any `Block All` for the
+   zone. UniFi adds a new policy below them, where it has no effect.
+3. Set the device or its browser to that resolver over DoH or DoT, **by address**, for example
+   `https://192.0.2.53/dns-query`. A resolver's name would first have to be looked up over port 53, which
+   doesn't answer now. Android's Private DNS takes only names, so use DoH in its browser instead. The rule
+   alone changes nothing for a device that uses ordinary DNS: its port 53 still goes to the edge.
+
+**Every device, on the gateway.** This gives ordinary port-53 DNS back without a change on the devices.
+Run it as root over SSH; it needs neither Core nor the UniFi console:
+
+```sh
+/data/picket/bin/current/picket-edge-helper dns-bypass on
+```
+
+With the egress guard installed it takes more: see "Local recovery" under [Lifecycle](#lifecycle).
+
+**A network with `destination: enforce` needs one more step.** Its `Block All` stays, and Picket opens
+addresses only for answers it gave itself. Names then resolve, but the connections are refused. Put a
+second `ALLOW` above that `Block All`: source the device, destination zone `External`, any address. It has
+to be this wide, as the sites' addresses aren't known in advance, so the device can then reach everything.
+Pausing the `Block All` works too, but opens everything it covers for every device.
+
+**Afterwards.** Picket keeps an administrator's `ALLOW` policies above its own and doesn't remove them, so
+they go on bypassing the filter after the edge is back:
+
+- delete every `ALLOW` you added, one above a `Block All` included, and take the resolver out of the
+  device's settings;
+- turn every paused `Block All` on again;
+- run `/data/picket/bin/current/picket-edge-helper dns-bypass off`, if it was on;
+- undo a changed DHCP DNS server, and put the egress guard back if you lifted it
+  ([its README](../apps/picket-unifi-guard/README.md#pickets-local-dns-recovery)).
+
 ## Lifecycle
 
 - **Port in use.** An edge that can't open its DNS port raises the critical alert
