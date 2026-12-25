@@ -3363,6 +3363,47 @@ async fn tampered_denials_behind_a_cname_are_never_secure() {
     }
 }
 
+/// The signature covers the names in the data in lowercase (RFC 4034 §6.2), however they came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn names_in_capitals_keep_their_signature() {
+    let s = Setup::new(None).await;
+    // flaky-ok: the zones' signatures hold for days around the real time.
+    let at = Timestamp::now() - jiff::SignedDuration::from_mins(5);
+    let cases: [(&str, u16, &[u8], &str); 4] = [
+        ("RP", 17, b"\x05Admin\x04TEST\0\0", "secure"),
+        ("RP", 17, b"\x05Other\x04test\0\0", "bogus"),
+        ("AFSDB", 18, b"\0A\x02DB\x04Test\0", "secure"),
+        // The subtype isn't text: 97 is not 65.
+        ("AFSDB", 18, b"\0a\x02db\x04test\0", "bogus"),
+    ];
+    let mut lines = Vec::new();
+    let mut ids = Vec::new();
+    for (qtype, code, data, _) in cases {
+        let rtype = RecordType::from(code);
+        let mut m = s.world.answer_message(&name("names.test."), rtype);
+        let r = m.answers.iter_mut().find(|r| r.record_type() == rtype).unwrap();
+        r.data = common::zones::raw(code, data);
+        let (a, id) = s.answer(&m.to_vec().unwrap());
+        lines.push(a);
+        lines.push(s.q(
+            "names.test",
+            qtype,
+            "NOERROR",
+            "allow",
+            Some((&id, at)),
+            &[],
+            json!({}),
+        ));
+        ids.push(id);
+    }
+    s.post(lines).await;
+    s.run().await;
+    for ((qtype, _, data, want), id) in cases.iter().zip(&ids) {
+        let (got, detail) = s.result_of(id).await;
+        assert_eq!(got, *want, "{qtype} {}: {detail}", data.escape_ascii());
+    }
+}
+
 /// Issue #270: an answer through a DNAME stands on the DNAME's signature and on its end's own
 /// proof, and every answer RRset off an alias chain counts in the verdict.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4268,6 +4309,29 @@ async fn root_queries_are_validated() {
     s.run().await;
     assert_eq!(s.results("").await.len(), 2);
     assert_eq!(s.world.asked(".", "SOA"), 1);
+}
+
+/// A type whose signatures can't be checked is stored Indeterminate at once: more tries would only
+/// keep it in the queue, where it would look like validation had stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_type_that_cannot_be_queried_is_never_retried() {
+    let s = Setup::new(None).await;
+    s.post(vec![s.q(
+        "www.test",
+        "MINFO",
+        "NOERROR",
+        "allow",
+        None,
+        &[],
+        json!({"truncated": true}),
+    )])
+    .await;
+    s.run().await;
+    let r = s.results("www.test").await;
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0].0, "indeterminate", "{r:?}");
+    assert_eq!(r[0].1["attempts"], json!(0), "{r:?}");
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM dnssec_queue").await, 0);
 }
 
 /// Issue #271: a Bogus verdict for the root raises `dnssec_bogus:.`, for its own name and for a

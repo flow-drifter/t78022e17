@@ -201,6 +201,17 @@ pub(crate) fn literal_shape(text: &str) -> bool {
             .all(|b| !b.is_ascii() || b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// Whether text that isn't an address was meant as one: its last label is a number, as in
+/// `198.51.100`, `203.0.113.256` and `192.0.2.1-192.0.2.9`, or a range of them (`192.0.2.1-9`).
+/// No top-level domain is, so it names no host.
+pub(crate) fn malformed_address(text: &str) -> bool {
+    let last = text.strip_suffix('.').unwrap_or(text).rsplit('.').next();
+    literal_shape(text)
+        && last.is_some_and(|l| {
+            l.starts_with(|c: char| c.is_ascii_digit()) && l.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        })
+}
+
 /// Bytes a key label may hold: the "ordinary" bytes of rules.md §3.
 pub fn is_key_byte(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'

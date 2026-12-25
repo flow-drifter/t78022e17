@@ -77,7 +77,7 @@ use hickory_net::runtime::{
 };
 use hickory_net::xfer::FirstAnswer;
 use hickory_net::{DnsError, DnsHandle, NetError};
-use picket_wire::types::ede_code;
+use picket_wire::types::{ede_code, rtype, rtype_from_text};
 use serde::{Deserialize, Serialize};
 
 use crate::clock::Clock;
@@ -230,13 +230,18 @@ pub struct Verdict {
     pub chain_cell: (u64, u64),
     /// Reused from the crypto memo.
     pub reused: bool,
+    /// The name or type can't be queried: Indeterminate, and trying again wouldn't change that.
+    pub unaskable: bool,
 }
 
 impl Verdict {
-    /// True when the item should be tried again (a failed request, an Indeterminate outcome or a
-    /// stale fallback answer, core.md §8).
+    /// True when the item should be tried again: a failed request, a stale fallback answer or an
+    /// Indeterminate outcome that another try may change.
     pub fn retry(&self) -> bool {
-        self.failed.is_some() || self.stale || self.outcome.is_none_or(|o| o == Outcome::Indeterminate)
+        !self.unaskable
+            && (self.failed.is_some()
+                || self.stale
+                || self.outcome.is_none_or(|o| o == Outcome::Indeterminate))
     }
 }
 
@@ -920,7 +925,7 @@ impl Adapter {
     /// and its parts as of its receive time, the fallback answer and its parts as of when it
     /// came (taken once), a chain answer as of now.
     fn respond(&self, q: &Query, wire: Vec<u8>, original: bool, of: Of) -> Result<DnsResponse, NetError> {
-        let resp =
+        let mut resp =
             DnsResponse::from_buffer(wire).map_err(|e| self.fail(format!("a malformed answer: {e}")))?;
         let now = || clock_secs(&self.shared.clock);
         let at = match of {
@@ -942,6 +947,7 @@ impl Adapter {
             t.original = Some(resp.clone().into_message());
             t.rcode = Some(rcode_text(resp.metadata.response_code));
         }
+        lowercase_signed_names(&mut resp);
         // hickory verifies this response next, as of `at` ([`AsOf`]).
         verify_next_as_of(at);
         DnsError::from_response(resp).map_err(NetError::from)
@@ -1444,6 +1450,26 @@ fn authority_for(m: &Message, name: &Name, soa: bool) -> Vec<Record> {
         .collect()
 }
 
+/// Puts the names in `m`'s answers in lowercase where hickory doesn't: these types are signed over
+/// lowercase names (RFC 4034 §6.2), and hickory, which reads them as unknown types, would verify
+/// them as they came. A label's length (at most 63) is never a letter, but the number before the
+/// names of some types may look like one. No current server compresses them (RFC 3597 §4).
+fn lowercase_signed_names(m: &mut Message) {
+    for r in &mut m.answers {
+        let RData::Unknown { code, rdata } = &mut r.data else {
+            continue;
+        };
+        let names_at = match u16::from(*code) {
+            rtype::DNAME | rtype::RP => 0,
+            rtype::AFSDB | rtype::RT | rtype::PX | rtype::KX => 2,
+            _ => continue,
+        };
+        if let Some(names) = rdata.anything.get_mut(names_at..) {
+            names.make_ascii_lowercase();
+        }
+    }
+}
+
 /// The RRset `(owner, rtype)` within `m`, as a positive answer of its own: the RRset with its
 /// signatures and, when it was expanded from a wildcard, the NSEC/NSEC3 records of its zone that
 /// prove no closer name exists (RFC 4035 §5.3.4; no SOA: hickory searches for the closest
@@ -1459,15 +1485,6 @@ fn positive_part(m: &Message, (owner, rtype): &RrsetKey, class: DNSClass) -> Mes
                 _ => r.record_type() == *rtype,
             }
     });
-    // A DNAME is signed over its lowercase target (RFC 4034 §6.2), which hickory, reading it as
-    // an unknown type, leaves as it came. A label's length (at most 63) is never a letter.
-    for r in &mut p.answers {
-        if let RData::Unknown { code, rdata } = &mut r.data
-            && *code == RecordType::DNAME
-        {
-            rdata.anything.make_ascii_lowercase();
-        }
-    }
     let wildcard = p.answers.iter().any(|r| {
         matches!(&r.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().num_labels < owner.num_labels())
     });
@@ -1847,12 +1864,30 @@ pub fn parse_name(text: &str) -> Option<Name> {
     Some(n.to_lowercase())
 }
 
-/// Parses a log-text qtype (`A`, `AAAA`, `TYPE65`).
+/// Obsolete types whose signatures can't be checked: they are signed over lowercase, uncompressed
+/// names, and hickory gives their data as it came, where most of them may be compressed. A valid
+/// answer would look bogus.
+const UNVERIFIABLE: [u16; 8] = [
+    rtype::MD,
+    rtype::MF,
+    rtype::MB,
+    rtype::MG,
+    rtype::MR,
+    rtype::MINFO,
+    rtype::NXT,
+    rtype::A6,
+];
+
+/// Parses a log-text qtype (`A`, `AAAA`, `TYPE65`), or `*` for `ANY`; none for an [`UNVERIFIABLE`]
+/// one. The edge writes picket-wire's mnemonics, and hickory's own parser knows fewer than half of
+/// them.
 pub fn parse_qtype(text: &str) -> Option<RecordType> {
-    if let Some(n) = text.strip_prefix("TYPE") {
-        return n.parse::<u16>().ok().map(RecordType::from);
+    if text == "*" {
+        return Some(RecordType::ANY);
     }
-    text.parse::<RecordType>().ok()
+    rtype_from_text(text)
+        .filter(|n| !UNVERIFIABLE.contains(n))
+        .map(RecordType::from)
 }
 
 /// Validates one subject (core.md §8).
@@ -2870,7 +2905,43 @@ mod tests {
         assert!(parse_name("..").is_none());
         assert_eq!(parse_qtype("AAAA"), Some(RecordType::AAAA));
         assert_eq!(parse_qtype("TYPE65"), Some(RecordType::HTTPS));
+        assert_eq!(parse_qtype("ANY"), Some(RecordType::ANY));
+        assert_eq!(parse_qtype("*"), Some(RecordType::ANY));
+        assert_eq!(parse_qtype("SPF"), Some(RecordType::from(99)));
         assert_eq!(parse_qtype("nope"), None);
+        // Every type as the edge logs it, but for those whose signatures can't be checked.
+        for n in 0..=u16::MAX {
+            let text = picket_wire::types::TypeText(n).to_string();
+            let want = (!UNVERIFIABLE.contains(&n)).then_some(n);
+            assert_eq!(parse_qtype(&text).map(u16::from), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn only_the_names_in_signed_data_are_lowercased() {
+        let lowercased = |code: u16, data: &[u8]| {
+            let data = RData::Unknown {
+                code: RecordType::from(code),
+                rdata: NULL::with(data.to_vec()),
+            };
+            let mut m = Message::new(0, MessageType::Response, OpCode::Query);
+            m.answers.push(r("x.test.", data));
+            lowercase_signed_names(&mut m);
+            match m.answers.remove(0).data {
+                RData::Unknown { rdata, .. } => rdata.anything,
+                other => panic!("{other:?}"),
+            }
+        };
+        for code in [rtype::DNAME, rtype::RP] {
+            assert_eq!(lowercased(code, b"\x02Ab\x00\x01C\x00"), b"\x02ab\x00\x01c\x00");
+        }
+        // The two bytes before the names are a number (here 16706), not letters.
+        for code in [rtype::AFSDB, rtype::RT, rtype::PX, rtype::KX] {
+            assert_eq!(lowercased(code, b"AB\x02Ab\x00"), b"AB\x02ab\x00");
+            assert_eq!(lowercased(code, b"A"), b"A");
+        }
+        // Any other data stays as it came.
+        assert_eq!(lowercased(1234, b"AB"), b"AB");
     }
 
     #[tokio::test]

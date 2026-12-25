@@ -23,7 +23,7 @@ pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 /// and what core's feed ingest adds to them. Core then reads each feed's accepted file again. A
 /// change of what a bundle makes of stored rules bumps the compiler version instead. A new Public
 /// Suffix List is such a change too: it decides which bare names cover their subdomains.
-pub const PARSER_VERSION: i64 = 16;
+pub const PARSER_VERSION: i64 = 17;
 /// How many parse errors a run keeps as samples.
 pub const MAX_ERROR_SAMPLES: usize = 20;
 /// How many parse warnings of each reason a run keeps as samples ([`ParseStats::warning_samples`]).
@@ -789,8 +789,9 @@ fn plain_ip(token: &str) -> Option<IpRange> {
     may_be.then(|| IpRange::parse(token)).flatten()
 }
 
-/// One `plain` (or MISP) value: an address or CIDR → an `ip` indicator; `*.name` or `.name` →
-/// subdomains only (as `*.d^` and `.d^`); a name → exact or name and subdomains per `domains_as`.
+/// One `plain` value, or a Suricata rule's name: an address or CIDR → an `ip` indicator; `*.name`
+/// or `.name` → subdomains only (as `*.d^` and `.d^`); a name → exact or name and subdomains per
+/// `domains_as`. An address that can't be read is an error, not a name.
 pub(crate) fn plain_token(token: &str, domains_as: DomainsAs, read: ReadOptions) -> Item {
     if let Some(range) = plain_ip(token) {
         return Item::Rule(ip_indicator(range));
@@ -804,6 +805,9 @@ pub(crate) fn plain_token(token: &str, domains_as: DomainsAs, read: ReadOptions)
         Some(n) => (true, n),
         None => (false, token),
     };
+    if crate::name::malformed_address(name) {
+        return Item::Error(ErrorReason::BadAddress);
+    }
     match classify::block_name(name, read) {
         Ok(name) => {
             let flags = if subs_only {
@@ -933,6 +937,30 @@ mod tests {
         assert_eq!(e[0].rule.flags, Flags::B_EXACT | Flags::B_SUBS);
     }
 
+    #[test]
+    fn a_plain_value_that_is_nearly_an_address_is_an_error() {
+        for text in [
+            "203.0.113.0-203.0.113.255",
+            "203.0.113.1-9 # a range",
+            "001.002.003.004",
+            "203.0.113.256",
+            "198.51.100",
+            "198.51.100.",
+            "*.198.51.100",
+        ] {
+            let line = parse_line(Format::Plain, DomainsAs::Subdomains, text, false);
+            let want = Line::Items(vec![Item::Error(ErrorReason::BadAddress)]);
+            assert_eq!(line, want, "{text}");
+        }
+        // Numbers elsewhere in a name say nothing.
+        let (e, s) = run(
+            Format::Plain,
+            DomainsAs::Exact,
+            "1.2.3.4.example\n360.cn\nhost-1\n203.0.113.xn--p1ai\n",
+        );
+        assert_eq!((e.len(), s.errors), (4, 0));
+    }
+
     fn read(format: Format, read: ReadOptions, text: &str) -> (Vec<Entry>, ParseStats) {
         let cfg = ParseConfig {
             read,
@@ -950,7 +978,7 @@ mod tests {
         let list = crate::psl::BUNDLED_TEXT
             .lines()
             .find_map(|l| l.strip_prefix("// VERSION: "));
-        assert_eq!((PARSER_VERSION, list), (16, Some("2026-11-19_08-30-20_UTC")));
+        assert_eq!((PARSER_VERSION, list), (17, Some("2026-11-19_08-30-20_UTC")));
     }
 
     fn downloaded() -> ReadOptions {
