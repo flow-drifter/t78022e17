@@ -102,6 +102,27 @@ mod tests {
         assert!(SYSUSERS_CONF.contains("g picket-helper 881"));
     }
 
+    /// Every ID has to be the one the units and files were made for.
+    #[test]
+    fn each_wrong_id_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Root::new(tmp.path());
+        std::fs::create_dir_all(tmp.path().join("etc")).unwrap();
+        let check = |edge: &str, helper: &str, edge_group: u32, helper_group: u32| {
+            let passwd = format!("picket:x:{edge}::/:/x\npicket-helper:x:{helper}::/:/x\n");
+            let group = format!("picket:x:{edge_group}:\npicket-helper:x:{helper_group}:\n");
+            std::fs::write(tmp.path().join("etc/passwd"), passwd).unwrap();
+            std::fs::write(tmp.path().join("etc/group"), group).unwrap();
+            verify(&root)
+        };
+        check("880:880", "881:881", 880, 881).unwrap();
+        check("880:1", "881:881", 880, 881).unwrap_err();
+        check("1:880", "881:881", 880, 881).unwrap_err();
+        check("880:880", "881:1", 880, 881).unwrap_err();
+        check("880:880", "881:881", 1, 881).unwrap_err();
+        check("880:880", "881:881", 880, 1).unwrap_err();
+    }
+
     #[test]
     fn lookups_and_verify() {
         let tmp = tempfile::tempdir().unwrap();

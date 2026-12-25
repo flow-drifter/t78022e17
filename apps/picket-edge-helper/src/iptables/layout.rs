@@ -1608,6 +1608,180 @@ mod tests {
         }
     }
 
+    /// The one rule of `-A C <m> -j <target>`.
+    fn rule_of(m: &str, target: &str) -> Rule {
+        let t = chain(&format!("-N C\n-A C {m} -j {target}\n"));
+        t.chain("C").unwrap().rules[0].clone()
+    }
+
+    /// Only a deny for every destination and all that is new counts as a block of its source: Picket's
+    /// grants go above such a block, and a narrower deny taken for one would no longer be re-checked.
+    #[test]
+    fn a_narrower_deny_is_no_blanket_deny() {
+        let blanket = |m: &str| blanket_deny(rule_of(m, "DROP").spec().unwrap());
+        for m in [
+            "",
+            "-i br0",
+            "-s 192.0.2.0/24",
+            "-m set --match-set NETS src",
+            "-m comment --comment x",
+            "-m conntrack --ctstate NEW",
+            "-m state --state NEW,ESTABLISHED",
+        ] {
+            assert!(blanket(m), "{m}");
+        }
+        for m in [
+            "-o eth4",
+            "-p tcp",
+            "-d 198.51.100.0/24",
+            "-f",
+            "--dport 443",
+            "-m conntrack --ctstate ESTABLISHED",
+            "-m conntrack --ctdir ORIGINAL",
+            "-m state --state INVALID",
+            "-m set --match-set NETS dst",
+            "-m set ! --match-set NETS src",
+            "-m set --match-set NETS src -m set --match-set MORE src",
+            "-m limit --limit 5/sec",
+        ] {
+            assert!(!blanket(m), "{m}");
+        }
+    }
+
+    /// A deny that Picket re-checks matches in `PICKET-FWD` what the original matches, for the
+    /// network's own interface.
+    #[test]
+    fn a_guard_keeps_all_matches_but_interface_and_comment() {
+        for (m, want) in [
+            ("-i br0 -d 198.51.100.0/24", "-d 198.51.100.0/24 -i br0"),
+            (
+                "! -i eth4 -p tcp -m tcp --dport 443",
+                "-i br0 -p tcp -m tcp --dport 443",
+            ),
+            ("--in-interface br+ -p udp", "-i br0 -p udp"),
+            (
+                "-s 192.0.2.0/24 ! -d 198.51.100.0/24 -i br0 -p tcp",
+                "-s 192.0.2.0/24 ! -d 198.51.100.0/24 -i br0 -p tcp",
+            ),
+            (
+                "! -s 192.0.2.7/32 -m comment --comment \"no -i br9 here\" -m set --match-set K dst",
+                "! -s 192.0.2.7/32 -i br0 -m set --match-set K dst",
+            ),
+            ("-p tcp -m comment --comment last", "-i br0 -p tcp"),
+        ] {
+            let r = rule_of(m, "DROP");
+            assert_eq!(guard_text(&r, "br0").as_deref(), Some(want), "{m}");
+        }
+    }
+
+    /// A deny with matches Picket can't read, or that a copy would count anew, is never copied.
+    #[test]
+    fn a_deny_with_unknown_or_counting_matches_cannot_be_copied() {
+        let why = |m: &str| uncopyable(rule_of(m, "DROP").spec().unwrap());
+        assert_eq!(why("-p tcp -m tcp --dport 443"), None);
+        assert_eq!(why("-m set --match-set K dst"), None);
+        for m in [
+            "-p tcp --dport 443",
+            "-m set --match-set K dst --packets-gt 5",
+            "-m limit --limit 5/sec",
+        ] {
+            assert!(why(m).is_some(), "{m}");
+        }
+    }
+
+    /// UniFi's own rules for invalid and returning packets are never an administrator's policy.
+    #[test]
+    fn predefined_state_rules_are_told_from_policies() {
+        let predef = |m: &str, target: &str| {
+            let r = rule_of(m, target);
+            is_predef(&[r.spec().unwrap()], 0)
+        };
+        assert!(predef("-m conntrack --ctstate INVALID", "DROP"));
+        assert!(predef("-m state --state invalid", "DROP"));
+        assert!(predef("-m conntrack --ctstate RELATED,ESTABLISHED", "ACCEPT"));
+        assert!(predef("-m comment --comment \"UBIOS x\"", "DROP"));
+        for (m, target) in [
+            ("-m conntrack --ctstate INVALID,NEW", "DROP"),
+            ("-m conntrack ! --ctstate INVALID", "DROP"),
+            ("-m conntrack --ctstate INVALID", "ACCEPT"),
+            ("-m conntrack --ctstate RELATED,ESTABLISHED", "DROP"),
+            ("-m conntrack ! --ctstate RELATED,ESTABLISHED", "ACCEPT"),
+            ("-m conntrack --ctstate NEW,ESTABLISHED", "ACCEPT"),
+            ("-p tcp -m conntrack --ctstate INVALID", "DROP"),
+            ("-s 192.0.2.0/24 -m conntrack --ctstate INVALID", "DROP"),
+            ("-i br0 -m conntrack --ctstate INVALID", "DROP"),
+            ("-d 192.0.2.0/24 -m conntrack --ctstate INVALID", "DROP"),
+            ("-o eth4 -m conntrack --ctstate INVALID", "DROP"),
+            (
+                "-m conntrack --ctstate INVALID -m comment --comment \"FIREWALL_POLICY 7 x\"",
+                "DROP",
+            ),
+        ] {
+            assert!(!predef(m, target), "{m} {target}");
+        }
+    }
+
+    /// An interface that UniFi sends to an External or WAN zone never gets the local DNS bypass, and
+    /// no chain of Picket's own is one to bypass.
+    #[test]
+    fn the_dns_bypass_leaves_wan_interfaces_out() {
+        let t = chain(
+            "-N UBIOS_FORWARD_IN_USER\n-N Z\n-N X\n-N Y\n-N ZW\n-N PICKET-FWD\n\
+-A UBIOS_FORWARD_IN_USER -i br0 -j Z\n\
+-A UBIOS_FORWARD_IN_USER -i eth4 -m comment --comment \"zone External\" -j X\n\
+-A UBIOS_FORWARD_IN_USER -i eth5 -m comment --comment \"zone WAN\" -j Y\n\
+-A UBIOS_FORWARD_IN_USER -i br7 -j PICKET-FWD\n\
+-A UBIOS_FORWARD_IN_USER -i br8 -j ACCEPT\n\
+-A UBIOS_FORWARD_IN_USER ! -i br9 -j Z\n\
+-A Z -m set ! --match-set UBIOS_local_zoned_subnets dst -j ZW\n\
+-A Z -m set ! --match-set UBIOS_local_zoned_subnets dst -j PICKET-FWD\n\
+-A X -m set ! --match-set UBIOS_local_zoned_subnets dst -j Y\n",
+        );
+        let b = non_wan_dns_bypass_targets(&t);
+        let names = |s: &std::collections::BTreeSet<String>| s.iter().cloned().collect::<Vec<_>>();
+        assert_eq!(names(&b.input_ifaces), ["br0"]);
+        assert_eq!(names(&b.wan_ifaces), ["eth4", "eth5"]);
+        assert_eq!(names(&b.ext_chains), ["ZW"]);
+    }
+
+    /// A zone's only jump to its External chain must take all external traffic: any further match
+    /// leaves some that never meets Picket's jump.
+    #[test]
+    fn a_conditional_external_dispatch_is_no_place() {
+        for extra in [
+            "-i br0",
+            "-o eth4",
+            "-p tcp",
+            "-s 192.0.2.0/24",
+            "-d 198.51.100.0/24",
+            "-f",
+            "--dport 443",
+            "-m set --match-set K src",
+            "-m conntrack --ctstate NEW",
+        ] {
+            let t = chain(&DISPATCH.replace("-A Z -m set", &format!("-A Z {extra} -m set")));
+            let err = unifi_external_chain(&t, "br0").unwrap_err();
+            assert!(err.contains("only some external traffic"), "{extra}: {err}");
+        }
+    }
+
+    /// Numbered WAN zones and UniFi's object sets are never taken for one of its own networks.
+    #[test]
+    fn wan_zones_and_object_sets_are_no_local_networks() {
+        for z in ["WAN", "wan2", "WAN10", "External", "ext", "Internet"] {
+            assert!(is_external_zone(z), "{z}");
+        }
+        for z in ["LAN", "WANDA", "WAN2x", "WA", "DMZ"] {
+            assert!(!is_external_zone(z), "{z}");
+        }
+        for z in ["GRP", "grp_iot", "policy_1", "NETv4", "ADDRv6_x"] {
+            assert!(is_reserved_set_stem(z), "{z}");
+        }
+        for z in ["GRPx", "Internal", "NET", "x_GRP"] {
+            assert!(!is_reserved_set_stem(z), "{z}");
+        }
+    }
+
     #[test]
     fn negated_state_partial() {
         let t = chain(

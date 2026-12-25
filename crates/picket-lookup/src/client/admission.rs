@@ -625,6 +625,27 @@ mod tests {
         assert!(!t.trial);
     }
 
+    /// After refused credentials one call at a time tries them again, and an answer clears the failure.
+    #[test]
+    fn refused_credentials_are_tried_by_one_call_at_a_time() {
+        let s = settings();
+        let t0 = Instant::now();
+        let mut a = Admission::new(&s, t0);
+        let t = a.try_admit(t0, &s).unwrap();
+        a.finish(t, Finish::InvalidCredentials, t0, &s);
+        let until = a.auth_failed_until(t0).unwrap();
+        for end in [Finish::Failed, Finish::Answer] {
+            let probe = a.try_admit(until, &s).unwrap();
+            assert!(matches!(
+                a.try_admit(until, &s),
+                Err(Refusal::InvalidCredentials { .. })
+            ));
+            a.finish(probe, end, until, &s);
+        }
+        a.try_admit(until, &s).unwrap();
+        a.try_admit(until, &s).unwrap();
+    }
+
     #[test]
     fn half_open_failure_reopens() {
         let s = settings();

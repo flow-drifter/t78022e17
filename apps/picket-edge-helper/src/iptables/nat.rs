@@ -983,6 +983,52 @@ mod tests {
         assert!(present(&nat(&other), Family::V4, &["br0"], 5335));
     }
 
+    /// A rule ahead of the redirect that may take some of its queries breaks the proof, and so does a
+    /// redirect that takes only some.
+    #[test]
+    fn a_redirect_that_may_miss_queries_is_not_proven() {
+        for ahead in [
+            "-p all -j ACCEPT",
+            "-p 0 -j ACCEPT",
+            "-p 17 -j ACCEPT",
+            "-p udp --dport 5353 -j ACCEPT",
+            "-i br0 -g EMPTY",
+            "-g EMPTY",
+            "-p udp -m udp --sport 1024:65535 -j ACCEPT",
+        ] {
+            let t = nat(&format!("-N EMPTY\n-A HOOK {ahead}\n{OK}"));
+            assert!(!present(&t, Family::V4, &["br0"], 5335), "{ahead}");
+        }
+        // A jump comes back, and another protocol is no matter.
+        for ahead in ["-j EMPTY", "-p 1 -j ACCEPT", "! -p all -j ACCEPT"] {
+            let t = nat(&format!("-N EMPTY\n-A HOOK {ahead}\n{OK}"));
+            assert!(present(&t, Family::V4, &["br0"], 5335), "{ahead}");
+        }
+        for part in [
+            "-d 198.51.100.0/24",
+            "-s 192.168.1.0/25",
+            "-o eth4",
+            "-f",
+            "--dport 53",
+            "-m limit --limit 5/sec",
+        ] {
+            let t = nat(&OK.replace("-i br0", &format!("-i br0 {part}")));
+            assert!(!present(&t, Family::V4, &["br0"], 5335), "{part}");
+        }
+        assert!(present(
+            &nat(&OK.replace("-i br0", "-i br0 -d 0.0.0.0/0")),
+            Family::V4,
+            &["br0"],
+            5335
+        ));
+        let to = |ports: &str| {
+            let target = format!("REDIRECT --to-ports {ports}");
+            nat(&OK.replace("DNAT --to-destination 192.168.1.1:5335", &target))
+        };
+        assert!(present(&to("5335-5335"), Family::V4, &["br0"], 5335));
+        assert!(!present(&to("5335-5336"), Family::V4, &["br0"], 5335));
+    }
+
     /// Runs `f` on a thread with a 2 MiB stack (a tokio worker's default) and fails if it
     /// overflows or takes longer than `limit`.
     fn bounded<T: Send + 'static>(limit: std::time::Duration, f: impl FnOnce() -> T + Send + 'static) -> T {

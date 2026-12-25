@@ -1071,3 +1071,21 @@ fn parity_randomized_ip_rewrites() {
         assert!(c.kind(k) > 50, "too few {k} decisions: {c:?}");
     }
 }
+
+/// Which address patterns can keep an address from being blocked is told by their class: the edge
+/// blocks at once where the bundle has none that can.
+#[test]
+fn address_patterns_are_classed_by_what_they_decide() {
+    use picket_bundle::head::IpPatternClass as C;
+    for (line, class) in [
+        ("/^192\\.0\\.2\\.[0-9]+$/", C::Block),
+        ("/^192\\.0\\.2\\.[0-9]+$/$important", C::Important),
+        ("@@/^192\\.0\\.2\\.[0-9]+$/", C::Allow),
+        ("@@/^192\\.0\\.2\\.[0-9]+$/$important", C::ImportantAllow),
+        ("/^192\\.0\\.2\\.[0-9]+$/$dnsrewrite=NXDOMAIN;;", C::Rewrite),
+    ] {
+        let rules = parse_rules(&[line.to_string()]);
+        let l = compile_and_load(BundlePurpose::Block, &rules, 1000, Tiering::AllHot);
+        assert_eq!(l.built.head.ip_pattern_classes, vec![class], "{line}");
+    }
+}

@@ -3256,6 +3256,33 @@ mod tests {
     use crate::check::{ManagedFileCheckState, check_and_repair_managed_files_with};
     use crate::config::parse_config_str;
 
+    /// Only a file with the guard's header, or one its ledger names, may be replaced.
+    #[test]
+    fn a_foreign_host_file_is_not_replaced() {
+        let target = Path::new("/run/x.conf");
+        let check = |text: Option<&str>, ledger: Option<&StateLedger>| {
+            ensure_safe_to_overwrite(target, text, "file", ledger)
+        };
+        check(None, None).unwrap();
+        check(Some(&format!("{MANAGED_HEADER}\nx\n")), None).unwrap();
+        check(Some(&format!("{JS_MANAGED_HEADER}\nx\n")), None).unwrap();
+        check(Some("server {}\n"), None).unwrap_err();
+        check(Some(&format!("server {{}}\n{MANAGED_HEADER}\n")), None).unwrap_err();
+        let tracking = |path: &str| {
+            let mut ledger = StateLedger::new(ManagedOwner::Guard);
+            ledger.record_host_file(TrackedHostFile {
+                logical_key: path.into(),
+                path: path.into(),
+                sha256: String::new(),
+                lifecycle: FileLifecycle::Persistent,
+                extra: BTreeMap::new(),
+            });
+            ledger
+        };
+        check(Some("server {}\n"), Some(&tracking("/run/other.conf"))).unwrap_err();
+        check(Some("server {}\n"), Some(&tracking("/run/x.conf"))).unwrap();
+    }
+
     struct FakeNginx {
         running: bool,
         version: Result<(u32, u32, u32), String>,

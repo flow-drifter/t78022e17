@@ -1793,6 +1793,44 @@ mod tests {
     use super::*;
     use crate::config::parse_config_str;
 
+    /// A loaded rule that differs from the wanted one, in as little as its user, fails the check.
+    #[test]
+    fn a_changed_rule_fails_the_check() {
+        let cfg = parse_config_str("{}").unwrap();
+        let uids = ResolvedUids {
+            picket_uid: 880,
+            ntp_uid: Some(105),
+            extra_uids: BTreeMap::new(),
+        };
+        let wanted = render_raw_rules(&cfg, &uids, Family::V4);
+        let chains: String = RAW_CHAINS.iter().map(|c| format!(":{c} - [0:0]\n")).collect();
+        let rules: String = wanted
+            .lines()
+            .filter(|l| l.starts_with("-A "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let failures = |rules: &str| {
+            let save =
+                format!("*raw\n:OUTPUT ACCEPT [0:0]\n{chains}-A OUTPUT -j PICKET-EGRESS\n{rules}COMMIT\n");
+            let dump = parse_table_save(&save, "raw", Some("OUTPUT")).unwrap();
+            verify_table_snapshot("IPv4 *raw", "OUTPUT", &RAW_CHAINS, &dump, &wanted)
+        };
+        assert_eq!(failures(&rules), Vec::<String>::new());
+        let changed = rules.replacen("--uid-owner 880", "--uid-owner 881", 1);
+        assert_ne!(changed, rules);
+        assert_eq!(failures(&changed).len(), 1);
+    }
+
+    #[test]
+    fn only_the_chains_own_rules_are_read() {
+        let out = "-P OUTPUT ACCEPT\n-N OUTPUT2\n-A OUTPUT -j A\n -A OUTPUT -o br0 -j B\n-A OUTPUT2 -j C\n";
+        assert_eq!(
+            parse_chain_rules(out, "OUTPUT"),
+            ["-A OUTPUT -j A", "-A OUTPUT -o br0 -j B"]
+        );
+        assert!(parse_chain_rules(out, "FORWARD").is_empty());
+    }
+
     #[test]
     fn renders_v4_enforce_rules_with_kernel_wireguard_and_user_extra_allow() {
         let cfg = parse_config_str(
@@ -2427,6 +2465,10 @@ COMMIT
         assert!(err.is_none());
 
         let (keep, err) = evaluate_nat_removal_guard(Ok(active), true);
+        assert!(!keep);
+        assert!(err.is_none());
+
+        let (keep, err) = evaluate_nat_removal_guard(Err(anyhow::anyhow!("iptables failed")), true);
         assert!(!keep);
         assert!(err.is_none());
     }

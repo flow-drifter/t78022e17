@@ -952,6 +952,160 @@ mod tests {
         assert!(seg.rule(0).unwrap().has_unexpanded_entity());
     }
 
+    /// A rule read from `rich.json` decides as the rule it was written from, whatever conditions it
+    /// has together, and wherever the file puts its entity table.
+    #[test]
+    fn stored_conditions_decide_as_the_rules_they_came_from() {
+        use picket_rules::exclusion::Exclusions;
+        use picket_rules::name::RuleName;
+        use picket_rules::rule::Suppressor;
+        let name = |n: &str| RuleName::parse(n).unwrap();
+        let entity = |prefix: &str| {
+            let rule = |rule: &str| SuffixRule {
+                rule: rule.into(),
+                icann: true,
+            };
+            EntityExpansion::from_parts(prefix.into(), vec![rule("com"), rule("co.uk")])
+        };
+        let excepts = [
+            Exclusions::default(),
+            Exclusions {
+                exact: vec![name("one.com")],
+                ..Exclusions::default()
+            },
+            Exclusions {
+                below: vec![name("one.com")],
+                ..Exclusions::default()
+            },
+            Exclusions {
+                subtree: vec![name("two.com")],
+                ..Exclusions::default()
+            },
+            Exclusions {
+                ordinary: vec![name("two.com")],
+                ..Exclusions::default()
+            },
+            Exclusions {
+                globs: vec!["api*.two.com".into()],
+                ..Exclusions::default()
+            },
+        ];
+        let suppressor = |t: Option<&str>, names: &[&str], entities: &[&str]| Suppressor {
+            dnstype: t.and_then(DnsTypeCond::parse),
+            denyallow: names.iter().map(|n| name(n)).collect(),
+            denyallow_entities: entities.iter().map(|p| entity(p)).collect(),
+        };
+        let unlesses = [
+            vec![],
+            vec![suppressor(Some("A"), &[], &[])],
+            vec![suppressor(None, &["one.com"], &[])],
+            vec![suppressor(None, &[], &["two"])],
+            vec![
+                suppressor(Some("AAAA"), &["one.com"], &["two"]),
+                suppressor(Some("A"), &["two.com"], &[]),
+            ],
+            vec![
+                suppressor(None, &["one.com"], &["three"]),
+                suppressor(Some("AAAA"), &[], &["two"]),
+                suppressor(Some("MX"), &["three.com"], &[]),
+            ],
+        ];
+        let mut rules = Vec::new();
+        let kinds = [Flags::B_EXACT | Flags::B_SUBS, Flags::A_EXACT]
+            .map(|flags| [None, Some("A"), Some("~A")].map(|dnstype| (flags, dnstype)));
+        for (flags, dnstype) in kinds.into_iter().flatten() {
+            for own in [&[][..], &["three"][..], &["two", "three"][..]] {
+                for denyallow in [&[][..], &["one.com"][..]] {
+                    for except in &excepts {
+                        for unless in &unlesses {
+                            rules.push(RichRule {
+                                flags,
+                                dnstype: dnstype.and_then(DnsTypeCond::parse),
+                                denyallow: denyallow.iter().map(|n| name(n)).collect(),
+                                denyallow_entities: own.iter().map(|p| entity(p)).collect(),
+                                except: except.clone(),
+                                unless: unless.clone(),
+                                ..RichRule::default()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let mut table = EntityTable::default();
+        // The first is named by no rule: it is dropped, and the others move up.
+        for p in ["aaa", "three", "two"] {
+            table.insert(&entity(p));
+        }
+        let mut b = RichBuilder::new();
+        b.set_entities(table);
+        for r in &rules {
+            b.set(std::slice::from_ref(r));
+        }
+        let written = b.to_bytes().unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        let rules_first = format!(
+            r#"{{"format":{},"rules":{},"entities":{},"sets":{}}}"#,
+            doc["format"], doc["rules"], doc["entities"], doc["sets"]
+        );
+        let entities_first = format!(
+            r#"{{"format":{},"entities":{},"rules":{},"sets":{}}}"#,
+            doc["format"], doc["entities"], doc["rules"], doc["sets"]
+        );
+        let texts = [
+            "one.com",
+            "a.one.com",
+            "two.com",
+            "a.two.com",
+            "api1.two.com",
+            "a b.two.com",
+            "two.co.uk",
+            "three.com",
+            "x.three.co.uk",
+            "other.org",
+            "192.0.2.1",
+        ];
+        for doc in [rules_first, entities_first] {
+            let seg = RichSegment::from_bytes(doc.as_bytes()).unwrap();
+            assert_eq!(seg.unlinked(), 0);
+            for (i, r) in rules.iter().enumerate() {
+                let stored = seg.rule(u32::try_from(i).unwrap()).unwrap();
+                for text in texts {
+                    let labels: Vec<&[u8]> = text.split('.').map(str::as_bytes).collect();
+                    for qtype in [1, 28, 15] {
+                        let ctx = QueryCtx {
+                            qtype,
+                            ..QueryCtx::default()
+                        };
+                        assert_eq!(
+                            stored.conditions_match(&labels, text, &ctx, NameSemantics::Labels),
+                            r.conditions_match(&labels, text, &ctx, NameSemantics::Labels),
+                            "{text} type {qtype}: {r:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // An entity that the table lacks: a block doesn't apply, an exception still does.
+        for (flags, applies) in [(Flags::B_EXACT, false), (Flags::A_EXACT, true)] {
+            let doc = format!(
+                r#"{{"format":1,"rules":[{{"flags":{},"denyallow_entities":[{{"prefix":"gone"}}]}}],"sets":[[0]]}}"#,
+                flags.0
+            );
+            let seg = RichSegment::from_bytes(doc.as_bytes()).unwrap();
+            let ctx = QueryCtx {
+                qtype: 1,
+                ..QueryCtx::default()
+            };
+            let labels: [&[u8]; 2] = [b"other", b"org"];
+            let rule = seg.rule(0).unwrap();
+            assert_eq!(
+                rule.conditions_match(&labels, "other.org", &ctx, NameSemantics::Labels),
+                applies
+            );
+        }
+    }
+
     /// Rules before entities in JSON still link cleanly, and unused entities are dropped from RAM.
     #[test]
     fn rules_before_entities_and_unused_entities() {

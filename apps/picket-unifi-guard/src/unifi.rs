@@ -2525,6 +2525,113 @@ mod tests {
         parse_table_save(&save, "nat", Some("POSTROUTING")).unwrap()
     }
 
+    /// Answers every request with one HTTP error.
+    struct Refusing(u16, &'static str);
+
+    impl UnifiTransport for Refusing {
+        fn request(&mut self, method: &str, path: &str, _: Option<&Value>) -> Result<Value> {
+            Err(UnifiHttpError {
+                method: method.into(),
+                path: path.into(),
+                status: self.0,
+                body: self.1.into(),
+            }
+            .into())
+        }
+    }
+
+    /// Only an answer that says the resource is gone counts as one deleted before: after any other the
+    /// resource is still there, and the ledger must go on tracking it.
+    #[test]
+    fn a_refused_deletion_is_not_taken_for_an_absent_resource() {
+        let nat = |status, body| delete_nat_rule_by_id(&mut Refusing(status, body), "default", "a1");
+        let group = |status, body| delete_firewall_group_by_id(&mut Refusing(status, body), "default", "a1");
+        let sla = |status, body| delete_wan_sla_by_id(&mut Refusing(status, body), "default", "a1");
+        let invalid = r#"{"meta":{"rc":"error","msg":"api.err.IdInvalid"}}"#;
+        assert!(!nat(404, "").unwrap());
+        assert!(!group(404, "").unwrap());
+        assert!(!sla(404, "").unwrap());
+        // The controller's answer for a group that is gone.
+        assert!(!group(400, invalid).unwrap());
+        for (status, body) in [
+            (
+                400,
+                r#"{"meta":{"rc":"error","msg":"api.err.FirewallGroupInUse"}}"#,
+            ),
+            (401, ""),
+            (500, ""),
+            (500, invalid),
+        ] {
+            nat(status, body).unwrap_err();
+            group(status, body).unwrap_err();
+            sla(status, body).unwrap_err();
+        }
+        nat(400, invalid).unwrap_err();
+        sla(400, invalid).unwrap_err();
+    }
+
+    /// The SNAT backstop applies only to the gateway's own addresses: all of them, and no others.
+    #[test]
+    fn the_gateways_addresses_are_told_from_other_values() {
+        let gateway = |subnet: &str| {
+            extract_gateway_ipv4_from_subnet(&WNetwork {
+                ip_subnet: Some(subnet.into()),
+                ..Default::default()
+            })
+        };
+        for (subnet, ip) in [
+            ("192.0.2.1/24", [192, 0, 2, 1]),
+            ("192.0.2.129/25", [192, 0, 2, 129]),
+            ("192.0.2.5/30", [192, 0, 2, 5]),
+            ("192.0.2.4/31", [192, 0, 2, 4]),
+            ("192.0.2.4/32", [192, 0, 2, 4]),
+        ] {
+            assert_eq!(gateway(subnet), Some(Ipv4Addr::from(ip)), "{subnet}");
+        }
+        for subnet in [
+            "192.0.2.0/24",
+            "192.0.2.128/25",
+            "192.0.2.4/30",
+            "192.0.2.1/33",
+            "127.0.0.1/8",
+            "169.254.1.1/16",
+            "0.0.0.0/32",
+            "224.0.0.1/24",
+            "192.0.2.1",
+        ] {
+            assert_eq!(gateway(subnet), None, "{subnet}");
+        }
+
+        let target = Ipv4Addr::new(192, 0, 2, 200);
+        let cfg = cfg_with_target(target);
+        let network = |purpose: &str, enabled, subnet: &str| WNetwork {
+            id: subnet.into(),
+            purpose: purpose.into(),
+            enabled,
+            ip_subnet: Some(subnet.into()),
+            ..Default::default()
+        };
+        let networks = [
+            network("wan", None, "203.0.113.7/24"),
+            network("corporate", None, "192.0.2.1/24"),
+            network("corporate", Some(false), "198.51.100.1/24"),
+        ];
+        let local = [
+            "192.0.2.129",
+            "192.0.2.200",
+            "127.0.0.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "224.0.0.1",
+        ]
+        .map(|a| a.parse().unwrap());
+        let selected = select_wans_and_gateway_ips(&cfg, &networks, &local).unwrap();
+        assert_eq!(
+            selected.gateway_ips,
+            [Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 129)]
+        );
+    }
+
     fn cfg_with_target(target: Ipv4Addr) -> GuardConfig {
         parse_config_str(&format!(r#"{{"backstop":{{"blackhole_ipv4":"{target}"}}}}"#)).unwrap()
     }

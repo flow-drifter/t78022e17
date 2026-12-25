@@ -1595,6 +1595,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interface_patterns_overlap_when_one_name_can_match_both() {
+        for (a, b) in [
+            ("br0", "br0"),
+            ("br+", "br0"),
+            ("br0", "br+"),
+            ("br+", "br1+"),
+            ("br1+", "br+"),
+        ] {
+            assert!(iface_patterns_overlap(a, b), "{a} {b}");
+        }
+        for (a, b) in [("br0", "br1"), ("br+", "eth0"), ("eth0", "br+"), ("br1+", "br2+")] {
+            assert!(!iface_patterns_overlap(a, b), "{a} {b}");
+        }
+    }
+
+    #[test]
     fn a_config_changed_meanwhile_is_not_replaced() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("egress.json");
