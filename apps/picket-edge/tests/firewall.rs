@@ -349,13 +349,51 @@ async fn a_config_without_the_helper_removes_the_rules_of_a_stored_one_that_cann
     let id = core.set_config(&config(&up, None));
     let r = start(&d, tuning(&d, h.path.clone())).await;
     live(&r, &id).await;
-    assert!(
-        !h.rules(WAN).iter().any(|x| x.contains("PICKET")),
-        "{:#?}",
-        h.rules(WAN)
-    );
+    let gone = || !h.rules(WAN).iter().any(|x| x.contains("PICKET"));
+    assert!(wait_until(T, gone).await, "{:#?}", h.rules(WAN));
     assert!(!r.edge.fw.needed());
     r.shutdown().await;
+}
+
+/// The same for an edge that has lost its state, and for a config that went live while the helper was
+/// away: the next start finds the helper and the old rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rules_left_by_a_lost_state_or_an_absent_helper_are_removed_later() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    for helper_away in [false, true] {
+        let h = helperkit::start();
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let id = core.set_config(&config(&up, Some("enforce")));
+        let r = start(&d, tuning(&d, h.path.clone())).await;
+        live(&r, &id).await;
+        let enforces = || h.rules(WAN).iter().any(|x| x.contains("PICKET-FWD"));
+        assert!(wait_until(T, enforces).await);
+        r.shutdown().await;
+
+        // Another data directory: no state, and no stored config.
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let id = core.set_config(&config(&up, None));
+        if helper_away {
+            let r = start(&d, tuning(&d, d.data.join("no-helper.sock"))).await;
+            live(&r, &id).await;
+            stored(&r).await;
+            r.shutdown().await;
+            assert!(enforces(), "nobody could remove them");
+        }
+        let r = start(&d, tuning(&d, h.path.clone())).await;
+        live(&r, &id).await;
+        let gone = || !h.rules(WAN).iter().any(|x| x.contains("PICKET"));
+        assert!(
+            wait_until(T, gone).await,
+            "away: {helper_away}: {:#?}",
+            h.rules(WAN)
+        );
+        assert!(!r.edge.fw.needed());
+        r.shutdown().await;
+    }
 }
 
 /// The edge's own activator, behind what the config `newest` can wait for or lack. Any other config

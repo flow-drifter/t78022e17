@@ -685,22 +685,19 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
     })
 }
 
-/// Seeds the firewall from the helper if the stored config needs it. A closed edge reads none. It,
-/// and one whose stored config can't be read, can't know what the helper still enforces.
+/// Seeds the firewall from the helper if the stored config needs it. Without such a config the helper
+/// may still enforce an earlier one: a closed edge reads none, the stored one or `state.json` may be
+/// damaged, and one that needs no helper may have gone live while the helper was away.
 async fn seed_helper(edge: &Edge) -> Result<()> {
-    if edge.closed {
-        edge.fw.policy_unread();
-        return Ok(());
+    // A stored config that can't be read is reported when it is tried.
+    if !edge.closed
+        && let Ok(Some((_, cfg))) = convergence::load_stored(&edge.layout, &edge.state.get())
+        && cfg.needs_helper()
+    {
+        return edge.hooks.helper_seed().seed(edge, &cfg).await;
     }
-    match convergence::load_stored(&edge.layout, &edge.state.get()) {
-        Ok(Some((_, cfg))) if cfg.needs_helper() => edge.hooks.helper_seed().seed(edge, &cfg).await,
-        Ok(_) => Ok(()),
-        // Said when the config is tried.
-        Err(_) => {
-            edge.fw.policy_unread();
-            Ok(())
-        }
-    }
+    edge.fw.policy_unread();
+    Ok(())
 }
 
 fn spawn_background_tasks(
