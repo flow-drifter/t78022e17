@@ -874,15 +874,33 @@ async fn a_paused_analysis_loop_waits_with_work_ready() {
 /// turn in between nor events it skips over put the tick off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_tick_moves_the_counts_of_the_batches() {
+    // Feed runs and bundle builds trigger their own flushes. Start only the analysis loop
+    // so even a queued startup notification cannot move the batches between ticks.
     let time = picket_core::clock::ManualTime::new();
-    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
-    let edge = common::edge::FakeEdge::registered(&c, "e1").await;
-    // System feed runs and bundle builds also trigger a metrics flush. Finish setup and
-    // send any coalesced feed_run now, before parking analysis for the first timed tick.
-    common::settled(&c).await;
-    c.state.events.flush_coalesced();
-    common::wait::park_analysis(&c).await;
-    let st = c.state.clone();
+    let (dir, _, _, _) = common::init_dir();
+    let opts = picket_core::run::StartOptions {
+        time: Some(time.clone()),
+        clock_synced: Some(true),
+        ..Default::default()
+    };
+    let core = picket_core::run::open_headless(dir.path(), tokio_util::sync::CancellationToken::new(), opts)
+        .await
+        .unwrap();
+    let st = core.state();
+    let _stop = st.shutdown.clone().drop_guard();
+    let key = picket_api::ids::fingerprint_spki(b"test edge");
+    let edge = picket_core::edges::add_intent(
+        &st.config,
+        json!({"name": "e1", "key": key}),
+        picket_core::config::Actor::cli(),
+    )
+    .await
+    .unwrap();
+    // Let the loop finish its startup flush before queuing the tick's first increment.
+    st.analysis.set_paused(true);
+    analysis::start(st);
+    st.analysis.wake([]);
+    common::wait::poll("the first paused turn", || async { st.analysis.turns() > 0 }).await;
     let total = |name: &'static str| {
         let db = st.metrics_db.clone();
         async move {
@@ -911,16 +929,23 @@ async fn the_tick_moves_the_counts_of_the_batches() {
     };
     let post = |seq: i64| {
         let at = ts(time.now());
-        let edge = &edge;
+        let (id, key) = (&edge.id, &key);
         async move {
             let r = json!({"t": "q", "ts": at, "boot": "b-t", "seq": seq, "listener": "lan-dns",
                 "proto": "udp", "source_addr": "192.0.2.10", "profile": "p1", "qname": "a.example",
                 "qtype": "A", "rcode": "NOERROR", "decision": "allow"});
-            assert_eq!(edge.post_logs(&[r]).await.status(), 200);
+            let body = common::edge::gzip(r.to_string().as_bytes());
+            let slot = st.logs.admit(id).await.unwrap();
+            let report = st
+                .logs
+                .ingest(st, slot, id, key, body.into(), true)
+                .await
+                .unwrap();
+            assert_eq!(report.stored, 1);
         }
     };
     // A tick's work, up to its move of the outbox.
-    queue_increment(&st).await;
+    queue_increment(st).await;
     time.advance(std::time::Duration::from_secs(15));
     st.analysis.set_paused(false);
     common::wait::poll("the first tick", || async { total("crosscheck").await == 1.0 }).await;
