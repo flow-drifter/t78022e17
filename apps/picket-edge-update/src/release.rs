@@ -209,11 +209,11 @@ fn transfer(
     for name in BINARIES {
         let file = open(&dir, name)?;
         sys.chown(&file, &dir.logical_at(name), 0, gid)?;
-        file.set_permissions(Permissions::from_mode(INSTALLED_MODE))?;
+        file.set_permissions(Permissions::from_mode(INSTALLED_MODE))?; // NOSONAR: the reader of names runs them outside group picket
         file.sync_all()?;
     }
     dir.file()
-        .set_permissions(Permissions::from_mode(INSTALLED_MODE))?;
+        .set_permissions(Permissions::from_mode(INSTALLED_MODE))?; // NOSONAR: as its files
     dir.sync()
 }
 

@@ -102,7 +102,8 @@ def connect_once() -> None:
 
 
 def check_confined(pid: int) -> None:
-    status = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines())
+    lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+    status = {key: value for key, value in (line.split(":", 1) for line in lines)}
     net_admin = 1 << 12
     expect("Suricata's only capability is CAP_NET_ADMIN",
            {int(status[c], 16) for c in ("CapEff", "CapPrm", "CapBnd")} == {net_admin})
