@@ -110,6 +110,7 @@ pub fn condition_alert(kind: &str) -> Option<(crate::alerts::Delayed, Severity)>
         c::COLD_UNCHECKED => (delayed::EDGE_COLD_UNCHECKED, Severity::Warning),
         c::SECRETS_UNAVAILABLE => (delayed::EDGE_SECRETS_UNAVAILABLE, Severity::Warning),
         c::OOM_KILLED => (delayed::EDGE_OOM_KILLED, Severity::Warning),
+        c::START_FALLBACK => (delayed::EDGE_START_FALLBACK, Severity::Critical),
         c::DIAG_OFF_SSD => (delayed::EDGE_DIAG_OFF_SSD, Severity::Warning),
         c::SPOOL_OFF_SSD => (delayed::EDGE_SPOOL_OFF_SSD, Severity::Warning),
         c::PROXY_UNREACHABLE => (delayed::EDGE_PROXY_UNREACHABLE, Severity::Warning),
@@ -351,6 +352,27 @@ fn condition_title(c: &Condition, name: &str) -> String {
             ),
             None => "picket-edge was killed for want of memory".into(),
         },
+        "start_fallback" => {
+            let d = c.detail.as_ref();
+            let text = |k: &str| d.and_then(|d| d[k].as_str());
+            let crashes = d.and_then(|d| d["crashes"].as_u64()).unwrap_or_default();
+            if key == "older_config" {
+                let since = text("running_stored_at")
+                    .and_then(|s| picket_api::time::parse(s).ok())
+                    .map(|t| format!(" from {}", t.strftime("%Y-%m-%d %H:%M UTC")))
+                    .unwrap_or_default();
+                format!(
+                    "it runs an older configuration{since}, because starting with the newest one crashed it \
+                     ({crashes} crashes in a row). What was changed since, such as new block lists or \
+                     destination enforcement, isn't applied"
+                )
+            } else {
+                format!(
+                    "DNS is off on purpose: it can't load its filter, because starting with its stored \
+                     configuration crashed it ({crashes} crashes in a row)"
+                )
+            }
+        }
         "proxy_unreachable" => format!(
             "it can't reach proxy {key}; the upstream groups and lookup providers that route through it fail there (check the proxy's reachable_from)"
         ),
@@ -433,6 +455,13 @@ fn reported_links(c: &Condition, field: &str) -> Vec<String> {
 fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Option<String> {
     let dns_port = dns.port;
     match c.kind.as_str() {
+        "start_fallback" => Some(
+            "The edge has already been sent the current configuration; its rollout status shows why that doesn't run. \
+             Change the configuration, for example remove the block list named there, and the edge tries it at once. \
+             If it crashes with every configuration, install another release on the gateway by hand \
+             (picket-edge-update install): an edge in this state may not take one from core."
+                .into(),
+        ),
         "listener_failed" => {
             let (who, port) = match c.key.as_deref() {
                 Some(DOT_LISTENER) => ("Devices that use DNS over TLS", dns.dot_port),
@@ -542,6 +571,7 @@ pub const CONDITION_ALERT_KINDS: &[&str] = &[
     "edge_cold_unchecked",
     "edge_secrets_unavailable",
     "edge_oom_killed",
+    "edge_start_fallback",
     "edge_diag_off_ssd",
     "edge_spool_off_ssd",
     "edge_proxy_unreachable",
@@ -604,6 +634,10 @@ impl ConditionContext {
             // Every redirected network depends on it.
             if c.kind == condition_kind::LISTENER_FAILED && c.key.as_deref() == Some(DNS_LISTENER) {
                 severity = Severity::Critical;
+            }
+            // It still filters, by an older configuration.
+            if c.kind == condition_kind::START_FALLBACK && c.key.as_deref() == Some("older_config") {
+                severity = Severity::Warning;
             }
             let kind = delayed.kind();
             let mut details = json!({"edge": edge, "condition": c.kind, "key": c.key, "since": crate::util::ts(&c.since), "detail": c.detail});
@@ -3584,6 +3618,7 @@ mod tests {
             "cold_unchecked",
             "secrets_unavailable",
             "oom_killed",
+            "start_fallback",
             "diag_off_ssd",
             "spool_off_ssd",
             "proxy_unreachable",
@@ -3602,7 +3637,28 @@ mod tests {
             assert!(CONDITION_ALERT_KINDS.contains(&alert), "{alert}");
         }
         assert!(condition_alert("future_kind").is_none());
-        assert_eq!(CONDITION_ALERT_KINDS.len(), 28);
+        assert_eq!(CONDITION_ALERT_KINDS.len(), 29);
+
+        let fallback = |key: &str, detail| Condition {
+            kind: "start_fallback".into(),
+            key: Some(key.into()),
+            since: Timestamp::UNIX_EPOCH,
+            detail: Some(detail),
+        };
+        let older = condition_title(
+            &fallback(
+                "older_config",
+                json!({"crashes": 3, "running_stored_at": "2026-01-02T03:04:05.000000Z"}),
+            ),
+            "edge-1",
+        );
+        assert!(
+            older.contains("older configuration from 2026-01-02 03:04 UTC"),
+            "{older}"
+        );
+        assert!(older.contains("isn't applied"), "{older}");
+        let closed = condition_title(&fallback("closed", json!({"crashes": 6})), "edge-1");
+        assert!(closed.contains("DNS is off on purpose"), "{closed}");
 
         let title = condition_title(
             &Condition {

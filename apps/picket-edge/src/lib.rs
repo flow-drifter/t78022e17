@@ -59,6 +59,7 @@ pub mod report;
 pub mod secrets;
 pub mod service;
 pub mod session;
+pub mod starts;
 pub mod state;
 pub mod storage;
 pub mod supervisor;

@@ -121,6 +121,7 @@ delayed_kinds! {
     EDGE_FIRMWARE_CHECK_FAILED = "edge_firmware_check_failed", 0, EDGE_CONDITION;
     EDGE_SECRETS_UNAVAILABLE = "edge_secrets_unavailable", 0, EDGE_CONDITION;
     EDGE_OOM_KILLED = "edge_oom_killed", 0, EDGE_CONDITION;
+    EDGE_START_FALLBACK = "edge_start_fallback", 0, EDGE_CONDITION;
     // A proxy a route names can't be reached from the edge (#66): a connection the proxy drops
     // once raises nothing, a wrong `reachable_from` holds it.
     EDGE_PROXY_UNREACHABLE = "edge_proxy_unreachable", 60, EDGE_CONDITION;
@@ -757,6 +758,16 @@ pub const KINDS: &[KindDef] = &[
             Some("oom_killed"),
             "Resolved when the edge has run for an hour since the kill, or reports without the condition.",
         ),
+        NotRaised,
+    ),
+    k(
+        "edge_start_fallback",
+        O,
+        H,
+        "Edge can't start with its configuration",
+        "Starting from what it had stored crashed an edge at least three times in a row. It then runs an older stored configuration, whole, or, when that crashes it too or there is none, answers no DNS: DNS is off on purpose because the filter can't be loaded. Meanwhile it tries the current configuration, and stops after three more crashes until core sends a different one.",
+        Waits(delayed::EDGE_START_FALLBACK),
+        edge("start_fallback"),
         NotRaised,
     ),
     k(
@@ -1688,7 +1699,7 @@ mod tests {
         }
         // #127: the 14 kinds with a stated default and the 10 that default to at once, #160's
         // `lanca_listener_other_root` (10 min), #122's `edge_secrets_unavailable` and #56's
-        // `edge_oom_killed` (at once), #248's `edge_diag_off_ssd` and `edge_spool_off_ssd`
+        // `edge_oom_killed` (at once), #2304's `edge_start_fallback` (at once), #248's `edge_diag_off_ssd` and `edge_spool_off_ssd`
         // (10 min), #66's `edge_proxy_unreachable` (1 min), #729's `edge_unifi_controller` and
         // `edge_unifi_nat` (1 min), #1410's `edge_unifi_assignment` (1 min), #729's
         // `edge_unifi_assignment_conflict` (at once), #735's `edge_external_health_failed` and
@@ -1696,7 +1707,7 @@ mod tests {
         // and #1895's `edge_ap_guard_left_behind` (at once), and #2152's `feed_files_failing` (60 min).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (22, 17));
+        assert_eq!((stated.len(), immediate.len()), (22, 18));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises

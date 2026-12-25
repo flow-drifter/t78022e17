@@ -1041,6 +1041,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "edge_start_fallback",
+  "title": "Edge can't start with its configuration",
+  "description": "Starting from what it had stored crashed an edge at least three times in a row. It then runs an older stored configuration, whole, or, when that crashes it too or there is none, answers no DNS: DNS is off on purpose because the filter can't be loaded. Meanwhile it tries the current configuration, and stops after three more crashes until core sends a different one.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "start_fallback",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "edge_unifi_assignment",
   "title": "Edge refuses UniFi-assigned access",
   "description": "An edge has no UniFi assignment it can apply: none yet, its lease expired (no complete read of its controller within the maximum age, or core refuses the reads because its own clock isn't synchronised), or its clock isn't synchronised so the lease can't be checked. The edge refuses DNS until one applies; it never falls back to broader permissions.",

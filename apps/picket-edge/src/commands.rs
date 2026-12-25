@@ -149,6 +149,8 @@ pub fn status(edge: &Edge) -> Value {
         // memory it found (#56).
         "killed": state.killed,
         "oom_kill": state.oom_kill,
+        // Starts from disk it didn't live through ([`crate::starts`]).
+        "failed_starts": state.failed_starts,
         "memory": {
             "rss": sysinfo::rss(None),
             // Beside RSS: what the bundle budget accounts for, of it the replaced parts held past

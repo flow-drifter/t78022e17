@@ -4467,6 +4467,7 @@ pub(crate) mod tests {
         let hooks = Hooks::new(Box::new(ConfigActivator), Box::new(DefaultRequests));
         let rt = Arc::new(DnsRuntime::build(Arc::new(cfg.clone())).unwrap());
         let edge = Arc::new(Edge {
+            start_step: Default::default(),
             boot: "test-boot".into(),
             started: Instant::now(),
             config_path: dir.path().join("edge.json"),

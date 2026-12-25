@@ -132,11 +132,8 @@ What this leaves out:
 - **Loads outside an attempt** aren't counted: the storage follower loading a cold part or a
   verdict set once the SSD passes its checks. A kill there is reported (`oom_killed`, from
   systemd's note). It isn't held back, though, because there is no target to refuse.
-- **A start from disk the edge doesn't live through** isn't counted. It runs the last complete
-  revision, and it already falls back to an older stored config only when that one can't run.
-  The core session starts after the start from disk, so a loop there sends no hello, and core
-  shows only `edge_offline`. If that happens in practice, the next step is to count those kills
-  too and fall back to the older stored config.
+- **A start from disk the edge doesn't live through** has a count of its own:
+  [0340](0340-a-start-from-disk-that-crashes.md).
 - **A kill whose target core replaced while the edge was down** is reported only as
   `oom_killed`, and only when the kill was for memory. Other causes are counted against targets
   that are no longer sent.

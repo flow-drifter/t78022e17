@@ -27055,6 +27055,7 @@
                 "edge_firmware_check_failed",
                 "edge_secrets_unavailable",
                 "edge_oom_killed",
+                "edge_start_fallback",
                 "edge_unifi_assignment",
                 "edge_unifi_nat",
                 "edge_unifi_controller",

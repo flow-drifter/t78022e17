@@ -993,6 +993,20 @@ async fn status(common: &Common, raw: bool) -> Result<()> {
             }
         );
     }
+    if let Some(f) = v.pointer("/failed_starts").filter(|f| !f.is_null()) {
+        let text = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("-");
+        println!(
+            "starts from disk not lived through: {} in a row (last: {}, {}){}",
+            f.get("crashes").map(Value::to_string).unwrap_or_default(),
+            text("cause"),
+            text("at"),
+            match text("step") {
+                "older_config" => "; fell back to an older stored config",
+                "closed" => "; NO DNS is answered, on purpose, until core sends a config that runs",
+                _ => "",
+            }
+        );
+    }
     if let Some(k) = v.pointer("/killed").filter(|k| !k.is_null()) {
         println!(
             "activation attempts not lived through: {} on config {} (last: {})",

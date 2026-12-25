@@ -23,6 +23,7 @@ mod bypass;
 mod dns;
 mod edge;
 mod firewall;
+mod starts;
 mod unifi;
 mod unifi_dns;
 mod update;
