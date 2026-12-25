@@ -229,6 +229,15 @@ struct Peek {
     seq: Option<u64>,
 }
 
+/// A failed [`Spool::append`]: the first `spooled` entries are on disk all the same, and must not
+/// be appended again.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub(crate) struct AppendError {
+    pub(crate) spooled: usize,
+    error: io::Error,
+}
+
 /// The spool index and writer. Owned by the shipper task.
 pub struct Spool {
     segs: BTreeMap<SegKey, SegMeta>,
@@ -392,7 +401,8 @@ impl Spool {
     }
 
     /// Appends `entries` (one class) and fsyncs. On success every entry is in a segment on
-    /// disk. `header` gives each answer copy its own `(boot, seq)` and `ts`.
+    /// disk; an error says how many leading ones are. `header` gives each answer copy its own
+    /// `(boot, seq)` and `ts`.
     pub(crate) fn append(
         &mut self,
         class: Class,
@@ -400,69 +410,74 @@ impl Spool {
         env: &dyn SpoolEnv,
         limits: &Limits,
         header: &HeaderGen,
-    ) -> io::Result<()> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        let mut start = 0;
-        while start < entries.len() {
-            // Prefer the SSD while it passes; on a failed write there, retry at once in data_dir
-            // and have the SSD checked again (edge-unifi.md §1: no spool record is lost).
-            let dirs = env.dirs();
-            // The SSD may have passed (or failed) since the last step: index it before
-            // numbering a segment there, so the number follows its earlier segments.
-            self.sync_ssd_to(dirs.ssd.clone());
-            let mut done = None;
-            let mut off = None;
-            if let Some(ssd) = dirs.ssd.as_ref() {
-                match self.append_member(Loc::Ssd, ssd, class, &entries[start..], env, limits, header) {
-                    Ok(Some((n, wrote))) => {
-                        done = Some(n);
-                        // Only records that reached the SSD say it takes them again.
-                        if wrote {
-                            env.spool_off_ssd(class, None);
-                        }
-                    }
-                    Ok(None) => off = Some("no_room"),
-                    Err(e) => {
-                        tracing::warn!(
-                            "spool write on the SSD failed, using data_dir: {}",
-                            crate::diag::cap(e)
-                        );
-                        env.ssd_failed();
-                        off = Some("write_error");
-                    }
-                }
+    ) -> Result<(), AppendError> {
+        let mut spooled = 0;
+        while spooled < entries.len() {
+            match self.append_next(class, &entries[spooled..], env, limits, header) {
+                Ok(n) => spooled += n,
+                Err(error) => return Err(AppendError { spooled, error }),
             }
-            let n = match done {
-                Some(n) => n,
-                None => {
-                    let (n, wrote) = self
-                        .append_member(
-                            Loc::DataDir,
-                            &dirs.data,
-                            class,
-                            &entries[start..],
-                            env,
-                            limits,
-                            header,
-                        )?
-                        .ok_or_else(|| {
-                            io::Error::other("no room in the spool: data_dir is down to its free-space floor")
-                        })?;
-                    // With no SSD to prefer, `ssd_unavailable` says so instead.
-                    if wrote && (off.is_some() || dirs.ssd.is_none()) {
-                        env.spool_off_ssd(class, off);
-                    }
-                    n
-                }
-            };
-            if n == 0 {
-                return Err(io::Error::other("spool append made no progress"));
-            }
-            start += n;
         }
         Ok(())
+    }
+
+    /// Appends one member of leading `entries` where there is room for it, and returns how many
+    /// it took (at least one).
+    fn append_next(
+        &mut self,
+        class: Class,
+        entries: &[&Entry],
+        env: &dyn SpoolEnv,
+        limits: &Limits,
+        header: &HeaderGen,
+    ) -> io::Result<usize> {
+        // Prefer the SSD while it passes; on a failed write there, retry at once in data_dir
+        // and have the SSD checked again, so no record is lost.
+        let dirs = env.dirs();
+        // The SSD may have passed (or failed) since the last step: index it before
+        // numbering a segment there, so the number follows its earlier segments.
+        self.sync_ssd_to(dirs.ssd.clone());
+        let mut done = None;
+        let mut off = None;
+        if let Some(ssd) = dirs.ssd.as_ref() {
+            match self.append_member(Loc::Ssd, ssd, class, entries, env, limits, header) {
+                Ok(Some((n, wrote))) => {
+                    done = Some(n);
+                    // Only records that reached the SSD say it takes them again.
+                    if wrote {
+                        env.spool_off_ssd(class, None);
+                    }
+                }
+                Ok(None) => off = Some("no_room"),
+                Err(e) => {
+                    tracing::warn!(
+                        "spool write on the SSD failed, using data_dir: {}",
+                        crate::diag::cap(e)
+                    );
+                    env.ssd_failed();
+                    off = Some("write_error");
+                }
+            }
+        }
+        let n = match done {
+            Some(n) => n,
+            None => {
+                let (n, wrote) = self
+                    .append_member(Loc::DataDir, &dirs.data, class, entries, env, limits, header)?
+                    .ok_or_else(|| {
+                        io::Error::other("no room in the spool: data_dir is down to its free-space floor")
+                    })?;
+                // With no SSD to prefer, `ssd_unavailable` says so instead.
+                if wrote && (off.is_some() || dirs.ssd.is_none()) {
+                    env.spool_off_ssd(class, off);
+                }
+                n
+            }
+        };
+        if n == 0 {
+            return Err(io::Error::other("spool append made no progress"));
+        }
+        Ok(n)
     }
 
     /// Writes one member with as many leading entries as fit [`MEMBER_RAW`] and the segment's
@@ -1307,6 +1322,8 @@ pub(crate) mod tests {
         pub evicting: Mutex<Vec<(Loc, bool)>>,
         /// The last [`SpoolEnv::spool_off_ssd`] reason, by class.
         pub off: Mutex<[Option<&'static str>; 2]>,
+        /// The SSD goes away once the next member has been written to it.
+        pub unplug: AtomicBool,
     }
 
     impl FakeEnv {
@@ -1321,6 +1338,7 @@ pub(crate) mod tests {
                 ssd_failures: Mutex::new(0),
                 evicting: Mutex::new(vec![]),
                 off: Mutex::new([None; 2]),
+                unplug: AtomicBool::new(false),
             }
         }
     }
@@ -1352,6 +1370,9 @@ pub(crate) mod tests {
         }
         fn spool_off_ssd(&self, class: Class, reason: Option<&'static str>) {
             self.off.lock().unwrap()[class as usize] = reason;
+            if reason.is_none() && self.unplug.swap(false, Ordering::Relaxed) {
+                *self.ssd.lock().unwrap() = None;
+            }
         }
     }
 

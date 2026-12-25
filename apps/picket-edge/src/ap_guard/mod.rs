@@ -1316,7 +1316,7 @@ async fn fetch_controller_device(edge: &Edge, mac: &str) -> Result<WDevice> {
         .ok_or_else(|| anyhow!("controller stat/device no longer lists AP {mac}"))
 }
 
-async fn read_devices(client: &ControllerClient, site: &str) -> Result<Vec<WDevice>> {
+pub(crate) async fn read_devices(client: &ControllerClient, site: &str) -> Result<Vec<WDevice>> {
     let path = legacy(site, "stat/device");
     let reply: Legacy<WDevice> = client
         .get(&path, 16 << 20)
@@ -2171,7 +2171,7 @@ async fn ensure_guard_binary_cached<'a>(
     offer: &GuardReleaseOffer,
     cache: &'a mut Option<Result<Vec<u8>, String>>,
     now_mono: Instant,
-) -> Result<&'a [u8], &'a str> {
+) -> Option<&'a [u8]> {
     if cache.is_none() {
         let inputs = AttemptInputs::Release(offer.clone());
         if let Some(b) = retry_backoff(ctx.backoff, "release", &inputs)
@@ -2203,11 +2203,7 @@ async fn ensure_guard_binary_cached<'a>(
             }
         }
     }
-    match cache.as_ref() {
-        Some(Ok(bytes)) => Ok(bytes.as_slice()),
-        Some(Err(err)) => Err(err.as_str()),
-        None => Err("guard release unavailable"),
-    }
+    cache.as_ref()?.as_deref().ok()
 }
 
 async fn execute_ap_deploy(
@@ -2458,21 +2454,13 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
             continue;
         }
 
-        let binary_bytes =
-            match ensure_guard_binary_cached(ctx, offer, &mut binary_bytes_cache, now_mono).await {
-                Ok(bytes) => bytes,
-                Err(err_text) => {
-                    failed_conditions.push((
-                        AP_GUARD_DEPLOY_FAILED.to_owned(),
-                        Some("release".to_owned()),
-                        Some(serde_json::json!({
-                            "version": offer.version,
-                            "error": err_text,
-                        })),
-                    ));
-                    break;
-                }
-            };
+        // Without the release this AP can't be deployed to, but the APs after it still need their
+        // own state looked at.
+        let Some(binary_bytes) =
+            ensure_guard_binary_cached(ctx, offer, &mut binary_bytes_cache, now_mono).await
+        else {
+            continue;
+        };
 
         if ssh_auth_cache.is_none() {
             ssh_auth_cache = Some(
@@ -2488,6 +2476,17 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
             None => Err(anyhow!("SSH credentials unavailable")),
         };
         record_ap_deploy_outcome(ctx, target, offer, started, outcome, &mut failed_conditions).await;
+    }
+
+    if let Some(Err(err_text)) = &binary_bytes_cache {
+        failed_conditions.push((
+            AP_GUARD_DEPLOY_FAILED.to_owned(),
+            Some("release".to_owned()),
+            Some(serde_json::json!({
+                "version": offer.version,
+                "error": err_text,
+            })),
+        ));
     }
 
     ctx.edge
@@ -3648,6 +3647,13 @@ mod tests {
         let mut failing = h.deploy_failures();
         failing.sort();
         assert_eq!(failing, vec![Some(b.mac.clone()), Some("release".to_owned())]);
+
+        // In the other order too: the failed download doesn't hide the failure of the AP after it.
+        h.reconcile_offer(&offer, &[a_moved.clone(), b.clone()]).await;
+        let mut failing = h.deploy_failures();
+        failing.sort();
+        assert_eq!(failing, vec![Some(b.mac.clone()), Some("release".to_owned())]);
+        assert_eq!(h.backoff["release"].failures, 1);
 
         // A's next failure counts from the initial delay; B's count stands.
         h.fail_deploy(&a_moved, &offer).await;

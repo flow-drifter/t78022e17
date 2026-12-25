@@ -707,9 +707,10 @@ impl Shipper {
                 continue;
             }
             let hdr = self.rx.headers();
-            match self.spool.append(class, &refs, self.env.as_ref(), &limits, &hdr) {
-                Ok(()) => written.extend(refs.iter().map(|e| e.seq)),
+            let spooled = match self.spool.append(class, &refs, self.env.as_ref(), &limits, &hdr) {
+                Ok(()) => refs.len(),
                 Err(e) => {
+                    let spooled = e.spooled;
                     let text = crate::diag::cap(e);
                     let repeat = self
                         .last_spool_error
@@ -719,8 +720,10 @@ impl Shipper {
                         tracing::warn!("spool write failed (records stay buffered): {text}");
                         self.last_spool_error = Some((text, Instant::now()));
                     }
+                    spooled
                 }
-            }
+            };
+            written.extend(refs.iter().take(spooled).map(|e| e.seq));
         }
         if written.is_empty() {
             return;
@@ -2052,6 +2055,46 @@ mod tests {
         assert_eq!(rb.await.unwrap(), Delivery::Spooled);
         *sink.default.lock().unwrap() = Some(PostOutcome::Acked);
         s.retry_at = None;
+        s.step().await;
+        assert!(s.spool.is_empty());
+        let lines: Vec<String> = sink.batches.lock().unwrap().iter().flatten().cloned().collect();
+        assert_eq!(names(&lines), vec!["a", "b", "c"]);
+    }
+
+    #[tokio::test]
+    async fn records_spooled_before_a_failed_append_are_not_spooled_again() {
+        let d = tempfile::tempdir().unwrap();
+        let sink = Arc::new(ScriptSink::default());
+        let (mut s, p, env, _dropped, _control) = shipper(d.path(), sink.clone());
+        let ssd = d.path().join("ssd/spool");
+        *env.ssd.lock().unwrap() = Some(ssd.clone());
+        *env.space.lock().unwrap() = Some(spool::SsdSpace {
+            avail: 100 << 30,
+            floor: 1 << 30,
+        });
+        // The drive goes away after the first member, and files are in the way in data_dir.
+        env.unplug.store(true, Ordering::Relaxed);
+        std::fs::create_dir_all(&env.data).unwrap();
+        for class in ["bulk", "security"] {
+            std::fs::write(env.data.join(class), b"").unwrap();
+        }
+        // Two of these fill a member, so the third goes into the next one.
+        let emit = |kind: &str| {
+            let pad = "x".repeat(300 << 10);
+            p.emit_with_receipt(event_record(kind, fields(&[("pad", pad.into())])))
+        };
+        let (a, b, mut c) = (emit("a"), emit("b"), emit("c"));
+        s.collect();
+        s.flush_to_spool();
+        assert_eq!(a.await.unwrap(), Delivery::Spooled);
+        assert_eq!(b.await.unwrap(), Delivery::Spooled);
+        assert!(c.try_recv().is_err(), "not spooled yet");
+        assert_eq!(s.buffer.len(), 1);
+
+        // With the drive back only the third is still to be written, and each arrives once.
+        *env.ssd.lock().unwrap() = Some(ssd);
+        s.flush_to_spool();
+        assert_eq!(c.await.unwrap(), Delivery::Spooled);
         s.step().await;
         assert!(s.spool.is_empty());
         let lines: Vec<String> = sink.batches.lock().unwrap().iter().flatten().cloned().collect();

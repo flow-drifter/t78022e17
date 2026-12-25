@@ -74,7 +74,9 @@ use picket_api::unifi::{
 };
 use picket_api::unifi::{Topology, TopologyAck};
 use picket_api::unifi_nat::{NatIntent, NatRepair, NatResult, NatRule, NatState, RuleState, nat_description};
-use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger, TrackedResource, UntrackedResource};
+use picket_unifi::ledger::{
+    LedgerConsole, ManagedOwner, ResourceKind, StateLedger, TrackedResource, UntrackedResource,
+};
 
 use crate::core_client::ClientError;
 use crate::edge::{CoreState, Edge};
@@ -1088,6 +1090,12 @@ impl Worker {
         }
     }
 
+    /// The console the last complete read came from.
+    fn console(&self) -> Option<LedgerConsole> {
+        let site = self.last.as_ref()?.site.as_ref()?;
+        read::console(&site.id, &site.devices)
+    }
+
     /// The tracked and released entries of `kind` in `unifi-state.json`, if the ledger belongs to
     /// `cfg`'s controller and `site`.
     async fn load_ledger(
@@ -1098,12 +1106,13 @@ impl Worker {
     ) -> Vec<TrackedResource> {
         let path = self.edge.layout.unifi_state_json();
         let url = cfg.url.clone();
+        let console = self.console();
         let site = site.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
             let Ok(ledger) = StateLedger::load(&path, ManagedOwner::Edge) else {
                 return Vec::new();
             };
-            if !ledger_matches_controller(&ledger, &url, site.as_deref()) {
+            if !ledger_matches_controller(&ledger, &url, site.as_deref(), console.as_ref()) {
                 return Vec::new();
             }
             ledger.resources.into_iter().filter(|r| r.kind == kind).collect()
@@ -1129,6 +1138,7 @@ impl Worker {
     ) {
         let path = self.edge.layout.unifi_state_json();
         let url = cfg.url.clone();
+        let console = self.console();
         let generation = cfg.generation.clone();
         let site = site.map(str::to_owned);
         let live_names = live_names.clone();
@@ -1146,7 +1156,7 @@ impl Worker {
                     return Ok(());
                 }
             };
-            if !ledger_matches_controller(&ledger, &url, site.as_deref()) {
+            if !ledger_matches_controller(&ledger, &url, site.as_deref(), console.as_ref()) {
                 tracing::warn!(
                     "preserving {}: recorded controller/site differs from active controller; run cleanup-unifi against the previous controller first",
                     path.display()
@@ -1155,6 +1165,8 @@ impl Worker {
             }
             merge_ledger(&mut ledger.resources, kind, tracked, &live_names);
             ledger.controller_url = Some(url);
+            // The gateway may be missing from one read, while it restarts say.
+            ledger.console = console.or(ledger.console.take());
             ledger.controller_generation = Some(generation);
             ledger.site = site;
             ledger.sort_entries();
@@ -2341,12 +2353,19 @@ fn merge_ledger(
 }
 
 /// Whether `ledger` belongs to `(url, site)`: its entries may be used there, and it may be updated
-/// without clobbering resources tracked on a different controller origin or site. Empty ledgers always match.
-fn ledger_matches_controller(ledger: &StateLedger, url: &str, site: Option<&str>) -> bool {
+/// without clobbering resources tracked on a different controller or site. Another origin is the same
+/// controller if it reaches the recorded `console`. Empty ledgers always match.
+fn ledger_matches_controller(
+    ledger: &StateLedger,
+    url: &str,
+    site: Option<&str>,
+    console: Option<&LedgerConsole>,
+) -> bool {
     if ledger.resources.is_empty() {
         return true;
     }
-    if let Some(recorded_url) = ledger.controller_url.as_deref() {
+    let same_console = console.is_some() && console == ledger.console.as_ref();
+    if !same_console && let Some(recorded_url) = ledger.controller_url.as_deref() {
         let want = picket_unifi::client::Origin::parse(url).ok();
         let have = picket_unifi::client::Origin::parse(recorded_url).ok();
         if want.is_none() || have.is_none() || want != have {
@@ -2479,23 +2498,44 @@ mod tests {
     }
 
     /// A recorded address that can't be parsed belongs to no controller, whether the ledger is
-    /// read or written.
+    /// read or written. Another address is the same controller only with the recorded site and
+    /// gateway: a console restored from a backup keeps the site's id.
     #[test]
     fn a_ledger_matches_only_its_own_controller_and_site() {
         let url = "https://192.0.2.1";
         let mut l = StateLedger::new(ManagedOwner::Edge);
         l.controller_url = Some("not an address".into());
-        assert!(ledger_matches_controller(&l, url, None), "nothing is recorded");
+        assert!(
+            ledger_matches_controller(&l, url, None, None),
+            "nothing is recorded"
+        );
         l.resources.push(tracked(ResourceKind::NatRule, "a", &[]));
         l.site = Some("default".into());
-        assert!(!ledger_matches_controller(&l, url, Some("default")));
+        assert!(!ledger_matches_controller(&l, url, Some("default"), None));
         l.controller_url = Some("https://192.0.2.1:443/".into());
-        assert!(ledger_matches_controller(&l, url, Some("default")));
-        assert!(!ledger_matches_controller(&l, url, Some("other")));
-        assert!(!ledger_matches_controller(
+        assert!(ledger_matches_controller(&l, url, Some("default"), None));
+        assert!(!ledger_matches_controller(&l, url, Some("other"), None));
+
+        let console = |site_id: &str, gateway_mac: &str| LedgerConsole {
+            site_id: site_id.into(),
+            gateway_mac: gateway_mac.into(),
+        };
+        let here = console("s1", "f0:00:00:00:00:01");
+        let elsewhere = |l: &StateLedger, site: &str, c: Option<&LedgerConsole>| {
+            ledger_matches_controller(l, "https://192.0.2.2", Some(site), c)
+        };
+        assert!(!elsewhere(&l, "default", None));
+        assert!(!elsewhere(&l, "default", Some(&here)), "no console is recorded");
+        l.console = Some(here.clone());
+        assert!(elsewhere(&l, "default", Some(&here)));
+        assert!(!elsewhere(&l, "other", Some(&here)));
+        assert!(!elsewhere(&l, "default", None));
+        let restored = console("s1", "f0:00:00:00:00:09");
+        assert!(!elsewhere(&l, "default", Some(&restored)));
+        assert!(!elsewhere(
             &l,
-            "https://192.0.2.2",
-            Some("default")
+            "default",
+            Some(&console("s2", "f0:00:00:00:00:01"))
         ));
     }
 
