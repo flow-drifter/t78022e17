@@ -26,6 +26,7 @@ use crate::check::{
     remove_public_status_file, run_check, run_check_ap, run_probe_connect, settle_backstop_snat,
     unknown_backstop_coverage_message, wait_backstop_snat_gone, write_startup_failure_status,
 };
+use crate::command::limit_run;
 use crate::config::{
     DEFAULT_BLACKHOLE_IPV4, DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE,
     DEFAULT_STATUS_FILE, DEFAULT_SYSTEMD_DIR, DEFAULT_UBNTHAL_SYSTEM_INFO, GuardConfig, Mode, ResolvedUids,
@@ -237,71 +238,52 @@ fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
     // Before the configuration is read, so that a run that waited doesn't load an older one.
     let _firewall = fail_fast::lock(&state_path_for(config_path));
     let cfg = load_config(config_path);
-    let rules_left = if dry_run || is_ap(&cfg) {
+    if is_ap(&cfg) {
+        println!("Skipping gateway iptables firewall apply (role=ap).");
+        return Ok(true);
+    }
+    let applied = match &cfg {
+        Ok(cfg) => apply_firewall(cfg, config_path, dry_run),
+        Err(err) => Err(anyhow::anyhow!("apply failed loading config: {err:#}")),
+    };
+    // Only now, so that it can't hold up the chains, but also when they or the configuration failed:
+    // UniFi's network service can't start with such a rule.
+    let rules_left = if dry_run {
         Vec::new()
     } else {
         fail_fast::clear_all(true)
     };
-    for left in &rules_left {
-        eprintln!("WARNING: {left}");
-    }
-    let cfg = match cfg {
-        Ok(c) => c,
+    let result = match applied {
+        Ok(()) if rules_left.is_empty() => Ok(true),
+        Ok(()) => Err(anyhow::anyhow!("apply failed: {}", rules_left.join("; "))),
         Err(err) => {
-            if !dry_run {
-                write_startup_failure_status(
-                    Some(Path::new(DEFAULT_STATUS_FILE)),
-                    true,
-                    Mode::Enforce,
-                    &format!("apply failed loading config: {err:#}"),
-                );
+            for left in &rules_left {
+                eprintln!("WARNING: {left}");
             }
-            return Err(err);
+            Err(err)
         }
     };
-    if cfg.role == Role::Ap {
-        println!("Skipping gateway iptables firewall apply (role=ap).");
-        return Ok(true);
-    }
-    let uids = match resolve_uids(&cfg) {
-        Ok(u) => u,
-        Err(err) => {
-            if !dry_run {
-                record_failure_if_enabled(
-                    cfg.check.status_file.as_deref(),
-                    cfg.console_badge.enabled,
-                    cfg.mode,
-                    &format!("apply failed resolving UIDs: {err:#}"),
-                );
-            }
-            return Err(err);
-        }
-    };
-    if let Err(err) = apply_rules(&cfg, &uids, config_path, &state_path_for(config_path), dry_run) {
-        if !dry_run {
-            record_failure_if_enabled(
-                cfg.check.status_file.as_deref(),
-                cfg.console_badge.enabled,
-                cfg.mode,
-                &format!("apply failed: {err:#}"),
-            );
-        }
-        return Err(err);
-    }
-    if !rules_left.is_empty() {
-        let err = format!("apply failed: {}", rules_left.join("; "));
-        record_failure_if_enabled(
-            cfg.check.status_file.as_deref(),
-            cfg.console_badge.enabled,
-            cfg.mode,
-            &err,
-        );
-        bail!("{err}");
-    }
     if !dry_run {
-        clear_stale_default_status(cfg.check.status_file.as_deref());
+        let (status_file, badge, mode) =
+            cfg.as_ref()
+                .map_or((Some(DEFAULT_STATUS_FILE), true, Mode::Enforce), |cfg| {
+                    (
+                        cfg.check.status_file.as_deref(),
+                        cfg.console_badge.enabled,
+                        cfg.mode,
+                    )
+                });
+        match &result {
+            Ok(_) => clear_stale_default_status(status_file),
+            Err(err) => record_failure_if_enabled(status_file, badge, mode, &format!("{err:#}")),
+        }
     }
-    Ok(true)
+    result
+}
+
+fn apply_firewall(cfg: &GuardConfig, config_path: &Path, dry_run: bool) -> Result<()> {
+    let uids = resolve_uids(cfg).context("apply failed resolving UIDs")?;
+    apply_rules(cfg, &uids, config_path, &state_path_for(config_path), dry_run).context("apply failed")
 }
 
 fn cmd_apply_files(
@@ -954,7 +936,23 @@ fn cmd_uninstall(config_path: &Path, systemd_dir: &Path, force: bool) -> Result<
     Ok(true)
 }
 
+/// The time for all waits of the commands that UniFi's services or systemd wait for: less than their
+/// unit has (`TimeoutStartSec=`), and little for the one before UniFi's console starts.
+fn run_limit(command: &Commands) -> Option<Duration> {
+    let secs = match command {
+        Commands::Apply { .. } => 90,
+        Commands::ApplyFiles { http_only: true, .. } => 20,
+        Commands::ApplyFiles { .. } => 150,
+        Commands::Check { .. } => 540,
+        _ => return None,
+    };
+    Some(Duration::from_secs(secs))
+}
+
 fn run(cli: Cli) -> Result<bool> {
+    if let Some(limit) = run_limit(&cli.command) {
+        limit_run(limit);
+    }
     match cli.command {
         Commands::Remove { force } => cmd_remove(&cli.config, force),
         Commands::Install {

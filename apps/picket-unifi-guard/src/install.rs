@@ -7,6 +7,7 @@ use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use picket_unifi::ledger::{
@@ -110,6 +111,9 @@ const FILES_TIMEOUTS: &str = "TimeoutStartSec=3min\nTimeoutStopSec=10s\n";
 /// few. As long as the timer's interval, so a report is less than 30 minutes old (when the edge
 /// calls it stale) once the check after a hung one is done.
 const CHECK_TIMEOUTS: &str = "TimeoutStartSec=10min\nTimeoutStopSec=10s\n";
+/// The watcher signals every 5 minutes; one round, with the controller lock, takes less than 10.
+/// systemd restarts it when the signals stop, since only then it hangs.
+const WATCH_WATCHDOG: &str = "WatchdogSec=20min\nTimeoutStopSec=10s\n";
 
 pub fn render_unit_guard(install_dir: &Path, config_path: &Path) -> Result<String> {
     let bin = validate_systemd_path(&install_dir.join(BIN_NAME), "binary path")?;
@@ -277,6 +281,7 @@ pub fn render_unit_watch_service(install_dir: &Path, config_path: &Path) -> Resu
          ExecStart={bin} --config {cfg} watch\n\
          Restart=on-failure\n\
          RestartSec=10\n\
+         {WATCH_WATCHDOG}\
          Environment=MALLOC_ARENA_MAX=2\n\
          MemoryHigh=32M\n\
          MemoryMax=48M\n\
@@ -334,6 +339,8 @@ fn run_systemctl_status(args: &[&str]) -> Result<()> {
     let out = system_command("systemctl")
         .args(args)
         .stdout(Stdio::inherit())
+        // Longer than the 90 s systemd gives a service to stop.
+        .limit(Duration::from_secs(120))
         .output()
         .with_context(|| format!("failed spawning systemctl {}", args.join(" ")))?;
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1271,6 +1278,7 @@ mod tests {
         assert!(watch_unit.contains("StartLimitIntervalSec=300"));
         assert!(watch_unit.contains("StartLimitBurst=5"));
         assert!(watch_unit.contains("Restart=on-failure"));
+        assert!(watch_unit.contains("\nWatchdogSec=20min\nTimeoutStopSec=10s\n"));
         assert!(watch_unit.contains("RequiresMountsFor="));
         assert!(watch_unit.contains("Environment=MALLOC_ARENA_MAX=2"));
         assert!(watch_unit.contains("MemoryHigh=32M"));
