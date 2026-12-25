@@ -326,6 +326,121 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
     }
     expect(box("second")).toBeChecked();
   });
+
+  it.each([
+    ["adds it once that is accepted", "Accept and save"],
+    ["leaves it out, still ticked, when that is cancelled", "Cancel"],
+  ])("asks about a feed that would let subdomains through in the bundle, and %s", async (_, button) => {
+    const provider: FeedProviderDef = {
+      id: "gh",
+      name: "GitHub Feeds",
+      module: "github",
+      enabled: true,
+      config: { owner: "o", repo: "r" },
+      files: [{ match: "lists/*.txt" }],
+      exclude: [],
+    };
+    const skipped = { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 };
+    const feeds: FeedDef[] = ["exact", "wide", "wider"].map((id) => ({
+      id,
+      name: id,
+      provider: "gh",
+      file: `lists/${id}.txt`,
+      format: "plain",
+      enabled: true,
+    }));
+    const added = new Set<string>();
+    const review = (feed: string) => ({
+      total: 1,
+      accept: `accept-${feed}`,
+      feeds: [{ feed, places: [{ role: "allow", bundle: "passes" }], options: ["domains_as"], names: null, all_rules: null }],
+    });
+    const api = mockApi([
+      { path: "/download-modules", body: [{ id: "github", lists_files: true, formats: ["adblock", "plain"] }] },
+      { path: "/feed-providers", body: { items: [provider] } },
+      {
+        path: "/feed-providers/gh/status",
+        body: makeProviderStatus({ provider: "gh", name: "GitHub Feeds", feeds: feeds.map((f) => f.id!), pending_review: 3 }),
+      },
+      {
+        path: "/feed-providers/gh/discoveries",
+        body: () => ({
+          pending: feeds
+            .filter((f) => !added.has(f.id!))
+            .map((f) => ({
+              feed: f.id!,
+              file: f.file!,
+              name: f.name,
+              discovered_at: "2026-12-19T05:00:00Z",
+              reopened: false,
+              alert: null,
+            })),
+          skipped,
+          reviewed: added.size,
+        }),
+      },
+      {
+        path: "/feed-providers/gh/listing",
+        body: {
+          items: feeds.map((f) => makeFile({ file: f.file!, selected: true, feed: f.id })),
+          prefixes: [],
+          next_cursor: null,
+          listing: { files: 3, whole: true },
+          source_version: "1",
+        },
+      },
+      {
+        method: "POST",
+        path: "/feed-providers/gh/discoveries/review",
+        body: (c: Call) => {
+          const req = c.body as { feeds: string[]; accept_subdomains?: Record<string, string> };
+          return {
+            results: req.feeds.map((feed) => {
+              if (feed !== "exact" && req.accept_subdomains?.[feed] !== `accept-${feed}`) {
+                return { feed, ok: false, code: "subdomains_review", message: "review", details: review(feed) };
+              }
+              added.add(feed);
+              return { feed, ok: true, code: null, message: null, details: null };
+            }),
+          };
+        },
+      },
+      { path: "/feeds", body: { items: feeds } },
+      { path: "/bundles", body: { items: [{ id: "passes", name: "Passes", purpose: "allow", feeds: [] }] } },
+    ]);
+    const sent = () => api.calls.filter((c) => c.path.endsWith("/discoveries/review")).map((c) => c.body);
+    const action = { add_to_bundle: "passes" };
+
+    window.history.replaceState(null, "", "/providers/gh/files");
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Select all pending" }));
+    await choose("Review outcome", "Add to bundle");
+    await choose("Review target bundle", "Passes");
+    fireEvent.click(screen.getByRole("button", { name: "Apply review" }));
+
+    // One question for both feeds, though core refuses each on its own.
+    const dialog = await screen.findByRole("dialog", { name: "Let subdomains through?" });
+    expect(await within(dialog).findAllByText("Allowed by bundle Passes")).toHaveLength(2);
+    expect(within(dialog).getByText(/These 2 feeds match/)).toBeVisible();
+    expect(sent()).toMatchObject([{ action, feeds: ["exact", "wide", "wider"] }]);
+    fireEvent.click(within(dialog).getByRole("button", { name: button }));
+
+    if (button === "Cancel") {
+      expect(await screen.findByText(/1 feed reviewed; 2 failed and remain selected for retry/)).toBeVisible();
+      expect(screen.getAllByText(/Not saved\. Turn off what makes the feed match subdomains/)).toHaveLength(2);
+      expect(await screen.findByRole("checkbox", { name: "Select discovered feed wide" })).toBeChecked();
+      expect(sent()).toHaveLength(1);
+    } else {
+      await waitFor(() => expect(screen.queryByText(/Discovered feeds awaiting review/)).toBeNull());
+      expect(sent()).toHaveLength(2);
+      expect(sent()[1]).toMatchObject({
+        action,
+        feeds: ["wide", "wider"],
+        accept_subdomains: { wide: "accept-wide", wider: "accept-wider" },
+      });
+    }
+  });
 });
 
 describe("Provider Files & Settings draft preservation and write guard (Checklists A & E)", () => {

@@ -553,6 +553,8 @@ export type AlertsSettings = {
      * `edge_spool_off_ssd`, `edge_bundles_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
      * `feed_provider_down`, `feed_files_failing`, `sqs_queue_down` and `dnssec_unavailable` 60 min;
      * `lookup_provider_down` 15 min; any other kind at once.
+     * A redirect rule that went missing unexpectedly raises `edge_redirect_missing` at once,
+     * whatever its delay, until the edge verifies the redirect again.
      */
     delays?: {
         [key: string]: Duration;
@@ -9566,6 +9568,14 @@ export type ReviewAction = PlainAction | {
  * `POST feed-providers/{id}/discoveries/review`.
  */
 export type ReviewBody = {
+    /**
+     * `add_to_bundle`: the feeds that may let the subdomains of their names through in the bundle,
+     * each with the `accept` of the `subdomains_review` its result had. A feed is refused with that
+     * without it, and again when adding it opens other places.
+     */
+    accept_subdomains?: {
+        [key: string]: string;
+    };
     action: ReviewAction;
     /**
      * The provider's feeds, 1 to 256.
@@ -9600,6 +9610,10 @@ export type ReviewResult = {
      * Why not, as the write would answer (`not_found`, `validation`, `conflict`, …).
      */
     code?: string | null;
+    /**
+     * The `details` of that answer, as for `subdomains_review`; null where it has none.
+     */
+    details?: unknown;
     feed: string;
     message?: string | null;
     ok: boolean;
@@ -10433,6 +10447,8 @@ export type SettingsPatch = {
          * `edge_spool_off_ssd`, `edge_bundles_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
          * `feed_provider_down`, `feed_files_failing`, `sqs_queue_down` and `dnssec_unavailable` 60 min;
          * `lookup_provider_down` 15 min; any other kind at once.
+         * A redirect rule that went missing unexpectedly raises `edge_redirect_missing` at once,
+         * whatever its delay, until the edge verifies the redirect again.
          */
         delays?: {
             [key: string]: Duration;

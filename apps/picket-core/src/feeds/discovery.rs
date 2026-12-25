@@ -9,7 +9,9 @@
 //! - **Review** (`POST …/discoveries/review`): one action for a list of the provider's feeds,
 //!   applied to each feed on its own (one configuration write per feed: an outcome per feed, so
 //!   one refusal doesn't undo the others): `keep` (stays on and in no bundle, no longer waits),
-//!   `disable`, `delete` (core adds its file to the provider's `exclude`) or `add_to_bundle`.
+//!   `disable`, `delete` (core adds its file to the provider's `exclude`) or `add_to_bundle`. A feed
+//!   that would let the subdomains of its names through in that bundle is refused until the request
+//!   accepts it for that feed ([`super::attach`]).
 //! - **No feed:** a selected file without a feed is `provider_cap` when the provider's last
 //!   selection skipped it past `feeds.max_per_provider` (`feed_provider_state.skipped_json`, the
 //!   whole list), else `install_limit` when that selection skipped files for lack of room (every
@@ -17,7 +19,7 @@
 //!   didn't skip was skipped for room), else `pending` (core hasn't applied the selection since
 //!   the file was selected).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use axum::extract::State;
@@ -26,10 +28,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::attach::Accept;
 use super::select::{CapacitySkipped, FilesView};
 use crate::alerts::Changes as AlertChanges;
 use crate::config::model::{BundleFeed, EntityKind, FeedProviderDef, Model};
-use crate::config::{Actor, Op};
+use crate::config::{Actor, Op, SaveOpts};
 use crate::error::CoreError;
 use crate::state::SharedState;
 use crate::web::error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult};
@@ -345,6 +348,11 @@ pub struct ReviewBody {
     /// if the provider's source changed since that read.
     #[serde(default)]
     pub source_version: Option<String>,
+    /// `add_to_bundle`: the feeds that may let the subdomains of their names through in the bundle,
+    /// each with the `accept` of the `subdomains_review` its result had. A feed is refused with that
+    /// without it, and again when adding it opens other places.
+    #[serde(default)]
+    pub accept_subdomains: BTreeMap<String, String>,
 }
 
 /// What a review did to one feed.
@@ -355,6 +363,8 @@ pub struct ReviewResult {
     /// Why not, as the write would answer (`not_found`, `validation`, `conflict`, …).
     pub code: Option<String>,
     pub message: Option<String>,
+    /// The `details` of that answer, as for `subdomains_review`; null where it has none.
+    pub details: Option<Value>,
 }
 
 /// One result per feed, in the order each first appears in the request (a repeated id is
@@ -404,6 +414,7 @@ async fn review_one(
     provider: &str,
     feed: &str,
     action: &ReviewAction,
+    accept_subdomains: Accept,
 ) -> Result<(), ApiError> {
     let actor = Actor::ui(None);
     let m = s.config.model().await?;
@@ -447,8 +458,12 @@ async fn review_one(
         ReviewAction::AddToBundle { add_to_bundle: b } => {
             let bundle_id = b.clone();
             let feed_id = feed.to_string();
+            let opts = SaveOpts {
+                accept_subdomains,
+                ..SaveOpts::default()
+            };
             s.config
-                .apply_if(EntityKind::Bundle, actor, Default::default(), move |m| {
+                .apply_if(EntityKind::Bundle, actor, opts, move |m| {
                     if !m.feeds.contains_key(&feed_id) {
                         return Err(CoreError::NotFound(format!("no feed {feed_id:?}")));
                     }
@@ -485,6 +500,11 @@ async fn review(
             "feeds: 1 to {MAX_REVIEW} feed ids"
         )));
     }
+    let accepted = b
+        .accept_subdomains
+        .iter()
+        .map(|(feed, accept)| Accept::parse(Some(accept.as_str())).map(|a| (feed.as_str(), a)))
+        .collect::<ApiResult<BTreeMap<_, _>>>()?;
     if !s
         .config
         .model_of(EntityKind::FeedProvider)
@@ -507,19 +527,22 @@ async fn review(
         if !seen.insert(feed.clone()) {
             continue;
         }
-        let r = review_one(&s, &id, &feed, &b.action).await;
+        let accept = accepted.get(feed.as_str()).copied().unwrap_or_default();
+        let r = review_one(&s, &id, &feed, &b.action, accept).await;
         results.push(match r {
             Ok(()) => ReviewResult {
                 feed,
                 ok: true,
                 code: None,
                 message: None,
+                details: None,
             },
             Err(e) => ReviewResult {
                 feed,
                 ok: false,
                 code: Some(e.code.to_string()),
                 message: Some(e.message),
+                details: e.details,
             },
         });
     }
@@ -704,6 +727,7 @@ pub(super) mod tests {
                 &ReviewAction::AddToBundle {
                     add_to_bundle: "block-common".into(),
                 },
+                Accept::None,
             )
             .await
         });
@@ -773,6 +797,7 @@ pub(super) mod tests {
                 &ReviewAction::AddToBundle {
                     add_to_bundle: "block-common".into(),
                 },
+                Accept::None,
             )
             .await
         });
@@ -839,6 +864,7 @@ pub(super) mod tests {
                 &ReviewAction::AddToBundle {
                     add_to_bundle: "temp-block".into(),
                 },
+                Accept::None,
             )
             .await
         });
@@ -884,6 +910,7 @@ pub(super) mod tests {
                 &ReviewAction::AddToBundle {
                     add_to_bundle: "block-common".into(),
                 },
+                Accept::None,
             )
             .await
         });

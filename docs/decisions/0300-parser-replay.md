@@ -179,6 +179,9 @@ without the option (`feeds/attach.rs`).
   and a place accepted before is not asked for again.
 - A request that changes several bundles is reviewed as a whole, so its answer names every place that
   accepting it opens.
+- The review of a provider's new feeds saves each feed on its own. It answers `200`, the refused
+  feeds' results carry the `subdomains_review`, and `accept_subdomains` there gives each feed its own
+  `accept`. The console asks about all of them at once.
 - A feed counts by its settings and by those its entries were read with, so one that was just set to
   exact names is asked about until its file has been read again.
 - An edit of the feed itself is held instead, since its run can show the changes. Only a feed that

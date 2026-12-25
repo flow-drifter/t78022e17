@@ -3143,7 +3143,7 @@ async fn discoveries_are_reviewed_and_skipped_files_say_why() {
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(
         v["results"][0],
-        json!({"feed": "hz-a", "ok": true, "code": null, "message": null})
+        json!({"feed": "hz-a", "ok": true, "code": null, "message": null, "details": null})
     );
     assert_eq!(
         (v["results"][1]["ok"].as_bool(), v["results"][1]["code"].as_str()),
@@ -3198,6 +3198,82 @@ async fn discoveries_are_reviewed_and_skipped_files_say_why() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+/// A review adds each feed to the bundle on its own: one that would let subdomains through in an
+/// allow bundle is refused with what to accept, and what is accepted for it holds for no other feed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_adds_a_feed_to_an_allow_bundle_only_when_accepted() {
+    let (srv, repo) = github::fake().await;
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(
+            1,
+            &[
+                ("also.txt", "also.example\n"),
+                ("exact.txt", "exact.example\n"),
+                ("wide.txt", "wide.example\n"),
+            ],
+        );
+        r.commits = vec![commit("2026-01-01T00:00:00Z", false)];
+    }
+    let c = core_with(Some(&srv), None).await;
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({"id": "hz", "name": "HZ", "module": "github", "config": {"owner": "o", "repo": "r"},
+               "files": [{"match": "also.txt", "feed": {"format": "plain"}},
+                         {"match": "exact.txt", "feed": {"format": "plain", "format_options": {"domains_as": "exact"}}},
+                         {"match": "wide.txt", "feed": {"format": "plain"}}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_until("the listing's feeds", || async { feed_ids(&c).len() == 3 }).await;
+    let review = async |feeds: Value, accept: Value| {
+        post(
+            &c,
+            "/feed-providers/hz/discoveries/review",
+            json!({"feeds": feeds, "action": {"add_to_bundle": "allow-common"}, "accept_subdomains": accept}),
+        )
+        .await
+    };
+    let (st, v) = review(json!(["hz-wide", "hz-exact", "hz-also"]), json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["results"][1]["ok"], true, "{v}");
+    let code = Some("subdomains_review");
+    for (at, feed) in [(0_usize, "hz-wide"), (2, "hz-also")] {
+        let r = &v["results"][at];
+        assert_eq!(
+            (r["ok"].as_bool(), r["code"].as_str()),
+            (Some(false), code),
+            "{v}"
+        );
+        let review = &r["details"];
+        assert_eq!(
+            (review["total"].as_u64(), review["feeds"][0]["feed"].as_str()),
+            (Some(1), Some(feed)),
+            "{v}"
+        );
+        assert_eq!(
+            review["feeds"][0]["places"],
+            json!([{"role": "allow", "bundle": "allow-common"}])
+        );
+    }
+    let accept = v["results"][0]["details"]["accept"].clone();
+    // What one feed was asked about accepts nothing for the other.
+    let both = json!({"hz-wide": accept, "hz-also": accept});
+    let (st, v) = review(json!(["hz-wide", "hz-also"]), both).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["results"][0],
+        json!({"feed": "hz-wide", "ok": true, "code": null, "message": null, "details": null})
+    );
+    assert_eq!(v["results"][1]["code"], "subdomains_review", "{v}");
+    let members = get_json(&c, "/bundles/allow-common").await["feeds"].clone();
+    let has = |feed: &str| members.as_array().unwrap().iter().any(|f| f["feed"] == feed);
+    assert!(has("hz-wide") && has("hz-exact") && !has("hz-also"), "{members}");
+    let (st, v) = review(json!(["hz-also"]), json!({"hz-also": "true"})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "it names nothing: {v}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
