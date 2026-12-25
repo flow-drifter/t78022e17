@@ -102,7 +102,7 @@
  {
   "kind": "blocked_name_reached",
   "title": "Device reached a blocked name",
-  "description": "A network sensor reported that a device connected to a name Picket blocks for it, for example an app with a hard-coded address that an allowed name shares. After it is resolved, another connection opens it again, usually within an hour. Allowing the name ends it.",
+  "description": "A network sensor or the reader on the gateway saw that a device connected to a name Picket blocks for it, for example an app with a hard-coded address that an allowed name shares. After it is resolved, another connection opens it again, usually within an hour. Allowing the name ends it.",
   "area": "traffic",
   "type": "security",
   "delay": {
@@ -660,6 +660,31 @@
   "resolves": {
    "how": "condition",
    "condition": "ssd_unavailable",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "edge_name_reader_down",
+  "title": "Reader of connection names isn't working",
+  "description": "Reading the names of connections is switched on for an edge, but it doesn't work, so nothing would tell if a device reached a blocked name by its address. DNS filtering isn't affected. The detail says why: UniFi doesn't count connections (switch on Traffic Identification), the firewall helper doesn't answer, or the reader doesn't run.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 120,
+   "effective_s": 120,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "name_reader_down",
    "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
   },
   "from_query_records": false,

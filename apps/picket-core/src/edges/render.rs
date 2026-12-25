@@ -139,6 +139,8 @@ pub struct EdgeState {
     pub dns_cleanup_pending: bool,
     /// The hash of the token of the edge's network sensor (`edges::sensor`).
     pub sensor_token: Option<String>,
+    /// The edge's setting now, for a held config: off means off.
+    pub name_reader: bool,
     /// The Chrome major version core's outbound `User-Agent` names now
     /// (`picket_provider_sdk::user_agent`), for `EdgeConfig.chrome_major`.
     pub chrome_major: u16,
@@ -735,6 +737,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
     };
     cfg.dns_cleanup_pending = state.dns_cleanup_pending;
     cfg.sensor = sensor_config(state);
+    cfg.name_reader = s.name_reader;
     // The key's revision binds it to this config: the envelope travels apart, and a newer key
     // must not reach the controller an older config names. When the secret is temporarily
     // unavailable, preserve the last usable revision only for the same controller generation.
@@ -959,8 +962,8 @@ fn sensor_config(state: &EdgeState) -> Option<picket_api::edge_config::SensorCon
 /// Takes back what `cfg` (a held one) does to a network and the edge's networks in force don't: a
 /// hold can retain old bundles, but never authority over a withdrawn, changed or unconfirmed
 /// network, even when another controller uses the same ids. Nothing is added before its config
-/// goes out: the edge may lack the profile a new redirect is for. Only a sensor's token follows the
-/// edge's state whole, made, replaced or taken away.
+/// goes out: the edge may lack the profile a new redirect is for. Only a sensor's token and the switch of
+/// the gateway's own reader follow the edge's state whole: they need nothing of the held-back config.
 pub(super) fn withdraw_networks(cfg: &mut EdgeConfig, state: &EdgeState) -> bool {
     let same_controller =
         cfg.unifi.generation() == state.unifi_controller.as_ref().map(|c| c.generation.as_str());
@@ -968,9 +971,11 @@ pub(super) fn withdraw_networks(cfg: &mut EdgeConfig, state: &EdgeState) -> bool
         cfg.dns_cleanup_pending,
         cfg.unifi.networks.clone(),
         cfg.sensor.clone(),
+        cfg.name_reader,
     );
     cfg.dns_cleanup_pending = state.dns_cleanup_pending;
     cfg.sensor = sensor_config(state);
+    cfg.name_reader = state.name_reader;
     for n in &mut cfg.unifi.networks {
         let mut keep = picket_api::unifi_nat::AppliedNetwork {
             network: n.network.clone(),
@@ -990,6 +995,7 @@ pub(super) fn withdraw_networks(cfg: &mut EdgeConfig, state: &EdgeState) -> bool
             cfg.dns_cleanup_pending,
             cfg.unifi.networks.clone(),
             cfg.sensor.clone(),
+            cfg.name_reader,
         )
 }
 
@@ -2165,6 +2171,13 @@ mod tests {
         s.sensor_token = None;
         let without = keep(&m, "e-01", with.clone(), Targets::default(), &s).unwrap();
         assert_eq!(without.config.sensor, None);
+        // The reader of names on the gateway follows its switch.
+        s.name_reader = true;
+        let on = keep(&m, "e-01", old.config.clone(), Targets::default(), &s).unwrap();
+        assert!(on.config.name_reader);
+        s.name_reader = false;
+        let off = keep(&m, "e-01", on.config, Targets::default(), &s).unwrap();
+        assert!(!off.config.name_reader);
         // Another controller with the same ids, or its profile taken away.
         let none = AppliedNetwork {
             network: "lan".into(),

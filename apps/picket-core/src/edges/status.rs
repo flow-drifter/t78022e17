@@ -123,6 +123,7 @@ pub fn condition_alert(kind: &str) -> Option<(crate::alerts::Delayed, Severity)>
         c::EXTERNAL_HEALTH_REPAIRED => (delayed::EDGE_EXTERNAL_HEALTH_REPAIRED, Severity::Warning),
         c::AP_GUARD_DEPLOY_FAILED => (delayed::EDGE_AP_GUARD_DEPLOY_FAILED, Severity::Warning),
         c::AP_GUARD_LEFT_BEHIND => (delayed::EDGE_AP_GUARD_LEFT_BEHIND, Severity::Warning),
+        c::NAME_READER_DOWN => (delayed::EDGE_NAME_READER_DOWN, Severity::Warning),
         _ => return None,
     })
 }
@@ -403,6 +404,17 @@ fn condition_title(c: &Condition, name: &str) -> String {
                 _ => "writes to the SSD fail",
             }
         ),
+        "name_reader_down" => format!(
+            "its reader of connection names isn't working, so blocked names reached by address go unnoticed ({})",
+            match c.detail.as_ref().and_then(|d| d["reason"].as_str()) {
+                Some("accounting_off") =>
+                    "UniFi doesn't count connections: switch on Traffic Identification there".into(),
+                Some("helper") => "the firewall helper doesn't answer".into(),
+                Some("helper_disabled") => "the firewall helper was disabled on the gateway".into(),
+                Some("not_running") | None => "it doesn't run or keeps stopping".into(),
+                Some(other) => crate::util::sanitize_for_message(other, 256),
+            }
+        ),
         "spool_off_ssd" => format!(
             "its log spool writes {key} records to the gateway's own storage instead of its SSD ({})",
             match c.detail.as_ref().and_then(|d| d["reason"].as_str()) {
@@ -624,6 +636,7 @@ pub const CONDITION_ALERT_KINDS: &[&str] = &[
     "edge_external_health_repaired",
     "edge_ap_guard_deploy_failed",
     "edge_ap_guard_left_behind",
+    "edge_name_reader_down",
 ];
 
 /// A held condition's alert: what to raise once it has held for `threshold` since `since`.
@@ -3182,6 +3195,8 @@ pub struct EdgeStatusView {
     /// The network sensor set up for the edge; null while none is. The edge follows a change once it
     /// runs the config that has it.
     pub sensor: Option<super::sensor::SensorView>,
+    /// The reader of connection names on the gateway; null while it is switched off.
+    pub name_reader: Option<super::sensor::NameReaderView>,
     /// Typed Picket Guard installation and health status as last reported in heartbeat.
     pub guard: Option<picket_api::session::GuardStatus>,
     /// Active DNS, DoT and DoH endpoints as last reported in heartbeat.
@@ -3258,7 +3273,9 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
     let (e1, applied) = (edge.to_string(), live.applied.clone());
     let offered = state.edges.releases.offer().map(|o| o.version);
     let names_seen = live.heartbeat.as_ref().and_then(|h| h.sensor.clone());
-    let (named, requests, events, sensor) = state
+    let reader = live.heartbeat.as_ref().and_then(|h| h.name_reader.clone());
+    let reads_names = def.settings.name_reader;
+    let (named, requests, events, sensor, name_reader) = state
         .db
         .read(move |c| {
             let mut st = c.prepare(
@@ -3312,8 +3329,11 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
                 events.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
             }
             events.sort_by(|a, b| b.at.cmp(&a.at));
+            let name_reader = reads_names
+                .then(|| super::sensor::reader_view(c, &e1, reader, names_seen.clone()))
+                .transpose()?;
             let sensor = super::sensor::view(c, &e1, names_seen)?;
-            Ok::<_, CoreError>((named, requests, events, sensor))
+            Ok::<_, CoreError>((named, requests, events, sensor, name_reader))
         })
         .await?;
     let rows: Vec<crate::edges::rollout::Named> = named
@@ -3373,6 +3393,7 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
             .and_then(|h| serde_json::to_value(&**h).ok()),
         diag_log: live.heartbeat.as_ref().and_then(|h| h.diag_log.clone()),
         sensor,
+        name_reader,
         guard: live.heartbeat.as_ref().and_then(|h| h.guard.clone()),
         dns_endpoints: live
             .heartbeat
@@ -3698,6 +3719,7 @@ mod tests {
             "unifi_nat",
             "external_health_failed",
             "external_health_repaired",
+            "name_reader_down",
             "ap_guard_deploy_failed",
             "ap_guard_left_behind",
         ] {
@@ -3707,7 +3729,7 @@ mod tests {
             assert!(CONDITION_ALERT_KINDS.contains(&alert), "{alert}");
         }
         assert!(condition_alert("future_kind").is_none());
-        assert_eq!(CONDITION_ALERT_KINDS.len(), 30);
+        assert_eq!(CONDITION_ALERT_KINDS.len(), 31);
 
         for (detail, why) in [
             (json!({"crashes": 3}), "3 crashes in a row"),

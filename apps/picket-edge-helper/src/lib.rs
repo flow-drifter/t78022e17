@@ -20,6 +20,7 @@
 mod apply;
 pub mod backend;
 pub mod cli;
+pub mod copies;
 pub mod dump;
 pub mod engine;
 #[cfg(any(test, feature = "testkit"))]

@@ -1573,7 +1573,7 @@ host_state() {
 		find /data /etc/systemd/system -printf "%p %y %m %U:%G %l\n" | sort
 		sha256sum /etc/passwd /etc/group /etc/shadow /etc/gshadow
 		for family in iptables ip6tables; do
-			for table in filter nat; do
+			for table in filter nat mangle; do
 				echo "$family $table"
 				$family-save -t $table | sed -e "/^#/d" -e "s/ \\[[0-9]*:[0-9]*\\]//"
 			done
@@ -2078,6 +2078,34 @@ never_forwarded_blocked() {
 	[ "$rc" -eq 1 ]
 }
 
+# The gateway's reader of connection names, all of it: a connection from the LAN to a public address
+# goes through the helper's rule, the kernel's copy, Suricata and the edge.
+E2_SERVER=93.184.216.34
+name_rules() { # the number of mangle tables that have the rule
+	(as_root iptables-save -t mangle && as_root ip6tables-save -t mangle) | grep -c -- '-A FORWARD -j PICKET-NAMES' || true
+}
+e2_forwarding() {
+	as_root sysctl -q -w net.ipv4.ip_forward=1 net.netfilter.nf_conntrack_acct=1 &&
+		as_root ip -n picket-lan route replace default via "$E2_GATEWAY" &&
+		# Nothing leaves this host. The mangle table comes first.
+		as_root iptables -I FORWARD -d "$E2_SERVER" -j DROP
+}
+e2_reach() {
+	as_root python3 -I "$root/scripts/package-transitions.py" reach "$E2_CLIENT" "$E2_SERVER" blocked.e2.picket.example.org
+}
+names_off_soon() {
+	off_i=0
+	until names_off; do
+		off_i=$((off_i + 1))
+		[ "$off_i" -lt 30 ] || return 1
+		sleep 1
+	done
+}
+names_off() {
+	[ "$(name_rules)" = 0 ] && ! pgrep -f '^/data/picket/bin/current/suricata ' >/dev/null &&
+		! as_root test -e /run/picket/names.sock && [ "$(systemctl is-active picket-edge-names.path)" = active ]
+}
+
 # The edge can't reach core's edge port: new connections and the open session are reset.
 cut_rule() { # -I|-D, port
 	as_root iptables "$1" OUTPUT -p tcp -d 127.0.0.1 --dport "$2" -j REJECT --reject-with tcp-reset
@@ -2146,6 +2174,12 @@ core_offline() {
 	check "readiness: state.json reports ready_version $v" wait_edge_ready /data/picket/var/state.json "$v" 60
 	e2_answers "core $v, edge $v"
 	check "core $v, edge $v: the same release" e2 versions "$edge" "$v" "$v" same none
+	check "names of connections: off, there is no rule, process or socket" names_off
+	check "the LAN's client has a way out" e2_forwarding
+	check "names of connections: switched on, the reader works" e2 read-names "$edge" on
+	check "names of connections: its rule is there for IPv4 and IPv6" test "$(name_rules)" = 2
+	check "a client connects to a blocked name by address" e2_reach
+	check "names of connections: the edge has judged it as blocked" e2 wait-recent "$edge" 1
 
 	# The edge loses core, which is then stopped and updated.
 	cut_core "$edge_port"
@@ -2184,6 +2218,11 @@ core_offline() {
 	check "updated: the edge reports $vn" e2 wait-running "$edge" "$vn" 180
 	check "updated: release state same" e2 versions "$edge" "$vn" "$vn" same none
 	e2_answers "core $vn, edge $vn"
+	check "updated: the reader works again" e2 read-names "$edge" on
+	check "updated: a client connects to a blocked name by address" e2_reach
+	check "updated: the edge has judged it as blocked" e2 wait-recent "$edge" 1
+	check "names of connections: switched off" e2 read-names "$edge" off
+	check "names of connections: off, nothing is left" names_off_soon
 	check "the local resolver was never asked the blocked name" never_forwarded_blocked
 }
 

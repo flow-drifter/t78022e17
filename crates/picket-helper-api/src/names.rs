@@ -14,11 +14,31 @@ pub const NFLOG_GROUP: u16 = 880;
 /// Longest line. A name in a report has at most 253 bytes.
 pub const MAX_LINE: usize = 1024;
 
+/// A request to the firewall helper (`helper::kind::COPY_PACKETS`): copy the first packets of new
+/// connections to [`NFLOG_GROUP`], for as long as this connection to the helper lasts. Asked again,
+/// it tells how the rule is now.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleResponse {
+    /// The rule is there, for IPv4 and IPv6.
+    pub in_place: bool,
+    /// Why it isn't: [`ACCOUNTING_OFF`], [`DISABLED`], or the failure as a text, which may pass.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The kernel doesn't count the packets of connections, which the rule needs. UniFi's traffic
+/// identification switches it on.
+pub const ACCOUNTING_OFF: &str = "accounting_off";
+/// The firewall helper was disabled by hand.
+pub const DISABLED: &str = "helper_disabled";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Report {
     Name(Connection),
-    /// The counters since the reader started. They come every few seconds, whatever the traffic.
+    /// The counters since the reader started. They come every few seconds, whatever the traffic,
+    /// but not while Suricata hangs.
     Alive(Counters),
 }
 

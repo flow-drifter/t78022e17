@@ -166,6 +166,8 @@ pub mod kind {
     pub const DELETE: &str = "delete";
     pub const DUMP: &str = "dump";
     pub const STATUS: &str = "status";
+    /// [`crate::names::RuleResponse`]. The request has no data.
+    pub const COPY_PACKETS: &str = "copy_packets";
     pub const ERROR: &str = "error";
     // events
     pub const RULES_REPAIRED: &str = "rules_repaired";

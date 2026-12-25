@@ -1204,6 +1204,145 @@ async fn the_sensors_intake_takes_one_token_and_a_limited_amount() {
     env.r.shutdown().await;
 }
 
+/// [`sensor_config`] without a sensor, with the gateway's own reader on or off.
+async fn set_reader(env: &Env, on: bool) {
+    let mut cfg = sensor_config(&env.up, None);
+    cfg["name_reader"] = on.into();
+    env.assign_with(&assignment(), 3600, cfg).await;
+    reached_bundles(env.edge());
+    env.edge().dns.interfaces.set(table());
+}
+
+/// Starts the real reader as systemd does once the socket is there. In Suricata's place a script
+/// prints what Suricata printed for the connections in fixtures/suricata/names.pcap, between the
+/// kid and one public server here, then its own process id as the counter of packets.
+fn start_reader(socket: &std::path::Path, dir: &std::path::Path) -> std::thread::JoinHandle<bool> {
+    let events = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/suricata/names.json"
+    ))
+    .unwrap()
+    .replace("192.0.2.10", "192.168.10.5")
+    .replace("198.51.100.20", "93.184.216.34")
+    .replace("tls.example.com", "www.blocked.example");
+    std::fs::write(dir.join("events"), events).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncat {0}/events\necho '{{\"event_type\":\"stats\",\"stats\":{{\"decoder\":{{\"pkts\":'$$'}}}}}}'\n\
+         exec sleep 1000",
+        dir.display()
+    );
+    let program = dir.join("suricata");
+    // By another process: no child of another test can hold it open for writing.
+    let made = std::process::Command::new("sh")
+        .args(["-c", r#"printf '%s\n' "$1" > "$0" && chmod 700 "$0""#])
+        .arg(&program)
+        .arg(script)
+        .status();
+    assert!(made.unwrap().success());
+    let options = picket_edge_helper::names::Options {
+        socket: socket.to_owned(),
+        edge_uid: rustix::process::geteuid().as_raw(),
+        suricata: program,
+        dir: dir.to_owned(),
+        frozen: Duration::from_secs(600),
+    };
+    std::thread::spawn(move || picket_edge_helper::names::run(&options).is_ok())
+}
+
+/// The gateway's own reader, from recorded connections to the event: with the real helper on a
+/// kernel in memory, and the real reader. A name that isn't blocked leaves no trace, a reader that
+/// dies is noticed and may come back, and switched off nothing is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gateways_reader_reports_blocked_names_while_it_is_on() {
+    let wait = Duration::from_secs(60);
+    let h = helperkit::start();
+    let env = start_config(json!({}), Some(&h.path), |up| sensor_config(up, None)).await;
+    let edge = Arc::clone(env.edge());
+    let sensor = &edge.dns.sensor;
+    let socket = edge.runtime_dir.join(picket_edge::sensor::SOCKET);
+    let rule = || {
+        h.b.table(Family::V4, TableName::Mangle)
+            .chain("PICKET-NAMES")
+            .is_some()
+    };
+    let reason = || sensor.local.status(&edge).and_then(|s| s.reason);
+    assert_eq!(
+        (sensor.local.status(&edge), socket.exists(), rule()),
+        (None, false, false)
+    );
+
+    // Without the kernel's counting it stays off and says why.
+    h.b.st().conntrack_accounting = false;
+    set_reader(&env, true).await;
+    assert!(wait_until(wait, || reason().as_deref() == Some("accounting_off")).await);
+    assert!(!socket.exists() && !rule());
+    h.b.st().conntrack_accounting = true;
+    assert!(wait_until(wait, || socket.exists()).await);
+    assert!(rule());
+    assert_eq!(reason().as_deref(), Some("not_running"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let reader = start_reader(&socket, dir.path());
+    let working = || {
+        let status = sensor.local.status(&edge).unwrap();
+        (status.reason.is_none() && status.packets != 27).then_some(status)
+    };
+    assert!(wait_until(wait, || working().is_some()).await);
+    let status = working().unwrap();
+    assert_eq!((status.names, status.dropped, status.lost), (5, 0, 0));
+    let judged = || {
+        let s = sensor.stats(&edge).unwrap();
+        // The server of the connection over IPv6 has an address for documentation.
+        s.received == 5 && s.blocked == 1 && s.uncertain.get("private_server") == Some(&1)
+    };
+    assert!(wait_until(wait, judged).await, "{:?}", sensor.stats(&edge));
+    let events = name_events(&env).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    for (field, expected) in [
+        ("source", json!("gateway")),
+        ("source_addr", json!("192.168.10.5")),
+        ("mac", json!(mac_text(1))),
+        ("name", json!("www.blocked.example")),
+        ("server", json!("93.184.216.34")),
+        ("seen_in", json!("tls")),
+        ("key", json!("blocked.example")),
+    ] {
+        assert_eq!(events[0][field], expected, "{field}: {}", events[0]);
+    }
+    let heartbeat = picket_edge::report::heartbeat(&edge, &mut Default::default()).await;
+    assert_eq!(heartbeat.name_reader.as_ref(), Some(&status));
+    let told = format!(
+        "{}{}",
+        env.core.with(|s| format!("{:?}", s.logs)),
+        serde_json::to_string(&heartbeat).unwrap()
+    );
+    for allowed in [
+        "again.example.com",
+        "http.example.com",
+        "tls6.example.com",
+        "/private",
+    ] {
+        assert!(!told.contains(allowed), "{allowed}");
+    }
+
+    // Suricata dies. The next reader finds the socket still there.
+    let suricata = rustix::process::Pid::from_raw(i32::try_from(status.packets).unwrap()).unwrap();
+    rustix::process::kill_process(suricata, rustix::process::Signal::KILL).unwrap();
+    assert!(wait_until(wait, || reason().as_deref() == Some("not_running")).await);
+    assert!(!reader.join().unwrap(), "systemd starts it again after a failure");
+    let reader = start_reader(&socket, dir.path());
+    assert!(wait_until(wait, || working().is_some()).await);
+
+    set_reader(&env, false).await;
+    assert!(
+        wait_until(wait, || !socket.exists() && !rule()).await,
+        "nothing is left"
+    );
+    assert!(reader.join().unwrap(), "it ended by itself");
+    assert_eq!((sensor.local.status(&edge), sensor.stats(&edge)), (None, None));
+    env.r.shutdown().await;
+}
+
 /// After a start nothing is reported for a while, and the totals say so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sensors_names_are_uncertain_right_after_a_start() {

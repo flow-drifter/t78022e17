@@ -70,6 +70,10 @@ pub struct EdgeConfig {
     /// (`docs/decisions/0330-names-seen-by-a-sensor.md`); `None`: the edge takes none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sensor: Option<SensorConfig>,
+    /// Read the names of new connections on the gateway itself
+    /// (`docs/decisions/0330-names-seen-by-a-sensor.md`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub name_reader: bool,
     /// The fingerprint (`ids::cert_fingerprint`) of the LAN CA root that signs TLS listener
     /// certificates now. A `lanca.zones` change makes a new root (core.md §11); the edge then
     /// replaces each managed certificate another root issued (edge.md §5). Null: no check.

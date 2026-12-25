@@ -106,6 +106,8 @@ delayed_kinds! {
         A redirect rule that went missing unexpectedly raises it at once, whatever the delay, until the edge verifies the redirect again.";
     EDGE_FW_LAYOUT_UNKNOWN = "edge_fw_layout_unknown", 120, EDGE_CONDITION;
     EDGE_FW_CATCH_ALL = "edge_fw_catch_all", 120, EDGE_CONDITION;
+    // The edge reports it after two minutes, which a start or a restart of the reader never takes.
+    EDGE_NAME_READER_DOWN = "edge_name_reader_down", 120, EDGE_CONDITION;
     EDGE_HELPER_UNREACHABLE = "edge_helper_unreachable", 60, EDGE_CONDITION;
     EDGE_SSD_UNAVAILABLE = "edge_ssd_unavailable", 600, EDGE_CONDITION;
     // A full or misconfigured logs directory, not a passing moment: a write that fails once
@@ -368,7 +370,7 @@ pub const KINDS: &[KindDef] = &[
         S,
         T,
         "Device reached a blocked name",
-        "A network sensor reported that a device connected to a name Picket blocks for it, for example an app with a hard-coded address that an allowed name shares. After it is resolved, another connection opens it again, usually within an hour. Allowing the name ends it.",
+        "A network sensor or the reader on the gateway saw that a device connected to a name Picket blocks for it, for example an app with a hard-coded address that an allowed name shares. After it is resolved, another connection opens it again, usually within an hour. Allowing the name ends it.",
         EVENT,
         ByHand,
         NotRaised,
@@ -606,6 +608,16 @@ pub const KINDS: &[KindDef] = &[
         "An edge's SSD storage is missing or unusable.",
         Waits(delayed::EDGE_SSD_UNAVAILABLE),
         edge("ssd_unavailable"),
+        NotRaised,
+    ),
+    k(
+        "edge_name_reader_down",
+        O,
+        H,
+        "Reader of connection names isn't working",
+        "Reading the names of connections is switched on for an edge, but it doesn't work, so nothing would tell if a device reached a blocked name by its address. DNS filtering isn't affected. The detail says why: UniFi doesn't count connections (switch on Traffic Identification), the firewall helper doesn't answer, or the reader doesn't run.",
+        Waits(delayed::EDGE_NAME_READER_DOWN),
+        edge("name_reader_down"),
         NotRaised,
     ),
     k(
@@ -1732,10 +1744,10 @@ mod tests {
         // `edge_unifi_assignment_conflict` (at once), #735's `edge_external_health_failed` and
         // `edge_external_health_repaired` (at once), #991's `edge_ap_guard_deploy_failed`
         // and #1895's `edge_ap_guard_left_behind` (at once), #2152's `feed_files_failing` (60 min), and
-        // #2337's `edge_bundles_off_ssd` (10 min).
+        // #2337's `edge_bundles_off_ssd` (10 min) and #2465's `edge_name_reader_down` (2 min).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (23, 18));
+        assert_eq!((stated.len(), immediate.len()), (24, 18));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises

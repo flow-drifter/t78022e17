@@ -9,6 +9,10 @@ systemd and the packages; this file talks to core and to the edge's DNS listener
                              address and prefix
   expect HOST:PORT NAME allowed|blocked
                              (root) asks the edge for NAME (A) from that client and checks the answer
+  reach CLIENT SERVER NAME   (root) sends the start of a TLS connection for NAME from that client to SERVER
+  read-names EDGE on|off     switches the edge's reader of connection names, and waits until it works
+  wait-recent EDGE COUNT     until the reader saw COUNT connections to a blocked name, which the edge
+                             holds back as recent changes for minutes after its start
   enroll NAME                approves the one pending edge as NAME; prints its id
   policy EDGE UPSTREAM_PORT CONTROLLER
                              connects EDGE to the UniFi controller CONTROLLER names (the file
@@ -42,6 +46,7 @@ import http.client
 import json
 import os
 import random
+import secrets
 import socket
 import ssl
 import struct
@@ -212,6 +217,34 @@ def expect(server: str, name: str, want: str) -> None:
         ok = rcode == "NXDOMAIN" or (rcode == "NOERROR" and addresses == ["0.0.0.0"])
     if not ok:
         fail(f"{name}: expected {want}, got {got}")
+
+
+def checksum(data: bytes) -> int:
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return ~total & 0xFFFF
+
+
+def reach(client: str, server: str, name: str) -> None:
+    """One packet with a ClientHello, as if the handshake had been before the rule was there: nobody answers."""
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    context = ssl.create_default_context()
+    # A hybrid key exchange would need a second packet.
+    context.set_ecdh_curve("prime256v1")
+    tls = context.wrap_bio(incoming, outgoing, server_hostname=name)
+    try:
+        tls.do_handshake()
+    except ssl.SSLWantReadError:
+        pass  # It waits for an answer: the hello is written.
+    hello = outgoing.read()
+    port = 20000 + secrets.randbelow(40000)
+    head = struct.pack("!HHIIBBH", port, 443, 1000, 1000, 5 << 4, 0x18, 64240)
+    pseudo = socket.inet_aton(client) + socket.inet_aton(server) + struct.pack("!HH", 6, 20 + len(hello))
+    whole = pseudo + head + bytes(4) + hello
+    packet = head + struct.pack("!HH", checksum(whole + bytes(len(whole) % 2)), 0) + hello
+    with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_TCP) as s:
+        s.sendto(packet, (server, 0))
 
 
 # --- Core's UI API -----------------------------------------------------------------------------
@@ -428,6 +461,32 @@ def policy(edge: str, upstream_port: int, controller: str) -> None:
         fail("automatic updates are still on for the edge after the PUT")
 
 
+def read_names(edge: str, want: str) -> None:
+    e = get(f"/edges/{edge}")
+    for view in ("status", "gateway_id"):
+        e.pop(view, None)
+    e["name_reader"] = want == "on"
+    api("PUT", f"/edges/{edge}", e)
+
+    def probe():
+        reader = status(edge).get("name_reader")
+        print(reader, file=sys.stderr)
+        if want == "off":
+            return reader is None
+        # A gateway that hasn't reported it yet has no status.
+        return reader and reader["status"] and reader["status"]["reason"] is None
+
+    until(120, f"the reader of connection names {want}", probe)
+
+
+def wait_recent(edge: str, count: int) -> None:
+    def probe():
+        names = (status(edge).get("name_reader") or {}).get("names") or {}
+        return names.get("uncertain", {}).get("recent_change", 0) >= count
+
+    until(120, f"{count} connections to a blocked name seen", probe)
+
+
 def edge_id(name: str) -> None:
     edges = [e for e in get("/edges").get("items", []) if e.get("name") == name]
     if len(edges) != 1:
@@ -523,6 +582,9 @@ def main(argv: list[str]) -> None:
         "upstream": lambda: upstream(int(args[0]), args[1]),
         "lan": lambda: lan(args[0], args[1]),
         "expect": lambda: (enter_lan(), expect(args[0], args[1], args[2])),
+        "reach": lambda: (enter_lan(), reach(args[0], args[1], args[2])),
+        "read-names": lambda: read_names(args[0], args[1]),
+        "wait-recent": lambda: wait_recent(args[0], int(args[1])),
         "enroll": lambda: enroll(args[0]),
         "policy": lambda: policy(args[0], int(args[1]), args[2]),
         "edge-id": lambda: edge_id(args[0]),

@@ -25,6 +25,7 @@ pub mod edge_limits;
 #[cfg(feature = "envelope")]
 pub mod envelope;
 pub use picket_helper_api::helper;
+pub use picket_helper_api::names as name_reader;
 pub mod histogram;
 pub mod host;
 pub mod ids;

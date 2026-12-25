@@ -75,6 +75,9 @@ pub struct EdgeDef {
 pub struct EdgeSettings {
     /// Install the offered release automatically.
     pub auto_update: bool,
+    /// Read the names of new connections on the gateway, and alert when a device reaches one that
+    /// Picket blocks for it (`docs/decisions/0330-names-seen-by-a-sensor.md`).
+    pub name_reader: bool,
     /// Per-edge total of in-memory bundle data in MiB.
     pub bundle_budget_mib: u32,
     /// Per-edge total of bundle and verdict-set overlays in MiB.
@@ -94,6 +97,7 @@ impl Default for EdgeSettings {
     fn default() -> Self {
         Self {
             auto_update: true,
+            name_reader: false,
             bundle_budget_mib: MemoryConfig::default().bundle_budget_mib,
             overlay_budget_mib: MemoryConfig::default().overlay_budget_mib,
             verdict_budget_mib: 16,

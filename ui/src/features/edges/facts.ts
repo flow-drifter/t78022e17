@@ -9,6 +9,7 @@ import type {
 } from "@/api/types";
 import { at } from "@/features/lists/inherit";
 import { assignmentReason } from "@/features/unifi/reasons";
+import { escapeControl } from "@/lib/text";
 import { derFingerprint, pemProblem, rootCertificate } from "@/lib/pem";
 import { DIAG_LOG_REASON, EDGE_CONDITION, EDGE_EVENT, SECRETS_UNAVAILABLE_REASON, label, term } from "@/lib/terms";
 import { queryTime } from "../../../console/routes";
@@ -276,6 +277,25 @@ function diagLogTone(d: NonNullable<EdgeStatusView["diag_log"]>, lost: number): 
   if (d.reason === "not_configured") return "neutral";
   return "attention";
 }
+
+/** How the reader of connection names is, and what to do when it doesn't work. */
+export function nameReaderWords(
+  view: NonNullable<EdgeStatusView["name_reader"]>,
+  online: boolean,
+): { tone: "green" | "amber" | "gray"; word: string; help?: string } {
+  if (!online) return { tone: "gray", word: "Unknown, the gateway is offline" };
+  if (!view.status) return { tone: "gray", word: "Waiting for the gateway" };
+  const reason = view.status.reason;
+  if (!reason) return { tone: "green", word: "Working" };
+  return { tone: "amber", word: "Not working", help: NAME_READER_REASON[reason] ?? escapeControl(reason) };
+}
+
+const NAME_READER_REASON: Record<string, string> = {
+  accounting_off: "UniFi doesn't count the packets of connections. Switch on Traffic Identification in UniFi.",
+  helper: "The gateway's firewall helper doesn't answer.",
+  helper_disabled: "The firewall helper was disabled on the gateway. To enable it, run picket-edge-helper enable there.",
+  not_running: "The reader doesn't run or keeps stopping. After a start this takes a few seconds; if it stays, look at the journal of picket-edge-names.service on the gateway.",
+};
 
 /** How an edge is connected, in words: never just a colour. */
 export function connectionWords(online: boolean | null | undefined, lastSeen: string | null | undefined): { tone: "ok" | "critical" | "attention"; word: string } {

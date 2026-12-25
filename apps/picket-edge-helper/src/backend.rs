@@ -74,6 +74,8 @@ pub trait Backend: Send + Sync + 'static {
     /// Runs `iptables-restore --noflush` on `text`, escapes undone ([`exec::restore_bytes`]).
     fn restore(&self, family: Family, text: &str) -> Result<(), ExecError>;
     fn addresses(&self) -> Result<Vec<IfAddr>, ExecError>;
+    /// Whether the kernel counts the packets of each connection (`nf_conntrack_acct`).
+    fn conntrack_accounting(&self) -> io::Result<bool>;
     /// Flushes UDP/TCP port-53 conntrack flows originating from `src_nets` in `family` after a
     /// DNS redirect rule is added, removed, moved, or bypassed, and those from link-local sources
     /// that one of `answering` answers.
@@ -255,6 +257,10 @@ impl Backend for RealBackend {
     fn addresses(&self) -> Result<Vec<IfAddr>, ExecError> {
         let out = exec::run("ip", &["-j", "addr", "show"], None, IP_TIMEOUT, IP_MAX)?;
         exec::parse_ip_addr_json(&out.stdout)
+    }
+
+    fn conntrack_accounting(&self) -> io::Result<bool> {
+        Ok(fs::read_to_string("/proc/sys/net/netfilter/nf_conntrack_acct")?.trim() == "1")
     }
 
     fn flush_dns_conntrack(

@@ -526,8 +526,6 @@ fn a_long_rule_is_cut_in_the_reason() {
 /// tables, once a pass.
 #[test]
 fn the_extra_tables_are_read_only_beside_a_guest_network() {
-    let mut g = gateway("");
-    g.apply(&check(&["br0", "br10"], 5335));
     let extra = |g: &Env| {
         let st = g.b.st();
         let ip = st
@@ -537,8 +535,14 @@ fn the_extra_tables_are_read_only_beside_a_guest_network() {
             .count();
         (st.bridge_reads.len(), ip)
     };
+    // The start has looked for a rule an earlier run left in the mangle tables.
+    let clear = |g: &Env| g.b.st().saves.clear();
+    let mut g = gateway("");
+    clear(&g);
+    g.apply(&check(&["br0", "br10"], 5335));
     assert_eq!(extra(&g), (0, 0));
     let mut g = gateway(RULE);
+    clear(&g);
     g.apply(&check(&["br0", "br10"], 5335));
     assert_eq!(extra(&g), (3, 2));
 }

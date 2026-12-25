@@ -15,8 +15,10 @@
 //!   reaches the name when that answer must have run out is reported although a list changed again.
 //! - **Events:** a blocked name is a `blocked_name_reached` event ([`table`]). Connections counted
 //!   for a later event are asked about again when it is due, so a name allowed since is dropped.
+//! - **The gateway's own reader** ([`local`]) puts names into the same queue, over a local socket.
 //! - What a sensor says is advisory: nothing here opens, blocks or changes anything.
 
+mod local;
 mod recent;
 mod table;
 
@@ -29,7 +31,7 @@ use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::Incoming;
 use picket_api::edge_limits::TTL_MAX_S;
 use picket_api::logs::event_kind;
-use picket_api::sensor::{MAX_BATCH, MAX_BODY, Observation};
+use picket_api::sensor::{MAX_BATCH, MAX_BODY, Observation, Source};
 use picket_api::session::SensorStats;
 use picket_api::time::Timestamp;
 use picket_wire::QName;
@@ -70,8 +72,11 @@ pub const STOP_WAIT: Duration = Duration::from_secs(2);
 /// How often changes are looked for, and events whose hour is over are sent.
 const TICK: Duration = Duration::from_secs(5);
 
+pub use local::{SOCKET, run as run_local};
+
 /// The intake, its queue and its totals.
 pub struct Sensor {
+    pub local: local::Local,
     queue: mpsc::Sender<Observation>,
     queued: tokio::sync::Mutex<mpsc::Receiver<Observation>>,
     reading: Semaphore,
@@ -100,6 +105,7 @@ impl Sensor {
     pub fn new(hold: Duration) -> Arc<Self> {
         let (queue, queued) = mpsc::channel(QUEUE);
         Arc::new(Self {
+            local: local::Local::default(),
             queue,
             queued: tokio::sync::Mutex::new(queued),
             reading: Semaphore::new(1),
@@ -117,9 +123,11 @@ impl Sensor {
         f(&mut self.stats.lock().unwrap_or_else(PoisonError::into_inner));
     }
 
-    /// The totals since the edge started, for the heartbeat; `None` while no sensor is set up.
+    /// The totals since the edge started, for the heartbeat; `None` while no source is set up.
     pub fn stats(&self, edge: &Edge) -> Option<SensorStats> {
-        token(edge)?;
+        if !on(edge, Source::Sensor) && !on(edge, Source::Gateway) {
+            return None;
+        }
         Some(self.stats.lock().unwrap_or_else(PoisonError::into_inner).clone())
     }
 
@@ -265,7 +273,7 @@ impl Sensor {
 
     /// Judges one observation from the queue.
     async fn one(&self, edge: &Edge, seen: Observation) {
-        if token(edge).is_none() {
+        if !on(edge, seen.source) {
             return;
         }
         // Without the time, neither its age nor a temporary allow's end can be told.
@@ -303,8 +311,8 @@ impl Sensor {
             return;
         }
         for (mac, n, seen) in state.table.take_due(now, stop) {
-            if token(edge).is_none() {
-                return;
+            if !on(edge, seen.source) {
+                continue;
             }
             let start = Instant::now();
             match self.judge(edge, &mut state, &seen).await {
@@ -335,10 +343,21 @@ fn token(edge: &Edge) -> Option<blake3::Hash> {
     blake3::Hash::from_hex(&sensor.token_blake3).ok()
 }
 
+/// Whether `source` is set up.
+fn on(edge: &Edge, source: Source) -> bool {
+    match source {
+        Source::Sensor => token(edge).is_some(),
+        Source::Gateway => local::on(edge),
+    }
+}
+
 /// An entry of a batch with its name as DNS has it; `None` for one that is none, or names an
 /// address.
 fn observation(v: serde_json::Value) -> Option<Observation> {
-    let mut o: Observation = serde_json::from_value(v).ok()?;
+    checked(serde_json::from_value(v).ok()?)
+}
+
+fn checked(mut o: Observation) -> Option<Observation> {
     o.name = sni_text(&o.name)?;
     o.client = o.client.to_canonical();
     o.server = o.server.to_canonical();
@@ -350,7 +369,7 @@ fn log(edge: &Edge, b: &Block, seen: &Observation, connections: u64) {
     edge.logs.event(
         event_kind::BLOCKED_NAME_REACHED,
         fields(&[
-            ("source", "sensor".into()),
+            ("source", seen.source.as_str().into()),
             ("source_addr", picket_wire::log::ip_text(seen.client).into()),
             ("device", mac.clone().into()),
             ("mac", mac.into()),

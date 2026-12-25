@@ -48,7 +48,7 @@ use crate::engine::Cmd;
 use crate::fast::{FastHandle, Job, MAX_ENTRIES};
 use crate::ipset::IpsetError;
 use crate::rules::Desired;
-use crate::shared::{Mailbox, Shared};
+use crate::shared::{CopiesWanted, Mailbox, Shared};
 use std::sync::PoisonError;
 
 /// Frames larger than this take a decode permit.
@@ -219,6 +219,13 @@ impl Drop for Slot {
     }
 }
 
+/// What one connection has asked for that lasts.
+#[derive(Default)]
+struct Peer {
+    mailbox: Option<Arc<Mailbox>>,
+    copies: Option<CopiesWanted>,
+}
+
 pub struct Server<B: Backend> {
     b: Arc<B>,
     shared: Arc<Shared>,
@@ -320,13 +327,13 @@ impl<B: Backend> Server<B> {
         let mut codec = codec();
         let mut buf = BytesMut::with_capacity(4096);
         let mut started: Option<Instant> = None;
-        let mut mailbox: Option<Arc<Mailbox>> = None;
+        let mut peer = Peer::default();
         let res: Result<(), String> = async {
             loop {
                 match codec.decode(&mut buf) {
                     Ok(Some(f)) => {
                         started = None;
-                        let out = self.handle(uid, &f, &mut mailbox).await;
+                        let out = self.handle(uid, &f, &mut peer).await;
                         drop(f);
                         self.write(&mut wr, out).await?;
                         if buf.capacity() > BIG_FRAME && buf.len() < 4096 {
@@ -348,8 +355,8 @@ impl<B: Backend> Server<B> {
                         Err(e) => return Err(e.to_string()),
                     },
                     _ = until(deadline) => return Err("frame not completed in time".into()),
-                    _ = events(mailbox.as_deref()), if buf.is_empty() => {
-                        if let Some(m) = &mailbox {
+                    _ = events(peer.mailbox.as_deref()), if buf.is_empty() => {
+                        if let Some(m) = &peer.mailbox {
                             self.write_events(&mut wr, m).await?;
                         }
                     }
@@ -361,8 +368,15 @@ impl<B: Backend> Server<B> {
         if let Err(e) = res {
             tracing::info!(uid, error = %e, "connection closed");
         }
-        if let Some(m) = mailbox {
+        if let Some(m) = peer.mailbox {
             self.shared.unsubscribe(&m);
+        }
+        if peer.copies.take().is_some() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a busy engine looks again at its next pass"
+            )]
+            let _ = self.engine.try_send(Cmd::Copies(oneshot::channel().0));
         }
     }
 
@@ -424,7 +438,7 @@ impl<B: Backend> Server<B> {
         }
     }
 
-    async fn handle(&self, uid: u32, f: &[u8], mailbox: &mut Option<Arc<Mailbox>>) -> Vec<u8> {
+    async fn handle(&self, uid: u32, f: &[u8], peer: &mut Peer) -> Vec<u8> {
         let parsed = {
             // Large frames are decoded at most two at a time; the permit covers the decode only.
             let _permit = if f.len() > BIG_FRAME {
@@ -440,8 +454,8 @@ impl<B: Backend> Server<B> {
         };
         match req {
             Request::Hello(req) => {
-                if req.proto_version == PROTO_VERSION && req.events && mailbox.is_none() {
-                    *mailbox = Some(self.shared.subscribe());
+                if req.proto_version == PROTO_VERSION && req.events && peer.mailbox.is_none() {
+                    peer.mailbox = Some(self.shared.subscribe());
                 }
                 let s = self.shared.snapshot();
                 frame(
@@ -501,6 +515,13 @@ impl<B: Backend> Server<B> {
                 Ok(r) => frame(kind::ENABLE, id, &r),
                 Err(f) => f,
             },
+            Request::CopyPackets => {
+                peer.copies.get_or_insert_with(|| self.shared.want_copies());
+                match self.engine_call(id, Cmd::Copies).await {
+                    Ok(r) => frame(kind::COPY_PACKETS, id, &r),
+                    Err(f) => f,
+                }
+            }
             Request::Ensure(req) => {
                 self.fast_call(id, kind::ENSURE, |tx| Job::Ensure(req.entries, tx))
                     .await
@@ -581,6 +602,8 @@ pub enum Request {
     Delete(DeleteRequest),
     Dump(DumpRequest),
     Status,
+    /// Copy the first packets of new connections while this connection lasts.
+    CopyPackets,
 }
 
 fn invalid(id: Option<u64>, m: impl Into<String>) -> (Option<u64>, HelperError) {
@@ -627,6 +650,7 @@ pub fn parse_request(f: &[u8]) -> Result<(Option<u64>, Request), (Option<u64>, H
         }
         kind::DUMP => Request::Dump(parse!(DumpRequest)),
         kind::STATUS => Request::Status,
+        kind::COPY_PACKETS => Request::CopyPackets,
         other => {
             let name: String = other.chars().take(32).collect();
             return Err((
@@ -727,7 +751,7 @@ mod apply_tests {
     }
 
     async fn call(s: &Server<FakeBackend>, f: &[u8]) -> serde_json::Value {
-        serde_json::from_slice(&s.handle(EDGE, f, &mut None).await).unwrap()
+        serde_json::from_slice(&s.handle(EDGE, f, &mut Peer::default()).await).unwrap()
     }
 
     #[tokio::test]

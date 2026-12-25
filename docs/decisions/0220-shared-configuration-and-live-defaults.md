@@ -452,7 +452,7 @@ override nobody made, and an admin who explicitly set the default value was show
   `logging.retention_h`, which always follows core's `retention.short_term`: a read of the edge and
   its resolved view show what the renderer sends (48 h for a 48-hour retention), whatever a body
   says.
-- **Inherited:** `auto_update`, `bundle_budget_mib`, `overlay_budget_mib`, `verdict_budget_mib`,
+- **Inherited:** `auto_update`, `name_reader`, `bundle_budget_mib`, `overlay_budget_mib`, `verdict_budget_mib`,
   `cache`, `limits`, `logging`'s spool and batch settings (`query_waterfall` included) and
   `firewall.ack_wait_ms`, key by key.
 - **Storage:** `edges.intent_json`; `settings_json` holds the effective settings. As for

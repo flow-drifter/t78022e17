@@ -548,7 +548,7 @@ export type AlertsSettings = {
      * to 7d; 0 never disables an alert. Only kinds that wait on a condition take one
      * (`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).
      * Kinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,
-     * `edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;
+     * `edge_redirect_missing`, `edge_fw_layout_unknown`, `edge_fw_catch_all` and `edge_name_reader_down` 2 min;
      * `edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
      * `edge_spool_off_ssd`, `edge_bundles_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
      * `feed_provider_down`, `feed_files_failing`, `sqs_queue_down` and `dnssec_unavailable` 60 min;
@@ -2987,6 +2987,11 @@ export type EdgeDef = {
     logging?: LoggingConfig;
     name?: string;
     /**
+     * Read the names of new connections on the gateway, and alert when a device reaches one that
+     * Picket blocks for it (`docs/decisions/0330-names-seen-by-a-sensor.md`).
+     */
+    name_reader?: boolean;
+    /**
      * Per-edge total of bundle and verdict-set overlays in MiB.
      */
     overlay_budget_mib?: number;
@@ -3283,6 +3288,10 @@ export type EdgeStatusView = {
     missing_secrets: Array<string>;
     missing_verdict_sets: Array<string>;
     name: string;
+    /**
+     * The reader of connection names on the gateway; null while it is switched off.
+     */
+    name_reader?: NameReaderView | null;
     named: Array<NamedVersion>;
     /**
      * While offline: the time `edge_offline`'s delay is counted from (A-51, as on
@@ -3382,6 +3391,11 @@ export type EdgeView = {
      */
     logging?: LoggingConfig;
     name?: string;
+    /**
+     * Read the names of new connections on the gateway, and alert when a device reaches one that
+     * Picket blocks for it (`docs/decisions/0330-names-seen-by-a-sensor.md`).
+     */
+    name_reader?: boolean;
     /**
      * Per-edge total of bundle and verdict-set overlays in MiB.
      */
@@ -6945,6 +6959,56 @@ export type MostOf = {
     profiles: Array<TopItem>;
 };
 
+/**
+ * The reader of connection names on the gateway (`docs/decisions/0330-names-seen-by-a-sensor.md`).
+ * `names` and `dropped` count since the edge started or the reader was switched on.
+ */
+export type NameReaderStatus = {
+    /**
+     * Of those, the ones not judged, as too many came at once.
+     */
+    dropped?: number;
+    /**
+     * How often since then the kernel had no room for more packets.
+     */
+    lost?: number;
+    /**
+     * Names it read.
+     */
+    names?: number;
+    /**
+     * Packets it has read since it last started. Brought up to date only when another one comes.
+     */
+    packets?: number;
+    /**
+     * Why it isn't working: `accounting_off` (the kernel doesn't count the packets of connections),
+     * `helper` (the firewall helper doesn't answer), `helper_disabled` (it was disabled by hand),
+     * `not_running` (the reader doesn't run or keeps stopping), or a text. Null while it works.
+     */
+    reason?: string | null;
+};
+
+/**
+ * The reader of connection names on an edge's gateway (`EdgeStatusView.name_reader`).
+ */
+export type NameReaderView = {
+    /**
+     * The edge's `blocked_name_reached` alerts, resolved ones included. At `max_alerts` no name
+     * gets a new one until some are deleted.
+     */
+    alerts: number;
+    max_alerts: number;
+    /**
+     * What became of the names, those of a network sensor included if there is one; null before a
+     * heartbeat that says.
+     */
+    names?: SensorStats | null;
+    /**
+     * How it is, as the edge's last heartbeat says; null before one that says.
+     */
+    status?: NameReaderStatus | null;
+};
+
 export type NamedState = 'active' | 'pending';
 
 /**
@@ -10442,7 +10506,7 @@ export type SettingsPatch = {
          * to 7d; 0 never disables an alert. Only kinds that wait on a condition take one
          * (`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).
          * Kinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,
-         * `edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;
+         * `edge_redirect_missing`, `edge_fw_layout_unknown`, `edge_fw_catch_all` and `edge_name_reader_down` 2 min;
          * `edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
          * `edge_spool_off_ssd`, `edge_bundles_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
          * `feed_provider_down`, `feed_files_failing`, `sqs_queue_down` and `dnssec_unavailable` 60 min;
@@ -12500,7 +12564,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'blocked_name_reached' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_bundles_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_start_fallback' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'edge_ap_guard_left_behind' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_files_failing' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_parser_replay' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'safety_check_incomplete' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'possible_overblock' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'blocked_name_reached' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_name_reader_down' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_bundles_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_start_fallback' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'edge_ap_guard_left_behind' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_files_failing' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_parser_replay' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'safety_check_incomplete' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'possible_overblock' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -22685,6 +22749,8 @@ export interface components {
     ModuleInfo: ModuleInfo;
     ModuleInfoList: ModuleInfoList;
     MostOf: MostOf;
+    NameReaderStatus: NameReaderStatus;
+    NameReaderView: NameReaderView;
     NamedState: NamedState;
     NamedVersion: NamedVersion;
     NamedView: NamedView;

@@ -170,6 +170,35 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     expect(screen.getByText(/was interrupted twice/)).toHaveTextContent("Version 1.2.1 was interrupted twice");
   });
 
+  it("says whether the reader of connection names works, so that silence isn't taken for nothing found", async () => {
+    const names = { received: 1200, blocked: 3, uncertain: { client: 4, recent_change: 5 }, settling_s: 0 };
+    const reader = { reason: null, names: 1200, dropped: 7, packets: 9000, lost: 0 };
+    let view: EdgeStatusView["name_reader"] = { status: reader, names, alerts: 2, max_alerts: 1000 };
+    mockApi(makeGatewayRoutes({ status: () => makeEdgeStatus({ name_reader: view }) }));
+    const first = renderLive("/unifi/e1");
+    const section = async () => (await screen.findByRole("heading", { name: "Names of connections" })).closest("section")!;
+    const working = within(await section());
+    expect(working.getByText("Working")).toBeInTheDocument();
+    expect(working.getByText("1,200")).toBeInTheDocument();
+    expect(working.getByText("9")).toBeInTheDocument();
+    expect(working.getByText("2 of at most 1,000")).toBeInTheDocument();
+    expect(working.queryByText(/names are missing/)).not.toBeInTheDocument();
+    first.unmount();
+
+    view = { ...view, status: { ...reader, reason: "accounting_off", lost: 3 } };
+    const second = renderLive("/unifi/e1");
+    const down = within(await section());
+    expect(down.getByText("Not working")).toBeInTheDocument();
+    expect(down.getByText(/names are missing/)).toBeInTheDocument();
+    expect(down.getByText(/Switch on Traffic Identification/)).toBeInTheDocument();
+    second.unmount();
+
+    view = null;
+    renderLive("/unifi/e1");
+    await screen.findByRole("heading", { name: "Operational details" });
+    expect(screen.queryByRole("heading", { name: "Names of connections" })).not.toBeInTheDocument();
+  });
+
   it("shows CLI/Core downgrade guidance without Install update button, plus held config, reverting, recovery_unavailable, unloaded parts, and dependency gaps (#1225, #1226)", async () => {
     let status = makeEdgeStatus({
       config_held: { reason: "over_budget", message: "Bundle memory exceeds 64 MiB budget" },
