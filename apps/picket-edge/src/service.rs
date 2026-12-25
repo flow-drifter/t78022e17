@@ -241,7 +241,9 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         crate::oom::Ended::default()
     });
     // A trial isn't marked: the updater rolls back a release that can't start.
-    let closed = trial.is_none() && starts::closes(&state.get());
+    let closed = trial
+        .as_ref()
+        .map_or_else(|| starts::closes(&state.get()), |t| t.closed(&state.get()));
     let mark = (trial.is_none() && !state.get().configs.is_empty()).then(starts::StartMark::now);
     state.record_start(mark).context("writing state.json at start")?;
     let identity = identity::load_or_create(&layout)?;

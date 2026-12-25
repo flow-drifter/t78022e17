@@ -12,7 +12,8 @@
 //!   less often, up to once a minute, and when the SSD's state changes.
 //! - **The way back.** Nothing stored is deleted. Core's targets are tried at once as any other
 //!   attempt, and reopen the edge when they go live ([`live`]). Without core, the start
-//!   after a closed one tries the stored config once more ([`FailedStarts::settled`]).
+//!   after a closed one tries the stored config once more ([`FailedStarts::settled`]). A closed edge
+//!   takes an update: its trial is closed too, and the new release counts from zero.
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -186,7 +187,7 @@ pub fn report(edge: &Edge) {
     };
     tracing::error!(
         "{} starts in a row ended ({}) before a config ran: this edge ANSWERS NO DNS, on purpose, because \
-         it can't load its filter. Change its configuration in core, or install another release by hand",
+         it can't load its filter. Change its configuration in core, or update it to another release",
         f.crashes,
         f.cause
     );

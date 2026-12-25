@@ -98,8 +98,9 @@ What to do:
 
 1. The edge tries core's current configuration as soon as it reaches core. The rollout status names
    what fails. Change that, for example remove the block list, and the edge tries the change at once.
-2. If it crashes with every configuration, install another release on the gateway by hand
-   (`picket-edge-update install`). A closed edge doesn't take one from core.
+2. If it crashes with every configuration, update the edge. An edge that is closed after crashes
+   takes a release from core, and the new release tries core's configuration at once. Or install one
+   on the gateway by hand (`picket-edge-update install`).
 
 While the edge is down or closed, what its last config set up stays in force:
 

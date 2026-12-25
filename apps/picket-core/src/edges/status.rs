@@ -472,8 +472,7 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
         "start_fallback" => Some(
             "The edge tries the current configuration as soon as it has it; its rollout status shows why that doesn't run. \
              Change the configuration, for example remove the block list named there, and the edge tries it at once. \
-             If it crashes with every configuration, install another release on the gateway by hand \
-             (picket-edge-update install): an edge in this state doesn't take one from core."
+             If it crashes with every configuration, update the edge to another release."
                 .into(),
         ),
         "listener_failed" => {

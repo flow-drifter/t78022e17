@@ -59,9 +59,10 @@ The edge learns how its previous run ended from two sources.
   bound its listeners when the run stopped (`ready_version`). It doesn't record the release of
   its own helper, which during an update is already the new one. A mark records the release
   that made the attempt. Either is set aside when another release has bound its listeners since.
-  So is the count of killed attempts, when that other release is neither the one that counted
-  them nor the one now starting. It may have run other targets, which ends the count, without
-  knowing to clear it.
+- **Another release counts from zero.** A start drops a count of killed attempts, and so a refusal,
+  that another release made, in an update as in a rollback. The new release may be the one that
+  doesn't die of those targets any more. If it does, it is held back as before, after three kills
+  of its own.
 
 PSI is not a kill signal. `status` shows memory pressure, with the cgroup's `memory.events`, for
 diagnosis.
@@ -128,7 +129,7 @@ used: it changes with every flush request and release offer.
 
 A refused target isn't retried on a timer. It killed the edge three times, and a fourth try would
 most likely kill it again. Any change the admin makes in core changes the targets and ends the
-refusal, for example a smaller `bundle_budget_mib` or fewer bundles.
+refusal, for example a smaller `bundle_budget_mib` or fewer bundles. So does another release.
 
 What this leaves out:
 
