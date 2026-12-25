@@ -326,7 +326,7 @@ pub struct OwnNamesCut {
     pub blocks: usize,
 }
 
-/// What [`cross_feed_cancellations`] found: at most one entry per exception or `$badfilter` rule.
+/// What a scan found: at most one entry per exception or `$badfilter` rule.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CrossFeedReport {
     /// By canceller index.
@@ -395,24 +395,6 @@ impl Collector {
         });
         e.proven = false;
     }
-}
-
-/// Finds cancellations across feeds in one bundle whose feeds act as one list (a block bundle's
-/// `$badfilter` rules cancel nothing across feeds: its caller leaves them out), within
-/// [`ScanLimits::default`]. `feeds[i]` is the feed of `rules[i]`. See [`cross_feed_cancellations_within`]
-/// and [`rewrite_cancellations_within`].
-pub fn cross_feed_cancellations<F: PartialEq>(rules: &[Rule], feeds: &[F]) -> CrossFeedReport {
-    let mut report = cross_feed_cancellations_within(rules, feeds, ScanLimits::default());
-    let rest = ScanLimits {
-        work: DEFAULT_SCAN_WORK.saturating_sub(report.work),
-        ..ScanLimits::default()
-    };
-    let rewrites = rewrite_cancellations_within(rules, feeds, rest);
-    report.cancellers.extend(rewrites.cancellers);
-    report.cancellers.sort_by_key(|c| c.canceller);
-    report.capped |= rewrites.capped;
-    report.work = report.work.saturating_add(rewrites.work);
-    report
 }
 
 /// Finds cancellations across feeds in one bundle, aggregated per canceller (count and sample:
@@ -794,6 +776,11 @@ impl<'a, F: PartialEq> Pairs<'a, F> {
         clients_meet(self.client(a), self.client(b)) && self.counts_for_a_client(a, b, by_address)
     }
 
+    /// True when exception `e` cancelling block `b`, of a lower level, counts ([`Self::counts`]).
+    fn cancels(&self, e: usize, b: usize, by_address: bool) -> bool {
+        self.is_lower(e, b) && self.counts(e, b, by_address)
+    }
+
     /// [`Self::counts`] if the clients of the two meet.
     fn counts_for_a_client(&self, a: usize, b: usize, by_address: bool) -> bool {
         let types = |i: usize| self.rules.get(i).and_then(|r| r.spec.dnstype.as_ref());
@@ -884,6 +871,11 @@ fn scan_within<F: PartialEq>(
         own_names_steps: steps.spent(),
         work: budget.spent(),
     }
+}
+
+/// True for the rules a scan meets with each other.
+fn in_scan(r: &Rule) -> bool {
+    !r.is_badfilter() && !r.is_rewrite() && !r.kind.is_browser()
 }
 
 /// A rule's name with its forms, and whether a key stands for the rule; else the name a pattern spells
@@ -1069,7 +1061,7 @@ fn own_names<F: PartialEq>(
         patterns: Vec::new(),
     };
     for (i, r) in rules.iter().enumerate() {
-        if r.is_badfilter() || r.is_rewrite() || r.kind.is_browser() || r.spec.matches_nothing {
+        if !in_scan(r) || r.spec.matches_nothing {
             continue;
         }
         if !r.is_exception() {
@@ -1321,7 +1313,7 @@ fn scan<F: PartialEq>(
     let mut exceptions: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut keyed: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (i, r) in rules.iter().enumerate() {
-        if r.is_badfilter() || r.is_rewrite() || r.kind.is_browser() {
+        if !in_scan(r) {
             continue;
         }
         let key = match (eff_keys.get(i), r.kind) {
@@ -1337,17 +1329,11 @@ fn scan<F: PartialEq>(
     }
     for (key, eidx) in &exceptions {
         for &e in eidx {
-            let Some(er) = rules.get(e) else { continue };
-            let Some(elevel) = er.level() else { continue };
             let ef = flags_of(e);
             let mut check = |bidx: &Vec<usize>, overlap: &dyn Fn(Flags) -> bool| -> Result<(), Exhausted> {
                 budget.spend(u64::try_from(bidx.len()).unwrap_or(u64::MAX))?;
                 for &b in bidx {
-                    let Some(br) = rules.get(b) else { continue };
-                    if !pairs.counts(e, b, false) || br.is_exception() {
-                        continue;
-                    }
-                    if br.level().is_some_and(|bl| bl > elevel) && overlap(flags_of(b)) {
+                    if pairs.cancels(e, b, false) && overlap(flags_of(b)) {
                         c.add(CancelKind::Exception, e, b, true);
                     }
                 }
@@ -1459,12 +1445,7 @@ fn may_match_address_text(r: &Rule, v4: bool, v6: bool, budget: &mut Budget) -> 
 /// rule off every address's text (urlfilter skips IP text,
 /// [`crate::modifiers::denyallow_permits`]).
 fn ip_exception(r: &Rule) -> bool {
-    r.is_exception()
-        && !r.is_badfilter()
-        && !r.is_rewrite()
-        && !r.kind.is_browser()
-        && !r.spec.matches_nothing
-        && !r.spec.has_denyallow()
+    r.is_exception() && in_scan(r) && !r.spec.matches_nothing && !r.spec.has_denyallow()
 }
 
 /// True when the cross-feed scan meets exception `r` with the IP ranges (`Kind::IpRange` blocks)
@@ -1511,11 +1492,10 @@ fn ip_range_cancellations<F: PartialEq>(
     budget: &mut Budget,
 ) -> Result<RangesAndPatterns, Exhausted> {
     let rules = pairs.rules;
-    let usable = |r: &Rule| !r.is_badfilter() && !r.is_rewrite() && !r.kind.is_browser();
     let ranges: Vec<(usize, IpRange)> = rules
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.kind == Kind::IpRange && !r.is_exception() && usable(r))
+        .filter(|(_, r)| is_range_block(r) && in_scan(r))
         .filter_map(|(i, r)| r.ip_range().map(|range| (i, range)))
         .collect();
     if ranges.is_empty() {
@@ -1538,16 +1518,14 @@ fn ip_range_cancellations<F: PartialEq>(
         }
     }
     suffix_cancellations(pairs, &ranges, &suffixed, c, budget)?;
-    let wins = |exc: &Rule, blk: &Rule| exc.level().zip(blk.level()).is_some_and(|(el, bl)| bl > el);
     if !addressed.is_empty() {
         // The exceptions' addresses held by each range: one search per range.
         let index = IpIndex::of(addressed);
         for &(b, range) in &ranges {
             budget.spend(1)?;
-            let Some(br) = rules.get(b) else { continue };
             for e in index.overlapping(&range) {
                 budget.spend(1)?;
-                if pairs.counts(e, b, true) && rules.get(e).is_some_and(|er| wins(er, br)) {
+                if pairs.cancels(e, b, true) {
                     c.add(CancelKind::Exception, e, b, true);
                 }
             }
@@ -1566,20 +1544,17 @@ fn suffix_cancellations<F: PartialEq>(
     c: &mut Collector,
     budget: &mut Budget,
 ) -> Result<(), Exhausted> {
-    let rules = pairs.rules;
     if suffixed.is_empty() {
         return Ok(());
     }
-    let wins = |exc: &Rule, blk: &Rule| exc.level().zip(blk.level()).is_some_and(|(el, bl)| bl > el);
     for &(b, range) in ranges.iter().filter(|(_, range)| range.v4) {
         budget.spend(3)?;
-        let Some(br) = rules.get(b) else { continue };
         for bits in [8u32, 16, 24] {
             for (from, to) in suffix_spans(&range, bits) {
                 for (_, idx) in suffixed.range((bits, from)..=(bits, to)) {
                     budget.spend(u64::try_from(idx.len()).unwrap_or(u64::MAX))?;
                     for &e in idx {
-                        if pairs.counts(e, b, true) && rules.get(e).is_some_and(|er| wins(er, br)) {
+                        if pairs.cancels(e, b, true) {
                             c.add(CancelKind::Exception, e, b, true);
                         }
                     }
@@ -1657,12 +1632,7 @@ fn unproven_patterns<F: PartialEq>(
 /// rules scanned, so a caller scanning part of a bundle must give it every keyed block (or say
 /// that it couldn't).
 pub fn is_pattern_exception(r: &Rule) -> bool {
-    r.is_exception()
-        && !r.is_badfilter()
-        && !r.is_rewrite()
-        && !r.kind.is_browser()
-        && r.kind.is_pattern()
-        && keyed_equivalent(r).is_none()
+    r.is_exception() && in_scan(r) && r.kind.is_pattern() && keyed_equivalent(r).is_none()
 }
 
 /// The reversed key a pattern rule stands for on ordinary names, with its forms (see
@@ -1806,12 +1776,10 @@ fn keyed_pattern_cancellations<F: PartialEq>(
     budget: &mut Budget,
 ) -> Result<(), Exhausted> {
     let rules = pairs.rules;
-    let usable = |r: &Rule| !r.is_badfilter() && !r.is_rewrite() && !r.kind.is_browser();
     let as_key = |i: usize| eff.get(i).and_then(Option::as_ref);
     let is_keyed = |i: usize, r: &Rule| {
         as_key(i).is_some() || matches!(r.kind, Kind::Name | Kind::HostMapping | Kind::IpLiteral)
     };
-    let is_pattern = |i: usize, r: &Rule| as_key(i).is_none() && r.kind.is_pattern();
     // A key's name and forms (a keyed-equivalent pattern's own).
     let key_of = |i: usize| -> Option<(crate::name::RuleName, Flags)> {
         match as_key(i) {
@@ -1824,10 +1792,10 @@ fn keyed_pattern_cancellations<F: PartialEq>(
     let mut pat_exc = Vec::new();
     let mut pat_block = Vec::new();
     for (i, r) in rules.iter().enumerate() {
-        if !usable(r) {
+        if !in_scan(r) {
             continue;
         }
-        match (is_keyed(i, r), is_pattern(i, r), r.is_exception()) {
+        match (is_keyed(i, r), r.kind.is_pattern(), r.is_exception()) {
             (true, _, true) => keyed_exc.push(i),
             (true, _, false) => keyed_block.push(i),
             (_, true, true) => pat_exc.push(i),
@@ -1835,7 +1803,6 @@ fn keyed_pattern_cancellations<F: PartialEq>(
             _ => {}
         }
     }
-    let wins = |exc: &Rule, blk: &Rule| exc.level().zip(blk.level()).is_some_and(|(el, bl)| bl > el);
     // `keys` are the keyed side, `patterns` the other polarity, taken in passes.
     let scan = |keys: &[usize],
                 patterns: &[usize],
@@ -1894,7 +1861,7 @@ fn keyed_pattern_cancellations<F: PartialEq>(
                     entries.push(entry);
                 }
                 for (ki, &k) in keys.iter().enumerate() {
-                    let (Some(kr), Some(Some((name, kflags)))) = (rules.get(k), names.get(ki)) else {
+                    let Some(Some((name, kflags))) = names.get(ki) else {
                         continue;
                     };
                     budget.spend(1)?;
@@ -1919,12 +1886,7 @@ fn keyed_pattern_cancellations<F: PartialEq>(
                             if let Some(Some(lit)) = lits.get(ci) {
                                 let k = name.as_str();
                                 let fits = k.ends_with(lit.as_str())
-                                    || (lit.len() > k.len()
-                                        && lit.ends_with(k)
-                                        && lit
-                                            .as_bytes()
-                                            .get(lit.len().saturating_sub(k.len()).saturating_sub(1))
-                                            == Some(&b'.'));
+                                    || lit.strip_suffix(k).is_some_and(|before| before.ends_with('.'));
                                 if !fits {
                                     continue;
                                 }
@@ -1939,9 +1901,8 @@ fn keyed_pattern_cancellations<F: PartialEq>(
                     for ci in hits {
                         let Some(&p) = chunk.get(ci) else { continue };
                         let Some(pr) = rules.get(p) else { continue };
-                        let (exc, blk) = if keys_are_exceptions { (kr, pr) } else { (pr, kr) };
                         let (canceller, cancelled) = if keys_are_exceptions { (k, p) } else { (p, k) };
-                        if wins(exc, blk) && pairs.counts(canceller, cancelled, false) {
+                        if pairs.cancels(canceller, cancelled, false) {
                             // The name the pattern spells out, at the key or below it.
                             let spelled = || {
                                 spelled_name(pr).is_some_and(|n| {
@@ -1967,17 +1928,14 @@ fn keyed_pattern_cancellations<F: PartialEq>(
     scan(&keyed_block, &pat_exc, false, c, budget)?;
     // Exception patterns against block patterns of other feeds: both can match one name. The
     // exception side is kept in passes; each block pattern is built once per pass.
-    let cross = |e: usize, b: usize| {
-        let (Some(er), Some(br)) = (rules.get(e), rules.get(b)) else {
-            return false;
-        };
-        pairs.counts(e, b, false) && wins(er, br)
-    };
     let spelled: HashMap<usize, crate::name::RuleName> = pat_exc
         .iter()
         .filter_map(|&e| Some((e, spelled_name(rules.get(e)?)?)))
         .collect();
-    if pat_exc.iter().any(|&e| pat_block.iter().any(|&b| cross(e, b))) {
+    if pat_exc
+        .iter()
+        .any(|&e| pat_block.iter().any(|&b| pairs.cancels(e, b, false)))
+    {
         passes(
             rules,
             &pat_exc,
@@ -1986,7 +1944,7 @@ fn keyed_pattern_cancellations<F: PartialEq>(
             budget,
             |chunk, auto, budget| {
                 for &b in &pat_block {
-                    if !chunk.iter().any(|&e| cross(e, b)) {
+                    if !chunk.iter().any(|&e| pairs.cancels(e, b, false)) {
                         continue;
                     }
                     let mut ob = match rules.get(b).and_then(Rule::pattern_spec) {
@@ -1995,7 +1953,7 @@ fn keyed_pattern_cancellations<F: PartialEq>(
                     };
                     let mut block = None;
                     for (ci, &e) in chunk.iter().enumerate() {
-                        if !cross(e, b) {
+                        if !pairs.cancels(e, b, false) {
                             continue;
                         }
                         let Some(oe) = auto.get_mut(ci) else { continue };
@@ -2034,6 +1992,17 @@ fn keyed_pattern_cancellations<F: PartialEq>(
 mod tests {
     use super::*;
     use crate::classify::{Item, Line, classify_adblock_line};
+
+    /// Both scans of a bundle whose feeds act as one list.
+    fn cross_feed_cancellations<F: PartialEq>(rules: &[Rule], feeds: &[F]) -> CrossFeedReport {
+        let mut report = cross_feed_cancellations_within(rules, feeds, ScanLimits::default());
+        let rewrites = rewrite_cancellations_within(rules, feeds, ScanLimits::default());
+        report.cancellers.extend(rewrites.cancellers);
+        report.cancellers.sort_by_key(|c| c.canceller);
+        report.capped |= rewrites.capped;
+        report.work = report.work.saturating_add(rewrites.work);
+        report
+    }
 
     fn rules(lines: &[&str]) -> Vec<Rule> {
         lines

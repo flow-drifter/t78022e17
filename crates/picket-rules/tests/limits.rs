@@ -103,7 +103,10 @@ fn cross_feed_scan_on_a_large_bundle() {
     lines.push("@@||host7.example^".to_string());
     let rs = rules(&lines);
     let feeds: Vec<usize> = (0..rs.len()).map(|i| usize::from(i >= 50_000)).collect();
-    let (c, t) = timed(|| picket_rules::badfilter::cross_feed_cancellations(&rs, &feeds));
+    let (c, t) = timed(|| {
+        let limits = picket_rules::badfilter::ScanLimits::default();
+        picket_rules::badfilter::cross_feed_cancellations_within(&rs, &feeds, limits)
+    });
     // `@@/^host1234\./` matches `host1234.host<i>.example`, below every key, so it cancels each
     // block somewhere (sound, review round 1 R11); `@@||host7.example^` cancels its own key. One
     // entry per canceller (review round 2, CC3).

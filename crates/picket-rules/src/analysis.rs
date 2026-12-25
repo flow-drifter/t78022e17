@@ -455,8 +455,6 @@ pub struct LazyPattern {
     cache: hybrid::dfa::Cache,
     /// A search automaton: the state after the match target's fixed prefix.
     start: LazyStateID,
-    /// A search automaton: a match ended inside the prefix.
-    matched: bool,
     anchored: bool,
     target: MatchTarget,
     /// Bytes it holds (its NFA and cache bound).
@@ -553,7 +551,6 @@ impl Overlap {
             dfa,
             cache,
             start,
-            matched: false,
             anchored,
             target: spec.target,
             bytes: nfa_bytes.saturating_add(OVERLAP_CACHE_BYTES),
@@ -563,11 +560,8 @@ impl Overlap {
             let mut state = p.start;
             for &b in prefix_of(spec.target) {
                 match next(&mut p, state, b, budget)? {
-                    None => return Ok(Overlap::Always),
-                    Some(t) => {
-                        p.matched |= t.is_match();
-                        state = t;
-                    }
+                    Some(t) if !t.is_match() => state = t,
+                    _ => return Ok(Overlap::Always),
                 }
             }
             p.start = state;
@@ -651,7 +645,7 @@ impl Overlap {
     pub fn can_match_over(&mut self, alphabet: &[u8], budget: &mut Budget) -> Result<bool, Exhausted> {
         let p = match self {
             Overlap::Never => return Ok(false),
-            Overlap::Lazy(p) if !p.anchored && !p.matched => p,
+            Overlap::Lazy(p) if !p.anchored => p,
             _ => return Ok(true),
         };
         let mut seen = std::collections::HashSet::from([p.start]);
@@ -886,7 +880,7 @@ fn overlap_over(
         (Overlap::Always, _) | (_, Overlap::Always) => return Ok(true),
         (Overlap::Lazy(a), Overlap::Lazy(b)) => (a, b),
     };
-    let start = (a.start, a.matched, b.start, b.matched);
+    let start = (a.start, false, b.start, false);
     let mut seen = std::collections::HashSet::new();
     let mut queue = std::collections::VecDeque::new();
     seen.insert(start);
