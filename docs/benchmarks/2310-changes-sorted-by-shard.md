@@ -19,6 +19,7 @@ CPU time. "Planning" sorts the keys by shard, so it now does the part that is le
 | `hot_max_mib` halved | 59 | 6.3 s | 1.0 s | 1.4 s | 1.5 s | 21.5 s | 19.0 s |
 | Smaller `max_shard_keys`, no name changed | 77 | 0.7 s | 0.8 s | 0.8 s | 1.4 s | 11.1 s | 14.3 s |
 | Larger `max_shard_keys`, no name changed | 28 | 0.5 s | 0.5 s | 1.3 s | 1.4 s | 13.0 s | 14.0 s |
+| A feed lost nearly all its names | 7 | 0.4 s | 0.1 s | 0.4 s | 0.3 s | 3.6 s | 2.7 s |
 | First build, 1 million, not affected | 44 | 1.8 s | 1.7 s | | | 9.5 s | 8.2 s |
 
 - **Same output.** Old and new code gave the same version ids, and the same names with part, value and tier,
