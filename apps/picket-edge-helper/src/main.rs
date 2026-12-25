@@ -17,6 +17,7 @@ use picket_edge_helper::watch::{self, LockWatch};
 use picket_edge_helper::{cli, fast, users};
 use picket_helper_api::diag_relay::{self, Relay};
 use picket_helper_api::helper::DEFAULT_SOCKET;
+use picket_helper_api::names;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{oneshot, watch as tokio_watch};
 
@@ -81,6 +82,17 @@ enum Command {
         state: OnOff,
         #[arg(long, default_value = DEFAULT_SOCKET)]
         socket: PathBuf,
+    },
+    /// Service entry point (picket-edge-names.service): read the names of new connections with
+    /// Suricata and pass them to the edge, until it closes the connection.
+    ReadNames {
+        #[arg(long, default_value = names::DEFAULT_SOCKET)]
+        socket: PathBuf,
+        /// The edge's user (name or UID), who must be listening there.
+        #[arg(long, default_value = "picket")]
+        edge_user: String,
+        #[arg(long)]
+        suricata: PathBuf,
     },
 }
 
@@ -189,6 +201,11 @@ fn main() -> ExitCode {
                 OnOff::Off => picket_helper_api::helper::kind::DNS_BYPASS_OFF,
             },
         ),
+        Command::ReadNames {
+            socket,
+            edge_user,
+            suricata,
+        } => read_names(socket, &edge_user, suricata),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
@@ -200,6 +217,22 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn read_names(socket: PathBuf, edge_user: &str, suricata: PathBuf) -> anyhow::Result<()> {
+    use rustix::mm::{MlockAllFlags, mlockall};
+    let (edge_uid, _) =
+        users::lookup_user(edge_user).with_context(|| format!("there is no user {edge_user}"))?;
+    // What passes through must not reach a swap device. Suricata does the same for itself.
+    mlockall(MlockAllFlags::CURRENT | MlockAllFlags::FUTURE | MlockAllFlags::ONFAULT)
+        .context("can't keep the memory out of swap")?;
+    picket_edge_helper::names::run(&picket_edge_helper::names::Options {
+        socket,
+        edge_uid,
+        suricata,
+        dir: std::env::temp_dir(),
+        frozen: picket_edge_helper::names::FROZEN,
+    })
 }
 
 fn dns_bypass_pending(pending: &[String]) -> bool {

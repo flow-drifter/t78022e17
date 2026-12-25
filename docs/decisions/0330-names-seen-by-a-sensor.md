@@ -140,17 +140,48 @@ the old token until it is updated. An offline edge keeps it until it is back. Al
 reporting names. Restoring a backup restores the token's hash with it, so make a new token if the
 old one had leaked.
 
-### Later: a source on the gateway
+### The reader on the gateway
 
-If the first version finds enough, a reader on the gateway itself could report names too. From the
-public firmware of the Cloud Gateway Fiber (6.0.19):
+A sensor needs a second machine and a mirror port. The gateway sees every routed connection anyway, so it
+can read the names itself, for the same alerts. A trial on a Cloud Gateway Fiber (#2233, part AA) found
+0.2 to 0.4% of a core and 27 MB in ordinary use, 22% and 71 MB at 1,000 new connections a second, no change
+in throughput or DNS, and no failed connection when Suricata was killed, frozen or out of memory.
 
-- UniFi's own Suricata can't be the source: its output passes on only events with an alert, and it
-  runs only with intrusion detection on.
-- A Suricata of our own could read the first packets of each connection through NFLOG, which the
-  kernel supports. Groups 0 to 4 are taken.
-- Hardware acceleration takes a connection over after 25 packets. Cutting one before that is an
-  ordinary firewall case. Afterwards, deleting its conntrack entry alone probably doesn't end it.
+**The program.** Suricata reads the names. The gateway's own can't be used: its output passes on only
+events with an alert, it runs only with UniFi's intrusion detection on, and a firmware update replaces it.
+`packaging/suricata/` builds one static program instead, and it is the fourth file of the edge's signed
+release.
+
+- So it is updated, rolled back and removed with the edge, and the gateway downloads nothing itself. With
+  the egress guard enforcing it couldn't. The price: a fix in Suricata is an edge update, which restarts
+  the edge. A signed release of its own would avoid that, but needs a second updater.
+- Debian's package would bring some 60 libraries, and a firmware update removes installed packages.
+- It is under the GPL, version 2 only. It stays a program of its own: the edge's helper starts it and reads
+  its output. Its licence and complete source are published with the packages
+  (`packaging/suricata/README.md`).
+
+**The service** (`picket-edge-names.service`). Its main process is `picket-edge-helper read-names`
+(`apps/picket-edge-helper/src/names.rs`), which runs Suricata as its child.
+
+- **On and off.** `picket-edge-names.path` starts it while the edge's socket `/run/picket/names.sock` is
+  there, and it ends when the edge lets go of the connection. So the edge needs no right over systemd,
+  and nothing runs once the edge is gone.
+- **A frozen Suricata** prints no counters any more. After a minute without them it is killed, and
+  the service starts again.
+- **What goes on to the edge** is the client, the server, its port, the kind and the name. Suricata's events
+  also have the path and the browser of a plain HTTP request. They end here.
+- **Confinement.** A user that systemd makes for the run, `CAP_NET_ADMIN` only, no network sockets but
+  netlink, and a file system without Picket's data. It isn't in group `picket`, which may use the edge's
+  admin socket. That is why the installed programs may be read by all users.
+- **Limits.** 128 MB, half a core, the lowest priority. With the edge's own soft limit of 720 MB that is
+  the 850 MB planned for Picket.
+- **Nothing reaches the drive.** UniFi OS has swap on the SSD of some models. The service gets none, and it
+  locks its memory too, as not every kernel enforces the first. There is no log of names and no core dump.
+- **The kernel's default netfilter logger** is left alone: Suricata usually takes it over, which receiving
+  copied packets doesn't need.
+
+Nothing opens the socket yet, so the reader never starts. The rule that copies the packets, the switch in
+Core and the alert when the reader doesn't work come next.
 
 ## What can't be seen
 
@@ -167,6 +198,7 @@ public firmware of the Cloud Gateway Fiber (6.0.19):
 
 - **Give Suricata the block lists as rules.** It knows neither the device nor its profile, allow
   lists and temporary allows.
+- **Link Suricata into the edge.** A fault in it would stop DNS, and its licence would cover the edge.
 - **Ask Core.** Every name a client reached would go to Core, the allowed ones too.
 - **Report a block under the ordinary profile alone.** A device using its laxer profile as intended
   would raise alerts all day.

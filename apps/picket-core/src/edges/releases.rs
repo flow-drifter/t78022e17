@@ -806,14 +806,15 @@ fn register_release(tx: &rusqlite::Transaction<'_>, f: &ReleaseFile, now: &str) 
             crate::blobs::register(tx, id, crate::blobs::kind::RELEASE, size, now)?;
         }
     }
-    let [edge, helper, updater] = f.manifest.entries().map(|(_, _, id)| id);
+    let [edge, helper, updater, suricata] = f.manifest.entries().map(|(_, _, id)| id);
     tx.execute(
-        "INSERT INTO edge_releases(version, arch, blob, minisig, added_at, edge_blob, helper_blob, updater_blob)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO edge_releases(version, arch, blob, minisig, added_at, edge_blob, helper_blob, updater_blob, suricata_blob)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(version, arch) DO UPDATE SET blob = excluded.blob, minisig = excluded.minisig,
             edge_blob = excluded.edge_blob, helper_blob = excluded.helper_blob, updater_blob = excluded.updater_blob,
+            suricata_blob = excluded.suricata_blob,
             added_at = CASE WHEN blob = excluded.blob THEN added_at ELSE excluded.added_at END",
-        params![f.version, f.arch, f.blake3, f.minisig, now, edge, helper, updater],
+        params![f.version, f.arch, f.blake3, f.minisig, now, edge, helper, updater, suricata],
     )?;
     Ok(())
 }
@@ -831,12 +832,13 @@ pub fn lookup(
         "picket-edge" => 2,
         "picket-edge-helper" => 3,
         "picket-edge-update" => 4,
+        "suricata" => 5,
         _ => return Ok(None),
     };
     c.query_row(
-        "SELECT blob, minisig, edge_blob, helper_blob, updater_blob, added_at FROM edge_releases WHERE version = ?1 AND arch = ?2",
+        "SELECT blob, minisig, edge_blob, helper_blob, updater_blob, suricata_blob, added_at FROM edge_releases WHERE version = ?1 AND arch = ?2",
         params![version, arch],
-        |r| Ok((r.get(column)?, r.get(5)?)),
+        |r| Ok((r.get(column)?, r.get(6)?)),
     ).optional()
 }
 

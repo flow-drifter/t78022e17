@@ -392,7 +392,7 @@ The package workflow runs the following stages.
   (`POST /api/ui/v1/session`). The edge release's binaries are stripped too, with their symbols in
   `edge-dbgsym/` (the `picket-edge-dbgsym` artifact, kept 30 days; arm64's are with its release in
   `packages-edge-arm64`, kept 7 days). The signing step also checks the [release manifest](docs/edge-release.md)
-  against all three stripped files using the run's public key.
+  against all four stripped files using the run's public key.
 - **C** (its own runner, systemd): core is installed, init runs once, the password stays out of
   the journal, both units are restarted, and the package is reinstalled, removed and purged. The
   data, identity and password must survive. Then `core-reboot` runs a real reboot (on both `amd64`

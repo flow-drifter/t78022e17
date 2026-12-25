@@ -41,7 +41,9 @@ on:
       - scripts/install-ci-tool.sh
       - scripts/check-packages.sh
       - scripts/bundle-edge-releases.sh
+      - scripts/build-suricata.sh
       - scripts/package-edge-stream.py
+      - scripts/package-names-reader.py
       - scripts/stamp-package-version.py
       - scripts/package-transitions.py
       - scripts/test_package_transitions.py
@@ -171,7 +173,7 @@ jobs:
         run: scripts/install-ci-tool.sh cargo-zigbuild
 
       - name: minisign (the run's release key for the adjacent pair)
-        run: scripts/apt-install.sh minisign gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+        run: scripts/apt-install.sh minisign gcc-aarch64-linux-gnu libc6-dev-arm64-cross flex bison
 
       - name: Rust target for the bundled arm64 edge
         run: rustup target add aarch64-unknown-linux-gnu
@@ -179,6 +181,12 @@ jobs:
       - name: llvm-profdata (the toolchain's, for the profile-guided edge)
         if: env.PICKET_PACKAGES_PGO == '1'
         run: rustup component add llvm-tools
+
+      - name: Cache Suricata, built from its pinned sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/suricata/out
+          key: suricata-${{ runner.arch }}-${{ hashFiles('packaging/suricata/sources.txt', 'packaging/suricata/gateway.patch', 'scripts/build-suricata.sh', 'scripts/ci-versions.env', 'rust-toolchain.toml') }}
 
       - name: A. Assemble from one commit, with the next patch version
         env:
@@ -198,6 +206,18 @@ jobs:
           name: packages
           path: target/packages
           retention-days: 7
+          if-no-files-found: error
+
+      # The GPL asks for it: whoever gets the packages can get all that Suricata in them is built from.
+      - name: Suricata's source, complete
+        run: scripts/build-suricata.sh source target/suricata/source
+
+      - name: Upload Suricata's source
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: suricata-source
+          path: target/suricata/source/*.tar
+          retention-days: 30
           if-no-files-found: error
 
       # The shipped binaries are stripped; these symbols turn their backtraces back into names.
@@ -425,7 +445,7 @@ jobs:
         run: scripts/install-ci-tool.sh cargo-zigbuild
 
       - name: Tools (minisign, systemd-nspawn, mmdebstrap, Debian keyring)
-        run: scripts/apt-install.sh minisign b3sum ipset systemd-container mmdebstrap debian-archive-keyring gcc-x86-64-linux-gnu libc6-dev-amd64-cross
+        run: scripts/apt-install.sh minisign b3sum ipset systemd-container mmdebstrap debian-archive-keyring gcc-x86-64-linux-gnu libc6-dev-amd64-cross flex bison
 
       - name: Rust target for the bundled x86_64 edge
         run: rustup target add x86_64-unknown-linux-gnu
@@ -433,6 +453,12 @@ jobs:
       - name: llvm-profdata (the toolchain's, for the profile-guided edge)
         if: env.PICKET_PACKAGES_PGO == '1'
         run: rustup component add llvm-tools
+
+      - name: Cache Suricata, built from its pinned sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/suricata/out
+          key: suricata-${{ runner.arch }}-${{ hashFiles('packaging/suricata/sources.txt', 'packaging/suricata/gateway.patch', 'scripts/build-suricata.sh', 'scripts/ci-versions.env', 'rust-toolchain.toml') }}
 
       - name: A (arm64). Assemble edge release and core .deb
         run: scripts/check-packages.sh assemble-edge

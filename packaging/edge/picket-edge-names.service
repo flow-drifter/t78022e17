@@ -1,0 +1,62 @@
+# Written by picket-edge-update; `picket-edge-update units` prints this text.
+# Started by picket-edge-names.path. Reads the names in the first packets of each connection with
+# Suricata and passes them to picket-edge (docs/decisions/0330-names-seen-by-a-sensor.md). It ends when
+# the edge closes the socket. Traffic never waits for it: the kernel drops copies that nobody reads.
+[Unit]
+Description=Picket reader of connection names
+RequiresMountsFor=/data/picket
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/data/picket/bin/current/picket-edge-helper read-names --suricata /data/picket/bin/current/suricata
+Restart=always
+RestartSec=5
+# No restart once the socket is gone. systemd checks conditions of [Unit] only at the first start.
+ExecCondition=/usr/bin/test -S /run/picket/names.sock
+# A user of its own, in no group of Picket's: that group may use the edge's admin socket. The edge
+# knows the reader by its user's number, which systemd takes from 61184 to 65519.
+DynamicUser=yes
+# To receive the copied packets.
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+# It sees the rest of the system as empty, but for its programs and the edge's socket.
+TemporaryFileSystem=/data:ro /run:ro /var:ro
+InaccessiblePaths=-/volume -/srv -/mnt -/media
+BindReadOnlyPaths=/data/picket/bin/current
+BindPaths=-/run/picket/names.sock
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+# With the edge's MemoryHigh (720M) about the 850 MB planned for Picket on the gateway.
+MemoryMax=128M
+# What it reads must not reach the drive: no swap (it also locks its memory) and no core dump.
+MemorySwapMax=0
+LimitMEMLOCK=infinity
+LimitCORE=0
+TasksMax=32
+CPUQuota=50%
+CPUWeight=1
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
+Nice=19
+OOMScoreAdjust=1000
+TimeoutStopSec=5
+Environment=MALLOC_ARENA_MAX=1

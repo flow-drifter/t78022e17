@@ -1,0 +1,12 @@
+# Written by picket-edge-update; `picket-edge-update units` prints this text.
+# Starts the reader of connection names (docs/decisions/0330-names-seen-by-a-sensor.md) while
+# picket-edge has its socket open, which it has only while the reader is switched on in Core.
+[Unit]
+Description=Picket connection names switch
+
+[Path]
+PathExists=/run/picket/names.sock
+Unit=picket-edge-names.service
+
+[Install]
+WantedBy=multi-user.target

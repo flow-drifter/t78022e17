@@ -264,6 +264,8 @@ assemble() {
 			check "edge updater built (release)" cargo_release_build -p picket-edge-update
 		fi
 	fi
+	if [ "$pair" = 1 ]; then set -- x86_64 aarch64; else set -- "$arch"; fi
+	check "Suricata built for the gateway's reader of names" build_suricata "$@"
 	check "core .deb built" cargo deb -p picket-core --no-build --locked -o "$out/deb/"
 	edge_release "$v" "$out/edge"
 	install -D -m 0755 "$tdir/picket-test-edge" "$out/test/picket-test-edge"
@@ -435,7 +437,17 @@ edge_release() { # version, dir
 		"${strip_tool:-strip}" --strip-all -o "$stagedir/$name/$b" "$tdir/$b" || return 1
 		chmod 0755 "$stagedir/$name/$b" || return 1
 	done
+	# Built by scripts/build-suricata.sh, with the licences it must be passed on with.
+	install -m 0755 "$suricata_dir/$arch/suricata" "$stagedir/$name/" || return 1
+	install -m 0644 "$suricata_dir/$arch/suricata-licenses.txt" "$stagedir/$name/" || return 1
 	tar_gz "$stagedir" "$name" "$stagedir"
+}
+
+build_suricata() { # architectures
+	suricata_dir=$CARGO_TARGET_DIR/suricata/out
+	for a in "$@"; do
+		"$root/scripts/build-suricata.sh" "$a" "$suricata_dir/$a" || return 1
+	done
 }
 
 # The debug symbols of the edge release of <version>, one <binary>.debug each, for gdb and addr2line.
@@ -1463,7 +1475,7 @@ edge_tarball() {
 }
 
 # The units install writes.
-EDGE_UNITS="picket-edge-accounts.service picket-edge-helper.service picket-edge.service picket-edge-update.service picket-edge-update.path picket-edge-timesync.path picket-edge-timesync.service"
+EDGE_UNITS="picket-edge-accounts.service picket-edge-helper.service picket-edge.service picket-edge-update.service picket-edge-update.path picket-edge-timesync.path picket-edge-timesync.service picket-edge-names.path picket-edge-names.service"
 
 edge_preflight() {
 	for id in 880 881; do
@@ -1525,8 +1537,8 @@ edge_install() {
 	rel=$(cat "$work/rel")
 	host_state > "$out/host-before.txt" || die "can't record the host's state"
 	check "install" as_root "$rel/picket-edge-update" install
-	check "binaries installed as root:picket 0750 and current points to $v" installed_release "$v"
-	for b in picket-edge picket-edge-helper picket-edge-update; do
+	check "binaries installed as root:picket 0755 and current points to $v" installed_release "$v"
+	for b in picket-edge picket-edge-helper picket-edge-update suricata; do
 		check "$b matches the installation archive" as_root cmp -s "/data/picket/bin/$v/$b" "$rel/$b"
 	done
 	check "accounts picket 880 and picket-helper 881" sh -c "
@@ -1542,6 +1554,7 @@ edge_install() {
 	check "the running edge has the unit's allocator settings, and glibc may read them" edge_allocator_settings
 	check "clock sync request path active" wait_active 10 picket-edge-timesync.path
 	check "a clock sync request runs one restart check, and one made within 15 s is dropped" timesync_request
+	check "the reader of connection names: its sandbox, a name, faults, off" as_root python3 -I "$root/scripts/package-names-reader.py"
 	edge_pid=$(systemctl show -P MainPID picket-edge.service)
 	stamp_before=$(edge_stamp)
 	check "a second install succeeds" as_root "$rel/picket-edge-update" install
@@ -1624,8 +1637,8 @@ installed_release() (
 	expected_version=$1
 	version_dir=/data/picket/bin/$expected_version
 	[ "$(readlink /data/picket/bin/current)" = "$expected_version" ] || return 1
-	for path in "$version_dir" "$version_dir/picket-edge" "$version_dir/picket-edge-helper" "$version_dir/picket-edge-update"; do
-		[ "$(as_root stat -c '%a %U:%G' "$path")" = '750 root:picket' ] || return 1
+	for path in "$version_dir" "$version_dir/picket-edge" "$version_dir/picket-edge-helper" "$version_dir/picket-edge-update" "$version_dir/suricata"; do
+		[ "$(as_root stat -c '%a %U:%G' "$path")" = '755 root:picket' ] || return 1
 	done
 )
 
@@ -1634,7 +1647,8 @@ edge_stamp() {
 	# shellcheck disable=SC2086 # the unit list
 	(cd /etc/systemd/system && stat -c '%n %i %Y' $EDGE_UNITS) 2>/dev/null
 	as_root stat -L -c '%n %i %Y' /data/picket/bin/current/picket-edge \
-		/data/picket/bin/current/picket-edge-helper /data/picket/bin/current/picket-edge-update
+		/data/picket/bin/current/picket-edge-helper /data/picket/bin/current/picket-edge-update \
+		/data/picket/bin/current/suricata
 }
 
 units_match() {
@@ -2166,7 +2180,7 @@ core_offline() {
 	restore_core "$edge_port"
 	check "updated: bin/current -> $vn, services active" \
 		current_and_active "$vn" picket-edge-helper.service picket-edge.service
-	check "streamed release installed as root:picket 0750" installed_release "$vn"
+	check "streamed release installed as root:picket 0755" installed_release "$vn"
 	check "updated: the edge reports $vn" e2 wait-running "$edge" "$vn" 180
 	check "updated: release state same" e2 versions "$edge" "$vn" "$vn" same none
 	e2_answers "core $vn, edge $vn"
@@ -2430,6 +2444,7 @@ assemble_edge() {
 	check "edge helper built ($arch, release)" cargo_release_build -p picket-edge-helper
 	check "edge updater built ($arch, release)" cargo_release_build -p picket-edge-update --features picket-edge-update/package-ci
 	check "edge binaries ($arch): ELF, glibc <= 2.41, NEEDED allowlist" check_edge_elf "$tdir" "$arch"
+	check "Suricata built for the gateway's reader of names" build_suricata x86_64 aarch64
 	edge_release "$v" "$out/edge"
 	install -D -m 0755 "$tdir/picket-test-edge" "$out/test/picket-test-edge"
 	record "edge release tarball (picket-edge-$v-$arch.tar.gz)" pass
@@ -2633,7 +2648,7 @@ collect_reboot_evidence() {
 		as_root systemctl -M "$machine" --failed --no-pager > "$ev/guest-failed.txt" 2>&1 || true
 		for u in "$core_mount_unit" "$edge_mount_unit" picket-core-init.service picket-core.service \
 			picket-edge-accounts.service picket-edge-helper.service picket-edge.service \
-			picket-edge-update.path picket-edge-update.service picket-edge-timesync.path picket-edge-timesync.service test-mount-delay.service test-e2-upstream.service test-e2-lan.service test-e2-controller.service; do
+			picket-edge-update.path picket-edge-update.service picket-edge-timesync.path picket-edge-timesync.service picket-edge-names.path picket-edge-names.service test-mount-delay.service test-e2-upstream.service test-e2-lan.service test-e2-controller.service; do
 			safe=$(printf '%s' "$u" | tr '\\/' '__')
 			as_root systemctl -M "$machine" status --no-pager --full "$u" > "$ev/status-$safe.txt" 2>&1 || true
 			as_root systemctl -M "$machine" show "$u" > "$ev/show-$safe.txt" 2>&1 || true
@@ -3061,9 +3076,9 @@ core_reboot() {
 		[ \"\$(stat -c '%a %U:%G' /data/picket/helper)\" = '700 picket-helper:picket-helper' ]
 		[ \"\$(stat -c '%a %U:%G' /data/picket/etc)\" = '750 root:picket' ]
 		[ \"\$(stat -c '%a %U:%G' /data/picket/etc/edge.json)\" = '640 root:picket' ]
-		[ \"\$(stat -c '%a %U:%G' /data/picket/bin/$v)\" = '750 root:picket' ]
-		for b in picket-edge picket-edge-helper picket-edge-update; do
-			[ \"\$(stat -c '%a %U:%G' /data/picket/bin/$v/\$b)\" = '750 root:picket' ]
+		[ \"\$(stat -c '%a %U:%G' /data/picket/bin/$v)\" = '755 root:picket' ]
+		for b in picket-edge picket-edge-helper picket-edge-update suricata; do
+			[ \"\$(stat -c '%a %U:%G' /data/picket/bin/$v/\$b)\" = '755 root:picket' ]
 		done
 		[ \"\$(readlink /data/picket/bin/current)\" = '$v' ]"
 	check "boot 2: core identity and initial password unchanged across reboot" guest_run /bin/sh -c "

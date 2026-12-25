@@ -15,7 +15,7 @@ def receive(stream: socket.socket, count: int) -> bytes:
 
 
 def stream_release(directory: Path, digest: str) -> None:
-    binaries = ("picket-edge", "picket-edge-helper", "picket-edge-update")
+    binaries = ("picket-edge", "picket-edge-helper", "picket-edge-update", "suricata")
     deadline = time.monotonic() + 60
     with socket.socket(socket.AF_UNIX) as stream:
         stream.settimeout(30)

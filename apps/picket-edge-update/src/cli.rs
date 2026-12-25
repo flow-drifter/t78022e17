@@ -104,7 +104,7 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Command, String> {
 }
 
 /// Runs a command line against a host and a root (`/` in production) and returns the exit code.
-/// `exe_dir` is the directory holding this binary, where `install` finds the release's three
+/// `exe_dir` is the directory holding this binary, where `install` finds the release's four
 /// binaries.
 pub fn run<S: AsRef<str>>(
     root: &Root,

@@ -1,0 +1,91 @@
+%YAML 1.1
+---
+# How picket-edge-helper runs Suricata on the gateway (packaging/suricata/README.md): it reads the
+# first packets of each connection and reports the name in them. `{{DIR}}` is replaced by the folder
+# of this file, names.rules and an empty file.
+vars: {address-groups: {HOME_NET: "any", EXTERNAL_NET: "any"}}
+default-log-dir: "{{DIR}}"
+stats: {enabled: yes, interval: 5}
+outputs:
+  # One line of JSON for each name and for each interval's counters, read by picket-edge-helper.
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: /dev/stdout
+      community-id: false
+      types:
+        - alert: {payload: no, packet: no, http-body: no, metadata: {app-layer: true, flow: true, rule: {metadata: false, raw: false}}}
+        - stats: {totals: yes, threads: no, deltas: no}
+logging:
+  default-log-level: error
+  outputs:
+    - console: {enabled: yes}
+nflog:
+  # max-size has to be above buffer-size. Every packet is passed on at once.
+  - {group: 880, buffer-size: 2097152, max-size: 4194304, qthreshold: 1, qtimeout: 10}
+unix-command: {enabled: no}
+default-rule-path: "{{DIR}}"
+rule-files: [names.rules]
+classification-file: "{{DIR}}/empty"
+reference-config-file: "{{DIR}}/empty"
+threshold-file: "{{DIR}}/empty"
+security: {lua: {allow-rules: false}}
+runmode: single
+max-pending-packets: 1024
+defrag: {memcap: 4mb, hash-size: 1024, trackers: 1024, max-frags: 1024, prealloc: no, timeout: 5}
+flow: {memcap: 24mb, hash-size: 16384, prealloc: 1000, emergency-recovery: 30, managers: 1, recyclers: 1}
+flow-timeouts:
+  default: {new: 5, established: 5, closed: 0, bypassed: 5, emergency-new: 2, emergency-established: 2, emergency-closed: 0, emergency-bypassed: 2}
+  tcp: {new: 5, established: 5, closed: 1, bypassed: 5, emergency-new: 2, emergency-established: 2, emergency-closed: 0, emergency-bypassed: 2}
+  udp: {new: 5, established: 5, bypassed: 5, emergency-new: 2, emergency-established: 2, emergency-bypassed: 2}
+stream:
+  memcap: 24mb
+  checksum-validation: no
+  # Only the first packets come, so a connection's data is looked at as it arrives.
+  inline: yes
+  midstream: yes
+  prealloc-sessions: 1000
+  reassembly: {memcap: 32mb, depth: 64kb, toserver-chunk-size: 2560, toclient-chunk-size: 2560, randomize-chunk-size: no}
+host: {hash-size: 1024, prealloc: 100, memcap: 2mb}
+ippair: {hash-size: 1024, prealloc: 100, memcap: 2mb}
+detect: {profile: low, sgh-mpm-context: single, inspection-recursion-limit: 3000}
+mpm-algo: ac
+spm-algo: bm
+exception-policy: ignore
+app-layer:
+  protocols:
+    tls: {enabled: yes, detection-ports: {dp: 443}, ja3-fingerprints: no, ja4-fingerprints: no}
+    quic: {enabled: yes}
+    http: {enabled: yes, libhtp: {default-config: {personality: IDS, request-body-limit: 4kb, response-body-limit: 4kb}}}
+    # A protocol that isn't named here would be on.
+    ftp: {enabled: no}
+    smtp: {enabled: no}
+    ssh: {enabled: no}
+    imap: {enabled: no}
+    smb: {enabled: no}
+    dcerpc: {enabled: no}
+    enip: {enabled: no}
+    nfs: {enabled: no}
+    ntp: {enabled: no}
+    ftp-data: {enabled: no}
+    tftp: {enabled: no}
+    ike: {enabled: no}
+    krb5: {enabled: no}
+    dhcp: {enabled: no}
+    sip: {enabled: no}
+    rfb: {enabled: no}
+    mqtt: {enabled: no}
+    pgsql: {enabled: no}
+    telnet: {enabled: no}
+    websocket: {enabled: no}
+    ldap: {enabled: no}
+    doh2: {enabled: no}
+    rdp: {enabled: no}
+    http2: {enabled: no}
+    bittorrent-dht: {enabled: no}
+    pop3: {enabled: no}
+    mdns: {enabled: no}
+    snmp: {enabled: no}
+    modbus: {enabled: no}
+    dnp3: {enabled: no}
+    dns: {tcp: {enabled: no}, udp: {enabled: no}}

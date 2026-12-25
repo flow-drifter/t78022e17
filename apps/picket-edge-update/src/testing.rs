@@ -56,7 +56,7 @@ pub struct State {
     /// `systemctl` command lines (prefix match) that fail, with how many more times.
     pub fail: Vec<(String, u32)>,
     pub units_out: HashMap<String, Vec<u8>>,
-    pub payloads: HashMap<[u8; 32], [Vec<u8>; 3]>,
+    pub payloads: HashMap<[u8; 32], [Vec<u8>; BINARIES.len()]>,
     pub sender: Option<std::thread::JoinHandle<io::Result<u8>>>,
     pub ready: Ready,
     pub data_dir: String,
@@ -893,7 +893,7 @@ impl World {
         );
     }
 
-    /// Runs `install` of `version` from a source directory holding its three binaries.
+    /// Runs `install` of `version` from a source directory holding its four binaries.
     pub fn install(&self, version: &str, force: bool) -> crate::error::Result<InstallReport> {
         for b in BINARIES {
             self.write_src_binary(self.src_dir(), b, format!("#!{b} {version}\n"));

@@ -24,7 +24,7 @@ fn main() -> ExitCode {
     if matches!(cli::parse(&args), Ok(cli::Command::Update { .. })) {
         picket_edge_update::relay_logs();
     }
-    // `install` copies the three binaries next to this one.
+    // `install` copies the four binaries next to this one.
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));

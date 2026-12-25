@@ -28,6 +28,10 @@ MINIMUM_AGE = timedelta(days=3)
 # Renovate proposes most tools' releases within 10 days (a 3-day wait and weekly runs). One still
 # pending after this was missed or not merged.
 RENOVATE_AGE = timedelta(days=14)
+# Suricata and those of the libraries built into it that have releases on GitHub
+# (packaging/suricata/sources.txt).
+SURICATA = {"suricata": "OISF/suricata", "pcre2": "PCRE2Project/pcre2", "jansson": "akheron/jansson",
+            "yaml": "yaml/libyaml", "zlib": "madler/zlib"}
 ACCEPTED = toml(TOOLS / "accepted.toml")
 STABLE = re.compile(r"v?\d+(?:\.\d+)+(?:\+.*)?")
 
@@ -133,6 +137,10 @@ def daily(pins):
         # Renovate leaves cargo-deny out (.github/renovate.json5).
         age = MINIMUM_AGE if tool == "cargo-deny" else RENOVATE_AGE
         updates[tool] = github_update(tool, pins[tool], repo, age)
+    for library, repo in SURICATA.items():
+        # Suricata's releases mostly fix vulnerabilities, whose details follow two weeks later.
+        age = timedelta(0) if library == "suricata" else MINIMUM_AGE
+        updates[library] = github_update(library, pins[library], repo, age)
     updates["cargo-deb"] = crate_update(pins["cargo-deb"], fetch("https://crates.io/api/v1/crates/cargo-deb"),
                                         RENOVATE_AGE)
     for tool, update in updates.items():

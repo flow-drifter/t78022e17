@@ -14,9 +14,9 @@ use crate::api::Pending;
 use crate::fsx::Dir;
 use crate::system::System;
 
-/// The edge and admin socket use group picket. The helper has it as a
-/// supplementary group. Only root may change the installed release.
-pub(crate) const INSTALLED_MODE: u32 = 0o750;
+/// Only root may change the installed release. Anyone may run it: the reader of names isn't in group
+/// picket, which gives access to the edge's admin socket.
+pub(crate) const INSTALLED_MODE: u32 = 0o755;
 
 const INCOMING: &str = ".incoming";
 pub const SOCKET: &str = ".update.sock";

@@ -34,7 +34,7 @@ use crate::update::{CURRENT, INTERRUPTED_FILE, read_current};
 pub struct InstallOptions {
     /// `--force`: install over a newer `bin/current` (a manual downgrade).
     pub force: bool,
-    /// Logical path under `root` holding the three binaries: the unpacked tarball, or
+    /// Logical path under `root` holding the four binaries: the unpacked tarball, or
     /// `bin/<version>/` itself when re-run from `bin/current`.
     pub src_dir: PathBuf,
     /// The version being installed: this binary's.
@@ -330,7 +330,7 @@ impl Owed {
     }
 }
 
-/// The release's three binaries, opened before anything changes, from a directory nobody but
+/// The release's four binaries, opened before anything changes, from a directory nobody but
 /// root can change, and never through a link. Otherwise picket-edge could swap in its own
 /// picket-edge-update (say the tarball was unpacked in its `releases/<version>/`) for the next
 /// update to run as root. Every directory from `root`'s `/` to `src_dir` (and through any symlink

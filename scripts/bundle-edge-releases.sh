@@ -25,11 +25,12 @@ destination="$tree/usr/share/picket-core/edge/$version"
 for arch in x86_64 aarch64; do
 	name="picket-edge-$version-$arch"
 	install -d -m 0755 "$destination/$name"
-	for file in manifest.json manifest.json.minisig picket-edge picket-edge-helper picket-edge-update; do
+	for file in manifest.json manifest.json.minisig picket-edge picket-edge-helper picket-edge-update suricata; do
 		install -m 0644 "$releases/$name/$file" "$destination/$name/"
 	done
 	cargo run --quiet --locked -p picket-release -- verify "$version" "$arch" "$destination/$name" "$key"
 done
+install -m 0644 "$releases/picket-edge-$version-x86_64/suricata-licenses.txt" "$tree/usr/share/picket-core/"
 guard_name="picket-unifi-guard-$version-aarch64"
 install -d -m 0755 "$destination/$guard_name"
 for file in manifest.json manifest.json.minisig picket-unifi-guard; do

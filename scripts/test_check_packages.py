@@ -376,7 +376,11 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
             subprocess.run(
                 ["objcopy", "--add-section", f".picket_version={stamp}", str(tdir / name)], check=True
             )
-        build = f'out="{out}"; tdir="{tdir}"; epoch=0; '
+        suricata = self.root / "suricata" / os.uname().machine
+        suricata.mkdir(parents=True)
+        for name in ("suricata", "suricata-licenses.txt"):
+            (suricata / name).write_text(name, encoding="ascii")
+        build = f'out="{out}"; tdir="{tdir}"; suricata_dir="{suricata.parent}"; epoch=0; '
         res = self._run_helper(
             build + 'edge_release 1.2.4 "$out/edge"; edge_symbols 1.2.4; edge_symbols_match 1.2.4'
         )
@@ -387,6 +391,8 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
         binaries = out / "edge" / shipped.parent.name
         for name in ("picket-edge", "picket-edge-helper", "picket-edge-update"):
             self.assertEqual((binaries / name).read_bytes(), (shipped.parent / name).read_bytes())
+        for name in ("suricata", "suricata-licenses.txt"):
+            self.assertEqual((shipped.parent / name).read_text(encoding="ascii"), name)
         self.assertEqual(shipped.stat().st_mode & 0o777, 0o755)
         sections = subprocess.run(
             ["readelf", "-S", "--wide", str(shipped)], capture_output=True, text=True, check=True
@@ -415,7 +421,11 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
             ["cc", "-g", "-Wl,--build-id", "-o", str(tdir / "picket-unifi-guard"), str(source)],
             check=True,
         )
-        build = f'out="{out}"; tdir="{tdir}"; epoch=0; '
+        suricata = self.root / "suricata" / os.uname().machine
+        suricata.mkdir(parents=True)
+        for name in ("suricata", "suricata-licenses.txt"):
+            (suricata / name).write_text(name, encoding="ascii")
+        build = f'out="{out}"; tdir="{tdir}"; suricata_dir="{suricata.parent}"; epoch=0; '
         res = self._run_helper(
             build
             + 'unifi_guard_release 1.2.4 "$out/unifi-guard"; '

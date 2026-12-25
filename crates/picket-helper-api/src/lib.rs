@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod diag_relay;
 pub mod helper;
+pub mod names;
 
 // Firewall enforcement mode on a protected interface (plain comment so schemars keeps the
 // OpenAPI schema for FwMode unchanged).

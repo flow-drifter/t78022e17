@@ -1,6 +1,6 @@
 # Signed edge release manifest
 
-A signed manifest binds the three stripped executables together. A release directory
+A signed manifest binds the four stripped executables together. A release directory
 `picket-edge-<version>-<arch>/` contains those files, `manifest.json` and
 `manifest.json.minisig`. The standalone installer archive and its signature sit beside
 the directory. Live updates transfer only the manifest, signature and requested executable files.
@@ -16,7 +16,7 @@ The manifest contains the following fields.
 | `format` | Integer `1` |
 | `version` | Three decimal components that fit in unsigned 64-bit integers, separated by dots, at most 64 bytes in total |
 | `arch` | `x86_64` or `aarch64` |
-| `binaries` | Exactly three entries in order, for `picket-edge`, `picket-edge-helper`, then `picket-edge-update` |
+| `binaries` | Exactly four entries in order, for `picket-edge`, `picket-edge-helper`, `picket-edge-update`, then `suricata` ([packaging/suricata](../packaging/suricata/README.md)) |
 
 Each entry contains `name`, `size` (1 byte through 256 MiB) and `blake3` (64 lowercase hex
 digits). Both size and digest refer to the uncompressed, stripped executable. An example
@@ -56,7 +56,7 @@ for a separate signing step.
 The verifier reads at most 16 KiB of manifest and 64 KiB of signature plus one byte
 each to detect oversized inputs. It verifies the signature before decoding JSON.
 It checks the version and architecture against the requested release and local host.
-It rejects unknown fields, duplicate fields and any change to the three names or their
+It rejects unknown fields, duplicate fields and any change to the four names or their
 order. Only fixed names from the verifier are passed to the caller to open.
 
 ## Core packages
@@ -83,11 +83,11 @@ edge restarts, then checks DNS answers that require both block and allow rules.
 
 ## Installed permissions
 
-Fresh installs and updates publish the version directory and its three binaries
-as `root:picket` with mode `0750`. Only root can change the installation. The edge
+Fresh installs and updates publish the version directory and its four binaries
+as `root:picket` with mode `0755`. Only root can change the installation. The edge
 runs with group `picket` and the helper unit includes it as a supplementary group.
-Run the installed CLI as root or an existing member of `picket`. This group also
-grants access to the admin socket.
+This group grants access to the admin socket, so the reader of connection names
+(`picket-edge-names.service`) runs outside it. That is why others may read the files.
 
 ## Live transfer
 

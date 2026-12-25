@@ -1047,7 +1047,7 @@ struct MockUpdaterState {
     fail_systemctl: Vec<(String, u32)>,
     units_json: Vec<u8>,
     /// When `Some`, stream these binary payloads to the updater instead of timing out.
-    payloads: std::collections::HashMap<[u8; 32], [Vec<u8>; 3]>,
+    payloads: std::collections::HashMap<[u8; 32], [Vec<u8>; picket_release::BINARIES.len()]>,
 }
 
 impl MockUpdaterSys {
