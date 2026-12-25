@@ -3,13 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
-use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use ipnet::{IpNet, Ipv4Net};
 use picket_unifi::ledger::{ResourceKind, StateLedger};
 
-use crate::command::system_command;
+use crate::command::{system_command, timed_out};
 use crate::config::{GuardConfig, Mode, Proto, ResolvedUids, ensure_config_unchanged, iface_pattern_matches};
 use crate::fail_fast;
 use crate::state::{
@@ -324,29 +324,15 @@ pub fn build_atomic_restore(
     Ok(out)
 }
 
-fn run_cmd(bin: &str, args: &[&str], stdin_data: Option<&str>) -> Result<std::process::Output> {
-    let mut cmd = system_command(bin);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-    if stdin_data.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    let mut child = cmd.spawn().with_context(|| format!("failed to spawn {bin}"))?;
-    if let Some(data) = stdin_data
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        stdin
-            .write_all(data.as_bytes())
-            .with_context(|| format!("failed writing stdin to {bin}"))?;
-    }
-    child
-        .wait_with_output()
-        .with_context(|| format!("failed waiting on {bin}"))
-}
+/// More than the 10 s that `iptables -w 10` waits for its own lock.
+const TOOL_LIMIT: Duration = Duration::from_secs(15);
 
-fn run_best_effort(bin: &str, args: &[&str]) {
-    drop(run_cmd(bin, args, None));
+fn run_cmd(bin: &str, args: &[&str], stdin_data: Option<&str>) -> Result<std::process::Output> {
+    system_command(bin)
+        .args(args)
+        .limit(TOOL_LIMIT)
+        .output_for(stdin_data.unwrap_or_default())
+        .with_context(|| format!("failed to run {bin}"))
 }
 
 fn run_checked(bin: &str, args: &[&str], stdin_data: Option<&str>) -> Result<String> {
@@ -365,7 +351,12 @@ fn run_checked(bin: &str, args: &[&str], stdin_data: Option<&str>) -> Result<Str
 
 fn modprobe_best_effort() {
     for module in ["iptable_raw", "ip6table_raw", "xt_owner"] {
-        run_best_effort("modprobe", &[module]);
+        drop(
+            system_command("modprobe")
+                .arg(module)
+                .limit(Duration::from_secs(5))
+                .output(),
+        );
     }
 }
 
@@ -1301,6 +1292,8 @@ fn apply_table_atomic(
         config_unchanged()?;
         match run_checked(restore, &["--noflush", "-w", "10"], Some(&payload)) {
             Ok(_) => return Ok(()),
+            // The other tables need the time more than another attempt.
+            Err(err) if timed_out(&err) => return Err(err),
             Err(err) => last_err = Some(err),
         }
     }
@@ -1432,15 +1425,23 @@ pub fn apply_rules(
         return Ok(());
     }
 
-    modprobe_best_effort();
     let config_unchanged = || ensure_config_unchanged(config_path, cfg);
 
     // Attempt IPv4 *raw, IPv6 *raw, and IPv4 *nat independently so one failure does not leave
     // the other family completely unguarded.
     let mut errors = Vec::new();
     for (family, rules) in [(Family::V4, &raw_v4), (Family::V6, &raw_v6)] {
-        if let Err(err) = apply_table_atomic(family, "raw", "OUTPUT", RAW_CHAINS[0], rules, &config_unchanged)
-        {
+        let load = || apply_table_atomic(family, "raw", "OUTPUT", RAW_CHAINS[0], rules, &config_unchanged);
+        // Nothing comes before the chains that could hang. The kernel loads the modules by itself; ask
+        // for them only where it doesn't.
+        let loaded = load().or_else(|err| {
+            if timed_out(&err) {
+                return Err(err);
+            }
+            modprobe_best_effort();
+            load()
+        });
+        if let Err(err) = loaded {
             errors.push(format!("{} *raw: {err:#}", family.label()));
         }
     }

@@ -223,9 +223,21 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
        `hci*` adapters, and unloads dynamically loaded Bluetooth modules from `/proc/modules`.
        Set `"bluetooth_block": { "enabled": false }` to disable and remove the managed block
        files.
-   - A guard that hangs keeps neither the gateway from starting nor later checks from running:
-     systemd ends `apply` after 2 minutes, `apply-files` after 3 and a check after 10
-     (`TimeoutStartSec=`), and gives up on a process it can't kill about 40 s later.
+   - **A guard that hangs** keeps neither the gateway from starting nor later checks from running.
+     Every wait has a limit: 30 s for a program (`iptables` 15 s, `ip` 10 to 15 s, `modprobe` 5 s, a
+     Bluetooth service to stop 100 s, `systemctl` in `install` and `uninstall` 120 s), 15 s for a
+     call to the UniFi API, and 10 s, 130 s and 120 s for the guard's locks on the firewall,
+     `unifi-state.json` and the UniFi controller. All waits of one run together get 90 s in `apply`,
+     150 s in `apply-files`, 9 minutes in a check, which starts no change in UniFi in the last 4 of
+     them, and 20 s in the step before `unifi-core` starts. At a limit the step fails with an error,
+     nothing is opened, and the next check tries again; `apply` and a check also write why into the
+     status file. For a process that hangs in the kernel, systemd ends `apply` after 2 minutes,
+     `apply-files` after 3 and a check after 10 (`TimeoutStartSec=`), and gives up on it about 40 s
+     later. It restarts `watch` when that shows no sign of life for 20 minutes (`WatchdogSec=`).
+   - **If `iptables` itself hangs at every try,** the gateway starts its networks without the guard's
+     chains, because a gateway that can't be reached can't be repaired either. Until a retry of
+     `apply` (every 5 s after it failed) or a check loads them, the gateway's own traffic can leave.
+     The check fails and Picket raises its alert.
    - `apply-files` (and `systemctl reload picket-unifi-guard-files.service`) reconciles all
      managed integration files live (testing nginx and syslog-ng configs with automatic rollback on
      failure), and `check --repair` detects and restores missing or drifted files (and re-blocks

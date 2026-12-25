@@ -3,14 +3,22 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger};
+
+use crate::command::lock_deadline;
 
 pub const STATE_FILENAME: &str = "unifi-state.json";
 pub const CONTROLLER_LOCK_FILENAME: &str = "unifi-controller.lock";
 pub const STATE_LOCK_FILENAME: &str = "unifi-state.lock";
 pub const STATE_FILE_MODE: u32 = 0o600;
+/// Another run may hold it for several calls to the UniFi API, with 15 s each, and a wait for UniFi.
+const CONTROLLER_LOCK_LIMIT: Duration = Duration::from_secs(120);
+/// Longer than another run holds it, for up to four calls of nginx with 30 s each: a UniFi object
+/// just created must be recorded.
+const STATE_LOCK_LIMIT: Duration = Duration::from_secs(130);
 
 /// Returns the state ledger path sibling to `config_path`.
 ///
@@ -177,11 +185,27 @@ fn remove_one_lock_file(lock_path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn acquire_flock(lock_path: &Path, label: &str) -> Result<fs::File> {
+fn acquire_flock(lock_path: &Path, label: &str, limit: Duration) -> Result<fs::File> {
+    let ends = lock_deadline(limit);
     for _ in 0..MAX_LOCK_RETRIES {
         let file = open_lock_file(lock_path, label)?;
-        file.lock()
-            .with_context(|| format!("cannot acquire exclusive {label} on {}", lock_path.display()))?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < ends => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(fs::TryLockError::WouldBlock) => bail!(
+                    "gave up waiting for the {label} on {}: another run of the guard holds it",
+                    lock_path.display()
+                ),
+                Err(fs::TryLockError::Error(err)) => {
+                    return Err(err).with_context(|| {
+                        format!("cannot acquire exclusive {label} on {}", lock_path.display())
+                    });
+                }
+            }
+        }
         let meta = file
             .metadata()
             .with_context(|| format!("cannot stat {label} {}", lock_path.display()))?;
@@ -213,7 +237,7 @@ pub struct StateFileLock(
 
 pub fn acquire_controller_lock(state_path: &Path) -> Result<ControllerLock> {
     let lock_path = lock_dir_for(state_path).join(CONTROLLER_LOCK_FILENAME);
-    acquire_flock(&lock_path, "controller lock").map(ControllerLock)
+    acquire_flock(&lock_path, "controller lock", CONTROLLER_LOCK_LIMIT).map(ControllerLock)
 }
 
 /// Non-blocking attempt to acquire [`ControllerLock`]. Returns `Ok(None)` when another process
@@ -243,7 +267,7 @@ pub fn try_acquire_controller_lock(state_path: &Path) -> Result<Option<Controlle
 
 pub fn acquire_state_file_lock(state_path: &Path) -> Result<StateFileLock> {
     let lock_path = lock_dir_for(state_path).join(STATE_LOCK_FILENAME);
-    acquire_flock(&lock_path, "state file lock").map(StateFileLock)
+    acquire_flock(&lock_path, "state file lock", STATE_LOCK_LIMIT).map(StateFileLock)
 }
 
 /// Loads `unifi-state.json` assuming [`StateFileLock`] is already held by the caller.
@@ -561,5 +585,19 @@ mod tests {
         let nonempty_err = remove_lock_files(&state_path).unwrap_err();
         assert!(format!("{nonempty_err:#}").contains("non-empty"));
         assert!(ctrl_lock.try_exists().unwrap());
+    }
+
+    #[test]
+    fn a_lock_another_run_keeps_is_given_up_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock_path = tmp.path().join(STATE_LOCK_FILENAME);
+        let held = acquire_flock(&lock_path, "state file lock", Duration::ZERO).unwrap();
+        let err = acquire_flock(&lock_path, "state file lock", Duration::from_millis(50)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("another run of the guard holds it"),
+            "{err:#}"
+        );
+        drop(held);
+        acquire_flock(&lock_path, "state file lock", Duration::ZERO).unwrap();
     }
 }

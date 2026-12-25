@@ -3,6 +3,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
@@ -295,7 +296,8 @@ impl BluetoothControl for SystemBluetooth {
         }
         let out = system_command("systemctl")
             .args(["stop", unit])
-            .stdin(Stdio::null())
+            // Longer than the 90 s systemd gives a service to stop.
+            .limit(Duration::from_secs(100))
             .output()
             .with_context(|| format!("failed executing `systemctl stop {unit}`"))?;
         if out.status.success() {

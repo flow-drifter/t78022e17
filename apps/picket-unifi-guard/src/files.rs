@@ -568,7 +568,7 @@ fn lock_and_load_ledger_best_effort(state_path: &Path) -> Result<LockedLedger> {
 }
 
 /// Like [`lock_and_load_ledger_best_effort`], for files that restrict something: the wait for the
-/// lock has no limit, and an older configuration must not remove those of a newer one.
+/// lock may be long, and an older configuration must not remove those of a newer one.
 fn lock_and_load_ledger_for_config(paths: ManagedFilePaths<'_>) -> Result<LockedLedger> {
     let locked = lock_and_load_ledger_best_effort(paths.state_path)?;
     paths.ensure_config_unchanged()?;

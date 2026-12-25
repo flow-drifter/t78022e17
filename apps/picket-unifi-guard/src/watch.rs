@@ -1,6 +1,9 @@
 use std::collections::BTreeSet;
+use std::env;
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
 use std::net::Ipv4Addr;
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::mpsc;
@@ -161,6 +164,25 @@ fn apply_reconcile_step(
     }
 }
 
+/// How often the loop shows systemd that it still runs, well within `WatchdogSec=` of the unit.
+const ALIVE_INTERVAL: Duration = Duration::from_secs(300);
+
+/// systemd restarts a watcher that hangs and stops calling this. The unit stays active meanwhile, so
+/// a check can't tell.
+fn tell_systemd_alive() {
+    if let Some(socket) = env::var_os("NOTIFY_SOCKET")
+        && let Err(err) = signal_alive(&socket)
+    {
+        eprintln!("WARNING: watch cannot reach systemd's watchdog: {err}");
+    }
+}
+
+fn signal_alive(socket: &OsStr) -> std::io::Result<()> {
+    let from = UnixDatagram::unbound()?;
+    from.set_nonblocking(true)?;
+    from.send_to(b"WATCHDOG=1", socket).map(drop)
+}
+
 /// Runs the event loop for one `ip -4 monitor address` event stream until `StreamEnded` or channel
 /// disconnect. Performs an immediate startup reconcile so offline WAN IP changes are caught right
 /// away without waiting for the next netlink event.
@@ -182,10 +204,11 @@ pub fn run_watch_stream(
     );
 
     loop {
-        let event = match next_retry {
-            Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                Ok(ev) => Some(ev),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
+        tell_systemd_alive();
+        let until_retry = next_retry.map(|at| at.saturating_duration_since(Instant::now()));
+        match rx.recv_timeout(until_retry.unwrap_or(ALIVE_INTERVAL).min(ALIVE_INTERVAL)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if next_retry.is_some_and(|at| at <= Instant::now()) {
                     apply_reconcile_step(
                         backend,
                         last_synced_local,
@@ -193,18 +216,9 @@ pub fn run_watch_stream(
                         &mut retry_attempt,
                         &mut next_retry,
                     );
-                    continue;
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            },
-            None => match rx.recv() {
-                Ok(ev) => Some(ev),
-                Err(mpsc::RecvError) => return,
-            },
-        };
-
-        match event {
-            Some(WatchEvent::AddressChanged) => {
+            }
+            Ok(WatchEvent::AddressChanged) => {
                 // Any fresh address event supersedes an old retry schedule.
                 retry_attempt = 0;
                 next_retry = None;
@@ -221,7 +235,7 @@ pub fn run_watch_stream(
                     DrainOutcome::StreamEnded => return,
                 }
             }
-            Some(WatchEvent::StreamEnded) | None => return,
+            Ok(WatchEvent::StreamEnded) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
     }
 }
@@ -507,6 +521,18 @@ pub fn run_watch(config_path: &Path, state_path: &Path, debounce: Duration) -> R
 mod tests {
     use super::*;
     use crate::iptables::{backstop_snat_coverage_from_dump, parse_table_save};
+
+    #[test]
+    fn systemd_gets_the_sign_of_life() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("notify");
+        assert!(signal_alive(path.as_os_str()).is_err());
+        let systemd = UnixDatagram::bind(&path).unwrap();
+        signal_alive(path.as_os_str()).unwrap();
+        let mut buf = [0; 32];
+        let len = systemd.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..len], b"WATCHDOG=1");
+    }
 
     #[test]
     fn filters_relevant_ip_monitor_lines() {

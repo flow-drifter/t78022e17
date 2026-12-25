@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::command::system_command;
+use crate::command::{SystemCommand, deadline, ensure_time_for_unifi, system_command};
 use crate::config::{
     DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, GuardConfig, HealthReportConfig,
     Mode, ProbeTarget, ResolvedUids, Role, iface_pattern_matches, load_config, lookup_system_user,
@@ -309,13 +309,12 @@ fn spawn_probe_as_uid(uid: u32, gid: u32, target: &ProbeTarget, timeout_secs: f6
         "--timeout-ms",
         &timeout_arg,
     ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
     .uid(uid)
     .gid(gid);
 
-    let out = match cmd.output() {
+    // Longer than its own limit, which covers all it does but its start.
+    let limit = Duration::from_millis(timeout_ms) + Duration::from_secs(10);
+    let out = match SystemCommand::new(cmd, limit).output() {
         Ok(o) => o,
         Err(err) => return ProbeOutcome::Error(format!("spawn failed: {err}")),
     };
@@ -429,7 +428,7 @@ pub(crate) fn run_ip(args: &[&str]) -> Result<String> {
     let cmd = format!("ip {}", args.join(" "));
     let out = system_command("ip")
         .args(args)
-        .stdin(Stdio::null())
+        .limit(Duration::from_secs(10))
         .output()
         .with_context(|| format!("failed executing `{cmd}`"))?;
     if !out.status.success() {
@@ -1143,8 +1142,8 @@ pub fn push_health_report(cfg: &HealthReportConfig, report: &HealthStatusReport)
         .context("failed to start tokio runtime for health report push")?;
     let reply = rt
         .block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(10),
+            tokio::time::timeout_at(
+                deadline(Duration::from_secs(10)).into(),
                 client.post_json(&cfg.path, &body, MAX_SMALL),
             )
             .await
@@ -1487,6 +1486,7 @@ fn refresh_backstop_snat(
         force_recreate: true,
     };
     provision_if_missing(gaps, || {
+        ensure_time_for_unifi()?;
         provision_unifi(cfg, &mut client, opts, &local_ips, Some(state_path))?;
         settle_backstop_snat(&lock, cfg, &desired_set, state_path)
     })
