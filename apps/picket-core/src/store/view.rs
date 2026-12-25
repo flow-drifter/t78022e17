@@ -13,11 +13,11 @@ use std::sync::{Arc, Weak};
 
 use picket_rules::ip::IpRange;
 
-use super::Result;
 use super::filter::{self, Filter};
 use super::fs::FsRef;
 use super::record::{Rec, Sect};
 use super::segment::{Cursor, SeekCache, SegMeta, SegWriter, Segment};
+use super::{Result, StoreError};
 
 /// One section of several segments as one stream, newest record of each entry.
 pub struct Merge {
@@ -355,7 +355,8 @@ pub fn at_addr(segs: &[Arc<Segment>], first: &[u8; 16], out: &mut Vec<Rec>) -> R
 }
 
 /// Writes the entries of `segs` to one new segment, in bounded steps: the merge of a feed's
-/// deltas, or its fold into a new base.
+/// deltas, or its fold into a new base. A failure of the new segment or of its temporary files is
+/// a [`StoreError::Scratch`]: only one of reading `segs` can say that the feed is damaged.
 pub struct Rewrite {
     segs: Vec<Arc<Segment>>,
     writer: Option<SegWriter>,
@@ -368,7 +369,7 @@ impl Rewrite {
     /// Starts writing the entries of `segs` (oldest first) to `path`.
     pub fn start(fs: &FsRef, segs: Vec<Arc<Segment>>, path: &Path, staging: &Path) -> Result<Rewrite> {
         Ok(Rewrite {
-            writer: Some(SegWriter::create(fs, path, staging)?),
+            writer: Some(SegWriter::create(fs, path, staging).map_err(StoreError::scratch)?),
             segs,
             sect: 0,
             merge: None,
@@ -397,7 +398,7 @@ impl Rewrite {
                 left -= 1;
                 if keep(&rec) {
                     if let Some(w) = self.writer.as_mut() {
-                        w.add(&rec)?;
+                        w.add(&rec).map_err(StoreError::scratch)?;
                     }
                 } else {
                     self.dropped += 1;
@@ -407,7 +408,7 @@ impl Rewrite {
             self.sect += 1;
         }
         match self.writer.take() {
-            Some(w) => Ok(Some(w.finish()?)),
+            Some(w) => Ok(Some(w.finish().map_err(StoreError::scratch)?)),
             None => super::misuse("rewrite stepped after it finished"),
         }
     }
@@ -629,6 +630,50 @@ pub(crate) mod tests {
         }
         m.seek(b"zzzz").unwrap();
         assert!(m.pull().unwrap().is_none());
+    }
+
+    /// The segment a rewrite writes is not the feed's yet: a device that can't write it fails the
+    /// step and says nothing about the feed's own files.
+    #[test]
+    fn a_fault_in_the_file_a_rewrite_writes_is_no_damage_to_the_feed() {
+        use super::super::fs::{Fault, Op};
+
+        let (fs, m) = mem();
+        let segs: Vec<Arc<Segment>> = (0..2u64)
+            .map(|s| {
+                let path = format!("/d/staging/{s}.seg");
+                let recs = (0..50u64).map(|i| name(i * 2 + s + 1, &format!("n{i}-{s}.example"), 4));
+                write(&fs, &path, recs.collect());
+                Segment::open(&fs, Path::new(&path), None).unwrap()
+            })
+            .collect();
+        let rewrite = || -> Result<()> {
+            let out = Path::new("/d/staging/m.seg");
+            let mut rw = Rewrite::start(&fs, segs.clone(), out, Path::new("/d/staging"))?;
+            while rw.step(17, &mut |_| true)?.is_none() {}
+            Ok(())
+        };
+
+        for op in [Op::Create, Op::Write, Op::Sync] {
+            m.count_only(&[op]);
+            let before = m.calls();
+            rewrite().unwrap();
+            let calls = m.calls() - before;
+            assert!(calls > 0, "{op:?}");
+            for n in 0..calls {
+                m.fail_at(n, Fault::Device);
+                let e = rewrite().unwrap_err();
+                assert!(matches!(e, StoreError::Scratch(_)), "{op:?} {n}: {e:?}");
+                assert!(!e.is_damage(), "{op:?} {n}: {e:?}");
+                m.heal();
+            }
+        }
+
+        // The same fault while it reads the feed's segments is damage.
+        m.count_only(&[Op::Read]);
+        m.fail_at(0, Fault::Device);
+        let e = rewrite().unwrap_err();
+        assert!(e.is_damage(), "{e:?}");
     }
 
     #[test]

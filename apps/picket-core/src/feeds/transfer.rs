@@ -59,6 +59,7 @@ use crate::config::{Actor, EntityKind, Op};
 use crate::modules::download::ctx::{SyncStageWriter, stage_sync_in};
 use crate::state::SharedState;
 use crate::store::feed::{FeedView, Registry};
+use crate::store::record::{Rec, has_conditions};
 use crate::store::sort::{Spool, SpoolWriter, temp_name};
 use crate::web::download::BodyWriter;
 use picket_rules::formats::Gives;
@@ -117,7 +118,8 @@ impl ExportSettings {
     /// entries are still the previous format's lines, and an export says so; a `misp-warninglist`
     /// run's list `type` likewise. `open` counts the entries of each rule type, and `signatures` is
     /// whether the feed has original Suricata signatures: after an edit that drops a type, they stay
-    /// until the feed is read again.
+    /// until the feed is read again. The rule policy is the run's too, and [`keep_covering`]
+    /// adds the options that cover a rule from an earlier one.
     fn of(
         def: &FeedDef,
         run: Option<&super::store::RunRow>,
@@ -160,7 +162,9 @@ impl ExportSettings {
             file: def.file.clone(),
             format,
             format_options,
-            rule_policy: def.rule_policy.resolved(def.is_manual()),
+            rule_policy: params
+                .map_or(&def.rule_policy, |p| &p.rule_policy)
+                .resolved(def.is_manual()),
             modes,
             category: def.category,
             misp_type,
@@ -177,6 +181,36 @@ impl ExportSettings {
             .filter(|(_, spec)| spec.mode == Mode::Drop)
             .map(|(t, _)| t)
             .collect()
+    }
+}
+
+/// Sets each option of `policy` that covers the listed entry `r` to `keep`. After an edit to `drop`,
+/// such an entry stays until the feed is read again, and a feed made from the export would drop it.
+fn keep_covering(policy: &mut RulePolicy, r: &Rec) {
+    use picket_rules::policy::PolicyOption as Covering;
+    let keep = Some(PolicyOption::Keep);
+    if [policy.redirects, policy.client_rules, policy.browser_changes] == [keep; 3] {
+        return;
+    }
+    // No option covers a DNS or IP rule without a condition or an answer: most entries need no parse.
+    if r.rule_type != RuleType::Browser && !has_conditions(&r.value_json) {
+        return;
+    }
+    let Some((_, rule)) = crate::compiler::source::stored_rule(
+        r.rule_type.as_str(),
+        r.kind.as_str(),
+        &r.key,
+        i64::from(r.flags),
+        &r.value_json,
+    ) else {
+        return;
+    };
+    for option in picket_rules::policy::covering(&rule) {
+        match option {
+            Covering::Redirects => policy.redirects = keep,
+            Covering::ClientRules => policy.client_rules = keep,
+            Covering::BrowserChanges => policy.browser_changes = keep,
+        }
     }
 }
 
@@ -479,7 +513,7 @@ pub async fn export(
             let dropped = settings.dropped();
             // Otherwise it stands with the entries of that rule from the same line, which may have been
             // read first where a condition dropped the browser rule.
-            let place_of = |v: &crate::store::feed::FeedView, r: &crate::store::record::Rec| {
+            let place_of = |v: &FeedView, r: &Rec| {
                 let mut place = (r.line_no.unwrap_or(0), r.id);
                 if format != FeedFormat::Adblock || r.rule_type != RuleType::Browser {
                     return Ok(Some(place));
@@ -498,13 +532,22 @@ pub async fn export(
                 }
                 Ok(Some(place))
             };
+            let policy = std::cell::RefCell::new(settings.rule_policy.clone());
+            let list = |v: &FeedView, r: &Rec| {
+                place_of(v, r).inspect(|place| {
+                    if place.is_some() {
+                        keep_covering(&mut policy.borrow_mut(), r);
+                    }
+                })
+            };
             let listed = match &view {
-                Some(v) => Some(super::browse::Exported::read(&reg, v, &|r| place_of(v, r)).map_err(|e| {
+                Some(v) => Some(super::browse::Exported::read(&reg, v, &|r| list(v, r)).map_err(|e| {
                     let e = super::browse::failed(&reg, v, e);
                     tracing::warn!(feed = %feed, error = %format!("{e:#}"), "cannot read a feed for its export");
                 })?),
                 None => None,
             };
+            settings.rule_policy = policy.into_inner();
             settings.left_out = listed.as_ref().map(|l| l.left_out).filter(|&n| n > 0);
             // `f` takes each entry. A line is conditional when read by itself it would also give a
             // browser rule, which the feed doesn't have with it and a condition drops.

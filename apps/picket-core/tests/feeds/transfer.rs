@@ -851,6 +851,68 @@ async fn an_export_keeps_a_rule_type_it_still_has_entries_of() {
     }
 }
 
+/// An export states the rule policy its entries were read with, and `keep` for an option that covers
+/// a rule the feed still has: under the policy as edited since, a feed made from it would drop them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_keeps_the_rules_a_later_rule_policy_drops() {
+    let srv = TestServer::start(&[HOST], |_s: &Seen| Reply::status(404)).await;
+    let c = core_with(Some(&srv)).await;
+    let def = |policy: &str| {
+        json!({"id": "got", "name": "got", "provider": "http", "format": "adblock",
+               "provider_config": {"url": format!("https://{HOST}/got.txt")},
+               "modes": {"dns": {"mode": "aggregate"}, "browser": {"mode": "aggregate"}},
+               "rule_policy": {"redirects": policy, "client_rules": policy, "browser_changes": policy}})
+    };
+    let merged = async |lines: &str, n: i64| {
+        let path = "/feeds/got/import?mode=merge";
+        let (st, v) = import(&c, path, lines.as_bytes().to_vec()).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let sql = "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted'";
+        wait_until("the import", || async {
+            count(&c, sql, "got").await >= n && !c.state.feeds.is_busy("got")
+        })
+        .await;
+    };
+    // Both export forms as new feeds, and the policy the export states.
+    let copies = async |step: &str| {
+        let got = entries(&c, "got");
+        for (form, query) in [("json", ""), ("file", "?as=file")] {
+            let r = get(&c, &format!("/feeds/got/export{query}")).await;
+            let copy = format!("{step}-{form}");
+            let path = format!("/feeds/import?id={copy}");
+            let (st, v) = import(&c, &path, r.bytes().await.unwrap().to_vec()).await;
+            assert_eq!(st, StatusCode::CREATED, "{v}");
+            runs_done(&c, &copy, 1).await;
+            assert_eq!(entries(&c, &copy), got, "{copy}");
+        }
+        get_json(&c, "/feeds/got/export").await["feed"]["rule_policy"].clone()
+    };
+
+    create_feed(&c, def("keep")).await;
+    merged(
+        "||ads.example^$client=kid\n||moved.example^$dnsrewrite=203.0.113.7\n",
+        1,
+    )
+    .await;
+    // Nothing reads the feed again after the edit, since it never had a download.
+    update_feed(&c, "got", def("drop")).await;
+    let read_with = json!({"redirects": "keep", "client_rules": "keep", "browser_changes": "keep"});
+    assert_eq!(copies("edited").await, read_with);
+
+    // The next import's run has the new policy, and the rules from before it are still there.
+    merged("||name.example^\n", 2).await;
+    let raws: Vec<String> = entries(&c, "got").into_iter().map(|e| e.1).collect();
+    for raw in [
+        "||ads.example^$client=kid",
+        "||moved.example^$dnsrewrite=203.0.113.7",
+        "||name.example^",
+    ] {
+        assert!(raws.iter().any(|r| r == raw), "{raws:?}");
+    }
+    let covering = json!({"redirects": "keep", "client_rules": "keep", "browser_changes": "drop"});
+    assert_eq!(copies("later").await, covering);
+}
+
 /// Imports both export forms of `feed` as new feeds; their entries, the same for both, and how many
 /// lines the export says it left out.
 async fn copied(c: &Core, feed: &str) -> (Vec<(String, String)>, Value) {
