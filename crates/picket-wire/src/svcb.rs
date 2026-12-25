@@ -1,9 +1,9 @@
 //! RFC 9460 checks on SVCB and HTTPS records hickory decoded, and the facts response checks use:
 //! the target name and the `ipv4hint`/`ipv6hint` addresses (rules.md §6).
 //!
-//! [`check`] runs on every SVCB/HTTPS record as it is read, in any section of a query or an
-//! upstream answer, whether or not the scrub keeps it: a record that fails is malformed (RFC 9460
-//! §2.2), like one hickory can't decode (edge.md §4 "Parsing", §7 step 1).
+//! [`check`] runs on every ServiceMode record (priority above 0) as it is read, in any section of
+//! a query or an upstream answer, whether or not the scrub keeps it: a record that fails is
+//! malformed (RFC 9460 §2.2), like one hickory can't decode.
 //!
 //! hickory's decoder already refuses SvcParamKeys that aren't in strictly increasing numeric
 //! order (so duplicates too), hints that aren't whole addresses, and empty `alpn` or
@@ -23,13 +23,12 @@
 //!   catches each on its own, so one can't hide another (a pointer that expands by as many bytes
 //!   as a `port` carries past its value).
 //!
-//! An AliasMode record (priority 0) received in a query or an answer never reaches hickory's
-//! decoder: recipients MUST ignore its SvcParams (RFC 9460 §2.4.2), and hickory interprets their
-//! values (refusing some an AliasMode record may carry, and rewriting others: it reads the first
-//! two bytes of a 3-byte `port` and writes back two). [`alias`] checks its structure alone, and
-//! the record is kept as its received bytes, so the edge forwards it unchanged (a covering RRSIG
-//! still verifies) and takes no hints from it. [`check`]'s AliasMode branch serves only
-//! [`rdata_facts`].
+//! An AliasMode record (priority 0) never reaches hickory's decoder: recipients MUST ignore its
+//! SvcParams (RFC 9460 §2.4.2), and hickory interprets their values (refusing some an AliasMode
+//! record may carry, and rewriting others: it reads the first two bytes of a 3-byte `port` and
+//! writes back two). [`alias`] checks its structure alone, and the record is kept as its received
+//! bytes, so the edge forwards it unchanged (a covering RRSIG still verifies) and takes no hints
+//! from it.
 
 use std::net::IpAddr;
 
@@ -62,11 +61,8 @@ pub fn rewrite_rdata(priority: u16, target: &str, params: &[(String, String)]) -
     };
     use hickory_proto::rr::rdata::{A, AAAA};
     use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
-    let target = if target == "." || target.is_empty() {
-        hickory_proto::rr::Name::root()
-    } else {
-        hickory_proto::rr::Name::from_ascii(target).ok()?
-    };
+    // `.` and an empty target are the root.
+    let target = hickory_proto::rr::Name::from_ascii(target).ok()?;
     let mut out_params = vec![];
     for (k, v) in params.iter().take(32) {
         let (key, value) = match k.as_str() {
@@ -135,13 +131,21 @@ pub fn rewrite_rdata(priority: u16, target: &str, params: &[(String, String)]) -
 }
 
 /// The facts of uncompressed HTTPS or SVCB RDATA, such as a `$dnsrewrite` value the edge answers
-/// with (edge.md §4: a rewrite's addresses go to the firewall). hickory decodes it; `None` when it
-/// can't, or when RFC 9460 forbids its parameters.
+/// with (a rewrite's addresses go to the firewall). `None` when hickory can't decode it, or when
+/// RFC 9460 forbids its parameters. Of an AliasMode record only the structure is checked: its
+/// parameters are ignored, so it has no hints.
 pub fn rdata_facts(record_type: u16, rdata: &[u8]) -> Option<SvcbFacts> {
     if !matches!(record_type, rtype::SVCB | rtype::HTTPS) {
         return None;
     }
     let len = u16::try_from(rdata.len()).ok()?;
+    if is_alias_rdata(rdata) {
+        let target = alias(rdata).ok()?;
+        return Some(SvcbFacts {
+            target: (!target.as_name().is_root()).then_some(target),
+            hints: Vec::new(),
+        });
+    }
     let mut d = BinDecoder::new(rdata);
     let svcb = match RData::read(&mut d, RecordType::from(record_type), Restrict::new(len)).ok()? {
         RData::SVCB(s) => s,
@@ -226,18 +230,12 @@ const DOHPATH: u16 = 7;
 const OHTTP: u16 = 8;
 const TLS_SUPPORTED_GROUPS: u16 = 9;
 
-/// Checks a decoded SVCB/HTTPS record against RFC 9460; `raw` is its RDATA as received.
+/// Checks a decoded ServiceMode SVCB/HTTPS record against RFC 9460; `raw` is its RDATA as received.
 pub(crate) fn check(svcb: &SVCB, raw: &[u8]) -> bool {
     // hickory writes the target uncompressed and in its received case, and every value in its
     // wire form, so a well-formed RDATA re-encodes to exactly its received bytes.
     let mut buf = Vec::with_capacity(raw.len());
     let mut enc = BinEncoder::new(&mut buf);
-    if is_alias(svcb) {
-        // RFC 9460 §2.4.2: the SvcParams are ignored; the priority and target must be as read.
-        return svcb.svc_priority.emit(&mut enc).is_ok()
-            && svcb.target_name.emit(&mut enc).is_ok()
-            && raw.starts_with(&buf);
-    }
     for (key, value) in &svcb.svc_params {
         if let SvcParamValue::Unknown(Unknown(data)) = value {
             let ok = match u16::from(*key) {
@@ -261,11 +259,6 @@ pub(crate) fn check(svcb: &SVCB, raw: &[u8]) -> bool {
     svcb.emit(&mut enc).is_ok() && buf == raw
 }
 
-/// An AliasMode record (RFC 9460 §2.4.2): priority 0.
-fn is_alias(svcb: &SVCB) -> bool {
-    svcb.svc_priority == 0
-}
-
 /// RFC 9460 §8: the `mandatory` keys strictly increase, never name `mandatory` itself, and are
 /// each in the record. hickory keeps the record's keys strictly increasing, so one merge pass over
 /// both lists does it.
@@ -285,11 +278,9 @@ fn mandatory_ok(list: &[SvcParamKey], svcb: &SVCB) -> bool {
     true
 }
 
-/// The hint addresses of a checked record, in order: `ipv4hint` then `ipv6hint`. An AliasMode
-/// record has none: its SvcParams are ignored (RFC 9460 §2.4.2).
+/// The hint addresses of a checked ServiceMode record, in order: `ipv4hint` then `ipv6hint`.
 pub(crate) fn hints(svcb: &SVCB) -> impl Iterator<Item = (IpAddr, bool)> + '_ {
-    let params: &[(SvcParamKey, SvcParamValue)] = if is_alias(svcb) { &[] } else { &svcb.svc_params };
-    params.iter().flat_map(|(_, v)| {
+    svcb.svc_params.iter().flat_map(|(_, v)| {
         let (v4, v6): (&[hickory_proto::rr::rdata::A], &[hickory_proto::rr::rdata::AAAA]) = match v {
             SvcParamValue::Ipv4Hint(IpHint(h)) => (h.as_slice(), &[]),
             SvcParamValue::Ipv6Hint(IpHint(h)) => (&[], h.as_slice()),

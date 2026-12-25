@@ -1,5 +1,5 @@
 //! Names: the query name in a fixed stack buffer with its wire label boundaries, owned names for
-//! extracted facts, the reversed-label form bundles look up, and log text (via `picket_api::names`).
+//! extracted facts, and log text (via `picket_api::names`).
 //!
 //! Every name here is held in lowercase uncompressed wire form (length-prefixed labels ending with
 //! the root byte). Names come only from hickory's decoder, from labels, or from presentation text,
@@ -141,8 +141,9 @@ fn parse_text(text: &str, mut each: impl FnMut(&[u8]) -> Result<(), NameError>) 
     each(&label)
 }
 
-/// A query name: ASCII-lowercased wire form in a fixed stack buffer with the offset of every
-/// label, so labels, suffixes and the reversed form come without allocating (edge.md §4).
+/// A query name: ASCII-lowercased wire form in a fixed stack buffer, so building one doesn't
+/// allocate. The offset of every label is kept too: a bundle lookup reads all labels, and walking
+/// the wire form for them made it 4 to 6% slower on some processors.
 #[derive(Clone)]
 pub struct QName {
     buf: [u8; MAX_WIRE],
@@ -211,22 +212,13 @@ impl QName {
         self.buf.get(from..from.checked_add(len)?)
     }
 
-    /// The labels, left to right; reversible for a right-to-left walk.
+    /// The labels, left to right, with their number known.
     pub fn labels(&self) -> QLabels<'_> {
         QLabels {
             name: self,
             front: 0,
             back: self.num_labels(),
         }
-    }
-
-    /// The reversed-label form for bundle lookups (bundles.md §6).
-    pub fn reversed(&self) -> ReversedName {
-        let mut r = ReversedName::empty();
-        for l in self.labels().rev() {
-            r.push(l);
-        }
-        r
     }
 
     pub fn log_text(&self) -> String {
@@ -283,16 +275,6 @@ impl<'a> Iterator for QLabels<'a> {
     }
 }
 
-impl DoubleEndedIterator for QLabels<'_> {
-    fn next_back(&mut self) -> Option<Self::Item> {
-        if self.front >= self.back {
-            return None;
-        }
-        self.back = self.back.saturating_sub(1);
-        self.name.label(self.back)
-    }
-}
-
 impl ExactSizeIterator for QLabels<'_> {}
 
 /// A borrowed name in lowercase uncompressed wire form, validated when its owner was built.
@@ -342,53 +324,20 @@ impl<'a> NameRef<'a> {
 
     /// True when `self` is `zone` or a name below it, comparing whole labels.
     pub fn is_at_or_below(self, zone: NameRef<'_>) -> bool {
-        self.0.len() >= zone.0.len() && {
-            // Walk label boundaries until the remaining suffix is as long as the zone.
-            let mut cur = self;
-            loop {
-                if cur.0.len() == zone.0.len() {
-                    break cur.0 == zone.0;
-                }
-                match cur.parent() {
-                    Some(p) if p.0.len() >= zone.0.len() => cur = p,
-                    _ => break false,
-                }
+        // Drop labels while the name is longer than the zone.
+        let mut cur = self;
+        while cur.0.len() > zone.0.len() {
+            match cur.parent() {
+                Some(p) => cur = p,
+                None => return false,
             }
         }
+        cur == zone
     }
 
     /// Log text (api.md §5): lowercase, bytes outside `a-z0-9-_` as `\DDD`; the root is `""`.
     pub fn log_text(self) -> String {
         picket_api::names::encode_labels(self.labels())
-    }
-
-    /// The reversed-label form for bundle lookups (bundles.md §6).
-    pub fn reversed(self) -> ReversedName {
-        let mut starts = [0u8; MAX_LABELS];
-        let mut n = 0usize;
-        let mut at = 0usize;
-        while let Some(&len) = self.0.get(at) {
-            if len == 0 {
-                break;
-            }
-            if let (Some(slot), Ok(a)) = (starts.get_mut(n), u8::try_from(at)) {
-                *slot = a;
-                n = n.saturating_add(1);
-            }
-            at = at.saturating_add(1).saturating_add(usize::from(len));
-        }
-        let mut r = ReversedName::empty();
-        for &s in starts.get(..n).unwrap_or(&[]).iter().rev() {
-            let s = usize::from(s);
-            let len = usize::from(self.0.get(s).copied().unwrap_or(0));
-            if let Some(l) = self
-                .0
-                .get(s.saturating_add(1)..s.saturating_add(1).saturating_add(len))
-            {
-                r.push(l);
-            }
-        }
-        r
     }
 
     pub fn to_wire_name(self) -> WireName {
@@ -490,10 +439,6 @@ impl WireName {
         self.as_name().log_text()
     }
 
-    pub fn reversed(&self) -> ReversedName {
-        self.as_name().reversed()
-    }
-
     /// Heap bytes this name holds beyond its inline size (for cache weighers).
     pub fn heap_size(&self) -> usize {
         if self.0.spilled() { self.0.capacity() } else { 0 }
@@ -512,90 +457,6 @@ impl<'a> From<&'a WireName> for NameRef<'a> {
     }
 }
 
-/// The reversed-label form of a name in a stack buffer: labels from the rightmost to the
-/// leftmost, joined by `.` (`ads.www.example.org` → `org.example.www.ads`), as a bundle's
-/// keys are written. Each suffix of the name is a prefix of this buffer that ends
-/// at a label boundary; a suffix that includes a label holding a `.` byte matches no key
-/// (rules.md §3), so [`ReversedName::suffix`] doesn't offer it.
-#[derive(Clone)]
-pub struct ReversedName {
-    buf: [u8; MAX_WIRE],
-    len: u8,
-    ends: [u8; MAX_LABELS],
-    n: u8,
-    /// How many labels from the right hold no `.` byte.
-    clean: u8,
-    dirty: bool,
-}
-
-impl ReversedName {
-    fn empty() -> Self {
-        Self {
-            buf: [0; MAX_WIRE],
-            len: 0,
-            ends: [0; MAX_LABELS],
-            n: 0,
-            clean: 0,
-            dirty: false,
-        }
-    }
-
-    /// Appends the next label (right to left). Names are validated, so this always fits.
-    fn push(&mut self, label: &[u8]) {
-        let mut at = usize::from(self.len);
-        if self.n > 0 {
-            if let Some(b) = self.buf.get_mut(at) {
-                *b = b'.';
-            }
-            at = at.saturating_add(1);
-        }
-        let end = at.saturating_add(label.len()).min(MAX_WIRE);
-        if let Some(dst) = self.buf.get_mut(at..end) {
-            dst.copy_from_slice(label.get(..end.saturating_sub(at)).unwrap_or(&[]));
-        }
-        self.len = u8::try_from(end).unwrap_or(u8::MAX);
-        if let Some(e) = self.ends.get_mut(usize::from(self.n)) {
-            *e = self.len;
-        }
-        self.n = self.n.saturating_add(1);
-        if label.contains(&b'.') {
-            self.dirty = true;
-        }
-        if !self.dirty {
-            self.clean = self.n;
-        }
-    }
-
-    /// The whole reversed form (`org.example.www.ads`); empty for the root.
-    pub fn as_bytes(&self) -> &[u8] {
-        self.buf.get(..usize::from(self.len)).unwrap_or(&[])
-    }
-
-    /// The key for the suffix made of the last `n` labels (`1 ≤ n ≤` the label count), or
-    /// `None` when one of those labels holds a `.` byte.
-    pub fn suffix(&self, n: usize) -> Option<&[u8]> {
-        if n == 0 || n > usize::from(self.clean) {
-            return None;
-        }
-        let end = usize::from(*self.ends.get(n.checked_sub(1)?)?);
-        self.buf.get(..end)
-    }
-
-    /// The keys of every suffix that can match, most specific first, with each suffix's label
-    /// count.
-    pub fn suffixes(&self) -> impl Iterator<Item = (usize, &[u8])> + '_ {
-        (1..=usize::from(self.clean))
-            .rev()
-            .filter_map(move |n| self.suffix(n).map(|k| (n, k)))
-    }
-}
-
-impl fmt::Debug for ReversedName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ReversedName({:?})", String::from_utf8_lossy(self.as_bytes()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,7 +467,7 @@ mod tests {
         assert_eq!(q.wire(), b"\x03ads\x03www\x07example\x03org\x00");
         assert_eq!(q.num_labels(), 4);
         assert_eq!(q.label(1), Some(&b"www"[..]));
-        assert_eq!(q.labels().next_back(), Some(&b"org"[..]));
+        assert_eq!(q.labels().last(), Some(&b"org"[..]));
         assert_eq!(q.log_text(), "ads.www.example.org");
         assert!(QName::root().as_name().is_root());
         assert_eq!(QName::from_text(".").unwrap().wire(), &[0]);
@@ -642,32 +503,6 @@ mod tests {
         assert_eq!(QName::from_text(&many).unwrap().num_labels(), 127);
         let more = vec!["a"; 128].join(".");
         assert_eq!(QName::from_text(&more), Err(NameError::NameTooLong));
-    }
-
-    #[test]
-    fn reversed_suffixes() {
-        let q = QName::from_text("ads.www.example.org").unwrap();
-        let r = q.reversed();
-        assert_eq!(r.as_bytes(), b"org.example.www.ads");
-        let s: Vec<_> = r.suffixes().collect();
-        assert_eq!(
-            s,
-            vec![
-                (4, &b"org.example.www.ads"[..]),
-                (3, &b"org.example.www"[..]),
-                (2, &b"org.example"[..]),
-                (1, &b"org"[..])
-            ]
-        );
-        assert_eq!(q.as_name().reversed().as_bytes(), r.as_bytes());
-
-        // A suffix that includes a dotted label matches no key (rules.md §3).
-        let d = QName::from_labels([&b"x"[..], b"a.b", b"example", b"org"]).unwrap();
-        let r = d.reversed();
-        assert_eq!(r.suffix(2), Some(&b"org.example"[..]));
-        assert_eq!(r.suffix(3), None);
-        assert_eq!(r.suffix(4), None);
-        assert_eq!(r.suffixes().count(), 2);
     }
 
     #[test]

@@ -64,15 +64,7 @@ fn structure_from_header() {
     // Size cap.
     let s = sent_for(ID, "example.com", rtype::A);
     assert_eq!(
-        check_answer(
-            &m.build(),
-            &s.sent(),
-            &AnswerLimits {
-                max_len: 20,
-                ..AnswerLimits::default()
-            }
-        )
-        .unwrap_err(),
+        check_answer(&[0; crate::MAX_MESSAGE + 1], &s.sent(), &AnswerLimits::default()).unwrap_err(),
         Invalid::TooLarge
     );
     // Not a response, not QUERY.
@@ -537,7 +529,6 @@ fn dname_synthesis_stays_within_the_section_bound() {
     use crate::answer::{DEFAULT_MAX_RRSET, MAX_SECTION_RECORDS};
     let edge = AnswerLimits {
         max_rrset: Some(DEFAULT_MAX_RRSET),
-        ..AnswerLimits::default()
     };
     let chain = [
         "a.old.example",
@@ -1459,7 +1450,6 @@ fn check_limited(
     let s = sent_for(ID, name, qtype);
     let limits = AnswerLimits {
         max_rrset: Some(max_rrset),
-        ..AnswerLimits::default()
     };
     check_answer(&m.build(), &s.sent(), &limits)
 }

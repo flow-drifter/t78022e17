@@ -522,7 +522,6 @@ impl UpstreamPool {
         AnswerLimits {
             // Past u16 is past the section bound anyway.
             max_rrset: (max != 0).then(|| u16::try_from(max).unwrap_or(u16::MAX)),
-            ..AnswerLimits::default()
         }
     }
 

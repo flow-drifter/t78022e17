@@ -76,26 +76,14 @@ pub const MAX_CNAME_HOPS: usize = 8;
 pub const MAX_EDE: usize = 8;
 
 /// The answer size caps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AnswerLimits {
-    /// The largest message accepted (default: the 65,535-byte DNS maximum; the edge may pass
-    /// its transport's receive limit).
-    pub max_len: usize,
     /// The most records one kept answer RRset (owner, type, class) may hold, counted after
     /// duplicates are removed; `None` (the default) for no limit beyond
     /// [`MAX_SECTION_RECORDS`]. The edge sets it for upstream answers (`limits.max_rrset_records`,
     /// default [`DEFAULT_MAX_RRSET`]); re-checks of answers already accepted (cache restores,
     /// core's replays) and lookups leave it unset.
     pub max_rrset: Option<u16>,
-}
-
-impl Default for AnswerLimits {
-    fn default() -> Self {
-        Self {
-            max_len: MAX_MESSAGE,
-            max_rrset: None,
-        }
-    }
 }
 
 /// What was sent: the answer must carry the same ID and question.
@@ -605,7 +593,7 @@ impl Analysis {
 /// Decodes and checks an answer and decides the scrub, without encoding (lookups stop here).
 pub(crate) fn analyze(msg: &[u8], sent: &SentQuery<'_>, limits: &AnswerLimits) -> Result<Analysis, Invalid> {
     // 1. Structure, from the header, before the body is decoded.
-    if msg.len() > limits.max_len.min(MAX_MESSAGE) {
+    if msg.len() > MAX_MESSAGE {
         return Err(Invalid::TooLarge);
     }
     let mut dec = BinDecoder::new(msg);

@@ -1706,7 +1706,6 @@ fn sample_answer(
     };
     let limits = picket_wire::answer::AnswerLimits {
         max_rrset: (max_rrset != 0).then(|| u16::try_from(max_rrset).unwrap_or(u16::MAX)),
-        ..Default::default()
     };
     Ok(picket_wire::answer::check_answer(&bytes, &sent, &limits).map(|a| a.facts))
 }

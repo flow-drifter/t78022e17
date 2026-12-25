@@ -1,8 +1,8 @@
-//! `svcb::rdata_facts` on arbitrary RDATA (build-and-test.md §4 "Fuzzing"): the facts of HTTPS or
-//! SVCB data the edge answers with, such as a `$dnsrewrite` value (edge.md §4). It never panics;
-//! data it accepts is well-formed per RFC 9460 (hickory re-encodes it byte for byte, so the target
-//! isn't compressed and no value carries extra bytes), and `domain` reads it with the same target
-//! and hints. The first byte picks the type: even SVCB, odd HTTPS.
+//! `svcb::rdata_facts` on arbitrary RDATA: the facts of HTTPS or SVCB data the edge answers with,
+//! such as a `$dnsrewrite` value. It never panics; data it accepts is well-formed per RFC 9460
+//! (in ServiceMode hickory re-encodes it byte for byte, so the target isn't compressed and no value
+//! carries extra bytes; an AliasMode record's parameters are ignored), and `domain` reads it with
+//! the same target and hints. The first byte picks the type: even SVCB, odd HTTPS.
 
 #![no_main]
 
