@@ -1860,6 +1860,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
                   id: 201,
                   key: "1:2000002",
                   raw: 'alert tls any any -> any any (tls.sni; content:"c2.example"; sid:2000002;)',
+                  disabled: true,
                   rule_type: "suricata",
                   kind: "original_signature",
                   effect: "alert",
@@ -1935,6 +1936,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     // 1. Payload-only Suricata feed defaults straight to original signatures.
     const onlyView = renderLive("/feeds/sig-only/records");
     expect(await screen.findByText(/sid:2000001/)).toBeInTheDocument();
+    expect(screen.getByText("suricata · alert")).toBeInTheDocument();
     expect(screen.queryByText("No matching records.")).not.toBeInTheDocument();
     onlyView.unmount();
 
@@ -1948,6 +1950,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
 
     fireEvent.click(screen.getByRole("button", { name: "View original signatures" }));
     expect(await screen.findByText(/sid:2000002/)).toBeInTheDocument();
+    expect(screen.getByText("suricata · disabled by its publisher")).toBeInTheDocument();
     const suriCall = api.calls.find(
       (c) => c.method === "GET" && c.path === "/feeds/sig-mixed/entries" && c.query.get("rule_type") === "suricata",
     );

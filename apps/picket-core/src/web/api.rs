@@ -1379,6 +1379,8 @@ pub struct IdentityInfo {
     /// The current root's download path on the downloads port (`services.root`; also on
     /// `services.downloads_http` when set).
     pub lanca_download: String,
+    /// The path on the same ports of the rules file with every Suricata feed's signatures.
+    pub suricata_rules: String,
     /// The service ports this run listens on, to link downloads and the metrics export.
     pub services: super::ServiceUrls,
     /// False while no UI is embedded in this build.
@@ -1417,6 +1419,7 @@ async fn identity(
         boot_id: s.metrics.core_boot.clone(),
         started_at: crate::util::ts(&s.edges.core_started_at(&s.clock)),
         lanca_download: "/lanca/ca.crt".into(),
+        suricata_rules: crate::lists::rules::Target::All.path(),
         services: super::service_urls(&s, authority.as_deref(), tls),
         ui_embedded: super::assets::embedded(),
         plain_http: !tls,

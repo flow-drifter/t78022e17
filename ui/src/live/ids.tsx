@@ -66,6 +66,7 @@ export function LiveIdsPage({ selectedId, go }: Readonly<{ selectedId?: string; 
   const detailQuery = useBundleDetail(selected?.id);
   const detail = detailQuery.data;
   const rulesUrl = resolveListDownloadUrl(identity, detail?.rules_file);
+  const allRulesUrl = resolveListDownloadUrl(identity, identity?.suricata_rules);
 
   return (
     <div className="live-scroll">
@@ -128,6 +129,16 @@ export function LiveIdsPage({ selectedId, go }: Readonly<{ selectedId?: string; 
                   onChange={(next) => go("ids", next)}
                 />
               </div>
+              {allRulesUrl && (statusesQuery.data ?? []).some((s) => s.rules_file) && (
+                <div className="suricata-download subscription">
+                  <strong>Original signatures of every feed (.rules)</strong>
+                  <p>
+                    For a Suricata sensor: add this address to suricata-update. It has the signatures of all Suricata
+                    feeds, whatever bundle they are in, since some depend on others.
+                  </p>
+                  <CopyValue key={allRulesUrl} value={allRulesUrl} label="Copy URL of all Suricata rules" />
+                </div>
+              )}
               {selected && (
                 <OriginalSignaturesSection
                   detail={detail}

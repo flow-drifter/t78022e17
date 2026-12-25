@@ -1,13 +1,18 @@
 //! Original Suricata signature storage (`feed_suricata_signatures`): Replace, Aggregate (by
 //! `(gid, sid)` with `rev` comparison and `expire_after`), and Ignore (`Mode::Drop`), kept
 //! distinct from extracted DNS and IP entries.
+//!
+//! A rule its publisher ships commented out is kept as a disabled signature: `suricata-update`
+//! enables some of them, for the flowbits that enabled rules check. It is served as a comment,
+//! gives no DNS or IP entries and isn't in the counts, which are of enabled signatures. Only the
+//! gates on a file's entries (`min_entries`, `max_entries`) count it, since it is stored too.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::BufRead;
 
 use jiff::Timestamp;
 use picket_rules::formats::{Directive, Gives, parse_directive};
-use picket_rules::suricata::{OriginalSignature, parse_original_signature};
+use picket_rules::suricata::{OriginalSignature, parse_disabled_signature, parse_original_signature};
 use rusqlite::{Connection, Transaction, params};
 
 use crate::config::model::Mode;
@@ -17,10 +22,32 @@ use crate::config::model::Mode;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagedSig {
     pub sig: OriginalSignature,
+    /// Commented out in the file.
+    pub disabled: bool,
     pub first_seen: Option<Timestamp>,
 }
 
-/// Diff counts for a feed's original Suricata signatures.
+/// Which signature `(gid, sid)` names.
+pub type SigKey = (u32, u32);
+
+/// What decides whether a signature is enabled after a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SigState {
+    pub rev: u32,
+    pub disabled: bool,
+}
+
+/// The state of each signature of a file.
+pub fn states(staged: &BTreeMap<SigKey, StagedSig>) -> HashMap<SigKey, SigState> {
+    let state = |s: &StagedSig| SigState {
+        rev: s.sig.rev,
+        disabled: s.disabled,
+    };
+    staged.iter().map(|(k, s)| (*k, state(s))).collect()
+}
+
+/// Diff counts for a feed's enabled original Suricata signatures: one that its publisher disables
+/// is removed, and one it enables again is added.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SigDiff {
     pub added: u64,
@@ -35,6 +62,9 @@ pub struct StoredSig {
     pub gid: u32,
     pub sid: u32,
     pub rev: u32,
+    /// Commented out by its publisher.
+    pub disabled: bool,
+    /// The rule as written, without the `#` of a disabled one.
     pub raw: String,
     pub action: String,
     pub msg: Option<String>,
@@ -49,9 +79,10 @@ pub struct StoredSig {
 /// like `picket_rules::formats::parse_lines`.
 ///
 /// Tracks `picket-first-seen` comment directives (clamped to `run_time`). Within one file,
-/// duplicate `(gid, sid)` entries keep the higher `rev` (or the later line when `rev` is equal)
-/// and the earliest `first_seen` timestamp. Lines that a Picket export marks as giving rules only
-/// ([`Gives::Rules`]) are no signatures. Comments, blank lines, and malformed rules are skipped
+/// duplicate `(gid, sid)` entries keep the higher `rev` (when it is equal an enabled one before a
+/// commented-out copy, then the later line) and the earliest `first_seen` timestamp. Lines that a
+/// Picket export marks as giving rules only ([`Gives::Rules`]) are no signatures. A commented-out
+/// rule is a disabled one. Other comments, blank lines, and malformed rules are skipped
 /// (malformed rules are already counted as syntax errors by `picket_rules::formats::parse_feed`).
 pub fn parse_from_reader<R: BufRead>(
     reader: R,
@@ -83,9 +114,8 @@ pub fn parse_from_reader_with_limit<R: BufRead>(
         };
         let text = text.trim_start_matches('\u{feff}');
         let trimmed = text.trim();
-        if let Some(comment) =
-            picket_rules::formats::comment_body(picket_rules::formats::Format::Suricata, trimmed)
-        {
+        let comment = picket_rules::formats::comment_body(picket_rules::formats::Format::Suricata, trimmed);
+        if let Some(comment) = comment {
             match parse_directive(comment, run_time) {
                 Some(Directive::Date(t)) => current_first_seen = Some(t),
                 Some(Directive::Reset | Directive::Invalid) => current_first_seen = None,
@@ -94,14 +124,15 @@ pub fn parse_from_reader_with_limit<R: BufRead>(
             if let Some(g) = Gives::parse(comment) {
                 gives = g;
             }
-            continue;
         }
         if gives == Gives::Rules {
             continue;
         }
-        let Some(sig) = parse_original_signature(text) else {
+        let Some(sig) = comment.map_or_else(|| parse_original_signature(text), parse_disabled_signature)
+        else {
             continue;
         };
+        let disabled = comment.is_some();
         let key = (sig.gid, sig.sid);
         match out.get_mut(&key) {
             Some(prev) => {
@@ -110,8 +141,9 @@ pub fn parse_from_reader_with_limit<R: BufRead>(
                     .unwrap_or(run_time)
                     .min(current_first_seen.unwrap_or(run_time));
                 prev.first_seen = (earliest < run_time).then_some(earliest);
-                if prev.sig.rev <= sig.rev {
+                if (prev.sig.rev, !prev.disabled) <= (sig.rev, !disabled) {
                     prev.sig = sig;
+                    prev.disabled = disabled;
                 }
             }
             None => {
@@ -119,6 +151,7 @@ pub fn parse_from_reader_with_limit<R: BufRead>(
                     key,
                     StagedSig {
                         sig,
+                        disabled,
                         first_seen: current_first_seen.filter(|t| *t < run_time),
                     },
                 );
@@ -128,43 +161,42 @@ pub fn parse_from_reader_with_limit<R: BufRead>(
     Ok(out)
 }
 
-/// Active original signature count for one feed.
+/// How many enabled original signatures a feed has.
 pub fn active_count(c: &Connection, feed: &str) -> rusqlite::Result<u64> {
     let n: i64 = c.query_row(
-        "SELECT count(*) FROM feed_suricata_signatures WHERE feed_id = ?1",
+        "SELECT count(*) FROM feed_suricata_signatures WHERE feed_id = ?1 AND disabled = 0",
         [feed],
         |r| r.get(0),
     )?;
     Ok(u64::try_from(n).unwrap_or(0))
 }
 
-/// Active original signature counts by feed id.
+/// How many enabled original signatures each feed has that stores any, disabled ones included.
 pub fn active_counts_by_feed(c: &Connection) -> rusqlite::Result<BTreeMap<String, u64>> {
-    let mut st = c.prepare("SELECT feed_id, count(*) FROM feed_suricata_signatures GROUP BY feed_id")?;
+    let mut st = c.prepare("SELECT feed_id, sig_count FROM feed_state WHERE sig_digest IS NOT NULL")?;
     let rows = st.query_map([], |r| {
-        let id: String = r.get(0)?;
         let n: i64 = r.get(1)?;
-        Ok((id, u64::try_from(n).unwrap_or(0)))
+        Ok((r.get(0)?, u64::try_from(n).unwrap_or(0)))
     })?;
     rows.collect()
 }
 
-/// Deduplicated active original signature count (distinct `(gid, sid)`) across `feeds`.
+/// How many enabled signatures a rules file of `feeds` has: of each `(gid, sid)`, the one with the
+/// highest revision counts, then the first feed's (`lists::rules`).
 pub fn distinct_count_for_feeds(c: &Connection, feeds: &[&str]) -> rusqlite::Result<u64> {
-    if feeds.is_empty() {
-        return Ok(0);
+    if let [feed] = feeds {
+        return active_count(c, feed);
     }
-    if feeds.len() == 1 {
-        return active_count(c, feeds[0]);
-    }
-    let placeholders = std::iter::repeat_n("?", feeds.len())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "SELECT count(*) FROM (SELECT DISTINCT gid, sid FROM feed_suricata_signatures WHERE feed_id IN ({placeholders}))"
-    );
-    let mut st = c.prepare(&sql)?;
-    let n: i64 = st.query_row(rusqlite::params_from_iter(feeds.iter().copied()), |r| r.get(0))?;
+    // SQLite takes `disabled` from the row with the maximum.
+    let n: i64 = c.query_row(
+        "SELECT count(*) FROM (
+           SELECT s.disabled, max(s.rev * 65536 - f.key)
+           FROM json_each(?1) f CROSS JOIN feed_suricata_signatures s ON s.feed_id = f.value
+           GROUP BY s.gid, s.sid)
+         WHERE disabled = 0",
+        [serde_json::json!(feeds).to_string()],
+        |r| r.get(0),
+    )?;
     Ok(u64::try_from(n).unwrap_or(0))
 }
 
@@ -176,66 +208,67 @@ pub fn has_expired(c: &Connection, feed: &str, cutoff_ts: &str) -> rusqlite::Res
     .exists(params![feed, cutoff_ts])
 }
 
-/// Computes `(added, removed, total, prev_total)` against `feed`'s current active signatures
-/// without mutating the database, taking only the staged `(gid, sid)` keys so raw signature text
-/// is never cloned.
+/// True when a signature is enabled after a run in `mode` that lists it as `new`.
+fn enabled_after(mode: Mode, old: Option<SigState>, new: Option<SigState>) -> bool {
+    let kept = match (mode, old, new) {
+        (Mode::Drop, ..) => None,
+        (Mode::Replace, _, new) => new,
+        (Mode::Aggregate, Some(o), Some(n)) if n.rev < o.rev => Some(o),
+        (Mode::Aggregate, old, new) => new.or(old),
+    };
+    kept.is_some_and(|s| !s.disabled)
+}
+
+/// What a run in `mode` that lists `new` changes of the signatures `old`.
+pub fn diff(mode: Mode, old: &HashMap<SigKey, SigState>, new: &HashMap<SigKey, SigState>) -> SigDiff {
+    let mut d = SigDiff::default();
+    let known = old.iter().map(|(k, o)| (Some(*o), new.get(k).copied()));
+    let unknown = new
+        .iter()
+        .filter(|(k, _)| !old.contains_key(*k))
+        .map(|(_, n)| (None, Some(*n)));
+    for (o, n) in known.chain(unknown) {
+        let before = o.is_some_and(|s| !s.disabled);
+        let after = enabled_after(mode, o, n);
+        d.prev_total += u64::from(before);
+        d.total += u64::from(after);
+        d.added += u64::from(after && !before);
+        d.removed += u64::from(before && !after);
+    }
+    d
+}
+
+/// How a file differs from the one of a held run. The held one isn't applied, so its revisions don't
+/// decide: a signature that only one of the two disables differs.
+pub fn diff_held(
+    mode: Mode,
+    held: &BTreeMap<SigKey, StagedSig>,
+    ours: &BTreeMap<SigKey, StagedSig>,
+) -> SigDiff {
+    let mut held = states(held);
+    held.values_mut().for_each(|s| s.rev = 0);
+    diff(mode, &held, &states(ours))
+}
+
+/// What a run in `mode` that lists `new` would change of `feed`'s signatures.
 pub fn compute_diff(
     c: &Connection,
     feed: &str,
     mode: Mode,
-    staged_keys: &[(u32, u32)],
+    new: &HashMap<SigKey, SigState>,
 ) -> rusqlite::Result<SigDiff> {
-    let existing = existing_key_set(c, feed)?;
-    let prev_total = existing.len() as u64;
-    match mode {
-        Mode::Drop => Ok(SigDiff {
-            added: 0,
-            removed: prev_total,
-            total: 0,
-            prev_total,
-        }),
-        Mode::Replace => {
-            let staged_set: std::collections::HashSet<(u32, u32)> = staged_keys.iter().copied().collect();
-            let added = staged_set.iter().filter(|k| !existing.contains(*k)).count() as u64;
-            let removed = existing.iter().filter(|k| !staged_set.contains(*k)).count() as u64;
-            Ok(SigDiff {
-                added,
-                removed,
-                total: staged_set.len() as u64,
-                prev_total,
-            })
-        }
-        Mode::Aggregate => {
-            let staged_set: std::collections::HashSet<(u32, u32)> = staged_keys.iter().copied().collect();
-            let added = staged_set.iter().filter(|k| !existing.contains(*k)).count() as u64;
-            Ok(SigDiff {
-                added,
-                removed: 0,
-                total: prev_total.saturating_add(added),
-                prev_total,
-            })
-        }
-    }
-}
-
-/// Computes `(added, removed)` comparing `ours` against a held run's `held` signature map.
-pub fn diff_staged(
-    mode: Mode,
-    ours: &BTreeMap<(u32, u32), StagedSig>,
-    held: &BTreeMap<(u32, u32), StagedSig>,
-) -> (u64, u64) {
-    match mode {
-        Mode::Drop => (0, 0),
-        Mode::Replace => {
-            let added = ours.keys().filter(|k| !held.contains_key(*k)).count() as u64;
-            let removed = held.keys().filter(|k| !ours.contains_key(*k)).count() as u64;
-            (added, removed)
-        }
-        Mode::Aggregate => {
-            let added = ours.keys().filter(|k| !held.contains_key(*k)).count() as u64;
-            (added, 0)
-        }
-    }
+    let mut st =
+        c.prepare_cached("SELECT gid, sid, rev, disabled FROM feed_suricata_signatures WHERE feed_id = ?1")?;
+    let old = st
+        .query_map([feed], |r| {
+            let state = SigState {
+                rev: r.get(2)?,
+                disabled: r.get(3)?,
+            };
+            Ok(((r.get(0)?, r.get(1)?), state))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(diff(mode, &old, new))
 }
 
 fn earliest_first_seen<'a>(
@@ -256,7 +289,7 @@ fn earliest_first_seen<'a>(
 }
 
 struct ExistingSig {
-    rev: u32,
+    state: SigState,
     raw: String,
     first_seen_at: String,
 }
@@ -269,15 +302,16 @@ fn upsert_staged_signatures(
     mode: Mode,
     existing: &HashMap<(u32, u32), ExistingSig>,
     staged: &BTreeMap<(u32, u32), StagedSig>,
-) -> rusqlite::Result<(u64, bool)> {
+) -> rusqlite::Result<bool> {
     let mut insert = tx.prepare_cached(
         "INSERT INTO feed_suricata_signatures(
-            feed_id, gid, sid, rev, raw, action, msg, first_run, first_seen_at, last_seen_at, dropped_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)",
+            feed_id, gid, sid, rev, raw, action, msg, first_run, first_seen_at, last_seen_at, dropped_at, disabled
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11)",
     )?;
     let mut update_full = tx.prepare_cached(
         "UPDATE feed_suricata_signatures
-         SET rev = ?4, raw = ?5, action = ?6, msg = ?7, first_seen_at = ?8, last_seen_at = ?9, dropped_at = NULL
+         SET rev = ?4, raw = ?5, action = ?6, msg = ?7, first_seen_at = ?8, last_seen_at = ?9, dropped_at = NULL,
+             disabled = ?10
          WHERE feed_id = ?1 AND gid = ?2 AND sid = ?3",
     )?;
     let mut touch_seen = tx.prepare_cached(
@@ -285,7 +319,6 @@ fn upsert_staged_signatures(
          SET first_seen_at = ?4, last_seen_at = ?5, dropped_at = NULL
          WHERE feed_id = ?1 AND gid = ?2 AND sid = ?3",
     )?;
-    let mut added = 0u64;
     let mut content_changed = false;
     for (&(gid, sid), entry) in staged {
         let sig = &entry.sig;
@@ -306,8 +339,8 @@ fn upsert_staged_signatures(
                 run_id,
                 first_seen_at,
                 run_ts,
+                entry.disabled,
             ])?;
-            added = added.saturating_add(1);
             content_changed = true;
             continue;
         };
@@ -315,11 +348,12 @@ fn upsert_staged_signatures(
         let first_seen_at = earliest_first_seen(&old.first_seen_at, entry.first_seen, &mut fs_buf);
         let should_replace = match mode {
             Mode::Replace => true,
-            Mode::Aggregate => sig.rev >= old.rev,
+            Mode::Aggregate => sig.rev >= old.state.rev,
             Mode::Drop => false,
         };
         if should_replace {
-            content_changed |= sig.rev != old.rev || sig.raw != old.raw;
+            content_changed |=
+                sig.rev != old.state.rev || sig.raw != old.raw || entry.disabled != old.state.disabled;
             update_full.execute(params![
                 feed,
                 gid_i,
@@ -330,12 +364,13 @@ fn upsert_staged_signatures(
                 sig.msg.as_deref(),
                 first_seen_at,
                 run_ts,
+                entry.disabled,
             ])?;
         } else {
             touch_seen.execute(params![feed, gid_i, sid_i, first_seen_at, run_ts])?;
         }
     }
-    Ok((added, content_changed))
+    Ok(content_changed)
 }
 
 fn reconcile_missing_signatures(
@@ -345,8 +380,7 @@ fn reconcile_missing_signatures(
     mode: Mode,
     existing: &HashMap<(u32, u32), ExistingSig>,
     staged: &BTreeMap<(u32, u32), StagedSig>,
-) -> rusqlite::Result<(u64, bool)> {
-    let mut removed = 0u64;
+) -> rusqlite::Result<bool> {
     let mut content_changed = false;
     match mode {
         Mode::Replace => {
@@ -355,7 +389,6 @@ fn reconcile_missing_signatures(
             )?;
             for &(gid, sid) in existing.keys().filter(|k| !staged.contains_key(*k)) {
                 del.execute(params![feed, i64::from(gid), i64::from(sid)])?;
-                removed = removed.saturating_add(1);
                 content_changed = true;
             }
         }
@@ -371,7 +404,7 @@ fn reconcile_missing_signatures(
         }
         Mode::Drop => {}
     }
-    Ok((removed, content_changed))
+    Ok(content_changed)
 }
 
 /// Applies `staged` original Suricata signatures inside an open transaction.
@@ -386,45 +419,17 @@ pub fn apply_in(
     staged: &BTreeMap<(u32, u32), StagedSig>,
 ) -> rusqlite::Result<(SigDiff, bool)> {
     let existing = existing_keys(tx, feed)?;
-    let prev_total = existing.len() as u64;
+    let old = existing.iter().map(|(k, e)| (*k, e.state)).collect();
+    let diff = diff(mode, &old, &states(staged));
     if mode == Mode::Drop {
-        if prev_total > 0 {
-            tx.execute("DELETE FROM feed_suricata_signatures WHERE feed_id = ?1", [feed])?;
-            refresh_meta_in(tx, feed)?;
-        }
-        return Ok((
-            SigDiff {
-                added: 0,
-                removed: prev_total,
-                total: 0,
-                prev_total,
-            },
-            prev_total > 0,
-        ));
+        let (_, changed) = clear_in(tx, feed)?;
+        return Ok((diff, changed));
     }
-
-    let (added, upsert_changed) =
-        upsert_staged_signatures(tx, feed, run_id, run_ts, mode, &existing, staged)?;
-    let (removed, missing_changed) = reconcile_missing_signatures(tx, feed, run_ts, mode, &existing, staged)?;
+    let upsert_changed = upsert_staged_signatures(tx, feed, run_id, run_ts, mode, &existing, staged)?;
+    let missing_changed = reconcile_missing_signatures(tx, feed, run_ts, mode, &existing, staged)?;
     let content_changed = upsert_changed || missing_changed;
-
-    let total = match mode {
-        Mode::Replace => staged.len() as u64,
-        Mode::Aggregate => prev_total.saturating_add(added),
-        Mode::Drop => 0,
-    };
-    if content_changed || (total > 0 && feed_meta(tx, feed)?.1.is_none()) {
-        refresh_meta_in(tx, feed)?;
-    }
-    Ok((
-        SigDiff {
-            added,
-            removed,
-            total,
-            prev_total,
-        },
-        content_changed,
-    ))
+    refresh_meta_if(tx, feed, content_changed)?;
+    Ok((diff, content_changed))
 }
 
 /// Adds the signatures of `staged` the feed does not have, seen at `seen_ts`, and leaves the ones
@@ -457,58 +462,77 @@ pub fn apply_import_in(
     staged: &BTreeMap<(u32, u32), StagedSig>,
 ) -> rusqlite::Result<(SigDiff, bool)> {
     let existing = existing_keys(tx, feed)?;
-    let prev_total = existing.len() as u64;
-    let (added, content_changed) =
+    let old = existing.iter().map(|(k, e)| (*k, e.state)).collect();
+    let diff = diff(Mode::Aggregate, &old, &states(staged));
+    let content_changed =
         upsert_staged_signatures(tx, feed, run_id, run_ts, Mode::Aggregate, &existing, staged)?;
-    let total = prev_total.saturating_add(added);
-    if content_changed || (total > 0 && feed_meta(tx, feed)?.1.is_none()) {
+    refresh_meta_if(tx, feed, content_changed)?;
+    Ok((diff, content_changed))
+}
+
+/// Runs a `DELETE … RETURNING disabled` of signatures of `feed`. Returns how many enabled ones went,
+/// and whether any did.
+fn delete_in(
+    tx: &Transaction<'_>,
+    feed: &str,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<(u64, bool)> {
+    let gone: Vec<bool> = tx
+        .prepare_cached(sql)?
+        .query_map(params, |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !gone.is_empty() {
         refresh_meta_in(tx, feed)?;
     }
     Ok((
-        SigDiff {
-            added,
-            removed: 0,
-            total,
-            prev_total,
-        },
-        content_changed,
+        gone.iter().filter(|disabled| !**disabled).count() as u64,
+        !gone.is_empty(),
     ))
 }
 
-/// Expires dropped aggregate signatures whose `dropped_at <= cutoff_ts`.
-/// Returns `(removed, remaining_total)`.
-pub fn expire_in(tx: &Transaction<'_>, feed: &str, cutoff_ts: &str) -> rusqlite::Result<(u64, u64)> {
-    let removed = tx.execute(
+/// Expires dropped aggregate signatures whose `dropped_at <= cutoff_ts`. Returns how many enabled
+/// ones went, and whether any did.
+pub fn expire_in(tx: &Transaction<'_>, feed: &str, cutoff_ts: &str) -> rusqlite::Result<(u64, bool)> {
+    delete_in(
+        tx,
+        feed,
         "DELETE FROM feed_suricata_signatures
-         WHERE feed_id = ?1 AND dropped_at IS NOT NULL AND dropped_at <= ?2",
+         WHERE feed_id = ?1 AND dropped_at IS NOT NULL AND dropped_at <= ?2 RETURNING disabled",
         params![feed, cutoff_ts],
-    )? as u64;
-    let remaining = if removed > 0 {
-        refresh_meta_in(tx, feed)?.0
-    } else {
-        active_count(tx, feed)?
-    };
-    Ok((removed, remaining))
+    )
 }
 
-/// Removes all stored original Suricata signatures for `feed`. Returns how many were removed.
-pub fn clear_in(tx: &Transaction<'_>, feed: &str) -> rusqlite::Result<u64> {
-    let n = tx.execute("DELETE FROM feed_suricata_signatures WHERE feed_id = ?1", [feed])? as u64;
-    if n > 0 {
+/// Removes all stored original Suricata signatures of `feed`. Returns how many enabled ones went,
+/// and whether any did.
+pub fn clear_in(tx: &Transaction<'_>, feed: &str) -> rusqlite::Result<(u64, bool)> {
+    delete_in(
+        tx,
+        feed,
+        "DELETE FROM feed_suricata_signatures WHERE feed_id = ?1 RETURNING disabled",
+        [feed],
+    )
+}
+
+/// [`refresh_meta_in`] when the signatures `changed` or have no digest yet.
+fn refresh_meta_if(tx: &Transaction<'_>, feed: &str, changed: bool) -> rusqlite::Result<()> {
+    if changed || feed_meta(tx, feed)?.1.is_none() {
         refresh_meta_in(tx, feed)?;
     }
-    Ok(n)
+    Ok(())
 }
 
-/// Recomputes and caches `(sig_count, sig_digest)` in `feed_state` for `feed` in one streaming
+/// Recomputes and caches `(sig_count, sig_digest)` in `feed_state` for `feed`, the number of enabled
+/// signatures and a digest of all of them (none when there are none), in one streaming
 /// pass over `feed_suricata_signatures`, so `/lists/<bundle>.rules` can compute ETags and answer
 /// `304 Not Modified` without loading raw signature text.
 pub fn refresh_meta_in(tx: &Transaction<'_>, feed: &str) -> rusqlite::Result<(u64, Option<String>)> {
     let mut h = blake3::Hasher::new();
     let mut count = 0u64;
+    let mut any = false;
     {
         let mut st = tx.prepare_cached(
-            "SELECT gid, sid, rev, raw FROM feed_suricata_signatures
+            "SELECT gid, sid, rev, raw, disabled FROM feed_suricata_signatures
              WHERE feed_id = ?1 ORDER BY gid ASC, sid ASC",
         )?;
         let mut rows = st.query([feed])?;
@@ -517,15 +541,18 @@ pub fn refresh_meta_in(tx: &Transaction<'_>, feed: &str) -> rusqlite::Result<(u6
             let sid = u32::try_from(r.get::<_, i64>(1)?).unwrap_or(0);
             let rev = u32::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
             let raw: String = r.get(3)?;
+            let disabled: bool = r.get(4)?;
             h.update(&gid.to_le_bytes());
             h.update(&sid.to_le_bytes());
             h.update(&rev.to_le_bytes());
+            h.update(&[u8::from(disabled)]);
             h.update(raw.as_bytes());
             h.update(b"\n");
-            count = count.saturating_add(1);
+            any = true;
+            count = count.saturating_add(u64::from(!disabled));
         }
     }
-    let digest = (count > 0).then(|| h.finalize().to_hex().to_string());
+    let digest = any.then(|| h.finalize().to_hex().to_string());
     tx.execute(
         "INSERT INTO feed_state(feed_id, sig_count, sig_digest) VALUES (?1, ?2, ?3)
          ON CONFLICT(feed_id) DO UPDATE SET sig_count = excluded.sig_count, sig_digest = excluded.sig_digest",
@@ -564,16 +591,17 @@ pub fn feed_sids_revs(c: &Connection, feed: &str) -> rusqlite::Result<Vec<(u32, 
     rows.collect()
 }
 
-/// Reads one bounded page of `(gid, sid, raw)` rows for `feed` after `(after_gid, after_sid)`.
+/// Reads one bounded page of `(gid, sid, raw, disabled)` rows for `feed` after
+/// `(after_gid, after_sid)`.
 pub fn feed_signatures_page(
     c: &Connection,
     feed: &str,
     after: Option<(u32, u32)>,
     limit: usize,
-) -> rusqlite::Result<Vec<(u32, u32, String)>> {
+) -> rusqlite::Result<Vec<(u32, u32, String, bool)>> {
     let (ag, asid) = after.map_or((-1i64, -1i64), |(g, s)| (i64::from(g), i64::from(s)));
     let mut st = c.prepare_cached(
-        "SELECT gid, sid, raw FROM feed_suricata_signatures
+        "SELECT gid, sid, raw, disabled FROM feed_suricata_signatures
          WHERE feed_id = ?1 AND (gid > ?2 OR (gid = ?2 AND sid > ?3))
          ORDER BY gid ASC, sid ASC LIMIT ?4",
     )?;
@@ -584,6 +612,7 @@ pub fn feed_signatures_page(
                 u32::try_from(r.get::<_, i64>(0)?).unwrap_or(1),
                 u32::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
                 r.get::<_, String>(2)?,
+                r.get(3)?,
             ))
         },
     )?;
@@ -593,7 +622,7 @@ pub fn feed_signatures_page(
 /// A page of active signatures and the `(gid, sid)` cursor for the next page.
 pub type SigPage = (Vec<StoredSig>, Option<(u32, u32)>);
 
-/// Returns active signatures for `feed` after `(gid, sid)` cursor, matching an optional case-insensitive
+/// Returns the signatures of `feed`, disabled ones included, after `(gid, sid)` cursor, matching an optional case-insensitive
 /// literal/defanged query string.
 pub fn browse_signatures(
     c: &Connection,
@@ -604,7 +633,7 @@ pub fn browse_signatures(
 ) -> rusqlite::Result<SigPage> {
     let (ag, asid) = after.map_or((-1i64, -1i64), |(g, s)| (i64::from(g), i64::from(s)));
     let mut st = c.prepare_cached(
-        "SELECT gid, sid, rev, raw, action, msg, first_run, first_seen_at, last_seen_at, dropped_at
+        "SELECT gid, sid, rev, raw, action, msg, first_run, first_seen_at, last_seen_at, dropped_at, disabled
          FROM feed_suricata_signatures
          WHERE feed_id = ?1 AND (gid > ?2 OR (gid = ?2 AND sid > ?3))
          ORDER BY gid ASC, sid ASC",
@@ -636,6 +665,7 @@ pub fn browse_signatures(
             first_seen_at: r.get(7)?,
             last_seen_at: r.get(8)?,
             dropped_at: r.get(9)?,
+            disabled: r.get(10)?,
         });
     }
     Ok((out, next_cursor))
@@ -645,21 +675,9 @@ fn matches_query(raw: &str, needle: &str) -> bool {
     picket_rules::detect::matches_literal_or_defanged(raw, needle)
 }
 
-fn existing_key_set(c: &Connection, feed: &str) -> rusqlite::Result<std::collections::HashSet<(u32, u32)>> {
-    let mut st = c.prepare_cached("SELECT gid, sid FROM feed_suricata_signatures WHERE feed_id = ?1")?;
-    let mut set = std::collections::HashSet::new();
-    let mut rows = st.query([feed])?;
-    while let Some(r) = rows.next()? {
-        let gid = u32::try_from(r.get::<_, i64>(0)?).unwrap_or(1);
-        let sid = u32::try_from(r.get::<_, i64>(1)?).unwrap_or(0);
-        set.insert((gid, sid));
-    }
-    Ok(set)
-}
-
 fn existing_keys(c: &Connection, feed: &str) -> rusqlite::Result<HashMap<(u32, u32), ExistingSig>> {
     let mut st = c.prepare_cached(
-        "SELECT gid, sid, rev, raw, first_seen_at FROM feed_suricata_signatures WHERE feed_id = ?1",
+        "SELECT gid, sid, rev, raw, first_seen_at, disabled FROM feed_suricata_signatures WHERE feed_id = ?1",
     )?;
     let mut map = HashMap::new();
     let mut rows = st.query([feed])?;
@@ -672,7 +690,10 @@ fn existing_keys(c: &Connection, feed: &str) -> rusqlite::Result<HashMap<(u32, u
         map.insert(
             (gid, sid),
             ExistingSig {
-                rev,
+                state: SigState {
+                    rev,
+                    disabled: r.get(5)?,
+                },
                 raw,
                 first_seen_at,
             },
@@ -709,6 +730,81 @@ mod tests {
         assert!(parsed.contains_key(&(1, 1004)));
         assert!(!parsed.contains_key(&(1, 1002)));
         assert!(!parsed.contains_key(&(1, 1003)));
+    }
+
+    #[test]
+    fn a_commented_out_rule_is_a_disabled_signature() {
+        let rule = |sid: u32, rev: u32| {
+            format!("alert ip 192.0.2.{sid} any -> any any (msg:\"m\"; sid:{sid}; rev:{rev};)")
+        };
+        let text = [
+            "# a heading (with brackets)".into(),
+            format!("#{}", rule(1, 1)),
+            format!("## # {}", rule(2, 1)),
+            // The higher revision wins, then the enabled one.
+            rule(3, 1),
+            format!("# {}", rule(3, 2)),
+            format!("# {}", rule(4, 1)),
+            rule(4, 1),
+            format!("# {}", rule(4, 1)),
+            "# picket-gives: rules".into(),
+            format!("# {}", rule(5, 1)),
+        ]
+        .join("\n");
+        let parsed = parse_from_reader(Cursor::new(text), Timestamp::UNIX_EPOCH).unwrap();
+        let got: Vec<_> = parsed
+            .values()
+            .map(|s| (s.sig.sid, s.sig.rev, s.disabled))
+            .collect();
+        assert_eq!(got, [(1, 1, true), (2, 1, true), (3, 2, true), (4, 1, false)]);
+        assert_eq!(parsed[&(1, 2)].sig.raw, rule(2, 1));
+    }
+
+    #[test]
+    fn a_diff_counts_enabled_signatures() {
+        let sigs = |list: &[(u32, u32, bool)]| -> HashMap<SigKey, SigState> {
+            let state = |&(sid, rev, disabled): &_| ((1, sid), SigState { rev, disabled });
+            list.iter().map(state).collect()
+        };
+        // Goes, is disabled, is enabled, is disabled by an older revision, stays disabled.
+        let old = sigs(&[
+            (1, 1, false),
+            (2, 1, false),
+            (3, 1, true),
+            (4, 2, false),
+            (5, 1, true),
+        ]);
+        let new = sigs(&[
+            (2, 1, true),
+            (3, 1, false),
+            (4, 1, true),
+            (5, 1, true),
+            (6, 1, false),
+            (7, 1, true),
+        ]);
+        for (mode, added, removed, total) in [
+            (Mode::Replace, 2, 3, 2),
+            (Mode::Aggregate, 2, 1, 4),
+            (Mode::Drop, 0, 3, 0),
+        ] {
+            let want = SigDiff {
+                added,
+                removed,
+                total,
+                prev_total: 3,
+            };
+            assert_eq!(diff(mode, &old, &new), want, "{mode:?}");
+        }
+        // Another rule disabled than in the held run, at a lower revision: two changes.
+        let file = |a: &str, b: &str| {
+            let rule = |sid, rest| format!("alert ip any any -> any any (sid:{sid}; {rest})\n");
+            let text = format!("{a}{}{b}{}", rule(1, "rev:2;"), rule(2, "rev:2;"));
+            parse_from_reader(Cursor::new(text), Timestamp::UNIX_EPOCH).unwrap()
+        };
+        let (mut held, ours) = (file("#", ""), file("", "#"));
+        held.values_mut().for_each(|s| s.sig.rev = 3);
+        let d = diff_held(Mode::Aggregate, &held, &ours);
+        assert_eq!((d.added, d.removed, d.prev_total), (1, 1, 1));
     }
 
     #[test]

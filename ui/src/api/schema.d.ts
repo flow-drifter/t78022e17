@@ -1366,8 +1366,8 @@ export type BundleDetail = {
     previous: Previous;
     purpose: string;
     /**
-     * The Suricata rules file's URL path on the downloads port, when the bundle has `suricata`
-     * feeds.
+     * The Suricata rules file's URL path on the downloads port, when the bundle's `suricata`
+     * feeds have signatures, or had some once when it was fetched (it is then served empty).
      */
     rules_file?: string | null;
     /**
@@ -1530,8 +1530,8 @@ export type BundleStatus = {
     previous: Previous;
     purpose: string;
     /**
-     * The Suricata rules file's URL path on the downloads port, when the bundle has `suricata`
-     * feeds.
+     * The Suricata rules file's URL path on the downloads port, when the bundle's `suricata`
+     * feeds have signatures, or had some once when it was fetched (it is then served empty).
      */
     rules_file?: string | null;
     /**
@@ -3489,6 +3489,11 @@ export type EntityKind = 'edge' | 'profile' | 'upstream' | 'upstream_group' | 'p
  */
 export type EntryView = {
     /**
+     * A Suricata signature its publisher ships commented out. It blocks nothing; a sensor gets it
+     * as a comment, which `suricata-update` enables when another rule needs its flowbits.
+     */
+    disabled: boolean;
+    /**
      * `aggregate` types: when the first applied run without it ran.
      */
     dropped_at?: string | null;
@@ -5042,6 +5047,10 @@ export type IdentityInfo = {
      * offline, a condition it watches) is counted from before it.
      */
     started_at: string;
+    /**
+     * The path on the same ports of the rules file with every Suricata feed's signatures.
+     */
+    suricata_rules: string;
     /**
      * False while no UI is embedded in this build.
      */

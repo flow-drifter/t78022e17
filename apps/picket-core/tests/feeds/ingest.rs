@@ -4852,8 +4852,8 @@ fn et_open_test_archive() -> (Vec<u8>, String) {
         }
     }
     entries.push((
-        "rules/emerging-p2p.rules".into(),
-        b"alert dns $HOME_NET any -> any any (msg:\"ET P2P\"; dns.query; content:\"p2p.example\"; sid:2999999; rev:1;)\n"
+        "rules/emerging-deleted.rules".into(),
+        b"#alert dns $HOME_NET any -> any any (msg:\"ET OLD\"; dns.query; content:\"old.example\"; sid:2999999; rev:1;)\n"
             .to_vec(),
     ));
     let tar_entries: Vec<(&[u8], u8, &[u8])> = entries
@@ -4950,12 +4950,12 @@ async fn emerging_threats_shared_provider_block_and_alerts_presets() {
     })
     .await;
 
-    // Bring ET online: discovery creates all 30 feeds across both bundles and populates them.
+    // Bring ET online: discovery creates all 54 feeds across both bundles and populates them.
     srv.clear();
     down.store(false, std::sync::atomic::Ordering::SeqCst);
     common::feeds::check_provider(&c, "emerging-threats").await;
-    wait_until("all 30 ET Open feeds created and bundled", || async {
-        provider_feed_ids(&c, "emerging-threats").len() == 30
+    wait_until("all 54 ET Open feeds created and bundled", || async {
+        provider_feed_ids(&c, "emerging-threats").len() == 54
             && sql_i64(&c, "SELECT count(*) FROM preset_pending").await == 0
     })
     .await;
@@ -4974,17 +4974,17 @@ async fn emerging_threats_shared_provider_block_and_alerts_presets() {
         .cloned()
         .collect();
     assert_eq!(et_in_block.len(), 12);
-    assert_eq!(et_in_ids.len(), 18);
+    assert_eq!(et_in_ids.len(), 42);
 
     // Wait for every ET feed to finish its ingest run and provider check to settle.
-    wait_until("all 30 ET Open feeds have a run", || async {
+    wait_until("all 54 ET Open feeds have a run", || async {
         let mut ready = 0usize;
         for id in &all_feeds {
             if runs(&c, id).await >= 1 && !c.state.feeds.is_busy(id) {
                 ready += 1;
             }
         }
-        ready == 30 && !c.state.feeds.is_checking("emerging-threats")
+        ready == 54 && !c.state.feeds.is_checking("emerging-threats")
     })
     .await;
 
@@ -5032,7 +5032,7 @@ async fn emerging_threats_shared_provider_block_and_alerts_presets() {
     let paths: Vec<String> = srv.seen().into_iter().map(|r| r.path).collect();
     assert_eq!(paths, vec!["/open/suricata-8.0.7/version.txt"]);
 
-    // When version.txt advances, one single archive download covers all 30 feeds across both bundles.
+    // When version.txt advances, one single archive download covers all 54 feeds across both bundles.
     *version.lock().unwrap() = "11361".into();
     srv.clear();
     common::feeds::check_provider(&c, "emerging-threats").await;
@@ -5050,7 +5050,7 @@ async fn emerging_threats_shared_provider_block_and_alerts_presets() {
         .count();
     assert_eq!(
         archive_gets, 1,
-        "one archive download updates all 30 shared feeds"
+        "one archive download updates all 54 shared feeds"
     );
 }
 
@@ -5072,8 +5072,8 @@ async fn emerging_threats_ids_only_preset() {
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["created"], true);
 
-    wait_until("all 29 IDS-only feeds created and bundled", || async {
-        provider_feed_ids(&c, "emerging-threats").len() == 29
+    wait_until("all 53 IDS-only feeds created and bundled", || async {
+        provider_feed_ids(&c, "emerging-threats").len() == 53
             && !c.state.feeds.is_checking("emerging-threats")
             && sql_i64(&c, "SELECT count(*) FROM preset_pending").await == 0
     })
@@ -5083,16 +5083,16 @@ async fn emerging_threats_ids_only_preset() {
     let block_feeds = bundle_feed_ids(&c, "block-common").await;
     let ids_feeds = bundle_feed_ids(&c, "ids-common").await;
     assert!(all_feeds.iter().all(|id| !block_feeds.contains(id)));
-    assert_eq!(all_feeds.iter().filter(|id| ids_feeds.contains(id)).count(), 29);
+    assert_eq!(all_feeds.iter().filter(|id| ids_feeds.contains(id)).count(), 53);
 
-    wait_until("all 29 IDS-only feeds ingested", || async {
+    wait_until("all 53 IDS-only feeds ingested", || async {
         let mut ready = 0usize;
         for id in &all_feeds {
             if runs(&c, id).await >= 1 && !c.state.feeds.is_busy(id) {
                 ready += 1;
             }
         }
-        ready == 29 && !c.state.feeds.is_checking("emerging-threats")
+        ready == 53 && !c.state.feeds.is_checking("emerging-threats")
     })
     .await;
     for id in &all_feeds {
@@ -5105,7 +5105,7 @@ async fn emerging_threats_ids_only_preset() {
     let (st, conflict) = install_preset(&c, "emerging-threats-open").await;
     assert_eq!(st, StatusCode::CONFLICT, "{conflict}");
 
-    // Installing alerts on top of IDS-only is a clean no-op (all 18 alert files are already present).
+    // Installing alerts on top of IDS-only is a clean no-op (all 42 alert files are already present).
     let (st, v_alerts) = install_preset(&c, "emerging-threats-open-alerts").await;
     assert_eq!(st, StatusCode::OK, "{v_alerts}");
     assert_eq!(v_alerts["created"], false);
@@ -5122,10 +5122,10 @@ async fn emerging_threats_ids_only_preset() {
     assert!(!preset_installed(&c, "emerging-threats-open-ids").await);
     let (st, restored) = install_preset(&c, "emerging-threats-open-ids").await;
     assert_eq!(st, StatusCode::OK, "{restored}");
-    assert_eq!(restored["feeds"].as_array().unwrap().len(), 29, "{restored}");
+    assert_eq!(restored["feeds"].as_array().unwrap().len(), 53, "{restored}");
     assert!(preset_installed(&c, "emerging-threats-open-ids").await);
     wait_until("restored IDS-only feed visible in runtime", || async {
-        provider_feed_ids(&c, "emerging-threats").len() == 29
+        provider_feed_ids(&c, "emerging-threats").len() == 53
     })
     .await;
 

@@ -31,7 +31,8 @@
 //! whole name or address would block more than the rule does. Such a rule
 //! is a warning ([`WarnReason::Unconverted`]), never a parse error. So is a rule for a name with an
 //! empty label (`dotprefix; content:"..name"`), which no query has: it never matches as written
-//! ([`WarnReason::NeverMatches`]). Commented-out rules are comments.
+//! ([`WarnReason::NeverMatches`]). Commented-out rules are comments here; core keeps them as disabled
+//! signatures ([`parse_disabled_signature`]).
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -196,6 +197,13 @@ pub fn parse_original_signature(text: &str) -> Option<OriginalSignature> {
         msg,
         raw: trimmed.to_string(),
     })
+}
+
+/// Parses a comment (its text after the first `#`) as a signature its publisher disabled, as
+/// `suricata-update` reads one: any more `#` and spaces before the rule go. The rule is `raw`
+/// without them. Such a signature gives no names or addresses.
+pub fn parse_disabled_signature(comment: &str) -> Option<OriginalSignature> {
+    parse_original_signature(comment.trim_start_matches(|c: char| c == '#' || c.is_whitespace()))
 }
 
 /// Reads one non-comment line of a `suricata` file (module docs).

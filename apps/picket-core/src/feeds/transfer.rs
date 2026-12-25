@@ -278,6 +278,7 @@ type OnOriginal<'a> = &'a mut dyn FnMut(&Original) -> Result<(), ()>;
 struct Original {
     gid: u32,
     sid: u32,
+    /// The rule, after a `# ` when it is disabled: a line that an import reads as disabled again.
     raw: String,
     first_seen_at: String,
     last_seen_at: String,
@@ -295,7 +296,8 @@ struct Originals {
 impl Originals {
     fn read(reg: &Registry, c: &rusqlite::Connection, feed: &str) -> anyhow::Result<Originals> {
         let mut st = c.prepare(
-            "SELECT gid, sid, raw, first_seen_at, last_seen_at FROM feed_suricata_signatures
+            "SELECT gid, sid, iif(disabled, '# ', '') || raw, first_seen_at, last_seen_at
+             FROM feed_suricata_signatures
              WHERE feed_id = ?1 ORDER BY first_seen_at ASC, gid ASC, sid ASC",
         )?;
         let mut rows = st.query([feed])?;

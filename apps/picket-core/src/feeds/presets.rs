@@ -1473,8 +1473,8 @@ mod tests {
         assert_eq!(et_block.trigger, et_alerts.trigger);
         assert_eq!(et_block.trigger, et_ids.trigger);
         assert_eq!(et_block.files.len(), 12);
-        assert_eq!(et_alerts.files.len(), 18);
-        assert_eq!(et_ids.files.len(), 29);
+        assert_eq!(et_alerts.files.len(), 42);
+        assert_eq!(et_ids.files.len(), 53);
         assert!(et_block.files.iter().all(|f| template_drops(f) == (false, false)));
         assert!(et_alerts.files.iter().all(|f| template_drops(f) == (true, true)));
         assert!(et_ids.files.iter().all(|f| template_drops(f) == (true, true)));

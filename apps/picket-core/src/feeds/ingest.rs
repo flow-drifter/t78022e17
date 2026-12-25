@@ -1676,18 +1676,21 @@ impl IngestJob {
         if run.params.format == FeedFormat::Suricata {
             let feed = self.feed.clone();
             let mode = run.params.suricata_mode();
-            let staged_keys: Vec<(u32, u32)> = run.staged_sigs.keys().copied().collect();
+            let staged = super::suricata_sigs::states(&run.staged_sigs);
             run.sig_diff = self
                 .state
                 .db
                 .read(move |c| {
-                    Ok::<_, anyhow::Error>(super::suricata_sigs::compute_diff(c, &feed, mode, &staged_keys)?)
+                    Ok::<_, anyhow::Error>(super::suricata_sigs::compute_diff(c, &feed, mode, &staged)?)
                 })
                 .await?;
         }
         let drop_reason = gates::drop_gate(&run.params.update_gates, &run.vs_applied, &run.ratio_base)
             .or_else(|| {
-                (run.params.suricata_mode() != Mode::Drop)
+                let mode = run.params.suricata_mode();
+                // An `aggregate` feed's replay only adds signatures (`suricata_sigs::add_missing_in`).
+                let adds_only = mode == Mode::Aggregate && matches!(self.work, Work::Replay { .. });
+                (mode != Mode::Drop && !adds_only)
                     .then(|| {
                         gates::suricata_drop_gate(
                             &run.params.update_gates,
@@ -1766,8 +1769,8 @@ impl IngestJob {
         let mut run = self.run.take().context("no run")?;
         let sigs_within_held = match (&run.held_sigs, run.params.suricata_mode()) {
             (Some(held_sigs), mode) if mode != Mode::Drop => {
-                let (sa, sr) = super::suricata_sigs::diff_staged(mode, &run.staged_sigs, held_sigs);
-                gates::suricata_change_gate(&run.params.update_gates, sa, sr, held_sigs.len() as u64)
+                let d = super::suricata_sigs::diff_held(mode, held_sigs, &run.staged_sigs);
+                gates::suricata_change_gate(&run.params.update_gates, d.added, d.removed, d.prev_total)
                     .is_none()
             }
             _ => true,
@@ -2390,8 +2393,9 @@ impl IngestJob {
                 let (sig_added, sig_removed, sig_total, sig_changed) = if applied {
                     if work_is_expire {
                         if let Some(cutoff) = &suricata_expire_cutoff {
-                            let (rem, tot) = super::suricata_sigs::expire_in(tx, &feed, cutoff)?;
-                            (0u64, rem, tot, rem > 0)
+                            let (rem, changed) = super::suricata_sigs::expire_in(tx, &feed, cutoff)?;
+                            let tot = super::suricata_sigs::active_count(tx, &feed)?;
+                            (0u64, rem, tot, changed)
                         } else {
                             let tot = super::suricata_sigs::active_count(tx, &feed)?;
                             (0u64, 0u64, tot, false)
@@ -2431,11 +2435,12 @@ impl IngestJob {
                         )?;
                         (d.added, d.removed, d.total, changed)
                     } else {
-                        let cleared = super::suricata_sigs::clear_in(tx, &feed)?;
-                        (0u64, cleared, 0u64, cleared > 0)
+                        let (cleared, changed) = super::suricata_sigs::clear_in(tx, &feed)?;
+                        (0u64, cleared, 0u64, changed)
                     }
                 } else {
-                    (run_sig_diff.added, run_sig_diff.removed, staged_sigs.len() as u64, false)
+                    let listed = staged_sigs.values().filter(|s| !s.disabled).count() as u64;
+                    (run_sig_diff.added, run_sig_diff.removed, listed, false)
                 };
                 let takes_signatures = suricata_format
                     && effective_suricata_mode == Mode::Aggregate

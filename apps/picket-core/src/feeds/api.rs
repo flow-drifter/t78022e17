@@ -740,6 +740,9 @@ pub struct EntryView {
     pub expires_at: Option<String>,
     /// Effective rule action: `block`, `allow`, `rewrite`, `badfilter`, or Suricata signature action.
     pub effect: String,
+    /// A Suricata signature its publisher ships commented out. It blocks nothing; a sensor gets it
+    /// as a comment, which `suricata-update` enables when another rule needs its flowbits.
+    pub disabled: bool,
     /// Entry source: `manual` or `provider`.
     pub source: String,
     /// Whether this record is eligible for a permanent allow rule action.
@@ -829,6 +832,7 @@ async fn entries(
                             dropped_at: sig.dropped_at,
                             expires_at,
                             effect: sig.action,
+                            disabled: sig.disabled,
                             source: src.clone(),
                             permanent_allow_eligible: false,
                             permanent_allow_name: None,
@@ -983,6 +987,7 @@ fn entry_view(
         dropped_at,
         expires_at,
         effect: effect.into(),
+        disabled: false,
         source: source.into(),
         permanent_allow_eligible,
         permanent_allow_name,
