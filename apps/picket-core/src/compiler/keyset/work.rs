@@ -76,7 +76,7 @@ const TIER_MERGE_MIN: usize = 4;
 const MAX_OPEN_RUNS: usize = 12;
 /// Maximum simultaneous per-shard spool writers for `FreshStage::shard_keys` / `OpStage::shard_changes`.
 const MAX_SHARD_SPOOL_WRITERS: usize = 16;
-/// Maximum simultaneous per-shard spool writers per walk in `BaseSpools::prefetch`.
+/// Maximum simultaneous per-shard spool writers per walk in [`BuildWork::prefetch_bases`].
 const MAX_BASE_SPOOL_WRITERS: usize = 32;
 /// Minimum total ops before `OpStage::shard_changes` builds windowed per-shard spools.
 const OP_SHARD_SPOOL_MIN_ROWS: u64 = 4096;
@@ -2019,8 +2019,8 @@ fn pop_merged_op(cursors: &mut Vec<(usize, KvCursor)>, key: &[u8]) -> Result<Com
     })
 }
 
-/// Owned streaming cursor over [`OpStage`] in ascending key order, used to k-way merge ops with
-/// head walks or prefetched base spools without holding the `BuildWork` lock across head reads.
+/// Owned streaming cursor over [`OpStage`] in ascending key order, used to merge ops with
+/// head walks.
 pub(crate) struct OpCursor {
     cursors: Vec<(usize, KvCursor)>,
     mem: std::iter::Peekable<std::vec::IntoIter<(String, CompactOp)>>,

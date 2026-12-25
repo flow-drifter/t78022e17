@@ -42,4 +42,7 @@ CPU time. "Planning" sorts the keys by shard, so it now does the part that is le
 
 - Each build ran once.
 - The disk space for the sorted keys was not measured. The files held the old version's names of the rebuilt
-  shards before, and hold the new version's now.
+  shards before, and hold the new version's now: more when a list grows a lot, less when it shrinks.
+- When more than 32 old shards for each new one merge into at least two, the changes are read a few times more
+  than before: once per 32 old shards, as the old version's keys were already. That takes a `max_shard_keys`
+  raised more than 32-fold, or a bundle that loses nearly all its names. It was not measured.
