@@ -8699,8 +8699,10 @@ pub(crate) mod tests {
     /// `helper_ready_epoch`) schedules bounded exponential-backoff expansion retries:
     /// 1) A transient timeout recovers on the backoff retry without any epoch bump.
     /// 2) Persistent timeouts stop after `MAX_TIMEOUT_RETRIES` (no busy loop).
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn connected_helper_ack_timeout_retries_with_bounded_backoff_and_stops_at_cap() {
+        use tokio::time::Instant;
+
         let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:73").unwrap();
         let dev = "aa:bb:cc:dd:ee:73";
         let src1: IpAddr = "192.168.1.10".parse().unwrap();
