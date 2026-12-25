@@ -110,7 +110,9 @@ rules, including for IPv6. Check every published port if using a container.
 These are the default ports. Set bind addresses and ports in Administration → Core ports and binds (and metrics under Settings → Metrics endpoint),
 then restart Core. Give each service a distinct port and update client URLs
 when changing a port. With a certificate from files, check that it covers the
-host in the generated download or metrics URL.
+host in the generated download or metrics URL. In a container with host
+networking, a port below 1024 needs a host setting first, or Core doesn't start
+(`packaging/docker/Dockerfile`).
 
 Core also needs outbound DoT (TCP 853 by default) and DoH (TCP 443 by default) to the members of
 the upstream groups it queries directly, such as its resolver (unless it is `system`), DNSSEC

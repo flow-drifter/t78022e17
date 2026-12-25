@@ -1194,6 +1194,9 @@ contents() {
 		sed "s#/usr/bin/picket-core#$work/root/usr/bin/picket-core#g" "$u" > "$work/units/$n"
 	done
 	check "units pass systemd-analyze verify" verify_units "$work/units/picket-core.service" "$work/units/picket-core-init.service"
+	check "picket-core.service may bind ports below 1024, and has no other capability" sh -c "
+		grep -qx 'AmbientCapabilities=CAP_NET_BIND_SERVICE' '$work/units/picket-core.service' &&
+		grep -qx 'CapabilityBoundingSet=CAP_NET_BIND_SERVICE' '$work/units/picket-core.service'"
 	verify_unifi_guard_contents "$v"
 	if [ -d "$work/root/usr/share/picket-core/edge/$v" ]; then
 		check "core .deb bundles signed picket-unifi-guard release for $v" sh -c "

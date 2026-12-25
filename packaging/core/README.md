@@ -1,8 +1,8 @@
 # picket-core packaging
 
-- `picket-core.service`: the service (`run`), hardened as security.md §4 sets out, with
-  `RestartPreventExitStatus=78` so a missing marker, a missing database or one of another schema
-  version than the release's leaves core stopped (core.md §13, storage.md §5).
+- `picket-core.service`: the service (`run`), hardened, with `RestartPreventExitStatus=78` so a
+  missing marker, a missing database or one of another schema version than the release's leaves
+  core stopped. Its one capability, `CAP_NET_BIND_SERVICE`, lets core bind ports below 1024.
 - `picket-core-init.service`: a oneshot ordered before it that runs `init` while the data
   directory has no marker (`ConditionPathExists=!`). The first admin password is in
   `/var/lib/picket-core/initial-password` (0600); the unit sends `init`'s output to `/dev/null`

@@ -27,8 +27,9 @@ LimitNOFILE=65536
 MemoryMax=2G
 
 NoNewPrivileges=yes
-CapabilityBoundingSet=
-AmbientCapabilities=
+# Any of core's ports can be set below 1024 (443, 80, 853), and core stops when it can't bind one.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ProtectSystem=strict
 ReadWritePaths=/var/lib/picket-core
 ProtectHome=yes
