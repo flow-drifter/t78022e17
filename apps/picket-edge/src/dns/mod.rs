@@ -283,6 +283,9 @@ pub struct DnsTuning {
     /// How long a cold read runs on after its query left before the drive counts as stalled
     /// ([`crate::bundles::pages::STALL_FLOOR`]).
     pub cold_stall_floor: Duration,
+    /// How long after a change a block isn't reported for a name a sensor saw
+    /// ([`crate::sensor::HOLD`]).
+    pub sensor_hold: Duration,
     pub listener_limits: listeners::Limits,
     /// Sender-specific route selector (defaults to Linux kernel `RTM_GETROUTE`).
     pub route_selector: Option<Arc<picket_proxy::RouteSelector>>,
@@ -308,6 +311,7 @@ impl Default for DnsTuning {
             cold_budget: cold::QUERY_BUDGET,
             cold_hold: cold::HOLD,
             cold_stall_floor: crate::bundles::pages::STALL_FLOOR,
+            sensor_hold: crate::sensor::HOLD,
             listener_limits: listeners::Limits::default(),
             route_selector: None,
             #[cfg(feature = "testkit")]
@@ -333,6 +337,8 @@ pub struct Dns {
     pub allow_index: Arc<AllowIndexCache>,
     /// The applied UniFi assignment compiled for the query path (#729).
     pub assigned: assigned::Cache,
+    /// The names a network sensor sends.
+    pub sensor: Arc<crate::sensor::Sensor>,
 }
 
 /// The temporary-allow index, rebuilt only when `allows.json` changed: building it walks every
@@ -414,6 +420,7 @@ impl Dns {
             tuning.http_roots.clone(),
         );
         Arc::new(Self {
+            sensor: crate::sensor::Sensor::new(tuning.sensor_hold),
             resolver,
             pool,
             lookups,
@@ -494,6 +501,12 @@ pub fn spawn(edge: &Arc<Edge>, core: Option<Arc<CoreClient>>, required_listeners
                     e.dns.listeners.tls_refusals.sweep_and_log(&e);
                 }
             }
+        });
+    }
+    {
+        let e = Arc::clone(edge);
+        sup.spawn("dns-sensor", Kind::Background, move || {
+            crate::sensor::run(Arc::clone(&e))
         });
     }
     {

@@ -66,6 +66,8 @@ fn tuning(d: &Dirs) -> Tuning {
     t.convergence.every = Duration::from_millis(300);
     t.unifi.dnsfilter = vec![];
     t.unifi.dnsmasq = vec![];
+    // Blocks count at once, however new.
+    t.dns.sensor_hold = Duration::ZERO;
     t
 }
 
@@ -542,11 +544,20 @@ async fn start_with(extra: Value) -> Env {
 
 /// [`start_with`], its helper at `helper` when given.
 async fn start_at(extra: Value, helper: Option<&std::path::Path>) -> Env {
+    start_config(extra, helper, |up| config(up, None)).await
+}
+
+/// [`start_at`] with the first config `cfg` gives.
+async fn start_config(
+    extra: Value,
+    helper: Option<&std::path::Path>,
+    cfg: impl FnOnce(&FakeUpstream) -> Value,
+) -> Env {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let core = MockCore::start().await;
     let d = dirs();
     write_edge_json(&d.config, Some(&core), extra);
-    let id = core.set_config(&config(&up, None));
+    let id = core.set_config(&cfg(&up));
     let mut t = tuning(&d);
     if let Some(h) = helper {
         t.firewall.socket = h.to_path_buf();
@@ -666,8 +677,8 @@ async fn reached(env: &Env, from: &str, server: Option<&str>, name: &str) -> Str
     let name = picket_wire::QName::from_text(name).unwrap();
     let server = server.map(|s| s.parse().unwrap());
     match reached(env.edge(), from.parse().unwrap(), None, server, &name).await {
-        Reached::NotBlocked => "not_blocked".into(),
-        Reached::Blocked { profile, hit } => format!("{profile}/{}/{}", hit.bundle, hit.key()),
+        Reached::NotBlocked(_) => "not_blocked".into(),
+        Reached::Blocked { profile, hit, .. } => format!("{profile}/{}/{}", hit.bundle, hit.key()),
         Reached::Uncertain(why) => why.as_str().into(),
     }
 }
@@ -946,6 +957,287 @@ async fn what_a_client_reached_is_uncertain_without_a_verified_client_and_a_publ
         matches!(&out, picket_edge::dns::reached::Reached::Uncertain(why) if why.as_str() == "not_ready"),
         "{out:?}"
     );
+    env.r.shutdown().await;
+}
+
+const SENSOR_TOKEN: &str = "a-sensors-token";
+
+/// An edge that takes names from a sensor, on a DoH listener with a certificate of the returned CA.
+async fn start_sensor() -> (Env, String) {
+    let env = start_config(json!({}), None, |up| sensor_config(up, None)).await;
+    let signer = crate::support::CsrSigner::new(&["dns.home.arpa", "*.dns.home.arpa"], (2026, 11, 1));
+    let ca = signer.ca_cert_pem.clone();
+    env.core.with(|s| s.csr_signer = Some(signer));
+    set_sensor(&env, Some(SENSOR_TOKEN)).await;
+    let dns = &env.edge().dns;
+    let ready = || {
+        dns.certs.slot("lan-doh").is_some_and(|s| s.has_cert())
+            && !dns.listeners.local_addrs("lan-doh").is_empty()
+    };
+    assert!(wait_until(T, ready).await, "the DoH listener serves");
+    (env, ca)
+}
+
+/// A config with `token` as the sensor's. No answer outlives its query, so a block needn't wait
+/// for one given before it.
+fn sensor_config(up: &FakeUpstream, token: Option<&str>) -> Value {
+    let mut cfg = reached_config(up);
+    let doh = json!({"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "name": "dns.home.arpa"});
+    cfg["listeners"].as_array_mut().unwrap().push(doh);
+    for p in cfg["profiles"].as_object_mut().unwrap().values_mut() {
+        p["ttl"] = json!({"max": 0});
+    }
+    if let Some(t) = token {
+        cfg["sensor"] = json!({"token_blake3": blake3::hash(t.as_bytes()).to_hex().to_string()});
+    }
+    cfg
+}
+
+/// Runs [`sensor_config`].
+async fn set_sensor(env: &Env, token: Option<&str>) {
+    let cfg = sensor_config(&env.up, token);
+    env.assign_with(&assignment(), 3600, cfg).await;
+    reached_bundles(env.edge());
+    env.edge().dns.interfaces.set(table());
+}
+
+/// A connection of the kid's to `name`, `ago` seconds ago.
+fn sighting(name: &str, ago: i64) -> Value {
+    let now = Timestamp::now(); // flaky-ok: the edge takes observations up to five minutes old
+    let time = now - jiff::SignedDuration::from_secs(ago);
+    json!({"time": time.to_string(), "client": "192.168.10.5", "server": "93.184.216.34",
+           "port": 443, "kind": "tls", "name": name})
+}
+
+/// Posts `body` as a sensor with `token`: the status, and the reply's body.
+async fn post(env: &Env, ca: &str, token: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    let addr = env.edge().dns.listeners.local_addrs("lan-doh")[0];
+    let bearer = format!("Bearer {token}");
+    let auth = [("authorization", bearer.as_str())];
+    let path = picket_api::sensor::PATH;
+    let (status, _, body) = doh(addr, "dns.home.arpa", ca, path, body, false, &auth).await;
+    (status, body)
+}
+
+/// Sends `batch` and waits until all of it is judged.
+async fn see(env: &Env, ca: &str, batch: &[Value]) {
+    let body = serde_json::to_vec(batch).unwrap();
+    // The last name is one that is counted, so all before it are judged once it is.
+    let mut last = sighting("last.example", 0);
+    last["server"] = "192.168.10.30".into();
+    let last = serde_json::to_vec(&[last]).unwrap();
+    let private = || {
+        let stats = env.edge().dns.sensor.stats(env.edge()).unwrap();
+        stats.uncertain.get("private_server").copied().unwrap_or(0)
+    };
+    let before = private();
+    assert_eq!(post(env, ca, SENSOR_TOKEN, &body).await, (202, vec![]));
+    assert_eq!(post(env, ca, SENSOR_TOKEN, &last).await, (202, vec![]));
+    assert!(wait_until(T, || private() > before).await, "judged");
+}
+
+/// Sends what is held back, as an hour from now.
+async fn an_hour_later(env: &Env) {
+    let now = tokio::time::Instant::now() + Duration::from_secs(3600);
+    env.edge().dns.sensor.flush(env.edge(), now, false).await;
+}
+
+/// The `blocked_name_reached` events so far, once every record logged before has arrived.
+async fn name_events(env: &Env) -> Vec<Value> {
+    // Records arrive in order.
+    let marker = format!("marker-{}.example", env.records("q").len());
+    env.ask("192.168.10.6", Some(LAN), Proto::Udp, None, &marker)
+        .await;
+    env.record("q", &marker).await;
+    let events = env.records("event").into_iter();
+    events.filter(|e| e["kind"] == "blocked_name_reached").collect()
+}
+
+/// Of the names a sensor sends, only the blocked ones are told of: one event at once, one an hour
+/// later with the count. An allowed name is in nothing the edge sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sensors_blocked_names_become_events_and_its_allowed_ones_vanish() {
+    let (env, ca) = start_sensor().await;
+    let batch = [
+        sighting("secret-allowed.example", 0),
+        sighting("WWW.Blocked.example.", 2),
+        sighting("www.blocked.example", 1),
+        sighting("blocked.example", 301),
+        sighting("blocked.example", -40),
+        sighting("192.0.2.1", 0),
+        json!({"name": "blocked.example"}),
+    ];
+    see(&env, &ca, &batch).await;
+    let events = name_events(&env).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let e = &events[0];
+    for (field, expected) in [
+        ("source", json!("sensor")),
+        ("source_addr", json!("192.168.10.5")),
+        ("mac", json!(mac_text(1))),
+        ("name", json!("www.blocked.example")),
+        ("server", json!("93.184.216.34")),
+        ("port", json!(443)),
+        ("seen_in", json!("tls")),
+        ("profile", json!("kids")),
+        ("bundle", json!("b")),
+        ("key", json!("blocked.example")),
+        ("connections", json!(1)),
+    ] {
+        assert_eq!(e[field], expected, "{field}: {e}");
+    }
+    an_hour_later(&env).await;
+    let events = name_events(&env).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[1]["connections"], 1);
+
+    let stats = env.edge().dns.sensor.stats(env.edge()).unwrap();
+    assert_eq!(
+        (stats.received, stats.blocked, stats.invalid, stats.late),
+        (8, 2, 2, 2),
+        "{stats:?}"
+    );
+    assert!(stats.last_at.is_some());
+    let mut cpu = Default::default();
+    let heartbeat = picket_edge::report::heartbeat(env.edge(), &mut cpu).await;
+    assert_eq!(heartbeat.sensor, Some(stats));
+    let sent = env.core.with(|s| format!("{:?}", s.logs));
+    let told = format!("{sent}{}", serde_json::to_string(&heartbeat).unwrap());
+    assert!(told.contains("www.blocked.example") && !told.contains("secret-allowed"));
+    env.r.shutdown().await;
+}
+
+/// Allowing a name silences it: later connections raise nothing, and neither do those counted
+/// before the allow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_allowed_since_raises_no_further_event() {
+    let (env, ca) = start_sensor().await;
+    let kid = "192.168.10.5";
+    // A temporary allow.
+    see(
+        &env,
+        &ca,
+        &[sighting("blocked.example", 0), sighting("blocked.example", 0)],
+    )
+    .await;
+    assert_eq!(name_events(&env).await.len(), 1);
+    let block = env
+        .block(kid, Some(LAN), Proto::Udp, None, "blocked.example")
+        .await;
+    let allow = env.lift(1, kid, Some(LAN), &block).await.unwrap();
+    see(&env, &ca, &[sighting("blocked.example", 0)]).await;
+    an_hour_later(&env).await;
+    assert_eq!(name_events(&env).await.len(), 1, "allowed for a while");
+    // It ends.
+    let ended = env
+        .edge()
+        .allows
+        .end(&[allow], picket_api::logs::AllowAction::Expired, "expiry");
+    assert_eq!(ended.unwrap().len(), 1);
+    see(
+        &env,
+        &ca,
+        &[sighting("blocked.example", 0), sighting("www.blocked.example", 0)],
+    )
+    .await;
+    see(
+        &env,
+        &ca,
+        &[sighting("blocked.example", 0), sighting("www.blocked.example", 0)],
+    )
+    .await;
+    assert_eq!(name_events(&env).await.len(), 3, "blocked again");
+    // A lasting allow, made for the parent name.
+    let ok = bundle("ok", BundlePurpose::Allow, &["||blocked.example^"]);
+    let b = bundle("b", BundlePurpose::Block, &["||blocked.example^"]);
+    set_bundles(env.edge(), vec![("ok", ok), ("b", b)]);
+    an_hour_later(&env).await;
+    see(
+        &env,
+        &ca,
+        &[sighting("blocked.example", 0), sighting("www.blocked.example", 0)],
+    )
+    .await;
+    assert_eq!(name_events(&env).await.len(), 3, "allowed for good");
+    env.r.shutdown().await;
+}
+
+/// The intake is off without a token, takes only its own, and stays within its limits. What it
+/// refuses, a full queue included, doesn't touch DNS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sensors_intake_takes_one_token_and_a_limited_amount() {
+    let (env, ca) = start_sensor().await;
+    let one = serde_json::to_vec(&[sighting("blocked.example", 0)]).unwrap();
+    assert_eq!(post(&env, &ca, "another", &one).await, (401, vec![]));
+    assert_eq!(post(&env, &ca, "", b"[]").await.0, 401);
+    assert_eq!(post(&env, &ca, SENSOR_TOKEN, b"{").await.0, 400);
+    let many = |n| vec![sighting("blocked.example", 0); n];
+    let batch = serde_json::to_vec(&many(257)).unwrap();
+    assert_eq!(post(&env, &ca, SENSOR_TOKEN, &batch).await.0, 413);
+    let large = vec![b' '; picket_api::sensor::MAX_BODY + 1];
+    assert_eq!(post(&env, &ca, SENSOR_TOKEN, &large).await.0, 413);
+    let stats = env.edge().dns.sensor.stats(env.edge()).unwrap();
+    assert_eq!((stats.refused, stats.received), (2, 0), "{stats:?}");
+
+    // At most 200 names a second leave the queue.
+    let batch = serde_json::to_vec(&many(256)).unwrap();
+    let mut last = 202;
+    for _ in 0..40 {
+        last = post(&env, &ca, SENSOR_TOKEN, &batch).await.0;
+        if last != 202 {
+            break;
+        }
+    }
+    assert_eq!(last, 503, "the queue fills up");
+    let heard = env
+        .ask("192.168.10.5", Some(LAN), Proto::Udp, None, "net.example")
+        .await;
+    assert_eq!(heard, Heard::Answered);
+
+    // Another token, then none.
+    set_sensor(&env, Some("the-next")).await;
+    assert_eq!(post(&env, &ca, SENSOR_TOKEN, b"[]").await.0, 401);
+    assert_eq!(post(&env, &ca, "the-next", b"[]").await.0, 202);
+    set_sensor(&env, None).await;
+    assert_eq!(post(&env, &ca, "the-next", b"[]").await.0, 404);
+    assert_eq!(env.edge().dns.sensor.stats(env.edge()), None);
+    env.r.shutdown().await;
+}
+
+/// After a start nothing is reported for a while, and the totals say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sensors_names_are_uncertain_right_after_a_start() {
+    let (env, _) = start_sensor().await;
+    let env = env
+        .restart_with(
+            |_| {},
+            |d| {
+                let mut t = tuning(d);
+                t.dns.sensor_hold = picket_edge::sensor::HOLD;
+                t
+            },
+        )
+        .await;
+    let dns = Arc::clone(&env.edge().dns);
+    let ready = || {
+        dns.certs.slot("lan-doh").is_some_and(|s| s.has_cert())
+            && !dns.listeners.local_addrs("lan-doh").is_empty()
+            && dns.interfaces.available()
+    };
+    assert!(wait_until(T, ready).await, "the DoH listener serves");
+    let ca = env
+        .core
+        .with(|s| s.csr_signer.as_ref().unwrap().ca_cert_pem.clone());
+    set_sensor(&env, Some(SENSOR_TOKEN)).await;
+    let ip = "192.168.10.5".parse().unwrap();
+    env.edge()
+        .neighbours
+        .apply_on(&[(Change::Upsert { ip, mac: mac(1) }, LAN)]);
+    see(&env, &ca, &[sighting("blocked.example", 0)]).await;
+    let stats = env.edge().dns.sensor.stats(env.edge()).unwrap();
+    assert_eq!(stats.uncertain.get("recent_change"), Some(&1), "{stats:?}");
+    assert!(stats.blocked == 0 && stats.settling_s > 0, "{stats:?}");
+    assert_eq!(name_events(&env).await, [] as [Value; 0]);
     env.r.shutdown().await;
 }
 

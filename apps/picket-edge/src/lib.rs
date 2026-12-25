@@ -57,6 +57,7 @@ pub mod paths;
 pub mod release;
 pub mod report;
 pub mod secrets;
+pub mod sensor;
 pub mod service;
 pub mod session;
 pub mod state;

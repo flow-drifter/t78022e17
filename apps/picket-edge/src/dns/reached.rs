@@ -25,6 +25,7 @@ use super::filter::{self, BundleHit, Target, Verdict, Who};
 use super::profiles::Choice;
 use super::runtime::{DnsRuntime, NameRoute, ProfileRt};
 use crate::edge::{ActiveState, Edge};
+use crate::neighbours::Mac;
 
 /// The query types a client learns a server's address by.
 const ADDRESS_TYPES: [u16; 3] = [rtype::A, rtype::AAAA, rtype::HTTPS];
@@ -32,12 +33,18 @@ const ADDRESS_TYPES: [u16; 3] = [rtype::A, rtype::AAAA, rtype::HTTPS];
 /// What [`reached`] says of one connection.
 #[derive(Clone, Debug)]
 pub enum Reached {
-    /// An address query for the name isn't blocked for this client. A block that needs the answer (an alias, an
+    /// An address query for the name isn't blocked for this client (its MAC). A block that needs the answer (an alias, an
     /// address) or a lookup provider isn't seen here.
-    NotBlocked,
+    NotBlocked(Mac),
     /// Every query for the name's address would be blocked, from every address the client has and
-    /// under every profile it may use: its ordinary profile and the rule that blocks there.
-    Blocked { profile: Arc<str>, hit: Box<BundleHit> },
+    /// under every profile it may use: its MAC, its ordinary profile, the rule that blocks there,
+    /// and every profile asked.
+    Blocked {
+        mac: Mac,
+        profile: Arc<str>,
+        hit: Box<BundleHit>,
+        asked: Vec<Arc<ProfileRt>>,
+    },
     /// The rules don't tell whether the client was allowed the name.
     Uncertain(Uncertain),
 }
@@ -124,13 +131,17 @@ pub async fn reached(
     let Some(ordinary) = rt.profile(ordinary) else {
         return Reached::Uncertain(Uncertain::Client);
     };
-    let out = ask.under(&who, ordinary).await;
-    if !matches!(out, Reached::Blocked { .. }) {
-        return out;
-    }
+    let hit = match ask.under(&who, mac, ordinary).await {
+        Under::Blocked(hit) => hit,
+        Under::NotBlocked => return Reached::NotBlocked(mac),
+        Under::Uncertain(why) => return Reached::Uncertain(why),
+    };
+    let mut asked = vec![Arc::clone(ordinary)];
     // Every other way it could have asked. A connection over IPv6 may follow a query over IPv4.
     let from = crate::bypass::policy_addrs(&edge.neighbours.snapshot(), &who.key, Some((client, ingress)));
     for (ip, link) in from {
+        // A long list of addresses and profiles must not hold up the queries this thread serves.
+        tokio::task::yield_now().await;
         let names = rt.profiles.values().map(|p| Some(&*p.dns_name));
         for named in std::iter::once(None).chain(names) {
             let r = resolve(ip, link, named);
@@ -143,15 +154,30 @@ pub async fn reached(
                 // Such a query would be refused.
                 _ => continue,
             };
-            if let Some(p) = profile
-                && !(ip == client && p.id == ordinary.id)
-                && !matches!(ask.under(&r, p).await, Reached::Blocked { .. })
-            {
+            let Some(p) = profile.filter(|p| !(ip == client && p.id == ordinary.id)) else {
+                continue;
+            };
+            if !matches!(ask.under(&r, mac, p).await, Under::Blocked(_)) {
                 return Reached::Uncertain(Uncertain::OtherWay);
+            }
+            if !asked.iter().any(|a| a.id == p.id) {
+                asked.push(Arc::clone(p));
             }
         }
     }
-    out
+    Reached::Blocked {
+        mac,
+        profile: Arc::clone(&ordinary.id),
+        hit,
+        asked,
+    }
+}
+
+/// [`Reached`] for one way of asking.
+enum Under {
+    NotBlocked,
+    Blocked(Box<BundleHit>),
+    Uncertain(Uncertain),
 }
 
 /// One connection, as each way the client could have asked is judged.
@@ -166,10 +192,10 @@ struct Ask<'a> {
 }
 
 impl Ask<'_> {
-    async fn under(&self, from: &Resolved, profile: &ProfileRt) -> Reached {
+    async fn under(&self, from: &Resolved, mac: Mac, profile: &ProfileRt) -> Under {
         let name = self.name.as_name();
         if !matches!(self.rt.route(profile, name, class::IN), NameRoute::Default) {
-            return Reached::Uncertain(Uncertain::LocalName);
+            return Under::Uncertain(Uncertain::LocalName);
         }
         let page = &profile.cfg.block_response;
         if page.kind == BlockResponseType::CustomIp
@@ -179,10 +205,10 @@ impl Ask<'_> {
                 .flatten()
                 .any(|p| p.to_canonical() == server)
         {
-            return Reached::Uncertain(Uncertain::BlockPage);
+            return Under::Uncertain(Uncertain::BlockPage);
         }
-        let mac = from.device.mac.as_ref().map(MacText::new);
-        let names: smallvec::SmallVec<[&str; 1]> = mac.iter().map(MacText::as_str).collect();
+        let text = MacText::new(&mac);
+        let names = [text.as_str()];
         let tags: [&str; 1] = [&profile.ctag];
         let who = Who {
             ip: from.device.ip,
@@ -219,16 +245,13 @@ impl Ask<'_> {
                 Verdict::Pass(_) if unread => Uncertain::Unread,
                 _ if first.is_some() => Uncertain::QueryType,
                 // One type that isn't blocked is enough to have got an address.
-                _ => return Reached::NotBlocked,
+                _ => return Under::NotBlocked,
             };
-            return Reached::Uncertain(why);
+            return Under::Uncertain(why);
         }
         match first {
-            Some(hit) => Reached::Blocked {
-                profile: Arc::clone(&profile.id),
-                hit: Box::new(hit),
-            },
-            None => Reached::NotBlocked,
+            Some(hit) => Under::Blocked(Box::new(hit)),
+            None => Under::NotBlocked,
         }
     }
 }
