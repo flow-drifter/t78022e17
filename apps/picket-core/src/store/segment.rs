@@ -812,14 +812,17 @@ impl Gate {
         segs.push(Arc::downgrade(seg));
     }
 
-    /// The segments other than `me` that `has` holds for, least recently used first.
-    fn others(&self, me: &Segment, has: impl Fn(&Segment) -> bool) -> Vec<Arc<Segment>> {
-        let mut found: Vec<Arc<Segment>> = lock(&self.segs)
+    /// The segments other than `me` that `has` holds for, least recently used first, each with the
+    /// tick of its last use. That is read once: another job may use the segment meanwhile, and a
+    /// sort whose keys change can panic.
+    fn others(&self, me: &Segment, has: impl Fn(&Segment) -> bool) -> Vec<(u64, Arc<Segment>)> {
+        let mut found: Vec<(u64, Arc<Segment>)> = lock(&self.segs)
             .iter()
             .filter_map(Weak::upgrade)
             .filter(|s| !std::ptr::eq(Arc::as_ptr(s), me) && has(s))
+            .map(|s| (s.used.load(Atomic::Relaxed), s))
             .collect();
-        found.sort_by_key(|s| s.used.load(Atomic::Relaxed));
+        found.sort_by_key(|(used, _)| *used);
         found
     }
 
@@ -829,14 +832,14 @@ impl Gate {
     /// with none dropped, when that isn't enough.
     fn make_room(&self, me: &Segment, now: u64) -> bool {
         let loaded = self.others(me, Segment::filter_loaded);
-        let mut total: usize = loaded.iter().map(|s| s.filter_bytes()).sum();
+        let mut total: usize = loaded.iter().map(|(_, s)| s.filter_bytes()).sum();
         let (idle, mut larger): (Vec<_>, Vec<_>) = loaded
             .into_iter()
-            .partition(|s| now.saturating_sub(s.used.load(Atomic::Relaxed)) >= FILTER_IDLE_TICKS);
-        larger.retain(|s| s.filter_bytes() > me.filter_bytes());
-        larger.sort_by_key(|s| std::cmp::Reverse(s.filter_bytes()));
+            .partition(|(used, _)| now.saturating_sub(*used) >= FILTER_IDLE_TICKS);
+        larger.retain(|(_, s)| s.filter_bytes() > me.filter_bytes());
+        larger.sort_by_key(|(_, s)| std::cmp::Reverse(s.filter_bytes()));
         let mut dropped = Vec::new();
-        for s in idle.into_iter().chain(larger) {
+        for (_, s) in idle.into_iter().chain(larger) {
             if total.saturating_add(me.filter_bytes()) <= self.filter_cap {
                 break;
             }
@@ -856,7 +859,7 @@ impl Gate {
     fn free_handle(&self, me: &Segment) {
         let open = self.others(me, Segment::handle_open);
         let mut count = open.len();
-        for s in open {
+        for (_, s) in open {
             if count < self.handle_cap {
                 break;
             }
@@ -2433,6 +2436,34 @@ pub(crate) mod tests {
         }
         assert_eq!(seg.by_id(1).unwrap(), None);
         assert!(!seg.filter().unwrap().unwrap().may_contain(1));
+    }
+
+    /// A segment opened while other jobs use the open ones: their last uses change during the
+    /// sort that puts the least recently used first (#2303).
+    #[test]
+    fn segments_in_use_can_be_put_in_order() {
+        let (fs, _m) = mem();
+        let gate = Gate::new(1 << 20, 1000);
+        let segs: Vec<Arc<Segment>> = (0..200u64)
+            .map(|i| {
+                let path = format!("/d/staging/{i}.seg");
+                write(&fs, &path, vec![name(i + 1, "h.example", 4)]);
+                Segment::open_with(&fs, Path::new(&path), None, Some(&gate)).unwrap()
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            // Ends by itself, whatever becomes of the sorts.
+            let user = scope.spawn(|| {
+                for i in 0..3_000_000usize {
+                    segs[i * 7919 % segs.len()].touch_used();
+                }
+            });
+            while !user.is_finished() {
+                let others = gate.others(&segs[0], |_| true);
+                assert_eq!(others.len(), segs.len() - 1);
+                assert!(others.is_sorted_by_key(|(used, _)| *used));
+            }
+        });
     }
 
     /// A block holding no record is damage: the writer never cuts one, and each would cost a
