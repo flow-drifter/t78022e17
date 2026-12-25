@@ -33,3 +33,8 @@ stats_alloc.workspace = true
 [package.metadata.cargo-machete]
 # once_cell is declared only for its `std` feature (see above).
 ignored = ["once_cell"]
+
+# One thread only: see the top of the file.
+[[test]]
+name = "alloc_budget"
+harness = false
