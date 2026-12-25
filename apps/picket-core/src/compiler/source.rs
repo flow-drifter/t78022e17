@@ -714,8 +714,11 @@ impl<'a> View<'a> {
         for (feed, e) in out.feeds() {
             for key in e.crowded() {
                 // A name that has too many itself leaves any block below it only part of them.
+                let below = format!("{key}.x");
+                // An ordinary exception above can exempt every ordinary block there, but no important one.
+                let cuts_below = |level| e.cut(&below, level, Flags::B_SUBS).is_some();
                 if self.is_cut(&src, feed, key, &out, bad)?
-                    || e.cut(&format!("{key}.x"), Level::Block, Flags::B_SUBS).is_some()
+                    || [Level::Block, Level::ImportantBlock].into_iter().any(cuts_below)
                         && self.cut_below(&src, feed, key, &out, bad)?
                 {
                     too_many.blocks.push((feed.to_string(), key.to_string()));

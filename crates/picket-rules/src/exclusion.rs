@@ -473,8 +473,8 @@ pub struct Restricted {
     /// The forms left, empty when nothing of the block is.
     pub flags: Flags,
     pub except: Exclusions,
-    /// The block has more than [`MAX_EXCLUSIONS`]: the exceptions whose reversed name sorts at or
-    /// after this one don't apply to it.
+    /// The block has more than [`MAX_EXCLUSIONS`], or is of one name that only globs could exempt and has
+    /// more of them above it: the exceptions whose reversed name sorts at or after this one don't apply to it.
     pub cut: Option<String>,
 }
 
@@ -482,6 +482,10 @@ pub struct Restricted {
 struct Named {
     level: Level,
     reach: Reach,
+}
+
+fn is_glob(n: &Named) -> bool {
+    matches!(n.reach, Reach::Glob { .. })
 }
 
 /// One feed's exceptions, by reversed name.
@@ -690,6 +694,10 @@ impl LocalExceptions {
 
     /// The forms left of such a block, the exceptions it carries and its cut.
     fn kept(&self, key: &str, level: Level, mut left: Flags) -> (Flags, Vec<&Reach>, Option<&str>) {
+        if !left.intersects(Flags::ALL_SUBS) {
+            let (left, cut) = self.left_of_one_name(key, level, left);
+            return (left, Vec::new(), cut);
+        }
         let above = ancestors(key).filter_map(|k| self.by_name.get_key_value(k));
         let (lo, hi) = (format!("{key}."), format!("{key}/"));
         let below = self
@@ -740,6 +748,36 @@ impl LocalExceptions {
             }
         }
         (left, kept, None)
+    }
+
+    /// [`Self::kept`] for a block of one name, which carries no exception.
+    fn left_of_one_name(&self, key: &str, level: Level, mut left: Flags) -> (Flags, Option<&str>) {
+        let above = || ancestors(key).filter_map(|k| self.by_name.get_key_value(k));
+        // Whether another exception exempts it doesn't depend on how many globs there are.
+        for (at, named) in above() {
+            let plain = named.iter().take_while(|n| !is_glob(n));
+            for n in plain.filter(|n| n.level < level) {
+                narrow(&n.reach, at == key, key, &mut left, &mut Vec::new());
+            }
+        }
+        let mut tried = 0usize;
+        // No glob at its own name can match it.
+        for (at, named) in above().filter(|(at, _)| at.len() < key.len()) {
+            let globs = named.iter().rev().take_while(|n| is_glob(n));
+            let globs = globs.filter(|n| n.level < level).take(MAX_EXCLUSIONS + 1);
+            let globs: Vec<&Named> = globs.collect();
+            tried = tried.saturating_add(globs.len());
+            if left.is_empty() {
+                break;
+            }
+            if tried > MAX_EXCLUSIONS {
+                return (left, Some(at));
+            }
+            for n in globs {
+                narrow(&n.reach, false, key, &mut left, &mut Vec::new());
+            }
+        }
+        (left, None)
     }
 
     /// What is left of `rule`, a block or a mapping at `key`, whose conditions so far are `rich`:
@@ -1260,6 +1298,46 @@ mod tests {
                     "{block:?}"
                 );
             }
+        }
+    }
+
+    /// A block of one name tries no more globs than a block carries, whatever their order.
+    #[test]
+    fn a_block_of_one_name_tries_no_more_globs_than_the_cap() {
+        let left = |n: usize, first: bool| {
+            let mut lines: Vec<String> = (1..n).map(|i| format!("@@||n{i}*.b.c^")).collect();
+            lines.insert(if first { 0 } else { n - 1 }, "@@||x*.b.c^".to_string());
+            let e: Vec<Rule> = lines.iter().map(|l| rule(l)).collect();
+            let index = LocalExceptions::of(e.iter().map(|r| (r, &BadfilterEffect::Kept)));
+            index.restrict("c.b.x1", Level::Block, Flags::B_EXACT)
+        };
+        for first in [true, false] {
+            assert_eq!(left(MAX_EXCLUSIONS, first), Restricted::default(), "exempt");
+            let r = left(MAX_EXCLUSIONS + 1, first);
+            assert_eq!((r.flags, r.cut.as_deref()), (Flags::B_EXACT, Some("c.b")));
+        }
+        // Any other exception that exempts it still does.
+        for plain in ["@@|x1.b.c^", "@@||x1.b.c^", "@@||b.c^|", "@@.b.c^"] {
+            let globs = (0..=MAX_EXCLUSIONS).map(|i| format!("@@||n{i}*.b.c^"));
+            let e: Vec<Rule> = globs.chain([plain.to_string()]).map(|l| rule(&l)).collect();
+            let index = LocalExceptions::of(e.iter().map(|r| (r, &BadfilterEffect::Kept)));
+            assert_eq!(
+                index.restrict("c.b.x1", Level::Block, Flags::B_EXACT),
+                Restricted::default(),
+                "{plain}"
+            );
+        }
+        // Those at its own name can't match it, and don't count.
+        let globs = (0..=MAX_EXCLUSIONS).map(|i| format!("@@||n{i}*.a.b.c^"));
+        let lines: Vec<String> = ["@@.a.b.c^".to_string()].into_iter().chain(globs).collect();
+        let e: Vec<Rule> = lines.iter().map(|l| rule(l)).collect();
+        for (e, flags) in [
+            (&e[..], Flags::B_EXACT | Flags::B_SUBS),
+            (&e[1..], Flags::B_EXACT),
+        ] {
+            let index = LocalExceptions::of(e.iter().map(|r| (r, &BadfilterEffect::Kept)));
+            let left = index.restrict("c.b.a", Level::Block, flags);
+            assert_eq!((left.flags, left.cut), (Flags::B_EXACT, None));
         }
     }
 

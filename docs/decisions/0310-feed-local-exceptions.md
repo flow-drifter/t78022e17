@@ -89,7 +89,11 @@ The block stays whole and core reports the exception, its feed and the cause:
   changes the pattern segment (several MiB) for each edit. Two AdGuard rules are affected today;
 - `address_text`: the exception matches part of an IP rule's address by its text (`@@||3.4^` against
   `||1.2.3.4^`);
-- `too_many`: past 1,024 exclusions on one block it keeps those whose reversed names sort first.
+- `too_many`: past 1,024 exclusions on one block it keeps those whose reversed names sort first. On a
+  block of one name (`|b.example.com^`), no more than 1,024 wildcard exceptions at the names above it are
+  tried. With more, those at the name where the count is passed and below it don't apply, and the block
+  stays. Any other exception for its name still applies. The public lists have at most two at a name and
+  those above it.
 
 A block that carries exclusions also counts for the bundle's limit on rules with conditions (below).
 Past it the block keeps whole, as with `too_many`.
@@ -143,6 +147,8 @@ A list made for it can still take longer than its charge says. Known cases, on a
 - Many exceptions beside blocks that match every name (`*$denyallow=…`): some 50 seconds for a manual file.
 - Many different blocks below a name with as many wildcard exceptions as a block carries: some 40 seconds
   for 400,000 blocks, and several minutes if the names or the wildcards are very long.
+- Exceptions at a hundred names one below the other, all with too many wildcards above them, and many blocks
+  below the last: a build reads these blocks once for each of the names.
 - Rewrites and rewrite exceptions of different feeds whose long values differ only at the end. The size of the
   lists bounds these.
 
