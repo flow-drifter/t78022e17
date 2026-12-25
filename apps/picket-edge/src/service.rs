@@ -24,7 +24,6 @@ use arc_swap::ArcSwap;
 use tokio::sync::{Notify, mpsc, watch};
 
 use picket_api::session::condition_kind;
-use picket_api::time::Timestamp;
 use picket_edge_update::platform::LAYOUT;
 
 use crate::admin::{self, AdminRegistry};
@@ -982,18 +981,11 @@ async fn memory_monitor(edge: Arc<Edge>, found: bool, undelivered: bool) -> Resu
     }
 }
 
-/// Ends lapsed temporary allows, once the wall clock is synchronised.
+/// Ends lapsed temporary allows, while the wall clock is synchronised.
 async fn allows_expiry(edge: Arc<Edge>) -> Result<()> {
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
-        if !edge.clock.synced() {
-            continue;
-        }
-        let allows = Arc::clone(&edge.allows);
-        let now = Timestamp::now();
-        // An expired IP allow's set entries lapse with their own timeout (the allow's), and the
-        // shadow map's `allow_exp` with them (edge-firewall.md §3).
-        tokio::task::spawn_blocking(move || allows.expire(now)).await??;
+        edge.bypass.end_expired(&edge).await?;
     }
 }
 
