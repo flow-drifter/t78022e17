@@ -54,8 +54,8 @@ redirection is built.
 
 On a network with a DNS profile the helper rejects IPv6 port 53 at once (`PICKET-DNS6`), to the
 gateway and to any other address, so that a client can't skip Picket over IPv6. TCP gets a reset,
-anything else ICMPv6 "port unreachable". Clients are expected to ask over IPv4 then. IPv6 addresses and traffic work as usual: a client gets a site's IPv6
-addresses from Picket over IPv4 DNS.
+anything else ICMPv6 "port unreachable". Clients are expected to ask over IPv4 then. IPv6 addresses
+and traffic work as usual: a client gets a site's IPv6 addresses from Picket over IPv4 DNS.
 
 - **A device that can only ask for DNS over IPv6 gets none from Picket on port 53.**
 - **Only the first few queries of a burst are refused at once.** The gateway's kernel limits how many
@@ -63,8 +63,9 @@ addresses from Picket over IPv4 DNS.
   rest of a burst of 20 or 50 got no answer within 1.5 seconds. At one query every 200 ms each was refused at
   once. TCP attempts made at the same time waited about a second too. Picket leaves the kernel's setting as
   it is.
-  - **Browsers:** no noticeable difference on Android 15, Windows 11 and Ubuntu 26.04, tried in virtual
-    machines. Real phones and laptops, iPhones and Macs weren't tried.
+  - **Browsers:** no noticeable difference on Android 15 and Ubuntu 26.04, and hardly any on Windows 11.
+    This was tried in virtual machines, when Picket still answered "administratively prohibited". Real
+    phones and laptops, iPhones and Macs weren't tried.
   - **Programs that look up many names at once** with the C library's own lookup, as in containers: of 40
     names, 36 or 37 waited 5 seconds.
   - **To avoid the wait,** switch IPv6 off for that network in UniFi. UniFi's form for a network with IPv6
