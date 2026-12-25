@@ -2,7 +2,7 @@
 //!
 //! Core leaves an access point out of its targets for more than one reason: UniFi can list it
 //! without an address for a while. So being left out alone removes nothing. The edge keeps the
-//! access point's record, token and host key, and asks the controller itself:
+//! access point's record, certificate and host key, and asks the controller itself:
 //!
 //! - It is adopted, but of a kind or model the guard isn't deployed to: the guard is removed.
 //! - The controller doesn't list it, or lists it as another device: the edge can't reach it, and
@@ -13,7 +13,7 @@
 //! The edge asks again [`EVERY`] so often, and holds [`AP_GUARD_LEFT_BEHIND`] until the guard is off
 //! the access point. For one it can't reach for good it stops after [`MAX_CHECKS`]. The record
 //! outlives that: `remove-ap-guards` still names the access point. One that is a target again gets
-//! its token back.
+//! its certificate back.
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -27,7 +27,7 @@ use picket_unifi::api::WDevice;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use super::{ApDeployRecord, ApDeployStateFile, ReconcileCtx, SshAuth, TokenRecord};
+use super::{ApDeployRecord, ApDeployStateFile, CertRecord, ReconcileCtx, SshAuth};
 use crate::conditions::Source;
 use crate::edge::Edge;
 
@@ -44,8 +44,8 @@ const QUIET_CHECKS: u32 = 24;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Former {
-    /// The token on the access point, revoked here: it shows that the guard there is this edge's.
-    pub(super) token: Option<TokenRecord>,
+    /// The certificate on the access point, revoked here: it shows that the guard there is this edge's.
+    pub(super) cert: Option<CertRecord>,
     /// Checks that found it gone from UniFi.
     gone: u32,
     /// Checks that decided nothing.
@@ -54,33 +54,33 @@ pub(super) struct Former {
     error: String,
 }
 
-/// Marks every recorded access point Core doesn't name as a former target, with its token, and takes
-/// the mark off those it names. One adopted again under another device ID gets no token back.
+/// Marks every recorded access point Core doesn't name as a former target, with its certificate, and takes
+/// the mark off those it names. One adopted again under another device ID gets no certificate back.
 pub(super) fn mark(ctx: &mut ReconcileCtx<'_>, targets: &[ApGuardTarget]) -> Result<()> {
     let active: BTreeMap<&str, Option<&str>> = targets
         .iter()
         .map(|t| (t.mac.as_str(), t.device_id.as_deref()))
         .collect();
-    let mut tokens = ctx
-        .tokens
+    let mut certs = ctx
+        .certs
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut next = ctx.deploy_state.clone();
-    for (mac, token) in tokens
+    for (mac, cert) in certs
         .by_mac
         .iter()
         .filter(|(m, _)| !active.contains_key(m.as_str()))
     {
         let rec = next.by_mac.entry(mac.clone()).or_default();
-        if rec.device_id != token.device_id {
+        if rec.device_id != cert.device_id {
             // Adopted again, and the deploy to it cut short: nothing is known of what it runs.
             *rec = ApDeployRecord {
-                device_id: token.device_id.clone(),
+                device_id: cert.device_id.clone(),
                 name: std::mem::take(&mut rec.name),
                 ..Default::default()
             };
         }
-        rec.former.get_or_insert_default().token = Some(token.clone());
+        rec.former.get_or_insert_default().cert = Some(cert.clone());
     }
     let mut back = Vec::new();
     for (mac, rec) in &mut next.by_mac {
@@ -89,20 +89,20 @@ pub(super) fn mark(ctx: &mut ReconcileCtx<'_>, targets: &[ApGuardTarget]) -> Res
             continue;
         };
         if device_id.is_none() && rec.device_id.is_some() {
-            // It may be another adoption: the mark and its token stay until that is known.
+            // It may be another adoption: the mark and its certificate stay until that is known.
             continue;
         }
-        if let Some(token) = rec.former.take().and_then(|f| f.token)
-            && token.device_id.as_deref() == *device_id
-            && !tokens.by_mac.contains_key(mac)
+        if let Some(cert) = rec.former.take().and_then(|f| f.cert)
+            && cert.device_id.as_deref() == *device_id
+            && !certs.by_mac.contains_key(mac)
         {
-            back.push((mac.clone(), token));
+            back.push((mac.clone(), cert));
         }
     }
-    for (mac, token) in back {
-        tokens.restore(&mac, token)?;
+    for (mac, cert) in back {
+        certs.restore(&mac, cert)?;
     }
-    drop(tokens);
+    drop(certs);
     if next.by_mac != ctx.deploy_state.by_mac {
         next.save(ctx.state_path)?;
         *ctx.deploy_state = next;
@@ -209,7 +209,7 @@ async fn check_each(ctx: &mut ReconcileCtx<'_>, counts: bool) -> Result<()> {
     for mac in due(ctx) {
         let found = match decide(ctx, &mac, &devices) {
             Step::Settled(found) => found,
-            Step::Uninstall { ip, alias, token } => {
+            Step::Uninstall { ip, alias, cert } => {
                 if auth.is_none() {
                     let login = super::ssh_auth(ctx.cfg, super::read_mgmt(&client, &site)).await;
                     auth = Some(login.map_err(|e| crate::diag::cap_chain(&e)));
@@ -220,7 +220,7 @@ async fn check_each(ctx: &mut ReconcileCtx<'_>, counts: bool) -> Result<()> {
                 }
                 let done = match &auth {
                     Some(Ok(auth)) => {
-                        super::remove::uninstall_over_ssh(ip, &alias, auth, ctx.known_hosts, &token).await
+                        super::remove::uninstall_over_ssh(ip, &alias, auth, ctx.known_hosts, &cert).await
                     }
                     Some(Err(e)) => Err(anyhow!("{e}")),
                     None => Err(anyhow!("no SSH login")),
@@ -262,7 +262,7 @@ enum Step {
     Uninstall {
         ip: Ipv4Addr,
         alias: String,
-        token: String,
+        cert: String,
     },
 }
 
@@ -277,9 +277,9 @@ fn decide(ctx: &ReconcileCtx<'_>, mac: &str, devices: &[WDevice]) -> Step {
         Verdict::Gone(why) => Step::Settled(Found::Gone(why)),
         Verdict::Remove => match super::remove::locate(device, mac, id, ctx.known_hosts) {
             Ok((ip, alias)) => {
-                let token = rec.former.as_ref().and_then(|f| f.token.as_ref());
-                let token = token.map_or_else(String::new, |t| t.token.clone());
-                Step::Uninstall { ip, alias, token }
+                let cert = rec.former.as_ref().and_then(|f| f.cert.as_ref());
+                let cert = cert.map_or_else(String::new, |t| t.certificate_pem.clone());
+                Step::Uninstall { ip, alias, cert }
             }
             Err(e) => Step::Settled(Found::Left(e)),
         },
@@ -385,12 +385,8 @@ mod tests {
     async fn left_out() -> (Harness, ApGuardTarget) {
         let mut h = Harness::start().await;
         let target = sample_target(Some("dev-1"));
-        let token = h
-            .tokens
-            .lock()
-            .unwrap()
-            .ensure_token(&target.mac, Some("dev-1"), "r");
-        token.unwrap();
+        let cert = h.certs.lock().unwrap().ensure(&target.mac, Some("dev-1"), "r");
+        cert.unwrap();
         let alias = host_key_alias(&target.mac, Some("dev-1"));
         upsert_known_host_alias(&h.known_hosts, &target.mac, &alias, &["ssh-ed25519 AAAA".into()]).unwrap();
         let rec = ApDeployRecord {
@@ -414,15 +410,15 @@ mod tests {
             self.reconcile(&desired).await;
         }
 
-        /// One check that counts, with `devices` listed; returns the tokens a guard was uninstalled with.
+        /// One check that counts, with `devices` listed; returns the certificates a guard was uninstalled with.
         async fn try_with(&mut self, devices: &[WDevice], works: bool) -> Vec<String> {
             let mut calls = Vec::new();
             let mut ctx = self.ctx();
             for mac in due(&ctx) {
                 let found = match decide(&ctx, &mac, devices) {
                     Step::Settled(found) => found,
-                    Step::Uninstall { token, .. } => {
-                        calls.push(token);
+                    Step::Uninstall { cert, .. } => {
+                        calls.push(cert);
                         if works {
                             Found::Removed
                         } else {
@@ -451,15 +447,15 @@ mod tests {
     #[tokio::test]
     async fn a_former_target_keeps_its_record_until_the_guard_is_off_it() {
         let (mut h, target) = left_out().await;
-        // Its token no longer works here, but is kept with the record and its host key, on disk.
-        assert!(h.tokens.lock().unwrap().by_mac.is_empty());
-        let token = h.saved().by_mac[&target.mac]
+        // Its certificate no longer works here, but is kept with the record and its host key, on disk.
+        assert!(h.certs.lock().unwrap().by_mac.is_empty());
+        let cert = h.saved().by_mac[&target.mac]
             .former
             .clone()
             .unwrap()
-            .token
+            .cert
             .unwrap()
-            .token;
+            .certificate_pem;
         assert!(
             std::fs::read_to_string(&h.known_hosts)
                 .unwrap()
@@ -476,7 +472,7 @@ mod tests {
         assert!(h.try_with(&[device(|d| d.ip = None)], true).await.is_empty());
         assert_eq!(h.left_behind(), None);
         let kept = h.saved().by_mac[&target.mac].former.clone().unwrap();
-        assert_eq!((kept.token.unwrap().token, kept.gone), (token.clone(), 0));
+        assert_eq!((kept.cert.unwrap().certificate_pem, kept.gone), (cert.clone(), 0));
         assert!(
             std::fs::read_to_string(&h.known_hosts)
                 .unwrap()
@@ -484,7 +480,7 @@ mod tests {
         );
 
         let changed = [device(|d| d.model = "U6-Pro".into())];
-        assert_eq!(h.try_with(&changed, false).await, std::slice::from_ref(&token));
+        assert_eq!(h.try_with(&changed, false).await, std::slice::from_ref(&cert));
         assert_eq!(h.left_behind().as_deref(), Some("No route to host"));
         // Offline is no reason to forget it either.
         let offline = [device(|d| {
@@ -494,7 +490,7 @@ mod tests {
         assert!(h.try_with(&offline, true).await.is_empty());
         assert!(h.left_behind().unwrap().contains("isn't connected"));
 
-        assert_eq!(h.try_with(&changed, true).await, [token]);
+        assert_eq!(h.try_with(&changed, true).await, [cert]);
         assert_eq!(h.left_behind(), None);
         assert!(h.saved().by_mac.is_empty());
     }
@@ -592,13 +588,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_target_again_gets_its_token_back_and_no_removal() {
+    async fn a_target_again_gets_its_certificate_back_and_no_removal() {
         let (mut h, target) = left_out().await;
-        let token = h.saved().by_mac[&target.mac]
+        let cert = h.saved().by_mac[&target.mac]
             .former
             .clone()
             .unwrap()
-            .token
+            .cert
             .unwrap();
         h.try_with(&[device(|d| d.model = "U6-Pro".into())], false).await;
         assert!(h.left_behind().is_some());
@@ -609,19 +605,19 @@ mod tests {
                 .former
                 .as_ref()
                 .unwrap()
-                .token
+                .cert
                 .is_some()
         );
         h.targets(std::slice::from_ref(&target)).await;
         assert_eq!(h.left_behind(), None);
         assert_eq!(h.saved().by_mac[&target.mac].former, None);
-        assert_eq!(h.tokens.lock().unwrap().by_mac[&target.mac], token);
+        assert_eq!(h.certs.lock().unwrap().by_mac[&target.mac], cert);
         assert_eq!(h.saved().by_mac[&target.mac].version, "0.1.0");
 
-        // Adopted again since: the token of the earlier adoption stays revoked.
+        // Adopted again since: the certificate of the earlier adoption stays revoked.
         h.targets(&[]).await;
         h.targets(&[sample_target(Some("dev-2"))]).await;
-        assert!(h.tokens.lock().unwrap().by_mac.is_empty());
+        assert!(h.certs.lock().unwrap().by_mac.is_empty());
         assert_eq!(h.saved().by_mac[&target.mac].former, None);
     }
 }

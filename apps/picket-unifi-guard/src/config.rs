@@ -14,7 +14,7 @@ use crate::csp::DEFAULT_CONSOLE_CSP;
 pub const DEFAULT_INSTALL_DIR: &str = "/data/picket-unifi-guard";
 pub const DEFAULT_CONFIG_PATH: &str = "/data/picket-unifi-guard/egress.json";
 pub const DEFAULT_API_KEY_FILE: &str = "/data/picket-unifi-guard/unifi-api-key";
-pub const DEFAULT_AP_REPORT_TOKEN_FILE: &str = "/data/picket-unifi-guard/ap-report-token";
+pub const DEFAULT_AP_REPORT_IDENTITY_FILE: &str = "/data/picket-unifi-guard/ap-report.pem";
 pub const DEFAULT_AP_REPORT_PATH: &str = "/ap-guard/report";
 pub const DEFAULT_UBNTHAL_SYSTEM_INFO: &str = "/proc/ubnthal/system.info";
 pub const DEFAULT_STATUS_FILE: &str = "/run/picket-health/picket-unifi-guard.json";
@@ -280,7 +280,8 @@ pub struct HealthReportConfig {
     pub origin_url: String,
     /// Absolute request path (default `/ap-guard/report`).
     pub path: String,
-    pub token_file: String,
+    /// PEM file with the certificate the guard proves itself with, and its key.
+    pub identity_file: String,
     pub report_name: Option<String>,
     /// 64-hex-digit SHA-256 of the receiver's DER leaf certificate (required for non-loopback HTTPS).
     pub pin_sha256: Option<String>,
@@ -491,7 +492,7 @@ struct RawBluetoothBlockConfig {
 struct RawHealthReportConfig {
     enabled: Option<bool>,
     url: Option<String>,
-    token_file: Option<String>,
+    identity_file: Option<String>,
     report_name: Option<String>,
     pin_sha256: Option<String>,
 }
@@ -1295,11 +1296,11 @@ fn split_origin_and_path(raw_url: &str) -> Result<(String, String)> {
 
 fn parse_health_report_config(raw: RawHealthReportConfig) -> Result<HealthReportConfig> {
     let enabled = raw.enabled.unwrap_or(false);
-    let token_file = raw
-        .token_file
-        .unwrap_or_else(|| DEFAULT_AP_REPORT_TOKEN_FILE.to_string());
-    if token_file.trim().is_empty() || !Path::new(&token_file).is_absolute() {
-        bail!("health_report.token_file must be an absolute path: {token_file:?}");
+    let identity_file = raw
+        .identity_file
+        .unwrap_or_else(|| DEFAULT_AP_REPORT_IDENTITY_FILE.to_string());
+    if identity_file.trim().is_empty() || !Path::new(&identity_file).is_absolute() {
+        bail!("health_report.identity_file must be an absolute path: {identity_file:?}");
     }
     let report_name = match raw.report_name {
         Some(name) if !name.trim().is_empty() => Some(validate_report_name(&name)?),
@@ -1321,7 +1322,7 @@ fn parse_health_report_config(raw: RawHealthReportConfig) -> Result<HealthReport
             enabled: false,
             origin_url,
             path,
-            token_file,
+            identity_file,
             report_name,
             pin_sha256,
         });
@@ -1335,6 +1336,9 @@ fn parse_health_report_config(raw: RawHealthReportConfig) -> Result<HealthReport
     let (origin_url, path) = split_origin_and_path(raw_url)?;
     let origin = Origin::parse(&origin_url)
         .with_context(|| format!("invalid health_report.url origin: {origin_url:?}"))?;
+    if !origin.https {
+        bail!("health_report.url must use https ({origin_url})");
+    }
     if !origin.is_loopback() && pin_sha256.is_none() {
         bail!("health_report.pin_sha256 is required for non-loopback health_report.url ({origin_url})");
     }
@@ -1342,7 +1346,7 @@ fn parse_health_report_config(raw: RawHealthReportConfig) -> Result<HealthReport
         enabled: true,
         origin_url,
         path,
-        token_file,
+        identity_file,
         report_name,
         pin_sha256,
     })
@@ -1987,7 +1991,7 @@ mod tests {
                 "health_report": {{
                     "enabled": true,
                     "url": "https://192.0.2.1:8449/ap-guard/report",
-                    "token_file": "/data/picket-unifi-guard/ap-report-token",
+                    "identity_file": "/data/picket-unifi-guard/ap-report.pem",
                     "report_name": "picket-unifi-guard-ap-020000000001",
                     "pin_sha256": "{pin}"
                 }},
@@ -2009,7 +2013,7 @@ mod tests {
                 "health_report": {{
                     "enabled": true,
                     "url": "https://192.0.2.1:8449/ap-guard/report",
-                    "token_file": "/data/picket-unifi-guard/ap-report-token",
+                    "identity_file": "/data/picket-unifi-guard/ap-report.pem",
                     "report_name": "picket-unifi-guard-ap-020000000001",
                     "pin_sha256": "{pin}"
                 }}
@@ -2028,16 +2032,18 @@ mod tests {
             )
             .is_err()
         );
-        // Plain HTTP off loopback is refused
-        assert!(
-            parse_config_str(&format!(
-                r#"{{"role":"ap","health_report":{{"enabled":true,"url":"http://192.0.2.1:8449/ap-guard/report","pin_sha256":"{pin}"}}}}"#
-            ))
-            .is_err()
-        );
-        // Loopback HTTP allowed for local tests without pin
+        // Plain HTTP carries no certificate, so it is refused on loopback too
+        for host in ["192.0.2.1", "127.0.0.1"] {
+            assert!(
+                parse_config_str(&format!(
+                    r#"{{"role":"ap","health_report":{{"enabled":true,"url":"http://{host}:8449/ap-guard/report","pin_sha256":"{pin}"}}}}"#
+                ))
+                .is_err()
+            );
+        }
+        // Loopback needs no pin
         let lb = parse_config_str(
-            r#"{"role":"ap","health_report":{"enabled":true,"url":"http://127.0.0.1:8449/ap-guard/report"}}"#,
+            r#"{"role":"ap","health_report":{"enabled":true,"url":"https://127.0.0.1:8449/ap-guard/report"}}"#,
         )
         .unwrap();
         assert!(lb.health_report.enabled);

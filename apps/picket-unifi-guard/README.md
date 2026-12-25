@@ -270,8 +270,9 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      recording `status` (`ok`, `repaired`, or `failed`), `guard_version`, timestamps, and any
      failures or repaired drift.
    - When `health_report.enabled` is `true` (used in AP mode), each `check` run also pushes the
-     report over pinned-TLS HTTPS (`Authorization: Bearer <token>`, `pin_sha256` required off
-     loopback) to `picket-edge`'s LAN AP guard receiver (`POST /ap-guard/report`).
+     report over mutual TLS to `picket-edge`'s LAN AP guard receiver (`POST /ap-guard/report`). The
+     guard proves itself with the certificate and key in `identity_file` (`0600`), which the edge
+     makes for each AP and installs, and knows the edge by `pin_sha256` (required off loopback).
    - `picket-edge` reads `/run/picket-health/*.json` and `<data_dir>/ap-guards/reports/*.json`,
      forwards positive status + `guard_version` entries to `picket-core` in `hello`/heartbeats,
      and raises native Picket System Health alerts (`edge_external_health_failed`,

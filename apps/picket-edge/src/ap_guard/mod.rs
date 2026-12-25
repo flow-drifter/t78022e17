@@ -1,10 +1,10 @@
 //! Core-driven AP guard deployment, updates, and LAN HTTPS health check-in receiver.
 //!
 //! When `edge.json` enables `ap_guard` (default: enabled, lazy until Core targets a tested AP):
-//! - A LAN-facing TLS 1.3/1.2 receiver (`POST /ap-guard/report`) accepts per-AP bearer-authenticated
-//!   `HealthStatusReport` JSON from deployed `picket-unifi-guard` AP instances, pins each report's
-//!   `name` server-side to that token's MAC (`picket-unifi-guard-ap-<mac12>`), and atomically writes
-//!   it into `<data_dir>/ap-guards/reports/` where [`crate::external_health`] picks it up for both
+//! - A LAN-facing TLS 1.3 receiver (`POST /ap-guard/report`) accepts `HealthStatusReport`
+//!   JSON over mutual TLS from deployed `picket-unifi-guard` AP instances, each known by the SHA-256
+//!   fingerprint of the certificate the edge made for it, pins each report's `name` server-side to
+//!   that certificate's MAC (`picket-unifi-guard-ap-<mac12>`), and atomically writes it into `<data_dir>/ap-guards/reports/` where [`crate::external_health`] picks it up for both
 //!   positive Core status/version visibility and failure/repair/staleness alerts.
 //! - A background worker reconciles Core's `manifest.guard_release` and
 //!   `manifest.requests.ap_guard_targets` (strictly filtered to [`TESTED_AP_GUARD_MODELS`]):
@@ -24,7 +24,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use arc_swap::ArcSwap;
-use base64::Engine as _;
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited};
@@ -41,8 +40,11 @@ use picket_api::unifi::{TESTED_AP_GUARD_MODELS, ap_guard_report_name};
 use picket_release::{GUARD_BINARY, GuardManifest};
 use picket_unifi::api::{Legacy, WDevice, WMgmtSetting, WSite, legacy, sites_path};
 use picket_unifi::client::sha256;
-use rustls::ServerConfig;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::crypto::WebPkiSupportedAlgorithms;
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -58,8 +60,10 @@ use crate::fsutil::{self, WriteOpts};
 mod former;
 pub mod remove;
 
-/// Subdirectory under `<data_dir>` holding AP guard TLS cert, tokens, cached binaries, and reports.
+/// Subdirectory under `<data_dir>` holding AP guard TLS certs, cached binaries, and reports.
 pub const DIR_NAME: &str = "ap-guards";
+/// The certificates of the APs in [`DIR_NAME`], with their keys.
+const CERTS_FILE: &str = "certificates.json";
 pub const REPORTS_SUBDIR: &str = "reports";
 pub const REPORT_PATH: &str = "/ap-guard/report";
 pub const DEFAULT_LISTEN_PORT: u16 = 8449;
@@ -95,7 +99,7 @@ const START_CHECK_TIMER: &str = "t=picket-unifi-guard-check.timer; \
       exit 1; \
     fi";
 
-/// Activates the guard on an AP once its binary, token and config are in place: install the units
+/// Activates the guard on an AP once its binary, certificate and config are in place: install the units
 /// (enabled, not started), write the Bluetooth block files through their unit, run the first
 /// check (which pushes its report), and only then start the check timer. Started any earlier, the
 /// timer's overdue `OnBootSec=` run on an AP up for minutes would race the files unit, find the
@@ -179,13 +183,8 @@ impl ApGuardConfig {
         if let Some(ref report_url) = self.report_url {
             let u = url::Url::parse(report_url.trim())
                 .with_context(|| format!("ap_guard.report_url {report_url:?} is not a valid URL"))?;
-            let is_https = u.scheme() == "https";
-            let is_loopback_http = u.scheme() == "http"
-                && u.host_str()
-                    .and_then(|h| h.parse::<IpAddr>().ok())
-                    .is_some_and(|ip| ip.is_loopback());
-            if !is_https && !is_loopback_http {
-                bail!("ap_guard.report_url must use https (or http only on loopback)");
+            if u.scheme() != "https" {
+                bail!("ap_guard.report_url must use https");
             }
             if !u.username().is_empty()
                 || u.password().is_some()
@@ -275,121 +274,168 @@ pub fn reports_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(DIR_NAME).join(REPORTS_SUBDIR)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct TokenRecord {
-    token: String,
+/// The certificate one AP's guard reports with, made here and installed over SSH.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CertRecord {
+    /// SHA-256 of the certificate's DER, in lowercase hex.
+    fingerprint: String,
+    certificate_pem: String,
+    /// Kept so that an update installs the same certificate again, and one cut short leaves the AP
+    /// with a certificate that works.
+    key_pem: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device_id: Option<String>,
     report_name: String,
 }
 
-#[derive(Default)]
-struct TokenStore {
-    path: PathBuf,
-    /// AP MAC (lowercase) -> TokenRecord.
-    by_mac: BTreeMap<String, TokenRecord>,
-    /// BLAKE3(token) -> report_name for constant-time auth lookup.
-    by_hash: BTreeMap<[u8; 32], String>,
+impl std::fmt::Debug for CertRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertRecord")
+            .field("fingerprint", &self.fingerprint)
+            .field("device_id", &self.device_id)
+            .field("report_name", &self.report_name)
+            .finish_non_exhaustive()
+    }
 }
 
-impl TokenStore {
+impl CertRecord {
+    fn generate(device_id: Option<&str>, report_name: &str) -> Result<Self> {
+        let cert = rcgen::generate_simple_self_signed(vec![report_name.to_owned()])
+            .context("generating an AP guard certificate")?;
+        Ok(Self {
+            fingerprint: hex_lower(&sha256(cert.cert.der())),
+            certificate_pem: cert.cert.pem(),
+            key_pem: cert.signing_key.serialize_pem(),
+            device_id: device_id.map(str::to_owned),
+            report_name: report_name.to_owned(),
+        })
+    }
+}
+
+/// The certificates the receiver accepts.
+#[derive(Debug, Default)]
+struct CertStore {
+    path: PathBuf,
+    /// AP MAC (lowercase) -> CertRecord.
+    by_mac: BTreeMap<String, CertRecord>,
+}
+
+impl CertStore {
     fn load(path: PathBuf) -> Result<Self> {
-        let mut store = Self {
-            path,
-            by_mac: BTreeMap::new(),
-            by_hash: BTreeMap::new(),
+        let by_mac = match fsutil::read_bounded(&path, 1 << 20) {
+            // The parser's own message may quote what it read, and that holds keys.
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| anyhow!("invalid {} (line {})", path.display(), e.line()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        match fsutil::read_bounded(&store.path, 256 << 10) {
-            Ok(bytes) => {
-                let parsed: BTreeMap<String, TokenRecord> =
-                    serde_json::from_slice(&bytes).context("invalid ap-guard tokens.json")?;
-                for (mac, rec) in parsed {
-                    let h = *blake3::hash(rec.token.as_bytes()).as_bytes();
-                    store.by_hash.insert(h, rec.report_name.clone());
-                    store.by_mac.insert(mac, rec);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("reading {}", store.path.display())),
-        }
-        Ok(store)
+        Ok(Self { path, by_mac })
     }
 
-    fn lookup_report_name(&self, token: &str) -> Option<String> {
-        if token.is_empty() || token.len() > 256 {
-            return None;
-        }
-        let h = *blake3::hash(token.as_bytes()).as_bytes();
-        self.by_hash.get(&h).cloned()
+    fn report_name(&self, fingerprint: &str) -> Option<String> {
+        self.by_mac
+            .values()
+            .find(|rec| rec.fingerprint == fingerprint)
+            .map(|rec| rec.report_name.clone())
     }
 
-    fn has_token(&self, mac: &str, device_id: Option<&str>, report_name: &str) -> bool {
+    fn has_cert(&self, mac: &str, device_id: Option<&str>, report_name: &str) -> bool {
         self.by_mac
             .get(mac)
             .is_some_and(|rec| rec.report_name == report_name && rec.device_id.as_deref() == device_id)
     }
 
-    /// Returns the existing bearer token for `(mac, device_id)` or rotates to a fresh random token
-    /// when `device_id` changed (factory reset / re-adoption). Persists to disk before updating
-    /// in-memory state so a save failure never leaves phantom active tokens.
-    fn ensure_token(&mut self, mac: &str, device_id: Option<&str>, report_name: &str) -> Result<String> {
+    /// Returns the existing certificate for `(mac, device_id)`, or replaces it with a new one when
+    /// `device_id` changed (factory reset / re-adoption). Persists to disk before updating
+    /// in-memory state so a save failure never leaves phantom active certificates.
+    fn ensure(&mut self, mac: &str, device_id: Option<&str>, report_name: &str) -> Result<CertRecord> {
         if let Some(rec) = self.by_mac.get(mac)
             && rec.report_name == report_name
             && rec.device_id.as_deref() == device_id
         {
-            return Ok(rec.token.clone());
+            return Ok(rec.clone());
         }
-        let raw: [u8; 32] = rand::random();
-        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
-        let mut next_by_mac = self.by_mac.clone();
-        next_by_mac.insert(
-            mac.to_owned(),
-            TokenRecord {
-                token: token.clone(),
-                device_id: device_id.map(str::to_owned),
-                report_name: report_name.to_owned(),
-            },
-        );
-        Self::save_map(&self.path, &next_by_mac)?;
-        self.replace_maps(next_by_mac);
-        Ok(token)
+        let rec = CertRecord::generate(device_id, report_name)?;
+        self.restore(mac, rec.clone())?;
+        Ok(rec)
     }
 
-    /// Puts back a token revoked while its AP was no target.
-    fn restore(&mut self, mac: &str, rec: TokenRecord) -> Result<()> {
-        let mut next_by_mac = self.by_mac.clone();
-        next_by_mac.insert(mac.to_owned(), rec);
-        Self::save_map(&self.path, &next_by_mac)?;
-        self.replace_maps(next_by_mac);
+    /// Accepts `rec` for `mac`: a new one, or one revoked while its AP was no target.
+    fn restore(&mut self, mac: &str, rec: CertRecord) -> Result<()> {
+        let mut next = self.by_mac.clone();
+        next.insert(mac.to_owned(), rec);
+        self.replace(next)
+    }
+
+    /// Revokes the certificate of any MAC no longer in `active_macs`.
+    fn retain_macs(&mut self, active_macs: &BTreeSet<&str>) -> Result<()> {
+        if self.by_mac.keys().all(|m| active_macs.contains(m.as_str())) {
+            return Ok(());
+        }
+        let mut next = self.by_mac.clone();
+        next.retain(|m, _| active_macs.contains(m.as_str()));
+        self.replace(next)
+    }
+
+    fn replace(&mut self, next: BTreeMap<String, CertRecord>) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(&next)?;
+        fsutil::atomic_write(&self.path, &bytes, WriteOpts::mode(0o600))
+            .with_context(|| format!("writing {}", self.path.display()))?;
+        self.by_mac = next;
         Ok(())
     }
+}
 
-    /// Revokes bearer tokens for any MAC no longer in `active_macs`.
-    fn retain_macs(&mut self, active_macs: &BTreeSet<&str>) -> Result<bool> {
-        if self.by_mac.keys().all(|m| active_macs.contains(m.as_str())) {
-            return Ok(false);
-        }
-        let mut next_by_mac = self.by_mac.clone();
-        next_by_mac.retain(|m, _| active_macs.contains(m.as_str()));
-        Self::save_map(&self.path, &next_by_mac)?;
-        self.replace_maps(next_by_mac);
-        Ok(true)
+/// Lets in only a client whose certificate is in the store. Its names, issuer and dates don't
+/// matter: the edge made that very certificate, and either clock may be wrong. The handshake
+/// signature is checked, so the client holds the certificate's key.
+#[derive(Debug)]
+struct ApCertVerifier {
+    certs: Arc<Mutex<CertStore>>,
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl ClientCertVerifier for ApCertVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
     }
 
-    fn replace_maps(&mut self, next_by_mac: BTreeMap<String, TokenRecord>) {
-        let mut next_by_hash = BTreeMap::new();
-        for rec in next_by_mac.values() {
-            let h = *blake3::hash(rec.token.as_bytes()).as_bytes();
-            next_by_hash.insert(h, rec.report_name.clone());
-        }
-        self.by_mac = next_by_mac;
-        self.by_hash = next_by_hash;
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        self.certs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .report_name(&hex_lower(&sha256(end_entity)))
+            .map(|_| ClientCertVerified::assertion())
+            .ok_or(rustls::Error::InvalidCertificate(
+                CertificateError::ApplicationVerificationFailure,
+            ))
     }
 
-    fn save_map(path: &Path, map: &BTreeMap<String, TokenRecord>) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(map)?;
-        fsutil::atomic_write(path, &bytes, WriteOpts::mode(0o600))
-            .with_context(|| format!("writing {}", path.display()))
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
     }
 }
 
@@ -425,7 +471,9 @@ impl ApDeployStateFile {
     /// have the guard.
     fn load(path: &Path) -> Result<Self> {
         match fsutil::read_bounded(path, 1 << 20) {
-            Ok(b) => serde_json::from_slice(&b).with_context(|| format!("invalid {}", path.display())),
+            // The parser's own message may quote what it read, and a former target's key is in here.
+            Ok(b) => serde_json::from_slice(&b)
+                .map_err(|e| anyhow!("invalid {} (line {})", path.display(), e.line())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
@@ -454,8 +502,13 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 /// Loads or creates the persistent self-signed ECDSA P-256 certificate for the LAN AP guard
-/// HTTPS report receiver, returning its `rustls::ServerConfig` and 64-hex SHA-256 leaf pin.
-fn load_or_create_listener_tls(dir: &Path, san_host: Option<&str>) -> Result<ListenerIdentity> {
+/// HTTPS report receiver, returning its `rustls::ServerConfig`, which lets in only `certs`, and
+/// 64-hex SHA-256 leaf pin.
+fn load_or_create_listener_tls(
+    dir: &Path,
+    san_host: Option<&str>,
+    certs: Arc<Mutex<CertStore>>,
+) -> Result<ListenerIdentity> {
     let cert_path = dir.join("listener.crt");
     let key_path = dir.join("listener.key");
     let (cert_pem, key_pem) = match (
@@ -485,20 +538,24 @@ fn load_or_create_listener_tls(dir: &Path, san_host: Option<&str>) -> Result<Lis
         }
     };
 
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
         .collect::<std::result::Result<Vec<_>, _>>()
         .context("parsing AP guard receiver certificate PEM")?;
-    let leaf = certs
+    let leaf = chain
         .first()
         .ok_or_else(|| anyhow!("AP guard receiver certificate PEM is empty"))?;
     let pin_sha256 = hex_lower(&sha256(leaf.as_ref()));
     let key = PrivateKeyDer::from_pem_slice(&key_pem).context("parsing AP guard receiver key PEM")?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = Arc::new(ApCertVerifier {
+        certs,
+        algs: provider.signature_verification_algorithms,
+    });
     let mut tls = ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .context("configuring TLS versions for AP guard receiver")?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain, key)
         .context("configuring AP guard receiver TLS")?;
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(ListenerIdentity {
@@ -539,7 +596,7 @@ impl Bucket {
 }
 
 struct ReceiverState {
-    tokens: Arc<Mutex<TokenStore>>,
+    certs: Arc<Mutex<CertStore>>,
     reports_dir: PathBuf,
     accepts: Mutex<Bucket>,
     refusals: Mutex<Bucket>,
@@ -579,7 +636,7 @@ pub(crate) fn sanitize_and_pin_report(raw: &[u8], report_name: &str) -> Result<V
     {
         bail!("missing checked_at_unix");
     }
-    // Pin `name` server-side to the bearer token's bound AP report name so an AP can never forge
+    // Pin `name` server-side to the report name bound to the certificate so an AP can never forge
     // another AP's or the gateway's external health report.
     obj.insert(
         "name".to_owned(),
@@ -589,23 +646,20 @@ pub(crate) fn sanitize_and_pin_report(raw: &[u8], report_name: &str) -> Result<V
 }
 
 impl ReceiverState {
-    async fn handle(&self, req: Request<Incoming>) -> Response<Full<Bytes>> {
+    fn report_name(&self, fingerprint: &str) -> Option<String> {
+        self.certs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .report_name(fingerprint)
+    }
+
+    /// `fingerprint` is that of the certificate the client proved to hold. It is looked up again
+    /// here, as it may have been revoked since the handshake.
+    async fn handle(&self, fingerprint: &str, req: Request<Incoming>) -> Response<Full<Bytes>> {
         if req.method() != Method::POST || req.uri().path() != REPORT_PATH {
             return reply(StatusCode::NOT_FOUND, "");
         }
-        let bearer = req
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::trim)
-            .unwrap_or("");
-        let report_name = self
-            .tokens
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lookup_report_name(bearer);
-        let Some(report_name) = report_name else {
+        let Some(report_name) = self.report_name(fingerprint) else {
             let allow_refusal = self
                 .refusals
                 .lock()
@@ -647,6 +701,10 @@ impl ReceiverState {
         let Ok(collected) = body_res else {
             return reply(StatusCode::PAYLOAD_TOO_LARGE, "");
         };
+        // Revoked while its report came in.
+        if self.report_name(fingerprint).as_ref() != Some(&report_name) {
+            return reply(StatusCode::UNAUTHORIZED, "");
+        }
         let bytes = collected.to_bytes();
         let Ok(pinned) = sanitize_and_pin_report(&bytes, &report_name) else {
             return reply(StatusCode::BAD_REQUEST, "");
@@ -685,9 +743,15 @@ async fn serve_receiver(listener: TcpListener, tls: Arc<ServerConfig>, state: Ar
             else {
                 return;
             };
+            let peer = tls_stream.get_ref().1.peer_certificates();
+            let Some(cert) = peer.and_then(<[_]>::first) else {
+                return;
+            };
+            let fingerprint: Arc<str> = hex_lower(&sha256(cert)).into();
             let service = hyper::service::service_fn(move |req| {
                 let s = Arc::clone(&state);
-                async move { Ok::<_, std::convert::Infallible>(s.handle(req).await) }
+                let fingerprint = Arc::clone(&fingerprint);
+                async move { Ok::<_, std::convert::Infallible>(s.handle(&fingerprint, req).await) }
             });
             let mut builder = hyper::server::conn::http1::Builder::new();
             builder
@@ -719,12 +783,12 @@ fn needs_deploy(
     desired_blake3: &str,
     report_url: &str,
     pin_sha256: &str,
-    has_token: bool,
+    has_cert: bool,
     record: Option<&ApDeployRecord>,
     health: Option<&ExternalHealthEntry>,
     now_unix: i64,
 ) -> bool {
-    if !has_token {
+    if !has_cert {
         return true;
     }
     let Some(rec) = record else {
@@ -785,7 +849,7 @@ pub fn render_ap_guard_config(report_url: &str, report_name: &str, pin_sha256: &
         "health_report": {
             "enabled": true,
             "url": report_url,
-            "token_file": "/data/picket-unifi-guard/ap-report-token",
+            "identity_file": "/data/picket-unifi-guard/ap-report.pem",
             "report_name": report_name,
             "pin_sha256": pin_sha256
         },
@@ -1433,7 +1497,7 @@ async fn deploy_ap_over_ssh(
     alias: &str,
     binary_bytes: &[u8],
     ap_config_json: &[u8],
-    token: &str,
+    cert: &CertRecord,
     auth: &SshAuth,
     known_hosts: &Path,
 ) -> Result<()> {
@@ -1465,17 +1529,17 @@ async fn deploy_ap_over_ssh(
         .await
         .context("uploading picket-unifi-guard binary")?;
 
-    // Step 2: Upload per-AP 0600 bearer token via mktemp + byte-count check.
-    let token_bytes = format!("{token}\n");
-    let tok_len = token_bytes.len();
-    let upload_tok_cmd = format!(
+    // Step 2: Upload the AP's certificate and key as one 0600 file via mktemp + byte-count check.
+    let pem = format!("{}{}", cert.certificate_pem, cert.key_pem);
+    let pem_len = pem.len();
+    let upload_pem_cmd = format!(
         "set -e; umask 077; \
-         tmp=$(mktemp /data/picket-unifi-guard/.ap-report-token.XXXXXX); \
+         tmp=$(mktemp /data/picket-unifi-guard/.ap-report.pem.XXXXXX); \
          trap 'rm -f \"$tmp\"' EXIT; \
          cat > \"$tmp\"; \
-         test \"$(wc -c < \"$tmp\")\" -eq {tok_len}; \
+         test \"$(wc -c < \"$tmp\")\" -eq {pem_len}; \
          chmod 0600 \"$tmp\"; \
-         mv -f \"$tmp\" /data/picket-unifi-guard/ap-report-token; \
+         mv -f \"$tmp\" /data/picket-unifi-guard/ap-report.pem; \
          trap - EXIT"
     );
     run_ssh_command(
@@ -1483,11 +1547,11 @@ async fn deploy_ap_over_ssh(
         alias,
         auth,
         known_hosts,
-        &upload_tok_cmd,
-        token_bytes.as_bytes(),
+        &upload_pem_cmd,
+        pem.as_bytes(),
     )
     .await
-    .context("uploading AP report token")?;
+    .context("uploading AP report certificate")?;
 
     // Step 3: Upload AP config via mktemp, then activate the guard ([`ap_activation_cmd`]).
     // Restarting the files unit rather than running `apply-files` directly clears a failure left
@@ -1660,7 +1724,7 @@ struct ActiveReceiver {
     listen: SocketAddr,
     report_url: String,
     pin_sha256: String,
-    tokens: Arc<Mutex<TokenStore>>,
+    certs: Arc<Mutex<CertStore>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -1710,9 +1774,10 @@ async fn start_receiver(
     report_url: String,
 ) -> Result<ActiveReceiver> {
     tokio::fs::create_dir_all(rep_dir).await?;
-    let identity = load_or_create_listener_tls(base_dir, report_host(&report_url).as_deref())?;
+    let certs = Arc::new(Mutex::new(CertStore::load(base_dir.join(CERTS_FILE))?));
+    let identity =
+        load_or_create_listener_tls(base_dir, report_host(&report_url).as_deref(), Arc::clone(&certs))?;
     let pin_sha256 = identity.pin_sha256.clone();
-    let tokens = Arc::new(Mutex::new(TokenStore::load(base_dir.join("tokens.json"))?));
 
     let listener = TcpListener::bind(listen)
         .await
@@ -1725,7 +1790,7 @@ async fn start_receiver(
 
     let on_report_edge = Arc::clone(edge);
     let recv_state = Arc::new(ReceiverState {
-        tokens: Arc::clone(&tokens),
+        certs: Arc::clone(&certs),
         reports_dir: rep_dir.to_path_buf(),
         accepts: Mutex::new(Bucket::new(REPORT_BURST, REPORT_EVERY)),
         refusals: Mutex::new(Bucket::new(REFUSAL_BURST, REFUSAL_EVERY)),
@@ -1740,7 +1805,7 @@ async fn start_receiver(
         listen,
         report_url,
         pin_sha256,
-        tokens,
+        certs,
         task,
     })
 }
@@ -1760,15 +1825,15 @@ async fn load_deploy_state(edge: &Edge, path: &Path) -> ApDeployStateFile {
     }
 }
 
-/// The receiver's tokens, or without one those it would start with.
-fn current_tokens(receiver: Option<&ActiveReceiver>, base_dir: &Path) -> Option<Arc<Mutex<TokenStore>>> {
+/// The receiver's certificates, or without one those it would start with.
+fn current_certs(receiver: Option<&ActiveReceiver>, base_dir: &Path) -> Option<Arc<Mutex<CertStore>>> {
     if let Some(r) = receiver {
-        return Some(Arc::clone(&r.tokens));
+        return Some(Arc::clone(&r.certs));
     }
-    match TokenStore::load(base_dir.join("tokens.json")) {
+    match CertStore::load(base_dir.join(CERTS_FILE)) {
         Ok(t) => Some(Arc::new(Mutex::new(t))),
         Err(e) => {
-            tracing::warn!(error = %crate::diag::cap_chain(&e), "loading AP guard tokens failed");
+            tracing::warn!(error = %crate::diag::cap_chain(&e), "loading AP guard certificates failed");
             None
         }
     }
@@ -1845,8 +1910,8 @@ pub async fn run(edge: Arc<Edge>, cfg: ApGuardConfig) -> Result<()> {
         }
 
         // Without a receiver nothing can be deployed, but former targets are settled still.
-        let tokens = current_tokens(receiver.as_ref(), &base_dir);
-        if let Some(tokens) = &tokens {
+        let certs = current_certs(receiver.as_ref(), &base_dir);
+        if let Some(certs) = &certs {
             let mut ctx = ReconcileCtx {
                 edge: &edge,
                 cfg: &cfg,
@@ -1856,7 +1921,7 @@ pub async fn run(edge: Arc<Edge>, cfg: ApGuardConfig) -> Result<()> {
                 known_hosts: &known_hosts,
                 report_url: receiver.as_ref().map_or("", |r| &r.report_url),
                 pin_sha256: receiver.as_ref().map_or("", |r| &r.pin_sha256),
-                tokens,
+                certs,
                 deploy_state: &mut deploy_state,
                 backoff: &mut backoff,
                 former_next: &mut former_next,
@@ -1924,7 +1989,7 @@ struct ReconcileCtx<'a> {
     /// Empty without a receiver.
     report_url: &'a str,
     pin_sha256: &'a str,
-    tokens: &'a Arc<Mutex<TokenStore>>,
+    certs: &'a Arc<Mutex<CertStore>>,
     deploy_state: &'a mut ApDeployStateFile,
     backoff: &'a mut BTreeMap<String, BackoffEntry>,
     /// When the former targets are tried next; `None`: now.
@@ -1975,12 +2040,12 @@ async fn prune_former_targets(ctx: &mut ReconcileCtx<'_>, targets: &[ApGuardTarg
         .collect();
     prune_known_hosts(ctx.known_hosts, &known);
     if let Err(e) = ctx
-        .tokens
+        .certs
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain_macs(&active_macs)
     {
-        tracing::warn!(error = %crate::diag::cap_chain(&e), "revoking removed AP guard tokens failed");
+        tracing::warn!(error = %crate::diag::cap_chain(&e), "revoking removed AP guard certificates failed");
     }
     let had_stale = ctx
         .edge
@@ -2155,11 +2220,11 @@ async fn execute_ap_deploy(
     let alias = host_key_alias(&target.mac, target.device_id.as_deref());
     let live_dev = verify_live_authority_and_device(ctx.edge, target).await?;
     ensure_verified_host_key(ctx.edge, target, &live_dev, ctx.known_hosts, &alias).await?;
-    let token = ctx
-        .tokens
+    let cert = ctx
+        .certs
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .ensure_token(&target.mac, target.device_id.as_deref(), report_name)?;
+        .ensure(&target.mac, target.device_id.as_deref(), report_name)?;
     let cfg_json = render_ap_guard_config(ctx.report_url, report_name, ctx.pin_sha256);
     let cfg_bytes = serde_json::to_vec_pretty(&cfg_json)?;
     deploy_ap_over_ssh(
@@ -2167,7 +2232,7 @@ async fn execute_ap_deploy(
         &alias,
         binary_bytes,
         &cfg_bytes,
-        &token,
+        &cert,
         ssh_auth,
         ctx.known_hosts,
     )
@@ -2305,7 +2370,7 @@ fn controller_configured(edge: &Edge) -> bool {
 async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, eligible: &[&ApGuardTarget]) {
     // When Core has not supplied an authoritative AP target list (controller refused, snapshot
     // expired, or release-only withdrawal), pause SSH deploys WITHOUT pruning existing host-key
-    // pins, bearer tokens, deploy records, or health reports.
+    // pins, certificates, deploy records, or health reports.
     let Some(targets) = desired.targets.as_deref() else {
         return;
     };
@@ -2335,11 +2400,11 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
         let report_name = ap_guard_report_name(&target.mac);
         let health = ctx.edge.external_health.get(&report_name);
         let prev = ctx.deploy_state.by_mac.get(&target.mac).cloned();
-        let has_token = ctx
-            .tokens
+        let has_cert = ctx
+            .certs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .has_token(&target.mac, target.device_id.as_deref(), &report_name);
+            .has_cert(&target.mac, target.device_id.as_deref(), &report_name);
         let now_unix = Timestamp::now().as_second();
 
         if !needs_deploy(
@@ -2348,7 +2413,7 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
             &offer.binary_blake3,
             ctx.report_url,
             ctx.pin_sha256,
-            has_token,
+            has_cert,
             prev.as_ref(),
             health.as_ref(),
             now_unix,
@@ -2486,7 +2551,7 @@ mod tests {
             Some(&ok_health),
             5000,
         ));
-        // Missing bearer token triggers immediate redeploy regardless of cooldown.
+        // Missing certificate triggers immediate redeploy regardless of cooldown.
         assert!(needs_deploy(
             &target,
             "0.1.0",
@@ -2765,10 +2830,10 @@ mod tests {
     }
 
     #[test]
-    fn host_key_alias_pinning_rotation_and_pruning_and_token_lifecycle() {
+    fn host_key_alias_pinning_rotation_and_pruning_and_certificate_lifecycle() {
         let tmp = tempfile::tempdir().unwrap();
-        let first = load_or_create_listener_tls(tmp.path(), Some("192.0.2.1")).unwrap();
-        let second = load_or_create_listener_tls(tmp.path(), Some("192.0.2.1")).unwrap();
+        let listener = || load_or_create_listener_tls(tmp.path(), Some("192.0.2.1"), Arc::default()).unwrap();
+        let (first, second) = (listener(), listener());
         assert_eq!(first.pin_sha256.len(), 64);
         assert_eq!(first.pin_sha256, second.pin_sha256);
 
@@ -2809,100 +2874,300 @@ mod tests {
         assert!(known_hosts_has_alias(&kh, &alias2));
         assert!(!known_hosts_has_alias(&kh, &other));
 
-        // Token rotation on device_id change and revocation on removal.
-        let mut store = TokenStore::load(tmp.path().join("tokens.json")).unwrap();
+        // Certificate rotation on device_id change and revocation on removal.
+        let mut store = CertStore::load(tmp.path().join(CERTS_FILE)).unwrap();
         let rep = ap_guard_report_name("02:00:00:00:00:01");
-        let t1 = store
-            .ensure_token("02:00:00:00:00:01", Some("dev1"), &rep)
-            .unwrap();
-        assert_eq!(
-            store
-                .ensure_token("02:00:00:00:00:01", Some("dev1"), &rep)
-                .unwrap(),
-            t1
-        );
-        let t2 = store
-            .ensure_token("02:00:00:00:00:01", Some("dev2"), &rep)
-            .unwrap();
+        let t1 = store.ensure("02:00:00:00:00:01", Some("dev1"), &rep).unwrap();
+        assert_eq!(store.ensure("02:00:00:00:00:01", Some("dev1"), &rep).unwrap(), t1);
+        let t2 = store.ensure("02:00:00:00:00:01", Some("dev2"), &rep).unwrap();
         assert_ne!(t1, t2);
-        assert!(store.lookup_report_name(&t1).is_none());
-        assert_eq!(store.lookup_report_name(&t2).as_deref(), Some(rep.as_str()));
-        assert!(store.retain_macs(&BTreeSet::new()).unwrap());
-        assert!(store.lookup_report_name(&t2).is_none());
+        assert_ne!(t1.key_pem, t2.key_pem);
+        assert!(store.report_name(&t1.fingerprint).is_none());
+        assert_eq!(store.report_name(&t2.fingerprint).as_deref(), Some(rep.as_str()));
+        let path = tmp.path().join(CERTS_FILE);
+        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions());
+        assert_eq!(mode & 0o777, 0o600);
+        // Neither what is logged nor an unreadable file's error shows a key.
+        let key = t2.key_pem.lines().nth(1).unwrap();
+        assert!(!format!("{store:?}").contains(key));
+        std::fs::write(&path, format!("{{\"02:00:00:00:00:01\": \"{key}\"}}")).unwrap();
+        let err = CertStore::load(path.clone()).unwrap_err();
+        assert!(!format!("{err:#}").contains(key), "{err:#}");
+
+        store.retain_macs(&BTreeSet::new()).unwrap();
+        assert!(store.report_name(&t2.fingerprint).is_none());
+        assert!(CertStore::load(path.clone()).unwrap().by_mac.is_empty());
+        let former = serde_json::json!({ "by_mac": { AP1: { "former": { "cert": key } } } });
+        std::fs::write(&path, former.to_string()).unwrap();
+        let err = ApDeployStateFile::load(&path).unwrap_err();
+        assert!(!format!("{err:#}").contains(key), "{err:#}");
     }
 
-    #[tokio::test]
-    async fn https_receiver_accepts_pinned_bearer_report_and_rejects_bad_tokens() {
-        let tmp = tempfile::tempdir().unwrap();
-        let rep_dir = tmp.path().join("reports");
-        std::fs::create_dir_all(&rep_dir).unwrap();
-        let id = load_or_create_listener_tls(tmp.path(), Some("127.0.0.1")).unwrap();
-        let mut store = TokenStore::load(tmp.path().join("tokens.json")).unwrap();
-        let report_name = ap_guard_report_name("02:00:00:00:00:01");
-        let token = store
-            .ensure_token("02:00:00:00:00:01", Some("dev-1"), &report_name)
-            .unwrap();
-        let tokens = Arc::new(Mutex::new(store));
+    const AP1: &str = "02:00:00:00:00:01";
+    const AP2: &str = "02:00:00:00:00:02";
 
-        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let hits_cb = Arc::clone(&hits);
-        let state = Arc::new(ReceiverState {
-            tokens,
-            reports_dir: rep_dir.clone(),
-            accepts: Mutex::new(Bucket::new(REPORT_BURST, REPORT_EVERY)),
-            refusals: Mutex::new(Bucket::new(REFUSAL_BURST, REFUSAL_EVERY)),
-            on_report: Arc::new(move || {
-                hits_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }),
-        });
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve_receiver(listener, id.tls, state));
+    /// A receiver that knows the certificates of AP1 and AP2.
+    struct Receiver {
+        dir: tempfile::TempDir,
+        addr: SocketAddr,
+        pin: [u8; 32],
+        certs: Arc<Mutex<CertStore>>,
+        server: tokio::task::JoinHandle<()>,
+    }
 
-        let pin = picket_unifi::client::parse_pin_sha256(&id.pin_sha256).unwrap();
-        let ok_client = picket_unifi::client::Client::new_bearer(
-            &format!("https://{addr}"),
-            &token,
-            picket_unifi::client::Trust::Pin(pin),
-            "test/1",
-        )
-        .unwrap();
-        let body = serde_json::json!({
+    impl Drop for Receiver {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    type TlsClient = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+
+    /// Presents a certificate with whatever key it is given, also another one's.
+    #[derive(Debug)]
+    struct Presents(Arc<rustls::sign::CertifiedKey>);
+
+    impl rustls::client::ResolvesClientCert for Presents {
+        fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(Arc::clone(&self.0))
+        }
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+
+    impl Receiver {
+        async fn start() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("reports")).unwrap();
+            let mut store = CertStore::load(dir.path().join(CERTS_FILE)).unwrap();
+            for mac in [AP1, AP2] {
+                store
+                    .ensure(mac, Some("dev"), &ap_guard_report_name(mac))
+                    .unwrap();
+            }
+            let certs = Arc::new(Mutex::new(store));
+            let id = load_or_create_listener_tls(dir.path(), Some("127.0.0.1"), Arc::clone(&certs)).unwrap();
+            let state = Arc::new(ReceiverState {
+                certs: Arc::clone(&certs),
+                reports_dir: dir.path().join("reports"),
+                accepts: Mutex::new(Bucket::new(REPORT_BURST, REPORT_EVERY)),
+                refusals: Mutex::new(Bucket::new(REFUSAL_BURST, REFUSAL_EVERY)),
+                on_report: Arc::new(|| {}),
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            Self {
+                addr: listener.local_addr().unwrap(),
+                pin: picket_unifi::client::parse_pin_sha256(&id.pin_sha256).unwrap(),
+                server: tokio::spawn(serve_receiver(listener, id.tls, state)),
+                dir,
+                certs,
+            }
+        }
+
+        fn cert(&self, mac: &str) -> CertRecord {
+            self.certs.lock().unwrap().by_mac[mac].clone()
+        }
+
+        fn revoke(&self, mac: &str) {
+            let mut certs = self.certs.lock().unwrap();
+            let keep: Vec<String> = certs.by_mac.keys().filter(|m| *m != mac).cloned().collect();
+            certs
+                .retain_macs(&keep.iter().map(String::as_str).collect())
+                .unwrap();
+        }
+
+        /// The names in the stored reports, by file.
+        fn stored(&self) -> Vec<(String, String)> {
+            let mut out: Vec<_> = std::fs::read_dir(self.dir.path().join("reports"))
+                .unwrap()
+                .map(|e| {
+                    let p = e.unwrap().path();
+                    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+                    let stem = p.file_stem().unwrap().to_str().unwrap().to_owned();
+                    (stem, v["name"].as_str().unwrap().to_owned())
+                })
+                .collect();
+            out.sort();
+            out
+        }
+
+        /// The TLS settings of a client with this certificate and key, or none.
+        fn client(&self, identity: Option<(&str, &str)>) -> Arc<rustls::ClientConfig> {
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let mut roots = rustls::RootCertStore::empty();
+            let listener = std::fs::read(self.dir.path().join("listener.crt")).unwrap();
+            roots
+                .add(CertificateDer::from_pem_slice(&listener).unwrap())
+                .unwrap();
+            let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots);
+            Arc::new(match identity {
+                None => builder.with_no_client_auth(),
+                Some((cert, key)) => {
+                    let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
+                    let key = provider.key_provider.load_private_key(key).unwrap();
+                    let cert = CertificateDer::from_pem_slice(cert.as_bytes()).unwrap();
+                    let presents = rustls::sign::CertifiedKey::new(vec![cert], key);
+                    builder.with_client_cert_resolver(Arc::new(Presents(Arc::new(presents))))
+                }
+            })
+        }
+
+        async fn connect(&self, cfg: &Arc<rustls::ClientConfig>) -> TlsClient {
+            let tcp = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+            let name = rustls_pki_types::ServerName::from(self.addr.ip());
+            // In TLS 1.3 the client is done before the server has checked its certificate.
+            tokio_rustls::TlsConnector::from(Arc::clone(cfg))
+                .connect(name, tcp)
+                .await
+                .unwrap()
+        }
+    }
+
+    fn report_body() -> serde_json::Value {
+        serde_json::json!({
             "version": 1,
             "name": "spoofed-name",
             "status": "ok",
             "checked_at_unix": 1_700_000_000_u64,
-            "max_age_secs": 1800,
-            "guard_version": "0.1.0",
-            "summary": "AP guard check passed (role=ap)"
-        });
-        let reply = ok_client
-            .post_json(REPORT_PATH, &body, picket_unifi::client::MAX_SMALL)
-            .await
+        })
+    }
+
+    /// Reports over `tls`; the reply's status line, or nothing if the connection just ends.
+    async fn report(mut tls: TlsClient) -> String {
+        let body = report_body().to_string();
+        let head = format!(
+            "POST {REPORT_PATH} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        // A refused connection may be closed by now.
+        if tls.write_all((head + &body).as_bytes()).await.is_err() {
+            return String::new();
+        }
+        read_status(&mut tls).await
+    }
+
+    async fn read_status(tls: &mut TlsClient) -> String {
+        let mut got = Vec::new();
+        while !got.ends_with(b"\r\n") {
+            match tls.read_u8().await {
+                Ok(b) => got.push(b),
+                Err(_) => break,
+            }
+        }
+        String::from_utf8(got).unwrap().trim().to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_report_is_stored_under_the_name_its_certificate_belongs_to() {
+        let r = Receiver::start().await;
+        for mac in [AP1, AP2] {
+            let cert = r.cert(mac);
+            let client = picket_unifi::client::Client::with_certificate(
+                &format!("https://{}", r.addr),
+                format!("{}{}", cert.certificate_pem, cert.key_pem).as_bytes(),
+                picket_unifi::client::Trust::Pin(r.pin),
+                "test/1",
+            )
             .unwrap();
-        assert_eq!(reply.status, StatusCode::OK);
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let stored: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(rep_dir.join(format!("{report_name}.json"))).unwrap())
+            let reply = client
+                .post_json(REPORT_PATH, &report_body(), picket_unifi::client::MAX_SMALL)
+                .await
                 .unwrap();
-        assert_eq!(stored["name"], report_name);
-        assert_eq!(stored["guard_version"], "0.1.0");
+            assert_eq!(reply.status, StatusCode::OK);
+        }
+        let named = |mac| (ap_guard_report_name(mac), ap_guard_report_name(mac));
+        assert_eq!(r.stored(), [named(AP1), named(AP2)]);
+    }
 
-        // Wrong bearer token is rejected with 401.
-        let bad_client = picket_unifi::client::Client::new_bearer(
-            &format!("https://{addr}"),
-            "wrong-token",
-            picket_unifi::client::Trust::Pin(pin),
-            "test/1",
-        )
-        .unwrap();
-        let bad_reply = bad_client
-            .post_json(REPORT_PATH, &body, picket_unifi::client::MAX_SMALL)
-            .await
-            .unwrap();
-        assert_eq!(bad_reply.status, StatusCode::UNAUTHORIZED);
+    #[tokio::test]
+    async fn no_unknown_or_borrowed_certificate_gets_a_report_in() {
+        let r = Receiver::start().await;
+        let unknown = CertRecord::generate(Some("dev"), &ap_guard_report_name(AP1)).unwrap();
+        let (ap1, ap2) = (r.cert(AP1), r.cert(AP2));
+        for (what, identity) in [
+            ("none", None),
+            ("unknown", Some((&unknown.certificate_pem, &unknown.key_pem))),
+            // Known certificates aren't secret: without its own key one is worth nothing.
+            ("another's key", Some((&ap1.certificate_pem, &ap2.key_pem))),
+            ("unknown key", Some((&ap1.certificate_pem, &unknown.key_pem))),
+        ] {
+            let cfg = r.client(identity.map(|(c, k)| (c.as_str(), k.as_str())));
+            assert_eq!(report(r.connect(&cfg).await).await, "", "{what}");
+        }
+        assert!(r.stored().is_empty());
+        let cfg = r.client(Some((&ap1.certificate_pem, &ap1.key_pem)));
+        assert_eq!(report(r.connect(&cfg).await).await, "HTTP/1.1 200 OK");
+    }
 
-        server.abort();
+    #[tokio::test]
+    async fn a_revoked_certificate_stops_working_at_once_on_open_and_resumed_connections() {
+        const REFUSED: &str = "HTTP/1.1 401 Unauthorized";
+        let r = Receiver::start().await;
+        let cert = r.cert(AP1);
+        let cfg = r.client(Some((&cert.certificate_pem, &cert.key_pem)));
+        // Reading the reply also takes in the tickets to resume with.
+        assert_eq!(report(r.connect(&cfg).await).await, "HTTP/1.1 200 OK");
+        let stored = r
+            .dir
+            .path()
+            .join("reports")
+            .join(format!("{}.json", cert.report_name));
+        std::fs::remove_file(&stored).unwrap();
+
+        let mut sending = r.connect(&cfg).await;
+        let body = report_body().to_string();
+        let head = format!(
+            "POST {REPORT_PATH} HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        sending.write_all(head.as_bytes()).await.unwrap();
+        // Sent once the receiver accepted the certificate and waits for the report.
+        assert_eq!(read_status(&mut sending).await, "HTTP/1.1 100 Continue");
+        assert_eq!(read_status(&mut sending).await, "");
+
+        r.revoke(AP1);
+        sending.write_all(body.as_bytes()).await.unwrap();
+        assert_eq!(read_status(&mut sending).await, REFUSED);
+        // A resumed handshake doesn't check the certificate again.
+        let resumed = r.connect(&cfg).await;
+        let kind = resumed.get_ref().1.handshake_kind();
+        assert_eq!(kind, Some(rustls::HandshakeKind::Resumed));
+        assert_eq!(report(resumed).await, REFUSED);
+        let anew = r.client(Some((&cert.certificate_pem, &cert.key_pem)));
+        assert_eq!(report(r.connect(&anew).await).await, "");
+        assert!(r.stored().is_empty());
+
+        // AP2's still works, and AP1's does again once it is put back.
+        let ap2 = r.cert(AP2);
+        let other = r.client(Some((&ap2.certificate_pem, &ap2.key_pem)));
+        assert_eq!(report(r.connect(&other).await).await, "HTTP/1.1 200 OK");
+        r.certs.lock().unwrap().restore(AP1, cert).unwrap();
+        assert_eq!(report(r.connect(&anew).await).await, "HTTP/1.1 200 OK");
+    }
+
+    #[tokio::test]
+    async fn a_certificates_dates_do_not_matter() {
+        let r = Receiver::start().await;
+        for (from, to) in [(1980, 1990), (4000, 4001)] {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.not_before = rcgen::date_time_ymd(from, 1, 1);
+            params.not_after = rcgen::date_time_ymd(to, 1, 1);
+            let cert = params.self_signed(&key).unwrap();
+            let rec = CertRecord {
+                fingerprint: hex_lower(&sha256(cert.der())),
+                certificate_pem: cert.pem(),
+                key_pem: key.serialize_pem(),
+                ..r.cert(AP1)
+            };
+            let cfg = r.client(Some((&rec.certificate_pem, &rec.key_pem)));
+            r.certs.lock().unwrap().restore(AP1, rec).unwrap();
+            assert_eq!(report(r.connect(&cfg).await).await, "HTTP/1.1 200 OK");
+        }
     }
 
     /// Runs [`ap_activation_cmd`] under `sh -e` with stand-ins for the guard binary and
@@ -2999,7 +3264,7 @@ mod tests {
         rep_dir: PathBuf,
         pub(super) state_path: PathBuf,
         pub(super) known_hosts: PathBuf,
-        pub(super) tokens: Arc<Mutex<TokenStore>>,
+        pub(super) certs: Arc<Mutex<CertStore>>,
         pub(super) deploy_state: ApDeployStateFile,
         backoff: BTreeMap<String, BackoffEntry>,
         former_next: Option<Instant>,
@@ -3033,15 +3298,13 @@ mod tests {
             .unwrap();
             let base_dir = dir.path().join("ap-guard");
             std::fs::create_dir_all(&base_dir).unwrap();
-            let tokens = Arc::new(Mutex::new(
-                TokenStore::load(base_dir.join("tokens.json")).unwrap(),
-            ));
+            let certs = Arc::new(Mutex::new(CertStore::load(base_dir.join(CERTS_FILE)).unwrap()));
             Self {
                 rep_dir: base_dir.join("reports"),
                 state_path: base_dir.join("state.json"),
                 known_hosts: base_dir.join("known_hosts"),
                 base_dir,
-                tokens,
+                certs,
                 deploy_state: ApDeployStateFile::default(),
                 backoff: BTreeMap::new(),
                 former_next: None,
@@ -3069,7 +3332,7 @@ mod tests {
                 known_hosts: &self.known_hosts,
                 report_url: "https://192.0.2.1:8449/ap-guard/report",
                 pin_sha256: "pin",
-                tokens: &self.tokens,
+                certs: &self.certs,
                 deploy_state: &mut self.deploy_state,
                 backoff: &mut self.backoff,
                 former_next: &mut self.former_next,
@@ -3243,10 +3506,10 @@ mod tests {
         };
         h.edge().ap_guard.set_desired(desired.clone());
         let report_name = ap_guard_report_name(&target.mac);
-        h.tokens
+        h.certs
             .lock()
             .unwrap()
-            .ensure_token(&target.mac, target.device_id.as_deref(), &report_name)
+            .ensure(&target.mac, target.device_id.as_deref(), &report_name)
             .unwrap();
         let now = Timestamp::now().as_second();
         let record = |deployed_at_unix| ApDeployRecord {

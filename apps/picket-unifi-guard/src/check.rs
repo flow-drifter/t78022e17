@@ -1128,19 +1128,14 @@ pub fn push_health_report(cfg: &HealthReportConfig, report: &HealthStatusReport)
     if !cfg.enabled {
         return Ok(());
     }
-    let token = fs::read_to_string(&cfg.token_file)
-        .with_context(|| format!("cannot read health report token from {}", cfg.token_file))?
-        .trim()
-        .to_string();
-    if token.is_empty() {
-        bail!("health report token file {} is empty", cfg.token_file);
-    }
+    let identity = fs::read(&cfg.identity_file)
+        .with_context(|| format!("cannot read health report certificate from {}", cfg.identity_file))?;
     let trust = match cfg.pin_sha256.as_deref() {
         Some(pin_hex) => Trust::Pin(parse_pin_sha256(pin_hex).context("invalid health_report.pin_sha256")?),
         None => Trust::Loopback,
     };
     let agent = concat!("picket-unifi-guard/", env!("CARGO_PKG_VERSION"));
-    let client = Client::new_bearer(&cfg.origin_url, &token, trust, agent)
+    let client = Client::with_certificate(&cfg.origin_url, &identity, trust, agent)
         .context("failed configuring health report HTTPS client")?;
     let body = serde_json::to_value(report).context("cannot serialize health report JSON")?;
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -3709,32 +3704,69 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
     }
 
     #[test]
-    fn push_health_report_posts_bearer_json_payload() {
+    fn push_health_report_proves_itself_with_the_certificate_in_its_file() {
         use std::io::{Read, Write};
+        use std::sync::Arc;
 
         let tmp = tempfile::tempdir().unwrap();
-        let token_path = tmp.path().join("ap-report-token");
-        fs::write(&token_path, "ap-tok-0123456789abcdef0123456789abcdef\n").unwrap();
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.self_signed(&ca_key).unwrap().der().clone()).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["ap".to_owned()])
+            .unwrap()
+            .signed_by(&key, &rcgen::Issuer::new(ca, ca_key))
+            .unwrap();
+        let identity_path = tmp.path().join("ap-report.pem");
+        fs::write(&identity_path, cert.pem() + &key.serialize_pem()).unwrap();
+
+        let server = rcgen::generate_simple_self_signed(vec!["edge".to_owned()]).unwrap();
+        let pin = picket_unifi::client::sha256(server.cert.der());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::clone(&provider),
+        )
+        .build()
+        .unwrap();
+        let tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![server.cert.der().clone()],
+                server.signing_key.serialize_der().try_into().unwrap(),
+            )
+            .unwrap();
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
+            let (sock, _) = listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(Arc::new(tls)).unwrap();
+            let mut sock = rustls::StreamOwned::new(conn, sock);
+            let mut req = String::new();
             let mut buf = [0_u8; 8192];
-            let n = sock.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            while !req.contains(r#""guard_version":"#) {
+                let n = sock.read(&mut buf).unwrap();
+                assert_ne!(n, 0, "{req}");
+                req.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+            }
             sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
                 .unwrap();
-            req
+            let shown = sock.conn.peer_certificates().unwrap()[0].to_vec();
+            (req, shown)
         });
 
         let hr_cfg = HealthReportConfig {
             enabled: true,
-            origin_url: format!("http://{addr}"),
+            origin_url: format!("https://{addr}"),
             path: "/ap-guard/report".to_string(),
-            token_file: token_path.to_string_lossy().into_owned(),
+            identity_file: identity_path.to_string_lossy().into_owned(),
             report_name: Some("picket-unifi-guard-ap-020000000001".to_string()),
-            pin_sha256: None,
+            pin_sha256: Some(pin.iter().map(|b| format!("{b:02x}")).collect()),
         };
         let (report, _) = build_health_status_report(HealthStatusInput {
             name: "picket-unifi-guard-ap-020000000001",
@@ -3750,12 +3782,10 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
         });
         assert_eq!(report.summary, "AP guard check passed (role=ap)");
         push_health_report(&hr_cfg, &report).unwrap();
-        let req = handle.join().unwrap();
+        let (req, shown) = handle.join().unwrap();
+        assert_eq!(shown, cert.der().to_vec());
         assert!(req.starts_with("POST /ap-guard/report HTTP/1.1\r\n"));
-        assert!(
-            req.to_ascii_lowercase()
-                .contains("authorization: bearer ap-tok-0123456789abcdef0123456789abcdef\r\n")
-        );
+        assert!(!req.to_ascii_lowercase().contains("authorization:"));
         assert!(req.contains(r#""name":"picket-unifi-guard-ap-020000000001""#));
         assert!(req.contains(r#""guard_version":"#));
     }

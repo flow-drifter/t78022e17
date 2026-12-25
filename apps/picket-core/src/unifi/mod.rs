@@ -672,7 +672,7 @@ pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
 /// Tested AP-mode UniFi OS devices under `edge`'s controller that are eligible for automated
 /// `picket-unifi-guard` deployment and updates. Untested models are omitted, and `None` is
 /// returned when controller authority is refused, adoption state is unknown, or the snapshot is
-/// expired or dated ahead of core's clock so edges pause deploys without revoking pins or tokens.
+/// expired or dated ahead of core's clock so edges pause deploys without revoking pins or certificates.
 pub fn ap_guard_targets(inputs: &Inputs, edge: &str) -> Option<Vec<picket_api::edge_config::ApGuardTarget>> {
     let controller = inputs.controller(edge)?;
     if controller.multi_site_refused {
