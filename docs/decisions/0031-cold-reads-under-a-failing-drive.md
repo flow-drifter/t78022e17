@@ -58,6 +58,15 @@ lookups and
 bundles can't starve each other; a verdict-set read that fails or is late is a set miss, and the
 lookup goes on to the provider.
 
+**The filter is asked before a slot is (#2337).** A cold part keeps its filter in memory. A name it
+clears is decided there, without a thread or a read slot, so a drive that holds every slot leaves
+only the names unchecked that need a page: the listed ones, and a few that hit the filter by chance.
+A rule in memory still blocks when a page it was looked up beside can't be read.
+
+**A check that doesn't end is a failure (#2337).** A drive that stops answering holds the check's
+thread in the kernel. After 10 s the SSD fails as `stalled`. No second check starts until the first
+returns, so such a drive holds one thread. The late result is not used; a new check follows it.
+
 **A missing file is fetched again; an I/O error is not.** The reader reports `NotFound` and
 `UnexpectedEof` only for a registered file that is gone or short on disk. A file that isn't
 registered, or is held back during its own refetch, fails with another kind, so nothing is

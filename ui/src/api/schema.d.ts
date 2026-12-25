@@ -2520,8 +2520,8 @@ export type DiagLog = {
      * Why not the SSD, set exactly when `destination` is `journal`: `not_configured` (no
      * `ssd_dir`), `not_routed` (the service runs on a terminal, which keeps its lines),
      * `not_checked` (the SSD hasn't been checked since start), an `ssd_unavailable` reason
-     * (`unmounted`, `stale_mount`, `no_marker`, `foreign`, `not_writable`, `low_space`) or a
-     * `diag_off_ssd` reason (`dir_refused`, `floor`, `write_error`, `backlog`).
+     * (`unmounted`, `stale_mount`, `no_marker`, `foreign`, `not_writable`, `low_space`,
+     * `stalled`) or a `diag_off_ssd` reason (`dir_refused`, `floor`, `write_error`, `backlog`).
      */
     reason?: string | null;
 };

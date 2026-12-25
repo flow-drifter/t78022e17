@@ -7762,8 +7762,8 @@ impl BundleManager {
         // No directory is made here either: the file's directory was made when the file was
         // first placed, on storage that had passed its checks.
         let (edge2, path) = (Arc::clone(edge), f.path.clone());
-        let (on_storage, directory) = tokio::task::spawn_blocking(move || {
-            edge2.storage.check_now();
+        edge.storage.check().await;
+        let (on_storage, directory, there) = tokio::task::spawn_blocking(move || {
             (
                 edge2
                     .storage
@@ -7774,10 +7774,16 @@ impl BundleManager {
                     .transpose()
                     .map(|meta| meta.is_some_and(|m| m.is_dir()))
                     .map_err(|e| e.kind()),
+                matches!(path.try_exists(), Ok(true)),
             )
         })
         .await
-        .unwrap_or((false, Ok(false)));
+        .unwrap_or((false, Ok(false), false));
+        if on_storage && there && matches!(local, PageFileState::Missing) {
+            // The drive was away when the file was looked for, and is back.
+            again.remove(id);
+            return None;
+        }
         if on_storage && directory == Err(std::io::ErrorKind::NotFound) {
             // The storage passes its checks and the file's directory is gone from it (wiped, or
             // a drive replaced): nothing here may make directories, so the owner's cold part is
