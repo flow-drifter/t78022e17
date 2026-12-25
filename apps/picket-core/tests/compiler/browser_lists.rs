@@ -466,6 +466,48 @@ async fn only_an_exception_written_as_a_pattern_keeps_the_list_whole() {
     }
 }
 
+/// An allow is called defeated by DNS only when the block is certain: not when an allow bundle's
+/// pattern or conditional rule on a parent may let the name through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_allow_is_defeated_only_by_a_certain_block() {
+    let c = core().await;
+    browser_feed(&c, "bf").await;
+    browser_feed(&c, "af").await;
+    let bundle = json!({"id": "bl", "name": "bl", "feeds": [{"feed": "bf"}]});
+    put_entity(&c, "bundles", "bl", bundle).await;
+    let bundle = json!({"id": "al", "name": "al", "purpose": "allow", "feeds": [{"feed": "af"}]});
+    put_entity(&c, "bundles", "al", bundle).await;
+    let (_, mut p) = get(&c, "/profiles/default").await;
+    p["allow"] = json!(["al"]);
+    p["block"] = json!(["bl"]);
+    let r = ui(&c, Method::PUT, "/profiles/default")
+        .json(&p)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    save(&c, "bf", "||ads1.cdn.example^\n").await;
+    build(&c, "bl").await;
+    // The last case, with neither, shows that only those rules kept the others quiet.
+    for (allow, defeated) in [
+        ("||ads*.cdn.example^", false),
+        ("||cdn.example^$dnstype=A", false),
+        ("", true),
+    ] {
+        save(&c, "af", &format!("||ads1.cdn.example/x.js\n{allow}\n")).await;
+        build(&c, "al").await;
+        picket_core::lists::build_profile_lists(&c.state, "default")
+            .await
+            .unwrap();
+        let want: Vec<(String, String)> = if defeated {
+            vec![("browser_allow_defeated".into(), "||ads1.cdn.example/x.js".into())]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(open_profile_warnings(&c).await, want, "{allow}");
+    }
+}
+
 /// Merge B review: while an allow bundle's key set is damaged, what it allows is unknown, so the
 /// pruned list leaves out no rule on what DNS might not block: neither when a start found the
 /// set damaged (it has no files, and every key would read as absent) nor when a read of it fails.

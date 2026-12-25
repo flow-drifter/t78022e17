@@ -254,14 +254,13 @@ impl Lists {
         let interval = state.settings().lists.profile_recheck_interval.as_duration();
         let now = tokio::time::Instant::now();
         let last = self.last_dns.lock().ok().and_then(|m| m.get(p).copied());
-        let due = last.map_or(now, |l| l + interval);
-        if due <= now {
+        let Some(last) = last.filter(|l| *l + interval > now) else {
             if let Ok(mut m) = self.last_dns.lock() {
                 m.insert(p.to_string(), now);
             }
             self.trigger(format!("profile:{p}"));
             return;
-        }
+        };
         let first = self
             .pending_dns
             .lock()
@@ -273,9 +272,10 @@ impl Lists {
         let st = state.clone();
         let p = p.to_string();
         tokio::spawn(async move {
+            let interval = || st.settings().lists.profile_recheck_interval.as_duration();
             tokio::select! {
                 _ = st.shutdown.cancelled() => return,
-                _ = tokio::time::sleep_until(due) => {}
+                _ = interval_passed(last, interval, st.config.subscribe()) => {}
             }
             if let Ok(mut s) = st.lists.pending_dns.lock() {
                 s.remove(&p);
@@ -285,6 +285,21 @@ impl Lists {
             }
             st.lists.trigger(format!("profile:{p}"));
         });
+    }
+}
+
+/// Waits until `interval` after `last`, reading the interval again after each configuration change,
+/// so a new setting also counts for a rebuild that already waits.
+async fn interval_passed(
+    last: tokio::time::Instant,
+    interval: impl Fn() -> Duration,
+    mut changes: tokio::sync::watch::Receiver<u64>,
+) {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(last + interval()) => return,
+            r = changes.changed() => if r.is_err() { return },
+        }
     }
 }
 
@@ -1435,9 +1450,9 @@ struct DnsCarry {
     cache: HashMap<String, Verdict>,
 }
 
-/// DNS-blocked names over the profile's bundles' compiled keys (bundles.md §8 "DNS-blocked
-/// names"). Patterns aren't analysed: if an allow bundle has any, or a block bundle an exception
-/// or `$dnsrewrite` pattern, nothing counts as DNS-blocked (that only keeps rules).
+/// DNS-blocked names over the profile's bundles' compiled keys. Patterns aren't analysed: if an
+/// allow bundle has any, or a block bundle an exception or `$dnsrewrite` pattern, nothing counts as
+/// DNS-blocked: every rule stays and no allow is called defeated.
 struct DbDns<'a> {
     c: &'a Connection,
     keys: Keys,
@@ -1489,7 +1504,8 @@ impl<'a> DbDns<'a> {
     }
 
     /// Condition 1: the block bundle that blocks the name by flag level, and whether that block
-    /// covers every subdomain (condition 2).
+    /// covers every subdomain (condition 2). Conditional rules aren't analysed: an allow bundle's at
+    /// the name or a parent may let the name through, so it leaves no certain block.
     fn name_decision(&mut self, key: &str) -> Option<(String, bool)> {
         let parents: Vec<String> = {
             let mut v = Vec::new();
@@ -1500,14 +1516,18 @@ impl<'a> DbDns<'a> {
             }
             v
         };
-        // An allow-bundle key at the name (any flags) or above it with a subdomain flag.
+        // An allow-bundle key at the name (any flags) or above it with a subdomain flag or a
+        // conditional rule.
         for a in &self.s.allow {
             if !self.flags(a, key).and(Flags::ALL_LEVELS).is_empty()
                 || self.flags(a, key).contains(Flags::HAS_RICH)
             {
                 return None;
             }
-            if parents.iter().any(|p| !self.flags(a, p).subs().is_empty()) {
+            if parents.iter().any(|p| {
+                let f = self.flags(a, p);
+                !f.subs().is_empty() || f.contains(Flags::HAS_RICH)
+            }) {
                 return None;
             }
         }
@@ -1559,6 +1579,10 @@ impl<'a> DbDns<'a> {
         {
             return (None, None);
         }
+        // Patterns may let any name through, so no name is known to be blocked.
+        if self.s.no_prune {
+            return (None, None);
+        }
         self.unknown.set(false);
         // A browser never asks DNS for an IP host (`||1.2.3.4^`, `1.2.3.4##.ad`), whatever key
         // its address folds into: it is never DNS-blocked (bundles.md §8, a rule goes only when
@@ -1572,9 +1596,6 @@ impl<'a> DbDns<'a> {
         let key = rn.reversed();
         let decision = self.name_decision(&key);
         let scope = (|| {
-            if self.s.no_prune {
-                return None;
-            }
             let (b, covers) = decision.clone()?;
             if !covers {
                 return None;
@@ -1728,6 +1749,25 @@ mod tests {
         ] {
             assert!(!is_ip_host(h), "{h}");
         }
+    }
+
+    /// A shorter interval moves a wait that already runs; an unrelated change doesn't.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_rebuild_follows_the_interval() {
+        let secs = std::cell::Cell::new(7 * 86_400);
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        let last = tokio::time::Instant::now();
+        tokio::join!(
+            interval_passed(last, || Duration::from_secs(secs.get()), rx),
+            async {
+                tokio::time::advance(Duration::from_secs(10)).await;
+                tx.send_replace(1);
+                tokio::time::advance(Duration::from_secs(10)).await;
+                secs.set(60);
+                tx.send_replace(2);
+            }
+        );
+        assert_eq!(last.elapsed().as_secs(), 60);
     }
 
     /// A name kept as written is tracked, so a rule left out for it comes back when its block goes.
