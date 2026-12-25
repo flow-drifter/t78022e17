@@ -20,6 +20,7 @@ use super::http::{self, HttpClient, HttpError, Req, Resp};
 use super::sqs::{SqsDelivery, SqsMessage};
 use super::store::{NoStore, Store};
 use super::{CheckError, OverDownloadLimit};
+use crate::{Clock, SystemClock};
 
 /// A blob in the store, with what `manual_files` records for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +46,8 @@ pub struct Ctx {
     pub provider_id: String,
     /// The check's time.
     pub now: Timestamp,
+    /// The host's wall clock, which dates a server's cooldown.
+    clock: Arc<dyn Clock>,
     /// The provider's previous successful check, if any (interval change times).
     pub last_ok: Option<Timestamp>,
     /// The download size cap in bytes, counted decoded (`feeds.max_download_mib`).
@@ -99,6 +102,7 @@ impl Ctx {
             http,
             provider_id: provider_id.to_string(),
             now: Timestamp::now(),
+            clock: Arc::new(SystemClock),
             last_ok: None,
             max_download,
             cancel,
@@ -176,7 +180,7 @@ impl Ctx {
     /// in this check and core's pause of the scope. Modules ask before every request, so a
     /// probe or a follow-up request never goes out during a cooldown.
     pub fn cooldown(&self) -> Option<Timestamp> {
-        let now = Timestamp::now();
+        let now = self.clock.now();
         let noted = self.cooldown.lock().ok().and_then(|g| *g);
         let held = self.gate.as_ref().and_then(|g| (g.held)());
         noted.into_iter().chain(held).filter(|u| *u > now).max()
@@ -207,7 +211,7 @@ impl Ctx {
         };
         // The answer's own time: a `Retry-After` in seconds counts from it, not from the check's
         // start.
-        let now = Timestamp::now().max(self.now);
+        let now = self.clock.now().max(self.now);
         if let Some(until) = cooldown(&resp, now) {
             resp.discard();
             self.note_cooldown(until);
@@ -259,6 +263,14 @@ impl Ctx {
     pub fn with_now(mut self, now: Timestamp, last_ok: Option<Timestamp>) -> Self {
         self.now = now;
         self.last_ok = last_ok;
+        self
+    }
+
+    /// Takes the check's time from the host's `clock` (the system clock otherwise), and dates server
+    /// cooldowns with it: the host waits for their end on it.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.now = clock.now();
+        self.clock = clock;
         self
     }
 
@@ -663,6 +675,41 @@ fn gzip_file(src: &Path, dst: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cooldown starts and ends on the host's clock, however far the system's is from it.
+    #[cfg(feature = "testkit")]
+    #[tokio::test]
+    async fn a_cooldown_runs_on_the_hosts_clock() {
+        use crate::testkit::{ManualClock, Reply, TestServer};
+
+        let srv = TestServer::start(&["lists.example"], |_| {
+            Reply::status(429).header("retry-after", "600")
+        })
+        .await;
+        let d = tempfile::tempdir().unwrap();
+        let t0: Timestamp = "2001-02-03T04:05:06Z".parse().unwrap();
+        let clock = ManualClock::new(t0);
+        let ctx =
+            Ctx::new(srv.client(), "p", d.path(), 1 << 20, Default::default()).with_clock(clock.clone());
+        let ask = async || {
+            let req = Req::get("https://lists.example/list.txt".parse().unwrap());
+            match ctx.send(req).await {
+                Err(CheckError::RateLimited { until }) => until,
+                other => panic!("not rate-limited: {:?}", other.map(|r| r.status)),
+            }
+        };
+        let minutes = std::time::Duration::from_mins;
+        // The answer's own time counts, not the check's start.
+        clock.advance(minutes(1));
+        let until = t0 + minutes(11);
+        assert_eq!(ask().await, until);
+        clock.advance(minutes(9));
+        assert_eq!(ask().await, until);
+        assert_eq!(srv.seen().len(), 1, "nothing is sent during the cooldown");
+        clock.advance(minutes(1));
+        assert_eq!(ask().await, until + minutes(10));
+        assert_eq!(srv.seen().len(), 2, "it is over on the host's clock");
+    }
 
     #[tokio::test]
     async fn staged_file_hashes_caps_and_cleans_up() {

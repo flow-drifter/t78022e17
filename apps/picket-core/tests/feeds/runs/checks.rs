@@ -137,7 +137,9 @@ async fn a_rate_limited_history_pauses_the_provider() {
         },
     )
     .await;
-    let c = core_with(Some(&srv), None).await;
+    // Far from the host's clock, so a time read from that one shows.
+    let time = picket_core::clock::ManualTime::starting_at("2026-06-01T12:00:00Z".parse().unwrap());
+    let c = core_with_time(Some(&srv), None, Some(time)).await;
     // A provider whose stored listing selects list.txt: its feed exists before any check.
     let r = ui(&c, Method::POST, "/feed-providers")
         .json(&json!({"id": "gh", "name": "GH", "enabled": false, "module": "github", "config": {"owner": "o", "repo": "r"},
@@ -162,10 +164,7 @@ async fn a_rate_limited_history_pauses_the_provider() {
     })
     .await;
     let until = c.state.feeds.paused_until("github");
-    assert!(
-        until.is_some_and(|u| u > Timestamp::now() + jiff::SignedDuration::from_mins(5)),
-        "{until:?}"
-    );
+    assert_eq!(until, Some("2026-06-01T12:10:00Z".parse().unwrap()));
     let err: String = c
         .state
         .db

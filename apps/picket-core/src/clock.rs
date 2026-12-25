@@ -182,6 +182,17 @@ impl Clock {
     }
 }
 
+/// For the provider contexts, which stamp and wait on the clock of the core or runner they run in.
+impl picket_provider_sdk::Clock for Clock {
+    fn now(&self) -> Timestamp {
+        self.now()
+    }
+
+    fn synced(&self) -> bool {
+        self.synced()
+    }
+}
+
 /// Polls `path` up to `ticks` times, sleeping `interval` before each check. Returns `None` if
 /// `shutdown` cancels during the wait, `Some(true)` as soon as the flag appears, or `Some(false)`
 /// once the full wait expires without it.
