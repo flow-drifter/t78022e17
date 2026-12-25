@@ -2260,8 +2260,8 @@ async fn retro_match_alerts_each_device_on_its_edge() {
     }
 }
 
-/// A trial's match on a hint or the target of a rewritten HTTPS/SVCB answer, logged only for the
-/// trial, is replayed at the stage the edge matched: the hint before the target, and the target too
+/// A trial's match on a hint or the target of a rewritten HTTPS/SVCB answer is replayed at the
+/// stage the edge matched: the hint before the target, and the target too
 /// when the reply was cut off and the record holds only its preview. A hint left out of a cut
 /// preview stays the match, not the target after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2271,9 +2271,6 @@ async fn trials_match_the_hints_and_targets_of_a_rewritten_service_answer() {
     let s = Setup::new(None).await;
     let (_, status) = get(&s.c, "/bundles/trial-b/status").await;
     let head = status["head"].as_str().unwrap();
-    let (_, mut p1) = get(&s.c, "/profiles/p1").await;
-    p1["query_log"] = json!("none");
-    put_entity(&s.c, "profiles", "p1", p1).await;
 
     let now = Timestamp::now();
     let target = "x.trial.example";
@@ -2292,7 +2289,6 @@ async fn trials_match_the_hints_and_targets_of_a_rewritten_service_answer() {
             let mut r = s.q("b-svc", base + seq, now, &qname, "rewrite", reason);
             r["qtype"] = json!(qtype.to_string());
             r["targets"] = json!([target]);
-            r["trial_only"] = json!(true);
             r["trials"] = json!([{"bundle": "trial-b", "head": head, "stage": stage, "key": key}]);
             if let Some(params) = params {
                 r["response"] = service_response(&qname, qtype, target, params);
@@ -2363,7 +2359,7 @@ async fn trial_only_records_stay_out_of_ordinary_pipeline_and_profile_trials_is_
     let (_, tb_st) = get(&s.c, "/bundles/trial-b/status").await;
     let tb_head = tb_st["head"].as_str().unwrap().to_string();
     let (_, mut p1) = get(&s.c, "/profiles/p1").await;
-    p1["query_log"] = json!("none");
+    p1["query_log"] = json!("blocked_and_problems");
     p1["trial_bundles"] = json!(["trial-b", "t2"]);
     put_entity(&s.c, "profiles", "p1", p1).await;
 
@@ -2521,10 +2517,7 @@ async fn trial_only_records_stay_out_of_ordinary_pipeline_and_profile_trials_is_
     );
 
     // 7. Retro-match and evidence leave them out, a late one too, beside ordinary records of the
-    //    same names. The profile logs again, so its ordinary matches alert.
-    let (_, mut p1) = get(&s.c, "/profiles/p1").await;
-    p1["query_log"] = json!("blocked_and_problems");
-    put_entity(&s.c, "profiles", "p1", p1).await;
+    //    same names, whose matches alert.
     let then = now - jiff::SignedDuration::from_mins(150);
     let kept_for_trial = |seq: u64, qname: &str| {
         let mut r = s.q("b-rt", seq, then, qname, "allow", Value::Null);
@@ -2613,8 +2606,8 @@ async fn trial_only_records_stay_out_of_ordinary_pipeline_and_profile_trials_is_
 /// Real trial lifecycle writes (start, stop, keep, promote, restart, and profile creation/deletion)
 /// journal update diffs under `changes.trial_bundles`; delayed gateway `trial_only` matches recover
 /// the latest ended `[start, stop)` window, retain each in-window match once, reject records before
-/// `start` or at/after `stop`, and stay isolated from ordinary queries and counts when normal
-/// logging is off.
+/// `start` or at/after `stop`, and stay isolated from ordinary queries and counts when
+/// allowed queries aren't logged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ended_trial_windows_recover_delayed_gateway_matches_and_isolate_trial_only() {
     // Anchor safely inside the current UTC hour so records at `start` and `start + 500ms` stay in
@@ -2626,13 +2619,14 @@ async fn ended_trial_windows_recover_delayed_gateway_matches_and_isolate_trial_o
     let d2s = std::time::Duration::from_secs(2);
     let ms = jiff::SignedDuration::from_millis;
 
-    // Turn off normal logging on `p1` and clear its initial trial list so every trial below starts
+    // Turn off the log of allowed queries on `p1` and clear its initial trial list so every trial
+    // below starts
     // through real API writes.
     put_entity(
         &s.c,
         "profiles",
         "p1",
-        json!({"id": "p1", "name": "p1", "block": ["b1"], "trial_bundles": [], "query_log": "none"}),
+        json!({"id": "p1", "name": "p1", "block": ["b1"], "trial_bundles": [], "query_log": "blocked_and_problems"}),
     )
     .await;
     time.advance(d2s);
@@ -2745,7 +2739,7 @@ async fn ended_trial_windows_recover_delayed_gateway_matches_and_isolate_trial_o
     assert_eq!(tr_after["total"], 0, "{tr_after}");
 
     // Explicit would_block query returns the 2 retained trial_only matches; all ordinary endpoints
-    // exclude them while query_log = "none".
+    // exclude them.
     let (st, wb_logs) = get(&s.c, &format!("/logs?would_block={stop_bid}")).await;
     assert_eq!(st, 200, "{wb_logs}");
     assert_eq!(wb_logs["items"].as_array().unwrap().len(), 2, "{wb_logs}");
@@ -2872,7 +2866,7 @@ async fn ended_trial_windows_recover_delayed_gateway_matches_and_isolate_trial_o
         &s.c,
         "profiles",
         "p1",
-        json!({"id": "p1", "name": "p1", "block": ["b1"], "trial_bundles": ["b-restart"], "query_log": "none"}),
+        json!({"id": "p1", "name": "p1", "block": ["b1"], "trial_bundles": ["b-restart"], "query_log": "blocked_and_problems"}),
     )
     .await;
     time.advance(d2s);
@@ -2904,7 +2898,7 @@ async fn ended_trial_windows_recover_delayed_gateway_matches_and_isolate_trial_o
         &s.c,
         "profiles",
         "p1",
-        json!({"id": "p1", "name": "p1", "block": ["b1"], "trial_bundles": ["b-restart"], "query_log": "none"}),
+        json!({"id": "p1", "name": "p1", "block": ["b1"], "trial_bundles": ["b-restart"], "query_log": "blocked_and_problems"}),
     )
     .await;
     time.advance(d1s);
@@ -2962,7 +2956,7 @@ async fn ended_trial_windows_recover_delayed_gateway_matches_and_isolate_trial_o
             "id": "p-ephem",
             "name": "Ephemeral",
             "trial_bundles": ["b-restart"],
-            "query_log": "none",
+            "query_log": "blocked_and_problems",
         })),
     )
     .await;

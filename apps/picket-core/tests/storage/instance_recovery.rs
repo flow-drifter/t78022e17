@@ -1406,7 +1406,7 @@ async fn check_intents(c: &Core, edge_id: &str) {
     assert_eq!(src("temporary_allows.max_duration"), "override");
     assert_eq!(src("temporary_allows.self_service"), "default");
     assert_eq!(src("ttl"), "default");
-    assert_eq!(p["stored"]["query_log"], "none");
+    assert_eq!(p["stored"]["query_log"], "blocked_and_problems");
     assert!(p["stored"].get("ttl").is_none(), "{p}");
     assert_eq!(p["effective"]["temporary_allows"]["self_service"], false);
     let (st, d) = common::bundles::get(c, "/profiles/default/resolved").await;
@@ -1440,7 +1440,7 @@ async fn profile_and_edge_intents_survive_a_recovery() {
     // Equal to the defaults: `before_answer_budget_ms` (150) and `cache.size_mib` (8).
     let r = ui(&a, Method::POST, "/profiles")
         .json(
-            &json!({"id": "kids", "name": "Kids", "query_log": "none", "before_answer_budget_ms": 150,
+            &json!({"id": "kids", "name": "Kids", "query_log": "blocked_and_problems", "before_answer_budget_ms": 150,
                       "temporary_allows": {"max_duration": "2h"}}),
         )
         .send()

@@ -629,7 +629,7 @@ async fn an_unreadable_profile_intent_gives_no_view_and_edge_drafts_follow_core_
         &c,
         Method::POST,
         "/profiles",
-        json!({"id": "kids", "name": "Kids", "query_log": "none"}),
+        json!({"id": "kids", "name": "Kids", "query_log": "blocked_and_problems"}),
     )
     .await;
     c.state
@@ -647,13 +647,16 @@ async fn an_unreadable_profile_intent_gives_no_view_and_edge_drafts_follow_core_
     assert_eq!(st, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["error"]["code"], "intent_unreadable", "{v}");
     let (_, p) = get(&c, "/profiles/kids").await;
-    assert_eq!(p["query_log"], "none", "it runs with its last definition: {p}");
+    assert_eq!(
+        p["query_log"], "blocked_and_problems",
+        "it runs with its last definition: {p}"
+    );
     // A save of a whole intent replaces it; the view is back, with what the save sets.
     ok(
         &c,
         Method::PUT,
         "/profiles/kids",
-        json!({"id": "kids", "name": "Kids", "query_log": "none"}),
+        json!({"id": "kids", "name": "Kids", "query_log": "blocked_and_problems"}),
     )
     .await;
     let (st, v) = send(&c, Method::GET, "/profiles/kids/resolved", Value::Null).await;

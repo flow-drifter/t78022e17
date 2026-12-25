@@ -5,9 +5,9 @@
 //! loop, buffers, the task a query may run in and the send included.
 //!
 //! - **Allocations** (a check): allocation operations (allocations plus reallocations, as in
-//!   `alloc.rs`) per query, for a cache hit and a block reply under `query_log: none`, counted by the
-//!   process's allocator over a batch of [`BATCH`] closed-loop queries (one in flight), the least
-//!   of [`ROUNDS`] batches. The client allocates nothing while it sends and receives, so what is
+//!   `alloc.rs`) per query, for a cache hit the log leaves out and a block reply, which is always
+//!   logged, counted by the process's allocator over a batch of [`BATCH`] closed-loop queries (one
+//!   in flight), the least of [`ROUNDS`] batches. The client allocates nothing while it sends and receives, so what is
 //!   counted is the edge's. Every test in this binary takes [`ALLOC_LOCK`] so sibling tests cannot
 //!   allocate concurrently under `cargo test`. The edge's tunable background work (the shipper's
 //!   1 s tick, the watchdog's test query) is moved out to once an hour ([`bench`]). What is left
@@ -72,6 +72,12 @@ const BATCH: u32 = 2_000;
 /// leaves room only for background work landing in a batch (under 1 operation per 100 queries;
 /// decision record 0090 has the counts).
 const LISTENER_CEILING: f64 = 0.01;
+/// The same for a block reply, whose log record allocates: measured at 31.05, plus about 5 %
+/// rounded up, as `alloc.rs` allows it.
+const LISTENER_BLOCK_CEILING: f64 = 33.0;
+/// Batches counted of the block reply: with the queries before them, fewer records than the log
+/// buffer holds (10,000), as a full one drops the record and saves an allocation.
+const BLOCK_ROUNDS: usize = 4;
 
 /// An edge with its `dns` listener bound.
 struct Bench {
@@ -289,10 +295,10 @@ fn flood(sock: &UdpSocket, window: u32, stop: &std::sync::atomic::AtomicBool) {
     while sock.recv(&mut buf).is_ok() {}
 }
 
-/// The least count of allocation operations per query over [`ROUNDS`] batches.
-fn per_query(sock: &UdpSocket, msg: &mut [u8], rcode: u8) -> f64 {
+/// The least count of allocation operations per query over `rounds` batches.
+fn per_query(sock: &UdpSocket, msg: &mut [u8], rcode: u8, rounds: usize) -> f64 {
     closed_loop(sock, msg, 200, rcode);
-    (0..ROUNDS)
+    (0..rounds)
         .map(|_| {
             let reg = Region::new(GLOBAL);
             closed_loop(sock, msg, BATCH, rcode);
@@ -310,22 +316,34 @@ fn per_query(sock: &UdpSocket, msg: &mut [u8], rcode: u8) -> f64 {
 #[test]
 fn queries_through_the_udp_listener_stay_within_their_allocation_ceiling() {
     let _serial = serial();
-    let b = bench(2, "none", None, u32::MAX);
+    let b = bench(2, "blocked_and_problems", None, u32::MAX);
     let sock = client(2, b.dns);
     let mut hit = dnsh::Q::new("www.example.com", 1).bytes();
     let mut block = dnsh::Q::new("x.ads.example.com", 1).bytes();
-    let hit_n = per_query(&sock, &mut hit, 0);
-    let block_n = per_query(&sock, &mut block, 0);
+    let hit_n = per_query(&sock, &mut hit, 0, ROUNDS);
+    let block_n = per_query(&sock, &mut block, 0, BLOCK_ROUNDS);
     eprintln!(
-        "allocation operations per query through the UDP listener, query_log none: cache hit {hit_n:.3}, \
+        "allocation operations per query through the UDP listener: cache hit {hit_n:.3}, \
          block reply {block_n:.3}"
     );
-    for (what, n) in [("cache hit", hit_n), ("block reply", block_n)] {
+    for (what, n, ceiling) in [
+        ("cache hit", hit_n, LISTENER_CEILING),
+        ("block reply", block_n, LISTENER_BLOCK_CEILING),
+    ] {
         assert!(
-            n <= LISTENER_CEILING,
-            "{what}: {n:.3} allocation operations per query, over {LISTENER_CEILING}"
+            n <= ceiling,
+            "{what}: {n:.3} allocation operations per query, over {ceiling}"
         );
     }
+    assert_eq!(
+        b.edge
+            .logs
+            .dropped()
+            .buffer_full
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "every block's record had room in the log buffer"
+    );
     assert!(b.edge.metrics.snapshot().panics == 0);
 }
 
@@ -342,7 +360,7 @@ fn a_backlog_on_one_socket_is_answered_in_full() {
     let _serial = serial();
     const QUERIES: u64 = 5_010;
     for inline_run in [INLINE_RUN, 0] {
-        let b = bench(2, "none", None, inline_run);
+        let b = bench(2, "blocked_and_problems", None, inline_run);
         let sock = client(3, b.dns);
         let mut hit = dnsh::Q::new("www.example.com", 1).bytes();
         windowed(&sock, &mut hit, 5_000, 32);
@@ -442,7 +460,7 @@ fn cpu_and_wall_time_per_100k_cache_hits() {
     let _serial = serial();
     for inline_run in inline_runs() {
         println!("inline run {inline_run}:");
-        let b = bench(2, "none", None, inline_run);
+        let b = bench(2, "blocked_and_problems", None, inline_run);
         hit_rounds(&b);
     }
 }
@@ -489,7 +507,7 @@ const STRACE_QUERIES: u32 = 20_000;
 #[ignore = "a measurement, run by hand under strace"]
 fn queries_for_a_syscall_count() {
     let _serial = serial();
-    let b = bench(2, "none", None, inline_runs()[0]);
+    let b = bench(2, "blocked_and_problems", None, inline_runs()[0]);
     let sock = client(2, b.dns);
     let mut hit = dnsh::Q::new("www.example.com", 1).bytes();
     closed_loop(&sock, &mut hit, STRACE_QUERIES, 0);
@@ -521,7 +539,7 @@ fn cache_hit_latency_beside_slow_queries() {
     }));
     for inline_run in inline_runs() {
         println!("inline run {inline_run}:");
-        let b = bench(2, "none", Some(up.addr), inline_run);
+        let b = bench(2, "blocked_and_problems", Some(up.addr), inline_run);
         for slow in [true, false] {
             let mut rows = vec![];
             for round in 0..6 {
@@ -622,7 +640,7 @@ fn slow_query_latency_beside_a_hit_flood() {
     }));
     for inline_run in inline_runs() {
         println!("inline run {inline_run}:");
-        let b = bench(2, "none", Some(up.addr), inline_run);
+        let b = bench(2, "blocked_and_problems", Some(up.addr), inline_run);
         for flooded in [true, false] {
             let mut rows = vec![];
             for round in 0..6 {

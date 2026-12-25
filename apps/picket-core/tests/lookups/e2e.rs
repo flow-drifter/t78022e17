@@ -380,7 +380,7 @@ async fn ask_dns(addr: std::net::SocketAddr, id: u16, name: &str, qtype: u16) ->
         .is_some_and(|r| r.len() >= 12 && r[3] & 0x0f == 0)
 }
 
-/// #186 review (decision record 0042), end to end: with `query_log: none` and an async attachment whose
+/// #186 review (decision record 0042), end to end: with `query_log: blocked_and_problems` and an async attachment whose
 /// scope takes A, AAAA, HTTPS and CNAME, a TXT query of a name sends no `late` (core's lookups
 /// don't take TXT) and holds nothing back: an A query of the same name within the check window
 /// still reaches core, which queues the lookup and makes it.
@@ -434,7 +434,7 @@ async fn a_txt_query_first_never_holds_back_the_lookup_of_the_a() {
     let (st, mut p) = get(&c, "/profiles/default").await;
     assert_eq!(st, 200, "{p}");
     p["upstream_group"] = json!("local");
-    p["query_log"] = json!("none");
+    p["query_log"] = json!("blocked_and_problems");
     p["lookup_providers"] = json!([{"provider": "q9", "timing": "after_answer"}]);
     put_entity(&c, "profiles", "default", p).await;
 

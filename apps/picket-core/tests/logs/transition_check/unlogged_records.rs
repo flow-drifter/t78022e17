@@ -49,13 +49,13 @@ fn part_rows(s: &Setup, at: Timestamp, table: &str, attempt_id: &str) -> i64 {
 }
 
 /// Two published revisions that both block `ads.example` and differ elsewhere, with profile `pid`
-/// blocking through b1 and keeping `query_log`.
-async fn two_revisions(s: &Setup, pid: &str, query_log: &str) -> (String, String) {
+/// blocking through b1 and logging only blocked and problem queries.
+async fn two_revisions(s: &Setup, pid: &str) -> (String, String) {
     put_entity(
         &s.c,
         "profiles",
         pid,
-        json!({"id": pid, "name": pid, "block": ["b1"], "query_log": query_log}),
+        json!({"id": pid, "name": pid, "block": ["b1"], "query_log": "blocked_and_problems"}),
     )
     .await;
     let (obj_o, _) = publish_now(s).await;
@@ -89,15 +89,15 @@ fn window_events(boot: &str, start: u64, end: u64, t0: Timestamp, aid: &str, o: 
     ]
 }
 
-/// #32 (decision record 0043): with `query_log: none` the edge sends a window's queries as
-/// `transition` records. Core replays them, so a false allow raises `transition_false_allow`
+/// #32 (decision record 0043): with `query_log: blocked_and_problems` the edge sends a window's
+/// allowed queries as `transition` records. Core replays them, so a false allow raises `transition_false_allow`
 /// (its evidence copies the record), but keeps them only in the partition's `transition_only`
 /// table: never `events`, so never the query log, and the rows go once the window is checked. A
 /// late record re-opens the window, is checked under a fresh rowid, and goes in turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn none_profile_is_replayed_from_records_the_log_never_keeps() {
+async fn allowed_queries_are_replayed_from_records_the_log_never_keeps() {
     let s = Setup::new(None).await;
-    let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
+    let (obj_o, obj_t) = two_revisions(&s, "p-allows").await;
     let t0 = in_one_hour();
     let aid = "3333333333333333";
     let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
@@ -109,7 +109,7 @@ async fn none_profile_is_replayed_from_records_the_log_never_keeps() {
             "boot-1",
             31,
             ms(4),
-            "p-none",
+            "p-allows",
             "ads.example",
             "allow",
             Value::Null,
@@ -120,7 +120,7 @@ async fn none_profile_is_replayed_from_records_the_log_never_keeps() {
             "boot-1",
             32,
             ms(6),
-            "p-none",
+            "p-allows",
             "fine.example",
             "allow",
             Value::Null,
@@ -164,10 +164,10 @@ async fn none_profile_is_replayed_from_records_the_log_never_keeps() {
         0,
         "dropped once checked"
     );
-    let (st, logs) = get(&s.c, "/logs?profile=p-none").await;
+    let (st, logs) = get(&s.c, "/logs?profile=p-allows").await;
     assert_eq!(st, 200, "{logs}");
     assert_eq!(logs["items"].as_array().map(Vec::len), Some(0), "{logs}");
-    let (st, devices) = get(&s.c, "/devices?profile=p-none").await;
+    let (st, devices) = get(&s.c, "/devices?profile=p-allows").await;
     assert_eq!(st, 200, "{devices}");
     assert_eq!(devices["items"].as_array().map(Vec::len), Some(0), "{devices}");
 
@@ -178,7 +178,7 @@ async fn none_profile_is_replayed_from_records_the_log_never_keeps() {
         "boot-1",
         34,
         ms(8),
-        "p-none",
+        "p-allows",
         "ads.example",
         "allow",
         Value::Null,
@@ -199,7 +199,7 @@ async fn none_profile_is_replayed_from_records_the_log_never_keeps() {
         "boot-1",
         34,
         ms(8),
-        "p-none",
+        "p-allows",
         "ads.example",
         "allow",
         Value::Null,
@@ -220,7 +220,7 @@ async fn none_profile_is_replayed_from_records_the_log_never_keeps() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn blocked_and_problems_profile_replays_its_unlogged_allows() {
     let s = Setup::new(None).await;
-    let (obj_o, obj_t) = two_revisions(&s, "p-bap", "blocked_and_problems").await;
+    let (obj_o, obj_t) = two_revisions(&s, "p-bap").await;
     let t0 = in_one_hour();
     let aid = "bbbbbbbbbbbbbbbb";
     let [start, end] = window_events("boot-1", 10, 13, t0, aid, &obj_o, &obj_t);
@@ -274,7 +274,7 @@ async fn blocked_and_problems_profile_replays_its_unlogged_allows() {
 async fn transition_only_records_past_the_bound_are_counted_once_as_not_kept() {
     let s = Setup::new(None).await;
     s.c.state.logs.set_transition_only_cap(2);
-    let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
+    let (obj_o, obj_t) = two_revisions(&s, "p-allows").await;
     let t0 = in_one_hour();
     let aid = "4444444444444444";
     let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
@@ -285,7 +285,7 @@ async fn transition_only_records_past_the_bound_are_counted_once_as_not_kept() {
             "boot-1",
             41,
             ms(1),
-            "p-none",
+            "p-allows",
             "ads.example",
             "allow",
             Value::Null,
@@ -296,7 +296,7 @@ async fn transition_only_records_past_the_bound_are_counted_once_as_not_kept() {
             "boot-1",
             42,
             ms(2),
-            "p-none",
+            "p-allows",
             "fine.example",
             "allow",
             Value::Null,
@@ -312,7 +312,7 @@ async fn transition_only_records_past_the_bound_are_counted_once_as_not_kept() {
         "boot-1",
         43,
         ms(3),
-        "p-none",
+        "p-allows",
         "more.example",
         "allow",
         Value::Null,
@@ -327,7 +327,7 @@ async fn transition_only_records_past_the_bound_are_counted_once_as_not_kept() {
             "boot-1",
             44,
             ms(4),
-            "p-none",
+            "p-allows",
             "last.example",
             "allow",
             Value::Null,
@@ -362,7 +362,7 @@ async fn transition_only_records_past_the_bound_are_counted_once_as_not_kept() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_window_whose_start_is_late_keeps_its_records_until_final() {
     let s = Setup::new(None).await;
-    let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
+    let (obj_o, obj_t) = two_revisions(&s, "p-allows").await;
     let t0 = in_one_hour();
     let aid = "5555555555555555";
     let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
@@ -372,7 +372,7 @@ async fn a_window_whose_start_is_late_keeps_its_records_until_final() {
             "boot-1",
             51,
             ms(4),
-            "p-none",
+            "p-allows",
             "ads.example",
             "allow",
             Value::Null,
@@ -415,7 +415,7 @@ async fn a_window_whose_start_is_late_keeps_its_records_until_final() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pending_drop_is_retried_on_a_later_turn() {
     let s = Setup::new(None).await;
-    let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
+    let (obj_o, obj_t) = two_revisions(&s, "p-allows").await;
     let t0 = in_one_hour();
     let aid = "6666666666666666";
     let [start, end] = window_events("boot-1", 60, 62, t0, aid, &obj_o, &obj_t);
@@ -426,7 +426,7 @@ async fn a_pending_drop_is_retried_on_a_later_turn() {
             "boot-1",
             61,
             t0,
-            "p-none",
+            "p-allows",
             "fine.example",
             "allow",
             Value::Null,
@@ -498,7 +498,7 @@ async fn a_pending_drop_is_retried_on_a_later_turn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_stored_record_by_record_counts_its_transition_only_records_once() {
     let s = Setup::new(None).await;
-    let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
+    let (obj_o, obj_t) = two_revisions(&s, "p-allows").await;
     s.c.state
         .db
         .write(|c| {
@@ -520,7 +520,7 @@ async fn a_batch_stored_record_by_record_counts_its_transition_only_records_once
             "boot-1",
             71,
             t0,
-            "p-none",
+            "p-allows",
             "ads.example",
             "allow",
             Value::Null,
@@ -531,7 +531,7 @@ async fn a_batch_stored_record_by_record_counts_its_transition_only_records_once
             "boot-1",
             72,
             t0,
-            "p-none",
+            "p-allows",
             "fine.example",
             "allow",
             Value::Null,
@@ -558,7 +558,7 @@ async fn a_batch_stored_record_by_record_counts_its_transition_only_records_once
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transition_only_counts_recover_after_core_db_failed_to_record_them() {
     let s = Setup::new(None).await;
-    let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
+    let (obj_o, obj_t) = two_revisions(&s, "p-allows").await;
     let t0 = in_one_hour();
     let aid = "8888888888888888";
     let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
@@ -588,7 +588,7 @@ async fn transition_only_counts_recover_after_core_db_failed_to_record_them() {
             "boot-1",
             81,
             ms(1),
-            "p-none",
+            "p-allows",
             "ads.example",
             "allow",
             Value::Null,
@@ -599,7 +599,7 @@ async fn transition_only_counts_recover_after_core_db_failed_to_record_them() {
             "boot-1",
             82,
             ms(2),
-            "p-none",
+            "p-allows",
             "fine.example",
             "allow",
             Value::Null,
@@ -623,7 +623,7 @@ async fn transition_only_counts_recover_after_core_db_failed_to_record_them() {
             "boot-1",
             83,
             ms(3),
-            "p-none",
+            "p-allows",
             "more.example",
             "allow",
             Value::Null,
@@ -645,7 +645,7 @@ async fn transition_only_counts_recover_after_core_db_failed_to_record_them() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_window_whose_records_went_keeps_its_verdicts() {
     let s = Setup::new(None).await;
-    let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
+    let (obj_o, obj_t) = two_revisions(&s, "p-allows").await;
     let t0 = in_one_hour();
     let aid = "9999999999999999";
     let ms = |n: i64| t0 + jiff::SignedDuration::from_millis(n);
@@ -657,7 +657,7 @@ async fn a_window_whose_records_went_keeps_its_verdicts() {
             "boot-1",
             91,
             ms(4),
-            "p-none",
+            "p-allows",
             "ads.example",
             "allow",
             Value::Null,
@@ -691,7 +691,7 @@ async fn a_window_whose_records_went_keeps_its_verdicts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transition_only_counts_of_an_hour_core_db_missed_come_back_with_the_check() {
     let s = Setup::new(None).await;
-    let (obj_o, obj_t) = two_revisions(&s, "p-none", "none").await;
+    let (obj_o, obj_t) = two_revisions(&s, "p-allows").await;
     let h2 = in_one_hour();
     let h1 = h2 - jiff::SignedDuration::from_hours(1);
     let aid = "aaaaaaaaaaaa0001";
@@ -723,7 +723,7 @@ async fn transition_only_counts_of_an_hour_core_db_missed_come_back_with_the_che
             "boot-1",
             101,
             at(h1, 1),
-            "p-none",
+            "p-allows",
             "ads.example",
             "allow",
             Value::Null,
@@ -734,7 +734,7 @@ async fn transition_only_counts_of_an_hour_core_db_missed_come_back_with_the_che
             "boot-1",
             102,
             at(h1, 2),
-            "p-none",
+            "p-allows",
             "fine.example",
             "allow",
             Value::Null,
@@ -747,8 +747,8 @@ async fn transition_only_counts_of_an_hour_core_db_missed_come_back_with_the_che
     // Hour 2: the window and two more records; nothing is written to hour 1 again.
     s.post(vec![
         ev("boot-1", 100, h1, "activation_started", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 100})),
-        t_only(&s, "boot-1", 103, at(h2, 1), "p-none", "more.example", "allow", Value::Null, aid),
-        t_only(&s, "boot-1", 104, at(h2, 2), "p-none", "last.example", "allow", Value::Null, aid),
+        t_only(&s, "boot-1", 103, at(h2, 1), "p-allows", "more.example", "allow", Value::Null, aid),
+        t_only(&s, "boot-1", 104, at(h2, 2), "p-allows", "last.example", "allow", Value::Null, aid),
         ev("boot-1", 105, at(h2, 3), "activation_completed", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 100, "seq_end": 105})),
     ])
     .await;

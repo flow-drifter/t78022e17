@@ -565,9 +565,9 @@ impl ObjectRevision {
                         "response_checks": if s.checks_all { "all" } else { "skip_after_allow" },
                         "lookup_providers": attached,
                         "before_answer_budget_ms": 5000,
-                        // No query records: one per query per publication is thousands a seed,
-                        // and a full log buffer drops the events the gate reads.
-                        "query_log": "none",
+                        // No record of an allowed query outside an attempt: one per query is
+                        // thousands a seed, and a full log buffer drops the events the gate reads.
+                        "query_log": "blocked_and_problems",
                     }),
                 )
             })

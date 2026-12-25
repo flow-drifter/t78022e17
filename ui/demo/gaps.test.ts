@@ -25,7 +25,7 @@ describe("a configuration save's delivery", () => {
     const { state, request } = demo();
     const status = (edge: string, after: number) => request<Schemas["EdgeStatusView"]>("GET", `/edges/${edge}/status`, undefined, after).body;
     const before = status("e-home", 0);
-    const saved = request<Schemas["Outcome"]>("PUT", "/profiles/kids", { ...state.profiles[1], query_log: "none" });
+    const saved = request<Schemas["Outcome"]>("PUT", "/profiles/kids", { ...state.profiles[1], query_log: "blocked_and_problems" });
     const effects = saved.body.effects!;
     expect(effects).toMatchObject({ edges: ["e-home", "e-office", "e-cabin"], blocked: {}, none: false });
     expect(effects.revision).toBeGreaterThan(before.config_revision!);
@@ -39,7 +39,7 @@ describe("a configuration save's delivery", () => {
   it("gives a profile save effects, and says when a save changes no edge", () => {
     const { state, request } = demo();
     const writes: [string, unknown][] = [
-      ["/profiles/kids", { ...state.profiles[1], query_log: "none" }],
+      ["/profiles/kids", { ...state.profiles[1], query_log: "blocked_and_problems" }],
     ];
     for (const [path, body] of writes) {
       const { status, body: answer } = request<{ effects?: Schemas["Effects"] }>("PUT", path, body);

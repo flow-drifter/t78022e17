@@ -630,7 +630,7 @@ fn a_profile_or_edge_intent_that_isn_t_an_object_keeps_the_last_definition() {
     ok(
         &mut c,
         EntityKind::Profile,
-        Op::Create(json!({"id": "kids", "name": "Kids", "query_log": "none"})),
+        Op::Create(json!({"id": "kids", "name": "Kids", "query_log": "blocked_and_problems"})),
     );
     let e1 = ok(
         &mut c,
@@ -655,7 +655,7 @@ fn a_profile_or_edge_intent_that_isn_t_an_object_keeps_the_last_definition() {
         assert_eq!(kids.stored, Some(Value::String(raw.into())), "{raw}");
         assert_eq!(
             kids.edge.query_log,
-            picket_api::edge_config::QueryLog::None,
+            picket_api::edge_config::QueryLog::BlockedAndProblems,
             "{raw}: last definition"
         );
         let edge = &m.edges[&e1];
@@ -676,7 +676,7 @@ fn a_profile_or_edge_intent_that_isn_t_an_object_keeps_the_last_definition() {
         EntityKind::Profile,
         Op::Update(
             "kids".into(),
-            json!({"id": "kids", "name": "Kids", "query_log": "none"}),
+            json!({"id": "kids", "name": "Kids", "query_log": "blocked_and_problems"}),
         ),
     );
     ok(
@@ -688,7 +688,10 @@ fn a_profile_or_edge_intent_that_isn_t_an_object_keeps_the_last_definition() {
         ),
     );
     let m = crate::config::store::load_model(&c).unwrap();
-    assert_eq!(m.profiles["kids"].stored, Some(json!({"query_log": "none"})));
+    assert_eq!(
+        m.profiles["kids"].stored,
+        Some(json!({"query_log": "blocked_and_problems"}))
+    );
     assert_eq!(m.edges[&e1].stored, Some(json!({"cache": {"size_mib": 32}})));
 }
 

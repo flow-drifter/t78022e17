@@ -267,7 +267,7 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
       trial_bundles: [],
       forward_zones: ["lab-zone"],
       lookup_providers: [{ provider: "q9", timing: "after_answer", include_bundles: [], exclude_bundles: [] }],
-      query_log: "none",
+      query_log: "blocked_and_problems",
       ttl: { min: 30, max: 600 },
     };
     const existingCopyStored: Record<string, unknown> = {
@@ -351,7 +351,7 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     expect(postCalls[0]?.lookup_providers).toEqual([
       { provider: "q9", timing: "after_answer", include_bundles: [], exclude_bundles: [] },
     ]);
-    expect(postCalls[0]?.query_log).toBe("none");
+    expect(postCalls[0]?.query_log).toBe("blocked_and_problems");
     expect(postCalls[0]?.ttl).toEqual({ min: 30, max: 600 });
     // Inherited defaults on the source stay inherited on the duplicate.
     expect(postCalls[0]?.block_response).toBeUndefined();
