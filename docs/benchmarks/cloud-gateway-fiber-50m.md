@@ -3,7 +3,8 @@
 Memory, restart time and latency with 31.6 and 51.35 million names, all in memory and with most of them in cold
 storage, for part E of #2233.
 
-- **Builds:** the packages CI made. `651c56191` for everything in memory, `03c884c61` for cold storage.
+- **Builds:** the packages CI made. `651c56191` for everything in memory, `03c884c61` for cold storage, and
+  `2145ed6f3` for Core's second split.
 - **Gateway:** UniFi OS 6.0.19, `picket-unifi-guard` enforcing. **Core:** a separate virtual machine.
 - **Bundles:** generated names like those of the [earlier round](cloud-gateway-fiber-packed.md), and 6,000 patterns.
 - **Settings:** the defaults, except `hot_max_mib` in the cold storage part.
@@ -17,8 +18,7 @@ storage, for part E of #2233.
 - **The p99 of blocked names is about the same with both bundles,** 7 ms, and replacing every shard hardly changes it.
 - **A replacement of the whole bundle by another one of this size is refused** ([below](#the-memory-budget)).
 - **With `hot_max_mib` at 100 the edge needs 150 MiB** instead of about 385. A name in cold storage is as quick as one
-  in memory for a client: p50 2.1 ms against 2.0. Core took 69 minutes to split the names, on a build
-  without the later improvements.
+  in memory for a client: p50 2.1 ms against 2.0. Core took 37 minutes to split the names, and 69 on an older build.
 
 ## All names in memory
 
@@ -102,13 +102,18 @@ The same test as above, with hot and cold told apart by the edge's query log. In
 
 At 90 queries a second for a minute: blocked 2.2 / 7.0, cached 4.4 / 9.6, forwarded 25.4 / 34.6. No query was lost.
 
-**Core took 69 minutes** from the setting to the split, in three builds:
+**Core took 36 min 49 s** from the setting to the split on `2145ed6f3`, and 69 minutes on `03c884c61`, which doesn't
+have the changes that make such builds faster (#2230, #2254, #2335). The names and the virtual machine (6 cores, 15 GB)
+were the same; the second run started with a new database. Both took three builds:
 
-- 10.5 minutes for a build that only the test needed, because it changed `max_shard_keys` as well;
-- 21 minutes to give the names their new tier, which published the same version as before;
-- 38 minutes for the split itself.
+| Build | `03c884c61` | `2145ed6f3` |
+| --- | ---: | ---: |
+| First, all names in memory | 630 s | 468 s |
+| Names get their new tier, nothing new to publish | 1,247 s | 579 s |
+| The split itself | 2,261 s | 1,147 s |
 
-`03c884c61` doesn't have the later changes that make such builds faster (#2230, #2254, #2335).
+The first build was needed only by the test: in the older run it changed `max_shard_keys` as well, and in the newer one
+the bundle was new.
 
 **A rule saved to Manual block meanwhile** reached a client after 10.5, 10.8 and 12.5 s.
 
