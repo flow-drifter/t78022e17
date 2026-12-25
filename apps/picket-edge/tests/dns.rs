@@ -799,16 +799,15 @@ async fn a_hint_and_a_target_with_the_same_text_log_their_own_stage() {
 
 /// A trial matches the target names of a rewritten HTTPS/SVCB answer as it does an upstream
 /// answer's: after every hint, with the question's type, and only those of the records the answer
-/// holds. Under `query_log: none` a match is the only reason the query is logged, and the answer
-/// stays the rewrite's.
+/// holds. The answer stays the rewrite's, and the record names no trial where none matched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trials_match_the_targets_of_a_rewritten_service_answer() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
     cfg["profiles"]["default"]["block"] = json!(["rw"]);
-    cfg["profiles"]["default"]["query_log"] = json!("none");
+    cfg["profiles"]["default"]["query_log"] = json!("blocked_and_problems");
     cfg["trials"] = json!({"default": ["t-target", "t-both", "t-other-type"]});
-    let env = start(cfg.clone(), |_| {}).await;
+    let env = start(cfg, |_| {}).await;
 
     let (mut rules, mut target_rules, mut both_rules, mut other_rules) = (vec![], vec![], vec![], vec![]);
     for (qtype, name, other) in [(65, "HTTPS", "SVCB"), (64, "SVCB", "HTTPS")] {
@@ -866,6 +865,8 @@ async fn trials_match_the_targets_of_a_rewritten_service_answer() {
         for label in ["miss", "root", "left-out"] {
             let m = udp_q(env.dns(), &Q::new(&format!("{label}-{qtype}.rw.example"), qtype)).await;
             assert_eq!((m.rcode, m.types()), (0, vec![qtype]), "{label}");
+            let rec = env.q_record(&format!("{label}-{qtype}.rw.example")).await;
+            assert!(rec.get("trials").is_none(), "{label}: no trial matched: {rec}");
         }
         for (label, records, both) in [
             ("target", 1, "svcb"),
@@ -883,7 +884,10 @@ async fn trials_match_the_targets_of_a_rewritten_service_answer() {
             }
             let rec = env.q_record(&name).await;
             assert_eq!(rec["qtype"], type_name, "{name}: {rec}");
-            assert_eq!(rec["trial_only"], true, "{name}: {rec}");
+            assert!(
+                rec.get("trial_only").is_none(),
+                "{name}: a rewrite is logged anyway: {rec}"
+            );
             assert_eq!(rec["decision"], "rewrite", "{name}: {rec}");
             assert_eq!(rec["reason"]["bundle"], "rw", "{name}: {rec}");
             assert_eq!(rec["reason"]["stage"], "query", "{name}: {rec}");
@@ -905,22 +909,7 @@ async fn trials_match_the_targets_of_a_rewritten_service_answer() {
             );
         }
     }
-    // Records arrive in order, so those of the queries no trial matched would be here.
-    let logged: std::collections::BTreeSet<String> = env
-        .q_records()
-        .iter()
-        .map(|r| r["qname"].as_str().unwrap().to_owned())
-        .collect();
-    let matched = ["both", "long", "long-hints", "target"];
-    let want = matched
-        .iter()
-        .flat_map(|l| [64, 65].map(|t| format!("{l}-{t}.rw.example")));
-    assert_eq!(logged, want.collect());
-
     // A root target is no name to check or log.
-    cfg["profiles"]["default"]["query_log"] = json!("all");
-    env.set_config(&cfg).await;
-    udp_q(env.dns(), &Q::new("root-65.rw.example", 65)).await;
     let rec = env.q_record("root-65.rw.example").await;
     assert_eq!(rec["targets"], json!([]), "{rec}");
     assert!(rec["trials"].as_array().is_none_or(Vec::is_empty), "{rec}");
@@ -4861,19 +4850,18 @@ async fn log_levels_keep_records_as_their_profile_says() {
     env.shutdown().await;
 }
 
-/// #186 (decision record 0042): with `query_log: none`, a query core's checks take goes to core as a
-/// `check` record (only profile, name, type and what is asked; no client, device or listener),
-/// once per name and query type within the window; `late` only for the types core's lookups
-/// take, so a TXT query first holds back nothing of the A; a blocked name, or a profile without
-/// checks, sends nothing; with `query_log: blocked_and_problems` a kept block is a `q` record and an allowed answer
-/// a `check` record. Records ship in order, so a later record reaching the mock core is the
+/// #186 (decision record 0042): with `query_log: blocked_and_problems`, an allowed query core's
+/// checks take goes to core as a `check` record (only profile, name, type and what is asked; no
+/// client, device or listener), once per name and query type within the window; `late` only for the
+/// types core's lookups take, so a TXT query first holds back nothing of the A; a kept block is a
+/// `q` record alone, and a profile without checks sends nothing. Records ship in order, so a later record reaching the mock core is the
 /// signal that every earlier one has.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn checks_go_for_unlogged_queries_core_still_checks() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
     cfg["profiles"]["default"]["block"] = json!(["b"]);
-    cfg["profiles"]["default"]["query_log"] = "none".into();
+    cfg["profiles"]["default"]["query_log"] = "blocked_and_problems".into();
     cfg["checks"] = json!({"default": {"allowed_late": ["A"], "answers": true}});
     let env = start(cfg.clone(), |_| {}).await;
     set_bundles(
@@ -4919,13 +4907,13 @@ async fn checks_go_for_unlogged_queries_core_still_checks() {
     assert_eq!(c[0]["qname"], "allowed.example");
     assert_eq!(c[0]["late"], true);
     assert_eq!(c[0]["answer"], true);
-    assert!(env.q_records().is_empty(), "off keeps no q record");
+    let kept: Vec<_> = env.q_records().iter().map(|r| r["qname"].clone()).collect();
+    assert_eq!(kept, ["ads.example"], "only the block is a q record");
     // No checks: nothing at all.
     cfg["checks"] = json!({});
     env.set_config(&cfg).await;
     udp_q(addr, &Q::new("other.example", 1)).await;
-    // blocked: the block is a q record, the allowed answer a check record.
-    cfg["profiles"]["default"]["query_log"] = "blocked_and_problems".into();
+    // Only answers checked.
     cfg["checks"] = json!({"default": {"answers": true}});
     env.set_config(&cfg).await;
     set_bundles(
@@ -5035,19 +5023,21 @@ async fn cname_rewrites_resolved_upstream_send_answer_checks() {
 /// as a `transition` record (a kind of its own, so a core from before it drops it), carrying what
 /// the replay reads (client address, decision, reason, answers, versions and the attempt) with its
 /// answer and no waterfall; a `check` record still goes beside it for core's checks. A record the
-/// log keeps goes as a `q` record, as before. Outside an attempt nothing changes: `none` sends no
-/// query record.
+/// log keeps goes as a `q` record, as before. Outside an attempt nothing changes: an allowed answer
+/// sends no query record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn attempt_queries_go_to_the_transition_replay_whatever_the_query_log() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
     cfg["profiles"]["default"]["block"] = json!(["b"]);
-    cfg["profiles"]["default"]["query_log"] = "none".into();
+    cfg["profiles"]["default"]["query_log"] = "blocked_and_problems".into();
     cfg["checks"] = json!({"default": {"answers": true}});
     cfg["logging"]["query_waterfall"] = true.into();
-    let env = start(cfg.clone(), |_| {}).await;
-    let blocks = || vec![("b", bundle("b", BundlePurpose::Block, &["||ads.example^"]))];
-    set_bundles(env.edge(), blocks());
+    let env = start(cfg, |_| {}).await;
+    set_bundles(
+        env.edge(),
+        vec![("b", bundle("b", BundlePurpose::Block, &["||ads.example^"]))],
+    );
     let aid = "a1b2c3d4e5f60718";
     set_attempt(env.edge(), Some(aid));
     let addr = env.dns();
@@ -5064,7 +5054,7 @@ async fn attempt_queries_go_to_the_transition_replay_whatever_the_query_log() {
     udp_q(addr, &Q::new("allowed.example", 1)).await;
     udp_q(addr, &Q::new("ads.example", 1)).await;
 
-    assert!(wait_until(T, || transition("ads.example").is_some()).await);
+    assert!(wait_until(T, || transition("allowed.example").is_some()).await);
     let rec = transition("allowed.example").expect("a transition record");
     assert_eq!(rec["attempt_id"], aid);
     assert_eq!(rec["decision"], "allow");
@@ -5079,10 +5069,6 @@ async fn attempt_queries_go_to_the_transition_replay_whatever_the_query_log() {
     );
     assert!(rec["versions"]["bundles"]["b"].is_string(), "{}", rec["versions"]);
     assert!(rec["us"].get("trace").is_none(), "no waterfall: {rec}");
-    let rec = transition("ads.example").unwrap();
-    assert_eq!(rec["decision"], "block");
-    assert_eq!(rec["reason"]["bundle"], "b");
-    assert!(env.q_records().is_empty(), "no q record: {:?}", env.q_records());
     assert!(
         wait_until(T, || of_kind("check")
             .iter()
@@ -5092,25 +5078,17 @@ async fn attempt_queries_go_to_the_transition_replay_whatever_the_query_log() {
         of_kind("check")
     );
 
-    // blocked_and_problems: the block is a kept q record, the allowed answer a transition record.
-    cfg["profiles"]["default"]["query_log"] = "blocked_and_problems".into();
-    env.set_config(&cfg).await;
-    set_bundles(env.edge(), blocks());
-    set_attempt(env.edge(), Some(aid));
-    udp_q(addr, &Q::new("x.ads.example", 1)).await;
-    udp_q(addr, &Q::new("second.example", 1)).await;
-    let rec = env.q_record("x.ads.example").await;
+    // The block is a kept q record.
+    let rec = env.q_record("ads.example").await;
     assert_eq!(rec["attempt_id"], aid);
+    assert_eq!(rec["decision"], "block");
+    assert_eq!(rec["reason"]["bundle"], "b");
     assert!(
         rec["us"].get("trace").is_some(),
         "a kept record keeps its waterfall: {rec}"
     );
-    assert!(transition("x.ads.example").is_none());
-    assert!(wait_until(T, || transition("second.example").is_some()).await);
-    let rec = transition("second.example").unwrap();
-    assert_eq!(rec["source_addr"], "127.0.0.1");
-    assert!(rec["us"].get("trace").is_none(), "no waterfall: {rec}");
-    assert!(!env.q_records().iter().any(|r| r["qname"] == "second.example"));
+    assert!(transition("ads.example").is_none());
+    assert!(!env.q_records().iter().any(|r| r["qname"] == "allowed.example"));
 
     // Outside an attempt: nothing the log doesn't keep.
     set_attempt(env.edge(), None);

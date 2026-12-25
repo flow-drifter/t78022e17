@@ -679,20 +679,21 @@ impl Setup {
     }
 }
 
-/// #186 (decision record 0042): a profile with `query_log: none` and an async attachment gets its
+/// #186 (decision record 0042): a profile with `query_log: blocked_and_problems` and an async
+/// attachment gets its
 /// checks derived into the edge's config (nothing to configure; the default profile gets none):
 /// the query types of the provider's scope, and answers (it attaches
 /// a security provider). Its `check` records queue core's lookups and are stored nowhere
 /// searchable (no partition, no `log_records` or `queries_by_transport`, their own `log_checks`).
 /// The Block core's lookup brings raises `category_answered` for the answer noted without a
-/// record, without evidence (no profile alerting on the provider keeps records); a resend adds
+/// record, without evidence (no record holds it); a resend adds
 /// nothing (nor to `log_checks`), and a later answer counts against the Block as it arrives.
 /// Each wait below is on the batch's ack, after which its lookup effects are committed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn check_records_feed_lookups_and_alerts_without_storing_queries() {
     let s = Setup::new(
         http_json(json!({})),
-        json!({"id": "kids", "name": "Kids", "query_log": "none", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        json!({"id": "kids", "name": "Kids", "query_log": "blocked_and_problems", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
         by_name(),
     )
     .await;
@@ -742,7 +743,7 @@ async fn check_records_feed_lookups_and_alerts_without_storing_queries() {
     assert_eq!(
         q::<i64>(&s.c, "SELECT count(*) FROM alert_evidence_rules").await,
         0,
-        "no rule: it would copy every profile's records"
+        "no rule for an answer no record holds"
     );
     // Stored nowhere searchable, counted on its own.
     assert_eq!(counter(&s.c, "log_checks", &[("edge", id.as_str())]), 1.0);
@@ -856,7 +857,7 @@ async fn check_answers_meet_unclaimed_blocks_and_late_answers() {
 async fn an_answer_without_a_record_meets_a_sync_attachments_later_block() {
     let s = Setup::new(
         http_json(json!({"retries": false})),
-        json!({"id": "kids", "name": "Kids", "query_log": "none", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        json!({"id": "kids", "name": "Kids", "query_log": "blocked_and_problems", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
         by_name(),
     )
     .await;
@@ -924,7 +925,7 @@ async fn an_answer_without_a_record_meets_a_block_after_a_clean() {
     });
     let s = Setup::new(
         http_json(json!({"cache": {"clean_ttl_s": 0}})),
-        json!({"id": "kids", "name": "Kids", "query_log": "none", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        json!({"id": "kids", "name": "Kids", "query_log": "blocked_and_problems", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
         module,
     )
     .await;
@@ -964,7 +965,7 @@ async fn an_answer_without_a_record_meets_a_block_after_a_clean() {
 async fn an_answer_without_a_record_alerts_on_a_provider_the_profile_only_names() {
     let s = Setup::new(
         http_json(json!({})),
-        json!({"id": "kids", "name": "Kids", "query_log": "none", "traffic_alerts": { "lookup_providers": ["q9"] }}),
+        json!({"id": "kids", "name": "Kids", "query_log": "blocked_and_problems", "traffic_alerts": { "lookup_providers": ["q9"] }}),
         by_name(),
     )
     .await;
@@ -988,12 +989,16 @@ async fn an_answer_without_a_record_alerts_on_a_provider_the_profile_only_names(
     assert_eq!(s.alert_count(key).await, 1);
     let a = s.c.state.alerts.get_by_key(key).await.unwrap().unwrap();
     assert_eq!(a.details["unrecorded_answers"], 1);
-    assert_eq!(a.details["evidence_retained"], false, "kids keeps no records");
+    assert_eq!(
+        a.details["evidence_retained"], false,
+        "kids keeps no record of it"
+    );
 }
 
 /// #729: a provider's Block meets each device's answers on its own. Two devices sharing one
-/// display name (the first an edge's, seen twice) and a profile that keeps no query
-/// records answer one name: the device alerts count their own answers, name the oldest one newly
+/// display name (the first an edge's, seen twice) and a profile that logs no
+/// allowed query answer one name: the device alerts count their own answers, name the oldest one
+/// newly
 /// counted (`answered_at`, record, device key), keep that record's context and copy only their own
 /// device's records; the answer no record holds stays in an alert of its own with no device,
 /// context or evidence. The same holds when the answers come first and the Block's scan finds
@@ -1010,8 +1015,10 @@ async fn provider_alerts_each_device_and_keep_unrecorded_answers_apart() {
         .config
         .apply(
             EntityKind::Profile,
-            Op::Create(json!({"id": "nolog", "name": "No log", "query_log": "none",
-                              "traffic_alerts": {"lookup_providers": ["q9"]}})),
+            Op::Create(
+                json!({"id": "nolog", "name": "No log", "query_log": "blocked_and_problems",
+                              "traffic_alerts": {"lookup_providers": ["q9"]}}),
+            ),
             Actor::cli(),
             None,
         )
@@ -1168,8 +1175,10 @@ async fn unrecorded_names_under_one_domain_local_and_private_reverse_answers_and
         .config
         .apply(
             EntityKind::Profile,
-            Op::Create(json!({"id": "nolog", "name": "No log", "query_log": "none",
-                              "traffic_alerts": {"lookup_providers": ["q9"]}})),
+            Op::Create(
+                json!({"id": "nolog", "name": "No log", "query_log": "blocked_and_problems",
+                              "traffic_alerts": {"lookup_providers": ["q9"]}}),
+            ),
             Actor::cli(),
             None,
         )

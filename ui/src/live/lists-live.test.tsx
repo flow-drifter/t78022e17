@@ -641,7 +641,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
               name: "Default",
               block: ["block-main"],
               trial_bundles: ["trial-feed-1"],
-              query_log: "none",
+              query_log: "blocked_and_problems",
             },
           ],
           next_cursor: null,

@@ -33,7 +33,7 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(read.temporary_allows).toMatchObject({ self_service: false, max_duration: "1d" });
     expect(view.effective).toEqual(read);
     // Refused (a bundle both on trial and blocking): nothing changes, the view included.
-    const refused = request("PUT", `/profiles/${id}`, { id, name: p.name, block: ["x"], trial_bundles: ["x"], query_log: "none" });
+    const refused = request("PUT", `/profiles/${id}`, { id, name: p.name, block: ["x"], trial_bundles: ["x"], query_log: "blocked_and_problems" });
     expect(refused.status).toBe(422);
     expect((request("GET", `/profiles/${id}/resolved`).body as View).stored.query_log).toBe("all");
     // DNS name can change separately from id, while invalid or colliding DNS names are refused.
@@ -131,7 +131,7 @@ describe("the demo's profiles and edges (#71)", () => {
     const pid = p.id ?? "";
     const pread = () => (handle(state, "GET", `/profiles/${pid}/resolved`, new URLSearchParams(), undefined).body as { revision: string }).revision;
     const old = pread();
-    expect(handle(state, "PUT", `/profiles/${pid}`, at(old), { id: pid, name: p.name, block: p.block ?? [], allow: p.allow ?? [], trial_bundles: p.trial_bundles ?? [], query_log: "none" }).status).toBe(200);
+    expect(handle(state, "PUT", `/profiles/${pid}`, at(old), { id: pid, name: p.name, block: p.block ?? [], allow: p.allow ?? [], trial_bundles: p.trial_bundles ?? [], query_log: "blocked_and_problems" }).status).toBe(200);
     expect(handle(state, "PUT", `/profiles/${pid}`, at(old), { id: pid, name: p.name, block: p.block ?? [], allow: p.allow ?? [], trial_bundles: p.trial_bundles ?? [] }).status).toBe(409);
   });
 

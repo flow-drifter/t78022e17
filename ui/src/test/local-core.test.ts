@@ -20,8 +20,8 @@ describe("core's profiles and edges for the tests (#71)", () => {
   });
 
   it("take a served profile's or edge's intent to be what differs from what it inherits", () => {
-    const p = profileView({ id: "kids", name: "Kids", block: ["b"], query_log: "none", temporary_allows: { max_duration: "1d", self_service: true } });
-    expect(p.stored).toEqual({ id: "kids", name: "Kids", block: ["b"], query_log: "none", temporary_allows: { self_service: true } });
+    const p = profileView({ id: "kids", name: "Kids", block: ["b"], query_log: "blocked_and_problems", temporary_allows: { max_duration: "1d", self_service: true } });
+    expect(p.stored).toEqual({ id: "kids", name: "Kids", block: ["b"], query_log: "blocked_and_problems", temporary_allows: { self_service: true } });
     expect(p.provenance.query_log?.source).toBe("override");
     expect(p.provenance["temporary_allows.max_duration"]?.source).toBe("default");
     const e = edgeView({ id: "e1", name: "e1", key: "SHA256:x", cache: { size_mib: 32, stale_ttl_s: 30 }, firewall: { ack_wait_ms: 20 }, unifi: { networks: [{ network: "lan", destination: "enforce" }] } });

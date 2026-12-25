@@ -2277,7 +2277,7 @@ mod tests {
         );
         let mut m = model();
         let am_retries = m.lookup_providers["am-rt"].settings.retries;
-        m.profiles.get_mut("adults").unwrap().edge.query_log = QueryLog::None;
+        m.profiles.get_mut("adults").unwrap().edge.query_log = QueryLog::BlockedAndProblems;
         let kids = m.profiles.get_mut("kids").unwrap();
         kids.edge.query_log = QueryLog::BlockedAndProblems;
         kids.traffic_alerts.lookup_providers = Some(vec![]);

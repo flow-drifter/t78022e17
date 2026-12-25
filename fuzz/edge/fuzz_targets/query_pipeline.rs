@@ -67,9 +67,9 @@ fn world() -> &'static World {
             let cfg: picket_api::edge_config::EdgeConfig = serde_json::from_value(serde_json::json!({
                 "unifi": {"controller": {"generation": testkit::GENERATION}},
                 "profiles": {
-                    "default": {"upstream_group": "none", "block": ["b"], "query_log": "none",
+                    "default": {"upstream_group": "none", "block": ["b"], "query_log": "blocked_and_problems",
                                 "forward_zones": ["lan"]},
-                    "strict": {"upstream_group": "none", "block": ["b"], "query_log": "none",
+                    "strict": {"upstream_group": "none", "block": ["b"], "query_log": "blocked_and_problems",
                                "block_response": {"type": "nxdomain"}},
                 },
                 "forward_zones": {"lan": {"zone": "lan", "group": "none"}},

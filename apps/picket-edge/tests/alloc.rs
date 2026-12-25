@@ -11,20 +11,22 @@
 //! without temporary allows in `allows.json`, from a client with no name, into a reply buffer the
 //! listener lends (listeners reuse theirs).
 //!
-//! - **Serving, `query_log: none`:** at most 2 operations per query, decoding included, and none after
-//!   decoding. Nothing else is allocated: the `q` record's fields are built only when the profile
-//!   keeps the record.
-//! - **Logging, `query_log: all`:** the log step builds the `q` record's fields (with a copy of
-//!   `versions`), its reason and preview, serializes its JSON line and enqueues it, synchronously
-//!   before `serve_with` returns. Its operations are the difference between a fixture with
-//!   `query_log: all` and the same fixture with `query_log: none`: at most [`LOG_FULL_CEILING`] (36) on these
-//!   fixtures, so at most 38 in all with the serving budget, and at most the measured
-//!   per-fixture regression thresholds [`LOG_FULL_BLOCK`] and [`LOG_FULL_HIT`]. These are
-//!   baseline regression budgets for these fixtures, not a maximum for every configuration:
-//!   richer previews, longer names and larger bundle-version sets allocate more.
+//! - **Serving a query the log leaves out** (`query_log: blocked_and_problems`, a cache hit): at most
+//!   2 operations per query, decoding included, and none after decoding. Nothing else is allocated:
+//!   the `q` record's fields are built only when the profile keeps the record.
+//! - **Logging** (`query_log: all`, and a block reply under either setting, as every block is
+//!   logged): the log step builds the `q` record's fields (with a copy of `versions`), its reason
+//!   and preview, serializes its JSON line and enqueues it, synchronously before `serve_with`
+//!   returns. All operations after decoding count as its own. For the cache hit that is exact, as
+//!   serving it allocates nothing; a block reply is never unlogged, so its count is serving and
+//!   logging together: at most [`LOG_FULL_CEILING`] (36) on these fixtures, so
+//!   at most 38 in all, and at most the measured per-fixture regression thresholds
+//!   [`LOG_FULL_BLOCK`] and [`LOG_FULL_HIT`]. These are baseline regression budgets for these
+//!   fixtures, not a maximum for every configuration: richer previews, longer names and larger
+//!   bundle-version sets allocate more.
 //!
-//! - **Firewall, `query_log: none`:** an answer whose addresses go to the firewall ensure point (#156,
-//!   decision record 0090): a cache hit with a CNAME and two addresses, the profile adding
+//! - **Firewall, a cache hit the log leaves out:** an answer whose addresses go to the firewall
+//!   ensure point (#156, decision record 0090): a cache hit with a CNAME and two addresses, the profile adding
 //!   entries and a firewall hook that accepts at once. The step may add only the hook call's own
 //!   boxed future ([`FW_STEP`]): each address's `client_ttl` comes from the answer's facts and
 //!   the reply's TTL rule, never from decoding the reply again.
@@ -66,8 +68,8 @@ use picket_edge::hooks::{Activation, ActivationTarget, Activator};
 use picket_rules::matcher::BundlePurpose;
 use picket_wire::{AnswerLimits, CacheValue, SentQuery};
 
-/// The most allocation operations the log step may add on the baseline fixtures (`query_log: all`
-/// over `query_log: none`).
+/// The most allocation operations the log step may add on the baseline fixtures (those after
+/// decoding).
 const LOG_FULL_CEILING: usize = 36;
 /// The log step's committed regression thresholds per fixture, measured with this metric
 /// (allocations plus reallocations) at 31 (block reply) and 33 (cache hit), with and without
@@ -76,7 +78,7 @@ const LOG_FULL_CEILING: usize = 36;
 /// commit, reviewed like code, within [`LOG_FULL_CEILING`].
 const LOG_FULL_BLOCK: usize = 33;
 const LOG_FULL_HIT: usize = 35;
-/// What the firewall step may add to a cache hit under `query_log: none`: the hook's boxed future.
+/// What the firewall step may add to a cache hit the log leaves out: the hook's boxed future.
 const FW_STEP: usize = 1;
 
 async fn activate(edge: &Edge, log: &str, n: u8) {
@@ -357,14 +359,12 @@ fn cache_hit_and_block_reply_budgets_on_the_real_serving_path() {
         let block_msg = dnsh::Q::new("x.ads.example.com", 1).bytes();
         let hit_msg = dnsh::Q::new("www.example.com", 1).bytes();
         let lend = || Vec::with_capacity(4096);
-        // The `query_log: none` counts of the run just before, for the log step's increment.
-        let mut unlogged: Option<(usize, usize)> = None;
         // (n, log, temporary allows): also measured with a non-empty `allows.json`, so ladder
         // step 1 looks the device up by its text (`DeviceKey::with_text`, on the stack).
         for (n, log, allows) in [
-            (1u8, "none", false),
+            (1u8, "blocked_and_problems", false),
             (2, "all", false),
-            (3, "none", true),
+            (3, "blocked_and_problems", true),
             (4, "all", true),
         ] {
             activate(&edge, log, n).await;
@@ -391,42 +391,29 @@ fn cache_hit_and_block_reply_budgets_on_the_real_serving_path() {
                 "allocation operations per query, log {log}, allows {allows}: block reply {block} \
                  (decode {decode_block}), cache hit {hit} (decode {decode_hit})"
             );
-            match log {
-                "none" => {
-                    assert!(block <= 2, "block reply, decoding included: {block}");
-                    assert_eq!(
-                        block, decode_block,
-                        "a block reply after decoding allocates nothing"
-                    );
-                    assert!(hit <= 2, "cache hit, decoding included: {hit}");
-                    assert_eq!(hit, decode_hit, "serving a hit after decoding allocates nothing");
-                    unlogged = Some((block, hit));
-                }
-                _ => {
-                    let (off_block, off_hit) = unlogged.take().expect("the query_log: none run comes first");
-                    let (log_block, log_hit) = (block - off_block, hit - off_hit);
-                    eprintln!(
-                        "  log step (full over off), allows {allows}: block reply {log_block}, cache hit {log_hit}"
-                    );
-                    for (what, n, threshold) in [
-                        ("block reply", log_block, LOG_FULL_BLOCK),
-                        ("cache hit", log_hit, LOG_FULL_HIT),
-                    ] {
-                        assert!(
-                            n <= LOG_FULL_CEILING,
-                            "{what}'s log step: {n} operations, over the ceiling of {LOG_FULL_CEILING}"
-                        );
-                        assert!(
-                            n <= threshold,
-                            "{what}'s log step: {n} operations, over its regression threshold of {threshold}"
-                        );
-                    }
-                }
+            assert!(decode_block <= 2, "decoding the blocked query: {decode_block}");
+            assert!(decode_hit <= 2, "decoding the cache hit's query: {decode_hit}");
+            let mut logged = vec![("block reply", block - decode_block, LOG_FULL_BLOCK)];
+            if log == "all" {
+                logged.push(("cache hit", hit - decode_hit, LOG_FULL_HIT));
+            } else {
+                assert_eq!(hit, decode_hit, "serving a hit after decoding allocates nothing");
+            }
+            for (what, n, threshold) in logged {
+                eprintln!("  log step, {what}: {n}");
+                assert!(
+                    n <= LOG_FULL_CEILING,
+                    "{what}'s log step: {n} operations, over the ceiling of {LOG_FULL_CEILING}"
+                );
+                assert!(
+                    n <= threshold,
+                    "{what}'s log step: {n} operations, over its regression threshold of {threshold}"
+                );
             }
         }
-        // The firewall ensure point (#156): `query_log: none`, the profile adding entries (its
+        // The firewall ensure point (#156): hits the log leaves out, the profile adding entries (its
         // default), a hook accepting every answer.
-        activate(&edge, "none", 5).await;
+        activate(&edge, "blocked_and_problems", 5).await;
         let hook = Arc::new(AcceptAll::default());
         for (name, qtype, records, n) in fw_fixtures() {
             let warmed = Instant::now();
@@ -441,7 +428,7 @@ fn cache_hit_and_block_reply_budgets_on_the_real_serving_path() {
             });
             let step = with.saturating_sub(without);
             eprintln!(
-                "allocation operations per query, query_log none, {name}/{qtype} to the firewall: {with} \
+                "allocation operations per query, unlogged, {name}/{qtype} to the firewall: {with} \
                  (without the hook {without}; the firewall step {step})"
             );
             use std::sync::atomic::Ordering::Relaxed;
@@ -452,7 +439,10 @@ fn cache_hit_and_block_reply_budgets_on_the_real_serving_path() {
             // slowly the run goes, not a guess at how long it took.
             let since = u32::try_from(warmed.elapsed().as_secs()).unwrap_or(u32::MAX);
             let (lo, hi) = (hook.ttl_min.load(Relaxed), hook.ttl_max.load(Relaxed));
-            assert_eq!(lo, hi, "{name}: every address with the TTL its record carries (all 300)");
+            assert_eq!(
+                lo, hi,
+                "{name}: every address with the TTL its record carries (all 300)"
+            );
             assert!(
                 (300u32.saturating_sub(since)..=300).contains(&hi),
                 "{name}: TTL {hi}, not 300 aged by at most the {since} s since the answer was cached"
@@ -465,20 +455,20 @@ fn cache_hit_and_block_reply_budgets_on_the_real_serving_path() {
         // A traced, excluded hit with a firewall grant uses all six inline spans. The hook
         // allocates its own future. Toggling tracing must add no allocations to the ready path.
         set_hook(&edge, Some(Arc::clone(&hook)));
-        for (n, policy) in [(6, "none"), (8, "blocked_and_problems")] {
-            let mut counts = Vec::new();
-            for capture in [false, true] {
-                activate_with(&edge, policy, n + u8::from(capture), serde_json::json!({}), capture).await;
-                warm_cache(&edge);
-                for _ in 0..3 { assert_eq!(serve(&edge, &hit_msg, lend()).0, 0); }
-                let seq = edge.logs.current_seq();
-                let before = hook.calls.load(std::sync::atomic::Ordering::Relaxed);
-                counts.push(least(lend, |buf| serve(&edge, &hit_msg, buf)));
-                assert_eq!(edge.logs.current_seq(), seq, "the policy excludes this hit");
-                assert!(hook.calls.load(std::sync::atomic::Ordering::Relaxed) > before);
+        let mut counts = Vec::new();
+        for (n, capture) in [(6, false), (7, true)] {
+            activate_with(&edge, "blocked_and_problems", n, serde_json::json!({}), capture).await;
+            warm_cache(&edge);
+            for _ in 0..3 {
+                assert_eq!(serve(&edge, &hit_msg, lend()).0, 0);
             }
-            assert_eq!(counts[0], counts[1], "waterfall allocations on {policy} hit");
+            let seq = edge.logs.current_seq();
+            let before = hook.calls.load(std::sync::atomic::Ordering::Relaxed);
+            counts.push(least(lend, |buf| serve(&edge, &hit_msg, buf)));
+            assert_eq!(edge.logs.current_seq(), seq, "the log leaves this hit out");
+            assert!(hook.calls.load(std::sync::atomic::Ordering::Relaxed) > before);
         }
+        assert_eq!(counts[0], counts[1], "waterfall allocations on an unlogged hit");
         drop(edge);
         running.shutdown().await;
     });
@@ -505,7 +495,7 @@ fn the_time_the_firewall_step_takes() {
         let edge = Arc::clone(&running.edge);
         activate_with(
             &edge,
-            "none",
+            "blocked_and_problems",
             1,
             serde_json::json!({"client_qps": 100_000}),
             false,
@@ -561,7 +551,7 @@ fn waterfall_capture_cost() {
         .build()
         .unwrap();
     rt.block_on(async {
-        for policy in ["none", "blocked_and_problems", "all"] {
+        for policy in ["blocked_and_problems", "all"] {
             for capture in [false, true] {
                 let dir = tempfile::tempdir().unwrap();
                 let running = start_edge(dir.path()).await;
@@ -582,7 +572,8 @@ fn waterfall_capture_cost() {
                         assert_eq!(serve(edge, &msg, lend()).0, 0);
                     }
                     let allocs = least(lend, |buf| serve(edge, &msg, buf));
-                    if policy == "none" || (policy == "blocked_and_problems" && path == "hit") {
+                    let admitted = policy == "all" || path == "block";
+                    if !admitted {
                         assert_eq!(allocs, least(|| (), |_| picket_wire::check_query(&msg).unwrap()));
                     }
                     let seq = edge.logs.current_seq();
@@ -597,7 +588,6 @@ fn waterfall_capture_cost() {
                         }
                         rounds.push(start.elapsed().as_nanos() / u128::from(PER_ROUND));
                     }
-                    let admitted = policy == "all" || (policy == "blocked_and_problems" && path == "block");
                     assert_eq!(
                         edge.logs.current_seq() - seq,
                         if admitted { 3 * PER_ROUND } else { 0 }
@@ -616,10 +606,11 @@ fn waterfall_capture_cost() {
 
 /// The profile choice (#729) adds nothing to the serving budget: identity on
 /// the ingress link (a datagram's) or the route back (a stream's), the network, the assignment's
-/// matrix, `$client` and `$ctag`, on a block reply and a cache hit with `query_log: none`. The
-/// assignment is the one the last run stored, as a start without core applies it.
+/// matrix, `$client` and `$ctag`, on a cache hit the log leaves out. A block reply is always logged,
+/// so it stays within the same limit as without a choice ([`LOG_FULL_BLOCK`], measured at 31 here
+/// too). The assignment is the one the last run stored, as a start without core applies it.
 #[test]
-fn the_profile_choice_allocates_nothing_after_decoding() {
+fn the_profile_choice_allocates_nothing_but_its_record() {
     use picket_api::unifi::{Assignment, ClientAssignment, NetworkAssignment};
     const LAN: u32 = 10;
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -667,7 +658,7 @@ fn the_profile_choice_allocates_nothing_after_decoding() {
         let running = start_edge_with(dir.path(), |t| t.neighbours = Some(Arc::clone(&nb))).await;
         let edge = Arc::clone(&running.edge);
         let profile =
-            |block: &[&str]| serde_json::json!({"upstream_group": "g", "block": block, "query_log": "none"});
+            |block: &[&str]| serde_json::json!({"upstream_group": "g", "block": block, "query_log": "blocked_and_problems"});
         let cfg: picket_api::edge_config::EdgeConfig = serde_json::from_value(serde_json::json!({
             "profiles": {"home": profile(&[]), "kids": profile(&["block-common"])},
             "upstreams": {"up1": {"protocol": "udp", "ip": "127.0.0.1", "port": 9}},
@@ -739,9 +730,10 @@ fn the_profile_choice_allocates_nothing_after_decoding() {
             let block = least(lend, |b| ask(&block_msg, b));
             let hit = least(lend, |b| ask(&hit_msg, b));
             eprintln!("ingress {ingress:?}: block reply {block}, cache hit {hit}");
-            assert_eq!(
-                block, decode_block,
-                "{ingress:?}: a block reply after decoding allocates nothing"
+            let logged = block - decode_block;
+            assert!(
+                logged <= LOG_FULL_BLOCK,
+                "{ingress:?}: a block reply after decoding: {logged} operations, over {LOG_FULL_BLOCK}"
             );
             assert_eq!(
                 hit, decode_hit,

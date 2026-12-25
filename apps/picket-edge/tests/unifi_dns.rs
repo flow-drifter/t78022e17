@@ -84,7 +84,7 @@ fn config(up: &FakeUpstream, lease: Option<Value>) -> Value {
             "kids": {"upstream_group": "g", "block": ["b", "tags"], "temporary_allows": allows},
             "adults": {"upstream_group": "g"},
             "infra": {"upstream_group": "g"},
-            "quiet": {"upstream_group": "g", "query_log": "none"},
+            "quiet": {"upstream_group": "g", "query_log": "blocked_and_problems"},
         },
         "upstreams": {"up1": plain_upstream(up, "udp")},
         "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},

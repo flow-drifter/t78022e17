@@ -24,7 +24,7 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
       lookup_providers: [
         { provider: "lp-sync", timing: "before_answer", include_bundles: ["b-scoped"], exclude_bundles: [] },
       ],
-      query_log: "none",
+      query_log: "blocked_and_problems",
     });
     const profiles = () => [family];
     const putCalls: { body: Record<string, unknown>; baseRevision: string | null }[] = [];
@@ -79,7 +79,7 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
           devices_total: 0,
           names: [],
           devices: [],
-          coverage: { state: "complete", records_pending: 0, query_log: "none" },
+          coverage: { state: "complete", records_pending: 0, query_log: "blocked_and_problems" },
           limits: [],
           observing_since: "2026-12-19T12:00:00Z",
           range: { from: "2026-12-19T00:00:00Z", to: "2026-12-20T00:00:00Z", clipped: false, complete: true },
@@ -207,7 +207,7 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
     let rev = "rev-1";
     let family = makeProfile("family", "Family", {
       trial_bundles: ["b-alpha", "b-beta", "b-gamma"],
-      query_log: "none",
+      query_log: "blocked_and_problems",
     });
     const stopRevisions: { bundle: string; baseRev: string | null }[] = [];
     const trialRequests: { bundle: string | null; window: string | null; from: string | null; to: string | null }[] = [];
@@ -254,8 +254,8 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
                 { key: "aa:bb:cc:dd:ee:01", count: 25 },
                 { key: "aa:bb:cc:dd:ee:02", count: 14 },
               ],
-              coverage: { state: "complete", records_pending: 0, query_log: "none" },
-              limits: ["Query log is none; trial-only matches are still captured while running."],
+              coverage: { state: "complete", records_pending: 0, query_log: "blocked_and_problems" },
+              limits: ["Query log leaves out allowed queries; trial-only matches are still captured while running."],
               observing_since: "2026-12-19T15:00:00Z",
               range: { from: "2026-12-19T12:00:00Z", to: "2026-12-19T18:00:00Z", clipped: false, complete: true },
             };
@@ -269,7 +269,7 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
             devices_total: 0,
             names: [],
             devices: [],
-            coverage: { state: "complete", records_pending: 0, query_log: "none" },
+            coverage: { state: "complete", records_pending: 0, query_log: "blocked_and_problems" },
             limits: [],
             observing_since: "2026-12-19T19:00:00Z",
             range: { from: "2026-12-19T12:00:00Z", to: "2026-12-19T18:00:00Z", clipped: false, complete: true },
@@ -284,7 +284,7 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
           stopRevisions.push({ bundle: "b-alpha", baseRev });
           family = makeProfile("family", "Family", {
             trial_bundles: (family.trial_bundles as string[]).filter((x) => x !== "b-alpha"),
-            query_log: "none",
+            query_log: "blocked_and_problems",
           });
           rev = "rev-2";
           return { profile: "family", bundle: "b-alpha", deleted: false, revision: "rev-2", bundle_revision: "ba-1" };
@@ -298,7 +298,7 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
           stopRevisions.push({ bundle: "b-beta", baseRev });
           family = makeProfile("family", "Family", {
             trial_bundles: (family.trial_bundles as string[]).filter((x) => x !== "b-beta"),
-            query_log: "none",
+            query_log: "blocked_and_problems",
           });
           rev = simulateRemoteEditAfterBeta ? "rev-remote" : "rev-3";
           return { profile: "family", bundle: "b-beta", deleted: true, revision: "rev-3", bundle_revision: null };

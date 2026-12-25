@@ -79,7 +79,7 @@ describe("where a setting's value comes from", () => {
   });
 
   it("keeps the paths a stored intent sets, a blocked reply and the TTL range whole", () => {
-    expect(overridesOf({ id: "kids", name: "Kids", block: ["b"], query_log: "none", temporary_allows: { max_duration: "2h" }, block_response: { type: "nxdomain" }, ttl: { max: 60 } })).toEqual(["block_response", "query_log", "temporary_allows.max_duration", "ttl"]);
+    expect(overridesOf({ id: "kids", name: "Kids", block: ["b"], query_log: "blocked_and_problems", temporary_allows: { max_duration: "2h" }, block_response: { type: "nxdomain" }, ttl: { max: 60 } })).toEqual(["block_response", "query_log", "temporary_allows.max_duration", "ttl"]);
     const v = base({}, ["block_response"]);
     expect(isSet("block_response.ttl", v)).toBe(true);
     expect(isSet("block", v)).toBe(false);

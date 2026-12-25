@@ -251,11 +251,14 @@ mod tests {
     fn a_profile_inherits_what_it_leaves_out_and_keeps_what_it_sets() {
         let (p, r) = resolve(
             &managed("kids"),
-            &json!({"query_log": "none", "temporary_allows": {"self_service": true}, "before_answer_budget_ms": 150}),
+            &json!({"query_log": "blocked_and_problems", "temporary_allows": {"self_service": true}, "before_answer_budget_ms": 150}),
         )
         .unwrap();
         assert_eq!(p.edge.block, ["b"]);
-        assert_eq!(p.edge.query_log, picket_api::edge_config::QueryLog::None);
+        assert_eq!(
+            p.edge.query_log,
+            picket_api::edge_config::QueryLog::BlockedAndProblems
+        );
         assert!(p.edge.temporary_allows.self_service);
         // Objects merge key by key.
         assert_eq!(
@@ -276,8 +279,9 @@ mod tests {
 
     #[test]
     fn a_colour_is_the_profiles_own_and_one_of_the_palette() {
-        let (own, stored) = split(&json!({"id": "p", "name": "P", "colour": "olive", "query_log": "none"}));
-        assert_eq!(stored, json!({"query_log": "none"}));
+        let (own, stored) =
+            split(&json!({"id": "p", "name": "P", "colour": "olive", "query_log": "blocked_and_problems"}));
+        assert_eq!(stored, json!({"query_log": "blocked_and_problems"}));
         let (p, r) = resolve(&own, &stored).unwrap();
         assert_eq!(p.colour, crate::config::model::ProfileColour::Olive);
         assert!(!r.provenance.contains_key("colour"));
@@ -289,9 +293,10 @@ mod tests {
 
     #[test]
     fn a_dns_name_is_managed_and_never_inherited() {
-        let (own, stored) =
-            split(&json!({"id": "kids", "name": "Kids", "dns_name": "children", "query_log": "none"}));
-        assert_eq!(stored, json!({"query_log": "none"}));
+        let (own, stored) = split(
+            &json!({"id": "kids", "name": "Kids", "dns_name": "children", "query_log": "blocked_and_problems"}),
+        );
+        assert_eq!(stored, json!({"query_log": "blocked_and_problems"}));
         let (p, r) = resolve(&own, &stored).unwrap();
         assert_eq!(p.edge.dns_name, "children");
         assert!(!r.provenance.contains_key("dns_name"));
