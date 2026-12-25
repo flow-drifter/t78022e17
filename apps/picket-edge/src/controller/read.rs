@@ -47,6 +47,7 @@ use picket_unifi::api::{
     nat_path, networks_path, sites_path, tags_path,
 };
 use picket_unifi::icons::{self, ClientIcon};
+use picket_unifi::ledger::LedgerConsole;
 
 use super::client::{ControllerClient, code};
 
@@ -197,7 +198,20 @@ fn site_networks(l: &SiteLists) -> Result<Vec<Network>, ControllerError> {
     Ok(networks)
 }
 
-fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), ControllerError> {
+/// Which console lists `devices` on the site `site_id`; `None` unless exactly one gateway is
+/// connected.
+pub(super) fn console(site_id: &str, devices: &[DeviceInfo]) -> Option<LedgerConsole> {
+    let mut gateways = devices.iter().filter(|d| d.is_gateway && d.connected);
+    let (Some(gateway), None) = (gateways.next(), gateways.next()) else {
+        return None;
+    };
+    Some(LedgerConsole {
+        site_id: site_id.to_owned(),
+        gateway_mac: gateway.mac.clone(),
+    })
+}
+
+pub(super) fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), ControllerError> {
     let mut devices = Vec::with_capacity(l.devices.len());
     // A site without devices has none whose state is unknown.
     let mut adoption_reported = true;

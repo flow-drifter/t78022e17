@@ -34,6 +34,7 @@ use picket_unifi::ledger::{
     find_untracked_resources,
 };
 
+use crate::ap_guard::read_devices;
 use crate::conditions::Conditions;
 use crate::core_client::CoreClient;
 use crate::fsutil;
@@ -44,7 +45,7 @@ use crate::secrets::{self, EdgeSecrets};
 use crate::state::StateStore;
 
 use super::client::{ControllerClient, MAX_SMALL, code, decode, error, parse_hex32};
-use super::read::MAX_META_BYTES;
+use super::read::{self, MAX_META_BYTES};
 use super::secret_name;
 use super::{dns_firewall, nat};
 
@@ -495,10 +496,31 @@ async fn scan_profile_objects(
     Ok(())
 }
 
-fn ensure_ledger_matches_target(
+/// Whether `client` reaches the console `ledger` was recorded on, by another address.
+async fn reaches_recorded_console(
+    ledger: &StateLedger,
+    client: &ControllerClient,
+    site_id: &str,
+    site: &str,
+) -> Result<bool> {
+    if ledger.console.is_none() {
+        return Ok(false);
+    }
+    let lists = read::SiteLists {
+        devices: read_devices(client, site).await?,
+        ..Default::default()
+    };
+    let (devices, _) = read::site_devices(&lists)
+        .map_err(|e| anyhow!("reading UniFi devices: {} ({})", e.detail, e.code))?;
+    let console = read::console(site_id, &devices);
+    Ok(console.is_some() && console == ledger.console)
+}
+
+async fn ensure_ledger_matches_target(
     ledger: &StateLedger,
     state_path: &Path,
     client: &ControllerClient,
+    site_id: &str,
     site: &str,
 ) -> Result<()> {
     if ledger.resources.is_empty() {
@@ -513,7 +535,9 @@ fn ensure_ledger_matches_target(
                 e.detail
             )
         })?;
-        if &recorded_origin != client.origin() {
+        if &recorded_origin != client.origin()
+            && !reaches_recorded_console(ledger, client, site_id, site).await?
+        {
             bail!(
                 "{} belongs to controller {:?}, refusing cleanup against different controller ({}); \
                  point cleanup at the original controller to preserve tracked IDs",
@@ -762,7 +786,7 @@ pub async fn run_cleanup(
         name: site,
         ..
     } = resolve_single_site(client).await?;
-    ensure_ledger_matches_target(&ledger, state_path, client, &site)?;
+    ensure_ledger_matches_target(&ledger, state_path, client, &site_id, &site).await?;
     let live_firewall = fetch_live_firewall_policies(client, &site).await?;
     let live_nat = fetch_live_nat(client, &site).await?;
 
@@ -900,6 +924,7 @@ pub fn unfinished(report: &CleanupReport, opts: CleanupOptions, state_path: &Pat
 
 #[cfg(test)]
 mod tests {
+    use picket_unifi::ledger::LedgerConsole;
     use picket_unifi::testkit::{KEY, Server, Site};
     use serde_json::json;
 
@@ -1307,6 +1332,7 @@ mod tests {
             name: "default".into(),
             role: "admin".into(),
             nat: Some(vec![]),
+            devices: vec![json!({"mac": "f0:00:00:00:00:01", "type": "udm", "state": 1})],
             ..Site::default()
         };
         let other_server = Server::start(vec![site], Duration::ZERO).await;
@@ -1325,25 +1351,35 @@ mod tests {
             released: false,
             extra: BTreeMap::new(),
         });
+        let opts = CleanupOptions {
+            yes: true,
+            ..Default::default()
+        };
+        let console = |gateway_mac: &str| LedgerConsole {
+            site_id: "site1".into(),
+            gateway_mac: gateway_mac.into(),
+        };
+        // Without a recorded console, and with one whose backup was restored here.
+        for recorded in [None, Some(console("f0:00:00:00:00:09"))] {
+            ledger.console = recorded;
+            ledger.save_atomic(&state_path, 0o640).unwrap();
+            let err = run_cleanup(&client, &state_path, &BTreeSet::new(), opts)
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("belongs to controller"));
+
+            let after = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+            assert_eq!(after.resources.len(), 1);
+            assert_eq!(after.resources[0].unifi_id, "nat_on_controller_a");
+        }
+
+        // The recorded console under another address.
+        ledger.console = Some(console("f0:00:00:00:00:01"));
         ledger.save_atomic(&state_path, 0o640).unwrap();
-
-        let err = run_cleanup(
-            &client,
-            &state_path,
-            &BTreeSet::new(),
-            CleanupOptions {
-                yes: true,
-                include_untracked: false,
-                include_profile_objects: false,
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(format!("{err:#}").contains("belongs to controller"));
-
-        let after = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
-        assert_eq!(after.resources.len(), 1);
-        assert_eq!(after.resources[0].unifi_id, "nat_on_controller_a");
+        let report = run_cleanup(&client, &state_path, &BTreeSet::new(), opts)
+            .await
+            .unwrap();
+        assert_eq!(report.tracked_nat_already_gone.len(), 1);
     }
 
     #[tokio::test]

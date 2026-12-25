@@ -440,14 +440,16 @@ they go on bypassing the filter after the edge is back:
   (never auto-deleted). So does a NAT rule tracked there that Core doesn't know, after a new `core.db`
   say, unless it was released. Editing a managed policy to remove its `PicketEdge:` prefix or description
   marker (`PicketEdge:DNSFW[<kind>:<zone_id>]`) hands ownership to the administrator (`released: true`)
-  so Picket stops modifying or recreating it while it remains in UniFi. `picket-edge-update uninstall`
+  so Picket stops modifying or recreating it while it remains in UniFi, also after the console's
+  address changes in Core. `picket-edge-update uninstall`
   ([edge-uninstall.md](edge-uninstall.md)) runs the cleanup itself. To disconnect a stopped edge without uninstalling it, run `picket-edge cleanup-unifi` (read-only preview by default) and
   then `picket-edge cleanup-unifi --yes` to delete tracked firewall policies and NAT rules from
   `<data_dir>/unifi-state.json` that are still Picket's (firewall policies are removed before NAT
   rules): a policy with its prefix and marker, a NAT rule with its prefix, network, family and
   target. Released resources and those that fail these checks are skipped;
   `--include-profile-objects` and `--include-untracked` are opt-in. Cleanup verifies the
-  controller origin and site against `unifi-state.json` before acting and preserves tracked
+  controller and site against `unifi-state.json` before acting (another address counts as the same
+  controller if the site's id and its gateway's MAC are the recorded ones) and preserves tracked
   entries if the firewall policy or NAT endpoint is unavailable. The preview and `--yes` exit
   with an error if such an endpoint hides tracked entries, or if a NAT rule or firewall policy
   stays that may still send DNS to the edge or block it (released, modified or untracked).

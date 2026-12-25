@@ -4088,6 +4088,74 @@ mod nat_rules {
         f.with(|s| s.sites[0].firewall_policies.clone())
     }
 
+    /// The console's address changes in Core, but it is the same console: its ledger stays in use,
+    /// so a policy an administrator took over isn't made again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_policy_taken_over_stays_so_under_the_consoles_new_address() {
+        use picket_unifi::ledger::{LedgerConsole, ManagedOwner, ResourceKind, StateLedger, TrackedResource};
+
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_zone_firewall().await;
+        f.with(|st| {
+            st.sites[0].firewall_policies.push(json!({
+                "id": "fp-taken-over",
+                "enabled": true,
+                "name": "Our DNS block",
+                "description": "",
+                "action": {"type": "REJECT"},
+                "source": {"zoneId": "zone-internal"},
+                "destination": {"zoneId": "zone-gateway"},
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+                "loggingEnabled": true,
+                "metadata": {"origin": "USER_DEFINED"}
+            }));
+        });
+        let state_path = d.data.join("unifi-state.json");
+        let mut ledger = StateLedger::new(ManagedOwner::Edge);
+        ledger.controller_url = Some("https://127.0.0.1:1".into());
+        ledger.console = Some(LedgerConsole {
+            site_id: "s1".into(),
+            gateway_mac: "f0:00:00:00:00:01".into(),
+        });
+        ledger.site = Some("default".into());
+        ledger.record_resource(TrackedResource {
+            logical_key: "dns_fw:gateway_dns:zone-internal".into(),
+            kind: ResourceKind::FirewallPolicy,
+            unifi_id: "fp-taken-over".into(),
+            name: Some("PicketEdge:DNS-GW:Internal".into()),
+            site: Some("default".into()),
+            marker: Some("gw:zone-internal".into()),
+            released: false,
+            extra: BTreeMap::new(),
+        });
+        ledger.save_atomic(&state_path, 0o640).unwrap();
+
+        let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+        serve_nat(&core, &env, &f, &[], &[]);
+
+        // 4 zones * 3 policies, one of them the administrator's.
+        let recorded = || StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+        assert!(
+            wait_until(T, || recorded().resources.len() == 12).await,
+            "policies={:?}, ledger={:?}",
+            firewall_policies(&f),
+            recorded()
+        );
+        let l = recorded();
+        assert_eq!(l.controller_url, Some(f.config().url));
+        let released: Vec<_> = l.resources.iter().filter(|x| x.released).collect();
+        assert_eq!(released.len(), 1, "{released:?}");
+        assert_eq!(released[0].unifi_id, "fp-taken-over");
+        let policies = firewall_policies(&f);
+        assert_eq!(policies.len(), 12);
+        assert!(
+            !policies.iter().any(|p| p["name"] == "PicketEdge:DNS-GW:Internal"),
+            "{policies:?}"
+        );
+        r.shutdown().await;
+    }
+
     /// Connecting a UniFi controller with write authority arms zone-wide DNS/DoT/DoH block
     /// policies immediately across every non-Gateway/non-External zone even with zero network
     /// profiles or NAT intents, persists them in `unifi-state.json`, and performs zero writes in

@@ -294,6 +294,16 @@ impl From<io::Error> for LedgerError {
     }
 }
 
+/// The console a ledger's resources are on, whatever address reaches it. A console restored from
+/// another one's backup has the same site `_id` but another gateway.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerConsole {
+    /// The site's `_id`.
+    pub site_id: String,
+    /// The MAC of the site's connected gateway.
+    pub gateway_mac: String,
+}
+
 /// Pretty-printed, SSH-inspectable JSON ledger of managed UniFi resources, prior singleton values,
 /// and managed local host files for a single [`ManagedOwner`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,6 +312,9 @@ pub struct StateLedger {
     pub owner: ManagedOwner,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_url: Option<String>,
+    /// Edge only: tells whether another `controller_url` still reaches the same console.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console: Option<LedgerConsole>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_generation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -334,6 +347,7 @@ impl StateLedger {
             format: LEDGER_FORMAT_VERSION,
             owner,
             controller_url: None,
+            console: None,
             controller_generation: None,
             site: None,
             resources: Vec::new(),
