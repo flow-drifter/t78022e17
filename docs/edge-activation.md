@@ -89,18 +89,17 @@ decision record 0230.
 
 ## When the edge crashes while it starts
 
-After three crashes in a row before a stored config is live, the edge starts with an older stored
-config, if everything that config names loads. After three more, or when there is none, it is
-*closed*: it answers no DNS on purpose, because it can't load its filter, and only connects to
-core. `edge_start_fallback` (critical when closed), `picket-edge status` and the log say which.
-Decision record [0340](decisions/0340-a-start-from-disk-that-crashes.md) has the reasons.
+After three crashes in a row before its stored config is live, the edge is *closed*: it answers no
+DNS on purpose, because it can't load its filter, and only connects to core. `edge_start_fallback`
+(critical), `picket-edge status` and the log say so. Decision record
+[0340](decisions/0340-a-start-from-disk-that-crashes.md) has the reasons.
 
 What to do:
 
 1. The edge tries core's current configuration as soon as it reaches core. The rollout status names
    what fails. Change that, for example remove the block list, and the edge tries the change at once.
 2. If it crashes with every configuration, install another release on the gateway by hand
-   (`picket-edge-update install`). An edge that fell back may not take one from core.
+   (`picket-edge-update install`). A closed edge doesn't take one from core.
 
 While the edge is down or closed, what its last config set up stays in force:
 
@@ -110,8 +109,8 @@ While the edge is down or closed, what its last config set up stays in force:
 
 So clients on those networks get no DNS, and nothing hands them another resolver by itself. An
 administrator can open DNS by hand meanwhile: see
-[While Picket is down](unifi-dns-redirection.md#while-picket-is-down). A network that Picket neither redirects nor
-blocks isn't held: its clients can use another DNS server they know.
+[While Picket is down](unifi-dns-redirection.md#while-picket-is-down). A network that Picket neither
+redirects nor blocks isn't held: its clients can use another DNS server they know.
 
 ## Reading status and alerts
 

@@ -1068,7 +1068,7 @@
  {
   "kind": "edge_start_fallback",
   "title": "Edge can't start with its configuration",
-  "description": "Starting from what it had stored crashed an edge at least three times in a row. It then runs an older stored configuration, whole, or, when that crashes it too or there is none, answers no DNS: DNS is off on purpose because the filter can't be loaded. Meanwhile it tries the current configuration, and stops after three more crashes until core sends a different one.",
+  "description": "Starting from what it had stored crashed an edge at least three times in a row, so it answers no DNS: DNS is off on purpose because the filter can't be loaded. Meanwhile it tries the current configuration, and gives up on it after three attempts that crash too, until core sends a different one.",
   "area": "health",
   "type": "operational",
   "delay": {

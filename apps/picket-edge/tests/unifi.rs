@@ -862,7 +862,6 @@ async fn integrated(core: &MockCore, d: &Dirs, f: &Fixture, t: Tuning) -> (Runni
 /// controller nothing, where the same edge read it and wrote to it before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_edge_sends_nothing_to_its_controller() {
-    use picket_edge::starts::Step;
     let core = MockCore::start().await;
     let d = dirs();
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
@@ -880,9 +879,7 @@ async fn a_closed_edge_sends_nothing_to_its_controller() {
         .await
     );
     r.shutdown().await;
-    // Two configs are stored: with and without the controller.
-    crate::starts::crash_at(&d, Step::Full, 3);
-    crate::starts::crash_at(&d, Step::OlderConfig, 3);
+    crate::starts::crashed(&d, 3);
     core.with(|s| {
         s.config = None;
         s.heartbeats.clear();

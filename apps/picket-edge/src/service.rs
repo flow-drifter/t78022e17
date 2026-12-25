@@ -42,7 +42,7 @@ use crate::logs::{DropCounters, LogProducer, ProducerRx};
 use crate::metrics::Metrics;
 use crate::neighbours::Neighbours;
 use crate::paths::{self, DataLayout};
-use crate::starts::{self, Step};
+use crate::starts;
 use crate::state::StateStore;
 use crate::storage::{MountTables, Storage};
 use crate::supervisor::{self, Fatal, Kind, Supervisor};
@@ -240,19 +240,14 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         crate::oom::Ended::default()
     });
     // A trial isn't marked: the updater rolls back a release that can't start.
-    let start_step = if trial.is_none() {
-        starts::next(&state.get())
-    } else {
-        Step::Full
-    };
-    let mark =
-        (trial.is_none() && !state.get().configs.is_empty()).then(|| starts::StartMark::now(start_step));
+    let closed = trial.is_none() && starts::closes(&state.get());
+    let mark = (trial.is_none() && !state.get().configs.is_empty()).then(starts::StartMark::now);
     state.record_start(mark).context("writing state.json at start")?;
     // Reading them all can be what the last starts died of.
-    let unusable = if start_step == Step::Full {
-        convergence::unusable_stored(&layout, &state.get())
-    } else {
+    let unusable = if closed {
         Vec::new()
+    } else {
+        convergence::unusable_stored(&layout, &state.get())
     };
     if trial.is_none() && !unusable.is_empty() {
         tracing::warn!(
@@ -416,7 +411,7 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
             assignment: Some(initial_assignment_slot),
             ..ActiveState::default()
         }),
-        start_step,
+        closed,
         publication_seq: std::sync::atomic::AtomicU64::new(1),
         session: ArcSwap::from_pointee(SessionStatus::new(
             if core_ready {
@@ -471,7 +466,6 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
     } = prepared;
     let state = &edge.state;
     let conditions = &edge.conditions;
-    let layout = &edge.layout;
     let local = &edge.local;
     let storage = &edge.storage;
     let log_control = &edge.log_control;
@@ -564,8 +558,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         })
     };
 
-    // A fallback is closed until a config is live. Said before a follower can make one live.
-    starts::report(&edge, Step::Closed, None);
+    starts::report(&edge);
 
     // Background tasks.
     spawn_background_tasks(
@@ -581,14 +574,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
     // instead of the wait running out (#69). A helper speaking another protocol stops the start
     // here, before the admin socket, any listener or `ready_version`: the shipper flushes the
     // `helper_protocol_mismatch` event to the spool and the process exits unsuccessfully.
-    let configs = state.get().configs.clone();
-    let stored = convergence::load_stored(layout, edge.start_step.candidates(&configs));
-    let seeded = match stored.first() {
-        Some((_, cfg, _)) if cfg.needs_helper() => edge.hooks.helper_seed().seed(&edge, cfg).await,
-        _ => Ok(()),
-    };
-    drop(stored);
-    if let Err(e) = seeded {
+    if let Err(e) = seed_helper(&edge).await {
         if e.downcast_ref::<crate::firewall::HelperIncompatible>().is_some() {
             // As `Running::shutdown`, short of the admin socket (not bound yet: the path may be
             // another instance's).
@@ -705,6 +691,17 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         shipper: shipper_handle,
         socket,
     })
+}
+
+/// Seeds the firewall from the helper if the stored config needs it. A closed edge reads none.
+async fn seed_helper(edge: &Edge) -> Result<()> {
+    if edge.closed {
+        return Ok(());
+    }
+    match convergence::load_stored(&edge.layout, &edge.state.get()).first() {
+        Some((_, cfg, _)) if cfg.needs_helper() => edge.hooks.helper_seed().seed(edge, cfg).await,
+        _ => Ok(()),
+    }
 }
 
 fn spawn_background_tasks(

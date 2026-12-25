@@ -10,28 +10,16 @@ from disk. The home had no DNS, core showed only `edge_offline`, and no change i
 
 ## Decision
 
-**Three crashes in a row lead one step further:**
-
-| Crashes in a row | The next start runs |
-|---|---|
-| 0 to 2 | the newest stored config |
-| 3 to 5 | an older stored config, whole (skipped when there is none) |
-| 6 or more | nothing stored: the edge is closed |
+**After three crashes in a row the edge is closed.** It runs nothing it has stored, answers no DNS
+and connects to core.
 
 **Closed, not open.** The owner's rule is that Picket closes when it can't protect. So there is no
-step that answers DNS without the block lists. An older config also runs only with every bundle,
-cold part and verdict set it names. (A set core hasn't built yet isn't waited for: those names are
-looked up at the provider.) An ordinary start still leaves out a bundle it can't load, as before;
-and so does an activation of what core sends, also the one that ends a fallback. This record doesn't
-change that.
+step that answers DNS without the block lists.
 
-The edge keeps the bundle files of its newest config and the last head before it, not those of every
-stored config. An older config whose files are gone is fetched from core if core is reachable and
-still has them. Otherwise the edge is closed.
-
-An older config can ask for less than the newest: a list or `enforce` added since isn't applied.
-That is also what an ordinary start does when the newest config can't be built. The alert names the
-older config's date and says so.
+**No step with an older stored config.** The first version of this decision had one, for the next
+three crashes. It gave nobody DNS: the edge answers a client only by the assignment that core paired
+with its newest config, and refuses everyone under another. Pairing the assignment with an older
+config would let it grant profiles that config defines differently.
 
 **Closed means no listener.** A SERVFAIL would tell clients more than silence, but the addresses,
 ports and certificates are in the config that can't be loaded. The firewall rules, redirects and
@@ -51,8 +39,9 @@ take the newest config away. If that write fails, as on a disk that filled up si
 the mark stays, and a crash of that run counts.
 
 **The way back.** Nothing stored is deleted. Core's current config is tried at once, as any
-activation, with 0230's limits; once it runs, the fallback is over. Without core, the start after a
-fallback tries the newest config once more, and one crash leads back.
+activation, with 0230's limits; once it runs, the edge is open again. Without core, the start after a
+closed one tries the stored config once more, and one crash closes the edge again. A closed edge
+doesn't restart itself for that try: it would drop the connection it waits for.
 
 **Why no finer steps.** Finding the one bundle that crashes the edge needs a write before each
 bundle's load, and more state. Leaving bundles out would open what they block.
@@ -64,8 +53,11 @@ bundle's load, and more state. Leaving bundles out would open what they block.
   crashes.
 - A crash before the mark is written, while `state.json` or the edge's own settings are read, or in
   what a closed edge reads too: its keys, `active.json`, `allows.json` and the UniFi assignment.
-- A crash in opening the secrets core sent, on a closed edge: that comes before the attempt on the
-  config is marked. No case is known.
+- A crash of a closed edge in what it does with core before the attempt on the config is marked:
+  fetching the manifest, and applying its release offer, secrets, assignment and requests. No case is
+  known.
 - A crash that reboots the gateway. It looks like a power cut.
 - Crashes systemd's note says nothing about, because it couldn't be written.
 - A loop of exits with a status other than a panic's, such as a data directory that takes no writes.
+- What [0230](0230-an-edge-out-of-memory.md) leaves out: a load outside an attempt, and an attempt
+  whose mark couldn't be written.
