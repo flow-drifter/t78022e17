@@ -562,6 +562,7 @@ export const ALERT_KIND: Record<string, string> = {
   allow_override: "Allow bundle overrides blocks",
   attribution_mismatch: "Replay disagrees with the edge",
   attribution_unavailable: "A decision cannot be replayed",
+  blocked_name_reached: "Device reached a blocked name",
   broad_allow: "Very broad allow rule",
   broad_block: "Very broad block rule",
   bundle_build_failed: "Bundle build failed",

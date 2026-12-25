@@ -46,7 +46,10 @@ impl Table {
     pub fn note(&mut self, mac: Mac, seen: &Observation, now: Instant) -> Noted {
         if let Some(e) = self.seen.get_mut(&(mac, seen.name.clone())) {
             e.pending = e.pending.saturating_add(1);
-            e.last = seen.clone();
+            // Batches can come out of order.
+            if seen.time >= e.last.time {
+                e.last = seen.clone();
+            }
             if now.saturating_duration_since(e.logged) < EVERY {
                 return Noted::Counted;
             }
@@ -129,6 +132,13 @@ mod tests {
         assert_eq!(t.take_due(at(3800), false), []);
         assert_eq!(t.take_due(at(7200), false), [(a, 1, seen("x.example"))]);
         assert_eq!(t.take_due(at(9999), true), [], "both are forgotten");
+
+        // An older one that comes later counts, but isn't the latest.
+        let mut old = seen("x.example");
+        old.time -= jiff::SignedDuration::from_secs(60);
+        assert_eq!(t.note(b, &seen("x.example"), at(9999)), Noted::Due(1));
+        assert_eq!(t.note(b, &old, at(9999)), Noted::Counted);
+        assert_eq!(t.take_due(at(9999), true), [(b, 1, seen("x.example"))]);
 
         // Put back with what no event has told of.
         t.put_back(a, 4, &seen("x.example"), at(10_000));

@@ -100,6 +100,31 @@
   "keeps_evidence": true
  },
  {
+  "kind": "blocked_name_reached",
+  "title": "Device reached a blocked name",
+  "description": "A network sensor reported that a device connected to a name Picket blocks for it, for example an app with a hard-coded address that an allowed name shares. After it is resolved, another connection opens it again, usually within an hour. Allowing the name ends it.",
+  "area": "traffic",
+  "type": "security",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "broad_allow",
   "title": "Broad allow rule",
   "description": "An allow rule matches a large part of the namespace (for example a whole top-level domain).",

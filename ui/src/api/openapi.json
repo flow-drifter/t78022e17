@@ -6544,6 +6544,17 @@
             "description": "The edge's config references secrets, and the edge hasn't reported the key they are\nsealed to: none are sent until it does.",
             "type": "boolean"
           },
+          "sensor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SensorView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The network sensor set up for the edge; null while none is. The edge follows a change once it\nruns the config that has it."
+          },
           "session": {
             "anyOf": [
               {
@@ -21961,6 +21972,126 @@
         ],
         "type": "object"
       },
+      "SensorStats": {
+        "description": "What became of the names a network sensor sent since the edge started\n(`docs/decisions/0330-names-seen-by-a-sensor.md`). It holds no names.",
+        "properties": {
+          "blocked": {
+            "default": 0,
+            "description": "Connections to a name Picket blocks for the client.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "invalid": {
+            "default": 0,
+            "description": "Entries that can't be read or hold no DNS name.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_at": {
+            "default": null,
+            "description": "When the last batch came.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "late": {
+            "default": 0,
+            "description": "Entries too old, or ahead of the edge's clock.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "left_out": {
+            "default": 0,
+            "description": "Of those, the ones no event tells of: too many names, for the device or in all.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "received": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refused": {
+            "default": 0,
+            "description": "Requests without the sensor's token.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "settling_s": {
+            "default": 0,
+            "description": "Seconds until blocks are reported after the edge's start; 0 once they are.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "uncertain": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "default": {},
+            "description": "Connections that couldn't be judged, by reason.",
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "SensorToken": {
+        "description": "A new token, shown this once.",
+        "properties": {
+          "token": {
+            "description": "What the sensor presents as a bearer token.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "type": "object"
+      },
+      "SensorView": {
+        "description": "An edge's sensor (`EdgeStatusView.sensor`).",
+        "properties": {
+          "alerts": {
+            "description": "The edge's `blocked_name_reached` alerts, resolved ones included. At `max_alerts` no name\ngets a new one until some are deleted.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "max_alerts": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "names": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SensorStats"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What became of the names it sent, as the edge's last heartbeat says; null before one that\nsays."
+          },
+          "since": {
+            "description": "When its token was made.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "since",
+          "alerts",
+          "max_alerts"
+        ],
+        "type": "object"
+      },
       "ServiceUrls": {
         "description": "The base URLs of the service ports this run listens on, for the UI to link downloads and the\nmetrics export (`GET identity`). Paths the API gives for downloads (`/lists/…`,\n`/browser-extension/…`) are relative to `downloads`, and `/lanca/ca.crt` to `root` (it and lists\nalso to `downloads_http`).",
         "properties": {
@@ -27019,6 +27150,7 @@
                 "upstream_disagrees",
                 "category_answered",
                 "category_blocked",
+                "blocked_name_reached",
                 "broad_allow",
                 "upstream_invalid_spike",
                 "edge_key_mismatch",
@@ -31198,6 +31330,139 @@
           }
         },
         "summary": "The edge's stored intent, what it inherits from the code defaults, the settings it runs with, each setting's source, and the layers (#71)",
+        "tags": [
+          "edges"
+        ]
+      }
+    },
+    "/api/ui/v1/edges/{id}/sensor-token": {
+      "delete": {
+        "operationId": "removeSensorToken",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Take the edge's network sensor its access: the edge takes no names once it runs the new config",
+        "tags": [
+          "edges"
+        ]
+      },
+      "post": {
+        "operationId": "createSensorToken",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SensorToken"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Make a token for the network sensor that sends the edge the names it sees, shown this once; one made before stops working once the edge runs the new config",
         "tags": [
           "edges"
         ]
