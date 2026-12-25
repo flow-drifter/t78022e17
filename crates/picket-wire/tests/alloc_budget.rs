@@ -294,6 +294,7 @@ fn allocation_budgets() {
             CacheValue::new(a, SystemTime::UNIX_EPOCH, Instant::now())
         });
         // The cache's size limit holds only if an entry's weight is all the memory it takes.
+        // No answer here has a target name or an EDE, whose weight is a little low (#2311).
         assert_eq!(value.weight(), size_of::<CacheValue>() + held, "{name}: weight");
         report.push(format!("{name}: answer pipeline {n} (budget {budget})"));
         failures.extend(
