@@ -2298,7 +2298,13 @@ fn key_pass(
         bad: 0,
         pruned: 0,
     };
-    for key in page.keys {
+    let mut hits = None;
+    for (i, key) in page.keys.into_iter().enumerate() {
+        if i.is_multiple_of(super::tier::HITS_PER_READ) {
+            // The last one ends first.
+            drop(hits.take());
+            hits = Some(c.unchecked_transaction()?);
+        }
         if !picket_bundle::delta::valid_key(key.as_bytes()) {
             out.bad += 1;
             continue;

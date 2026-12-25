@@ -234,6 +234,11 @@ pub fn place(
     }
 }
 
+/// How many names look up their hits in one read transaction. One for each name costs more than its
+/// lookup. One for a whole step would leave a checkpoint hardly a moment without a reader, and the WAL
+/// would grow for as long as the re-rank takes.
+pub const HITS_PER_READ: usize = 100;
+
 /// When the key with `hash` was last hit.
 fn last_hit(c: &Connection, bundle: &str, hash: KeyHash) -> Result<Option<String>> {
     Ok(
