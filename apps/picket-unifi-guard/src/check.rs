@@ -1175,13 +1175,19 @@ const CUT_OFF: [&str; 2] = [
 /// What the edge shows of one failure in a report (`MAX_ITEM_BYTES` there).
 pub(crate) const MAX_ITEM_BYTES: usize = 200;
 
+/// What a part of a failure starts with when it goes on from the part before it. The console puts the
+/// parts together again (`wholeFailures` in `ui/src/lib/guard-failures.ts`).
+const CONTINUES: &str = "… ";
+
 /// `failure` in parts that the edge shows in full, as a command to run often comes last. Split where a
-/// sentence or a part of it ends, if there is such a place.
+/// sentence or a part of it ends, if there is such a place. Every part but the first starts with
+/// [`CONTINUES`].
 fn split_for_edge(failure: &str) -> Vec<String> {
+    let max = MAX_ITEM_BYTES - CONTINUES.len();
     let mut parts = Vec::new();
     let mut rest = failure.trim();
-    while rest.len() > MAX_ITEM_BYTES {
-        let head = &rest[..rest.floor_char_boundary(MAX_ITEM_BYTES)];
+    while rest.len() > max {
+        let head = &rest[..rest.floor_char_boundary(max)];
         let end = [". ", "; "].iter().filter_map(|end| head.rfind(end)).max();
         let at = end
             .map(|at| at + 1)
@@ -1191,6 +1197,9 @@ fn split_for_edge(failure: &str) -> Vec<String> {
         rest = rest[at..].trim_start();
     }
     parts.push(rest.to_string());
+    for part in &mut parts[1..] {
+        part.insert_str(0, CONTINUES);
+    }
     parts
 }
 
@@ -2191,13 +2200,13 @@ mod tests {
                     eth5]); list each WAN's kernel interface in wan_interfaces, and run 'provision-unifi' if a \
                     WAN's SNAT rule is missing";
         let parts = split_for_edge(long);
-        assert_eq!(parts.join(" "), long);
+        assert_eq!(parts.join(" ").replace(CONTINUES, ""), long);
         assert_eq!(parts.len(), 2);
-        assert!(parts[1].starts_with("list each WAN's"), "{}", parts[1]);
+        assert!(parts[1].starts_with("… list each WAN's"), "{}", parts[1]);
         let role = "unifi-state.json still records gateway state that only the gateway configuration can remove \
                     (6 tracked UniFi controller resource(s)); set \"role\": \"gateway\" again, run \
                     'picket-unifi-guard unprovision-unifi', then switch to \"role\": \"ap\" and retry";
-        assert!(split_for_edge(role)[1].starts_with("set \"role\": \"gateway\" again"));
+        assert!(split_for_edge(role)[1].starts_with("… set \"role\": \"gateway\" again"));
         // Without a place to split, and with characters of more than one byte.
         for text in ["é".repeat(500), "word ".repeat(100)] {
             let parts = split_for_edge(&text);
@@ -2206,7 +2215,7 @@ mod tests {
                     .iter()
                     .all(|part| part.len() <= MAX_ITEM_BYTES && !part.is_empty())
             );
-            assert_eq!(parts.concat().replace(' ', ""), text.replace(' ', ""));
+            assert_eq!(parts.concat().replace(['…', ' '], ""), text.replace(' ', ""));
         }
     }
 

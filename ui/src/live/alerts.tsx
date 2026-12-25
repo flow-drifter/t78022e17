@@ -48,6 +48,7 @@ import type {
 } from "@/api/types";
 import { parseActivationDetails } from "@/lib/activation-details";
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
+import { wholeFailures } from "@/lib/guard-failures";
 import { ALERT_AREA, ALERT_STATE, ALERT_TYPE, label, options, SELF_TEST_RESULT, SEVERITY } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt } from "../../console/art";
@@ -2418,7 +2419,7 @@ function reportedFailures(alert: Alert): string[] {
   if (alert.kind !== "edge_external_health_failed") return [];
   const report = asRecord(asRecord(alert.details).detail);
   const failures = Array.isArray(report.failures) && report.failures.length > 0 ? report.failures : [report.summary];
-  return [...new Set(failures.filter((f): f is string => typeof f === "string" && f.length > 0))];
+  return [...new Set(wholeFailures(failures.filter((f): f is string => typeof f === "string" && f.length > 0)))];
 }
 
 function GenericAlertSummary({
