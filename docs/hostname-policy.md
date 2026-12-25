@@ -109,6 +109,9 @@ of the name must be escaped, or the regex would match other names too. Other reg
 an Adblock list (`/^ad[0-9]+\./`). Without them they are no rule: an Adblock list counts them as
 `BareRegex` warnings, a Plain one as unreadable lines.
 
+**A malformed address** in a Plain list is an unreadable line, not a name: a value whose last label is a
+number (`198.51.100`, `203.0.113.256`), or a range (`192.0.2.1-192.0.2.9`). Write a range as CIDR blocks.
+
 ## Hosts rows
 
 A row `address name…` blocks its names or answers them with the address. `0.0.0.0`, `0`, `127.0.0.1`
@@ -263,8 +266,8 @@ A zone at or below `.test` uses only its selected group, even if default fallbac
 The edge selects these local answers and forwards before it evaluates feed rules, including
 hosts entries and DNS rewrites. Define private records on the DNS server for the zone.
 Configured zones for `.local`, `home.arpa` and locally protected private reverse names also keep failures private.
-The same routing applies when following CNAME rewrite targets. A CNAME question returns the
-alias directly. Ordinary forward zones retain their configured fallback.
+The same routing applies when following CNAME rewrite targets. A CNAME or ANY question returns
+the alias directly. Ordinary forward zones retain their configured fallback.
 
 An undelegated final label in a feed produces an advisory from the bundled IANA root list.
 For example, `printer.lan` remains usable. Public suffix boundaries, including private suffixes

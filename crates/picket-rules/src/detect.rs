@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::classify::{self, Item, Line};
 use crate::formats::{DEFAULT_MAX_LINE_LEN, Format, ReadLine, ReadOptions, read_bounded_line, slash_comment};
 use crate::ip::IpRange;
-use crate::name::{RuleName, literal_ace, root_path_host};
+use crate::name::{RuleName, literal_ace, malformed_address, root_path_host};
 use crate::suricata::parse_original_signature;
 
 /// The start of a file that tells a text list from binary data, a web page or a JSON document.
@@ -120,12 +120,17 @@ fn is_plain_token(token: &str) -> bool {
     if address(token).is_some() || crate::bare::rule(token, ReadOptions::default()).is_some() {
         return true;
     }
+    let name = plain_name(token);
+    is_name(name) && !malformed_address(name)
+}
+
+/// The name of a Plain value, without the `*.` or `.` before it and the `/` after it.
+fn plain_name(token: &str) -> &str {
     let token = root_path_host(token).unwrap_or(token);
-    let name = token
+    token
         .strip_prefix("*.")
         .or_else(|| token.strip_prefix('.'))
-        .unwrap_or(token);
-    is_name(name)
+        .unwrap_or(token)
 }
 
 fn has_adblock_only_syntax(line: &str) -> bool {
@@ -142,13 +147,18 @@ fn has_adblock_only_syntax(line: &str) -> bool {
         || line.contains('*')
 }
 
-/// The value of a Plain line, as the Plain parser reads it: its first token, when any later token
-/// is a comment (starts with `#`, `;` or `!`) and the value is a Plain entry.
-fn plain_value(line: &str) -> Option<&str> {
+/// The first token of a line, when any later token is a comment (starts with `#`, `;` or `!`), as
+/// the Plain parser reads it.
+fn sole_token(line: &str) -> Option<&str> {
     let mut tokens = line.split_whitespace();
     let value = tokens.next()?;
     let rest_is_comment = tokens.next().is_none_or(|t| t.starts_with(['#', ';', '!']));
-    (rest_is_comment && is_plain_token(value)).then_some(value)
+    rest_is_comment.then_some(value)
+}
+
+/// The value of a Plain line: its [`sole_token`], when that is a Plain entry.
+fn plain_value(line: &str) -> Option<&str> {
+    sole_token(line).filter(|value| is_plain_token(value))
 }
 
 /// [`has_adblock_only_syntax`] on a Hosts or Plain line without the inline comment its parser
@@ -384,6 +394,11 @@ impl LineStats {
             if address(value).is_some() {
                 add(&mut self.addresses);
             }
+        }
+        // Adblock reads `198.51.100` as a name, but a file of those isn't an Adblock list either,
+        // whatever their comments hold.
+        if sole_token(line).is_some_and(|v| malformed_address(plain_name(v)) && address(v).is_none()) {
+            return;
         }
         if has_adblock_only_syntax_outside_comments(line) {
             add(&mut self.adblock_distinct);
@@ -806,6 +821,27 @@ mod tests {
             ("a.example\n".into(), false),
         ] {
             assert_eq!(detect_format(text.as_bytes()).addresses_only, only, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_unreadable_addresses_is_in_no_format() {
+        let ranges = "203.0.113.0-203.0.113.255\n198.51.100\n192.0.2.256 # note\n";
+        assert_eq!(
+            detect_format(ranges.as_bytes()).outcome,
+            DetectOutcome::Unrecognized
+        );
+        assert!(check_compatible(Format::Plain, ranges.as_bytes()).is_err());
+        for bad in [
+            "198.51.100",
+            "*.198.51.100",
+            "*.192.0.2.1",
+            "192.0.2.1-9 # costs $5",
+            "192.0.2.1-9 ; *.example",
+        ] {
+            let few = format!("{}{bad}\n", "ads.example\n".repeat(9));
+            let detected = detect_format(few.as_bytes()).detected_format();
+            assert_eq!(detected, Some(Format::Plain), "{bad}");
         }
     }
 

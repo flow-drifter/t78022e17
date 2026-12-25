@@ -942,6 +942,7 @@ async fn check(state: &AppState, shared: &Shared, it: &Item) -> Verdict {
         return Verdict {
             outcome: Some(Outcome::Indeterminate),
             proof: Some("the name or type can't be queried".into()),
+            unaskable: true,
             ..Verdict::default()
         };
     };

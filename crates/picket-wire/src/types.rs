@@ -31,6 +31,8 @@ pub mod rtype {
     pub const NXT: u16 = 30;
     pub const SRV: u16 = 33;
     pub const NAPTR: u16 = 35;
+    pub const KX: u16 = 36;
+    pub const A6: u16 = 38;
     pub const DNAME: u16 = 39;
     pub const OPT: u16 = 41;
     pub const DS: u16 = 43;

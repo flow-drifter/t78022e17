@@ -145,12 +145,17 @@ fn cname_target(records: &[Record]) -> Option<Name> {
     })
 }
 
-/// Data of an unknown type `code`.
-fn unknown(code: u16) -> RData {
+/// Data of a type `code` that hickory doesn't know.
+pub fn raw(code: u16, data: &[u8]) -> RData {
     RData::Unknown {
         code: RecordType::from(code),
-        rdata: NULL::with(vec![1, 2, 3]),
+        rdata: NULL::with(data.to_vec()),
     }
+}
+
+/// Data of an unknown type `code`.
+fn unknown(code: u16) -> RData {
+    raw(code, &[1, 2, 3])
 }
 
 impl World {
@@ -172,6 +177,7 @@ impl World {
     /// - DNAMEs (issue #270), in `test.`: `dn` to `other.test.`, `dn-past` to `past.test.`,
     ///   `dn-unsigned` to `unsigned.test.`, `dn-wild` to `wild.test.`, `dn-data` to
     ///   `wdata.test.` (where `*.wdata` is A), `dn-late` to `late.test.`;
+    /// - `names.test.`: RP `admin.test. .` and AFSDB 65 `db.test.`;
     /// - `late.test.`, signed with signatures that start half an hour ago, and its signed child
     ///   `kid.late.test.` with `www` A;
     /// - `pz.test.` (signed) with `*.pz` CNAME `gone.cz.pz.test.`, and its signed child
@@ -233,6 +239,8 @@ impl World {
                 rec(&name("dn-data.test."), dname(&name("wdata.test."))),
                 rec(&name("*.wdata.test."), RData::A(A(Ipv4Addr::new(192, 0, 2, 12)))),
                 rec(&name("dn-late.test."), dname(&name("late.test."))),
+                rec(&name("names.test."), raw(17, b"\x05admin\x04test\0\0")),
+                rec(&name("names.test."), raw(18, b"\0A\x02db\x04test\0")),
             ],
         };
         zones.push(test);
