@@ -474,6 +474,21 @@ async fn releases_nothing_offers_go_72_hours_after_they_stop_being_offered() {
 
     // 72 h after they stopped being offered, only core's own rows stay.
     backdate("UPDATE edge_releases SET unoffered_at = ?1 WHERE version <> ?2").await;
+    // A run that can't finish removing their blobs doesn't bring them back without their files.
+    let db = &c.state.db;
+    let execute = |sql: &'static str| async move {
+        db.write(move |conn| Ok::<_, anyhow::Error>(conn.execute_batch(sql)?))
+            .await
+            .unwrap();
+    };
+    execute("CREATE TRIGGER fails AFTER DELETE ON blobs BEGIN SELECT RAISE(ABORT, 'x'); END").await;
+    {
+        use picket_core::retention::{RetentionCx, RetentionHook};
+        let hook = picket_core::edges::releases::ReleaseRetention::of(&c.state);
+        assert!(hook.step(&RetentionCx::of(&c.state)).await.is_err());
+    }
+    execute("DROP TRIGGER fails").await;
+    assert_eq!(versions().await, vec![VERSION]);
     run_retention(&c).await;
     assert_eq!(c.state.scheduler.heavy.stats().failed, 0);
     assert_eq!(versions().await, vec![VERSION]);

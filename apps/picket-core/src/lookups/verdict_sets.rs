@@ -43,7 +43,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -54,6 +54,7 @@ use picket_bundle::head::{DeltaRef, FileRef};
 use picket_bundle::overlay::{Entry, HashOverlay};
 use picket_bundle::page::{self, PAGE_SIZE, PageFileHeader, PageReader};
 use picket_bundle::verdict::{self, VerdictChange, VerdictHead, VerdictKind, VerdictManifest, VerdictRecord};
+use picket_bundle::writer::Blob;
 use rusqlite::{OptionalExtension, params};
 use tokio::sync::Notify;
 
@@ -650,27 +651,13 @@ pub async fn rebuild_base(state: &SharedState, provider: &str) -> Result<Publish
         issued_at: created.clone(),
     };
     let head_blob = head.to_blob();
-    let data_dir = state.data_dir.clone();
-    let blobs = vec![
-        (base.blob.id.clone(), base.blob.size()),
-        (base.index.id, head.manifest.base_idx.size),
-        (head_blob.id.clone(), head_blob.size()),
-    ];
-    let index = base.index.bytes;
-    let (bb, hb) = (base.blob.bytes, head_blob.bytes);
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        crate::blobs::write_file(&data_dir, &bb)?;
-        crate::blobs::write_file(&data_dir, &index)?;
-        crate::blobs::write_file(&data_dir, &hb)?;
-        Ok(())
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("{e}"))??;
+    let base_id = base.blob.id.clone();
+    store_blobs(state, vec![base.blob, base.index, head_blob.clone()]).await?;
     let st = SetState {
         provider: provider.to_string(),
         generation: generation.clone(),
         head_id: head_blob.id.clone(),
-        base_id: base.blob.id,
+        base_id,
         manifest: head.manifest,
         seq: 0,
         checksum: base.checksum,
@@ -682,7 +669,7 @@ pub async fn rebuild_base(state: &SharedState, provider: &str) -> Result<Publish
         base_at: created.clone(),
         published_at: created,
     };
-    let committed = commit(state, st, None, blobs, Some(HashMap::new()), &generation).await?;
+    let committed = commit(state, st, None, Some(HashMap::new()), &generation).await?;
     if !committed {
         return Ok(Published::Skipped);
     }
@@ -717,15 +704,44 @@ async fn metric(state: &AppState, name: &str, provider: &str) {
         .await;
 }
 
-/// Stores a new head in one writer transaction: its blobs registered, the version row, the
-/// blobs it names, the state, and the overlay rows (`overlay`: the whole overlay after a base
+/// Registers the blobs of a set's new version, then writes their files. So a file whose version is
+/// never committed has a row too, and retention collects it once it is an hour old. It can't collect
+/// one before the commit: publications and retention are both jobs of the heavy lane, one at a time.
+async fn store_blobs(state: &AppState, blobs: Vec<Blob>) -> Result<()> {
+    let rows: Vec<(String, u64)> = blobs.iter().map(|b| (b.id.clone(), b.size())).collect();
+    let now = state.clock.now_ts();
+    state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            for (b3, size) in &rows {
+                crate::blobs::register_named(&tx, b3, crate::blobs::kind::VERDICT_SET, *size, &now)?;
+            }
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    // Held until the last file is there, also when a stop drops what waits for them.
+    let (data_dir, lock) = (state.data_dir.clone(), Arc::clone(&state.dir_lock));
+    tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        for b in &blobs {
+            crate::blobs::write_file(&data_dir, &b.bytes)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("{e}"))?
+}
+
+/// Stores a new head, whose blobs are stored already ([`store_blobs`]), in one writer transaction:
+/// the version row, the blobs it names, the state, and the overlay rows (`overlay`: the whole overlay after a base
 /// (empty), else the changes to merge). Only while the provider's state is still `expect` (or
 /// absent, for a base) and its generation is still `generation`; returns false otherwise.
 async fn commit(
     state: &AppState,
     st: SetState,
     expect_head: Option<String>,
-    new_blobs: Vec<(String, u64)>,
     overlay: Option<HashMap<String, Option<Vec<u8>>>>,
     generation: &str,
 ) -> Result<bool> {
@@ -753,9 +769,6 @@ async fn commit(
                 return Ok(false);
             }
             let now = clock.now_ts();
-            for (b3, size) in &new_blobs {
-                crate::blobs::register_named(&tx, b3, crate::blobs::kind::VERDICT_SET, *size, &now)?;
-            }
             tx.execute(
                 "INSERT OR IGNORE INTO verdict_sets(provider_id, head_id, generation, published_at) VALUES (?1, ?2, ?3, ?4)",
                 params![st.provider, st.head_id, st.generation, now],
@@ -1224,15 +1237,7 @@ impl DeltaBuild {
             issued_at: created.clone(),
         };
         let head_blob = head.to_blob();
-        let data_dir = state.data_dir.clone();
-        let (db, hb) = (blob.bytes.clone(), head_blob.bytes.clone());
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            crate::blobs::write_file(&data_dir, &db)?;
-            crate::blobs::write_file(&data_dir, &hb)?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))??;
+        store_blobs(state, vec![blob, head_blob.clone()]).await?;
         let new_st = SetState {
             head_id: head_blob.id.clone(),
             seq,
@@ -1243,15 +1248,10 @@ impl DeltaBuild {
             overlay_bytes: i64::try_from(bytes).unwrap_or(i64::MAX),
             ..st
         };
-        let blobs = vec![
-            (blob.id.clone(), blob.bytes.len() as u64),
-            (head_blob.id.clone(), head_blob.bytes.len() as u64),
-        ];
         let ok = commit(
             state,
             new_st,
             Some(st.head_id.clone()),
-            blobs,
             Some(touched),
             &generation,
         )

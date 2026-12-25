@@ -10,10 +10,10 @@
 //!
 //! Small blobs are written from memory ([`put`]); large files (edge releases) are streamed in
 //! through `staging/` and hash-checked ([`copy_in`]). The edge API serves blobs with `Range`
-//! (`edge_api::objects`). Bundle blobs are written by the compiler outside the writer
-//! ([`write_file`]), then registered with the version that names them ([`register_named`]);
-//! `lookups::verdict_sets` registers verdict-set heads, bases and deltas the same way. Edge
-//! releases are copied in at start ([`copy_in`], `edges::releases`).
+//! (`edge_api::objects`). The compiler and `lookups::verdict_sets` register the blobs of a new
+//! version first and then write their files outside the writer ([`write_file`]), so retention
+//! collects those of a version that is never committed. Edge releases are copied in at start
+//! ([`copy_in`], `edges::releases`).
 //!
 //! **Collection** (storage.md §4: blobs go once nothing retained names them). A blob keeps the
 //! kind it was first registered with, so one blob can be a feed's download, a manual file, a
@@ -26,9 +26,9 @@
 //!
 //! **At start** ([`sweep_unregistered`], before any runtime that writes blobs starts): every file
 //! in the store that no `blobs` row names goes. Such a file was written by a run that stopped
-//! before the commit that would have registered it (a compiler's or verdict set's build, an edge
-//! release's registration); its run's own cleanup never came, and a later
-//! one need not name the same bytes (a core upgraded after such a crash offers another release).
+//! before the commit that would have registered it (a feed's file, an edge release's registration);
+//! its run's own cleanup never came, and a later one need not name the same bytes (a core upgraded
+//! after such a crash offers another release).
 //! The sweep reads the store a bounded batch at a time, so its memory does not grow with the
 //! number of files.
 //!

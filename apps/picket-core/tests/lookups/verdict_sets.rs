@@ -614,6 +614,48 @@ async fn verdict_set_publication_uses_the_core_clock() {
     assert_eq!(stamps(next).await, [at.clone(), at.clone(), at]);
 }
 
+/// A base whose version can't be committed leaves no file without a row: retention collects it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_base_that_is_not_published_leaves_no_file_without_a_row() {
+    use picket_core::lookups::verdict_sets::rebuild_base;
+    let time = picket_core::clock::ManualTime::starting_at("2001-04-05T06:07:08Z".parse().unwrap());
+    let s = Setup::with_time(
+        vec![http_json(json!({}))],
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        by_name(),
+        Some(&time),
+        true,
+    )
+    .await;
+    rebuild_base(&s.c.state, "q9").await.unwrap();
+    common::settled(&s.c).await;
+    // The next head has another time, so it is another blob.
+    time.step_wall(jiff::SignedDuration::from_mins(5));
+    let db = &s.c.state.db;
+    let blobs = "SELECT count(*) FROM blobs WHERE kind = 'verdict_set'";
+    let before: i64 = q(&s.c, blobs).await;
+    let fails = "CREATE TRIGGER fails BEFORE INSERT ON verdict_sets BEGIN SELECT RAISE(ABORT, 'x'); END";
+    db.write(move |db| Ok::<_, anyhow::Error>(db.execute_batch(fails)?))
+        .await
+        .unwrap();
+    let base = rebuild_base(&s.c.state, "q9").await;
+    assert!(base.is_err(), "{base:?}");
+    assert!(q::<i64>(&s.c, blobs).await > before, "the new blobs have rows");
+    let dir = s.c.dir.path().join("blobs");
+    db.read(move |db| {
+        for fan in std::fs::read_dir(dir)? {
+            for f in std::fs::read_dir(fan?.path())? {
+                let name = f?.file_name().to_string_lossy().into_owned();
+                let id = name.strip_suffix(".gz").unwrap_or(&name);
+                assert!(picket_core::blobs::info(db, id)?.is_some(), "{name} has no row");
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .unwrap();
+}
+
 /// Verdict-set retention (storage.md §4): versions out of use past the window go with their
 /// blobs; the current head, pinned heads and their blobs stay; tombstones and expired verdicts go
 /// after the log window, live ones stay.
