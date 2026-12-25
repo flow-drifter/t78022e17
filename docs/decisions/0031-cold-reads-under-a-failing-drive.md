@@ -123,7 +123,7 @@ too. Rejected: keeping all bundle files there always.
 - Verdict sets stay on the SSD: without them a lookup asks the provider.
 
 **A check that doesn't end is a failure (#2337).** A drive that stops answering holds the check's
-thread in the kernel. After 10 s the SSD fails as `stalled`. No second check starts until the first
+thread in the kernel. After 20 s the SSD fails as `stalled`; one that wakes up takes 15 s at most. No second check starts until the first
 returns, so such a drive holds one thread. The late result is not used; a new check follows it.
 
 **A missing file is fetched again; an I/O error is not.** The reader reports `NotFound` and

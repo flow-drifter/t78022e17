@@ -172,6 +172,24 @@ pub fn read_nofollow_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
         .map_err(|e| annotate(e, path))
 }
 
+/// [`read_nofollow_bounded`] of a file of a page at most, dropped from the page cache first, so that
+/// a drive that hangs or fails shows here. Dropping it is only a request: where the kernel can't, or
+/// the file system keeps small files with its metadata (btrfs, f2fs), the read can come from memory.
+pub fn read_nofollow_uncached(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let f = open_nofollow(path)?;
+    // A length, and not "to the end": Linux 5.4 then also drops a page that another CPU has just used.
+    // 64 KiB is a whole page at any page size.
+    let len = std::num::NonZeroU64::new(64 << 10);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "a drive that can be read is fine without it"
+    )]
+    let _ = rustix::fs::fadvise(&f, 0, len, rustix::fs::Advice::DontNeed);
+    read_fd_bounded(f, max)
+        .map(|(b, _)| b)
+        .map_err(|e| annotate(e, path))
+}
+
 /// Opens a regular file of at most `max` bytes to stream it, refusing a symlink; with its size.
 pub fn open_nofollow_bounded(path: &Path, max: u64) -> io::Result<(File, u64)> {
     let f = open_nofollow(path)?;
