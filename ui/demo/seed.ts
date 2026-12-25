@@ -566,7 +566,7 @@ function hasLookupFailure(lookups: readonly QueryLookupSignal[]): boolean {
 
 /**
  * Mirrors `query_admitted` in `apps/picket-edge/src/logs/mod.rs`:
- * `all` admits every query, `none` admits none, and `blocked_and_problems` admits blocks,
+ * `all` admits every query, and `blocked_and_problems` admits blocks,
  * rewrites, refused queries, firewall SERVFAIL (`fw.servfail`), lookup failures, and unchecked
  * cold lookups while excluding ordinary allowed queries and plain upstream SERVFAIL timeouts.
  */
@@ -575,9 +575,7 @@ export function queryAdmitted(
   q: QueryAdmissionRecord,
   lookups: readonly QueryLookupSignal[] = [],
 ): boolean {
-  const mode = level ?? "all";
-  if (mode === "all") return true;
-  if (mode === "none") return false;
+  if ((level ?? "all") === "all") return true;
   if (q.decision === "block" || q.decision === "rewrite" || q.decision === "refused") return true;
   if (hasFirewallServfail(q.fw)) return true;
   if ((q.cold_unchecked?.length ?? 0) > 0) return true;

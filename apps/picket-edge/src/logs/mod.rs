@@ -169,14 +169,13 @@ pub fn classify_query(q: &QueryRecord) -> Class {
 
 /// Whether a profile's `query_log` admits a `q` record (edge.md §11): `all` everything,
 /// `blocked_and_problems` only blocks, rewrites, REFUSED, answers the firewall replaced by SERVFAIL
-/// (`fw.servfail`), lookup failures and unchecked cold lookups, `none` nothing. The query
+/// (`fw.servfail`), lookup failures and unchecked cold lookups. The query
 /// pipeline ([`crate::dns::pipeline`]) calls this before emitting. A record it doesn't admit still
 /// goes, as a `transition` record, when an activation attempt's snapshot served the query: core's
 /// transition replay checks every one of those (decision record 0043).
 pub fn query_admitted(level: QueryLog, q: &QueryRecord) -> bool {
     match level {
         QueryLog::All => true,
-        QueryLog::None => false,
         QueryLog::BlockedAndProblems => {
             matches!(
                 q.decision,
@@ -193,19 +192,6 @@ pub fn query_admitted(level: QueryLog, q: &QueryRecord) -> bool {
                 || !q.cold_unchecked.is_empty()
         }
     }
-}
-
-/// Whether a profile's `query_log` admits a `lookup` record (a late answer to a timed-out before-answer
-/// lookup): both `all` and `blocked_and_problems` keep late answers to lookup failures.
-pub fn lookup_admitted(level: QueryLog) -> bool {
-    !matches!(level, QueryLog::None)
-}
-
-/// Whether a profile's late answers go to core: its `query_log` admits them, or core retries its failed
-/// sync lookups or alerts on providers' Blocks (`checks`, decision record 0042), which a late
-/// answer settles or raises. It carries no client.
-pub fn lookup_sent(level: QueryLog, checks: &ProfileChecks) -> bool {
-    lookup_admitted(level) || checks.retries || checks.answers
 }
 
 /// A profile's checks as the pipeline reads them (`EdgeConfig.checks`; decision record 0042).
@@ -1091,26 +1077,6 @@ pub(crate) mod tests {
         ));
         assert!(query_admitted(QueryLog::BlockedAndProblems, &failed));
         assert!(query_admitted(QueryLog::BlockedAndProblems, &cold));
-        assert!(!query_admitted(QueryLog::None, &q(Decision::Block)));
-        assert!(lookup_admitted(QueryLog::BlockedAndProblems));
-        assert!(!lookup_admitted(QueryLog::None));
-        // Late answers also go for core's retries and Block alerts (decision record 0042).
-        let only = |f: fn(&mut ProfileChecks)| {
-            let mut c = ProfileChecks::default();
-            f(&mut c);
-            c
-        };
-        assert!(!lookup_sent(QueryLog::None, &ProfileChecks::default()));
-        assert!(!lookup_sent(
-            QueryLog::None,
-            &only(|c| c.allowed_late = vec!["A".into()])
-        ));
-        assert!(lookup_sent(QueryLog::None, &only(|c| c.retries = true)));
-        assert!(lookup_sent(QueryLog::None, &only(|c| c.answers = true)));
-        assert!(lookup_sent(
-            QueryLog::BlockedAndProblems,
-            &ProfileChecks::default()
-        ));
     }
 
     /// Decision record 0042: a `check` record is `bulk` unless it asks for a retry (a lookup

@@ -577,8 +577,6 @@ pub struct TrialQuery {
 struct EdgeTrialAdmission {
     omitted_edges: Vec<String>,
     pending_edges: Vec<String>,
-    admitted_edges: usize,
-    relevant_edges: usize,
 }
 
 fn collect_edge_trial_admission(
@@ -592,8 +590,6 @@ fn collect_edge_trial_admission(
     let mut adm = EdgeTrialAdmission {
         omitted_edges: Vec::new(),
         pending_edges: Vec::new(),
-        admitted_edges: 0,
-        relevant_edges: 0,
     };
     if !is_active_trial {
         return adm;
@@ -602,7 +598,6 @@ fn collect_edge_trial_admission(
         if edge_filter.is_some_and(|f| eid != f) {
             continue;
         }
-        adm.relevant_edges += 1;
         match s.edges.publisher.current(eid) {
             Some(p) if p.omitted_trials.iter().any(|b| b == bundle) => {
                 adm.omitted_edges.push(edef.name.clone());
@@ -611,10 +606,7 @@ fn collect_edge_trial_admission(
                 if p.config
                     .trials
                     .get(profile)
-                    .is_some_and(|v| v.iter().any(|b| b == bundle)) =>
-            {
-                adm.admitted_edges += 1;
-            }
+                    .is_some_and(|v| v.iter().any(|b| b == bundle)) => {}
             _ => adm.pending_edges.push(edef.name.clone()),
         }
     }
@@ -679,13 +671,6 @@ fn trial_coverage_state(
         return if is_active_trial { "pending" } else { "unavailable" };
     }
     let restricted = log != Some(picket_api::edge_config::QueryLog::All);
-    if log == Some(picket_api::edge_config::QueryLog::None)
-        && adm.relevant_edges > 0
-        && adm.admitted_edges == 0
-        && !adm.omitted_edges.is_empty()
-    {
-        return "unavailable";
-    }
     if records_pending > 0 || (restricted && !adm.pending_edges.is_empty()) {
         return "pending";
     }

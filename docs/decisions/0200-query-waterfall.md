@@ -103,6 +103,8 @@ warm ready paths. The edge benchmark uses a release build, reusable reply buffer
 allocator and the median of three 1,000-query batches. Admitted cases include serialization and
 enqueue. Throughput is the reciprocal of serial service time.
 
+(Query log `none`, which kept no queries, was removed later: #2321.)
+
 | Query log | Path | Allocations off / on | µs per query off / on | Thousand queries/s off / on |
 | --- | --- | ---: | ---: | ---: |
 | none | cache hit | 0 / 0 | 1.36 / 1.37 | 736 / 733 |

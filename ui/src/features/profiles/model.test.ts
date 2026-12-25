@@ -298,7 +298,6 @@ describe("what a trial records", () => {
   it("says what a trial records by the profile's query log now", () => {
     expect(trialCoverage("all")).toMatchObject({ tone: "ok" });
     expect(trialCoverage("blocked_and_problems").text).toMatch(/still collect matching queries/i);
-    expect(trialCoverage("none").text).toMatch(/still collect matching queries/i);
     expect(trialCoverage("all").text).toMatch(/now logs all queries/);
   });
 });

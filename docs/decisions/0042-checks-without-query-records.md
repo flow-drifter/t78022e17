@@ -1,10 +1,10 @@
 # 0042: Core's checks for queries a profile doesn't log
 
-Issues: #186; the setting's name, #21.
+Issues: #186; the setting's name, #21; `query_log: none` removed, #2321.
 
 ## Context
 
-A profile's `query_log` (`all`, `blocked_and_problems`, `none`; `query_reporting` until #21) decides
+A profile's `query_log` (`all`, `blocked_and_problems`; `query_reporting` until #21) decides
 which of its queries core keeps as records, and the edge sends no `q` record core would not keep,
 to cut the traffic from edge to core. Core's after-answer checks learned names only from the `q`
 records it ingests, so logging fewer queries also turned off, without saying so, the checks that need
@@ -21,7 +21,7 @@ including [replay during a rule update](0043-transition-replay-without-query-rec
 Privacy still applies whenever data leaves Picket. Choose upstream resolvers,
 forwarders and lookup providers with care. A resolver can see the name and
 type it resolves, and a lookup provider can receive a name in its configured
-scope, even with `query_log: none`. A name can itself contain sensitive
+scope, whatever the `query_log`. A name can itself contain sensitive
 information. Encrypted transport protects the connection but the recipient
 can still read its request.
 
@@ -76,8 +76,8 @@ record of their own that carries only what the checks use.
   provider, so a TXT query never holds back the A's lookup, nor one provider's retry another's.
   The window notes a record only once it is in the buffer: one the full buffer drops holds
   nothing back. Spool class `bulk` unless it asks for a retry.
-- **Late answers** (`lookup` records) of a profile with `query_log: none` go too when it has `retries` or
-  `answers`: a late answer settles core's retry and may be the Block an answer meets.
+- **Late answers** (`lookup` records) go for every profile: a late answer settles core's retry and
+  may be the Block an answer meets.
 - **Sync lookup verdicts** stay on the edge: a `check` record carries no `lookups[]` verdicts.
   Sharing them is not a check, and the query they decided is either blocked (no answer to check)
   or allowed (checked as above).
@@ -99,12 +99,16 @@ record of their own that carries only what the checks use.
   block (`picket_wire::log::checked_answer`, the rule for `q` and `check` records alike): not a
   managed name the edge answered itself (step 0 `local`), nor a private-range reverse name,
   whose PTR answers come from the LAN.
-- **Evidence**: a `category_answered` alert gets an evidence rule only when a profile alerting on
-  the provider keeps query records (an empty rule's profiles would mean any profile). Its details
+- **Evidence**: a `category_answered` alert for a recorded answer gets an evidence rule. Its details
   say `evidence_retained`, true only when such a profile has `query_log: all` (`query_log: blocked_and_problems` keeps
   only some real answers: rewrites, answers whose sync lookup failed or whose on-disk lookup was
   unchecked), and count
   `unrecorded_answers`.
+
+- **No `none`** (#2321). `query_log` had a third value that kept no query records at all. It was
+  meant to save work, but it also hid every block from core, so such a profile silently had no
+  `category_blocked`, `possible_overblock` or cold share and no block attribution. Sending its
+  blocks would have made it nearly `blocked_and_problems`, so it went.
 
 ## Consequences
 

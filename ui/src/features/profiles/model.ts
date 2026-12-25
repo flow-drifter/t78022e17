@@ -646,13 +646,8 @@ export function effectiveScope(a: Attachment, provider: LookupProviderDef | unde
 /** What a trial records for a profile's queries under its current query log setting. */
 export function trialCoverage(query_log: string): { tone: "ok" | "attention" | "critical"; text: string } {
   if (query_log === "all") return { tone: "ok", text: "This profile now logs all queries, so every query it answers from now on is checked." };
-  if (query_log === "blocked_and_problems")
-    return {
-      tone: "attention",
-      text: "This profile logs only blocked and problem queries. Active trials still collect matching queries from gateways while running; extra collection stops as soon as the trial ends.",
-    };
   return {
     tone: "attention",
-    text: "This profile logs no ordinary queries. Active trials still collect matching queries from gateways while running; extra collection stops as soon as the trial ends.",
+    text: "This profile logs only blocked and problem queries. Active trials still collect matching queries from gateways while running; extra collection stops as soon as the trial ends.",
   };
 }

@@ -1424,7 +1424,7 @@ function ProfileBundlesSection({
         "Record what these bundles would block without changing DNS replies. Trial matches follow short-term retention.",
       )}
       {trials.some((id) => !profile.trial_bundles?.includes(id)) && (log || inherited) !== "all" && (
-        <p>Trial matches are recorded even when query logging is off.</p>
+        <p>Trial matches are recorded even when ordinary allowed queries aren&apos;t logged.</p>
       )}
     </Section>
   );

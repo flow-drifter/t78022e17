@@ -1819,7 +1819,6 @@ fn apply_attribution_in(
     // matched) in a feed whose category the profile alerts on.
     if r.decision() == Some(picket_api::logs::Decision::Block)
         && let Some(profile) = r.profile.as_deref().and_then(|p| model.profiles.get(p))
-        && !matches!(profile.edge.query_log, picket_api::edge_config::QueryLog::None)
     {
         let mut feeds: BTreeMap<String, &'static str> = BTreeMap::new();
         for m in &fx.attribution.matches {
@@ -1874,9 +1873,6 @@ fn lookup_blocked_in(
     let Some(profile) = r.profile.as_deref().and_then(|p| model.profiles.get(p)) else {
         return Ok(());
     };
-    if matches!(profile.edge.query_log, picket_api::edge_config::QueryLog::None) {
-        return Ok(());
-    }
     let alerting = crate::lookups::traffic_lookup_providers(model, profile);
     if alerting.is_empty() {
         return Ok(());

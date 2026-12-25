@@ -25,7 +25,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use picket_api::edge_config::QueryLog;
 use picket_api::logs::{BundleVersion, ColdShardVersion, Decision, Stage, Versions};
 use picket_rules::exclusion::{Unsupported, carries, is_local_exception, unsupported_cause};
 use picket_rules::matcher::{MatchHow, Outcome, RegexProvider, Role};
@@ -554,7 +553,7 @@ pub fn alert_key(cause: Cause, profile: &str, bundle: &str, feed: &str, rule_id:
 /// Raises or repeats the grouped alert of a comparison that found a pass or a candidate, in the
 /// record's effects transaction. The alert counts its hits, apart for whole answers and for
 /// queries blocked before resolution, and keeps the time of the last hit, its deciding hop and the
-/// first [`MAX_EXAMPLES`] records. Nothing is raised for a profile whose queries aren't logged.
+/// first [`MAX_EXAMPLES`] records. Nothing is raised for a profile that is gone.
 pub fn raise_in(
     alerts: &Alerts,
     tx: &rusqlite::Transaction<'_>,
@@ -569,11 +568,7 @@ pub fn raise_in(
     let Some(profile) = r.profile.as_deref() else {
         return Ok(());
     };
-    if model
-        .profiles
-        .get(profile)
-        .is_none_or(|p| matches!(p.edge.query_log, QueryLog::None))
-    {
+    if !model.profiles.contains_key(profile) {
         return Ok(());
     }
     let key = alert_key(c.cause, profile, &c.bundle, &c.feed, &c.exception.id);

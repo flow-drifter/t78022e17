@@ -273,8 +273,8 @@ applies only while the `kids` profile answers.
 ### What logging changes
 
 **Query log** limits internal traffic, processing and storage. Choosing
-**None** stops ordinary query records for that profile. Configured checks
-still run. A lookup check sends Core the name, type and profile without
+**Blocked and problem queries** stops the records of ordinary allowed queries
+for that profile. Configured checks still run. A lookup check sends Core the name, type and profile without
 identifying the device.
 
 During a rule update, Core also checks queries that the log skips. The
@@ -285,7 +285,7 @@ These records follow the [temporary replay retention rules](decisions/0043-trans
 A replay alert can keep a copy as evidence.
 
 **External privacy** applies independently of logging. An upstream resolver
-or lookup service may learn a queried name even when the log is off.
+or lookup service may learn a queried name even when the log leaves the query out.
 Review the configured destinations and lookup scopes before enabling them.
 Picket keeps UniFi device identity and topology out of those requests.
 See [what leaves Picket](decisions/0042-checks-without-query-records.md#internal-processing-and-external-privacy).

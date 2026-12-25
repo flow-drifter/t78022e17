@@ -934,7 +934,7 @@
             "type": "boolean"
           },
           "keeps_evidence": {
-            "description": "Its alerts keep copies of the records they concern as evidence (`GET\nalerts/{id}/evidence`: the copied records with their answers, or `wire_mismatch`'s\nexamples) until the alert is deleted. A provider's `category_answered` alert keeps none\nwhen no profile alerting on the provider keeps query records, nor for answers no query\nrecord holds (its `details.evidence_retained` is false).",
+            "description": "Its alerts keep copies of the records they concern as evidence (`GET\nalerts/{id}/evidence`: the copied records with their answers, or `wire_mismatch`'s\nexamples) until the alert is deleted. A provider's `category_answered` alert keeps none\nfor answers no query record holds (its `details.evidence_retained` is false).",
             "type": "boolean"
           },
           "kind": {
@@ -18813,8 +18813,7 @@
       "QueryLog": {
         "enum": [
           "all",
-          "blocked_and_problems",
-          "none"
+          "blocked_and_problems"
         ],
         "type": "string"
       },
@@ -24230,7 +24229,7 @@
         "type": "object"
       },
       "TrialCoverage": {
-        "description": "What reaches the trial at all (#128): the profile's query log now. Only logged records are\nchecked, so an empty result under `blocked_and_problems` or `none` doesn't say the\nbundle would block nothing.",
+        "description": "What reaches the trial at all (#128): the profile's query log now. Only logged records are\nchecked, so an empty result under `blocked_and_problems` doesn't say the\nbundle would block nothing.",
         "properties": {
           "query_log": {
             "anyOf": [
@@ -24241,7 +24240,7 @@
                 "type": "null"
               }
             ],
-            "description": "The profile's `query_log` now: `all` (every query is logged), `blocked_and_problems` (blocks, rewrites,\nREFUSED, firewall SERVFAILs, and allowed queries only after a lookup failure or an unchecked cold lookup: a\nselective subset of allowed traffic), `none` (no new query records). `null`: no such\nprofile (records already stored are still checked)."
+            "description": "The profile's `query_log` now: `all` (every query is logged), `blocked_and_problems` (blocks, rewrites,\nREFUSED, firewall SERVFAILs, and allowed queries only after a lookup failure or an unchecked cold lookup: a\nselective subset of allowed traffic). `null`: no such\nprofile (records already stored are still checked)."
           },
           "records_pending": {
             "description": "Records of the profile in the range core hasn't checked against the bundle yet (A-19):\nnot analysed yet, or waiting for the bundle's first build. Filled by the API.",
@@ -24249,7 +24248,7 @@
             "type": "integer"
           },
           "state": {
-            "description": "`complete` (every record of the range was checked), `pending` (`records_pending` wait or an\nedge has not yet published the trial), `partial` (at least one edge omitted the trial due\nto budget), or `unavailable` (the bundle has no build to check against, or no edge could\ncollect the trial under `query_log = none`). Filled by the API.",
+            "description": "`complete` (every record of the range was checked), `pending` (`records_pending` wait or an\nedge has not yet published the trial), `partial` (at least one edge omitted the trial due\nto budget), or `unavailable` (the bundle has no build to check against). Filled by the API.",
             "type": "string"
           }
         },

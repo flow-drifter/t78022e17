@@ -120,18 +120,9 @@ describe("query logging admission alignment with Edge query_admitted", () => {
     // Trial hits are captured even when query_admitted excludes the underlying query.
     expect(queryAdmitted("blocked_and_problems", trialHit)).toBe(false);
     expect(queryLogged("blocked_and_problems", trialHit)).toBe(true);
-
-    // No queries mode admits nothing through query_admitted, keeping only trial hits via queryLogged.
-    for (const q of [plainAllow, upstreamServfail, fwServfailSetFull, block, rewrite, refused, coldUnchecked]) {
-      expect(queryAdmitted("none", q)).toBe(false);
-      expect(queryLogged("none", q)).toBe(false);
-    }
-    expect(queryAdmitted("none", plainAllow, lookupTimeout)).toBe(false);
-    expect(queryAdmitted("none", trialHit)).toBe(false);
-    expect(queryLogged("none", trialHit)).toBe(true);
   });
 
-  it("applies query_admitted to historical seeded samples under all, blocked_and_problems, and none", () => {
+  it("applies query_admitted to historical seeded samples under all and blocked_and_problems", () => {
     const fixedNow = Date.parse("2026-12-19T12:00:00Z");
     const seeded = seed(structuredClone({ ...wave5, ...core }), fixedNow);
 
@@ -156,19 +147,10 @@ describe("query logging admission alignment with Edge query_admitted", () => {
     const consoleGuests = session().read().queries.filter((q) => q.profile === "guests");
     expect(consoleGuests.length).toBeGreaterThan(0);
     expect(consoleGuests.every((q) => q.decision === "block")).toBe(true);
-
-    // When a profile is configured with query_log: "none", historical seeding admits no ordinary records for it.
-    const noneFixtures = structuredClone({ ...wave5, ...core }) as Record<string, unknown>;
-    const templateProfile = (noneFixtures["/profiles"] as { items: { query_log?: string }[] }).items[0]!;
-    templateProfile.query_log = "none";
-    const noneSeeded = seed(noneFixtures, fixedNow);
-    const officeWorkstationMac = noneSeeded.unifi.stations.find((s) => s.name === "Office workstation")!.mac;
-    expect(noneSeeded.traffic.some((r) => r.device === officeWorkstationMac)).toBe(true);
-    expect(noneSeeded.logs.filter((r) => r.device === officeWorkstationMac)).toEqual([]);
   });
 
   it("matches Edge logging modes for live Follow samples with and without trials", () => {
-    const runCycle = (mode: "all" | "blocked_and_problems" | "none", withTrial: boolean) => {
+    const runCycle = (mode: "all" | "blocked_and_problems", withTrial: boolean) => {
       const demo = session();
       demo.editProfile("guests", { query_log: mode });
       if (withTrial) demo.startTrial("guests", "kids-social");
@@ -192,15 +174,6 @@ describe("query logging admission alignment with Edge query_admitted", () => {
     expect(problemsWithTrial.some((q) => q.decision === "allow" && (q.trials?.length ?? 0) > 0)).toBe(true);
     expect(problemsWithTrial.some((q) => q.decision === "allow" && (q.trials?.length ?? 0) === 0)).toBe(false);
     expect(problemsWithTrial.some((q) => q.decision === "servfail")).toBe(false);
-
-    const noneWithoutTrial = runCycle("none", false);
-    expect(noneWithoutTrial).toEqual([]);
-
-    const noneWithTrial = runCycle("none", true);
-    expect(noneWithTrial.length).toBeGreaterThan(0);
-    expect(noneWithTrial.every((q) => (q.trials?.length ?? 0) > 0)).toBe(true);
-    expect(noneWithTrial.some((q) => q.decision === "block")).toBe(false);
-    expect(noneWithTrial.some((q) => q.decision === "servfail")).toBe(false);
 
     // Follow also preserves seeded investigation queries added to state.logs (e.g. alert fixtures).
     const fullDemo = session();

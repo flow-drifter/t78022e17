@@ -4,8 +4,7 @@
 //! - **What edges report:** every logged block's `reason.cold` (api.md §5) says whether its
 //!   deciding key came from the bundle's cold part. Heartbeats count cold blocks per bundle too
 //!   (`metrics.cold{bundle}.blocks`, api.md §3) but not the bundle's blocks, so both counts come
-//!   from the records: the same logged blocks on both sides. A profile with `query_log: none` logs no
-//!   blocks and counts on neither side, as on the dashboard's panels (core.md §12).
+//!   from the records: the same logged blocks on both sides.
 //! - **Per feed:** a cold block counts for each feed attribution found decisive in the bundle
 //!   (core.md §6), once per record; its share is those blocks over all the bundle's blocks. Cold
 //!   blocks with no decisive feed yet (attribution not run, or `unavailable`) are given as

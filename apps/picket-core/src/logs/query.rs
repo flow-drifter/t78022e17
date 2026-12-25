@@ -2821,13 +2821,13 @@ pub struct TrialPartial {
 }
 
 /// What reaches the trial at all (#128): the profile's query log now. Only logged records are
-/// checked, so an empty result under `blocked_and_problems` or `none` doesn't say the
+/// checked, so an empty result under `blocked_and_problems` doesn't say the
 /// bundle would block nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct TrialCoverage {
     /// The profile's `query_log` now: `all` (every query is logged), `blocked_and_problems` (blocks, rewrites,
     /// REFUSED, firewall SERVFAILs, and allowed queries only after a lookup failure or an unchecked cold lookup: a
-    /// selective subset of allowed traffic), `none` (no new query records). `null`: no such
+    /// selective subset of allowed traffic). `null`: no such
     /// profile (records already stored are still checked).
     pub query_log: Option<picket_api::edge_config::QueryLog>,
     /// Records of the profile in the range core hasn't checked against the bundle yet (A-19):
@@ -2835,8 +2835,7 @@ pub struct TrialCoverage {
     pub records_pending: i64,
     /// `complete` (every record of the range was checked), `pending` (`records_pending` wait or an
     /// edge has not yet published the trial), `partial` (at least one edge omitted the trial due
-    /// to budget), or `unavailable` (the bundle has no build to check against, or no edge could
-    /// collect the trial under `query_log = none`). Filled by the API.
+    /// to budget), or `unavailable` (the bundle has no build to check against). Filled by the API.
     pub state: String,
 }
 
@@ -3093,9 +3092,6 @@ fn trial_limits(log: Option<picket_api::edge_config::QueryLog>) -> Vec<String> {
         }
         Some(QueryLog::BlockedAndProblems) => {
             "Query log is Blocked and problem queries: edges still record queries matching active trial bundles once the trial bundle is built and loaded, without logging unrelated allowed queries, and stop extra collection when the trial ends."
-        }
-        Some(QueryLog::None) => {
-            "Query log is No queries: edges record only queries matching active trial bundles once the trial bundle is built and loaded (unrelated requests remain unlogged), and stop extra collection when the trial ends."
         }
         None => "No such profile: only records already stored are checked.",
     };
@@ -3819,13 +3815,7 @@ mod trial_tests {
             "{:?}",
             blocked.limits
         );
-        let off = trial_results(&store, "p", "t", &scope, None, Some(QueryLog::None)).unwrap();
-        assert!(
-            off.limits[0].contains("unrelated requests remain unlogged"),
-            "{:?}",
-            off.limits
-        );
-        assert_eq!(off.coverage.query_log, Some(QueryLog::None));
+        assert_eq!(blocked.coverage.query_log, Some(QueryLog::BlockedAndProblems));
     }
 }
 

@@ -521,8 +521,7 @@ export type AlertKindView = {
      * Its alerts keep copies of the records they concern as evidence (`GET
      * alerts/{id}/evidence`: the copied records with their answers, or `wire_mismatch`'s
      * examples) until the alert is deleted. A provider's `category_answered` alert keeps none
-     * when no profile alerting on the provider keeps query records, nor for answers no query
-     * record holds (its `details.evidence_retained` is false).
+     * for answers no query record holds (its `details.evidence_retained` is false).
      */
     keeps_evidence: boolean;
     kind: string;
@@ -8723,7 +8722,7 @@ export type PublicSuffixes = {
     total: number;
 };
 
-export type QueryLog = 'all' | 'blocked_and_problems' | 'none';
+export type QueryLog = 'all' | 'blocked_and_problems';
 
 export type QueueDetail = {
     /**
@@ -11130,14 +11129,14 @@ export type TrafficAlerts = {
 
 /**
  * What reaches the trial at all (#128): the profile's query log now. Only logged records are
- * checked, so an empty result under `blocked_and_problems` or `none` doesn't say the
+ * checked, so an empty result under `blocked_and_problems` doesn't say the
  * bundle would block nothing.
  */
 export type TrialCoverage = {
     /**
      * The profile's `query_log` now: `all` (every query is logged), `blocked_and_problems` (blocks, rewrites,
      * REFUSED, firewall SERVFAILs, and allowed queries only after a lookup failure or an unchecked cold lookup: a
-     * selective subset of allowed traffic), `none` (no new query records). `null`: no such
+     * selective subset of allowed traffic). `null`: no such
      * profile (records already stored are still checked).
      */
     query_log?: QueryLog | null;
@@ -11149,8 +11148,7 @@ export type TrialCoverage = {
     /**
      * `complete` (every record of the range was checked), `pending` (`records_pending` wait or an
      * edge has not yet published the trial), `partial` (at least one edge omitted the trial due
-     * to budget), or `unavailable` (the bundle has no build to check against, or no edge could
-     * collect the trial under `query_log = none`). Filled by the API.
+     * to budget), or `unavailable` (the bundle has no build to check against). Filled by the API.
      */
     state: string;
 };

@@ -220,7 +220,7 @@ function StartTrial({ feed, ctx }: Readonly<{ feed: Feed; ctx: DetailProps }>) {
         <span>Profile</span>
         <Choice label="Profile" value={id} options={profileOptions(data)} inherited="Select a profile" unavailable={unavailable} onChange={setId} />
       </div>
-      <p>Picket records what this feed would block, even when query logging is off. Blocking stays the same.</p>
+      <p>Picket records what this feed would block, even when ordinary allowed queries aren&apos;t logged. Blocking stays the same.</p>
     </PanelAction>
   );
 }
