@@ -289,11 +289,15 @@ pub fn decode(msg: &[u8]) -> Result<Decoded, String> {
             .and_then(|r| r.target.clone());
         let dname = answer.iter().find_map(|r| {
             let t = r.target.as_ref()?;
-            (r.rtype == 39 && is_suffix(&cur, &r.owner)).then(|| {
-                let mut n: Vec<Vec<u8>> = cur[..cur.len() - r.owner.len()].to_vec();
-                n.extend(t.iter().cloned());
-                n
-            })
+            (r.rtype == 39 && is_suffix(&cur, &r.owner))
+                .then(|| {
+                    let mut n: Vec<Vec<u8>> = cur[..cur.len() - r.owner.len()].to_vec();
+                    n.extend(t.iter().cloned());
+                    n
+                })
+                // A substitution over 255 bytes (with the root's) gives no name, which ends the
+                // chain (RFC 6672 §2.2).
+                .filter(|n| flat(n).len() < 255)
         });
         match cname.or(dname) {
             Some(next) if !chain.contains(&next) => chain.push(next),
@@ -534,6 +538,30 @@ pub(crate) mod tests {
         assert!(decode(&ok).is_ok(), "{:?}", decode(&ok));
         assert!(decode(&[1, 2, 3]).is_err());
         assert!(decode(&vec![0u8; MAX_WIRE + 1]).is_err());
+    }
+
+    /// RFC 6672 §2.2: a DNAME substitution over 255 bytes gives no name, so the chain ends there, as
+    /// the edge ends it; one of exactly 255 bytes is followed.
+    #[test]
+    fn a_dname_substitution_over_255_bytes_ends_the_chain() {
+        for (last_label, followed) in [(59u8, true), (60, false)] {
+            let mut target = Vec::new();
+            for len in [63, 63, 63, last_label] {
+                target.push(len);
+                target.extend(vec![b't'; usize::from(len)]);
+            }
+            target.push(0);
+            assert_eq!(b"\x01x".len() + target.len(), if followed { 255 } else { 256 });
+            // x.d.example A, one answer: d.example DNAME target.
+            let mut m = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+            m.extend_from_slice(b"\x01x\x01d\x07example\x00\x00\x01\x00\x01");
+            m.extend_from_slice(&[0xc0, 14, 0, 39, 0, 1, 0, 0, 1, 0]);
+            m.extend_from_slice(&u16::try_from(target.len()).unwrap().to_be_bytes());
+            m.extend(target);
+            let d = decode(&m).unwrap();
+            assert_eq!(d.records, [1, 0, 0]);
+            assert_eq!(d.chain.len(), usize::from(followed), "{last_label}");
+        }
     }
 
     /// RFC 9460 §2.4.2: an AliasMode record's SvcParams are ignored, as the edge ignores them: a

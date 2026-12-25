@@ -270,6 +270,9 @@ fn ack_point(line: &[u8]) -> Option<picket_api::logs::AckPoint> {
 
 /// A log-text name: up to 255 wire bytes, each escaped as `\DDD` at worst.
 pub const MAX_NAME: usize = 1100;
+/// The key of a rule that decided: a name, or a pattern's whole text, which is as long as the line
+/// of a list it was read from.
+const MAX_RULE_KEY: usize = picket_rules::formats::DEFAULT_MAX_LINE_LEN;
 const MAX_ID: usize = 128;
 const MAX_SHORT: usize = 64;
 const MAX_DEVICE: usize = 256;
@@ -425,7 +428,7 @@ fn check_query(mut q: Box<QueryRecord>, ctx: &Context) -> Result<Query, DropReas
         && q.answer_id.as_deref().is_none_or(is_short_id)
         && q.reason.as_ref().is_none_or(|r| {
             opt_short(&r.bundle, MAX_ID)
-                && opt_short(&r.key, MAX_NAME)
+                && opt_short(&r.key, MAX_RULE_KEY)
                 && opt_short(&r.block_id, MAX_SHORT)
                 && opt_short(&r.provider, MAX_ID)
                 && opt_short(&r.allow_id, MAX_SHORT)
@@ -442,7 +445,7 @@ fn check_query(mut q: Box<QueryRecord>, ctx: &Context) -> Result<Query, DropReas
                 && short(&t.bundle, MAX_ID)
                 && !t.head.is_empty()
                 && short(&t.head, MAX_ID)
-                && short(&t.key, MAX_NAME)
+                && short(&t.key, MAX_RULE_KEY)
         })
         && (!q.trial_only || !q.trials.is_empty());
     if !ok {
@@ -984,6 +987,43 @@ mod tests {
         assert_eq!(decode_record(line.as_bytes(), &c), Err(DropReason::Invalid));
         let line = Q.replace(r#""seq":1042"#, r#""seq":18446744073709551615"#);
         assert_eq!(decode_record(line.as_bytes(), &c), Err(DropReason::Invalid));
+    }
+
+    /// A regex rule may be as long as a list's line, and the edge logs its whole text: the queries
+    /// it decides, or would block in a trial, are kept.
+    #[test]
+    fn a_rule_as_long_as_a_line_is_a_valid_key() {
+        let c = ctx();
+        let line = |len: usize, trial: bool| {
+            let key = format!("/^({})$/", "a|".repeat(len))[..len].to_string();
+            let line = if trial {
+                let trials = format!(
+                    r#""trials":[{{"bundle":"block-new","head":"4be1d2a07c9e3f15","stage":"query","key":"{key}"}}],"answers""#
+                );
+                Q.replace(r#""answers""#, &trials)
+            } else {
+                Q.replace(r#""key":"example.com""#, &format!(r#""key":"{key}""#))
+            };
+            (line, key)
+        };
+        for trial in [false, true] {
+            let (text, key) = line(MAX_RULE_KEY, trial);
+            let Record::Query(q) = decode_record(text.as_bytes(), &c).unwrap() else {
+                panic!()
+            };
+            let kept = if trial {
+                q.q.trials[0].key.clone()
+            } else {
+                q.q.reason.as_ref().unwrap().key.clone().unwrap()
+            };
+            assert_eq!(kept, key, "trial: {trial}");
+            let (text, _) = line(MAX_RULE_KEY + 1, trial);
+            assert_eq!(
+                decode_record(text.as_bytes(), &c),
+                Err(DropReason::Invalid),
+                "trial: {trial}"
+            );
+        }
     }
 
     /// Decision record 0043: a `transition` record is a query only the transition replay takes,
