@@ -156,6 +156,10 @@ running.
 - The edge reports the release it blocks. Core shows it on the edge's page and in the
   `edge_update_failed` alert. As with every blocked release, another offered release ends the block,
   and an operator can install the blocked one on the device with `picket-edge-update install`.
+- After a failed update, for whatever reason, an install by hand of the same or a newer release is
+  recorded as a good result, which closes the alert (#2319). An older one isn't: the release that
+  failed is still missing. A result doesn't say whether it was a downgrade that failed, so installing
+  the newer, running release again closes that alert too. The older release stays blocked.
 
 ## 3. Offline readiness (#684)
 

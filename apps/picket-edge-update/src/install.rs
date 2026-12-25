@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::accounts::{self, HELPER_GID, HELPER_UID, PICKET_GID, PICKET_UID};
-use crate::api::{DIAG_LOOSE_BITS, compare_versions, is_release_version};
+use crate::api::{self, DIAG_LOOSE_BITS, Outcome, UpdateResult, compare_versions, is_release_version};
 use crate::error::{Context, Error, Result};
 use crate::fsx::{self, Dir, ReadError, Root, is_link_or_not_dir};
 use crate::hostinfo;
@@ -22,6 +22,7 @@ use crate::platform::{
     check_ssd_dir, check_ssd_mount_point, load_settings, ssd_recorded_in, unmounted_ssd_mount_state,
 };
 use crate::release::{BINARIES, INSTALLED_MODE};
+use crate::result;
 use crate::snapshot;
 use crate::system::System;
 use crate::systemd::Systemd;
@@ -231,7 +232,42 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
             layout.bin_dir
         ));
     }
+    settle_failed_update(&bin, sys, &mut rep);
     Ok(rep)
+}
+
+/// Records this install as a success if the last recorded update failed and it settles that: core
+/// keeps the alert for a failed update open until a later result is good. An older release settles
+/// nothing, as the one that failed still isn't installed.
+fn settle_failed_update(bin: &Dir, sys: &dyn System, rep: &mut InstallReport) {
+    let results = result::read_all(bin);
+    let Some(last) = results.last() else { return };
+    // A failure that names no release blocks none.
+    let settles = last.version.is_empty()
+        || compare_versions(&last.version, &rep.version).is_some_and(std::cmp::Ordering::is_le);
+    if last.outcome != Outcome::Failed || !settles {
+        return;
+    }
+    let written = sys.random_u64().and_then(|id| {
+        let ok = UpdateResult {
+            result_id: format!("{id:016x}"),
+            outcome: Outcome::Ok,
+            version: rep.version.clone(),
+            at: api::format_rfc3339_micros(sys.now()),
+            ..Default::default()
+        };
+        result::write_file(bin, sys, &result::append(results, ok), PICKET_GID)
+    });
+    match written {
+        Ok(()) => rep
+            .actions
+            .push("recorded the install, which settles the failed update".into()),
+        Err(e) => rep.warnings.push(format!(
+            "can't write {}/{}: {e}; the failed update stays reported until install is run again",
+            LAYOUT.bin_dir,
+            result::NAME
+        )),
+    }
 }
 
 /// `bin/.install-owed`: the restarts an `install` owes running units, recorded before the step

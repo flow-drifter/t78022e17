@@ -2,9 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use super::{after, mode, mutating};
-use crate::api::{Outcome, stage};
+use crate::accounts::PICKET_GID;
+use crate::api::{Outcome, UpdateResult, stage};
+use crate::fsx::Dir;
 use crate::system::System;
 use crate::testing::{Ready, World};
 use crate::units::{ACCOUNTS, EDGE, HELPER, UPDATE_PATH, UPDATE_SERVICE};
@@ -1529,9 +1532,13 @@ mod interrupted {
         w.pending("1.5.0", None, false);
         cut_off_after_the_switch(&w);
         cut_off_after_the_switch(&w);
-        failed(&w, stage::INTERRUPTED);
+        let failure = failed(&w, stage::INTERRUPTED);
+        w.sys.st.borrow_mut().clock += Duration::from_secs(1);
         w.install("1.5.0", false).unwrap();
         assert_eq!(w.current().as_deref(), Some("1.5.0"));
+        let r = w.result().unwrap();
+        assert_eq!((r.outcome, r.version.as_str()), (Outcome::Ok, "1.5.0"));
+        assert!(r.at > failure.at, "core ignores a result that isn't later");
 
         // It also settles a single interruption.
         w.release("1.6.0", None);
@@ -1541,6 +1548,91 @@ mod interrupted {
         failed(&w, stage::STAGE);
         w.install("1.6.0", false).unwrap();
         assert!(!w.exists("/data/picket/bin/.update-interrupted.json"));
+    }
+
+    /// An install by hand settles the last failed update, whatever it failed at, unless the release
+    /// it installs is older than the one that failed.
+    #[test]
+    fn an_install_by_hand_settles_a_failed_update_of_no_newer_release() {
+        for (failed, st, installs, settles) in [
+            ("1.5.0", stage::INTERRUPTED, "1.5.0", true),
+            ("1.5.0", stage::STAGE, "1.5.0", true),
+            ("1.5.0", stage::READINESS, "1.6.0", true),
+            ("1.5.0", stage::READINESS, "1.4.0", false),
+            ("18446744073709551616.0.0", stage::VERIFY, "1.5.0", false),
+            // The failure names no release.
+            ("", stage::PENDING, "1.4.0", true),
+        ] {
+            let w = installed();
+            let failure = UpdateResult {
+                result_id: "0000000000000001".into(),
+                request_id: Some("req".into()),
+                outcome: Outcome::Failed,
+                stage: Some(st.into()),
+                version: failed.into(),
+                ..Default::default()
+            };
+            let bin = Dir::open(&w.root, w.layout.bin_dir).unwrap();
+            let file = crate::result::append(vec![], failure.clone());
+            crate::result::write_file(&bin, &w.sys, &file, PICKET_GID).unwrap();
+
+            w.install(installs, false).unwrap();
+            let results = w.results();
+            assert_eq!(results[0], failure, "it stays for an edge that hasn't read it");
+            if !settles {
+                assert_eq!(results.len(), 1, "{failed} {installs} {st}");
+                continue;
+            }
+            let r = &results[1];
+            assert_eq!((r.outcome, r.version.as_str()), (Outcome::Ok, installs));
+            assert_eq!((&r.stage, &r.request_id, r.transfer_id), (&None, &None, None));
+            assert_ne!(r.result_id, failure.result_id);
+
+            let rep = w.install(installs, false).unwrap();
+            assert!(rep.actions.is_empty(), "{:?}", rep.actions);
+            assert_eq!(w.results(), results, "a second install records nothing");
+        }
+    }
+
+    #[test]
+    fn an_install_by_hand_records_nothing_without_a_failed_update() {
+        let w = installed();
+        w.install("1.5.0", false).unwrap();
+        assert!(w.result().is_none());
+        w.release("1.6.0", None);
+        w.pending("1.6.0", Some("req"), false);
+        let r = result(w.update());
+        w.install("1.7.0", false).unwrap();
+        assert_eq!(w.results(), [r]);
+    }
+
+    /// Only a finished install settles it. If that can't be recorded, the install stands and the
+    /// operator is told; running it again records it.
+    #[test]
+    fn an_unfinished_or_unrecorded_install_leaves_the_failure() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", None, false);
+        cut_off_after_the_switch(&w);
+        cut_off_after_the_switch(&w);
+        let failure = failed(&w, stage::INTERRUPTED);
+        w.sys.fail("systemctl restart picket-edge.service", 1);
+        assert!(w.install("1.5.0", false).is_err());
+        assert_eq!(w.result().as_ref(), Some(&failure));
+
+        let name = "/data/picket/bin/update-result.json";
+        w.sys.st.borrow_mut().fail_chown.insert(name.into());
+        let rep = w.install("1.5.0", false).unwrap();
+        assert!(
+            rep.warnings.iter().any(|x| x.contains(name)),
+            "{:?}",
+            rep.warnings
+        );
+        assert_eq!(w.result().as_ref(), Some(&failure));
+
+        w.sys.st.borrow_mut().fail_chown.clear();
+        w.install("1.5.0", false).unwrap();
+        assert_eq!(w.result().unwrap().outcome, Outcome::Ok);
     }
 
     #[test]
