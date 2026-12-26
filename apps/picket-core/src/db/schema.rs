@@ -268,9 +268,11 @@ pub struct Schema {
 /// Version 114: what a feed's stopped run or accept still owes (`feed_state.run_owed`, `accept_run` and
 /// `accept_starts`).
 /// Version 115: each bundle's current head is read from the view `bundle_heads`.
+/// Version 116: a bundle version and a record waiting for a trial's head name the bundle's incarnation
+/// (`bundle_versions.incarnation`, `trial_pending.incarnation`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 115,
+    version: 116,
     sql: CORE_SQL,
 };
 
@@ -1297,6 +1299,10 @@ CREATE TABLE bundle_versions (
     -- number: later versions have higher ones, and none is used twice, also after its version went.
     number INTEGER PRIMARY KEY AUTOINCREMENT,
     bundle_id TEXT NOT NULL,
+    -- incarnation: whose version it is (bundles.incarnation). A deleted bundle's versions stay while
+    -- edges run them, also once another bundle has the id. One built again with the same content is
+    -- the later bundle's.
+    incarnation INTEGER NOT NULL,
     head_id TEXT NOT NULL,
     heads_json TEXT NOT NULL,
     feed_runs_json TEXT NOT NULL,

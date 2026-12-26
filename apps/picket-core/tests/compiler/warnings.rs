@@ -300,6 +300,37 @@ async fn a_lowered_budget_keeps_the_current_config() {
     );
 }
 
+/// An edge whose budget has no room for a bundle's new head stays on the one it runs. That is no way
+/// out when the one it runs is a deleted bundle's with the same id: the new configuration waits then,
+/// and never names the deleted bundle's rules for the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edge_over_budget_never_gets_a_deleted_bundles_head_for_the_next_one() {
+    let c = core().await;
+    let e = common::edge::FakeEdge::registered(&c, "e1").await;
+    common::settled(&c).await;
+    save(&c, "manual-block", "||blocked.example^\n").await;
+    let old = build(&c, "block-common").await.unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let before = c.state.edges.publisher.current(&e.id).unwrap();
+    assert_eq!(before.manifest.bundles.get("block-common"), Some(&old));
+    // The bundle is deleted, created again and built before the edge gets a configuration without it.
+    created_again_too_large(&c, "block-common").await;
+    save(&c, "manual-block", "||other.example^\n").await;
+    let new = build(&c, "block-common").await.unwrap();
+    assert_ne!(old, new);
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let view = served_view(&c, &e.id).await;
+    assert_eq!(view["held"]["reason"], "over_budget", "{view}");
+    let kept = &view["kept_bundles"][0];
+    assert_eq!(
+        (&kept["bundle"], &kept["wanted"]),
+        (&json!("block-common"), &json!(new))
+    );
+    assert!(kept["kept"].is_null(), "{view}");
+    let now = c.state.edges.publisher.current(&e.id).unwrap();
+    assert_eq!(now.id, before.id, "the edge's whole configuration stays");
+}
+
 /// #177: the publisher's decision changes together with the object it explains. A render that
 /// ends a budget hold decides before it can publish; while its publication waits for the
 /// database writer, the view still pairs the held object with the hold, and once it commits, the

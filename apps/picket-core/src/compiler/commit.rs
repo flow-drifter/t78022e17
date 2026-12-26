@@ -364,8 +364,8 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                 if prev_head.as_deref() != Some(hb.id.as_str()) && !known {
                     tx.execute(
                         "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash,
-                            published_at, stats_json, last_used_at, definition_json, compiler)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6, ?8, ?9)",
+                            published_at, stats_json, last_used_at, definition_json, compiler, incarnation)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6, ?8, ?9, ?10)",
                         params![
                             b,
                             hb.id,
@@ -375,7 +375,8 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                             now,
                             stats_s,
                             def_json,
-                            super::spec::COMPILER_VERSION
+                            super::spec::COMPILER_VERSION,
+                            incarnation
                         ],
                     )?;
                     let number = tx.last_insert_rowid();
@@ -434,10 +435,11 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                     named.join("; ")
                 ));
             }
-            // The same head built again carries the reading that built it last.
+            // The same head built again carries the reading that built it last, and is this bundle's.
             tx.execute(
-                "UPDATE bundle_versions SET compiler = ?3, left_out = ?4 WHERE bundle_id = ?1 AND head_id = ?2",
-                params![b, head_id2, super::spec::COMPILER_VERSION, left_out],
+                "UPDATE bundle_versions SET compiler = ?3, left_out = ?4, incarnation = ?5
+                  WHERE bundle_id = ?1 AND head_id = ?2",
+                params![b, head_id2, super::spec::COMPILER_VERSION, left_out, incarnation],
             )?;
             alerts.resolve_in(
                 tx,
