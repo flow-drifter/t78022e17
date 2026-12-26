@@ -12,14 +12,21 @@
 //! ([`AllowsStore::spawn_flush`]). Until then the file is moved aside, so that a restart brings back
 //! nothing that ended; one that can't be moved either is [`AllowsStore::stale`]. A start without the
 //! file, but with one moved aside, doesn't know what allows there were ([`AllowsStore::unknown`]).
+//!
+//! What an IP allow opened in the firewall can outlive it: the edge may stop before the helper has
+//! closed it. So the file keeps the entries that no allow lists any more ([`AllowsFile::closing`])
+//! until a reconcile finds them gone ([`AllowsStore::settle`]). A start takes none of them for an entry
+//! of a DNS answer.
 
+use std::collections::HashSet;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 
 use picket_api::logs::{AllowAction, AllowKind, AllowRecord, LogRecord};
@@ -63,12 +70,46 @@ pub fn is_persistence_limit(err: &anyhow::Error) -> bool {
     err.downcast_ref::<PersistenceLimitError>().is_some()
 }
 
+/// A firewall entry of an IP allow: the device's address and the destination.
+pub type Pair = (IpAddr, IpAddr);
+
+/// What an allow of `device` opened. On another network another device may have the same address.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Closing {
+    /// As the allow has it; empty where it isn't known.
+    pub device: Arc<str>,
+    pub src: IpAddr,
+    pub dst: IpAddr,
+}
+
+fn opened(allows: &[StoredAllow]) -> impl Iterator<Item = Closing> + '_ {
+    allows.iter().filter(|a| a.kind == AllowKind::Ip).flat_map(|a| {
+        let device: Arc<str> = a.device.as_str().into();
+        let keys = crate::bypass::allow_keys(a).into_iter();
+        keys.filter_map(move |k| {
+            Some(Closing {
+                device: Arc::clone(&device),
+                src: k.src?,
+                dst: k.dst,
+            })
+        })
+    })
+}
+
 /// The file's shape.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AllowsFile {
     pub version: u32,
     pub allows: Vec<StoredAllow>,
+    /// What allows opened that none of the same device lists any more, until the firewall no longer holds
+    /// it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub closing: Vec<Closing>,
+    /// Any device's entry in the firewall may be one of `closing`: the allows weren't known, or there
+    /// are more than [`MAX_ALLOWS`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unknown: bool,
     /// Fields this release doesn't know, kept (README §2 Compatibility).
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -115,6 +156,17 @@ pub struct StoredAllow {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+impl AllowsFile {
+    /// No more than [`MAX_ALLOWS`] entries to close.
+    fn bound(mut self) -> Self {
+        if self.closing.len() > MAX_ALLOWS {
+            self.closing = Vec::new();
+            self.unknown = true;
+        }
+        self
+    }
+}
+
 /// Where an `allows.json` goes that must not be read again.
 fn aside(path: &Path) -> PathBuf {
     path.with_extension("json.bad")
@@ -130,12 +182,10 @@ pub struct AllowsStore {
     dirty: AtomicBool,
     /// The file that lags could not be moved aside either: a restart would read it.
     stale: AtomicBool,
-    /// See [`Self::unknown`].
-    unknown: bool,
-    /// See [`Self::at_start`].
-    at_start: ArcSwapOption<AllowsFile>,
     /// A [`Self::spawn_flush`] task runs.
     flushing: AtomicBool,
+    /// A [`Self::spawn_settle`] task runs.
+    settling: AtomicBool,
 }
 
 impl AllowsStore {
@@ -143,10 +193,12 @@ impl AllowsStore {
     /// acknowledged, edge.md §12), with a journal line for the unreadable case. One that doesn't
     /// parse is moved aside to `allows.json.bad` for inspection rather than overwritten.
     pub fn load(path: &Path, logs: LogProducer) -> Arc<Self> {
-        let mut unknown = false;
+        let unknown = |unknown| AllowsFile {
+            unknown,
+            ..AllowsFile::default()
+        };
         let file = match fsutil::read_again(|| fsutil::read_bounded(path, MAX_FILE)) {
             Ok(b) => serde_json::from_slice::<AllowsFile>(&b).unwrap_or_else(|e| {
-                unknown = true;
                 let aside = aside(path);
                 tracing::warn!(
                     "{} isn't valid, moving it to {} and starting with no allows: {}",
@@ -157,33 +209,29 @@ impl AllowsStore {
                 if let Err(e) = std::fs::rename(path, &aside) {
                     tracing::warn!("can't move {} aside: {}", path.display(), crate::diag::cap(e));
                 }
-                AllowsFile::default()
+                unknown(true)
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                unknown = std::fs::symlink_metadata(aside(path)).is_ok();
-                AllowsFile::default()
+                unknown(std::fs::symlink_metadata(aside(path)).is_ok())
             }
             Err(e) => {
-                unknown = true;
                 tracing::warn!(
                     "can't read {}, starting with no allows: {}",
                     path.display(),
                     crate::diag::cap(e)
                 );
-                AllowsFile::default()
+                unknown(true)
             }
         };
-        let file = Arc::new(file);
         Arc::new(Self {
             path: path.to_path_buf(),
-            at_start: ArcSwapOption::new(Some(Arc::clone(&file))),
-            current: ArcSwap::new(file),
+            current: ArcSwap::from_pointee(file),
             write: Mutex::new(()),
             logs,
             dirty: AtomicBool::new(false),
             stale: AtomicBool::new(false),
-            unknown,
             flushing: AtomicBool::new(false),
+            settling: AtomicBool::new(false),
         })
     }
 
@@ -214,7 +262,18 @@ impl AllowsStore {
         Ok(())
     }
 
+    /// `f`, which replaces the current file, with what the firewall may still hold of the allows it
+    /// ends or takes an address from.
+    fn closing(&self, mut f: AllowsFile) -> AllowsFile {
+        let cur = self.current.load();
+        let mut listed: HashSet<Closing> = opened(&f.allows).collect();
+        let before = cur.closing.iter().cloned().chain(opened(&cur.allows));
+        f.closing = before.filter(|c| listed.insert(c.clone())).collect();
+        f.bound()
+    }
+
     fn save(&self, f: AllowsFile) -> Result<()> {
+        let f = self.closing(f);
         self.write_file(&f)?;
         self.current.store(Arc::new(f));
         Ok(())
@@ -235,6 +294,7 @@ impl AllowsStore {
 
     /// Publishes a held update under `write`, retaining it in memory if the file lags.
     fn save_held(&self, f: AllowsFile) -> bool {
+        let f = self.closing(f);
         let landed = self.write_held(&f).inspect_err(|e| {
             tracing::warn!(
                 "{}; the change holds in memory and the write is retried",
@@ -378,26 +438,57 @@ impl AllowsStore {
         self.dirty.load(Ordering::Acquire)
     }
 
-    /// Whether the start couldn't tell which allows there were: the file was unreadable or moved
+    /// Whether a start couldn't tell which allows there were: the file was unreadable or moved
     /// aside. An entry the firewall still has may then be any device's allow.
     pub fn unknown(&self) -> bool {
-        self.unknown
+        self.current.load().unknown
     }
 
-    /// The allows as they were loaded, until the firewall is seeded: what it holds may be theirs,
-    /// although they ended or lost the address since.
-    pub fn at_start(&self) -> Option<Arc<AllowsFile>> {
-        self.at_start.load_full()
-    }
-
-    /// The firewall is seeded. If the start didn't know the allows, the next one does: the file is
-    /// written again.
-    pub fn seeded(self: &Arc<Self>) {
-        self.at_start.store(None);
-        if self.unknown {
-            self.dirty.store(true, Ordering::Release);
-            self.spawn_flush();
+    /// Forgets what no longer has to be closed. `open`: the entries the firewall held, read after `seen`
+    /// was current, that aren't accounted for otherwise. Nothing changes if the write fails, or if the
+    /// allows changed since: one granted and ended again meanwhile has an entry that wasn't read.
+    pub fn settle(&self, seen: &Arc<AllowsFile>, open: &HashSet<Pair>) -> Result<()> {
+        let _g = self.write.lock().unwrap_or_else(PoisonError::into_inner);
+        if !Arc::ptr_eq(&self.current.load(), seen) {
+            return Ok(());
         }
+        let mut f = AllowsFile::clone(seen);
+        f.closing.retain(|c| open.contains(&(c.src, c.dst)));
+        if f.unknown {
+            // From here on they are known.
+            let device: Arc<str> = "".into();
+            f.closing = open
+                .iter()
+                .map(|&(src, dst)| Closing {
+                    device: Arc::clone(&device),
+                    src,
+                    dst,
+                })
+                .collect();
+            f.unknown = false;
+            f = f.bound();
+        }
+        if f != **seen {
+            f.version = 1;
+            self.write_file(&f)?;
+            self.current.store(Arc::new(f));
+        }
+        Ok(())
+    }
+
+    /// [`Self::settle`] in the background, one at a time: a disk that hangs holds up nobody. A reconcile
+    /// that comes while one runs leaves it to the next.
+    pub fn spawn_settle(self: &Arc<Self>, seen: Arc<AllowsFile>, open: HashSet<Pair>) {
+        if self.settling.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let me = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = me.settle(&seen, &open) {
+                tracing::debug!("{}", crate::diag::cap_chain(&e));
+            }
+            me.settling.store(false, Ordering::Release);
+        });
     }
 
     /// Whether a restart would bring back what has ended.
@@ -492,7 +583,7 @@ impl AllowsStore {
         self.save_held(AllowsFile {
             version: 1,
             allows: kept,
-            extra: cur.extra.clone(),
+            ..AllowsFile::clone(&cur)
         });
         for a in &ended {
             self.log(a, action, via);
@@ -674,6 +765,47 @@ pub(crate) mod tests {
         s.end(&["a-huge".into()], AllowAction::Revoked, "core");
         assert!(!s.dirty() && !s.stale(), "written once it can be");
         assert!(!AllowsStore::load(&p, logs).unknown());
+    }
+
+    /// What an allow opened is remembered until the firewall is seen without it, or an allow of the same
+    /// device lists it again.
+    #[test]
+    fn an_ended_allows_entries_are_remembered_until_they_are_gone() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("allows.json");
+        let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
+        let s = AllowsStore::load(&p, logs.clone());
+        let closing = || -> Vec<(String, String)> {
+            let stored = AllowsStore::load(&p, logs.clone()).snapshot();
+            let c = stored.closing.iter();
+            c.map(|c| (c.device.to_string(), c.src.to_string())).collect()
+        };
+        let mut a = allow("a-1", AllowKind::Ip, 3600);
+        a.addresses = vec!["192.168.1.140".into(), "192.168.1.141".into()];
+        let is = |src: &str| (a.device.clone(), src.to_owned());
+        s.upsert(a.clone()).unwrap();
+        // Another device has the address on another network.
+        let mut other = allow("a-2", AllowKind::Ip, 3600);
+        other.device = "aa:bb:cc:dd:ee:03".into();
+        other.addresses = vec!["192.168.1.141".into()];
+        s.upsert(other).unwrap();
+        let mut moved = a.clone();
+        moved.addresses.pop();
+        s.commit_held(&[(moved, None)], &[], AllowAction::Changed, "")
+            .unwrap();
+        assert_eq!(closing(), [is("192.168.1.141")]);
+        let read = s.snapshot();
+        s.end(&["a-1".into()], AllowAction::Revoked, "core");
+        assert_eq!(closing(), [is("192.168.1.141"), is("192.168.1.140")]);
+        // Read before the second one ended.
+        s.settle(&read, &HashSet::new()).unwrap();
+        assert_eq!(closing().len(), 2);
+        let pair = |src: &str| -> Pair { (src.parse().unwrap(), "100.100.100.100".parse().unwrap()) };
+        s.settle(&s.snapshot(), &HashSet::from([pair("192.168.1.140")]))
+            .unwrap();
+        assert_eq!(closing(), [is("192.168.1.140")], "still there");
+        s.upsert(a.clone()).unwrap();
+        assert!(closing().is_empty(), "an allow lists it");
     }
 
     /// An allow extended while expiry runs is judged as extended: expiry never ends an allow
