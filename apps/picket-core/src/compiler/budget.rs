@@ -15,7 +15,9 @@
 //! - When that isn't enough (a config change added a bundle, or the edge's budgets were lowered
 //!   below what it runs), the whole object holds: the edge keeps its current config, later config
 //!   changes for it wait too, and the alert says changes are waiting ([`Resolved::hold`]). An edge
-//!   with no config yet gets one without the bundles that don't fit (largest first).
+//!   with no config yet gets one without the bundles that don't fit (largest first). Where the
+//!   verdict sets' overlays alone pass its overlay budget, no bundle could stay, so its first config
+//!   waits until those sets are compacted or the budget is raised.
 //! - If required verdict directories alone exceed the bundle budget, core holds the entire
 //!   configuration, including its first publication and unrelated policy updates. Every edge
 //!   needs every synced provider's set; omitting a directory would drop required verdicts.
@@ -74,7 +76,8 @@ pub struct Resolved {
     /// (bundle, kept head or "", wanted head).
     pub kept: Vec<(String, String, String)>,
     /// The edge keeps its whole current config: a bundle new to it doesn't fit, or its budgets
-    /// were lowered below what it runs (the bundle named first in the alert).
+    /// were lowered below what it runs, or its first config waits as the verdict sets' overlays alone
+    /// don't fit (the bundle named first in the alert).
     pub hold: Option<String>,
     /// Required directory bytes when even the synced verdict sets alone cannot fit.
     pub verdict_directory_hold: Option<u64>,
@@ -124,7 +127,7 @@ pub fn resolve(
     }
     match named {
         Some(n) => keep_named(&fit, current, n, heads, out),
-        None => leave_out(&fit, heads, out),
+        None => leave_out(&fit, current, heads, out),
     }
 }
 
@@ -294,14 +297,19 @@ fn blame(fit: &Fit<'_>, current: &Heads, n: &Heads, heads: &Heads, out: &mut Res
     }
 }
 
-/// No config yet: leave out the bundles that add most, until it fits.
-fn leave_out(fit: &Fit<'_>, mut heads: Heads, mut out: Resolved) -> Resolved {
+/// No config yet: leave out the bundles that add most, until it fits. When the verdict sets' share
+/// alone passes the overlay budget, leaving bundles out can't help: the first config is held
+/// ([`blame`]), as one without its bundles would filter nothing.
+fn leave_out(fit: &Fit<'_>, current: &Heads, mut heads: Heads, mut out: Resolved) -> Resolved {
+    if fit.overlay_over(&Heads::new()) {
+        blame(fit, current, &Heads::new(), &heads, &mut out);
+        return fit.finish(out, heads);
+    }
     while !fit.fits(&heads) {
         let worst = heads
             .iter()
             .map(|(b, h)| (fit.excess(&heads, h, None), b.clone()))
             .max_by(|x, y| x.0.cmp(&y.0).then(y.1.cmp(&x.1)));
-        // None left: only a fixed share passes a budget, which leaving bundles out can't help.
         let Some((_, b)) = worst else {
             break;
         };
@@ -609,6 +617,30 @@ mod tests {
             "one rebase is enough: {:?}",
             r.rebase_sets
         );
+        // The same for an edge without a config: its first one waits, with every bundle, as leaving
+        // them out can't help.
+        let r = resolve(
+            &budgets(&[("q9", 3), ("q2", 3)]),
+            &needed,
+            &current,
+            None,
+            &sizes0,
+            &BTreeMap::new(),
+        );
+        assert_eq!(r.hold.as_deref(), Some("a"));
+        assert_eq!(r.heads, current);
+        assert_eq!(r.kept, [("a".into(), String::new(), "a1".into())]);
+        assert_eq!(r.rebase_sets.len(), 1);
+        // Sets that fit without the bundle's overlay: it gets a config without the bundle.
+        let r = resolve(
+            &budgets(&[("q9", 4)]),
+            &needed,
+            &current,
+            None,
+            &sizes,
+            &BTreeMap::new(),
+        );
+        assert!(r.hold.is_none() && r.heads.is_empty());
         // Within the budget: nothing asked.
         let r = resolve(
             &budgets(&[("q9", 1)]),
