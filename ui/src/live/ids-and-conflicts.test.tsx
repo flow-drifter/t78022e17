@@ -8,7 +8,7 @@ import { feedIntentView, providerIntentView } from "@/test/feed-core";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { LiveApp } from "./app";
 import { buildFinderResults } from "./finder-index";
-import { nextIntentConflict, resolveIntentChangedConflict } from "./intent-conflict";
+import { findProviderConflicts, nextIntentConflict, resolveIntentChangedConflict } from "./intent-conflict";
 
 const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -584,6 +584,36 @@ describe("concurrent feed and feed provider settings conflict protection (#1303)
 
     const puts = api.calls.filter((c) => c.method === "PUT" && c.path === "/feed-providers/lists");
     expect(puts.every((p) => p.query.get("base_revision") !== null)).toBe(true);
+  });
+
+  it("takes a new address by one and a credential by the other for a conflict, and a header's name in any case", () => {
+    const provider = (config: object, over: object = {}) => ({
+      id: "p",
+      name: "P",
+      module: "http",
+      config: { url: "https://a.example/list", headers: { Authorization: "${secret:a}", Accept: "text/plain" }, ...config },
+      ...over,
+    });
+    const headers = (h: object) => ({ headers: { Authorization: "${secret:a}", Accept: "text/plain", ...h } });
+    const base = provider({});
+    const moved = provider({ url: "https://b.example/list" });
+    const rekeyed = provider(headers({ Authorization: "${secret:b}" }));
+    const both = ["config.headers.Authorization", "config.url"];
+    expect(findProviderConflicts(base, moved, rekeyed)).toEqual(both);
+    expect(findProviderConflicts(base, rekeyed, moved)).toEqual(both);
+    const github = (config: object) => ({ id: "p", name: "P", module: "github", config: { owner: "o", repo: "lists", ...config } });
+    expect(findProviderConflicts(github({}), github({ repo: "other" }), github({ token: "${secret:t}" }))).toEqual(["config.repo", "config.token"]);
+    // A header that holds no secret goes to a new address without harm.
+    expect(findProviderConflicts(base, moved, provider(headers({ Accept: "text/csv" })))).toEqual([]);
+    expect(findProviderConflicts(base, moved, provider({}, { name: "Q" }))).toEqual([]);
+    expect(findProviderConflicts(base, moved, moved)).toEqual([]);
+
+    const added = (name: string, value: string) => provider(headers({ [name]: value }));
+    expect(findProviderConflicts(base, added("X-Key", "${secret:k}"), added("x-key", "${secret:l}"))).toEqual(["config.headers.X-Key"]);
+    expect(findProviderConflicts(base, added("X-Key", "${secret:k}"), added("X-Other", "${secret:l}"))).toEqual([]);
+    // An empty set of headers isn't a value of its own that both would change.
+    const only = (h: object) => provider({ headers: h });
+    expect(findProviderConflicts(only({}), only({ "X-Key": "${secret:k}" }), only({ "X-Other": "${secret:l}" }))).toEqual([]);
   });
 
   it("computes overlapping fields on fallback 409 intent_changed and avoids incrementing count on unchanged revision", () => {
