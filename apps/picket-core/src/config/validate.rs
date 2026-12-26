@@ -603,10 +603,16 @@ pub fn is_operator(s: &str) -> bool {
 /// Ids the API's own paths take. `GET /edges/pending` lists the keys waiting for approval and
 /// `POST /feeds/import` makes a feed from a file, so an edge or a feed so named couldn't be read,
 /// replaced or deleted at `/edges/{id}` or `/feeds/{id}`: those requests would reach the other
-/// operation. Refused when the entity is saved.
-pub const RESERVED_IDS: &[(&str, &str)] = &[("edge", "pending"), ("feed", "import")];
+/// operation. Filters take `all` and `each` for every edge, so an edge so named couldn't be
+/// selected alone. Refused when the entity is saved.
+pub const RESERVED_IDS: &[(&str, &str)] = &[
+    ("edge", "pending"),
+    ("edge", "all"),
+    ("edge", "each"),
+    ("feed", "import"),
+];
 
-/// Why `id` can't name an `entity`, when the API uses it for a path of its own.
+/// Why `id` can't name an `entity`, when the API uses it for something of its own.
 fn check_reserved(o: &mut Out, entity: &str, id: &str, field: &str) {
     if RESERVED_IDS.contains(&(entity, id)) {
         o.err(
@@ -614,10 +620,7 @@ fn check_reserved(o: &mut Out, entity: &str, id: &str, field: &str) {
             id,
             Some(field),
             "reserved_id",
-            format!(
-                "{id:?} can't be used as the {field} of a {entity}: the API uses /{entity}s/{id} for \
-                 something else"
-            ),
+            format!("{id:?} can't be used as the {field} of a {entity}: the API uses it for something else"),
         );
     }
 }
