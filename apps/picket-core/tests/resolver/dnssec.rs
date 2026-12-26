@@ -1954,6 +1954,8 @@ async fn an_nxdomain_needs_its_zones_soa() {
         .extend(of_zone.authorities.into_iter().filter(soa));
     let mut beside = without(denial("gone5.test.", RecordType::A));
     beside.answers = w.answer_message(&name("www.test."), RecordType::A).answers;
+    let mut expanded = w.answer_message(&name("a.wdata.test."), RecordType::A);
+    expanded.queries = vec![Query::query(name("bits.test."), RecordType::A)];
     let cases = [
         ("NXDOMAIN", denial("gone.test.", RecordType::A), "secure"),
         ("NODATA", denial("www.test.", RecordType::AAAA), "secure"),
@@ -1986,6 +1988,7 @@ async fn an_nxdomain_needs_its_zones_soa() {
         ("NXDOMAIN, an SOA of no zone", no_zone, "bogus"),
         ("NXDOMAIN, an SOA of no zone and its own", two_soas, "bogus"),
         ("NXDOMAIN beside an answer, no SOA", beside, "bogus"),
+        ("another name's answer", expanded, "bogus"),
         (
             "NODATA of an empty name, no SOA",
             without(denial("ent.test.", RecordType::MX)),

@@ -1478,11 +1478,12 @@ type RrsetKey = (Name, RecordType);
 /// What a response's answer section says about its question (issue #138).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Shape {
-    /// hickory judges the response as it is: no alias, a CNAME chain ending in data, or a CNAME
-    /// question without a DNAME.
+    /// hickory judges the response as it is: an answer or a denial without an alias, a CNAME chain ending in
+    /// data, or a CNAME question without a DNAME.
     Plain,
     /// An alias chain judged part by part ([`parts`]): a CNAME chain ending in a denial
-    /// (NXDOMAIN or NODATA), or any chain through a DNAME.
+    /// (NXDOMAIN or NODATA), or any chain through a DNAME. Or a denial with records that don't answer the
+    /// question, whose chain is empty.
     Aliased {
         /// The chain's signed RRsets, in order: each alias (a DNAME for the CNAMEs synthesised
         /// from it), then the data at its end, if any.
@@ -1560,7 +1561,12 @@ const CONTRADICTS: &str = "NXDOMAIN with an answer of the question's type";
 fn shape(query: &Query, m: &Message) -> Shape {
     let qtype = query.query_type();
     let nx = m.metadata.response_code == ResponseCode::NXDomain;
-    if qtype == RecordType::ANY || !(nx || m.metadata.response_code == ResponseCode::NoError) {
+    if !(nx || m.metadata.response_code == ResponseCode::NoError) {
+        return Shape::Plain;
+    }
+    let of_name =
+        |r: &Record, name: &Name| r.record_type() != RecordType::RRSIG && r.name.to_lowercase() == *name;
+    if qtype == RecordType::ANY && m.answers.iter().any(|r| of_name(r, &query.name().to_lowercase())) {
         return Shape::Plain;
     }
     // The CNAME at a name, and the name a DNAME above it rewrites it to with that DNAME's owner.
@@ -1577,7 +1583,8 @@ fn shape(query: &Query, m: &Message) -> Shape {
             Ok((cname, Some((to, owner)))) if !nx && cname.as_ref().is_none_or(|t| *t == to) => {
                 aliased(m, vec![(owner, RecordType::DNAME)], &[name], None)
             }
-            Ok(_) => Shape::Plain,
+            Ok((Some(_), _)) => Shape::Plain,
+            Ok((None, _)) => unanswered(m, name),
         };
     }
     let mut chain: Vec<RrsetKey> = Vec::new();
@@ -1620,10 +1627,22 @@ fn shape(query: &Query, m: &Message) -> Shape {
             chain.push(alias);
         }
     };
-    if chain.is_empty() {
-        Shape::Plain
-    } else {
-        aliased(m, chain, &synthesised, denied)
+    match denied {
+        Some(name) if chain.is_empty() => unanswered(m, name),
+        denied => aliased(m, chain, &synthesised, denied),
+    }
+}
+
+/// The shape of a denial of `name` without an alias. Records in its answer section are of other names or
+/// types, so it is judged apart from them.
+fn unanswered(m: &Message, name: Name) -> Shape {
+    if m.answers.is_empty() {
+        return Shape::Plain;
+    }
+    match aliased(m, Vec::new(), &[], Some(name)) {
+        // Too many records to judge can't hold back what hickory says of the denial.
+        Shape::Unfollowed(why) => Shape::Contradicts(why),
+        shape => shape,
     }
 }
 
@@ -2684,6 +2703,29 @@ mod tests {
             shape_of("a.test.", TA, ServFail, vec![cname("a.test.", "b.test.")]),
             Shape::Plain
         );
+        // Records that don't answer the question stand beside a denial of its name.
+        for qtype in [TA, TC, RecordType::ANY] {
+            for rcode in [NoError, NXDomain] {
+                assert_eq!(
+                    shape_of("a.test.", qtype, rcode, vec![a("b.test.")]),
+                    Shape::Aliased {
+                        chain: vec![],
+                        denied: Some(n("a.test.")),
+                        strays: vec![(n("b.test."), TA)],
+                    },
+                    "{qtype} {rcode}"
+                );
+            }
+        }
+        assert_eq!(
+            shape_of("a.test.", RecordType::ANY, NoError, vec![a("a.test.")]),
+            Shape::Plain
+        );
+        let many = (0..=MAX_STRAYS).map(|i| a(&format!("b{i}.test."))).collect();
+        assert!(matches!(
+            shape_of("a.test.", TA, NoError, many),
+            Shape::Contradicts(_)
+        ));
         // A CNAME question: its CNAME is the answer (hickory's judgement); NXDOMAIN beside it is
         // a contradiction.
         assert_eq!(
@@ -2846,7 +2888,7 @@ mod tests {
         // A DNAME doesn't rewrite its own owner, and the closest one applies.
         assert_eq!(
             shape_of("d.test.", TA, NoError, vec![d()]),
-            Shape::Plain,
+            aliased(&[], Some("d.test."), &[dn]),
             "no alias at the name"
         );
         assert_eq!(
