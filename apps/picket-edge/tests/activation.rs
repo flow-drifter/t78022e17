@@ -8866,6 +8866,68 @@ async fn a_bundle_added_while_another_compacts_fits_beside_the_compacted_overlay
     r.shutdown().await;
 }
 
+/// #2518: core lowers `overlay_budget_mib` together with the compaction that makes it fit. The
+/// overlays held to it are the ones the config leaves, not those of the versions it replaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lower_overlay_budget_goes_live_with_the_compaction_that_fits_it() {
+    lowered_overlay_budget(1 << 20, 1 << 20, true).await;
+}
+
+/// #2518: the same with every hot shard split. The first split starts a batch, beside shards whose
+/// overlays the later ones drop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lower_overlay_budget_goes_live_with_the_split_that_fits_it() {
+    lowered_overlay_budget(16, 4, false).await;
+}
+
+/// `staged`: the profile changes too, so the new version goes live only with the config.
+async fn lowered_overlay_budget(shard: u64, next_shard: u64, staged: bool) {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let base: Vec<String> = (0..64).map(|i| format!("||k{i}.b.demo^")).collect();
+    let b1 = build_sharded("b", &str_refs(&base), None, shard);
+    let b2 = overlaid(&b1, &base, "b", 3 << 20);
+    let b3 = build_sharded("b", &str_refs(&b2.lines), None, next_shard);
+    let cfg = |id: &str, overlays: u32| {
+        let mut c = config(&up, json!({"b": id}));
+        c["memory"] = json!({"bundle_budget_mib": 64, "overlay_budget_mib": overlays});
+        c
+    };
+    let b2_id = publish(&core, &b2.head, &b2.store);
+    let cfg1 = core.set_config(&cfg(&b2_id, 4));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &b2_id).await;
+
+    let b3_id = publish(&core, &b3.head, &b3.blobs);
+    let mut c2 = cfg(&b3_id, 1);
+    if staged {
+        let a = build_bundle("a", &["||one.example^"], None);
+        c2["bundles"]["a"] = json!(publish(&core, &a.head, &a.blobs));
+        c2["profiles"]["default"]["block"] = json!(["a", "b"]);
+    }
+    let cfg2 = core.set_config(&c2);
+    core.changed(&cfg2);
+    let refused = || {
+        let failed = events(&core, "activation_failed");
+        failed.into_iter().find(|e| e["stage"] == "budget")
+    };
+    let live = |r: &Running| r.edge.active().object_id.as_deref() == Some(cfg2.as_str());
+    assert!(wait_until(T, || live(&r) || refused().is_some()).await);
+    assert_eq!(refused(), None);
+    assert_eq!(r.edge.active().bundles.get("b").unwrap().overlay_bytes(), 0);
+    assert!(blocked(&r, "b5.demo").await);
+
+    // The limit itself holds: the version with the overlays is refused under it.
+    let cfg3 = core.set_config(&cfg(&b2_id, 1));
+    core.changed(&cfg3);
+    assert!(wait_until(T, || refused().is_some()).await);
+    assert!(live(&r));
+    r.shutdown().await;
+}
+
 /// #153 §5.5: a reader holding the state (as a query in flight does) keeps the replaced shard
 /// through a one-to-eight split, and the eight through the merge back. Each replaced part held
 /// past `wait_freed` stays counted, every shared allocation once, until the reader lets go, and

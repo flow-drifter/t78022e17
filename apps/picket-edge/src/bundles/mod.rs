@@ -1942,6 +1942,14 @@ impl BundleManager {
         g.iter().find(|(k, _)| k == bundle).map(|(_, b)| Arc::clone(b))
     }
 
+    /// The version of `bundle` built and not published yet: staged, or in the batch under way.
+    fn next_of(&self, bundle: &str) -> Option<Arc<Bundle>> {
+        let g = self.staged.lock().unwrap_or_else(PoisonError::into_inner);
+        let staged = g.iter().find(|(k, _)| k == bundle).map(|(_, b)| Arc::clone(b));
+        drop(g);
+        staged.or_else(|| self.pending_of(bundle))
+    }
+
     /// Drops `bundle`'s version the batch under way has built, if any.
     fn unpend(&self, bundle: &str) {
         self.pending
@@ -6080,7 +6088,7 @@ impl BundleManager {
                             cfg,
                             bundle,
                             FitCandidate::Built(&next),
-                            next.overlay_bytes(),
+                            self.target_overlays(cfg, bundle, &next, cold_ok),
                             ServingPeak::Beside(&b),
                         )
                         .await
@@ -6618,12 +6626,20 @@ impl BundleManager {
         let mut steady_seen = HashMap::new();
         let mut full_seen = HashMap::new();
         let mut overlays = 0usize;
-        for (name, bundle) in &active.bundles.bundles {
-            if cfg.bundles.contains_key(&**name) {
-                bundle.allocations(&mut full_seen);
-                bundle.without_overrides().allocations(&mut steady_seen);
-                overlays = overlays.saturating_add(bundle.overlay_bytes());
+        for name in cfg.bundles.keys() {
+            let serving = active.bundles.get(name).cloned();
+            if let Some(b) = &serving {
+                b.allocations(&mut full_seen);
             }
+            // The version that goes live with this config, which no step changes any more.
+            let Some(next) = self.next_of(name).or(serving) else {
+                continue;
+            };
+            next.allocations(&mut full_seen);
+            next.without_overrides()
+                .without_previous()
+                .allocations(&mut steady_seen);
+            overlays = overlays.saturating_add(next.overlay_bytes());
         }
         let cache_tables = self.entities.allocations(&mut steady_seen);
         let _ = self.entities.allocations(&mut full_seen);
