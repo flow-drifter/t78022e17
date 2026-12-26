@@ -135,7 +135,7 @@ fn condition_severity(c: &Condition) -> Option<Severity> {
     if c.kind == condition_kind::LISTENER_FAILED && c.key.as_deref() == Some(DNS_LISTENER) {
         return Some(Severity::Critical);
     }
-    if silent_block(c) {
+    if silent_block(c) || early_block(c) {
         return Some(Severity::Warning);
     }
     condition_alert(&c.kind).map(|(_, severity)| severity)
@@ -144,6 +144,12 @@ fn condition_severity(c: &Condition) -> Option<Severity> {
 /// Whether an `enforce` network's block is complete and only sends no reply (UniFi's action *Block*).
 fn silent_block(c: &Condition) -> bool {
     c.kind == condition_kind::FW_CATCH_ALL && c.detail.as_ref().and_then(Value::as_str) == Some("drop")
+}
+
+/// Whether an `enforce` network's block is complete but stands above other policies, so it holds and
+/// Picket can't open anything.
+fn early_block(c: &Condition) -> bool {
+    c.kind == condition_kind::FW_CATCH_ALL && c.detail.as_ref().and_then(Value::as_str) == Some("early")
 }
 
 /// `c` as the edge reported it, with its [`condition_severity`].
@@ -373,6 +379,10 @@ fn condition_title(c: &Condition, name: &str) -> String {
             "{}'s block drops connections without a reply, so refused ones time out",
             format_catch_all_subject(c.key.as_deref())
         ),
+        "fw_catch_all" if early_block(c) => format!(
+            "{}'s Block All stands above other policies, so Picket can't open anything",
+            format_catch_all_subject(c.key.as_deref())
+        ),
         "fw_catch_all" => format!(
             "{}'s catch-all isn't a Block All policy with action Reject",
             format_catch_all_subject(c.key.as_deref())
@@ -597,6 +607,12 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
             "The block works, but a device waits for a refused connection to time out. For refused connections to fail \
              at once, end {}'s zone → External policies in the UniFi Network app with a Block All policy. \
              Use the action Reject for it, not Block.",
+            format_catch_all_subject(c.key.as_deref())
+        )),
+        "fw_catch_all" if early_block(c) => Some(format!(
+            "The block refuses everything, also what Picket allows, and the policies below it never apply. In \
+             {}'s zone → External policies in the UniFi Network app, move the Block All policy below all the others, \
+             or remove those below it.",
             format_catch_all_subject(c.key.as_deref())
         )),
         "fw_catch_all" => Some(format!(
@@ -4003,6 +4019,7 @@ mod tests {
     #[test]
     fn fw_catch_all_says_what_is_wrong_with_the_block() {
         let missing = "'s catch-all isn't a Block All policy with action Reject";
+        let early = "'s Block All stands above other policies, so Picket can't open anything";
         let silent = "'s block drops connections without a reply, so refused ones time out";
         for (key, subject) in [
             ("br0:ipv4", "br0 (IPv4)"),
@@ -4013,6 +4030,12 @@ mod tests {
             for (found, severity, title, step) in [
                 ("allow", Severity::Critical, missing, "Add a Block All policy"),
                 ("partial", Severity::Critical, missing, "Add a Block All policy"),
+                (
+                    "early",
+                    Severity::Warning,
+                    early,
+                    "move the Block All policy below",
+                ),
                 ("drop", Severity::Warning, silent, "Use the action Reject"),
             ] {
                 let c = fw_catch_all(key, found);

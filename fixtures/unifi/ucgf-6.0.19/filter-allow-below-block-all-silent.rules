@@ -1,6 +1,6 @@
 # Reconstructed from issue #254 excerpts — UCG-Fiber 6.0.19 filter: user Allow policy below Block All (both logging=false, report_flow=false).
 # Expect: Block All stays above Picket (never overridden), jump lands above PREDEF_FW_RULE NFLOG;
-# reports fw_catch_all: allow and unifi_conflict: shadowed_rules.
+# reports fw_catch_all: early and unifi_conflict: shadowed_rules.
 -P INPUT ACCEPT
 -P FORWARD ACCEPT
 -P OUTPUT ACCEPT

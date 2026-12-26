@@ -497,7 +497,7 @@ pub struct CatchAllFinding {
     pub interface: String,
     /// `ipv4` or `ipv6`.
     pub family: String,
-    /// `allow`, `drop` or `partial`.
+    /// `allow`, `partial`, `early` (a complete block above other policies) or `drop`.
     pub found: String,
 }
 

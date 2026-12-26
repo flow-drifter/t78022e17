@@ -136,7 +136,7 @@ fn earlier_broad_deny_is_a_shadowed_rules_conflict() {
     let rules = g.chain(Family::V4, WAN);
     assert!(pos(&rules, "Block everything") < pos(&rules, "PICKET-MON"));
     assert!(!rules.iter().any(|r| r.contains("PICKET-FWD")), "{rules:#?}");
-    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "ipv4", "allow")]);
+    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "ipv4", "early")]);
 }
 
 #[test]
@@ -389,6 +389,79 @@ fn allow_policy_below_the_block_all_leaves_it_above_picket() {
     assert_eq!(r.conditions.unifi_conflict, vec!["shadowed_rules".to_string()]);
     assert!(r.conditions.fw_layout_unknown.is_empty());
     assert!(r.rules_ok);
+}
+
+/// With policies below it, a Block All is reported as `early` only when it is sure to refuse all the
+/// network's traffic. Else the network counts as one without a block, as before.
+#[test]
+fn only_a_sure_block_all_above_other_policies_is_early() {
+    let block = "-A UBIOS_LAN_WAN_USER -m comment --comment 00000001095216670480 -j REJECT --reject-with icmp-port-unreachable";
+    let base = fx("ucgf-6.0.19/filter-allow-below-block-all-silent.rules");
+    assert!(base.contains(block));
+    let silent = || {
+        ucgf(
+            "filter-allow-below-block-all-silent.rules",
+            "filter6-allow-below-block-all-silent.rules",
+        )
+    };
+    let above = |rule: &str| format!("-A UBIOS_LAN_WAN_USER {rule}\n{block}");
+    let long = format!("-m comment --comment \"{}\" -j ACCEPT", "x".repeat(20_000));
+    for (rules, expected) in [
+        (block.to_owned(), "early"),
+        (
+            block.replace("REJECT --reject-with icmp-port-unreachable", "DROP"),
+            "early",
+        ),
+        // Nothing passes at these, or not from this network.
+        (
+            above("-p tcp --dport 25 -m comment --comment 00000001095216670479 -j DROP"),
+            "early",
+        ),
+        (
+            above("-i br99 -m comment --comment 00000001095216670479 -j ACCEPT"),
+            "early",
+        ),
+        // An Allow above the block, or a rule that may let traffic pass or can't be read.
+        (
+            above("-m comment --comment 00000001095216670479 -j ACCEPT"),
+            "allow",
+        ),
+        (
+            above("-p tcp --dport 443 -m comment --comment 00000001095216670479 -j ACCEPT"),
+            "allow",
+        ),
+        (above("-j RETURN"), "allow"),
+        (above("-j UBIOS_LAN_LAN_USER"), "allow"),
+        // A block that isn't complete, or no policy of UniFi's.
+        (
+            block.replace("-m comment", "-m conntrack --ctstate NEW -m comment"),
+            "allow",
+        ),
+        (block.replace("00000001095216670480", "quarantine"), "allow"),
+        (block.replace("-m comment", "-p tcp -m comment"), "allow"),
+    ] {
+        let mut g = silent();
+        g.b.set_table(Family::V4, TableName::Filter, &base.replace(block, &rules));
+        let r = g.apply(&req(&[("br0", FwMode::Enforce)]));
+        let v4: Vec<_> = r
+            .conditions
+            .fw_catch_all
+            .iter()
+            .filter(|f| f.family == "ipv4")
+            .cloned()
+            .collect();
+        assert_eq!(v4, [found("br0", "ipv4", expected)], "{rules}");
+        assert!(no_jumps(&g, Family::V4), "Enforce opens nothing: {rules}");
+    }
+    let mut g = silent();
+    let mut t = g.b.table(Family::V4, TableName::Filter);
+    let c = t.chains.iter_mut().find(|c| c.name == WAN).unwrap();
+    c.rules.insert(0, (long, 0));
+    g.b.st().tables.insert((Family::V4, TableName::Filter), t);
+    let r = g.apply(&req(&[("br0", FwMode::Enforce)]));
+    // Such a rule leaves no place at all.
+    assert!(!r.conditions.fw_catch_all.iter().any(|f| f.family == "ipv4"));
+    assert_eq!(r.conditions.fw_layout_unknown, ["br0"]);
 }
 
 #[test]
@@ -943,14 +1016,14 @@ fn ucgf_6019_default_allow_silent_drop_and_allow_below_block_all() {
     }
 
     // Silent Allow below Block All (IPv4 + IPv6): Block All is never overridden; jump goes above
-    // predefined default with fw_catch_all: allow and shadowed_rules.
+    // predefined default with fw_catch_all: early and shadowed_rules.
     let mut g = ucgf(
         "filter-allow-below-block-all-silent.rules",
         "filter6-allow-below-block-all-silent.rules",
     );
     let r = g.apply(&req(&[("br0", FwMode::Enforce)]));
     assert!(r.rules_ok, "{r:?}");
-    assert_eq!(r.conditions.fw_catch_all, found_both("br0", "allow"));
+    assert_eq!(r.conditions.fw_catch_all, found_both("br0", "early"));
     assert_eq!(r.conditions.unifi_conflict, vec!["shadowed_rules".to_string()]);
     for f in [Family::V4, Family::V6] {
         let rules = g.chain(f, "UBIOS_LAN_WAN_USER");
