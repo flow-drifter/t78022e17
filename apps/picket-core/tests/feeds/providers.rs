@@ -4363,6 +4363,34 @@ async fn a_list_names_the_files_it_includes() {
     assert_eq!(status["includes"], includes, "{status}");
 }
 
+/// A manual feed whose file is saved empty names no included files any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_emptied_file_names_no_includes() {
+    let c = core_with(None, None).await;
+    common::feeds::create_feed(&c, json!({"id": "own", "name": "Own", "format": "adblock"})).await;
+    let mut base = Value::Null;
+    for (n, text, files) in [
+        (1, "!#include part-1.txt\n||ads.example^\n", json!(1)),
+        (2, "", json!(0)),
+    ] {
+        let r = ui(&c, Method::PUT, "/feeds/own/file")
+            .base_version(&base)
+            .header("content-type", "text/plain")
+            .body(text)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        base = r.json::<Value>().await.unwrap()["version"].clone();
+        wait_until("the run", || async {
+            runs(&c, "own").await == n && !c.state.feeds.is_busy("own")
+        })
+        .await;
+        let status = get_json(&c, "/feeds/own/status").await;
+        assert_eq!(status["includes"]["files"], files, "{status}");
+    }
+}
+
 /// The check of a new URL that reads a file no feed can have doesn't fetch it again for its format.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_url_of_an_empty_file_is_downloaded_once() {

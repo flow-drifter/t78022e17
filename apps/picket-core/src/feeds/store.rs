@@ -1397,7 +1397,9 @@ fn one_run(c: &Connection, where_: &str, feed: &str) -> rusqlite::Result<Option<
 pub fn file_parse(c: &Connection, feed: &str) -> rusqlite::Result<Option<ParseSummary>> {
     const READ: &str = "coalesce(kind, 'download') NOT IN ('expire', 'import')
                         AND json_extract(parse_json, '$.lines') > 0";
-    let run = match one_run(c, &format!("status = 'accepted' AND {READ}"), feed)? {
+    // An accepted file without lines was read; another run without lines had no file.
+    let accepted = format!("status = 'accepted' AND ({READ} OR {DOWNLOAD_KINDS_SQL})");
+    let run = match one_run(c, &accepted, feed)? {
         Some(run) => Some(run),
         None => one_run(c, READ, feed)?,
     };
