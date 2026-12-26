@@ -58,8 +58,11 @@ impl OptRecord {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ItemError {
-    /// hickory couldn't decode the record.
+    /// The record's owner name or fixed fields can't be decoded, or its length runs past the
+    /// message: what follows can't be read either.
     Decode,
+    /// The record's data isn't in its type's format, though its length fits the message.
+    BadRdata,
     /// An OPT record whose owner isn't the root, or whose options don't exactly fill its data.
     MalformedOpt,
     /// An SVCB or HTTPS record hickory decoded whose parameters RFC 9460 forbids (§2.2: the
@@ -122,7 +125,7 @@ pub(crate) fn read_item(dec: &mut BinDecoder<'_>) -> Result<Item, ItemError> {
         // hickory's parameter decoder (RFC 9460 §2.4.2; crate::svcb).
         match crate::svcb::alias(raw) {
             Ok(_) => {}
-            Err(crate::svcb::AliasError::Malformed) => return Err(ItemError::Decode),
+            Err(crate::svcb::AliasError::Malformed) => return Err(ItemError::BadRdata),
             Err(crate::svcb::AliasError::Compressed) => return Err(ItemError::BadSvcb),
         }
         let data = raw.to_vec();
@@ -135,11 +138,11 @@ pub(crate) fn read_item(dec: &mut BinDecoder<'_>) -> Result<Item, ItemError> {
     } else if rdlen == 0 {
         // RFC 1035 §3.3.14: TXT data is one or more character strings.
         if rtype == rtype::TXT {
-            return Err(ItemError::Decode);
+            return Err(ItemError::BadRdata);
         }
         let empty: [u8; 0] = [];
         let mut d = BinDecoder::new(&empty);
-        RData::read(&mut d, record_type, Restrict::new(0)).map_err(|_| ItemError::Decode)?;
+        RData::read(&mut d, record_type, Restrict::new(0)).map_err(|_| ItemError::BadRdata)?;
         RData::Update0(record_type)
     } else {
         match RData::read(dec, record_type, Restrict::new(rdlen)) {
@@ -151,15 +154,15 @@ pub(crate) fn read_item(dec: &mut BinDecoder<'_>) -> Result<Item, ItemError> {
                     .read_slice(usize::from(rdlen))
                     .map_err(|_| ItemError::Decode)?
                     .unverified(/*checked by nsec3_unknown_values*/);
-                let opaque = nsec3_unknown_values(rtype, data).ok_or(ItemError::Decode)?;
+                let opaque = nsec3_unknown_values(rtype, data).ok_or(ItemError::BadRdata)?;
                 *dec = raw;
                 opaque
             }
-            Err(_) => return Err(ItemError::Decode),
+            Err(_) => return Err(ItemError::BadRdata),
         }
     };
     if matches!(rtype, rtype::NSEC | rtype::NSEC3) && !type_bitmap_ok(dec, rdata_at, rtype, rdlen) {
-        return Err(ItemError::Decode);
+        return Err(ItemError::BadRdata);
     }
     if let RData::SVCB(s) | RData::HTTPS(HTTPS(s)) = &rdata {
         let at = u16::try_from(rdata_at).map_err(|_| ItemError::Decode)?;

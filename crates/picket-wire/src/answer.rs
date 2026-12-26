@@ -140,6 +140,8 @@ pub enum Invalid {
     OpaqueCompressible,
     #[error("SVCB/HTTPS parameters RFC 9460 forbids")]
     BadSvcb,
+    #[error("record data not in its type's format")]
+    BadRdata,
     #[error("encoding the scrubbed answer failed")]
     Encode,
     #[error("a kept answer RRset over the record limit")]
@@ -148,7 +150,7 @@ pub enum Invalid {
 
 impl Invalid {
     /// Every reason, so counters can be registered up front.
-    pub const ALL: [Invalid; 22] = [
+    pub const ALL: [Invalid; 23] = [
         Self::TooLarge,
         Self::ShortHeader,
         Self::NotResponse,
@@ -169,6 +171,7 @@ impl Invalid {
         Self::EmptyRdata,
         Self::OpaqueCompressible,
         Self::BadSvcb,
+        Self::BadRdata,
         Self::Encode,
         Self::RrsetTooLarge,
     ];
@@ -196,6 +199,7 @@ impl Invalid {
             Self::EmptyRdata => "empty_rdata",
             Self::OpaqueCompressible => "opaque_compressible",
             Self::BadSvcb => "bad_svcb",
+            Self::BadRdata => "bad_rdata",
             Self::Encode => "encode",
             Self::RrsetTooLarge => "rrset_too_large",
         }
@@ -204,19 +208,24 @@ impl Invalid {
     /// True when the refusal says nothing about the upstream's health, so the edge fails the
     /// attempt without judging it: a size limit ([`Self::TooManyRecords`],
     /// [`Self::RrsetTooLarge`]), or one domain's data that the upstream relays faithfully:
-    /// [`Self::BadSvcb`], an SVCB/HTTPS record whose parameters RFC 9460 forbids, or
+    /// [`Self::BadSvcb`], an SVCB/HTTPS record whose parameters RFC 9460 forbids,
+    /// [`Self::BadRdata`], [`Self::EmptyRdata`] or [`Self::DnameTarget`], a record whose length
+    /// fits the message but whose data isn't in its type's format,
     /// [`Self::OpaqueCompressible`], a record of a type such as RP or AFSDB that a domain may
     /// publish but that the edge can't decode, or a chain of aliases the domain made too long
     /// ([`Self::CnameHops`]; resolvers follow more), circular ([`Self::CnameLoop`]) or
     /// contradictory ([`Self::AmbiguousChain`]). All are reached only once the header and question
     /// matched; counting them would let any client that asks for such a record open a
-    /// resolver-wide breaker. Undecodable answers, identity and protocol errors stay health
-    /// signals. The match lists every reason, so a new one needs a decision.
+    /// resolver-wide breaker. Answers undecodable as a message, identity and protocol errors stay
+    /// health signals. The match lists every reason, so a new one needs a decision.
     pub fn leaves_upstream_unjudged(&self) -> bool {
         match self {
             Self::TooManyRecords
             | Self::RrsetTooLarge
             | Self::BadSvcb
+            | Self::BadRdata
+            | Self::EmptyRdata
+            | Self::DnameTarget
             | Self::OpaqueCompressible
             | Self::CnameHops
             | Self::CnameLoop
@@ -233,8 +242,6 @@ impl Invalid {
             | Self::OptNotAdditional
             | Self::DuplicateOpt
             | Self::MalformedOpt
-            | Self::DnameTarget
-            | Self::EmptyRdata
             | Self::Encode => false,
         }
     }
@@ -682,6 +689,7 @@ pub(crate) fn analyze(msg: &[u8], sent: &SentQuery<'_>, limits: &AnswerLimits) -
                     });
                 }
                 Err(ItemError::Decode) => return Err(Invalid::Undecodable),
+                Err(ItemError::BadRdata) => return Err(Invalid::BadRdata),
                 Err(ItemError::MalformedOpt) => return Err(Invalid::MalformedOpt),
                 Err(ItemError::BadSvcb) => return Err(Invalid::BadSvcb),
             }

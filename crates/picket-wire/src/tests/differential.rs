@@ -422,30 +422,26 @@ fn alias_mode_records_are_kept_byte_for_byte() {
         (
             "a value past the RDATA",
             with(&[0, 3, 0, 5, 0, 80]),
-            Invalid::Undecodable,
+            Invalid::BadRdata,
         ),
-        ("a key with no length", with(&[0, 3]), Invalid::Undecodable),
-        ("one stray byte", with(&[0]), Invalid::Undecodable),
+        ("a key with no length", with(&[0, 3]), Invalid::BadRdata),
+        ("one stray byte", with(&[0]), Invalid::BadRdata),
         (
             "duplicate keys",
             svcb(0, "pool.example", &[(3, vec![0, 80]), (3, vec![0, 81])]),
-            Invalid::Undecodable,
+            Invalid::BadRdata,
         ),
         (
             "unordered keys",
             svcb(0, "pool.example", &[(4, a("192.0.2.1")), (3, vec![0, 80])]),
-            Invalid::Undecodable,
+            Invalid::BadRdata,
         ),
         (
             "a target past the RDATA",
             vec![0, 0, 4, b'p', b'o'],
-            Invalid::Undecodable,
+            Invalid::BadRdata,
         ),
-        (
-            "an extended label type",
-            vec![0, 0, 0x41, 0],
-            Invalid::Undecodable,
-        ),
+        ("an extended label type", vec![0, 0, 0x41, 0], Invalid::BadRdata),
         (
             "a compressed target",
             [&[0u8, 0][..], &ptr(12)].concat(),
