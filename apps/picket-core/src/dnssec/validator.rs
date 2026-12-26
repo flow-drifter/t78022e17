@@ -49,6 +49,9 @@
 //!   wildcard one label below its parent Bogus. Where it does, a positive answer whose every
 //!   expansion has RFC 4035 §5.3.4's closest-encloser proof among the NSEC records hickory
 //!   verified is judged by its records' signatures instead ([`with_expansions_proved`]).
+//! - **A signed zone without a DS** (issue #2503) is Insecure, also when its DNSKEY query gets no
+//!   record, which hickory 0.26.4 judges Bogus: a Bogus response is judged once more without the
+//!   signatures that didn't verify ([`unverified_removed`]), and an Insecure result is taken.
 //! - Trust anchors: hickory's built-in root KSKs (tests inject their own); its work limits
 //!   (KeyTrap, NSEC3 iterations) stay at their defaults.
 
@@ -777,7 +780,8 @@ pub struct Adapter {
     logged: Option<Arc<(Query, Vec<u8>)>>,
     /// The fallback question (not cached: each admission does its own query).
     fallback: Option<Query>,
-    /// The part of an alias chain being judged ([`parts`]): it answers its own lookup's first
+    /// The part of an alias chain being judged ([`parts`]), or the response judged again without
+    /// some signatures ([`unverified_removed`]): it answers its own lookup's first
     /// request only, so hickory's chain lookups during it go to the chain, as of now.
     part: Arc<Mutex<Option<Part>>>,
     trace: Arc<Mutex<Trace>>,
@@ -949,11 +953,7 @@ impl Adapter {
         let Some(q) = q else {
             return Err(NetError::from("no query in request"));
         };
-        if let Some(l) = &self.logged
-            && same_question(&l.0, &q)
-        {
-            return self.respond(&q, l.1.clone(), true, Of::Logged);
-        }
+        // Before the logged answer: a part may have its question ([`unverified_removed`]).
         let part = self
             .part
             .lock()
@@ -966,6 +966,11 @@ impl Adapter {
                 Of::Fallback
             };
             return self.respond(&q, p.wire, p.target, of);
+        }
+        if let Some(l) = &self.logged
+            && same_question(&l.0, &q)
+        {
+            return self.respond(&q, l.1.clone(), true, Of::Logged);
         }
         let is_fallback = self.fallback.as_ref().is_some_and(|f| same_question(f, &q));
         let key = (q.name().to_lowercase().to_string(), u16::from(q.query_type()));
@@ -1547,6 +1552,37 @@ fn parts(
         .collect()
 }
 
+/// `m` without the signatures over RRsets that `judged`, hickory's result for it, didn't find
+/// Secure. hickory calls such an RRset Bogus also where nothing can be: in a zone that signs its
+/// records but has no DS in its parent, when the resolver answers the zone's DNSKEY query with no
+/// record (hickory finds that denial Insecure, but only takes the state over from a key). For an
+/// RRset without a signature it looks for the delegation instead, and finds it Insecure only with
+/// the parent's proof that there is no DS, so an RRset of a secure zone stays Bogus. Leaving
+/// signatures out can't hide an attack either: an attacker could have left them out as well.
+fn unverified_removed(m: &Message, judged: &Result<DnsResponse, NetError>) -> Option<Vec<u8>> {
+    let judged: &Message = match judged {
+        Ok(r) => r,
+        Err(NetError::Dns(DnsError::Nsec { response, .. })) => response,
+        Err(_) => return None,
+    };
+    let secure = |owner: &Name, t: RecordType| {
+        judged
+            .answers
+            .iter()
+            .chain(&judged.authorities)
+            .any(|r| r.proof == Proof::Secure && r.record_type() == t && r.name == *owner)
+    };
+    let kept = |r: &Record| match &r.data {
+        RData::DNSSEC(DNSSECRData::RRSIG(g)) => secure(&r.name, g.input().type_covered),
+        _ => true,
+    };
+    let mut m = m.clone();
+    m.answers.retain(kept);
+    m.authorities.retain(kept);
+    m.additionals.retain(kept);
+    m.to_vec().ok()
+}
+
 /// What decided a component's verdict, for the verdict's details: the proof errors hickory
 /// logged while judging it, the response it judged, and the signatures it saw (an EDE's
 /// timing is read from them, never from another component's).
@@ -1940,9 +1976,49 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
             if matches!(&whole, Err(e) if !matches!(e, NetError::Dns(DnsError::Nsec { .. }))) {
                 return (Looked::Plain(whole), vec![whole_diag]);
             }
+            // A Bogus result is judged once more without the signatures that didn't verify
+            // ([`unverified_removed`]), and only an Insecure one takes its place. Whatever else
+            // comes of it, a failed request included, the first result stands as it was.
+            let judge_again = async |first: Result<DnsResponse, NetError>, q: &Query, m: Option<&Message>| {
+                if outcome_of(&first).0 != Some(Outcome::Bogus) {
+                    return first;
+                }
+                let Some(wire) = m.and_then(|m| unverified_removed(m, &first)) else {
+                    return first;
+                };
+                if let Ok(mut g) = part.lock() {
+                    *g = Some(Part {
+                        question: q.clone(),
+                        wire,
+                        target: false,
+                    });
+                }
+                let failures = || {
+                    trace
+                        .lock()
+                        .map(|t| (t.failed.clone(), t.unreachable))
+                        .unwrap_or_default()
+                };
+                let before = failures();
+                let again = with_expansions_proved(fresh().lookup(q.clone(), opts).first_answer().await);
+                kinds();
+                if outcome_of(&again).0 == Some(Outcome::Insecure) {
+                    return again;
+                }
+                if let Ok(mut t) = trace.lock() {
+                    (t.failed, t.unreachable) = before;
+                }
+                first
+            };
             match shape(&query, m) {
-                Shape::Plain => (Looked::Plain(whole), vec![whole_diag]),
-                Shape::Contradicts(why) => (Looked::Contradicts(whole, why), vec![whole_diag]),
+                Shape::Plain => (
+                    Looked::Plain(judge_again(whole, &query, Some(m)).await),
+                    vec![whole_diag],
+                ),
+                Shape::Contradicts(why) => (
+                    Looked::Contradicts(judge_again(whole, &query, Some(m)).await, why),
+                    vec![whole_diag],
+                ),
                 Shape::Unfollowed(why) => (Looked::Unfollowed(why), Vec::new()),
                 Shape::Aliased {
                     chain,
@@ -1963,14 +2039,15 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                         if let Ok(mut g) = part.lock() {
                             *g = Some(p);
                         }
-                        results.push(with_expansions_proved(
-                            fresh().lookup(q, opts).first_answer().await,
-                        ));
-                        diags.push(Diag {
+                        let first =
+                            with_expansions_proved(fresh().lookup(q.clone(), opts).first_answer().await);
+                        let diag = Diag {
                             kinds: kinds(),
                             message,
                             sigs: Some(from..sigs_seen()),
-                        });
+                        };
+                        results.push(judge_again(first, &q, diag.message.as_ref()).await);
+                        diags.push(diag);
                     }
                     (Looked::Aliased(results), diags)
                 }

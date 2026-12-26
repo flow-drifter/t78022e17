@@ -1644,7 +1644,8 @@ async fn a_chain_expired_by_cores_clock_is_judged_again() {
     assert_eq!(r[0].0, "secure", "{r:?}");
     // Two hours on by core's clock (the host's hasn't moved): the DS's signature expired.
     time.step_wall(jiff::SignedDuration::from_hours(2));
-    let asked = w.total_asked();
+    let chain = || [("test.", "DNSKEY"), ("test.", "DS"), (".", "DNSKEY")].map(|(n, t)| w.asked(n, t));
+    let asked = chain();
     s.post(vec![a, q(received(7200 + 30))]).await;
     s.run().await;
     let r = s.results("www.test").await;
@@ -1652,7 +1653,140 @@ async fn a_chain_expired_by_cores_clock_is_judged_again() {
     assert_ne!(r[1].1["reused"], json!(true), "not the memoised verdict: {r:?}");
     assert_eq!(r[1].0, "bogus", "the chain is judged as of core's clock: {r:?}");
     assert_eq!(r[1].1["ede"], json!(7), "Signature Expired: {r:?}");
-    assert_eq!(w.total_asked(), asked, "the chain came from the cache: {r:?}");
+    assert_eq!(asked, [1, 1, 1]);
+    assert_eq!(chain(), asked, "the chain came from the cache: {r:?}");
+}
+
+/// Issue #2503: `island.test.` is signed. Where its parent has no DS for it, nothing in it can be
+/// Secure or Bogus, also when the resolver answers its DNSKEY query with no record. With a DS in
+/// the parent the same answers are Bogus, and so is a broken signature in a secure zone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_zone_without_a_ds_is_insecure_when_its_dnskey_is_missing() {
+    let time = picket_core::clock::ManualTime::new();
+    let t = u32::try_from(time.now().as_second()).unwrap();
+    let good = (t - 86_400, t + 30 * 86_400);
+    let (root, test, island) = (Key::generate(), Key::generate(), Key::generate());
+    let rec = |owner: &str, data: RData| Record::from_rdata(name(owner), 300, data);
+    // The zones as the edge's upstream sees them (`key` signs the island), or as core fetches
+    // their chain: `key: None` leaves the DS out of the parent and the DNSKEY out of the island;
+    // `published: Some(vec![])` leaves out only the DNSKEY.
+    let world = |key: Option<&Arc<Key>>, published: Option<Vec<Arc<Key>>>| {
+        let mut w = Arc::into_inner(two_zones(&root, &test, good, good)).unwrap();
+        w.zones[1]
+            .records
+            .push(rec("alias.test.", RData::CNAME(CNAME(name("www.island.test.")))));
+        w.zones.push(Zone {
+            apex: name("island.test."),
+            key: key.cloned(),
+            published,
+            ds_key: None,
+            window: good,
+            data_window: None,
+            records: vec![
+                rec("www.island.test.", RData::A(A(Ipv4Addr::new(192, 0, 2, 20)))),
+                rec("*.wild.island.test.", RData::A(A(Ipv4Addr::new(192, 0, 2, 21)))),
+            ],
+        });
+        Arc::new(w)
+    };
+    let signed = world(Some(&island), None);
+    // An address, NODATA, NXDOMAIN, a wildcard's address, and an alias in the secure parent.
+    let asked = [
+        ("www.island.test", RecordType::A),
+        ("www.island.test", RecordType::AAAA),
+        ("gone.island.test", RecordType::A),
+        ("x.wild.island.test", RecordType::A),
+        ("alias.test", RecordType::A),
+        ("alias.test", RecordType::AAAA),
+    ];
+    let bogus_alerts = async |s: &Setup| {
+        s.sql::<i64>("SELECT count(*) FROM alerts WHERE kind = 'dnssec_bogus'")
+            .await
+    };
+    for (chain, want) in [
+        (world(None, None), "insecure"),
+        (world(Some(&island), Some(vec![])), "bogus"),
+    ] {
+        let s = Setup::with_time(None, Some(&time)).await;
+        s.c.state.dnssec.set_trust_anchors(chain.anchors());
+        s.c.state.dnssec.set_resolver(Arc::new(ZoneResolver(chain)));
+        for (qname, qtype) in asked {
+            let wire = signed.answer(&name(&format!("{qname}.")), qtype);
+            s.post(s.logged(qname, &qtype.to_string(), wire, time.now()))
+                .await;
+        }
+        s.run().await;
+        for (qname, _) in asked {
+            for (outcome, detail) in s.results(qname).await {
+                assert_eq!(outcome, want, "{qname}: {detail}");
+                assert_eq!(detail["ede"].is_u64(), want == "bogus", "{qname}: {detail}");
+            }
+        }
+        assert_eq!(
+            s.sql::<i64>("SELECT count(*) FROM dnssec_results").await,
+            6,
+            "one result each"
+        );
+        assert_eq!(bogus_alerts(&s).await > 0, want == "bogus");
+    }
+    // An alias forged in the secure parent stays Bogus, though it leads to the island: here
+    // `alias.test.`'s, with its signature, under another name.
+    let s = Setup::with_time(None, Some(&time)).await;
+    let chain = world(None, None);
+    s.c.state.dnssec.set_trust_anchors(chain.anchors());
+    s.c.state.dnssec.set_resolver(Arc::new(ZoneResolver(chain)));
+    let mut m = signed.answer_message(&name("alias.test."), RecordType::A);
+    for r in &mut m.answers {
+        if r.name == name("alias.test.") {
+            r.name = name("other.test.");
+        }
+    }
+    m.queries = vec![Query::query(name("other.test."), RecordType::A)];
+    s.post(s.logged("other.test", "A", m.to_vec().unwrap(), time.now()))
+        .await;
+    s.run().await;
+    assert_eq!(s.outcome("other.test").await, "bogus");
+    assert_eq!(bogus_alerts(&s).await, 1);
+}
+
+/// Issue #2503: when the second judgement's own requests fail, the first one stands: a Bogus
+/// answer is neither retried nor left Indeterminate for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bogus_answer_stays_bogus_when_its_second_judgement_fails() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::with_time(None, Some(&time)).await;
+    s.c.state
+        .dnssec
+        .set_resolver(Arc::new(NoNameServers(ZoneResolver(s.world.clone()))));
+    s.post(s.logged(
+        "www.expired.test",
+        "A",
+        s.world.answer(&name("www.expired.test."), RecordType::A),
+        time.now(),
+    ))
+    .await;
+    s.run().await;
+    assert_eq!(s.outcome("www.expired.test").await, "bogus");
+    assert_eq!(picket_core::dnssec::queue_depth(&s.c.state).await.unwrap(), 0);
+}
+
+/// Serves a world, but fails every NS query.
+struct NoNameServers(ZoneResolver);
+
+#[async_trait::async_trait]
+impl picket_core::dnssec::validator::ChainResolver for NoNameServers {
+    async fn query(
+        &self,
+        n: &hickory_proto::rr::Name,
+        t: RecordType,
+    ) -> Result<Vec<u8>, picket_core::dnssec::validator::ResolveError> {
+        if t == RecordType::NS {
+            return Err(picket_core::dnssec::validator::ResolveError::Failed(
+                "timed out".into(),
+            ));
+        }
+        self.0.query(n, t).await
+    }
 }
 
 /// Steps a manual wall clock when the root's DNSKEY RRset is first asked for, after the
