@@ -807,7 +807,11 @@ pub fn totals_with_bg(
         .collect();
     let mut total = 0u64;
     let mut traced = 0u64;
-    let hours = partitions_between(store, f.from, f.to)?;
+    // An hour starting at `to` holds no record of the range: it takes no partition's place.
+    let hours: Vec<Timestamp> = partitions_between(store, f.from, f.to)?
+        .into_iter()
+        .filter(|h| *h < f.to)
+        .collect();
     let complete = hours.len() <= TOTALS_MAX_PARTITIONS;
     // Newest first: the last one counted is where counting begins.
     let from = match hours.get(TOTALS_MAX_PARTITIONS - 1) {
@@ -4053,6 +4057,33 @@ mod totals_tests {
         assert!(t.complete);
         assert_eq!(t.total, u64::try_from(TOTALS_MAX_PARTITIONS).unwrap());
         assert_eq!(t.from, crate::util::ts(&first));
+        // A partition that starts at the range's end takes no hour's place.
+        let t = totals(
+            &store,
+            &q(first - SignedDuration::from_hours(1), now),
+            true,
+            retention,
+            end,
+        )
+        .unwrap();
+        assert!(t.complete);
+        assert_eq!(t.total, u64::try_from(TOTALS_MAX_PARTITIONS).unwrap());
+        assert_eq!(t.from, crate::util::ts(&(first - SignedDuration::from_hours(1))));
+        assert_eq!(
+            t.most.unwrap().names[0].count,
+            crate::util::sat_i64(TOTALS_MAX_PARTITIONS)
+        );
+        // One hour more is cut, and says so.
+        let t = totals(
+            &store,
+            &q(first - SignedDuration::from_hours(2), now),
+            false,
+            retention,
+            end,
+        )
+        .unwrap();
+        assert!(!t.complete);
+        assert_eq!(t.total, u64::try_from(TOTALS_MAX_PARTITIONS).unwrap());
         // Half-open: a record at `to` is not counted, nor listed.
         let at = now + SignedDuration::from_mins(1);
         let t = totals(&store, &q(now, at), false, retention, end).unwrap();
