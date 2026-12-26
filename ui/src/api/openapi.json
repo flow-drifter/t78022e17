@@ -36420,7 +36420,7 @@
             }
           },
           {
-            "description": "A query name.",
+            "description": "A query name. An international one can be given as it is written; for a substring, whole\nlabels of it.",
             "in": "query",
             "name": "qname",
             "required": false,
@@ -36610,7 +36610,7 @@
             }
           },
           {
-            "description": "A query name.",
+            "description": "A query name. An international one can be given as it is written; for a substring, whole\nlabels of it.",
             "in": "query",
             "name": "qname",
             "required": false,

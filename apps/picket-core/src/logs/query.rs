@@ -349,7 +349,8 @@ pub struct LogFilters {
     /// Exclude the controller's ID of a client or UniFi device (for example a gateway's own
     /// requests when viewing client traffic served by that gateway); not with `device`.
     pub exclude_device: Option<String>,
-    /// A query name.
+    /// A query name. An international one can be given as it is written; for a substring, whole
+    /// labels of it.
     #[schemars(length(max = MAX_QNAME))]
     pub qname: Option<String>,
     /// How qname matches: exact, suffix (default: the name and every name below it) or
@@ -509,6 +510,18 @@ pub fn enrich_page_async_lookups(
     Ok(())
 }
 
+/// `name` as the log has names: in lowercase without the last dot, an international one in its
+/// `xn--` form.
+fn logged_name(name: &str) -> String {
+    let name = name.trim_end_matches('.');
+    if !name.is_ascii()
+        && let Ok(n) = picket_rules::name::RuleName::parse(name)
+    {
+        return n.as_str().to_owned();
+    }
+    name.to_ascii_lowercase()
+}
+
 impl Filters {
     fn of(q: &LogFilters, retention: std::time::Duration, now: Timestamp) -> Result<Self> {
         let oldest = crate::util::window_start(now, retention);
@@ -540,7 +553,7 @@ impl Filters {
             source_addr: short("source_addr", &q.source_addr, MAX_SOURCE_ADDR)?,
             device,
             exclude_device,
-            qname: short("qname", &q.qname, MAX_QNAME)?.map(|n| n.trim_end_matches('.').to_ascii_lowercase()),
+            qname: short("qname", &q.qname, MAX_QNAME)?.map(|n| logged_name(&n)),
             mode,
             decisions,
             profile: short("profile", &q.profile, MAX_ID)?,
@@ -4111,6 +4124,20 @@ mod totals_tests {
         };
         let e = totals(&store, &bad_filter, false, retention, end).unwrap_err();
         assert!(e.downcast_ref::<BadQuery>().is_some(), "{e}");
+        // An international name is searched in the form the log has.
+        for (typed, logged) in [
+            ("München.de.", "xn--mnchen-3ya.de"),
+            ("münchen", "xn--mnchen-3ya"),
+            ("Ads.Example.", "ads.example"),
+            ("not a name ü", "not a name ü"),
+        ] {
+            let q = LogFilters {
+                qname: Some(typed.into()),
+                ..q(None, None)
+            };
+            let f = Filters::of(&q, retention, end).unwrap();
+            assert_eq!(f.qname.as_deref(), Some(logged));
+        }
         // Reversed or empty: refused, whether before the window or in it.
         for (from, to) in [
             (Some(oldest - mins(5)), Some(oldest - mins(30))),
