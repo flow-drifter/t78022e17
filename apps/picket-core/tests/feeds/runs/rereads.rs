@@ -377,3 +377,49 @@ async fn a_gates_edit_reads_the_refused_accepted_file_first() {
     wait_until("the newer file", || async { open_keys(&c, "f").len() == 4 }).await;
     assert!(flags(&c, "f").iter().all(|(_, f)| *f == 3));
 }
+
+/// The alert of an edit whose run was rejected ends when the edit is undone, though no run follows. One
+/// about a waiting update stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn undoing_a_rejected_edit_ends_its_alert() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = names("a", 50);
+    let def = |format: &str| {
+        let mut def = feed_def("f", "exact");
+        def["format"] = json!(format);
+        def["format_options"] = json!({});
+        def
+    };
+    create_feed(&c, def("adblock")).await;
+    first_run(&c, "f").await;
+    let edit_and_undo = async || {
+        update_feed(&c, "f", def("suricata")).await;
+        wait_until("the edit's run", || async {
+            let runs = run_list(&c, "f").await;
+            runs.last()
+                .is_some_and(|r| r.1 == "rejected" && r.2 == "reingest")
+                && !c.state.feeds.is_busy("f")
+        })
+        .await;
+        assert_eq!(alert_state(&c, "feed_held:f").await.as_deref(), Some("open"));
+        let seen = c.state.config.subscribe();
+        update_feed(&c, "f", def("adblock")).await;
+        wait_until("the undone edit", || async {
+            c.state.feeds.config_seen().get() >= *seen.borrow() && !c.state.feeds.is_busy("f")
+        })
+        .await;
+    };
+    edit_and_undo().await;
+    wait_until("the alert's end", || async {
+        alert_state(&c, "feed_held:f").await.as_deref() == Some("resolved")
+    })
+    .await;
+    assert_eq!(open_keys(&c, "f").len(), 50);
+
+    *body.lock().unwrap() = names("b", 50);
+    check_now(&c, "f").await;
+    assert_eq!(newest_run(&c, "f").await["status"], "held");
+    edit_and_undo().await;
+    assert_eq!(alert_state(&c, "feed_held:f").await.as_deref(), Some("open"));
+}

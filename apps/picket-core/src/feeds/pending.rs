@@ -187,6 +187,11 @@ fn waiting_download(c: &Connection, feed: &str) -> rusqlite::Result<Option<Waiti
     .map(Option::flatten)
 }
 
+/// True when an update of the feed waits, held or rejected.
+pub(super) fn waits(c: &Connection, feed: &str) -> rusqlite::Result<bool> {
+    Ok(waiting_download(c, feed)?.is_some())
+}
+
 fn in_use(c: &Connection, feed: &str) -> rusqlite::Result<Option<InUse>> {
     // Derive active counts from `feed_store` when available so counts stay independent of
     // `feed_runs` retention.
