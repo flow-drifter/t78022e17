@@ -493,6 +493,29 @@ fn file_names() {
         ]
     );
     assert!(names.keys().all(|n| n.chars().count() <= event::MAX_NAME));
+
+    // Titles written like the names made for others: every event keeps a name of its own.
+    const UUID_1: &str = "11111111-9f80-4e2f-9f2a-1c0d2b3a4f01";
+    const UUID_3: &str = "33333333-9f80-4e2f-9f2a-1c0d2b3a4f01";
+    const UUID_4: &str = "44444444-9f80-4e2f-9f2a-1c0d2b3a4f01";
+    let events = vec![
+        ev(1, UUID_1, "test"),
+        ev(2, UUID_2, "test"),
+        ev(3, UUID_5, &format!("test [{UUID_2}]")),
+        ev(4, UUID_4, UUID_3),
+        ev(5, UUID_3, ""),
+    ];
+    let mut reversed = events.clone();
+    reversed.reverse();
+    let names = event::names(events);
+    assert_eq!(names, event::names(reversed));
+    let of = |name: &str| names.get(name).map(|e| e.id);
+    assert_eq!(names.len(), 5);
+    assert_eq!(of("test"), Some(Some(1)));
+    assert_eq!(of(&format!("test [{UUID_2}]")), Some(Some(2)));
+    assert_eq!(of(&format!("test [{UUID_2}] [{UUID_5}]")), Some(Some(3)));
+    assert_eq!(of(UUID_3), Some(Some(5)));
+
     assert!(event::is_uuid(UUID_2));
     assert!(!event::is_uuid("5e6b322a/9f80-4e2f-9f2a-1c0d2b3a4f01"));
 }
