@@ -11,8 +11,6 @@ export interface Term {
   label: string;
   /** One sentence in user wording: what it is, where it applies or what follows from choosing it. */
   help?: string;
-  /** What else follows from choosing it, where a sentence cannot hold it: shown under Details. */
-  details?: readonly string[];
   mode?: Mode;
 }
 
@@ -112,24 +110,10 @@ export const QUERY_LOG: Terms = {
   all: {
     label: "All queries",
     help: "Every query is kept, so everything that reads queries works.",
-    details: [
-      "The query log, device views, traffic alerts (names found bad later included), the DNSSEC audit and trials all see every query.",
-      "Alerts keep copies of the records they concern until the alert is deleted.",
-    ],
   },
   blocked_and_problems: {
     label: "Blocked and problem queries",
     help: "Ordinary allowed queries are not kept. Lookups and rule updates still check them on core.",
-    details: [
-      "Kept: blocks, rewrites, refusals, answers the firewall replaced with SERVFAIL, queries whose lookup failed or timed out, and queries with an unchecked on-disk lookup.",
-      "The query log and device views don't show the others. Alerts that need their answers miss almost all of them: names a feed lists later, answers that fail DNSSEC validation and answers that differ from other resolvers.",
-      "Temporary allows are still recorded on core, with the name, the device and the profile.",
-      "While a trial bundle is active on this profile, edges still forward queries matching the trial bundle so core records them until the trial ends; those records expire under normal short query-log retention.",
-      "For lookups, the edge sends core the name, type and profile of each query they need, never the device. Core asks the lookup providers about the names in their scope and keeps only what the checks need: the names, their verdicts and, per name, profile and edge, how many answers there were and when they were first and last seen.",
-      "An answer a lookup provider marks bad still raises an alert if the profile's traffic alerts name that provider or, with none named, if it is a security provider the profile attaches. The alert gets no evidence from an answer that is not logged.",
-      "During a rule update the edge sends core every query, with the device's address, so core can check the update. Of the queries the log doesn't keep, about 100,000 per update are checked, and the check reports the rest as not kept. Core keeps them only until the update is checked (until the query log retention, while a late report could still change the check), and nothing else can read them.",
-      "An alert that check raises keeps copies of the records it concerns until the alert is deleted.",
-    ],
   },
 };
 

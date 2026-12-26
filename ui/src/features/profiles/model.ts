@@ -543,6 +543,13 @@ export function profileWarnings(v: ProfileValues, saved?: ProfileValues): Record
   if (saved && saved.dns_name !== "" && v.dns_name !== saved.dns_name)
     out.basics = "Clients still configured with the old DoH URL or DoT name will be refused once edges apply this change.";
   if (v.block.length === 0 && !v.lookup_providers.some((a) => a.timing === "before_answer")) out.block = "With no block bundle and no lookup asked before answering, this profile blocks nothing.";
+  if (v.query_log === "blocked_and_problems") {
+    const feeds =
+      v.traffic_alerts.feed_categories.length > 0
+        ? "A name that a feed lists later raises almost no alert for answers given before. "
+        : "";
+    out.query_log = `${feeds}The DNSSEC audit and the comparison with other resolvers see almost none of this profile's answers. Choose All queries for a profile that needs these alerts.`;
+  }
   if (v.trial_bundles.length > 0 && v.query_log !== "all") out.trial = trialCoverage(v.query_log).text;
   const blocked = profileBlockedWarnings(v);
   if (blocked.length > 0) out.blocked = blocked.join(" ");

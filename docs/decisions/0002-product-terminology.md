@@ -131,11 +131,11 @@ decide which checks run: after-answer lookups, re-checks, retries and the alerts
 lookup provider marks bad take the queries they need under every choice (decision record 0042, #21),
 and the check of a rule update takes every query served during it (decision record 0043, #32).
 Checks are processing, not logging. The chosen value says so in a sentence in view ("Lookups and
-rule updates still check its queries on core."), and its **Details** say what core gets and how long it
-keeps it: that up to about 100,000 unlogged queries per rule update are checked and the rest reported
-as not kept, that they are dropped once checked (or at `retention.short_term`, while a late report
-could still change the check), and that copies an alert keeps as evidence stay until the alert is
-deleted or expires after `retention.long_term` once resolved.
+rule updates still check them on core."), and while "Blocked and problem queries" is chosen a warning
+names the alerts that then miss almost all of their cases (#2480). Up to about 100,000 unlogged queries
+per rule update are checked, and the rest is reported as not kept. They are dropped once checked (or at
+`retention.short_term`, while a late report could still change the check). Copies that an alert keeps as
+evidence stay until the alert is deleted or expires after `retention.long_term` once resolved.
 
 | Choice | Label | Stated consequences |
 |---|---|---|
