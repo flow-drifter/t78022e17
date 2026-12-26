@@ -2651,6 +2651,69 @@ async fn a_provider_over_its_cap_takes_edits_that_add_no_feed() {
     assert_eq!(st, StatusCode::OK, "{v}");
 }
 
+/// A provider created again under a deleted one's id has none of its checks, and its activity shows
+/// the time in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_created_again_starts_without_the_deleted_ones_checks() {
+    let time = picket_core::clock::ManualTime::starting_at("2026-11-21T10:00:00Z".parse().unwrap());
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    let def = json!({"id": "hz", "name": "HZ", "module": "http", "enabled": false,
+                     "config": {"url": "https://lists.example/a.txt"}, "files": []});
+    let (st, v) = post(&c, "/feed-providers", def.clone()).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let now = time.now();
+    let at = |min: i64| picket_api::time::format_micros(&(now + jiff::SignedDuration::from_mins(min)));
+    let t = at(-90);
+    c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO feed_provider_checks(provider_id, t, cause, ok, error) VALUES ('hz', ?1, 'trigger', 0, 'old')",
+                [t],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let r = ui(&c, Method::DELETE, "/feed-providers/hz")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let (st, v) = post(&c, "/feed-providers", def).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let sql = "SELECT count(*) FROM feed_provider_checks WHERE provider_id = ?1";
+    assert_eq!(q_i64(&c, sql, "hz").await, 0);
+    // The three changes, spread over the last hours.
+    let times = [at(-180), at(-120), at(-60)];
+    c.state
+        .db
+        .write(move |db| {
+            let sql = "UPDATE config_changes SET at = ?1 WHERE id = (SELECT id FROM config_changes
+                         WHERE entity = 'feed_provider' AND entity_id = 'hz' ORDER BY id LIMIT 1 OFFSET ?2)";
+            for (i, t) in times.iter().enumerate() {
+                db.execute(sql, (t, i64::try_from(i)?))?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let path = format!("/feed-providers/hz/activity?from={}&to={}", at(-240), at(0)).replace(':', "%3A");
+    let a = get_json(&c, &path).await;
+    let spans: Vec<_> = a["states"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        spans,
+        ["not_created", "disabled", "not_created", "disabled"],
+        "{a}"
+    );
+}
+
 /// #194: a file added again without settings takes its module's defaults
 /// (`alphamountain_threat_1000`'s `plain`, `http`'s `adblock`), and settings given without a
 /// format keep the module's; a format the module doesn't write is refused, not replaced. The

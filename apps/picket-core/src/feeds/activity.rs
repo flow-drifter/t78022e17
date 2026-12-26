@@ -118,6 +118,7 @@ fn enabled_spans(rows: &[(Timestamp, Value)], current: bool, r: Range) -> Vec<St
         let next = match d["op"].as_str() {
             Some("create") => Some(d["after"]["enabled"].as_bool().unwrap_or(true)),
             Some("update") => d["changes"]["enabled"]["after"].as_bool().or(state),
+            Some("delete") => None,
             _ => state,
         };
         if next != state {
