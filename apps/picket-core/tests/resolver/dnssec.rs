@@ -1870,7 +1870,10 @@ async fn a_zone_without_keys_stays_bogus_however_often_they_are_needed() {
     s.run().await;
     assert_eq!(s.outcome("alias-nx.test").await, "bogus");
     let asked = s.world.asked("test.", "DNSKEY");
-    assert!(asked > 10, "the answer needs the keys often: {asked}");
+    assert_eq!(
+        asked, 5,
+        "the question and its four retries, once for the whole check"
+    );
 }
 
 /// Recorded replies, a file of them. A query it doesn't hold fails.
@@ -1878,6 +1881,13 @@ struct Recorded(&'static str);
 
 const UNSIGNED: &str = include_str!("dnssec_unsigned_replies.txt");
 const PARENT_SOA: &str = include_str!("dnssec_parent_soa_replies.txt");
+const ALIAS_APEX: &str = include_str!("dnssec_alias_apex_replies.txt");
+
+/// When a file's replies were recorded, from its first line.
+fn recorded_at(file: &str) -> Timestamp {
+    let line = file.lines().next().unwrap();
+    line.rsplit(' ').next().unwrap().parse().unwrap()
+}
 
 fn recorded(file: &str, n: &str, t: &str) -> Option<Vec<u8>> {
     use base64::Engine as _;
@@ -2015,7 +2025,7 @@ async fn an_nxdomain_needs_its_zones_soa() {
     // Core's own query gets such a reply.
     let s = Setup::new(None).await;
     s.c.state.dnssec.set_trust_anchors(w.anchors());
-    let chain: Rewrite = |n, t, m| {
+    let chain: Rewrite = Arc::new(|n, t, m| {
         if t == RecordType::A && *n == name("gone3.test.") {
             m.authorities.retain(|r| {
                 r.record_type() == RecordType::NSEC
@@ -2023,7 +2033,7 @@ async fn an_nxdomain_needs_its_zones_soa() {
                         if g.input().type_covered == RecordType::NSEC)
             });
         }
-    };
+    });
     s.c.state
         .dnssec
         .set_resolver(Arc::new(Changed(ZoneResolver(w.clone()), chain)));
@@ -2096,20 +2106,129 @@ async fn real_unsigned_names_with_odd_replies_are_insecure() {
     }
 }
 
+/// Issue #2598: a DS query that fails leaves open whether the zone is signed, so the check is retried and
+/// raises no alert: where the zone answers NS with its own SOA, and where with an alias.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_ds_query_raises_no_alert() {
+    for alias in [false, true] {
+        let s = Setup::new(None).await;
+        let chain: Rewrite = Arc::new(move |n, t, m| {
+            if *n == name("unsigned.test.") && t == RecordType::NS {
+                m.answers.clear();
+                m.authorities.clear();
+                if alias {
+                    let to = RData::CNAME(CNAME(name("elsewhere.example.")));
+                    m.answers = vec![Record::from_rdata(n.clone(), 300, to)];
+                } else {
+                    let soa = SOA::new(name("ns.test."), name("h.test."), 1, 3600, 600, 86_400, 60);
+                    m.authorities = vec![Record::from_rdata(n.clone(), 300, RData::SOA(soa))];
+                }
+            }
+            if *n == name("unsigned.test.") && t == RecordType::DS {
+                m.authorities.clear();
+                m.metadata.response_code = ResponseCode::ServFail;
+            }
+        });
+        s.c.state
+            .dnssec
+            .set_resolver(Arc::new(Changed(ZoneResolver(s.world.clone()), chain)));
+        let wire = s.world.answer(&name("www.unsigned.test."), RecordType::A);
+        s.post(s.logged("www.unsigned.test", "A", wire, s.c.state.clock.now()))
+            .await;
+        s.run().await;
+        let results = s.results("www.unsigned.test").await;
+        assert!(results.is_empty(), "alias {alias}: it waits for a retry");
+        assert_eq!(picket_core::dnssec::queue_depth(&s.c.state).await.unwrap(), 1);
+    }
+}
+
+/// Issue #2598: the DS is asked for only where an NS reply leaves the cut open, once for each such name. A
+/// long name in an unsigned zone whose server answers every name with nothing stays within one check's 64.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn looking_for_the_cut_costs_few_queries() {
+    // 24 labels below `unsigned.test.`, as an IPv6 address has under a provider's zone.
+    let long = format!("{}unsigned.test", "a.".repeat(24));
+    let silent: Rewrite = Arc::new(|n, t, m| {
+        let below = name("unsigned.test.").zone_of(n);
+        if below && (t == RecordType::NS || *n != name("unsigned.test.")) {
+            m.answers.clear();
+            m.authorities.clear();
+            m.metadata.response_code = ResponseCode::NoError;
+        }
+    });
+    let denying: Rewrite = Arc::new({
+        let silent = silent.clone();
+        move |n, t, m| {
+            silent(n, t, m);
+            if name("unsigned.test.").zone_of(n) && *n != name("unsigned.test.") {
+                m.metadata.response_code = ResponseCode::NXDomain;
+            }
+        }
+    });
+    let ordinary: Rewrite = Arc::new(|_, _, _| {});
+    // The labels, and the cut itself where no NS record shows it, or for hickory.
+    for (what, chain, ds) in [
+        ("ordinary replies", ordinary, 1),
+        ("empty replies", silent, 25),
+        ("empty NXDOMAIN replies", denying, 25),
+    ] {
+        let s = Setup::new(None).await;
+        s.c.state
+            .dnssec
+            .set_resolver(Arc::new(Changed(ZoneResolver(s.world.clone()), chain)));
+        let mut m = s.world.answer_message(&name(&format!("{long}.")), RecordType::A);
+        m.metadata.response_code = ResponseCode::NoError;
+        m.answers = vec![Record::from_rdata(
+            name(&format!("{long}.")),
+            300,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 50))),
+        )];
+        // Its authority section has hickory walk up the name once more.
+        m.authorities = s
+            .world
+            .answer_message(&name("unsigned.test."), RecordType::NS)
+            .answers;
+        s.post(s.logged(&long, "A", m.to_vec().unwrap(), s.c.state.clock.now()))
+            .await;
+        s.run().await;
+        assert_eq!(s.outcome(&long).await, "insecure", "{what}");
+        let asked = s.world.asked.lock().unwrap().clone();
+        let count = asked
+            .iter()
+            .filter(|(n, t)| t == "DS" && n.ends_with("unsigned.test."))
+            .count();
+        assert_eq!(count, ds, "{what}: {asked:?}");
+        assert!(asked.len() < 64, "{what}: {}", asked.len());
+    }
+}
+
+/// Issue #2598: real replies for unsigned domains whose name is an alias, which they answer NS with, or that
+/// answer everything with an empty NXDOMAIN. The second query of each takes the chain from the cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_unsigned_domains_with_an_alias_at_their_name_are_insecure() {
+    let time = picket_core::clock::ManualTime::starting_at(recorded_at(ALIAS_APEX));
+    let s = Setup::with_time(None, Some(&time)).await;
+    s.c.state
+        .dnssec
+        .set_trust_anchors(hickory_proto::dnssec::TrustAnchors::default());
+    s.c.state.dnssec.set_resolver(Arc::new(Recorded(ALIAS_APEX)));
+    for qname in ["zgxzjk.com", "adult-machiko.com", "psycheditya.com"] {
+        for (n, qtype) in ["A", "AAAA"].into_iter().enumerate() {
+            let wire = recorded(ALIAS_APEX, &format!("{qname}."), qtype).unwrap();
+            s.post(s.logged(qname, qtype, wire, time.now())).await;
+            s.run().await;
+            let r = s.results(qname).await;
+            assert_eq!(r.len(), n + 1, "{qname} {qtype}: {r:?}");
+            assert_eq!(r[n].0, "insecure", "{qname} {qtype}: {}", r[n].1);
+        }
+    }
+}
+
 /// Issue #2597: `x.incapdns.net` is no zone, but the SOA of a denial there has that owner, signed by
 /// `incapdns.net` like the proof. Real replies, under the real root keys. The proof still has to be there and
 /// deny the type, and an SOA like it, or one that isn't signed, helps no other answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_denial_with_its_parents_soa_is_judged_by_its_proof() {
-    let at: Timestamp = PARENT_SOA
-        .lines()
-        .next()
-        .unwrap()
-        .rsplit(' ')
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
     let https = RecordType::HTTPS.to_string();
     let reply = |n: &str| Message::from_vec(&recorded(PARENT_SOA, n, &https).unwrap()).unwrap();
     let (alias, host) = (reply("www.digicert.com."), reply("3ivgup7.x.incapdns.net."));
@@ -2139,7 +2258,7 @@ async fn a_denial_with_its_parents_soa_is_judged_by_its_proof() {
     // A name of a signed zone without its proof, with the genuine SOA of `x.incapdns.net` beside it.
     let mut borrowed = without_proof(&host);
     borrowed.queries = vec![Query::query(name("ns1.incapdns.net."), RecordType::HTTPS)];
-    let time = picket_core::clock::ManualTime::starting_at(at);
+    let time = picket_core::clock::ManualTime::starting_at(recorded_at(PARENT_SOA));
     let s = Setup::with_time(None, Some(&time)).await;
     s.c.state
         .dnssec
@@ -2293,7 +2412,7 @@ impl picket_core::dnssec::validator::ChainResolver for NoNameServers {
 }
 
 /// What a chain query for (name, type) gets instead of the world's answer.
-type Rewrite = fn(&hickory_proto::rr::Name, RecordType, &mut Message);
+type Rewrite = Arc<dyn Fn(&hickory_proto::rr::Name, RecordType, &mut Message) + Send + Sync>;
 
 /// Serves a world, its chain answers changed.
 struct Changed(ZoneResolver, Rewrite);
@@ -2331,85 +2450,206 @@ async fn insecure_delegations_that_hickory_misses_are_insecure() {
             RData::A(A(Ipv4Addr::new(192, 0, 2, 30))),
         )],
     });
+    let unsigned = w
+        .zones
+        .iter_mut()
+        .find(|z| z.apex == name("unsigned.test."))
+        .unwrap();
+    unsigned.records.push(Record::from_rdata(
+        name("into.unsigned.test."),
+        300,
+        RData::CNAME(CNAME(name("www.other.test."))),
+    ));
     let w = Arc::new(w);
     // Every zone below `test.` answers NS with its SOA alone, and so does `www.test.`, which is no zone.
-    let no_ns: Rewrite = |n, t, m| {
+    let no_ns: Rewrite = Arc::new(|n, t, m| {
         if t == RecordType::NS && n.num_labels() > 1 {
             let soa = SOA::new(name("ns.test."), name("h.test."), 1, 3600, 600, 86_400, 60);
             m.answers.clear();
             m.authorities = vec![Record::from_rdata(n.clone(), 300, RData::SOA(soa))];
             m.metadata.response_code = ResponseCode::NoError;
         }
-    };
-    let unsigned_ds: Rewrite = |_, t, m| {
+    });
+    let unsigned_ds: Rewrite = Arc::new(|_, t, m| {
         if t == RecordType::DS {
             m.answers.retain(|r| r.record_type() != RecordType::RRSIG);
         }
-    };
+    });
     // Every name below `test.` answers NS with nothing at all.
-    let empty_ns: Rewrite = |n, t, m| {
+    let empty_ns: Rewrite = Arc::new(|n, t, m| {
         if t == RecordType::NS && n.num_labels() > 1 {
             m.answers.clear();
             m.authorities.clear();
             m.metadata.response_code = ResponseCode::NoError;
         }
+    });
+    let unchanged: Rewrite = Arc::new(|_, _, _| {});
+    // Every name below `test.` answers NS with an alias into a signed zone, or with an empty NXDOMAIN.
+    let alias = w.answer_message(&name("alias-www.test."), RecordType::NS);
+    let alias_ns: Rewrite = Arc::new(move |n, t, m| {
+        if t == RecordType::NS && n.num_labels() > 1 {
+            m.clone_from(&alias);
+            m.queries = vec![Query::query(n.clone(), t)];
+            m.answers.iter_mut().for_each(|r| r.name = n.clone());
+        }
+    });
+    let nx_ns: Rewrite = Arc::new(|n, t, m| {
+        if t == RecordType::NS && n.num_labels() > 1 {
+            m.answers.clear();
+            m.authorities.clear();
+            m.metadata.response_code = ResponseCode::NXDomain;
+        }
+    });
+    // With it, `other.test.`'s DS is denied with a genuine record: the one that shows `unsigned.test.` is
+    // an unsigned delegation, as it is, or made out to be about `other.test.`.
+    let delegation = w.answer_message(&name("unsigned.test."), RecordType::DS);
+    let replayed = |rename: bool| -> Rewrite {
+        let (alias_ns, delegation) = (alias_ns.clone(), delegation.clone());
+        Arc::new(move |n, t, m| {
+            alias_ns(n, t, m);
+            if t == RecordType::DS && *n == name("other.test.") {
+                m.answers.clear();
+                m.authorities.clone_from(&delegation.authorities);
+                for r in m
+                    .authorities
+                    .iter_mut()
+                    .filter(|r| rename && r.name != name("test."))
+                {
+                    r.name = n.clone();
+                }
+            }
+        })
     };
-    let unchanged: Rewrite = |_, _, _| {};
+    // With it, a DS query for a name in a signed zone gets an alias and its target's proofs.
+    let alias_ds: Rewrite = {
+        let (alias_ns, delegation) = (alias_ns.clone(), delegation.clone());
+        Arc::new(move |n, t, m| {
+            alias_ns(n, t, m);
+            if t == RecordType::DS && *n == name("www.other.test.") {
+                let to = RData::CNAME(CNAME(name("unsigned.test.")));
+                m.answers = vec![Record::from_rdata(n.clone(), 300, to)];
+                m.authorities.clone_from(&delegation.authorities);
+            }
+        })
+    };
     let signed = |n: &str| w.answer(&name(n), RecordType::A);
     let stripped = |n: &str| w.stripped(&name(n), RecordType::A);
     for (what, chain, qname, wire, want) in [
         (
             "no NS, no DS",
-            no_ns,
+            no_ns.clone(),
             "www.unsigned.test",
             signed("www.unsigned.test."),
             "insecure",
         ),
         (
             "no NS, a DS",
-            no_ns,
+            no_ns.clone(),
             "www.other.test",
             stripped("www.other.test."),
             "bogus",
         ),
         (
             "no NS, no zone",
-            no_ns,
+            no_ns.clone(),
             "www.test",
             stripped("www.test."),
             "bogus",
         ),
         (
             "an empty NS reply, no DS",
-            empty_ns,
+            empty_ns.clone(),
             "www.unsigned.test",
             signed("www.unsigned.test."),
             "insecure",
         ),
         (
             "an empty NS reply, a DS",
-            empty_ns,
+            empty_ns.clone(),
             "www.other.test",
             stripped("www.other.test."),
             "bogus",
         ),
         (
             "an empty NS reply, no zone",
-            empty_ns,
+            empty_ns.clone(),
             "www.test",
             stripped("www.test."),
             "bogus",
         ),
         (
+            "an alias for NS, no DS",
+            alias_ns.clone(),
+            "www.unsigned.test",
+            signed("www.unsigned.test."),
+            "insecure",
+        ),
+        (
+            "an empty NXDOMAIN for NS, no DS",
+            nx_ns.clone(),
+            "www.unsigned.test",
+            signed("www.unsigned.test."),
+            "insecure",
+        ),
+        (
+            "an alias for NS, a DS",
+            alias_ns.clone(),
+            "www.other.test",
+            stripped("www.other.test."),
+            "bogus",
+        ),
+        (
+            "an empty NXDOMAIN for NS, a DS",
+            nx_ns,
+            "www.other.test",
+            stripped("www.other.test."),
+            "bogus",
+        ),
+        (
+            "an alias for NS, no zone",
+            alias_ns.clone(),
+            "www.test",
+            stripped("www.test."),
+            "bogus",
+        ),
+        (
+            "another delegation's proof for the DS",
+            replayed(false),
+            "www.other.test",
+            stripped("www.other.test."),
+            "bogus",
+        ),
+        (
+            "another delegation's proof, renamed",
+            replayed(true),
+            "www.other.test",
+            stripped("www.other.test."),
+            "bogus",
+        ),
+        (
+            "an alias for the DS, with its target's proof",
+            alias_ds,
+            "www.other.test",
+            stripped("www.other.test."),
+            "bogus",
+        ),
+        (
+            "an unsigned alias into a signed zone",
+            unchanged.clone(),
+            "into.unsigned.test",
+            signed("into.unsigned.test."),
+            "insecure",
+        ),
+        (
             "a DS in an unsigned zone",
-            unchanged,
+            unchanged.clone(),
             "www.kid.unsigned.test",
             signed("www.kid.unsigned.test."),
             "insecure",
         ),
         (
             "a DS stripped of its signature",
-            unsigned_ds,
+            unsigned_ds.clone(),
             "www.other.test",
             signed("www.other.test."),
             "bogus",
