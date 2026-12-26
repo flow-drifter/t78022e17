@@ -584,11 +584,6 @@ impl StateStore {
         let v = version.to_owned();
         self.update(move |s| s.ready_version = Some(v))
     }
-
-    /// Called once a core session is established: `starts` counts from 0 again (api.md §3).
-    pub fn reset_starts(&self) -> Result<()> {
-        self.update(|s| s.starts = 0)
-    }
 }
 
 #[cfg(test)]
@@ -637,8 +632,6 @@ mod tests {
         let s = StateStore::load(&p).unwrap();
         s.record_start(None);
         assert_eq!(s.get().starts, 2);
-        s.reset_starts().unwrap();
-        assert_eq!(StateStore::load(&p).unwrap().get().starts, 0);
     }
 
     #[test]
