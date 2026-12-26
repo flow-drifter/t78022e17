@@ -23,7 +23,7 @@ pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 /// and what core's feed ingest adds to them. Core then reads each feed's accepted file again. A
 /// change of what a bundle makes of stored rules bumps the compiler version instead. A new Public
 /// Suffix List is such a change too: it decides which bare names cover their subdomains.
-pub const PARSER_VERSION: i64 = 18;
+pub const PARSER_VERSION: i64 = 19;
 /// How many parse errors a run keeps as samples.
 pub const MAX_ERROR_SAMPLES: usize = 20;
 /// How many parse warnings of each reason a run keeps as samples ([`ParseStats::warning_samples`]).
@@ -609,7 +609,9 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
         // Each rule of a hosts line with several names, or of a Suricata rule with several
         // addresses, gets a line of its own: with the whole line in every rule, the text kept
         // would grow with the square of the line.
+        // An address with further columns is kept without them: a count changes with every download.
         let mut own_lines: Box<dyn Iterator<Item = String>> = match (items.len() > 1, cfg.format) {
+            (false, Format::Plain) => Box::new(address_row(text).into_iter()),
             (false, _) => Box::new(std::iter::empty()),
             (true, Format::Suricata) => Box::new(crate::suricata::address_lines(text).into_iter().flatten()),
             (true, _) => Box::new(
@@ -831,9 +833,27 @@ fn hosts_line(text: &str, read: ReadOptions) -> Line {
     }
 }
 
+/// The address or block of an IP list's row that has further columns: an address and a number, such
+/// as how often it was seen (`192.0.2.1 10`), or the first and last address of a block and its prefix
+/// length (`192.0.2.0 192.0.2.255 24`), and whatever follows.
+pub(crate) fn address_row(text: &str) -> Option<String> {
+    let mut columns = text.split_whitespace();
+    let first = columns.next().filter(|t| plain_ip(t).is_some())?;
+    let second = columns.next()?;
+    if second.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(first.to_string());
+    }
+    let row = format!("{first}/{}", columns.next()?);
+    let (block, last) = (IpRange::parse(&row)?, IpRange::parse(second)?);
+    let ends = (plain_ip(first)?.first_ip(), last.last_ip());
+    (ends == (block.first_ip(), block.last_ip())).then_some(row)
+}
+
 /// A `plain` line: one name, address or CIDR, a hostname glob or a domain's regex, maybe followed
-/// by a comment.
+/// by a comment, or an [`address_row`].
 fn plain_line(text: &str, read: ReadOptions) -> Line {
+    let row = address_row(text);
+    let text = row.as_deref().unwrap_or(text);
     let mut tokens = text.split_whitespace();
     let Some(token) = tokens.next() else {
         return Line::Skipped;
@@ -1015,6 +1035,32 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_address_may_have_further_columns() {
+        for (line, want) in [
+            ("192.0.2.1\t10", Some("192.0.2.1")),
+            ("2001:db8::1 3 # seen", Some("2001:db8::1")),
+            ("198.51.100.0/24 5 2026-12-26", Some("198.51.100.0/24")),
+            ("192.0.2.0\t192.0.2.255\t24\t812\tEXAMPLE", Some("192.0.2.0/24")),
+            // Not a block's ends and its length: nothing says what the columns are.
+            ("192.0.2.0 192.0.2.127 24", None),
+            ("192.0.2.9 192.0.2.255 24", None),
+            ("192.0.2.1 192.0.2.9", None),
+            ("192.0.2.1 host.example", None),
+            ("ads.example 10", None),
+            ("10 192.0.2.1", None),
+        ] {
+            let mut got = Vec::new();
+            let cfg = ParseConfig::new(Format::Plain, DomainsAs::default(), Timestamp::UNIX_EPOCH);
+            let stats =
+                parse_lines(line.as_bytes(), &cfg, |e| got.push((e.rule.key.clone(), e.raw))).unwrap();
+            // Kept without the columns, which change with every download.
+            let want: Vec<_> = want.map(|w| (w.to_string(), w.to_string())).into_iter().collect();
+            assert_eq!(got, want, "{line}");
+            assert_eq!(stats.errors, u64::from(want.is_empty()), "{line}");
+        }
+    }
+
+    #[test]
     fn a_plain_value_that_is_nearly_an_address_is_an_error() {
         for text in [
             "203.0.113.0-203.0.113.255",
@@ -1117,7 +1163,7 @@ mod tests {
         let list = crate::psl::BUNDLED_TEXT
             .lines()
             .find_map(|l| l.strip_prefix("// VERSION: "));
-        assert_eq!((PARSER_VERSION, list), (18, Some("2026-11-19_08-30-20_UTC")));
+        assert_eq!((PARSER_VERSION, list), (19, Some("2026-11-19_08-30-20_UTC")));
     }
 
     fn downloaded() -> ReadOptions {

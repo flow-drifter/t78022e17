@@ -109,6 +109,10 @@ of the name must be escaped, or the regex would match other names too. Other reg
 an Adblock list (`/^ad[0-9]+\./`). Without them they are no rule: an Adblock list counts them as
 `BareRegex` warnings, a Plain one as unreadable lines.
 
+**An address with further columns** in a Plain list is that address: one followed by a number, such as
+how often it was seen (`192.0.2.1 10`), or the first and last address of a block and its prefix length
+(`192.0.2.0 192.0.2.255 24`), which is the block. Any other second column is an unreadable line.
+
 **A malformed address** in a Plain list is an unreadable line, not a name: a value whose last label is a
 number (`198.51.100`, `203.0.113.256`), or a range (`192.0.2.1-192.0.2.9`). Write a range as CIDR blocks.
 

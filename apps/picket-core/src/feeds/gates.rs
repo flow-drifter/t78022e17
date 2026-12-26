@@ -11,7 +11,7 @@
 //! - A parse-error, entry-count or drop failure **rejects** the run; a change-ratio failure
 //!   **holds** it. Manual feeds skip the entry-count, drop and change-ratio gates.
 
-use super::types::{ParseSummary, TypeCounts};
+use super::types::{ParseSummary, PolicyCounts, TypeCounts};
 use crate::config::model::UpdateGates;
 
 /// A gate's verdict.
@@ -37,7 +37,15 @@ pub struct Changes {
 }
 
 /// The parse-error and entry-count gates.
-pub fn reject_gates(s: &UpdateGates, manual: bool, parse: &ParseSummary, total: u64) -> Verdict {
+///
+/// `dropped`: the rules the feed's `rule_policy` dropped, by option.
+pub fn reject_gates(
+    s: &UpdateGates,
+    manual: bool,
+    parse: &ParseSummary,
+    dropped: &PolicyCounts,
+    total: u64,
+) -> Verdict {
     let ratio = parse.error_ratio();
     if ratio > s.max_parse_error_ratio {
         return Verdict::Reject {
@@ -57,14 +65,25 @@ pub fn reject_gates(s: &UpdateGates, manual: bool, parse: &ParseSummary, total: 
     if let Some(min) = s.min_entries
         && total < min
     {
+        let mut reason = format!("{total} entries, fewer than min_entries {min}");
+        if let Some(ignored) = parse.warnings.get("BareIp") {
+            reason.push_str(&format!(
+                "; {ignored} lines are only an address, which the feed ignores (format_options.bare_ips)"
+            ));
+        }
+        for (option, n) in dropped.iter().filter(|(_, n)| **n > 0) {
+            let what = match option.as_str() {
+                "redirects" => "send names to another address",
+                "client_rules" => "are for some clients only",
+                _ => "change pages in a browser",
+            };
+            reason.push_str(&format!(
+                "; {n} rules {what}, which the feed drops (rule_policy.{option})"
+            ));
+        }
         return Verdict::Reject {
             gate: "entries",
-            reason: match parse.warnings.get("BareIp") {
-                Some(ignored) => format!(
-                    "{total} entries, fewer than min_entries {min}; {ignored} lines are only an address, which the feed ignores (format_options.bare_ips)"
-                ),
-                None => format!("{total} entries, fewer than min_entries {min}"),
-            },
+            reason,
         };
     }
     if let Some(max) = s.max_entries
@@ -186,42 +205,54 @@ mod tests {
             max_entries: Some(100),
             ..UpdateGates::default()
         };
-        assert_eq!(reject_gates(&s, false, &parse(0, 50), 50), Verdict::Pass);
+        assert_eq!(
+            reject_gates(&s, false, &parse(0, 50), &PolicyCounts::new(), 50),
+            Verdict::Pass
+        );
         assert!(matches!(
-            reject_gates(&s, false, &parse(2, 100), 50),
+            reject_gates(&s, false, &parse(2, 100), &PolicyCounts::new(), 50),
             Verdict::Reject {
                 gate: "parse_errors",
                 ..
             }
         ));
         assert_eq!(
-            reject_gates(&s, false, &parse(1, 100), 50),
+            reject_gates(&s, false, &parse(1, 100), &PolicyCounts::new(), 50),
             Verdict::Pass,
             "1 % is allowed"
         );
         assert!(matches!(
-            reject_gates(&s, false, &parse(0, 5), 5),
+            reject_gates(&s, false, &parse(0, 5), &PolicyCounts::new(), 5),
             Verdict::Reject { gate: "entries", .. }
         ));
         assert!(matches!(
-            reject_gates(&s, false, &parse(0, 500), 500),
+            reject_gates(&s, false, &parse(0, 500), &PolicyCounts::new(), 500),
             Verdict::Reject { gate: "entries", .. }
         ));
         // Manual feeds keep the parse-error gate only.
-        assert_eq!(reject_gates(&s, true, &parse(0, 5), 5), Verdict::Pass);
+        assert_eq!(
+            reject_gates(&s, true, &parse(0, 5), &PolicyCounts::new(), 5),
+            Verdict::Pass
+        );
         assert!(matches!(
-            reject_gates(&s, true, &parse(5, 5), 5),
+            reject_gates(&s, true, &parse(5, 5), &PolicyCounts::new(), 5),
             Verdict::Reject { .. }
         ));
         // Default min_entries (1) rejects empty non-manual runs, while manual feeds skip it.
         let def = UpdateGates::default();
         assert_eq!(def.min_entries, Some(1));
         assert!(matches!(
-            reject_gates(&def, false, &parse(0, 0), 0),
+            reject_gates(&def, false, &parse(0, 0), &PolicyCounts::new(), 0),
             Verdict::Reject { gate: "entries", .. }
         ));
-        assert_eq!(reject_gates(&def, false, &parse(0, 1), 1), Verdict::Pass);
-        assert_eq!(reject_gates(&def, true, &parse(0, 0), 0), Verdict::Pass);
+        assert_eq!(
+            reject_gates(&def, false, &parse(0, 1), &PolicyCounts::new(), 1),
+            Verdict::Pass
+        );
+        assert_eq!(
+            reject_gates(&def, true, &parse(0, 0), &PolicyCounts::new(), 0),
+            Verdict::Pass
+        );
         // Explicit null keeps min_entries disabled (e.g. saved feeds or intentional overrides).
         let explicit_null: UpdateGates = serde_json::from_str(r#"{"min_entries":null}"#).unwrap();
         assert_eq!(explicit_null.min_entries, None);
@@ -293,5 +324,22 @@ mod tests {
             (saved.reject_drop_ratio, saved.reject_drop_min_entries),
             (Some(0.99), 100)
         );
+    }
+
+    /// A list of redirects alone, which feeds drop unless told to keep them, says so.
+    #[test]
+    fn a_run_with_too_few_entries_names_the_policy_that_dropped_them() {
+        let dropped = PolicyCounts::from([("redirects".to_string(), 7), ("client_rules".into(), 0)]);
+        let Verdict::Reject { reason, .. } =
+            reject_gates(&UpdateGates::default(), false, &parse(0, 7), &dropped, 0)
+        else {
+            panic!("not rejected");
+        };
+        assert!(
+            reason.contains("7 rules send names to another address"),
+            "{reason}"
+        );
+        assert!(reason.contains("rule_policy.redirects"), "{reason}");
+        assert!(!reason.contains("client_rules"), "{reason}");
     }
 }
