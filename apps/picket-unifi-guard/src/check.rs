@@ -784,6 +784,44 @@ fn format_core_ui_url(scheme: &str, host: &str, port: u16) -> Option<String> {
     validate_picket_ui_url(&candidate).ok().flatten()
 }
 
+/// Whether `host` can only be on the local network: a private or link-local address, or a name that
+/// public DNS doesn't have. Only plain ASCII names count, not what a browser may read as another host.
+fn is_local_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return match ip.to_canonical() {
+            IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+            IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+        };
+    }
+    let plain = host.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    let local = match host.rsplit_once('.') {
+        // A number is an address.
+        None => {
+            !host.bytes().all(|b| b.is_ascii_digit())
+                && !host
+                    .strip_prefix("0x")
+                    .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        }
+        Some((_, "internal" | "lan" | "local" | "home" | "localdomain")) => true,
+        Some(_) => host.ends_with(".home.arpa"),
+    };
+    plain && local
+}
+
+/// The host of the "Open Picket" link. `edge.json`'s `core_url` is the administrator's; the name in the
+/// edge's own files takes its place only where it can't lead out of the local network.
+fn core_ui_host(named: Option<&str>, core_url: Option<&str>) -> Option<String> {
+    named
+        .map(str::trim)
+        .filter(|h| is_local_host(h))
+        .map(str::to_owned)
+        .or_else(|| core_url.and_then(extract_url_host))
+}
+
 pub fn detect_picket_edge_ui_url_with(edge_json_path: &Path, default_data_dir: &Path) -> Option<String> {
     let edge_json_text = read_regular_file_nofollow(edge_json_path, MAX_EDGE_JSON_BYTES)?;
     let local: EdgeLocalConfigSubset = serde_json::from_str(&edge_json_text).ok()?;
@@ -831,13 +869,7 @@ pub fn detect_picket_edge_ui_url_with(edge_json_path: &Path, default_data_dir: &
     let edge_cfg: EdgeConfigCoreUiSubset = serde_json::from_str(&cfg_text).ok()?;
     let core_ui = edge_cfg.core_ui?;
 
-    let host = core_ui
-        .host
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .map(str::to_owned)
-        .or_else(|| local.core_url.as_deref().and_then(extract_url_host))?;
+    let host = core_ui_host(core_ui.host.as_deref(), local.core_url.as_deref())?;
 
     format_core_ui_url(&core_ui.scheme, &host, core_ui.port)
 }
@@ -954,6 +986,19 @@ fn write_status_files(
         );
     }
     primary
+}
+
+/// Said when the guard starts to enforce on a gateway that is already running.
+pub const REBOOT_ONCE: &str = "NOTE: connections opened before the guard enforced can still send what they \
+                               had queued. Once the guard is set up and enforces, reboot the gateway so that \
+                               none is left.";
+
+/// Whether the last report since the boot is one of monitor mode.
+pub fn was_monitoring(status_file: Option<&str>) -> bool {
+    status_file
+        .and_then(|path| read_regular_file_nofollow(Path::new(path), MAX_EDGE_STATE_BYTES))
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some_and(|report| report["mode"] == Mode::Monitor.as_str())
 }
 
 /// Removes a fallback failure report written to `DEFAULT_STATUS_FILE` (e.g. during a prior
@@ -3032,6 +3077,69 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_report_of_monitor_mode_is_recognised() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("status.json");
+        let path_s = path.to_str();
+        assert!(!was_monitoring(None));
+        assert!(!was_monitoring(path_s), "none since the boot");
+        for (mode, monitoring) in [(Mode::Monitor, true), (Mode::Enforce, false)] {
+            write_status_files_with(Some(&path), None, mode, false, &[], &[], None, None).unwrap();
+            assert_eq!(was_monitoring(path_s), monitoring);
+        }
+    }
+
+    #[test]
+    fn a_name_from_the_edges_files_replaces_core_urls_host_only_if_it_is_local() {
+        const CORE: &str = "https://core.example.com:7443";
+        let host = |named: &str| core_ui_host(Some(named), Some(CORE)).unwrap();
+        for local in [
+            "picket.home.arpa",
+            "Picket.Home.Arpa.",
+            "picket",
+            "3dcore",
+            "core.lan",
+            "core.internal",
+            "core.local",
+            "core.home",
+            "core.localdomain",
+            "192.168.1.20",
+            "10.0.0.2",
+            "169.254.1.1",
+            "fd00::20",
+            "[fe80::20]",
+        ] {
+            assert_eq!(host(local), local);
+        }
+        for other in [
+            "",
+            " ",
+            ".",
+            "picket.example.net",
+            "home.arpa.example.net",
+            "nothome.arpa",
+            "example.net\\.lan",
+            "example.net:443.lan",
+            "example%2enet",
+            "example。net",
+            "203.0.113.5",
+            "2001:db8::5",
+            "3405803781",
+            "0xcb007105",
+            "100.64.0.1",
+            // The same host as `core_url`'s, so either will do.
+            "CORE.example.com.",
+        ] {
+            assert_eq!(host(other), "core.example.com", "{other:?}");
+        }
+        assert_eq!(
+            core_ui_host(None, Some(CORE)).as_deref(),
+            Some("core.example.com")
+        );
+        assert_eq!(core_ui_host(Some("picket.example.net"), None), None);
     }
 
     #[test]

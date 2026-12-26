@@ -773,18 +773,18 @@ fn detach_and_delete_wan_sla(
                 }
                 let name = wan.name.as_str();
                 if restore_id.is_empty() {
-                    println!("Detached Custom WAN SLA from WAN '{name}' (restored default).");
+                    println!("Detached Custom WAN SLA from WAN {name:?} (restored default).");
                 } else {
-                    println!("Restored prior WAN SLA ({restore_id}) on WAN '{name}'.");
+                    println!("Restored prior WAN SLA ({restore_id}) on WAN {name:?}.");
                 }
             }
         }
     }
 
     if dry_run {
-        println!("[dry-run] DELETE wan-slas/{sla_id} ('{label}')");
+        println!("[dry-run] DELETE wan-slas/{sla_id} ({label:?})");
     } else if delete_wan_sla_by_id(client, site, sla_id)? {
-        println!("Deleted Custom WAN SLA '{label}' ({sla_id}).");
+        println!("Deleted Custom WAN SLA {label:?} ({sla_id}).");
     }
     Ok(())
 }
@@ -805,7 +805,7 @@ fn ensure_managed_wan_sla(
         };
         if *existing == updated {
             println!(
-                "Custom WAN SLA '{}' ({id}) already matches config.",
+                "Custom WAN SLA {:?} ({id}) already matches config.",
                 cfg.backstop.wan_sla_name
             );
             return Ok(id);
@@ -815,7 +815,7 @@ fn ensure_managed_wan_sla(
             println!("[dry-run] PUT wan-slas/{id}: {updated}");
         } else {
             let _ = client.request("PUT", &wan_slas_path(site, Some(&id)), Some(&updated))?;
-            println!("Updated Custom WAN SLA '{}' ({id}).", cfg.backstop.wan_sla_name);
+            println!("Updated Custom WAN SLA {:?} ({id}).", cfg.backstop.wan_sla_name);
         }
         return Ok(id);
     }
@@ -831,7 +831,7 @@ fn ensure_managed_wan_sla(
         .and_then(Value::as_str)
         .context("created WAN SLA missing _id")?
         .to_string();
-    println!("Created Custom WAN SLA '{}' ({id}).", cfg.backstop.wan_sla_name);
+    println!("Created Custom WAN SLA {:?} ({id}).", cfg.backstop.wan_sla_name);
     Ok(id)
 }
 
@@ -855,7 +855,7 @@ fn attach_wan_sla_to_wans(
             println!("[dry-run] PUT networkconf/{wan_id} wan_sla={sla_id} (prior wan_sla={prev_sla:?})");
             continue;
         }
-        println!("Prior WAN '{name}' ({wan_id}) wan_sla: {prev_sla:?}");
+        println!("Prior WAN {name:?} ({wan_id}) wan_sla: {prev_sla:?}");
         // One the guard didn't set is the administrator's latest choice, whatever was there before. One
         // that UniFi no longer has may have been the guard's.
         let prior = &mut ctx.ledger.prior.wan_slas;
@@ -865,7 +865,7 @@ fn attach_wan_sla_to_wans(
         }
         let body = json!({ "wan_sla": sla_id });
         let _ = client.request("PUT", &networks_path(site, Some(wan_id)), Some(&body))?;
-        println!("Attached Custom WAN SLA to WAN '{name}'.");
+        println!("Attached Custom WAN SLA to WAN {name:?}.");
     }
     Ok(())
 }
@@ -2426,7 +2426,7 @@ fn describe_forgotten_wan_slas(
 ) -> Vec<String> {
     let name = |id: &str| match slas.iter().find(|sla| sla.id == id) {
         _ if id.is_empty() => "UniFi's default".to_string(),
-        Some(sla) => format!("'{}'", sla.name),
+        Some(sla) => format!("{:?}", sla.name),
         None => format!("one that UniFi no longer has ({id})"),
     };
     networks
@@ -2435,7 +2435,7 @@ fn describe_forgotten_wan_slas(
             let (now, before) = (wan.wan_sla.as_deref().unwrap_or(""), forgotten.get(&wan.id)?);
             (now != before).then(|| {
                 format!(
-                    "WAN '{}' has another WAN SLA, {}, than before the guard. The guard no longer restores the \
+                    "WAN {:?} has another WAN SLA, {}, than before the guard. The guard no longer restores the \
                      earlier one, {}",
                     wan.name,
                     name(now),
@@ -4378,9 +4378,18 @@ mod tests {
         let prior = BTreeMap::from([("wan1".to_string(), "isp-original-sla".to_string())]);
         let notes = describe_forgotten_wan_slas(&prior, &slas, &networks);
         assert_eq!(notes.len(), 1);
-        for name in ["'WAN1'", "'Admin Repurposed SLA'", "'ISP Original SLA'"] {
+        for name in ["\"WAN1\"", "\"Admin Repurposed SLA\"", "\"ISP Original SLA\""] {
             assert!(notes[0].contains(name), "{}", notes[0]);
         }
+
+        let mut odd = networks.clone();
+        odd[0].name = "WAN1\n\u{1b}[2J\u{9b}m Büro".to_string();
+        let notes = describe_forgotten_wan_slas(&prior, &slas, &odd);
+        assert!(
+            notes[0].starts_with(r#"WAN "WAN1\n\u{1b}[2J\u{9b}m Büro" has"#),
+            "{}",
+            notes[0]
+        );
 
         let gone = BTreeMap::from([("wan1".to_string(), "deleted-sla".to_string())]);
         let notes = describe_forgotten_wan_slas(&gone, &slas, &networks);
