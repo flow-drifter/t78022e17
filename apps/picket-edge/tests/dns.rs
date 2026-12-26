@@ -4191,6 +4191,48 @@ async fn a_failed_optimistic_refresh_doesnt_pin_the_stale_answer() {
     env.shutdown().await;
 }
 
+/// Issue #2500: once the record is gone or changed and the new answer can't be cached (NXDOMAIN
+/// without an SOA, as dnsmasq gives for a local name, or TTL 0), the refresh of the expired entry
+/// ends its stale answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_uncacheable_answer_ends_the_optimistic_ones() {
+    let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
+        Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.5", 1)]))
+    })
+    .await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["limits"] = json!({"client_qps": 1_000_000});
+    let env = start(cfg, |_| {}).await;
+    let addr = env.dns();
+    let names = ["gone.example", "moved.example"];
+    for n in names {
+        udp_q(addr, &Q::new(n, 1)).await;
+    }
+    up.set(|m: &Msg, _q: &[u8]| {
+        Act::Answer(match m.qname.as_str() {
+            "gone.example" => Ans {
+                rcode: 3,
+                opt: true,
+                ..Default::default()
+            },
+            _ => Ans::records(vec![a(&m.qname, "192.0.2.6", 0)]),
+        })
+    });
+    let new_ip: std::net::IpAddr = "192.0.2.6".parse().unwrap();
+    for n in names {
+        let changed = tokio::time::timeout(T, async {
+            loop {
+                let m = udp_q(addr, &Q::new(n, 1)).await;
+                if m.rcode == 3 || m.ips() == [new_ip] {
+                    return;
+                }
+            }
+        });
+        assert!(changed.await.is_ok(), "{n}: still the old address");
+    }
+    env.shutdown().await;
+}
+
 /// Records every firewall ensure call (edge.md §9's seam): each call's addresses and their
 /// `client_ttl` (the same for every address in these answers).
 type FwCalls = Arc<std::sync::Mutex<Vec<(Vec<std::net::IpAddr>, u32)>>>;

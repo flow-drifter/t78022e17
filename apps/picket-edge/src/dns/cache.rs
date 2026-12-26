@@ -9,7 +9,8 @@
 //! - **Value:** picket-wire's [`CacheValue`] (both encoded copies, TTL offsets, facts) plus the
 //!   answer's `answer` log record, shared with every buffered `q` record that references it.
 //! - Profile-independent: filtering runs per query. Negative answers cache per RFC 2308; answers
-//!   that may not be cached (TC, EDE 3 or 19, other rcodes, TTL 0) aren't inserted.
+//!   that may not be cached (TC, EDE 3 or 19, other rcodes, TTL 0) aren't inserted; one that is
+//!   the upstream's current word all the same removes the older entry ([`DnsCache::insert`]).
 //! - Expired entries stay until evicted or [`CacheSettings::stale_max_s`] past expiry, for
 //!   optimistic serving (positive answers only) and for stale answers when every upstream fails
 //!   (RFC 8767), negative ones included: an NXDOMAIN with EDE 19 (RFC 8914 §4.20), anything else
@@ -40,6 +41,7 @@ use quick_cache::{Equivalent, Weighter};
 use smallvec::SmallVec;
 
 use picket_api::edge_config::CacheSettings;
+use picket_wire::types::rcode;
 use picket_wire::{CacheValue, NameRef};
 
 use crate::logs::{Answer, AnswerSlot};
@@ -335,11 +337,22 @@ impl DnsCache {
         Lookup::Miss
     }
 
-    /// Inserts an answer that may be cached (edge.md §8) from work started since the last flush;
-    /// others are ignored.
+    /// Takes a new answer from work started since the last flush: one that may be cached replaces
+    /// the entry. One that may not (TTL 0, a denial without an SOA) removes the entry it is newer
+    /// than, which would otherwise be served stale until `stale_max_s`. An error says nothing
+    /// about the entry, and an upstream's stale answer nothing newer: both leave it.
     pub fn insert(&self, key: CacheKey, entry: Arc<Entry>) {
-        if entry.value.is_cacheable() && entry.epoch == self.epoch() {
+        if entry.epoch != self.epoch() {
+            return;
+        }
+        if entry.value.is_cacheable() {
             self.cache.insert(key, entry);
+        } else if matches!(entry.value.rcode(), rcode::NOERROR | rcode::NXDOMAIN)
+            && !entry.value.facts().stale
+        {
+            self.cache.remove_if(&key, |old| {
+                old.value.received_mono() <= entry.value.received_mono()
+            });
         }
     }
 
@@ -500,5 +513,72 @@ mod tests {
         assert_eq!(c.settings().stale_max_s, 86_400);
         assert!(matches!(c.get(&key, later, 0), Lookup::Miss));
         assert!(c.is_empty());
+    }
+
+    /// An answer for `www.example. IN A`: `rcode`, an address with the TTL `ttl` if given, and an
+    /// OPT with EDE 3 (Stale Answer) if `stale`.
+    fn answer(rcode: u8, ttl: Option<u32>, stale: bool, received: Instant) -> CacheValue {
+        let (an, ar) = (u8::from(ttl.is_some()), u8::from(stale));
+        let mut w = vec![0, 1, 0x81, 0x80 | rcode, 0, 1, 0, an, 0, 0, 0, ar];
+        w.extend_from_slice(b"\x03www\x07example\x00\x00\x01\x00\x01");
+        if let Some(ttl) = ttl {
+            w.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1]);
+            w.extend_from_slice(&ttl.to_be_bytes());
+            w.extend_from_slice(&[0, 4, 192, 0, 2, 9]);
+        }
+        if stale {
+            w.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 6, 0, 15, 0, 2, 0, 3]);
+        }
+        CacheValue::from_logged_wire(&w, std::time::SystemTime::now(), received).unwrap()
+    }
+
+    /// Issue #2500: a new answer that can't be cached takes the old entry away, so an expired
+    /// record isn't served again and again. Only the upstream's own word does: not a SERVFAIL,
+    /// not its stale answer, not an answer older than the entry or from before a flush.
+    #[test]
+    fn an_answer_that_cannot_be_cached_removes_the_older_entry() {
+        let name = picket_wire::QName::from_text("www.example").unwrap();
+        let key = KeyRef::new(name.as_name(), 1, 1, false, false, "g", 0);
+        let then = Instant::now();
+        let later = then + std::time::Duration::from_secs(301);
+        // (what, the new answer, whether a flush came since its work started, the entry stays)
+        let cases = [
+            ("TTL 0", answer(0, Some(0), false, later), false, false),
+            (
+                "NXDOMAIN without an SOA",
+                answer(3, None, false, later),
+                false,
+                false,
+            ),
+            (
+                "NODATA without an SOA",
+                answer(0, None, false, later),
+                false,
+                false,
+            ),
+            ("SERVFAIL", answer(2, None, false, later), false, true),
+            ("a stale answer", answer(0, Some(30), true, later), false, true),
+            ("from before a flush", answer(3, None, false, later), true, true),
+            ("older than the entry", answer(3, None, false, then), false, true),
+        ];
+        for (what, new, flushed, stays) in cases {
+            assert!(!new.is_cacheable(), "{what}");
+            let c = DnsCache::new(CacheSettings::default());
+            let started = c.epoch();
+            if flushed {
+                c.flush();
+            }
+            let received = if what == "older than the entry" {
+                later
+            } else {
+                then
+            };
+            c.insert(
+                key.to_owned(),
+                Arc::new(Entry::new(value(received), "up".into(), c.epoch())),
+            );
+            c.insert(key.to_owned(), Arc::new(Entry::new(new, "up".into(), started)));
+            assert_eq!(c.len(), usize::from(stays), "{what}");
+        }
     }
 }
