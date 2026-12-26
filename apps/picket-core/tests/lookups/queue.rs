@@ -315,6 +315,52 @@ async fn retries_wait_for_late_answers() {
     assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
 }
 
+/// A lookup that finds no route to its provider waits without using up an attempt, and goes on as
+/// soon as the routes change rather than at its retry, 30 s later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lookup_without_a_route_goes_on_when_the_routes_change() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let routed = Arc::new(AtomicBool::new(false));
+    let route = routed.clone();
+    let module = ScriptedModule::new("http_json", move |_cfg, _name, _n| {
+        let routed = route.load(SeqCst);
+        Box::pin(async move {
+            if !routed {
+                return Err(LookupError::RouteUnavailable("no route".into()));
+            }
+            Ok(Answer {
+                verdict: Verdict::Clean,
+                detail: None,
+            })
+        })
+    });
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        module,
+    )
+    .await;
+    s.post(vec![s.query("a.example")]).await;
+    wait_for("the lookup to wait for a route", 10, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue WHERE waiting_route = 1").await == 1
+    })
+    .await;
+    assert_eq!(q::<i64>(&s.c, "SELECT attempts FROM lookup_queue").await, 0);
+    routed.store(true, SeqCst);
+    s.c.state.routes.invalidate();
+    // (Up to 9 s.)
+    wait_for("the lookup to go on", 3, || async {
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_verdicts WHERE name = 'a.example'",
+        )
+        .await
+            == 1
+    })
+    .await;
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
+}
+
 /// A retry queued before `retries` was turned off makes no call: it is dropped and counted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn turning_retries_off_drops_the_queued_ones() {

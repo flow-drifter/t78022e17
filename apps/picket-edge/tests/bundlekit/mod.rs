@@ -20,9 +20,10 @@ use picket_bundle::head::{COLD_PAGES, Head, Manifest, PATTERNS, PartKind, RICH};
 use picket_bundle::overrides::overrides_of;
 use picket_bundle::patterns::PatternInput;
 use picket_bundle::rich::RichBuilder;
+use picket_bundle::runs::diff_runs;
 use picket_bundle::value::Value;
 use picket_bundle::verdict::{VerdictHead, VerdictKind, VerdictRecord, write_base};
-use picket_bundle::writer::{DeltaTarget, KeyChange, key_delta, segments};
+use picket_bundle::writer::{DeltaTarget, KeyChange, ip_delta, key_delta, segments};
 use picket_rules::compile::Part;
 use picket_rules::formats::{DomainsAs, Format, ParseConfig, parse_lines};
 use picket_rules::matcher::BundlePurpose;
@@ -266,6 +267,33 @@ pub fn incremental_to(
     head.has_answers = ov.has_answers;
     picket_bundle::alloc::rehint(&mut head, &|id| store.get(id).cloned()).unwrap();
     (head, store, hot2, cold2)
+}
+
+/// `next` with each IP shard it shares with `prev` as a delta over `prev`'s base.
+pub fn with_ip_deltas(prev: &BuiltBundle, next: &BuiltBundle, seq: u64) -> (Head, Store) {
+    let (mut head, mut store) = (next.head.clone(), next.blobs.clone());
+    for s in &mut head.ip_shards {
+        let Some(old) = prev.head.ip_shard(s.ip_shard) else {
+            continue;
+        };
+        let (deletes, upserts) = diff_runs(&prev.runs[&s.ip_shard], &next.runs[&s.ip_shard]);
+        let target = DeltaTarget {
+            bundle: &prev.head.bundle,
+            base: &old.base,
+            seq,
+            prev: old.checksum,
+            created_at: CREATED,
+        };
+        let d = ip_delta(&target, s.ip_shard, &deletes, &upserts).unwrap();
+        store.insert(d.blob.id.clone(), d.blob.bytes.clone());
+        store.insert(old.base.clone(), prev.blobs[&old.base].clone());
+        *s = old.clone();
+        s.deltas.push(d.reference());
+        s.seq = seq;
+        s.checksum = d.header.new_checksum;
+    }
+    picket_bundle::alloc::rehint(&mut head, &|id| store.get(id).cloned()).unwrap();
+    (head, store)
 }
 
 /// Publishes a head and its blobs in the mock core's objects bucket; returns the head id.

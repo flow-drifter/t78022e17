@@ -307,3 +307,41 @@ fn stamp_in_use(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Garbage collection keeps every head a mixed version names, whichever part names it.
+    #[test]
+    fn a_mixed_version_names_the_heads_of_all_its_parts() {
+        let version = serde_json::from_value(serde_json::json!({
+            "head": "new",
+            "shards": {"0": "hot"},
+            "cold_shards": {"0": "cold", "1": ["cold-from", "cold-to"]},
+            "ip_shards": {"v4/192": "ip"},
+            "segments": {"patterns.bin": "patterns"},
+            "transition": ["layer"],
+            "previous": {"head": "previous", "shards": {"0": "previous-hot"}},
+        }))
+        .unwrap();
+        let mut heads = BTreeSet::new();
+        bundle_heads(&version, &mut heads);
+        let heads: Vec<&str> = heads.iter().map(String::as_str).collect();
+        assert_eq!(
+            heads,
+            [
+                "cold",
+                "cold-from",
+                "cold-to",
+                "hot",
+                "ip",
+                "layer",
+                "new",
+                "patterns",
+                "previous",
+                "previous-hot"
+            ]
+        );
+    }
+}

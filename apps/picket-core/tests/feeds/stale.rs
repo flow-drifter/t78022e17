@@ -202,4 +202,45 @@ async fn a_rebuild_keeps_the_warm_start() {
         (period, pattern),
         "the rebuild learned the same schedule"
     );
+
+    // The weekly choice takes a feed whose own checks span a day, and holds for a week.
+    let chosen = || async {
+        picket_core::feeds::check::choose_ks(&c.state).await;
+        let r = ui(&c, Method::GET, "/feed-providers/gh/status")
+            .send()
+            .await
+            .unwrap();
+        r.json::<serde_json::Value>().await.unwrap()["k_choice"].clone()
+    };
+    assert_eq!(chosen().await, json!(null), "less than a day of its own checks");
+    // Its own checks began three days ago, and one of them found a change yesterday.
+    let now = c.state.clock.now();
+    c.state
+        .db
+        .write(move |db| {
+            let ago = |h: i64| picket_api::time::format_secs(&(now - jiff::SignedDuration::from_hours(h)));
+            db.execute(
+                "UPDATE feed_state SET epoch_at = ?1, warm_started_at = ?1 WHERE feed_id = 'gh-list'",
+                [ago(72)],
+            )?;
+            db.execute("UPDATE feed_checks SET t = ?1 WHERE feed_id = 'gh-list'", [ago(71)])?;
+            db.execute(
+                "INSERT INTO feed_checks(id, feed_id, t, method, ok, changed) VALUES (1000, 'gh-list', ?1, 'full', 1, 1)",
+                [ago(23)],
+            )?;
+            db.execute(
+                "INSERT INTO feed_changes(feed_id, check_id, t_change, exact, t_seen) VALUES ('gh-list', 1000, ?1, 1, ?2)",
+                [ago(24), ago(23)],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let first = chosen().await;
+    assert_eq!(first["voting_feeds"], json!(["gh-list"]), "{first}");
+    assert_eq!(
+        c.state.feeds.learner("gh-list").unwrap().k,
+        first["choice"]["k"].as_f64().unwrap()
+    );
+    assert_eq!(chosen().await, first, "not again within the week");
 }

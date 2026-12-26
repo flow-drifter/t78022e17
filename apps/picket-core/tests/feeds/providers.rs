@@ -4810,6 +4810,8 @@ async fn duplicate_archive_probes_preserve_request_order_and_cached_format() {
 #[tokio::test(flavor = "multi_thread")]
 async fn http_multi_format_sources_preserve_ambiguity_and_handle_empty_and_failed_probes() {
     use picket_provider_sdk::testkit::tar;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
     const HTTP_HOST: &str = "lists.example";
     let archive = tar(&[
@@ -4817,10 +4819,13 @@ async fn http_multi_format_sources_preserve_ambiguity_and_handle_empty_and_faile
         (b"hosts.txt", 0, b"0.0.0.0 blocked.example\n"),
         (b"empty.txt", 0, b"# comment only\n\n"),
     ]);
+    let limited = Arc::new(AtomicBool::new(false));
+    let limit = limited.clone();
     let srv = TestServer::start(&[HTTP_HOST], move |s: &Seen| match s.path.as_str() {
         "/bare.txt" => Reply::ok("bare1.example\nbare2.example\n"),
         "/empty.txt" => Reply::ok("# just a comment\n"),
         "/fail.txt" => Reply::status(500),
+        "/limited.txt" if limit.load(SeqCst) => Reply::status(429).header("retry-after", "600"),
         "/bundle.tar" => Reply::ok(archive.clone()),
         _ => Reply::status(404),
     })
@@ -4935,6 +4940,38 @@ async fn http_multi_format_sources_preserve_ambiguity_and_handle_empty_and_faile
         json!({"domains_as": "exact", "bare_ips": "keep", "literal_punycode": true, "all_as_dns": false,
                "important_all_as_dns": false})
     );
+
+    // 3. A rate limit met by a probe holds for the next one: the server isn't asked again.
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({"id": "http-limited", "name": "http-limited", "module": "http",
+               "config": {"url": format!("https://{HTTP_HOST}/limited.txt")}, "exclude": ["response"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_until("the provider's own check", || async {
+        srv.seen().iter().any(|s| s.path == "/limited.txt") && !c.state.feeds.is_checking("http-limited")
+    })
+    .await;
+    srv.clear();
+    limited.store(true, SeqCst);
+    let probe = || {
+        post(
+            &c,
+            "/feed-providers/http-limited/files/probe",
+            json!({"files": ["response"]}),
+        )
+    };
+    let (st, v) = probe().await;
+    let error = v[0]["error"].as_str().unwrap_or_default();
+    assert!(
+        st == StatusCode::OK && error.starts_with("rate limited until"),
+        "{st} {v}"
+    );
+    let (st, v) = probe().await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(srv.seen().iter().filter(|s| s.path == "/limited.txt").count(), 1);
 }
 
 /// A new download covers the subdomains of a list's names. Adding one straight to an allow bundle

@@ -4336,6 +4336,48 @@ mod tests {
         (dir, alerts, conn)
     }
 
+    /// A redirect put back while the gateway's firewall blocked direct DNS all along is recorded
+    /// once, already resolved, and never as an exposure.
+    #[tokio::test]
+    async fn a_redirect_repaired_without_exposure_is_recorded_once_as_resolved() {
+        use picket_api::unifi_nat::{Family, NatRepair, NatResult, NatState, nat_key};
+
+        let (_dir, alerts, mut conn) = nat_alerts_db();
+        let tx = conn.transaction().unwrap();
+        let ctx = AlertApply {
+            alerts: &alerts,
+            edge_id: "e1",
+            edge_name: "Home",
+            now: Timestamp::from_second(1_800_000_000).unwrap(),
+        };
+        let mut applied = picket_api::session::Applied::default();
+        applied.controller_nat.insert(
+            nat_key("e1", "lan", Family::Ipv4),
+            NatResult {
+                family: Family::Ipv4,
+                network: Some("lan".into()),
+                state: NatState::Verified,
+                repaired: Some(NatRepair {
+                    detected_at: "2026-12-19T00:00:00Z".into(),
+                    fully_verified: true,
+                    uninterrupted_protection: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        for _ in 0..2 {
+            apply_nat_alerts_in(&ctx, &tx, &applied, &mut Changes::default()).unwrap();
+        }
+        let mut st = tx.prepare("SELECT kind, state, count FROM alerts").unwrap();
+        let rows: Vec<(String, String, i64)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, [("dns_redirect_repaired".into(), "resolved".into(), 1)]);
+    }
+
     /// A cleanup that failed is settled when the network gets its profile back: its rule is wanted
     /// again, so nothing is left to remove.
     #[tokio::test]

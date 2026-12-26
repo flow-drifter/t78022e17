@@ -329,6 +329,15 @@ async fn an_edge_gets_only_its_secrets_sealed_to_its_key_and_no_value_is_stored_
         .unwrap();
     let other = KeyPair::generate().unwrap();
     assert!(envelope::open(&Envelope::parse(&bytes).unwrap(), &a.id, &[&other]).is_err());
+    // A restarted core serves the stored envelope as it was.
+    let served = |publisher: &picket_core::edges::publish::Publisher| {
+        let p = publisher.current(&a.id).unwrap();
+        let s = p.envelope.clone().unwrap();
+        (s.id.clone(), s.key.clone(), s.revisions.clone(), s.bytes.clone())
+    };
+    let restarted = picket_core::edges::publish::Publisher::default();
+    assert_eq!(restarted.restore(&c.state).await.unwrap(), 1);
+    assert_eq!(served(&restarted), served(&c.state.edges.publisher));
     // Another edge can't fetch it.
     let b = FakeEdge::registered(&c, "edge-b").await;
     let (_wsb, _) = b.session(hello("b1")).await;

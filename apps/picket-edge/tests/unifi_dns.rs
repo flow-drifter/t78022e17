@@ -2487,6 +2487,41 @@ async fn combined_update_with_failed_assignment_fetch_fails_closed() {
     env.r.shutdown().await;
 }
 
+/// An allow core grants with the first assignment is made in the round that takes both, though
+/// requests come before the config that the assignment is for. The next fetch never gets an answer
+/// here, so nothing later makes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_that_arrives_with_the_first_assignment_is_made_with_it() {
+    let env = start().await;
+    let edge = env.edge();
+    let mut cfg = config(&env.up, None);
+    cfg["logging"]["spool_after_s"] = 2.into();
+    cfg["granted_allows"] = json!([{
+        "id": "g-1", "device": mac_text(1), "source_addr": "192.168.10.5", "link": LAN,
+        "target": "blocked.example", "subdomains": false, "profile": "kids",
+        "expires_at": Timestamp::now().as_second() + 600,
+    }]);
+    let mut fetches = env.core.step_config_fetches();
+    env.publish(&assignment(), 3600, cfg, None);
+    let fetch = tokio::time::timeout(T, fetches.recv()).await.unwrap();
+    fetch.unwrap().1.send(()).unwrap();
+    assert!(
+        wait_until(T, || edge
+            .state
+            .get()
+            .applied
+            .grants
+            .get("g-1")
+            .is_some_and(|g| g == "made"))
+        .await,
+        "{:?}",
+        edge.state.get().applied.grants
+    );
+    assert_eq!(edge.allows.list().len(), 1);
+    drop(fetches);
+    env.r.shutdown().await;
+}
+
 /// A replacement under the same config whose old lease can't be taken out of `state.json` stops
 /// the old assignment, as a failed fetch does, rather than keeping what core superseded; once the
 /// write succeeds the replacement comes in.

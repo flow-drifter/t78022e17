@@ -665,3 +665,38 @@ pub fn export_records(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A runner pointed at another queue delivers nothing it stored from the old one.
+    #[test]
+    fn only_the_configured_queues_messages_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = open(&dir.path().join("run.db")).unwrap();
+        let tx = write_tx(&mut c).unwrap();
+        bind_provider(&tx, "module", "place").unwrap();
+        tx.commit().unwrap();
+        let at = Timestamp::UNIX_EPOCH;
+        for queue in ["old", "new"] {
+            let m = SqsMessage::new(queue, "{}", at).with_string_attr("from", queue);
+            record_sqs_messages(&mut c, queue, &[queue.into()], Some(at), &[m]).unwrap();
+        }
+        purge_other_queue_pending(&mut c, "new").unwrap();
+        let left = load_pending_sqs_delivery(&c, i64::MAX, 0).unwrap().unwrap();
+        assert_eq!(left.messages.len(), 1);
+        assert_eq!(
+            (left.messages[0].id.as_str(), left.messages[0].attributes.len()),
+            ("new", 1)
+        );
+
+        // With nothing left to deliver, the check they asked for isn't due either.
+        purge_other_queue_pending(&mut c, "third").unwrap();
+        assert!(load_pending_sqs_delivery(&c, i64::MAX, 0).unwrap().is_none());
+        let due: Option<String> = c
+            .query_row("SELECT nudged_at FROM provider", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(due, None);
+    }
+}

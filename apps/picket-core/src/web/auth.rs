@@ -781,6 +781,34 @@ mod tests {
         assert!(l.blocked("10.0.0.10".parse().unwrap(), t0).is_none());
     }
 
+    /// A full table forgets old failures first, and never the addresses blocked last.
+    #[test]
+    fn a_full_limiter_keeps_the_latest_blocks() {
+        let mut l = Limiter::default();
+        let t0 = Instant::now();
+        let ip = |n: usize| IpAddr::from((n as u32 + 1).to_be_bytes());
+        for n in 0..MAX_TRACKED {
+            l.fail(ip(n), t0 + Duration::from_millis(n as u64));
+        }
+        let blocked = ip(MAX_TRACKED - 1);
+        let now = t0 + Duration::from_secs(20);
+        for _ in 1..BLOCK_FAILURES {
+            l.fail(blocked, now);
+        }
+        l.fail(ip(MAX_TRACKED), now + Duration::from_millis(1));
+        assert_eq!(l.ips.len(), MAX_TRACKED / 2 + 1, "the stalest half is gone");
+        assert!(!l.ips.contains_key(&ip(0)));
+        assert!(l.blocked(blocked, now).is_some());
+
+        // Once the old ones are past the alert window, they alone make room.
+        let later = now + ALERT_WINDOW + Duration::from_secs(1);
+        for n in 0..MAX_TRACKED {
+            l.fail(ip(n), later);
+        }
+        assert!((0..MAX_TRACKED).all(|n| l.ips.contains_key(&ip(n))));
+        assert!(!l.ips.contains_key(&ip(MAX_TRACKED)));
+    }
+
     async fn auth_state(pw: &str) -> (tempfile::TempDir, AuthState) {
         let d = tempfile::tempdir().unwrap();
         let opts = crate::db::DbOptions::core(d.path());
@@ -1040,6 +1068,33 @@ mod tests {
             auth.verify(ip, ADMIN, "the first password").await.err(),
             Some(Refused::Failed)
         );
+    }
+
+    /// The new session is made even when the settings change at each look at them, so a password
+    /// that was changed never answers with an error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_change_gives_a_session_while_the_settings_keep_changing() {
+        let (d, auth) = auth_state("the first password").await;
+        let ip: IpAddr = "192.0.2.11".parse().unwrap();
+        let (before, _) = auth
+            .login(ip, ADMIN, "the first password", LIMITS, None)
+            .await
+            .unwrap();
+        let current = auth.verify(ip, ADMIN, "the first password").await.unwrap();
+        let mut version = 0;
+        let policy = move || {
+            version += 1;
+            PolicySnapshot::versioned(version, LIMITS)
+        };
+        let (token, _) = auth
+            .set_password_with(d.path(), current, "the second password", policy, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            auth.sessions.check(&token, LIMITS, true),
+            Check::Valid(_)
+        ));
+        assert_eq!(auth.sessions.check(&before, LIMITS, true), Check::Ended);
     }
 
     #[tokio::test(flavor = "multi_thread")]

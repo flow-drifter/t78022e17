@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// 17. Non-IP DNS rewrites (TXT) and SVCB/HTTPS parameter rewrites are compared byte-for-byte
+/// 17. Non-IP DNS rewrites (TXT, PTR, MX, SRV) and SVCB/HTTPS parameter rewrites are compared byte-for-byte
 /// canonically against complete wire responses (`response`), catching unexpected rewrite contents
 /// as `transition_false_allow`, and returning `Indeterminate` when wire evidence is absent (Codex
 /// review finding 5).
@@ -11,7 +11,7 @@ use super::*;
 async fn non_ip_and_svcb_rewrite_contents_compared_against_wire_and_indeterminate_without_wire() {
     use base64::Engine as _;
     use hickory_proto::op::{Message, MessageType, OpCode, Query};
-    use hickory_proto::rr::rdata::{NULL, TXT};
+    use hickory_proto::rr::rdata::{MX, NULL, PTR, SRV, TXT};
     use hickory_proto::rr::{Name, RData, Record, RecordType};
 
     let build_txt_wire = |name: &str, text: &str| -> String {
@@ -45,11 +45,40 @@ async fn non_ip_and_svcb_rewrite_contents_compared_against_wire_and_indeterminat
         base64::engine::general_purpose::STANDARD.encode(msg.to_vec().unwrap())
     };
 
+    // In both revisions, each with the answer it gives and others that differ in one field.
+    let name = |n: &str| Name::from_ascii(n).unwrap();
+    let mx = |preference, host| RData::MX(MX::new(preference, name(host)));
+    let srv = |priority, weight, port, host| RData::SRV(SRV::new(priority, weight, port, name(host)));
+    let named = [
+        (
+            "ptr",
+            RData::PTR(PTR(name("a.test."))),
+            vec![RData::PTR(PTR(name("b.test.")))],
+        ),
+        (
+            "mx",
+            mx(10, "a.test."),
+            vec![mx(20, "a.test."), mx(10, "b.test.")],
+        ),
+        (
+            "srv",
+            srv(1, 2, 3, "a.test."),
+            vec![
+                srv(9, 2, 3, "a.test."),
+                srv(1, 9, 3, "a.test."),
+                srv(1, 2, 9, "a.test."),
+                srv(1, 2, 3, "b.test."),
+            ],
+        ),
+    ];
+    const NAMED: &str = "||ptr.example^$dnsrewrite=NOERROR;PTR;a.test\n||mx.example^$dnsrewrite=NOERROR;MX;10 a.test\n\
+                         ||srv.example^$dnsrewrite=NOERROR;SRV;1 2 3 a.test\n";
+
     let s = Setup::new(None).await;
     save(
         &s.c,
         "f-sec",
-        "||txt.example^$dnsrewrite=NOERROR;TXT;old\n||svc.example^$dnsrewrite=NOERROR;HTTPS;1 . alpn=h2\n",
+        &format!("{NAMED}||txt.example^$dnsrewrite=NOERROR;TXT;old\n||svc.example^$dnsrewrite=NOERROR;HTTPS;1 . alpn=h2\n"),
     )
     .await;
     build(&s.c, "b1").await.unwrap();
@@ -58,7 +87,7 @@ async fn non_ip_and_svcb_rewrite_contents_compared_against_wire_and_indeterminat
     save(
         &s.c,
         "f-sec",
-        "||txt.example^$dnsrewrite=NOERROR;TXT;new\n||svc.example^$dnsrewrite=NOERROR;HTTPS;1 . alpn=h3\n",
+        &format!("{NAMED}||txt.example^$dnsrewrite=NOERROR;TXT;new\n||svc.example^$dnsrewrite=NOERROR;HTTPS;1 . alpn=h3\n"),
     )
     .await;
     build(&s.c, "b1").await.unwrap();
@@ -150,39 +179,74 @@ async fn non_ip_and_svcb_rewrite_contents_compared_against_wire_and_indeterminat
     );
     svc_nowire["qtype"] = json!("HTTPS");
 
-    s.post(vec![
-        ev("boot-1", 10, t0, "activation_started", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 10})),
+    let mut lines = vec![
+        ev(
+            "boot-1",
+            10,
+            t0,
+            "activation_started",
+            json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 10}),
+        ),
         txt_bad,
         txt_ok,
         txt_nowire,
         svc_bad,
         svc_ok,
         svc_nowire,
-        ev("boot-1", 17, t0, "activation_completed", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 10, "seq_end": 17})),
-    ])
-    .await;
+    ];
+    let mut wrong_seqs = vec![11, 14];
+    for (label, right, wrong) in named {
+        let host = format!("{label}.example");
+        for (i, data) in std::iter::once(right).chain(wrong).enumerate() {
+            let seq = lines.len() as u64 + 10;
+            if i > 0 {
+                wrong_seqs.push(seq as i64);
+            }
+            let qtype = data.record_type();
+            let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
+            msg.add_query(Query::query(name(&host), qtype));
+            msg.add_answer(Record::from_rdata(name(&host), 60, data));
+            let mut q = q_with(
+                &s,
+                "boot-1",
+                seq,
+                t0,
+                "p1",
+                &host,
+                "rewrite",
+                rw_reason(&host),
+                Some(aid),
+            );
+            q["qtype"] = json!(qtype.to_string());
+            q["response"] = json!(base64::engine::general_purpose::STANDARD.encode(msg.to_vec().unwrap()));
+            lines.push(q);
+        }
+    }
+    let end = lines.len() as u64 + 10;
+    lines.push(ev("boot-1", end, t0, "activation_completed", json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 10, "seq_end": end})));
+    s.post(lines).await;
     s.drain().await;
 
     let w = window_row(&s, aid).await;
     assert_eq!(w["status"], "checked", "{w}");
-    assert_eq!(w["checked_count"], 6, "{w}");
-    assert_eq!(w["determined_count"], 4, "{w}");
+    assert_eq!(w["checked_count"], 16, "{w}");
+    assert_eq!(w["determined_count"], 14, "{w}");
     assert_eq!(
         w["indeterminate_count"], 2,
         "wire-less non-IP rewrites are indeterminate: {w}"
     );
-    assert_eq!(w["false_allows"], 2, "bad TXT and bad HTTPS params caught: {w}");
+    assert_eq!(
+        w["false_allows"], 9,
+        "bad TXT, bad HTTPS params and other fields caught: {w}"
+    );
 
     let fa = alerts_of_kind(&s, "transition_false_allow").await;
     assert_eq!(fa.len(), 1, "{fa:?}");
     let ev_view = evidence_of(&s, fa[0].0).await;
     let items = ev_view["items"].as_array().unwrap();
-    let mut bad_names: Vec<&str> = items.iter().map(|i| i["qname"].as_str().unwrap()).collect();
-    bad_names.sort_unstable();
-    assert_eq!(bad_names, vec!["svc.example", "txt.example"]);
     let mut bad_seqs: Vec<i64> = items.iter().map(|i| i["seq"].as_i64().unwrap()).collect();
     bad_seqs.sort_unstable();
-    assert_eq!(bad_seqs, vec![11, 14], "{ev_view}");
+    assert_eq!(bad_seqs, wrong_seqs, "{ev_view}");
 }
 
 /// 22. A truncated CNAME rewrite (`tc = true`, `response = None`, `answer_id` pointing to the
