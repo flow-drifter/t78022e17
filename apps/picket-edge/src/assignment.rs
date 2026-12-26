@@ -243,6 +243,9 @@ pub struct Assignments {
     in_flight: AtomicUsize,
     /// The held assignment's id and bytes while they aren't stored ([`store_lease`]).
     unstored: Mutex<Option<(String, bytes::Bytes)>>,
+    /// The stored lease that ended while neither `state.json` nor its assignment's file could be
+    /// changed, so that a restart would apply it: [`end_again`] tries until one of the two works.
+    ended: Mutex<Option<AssignmentLease>>,
 }
 
 /// Guard keeping [`Assignments::in_flight`] non-zero for the duration of a fetch/save transition.
@@ -266,6 +269,7 @@ impl Default for Assignments {
             boot_reads: Mutex::new(VecDeque::new()),
             in_flight: AtomicUsize::new(0),
             unstored: Mutex::new(None),
+            ended: Mutex::new(None),
         }
     }
 }
@@ -535,6 +539,12 @@ impl Assignments {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn ended(&self) -> std::sync::MutexGuard<'_, Option<AssignmentLease>> {
+        self.ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// The bytes of assignment `id`, if they still have to be stored.
     fn to_store(&self, id: &str) -> Option<bytes::Bytes> {
         let g = self.unstored();
@@ -621,18 +631,37 @@ async fn drop_held(edge: &Edge) -> Result<()> {
 
 /// Deletes every stored assignment, so a restart applies none: what follows a change of the held
 /// lease that `state.json` couldn't keep.
-/// `false`: one may still be there.
+/// `false`: one may still be there, and [`end_again`] goes on with what `state.json` names.
 async fn forget_stored(edge: &Edge) -> Result<bool> {
     let d = dir(&edge.layout);
     let layout = edge.layout.clone();
-    Ok(tokio::task::spawn_blocking(move || {
+    let gone = tokio::task::spawn_blocking(move || {
         prune(&layout, None);
         match std::fs::read_dir(&d) {
             Ok(mut left) => left.next().is_none() && fsutil::fsync_dir(&d).is_ok(),
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         }
     })
-    .await?)
+    .await?;
+    let named = edge.state.get().unifi_assignment.clone();
+    *edge.assignment.ended() = named.filter(|_| !gone);
+    Ok(gone)
+}
+
+/// Ends the stored lease that couldn't be ended before ([`Assignments::ended`]), unless `state.json`
+/// names another by now. Whatever is held, and also when core sends no manifest.
+pub async fn end_again(edge: &Edge) {
+    let Some(ended) = edge.assignment.ended().clone() else {
+        return;
+    };
+    let _transition = edge.assignment.begin_transition();
+    if edge.state.get().unifi_assignment.as_ref() == Some(&ended)
+        && let Err(e) = supersede_stored(edge).await
+    {
+        tracing::debug!("{}", crate::diag::cap_chain(&e));
+        return;
+    }
+    *edge.assignment.ended() = None;
 }
 
 /// Before another assignment replaces the stored one: a restart applies that no more, as its lease

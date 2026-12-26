@@ -2569,8 +2569,15 @@ async fn an_assignment_that_cant_be_saved_is_applied_and_saved_later() {
     mode("", 0o500);
     offer(&ids[3], 3600, -5, "two");
     assert!(wait_until(T, || edge.assignment.held().is_none()).await);
+    // It still goes once the disk takes writes, though core has only a release to offer by then.
+    let update = core.update_only(Value::Null, Value::Null);
+    let fetched = || edge.convergence.load().fetched.as_deref() == Some(update.as_str());
+    assert!(wait_until(T, fetched).await);
+    assert_eq!(after_restart(), Some((ids[2].clone(), 1000)));
     mode("", 0o700);
     mode("assignments", 0o700);
+    edge.fetch_now.notify_one();
+    assert!(wait_until(T, || after_restart().is_none()).await);
     r.shutdown().await;
 }
 
