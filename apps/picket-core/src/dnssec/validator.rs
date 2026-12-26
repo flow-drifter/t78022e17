@@ -1156,9 +1156,10 @@ impl Adapter {
 
     /// Sends `q`, and again while the reply to a DNSKEY or DS query is empty ([`is_empty_reply`]), at most
     /// `retries` times. Resolvers sometimes answer so for a zone that has them (issue #2595), and hickory calls
-    /// a signed zone without them Bogus. An empty reply stands when it is the last usable one. A reply without
-    /// a record is remembered for this check: hickory asks for a zone's keys for every signature and walks up
-    /// a name more than once, which mustn't use up the check's requests.
+    /// a signed zone without them Bogus. An empty reply stands when all are empty; a failure among them is
+    /// returned, so that the check is tried again. A reply without a record is remembered for this check:
+    /// hickory asks for a zone's keys for every signature and walks up a name more than once, which mustn't use
+    /// up the check's requests.
     async fn request_filled(&self, q: &Query, retries: usize) -> Result<Reply, ResolveError> {
         let key = (q.name().to_lowercase().to_string(), u16::from(q.query_type()));
         if let Ok(t) = self.trace.lock()
@@ -1173,10 +1174,7 @@ impl Adapter {
             if !(refill && read(&got.0).is_some_and(|m| is_empty_reply(&m))) {
                 break;
             }
-            match self.request(q).await {
-                Ok(again) if read(&again.0).is_some() => got = again,
-                _ => break,
-            }
+            got = self.request(q).await?;
         }
         if read(&got.0).is_some_and(|m| m.answers.is_empty() && m.authorities.is_empty())
             && let Ok(mut t) = self.trace.lock()
