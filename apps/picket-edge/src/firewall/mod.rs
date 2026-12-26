@@ -2817,6 +2817,14 @@ impl FwClient {
         true
     }
 
+    /// Whether the client's device, on a protected interface, has no address yet that could reach
+    /// `ip`: one that asks over IPv4 before the neighbour table has any IPv6 address of it.
+    fn awaits_address(&self, a: &mut Answer<'_>, ip: IpAddr) -> bool {
+        let v = self.view.load();
+        matches!(a.client_scope(self, &v), Scope::On(_))
+            && self.expand(a.req.client, a.req.device, ip.is_ipv4()).is_empty()
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "the two locks' contents, the queue and the answer's state are held by the caller across every key"
@@ -3134,6 +3142,37 @@ impl FwClient {
         }
     }
 
+    /// Sends or joins what one address of the answer needs, and records the device's grant.
+    fn address_step(
+        &self,
+        sh: &mut Shadow,
+        inf: &mut Flights,
+        q: &mut Outbox<'_>,
+        a: &mut Answer<'_>,
+        addr: &crate::dns::FwAddr,
+    ) {
+        let ip = addr.ip.to_canonical();
+        if picket_api::is_unspecified(ip) || ip.is_multicast() {
+            return;
+        }
+        let (keys, withheld) = self.keys(a, ip);
+        // The grant follows only entries the device may hold (its share, the set's room), or waits
+        // for the device's first address in the family, which gets its entry then.
+        let mut granted = keys.is_empty() && self.awaits_address(a, ip);
+        if withheld && a.requires(self, ip) {
+            // The source's interface can't be told: no entry is granted, and an answer that needs
+            // one isn't served.
+            a.failed.push((ip, FwRefusal::AddressChanged));
+        }
+        for k in keys {
+            granted |= self.key_step(sh, inf, q, a, k, ip, addr.client_ttl);
+        }
+        if granted && let (Some(m), FwGranularity::PerDevice) = (a.mac, a.req.firewall.granularity) {
+            let desired = a.now + u64::from(addr.client_ttl) + a.grace_for(addr.client_ttl);
+            sh.grant(m, SetId::pair(ip.is_ipv4()), ip, desired);
+        }
+    }
+
     /// The ensure point (edge-firewall.md §3).
     pub async fn ensure(&self, req: &FwRequest<'_>) -> FwOutcome {
         let mut out = FwOutcome::default();
@@ -3168,25 +3207,7 @@ impl FwClient {
             let mut sh = self.shadow();
             let mut inf = self.inflight();
             for addr in req.addrs {
-                let ip = addr.ip.to_canonical();
-                if picket_api::is_unspecified(ip) || ip.is_multicast() {
-                    continue;
-                }
-                // The grant follows only entries the device may hold (its share, the set's room).
-                let mut granted = false;
-                let (keys, withheld) = self.keys(&mut a, ip);
-                if withheld && a.requires(self, ip) {
-                    // The source's interface can't be told: no entry is granted, and an answer
-                    // that needs one isn't served.
-                    a.failed.push((ip, FwRefusal::AddressChanged));
-                }
-                for k in keys {
-                    granted |= self.key_step(&mut sh, &mut inf, &mut q, &mut a, k, ip, addr.client_ttl);
-                }
-                if granted && let (Some(m), FwGranularity::PerDevice) = (a.mac, req.firewall.granularity) {
-                    let desired = a.now + u64::from(addr.client_ttl) + a.grace_for(addr.client_ttl);
-                    sh.grant(m, SetId::pair(ip.is_ipv4()), ip, desired);
-                }
+                self.address_step(&mut sh, &mut inf, &mut q, &mut a, addr);
             }
             self.snapshot_confirmed(&sh, &inf, &mut a, req, false);
         }
@@ -6909,6 +6930,38 @@ mod tests {
             ttl_cap: None,
         })
         .await
+    }
+
+    /// #2518: a device that asks for an IPv6 address over IPv4 before the neighbour table has any
+    /// IPv6 address of it reaches the answer once it has one, and no other device does.
+    #[tokio::test]
+    async fn a_devices_first_ipv6_address_gets_the_answers_given_before_it() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2]);
+        let v4: IpAddr = "192.168.1.50".parse().unwrap();
+        let (a6, b6): (IpAddr, IpAddr) = (
+            "2001:db8:1::50".parse().unwrap(),
+            "2001:db8:1::51".parse().unwrap(),
+        );
+        let dst: IpAddr = "2001:db8:ff::1".parse().unwrap();
+        c.neighbours.replace(&[(v4, a)]);
+        let out = ensure_mac(&c, v4, a, dst, 300).await;
+        assert_eq!(out.refusal, None, "{out:?}");
+        let key = |src| FwKey {
+            set: SetId::P6,
+            src: Some(src),
+            dst,
+            ingress: IfName::new("br0"),
+        };
+        for (mac, ip) in [(b, b6), (a, a6)] {
+            c.neighbours.replace(&[(v4, a), (ip, mac)]);
+            c.neighbour_event(NeighbourEvent::Gained { mac, ip });
+        }
+        assert!(c.live_exp(&key(a6)).is_some(), "backfilled");
+        assert!(c.live_exp(&key(b6)).is_none(), "another device's address");
+        assert!(until(Duration::from_secs(3), || !ops_on(&f, &key(a6)).is_empty()).await);
     }
 
     #[tokio::test]
