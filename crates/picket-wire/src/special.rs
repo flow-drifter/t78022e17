@@ -13,6 +13,9 @@ pub enum SpecialName {
     Onion,
     Test,
     Local,
+    /// `resolver.arpa` and below (RFC 9462): questions to the resolver about itself. Forwarded,
+    /// they would offer clients the upstream's encrypted resolvers in place of Picket.
+    ResolverArpa,
     Other,
 }
 
@@ -27,6 +30,9 @@ impl SpecialName {
             Some(b"arpa") if name.is_at_or_below(NameRef::from_static(b"\x04home\x04arpa\x00")) => {
                 Self::Local
             }
+            Some(b"arpa") if name.is_at_or_below(NameRef::from_static(b"\x08resolver\x04arpa\x00")) => {
+                Self::ResolverArpa
+            }
             _ => Self::Other,
         }
     }
@@ -36,6 +42,8 @@ impl SpecialName {
         match self {
             Self::Localhost => Some(Some(LOOPBACK)),
             Self::Invalid | Self::Onion => Some(None),
+            // No designated resolvers: NODATA (RFC 9462 §4).
+            Self::ResolverArpa => Some(Some(&[])),
             _ => None,
         }
     }
@@ -69,6 +77,10 @@ mod tests {
             ("printer.local", None, true),
             ("home.arpa", None, true),
             ("nas.home.arpa", None, true),
+            ("resolver.arpa", Some(Some(&[][..])), false),
+            ("_dns.Resolver.ARPA", Some(Some(&[][..])), false),
+            ("myresolver.arpa", None, false),
+            ("resolver.arpa.example", None, false),
             ("arpa", None, false),
             ("myhome.arpa", None, false),
             ("localhost.example", None, false),
