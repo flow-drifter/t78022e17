@@ -257,3 +257,71 @@ async fn the_gateways_reader_is_switched_on_for_an_edge_and_shows_whether_it_wor
     served(Value::Null).await;
     assert_eq!(status().await["name_reader"], Value::Null);
 }
+
+/// Names the gateway's reader skips, as too many came at once, open one alert that only an admin
+/// resolves. It says how many were skipped since it opened. What it told once opens it no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn skipped_names_open_one_alert_until_it_is_resolved_by_hand() {
+    let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let mut up = 0;
+    let mut beat = async |ws: &mut common::edge::Ws, boot: &str, reader: Value| {
+        up += 1000;
+        let mut hb = heartbeat(boot, now(), up, 0);
+        hb["name_reader"] = reader;
+        send(ws, json!({"type": "heartbeat", "data": hb})).await;
+        let stored = || async {
+            let live = c.state.edges.hub.live(&a.id);
+            live.heartbeat.as_ref().is_some_and(|h| h.up_ms == up)
+        };
+        assert!(eventually(stored).await);
+        let key = format!("edge_names_skipped:{}", a.id);
+        c.state.alerts.get_by_key(&key).await.unwrap()
+    };
+    let dropped = |n: u64| json!({"names": 100, "dropped": n});
+    let (mut ws, _) = a.session(hello("b1")).await;
+    assert!(
+        beat(&mut ws, "b1", dropped(5)).await.is_none(),
+        "from before the first report"
+    );
+    assert!(beat(&mut ws, "b1", dropped(5)).await.is_none());
+
+    let first = beat(&mut ws, "b1", dropped(12)).await.expect("7 were skipped");
+    assert_eq!((first.state, first.count), (AlertState::Open, 1));
+    assert_eq!(
+        (first.alert_type, first.severity),
+        (AlertType::Operational, Severity::Warning)
+    );
+    assert_eq!(first.details["skipped"], 7);
+    assert_eq!(
+        first.title,
+        "Edge edge-a: too many new connections at once to check every name"
+    );
+    assert!(first.details["since"].is_string());
+    let same = beat(&mut ws, "b1", dropped(12)).await.unwrap();
+    assert_eq!(same, first, "nothing new");
+    let more = beat(&mut ws, "b1", dropped(20)).await.unwrap();
+    assert_eq!((more.id, more.count), (first.id, 2));
+    assert_eq!(more.details["skipped"], 15);
+    assert_eq!(more.details["since"], first.details["since"]);
+
+    c.state.alerts.resolve_id(first.id).await.unwrap();
+    let told = beat(&mut ws, "b1", dropped(20)).await.unwrap();
+    assert_eq!(told.state, AlertState::Resolved);
+    let again = beat(&mut ws, "b1", dropped(23)).await.unwrap();
+    assert_eq!((again.id, again.state), (first.id, AlertState::Open));
+    assert_eq!(again.details["skipped"], 3, "since it opened again");
+
+    // The count begins anew with the edge, and when the reader was off.
+    let (mut ws, _) = a.session(hello("b2")).await;
+    assert_eq!(
+        beat(&mut ws, "b2", dropped(4)).await.unwrap().details["skipped"],
+        7
+    );
+    beat(&mut ws, "b2", Value::Null).await;
+    assert_eq!(
+        beat(&mut ws, "b2", dropped(2)).await.unwrap().details["skipped"],
+        9
+    );
+}

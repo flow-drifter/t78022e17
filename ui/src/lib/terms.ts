@@ -600,6 +600,7 @@ export const ALERT_KIND: Record<string, string> = {
   proxy_unreachable: "Core cannot reach a proxy",
   edge_ssd_unavailable: "An edge's disk is unavailable",
   edge_name_reader_down: "An edge doesn't read the names of connections",
+  edge_names_skipped: "An edge skipped names of connections",
   edge_state_not_saved: "An edge can't store its state",
   edge_update_result_unread: "An edge can't read its last update's result",
   edge_diag_off_ssd: "An edge's diagnostics are off its SSD",

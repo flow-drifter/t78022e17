@@ -691,6 +691,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "edge_names_skipped",
+  "title": "Names of connections skipped",
+  "description": "More new connections came at once than an edge can check, so the reader of connection names skipped some. If a blocked name was among them, no alert told of it. DNS blocking and the firewall aren't affected. The alert counts the skipped names until you resolve it.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "edge_state_not_saved",
   "title": "Edge can't store its state",
   "description": "An edge can't write its state file in its data directory. Changes to clients, devices and groups in UniFi, new DNS redirect rules and updates wait until it can, and a restart would start with what the edge stored last. DNS goes on, but if the disk is read-only or fails, the edge refuses DNS once core changes its UniFi assignment. The detail says why: no free space, a read-only disk, or writes that fail.",

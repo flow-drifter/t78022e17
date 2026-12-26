@@ -17,7 +17,7 @@ blocked, held or changed.** It is off by default. How it works is in
 3. The gateway's page then shows **Names of connections**. After some seconds its state is **Working**, after a longer
    failure only once it has worked for a minute.
 
-Nothing is reported for the first minutes after a start of the edge, by default 10. It can't tell a blocked
+No blocked name is reported for the first minutes after a start of the edge, by default 10. It can't tell a blocked
 name from one that was allowed until just now.
 
 ## What you get
@@ -31,8 +31,12 @@ allow the name for the device, or block the app's way in UniFi.
 |---|---|
 | Names read | The names seen in new connections. Those that aren't blocked are dropped at once, neither stored nor sent. |
 | Not certain, so not reported | For example a device behind another router, or a name blocked only recently |
-| Not judged, too many at once | The gateway judges about 200 names a second |
+| Not judged, too many at once | The gateway judges about 200 names a second, and up to 16,384 wait |
 | Times packets were lost | Shown if it happened: more packets came than the reader could take, so names are missing |
+
+If names were skipped because too many new connections came at once, the alert **Names of connections skipped**
+says how many and since when. DNS blocking and the firewall aren't affected. It stays open and counts on until
+you resolve it, and opens again if more are skipped later.
 
 ## When it says "Not working"
 
