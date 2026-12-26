@@ -1033,7 +1033,7 @@ impl Publisher {
         (model, revision): (crate::config::Model, i64),
         only: Option<BTreeSet<String>>,
     ) -> CoreResult<()> {
-        let shared = SharedInputs::load(state, &model).await?;
+        let (shared, model, revision) = SharedInputs::load(state, model, revision).await?;
         let mut failed = None;
         let mut changed: Vec<Candidate> = Vec::new();
         let mut retire: Vec<(String, super::render::Retire)> = Vec::new();
@@ -1964,8 +1964,13 @@ fn retire_in(
     Ok(n)
 }
 
+/// How often a render reads its inputs at most when the configuration changes meanwhile.
+const LOAD_TRIES: usize = 5;
+
 /// Render inputs shared by every edge.
 pub struct SharedInputs {
+    /// The configuration revision the heads and verdict sets were read at.
+    pub revision: i64,
     /// What each secret's source says now, for every secret a lookup provider references.
     pub secrets: BTreeMap<String, Read>,
     /// Each edge's secrets key (`edge_keys`).
@@ -2006,9 +2011,25 @@ pub struct SharedInputs {
 }
 
 impl SharedInputs {
-    /// The inputs the publisher renders `model` with now.
-    pub async fn load(state: &AppState, model: &crate::config::Model) -> CoreResult<Self> {
-        Self::load_with(state, model).await
+    /// The inputs the publisher renders `model` with now, with the model they are for: the one at the
+    /// configuration's newer `revision` when it changed while they were read. The heads must be of the
+    /// bundles the model has: one created since with a deleted one's id would lend its head to the
+    /// profiles of that one.
+    pub async fn load(
+        state: &AppState,
+        mut model: crate::config::Model,
+        mut revision: i64,
+    ) -> CoreResult<(Self, crate::config::Model, i64)> {
+        for _ in 0..LOAD_TRIES {
+            let shared = Self::load_with(state, &model).await?;
+            if shared.revision == revision {
+                return Ok((shared, model, revision));
+            }
+            (model, revision) = state.config.model_at_revision().await?;
+        }
+        Err(CoreError::Conflict(
+            "the configuration kept changing while the edge configs' inputs were read".into(),
+        ))
     }
 
     /// [`SharedInputs::load`] for previews and reads (the impact preview's model, never
@@ -2076,6 +2097,7 @@ impl SharedInputs {
         let needed2 = needed.clone();
         let sync: BTreeSet<_> = crate::lookups::sync_providers(model).into_iter().collect();
         let (
+            revision,
             bundle_heads,
             own_heads,
             verdict_sets,
@@ -2087,6 +2109,8 @@ impl SharedInputs {
         ) = state
             .db
             .read(move |c| {
+                let c = &c.unchecked_transaction()?;
+                let revision = crate::config::store::revision(c)?;
                 let heads = current_bundle_heads(c)?;
                 let own = crate::compiler::store::own_heads(c, &named)?;
                 let mut all: Vec<_> = named.into_iter().collect();
@@ -2112,6 +2136,7 @@ impl SharedInputs {
                     }
                 }
                 Ok::<_, CoreError>((
+                    revision,
                     heads,
                     own,
                     sets,
@@ -2124,6 +2149,7 @@ impl SharedInputs {
             })
             .await?;
         Ok(Self {
+            revision,
             secrets,
             keys,
             needed,
@@ -2726,6 +2752,7 @@ mod tests {
             ),
         };
         let mut shared = SharedInputs {
+            revision: 0,
             secrets: BTreeMap::new(),
             keys: BTreeMap::from([("e1".into(), k)]),
             own_heads: BTreeSet::new(),

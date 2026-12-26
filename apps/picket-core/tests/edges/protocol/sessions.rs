@@ -484,7 +484,7 @@ async fn a_replacement_install_survives_a_render_waiting_for_requests() {
     let (_ws, _) = old.session(h).await;
     common::settled(&c).await;
     let model = c.state.config.model().await.unwrap();
-    let shared = SharedInputs::load(&c.state, &model).await.unwrap();
+    let shared = SharedInputs::peek(&c.state, &model).await.unwrap();
     let publisher = &c.state.edges.publisher;
 
     // Pause the old render at its request read. Only poll it again once the
