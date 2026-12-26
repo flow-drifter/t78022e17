@@ -17,8 +17,9 @@
 //!   below what it runs), the whole object holds: the edge keeps its current config, later config
 //!   changes for it wait too, and the alert says changes are waiting ([`Resolved::hold`]). An edge
 //!   with no config yet gets one without the bundles that don't fit (largest first). Where the
-//!   verdict sets' overlays alone pass its overlay budget, no bundle could stay, so its first config
-//!   waits until those sets are compacted or the budget is raised.
+//!   verdict sets' overlays alone pass an edge's overlay budget, leaving bundles out can't help, and the
+//!   edge would refuse the config: it waits, also the first and one without bundles, until those sets
+//!   are compacted or the budget is raised.
 //! - If required verdict directories alone exceed the bundle budget, core holds the entire
 //!   configuration, including its first publication and unrelated policy updates. Every edge
 //!   needs every synced provider's set; omitting a directory would drop required verdicts.
@@ -69,6 +70,15 @@ impl Budgets {
     }
 }
 
+/// Why an edge keeps its whole current config, or waits for its first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// Its bundles don't fit: the first that the alert names.
+    Bundle(String),
+    /// It needs no bundle, and the verdict sets' overlays alone pass its overlay budget.
+    VerdictSets,
+}
+
 /// One edge's bundle heads after its budgets.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Resolved {
@@ -77,9 +87,9 @@ pub struct Resolved {
     /// (bundle, kept head or "", wanted head).
     pub kept: Vec<(String, String, String)>,
     /// The edge keeps its whole current config: a bundle new to it doesn't fit, or its budgets
-    /// were lowered below what it runs, or its first config waits as the verdict sets' overlays alone
-    /// don't fit (the bundle named first in the alert).
-    pub hold: Option<String>,
+    /// were lowered below what it runs. Or that one or its first config waits as the verdict sets'
+    /// overlays alone don't fit.
+    pub hold: Option<Hold>,
     /// Required directory bytes when even the synced verdict sets alone cannot fit.
     pub verdict_directory_hold: Option<u64>,
     /// The total the named heads take, and the budget.
@@ -291,17 +301,14 @@ fn blame(fit: &Fit<'_>, current: &Heads, n: &Heads, heads: &Heads, out: &mut Res
         if !out.kept.iter().any(|k| k.0 == b) {
             out.kept.push((b.clone(), kept, wanted));
         }
-        out.hold.get_or_insert(b);
+        out.hold.get_or_insert(Hold::Bundle(b));
     }
-    if out.hold.is_none() {
-        // Nothing to blame (only a fixed share passes the overlay budget): hold anyway.
-        out.hold = heads.keys().next().cloned();
-    }
+    out.hold.get_or_insert(Hold::VerdictSets);
 }
 
 /// No config yet: leave out the bundles that add most, until it fits. When the verdict sets' share
 /// alone passes the overlay budget, leaving bundles out can't help: the first config is held
-/// ([`blame`]), as one without its bundles would filter nothing.
+/// ([`blame`]), as the edge would refuse it.
 fn leave_out(fit: &Fit<'_>, current: &Heads, mut heads: Heads, mut out: Resolved) -> Resolved {
     if fit.overlay_over(&Heads::new()) {
         blame(fit, current, &Heads::new(), &heads, &mut out);
@@ -441,14 +448,14 @@ mod tests {
         // b is new to the edge and doesn't fit: the whole object holds.
         let named: BTreeMap<String, String> = [("a".into(), "a2".into())].into();
         let r = resolve(&b(32), &needed, &current, Some(&named), &sizes, &none);
-        assert_eq!(r.hold.as_deref(), Some("b"));
+        assert_eq!(r.hold, Some(Hold::Bundle("b".into())));
         // An edge with no config yet gets one without the bundle that adds most.
         let r = resolve(&b(32), &needed, &current, None, &sizes, &none);
         assert!(r.hold.is_none() && !r.heads.contains_key("a") && r.heads.contains_key("b"));
         // A budget lowered below what the edge runs: the whole object holds, naming the largest.
         let named: BTreeMap<String, String> = [("a".into(), "a2".into()), ("b".into(), "b1".into())].into();
         let r = resolve(&b(16), &needed, &current, Some(&named), &sizes, &none);
-        assert_eq!(r.hold.as_deref(), Some("a"));
+        assert_eq!(r.hold, Some(Hold::Bundle("a".into())));
         assert_eq!(r.kept, vec![("a".into(), "a2".into(), "a2".into())]);
     }
 
@@ -629,10 +636,23 @@ mod tests {
             &sizes0,
             &BTreeMap::new(),
         );
-        assert_eq!(r.hold.as_deref(), Some("a"));
+        assert_eq!(r.hold, Some(Hold::Bundle("a".into())));
         assert_eq!(r.heads, current);
         assert_eq!(r.kept, [("a".into(), String::new(), "a1".into())]);
         assert_eq!(r.rebase_sets.len(), 1);
+        // The same for one that needs no bundle, with a config or without.
+        for named in [None, Some(&named), Some(&BTreeMap::new())] {
+            let r = resolve(
+                &budgets(&[("q9", 3), ("q2", 3)]),
+                &BTreeSet::new(),
+                &current,
+                named,
+                &sizes0,
+                &BTreeMap::new(),
+            );
+            assert_eq!(r.hold, Some(Hold::VerdictSets));
+            assert!(r.kept.is_empty() && r.heads.is_empty());
+        }
         // Sets that fit without the bundle's overlay: it gets a config without the bundle.
         let r = resolve(
             &budgets(&[("q9", 4)]),

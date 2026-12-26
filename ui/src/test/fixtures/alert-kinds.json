@@ -1993,7 +1993,7 @@
  {
   "kind": "bundle_over_budget",
   "title": "Bundle over its memory budget",
-  "description": "A bundle's built version doesn't fit its memory budget.",
+  "description": "A bundle's built version, or the verdict sets an edge needs, don't fit the memory budget.",
   "area": "health",
   "type": "operational",
   "delay": {

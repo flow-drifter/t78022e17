@@ -1214,7 +1214,7 @@ pub const KINDS: &[KindDef] = &[
             O,
             H,
             "Bundle over its memory budget",
-            "A bundle's built version doesn't fit its memory budget.",
+            "A bundle's built version, or the verdict sets an edge needs, don't fit the memory budget.",
             BUILD,
             Event("Resolved by a build that fits the budget, or when the bundle fits the edge's budget."),
             NotRaised,
