@@ -110,6 +110,10 @@ const MAX_NSEC3_ITERATIONS: u16 = 500;
 /// How often a DNSKEY or DS query answered with nothing is sent again. With a third of the replies empty,
 /// under 1 % of the checks still end with one.
 const EMPTY_RETRIES: usize = 4;
+/// How often an empty DS reply is asked for again after an empty NS reply, for names of up to
+/// [`SHORT_LABELS`] and while a check has sent few requests ([`Adapter::unsigned_delegation`]).
+const SILENT_RETRIES: usize = 2;
+const SHORT_LABELS: u8 = 5;
 
 // ---------------------------------------------------------------------------------------------
 // Outcomes
@@ -1226,8 +1230,6 @@ impl Adapter {
         let shown = match cut_at(&m, name) {
             Cut::Told => false,
             Cut::Hidden => true,
-            // Some servers answer every query with nothing. An empty reply from one isn't asked for again: a
-            // long name would use up the check's requests.
             Cut::Open => {
                 let silent = m.answers.is_empty() && m.authorities.is_empty();
                 self.unsigned_delegation(name, silent).await
@@ -1242,9 +1244,10 @@ impl Adapter {
         m.to_vec().unwrap_or(wire)
     }
 
-    /// Whether the DS of `name`, asked for or cached, is denied as at an unsigned delegation. `silent`: an
-    /// empty reply isn't asked for again. After a failure hickory goes on above the name, and only a Bogus
-    /// verdict is held back for it ([`Trace::cut_unknown`]).
+    /// Whether the DS of `name`, asked for or cached, is denied as at an unsigned delegation. After a failure
+    /// hickory goes on above the name, and only a Bogus verdict is held back for it ([`Trace::cut_unknown`]).
+    /// `silent`: the NS reply was empty. Some servers answer every query so, and asking again at each label of
+    /// a long name would use up the check's requests.
     async fn unsigned_delegation(&self, name: &Name, silent: bool) -> bool {
         let ds = Query::query(name.clone(), RecordType::DS);
         let key = (name.to_lowercase().to_string(), u16::from(RecordType::DS));
@@ -1252,9 +1255,16 @@ impl Adapter {
             self.note_answered(by.as_ref());
             return Message::from_vec(&w).is_ok_and(|m| delegation_claimed(&m, name));
         }
-        let asked = self
-            .request_filled(&ds, if silent { 0 } else { EMPTY_RETRIES })
-            .await;
+        let few = || {
+            let sent = self.trace.lock().map_or(u32::MAX, |t| t.requests);
+            name.num_labels() <= SHORT_LABELS && sent < MAX_REQUESTS_PER_VALIDATION / 4
+        };
+        let retries = match silent {
+            false => EMPTY_RETRIES,
+            true if few() => SILENT_RETRIES,
+            true => 0,
+        };
+        let asked = self.request_filled(&ds, retries).await;
         if matches!(asked, Err(ResolveError::Unreachable(_)))
             && let Ok(mut t) = self.trace.lock()
         {

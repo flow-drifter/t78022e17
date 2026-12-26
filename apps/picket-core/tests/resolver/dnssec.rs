@@ -1853,6 +1853,8 @@ async fn failed_refused_and_empty_replies_lead_to_a_retry_or_a_verdict() {
         (cut, 0, Some(ServFail), "retry"),
         (cut, 0, Some(Refused), "retry"),
         (cut, 0, None, "insecure"),
+        (cut, 1, Some(ServFail), "retry"),
+        (cut, 1, None, "insecure"),
         (cut, usize::MAX, None, "bogus"),
     ] {
         let case = format!("{zone} {qtype}, {empty} empty, then {then:?}");
