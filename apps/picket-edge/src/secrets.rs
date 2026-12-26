@@ -24,7 +24,7 @@
 //!   secrets from someone who runs code on the edge or also holds its key.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -154,6 +154,9 @@ pub struct EdgeSecrets {
     held: ArcSwap<Held>,
     /// The envelope being fetched and opened (`have.in_progress.secrets`).
     in_progress: ArcSwapOption<String>,
+    /// Core's word on the secrets is in use: what is stored, which may lag it, doesn't replace that.
+    /// Locked while the values in use change.
+    pub(crate) from_core: Mutex<bool>,
     conditions: Arc<Conditions>,
 }
 
@@ -165,6 +168,7 @@ impl EdgeSecrets {
             keys: ArcSwap::from_pointee(Keys::default()),
             held: ArcSwap::from_pointee(Held::default()),
             in_progress: ArcSwapOption::empty(),
+            from_core: Mutex::new(false),
             conditions,
         });
         if keys.created && stored_envelope {
@@ -286,6 +290,8 @@ pub fn store(layout: &DataLayout, id: &str, bytes: &[u8]) -> Result<()> {
     if let Ok(b) = fsutil::read_nofollow_bounded(&path, envelope::MAX_ENVELOPE)
         && picket_api::ids::object_id(&b) == id
     {
+        // An earlier write may have renamed the file and failed to sync the directory.
+        fsutil::fsync_dir(&d)?;
         return Ok(());
     }
     fsutil::atomic_write(&path, bytes, WriteOpts::mode(0o600))?;
