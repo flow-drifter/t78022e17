@@ -358,11 +358,22 @@ fn clean_version(raw: Option<&str>) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
+/// The age `report` may have, if it is older. `synced_for` is how long this edge has run with the
+/// time set, `None` while it isn't: a report made before that shows no silence until its next one
+/// had as long to come.
+fn overdue(report: &ReportFile, now_unix: u64, synced_for: Option<Duration>) -> Option<u64> {
+    report.max_age_secs.filter(|&age| {
+        age > 0
+            && now_unix > report.checked_at_unix.saturating_add(age)
+            && synced_for.is_some_and(|d| d.as_secs() >= age)
+    })
+}
+
 fn classify_report(
     report: ReportFile,
     stem: String,
     now_unix: u64,
-    clock_synced: bool,
+    synced_for: Option<Duration>,
 ) -> (ExternalHealthEntry, Option<(String, &'static str, Value)>) {
     let name = report
         .name
@@ -395,7 +406,7 @@ fn classify_report(
         );
     }
 
-    if clock_synced && report.checked_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECS) {
+    if synced_for.is_some() && report.checked_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECS) {
         let summary = "health check report timestamp is in the future".to_owned();
         let entry = ExternalHealthEntry {
             name: name.clone(),
@@ -418,10 +429,7 @@ fn classify_report(
         );
     }
 
-    let stale_limit = report.max_age_secs.filter(|&age| clock_synced && age > 0);
-    if let Some(max_age) = stale_limit
-        && now_unix > report.checked_at_unix.saturating_add(max_age)
-    {
+    if let Some(max_age) = overdue(&report, now_unix, synced_for) {
         let summary = format!("health check report is stale (max age {max_age}s)");
         let entry = ExternalHealthEntry {
             name: name.clone(),
@@ -542,7 +550,7 @@ fn classify_report(
 pub fn scan_all(
     t: &ExternalHealthTuning,
     now_unix: u64,
-    clock_synced: bool,
+    synced_for: Option<Duration>,
     warnings: &mut Vec<(PathBuf, String)>,
 ) -> Option<(Vec<Finding>, Vec<ExternalHealthEntry>)> {
     let mut entries = Vec::new();
@@ -615,7 +623,7 @@ pub fn scan_all(
             }
         };
 
-        let (entry, finding) = classify_report(report, stem, now_unix, clock_synced);
+        let (entry, finding) = classify_report(report, stem, now_unix, synced_for);
         let name_key = entry.name.clone();
         match summaries.get(&name_key) {
             Some(prev)
@@ -646,10 +654,10 @@ pub fn scan_all(
 fn findings(
     t: &ExternalHealthTuning,
     now_unix: u64,
-    clock_synced: bool,
+    synced_for: Option<Duration>,
     warnings: &mut Vec<(PathBuf, String)>,
 ) -> Option<Vec<Finding>> {
-    scan_all(t, now_unix, clock_synced, warnings).map(|(f, _)| f)
+    scan_all(t, now_unix, synced_for, warnings).map(|(f, _)| f)
 }
 
 /// Outcome of the independent local host probe for `picket-unifi-guard`.
@@ -715,7 +723,7 @@ fn guard_status_from_report(
     report: &ReportFile,
     probe: InstallProbe,
     now_unix: u64,
-    clock_synced: bool,
+    synced_for: Option<Duration>,
 ) -> GuardStatus {
     // Independently confirmed absence on a UniFi OS gateway always takes precedence over any
     // leftover, stale, or corrupt status file left behind after uninstall.
@@ -735,7 +743,7 @@ fn guard_status_from_report(
     // Missing, stale, unreadable, invalid, or startup reports alone mean unknown.
     if report.version != SCHEMA_VERSION
         || report.startup
-        || (clock_synced && report.checked_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECS))
+        || (synced_for.is_some() && report.checked_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECS))
     {
         return GuardStatus {
             state: GuardState::Unknown,
@@ -759,10 +767,7 @@ fn guard_status_from_report(
         };
     }
 
-    let stale_limit = report.max_age_secs.filter(|&age| clock_synced && age > 0);
-    if let Some(max_age) = stale_limit
-        && now_unix > report.checked_at_unix.saturating_add(max_age)
-    {
+    if overdue(report, now_unix, synced_for).is_some() {
         return GuardStatus {
             state: GuardState::Unknown,
             installed: installed_from_probe,
@@ -810,7 +815,7 @@ fn guard_status_from_report(
 }
 
 /// Evaluates `GuardStatus` independently of controller access and stale/unreadable reports.
-pub fn scan_guard(t: &ExternalHealthTuning, now_unix: u64, clock_synced: bool) -> GuardStatus {
+pub fn scan_guard(t: &ExternalHealthTuning, now_unix: u64, synced_for: Option<Duration>) -> GuardStatus {
     let probe = probe_guard_installation(&t.guard_probe);
     if probe == InstallProbe::Absent {
         return GuardStatus {
@@ -881,7 +886,7 @@ pub fn scan_guard(t: &ExternalHealthTuning, now_unix: u64, clock_synced: bool) -
         }
     };
 
-    guard_status_from_report(&report, probe, now_unix, clock_synced)
+    guard_status_from_report(&report, probe, now_unix, synced_for)
 }
 
 /// What the watcher remembers from one scan to the next.
@@ -890,6 +895,8 @@ pub struct Seen {
     /// Paths already warned about.
     warned: HashSet<PathBuf>,
     silent_since: Option<Instant>,
+    /// The first scan with the time set.
+    synced_since: Option<Instant>,
 }
 
 /// The finding for a guard that should report but hasn't since `silent_since`, the first scan that
@@ -933,10 +940,15 @@ pub fn check_with_store(
     now: Instant,
     seen: &mut Seen,
 ) -> (bool, GuardStatus) {
-    let Seen { warned, silent_since } = seen;
+    let Seen {
+        warned,
+        silent_since,
+        synced_since,
+    } = seen;
+    let synced_for = clock_synced.then(|| now.duration_since(*synced_since.get_or_insert(now)));
     let mut warnings = Vec::new();
     let mut changed = false;
-    if let Some((mut current, summaries)) = scan_all(t, now_unix, clock_synced, &mut warnings) {
+    if let Some((mut current, summaries)) = scan_all(t, now_unix, synced_for, &mut warnings) {
         current.extend(guard_silence(t, &summaries, now, silent_since));
         conditions.sync_kinds(
             Source::ExternalHealth,
@@ -951,7 +963,7 @@ pub fn check_with_store(
             tracing::warn!("external health check ({}): {msg}", path.display());
         }
     }
-    (changed, scan_guard(t, now_unix, clock_synced))
+    (changed, scan_guard(t, now_unix, synced_for))
 }
 
 #[cfg(test)]
@@ -963,9 +975,11 @@ fn check(
     warned: &mut HashSet<PathBuf>,
 ) {
     let store = ExternalHealthStore::new();
+    let start = Instant::now();
     let mut seen = Seen {
         warned: std::mem::take(warned),
         silent_since: None,
+        synced_since: Some(start),
     };
     let _ = check_with_store(
         conditions,
@@ -973,7 +987,7 @@ fn check(
         t,
         now_unix,
         clock_synced,
-        Instant::now(),
+        start + Duration::from_secs(86_400),
         &mut seen,
     );
     *warned = seen.warned;
@@ -1112,6 +1126,57 @@ mod tests {
         assert!(c.snapshot().is_empty());
     }
 
+    /// A report from before the edge's start, or before the time was set, is stale only once the next
+    /// one had its time to come (#2504).
+    #[test]
+    fn an_old_report_gets_one_interval_after_the_start_and_the_first_time_set() {
+        for set_at in [0, 40] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut t = tuning(tmp.path());
+            t.guard_probe.binary_paths = vec![tmp.path().join("guard")];
+            std::fs::write(tmp.path().join("guard"), "").unwrap();
+            let c = test_conditions();
+            let store = ExternalHealthStore::new();
+            let mut seen = Seen::default();
+            let start = Instant::now();
+            let write = |at: u64| {
+                let report = json!({"version": 1, "name": GUARD_CHECK_NAME, "status": "ok",
+                    "checked_at_unix": at, "max_age_secs": 1800});
+                std::fs::write(
+                    tmp.path().join(format!("{GUARD_CHECK_NAME}.json")),
+                    report.to_string(),
+                )
+                .unwrap();
+            };
+            let mut stale_at = |mins: u64, synced: bool| {
+                let now = start + Duration::from_secs(mins * 60);
+                let (_, guard) =
+                    check_with_store(&c, &store, &t, 100_000 + mins * 60, synced, now, &mut seen);
+                let stale = c.is_set(EXTERNAL_HEALTH_FAILED, Some(GUARD_CHECK_NAME));
+                // The access points' guards are installed again by this one.
+                let entry = store.get(GUARD_CHECK_NAME).unwrap().status;
+                assert_eq!(entry == ExternalHealthStatus::Stale, stale);
+                assert_eq!(guard.state == GuardState::Unknown, stale);
+                stale
+            };
+
+            write(90_000);
+            for mins in 0..set_at {
+                assert!(!stale_at(mins, false));
+            }
+            assert!(!stale_at(set_at, true));
+            assert!(!stale_at(set_at + 29, true));
+            assert!(stale_at(set_at + 30, true), "it did stop");
+
+            // From then on only the report's age counts, also after the time was lost for a while.
+            write(100_000 + (set_at + 31) * 60);
+            assert!(!stale_at(set_at + 31, true));
+            assert!(!stale_at(set_at + 60, false));
+            assert!(!stale_at(set_at + 61, true));
+            assert!(stale_at(set_at + 62, true));
+        }
+    }
+
     #[test]
     fn ok_repaired_stale_and_invalid_reports() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1164,8 +1229,8 @@ mod tests {
         // Repeated scans while stale must keep identical detail (no churn)
         let mut w1 = Vec::new();
         let mut w2 = Vec::new();
-        let f1 = findings(&tuning(dir), 2_000, true, &mut w1).unwrap();
-        let f2 = findings(&tuning(dir), 2_060, true, &mut w2).unwrap();
+        let f1 = findings(&tuning(dir), 2_000, Some(Duration::MAX), &mut w1).unwrap();
+        let f2 = findings(&tuning(dir), 2_060, Some(Duration::MAX), &mut w2).unwrap();
         assert_eq!(f1, f2);
     }
 
@@ -1199,7 +1264,7 @@ mod tests {
         assert!(c.is_set(EXTERNAL_HEALTH_FAILED, Some("svc-utf8")));
 
         let mut w = Vec::new();
-        let found = findings(&tuning(dir), 2_000, true, &mut w).unwrap();
+        let found = findings(&tuning(dir), 2_000, Some(Duration::MAX), &mut w).unwrap();
         let utf8_detail = found
             .iter()
             .find(|(_, k, _)| k.as_deref() == Some("svc-utf8"))
@@ -1222,7 +1287,7 @@ mod tests {
             .unwrap();
         }
         let mut overflow_w = Vec::new();
-        assert!(findings(&tuning(dir), 2_000, true, &mut overflow_w).is_none());
+        assert!(findings(&tuning(dir), 2_000, Some(Duration::MAX), &mut overflow_w).is_none());
         check(&c, &tuning(dir), 2_000, true, &mut warned);
         assert!(c.is_set(EXTERNAL_HEALTH_FAILED, Some("svc-utf8")));
     }
@@ -1290,20 +1355,20 @@ mod tests {
 
         // 1. Confirmed absent on a UniFi host -> NotInstalled.
         let t = make_tuning(Some(marker.clone()));
-        let st = scan_guard(&t, 2_000, true);
+        let st = scan_guard(&t, 2_000, Some(Duration::MAX));
         assert_eq!(st.state, GuardState::NotInstalled);
         assert_eq!(st.installed, Some(false));
 
         // Without the UniFi host marker, missing files mean Unknown (not NotInstalled).
         let non_unifi = make_tuning(Some(tmp.path().join("missing-version")));
-        let st = scan_guard(&non_unifi, 2_000, true);
+        let st = scan_guard(&non_unifi, 2_000, Some(Duration::MAX));
         assert_eq!(st.state, GuardState::Unknown);
         assert_eq!(st.installed, None);
 
         // 2. Installed via systemd unit, report missing -> Unknown with installed=Some(true).
         let unit = systemd.join("picket-unifi-guard.service");
         std::fs::write(&unit, "[Unit]\n").unwrap();
-        let st = scan_guard(&t, 2_000, true);
+        let st = scan_guard(&t, 2_000, Some(Duration::MAX));
         assert_eq!(st.state, GuardState::Unknown);
         assert_eq!(st.installed, Some(true));
 
@@ -1314,13 +1379,13 @@ mod tests {
             r#"{"version":1,"name":"picket-unifi-guard","status":"ok","checked_at_unix":100,"max_age_secs":600,"mode":"enforce","guard_version":"0.2.0"}"#,
         )
         .unwrap();
-        let st = scan_guard(&t, 2_000, true);
+        let st = scan_guard(&t, 2_000, Some(Duration::MAX));
         assert_eq!(st.state, GuardState::Unknown);
         assert_eq!(st.installed, Some(true));
 
         // 4. Corrupt/unreadable report alone means Unknown.
         std::fs::write(&report, "{not-json").unwrap();
-        let st = scan_guard(&t, 2_000, true);
+        let st = scan_guard(&t, 2_000, Some(Duration::MAX));
         assert_eq!(st.state, GuardState::Unknown);
         assert_eq!(st.installed, Some(true));
 
@@ -1330,7 +1395,7 @@ mod tests {
             r#"{"version":1,"name":"picket-unifi-guard","status":"failed","checked_at_unix":1995,"max_age_secs":1800,"mode":"enforce","guard_version":"0.2.0","summary":"bad config","failures":["bad config"],"startup":true}"#,
         )
         .unwrap();
-        let st = scan_guard(&t, 2_000, true);
+        let st = scan_guard(&t, 2_000, Some(Duration::MAX));
         assert_eq!(st.state, GuardState::Unknown);
         assert_eq!(st.installed, Some(true));
         assert_eq!(st.mode.as_deref(), Some("enforce"));
@@ -1341,7 +1406,7 @@ mod tests {
             r#"{"version":1,"name":"picket-unifi-guard","status":"repaired","checked_at_unix":1990,"max_age_secs":1800,"mode":"enforce","guard_version":"0.2.1","summary":"repaired hook","repair_count":3,"last_repair_at_unix":1980,"repaired_issues":["snat restored"]}"#,
         )
         .unwrap();
-        let st = scan_guard(&t, 2_000, true);
+        let st = scan_guard(&t, 2_000, Some(Duration::MAX));
         assert_eq!(st.state, GuardState::Repaired);
         assert_eq!(st.installed, Some(true));
         assert_eq!(st.mode.as_deref(), Some("enforce"));
@@ -1354,7 +1419,7 @@ mod tests {
         // 7. Confirmed absence (unit removed) takes precedence over any leftover fresh, stale,
         // or corrupt report file so uninstalling Guard is never masked.
         std::fs::remove_file(&unit).unwrap();
-        let st = scan_guard(&t, 2_000, true);
+        let st = scan_guard(&t, 2_000, Some(Duration::MAX));
         assert_eq!(st.state, GuardState::NotInstalled);
         assert_eq!(st.installed, Some(false));
 
@@ -1363,17 +1428,17 @@ mod tests {
             r#"{"version":1,"name":"picket-unifi-guard","status":"ok","checked_at_unix":100,"max_age_secs":600}"#,
         )
         .unwrap();
-        let st = scan_guard(&t, 2_000, true);
+        let st = scan_guard(&t, 2_000, Some(Duration::MAX));
         assert_eq!(st.state, GuardState::NotInstalled);
         assert_eq!(st.installed, Some(false));
 
         std::fs::write(&report, "{corrupt json").unwrap();
-        let st = scan_guard(&t, 2_000, true);
+        let st = scan_guard(&t, 2_000, Some(Duration::MAX));
         assert_eq!(st.state, GuardState::NotInstalled);
         assert_eq!(st.installed, Some(false));
 
         std::fs::remove_file(&report).unwrap();
-        let st = scan_guard(&t, 2_000, true);
+        let st = scan_guard(&t, 2_000, Some(Duration::MAX));
         assert_eq!(st.state, GuardState::NotInstalled);
         assert_eq!(st.installed, Some(false));
     }
