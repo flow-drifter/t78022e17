@@ -16167,7 +16167,7 @@
             ]
           },
           "notice_samples": {
-            "description": "The first few of those rules: line, reason, text (cut).",
+            "description": "The first few of those rules for each reason: line, reason, text (cut).",
             "items": {
               "$ref": "#/components/schemas/ErrorSample"
             },
@@ -16179,7 +16179,7 @@
               "minimum": 0,
               "type": "integer"
             },
-            "description": "Rules kept that are worth a look, by reason (`BroadBrowser`: a browser rule with no\nrestriction whose pattern matches most requests). They are entries like any other.",
+            "description": "Rules kept that are worth a look, by reason (`BroadBrowser`: a browser rule with no\nrestriction whose pattern matches most requests; `ClientNeverMatches`, `TagNeverMatches`: a\n`$client` value that is no address, range or MAC, a `$ctag` value no profile had). They are\nentries like any other.",
             "type": "object"
           },
           "rebuild": {
@@ -21211,7 +21211,7 @@
               }
             ],
             "default": null,
-            "description": "Client rules: any rule with `$client` or `$ctag` (`||example.com^$client=192.168.1.20`,\n`||example.com^$ctag=device_phone`). `keep` lets the feed treat one client differently\nfrom another. Default `drop` (manual feeds: `keep`)."
+            "description": "Client rules: any rule with `$client` or `$ctag` (`||example.com^$client=192.168.1.20`,\n`||example.com^$ctag=picket_kids`). `$client` takes an address, a range or a MAC, never a\nclient's name; `$ctag` takes the tag of the profile that answers, `picket_` and the profile's\nid with each `-` as `_`. `keep` lets the feed treat one client differently from another.\nDefault `drop` (manual feeds: `keep`)."
           },
           "redirects": {
             "anyOf": [

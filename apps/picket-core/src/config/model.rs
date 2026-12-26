@@ -827,8 +827,10 @@ pub struct RulePolicy {
     /// address or record that no upstream sent. Default `drop` (manual feeds: `keep`).
     pub redirects: Option<PolicyOption>,
     /// Client rules: any rule with `$client` or `$ctag` (`||example.com^$client=192.168.1.20`,
-    /// `||example.com^$ctag=device_phone`). `keep` lets the feed treat one client differently
-    /// from another. Default `drop` (manual feeds: `keep`).
+    /// `||example.com^$ctag=picket_kids`). `$client` takes an address, a range or a MAC, never a
+    /// client's name; `$ctag` takes the tag of the profile that answers, `picket_` and the profile's
+    /// id with each `-` as `_`. `keep` lets the feed treat one client differently from another.
+    /// Default `drop` (manual feeds: `keep`).
     pub client_rules: Option<PolicyOption>,
     /// Browser changes: `browser` rules that do more than block a request or hide an element:
     /// scriptlets and injections (`example.com##+js(set-constant, x, false)`, `#$#`), action

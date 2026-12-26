@@ -1,5 +1,5 @@
 //! Request headers and small text inputs the web port and CLI parse: the session `Cookie`,
-//! `Content-Type`, `Host`, MACs, CIDRs, probe URLs, cursors, `Origin`. Never panic; a request
+//! `Content-Type`, `Host`, CIDRs, probe URLs, cursors, `Origin`. Never panic; a request
 //! presents at most `MAX_PRESENTED` session tokens.
 #![no_main]
 
@@ -24,7 +24,6 @@ fuzz_target!(|data: &[u8]| {
     }
     let Ok(s) = std::str::from_utf8(data) else { return };
     let _ = picket_core::net::host_without_port(s);
-    let _ = picket_core::net::normalize_mac(s);
     let _ = picket_core::net::parse_net(s);
     let _ = picket_core::edge_api::parse_probe_target(s);
     let _ = picket_core::web::api::decode_cursor(s);

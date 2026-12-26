@@ -512,6 +512,14 @@ pub(super) struct Parser {
     rx: tokio::sync::mpsc::Receiver<Msg>,
 }
 
+/// How a parser thread reads a file.
+pub(super) struct Reading {
+    pub params: IngestParams,
+    /// The tags that `$ctag` can match: the profiles'.
+    pub tags: Vec<String>,
+    pub run_time: Timestamp,
+}
+
 /// Starts a parser thread reading the text of feed file `blob` of the blob store under
 /// `data_dir`, and for a parser replay the feed's entries too (`survey`; without a file, only
 /// them).
@@ -520,8 +528,7 @@ pub(super) fn spawn_parser(
     staging: PathBuf,
     data_dir: PathBuf,
     blob: Option<String>,
-    params: IngestParams,
-    run_time: Timestamp,
+    reading: Reading,
     survey: Option<Survey>,
 ) -> Parser {
     let (tx, rx) = tokio::sync::mpsc::channel::<Msg>(8);
@@ -529,7 +536,7 @@ pub(super) fn spawn_parser(
         .name("feed-parse".into())
         .spawn(move || {
             let file = blob.as_deref().map(|b| (data_dir.as_path(), b));
-            let r = parse_thread(&fs, &staging, file, &params, run_time, survey.as_ref(), &tx);
+            let r = parse_thread(&fs, &staging, file, &reading, survey.as_ref(), &tx);
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort channel send; receiver may have dropped"
@@ -544,6 +551,32 @@ pub(super) fn parse_config(params: &IngestParams, now: Timestamp) -> picket_rule
     picket_rules::formats::ParseConfig {
         read: params.read(),
         ..picket_rules::formats::ParseConfig::new(params.rules_format(), Default::default(), now)
+    }
+}
+
+/// The values of a rule's `$client` and `$ctag` that nobody can match, as far as `is_tag` knows the
+/// profiles' tags: the rule is kept and noted.
+pub(crate) fn client_notices(
+    rule: &picket_rules::Rule,
+    is_tag: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = picket_rules::classify::NoticeReason> {
+    use picket_rules::classify::NoticeReason::{ClientNeverMatches, TagNeverMatches};
+    let client = rule.spec.client.as_ref().is_some_and(|c| c.names_no_client());
+    let tag = rule
+        .spec
+        .ctag
+        .as_ref()
+        .is_some_and(|c| c.permitted.iter().chain(&c.restricted).any(|t| !is_tag(t)));
+    let client = client.then_some(ClientNeverMatches);
+    client.into_iter().chain(tag.then_some(TagNeverMatches))
+}
+
+/// Counts what is worth a look about the kept rule of `e`.
+fn note_kept(stats: &mut picket_rules::formats::ParseStats, e: &picket_rules::Entry, tags: &[String]) {
+    let unmatched = client_notices(&e.rule, |t| tags.iter().any(|tag| tag == t));
+    let own = e.notice.into_iter().chain(crate::psl::rule_notice(&e.rule));
+    for notice in own.chain(unmatched) {
+        stats.notice(e.line_no, notice, &e.raw);
     }
 }
 
@@ -567,11 +600,16 @@ fn parse_thread(
     fs: &FsRef,
     staging: &std::path::Path,
     file: Option<(&std::path::Path, &str)>,
-    params: &IngestParams,
-    run_time: Timestamp,
+    reading: &Reading,
     survey: Option<&Survey>,
     tx: &tokio::sync::mpsc::Sender<Msg>,
 ) -> std::result::Result<Parsed, ParseFailed> {
+    let Reading {
+        params,
+        tags,
+        run_time,
+    } = reading;
+    let run_time = *run_time;
     let cfg = parse_config(params, run_time);
     let policy = params.policy();
     let run_us = run_time.as_microsecond();
@@ -624,12 +662,7 @@ fn parse_thread(
             }
             return; // whole rules only (feeds.md §8)
         }
-        if let Some(n) = e.notice {
-            kept.notice(e.line_no, n, &e.raw);
-        }
-        if let Some(notice) = crate::psl::rule_notice(rule) {
-            kept.notice(e.line_no, notice, &e.raw);
-        }
+        note_kept(&mut kept, &e, tags);
         let mut staged = staged(
             rule,
             cut(&e.raw, MAX_RAW),
@@ -842,6 +875,8 @@ struct Publish {
 struct Run {
     def: FeedDef,
     params: IngestParams,
+    /// The profiles' tags (`$ctag`) when the run was set up.
+    profile_tags: Vec<String>,
     run_id: i64,
     blob: Option<String>,
     run_time: Timestamp,
@@ -1292,11 +1327,27 @@ impl IngestJob {
                 let dir = control::ensure_store(&tx, &feed2)?.dir;
                 let confirmed_fmt = store::confirmed_format(&tx, &feed2)?;
                 let source_gen = store::source_gen(&tx, &feed2)?;
+                let profile_tags = tx
+                    .prepare("SELECT id FROM profiles")?
+                    .query_map([], |r| {
+                        Ok(picket_api::unifi::profile_ctag(&r.get::<_, String>(0)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
                 tx.commit()?;
-                Ok(Some((id, attempts, dir, def, import, confirmed_fmt, source_gen)))
+                Ok(Some((
+                    id,
+                    attempts,
+                    dir,
+                    def,
+                    import,
+                    confirmed_fmt,
+                    source_gen,
+                    profile_tags,
+                )))
             })
             .await?;
-        let Some((run_id, attempts, dir, def, import, confirmed_fmt, source_gen)) = run_id else {
+        let Some((run_id, attempts, dir, def, import, confirmed_fmt, source_gen, profile_tags)) = run_id
+        else {
             tracing::info!(feed = %self.feed, kind = self.work.kind(),
                 "the feed was deleted or edited, or its source changed, since this run was queued; nothing to do");
             let feeds = &self.state.feeds;
@@ -1352,6 +1403,7 @@ impl IngestJob {
             manual: def.is_manual(),
             def,
             params,
+            profile_tags,
             run_id,
             blob: blob.filter(|_| stale_import.is_none()),
             run_time,
@@ -1501,8 +1553,11 @@ impl IngestJob {
             reg.staging(),
             self.state.data_dir.clone(),
             b3.map(str::to_string),
-            run.params.clone(),
-            run.replay.as_ref().map_or(run.run_time, |r| r.observed_at),
+            Reading {
+                params: run.params.clone(),
+                tags: run.profile_tags.clone(),
+                run_time: run.replay.as_ref().map_or(run.run_time, |r| r.observed_at),
+            },
             survey,
         )
     }

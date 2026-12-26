@@ -461,6 +461,8 @@ FireHOL level 1 2,465 queries).
   `x/net/publicsuffix`, ICANN only, and its text test); `||1.2.3.4^` also decides the name `1.2.3.4`
   and its subdomains; `||10.0.0^` matches the address text's last labels (`1.10.0.0`, not `10.0.0.7`).
 - `$client` with an IPv4-mapped address never matches an IPv4 client.
+- Unlike urlfilter, which compares client names as written, `$client` reads a MAC in any usual spelling
+  (`AA-BB-CC-DD-EE-FF`) as `aa:bb:cc:dd:ee:ff`, the one name an edge gives a client.
 - Go regex syntax as Go 1.27 reads it: `\C` refused, numeric and repeated capture names accepted,
   nested repeats over 1000 copies refused, loose Unicode names (`\pl`, `\p{Letter}`, `\p{greek}`),
   scripts as Script (not Script_Extensions), factoring quirks kept.

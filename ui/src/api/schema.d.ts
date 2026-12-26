@@ -7567,7 +7567,9 @@ export type ParseSummary = {
     notice_samples?: Array<ErrorSample>;
     /**
      * Rules kept that are worth a look, by reason (`BroadBrowser`: a browser rule with no
-     * restriction whose pattern matches most requests). They are entries like any other.
+     * restriction whose pattern matches most requests; `ClientNeverMatches`, `TagNeverMatches`: a
+     * `$client` value that is no address, range or MAC, a `$ctag` value no profile had). They are
+     * entries like any other.
      */
     notices?: {
         [key: string]: number;
@@ -9879,8 +9881,10 @@ export type RulePolicy = {
     browser_changes?: PolicyOption | null;
     /**
      * Client rules: any rule with `$client` or `$ctag` (`||example.com^$client=192.168.1.20`,
-     * `||example.com^$ctag=device_phone`). `keep` lets the feed treat one client differently
-     * from another. Default `drop` (manual feeds: `keep`).
+     * `||example.com^$ctag=picket_kids`). `$client` takes an address, a range or a MAC, never a
+     * client's name; `$ctag` takes the tag of the profile that answers, `picket_` and the profile's
+     * id with each `-` as `_`. `keep` lets the feed treat one client differently from another.
+     * Default `drop` (manual feeds: `keep`).
      */
     client_rules?: PolicyOption | null;
     /**
