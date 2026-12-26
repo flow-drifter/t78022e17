@@ -76,6 +76,9 @@ pub trait Store: Send + Sync {
     /// Whether the edge may still write to the controller, asked right before each write
     /// request ([`super::may_write`]).
     async fn may_write(&self) -> Result<(), ControllerError>;
+    /// Whether nothing this edge knows has taken that back since, asked last right before the request
+    /// goes out: waiting for a connection can take seconds.
+    fn still_open(&self) -> Result<(), ControllerError>;
 }
 
 /// What a pass may do.
@@ -401,7 +404,8 @@ pub(super) fn parse_list(p: &str, v: Value) -> Result<Vec<Rule>, ControllerError
     Ok(out)
 }
 
-/// Sends one write, once the store allows it ([`Store::may_write`]); any 2xx is acceptance.
+/// Sends one write, once the store allows it ([`Store::may_write`]) and while it does
+/// ([`Store::still_open`]); any 2xx is acceptance.
 async fn send(
     client: &ControllerClient,
     store: &dyn Store,
@@ -410,7 +414,8 @@ async fn send(
     body: Option<&Value>,
 ) -> Result<Value, ControllerError> {
     store.may_write().await?;
-    let r = client.call(method, path, body, MAX_SMALL).await?;
+    let still = || store.still_open();
+    let r = client.call_while(method, path, body, MAX_SMALL, &still).await?;
     // A successful response head is acceptance. If the body was cut, empty or malformed,
     // require independent read-back and never infer the new object's id.
     if !r.status.is_success() {
@@ -1017,8 +1022,13 @@ async fn remove(pass: &PassCtx<'_>, marker: &str, rules: &mut Vec<Rule>, out: &m
         );
         return;
     }
+    // Core shows a removal's error as something to look for in UniFi, which one it called off isn't.
+    let failure = |e: ControllerError| {
+        let called_off = matches!(e.code.as_str(), code::NOT_GRANTED | code::UNCONFIRMED);
+        (!called_off).then_some(e)
+    };
     if let Err(e) = pass.store.may_write().await {
-        set(out, RuleState::Owned, Some(e));
+        set(out, RuleState::Owned, failure(e));
         out.retry = true;
         return;
     }
@@ -1034,7 +1044,7 @@ async fn remove(pass: &PassCtx<'_>, marker: &str, rules: &mut Vec<Rule>, out: &m
         Ok(_) => {}
         Err(e) if e.code == code::NOT_FOUND => {}
         Err(e) => {
-            set(out, RuleState::Owned, Some(e));
+            set(out, RuleState::Owned, failure(e));
             out.retry = true;
             return;
         }
@@ -1737,6 +1747,9 @@ mod tests {
             async fn may_write(&self) -> Result<(), ControllerError> {
                 Ok(())
             }
+            fn still_open(&self) -> Result<(), ControllerError> {
+                Ok(())
+            }
         }
         let client = ControllerClient::new(
             &picket_api::unifi::ControllerConfig {
@@ -1949,6 +1962,8 @@ mod tests {
         /// Whether each next save fails, in turn (then they succeed).
         failing_saves: Mutex<VecDeque<bool>>,
         before_write: Mutex<Option<fn(&mut State)>>,
+        /// Whether writing is taken back between the check and each request.
+        closed: std::sync::atomic::AtomicBool,
     }
 
     impl Disk {
@@ -1973,6 +1988,7 @@ mod tests {
                 local: Mutex::new(local),
                 failing_saves: Mutex::default(),
                 before_write: Mutex::new(None),
+                closed: Default::default(),
             }
         }
 
@@ -2016,6 +2032,13 @@ mod tests {
             let fault = self.before_write.lock().unwrap().take();
             if let Some(fault) = fault {
                 self.controller.with(fault);
+            }
+            Ok(())
+        }
+
+        fn still_open(&self) -> Result<(), ControllerError> {
+            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ControllerError::new(code::NOT_GRANTED, "revoked"));
             }
             Ok(())
         }
@@ -2073,6 +2096,51 @@ mod tests {
         let out = disk.pass(&[], &[removal(mine(Some(R1), T1))]).await;
         assert_eq!(out.rules[M].state, RuleState::Removed);
         assert!(disk.live().is_empty());
+    }
+
+    /// A write called off right before its request isn't sent, and a later pass makes it: a create under
+    /// the marker it reserved, an update and a removal of the same rule.
+    #[tokio::test]
+    async fn a_write_called_off_at_its_request_is_made_by_a_later_pass() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let writes = |d: &Disk| [Method::POST, Method::PUT, Method::DELETE].map(|m| d.sent(m));
+        let update = Disk::with_rule_at(T1, BTreeMap::new()).await;
+        let delete = Disk::with_rule_at(T1, BTreeMap::new()).await;
+        for (disk, wanted, known, sent) in [
+            (
+                Disk::with_rules(vec![], BTreeMap::new()).await,
+                vec![intent(Some(T2))],
+                vec![],
+                [1, 0, 0],
+            ),
+            (
+                update,
+                vec![intent(Some(T2))],
+                vec![mine(Some(R1), T1)],
+                [0, 1, 0],
+            ),
+            (delete, vec![], vec![removal(mine(Some(R1), T1))], [0, 0, 1]),
+        ] {
+            let before = disk.live();
+            disk.closed.store(true, SeqCst);
+            let out = disk.pass(&wanted, &known).await;
+            assert_eq!(writes(&disk), [0, 0, 0], "{sent:?}");
+            assert_eq!(disk.live(), before);
+            assert!(out.retry, "{sent:?}");
+            let marker = out.rules.keys().next().cloned().unwrap();
+            // Core reports a removal's error as something to look for in UniFi.
+            assert_eq!(out.rules[&marker].error, None);
+
+            disk.closed.store(false, SeqCst);
+            let out = disk.pass(&wanted, &known).await;
+            assert_eq!(writes(&disk), sent);
+            assert_eq!(out.rules.keys().collect::<Vec<_>>(), [&marker]);
+            assert!(!out.retry, "{sent:?}: {out:?}");
+            assert_eq!(disk.live().len(), wanted.len());
+            if !wanted.is_empty() {
+                assert_eq!(out.results["k"].state, NatState::Verified);
+            }
+        }
     }
 
     /// An update applied whose reply was lost, so nothing recorded its target: the next pass,

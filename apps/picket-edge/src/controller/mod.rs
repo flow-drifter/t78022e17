@@ -241,6 +241,7 @@ pub async fn may_write(
     confirmed_requests(edge, built, write).await.map(|_| ())
 }
 
+const REDIRECTS_CHANGED: &str = "core changed the redirect requests";
 const IN_TRIAL: &str = "writes are paused during an unconfirmed update trial";
 
 fn refused(m: &str) -> ControllerError {
@@ -1076,7 +1077,7 @@ impl Worker {
         let existing = self
             .load_ledger(&cfg, Some(&site.name), ResourceKind::FirewallPolicy)
             .await;
-        let gate = DnsFirewallGate(Arc::clone(&self.edge), cfg.clone());
+        let gate = DnsFirewallGate(Arc::clone(&self.edge), cfg.clone(), &req.nat);
         let out = match &existing {
             Some(existing) => {
                 dns_firewall::reconcile(
@@ -1717,6 +1718,9 @@ impl Worker {
             let key = match r.state {
                 NatState::Conflict => "conflict",
                 NatState::CleanupPending => "cleanup_pending",
+                // Core took the grant or the request back: not a fault to look for in UniFi. The next
+                // pass goes on.
+                NatState::Failed if r.error.as_ref().is_some_and(|e| e.code == code::NOT_GRANTED) => continue,
                 NatState::Failed => "failed",
                 NatState::Accepted => "unverified",
                 NatState::Missing => "missing",
@@ -2400,6 +2404,16 @@ fn gzip(bytes: &[u8]) -> std::io::Result<Bytes> {
 /// `state.json`, and the controller the pass was started for ([`may_write`]).
 struct StateStore<'a>(Arc<Edge>, ControllerConfig, &'a ControllerRequests);
 
+impl StateStore<'_> {
+    /// Whether `now` still has the redirect requests this pass works from.
+    fn unchanged(&self, now: &ControllerRequests) -> Result<(), ControllerError> {
+        if now.nat != self.2.nat || now.nat_rules != self.2.nat_rules {
+            return Err(refused(REDIRECTS_CHANGED));
+        }
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl nat::Store for StateStore<'_> {
     fn reserved(&self, rule: &NatRule) -> bool {
@@ -2422,14 +2436,12 @@ impl nat::Store for StateStore<'_> {
     }
 
     async fn may_write(&self) -> Result<(), ControllerError> {
-        let now = confirmed_requests(&self.0, &self.1, None).await?;
-        if now.nat != self.2.nat || now.nat_rules != self.2.nat_rules {
-            return Err(ControllerError::new(
-                code::UNCONFIRMED,
-                "Core changed the redirect requests",
-            ));
-        }
-        Ok(())
+        self.unchanged(&confirmed_requests(&self.0, &self.1, None).await?)
+    }
+
+    fn still_open(&self) -> Result<(), ControllerError> {
+        still_granted(&self.0, &self.1, None)?;
+        self.unchanged(&self.0.controller.requests())
     }
 }
 
@@ -2527,13 +2539,28 @@ fn live_rules<'a>(
     )
 }
 
-/// Write-authority gate for managed DNS firewall policies ([`may_write`]).
-struct DnsFirewallGate(Arc<Edge>, ControllerConfig);
+/// Write-authority gate for managed DNS firewall policies ([`may_write`]), and the redirects core
+/// asked for when the pass began: a policy lets their DNS through.
+struct DnsFirewallGate<'a>(Arc<Edge>, ControllerConfig, &'a [NatIntent]);
+
+impl DnsFirewallGate<'_> {
+    fn unchanged(&self, now: &ControllerRequests) -> Result<(), ControllerError> {
+        if now.nat != self.2 {
+            return Err(refused(REDIRECTS_CHANGED));
+        }
+        Ok(())
+    }
+}
 
 #[async_trait::async_trait]
-impl dns_firewall::Gate for DnsFirewallGate {
+impl dns_firewall::Gate for DnsFirewallGate<'_> {
     async fn may_write(&self) -> Result<(), ControllerError> {
-        may_write(&self.0, &self.1, None).await
+        self.unchanged(&confirmed_requests(&self.0, &self.1, None).await?)
+    }
+
+    fn still_open(&self) -> Result<(), ControllerError> {
+        still_granted(&self.0, &self.1, None)?;
+        self.unchanged(&self.0.controller.requests())
     }
 }
 
