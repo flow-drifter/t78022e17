@@ -372,7 +372,7 @@ impl<'a> QLog<'a> {
 
     /// True when the profile's `query_log` keeps the record as it stands (its decision set first).
     fn keeps(&self) -> bool {
-        crate::logs::query_admitted(self.level, &self.rec)
+        crate::logs::query_admitted(self.level, &self.rec, self.rcode)
     }
 
     /// True when the record goes to core as it stands: its `query_log` keeps it, or the snapshot
@@ -1474,6 +1474,8 @@ impl<'a> Ctx<'a> {
                 let est = 12 + to.question.len() + entry.value.blob(to.do_bit()).len() + 11 + 160 + 468;
                 let out = self.write_reply(to, est, |b| picket_wire::serve_hit(b, to, &entry.value, &params));
                 log.rec.decision = Decision::Allow;
+                // Whether the log keeps the record depends on it.
+                log.rcode = out.as_ref().map(|(v, _)| reply_rcode(v));
                 let refused = if self.wants_firewall() {
                     let addrs = served_addrs(
                         out.as_ref(),

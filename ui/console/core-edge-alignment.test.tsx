@@ -100,6 +100,8 @@ describe("query logging admission alignment with Edge query_admitted", () => {
     expect(queryAdmitted("blocked_and_problems", rewrite)).toBe(true);
     expect(queryAdmitted("blocked_and_problems", refused)).toBe(true);
     expect(queryAdmitted("blocked_and_problems", upstreamServfail)).toBe(true);
+    expect(queryAdmitted("blocked_and_problems", { ...plainAllow, rcode: "SERVFAIL" })).toBe(true);
+    expect(queryAdmitted("blocked_and_problems", { ...plainAllow, rcode: "NXDOMAIN" })).toBe(false);
     expect(queryAdmitted("blocked_and_problems", fwServfailSetFull)).toBe(true);
     expect(queryAdmitted("blocked_and_problems", fwServfailAck)).toBe(true);
     expect(queryAdmitted("blocked_and_problems", coldUnchecked)).toBe(true);
