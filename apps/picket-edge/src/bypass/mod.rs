@@ -4773,6 +4773,42 @@ pub(crate) mod tests {
         assert_eq!((err.code, err.index), ("not_blocked", Some(0)));
     }
 
+    /// Shorter than a minute is refused, with 5 s for the way here. An allow may keep its end.
+    #[test]
+    fn an_allow_lasts_at_least_a_minute() {
+        let now: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+        let end = |s: i64| now + SignedDuration::from_secs(s);
+        assert!(check_min_duration(now, end(55), None, 0).is_ok());
+        let e = check_min_duration(now, end(54), None, 3).unwrap_err();
+        assert_eq!((e.code, e.index), ("too_short", Some(3)));
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let old = test_ip_allow("a", "aa:bb:cc:dd:ee:01", ip, ip, now, 30);
+        assert!(check_min_duration(now, end(30), Some(&old), 0).is_ok());
+        assert!(check_min_duration(now, end(31), Some(&old), 0).is_err());
+    }
+
+    /// The allows a batch would open count as one, less those it ends.
+    #[tokio::test]
+    async fn the_edges_capacity_counts_what_a_batch_opens_and_ends() {
+        let (_dir, edge, _bypass, _rt) = build_offline_test_edge(&test_bypass_cfg(true, false));
+        let now = Timestamp::now();
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let allow = |id: String| test_ip_allow(&id, "aa:bb:cc:dd:ee:01", ip, ip, now, 3600);
+        let create = |id: &str| Plan::Create(Box::new(allow(id.into())));
+        let revoke = |id: &str| Plan::Revoke(Box::new(allow(id.into())));
+        let code = |plans: &[Plan]| {
+            Bypass::check_shared_capacity(&edge, plans, Some(1)).map_err(|e| (e.code, e.index))
+        };
+        let max = crate::allows::MAX_ALLOWS;
+        crate::allows::tests::hold(&edge.allows, (1..max).map(|i| allow(format!("a{i}"))).collect());
+        assert_eq!(code(&[create("n1")]), Ok(()), "the last one that fits");
+        let over = Err(("limit", Some(1)));
+        assert_eq!(code(&[create("n1"), create("n2")]), over);
+        assert_eq!(code(&[revoke("a1"), create("n1"), create("n2")]), Ok(()));
+        // One that has ended already makes no room.
+        assert_eq!(code(&[revoke("gone"), create("n1"), create("n2")]), over);
+    }
+
     /// A stored IP allow keeps listing an address its device still holds on a link of its own,
     /// whichever device the table names for the address last (overlapping networks, #729); one
     /// the device holds on no link is another device's.

@@ -2848,6 +2848,86 @@ mod nat_rules {
         r.shutdown().await;
     }
 
+    /// Core grants writes and asks for `intents`, then ends the grant alone as the edge asks it to
+    /// confirm the write that follows. The edge isn't told, so the manifest it holds still grants
+    /// it. Returns once the pass that asked is over.
+    async fn ends_the_grant_at_the_write(
+        core: &MockCore,
+        r: &Running,
+        f: &Fixture,
+        env: &str,
+        intents: &[NatIntent],
+        known: &[NatRule],
+    ) {
+        let mut steps = core.step_config_fetches();
+        serve_nat(core, env, f, intents, known);
+        let mut reads = None;
+        while reads.is_none()
+            && let Ok(Some((inm, permit))) = tokio::time::timeout(T, steps.recv()).await
+        {
+            let held = r.edge.controller.requests();
+            // A pass that began with the manifest before this one may ask as well.
+            if inm.is_none() && held.authority.is_some() && held.nat_rules == known {
+                core.set_config(&doc(json!({
+                    "secrets": {"id": env},
+                    "unifi": {"controller": f.config()},
+                    "controller_nat": intents,
+                    "controller_nat_rules": known,
+                })));
+                reads = Some(f.reads_of("/stat/sta"));
+            }
+            #[expect(clippy::let_underscore_must_use, reason = "the fetch may have given up")]
+            let _ = permit.send(());
+        }
+        let reads = reads.expect("the edge asked core before it wrote");
+        core.resume_config_fetches();
+        // The worker reads the controller again only once the pass is over.
+        r.edge.controller.hint();
+        assert!(
+            wait_until(T, || f.reads_of("/stat/sta") > reads).await,
+            "the pass that asked core ends"
+        );
+    }
+
+    /// Core's grant ends while the edge is about to create a redirect: none is created.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_redirect_is_created_once_core_ends_the_grant() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_nat(vec![]).await;
+        let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+        let mut intent = managed("k4", "192.0.2.1:5353");
+        intent.generation = "gen1".into();
+        serve_nat(&core, &env, &f, std::slice::from_ref(&intent), &[]);
+        assert!(wait_until(T, || nat_rule_in_state(&r, RuleState::Creating).is_some()).await);
+        let rec = nat_rule_in_state(&r, RuleState::Creating).unwrap();
+        ends_the_grant_at_the_write(&core, &r, &f, &env, &[intent], &[rec]).await;
+        assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
+        r.shutdown().await;
+    }
+
+    /// The same for the gateway's own DNS block policies, which the edge creates as soon as it is
+    /// granted writes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_block_policy_is_created_once_core_ends_the_grant() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_zone_firewall().await;
+        write_edge_json(&d.config, Some(&core), json!({}));
+        core.set_config(&doc(json!({})));
+        let r = start(&d, tuning(&d)).await;
+        assert!(wait_until(T, || core.edge_secrets_key().is_some()).await);
+        let env = core.seal_secrets(&core.edge_secrets_key().unwrap(), &[("unifi_key", "r1", KEY)]);
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env}, "unifi": {"controller": f.config()},
+        })));
+        core.changed(&m);
+        assert!(wait_until(T, || core.with(|s| s.inventories.iter().any(|i| i.complete))).await);
+        ends_the_grant_at_the_write(&core, &r, &f, &env, &[], &[]).await;
+        assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
+        r.shutdown().await;
+    }
+
     /// A redirect changed in UniFi is put back after any complete read, a hinted one too, not
     /// only at the next periodic pass.
     #[tokio::test]
