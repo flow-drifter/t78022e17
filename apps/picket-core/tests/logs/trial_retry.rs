@@ -235,6 +235,50 @@ async fn a_trial_never_takes_the_head_of_a_deleted_bundle_with_its_id() {
     assert_eq!(waiting().await, 0);
 }
 
+/// A head that can't be read (here: another compiler version built it) checks nothing: the records wait
+/// for the next build, and the trial view doesn't call them complete meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn records_wait_for_the_next_build_while_the_trials_head_cannot_be_read() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = trial_new_setup(&time).await;
+    give_trial_new_a_head(&s).await;
+    s.c.state
+        .db
+        .write(|c| {
+            Ok::<_, anyhow::Error>(c.execute(
+                "UPDATE bundle_versions SET compiler = compiler + 1 WHERE bundle_id = 'trial-new'",
+                [],
+            )?)
+        })
+        .await
+        .unwrap();
+    let at = time.now();
+    s.post(vec![s.q("b-old", 1, at, "new.example", "allow", Value::Null)])
+        .await;
+    s.drain().await;
+    let retry = async || picket_core::logs::trial::retry_pending(&s.c.state).await.unwrap();
+    assert_eq!(retry().await, 0, "left out of the round");
+    let checked = "SELECT count(*) FROM events WHERE boot = 'b-old' AND trial_check IS NOT NULL";
+    assert_eq!(s.part::<i64>(at, checked), 0);
+    // The view's range ends before the current moment.
+    time.advance(std::time::Duration::from_secs(1));
+    let (st, v) = common::bundles::get(&s.c, "/trial-results?profile=p1&bundle=trial-new&window=1h").await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["coverage"]["records_pending"], 1, "{v}");
+    assert_eq!(v["coverage"]["state"], "pending", "{v}");
+
+    common::bundles::save(&s.c, "f-new", "||new.example^\n||more.example^\n").await;
+    common::bundles::build(&s.c, "trial-new")
+        .await
+        .expect("the next head");
+    assert_eq!(retry().await, 1);
+    assert_eq!(s.part::<i64>(at, checked), 1);
+    assert_eq!(
+        s.part::<i64>(at, "SELECT count(*) FROM would_blocks WHERE boot = 'b-old'"),
+        1
+    );
+}
+
 /// An active trial's coverage goes by the head it runs, not by the version with the latest time: core's
 /// clock may have stepped back since. Without a head of its own it waits for its first build, whatever
 /// versions are kept. An ended trial goes by the versions kept.

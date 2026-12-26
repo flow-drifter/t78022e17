@@ -27,7 +27,9 @@
 //!   bundle, at most [`MAX_PENDING`], counted once per batch): [`retry_pending`] checks it once
 //!   the bundle has a head (found through the rows' `bundle` index from the bundles that have
 //!   one, so waiting rows cost nothing while no head comes), until its hour leaves the window;
-//!   `trial_check` is set once every bundle of the record is checked. A failing hour or record
+//!   `trial_check` is set once every bundle of the record is checked. A head that can't be read any
+//!   more (a rebuild of a feed's store ended its runs, or another compiler version built it) counts
+//!   as none until the next build. A failing hour or record
 //!   holds up only itself: the hour backs off, the record is given up (counted) after its
 //!   attempts.
 //! - **Checked once, across restarts** (README §2 Restarts): a would-block is stored in the
@@ -388,7 +390,8 @@ pub struct TrialOutcome {
     /// The record was eligible and checked (`trial_check` is set once nothing is pending).
     pub checked: bool,
     pub would_blocks: Vec<WouldBlock>,
-    /// Trial bundles with no built head yet: the record waits for them.
+    /// Trial bundles with no built head yet, or one that can't be read: the record waits for their
+    /// next build.
     pub pending: Vec<String>,
 }
 
@@ -629,6 +632,7 @@ pub fn check_bundles(
                         &picket_api::logs::BundleVersion::Plain(head.clone()),
                     )?;
                     if at.unavailable().is_some() {
+                        out.pending.push(bundle.clone());
                         continue;
                     }
                     (head, at)
@@ -772,11 +776,37 @@ pub fn pend_in(
 /// The waiting records [`retry_pending`] takes in one round: those waiting for a bundle that has
 /// a head now, read from the bundles with a head through `trial_pending`'s `bundle` index (a
 /// round where no waiting bundle has a head reads no waiting row), leaving out the hours that back
-/// off after failing as a whole (`?2`, a JSON array of hour keys), so they never take a round's
+/// off after failing as a whole (`?2`, a JSON array of hour keys) or of the bundles whose head can't
+/// be read (`?3`, a JSON array), so they never take a round's
 /// rows from the other hours (README §2: a bad item never stalls the receiver).
 pub const READY_SQL: &str = "SELECT DISTINCT p.hour, p.rowid_ FROM bundle_heads b CROSS JOIN trial_pending p
      ON p.bundle = b.bundle_id WHERE p.hour NOT IN (SELECT value FROM json_each(?2))
+       AND b.bundle_id NOT IN (SELECT value FROM json_each(?3))
      LIMIT ?1";
+
+/// The bundles with waiting records whose head can't be read.
+fn unreadable(c: &rusqlite::Connection, caches: &replay::ReplayCaches) -> anyhow::Result<Vec<String>> {
+    let bundles = c
+        .prepare_cached(
+            "SELECT bundle_id FROM bundle_heads
+              WHERE EXISTS (SELECT 1 FROM trial_pending WHERE bundle = bundle_id)",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    let mut out = Vec::new();
+    for bundle in bundles {
+        if let Some(head) = crate::compiler::store::published_head(c, &bundle)? {
+            let version = picket_api::logs::BundleVersion::Plain(head);
+            if BundleAt::resolve(caches, c, &bundle, &version)?
+                .unavailable()
+                .is_some()
+            {
+                out.push(bundle);
+            }
+        }
+    }
+    Ok(out)
+}
 
 /// Checks the records waiting for trial bundles that have a head now (see the module docs),
 /// hour by hour: the partition's results first (idempotent; a would-block an earlier, interrupted
@@ -801,13 +831,15 @@ pub async fn retry_pending(state: &SharedState) -> anyhow::Result<usize> {
         .map(super::partition::hour_key)
         .collect();
     let waiting = serde_json::to_string(&waiting)?;
+    let caches = an.clone();
     // (hour, rowid) → the bundles it waits for.
     let rows: BTreeMap<(String, i64), Vec<String>> = state
         .db
         .read(move |c| {
+            let unread = serde_json::to_string(&unreadable(c, &caches.caches)?)?;
             let mut st = c.prepare_cached(READY_SQL)?;
             let ready = st
-                .query_map(params![RETRY_ROWS, waiting], |r| {
+                .query_map(params![RETRY_ROWS, waiting, unread], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
