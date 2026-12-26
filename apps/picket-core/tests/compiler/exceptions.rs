@@ -853,6 +853,10 @@ async fn explain_names_what_cancels_a_new_allow() {
         "{e}"
     );
 
+    // A type the edge logs by its number.
+    let (_, e) = get(&c, "/bundles/ok/explain?name=ads.example.com&qtype=TYPE1234").await;
+    assert_eq!(e["allow_cancelled_by"], json!([]), "{e}");
+
     // A block bundle's feeds don't cancel each other's rules.
     bundle(&c, "all", &[("mine", "hot"), ("other", "hot")]).await;
     let (_, e) = get(&c, "/bundles/all/explain?name=192.0.2.1").await;

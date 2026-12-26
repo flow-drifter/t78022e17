@@ -394,7 +394,7 @@ impl Rec {
 
     /// The query type as a number (0 when unknown).
     pub fn qtype_num(&self) -> u16 {
-        picket_rules::rrtype::parse_rr_type(&self.qtype)
+        picket_wire::types::rtype_from_text(&self.qtype)
             .or_else(|| self.qtype.parse().ok())
             .unwrap_or(0)
     }

@@ -141,7 +141,7 @@ const RESERVED_HTTP_HEADERS = new Set([
 ]);
 
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const QTYPE_RE = /^[A-Z0-9]{1,10}$/;
+const QTYPE_RE = /^[A-Z0-9-]{1,10}$/;
 const MAX_HTTP_HEADERS = 32;
 const BEFORE_TIMEOUT_MIN = 1;
 const BEFORE_TIMEOUT_MAX = 10_000;
@@ -891,7 +891,7 @@ function validatePolicyDraft(
       .map((q) => q.toUpperCase())
       .find((q) => !QTYPE_RE.test(q));
     if (badQtype) {
-      const msg = `“${displayBadToken(badQtype)}” is not a valid query type (use 1–10 letters or digits such as A, AAAA, HTTPS).`;
+      const msg = `“${displayBadToken(badQtype)}” is not a valid query type (for example A, AAAA, HTTPS or TYPE65).`;
       addFieldError(fields, "scope.qtypes", msg);
       summaries.push(msg);
     }

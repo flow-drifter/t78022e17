@@ -239,6 +239,36 @@ fn delete_refusals_take_precedence_in_order() {
     );
 }
 
+/// Edges compare a query's type with `scope.qtypes` as text, so it is stored as they write it, and
+/// a type that has no name or number is refused.
+#[test]
+fn a_lookup_scopes_query_types_are_stored_as_edges_write_them() {
+    let (_dir, mut c) = db();
+    let body = |qtypes: &[&str]| {
+        json!({"id": "lp", "name": "lp", "module": "http_json", "scope": {"qtypes": qtypes},
+            "config": {"url": "https://x/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}}})
+    };
+    ok(
+        &mut c,
+        EntityKind::LookupProvider,
+        Op::Create(body(&["TYPE65", "aaaa", "TYPE1234", "WALLET", "NSAP-PTR"])),
+    );
+    let p = &crate::config::store::load_model(&c).unwrap().lookup_providers["lp"];
+    let want = ["HTTPS", "AAAA", "TYPE1234", "WALLET", "NSAP-PTR"];
+    assert_eq!(p.settings.scope.qtypes, want);
+    assert_eq!(p.stored.as_ref().unwrap()["scope"]["qtypes"], json!(want));
+    for unknown in ["HTTTPS", "TYPE65536", ""] {
+        let e = run(
+            &mut c,
+            EntityKind::LookupProvider,
+            Op::Update("lp".into(), body(&[unknown])),
+            SaveOpts::default(),
+        )
+        .unwrap_err();
+        assert!(format!("{e:?}").contains("bad_qtype"), "{unknown}: {e:?}");
+    }
+}
+
 #[test]
 fn only_a_save_that_asks_clears_cached_verdicts() {
     let (_dir, mut c) = db();
