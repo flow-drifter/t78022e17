@@ -1873,13 +1873,15 @@ async fn a_zone_without_keys_stays_bogus_however_often_they_are_needed() {
     assert!(asked > 10, "the answer needs the keys often: {asked}");
 }
 
-/// The recorded replies of `dnssec_unsigned_replies.txt`. A query it doesn't hold fails.
-struct Recorded;
+/// Recorded replies, a file of them. A query it doesn't hold fails.
+struct Recorded(&'static str);
 
-fn recorded(n: &str, t: &str) -> Option<Vec<u8>> {
+const UNSIGNED: &str = include_str!("dnssec_unsigned_replies.txt");
+const PARENT_SOA: &str = include_str!("dnssec_parent_soa_replies.txt");
+
+fn recorded(file: &str, n: &str, t: &str) -> Option<Vec<u8>> {
     use base64::Engine as _;
-    include_str!("dnssec_unsigned_replies.txt")
-        .lines()
+    file.lines()
         .map(|l| l.split(' ').collect::<Vec<_>>())
         .find(|f| f[0] == n && f[1] == t)
         .map(|f| base64::engine::general_purpose::STANDARD.decode(f[2]).unwrap())
@@ -1893,7 +1895,7 @@ impl picket_core::dnssec::validator::ChainResolver for Recorded {
         t: RecordType,
     ) -> Result<Vec<u8>, picket_core::dnssec::validator::ResolveError> {
         let (n, t) = (n.to_lowercase().to_string(), t.to_string());
-        recorded(&n, &t).ok_or_else(|| {
+        recorded(self.0, &n, &t).ok_or_else(|| {
             picket_core::dnssec::validator::ResolveError::Failed(format!("not recorded: {n} {t}"))
         })
     }
@@ -1908,15 +1910,165 @@ async fn real_unsigned_names_with_odd_replies_are_insecure() {
     s.c.state
         .dnssec
         .set_trust_anchors(hickory_proto::dnssec::TrustAnchors::default());
-    s.c.state.dnssec.set_resolver(Arc::new(Recorded));
+    s.c.state.dnssec.set_resolver(Arc::new(Recorded(UNSIGNED)));
     for qname in REAL {
-        let wire = recorded(&format!("{qname}."), "A").unwrap();
+        let wire = recorded(UNSIGNED, &format!("{qname}."), "A").unwrap();
         s.post(s.logged(qname, "A", wire, time.now())).await;
         s.run().await;
         let r = s.results(qname).await;
         assert_eq!(r.len(), 1, "{qname}: {r:?}");
         assert_eq!(r[0].0, "insecure", "{qname}: {}", r[0].1);
     }
+}
+
+/// Issue #2597: `x.incapdns.net` is no zone, but the SOA of a denial there has that owner, signed by
+/// `incapdns.net` like the proof. Real replies, under the real root keys. The proof still has to be there and
+/// deny the type, and an SOA like it, or one that isn't signed, helps no other answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_denial_with_its_parents_soa_is_judged_by_its_proof() {
+    let at: Timestamp = PARENT_SOA
+        .lines()
+        .next()
+        .unwrap()
+        .rsplit(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let https = RecordType::HTTPS.to_string();
+    let reply = |n: &str| Message::from_vec(&recorded(PARENT_SOA, n, &https).unwrap()).unwrap();
+    let (alias, host) = (reply("www.digicert.com."), reply("3ivgup7.x.incapdns.net."));
+    let proof = |r: &Record| r.name.num_labels() == 3 && r.name != name("x.incapdns.net.");
+    let without_proof = |m: &Message| {
+        let mut m = m.clone();
+        m.authorities.retain(|r| !proof(r));
+        m
+    };
+    // The host has an A record, which its NSEC3 lists.
+    let of_a = |m: &Message| {
+        let mut m = m.clone();
+        let n = m.queries[0].name().clone();
+        m.queries = vec![Query::query(n, RecordType::A)];
+        m
+    };
+    let mut unsigned_soa = host.clone();
+    unsigned_soa
+        .authorities
+        .retain(|r| proof(r) || r.record_type() == RecordType::SOA);
+    let mut forged_soa = host.clone();
+    for r in &mut forged_soa.authorities {
+        if let RData::SOA(s) = &mut r.data {
+            s.minimum += 1;
+        }
+    }
+    // A name of a signed zone without its proof, with the genuine SOA of `x.incapdns.net` beside it.
+    let mut borrowed = without_proof(&host);
+    borrowed.queries = vec![Query::query(name("ns1.incapdns.net."), RecordType::HTTPS)];
+    let time = picket_core::clock::ManualTime::starting_at(at);
+    let s = Setup::with_time(None, Some(&time)).await;
+    s.c.state
+        .dnssec
+        .set_trust_anchors(hickory_proto::dnssec::TrustAnchors::default());
+    s.c.state.dnssec.set_resolver(Arc::new(Recorded(PARENT_SOA)));
+    let cases = [
+        ("an alias of an unsigned zone", alias.clone(), "insecure"),
+        ("the host itself", host.clone(), "secure"),
+        ("the alias without the proof", without_proof(&alias), "bogus"),
+        ("the host without the proof", without_proof(&host), "bogus"),
+        ("the alias, for a type that is there", of_a(&alias), "bogus"),
+        ("the host, for a type that is there", of_a(&host), "bogus"),
+        ("an unsigned SOA", unsigned_soa, "bogus"),
+        ("a forged SOA", forged_soa, "bogus"),
+        ("the SOA in another name's denial", borrowed, "bogus"),
+    ];
+    for (n, (what, m, want)) in cases.into_iter().enumerate() {
+        let q = m.queries[0].clone();
+        let qname = q.name().to_string();
+        let qname = qname.trim_end_matches('.');
+        s.post(s.logged(
+            qname,
+            &q.query_type().to_string(),
+            m.to_vec().unwrap(),
+            time.now(),
+        ))
+        .await;
+        s.run().await;
+        assert_eq!(
+            s.sql::<i64>("SELECT count(*) FROM dnssec_results").await,
+            n as i64 + 1,
+            "{what}"
+        );
+        let r = s.results(qname).await;
+        assert_eq!(r.last().map(|r| r.0.as_str()), Some(want), "{what}: {r:?}");
+    }
+}
+
+/// Issue #2597: an NXDOMAIN is judged with such an SOA in it, as such a denial needs one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_nxdomain_keeps_its_parents_soa() {
+    let time = picket_core::clock::ManualTime::new();
+    let t = u32::try_from(time.now().as_second()).unwrap();
+    let (root, key, good) = (Key::generate(), Key::generate(), (t - 86_400, t + 86_400));
+    let world = |extra: Record| {
+        let mut w = Arc::into_inner(two_zones(&root, &key, good, good)).unwrap();
+        w.zones[1].records.extend([
+            Record::from_rdata(
+                name("host.w.test."),
+                300,
+                RData::A(A(Ipv4Addr::new(192, 0, 2, 41))),
+            ),
+            Record::from_rdata(name("to-w.test."), 300, RData::CNAME(CNAME(name("gone.w.test.")))),
+            extra,
+        ]);
+        Arc::new(w)
+    };
+    let w = world(Record::from_rdata(
+        name("a.test."),
+        300,
+        RData::A(A(Ipv4Addr::new(192, 0, 2, 42))),
+    ));
+    // The SOA that the zone signs for `w.test.`, which its NSEC records don't list, as at `x.incapdns.net`.
+    let soa = SOA::new(name("ns.test."), name("h.test."), 1, 3600, 600, 86_400, 60);
+    let with_soa = world(Record::from_rdata(name("w.test."), 300, RData::SOA(soa)));
+    let mut m = w.answer_message(&name("to-w.test."), RecordType::A);
+    assert_eq!(m.metadata.response_code, ResponseCode::NXDomain);
+    let of_soa = |r: &Record| {
+        r.record_type() == RecordType::SOA
+            || matches!(&r.data, RData::DNSSEC(hickory_proto::dnssec::rdata::DNSSECRData::RRSIG(g))
+                if g.input().type_covered == RecordType::SOA)
+    };
+    m.authorities.retain(|r| !of_soa(r));
+    m.authorities
+        .extend(with_soa.answer_message(&name("w.test."), RecordType::SOA).answers);
+    let s = Setup::with_time(None, Some(&time)).await;
+    s.c.state.dnssec.set_trust_anchors(w.anchors());
+    s.c.state.dnssec.set_resolver(Arc::new(ZoneResolver(w)));
+    s.post(s.logged("to-w.test", "A", m.to_vec().unwrap(), time.now()))
+        .await;
+    s.run().await;
+    assert_eq!(s.outcome("to-w.test").await, "bogus");
+}
+
+/// Issue #2597: in a zone whose denials are right as they are, an SOA below it that its key didn't sign
+/// makes the answer Bogus, whatever its signature claims.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_soa_of_no_zone_stays_bogus() {
+    let s = Setup::new(None).await;
+    let mut m = s.world.answer_message(&name("gone.test."), RecordType::A);
+    let below = name("www.test.");
+    for mut r in m.authorities.clone() {
+        let soa = r.record_type() == RecordType::SOA
+            || matches!(&r.data, RData::DNSSEC(hickory_proto::dnssec::rdata::DNSSECRData::RRSIG(g))
+                if g.input().type_covered == RecordType::SOA);
+        if soa {
+            r.name = below.clone();
+            m.authorities.push(r);
+        }
+    }
+    s.post(s.logged("gone.test", "A", m.to_vec().unwrap(), s.c.state.clock.now()))
+        .await;
+    s.run().await;
+    assert_eq!(s.outcome("gone.test").await, "bogus");
 }
 
 const REAL: [&str; 3] = [

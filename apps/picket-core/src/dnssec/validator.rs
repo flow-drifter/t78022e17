@@ -1632,6 +1632,52 @@ fn aliased(m: &Message, chain: Vec<RrsetKey>, synthesised: &[Name], denied: Opti
     }
 }
 
+/// `m` without the SOA records whose verified signature, in `judged` (hickory's result for `m`), is of a
+/// zone above their owner. Such an owner is no zone, but hickory and [`zone_for`] take it for the one the
+/// denial is from, and find no proof of it (issue #2597: `x.incapdns.net`, in the zone `incapdns.net`). The
+/// proof is then judged as if the reply had no SOA, which anyone could have left out. An SOA that hickory
+/// didn't verify stays, so a forged one makes the answer Bogus as before. An NXDOMAIN keeps its SOA: such a
+/// denial needs one. `None` when there is none to leave out.
+fn without_parents_soa(m: &Message, judged: &Result<DnsResponse, NetError>) -> Option<Message> {
+    if m.metadata.response_code != ResponseCode::NoError {
+        return None;
+    }
+    let judged: &Message = match judged {
+        Ok(r) => r,
+        Err(NetError::Dns(DnsError::Nsec { response, .. })) => response,
+        Err(_) => return None,
+    };
+    let soas = |t: RecordType| {
+        judged
+            .authorities
+            .iter()
+            .filter(move |r| r.proof == Proof::Secure && r.record_type() == t)
+    };
+    let of_parent = |owner: &Name| {
+        soas(RecordType::RRSIG).any(|s| {
+            s.name == *owner
+                && matches!(&s.data, RData::DNSSEC(DNSSECRData::RRSIG(g))
+                    if g.input().type_covered == RecordType::SOA && g.input().signer_name != *owner)
+        })
+    };
+    let owners: Vec<&Name> = soas(RecordType::SOA)
+        .map(|r| &r.name)
+        .filter(|o| of_parent(o))
+        .collect();
+    if owners.is_empty() {
+        return None;
+    }
+    let mut m = m.clone();
+    m.authorities.retain(|r| {
+        let soa = match &r.data {
+            RData::DNSSEC(DNSSECRData::RRSIG(g)) => g.input().type_covered == RecordType::SOA,
+            _ => r.record_type() == RecordType::SOA,
+        };
+        !(soa && owners.contains(&&r.name))
+    });
+    Some(m)
+}
+
 /// The zone whose authority records speak for `name`: the deepest zone, among the signers of
 /// `m`'s authority section and the owners of its SOA records, that encloses `name`. A response
 /// whose alias leaves its zone carries the target zone's SOA and proofs beside any proof for the
@@ -2235,16 +2281,15 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
             if matches!(&whole, Err(e) if !matches!(e, NetError::Dns(DnsError::Nsec { .. }))) {
                 return (Looked::Plain(whole), vec![whole_diag]);
             }
-            // A Bogus result is judged once more without the signatures that didn't verify
-            // ([`unverified_removed`]), and only an Insecure one takes its place. Whatever else
-            // comes of it, a failed request included, the first result stands as it was.
-            let judge_again = async |first: Result<DnsResponse, NetError>, q: &Query, m: Option<&Message>| {
+            // `first`, or for a Bogus one hickory's result for `wire` in the answer's place, if `takes` takes
+            // it. Whatever else comes of that, a failed request included, the first result stands as it was.
+            let rejudge = async |first: Result<DnsResponse, NetError>,
+                                 q: &Query,
+                                 wire: Vec<u8>,
+                                 takes: fn(Outcome) -> bool| {
                 if outcome_of(&first).0 != Some(Outcome::Bogus) {
                     return first;
                 }
-                let Some(wire) = m.and_then(|m| unverified_removed(m, &first)) else {
-                    return first;
-                };
                 if let Ok(mut g) = part.lock() {
                     *g = Some(Part {
                         question: q.clone(),
@@ -2261,7 +2306,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 let before = failures();
                 let again = with_gaps_filled(fresh().lookup(q.clone(), opts).first_answer().await);
                 kinds();
-                if outcome_of(&again).0 == Some(Outcome::Insecure) {
+                if outcome_of(&again).0.is_some_and(takes) {
                     return again;
                 }
                 if let Ok(mut t) = trace.lock() {
@@ -2269,11 +2314,26 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 }
                 first
             };
+            // A Bogus result is judged once more without the signatures that didn't verify
+            // ([`unverified_removed`]), and only an Insecure one takes its place.
+            let judge_again =
+                async |first: Result<DnsResponse, NetError>, q: &Query, m: Option<&Message>| match m
+                    .and_then(|m| unverified_removed(m, &first))
+                {
+                    Some(wire) => rejudge(first, q, wire, |o| o == Outcome::Insecure).await,
+                    None => first,
+                };
+            let stripped = without_parents_soa(m, &whole);
+            let m = stripped.as_ref().unwrap_or(m);
             match shape(&query, m) {
-                Shape::Plain => (
-                    Looked::Plain(judge_again(whole, &query, Some(m)).await),
-                    vec![whole_diag],
-                ),
+                Shape::Plain => {
+                    let whole = match stripped.as_ref().and_then(|m| m.to_vec().ok()) {
+                        Some(wire) => rejudge(whole, &query, wire, |o| o != Outcome::Bogus).await,
+                        None => whole,
+                    };
+                    let judged = judge_again(whole, &query, Some(m)).await;
+                    (Looked::Plain(judged), vec![whole_diag])
+                }
                 Shape::Contradicts(why) => (
                     Looked::Contradicts(judge_again(whole, &query, Some(m)).await, why),
                     vec![whole_diag],
