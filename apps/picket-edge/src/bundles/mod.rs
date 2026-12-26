@@ -1205,6 +1205,16 @@ fn cold_ok(edge: &Edge) -> bool {
     edge.active().config.is_some() || edge.storage.bundles_root().is_some()
 }
 
+/// The overlays `provider`'s running verdict set counts for against `overlay_budget_mib`, a limit on
+/// the target's steady state: none if the target names another version, which is checked as it is loaded
+/// ([`BundleManager::check_set_budget`]).
+fn target_set_overlays(cfg: &Desired, provider: &str, s: &verdicts::ActiveSet) -> usize {
+    match cfg.verdict_sets.get(provider) {
+        Some(head) if **head == *s.head => s.set.overlay_bytes(),
+        _ => 0,
+    }
+}
+
 /// The `cold_unchecked` conditions follow what is active (`ab`): a bundle whose cold part isn't
 /// loaded, or that isn't loaded at all, holds one, a bundle that left ends its own (#120). So does one
 /// in the scope of a lookup that core has no build of yet: its names are kept from the provider.
@@ -2547,12 +2557,9 @@ impl BundleManager {
             .fold(0usize, |n, (k, b)| {
                 n.saturating_add(self.target_overlays(cfg, k, b, cold_ok))
             });
-        let sets = self
-            .sets
-            .load()
-            .iter()
-            .filter(|(p, _)| cfg.verdict_sets.contains_key(*p))
-            .fold(0usize, |n, (_, s)| n.saturating_add(s.set.overlay_bytes()));
+        let sets = self.sets.load().iter().fold(0usize, |n, (p, s)| {
+            n.saturating_add(target_set_overlays(cfg, p, s))
+        });
         ob.saturating_sub(bundles.saturating_add(sets))
     }
 
@@ -2659,7 +2666,7 @@ impl BundleManager {
                     // The directory the target moves to when its plan knows it: a set that
                     // shrinks never holds the bundles back (S2 of the #234 review, scenario B).
                     total = total.saturating_add(targets.get(p).copied().unwrap_or(s.set.index_bytes()));
-                    ov = ov.saturating_add(s.set.overlay_bytes());
+                    ov = ov.saturating_add(target_set_overlays(cfg, p, s));
                 }
             }
             if total > budget {
@@ -6636,7 +6643,7 @@ impl BundleManager {
         // the room retired directories need meanwhile.
         let layers = alloc_sum(&full_seen).saturating_sub(steady_bundles);
         for provider in cfg.verdict_sets.keys() {
-            let set = candidate
+            let next = candidate
                 .filter(|(name, _)| *name == provider)
                 .map(|(_, set)| set)
                 .or_else(|| {
@@ -6644,11 +6651,13 @@ impl BundleManager {
                         .iter()
                         .find(|p| &p.provider == provider)
                         .map(|p| p.active.set.as_ref())
-                })
-                .or_else(|| running.get(provider).map(|s| s.set.as_ref()));
-            if let Some(set) = set {
+                });
+            if let Some(set) = next {
                 resident = resident.saturating_add(set.index_bytes());
                 overlays = overlays.saturating_add(set.overlay_bytes());
+            } else if let Some(s) = running.get(provider) {
+                resident = resident.saturating_add(s.set.index_bytes());
+                overlays = overlays.saturating_add(target_set_overlays(cfg, provider, s));
             }
         }
         let budget = (cfg.memory.bundle_budget_mib as usize).saturating_mul(MIB);
