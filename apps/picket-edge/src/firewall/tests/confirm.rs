@@ -1380,34 +1380,63 @@ async fn entries_for_every_device_close_without_an_assignment() {
     assert!(c.live_exp(&left).is_none());
 }
 
-/// An answer whose entry is on its way as entries are turned off goes without it, and isn't refused.
+/// An answer whose entry is on its way as entries are turned off goes without it, and isn't refused,
+/// whether or not it must be confirmed, nor if the helper's word comes too late. It is refused if only
+/// their scope changes: it needs another one. So is one whose query began before that.
 #[tokio::test]
 async fn an_answer_in_flight_as_entries_are_turned_off_is_not_refused() {
-    let f = fake(Duration::from_millis(300));
-    let c = client(&f.path);
-    c.interfaces.set(table());
-    let networks = matrix_assignments();
-    c.prepare(&global_cfg(true, true)).await.unwrap();
-    c.config_active(&global_cfg(true, true), &networks);
-    assert!(until(Duration::from_secs(5), || c.fast_up.load(Relaxed)).await);
-    let k = FwKey {
-        set: SetId::G4,
-        src: None,
-        dst: "100.100.100.101".parse().unwrap(),
-        ingress: None,
-    };
-    let c2 = Arc::clone(&c);
-    let answer = tokio::spawn(async move {
-        let fw = ProfileFirewall {
-            confirm_before_answer: false,
-            ..for_every_device()
+    let cases = [
+        (FwGranularity::Global, false, false, false),
+        (FwGranularity::Global, true, false, false),
+        (FwGranularity::Global, true, false, true),
+        (FwGranularity::PerDevice, false, false, false),
+        (FwGranularity::PerDevice, true, false, false),
+        (FwGranularity::PerDevice, true, false, true),
+        (FwGranularity::Global, false, true, false),
+        (FwGranularity::Global, true, true, false),
+    ];
+    for (granularity, confirm_before_answer, still_on, late) in cases {
+        let case =
+            format!("{granularity:?}, confirmed: {confirm_before_answer}, on: {still_on}, late: {late}");
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        c.interfaces.set(table());
+        let networks = matrix_assignments();
+        let cfg = |add_entries: bool, granularity: FwGranularity| -> EdgeConfig {
+            serde_json::from_value(serde_json::json!({
+                "unifi": {"networks": [{"network": "lan", "destination": "enforce",
+                                        "add_entries": add_entries, "granularity": granularity}]},
+                "firewall": {"ack_wait_ms": if late { 300 } else { 5000 }},
+            }))
+            .unwrap()
         };
-        ensure_from(&c2, "192.168.1.10", &fw, "100.100.100.101", 300).await
-    });
-    assert!(until(Duration::from_secs(5), || c.inflight().contains_key(&k)).await);
-    c.config_active(&global_cfg(false, false), &networks);
-    assert_eq!(answer.await.unwrap().refusal, None);
-    let gone = || f.st().deleted.iter().any(|e| e.dst == k.dst);
-    assert!(until(Duration::from_secs(5), gone).await);
-    assert!(c.live_exp(&k).is_none());
+        c.prepare(&cfg(true, granularity)).await.unwrap();
+        c.config_active(&cfg(true, granularity), &networks);
+        assert!(until(Duration::from_secs(5), || c.fast_up.load(Relaxed)).await);
+        let fw = ProfileFirewall {
+            granularity,
+            confirm_before_answer,
+            ..ProfileFirewall::default()
+        };
+        let ack = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&ack));
+        let c2 = Arc::clone(&c);
+        let answer =
+            tokio::spawn(async move { ensure_from(&c2, "192.168.1.10", &fw, "100.100.100.101", 300).await });
+        assert!(until(Duration::from_secs(5), || !f.st().ensured.is_empty()).await);
+        let k = *c.inflight().keys().next().unwrap();
+        assert_eq!(k.set.is_pair(), granularity == FwGranularity::PerDevice);
+        c.config_active(&cfg(still_on, FwGranularity::PerDevice), &networks);
+        if !late {
+            ack.notify_one();
+        }
+        assert_eq!(answer.await.unwrap().refusal.is_some(), still_on, "{case}");
+        ack.notify_one();
+        let gone = || f.st().deleted.iter().any(|e| e.dst == k.dst);
+        assert!(until(Duration::from_secs(5), gone).await, "{case}");
+        assert!(c.live_exp(&k).is_none(), "{case}");
+
+        let began_before = ensure_from(&c, "192.168.1.10", &fw, "100.100.100.102", 300).await;
+        assert_eq!(began_before.refusal.is_some(), still_on, "{case}");
+    }
 }
