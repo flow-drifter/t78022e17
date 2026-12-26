@@ -1486,6 +1486,109 @@ pub fn is_object_id(s: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn topology() -> Topology {
+        Topology {
+            batch_id: "b1".into(),
+            generation: "g1".into(),
+            site: "5f00aa".into(),
+            snapshot_read: Some("r1".into()),
+            snapshot_ms: Some(2_000),
+            snapshot_macs: Some(vec!["aa:bb:cc:dd:ee:01".into()]),
+            history_from_ms: Some(1_000),
+            history_to_ms: Some(1_000),
+            gaps: vec![TopologyGap {
+                from_ms: 500,
+                to_ms: 500,
+                reason: "failed".into(),
+            }],
+            events: vec![TopologyEvent {
+                key: "h:1".into(),
+                at_ms: 1,
+                mac: "aa:bb:cc:dd:ee:01".into(),
+                name: Some("n".repeat(MAX_TEXT)),
+                network: Some("5f00bb".into()),
+                uplink: Uplink {
+                    switch_mac: Some("aa:bb:cc:dd:ee:02".into()),
+                    ..Uplink::default()
+                },
+                ips: vec!["192.0.2.1".parse().unwrap(); MAX_ADDRESSES],
+                ..TopologyEvent::default()
+            }],
+        }
+    }
+
+    /// Core stores what an edge reports only if every part of the batch is in bounds.
+    #[test]
+    fn a_topology_batch_is_checked_whole() {
+        assert_eq!(topology().check(), Ok(()));
+        let mut full = topology();
+        full.events[0].key = "k".repeat(2 * MAX_TEXT);
+        full.events = vec![full.events[0].clone(); MAX_TOPOLOGY_EVENTS];
+        full.gaps = vec![full.gaps[0].clone(); MAX_TOPOLOGY_GAPS];
+        full.snapshot_macs = Some(vec!["aa:bb:cc:dd:ee:01".into(); MAX_TOPOLOGY_EVENTS]);
+        assert_eq!(full.check(), Ok(()));
+        let refused = |change: &dyn Fn(&mut Topology), says: &str| {
+            let mut t = topology();
+            change(&mut t);
+            let e = t.check().expect_err(says);
+            assert!(e.contains(says), "{e:?} should say {says:?}");
+        };
+        refused(&|t| t.batch_id = "a b".into(), "batch_id");
+        refused(&|t| t.generation = "a b".into(), "generation");
+        refused(&|t| t.site = "a b".into(), "site");
+        refused(&|t| t.snapshot_read = Some("a b".into()), "snapshot_read");
+        refused(&|t| t.snapshot_read = None, "go together");
+        refused(
+            &|t| (t.snapshot_read, t.snapshot_ms) = (None, None),
+            "only with a snapshot",
+        );
+        refused(
+            &|t| t.snapshot_macs = Some(vec!["AA:BB:CC:DD:EE:01".into()]),
+            "snapshot_macs",
+        );
+        refused(
+            &|t| t.snapshot_macs = Some(vec!["aa:bb:cc:dd:ee:01".into(); MAX_TOPOLOGY_EVENTS + 1]),
+            "snapshot_macs: over",
+        );
+        refused(&|t| t.history_to_ms = Some(999), "from after to");
+        refused(&|t| t.history_to_ms = None, "go together");
+        refused(
+            &|t| t.gaps = vec![t.gaps[0].clone(); MAX_TOPOLOGY_GAPS + 1],
+            "gaps: over",
+        );
+        refused(&|t| t.gaps[0].to_ms = 499, "gap");
+        refused(&|t| t.gaps[0].reason = String::new(), "gap");
+        refused(&|t| t.gaps[0].reason = "a b".into(), "gap");
+        refused(
+            &|t| t.events = vec![t.events[0].clone(); MAX_TOPOLOGY_EVENTS + 1],
+            "events: over",
+        );
+        refused(&|t| t.events[0].key = String::new(), "event.key");
+        refused(&|t| t.events[0].key = "k".repeat(2 * MAX_TEXT + 1), "event.key");
+        refused(&|t| t.events[0].key = "a\nb".into(), "event.key");
+        refused(&|t| t.events[0].mac = "AA:BB:CC:DD:EE:01".into(), "event.mac");
+        refused(&|t| t.events[0].at_ms = 0, "event.at_ms");
+        refused(
+            &|t| t.events[0].name = Some("n".repeat(MAX_TEXT + 1)),
+            "event text",
+        );
+        refused(&|t| t.events[0].uplink.essid = Some("a\nb".into()), "event text");
+        refused(
+            &|t| t.events[0].uplink.port_name = Some("a\nb".into()),
+            "event text",
+        );
+        refused(&|t| t.events[0].network = Some("a b".into()), "event.network");
+        refused(
+            &|t| t.events[0].uplink.switch_mac = Some("x".into()),
+            "event uplink",
+        );
+        refused(&|t| t.events[0].uplink.ap_mac = Some("x".into()), "event uplink");
+        refused(
+            &|t| t.events[0].ips.push("192.0.2.2".parse().unwrap()),
+            "event.ips",
+        );
+    }
+
     /// An edge whose config lacks any of these can't serve the assignment whole.
     #[test]
     fn an_assignment_names_the_profiles_it_allows_too() {
@@ -1602,6 +1705,26 @@ mod tests {
                     ..device("dd:00:00:00:00:08", Adoption::Adopted, &[])
                 },
             ],
+        }
+    }
+
+    /// `none` is no profile: ordinary DNS is refused, whether a network, a group or a tag says it.
+    #[test]
+    fn the_none_profile_refuses_ordinary_dns() {
+        let mut a = assignment();
+        a.networks[0].profile = Some(NONE_PROFILE.into());
+        a.clients[0].profiles = vec![NONE_PROFILE.into()];
+        a.devices[0].profiles = vec![NONE_PROFILE.into()];
+        for mac in ["cc:00:00:00:00:09", "aa:00:00:00:00:01", "dd:00:00:00:00:01"] {
+            let source = Source::Local {
+                network: Some("lan"),
+                mac,
+            };
+            assert_eq!(
+                select(&a, source, None).map(|c| c.profile),
+                Err(crate::logs::Refusal::DefaultNone),
+                "{mac}"
+            );
         }
     }
 
@@ -1851,6 +1974,31 @@ mod tests {
         let mut siteless = i.clone();
         siteless.site = None;
         assert!(siteless.check().is_err(), "a complete read holds the site");
+        let refused = |change: &dyn Fn(&mut Inventory), says: &str| {
+            let mut x = i.clone();
+            change(&mut x);
+            let e = x.check().expect_err(says);
+            assert!(e.contains(says), "{e:?} should say {says:?}");
+        };
+        // Each side of a membership needs the capability it was read with.
+        refused(
+            &|x| {
+                x.capabilities.groups = false;
+                site(x).clients[0].groups.clear();
+            },
+            "capability",
+        );
+        refused(&|x| site(x).tags = vec![Group::default()], "capability");
+        refused(&|x| site(x).clients[0].mac = "AA:BB:CC:DD:EE:01".into(), "MAC");
+        refused(&|x| site(x).name = "n".repeat(MAX_TEXT + 1), "site.name");
+        refused(&|x| site(x).desc = "a\nb".into(), "site.desc");
+        refused(
+            &|x| site(x).networks = vec![Network::default(); MAX_SITE_NETWORKS + 1],
+            "networks",
+        );
+        let mut longest = i.clone();
+        site(&mut longest).name = "n".repeat(MAX_TEXT);
+        assert_eq!(longest.check(), Ok(()));
         site(&mut i).groups[0].members.push("AA:BB:CC:DD:EE:02".into());
         assert!(i.check().unwrap_err().contains("MAC"));
         site(&mut i).groups[0].members.pop();

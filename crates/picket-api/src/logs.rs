@@ -1289,6 +1289,50 @@ pub fn event_fields(pairs: &[(&str, serde_json::Value)]) -> serde_json::Map<Stri
 mod tests {
     use super::*;
 
+    /// Values Core doesn't know read as absent, without losing the record.
+    #[test]
+    fn an_answering_upstreams_names_are_bounded() {
+        let read = |field: &str, value: serde_json::Value| {
+            serde_json::from_value::<UpstreamInfo>(serde_json::json!({ field: value })).unwrap()
+        };
+        let long = "o".repeat(MAX_OPERATOR);
+        for (value, kept) in [
+            (serde_json::json!("quad9_a.b-1"), true),
+            (serde_json::json!(long), true),
+            (serde_json::json!(format!("{long}o")), false),
+            (serde_json::json!(""), false),
+            (serde_json::json!("Quad9"), false),
+            (serde_json::json!("a b"), false),
+            (serde_json::json!(9), false),
+        ] {
+            let operator = read("operator", value.clone()).operator;
+            assert_eq!(operator.as_deref(), value.as_str().filter(|_| kept), "{value}");
+        }
+        let long = "n".repeat(MAX_TLS_NAME);
+        for (value, kept) in [
+            (serde_json::json!("dns.example"), true),
+            (serde_json::json!(long), true),
+            (serde_json::json!(format!("{long}n")), false),
+            (serde_json::json!(""), false),
+            (serde_json::json!("dns.exämple"), false),
+            (serde_json::json!(null), false),
+        ] {
+            let name = read("tls_host", value.clone()).tls_host;
+            assert_eq!(name.as_deref(), value.as_str().filter(|_| kept), "{value}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_refusal_leaves_the_record() {
+        let read = |refusal: &str| {
+            let record = format!("{},\"refusal\":{refusal}}}", EXAMPLE.strip_suffix('}').unwrap());
+            serde_json::from_str::<QueryRecord>(&record).unwrap().refusal
+        };
+        assert_eq!(read("\"device_untagged\""), Some(Refusal::DeviceUntagged));
+        assert_eq!(read("\"a_later_reason\""), None);
+        assert_eq!(read("7"), None);
+    }
+
     const EXAMPLE: &str = r#"{"t":"q","ts":"2026-11-13T10:22:01.123456Z","boot":"7f3a91","seq":1042,"listener":"lan-dns","proto":"udp",
  "source_addr":"192.168.1.140","device":"emma-tablet","profile":"kids","qname":"ads.example.com","qtype":"A","do":false,"rcode":"NOERROR",
  "decision":"block","reason":{"step":3,"bundle":"block-common","key":"example.com","kind":"subs","stage":"query","block_id":"k3j9q2"},
