@@ -6,7 +6,7 @@ use crate::common;
 
 use common::feeds::{check_provider, checks, ui, wait_until};
 use common::github::{self, commit};
-use common::{Core, client};
+use common::{Core, FileSave, client};
 use jiff::Timestamp;
 use picket_provider_sdk::testkit::{Reply, ReplyBody, Seen, TestServer};
 use reqwest::{Method, StatusCode};
@@ -4361,6 +4361,67 @@ async fn a_list_names_the_files_it_includes() {
     common::feeds::check_now(&c, &id).await;
     let status = get_json(&c, &format!("/feeds/{id}/status")).await;
     assert_eq!(status["includes"], includes, "{status}");
+}
+
+/// The check of a new URL that reads a file no feed can have doesn't fetch it again for its format.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_url_of_an_empty_file_is_downloaded_once() {
+    let srv = TestServer::start(&["lists.example"], |_: &Seen| Reply::ok("# nothing yet\n")).await;
+    let c = core_with(Some(&srv), None).await;
+    let provider = json!({"id": "none", "name": "None", "module": "http",
+                          "config": {"url": "https://lists.example/none.txt"},
+                          "files": [{"match": "response"}]});
+    let (st, v) = post(&c, "/feed-providers", provider).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let probed = "SELECT count(*) FROM feed_provider_file_formats WHERE provider_id = ?1";
+    wait_until("the probe", || async { q_i64(&c, probed, "none").await == 1 }).await;
+    settle(&c, "none").await;
+    // The start of the file, asked for apart, tells later checks whether it changed.
+    let whole = srv.seen().iter().filter(|s| s.header("range").is_none()).count();
+    assert_eq!(whole, 1);
+}
+
+/// A probe that a clock dated ahead holds no later one back: the file is tried once more, and then
+/// waits as usual.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_dated_ahead_is_followed_by_one_more() {
+    let (srv, repo) = github::fake().await;
+    let set = |n: u32, text: &str| repo.lock().unwrap().set(n, &[("a.txt", text)]);
+    set(1, "<!doctype html>\n<html><body>Not found</body></html>\n");
+    let c = core_with(Some(&srv), None).await;
+    let provider = json!({"id": "gh", "name": "GH", "module": "github", "config": {"owner": "o", "repo": "r"},
+                          "files": [{"match": "*.txt"}]});
+    let (st, v) = post(&c, "/feed-providers", provider).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let probed =
+        "SELECT count(*) FROM feed_provider_file_formats WHERE provider_id = ?1 AND probed_at < '2100'";
+    wait_until("the probe", || async { q_i64(&c, probed, "gh").await == 1 }).await;
+    settle(&c, "gh").await;
+    let ahead = async || {
+        c.state
+            .db
+            .write(|db| {
+                db.execute(
+                    "UPDATE feed_provider_file_formats SET probed_at = '2100-01-01T00:00:00.000000Z'",
+                    [],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+    };
+    ahead().await;
+    check_provider(&c, "gh").await;
+    wait_until("one more probe", || async { q_i64(&c, probed, "gh").await == 1 }).await;
+    settle(&c, "gh").await;
+
+    set(2, "||ads.example^\n");
+    check_provider(&c, "gh").await;
+    settle(&c, "gh").await;
+    assert!(c.state.feeds.def("gh-a").is_none(), "within the wait");
+    ahead().await;
+    check_provider(&c, "gh").await;
+    wait_until("the feed", || async { c.state.feeds.def("gh-a").is_some() }).await;
 }
 
 /// Content-based format detection, atomic `files/apply` validation (ambiguous requires manual
