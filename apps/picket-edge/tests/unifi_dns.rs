@@ -1133,7 +1133,7 @@ async fn a_name_allowed_since_raises_no_further_event() {
         .edge()
         .allows
         .end(&[allow], picket_api::logs::AllowAction::Expired, "expiry");
-    assert_eq!(ended.unwrap().len(), 1);
+    assert_eq!(ended.len(), 1);
     see(
         &env,
         &ca,

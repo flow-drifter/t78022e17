@@ -2225,18 +2225,27 @@ impl Bypass {
 
     /// Ends allows (core's revoke list, the CLI): each held one ends with an `allow` record
     /// (`action: revoked`), and IP allows' set entries follow at once, keeping any live DNS
-    /// grant. Unknown ids are ignored.
+    /// grant. Unknown ids are ignored. They end even if `allows.json` can't be written; the error
+    /// says when a restart would bring them back, until the retried write lands.
     pub async fn revoke(&self, edge: &Edge, ids: &[String], via: &str) -> anyhow::Result<Vec<StoredAllow>> {
         let _g = self.ops.lock().await;
         let allows = Arc::clone(&edge.allows);
         let ids = ids.to_vec();
         let via = via.to_owned();
-        let ended =
-            tokio::task::spawn_blocking(move || allows.end(&ids, AllowAction::Revoked, &via)).await??;
+        let ended = tokio::task::spawn_blocking(move || allows.end(&ids, AllowAction::Revoked, &via)).await?;
         for a in &ended {
             if a.kind == AllowKind::Ip {
                 edge.fw.revoke_allow(&a.device, &allow_keys(a));
             }
+        }
+        if edge.allows.dirty() {
+            edge.allows.spawn_flush();
+        }
+        if edge.allows.stale() {
+            anyhow::bail!(
+                "a revoked allow has ended, but allows.json can be neither written nor moved: \
+                 a restart brings the allow back until that works again (it is retried)"
+            );
         }
         Ok(ended)
     }
@@ -2269,7 +2278,10 @@ impl Bypass {
             edge.fw.revoke_allow(&a.device, &keys);
         }
         let allows = Arc::clone(&edge.allows);
-        tokio::task::spawn_blocking(move || allows.expire(now)).await??;
+        tokio::task::spawn_blocking(move || allows.expire(now)).await?;
+        if edge.allows.dirty() {
+            edge.allows.spawn_flush();
+        }
         Ok(())
     }
 
@@ -4909,6 +4921,24 @@ pub(crate) mod tests {
             .expect("Bypass::revoke must remain allowed under overflow");
         assert_eq!(ended.len(), 1);
         assert!(edge.allows.list().is_empty());
+
+        // #2518: with an allows.json that can be neither written nor moved, it ends all the same.
+        // The error keeps core's request open, also when core asks again, until the file is right.
+        edge.allows.upsert(existing.clone()).unwrap();
+        let file = edge.layout.allows_json();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        std::fs::create_dir_all(file.with_extension("json.bad").join("x")).unwrap();
+        for _ in 0..2 {
+            let r = bypass
+                .revoke(&edge, std::slice::from_ref(&existing.allow_id), "core")
+                .await;
+            assert!(r.unwrap_err().to_string().contains("allows.json"));
+            assert!(edge.allows.list().is_empty());
+        }
+        std::fs::remove_dir(&file).unwrap();
+        edge.allows.flush().unwrap();
+        assert!(bypass.revoke(&edge, &[], "core").await.unwrap().is_empty());
 
         // 4. `Bypass::recheck_device` under local-address overflow still drops moved addresses
         // and shortens over-long grants, while preventing source expansion to `192.168.1.20`.

@@ -4141,18 +4141,14 @@ async fn temp_allow_index_follows_every_allows_change() {
         if blocked(&udp_q(addr, &Q::new("ads.example", 1)).await) {
             new_allow_ignored += 1;
         }
-        allows
-            .end(&["x".into()], picket_api::logs::AllowAction::Revoked, "test")
-            .unwrap();
+        allows.end(&["x".into()], picket_api::logs::AllowAction::Revoked, "test");
         allows
             .upsert(stored_dns_allow(&format!("z{i}"), "other.example"))
             .unwrap();
         if !blocked(&udp_q(addr, &Q::new("ads.example", 1)).await) {
             revoked_still_allowed += 1;
         }
-        allows
-            .end(&[format!("z{i}")], picket_api::logs::AllowAction::Revoked, "test")
-            .unwrap();
+        allows.end(&[format!("z{i}")], picket_api::logs::AllowAction::Revoked, "test");
     }
     assert_eq!(
         (revoked_still_allowed, new_allow_ignored),

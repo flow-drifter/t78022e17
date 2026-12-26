@@ -1923,6 +1923,8 @@ async fn a_rechecks_failed_allows_json_write_holds_in_memory_and_is_retried() {
     let path = e._d.data.join("allows.json");
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir_all(path.join("x")).unwrap();
+    // Nor can it be moved aside.
+    std::fs::create_dir_all(path.with_extension("json.bad").join("x")).unwrap();
     activate_bypass(&e, json!({"self_service": false})).await;
     assert!(
         wait_until(T, || edge.allows.list().is_empty()).await,
@@ -2032,6 +2034,8 @@ async fn an_expansion_allows_json_cannot_take_is_still_revoked_in_full() {
     let path = e._d.data.join("allows.json");
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir_all(path.join("x")).unwrap();
+    // Nor can it be moved aside.
+    std::fs::create_dir_all(path.with_extension("json.bad").join("x")).unwrap();
     edge.neighbours
         .apply_on(&on_lan(&[Change::Upsert { ip: y, mac: a }]));
     assert!(
