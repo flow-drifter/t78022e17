@@ -450,8 +450,6 @@ pub enum DecodeError {
     Message,
     #[error("malformed netlink attribute")]
     Attr,
-    #[error("unexpected netlink message type {0:#x}")]
-    UnexpectedType(u16),
 }
 
 // ---- requests ----------------------------------------------------------------------------------
