@@ -3558,12 +3558,16 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
     );
     // An interrupted run changed nothing a reader uses: only its registration is left
     // (docs/decisions/0003-feed-storage.md, Start-up).
-    let n = store::forget_open_runs(&state.db).await?;
-    if n > 0 {
-        tracing::info!(
+    // Left there it does no harm: a run asks only for its own id, and ids are never used again.
+    match store::forget_open_runs(&state.db).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(
             runs = n,
             "forgot feed runs a stop interrupted; they had published nothing"
-        );
+        ),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "cannot forget feed runs a stop interrupted; the next start tries again");
+        }
     }
     let pauses = state
         .db

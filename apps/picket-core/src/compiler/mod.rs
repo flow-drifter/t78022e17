@@ -1014,11 +1014,14 @@ pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize>
 
 /// Empties the work tables of builds a stop interrupted, which start over; their work files went as
 /// the state was opened. Only before the heavy lane's worker starts: a build that runs has its own
-/// work there.
+/// work there. Without rows it writes nothing, which a full disk would refuse: SQLite writes a page
+/// for a `DELETE` without a condition even when the table is empty.
 pub async fn clear_interrupted(db: &crate::db::Db) -> anyhow::Result<()> {
     db.write(|c| {
         for t in store::WORK_TABLES {
-            c.execute(&format!("DELETE FROM {t}"), [])?;
+            if c.query_row(&format!("SELECT EXISTS (SELECT 1 FROM {t})"), [], |r| r.get(0))? {
+                c.execute(&format!("DELETE FROM {t}"), [])?;
+            }
         }
         Ok::<_, anyhow::Error>(())
     })
