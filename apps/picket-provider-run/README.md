@@ -227,7 +227,7 @@ and never written to the SQLite file, the output or an export.
 Times are UTC, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. The file is for one module (another is refused).
 
 - `records`: one row per distinct line per file: `file`, `line` (as listed, trimmed; blank and
-  comment lines aren't kept, nor an adblock list's rules inside `!#if` … `!#endif`, which
+  comment lines aren't kept, but for a Suricata rule its publisher ships commented out, nor an adblock list's rules inside `!#if` … `!#endif`, which
   would lose their condition), `gives` (what a Suricata line gives, `rules`, `signature` or
   `both`: a Picket export says so with a `# picket-gives:` directive, and `export` writes it again),
   `first_seen_at`, `last_seen_at`. A line keeps its first date across
