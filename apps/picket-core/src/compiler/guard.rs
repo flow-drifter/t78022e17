@@ -2042,7 +2042,7 @@ pub fn apply(
     let (purpose, members, runs) = (view.spec.purpose, &view.spec.members, view.runs);
     let mut cancelled = Cancelled::new(view, local);
     for f in &findings.items {
-        if let Some(open) = open_severity(tx, &f.dedupe_key)? {
+        if let Some(open) = crate::alerts::Alerts::open_severity_in(tx, &f.dedupe_key)? {
             // Already open: no new occurrence; only a broad block's severity the policy now puts
             // elsewhere changes, in place (its finding's detail carries the scope wording).
             if f.kind == "broad_block" && open != f.severity {
@@ -2083,7 +2083,7 @@ pub fn apply(
             Some(s) => {
                 // Update the evidence on each build without repeating an unchanged alert. A
                 // severity transition belongs in history.
-                if open_severity(tx, key)? != Some(s.severity) {
+                if crate::alerts::Alerts::open_severity_in(tx, key)? != Some(s.severity) {
                     alerts.raise_in(tx, s, ch)?;
                 } else if *key != incomplete_key(bundle) {
                     // A scan of the changed feeds alone knows only its own gaps, so the
@@ -2646,7 +2646,7 @@ fn cancel_summarise(
     let shown = match current {
         Some((state, old)) if state == "open" || !added => {
             if serde_json::from_str::<Value>(&old).ok().as_ref() != Some(&detail) {
-                if open_severity(tx, &key)?.is_some_and(|s| s != severity) {
+                if crate::alerts::Alerts::open_severity_in(tx, &key)?.is_some_and(|s| s != severity) {
                     alerts.reclassify_in(tx, &key, severity, &title, &detail, ch)?;
                 } else {
                     alerts.update_summary_in(tx, &key, &title, &detail, ch)?;
@@ -2829,19 +2829,6 @@ pub fn retire_cancellations(
         }
     }
     Ok(())
-}
-
-/// The severity of the open alert with `dedupe_key`, if one is open.
-fn open_severity(tx: &rusqlite::Transaction<'_>, dedupe_key: &str) -> rusqlite::Result<Option<Severity>> {
-    let s: Option<String> = tx
-        .query_row(
-            "SELECT severity FROM alerts WHERE dedupe_key = ?1 AND state = 'open'",
-            [dedupe_key],
-            |r| r.get(0),
-        )
-        .optional()?;
-    // An unreadable severity reads as none, so the finding takes its own.
-    Ok(s.map(|s| serde_json::from_value(Value::String(s)).unwrap_or(Severity::Info)))
 }
 
 /// The dedupe key of `bundle`'s aggregate `bundle_guardrail` warning `what`.

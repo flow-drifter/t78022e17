@@ -2023,8 +2023,8 @@ fn lookup_blocked_in(
 
 /// Raises `category_blocked` for record `r`: keyed on (device, registrable domain), the device
 /// being [`evidence::group_of`] the record (an edge's stable key on its edge),
-/// warning when a `security` feed or provider blocked it, else info; `by` names the source in
-/// the title and `source` lists them in the details, with the record's time (`answered_at`) and
+/// warning when a `security` feed or provider blocked it, or an earlier block of the open alert,
+/// else info; `by` names the source in the title and `source` lists them in the details, with the record's time (`answered_at`) and
 /// UniFi evidence for the original query link. The evidence rule copies that device's records
 /// under the domain; the alert's `edge` is the record's, and it keeps the record's device context
 /// at its time.
@@ -2058,14 +2058,17 @@ fn raise_category_blocked_in(
         details["stage"] = json!(reason.stage);
     }
     record_details(r, &mut details);
+    let key = alerts_mod::category_blocked_key(&group, &r.qname);
+    let severity = if security {
+        Severity::Warning
+    } else {
+        Severity::Info
+    };
+    let open = crate::alerts::Alerts::open_severity_in(tx, &key)?;
     let spec = RaiseSpec::new(
         "category_blocked",
-        if security {
-            Severity::Warning
-        } else {
-            Severity::Info
-        },
-        alerts_mod::category_blocked_key(&group, &r.qname),
+        open.map_or(severity, |open| severity.max(open)),
+        key,
         format!(
             "{} was blocked from {} by {by} its profile alerts on",
             crate::util::sanitize_for_message(&title_device, 128),
