@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result};
 
 use picket_api::edge_config::{InstallNow, ReleaseOffer};
 use picket_api::logs::event_kind;
-use picket_api::session::{Outcome, UpdateOutcome};
+use picket_api::session::{Outcome, UpdateOutcome, condition_kind};
 use picket_api::time::Timestamp;
 use picket_api::update::{UpdateResult, compare_versions, is_release_version, retryable};
 
@@ -346,7 +346,10 @@ fn apply_imported_result(s: &mut State, r: &UpdateResult, present: &HashSet<Stri
 /// delivery when it logged at least one event.
 pub async fn import_once(edge: &Arc<Edge>, result_path: &Path) -> Result<Option<Delivery>> {
     let p = result_path.to_path_buf();
-    let results = tokio::task::spawn_blocking(move || read_results(&p)).await??;
+    let results = tokio::task::spawn_blocking(move || read_results(&p)).await?;
+    edge.conditions
+        .set_if(results.is_err(), condition_kind::UPDATE_RESULT_UNREAD, None, None);
+    let results = results?;
     if results.is_empty() {
         return Ok(None);
     }

@@ -110,6 +110,8 @@ delayed_kinds! {
     EDGE_NAME_READER_DOWN = "edge_name_reader_down", 120, EDGE_CONDITION;
     // The edge writes again within seconds: one write that failed raises nothing.
     EDGE_STATE_NOT_SAVED = "edge_state_not_saved", 60, EDGE_CONDITION;
+    // Read every few seconds: one read that failed raises nothing.
+    EDGE_UPDATE_RESULT_UNREAD = "edge_update_result_unread", 60, EDGE_CONDITION;
     EDGE_HELPER_UNREACHABLE = "edge_helper_unreachable", 60, EDGE_CONDITION;
     EDGE_SSD_UNAVAILABLE = "edge_ssd_unavailable", 600, EDGE_CONDITION;
     // A full or misconfigured logs directory, not a passing moment: a write that fails once
@@ -630,6 +632,16 @@ pub const KINDS: &[KindDef] = &[
         "An edge can't write its state file in its data directory. Changes to clients, devices and groups in UniFi, new DNS redirect rules and updates wait until it can, and a restart would start with what the edge stored last. DNS goes on, but if the disk is read-only or fails, the edge refuses DNS once core changes its UniFi assignment. The detail says why: no free space, a read-only disk, or writes that fail.",
         Waits(delayed::EDGE_STATE_NOT_SAVED),
         edge("state_not_saved"),
+        NotRaised,
+    ),
+    k(
+        "edge_update_result_unread",
+        O,
+        H,
+        "Edge can't read its last update's result",
+        "An edge can't read the file in which its updater says how the last updates ended. It installs no update until it can, since a release that failed before might be installed again. DNS isn't affected.",
+        Waits(delayed::EDGE_UPDATE_RESULT_UNREAD),
+        edge("update_result_unread"),
         NotRaised,
     ),
     k(
@@ -1757,10 +1769,10 @@ mod tests {
         // `edge_external_health_repaired` (at once), #991's `edge_ap_guard_deploy_failed`
         // and #1895's `edge_ap_guard_left_behind` (at once), #2152's `feed_files_failing` (60 min), and
         // #2337's `edge_bundles_off_ssd` (10 min), #2465's `edge_name_reader_down` (2 min) and
-        // #2587's `edge_state_not_saved` (1 min).
+        // #2587's `edge_state_not_saved` and `edge_update_result_unread` (1 min).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (25, 18));
+        assert_eq!((stated.len(), immediate.len()), (26, 18));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises

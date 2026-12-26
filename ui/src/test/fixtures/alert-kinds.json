@@ -716,6 +716,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "edge_update_result_unread",
+  "title": "Edge can't read its last update's result",
+  "description": "An edge can't read the file in which its updater says how the last updates ended. It installs no update until it can, since a release that failed before might be installed again. DNS isn't affected.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 60,
+   "effective_s": 60,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "update_result_unread",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "edge_diag_off_ssd",
   "title": "Edge diagnostics off its SSD",
   "description": "An edge's SSD passes its checks, but the edge can't write its diagnostics there, so they go to the gateway's own storage (the eMMC on UniFi) instead. The detail says why: the logs directory or file has the wrong owner or permissions, the SSD is down to its free-space floor, writes fail, or the SSD takes them more slowly than they come.",
