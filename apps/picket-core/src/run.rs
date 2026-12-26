@@ -741,11 +741,6 @@ fn raise_open_files_limit() {
     }
 }
 
-/// Runs until SIGTERM or SIGINT. `any_port`: see [`StartOptions::any_port`].
-pub async fn run(data_dir: PathBuf, any_port: bool) -> Result<(), ExitError> {
-    run_with_modules(data_dir, any_port, Default::default()).await
-}
-
 pub async fn run_with_modules(
     data_dir: PathBuf,
     any_port: bool,

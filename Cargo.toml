@@ -70,6 +70,8 @@ await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
 # Enforce clippy.toml disallowed-methods bans outside tests.
 disallowed_methods = "deny"
+# Don't ask for an `is_empty` beside `len` that nothing calls.
+len_without_is_empty = "allow"
 # Avoid redundant `..` in struct patterns that already list every field.
 rest_pat_in_fully_bound_structs = "warn"
 

@@ -482,12 +482,6 @@ pub struct PendingDeletes {
     delta: KeyDelta,
 }
 
-impl PendingDeletes {
-    pub fn seq(&self) -> u64 {
-        self.delta.header.seq
-    }
-}
-
 /// A cold shard: its filter, separator directory and overlay in RAM, with the page file on SSD.
 #[derive(Clone, Debug)]
 pub struct ColdShard {
@@ -630,15 +624,6 @@ impl ColdShard {
             Ok(Some(v)) => ColdProbe::Hit(v),
             Ok(None) => ColdProbe::Miss,
             Err(e) => ColdProbe::Failed(e),
-        }
-    }
-
-    /// True when the overlay or filter says the key may be here (no page read).
-    pub fn may_contain(&self, key: &[u8], h: KeyHash) -> bool {
-        match self.overlay.get_hashed(key, h) {
-            Some(Entry::Upsert(_)) => true,
-            Some(Entry::Tombstone) => false,
-            None => self.filter.contains(h.low64()),
         }
     }
 
@@ -888,18 +873,6 @@ impl IpShard {
         })
     }
 
-    /// A new shard with one IP delta of head `head` applied; see [`IpShard::apply_deltas`].
-    /// Unlisted: tests only.
-    #[cfg(any(test, feature = "testkit"))]
-    pub fn apply_delta(
-        &self,
-        delta: &[u8],
-        head: Arc<str>,
-        rich: Arc<RichSegment>,
-    ) -> Result<IpShard, LoadError> {
-        self.apply_deltas(&[delta], head, rich)
-    }
-
     /// A new shard with a run of its chain applied in order and the range table rebuilt once:
     /// O(ops log ops + table), never O(ops × table) (review round 1, B7). Each delta is read, its
     /// header and checksum checked and its ops staged before the next is read, so the run costs
@@ -1092,15 +1065,6 @@ pub struct PatternsPart {
 }
 
 impl PatternsPart {
-    /// An empty part (a head with no patterns).
-    pub fn empty(head: Arc<str>) -> PatternsPart {
-        PatternsPart {
-            head,
-            patterns: Arc::new(PatternSegment::empty()),
-            rich: Arc::new(RichSegment::empty()),
-        }
-    }
-
     /// Loads `patterns.bin` within `budget` bytes of automata, reading rich rules from `rich`.
     pub fn load(
         head: Arc<str>,

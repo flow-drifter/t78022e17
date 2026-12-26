@@ -525,14 +525,6 @@ pub struct CapacitySkipped {
 }
 
 impl CapacitySkipped {
-    /// The same within [`CAPACITY_SAMPLE`].
-    pub fn bounded(&self) -> Self {
-        Self {
-            count: self.count,
-            sample: self.sample.iter().take(CAPACITY_SAMPLE).cloned().collect(),
-        }
-    }
-
     fn of(files: &[String]) -> Self {
         Self {
             count: files.len(),

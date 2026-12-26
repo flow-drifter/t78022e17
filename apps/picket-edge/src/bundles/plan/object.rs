@@ -1272,7 +1272,6 @@ impl<'a> SequenceAcc<'a> {
             } else {
                 0
             },
-            peak: 0,
         };
         if it.cur.is_some() {
             self.tier2.push(object_step(

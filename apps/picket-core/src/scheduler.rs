@@ -1233,11 +1233,6 @@ impl<K> Clone for Debouncer<K> {
 }
 
 impl<K: Eq + Hash + Clone + Send + 'static> Debouncer<K> {
-    /// Feed → bundle build delay (core.md §3).
-    pub const BUILD_DELAY: Duration = Duration::from_secs(10);
-    /// The longest a build waits while its feeds keep changing.
-    pub const BUILD_MAX_WAIT: Duration = Duration::from_secs(60);
-
     /// A debouncer whose bursts wait at most six delays.
     pub fn new(delay: Duration, callback: impl Fn(K) + Send + Sync + 'static) -> Self {
         Self::with_max_wait(delay, delay.saturating_mul(6), callback)

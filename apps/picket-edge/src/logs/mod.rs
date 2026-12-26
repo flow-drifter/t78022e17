@@ -537,10 +537,6 @@ impl LogProducer {
         )
     }
 
-    pub fn boot(&self) -> &str {
-        &self.inner.boot
-    }
-
     pub fn dropped(&self) -> &Arc<DropCounters> {
         &self.inner.dropped
     }

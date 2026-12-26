@@ -1237,9 +1237,6 @@ pub async fn check_budget(state: &AppState, alerts: &Alerts) -> anyhow::Result<u
     Ok(used)
 }
 
-/// The handle the rest of core uses (cheap clone).
-pub type CaptureRef = Arc<Capture>;
-
 #[cfg(test)]
 mod tests {
     use super::*;

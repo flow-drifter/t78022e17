@@ -562,8 +562,8 @@ pub async fn open(data_dir: &Path, db: &Db, clock: &Arc<Clock>) -> Result<LanCa>
             let tx = c.transaction()?;
             tx.execute("DELETE FROM lanca_roots", [])?;
             tx.execute(
-                "INSERT INTO lanca_roots (fingerprint, cert_pem, zones_json, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![fp, ca.cert_pem, serde_json::to_string(ca.zones())?, clock.now_ts()],
+                "INSERT INTO lanca_roots (fingerprint, created_at) VALUES (?1, ?2)",
+                params![fp, clock.now_ts()],
             )?;
             tx.commit()?;
         }
@@ -730,7 +730,6 @@ async fn rotate_owned(
         let (new_fp, old_fp) = (new_fp.clone(), old_fp.clone());
         let modules = state.config.modules.clone();
         let clock = state.clock.clone();
-        let new_pem = ca.cert_pem.clone();
         let new_zones = ca.zones().to_vec();
         state
             .config
@@ -757,14 +756,8 @@ async fn rotate_owned(
                     // certificates); the journal names it.
                     tx.execute("DELETE FROM lanca_roots", [])?;
                     tx.execute(
-                        "INSERT INTO lanca_roots (fingerprint, cert_pem, zones_json, created_at)
-                         VALUES (?1, ?2, ?3, ?4)",
-                        params![
-                            new_fp,
-                            new_pem,
-                            serde_json::to_string(&new_zones).map_err(anyhow::Error::from)?,
-                            crate::util::ts(&now)
-                        ],
+                        "INSERT INTO lanca_roots (fingerprint, created_at) VALUES (?1, ?2)",
+                        params![new_fp, crate::util::ts(&now)],
                     )?;
                     journal::record(
                         tx, now,

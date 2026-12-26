@@ -21,7 +21,7 @@
 //! nat table shows every query reaching the listener.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -222,13 +222,6 @@ impl Family {
 
     pub fn parse(s: &str) -> Option<Self> {
         Self::BOTH.into_iter().find(|f| f.as_str() == s)
-    }
-
-    pub fn of(ip: IpAddr) -> Self {
-        match ip.to_canonical() {
-            IpAddr::V4(_) => Family::Ipv4,
-            IpAddr::V6(_) => Family::Ipv6,
-        }
     }
 }
 

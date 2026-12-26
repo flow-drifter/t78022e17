@@ -293,15 +293,6 @@ impl Op {
         self
     }
 
-    pub fn method(&self) -> Method {
-        self.method
-    }
-
-    /// The path under `/api/ui/v1`.
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
     /// The operation as the document holds it.
     fn render(&self, c: &mut Components) -> Value {
         let mut params: Vec<Value> = self

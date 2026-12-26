@@ -747,22 +747,10 @@ pub fn sweep_conflicts(edge: &Edge, usable: Option<&Assignment>) {
     }
 }
 
-/// The profile a device gets without a name in its request: for a
-/// temporary allow's governing profiles. Only a MAC verified at `ip` on its link (`link`, the
-/// one its neighbour entry is on; else the route back's) counts (an address alone never
-/// carries an allow); `None` when it isn't, or the choice refuses.
-pub fn ordinary_profile(
-    edge: &Edge,
-    rt: &DnsRuntime,
-    ip: IpAddr,
-    link: Option<u32>,
-    mac: Mac,
-) -> Option<Arc<str>> {
-    let active = edge.active();
-    ordinary_profile_in(edge, &active, &edge.dns.interfaces.snapshot(), rt, ip, link, mac)
-}
-
-/// [`ordinary_profile`] under `active`'s config and assignment slot and the interface read `ifs`.
+/// The profile a device gets without a name in its request, under `active`'s config and assignment
+/// slot and the interface read `ifs`: for a temporary allow's governing profiles. Only a MAC
+/// verified at `ip` on its link (`link`, the one its neighbour entry is on; else the route back's)
+/// counts (an address alone never carries an allow); `None` when it isn't, or the choice refuses.
 pub fn ordinary_profile_in(
     edge: &Edge,
     active: &crate::edge::ActiveState,
@@ -792,31 +780,10 @@ pub fn ordinary_profile_in(
     }
 }
 
-/// Whether the device `mac`, verified at `ip` (on `link`, as [`ordinary_profile`]), may use
-/// `profile` now: as its ordinary profile or by naming it. A temporary allow made under a
-/// profile the assignment no longer authorises for the device ends (#729).
-pub fn authorised(
-    edge: &Edge,
-    rt: &DnsRuntime,
-    ip: IpAddr,
-    link: Option<u32>,
-    mac: Mac,
-    profile: &str,
-) -> bool {
-    let active = edge.active();
-    authorised_in(
-        edge,
-        &active,
-        &edge.dns.interfaces.snapshot(),
-        rt,
-        ip,
-        link,
-        mac,
-        profile,
-    )
-}
-
-/// [`authorised`] under `active`'s config and assignment slot and the interface read `ifs`.
+/// Whether the device `mac`, verified at `ip` (on `link`, as [`ordinary_profile_in`]), may use
+/// `profile` under `active`'s config and assignment slot and the interface read `ifs`: as its
+/// ordinary profile or by naming it. A temporary allow made under a profile the assignment no
+/// longer authorises for the device ends (#729).
 #[expect(
     clippy::too_many_arguments,
     reason = "one device's right judged against one captured state and interface read"

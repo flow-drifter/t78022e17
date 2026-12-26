@@ -275,16 +275,6 @@ pub(crate) fn obs_of(now: Timestamp, times: &[ChangeTime]) -> Obs {
     }
 }
 
-/// The learner summary kept in `feed_state.learner_json` (rebuildable).
-fn learner_summary(l: &super::Learner, now: Timestamp) -> Value {
-    json!({
-        "k": l.k,
-        "k_chosen_at": l.k_chosen_at,
-        "period": l.candidates().get(l.best).and_then(|c| c.period()),
-        "pattern": l.describe(schedule::to_secs(now)),
-    })
-}
-
 /// The last full download and its `! Expires:`, for the cron floor (feeds.md §5).
 #[derive(Clone, Copy)]
 struct Download {
@@ -368,8 +358,7 @@ impl FeedCtx<'_> {
     }
 
     /// Trains the feed's learner with a successful check's outcome and returns its ask, the
-    /// predicted rate, the learner summary and, when it recorded a change, the staleness
-    /// reference to freeze (feed-scheduling.md §4, §5, §8).
+    /// predicted rate and, when it recorded a change, the staleness reference to freeze (feed-scheduling.md §4, §5, §8).
     ///
     /// The training happens on a copy of the learner ([`Trained::learner`]): the transaction
     /// storing the check puts it in place ([`super::Feeds::install_learner`]) only once it commits
@@ -385,7 +374,6 @@ impl FeedCtx<'_> {
             }
         }
         let predicted = Some(l.rate(schedule::to_secs(self.now)));
-        let summary = Some(learner_summary(&l, self.now));
         let fresh = schedule::feed_ask(&schedule::Inputs {
             now: self.now,
             schedule: &self.pdef.trigger,
@@ -410,7 +398,6 @@ impl FeedCtx<'_> {
         Trained {
             ask,
             predicted,
-            summary,
             frozen,
             pattern: Some(l.describe(schedule::to_secs(self.now))),
             learner: train.is_some().then_some(l),
@@ -422,7 +409,6 @@ impl FeedCtx<'_> {
 struct Trained {
     ask: Option<Timestamp>,
     predicted: Option<f64>,
-    summary: Option<Value>,
     /// `(model, change time, pattern)` to freeze when the check recorded a change.
     frozen: Option<(schedule::learner::Frozen, f64, String)>,
     pattern: Option<String>,
@@ -2501,7 +2487,6 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
     let f = feed.clone();
     let alerts = state.alerts.clone();
     let sgen = fc.source_gen;
-    let summary = tr.summary.clone();
     let stale_in = fc.stale_input(&tr);
     let mut file = c.file.compressed().await?;
     let ask = tr.ask;
@@ -2525,12 +2510,6 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
             store::record_check(&tx, &rec)?;
             store::set_ask(&tx, &f, ask)?;
             store::set_seen_blake3(&tx, &f, &blob)?;
-            if let Some(s) = &summary {
-                tx.execute(
-                    "UPDATE feed_state SET learner_json = ?2 WHERE feed_id = ?1",
-                    rusqlite::params![f, s.to_string()],
-                )?;
-            }
             let mut ch = AlertChanges::default();
             alerts.resolve_in(
                 &tx,
@@ -2745,7 +2724,6 @@ async fn on_unchanged(
     let full_at = seen.full.then_some(now);
     let expires = before.st.expires_s;
     let sgen = fc.source_gen;
-    let summary = tr.summary.clone();
     let ask = tr.ask;
     let stale_in = fc.stale_input(&tr);
     let (s2, trained) = (state.clone(), tr.learner);
@@ -2766,12 +2744,6 @@ async fn on_unchanged(
             }
             if let Some(id) = confirmed {
                 store::confirm_run(&tx, id, now)?;
-            }
-            if let Some(s) = &summary {
-                tx.execute(
-                    "UPDATE feed_state SET learner_json = ?2 WHERE feed_id = ?1",
-                    rusqlite::params![f, s.to_string()],
-                )?;
             }
             let mut ch = AlertChanges::default();
             if let Some((h, by_run)) = supersede {

@@ -833,11 +833,6 @@ impl KnownDevices {
         Ok(found)
     }
 
-    /// The MAC of the device with this ID (unambiguous single-edge match only).
-    pub fn mac(&self, id: &str) -> Option<&str> {
-        self.mac_for(None, id).ok().flatten()
-    }
-
     /// The ID of the device with this MAC on `edge` (never falling back to another edge's ID), or
     /// when `edge` is `None` / empty / `"all"`, any edge that lists it. `None` for an address, or
     /// an unlisted MAC.

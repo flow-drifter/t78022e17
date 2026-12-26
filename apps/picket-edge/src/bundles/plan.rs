@@ -106,8 +106,6 @@ pub struct Step {
     pub margin: u64,
     /// Bytes freed once the queries holding the parts it replaces end.
     pub frees: u64,
-    /// The resident memory when it starts plus `builds`, `scratch` and `margin`.
-    pub peak: u64,
 }
 
 /// A bundle's steps from a resident memory of `start` bytes.
@@ -268,13 +266,6 @@ fn layer_with(b: &Bundle, target: &Head, target_id: &str, answers_refuse: bool) 
     Layer::Attach(add)
 }
 
-impl Plan {
-    /// The first step whose peak passes `budget`.
-    pub fn over(&self, budget: u64) -> Option<&Step> {
-        self.steps.iter().find(|s| s.peak > budget)
-    }
-}
-
 fn to_u64(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
@@ -295,18 +286,8 @@ struct PartCost {
     frees: u64,
 }
 
-/// A step before its peak is known: what it builds, its largest scratch, the verify tolerance of
-/// each part it builds, and what it frees.
-struct Raw {
-    kind: StepKind,
-    builds: u64,
-    scratch: u64,
-    margin: u64,
-    frees: u64,
-}
-
-fn raw(kind: StepKind, builds: u64, scratch: u64, margin: u64, frees: u64) -> Raw {
-    Raw {
+fn step(kind: StepKind, builds: u64, scratch: u64, margin: u64, frees: u64) -> Step {
+    Step {
         kind,
         builds,
         scratch,
@@ -546,7 +527,7 @@ pub(super) fn plan_with(
     start: u64,
     layer: Layer,
 ) -> Plan {
-    let mut steps: Vec<Raw> = Vec::new();
+    let mut steps: Vec<Step> = Vec::new();
     let fresh = current
         .bundle
         .is_none_or(|b| b.hash_seed() != target.hash_seed || b.name() != target.bundle);
@@ -559,38 +540,24 @@ pub(super) fn plan_with(
             let frees = current.bundle.map_or(0, |b| {
                 to_u64(b.memory_usage()).saturating_sub(to_u64(b.layer_bytes()))
             });
-            steps.push(raw(StepKind::Whole, ram, scratch, margin, frees));
+            steps.push(step(StepKind::Whole, ram, scratch, margin, frees));
         }
     }
     let mut cur = start;
     let mut peak = start;
-    let mut out = Vec::with_capacity(steps.len());
-    for Raw {
-        kind,
-        builds,
-        scratch,
-        margin,
-        frees,
-    } in steps
-    {
-        let margin = if builds == 0 { 0 } else { margin };
+    for s in &mut steps {
+        if s.builds == 0 {
+            s.margin = 0;
+        }
         let p = cur
-            .saturating_add(builds)
-            .saturating_add(scratch)
-            .saturating_add(margin);
+            .saturating_add(s.builds)
+            .saturating_add(s.scratch)
+            .saturating_add(s.margin);
         peak = peak.max(p);
-        cur = cur.saturating_add(builds).saturating_sub(frees);
-        out.push(Step {
-            kind,
-            builds,
-            scratch,
-            margin,
-            frees,
-            peak: p,
-        });
+        cur = cur.saturating_add(s.builds).saturating_sub(s.frees);
     }
     Plan {
-        steps: out,
+        steps,
         start,
         peak,
         end: cur,
@@ -653,7 +620,7 @@ fn steps_of(
     target_id: &str,
     cold_ok: bool,
     layer: &Layer,
-    steps: &mut Vec<Raw>,
+    steps: &mut Vec<Step>,
 ) {
     // The head step: `rich.json` when the parts read another one, and the layer it attaches.
     let rich = target.segment_hint(RICH);
@@ -665,7 +632,7 @@ fn steps_of(
             (0, 0)
         };
         let (l_ram, l_scratch, l_margin) = layer.cost();
-        steps.push(raw(
+        steps.push(step(
             StepKind::Head,
             ram.saturating_add(l_ram),
             scratch.max(l_scratch),
@@ -715,7 +682,7 @@ fn steps_of(
                     ) {
                         settle_frees = settle_frees.saturating_add(c.frees);
                         cold_steps = true;
-                        steps.push(raw(StepKind::Cold(r.shard), c.builds, c.scratch, c.margin, 0));
+                        steps.push(step(StepKind::Cold(r.shard), c.builds, c.scratch, c.margin, 0));
                     }
                 }
                 for (add, replaces, dir) in groups(&cur_dir, &target.cold_shard_dir) {
@@ -729,7 +696,7 @@ fn steps_of(
                     settle_frees = settle_frees.saturating_add(freed);
                     cold_steps = true;
                     let margin = margins(refs.iter().map(|r| r.ram));
-                    steps.push(raw(
+                    steps.push(step(
                         StepKind::ColdGroup { add, replaces, dir },
                         ram,
                         scratch,
@@ -745,7 +712,7 @@ fn steps_of(
                     .fold(0u64, |n, r| n.saturating_add(r.ram));
                 let scratch = target.cold_shards.iter().map(|r| r.scratch).max().unwrap_or(0);
                 let margin = margins(target.cold_shards.iter().map(|r| r.ram));
-                steps.push(raw(StepKind::ColdWhole, ram, scratch, margin, 0));
+                steps.push(step(StepKind::ColdWhole, ram, scratch, margin, 0));
             }
         }
     }
@@ -761,7 +728,7 @@ fn steps_of(
     for r in target.shards.iter().filter(|r| alone(r.shard)) {
         // An unchanged shard moves with the head step ([`part_cost`] gives `None`).
         if let Some(c) = hot_cost(b, r) {
-            steps.push(raw(
+            steps.push(step(
                 StepKind::Hot(r.shard),
                 c.builds,
                 c.scratch,
@@ -779,7 +746,7 @@ fn steps_of(
             .filter_map(|n| hot_held(b, *n))
             .fold(0u64, |n, h| n.saturating_add(h.3));
         let margin = margins(refs.iter().map(|r| r.ram));
-        steps.push(raw(
+        steps.push(step(
             StepKind::HotGroup { add, replaces, dir },
             ram,
             scratch,
@@ -790,7 +757,7 @@ fn steps_of(
     // IP shards, then the ones the head drops.
     for r in &target.ip_shards {
         if let Some(c) = ip_cost(b, r) {
-            steps.push(raw(
+            steps.push(step(
                 StepKind::Ip(r.ip_shard),
                 c.builds,
                 c.scratch,
@@ -801,13 +768,19 @@ fn steps_of(
     }
     let keep: BTreeSet<IpShardId> = target.ip_shards.iter().map(|r| r.ip_shard).collect();
     for s in b.ip_shards().filter(|s| !keep.contains(&s.id)) {
-        steps.push(raw(StepKind::IpRemove(s.id), 0, 0, 0, to_u64(s.memory_usage())));
+        steps.push(step(StepKind::IpRemove(s.id), 0, 0, 0, to_u64(s.memory_usage())));
     }
     // patterns.bin, when it changes.
     if current.patterns_id != target.segment(PATTERNS) {
         let h = target.segment_hint(PATTERNS);
         let frees = to_u64(b.patterns().patterns.memory_usage());
-        steps.push(raw(StepKind::Patterns, h.ram, h.scratch, tolerance(h.ram), frees));
+        steps.push(step(
+            StepKind::Patterns,
+            h.ram,
+            h.scratch,
+            tolerance(h.ram),
+            frees,
+        ));
     }
     // The settle frees the previous cold half (and an old rich.json no part reads any more).
     let old_rich = if new_rich {
@@ -827,7 +800,7 @@ fn steps_of(
         } else {
             settle_frees
         };
-        steps.push(raw(
+        steps.push(step(
             StepKind::ColdSettle,
             0,
             0,

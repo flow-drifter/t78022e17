@@ -132,8 +132,6 @@ pub struct ConfigStore {
     change_check: Arc<std::sync::OnceLock<ChangeCheck>>,
     /// Dials through core's named proxies (#66, [`routes`]).
     dialer: Arc<routes::ProxyDialer>,
-    /// Sender-specific kernel route checker for Core's own outbound traffic.
-    routes: Arc<picket_proxy::RouteSelector>,
     /// Orders edge key replacement and deletion with partition commits for the same edge.
     edge_key_locks: EdgeKeyLocks,
 }
@@ -296,8 +294,7 @@ impl ConfigStore {
         )));
         let settings = Arc::new(ArcSwap::from_pointee(settings));
         let refs: Arc<ArcSwap<shared::Refs>> = Default::default();
-        let dialer =
-            routes::ProxyDialer::with_routes(Arc::clone(&refs), Arc::clone(&sources), Arc::clone(&routes));
+        let dialer = routes::ProxyDialer::with_routes(Arc::clone(&refs), Arc::clone(&sources), routes);
         Self {
             modules,
             db,
@@ -307,7 +304,6 @@ impl ConfigStore {
             settings: settings.clone(),
             refs,
             dialer,
-            routes,
             generation: Arc::new(tx),
             refs_retry: Arc::new(RefsRetry {
                 rt: tokio::runtime::Handle::try_current().ok(),
@@ -390,11 +386,6 @@ impl ConfigStore {
     /// Core's concrete proxy dialer, for direct proxy probes.
     pub fn proxy_dialer(&self) -> Arc<routes::ProxyDialer> {
         Arc::clone(&self.dialer)
-    }
-
-    /// Core's sender-specific kernel route selector.
-    pub fn routes(&self) -> Arc<picket_proxy::RouteSelector> {
-        Arc::clone(&self.routes)
     }
 
     /// The changes of each proxy's reach as core's connections find them (#66): taken once,

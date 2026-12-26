@@ -314,10 +314,9 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [&b])?;
             if let (Some(a), Some(head), Some(hb)) = (&assembly, &head, &head_blob) {
                 let mut ins = tx.prepare_cached(
-                    "INSERT INTO bundle_shards(bundle_id, part, shard, prefix, prefix_bits, base_blake3, base_seq, seq,
-                        overlay_bytes, created_at, keys, mem_bytes, disk_bytes, overlay_entries, deltas, overlay_key_bytes,
-                        base_keys)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    "INSERT INTO bundle_shards(bundle_id, part, shard, base_blake3, overlay_bytes, created_at, keys, mem_bytes,
+                        disk_bytes, overlay_entries, deltas, overlay_key_bytes, base_keys)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 )?;
                 for (part, dir, refs) in [
                     (Part::Hot, &head.shard_dir, &head.shards),
@@ -330,11 +329,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                             b,
                             part_text(part),
                             e.shard as i64,
-                            e.prefix as i64,
-                            i64::from(e.prefix_bits),
                             r.base,
-                            r.base_seq,
-                            r.seq,
                             crate::util::sat_i64(row.overlay_bytes()),
                             row.created_at,
                             row.keys,
@@ -348,8 +343,8 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                     }
                 }
                 let mut ins = tx.prepare_cached(
-                    "INSERT INTO bundle_ip_shards(bundle_id, ip_shard, base_blake3, base_seq, seq, overlay_bytes, created_at,
-                        runs, mem_bytes, overlay_entries, deltas) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    "INSERT INTO bundle_ip_shards(bundle_id, ip_shard, base_blake3, overlay_bytes, created_at,
+                        runs, mem_bytes, overlay_entries, deltas) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 )?;
                 for r in &head.ip_shards {
                     let row = a.ip_rows.get(&r.ip_shard).cloned().unwrap_or_default();
@@ -357,8 +352,6 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                         b,
                         r.ip_shard.to_string(),
                         r.base,
-                        r.base_seq,
-                        r.seq,
                         crate::util::sat_i64(row.overlay_bytes(r.ip_shard)),
                         row.created_at,
                         row.runs,

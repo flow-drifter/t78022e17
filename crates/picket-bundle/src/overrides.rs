@@ -947,11 +947,6 @@ impl OverridesPart {
         self.data.memory
     }
 
-    /// The allocation this part holds, by address with its bytes (shared parts count once).
-    pub fn allocation(&self) -> (*const (), usize) {
-        (Arc::as_ptr(&self.data).cast(), self.data.memory)
-    }
-
     /// Adds this part's allocations (tables + embedded rich segment's own buffers under the
     /// `OverridesData` pointer, plus each shared entity prefix and trie under its own `Arc`
     /// pointer) to `seen` so keys can never collide regardless of struct field layout and shared

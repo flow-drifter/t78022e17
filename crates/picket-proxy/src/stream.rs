@@ -343,10 +343,6 @@ impl HttpConnect {
         self.address
     }
 
-    pub fn tls(&self) -> Option<&ProxyTls> {
-        self.tls.as_ref()
-    }
-
     /// Open a tunnel to `destination`, the whole handshake bounded by `deadline`.
     pub async fn connect(
         &self,

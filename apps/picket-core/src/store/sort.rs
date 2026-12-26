@@ -70,11 +70,6 @@ impl SpoolWriter {
         Ok(())
     }
 
-    /// Records pushed so far.
-    pub fn records(&self) -> u64 {
-        self.records
-    }
-
     fn cut(&mut self) -> Result<()> {
         if self.buf.is_empty() {
             return Ok(());
@@ -129,11 +124,6 @@ pub struct Spool {
 impl Spool {
     pub fn records(&self) -> u64 {
         self.records
-    }
-
-    /// The file's size.
-    pub fn bytes(&self) -> u64 {
-        self.bytes
     }
 
     /// A reader from the first record.
@@ -270,11 +260,6 @@ impl Sorter {
         self.arena.extend_from_slice(rec);
         self.pushed += 1;
         Ok(())
-    }
-
-    /// Records pushed so far.
-    pub fn len(&self) -> u64 {
-        self.pushed
     }
 
     pub fn is_empty(&self) -> bool {

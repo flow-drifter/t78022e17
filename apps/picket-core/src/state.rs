@@ -112,7 +112,7 @@ pub struct AppState {
     /// The operator's certificate the web port serves (`web.tls = file`), swapped when its files
     /// change ([`crate::web::reload_file_cert`]).
     pub web_file_cert: std::sync::OnceLock<crate::web::FileCert>,
-    /// The HTTP ports this run listens on ([`crate::web::start`]), for the service URLs the UI API
+    /// The HTTP ports this run listens on ([`crate::web::bind_services`]), for the service URLs the UI API
     /// gives: a saved port or bind address applies only at the next start.
     pub services: std::sync::OnceLock<crate::web::Services>,
     /// The edge API port this run listens on ([`crate::edge_api::bind`]), reported as the

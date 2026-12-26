@@ -1124,7 +1124,8 @@ impl Alerts {
         Ok(true)
     }
 
-    /// [`Alerts::note`] inside the caller's transaction `tx`.
+    /// Appends a history row to the alert with `dedupe_key`, if there is one, inside the caller's
+    /// transaction `tx`, and changes nothing else of the alert. False when there is none.
     pub fn note_in(
         &self,
         tx: &rusqlite::Transaction<'_>,
@@ -1273,22 +1274,6 @@ impl Alerts {
             .await?;
         self.announce(ch);
         Ok(out)
-    }
-
-    /// Appends a history row to the alert with `dedupe_key`, if there is one, changing nothing
-    /// else: an edge's condition changes go into its alert's history (core.md §9), while the
-    /// alert itself is raised and resolved only from the snapshots.
-    pub async fn note(&self, dedupe_key: &str, change: &str, detail: Value) -> CoreResult<bool> {
-        let (key, change) = (dedupe_key.to_string(), change.to_string());
-        let me = self.clone();
-        self.db
-            .write(move |c| {
-                let tx = c.transaction()?;
-                let noted = me.note_in(&tx, &key, &change, &detail)?;
-                tx.commit()?;
-                Ok::<_, CoreError>(noted)
-            })
-            .await
     }
 
     /// Resolves by id (the UI's "resolve"; one-off alerts resolve by hand). An alert already

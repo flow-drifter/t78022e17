@@ -1027,13 +1027,13 @@ pub fn insert_check(c: &Connection, r: &CheckRecord) -> rusqlite::Result<i64> {
     )?;
     let id = c.last_insert_rowid();
     for ch in &r.changes {
-        let (t_change, exact, t_lo) = match ch {
-            ChangeTime::Exact(t) => (Some(ts(t)), 1i64, None),
-            ChangeTime::Interval { lo, .. } => (None, 0i64, Some(ts(lo))),
+        let (t_change, exact) = match ch {
+            ChangeTime::Exact(t) => (Some(ts(t)), 1i64),
+            ChangeTime::Interval { .. } => (None, 0i64),
         };
         c.execute(
-            "INSERT INTO feed_changes(feed_id, check_id, t_change, exact, t_lo, t_seen, origin) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![r.feed, id, t_change, exact, t_lo, ts(&r.at), r.origin],
+            "INSERT INTO feed_changes(feed_id, check_id, t_change, exact, t_seen, origin) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![r.feed, id, t_change, exact, ts(&r.at), r.origin],
         )?;
     }
     Ok(id)

@@ -221,13 +221,6 @@ pub fn by_device<'a>(answers: impl IntoIterator<Item = &'a AnswerRef>) -> Vec<Ve
     out
 }
 
-/// The alert for a Block and the answers newly counted for its name, of one device or of no
-/// query record (module docs): it stands for that many occurrences (the count goes up by them,
-/// as the grouped raises of retro-match do).
-pub fn spec(model: &Model, b: &BlockInfo, answers: usize, who: Answered<'_>) -> RaiseSpec {
-    spec_named(model, b, answers, who, None)
-}
-
 fn spec_named(
     model: &Model,
     b: &BlockInfo,

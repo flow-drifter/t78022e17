@@ -63,9 +63,8 @@ pub struct ConnShare(
     Arc<(tokio::sync::OwnedSemaphorePermit, crate::net::PerIpGuard)>,
 );
 /// Unknown keys one IP may get recorded (pending list, `edge_key_mismatch`) per window; beyond
-/// it the handshake is refused without a database write and counted. An edge with a new key
-/// retries with its session backoff, so this only slows a flood (README §2, Bounded). The spec
-/// leaves the value open.
+/// it the handshake is refused without a database write. An edge with a new key retries with its
+/// session backoff, so this only slows a flood.
 pub const UNKNOWN_KEYS_PER_WINDOW: u32 = 10;
 pub const UNKNOWN_KEY_WINDOW: Duration = Duration::from_secs(60);
 /// IPs the unknown-key limiter tracks at once.
@@ -76,7 +75,6 @@ const UNKNOWN_KEY_IPS: usize = 4096;
 #[derive(Default)]
 pub struct UnknownKeys {
     ips: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (tokio::time::Instant, u32)>>,
-    dropped: std::sync::atomic::AtomicU64,
 }
 
 impl UnknownKeys {
@@ -85,7 +83,7 @@ impl UnknownKeys {
         // One rate per IPv4 address or IPv6 /64 (crate::net::share_key).
         let ip = crate::net::share_key(ip);
         let now = tokio::time::Instant::now();
-        let ok = match self.ips.lock() {
+        match self.ips.lock() {
             Ok(mut m) => {
                 if m.len() >= UNKNOWN_KEY_IPS && !m.contains_key(&ip) {
                     m.retain(|_, (start, _)| now.duration_since(*start) < UNKNOWN_KEY_WINDOW);
@@ -102,16 +100,7 @@ impl UnknownKeys {
                 }
             }
             Err(_) => false,
-        };
-        if !ok {
-            self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        ok
-    }
-
-    /// Unknown-key handshakes refused without a record.
-    pub fn dropped(&self) -> u64 {
-        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -618,12 +607,6 @@ pub fn bind(state: &SharedState, any_port: bool) -> Result<BoundEdgeApi> {
         addr,
         acceptor,
     })
-}
-
-/// Starts the edge port on `edge_api.bind`, or on every address. Returns its bound address. With
-/// `any_port`, it binds port 0 instead (tests). Called inside the runtime (it spawns the server).
-pub fn start(state: SharedState, any_port: bool) -> Result<(SocketAddr, JoinHandle<()>)> {
-    Ok(bind(&state, any_port)?.serve(state))
 }
 
 /// A connection whose writes fail once they make no progress for `stall` ([`WRITE_STALL`]).

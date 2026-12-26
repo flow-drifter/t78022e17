@@ -543,11 +543,6 @@ impl Partition {
         self.columns.get(table).is_some_and(|c| c.contains(column))
     }
 
-    /// The columns of `table` this partition holds.
-    pub fn columns(&self, table: &str) -> Option<&BTreeSet<String>> {
-        self.columns.get(table)
-    }
-
     /// Inserts a row, writing only the columns the partition knows; the others are left out
     /// (storage.md §5). Returns `Ok(false)` when the partition lacks the table.
     pub fn insert(

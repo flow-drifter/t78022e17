@@ -262,11 +262,6 @@ impl Sources {
         Ok((found, external_unavailable))
     }
 
-    /// The source that provides `name` now, if any.
-    pub async fn provider(&self, name: &str) -> CoreResult<Option<(String, bool)>> {
-        Ok(self.provider_with_status(name).await?.0)
-    }
-
     /// Reads `names` through the sources in order: a name one source lacks goes to the next. A
     /// name that some source couldn't answer for and none had is [`Read::Unavailable`].
     pub async fn read(&self, names: &[String]) -> CoreResult<BTreeMap<String, Read>> {

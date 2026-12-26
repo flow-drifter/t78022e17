@@ -44,10 +44,6 @@ impl TypeCounts {
     pub fn total(&self) -> u64 {
         self.dns.saturating_add(self.ip).saturating_add(self.browser)
     }
-
-    pub fn by_name(&self, t: &str) -> u64 {
-        picket_rules::RuleType::parse(t).map(|t| self.get(t)).unwrap_or(0)
-    }
 }
 
 /// What an ingest reads a blob with (feeds.md §3 "Editing a feed": a change to any of these

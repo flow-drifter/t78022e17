@@ -491,11 +491,6 @@ impl KeySetView {
         }
     }
 
-    /// The bundle's hash seed.
-    pub fn seed(&self) -> u64 {
-        self.seed
-    }
-
     /// The key's hash.
     pub fn hash(&self, key: &[u8]) -> KeyHash {
         KeyHash::of(self.seed, key)
@@ -513,11 +508,6 @@ impl KeySetView {
     /// Every file of the view.
     pub fn files(&self) -> impl Iterator<Item = &Arc<KvFile>> {
         self.keys.iter().chain(self.runs.iter())
-    }
-
-    /// The bytes of the view's files.
-    pub fn bytes(&self) -> u64 {
-        self.files().map(|f| f.meta().bytes).sum()
     }
 
     /// A key's record; `None` for a key the head doesn't have.
@@ -957,17 +947,6 @@ impl KeyRegistry {
                 Arc::new(view)
             }
         }
-    }
-
-    /// Every installed view.
-    pub fn views(&self) -> Vec<Arc<KeySetView>> {
-        self.inner
-            .views
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect()
     }
 
     /// Makes `view` the bundle's; the files of the view before it that it no longer holds go

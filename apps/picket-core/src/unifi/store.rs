@@ -317,15 +317,6 @@ pub fn bindings(c: &Connection, edge: Option<&str>) -> rusqlite::Result<Vec<Bind
     st.query_map([edge], binding_row)?.collect()
 }
 
-pub fn binding(c: &Connection, id: &str) -> rusqlite::Result<Option<Binding>> {
-    c.query_row(
-        &format!("SELECT {BINDING_COLUMNS} FROM unifi_bindings WHERE id = ?1"),
-        [id],
-        binding_row,
-    )
-    .optional()
-}
-
 pub fn insert_binding(c: &Connection, b: &Binding) -> rusqlite::Result<()> {
     c.execute(
         &format!("INSERT INTO unifi_bindings({BINDING_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),

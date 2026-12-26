@@ -496,11 +496,6 @@ impl<'a> KeyStage<'a> {
         }
     }
 
-    /// The checksum after the deltas staged so far.
-    pub fn checksum(&self) -> SetChecksum {
-        self.checksum
-    }
-
     /// Bytes the staged changes hold.
     pub fn staged_bytes(&self) -> usize {
         self.changes.memory_usage()
@@ -692,11 +687,6 @@ impl<A: Addr> RangeOverlay<A> {
     /// Entries held.
     pub fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    /// True when empty.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     /// Bytes held (by capacity).

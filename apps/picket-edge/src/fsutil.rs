@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rustix::fs::{AtFlags, FileType, Gid, Mode, OFlags, Uid};
 
@@ -409,15 +409,6 @@ pub fn annotate(e: io::Error, path: &Path) -> io::Error {
         );
     }
     io::Error::new(e.kind(), format!("{}: {e}", path.display()))
-}
-
-/// Joins `rel` onto `base` unless `rel` is absolute.
-pub fn resolve(base: &Path, rel: &Path) -> PathBuf {
-    if rel.is_absolute() {
-        rel.to_path_buf()
-    } else {
-        base.join(rel)
-    }
 }
 
 #[cfg(test)]

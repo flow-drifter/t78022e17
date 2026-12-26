@@ -32,8 +32,6 @@ arc-swap.workspace = true
 tokio-util.workspace = true
 # catch_unwind around module code
 futures-util.workspace = true
-# obtained_at, Retry-After HTTP dates
-jiff.workspace = true
 # rejection-pause jitter
 rand.workspace = true
 
@@ -43,5 +41,6 @@ picket-provider-sdk = { workspace = true, features = ["testkit"] }
 picket-lookup-dns.workspace = true
 picket-lookup-http-json.workspace = true
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }
-# the golden timestamp tables of the chrono → jiff compatibility tests (README §2)
+jiff.workspace = true
+# the golden timestamp tables of the chrono → jiff compatibility tests
 picket-api = { workspace = true, features = ["testkit"] }

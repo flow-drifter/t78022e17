@@ -217,10 +217,6 @@ pub struct ProxyDialer {
 }
 
 impl ProxyDialer {
-    pub fn new(refs: Arc<ArcSwap<Refs>>, sources: Arc<Sources>) -> Arc<Self> {
-        Self::with_routes(refs, sources, RouteSelector::system())
-    }
-
     pub fn with_routes(
         refs: Arc<ArcSwap<Refs>>,
         sources: Arc<Sources>,

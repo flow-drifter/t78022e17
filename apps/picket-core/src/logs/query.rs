@@ -3605,11 +3605,6 @@ fn answer_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EvidenceAnswer> {
     })
 }
 
-/// The partition holding a record, for callers that only need the store (tests).
-pub fn open(store: &LogStore, hour: &Timestamp) -> Result<Option<Partition>> {
-    store.open(hour, false)
-}
-
 #[cfg(test)]
 mod decode_tests {
     /// A-30: a reply decodes into its header, question and records; a cut one says it is

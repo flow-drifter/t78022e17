@@ -41,7 +41,7 @@ pub mod bounds {
     /// Core refuses above 10 s; this only bounds what an untrusted config could ask for.
     pub const SYNC_LOOKUP_BUDGET_MS: u32 = 60_000;
     /// The longest block TTL the edge serves ([`picket_api::edge_config::MAX_BLOCK_TTL_S`]): 900 s
-    /// − 5 s hold slack (`bypass::ring::HOLD_SLACK_S`) − 5 s reload margin
+    /// − 5 s hold slack (`picket_api::edge_config::BLOCK_HOLD_SLACK_S`) − 5 s reload margin
     /// (`bypass::RETRY_BEFORE_EXPIRY_S`), so a 15 min allow (the extension's shortest choice)
     /// made right after the block still reloads after the cached answer expired; shorter allows
     /// that wouldn't are refused (`bypass::earliest_end`, #50). Longer configured TTLs are

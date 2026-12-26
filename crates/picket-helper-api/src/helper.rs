@@ -531,13 +531,6 @@ impl Frame {
             data: serde_json::to_value(data).unwrap_or_default(),
         }
     }
-    pub fn event<T: Serialize>(kind: &str, data: &T) -> Self {
-        Self {
-            kind: kind.into(),
-            id: None,
-            data: serde_json::to_value(data).unwrap_or_default(),
-        }
-    }
     pub fn parse_data<T: for<'de> Deserialize<'de>>(&self) -> Result<T, serde_json::Error> {
         serde_json::from_value(self.data.clone())
     }

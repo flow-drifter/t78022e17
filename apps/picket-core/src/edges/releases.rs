@@ -150,16 +150,6 @@ impl Releases {
         !self.storage_failed() && self.offer.load().is_none()
     }
 
-    /// The registered file for `version` and `arch`, if core offers it.
-    pub fn file(&self, version: &str, arch: &str) -> Option<ReleaseFile> {
-        let f = self.files.load().get(arch).cloned()?;
-        (f.version == version).then_some(f)
-    }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
     /// Whether the last registration failed only to store verified files, or did not commit.
     pub fn storage_failed(&self) -> bool {
         self.storage_failed.load(std::sync::atomic::Ordering::SeqCst)
@@ -860,17 +850,15 @@ fn register_guard_release(
         }
     }
     tx.execute(
-        "INSERT INTO edge_guard_releases(version, arch, blob, binary_blob, binary_size, minisig, added_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO edge_guard_releases(version, arch, blob, binary_blob, minisig, added_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(version, arch) DO UPDATE SET blob = excluded.blob, binary_blob = excluded.binary_blob,
-            binary_size = excluded.binary_size, minisig = excluded.minisig,
-            added_at = CASE WHEN blob = excluded.blob THEN added_at ELSE excluded.added_at END",
+            minisig = excluded.minisig, added_at = CASE WHEN blob = excluded.blob THEN added_at ELSE excluded.added_at END",
         params![
             f.version,
             f.arch,
             f.blake3,
             f.manifest.blake3(),
-            crate::util::sat_i64(f.manifest.size()),
             f.minisig,
             now
         ],

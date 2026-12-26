@@ -201,13 +201,6 @@ impl PartsCache {
         }
         Ok(v)
     }
-
-    pub fn clear(&self) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.0.clear();
-            g.1.clear();
-        }
-    }
 }
 
 fn load_parts(c: &Connection, edge: &str, short: &str) -> rusqlite::Result<Option<ConfigParts>> {

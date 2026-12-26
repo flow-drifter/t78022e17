@@ -415,16 +415,6 @@ impl std::fmt::Debug for ClientSnapshot {
 }
 
 impl ClientSnapshot {
-    /// The lookup provider id.
-    pub fn id(&self) -> &str {
-        self.client.id()
-    }
-
-    /// The client it was taken from.
-    pub fn client(&self) -> &LookupClient {
-        &self.client
-    }
-
     /// The settings it fixes.
     pub fn settings(&self) -> &LookupSettings {
         &self.pin.spec.settings

@@ -805,11 +805,6 @@ impl DomainTable {
         self.rows
     }
 
-    /// True when empty.
-    pub fn is_empty(&self) -> bool {
-        self.rows == 0
-    }
-
     /// Bytes held.
     pub fn memory_usage(&self) -> usize {
         self.file.len().saturating_add(std::mem::size_of::<Self>())

@@ -471,11 +471,6 @@ pub(crate) fn open_reader(opts: &DbOptions) -> Result<Connection> {
     Ok(c)
 }
 
-/// Converts any displayable error to anyhow (for `?` inside closures with `rusqlite` calls).
-pub fn sql<T>(r: rusqlite::Result<T>) -> Result<T> {
-    r.map_err(anyhow::Error::from)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

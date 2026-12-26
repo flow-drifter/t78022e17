@@ -5,8 +5,6 @@ export {
   ChartBars,
   interval,
   type ChartPart,
-  type ChartPoint,
-  type ChartThreshold,
 } from "./charts";
 import { required } from "../src/lib/required";
 import { timestamp } from "./time";
@@ -57,7 +55,6 @@ export {
   type ChoiceOption,
   type Dependency,
   type FactRow,
-  type PanelItem,
 } from "./primitives";
 import {
   buckets,
