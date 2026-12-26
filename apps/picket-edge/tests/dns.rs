@@ -1457,6 +1457,44 @@ async fn a_wildcard_aliass_proof_reaches_the_client_fresh_and_cached() {
     env.shutdown().await;
 }
 
+/// Issue #2597: a client that validates itself (CD) gets the NSEC3 of a denial whose SOA has an owner that
+/// is no zone, from the upstream and from the cache alike. A recorded reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_proof_of_an_soas_signer_reaches_a_client_that_validates() {
+    let recorded: Vec<u8> = include_str!("../../../fixtures/wire/parent-signed-soa.txt")
+        .lines()
+        .find_map(|l| l.strip_prefix("answer "))
+        .unwrap()
+        .as_bytes()
+        .chunks(2)
+        .map(|h| u8::from_str_radix(std::str::from_utf8(h).unwrap(), 16).unwrap())
+        .collect();
+    let up = FakeUpstream::plain(move |_m: &Msg, q: &[u8]| {
+        let mut r = recorded.clone();
+        r[..2].copy_from_slice(&q[..2]);
+        Act::Raw(r)
+    })
+    .await;
+    let env = start(one_upstream(&up, "tcp"), |_| {}).await;
+    let mut q = Q::new("www.digicert.com", 65).dnssec();
+    q.cd = true;
+    let mut replies = vec![];
+    for _ in 0..2 {
+        let m = udp_q(env.dns(), &q).await;
+        let types: Vec<u16> = m.authority.iter().map(|r| r.1).collect();
+        assert_eq!((m.rcode, types), (0, vec![6, 46, 50, 46]));
+        replies.push(
+            m.authority
+                .into_iter()
+                .map(|r| (r.0, r.1, r.3))
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(replies[0], replies[1], "the cached proof is the fresh one");
+    assert_eq!(up.count(), 1);
+    env.shutdown().await;
+}
+
 /// Issue #2516: the rule `manual-allow` starts with lets the NAT64 name's answers pass a list of
 /// reserved networks, as FireHOL level 1 is, for that name alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

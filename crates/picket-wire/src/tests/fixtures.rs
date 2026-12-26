@@ -164,3 +164,25 @@ fn upstream_writer_matches_recorded_queries() {
         assert_eq!(&buf[..len], &f.query[..], "{name}");
     }
 }
+
+/// #2597: the proof is of the zone that signed the SOA, not of the name that owns it.
+#[test]
+fn a_proof_of_the_soas_signer_stays() {
+    let (s, _) = run("parent-signed-soa");
+    assert_eq!(s.facts.negative, Some(Negative::Nodata));
+    let types: Vec<RecordType> = decode(s.wire())
+        .authorities
+        .iter()
+        .map(|r| r.record_type())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            RecordType::SOA,
+            RecordType::RRSIG,
+            RecordType::NSEC3,
+            RecordType::RRSIG
+        ]
+    );
+    assert_eq!(s.removed.authority, 0, "{:?}", s.removed);
+}

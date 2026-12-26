@@ -243,6 +243,7 @@ pub(crate) const RECORDED: &[&str] = &[
     "dot-padded-a",
     "nodata-signed",
     "wildcard-nsec3",
+    "parent-signed-soa",
 ];
 
 pub(crate) fn fixtures_dir() -> std::path::PathBuf {

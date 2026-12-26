@@ -19,7 +19,7 @@
 //!    question's (any class for QCLASS *, RFC 1035 §3.2.5). The authority
 //!    and additional sections are dropped except the OPT (without its Padding option), the SOA for
 //!    negative caching (judged against the chain's terminal name) and the NSEC/NSEC3 proofs of that
-//!    SOA's zone and of the zones that signed the answer (an alias from a wildcard needs its own zone's
+//!    SOA's zone (its owner, and whoever signed it) and of the zones that signed the answer (an alias from a wildcard needs its own zone's
 //!    proof, whatever the target's zone denies). An
 //!    RRSIG stays when it covers an RRset the scrub keeps in its section; a question for RRSIG
 //!    keeps the answer's RRSIGs. An ambiguous chain (two CNAME targets at one owner, a DNAME whose
@@ -68,7 +68,7 @@ pub const DEFAULT_MAX_RRSET: u16 = 256;
 /// nothing; from it on, by a hash index, so a large answer costs linear time rather than quadratic.
 const LINEAR_SCAN_MAX: usize = 32;
 /// The most distinct RRSIG signers of the answer section that anchor NSEC/NSEC3 proofs in the
-/// authority section, beside the SOA's zone: a real answer has one per zone of its chain, at most
+/// authority section, and as many of its SOA: a real answer has one per zone of its chain, at most
 /// [`MAX_CNAME_HOPS`] + 1; the bound keeps the proof check linear in the authority section.
 const MAX_SIGNER_ANCHORS: usize = 16;
 /// The most CNAME/DNAME hops in a chain (edge.md §7).
@@ -842,11 +842,30 @@ pub(crate) fn analyze(msg: &[u8], sent: &SentQuery<'_>, limits: &AnswerLimits) -
     if let Some(i) = soa_idx {
         mark(&mut keep_auth, i);
     }
+    // The zones whose proofs stay: those that signed the answer, the SOA's owner, and the zones that
+    // signed the SOA. That is the owner itself, but some servers give a name that is no zone, below the
+    // one that signs (`x.incapdns.net`). A signer that isn't at or above the owner can't be its zone.
     let soa_zone = soa_idx.and_then(|i| authority.get(i)).map(|soa| &soa.owner);
+    let mut proof_zones = answer_signers;
+    let bound = proof_zones.len().saturating_add(MAX_SIGNER_ANCHORS);
+    for r in &authority {
+        if let Some(owner) = soa_zone
+            && r.owner == *owner
+            && class_matches(qclass, r.class)
+            && let Some((rtype::SOA, signer)) = rrsig_parts(&r.rec)
+            && let Ok(signer) = WireName::from_hickory(&signer)
+            && signer != *owner
+            && owner.as_name().is_at_or_below(signer.as_name())
+            && proof_zones.len() < bound
+            && !proof_zones.contains(&signer)
+        {
+            proof_zones.push(signer);
+        }
+    }
     for (i, r) in authority.iter().enumerate() {
         if matches!(r.rtype, rtype::NSEC | rtype::NSEC3)
             && class_matches(qclass, r.class)
-            && answer_signers
+            && proof_zones
                 .iter()
                 .chain(soa_zone)
                 .any(|a| r.owner.as_name().is_at_or_below(a.as_name()))

@@ -21,12 +21,14 @@ RD, the edge's OPT with UDP size 1232, DO as noted, and RFC 8467 padding for DoT
 | `dname.txt` | a DNAME with its synthesised CNAME, a wildcard-expanded A and an NSEC proof |
 | `dot-padded-a.txt` | `example.com A` over DoT: padded query, answer padded to 468 bytes |
 | `wildcard-nsec3.txt` | a wildcard-expanded signed A with its NSEC3 proof (constructed, see below) |
+| `parent-signed-soa.txt` | `www.digicert.com HTTPS` over DoT: NODATA behind an alias, whose SOA the zone above its owner signed, with the NSEC3 |
 
 `queries.txt` holds client queries, one per line as `<name> <hex>`: the baseline shapes the
 allocation budgets name (`a-no-opt`, `a-opt`, `aaaa-opt-do`, `https-opt-padded`) and other shapes
 with committed budgets (`crates/picket-wire/tests/alloc_budget.rs`).
 
-Answers were recorded on 2026-11-21 from Cloudflare's 1.1.1.1 (UDP and DoT), except
+Answers were recorded on 2026-11-21 (`parent-signed-soa.txt` on 2026-12-26, with CD=1 and without query
+padding) from Cloudflare's 1.1.1.1 (UDP and DoT), except
 `wildcard-nsec3.txt`, built by hand with dummy signatures (from the first generation's fixtures)
 for a shape public resolvers rarely return; its query is what the writer builds for it. Re-recording
 changes TTLs and record order, so tests assert structure (types, names, counts), not TTL values;
