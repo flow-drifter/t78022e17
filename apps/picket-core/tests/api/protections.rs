@@ -1531,6 +1531,10 @@ async fn healthz_with_edges() {
     })
     .await
     .unwrap();
+    c.state
+        .edges
+        .hub
+        .update_live(&id, |l| l.last_seen_mono = Some(tokio::time::Instant::now()));
     assert_eq!(get(&c, "/healthz?edges=1", None).await.status(), StatusCode::OK);
     // Guard state NotInstalled makes /healthz?edges=1 unhealthy; Unknown and Enforcing stay healthy.
     let (db, id3) = (c.state.db.clone(), id.clone());

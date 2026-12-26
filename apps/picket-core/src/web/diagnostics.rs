@@ -45,7 +45,7 @@ pub struct DiagSource {
 /// `GET diagnostics/sources`: core, then each edge.
 pub async fn sources(State(s): State<SharedState>) -> ApiResult<Json<Vec<DiagSource>>> {
     let m = s.config.model().await?;
-    let statuses: BTreeMap<_, _> = crate::edges::statuses(&s.db, s.clock.now())
+    let statuses: BTreeMap<_, _> = crate::edges::statuses(&s)
         .await?
         .into_iter()
         .map(|st| (st.edge.clone(), st))

@@ -214,13 +214,72 @@ async fn conditions_raise_after_their_threshold_and_resolve_when_cleared() {
     c.state.edges.backdate_start(Duration::from_secs(3600));
     picket_core::edges::status::watch_once(&c.state).await.unwrap();
     assert!(alert_open(&c, &offline).await);
-    assert!(
-        !picket_core::edges::all_healthy(&c.state.db, Timestamp::now())
-            .await
-            .unwrap()
-    );
+    assert!(!picket_core::edges::all_healthy(&c.state).await.unwrap());
     let (_ws, _) = a.session(hello("b1")).await;
     assert!(eventually(|| async { !alert_open(&c, &offline).await }).await);
+}
+
+/// Core's clock steps back by an hour after an edge left. The list, `/healthz` and the edge's page
+/// agree, also after a restart, when only a stored time ahead of the clock is left; that one doesn't
+/// hold the alert up, which counts from core's start then.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edge_that_left_before_the_clock_stepped_back_is_offline() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
+    let c = common::start_core_at(plain(), &time).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (ws, _) = a.session(hello("b1")).await;
+    let listed = || async { picket_core::edges::statuses(&c.state).await.unwrap()[0].online };
+    let paged = || {
+        let started = c.state.edges.core_started_at(&c.state.clock);
+        picket_core::edges::status::online(&c.state.edges.hub.live(&a.id), started, c.state.clock.now())
+    };
+    assert!(eventually(listed).await);
+    time.step_wall(-jiff::SignedDuration::from_hours(1));
+    assert!(
+        listed().await && paged(),
+        "still there: the step alone changes nothing"
+    );
+    drop(ws);
+    assert!(eventually(|| async { c.state.edges.hub.session(&a.id).is_none() }).await);
+    c.state.edges.hub.update_live(&a.id, |l| {
+        l.last_seen_mono = tokio::time::Instant::now().checked_sub(Duration::from_secs(120));
+    });
+    assert!(!listed().await && !paged(), "it left 2 min ago");
+
+    // After a restart: the stored time alone, 58 min ahead of the clock.
+    c.state.edges.hub.update_live(&a.id, |l| {
+        l.last_seen = Some(time.now() + jiff::SignedDuration::from_mins(58));
+        l.last_seen_mono = None;
+    });
+    assert!(!listed().await && !paged(), "a time to come is no sign of it");
+    let offline = format!("edge_offline:{}", a.id);
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(!alert_open(&c, &offline).await, "it may still reconnect");
+    time.advance(Duration::from_secs(301));
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(alert_open(&c, &offline).await, "5 min after core's start");
+    // Core's clock reaches the stored time: the edge is no less gone.
+    time.advance(Duration::from_secs(53 * 60));
+    assert!(!listed().await && !paged(), "the clock caught up");
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    let alert = c.state.alerts.get_by_key(&offline).await.unwrap().unwrap();
+    assert_eq!(
+        (alert.state, alert.count),
+        (picket_core::alerts::AlertState::Open, 1)
+    );
+}
+
+/// An edge added after core's start that hasn't connected yet has its delay from then, also when the
+/// clock steps back meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_edge_has_its_whole_delay_after_a_clock_step() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
+    let c = common::start_core_at(plain(), &time).await;
+    time.advance(Duration::from_secs(3 * 86_400));
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    time.step_wall(-jiff::SignedDuration::from_mins(10));
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(!alert_open(&c, &format!("edge_offline:{}", a.id)).await);
 }
 
 /// A session outlives a rename: an alert its next heartbeat raises has the edge's new name.

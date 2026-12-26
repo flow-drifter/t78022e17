@@ -797,8 +797,11 @@ pub struct StatusSummary {
     pub dns_endpoints: Vec<picket_api::session::DnsEndpoint>,
 }
 
-/// Every registered edge's status, from `edge_status`.
-pub async fn statuses(db: &Db, now: Timestamp) -> CoreResult<Vec<StatusSummary>> {
+/// Every registered edge's status, from `edge_status`; whether it is online as its own page and the
+/// `edge_offline` alert say ([`status::online`]).
+pub async fn statuses(state: &crate::state::AppState) -> CoreResult<Vec<StatusSummary>> {
+    let (db, hub, now) = (&state.db, state.edges.hub.clone(), state.clock.now());
+    let core_started = state.edges.core_started_at(&state.clock);
     db.read(move |c| {
         let mut st = c.prepare(
             "SELECT e.id, s.last_seen, s.conditions_json, s.edge_version,
@@ -811,9 +814,7 @@ pub async fn statuses(db: &Db, now: Timestamp) -> CoreResult<Vec<StatusSummary>>
         let v = st
             .query_map([], |r| {
                 let last: Option<String> = r.get(1)?;
-                let online = last.as_deref().and_then(crate::util::parse_ts).is_some_and(|t| {
-                    std::time::Duration::try_from(now - t).unwrap_or_default() < OFFLINE_AFTER
-                });
+                let online = status::online(&hub.live(&r.get::<_, String>(0)?), core_started, now);
                 let conditions = r
                     .get::<_, Option<String>>(2)?
                     .and_then(|s| serde_json::from_str(&s).ok())
@@ -878,8 +879,8 @@ pub async fn statuses(db: &Db, now: Timestamp) -> CoreResult<Vec<StatusSummary>>
 
 /// True when every edge is online with no open condition and no confirmed Guard absence
 /// (`/healthz?edges=1`).
-pub async fn all_healthy(db: &Db, now: Timestamp) -> CoreResult<bool> {
-    Ok(statuses(db, now).await?.iter().all(|s| {
+pub async fn all_healthy(state: &crate::state::AppState) -> CoreResult<bool> {
+    Ok(statuses(state).await?.iter().all(|s| {
         s.online
             && s.conditions.as_array().is_none_or(|a| a.is_empty())
             && s.guard

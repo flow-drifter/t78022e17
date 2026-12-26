@@ -879,7 +879,7 @@ async fn lookup_provider_status_batch_endpoint_and_flush_request_id() {
 
     c.state.edges.hub.update_live(&edge.id, |live| {
         live.last_seen = Some(now);
-        live.last_seen_mono = None;
+        live.last_seen_mono = Some(tokio::time::Instant::now());
         live.heartbeat_at = Some(now);
         live.heartbeat = Some(Arc::new(picket_api::session::Heartbeat {
             boot: "b1".into(),
