@@ -775,7 +775,7 @@ async fn disabling_and_reenabling_protection_retires_stale_entries_and_clears_fw
         serde_json::from_value(serde_json::json!({
             "unifi": {"networks": [
                 {"network": "lan", "redirect": true, "destination": lan},
-                {"network": "iot", "destination": iot},
+                {"network": "iot", "destination": iot, "granularity": "global"},
             ]},
             "firewall": {"ack_wait_ms": 3000},
         }))
@@ -882,14 +882,15 @@ async fn disabling_and_reenabling_protection_retires_stale_entries_and_clears_fw
 
     // Turning br0 off too leaves redirect keeping the helper needed, retires br0, and raises no drift.
     let served = c.reconcile_served.load(Relaxed);
-    f.st()
-        .dump
-        .insert(picket_api::helper::sets::PICKET4.into(), vec![]);
+    f.st().dump.clear();
     c.config_active(&redirect_cfg("off", "off"), &a);
     assert!(until(T, || c.reconcile_served.load(Relaxed) > served).await);
     assert!(c.needed());
     assert!(c.live_exp(&k_br0).is_none(), "br0 entry retired");
-    assert!(c.live_exp(&k_g4).is_some(), "global entry still kept");
+    assert!(
+        c.live_exp(&k_g4).is_none(),
+        "nor does a network admit the global one"
+    );
     assert!(!c.conditions.is_set(condition_kind::FW_DRIFT, None));
 
     // Re-enabling br10 replays stored allows without resurrecting stale DNS entries or raising drift.

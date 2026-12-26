@@ -1268,3 +1268,146 @@ async fn an_ack_from_before_a_set_was_recreated_doesnt_confirm_the_key() {
     assert!(c.shadow().get(&k).unwrap().held(c.now_s() + 301));
     quiet(&c).await;
 }
+
+/// Two networks in `enforce`, and whether answers on each open entries for every device.
+fn global_cfg(a: bool, b: bool) -> EdgeConfig {
+    let net = |id: &str, on: bool| {
+        serde_json::json!({"network": id, "destination": "enforce", "add_entries": on,
+                           "granularity": "global"})
+    };
+    serde_json::from_value(serde_json::json!({
+        "unifi": {"networks": [net("a", a), net("b", b)]},
+        "firewall": {"ack_wait_ms": 3000},
+    }))
+    .unwrap()
+}
+
+fn for_every_device() -> ProfileFirewall {
+    ProfileFirewall {
+        granularity: FwGranularity::Global,
+        ..strict()
+    }
+}
+
+/// Entries for every device close once no network's answers open any, also those an earlier run left,
+/// and stay while one network's still do.
+#[tokio::test]
+async fn entries_for_every_device_close_with_the_last_network_that_opens_them() {
+    let f = fake(Duration::ZERO);
+    let key = |dst: &str| FwKey {
+        set: SetId::G4,
+        src: None,
+        dst: dst.parse().unwrap(),
+        ingress: None,
+    };
+    let (left, dst) = (key("100.100.100.100"), key("100.100.100.101"));
+    f.st().dump.insert(sets::PICKET_G4.into(), vec![left.entry(300)]);
+    let c = client(&f.path);
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let mut tbl = crate::dns::interfaces::Table::default();
+    for (link, name, net) in [(2, "br0", 1), (3, "br2", 2)] {
+        tbl.names.insert(link, Arc::from(name));
+        tbl.addrs.insert(ip(&format!("192.168.{net}.1")), link);
+        tbl.nets
+            .push((format!("192.168.{net}.0/24").parse().unwrap(), link));
+    }
+    c.interfaces.set(tbl);
+    let mut a = crate::testkit::assignment("lan", vec![]);
+    a.networks = [("a", "192.168.1.1/24"), ("b", "192.168.2.1/24")]
+        .map(|(id, net)| picket_api::unifi::NetworkAssignment {
+            id: id.into(),
+            subnets: vec![net.into()],
+            profile: Some("lan".into()),
+            ..Default::default()
+        })
+        .into();
+    let assigned = crate::testkit::assignments(a);
+    let (cfg, global) = (global_cfg, for_every_device());
+    c.prepare(&cfg(true, true)).await.unwrap();
+    c.config_active(&cfg(true, true), &assigned);
+    assert_eq!(
+        ensure_from(&c, "192.168.1.10", &global, "100.100.100.101", 300)
+            .await
+            .refusal,
+        None
+    );
+    assert!(c.live_exp(&left).is_some() && c.live_exp(&dst).is_some());
+
+    let gone = |k: FwKey| f.st().deleted.iter().any(|e| e.dst == k.dst);
+    c.config_active(&cfg(false, true), &assigned);
+    assert!(
+        c.live_exp(&left).is_some() && c.live_exp(&dst).is_some(),
+        "b's still open them"
+    );
+    c.config_active(&cfg(false, false), &assigned);
+    assert!(until(Duration::from_secs(5), || gone(left) && gone(dst)).await);
+    assert!(c.live_exp(&left).is_none() && c.live_exp(&dst).is_none());
+    // One about to go live lets its first answers in, also if a network moves meanwhile.
+    c.prepare(&cfg(true, false)).await.unwrap();
+    assert!(!c.closed_to_answers(&dst));
+    c.set_unifi_dot_managed(true);
+    assert!(!c.closed_to_answers(&dst));
+    c.config_active(&cfg(false, false), &assigned);
+    // An answer that began before it.
+    assert_eq!(
+        ensure_from(&c, "192.168.1.10", &global, "100.100.100.101", 300)
+            .await
+            .refusal,
+        None
+    );
+    assert!(c.live_exp(&dst).is_none());
+}
+
+/// What an earlier run left closes also while no assignment says where the networks are, which keeps the
+/// policy from the helper.
+#[tokio::test]
+async fn entries_for_every_device_close_without_an_assignment() {
+    let f = fake(Duration::ZERO);
+    let left = FwKey {
+        set: SetId::G4,
+        src: None,
+        dst: "100.100.100.100".parse().unwrap(),
+        ingress: None,
+    };
+    f.st().dump.insert(sets::PICKET_G4.into(), vec![left.entry(300)]);
+    let c = client(&f.path);
+    c.interfaces.set(table());
+    c.prepare(&global_cfg(false, false)).await.unwrap();
+    c.config_active(&global_cfg(false, false), &Assignments::default());
+    assert!(c.view().unresolved);
+    let gone = || f.st().deleted.iter().any(|e| e.dst == left.dst);
+    assert!(until(Duration::from_secs(5), gone).await);
+    assert!(c.live_exp(&left).is_none());
+}
+
+/// An answer whose entry is on its way as entries are turned off goes without it, and isn't refused.
+#[tokio::test]
+async fn an_answer_in_flight_as_entries_are_turned_off_is_not_refused() {
+    let f = fake(Duration::from_millis(300));
+    let c = client(&f.path);
+    c.interfaces.set(table());
+    let networks = matrix_assignments();
+    c.prepare(&global_cfg(true, true)).await.unwrap();
+    c.config_active(&global_cfg(true, true), &networks);
+    assert!(until(Duration::from_secs(5), || c.fast_up.load(Relaxed)).await);
+    let k = FwKey {
+        set: SetId::G4,
+        src: None,
+        dst: "100.100.100.101".parse().unwrap(),
+        ingress: None,
+    };
+    let c2 = Arc::clone(&c);
+    let answer = tokio::spawn(async move {
+        let fw = ProfileFirewall {
+            confirm_before_answer: false,
+            ..for_every_device()
+        };
+        ensure_from(&c2, "192.168.1.10", &fw, "100.100.100.101", 300).await
+    });
+    assert!(until(Duration::from_secs(5), || c.inflight().contains_key(&k)).await);
+    c.config_active(&global_cfg(false, false), &networks);
+    assert_eq!(answer.await.unwrap().refusal, None);
+    let gone = || f.st().deleted.iter().any(|e| e.dst == k.dst);
+    assert!(until(Duration::from_secs(5), gone).await);
+    assert!(c.live_exp(&k).is_none());
+}
