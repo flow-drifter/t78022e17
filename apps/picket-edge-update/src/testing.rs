@@ -392,21 +392,27 @@ impl FakeSystem {
         }
     }
 
+    /// Counts the checkpoint or systemctl command `at`: whether the run crashes there.
+    fn crashes(&self, at: &str) -> bool {
+        let mut st = self.st.borrow_mut();
+        let c = st.checkpoint_hits.entry(at.to_string()).or_insert(0);
+        *c += 1;
+        let n = *c;
+        matches!(&st.crash_at, Some((name, nth)) if name == at && *nth == n)
+    }
+
+    fn crash(&self, at: &str) -> ! {
+        self.st.borrow_mut().crash_at = None;
+        std::panic::panic_any(Crash(at.to_string()))
+    }
+
     /// Reaching a checkpoint: count it, maybe crash or fail.
     fn hit(&self, at: &str) -> io::Result<()> {
-        let crash = {
-            let mut st = self.st.borrow_mut();
-            st.calls.push(format!("checkpoint {at}"));
-            let n = {
-                let c = st.checkpoint_hits.entry(at.to_string()).or_insert(0);
-                *c += 1;
-                *c
-            };
-            if st.fail_checkpoint.contains(at) {
-                return Err(io::Error::other(format!("injected failure at {at}")));
-            }
-            matches!(&st.crash_at, Some((name, nth)) if name == at && *nth == n)
-        };
+        self.st.borrow_mut().calls.push(format!("checkpoint {at}"));
+        let crash = self.crashes(at);
+        if self.st.borrow().fail_checkpoint.contains(at) {
+            return Err(io::Error::other(format!("injected failure at {at}")));
+        }
         let replace = {
             let mut st = self.st.borrow_mut();
             match st.replace_pending_at.take() {
@@ -436,8 +442,7 @@ impl FakeSystem {
             f(self);
         }
         if crash {
-            self.st.borrow_mut().crash_at = None;
-            std::panic::panic_any(Crash(at.to_string()));
+            self.crash(at);
         }
         Ok(())
     }
@@ -458,7 +463,11 @@ fn out(status: i32, stdout: &str, stderr: &str) -> io::Result<CmdOutput> {
 impl System for FakeSystem {
     fn systemctl(&self, args: &[&str]) -> io::Result<CmdOutput> {
         let line = args.join(" ");
-        self.st.borrow_mut().calls.push(format!("systemctl {line}"));
+        let at = format!("systemctl {line}");
+        self.st.borrow_mut().calls.push(at.clone());
+        if self.crashes(&at) {
+            self.crash(&at);
+        }
         let verb = args.first().copied().unwrap_or("");
         let unit = args.last().copied().unwrap_or("");
         if matches!(verb, "start" | "stop" | "restart") || args.contains(&"--now") {
@@ -1003,7 +1012,7 @@ impl World {
         r
     }
 
-    /// One run that crashes at the configured checkpoint; returns the checkpoint.
+    /// One run that crashes at the configured checkpoint or systemctl command; returns it.
     pub fn update_crashing(&self, at: &str, nth: u32) -> String {
         self.sys.st.borrow_mut().crash_at = Some((at.into(), nth));
         self.sys.set_active(UPDATE_SERVICE, "activating");

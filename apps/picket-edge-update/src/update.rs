@@ -678,6 +678,10 @@ impl Run<'_> {
         ));
         let (request_id, version) = (snap.manifest.request_id.clone(), snap.manifest.version.clone());
         let transfer_id = nonzero_transfer(snap.manifest.transfer_id);
+        // Counted as `recover` does, in case this run is cut off before its result, which settles it.
+        if self.read_current().as_deref() == Some(version.as_str()) {
+            self.count_interruption(&snap.manifest);
+        }
         match self.roll_back(snap, true) {
             Ok(()) => {
                 let r = self.write_result(
