@@ -983,7 +983,10 @@ fn core_accepts_exactly_what_an_edge_runs() {
             let id = format!("lp{i:02}");
             m.lookup_providers.insert(
                 id.clone(),
-                serde_json::from_value(json!({"id": id, "name": id, "module": "dns", "config": {}})).unwrap(),
+                serde_json::from_value(json!({"id": id, "name": id, "module": "dns", "config": {},
+                    "cache": {"max_mib": picket_lookup::client::MAX_RAM_MIB},
+                    "limits": {"max_inflight": picket_lookup::client::MAX_INFLIGHT_CAP}}))
+                .unwrap(),
             );
         }
         m.profiles.insert(
@@ -1111,6 +1114,24 @@ fn core_accepts_exactly_what_an_edge_runs() {
         assert!(
             edge_changes(&m),
             "{entity} {field:?}: the edge would cut or refuse it too"
+        );
+    }
+
+    // What the lookup client itself lowers, on core and on edges.
+    type LookupChange = fn(&mut picket_api::edge_config::LookupSettings);
+    let past_lookup: [(&str, LookupChange); 2] = [
+        ("cache.max_mib", |s| s.cache.max_mib += 1),
+        ("limits", |s| s.limits.max_inflight += 1),
+    ];
+    for (field, change) in past_lookup {
+        let mut m = at_limits();
+        change(&mut m.lookup_providers.get_mut("lp00").unwrap().settings);
+        let brought = new_errors(&before, &validate(&m, jiff::Timestamp::UNIX_EPOCH));
+        assert!(
+            brought
+                .iter()
+                .any(|i| i.field.as_deref() == Some(field) && i.code == "range"),
+            "{field}: {brought:?}"
         );
     }
 
