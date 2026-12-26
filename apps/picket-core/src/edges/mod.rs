@@ -65,6 +65,8 @@ pub struct Runtime {
     /// When this core process started (monotonic): no edge can have been seen later than its
     /// stored last-seen time and earlier than this (core.md §9 `edge_offline`).
     started: tokio::time::Instant,
+    /// Since when edges were found to be added at a time to come (`status::added_at`).
+    added_ahead: std::sync::Mutex<crate::clock::Starts<(String, Option<String>)>>,
     /// Added to the time since start (tests stand for an older core process).
     #[cfg(feature = "testkit")]
     backdate_ms: std::sync::atomic::AtomicU64,
@@ -84,6 +86,7 @@ impl Runtime {
             fw_ack_late: Arc::new(status::FwAckLateTracker::default()),
             config_seen: crate::config::Seen::default(),
             started: clock.instant(),
+            added_ahead: Default::default(),
             #[cfg(feature = "testkit")]
             backdate_ms: std::sync::atomic::AtomicU64::new(0),
         }
