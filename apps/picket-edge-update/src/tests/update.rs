@@ -1687,6 +1687,27 @@ mod interrupted {
         assert_eq!(result(w.update()).outcome, Outcome::Ok);
     }
 
+    /// #2518: cut off while it restores the previous release after a failed readiness check, once
+    /// `bin/current` points back: nothing else shows then that the switch took place.
+    #[test]
+    fn a_rollback_cut_short_counts_its_attempt() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        w.sys.st.borrow_mut().ready = Ready::Except(vec!["1.5.0".into()]);
+        let restart = format!("systemctl restart {EDGE}");
+        // The attempt restarts the edge, then its rollback; the second run recovers first.
+        for nth in [2, 3] {
+            w.sys.st.borrow_mut().checkpoint_hits.clear();
+            w.update_crashing(&restart, nth);
+            assert_eq!(w.current().as_deref(), Some("1.4.0"));
+            assert!(w.result().is_none());
+            w.sys.reboot();
+        }
+        let r = failed(&w, stage::INTERRUPTED);
+        assert_eq!(r.request_id.as_deref(), Some("req"));
+    }
+
     #[test]
     fn an_interruption_before_the_switch_is_not_counted() {
         let w = installed();
