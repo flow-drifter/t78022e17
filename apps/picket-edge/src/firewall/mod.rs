@@ -228,6 +228,8 @@ pub struct View {
     /// Per-interface destination firewall policy for networks with `destination != Off`, combining
     /// each network's settings with the global `firewall.grace_s`.
     pub iface_policies: HashMap<String, picket_api::edge_config::NetworkFirewall>,
+    /// Whether an answer on any network opens a destination for every device; unknown without a config.
+    pub global_answers: Option<bool>,
     /// Global `firewall.grace_s`.
     pub grace_s: u32,
     /// The largest `ttl.max + grace_s` (+ 1 when any network confirms): the cap on dumped expiries.
@@ -247,6 +249,15 @@ impl View {
     /// Whether DNS answers open entries on interface `name` (`None`: its policy isn't known).
     fn admits(&self, name: IfName) -> Option<bool> {
         self.iface_policies.get(name.as_str()).map(|p| p.add_entries)
+    }
+
+    /// Whether the policy lets DNS answers open nothing at `k`: on its interface, or for a key of every
+    /// device on any network. A config that isn't active closes no such key, as an earlier one may run.
+    fn closed_to_answers(&self, k: &FwKey) -> bool {
+        match k.ingress {
+            Some(i) => self.admits(i) == Some(false),
+            None => !k.set.is_pair() && self.active && self.global_answers == Some(false),
+        }
     }
 
     /// The view of `cfg` with no network resolved.
@@ -292,6 +303,10 @@ impl View {
                 .map(|i: &InterfaceMode| (i.name.clone(), i.mode))
                 .collect(),
             iface_policies,
+            // From the config, not the resolved networks: one whose interface is away for a moment counts.
+            global_answers: Some(cfg.unifi.networks.iter().any(|n| {
+                n.destination != FwMode::Off && n.add_entries && n.granularity == FwGranularity::Global
+            })),
             grace_s,
             apply: ApplyRequest {
                 interfaces,
@@ -1550,6 +1565,8 @@ impl FwClient {
         };
         let mut v = View::with_dot_managed(&cfg, &self.ingress.load(), managed);
         v.active = true;
+        // [`Self::prepare`] may have let the next config's in.
+        v.global_answers = v.global_answers.max(cur.global_answers);
         if v.apply == cur.apply && v.unresolved == cur.unresolved {
             return;
         }
@@ -1593,6 +1610,8 @@ impl FwClient {
         self.resolve(&cfg, assignments);
         let mut v = View::with_dot_managed(&cfg, &self.ingress.load(), self.unifi_dot_managed());
         v.active = true;
+        // [`Self::prepare`] may have let the next config's in.
+        v.global_answers = v.global_answers.max(cur.global_answers);
         if v.apply == cur.apply && v.unresolved == cur.unresolved {
             return;
         }
@@ -1851,13 +1870,13 @@ impl FwClient {
         removed > 0 || revoked_flights
     }
 
-    /// Whether the policy of `k`'s interface lets DNS answers open nothing there.
+    /// [`View::closed_to_answers`] now.
     fn closed_to_answers(&self, k: &FwKey) -> bool {
-        k.ingress.and_then(|i| self.view.load().admits(i)) == Some(false)
+        self.view.load().closed_to_answers(k)
     }
 
-    /// Closes what DNS answers opened for a device on interfaces where they open nothing now: what an
-    /// earlier policy or run left there. A temporary allow stays.
+    /// Closes what DNS answers opened where they open nothing now: what an earlier policy or run left
+    /// there. A temporary allow stays.
     fn close_answers(&self) {
         let now = self.now_s();
         let mut out = Outbox::new(self);
@@ -1865,7 +1884,7 @@ impl FwClient {
             let mut sh = self.shadow();
             // The policy now, which may be newer than the one just applied.
             let v = self.view.load_full();
-            let closed = |k: &FwKey| k.ingress.and_then(|i| v.admits(i)) == Some(false);
+            let closed = |k: &FwKey| v.closed_to_answers(k);
             let mut inf = self.inflight();
             for (_, flight) in inf.iter_mut().filter(|(k, _)| closed(k)) {
                 flight.revoked = true;
@@ -2058,12 +2077,17 @@ impl FwClient {
             // until this one is active; with none running, this config's view serves seeding.
             {
                 let _publish = self.publishing();
-                if !self.view.load().active || !self.needed() {
-                    self.view.store(Arc::new(View::with_dot_managed(
-                        cfg,
-                        &self.ingress.load(),
-                        self.unifi_dot_managed(),
-                    )));
+                let running = self.view.load_full();
+                let v = View::with_dot_managed(cfg, &self.ingress.load(), self.unifi_dot_managed());
+                if !running.active || !self.needed() {
+                    self.view.store(Arc::new(v));
+                } else if v.global_answers == Some(true) && running.global_answers == Some(false) {
+                    // Its first answers come before [`Self::config_active`]; the running config asks
+                    // for no such entry.
+                    self.view.store(Arc::new(View {
+                        global_answers: Some(true),
+                        ..View::clone(&running)
+                    }));
                 }
             }
             self.set_needed(true);
@@ -2135,6 +2159,7 @@ impl FwClient {
             if changed {
                 self.mark_policy_waiting();
             }
+            self.close_answers();
             self.notify_apply();
         } else {
             // For a policy to empty ([`Self::wait_needed_emptying`]).
@@ -3114,6 +3139,10 @@ impl FwClient {
                     } else if w.mine {
                         a.added += 1;
                     }
+                }
+                // The policy lets answers open nothing there since. As one that begins now, this one
+                // goes without the entry.
+                OpResult::Failed(reason) if reason == "address_changed" && self.closed_to_answers(&w.key) => {
                 }
                 OpResult::Failed(reason) => {
                     let why = match reason.as_str() {
@@ -5701,6 +5730,8 @@ impl FwClient {
             }
         } else {
             self.seed(c).await?;
+            // Without waiting for an `apply`, which needs the networks resolved.
+            self.close_answers();
             self.seeded.store(true, std::sync::atomic::Ordering::Release);
             self.seed_done.notify_waiters();
             // Hand startup replay to `Bypass::run_rechecks` once the clock is synchronised so it
