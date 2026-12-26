@@ -360,9 +360,10 @@ pub fn write_state(data_dir: &Path, st: &State) -> Result<()> {
     crate::util::write_atomic(&d.join(STATE_FILE), &serde_json::to_vec_pretty(st)?, 0o600)
 }
 
-/// Creates `p` (and parents) 0700 when missing.
+/// Creates `p` (and parents) 0700 when missing, each with the owner of the directory it is in. One
+/// that exists keeps its owner and mode.
 pub(crate) fn ensure_private_dir(p: &Path) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     match fs::symlink_metadata(p) {
         Ok(m) if m.is_dir() => Ok(()),
         Ok(_) => anyhow::bail!("{} exists and is not a directory", p.display()),
@@ -385,8 +386,18 @@ pub(crate) fn ensure_private_dir(p: &Path) -> Result<()> {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return ensure_private_dir(p),
                 Err(e) => return Err(e).with_context(|| format!("create {}", p.display())),
             }
-            fs::set_permissions(p, fs::Permissions::from_mode(0o700))?;
+            let made = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    (rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW)
+                        .bits()
+                        .cast_signed(),
+                )
+                .open(p)
+                .with_context(|| format!("open {}", p.display()))?;
+            made.set_permissions(fs::Permissions::from_mode(0o700))?;
             if let Some(q) = parent {
+                crate::util::take_owner_of_dir(&made, q)?;
                 crate::util::fsync_dir(q)?;
             }
             Ok(())
