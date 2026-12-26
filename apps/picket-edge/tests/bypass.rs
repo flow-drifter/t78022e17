@@ -492,6 +492,7 @@ async fn a_dns_allow_that_ends_inside_its_blocks_cache_hold_is_refused() {
     assert_eq!(v["error"]["code"], "too_short");
     assert_eq!(v["error"]["index"], 0);
     let msg = v["error"]["message"].as_str().unwrap();
+    assert!(!msg.contains("  "), "{msg}");
     assert!(
         msg.contains("ask again in") && msg.contains("max_duration"),
         "{msg}"
@@ -509,6 +510,7 @@ async fn a_dns_allow_that_ends_inside_its_blocks_cache_hold_is_refused() {
     assert_eq!(st, 403, "{v}");
     assert_eq!(v["error"]["code"], "too_short");
     let msg = v["error"]["message"].as_str().unwrap();
+    assert!(!msg.contains("  "), "{msg}");
     let need: u64 = msg
         .rsplit("at least ")
         .next()
