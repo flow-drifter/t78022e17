@@ -1149,6 +1149,8 @@ impl ExplainTarget {
             let fresh = build_row.as_ref().is_some_and(|r| {
                 r.definition_hash == eff.def_hash
                     && spec::feeds_up_to_date(&r.feed_runs, &of_members(&snapshot.changed_runs))
+                    // A build that ended after the snapshot can hold newer content than it.
+                    && r.feed_runs.iter().all(|(feed, run)| snapshot.runs.get(feed) >= Some(run))
             });
             if fresh {
                 BuiltMatch::Same

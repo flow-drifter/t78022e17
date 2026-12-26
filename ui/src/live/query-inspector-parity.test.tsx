@@ -337,7 +337,9 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
     { qtype: "ANY", type: "AAAA" },
     { qtype: "ANY", type: "A" },
   ])("checks a numeric query name as a name and a dotted address of an $type answer to $qtype as $type (#1701)", async ({ qtype, type }) => {
-    const blocked = type === "AAAA";
+    // The edge gives an ANY query a minimal reply, so Core checks no answer of one.
+    const checked = qtype !== "ANY";
+    const blocked = checked && type === "AAAA";
     const recId = "2026112401_e-home_boot1_106";
     const ip = "192.0.2.7";
     const rule = "192.0.2.0/24$dnstype=AAAA";
@@ -351,6 +353,7 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
       inspectorRoutes(detail, [
         checkRoute("family", (asked) =>
           nameCheck(asked, {
+            checks_answer: checked,
             answers: [
               blocked
                 ? {
@@ -367,9 +370,14 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
     renderLive(`/queries/${recId}`);
     fireEvent.click(await screen.findByRole("button", { name: /Check current profile lists/i }));
 
-    const heading = await screen.findByRole("heading", { name: /^Response check · answer IP/ });
-    expect(heading).toHaveTextContent(new RegExp(`\\(${type}\\)$`));
-    expect(within(heading.parentElement!).queryAllByText(rule)).toHaveLength(blocked ? 1 : 0);
+    if (checked) {
+      const heading = await screen.findByRole("heading", { name: /^Response check · answer IP/ });
+      expect(heading).toHaveTextContent(new RegExp(`\\(${type}\\)$`));
+      expect(within(heading.parentElement!).queryAllByText(rule)).toHaveLength(blocked ? 1 : 0);
+    } else {
+      expect(await screen.findByText(/the edge gives an ANY query a minimal reply of its own/)).toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: /^Response check/ })).not.toBeInTheDocument();
+    }
     expect(screen.queryAllByText(rule)).toHaveLength(blocked ? 1 : 0);
     expect(checksAsked(api.calls)).toMatchObject([{ name: ip, qtype, answers: [{ value: ip, value_type: "address", qtype: type }] }]);
   });
