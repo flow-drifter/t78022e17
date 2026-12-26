@@ -1015,10 +1015,11 @@ impl Adapter {
         if !is_fallback && let Some((wire, by)) = self.shared.cache.get(&key) {
             self.note_answered(by.as_ref());
             self.record_chain(&q, &wire);
+            let wire = self.with_cut_shown(&q, wire).await;
             return self.respond(&q, wire, false, Of::Chain);
         }
         {
-            let Ok(mut t) = self.trace.lock() else {
+            let Ok(t) = self.trace.lock() else {
                 return Err(NetError::from("trace poisoned"));
             };
             if t.unreachable {
@@ -1026,27 +1027,8 @@ impl Adapter {
                     "no member of the DNSSEC audit's upstream group reachable",
                 ));
             }
-            if t.requests >= MAX_REQUESTS_PER_VALIDATION {
-                drop(t);
-                return Err(self.fail("too many requests for one validation".into()));
-            }
-            t.requests += 1;
         }
-        // Work beyond the rate waits (core.md §8); the wait isn't the validation's own time.
-        {
-            let _wait = self.waits.begin();
-            self.shared.limiter.acquire().await;
-        }
-        let charge = AdapterCharge {
-            limiter: &self.shared.limiter,
-            waits: &self.waits,
-        };
-        let (wire, by) = match self
-            .shared
-            .resolver
-            .answer(q.name(), q.query_type(), &charge)
-            .await
-        {
+        let (wire, by) = match self.request(&q).await {
             Ok(w) => w,
             Err(ResolveError::Unreachable(why)) => {
                 if let Ok(mut t) = self.trace.lock() {
@@ -1086,8 +1068,75 @@ impl Adapter {
             self.shared.cache.put(key, wire.clone(), by, cache_ttl(&msg));
             self.record_chain(&q, &wire);
         }
-        let of = if is_fallback { Of::Fallback } else { Of::Chain };
-        self.respond(&q, wire, is_fallback, of)
+        if is_fallback {
+            return self.respond(&q, wire, true, Of::Fallback);
+        }
+        let wire = self.with_cut_shown(&q, wire).await;
+        self.respond(&q, wire, false, Of::Chain)
+    }
+
+    /// Sends one query, counted and paced.
+    async fn request(&self, q: &Query) -> Result<(Vec<u8>, Option<Answered>), ResolveError> {
+        if let Ok(mut t) = self.trace.lock() {
+            if t.requests >= MAX_REQUESTS_PER_VALIDATION {
+                return Err(ResolveError::Failed(
+                    "too many requests for one validation".into(),
+                ));
+            }
+            t.requests += 1;
+        }
+        // Work beyond the rate waits; the wait isn't the validation's own time.
+        {
+            let _wait = self.waits.begin();
+            self.shared.limiter.acquire().await;
+        }
+        let charge = AdapterCharge {
+            limiter: &self.shared.limiter,
+            waits: &self.waits,
+        };
+        self.shared
+            .resolver
+            .answer(q.name(), q.query_type(), &charge)
+            .await
+    }
+
+    /// The chain answer `wire` to `q`, with an NS record where the reply to an NS query is empty, without
+    /// even an SOA, and the name's DS is denied with proof records: hickory then takes the zone cut for
+    /// there and checks that proof, as after [`show_insecure_delegations`] (issue #2590). Such a server
+    /// answers so for every name, so the DS tells the cut from the names below it.
+    async fn with_cut_shown(&self, q: &Query, wire: Vec<u8>) -> Vec<u8> {
+        let read = |w: &[u8]| {
+            Message::from_vec(w)
+                .ok()
+                .filter(|m| m.metadata.response_code == ResponseCode::NoError)
+        };
+        let empty = |m: &Message| m.answers.is_empty() && m.authorities.is_empty();
+        let Some(mut m) = read(&wire).filter(|m| q.query_type() == RecordType::NS && empty(m)) else {
+            return wire;
+        };
+        let ds = Query::query(q.name().clone(), RecordType::DS);
+        let key = (ds.name().to_lowercase().to_string(), u16::from(RecordType::DS));
+        let reply = match self.shared.cache.get(&key) {
+            Some((w, _)) => read(&w),
+            // A failure here is no failure of the validation: hickory goes on above the name.
+            None => match self.request(&ds).await {
+                Ok((w, by)) => read(&w).inspect(|m| self.shared.cache.put(key, w.clone(), by, cache_ttl(m))),
+                Err(_) => None,
+            },
+        };
+        let denied = reply.is_some_and(|m| {
+            !m.answers.iter().any(|r| r.record_type() == RecordType::DS)
+                && m.authorities
+                    .iter()
+                    .any(|r| matches!(r.record_type(), RecordType::NSEC | RecordType::NSEC3))
+        });
+        if !denied {
+            return wire;
+        }
+        let name = q.name().clone();
+        m.answers
+            .push(Record::from_rdata(name.clone(), 0, RData::NS(NS(name))));
+        m.to_vec().unwrap_or(wire)
     }
 }
 

@@ -1767,6 +1767,54 @@ async fn a_signed_zone_without_a_ds_is_insecure_when_its_dnskey_is_missing() {
     assert_eq!(bogus_alerts(&s).await, 1);
 }
 
+/// The recorded replies of `dnssec_unsigned_replies.txt`. A query it doesn't hold fails.
+struct Recorded;
+
+fn recorded(n: &str, t: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    include_str!("dnssec_unsigned_replies.txt")
+        .lines()
+        .map(|l| l.split(' ').collect::<Vec<_>>())
+        .find(|f| f[0] == n && f[1] == t)
+        .map(|f| base64::engine::general_purpose::STANDARD.decode(f[2]).unwrap())
+}
+
+#[async_trait::async_trait]
+impl picket_core::dnssec::validator::ChainResolver for Recorded {
+    async fn query(
+        &self,
+        n: &hickory_proto::rr::Name,
+        t: RecordType,
+    ) -> Result<Vec<u8>, picket_core::dnssec::validator::ResolveError> {
+        let (n, t) = (n.to_lowercase().to_string(), t.to_string());
+        recorded(&n, &t).ok_or_else(|| {
+            picket_core::dnssec::validator::ResolveError::Failed(format!("not recorded: {n} {t}"))
+        })
+    }
+}
+
+/// Issue #2590: real replies for unsigned names that raised a false alert, under the real root keys: zones
+/// that answer NS with nothing at all, and an empty name in an NSEC3 opt-out range.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_unsigned_names_with_odd_replies_are_insecure() {
+    let time = picket_core::clock::ManualTime::starting_at("2026-12-26T11:03:00Z".parse().unwrap());
+    let s = Setup::with_time(None, Some(&time)).await;
+    s.c.state
+        .dnssec
+        .set_trust_anchors(hickory_proto::dnssec::TrustAnchors::default());
+    s.c.state.dnssec.set_resolver(Arc::new(Recorded));
+    for qname in REAL {
+        let wire = recorded(&format!("{qname}."), "A").unwrap();
+        s.post(s.logged(qname, "A", wire, time.now())).await;
+        s.run().await;
+        let r = s.results(qname).await;
+        assert_eq!(r.len(), 1, "{qname}: {r:?}");
+        assert_eq!(r[0].0, "insecure", "{qname}: {}", r[0].1);
+    }
+}
+
+const REAL: [&str; 2] = ["ripe-hackathon4.nlnetlabs.nl", "www.ractg.net"];
+
 /// Issue #2503: when the second judgement's own requests fail, the first one stands: a Bogus
 /// answer is neither retried nor left Indeterminate for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1861,6 +1909,14 @@ async fn insecure_delegations_that_hickory_misses_are_insecure() {
             m.answers.retain(|r| r.record_type() != RecordType::RRSIG);
         }
     };
+    // Every name below `test.` answers NS with nothing at all.
+    let empty_ns: Rewrite = |n, t, m| {
+        if t == RecordType::NS && n.num_labels() > 1 {
+            m.answers.clear();
+            m.authorities.clear();
+            m.metadata.response_code = ResponseCode::NoError;
+        }
+    };
     let unchanged: Rewrite = |_, _, _| {};
     let signed = |n: &str| w.answer(&name(n), RecordType::A);
     let stripped = |n: &str| w.stripped(&name(n), RecordType::A);
@@ -1882,6 +1938,27 @@ async fn insecure_delegations_that_hickory_misses_are_insecure() {
         (
             "no NS, no zone",
             no_ns,
+            "www.test",
+            stripped("www.test."),
+            "bogus",
+        ),
+        (
+            "an empty NS reply, no DS",
+            empty_ns,
+            "www.unsigned.test",
+            signed("www.unsigned.test."),
+            "insecure",
+        ),
+        (
+            "an empty NS reply, a DS",
+            empty_ns,
+            "www.other.test",
+            stripped("www.other.test."),
+            "bogus",
+        ),
+        (
+            "an empty NS reply, no zone",
+            empty_ns,
             "www.test",
             stripped("www.test."),
             "bogus",
