@@ -3546,23 +3546,25 @@ fn provider_rules(m: &Model, o: &mut Out) {
                 "verdict TTLs are capped at 30 days".into(),
             );
         }
-        if c.max_mib == 0 || c.max_mib > 1024 {
+        let most = picket_lookup::client::MAX_RAM_MIB;
+        if c.max_mib == 0 || c.max_mib > most {
             o.err(
                 e,
                 id,
                 Some("cache.max_mib"),
                 "range",
-                "cache.max_mib must be 1–1024".into(),
+                format!("cache.max_mib must be 1–{most}"),
             );
         }
         let l = &s.limits;
-        if l.max_inflight == 0 || l.rps == 0 || l.burst == 0 || l.max_inflight > 10_000 {
+        let most = picket_lookup::client::MAX_INFLIGHT_CAP;
+        if l.max_inflight == 0 || l.rps == 0 || l.burst == 0 || l.max_inflight > most {
             o.err(
                 e,
                 id,
                 Some("limits"),
                 "range",
-                "limits must be above 0 (max_inflight ≤ 10000)".into(),
+                format!("limits must be above 0 (max_inflight ≤ {most})"),
             );
         }
         let b = &s.breaker;
