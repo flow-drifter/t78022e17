@@ -1055,6 +1055,7 @@ impl Convergence {
             tracing::warn!("applying requests: {}", crate::diag::cap_chain(&e));
         }
         let assign_before = self.edge.assignment.held();
+        let config_before = self.edge.active().config_version.clone();
         let staged_assignment_failed = self.converge_config(&f).await;
         // After the activation attempt: the assignment is checked against the config that runs
         // now, whatever became of the one at hand. Skip an immediate duplicate fetch in the same
@@ -1069,7 +1070,10 @@ impl Convergence {
                 (None, Some(_)) => true,
                 _ => false,
             };
-            if assign_changed && let Err(e) = self.apply_open_grants().await {
+            let config_changed = self.edge.active().config_version != config_before;
+            if (assign_changed || config_changed)
+                && let Err(e) = self.apply_open_grants().await
+            {
                 tracing::warn!("applying granted allows: {}", crate::diag::cap_chain(&e));
             }
         }
@@ -1486,6 +1490,11 @@ impl Convergence {
         Some(req)
     }
 
+    /// The id of the config the manifest names.
+    fn named_config(&self) -> Option<&str> {
+        self.latest.as_ref().map(|f| f.hash.as_str())
+    }
+
     /// Apply pending requests, pruning acknowledgements only with a policy.
     async fn apply_requests(&self) -> Result<()> {
         let Some(req) = self.current_requests() else {
@@ -1535,7 +1544,7 @@ impl Convergence {
             .cloned()
             .collect();
         if !open.is_empty() {
-            match handler.grant_allows(edge, &open).await {
+            match handler.grant_allows(edge, &open, self.named_config()).await {
                 Ok(done) => applied.grants.extend(done),
                 Err(e) => tracing::warn!("granted_allows: {}", crate::diag::cap_chain(&e)),
             }
@@ -1568,8 +1577,9 @@ impl Convergence {
         Ok(())
     }
 
-    /// Runs only still-open `granted_allows` after a post-activation assignment update brings a
-    /// new UniFi generation or lease online, without re-running flushes or revocations.
+    /// Runs only still-open `granted_allows` after a config activation, or after a post-activation
+    /// assignment update brings a new UniFi generation or lease online, without re-running flushes
+    /// or revocations.
     async fn apply_open_grants(&self) -> Result<()> {
         let Some(req) = self.current_requests() else {
             return Ok(());
@@ -1585,7 +1595,11 @@ impl Convergence {
         if open.is_empty() {
             return Ok(());
         }
-        let done = edge.hooks.requests().grant_allows(edge, &open).await?;
+        let done = edge
+            .hooks
+            .requests()
+            .grant_allows(edge, &open, self.named_config())
+            .await?;
         if !done.is_empty() {
             edge.state
                 .update_async(move |s| {

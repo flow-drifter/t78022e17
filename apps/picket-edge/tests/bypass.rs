@@ -761,6 +761,71 @@ async fn core_grants_are_made_once_and_refusals_are_reported() {
     e.r.shutdown().await;
 }
 
+/// #2476: core judged a grant by a config that the edge can't activate yet. The policy that runs refuses
+/// or shortens it, so it stays open until the new config runs, and ends at its expiry if none does.
+/// Revocations and flushes don't wait (#154).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_waits_for_the_config_that_permits_it() {
+    let short = json!({"self_service": true, "max_duration": "10m"});
+    for old in [json!({"self_service": false}), short] {
+        let e = env(old.clone(), None, None).await;
+        let edge = Arc::clone(&e.r.edge);
+        let self_mac =
+            picket_edge::neighbours::format_mac(&picket_edge::testkit::mac("127.0.0.1".parse().unwrap()));
+        let grant = |id: &str, target: &str, expires: i64| {
+            json!({"id": id, "source_addr": "127.0.0.1", "target": target, "subdomains": false,
+                "block_id": "k3j9q2", "profile": "default", "block_time": now() - 30,
+                "expires_at": expires, "device": self_mac})
+        };
+        let permits = json!({"self_service": true, "max_duration": "2h"});
+        let mut cfg = config(&e.up, &e.head, permits, None);
+        let expires = now() + 3600;
+        let mut grants = vec![grant("g-000000002476", "blocked.example", expires)];
+        if old["self_service"] == false {
+            grants.push(grant("g-000000002477", "block2.example", now() + 2));
+        }
+        cfg["granted_allows"] = json!(grants);
+        cfg["revoked_allows"] = json!({"id": "00112233445566ff", "allows": ["g-000000000001"]});
+        cfg["flush"] = json!({"dns": "00112233445566aa", "lookups": {}});
+        // The edge learns of the config, but core can't serve it.
+        e.core.with(|s| s.config_unavailable = true);
+        let id = e.core.set_config(&cfg);
+        let config_id = e.core.config_id();
+        let body = e.core.with(|s| {
+            s.config_unavailable = false;
+            s.by_id.remove(&config_id).unwrap()
+        });
+        e.core.changed(&id);
+        let applied = || edge.state.get().applied.clone();
+        assert!(
+            wait_until(T, || applied().revoked_allows.as_deref()
+                == Some("00112233445566ff")
+                && applied().flush_dns.as_deref() == Some("00112233445566aa"))
+            .await
+        );
+        // The requests above and the grants are recorded in one write.
+        assert!(applied().grants.is_empty(), "{old}: {:?}", applied().grants);
+        assert!(edge.allows.list().is_empty(), "{old}");
+        assert!(wait_until(T, || now() > expires - 3598).await);
+
+        e.core.with(|s| s.by_id.insert(config_id, body));
+        e.core.changed(&id);
+        assert!(
+            wait_until(T, || !applied().grants.is_empty()).await,
+            "{old}: made once its config runs"
+        );
+        assert_eq!(
+            applied().grants,
+            [("g-000000002476".to_owned(), "made".to_owned())].into(),
+            "{old}: the expired one ended"
+        );
+        let list = edge.allows.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].expires_at.as_second(), expires, "{old}: not shortened");
+        e.r.shutdown().await;
+    }
+}
+
 /// A grant made from one object and then dropped by a later one whose profile no longer permits
 /// temporary allows (core refused the grant meanwhile, #1433): the edge does not make it again,
 /// stops reporting it in `applied.grants`, and its re-check after activating that object ends the
