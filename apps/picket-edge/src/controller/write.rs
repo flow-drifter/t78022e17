@@ -8,6 +8,9 @@
 //!   ([`super::may_write`]): a pass that loses its grant stops before its next request. A
 //!   membership change stopped (or failed) after one of its requests went through is
 //!   `accepted` with the error: the read-back and later reads say what took effect.
+//! - What a group change or deletion goes by is read after that check, right before the request, so a
+//!   member someone adds meanwhile isn't undone. A client group read back with other members than
+//!   were sent fails the write (`mismatch`).
 //! - A member is never added to a group (or tag) at [`MAX_GROUP_MEMBERS`]: no read could take
 //!   it whole after that.
 //! - The removal of a membership left behind ([`WriteOp::RemoveMember`]) reads the saved and
@@ -513,15 +516,31 @@ impl Objects<'_> {
         }
     }
 
-    /// Deletes `id` and reads the list again.
-    async fn remove(&self, gate: &dyn Gate, id: &str) -> Result<Done, ControllerError> {
-        send(self.client, gate, Method::DELETE, &self.delete_path(id), None).await?;
-        let after = self.list().await.map(|l| {
-            !l.iter()
-                .any(|o| o.get(id_key(self.kind)).and_then(Value::as_str) == Some(id))
-        });
+    /// Deletes `id` without asking the gate, and reads the list again: verified when `shows` finds
+    /// the outcome there.
+    async fn remove(
+        &self,
+        id: &str,
+        shows: impl Fn(&[Value]) -> Result<bool, ControllerError>,
+    ) -> Result<Done, ControllerError> {
+        send_now(self.client, Method::DELETE, &self.delete_path(id), None).await?;
+        let after = self.list().await.and_then(|l| shows(&l));
         Ok(Done::read_back(None, after, None))
     }
+
+    fn lists(&self, l: &[Value], id: &str) -> bool {
+        l.iter()
+            .any(|o| o.get(id_key(self.kind)).and_then(Value::as_str) == Some(id))
+    }
+}
+
+/// A client group listed with other members than its put sent: the write may have undone someone's
+/// change, and no later read can tell.
+fn changed_meanwhile() -> ControllerError {
+    ControllerError::new(
+        code::MISMATCH,
+        "a client group was changed in UniFi during the write; check its members",
+    )
 }
 
 /// Puts `target` in a group or tag of each of `names`, and takes it out of every other of Picket's.
@@ -581,8 +600,6 @@ async fn set_profiles(
             .map(|(g, _)| g)
             .collect::<Vec<Group>>())
     });
-    // A client group listed with other members than its put sent was changed meanwhile: the
-    // write may have undone someone's change, and no later read can tell.
     if partial.is_none()
         && kind == GroupKind::ClientGroup
         && let Ok(now) = &after
@@ -597,10 +614,7 @@ async fn set_profiles(
             })
         })
     {
-        return Err(ControllerError::new(
-            code::MISMATCH,
-            "a client group was changed in UniFi during the write; check its members",
-        ));
+        return Err(changed_meanwhile());
     }
     let after = after.map(|now| gives_access(&now, target, names));
     Ok(Done::read_back(None, after, partial))
@@ -617,19 +631,31 @@ async fn remove_member(
     let kind = GroupKind::ClientGroup;
     let o = Objects { client, site, kind };
     no_record(client, site, target).await?;
-    let one = [target.to_owned()];
-    // The group while it lists the client: a group that is gone lists no one.
-    let holds = |l: &[Value]| match only(l, id_key(kind), id, "client group") {
-        Ok(g) => Ok(members(g, field(kind))?.contains(&one[0]).then(|| g.clone())),
-        Err(e) if e.code == code::NOT_FOUND => Ok(None),
+    // The group's members: a group that is gone has none.
+    let listed = |l: &[Value]| match only(l, id_key(kind), id, "client group") {
+        Ok(g) => Ok(members(g, field(kind))?.into_iter().collect::<BTreeSet<_>>()),
+        Err(e) if e.code == code::NOT_FOUND => Ok(BTreeSet::new()),
         Err(e) => Err(e),
     };
-    let Some(g) = holds(&o.list().await?)? else {
+    gate.check().await?;
+    let list = o.list().await?;
+    let mut others = listed(&list)?;
+    if !others.remove(target) {
         return Ok(nothing_to_do(None));
-    };
-    let body = change(kind, &g, &[], &one)?;
-    send(client, gate, Method::PUT, &o.path(Some(id)), &body).await?;
-    let after = o.list().await.and_then(|l| Ok(holds(&l)?.is_none()));
+    }
+    let g = only(&list, id_key(kind), id, "client group")?;
+    let body = change(kind, g, &[], &[target.to_owned()])?;
+    send_now(client, Method::PUT, &o.path(Some(id)), Some(&body)).await?;
+    let after = o.list().await.and_then(|l| {
+        let there = o.lists(&l, id).then(|| listed(&l)).transpose()?;
+        Ok(there.map(|mut now| (now.remove(target), now)))
+    });
+    if let Ok(Some((_, now))) = &after
+        && *now != others
+    {
+        return Err(changed_meanwhile());
+    }
+    let after = after.map(|g| g.is_none_or(|(still, _)| !still));
     Ok(Done::read_back(None, after, None))
 }
 
@@ -680,35 +706,54 @@ async fn merge(
     from: &str,
 ) -> Result<Done, ControllerError> {
     let o = Objects { client, site, kind };
+    let set = |g: &Value| Ok(members(g, field(kind))?.into_iter().collect::<BTreeSet<_>>());
     let gone = || ControllerError::new(code::NOT_FOUND, "the group or tag to merge into isn't there");
-    // The members of `from` that `keep` lacks, with both as listed; `None` once `from` is gone.
-    let missing = |l: &[Value]| -> Result<Option<(Value, Vec<String>)>, ControllerError> {
+    // `keep` and its members as listed, and the members of `from` that it lacks; `None` once
+    // `from` is gone.
+    type Missing = (Value, BTreeSet<String>, Vec<String>);
+    let missing = |l: &[Value]| -> Result<Option<Missing>, ControllerError> {
         let Some(f) = o.named(l, from, name)? else {
             return Ok(None);
         };
         let k = o.named(l, keep, name)?.ok_or_else(gone)?;
-        let has = members(k, field(kind))?;
+        let has = set(k)?;
         let mut lacks = members(f, field(kind))?;
         lacks.retain(|m| !has.contains(m));
-        Ok(Some((k.clone(), lacks)))
+        Ok(Some((k.clone(), has, lacks)))
     };
-    let Some((k, lacks)) = missing(&o.list().await?)? else {
+    // Whether only `keep` is left, with all of `all`.
+    let merged = |l: &[Value], all: &BTreeSet<String>| -> Result<bool, ControllerError> {
+        let kept = o.named(l, keep, name)?.map(set).transpose()?;
+        Ok(!o.lists(l, from) && kept.is_some_and(|k| all.is_subset(&k)))
+    };
+    gate.check().await?;
+    let Some((k, mut all, lacks)) = missing(&o.list().await?)? else {
         return Ok(nothing_to_do(None));
     };
-    if lacks.is_empty() {
-        return o.remove(gate, from).await;
+    if !lacks.is_empty() {
+        let body = change(kind, &k, &lacks, &[])?;
+        send_now(client, Method::PUT, &o.path(Some(keep)), Some(&body)).await?;
+        all.extend(lacks);
+        // What stops it from here leaves both, and asking again goes on from there. This read is
+        // also the last before the deletion.
+        gate.check().await?;
+        let list = o.list().await?;
+        match missing(&list)? {
+            None => return Ok(Done::read_back(None, merged(&list, &all), None)),
+            Some((_, has, l)) if l.is_empty() => {
+                if kind == GroupKind::ClientGroup && has != all {
+                    return Err(changed_meanwhile());
+                }
+            }
+            Some(_) => {
+                return Err(ControllerError::new(
+                    code::MISMATCH,
+                    "the merged group doesn't show every member; neither was deleted",
+                ));
+            }
+        }
     }
-    let body = change(kind, &k, &lacks, &[])?;
-    send(client, gate, Method::PUT, &o.path(Some(keep)), &body).await?;
-    // What stops it from here leaves both, and asking again goes on from there.
-    match missing(&o.list().await?)? {
-        None => Ok(nothing_to_do(None)),
-        Some((_, l)) if l.is_empty() => o.remove(gate, from).await,
-        Some(_) => Err(ControllerError::new(
-            code::MISMATCH,
-            "the merged group doesn't show every member; neither was deleted",
-        )),
-    }
+    o.remove(from, |l| merged(l, &all)).await
 }
 
 async fn delete(
@@ -720,10 +765,11 @@ async fn delete(
     name: &str,
 ) -> Result<Done, ControllerError> {
     let o = Objects { client, site, kind };
+    gate.check().await?;
     if o.named(&o.list().await?, id, name)?.is_none() {
         return Ok(nothing_to_do(None));
     }
-    o.remove(gate, id).await
+    o.remove(id, |l| Ok(!o.lists(l, id))).await
 }
 
 #[cfg(test)]
