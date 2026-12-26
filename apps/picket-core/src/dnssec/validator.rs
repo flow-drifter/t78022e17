@@ -78,7 +78,7 @@ use hickory_net::proto::op::{
 };
 use hickory_net::proto::rr::rdata::NS;
 use hickory_net::proto::rr::rdata::opt::EdnsCode;
-use hickory_net::proto::rr::{DNSClass, Name, RData, Record, RecordType};
+use hickory_net::proto::rr::{DNSClass, Name, RData, Record, RecordType, RecordTypeSet};
 use hickory_net::proto::serialize::binary::BinDecodable;
 use hickory_net::runtime::{
     RuntimeProvider, Time, TokioHandle, TokioRuntimeProvider, iocompat::AsyncIoTokioAsStd,
@@ -663,6 +663,9 @@ fn capture_dispatch() -> tracing::Dispatch {
 // ---------------------------------------------------------------------------------------------
 // The adapter
 
+/// A reply's wire, and the member that sent it.
+type Reply = (Vec<u8>, Option<Answered>);
+
 /// What the adapter saw during one validation.
 #[derive(Default)]
 struct Trace {
@@ -672,8 +675,9 @@ struct Trace {
     unreachable: bool,
     stale: bool,
     requests: u32,
-    /// The questions asked again as their reply was empty ([`Adapter::request_filled`]).
-    refilled: Vec<Query>,
+    /// The replies without a record, which the chain cache doesn't keep, and how often each was asked for
+    /// again ([`Adapter::request_filled`]).
+    empty: HashMap<(String, u16), (usize, Reply)>,
     rcode: Option<String>,
     /// The logged answer's RRSIG validity boundaries (inception, expiration + 1): the receive
     /// times its verdict holds for.
@@ -694,6 +698,9 @@ struct Trace {
     original: Option<Message>,
     /// When the fallback query's answer came: it and its parts are checked as of then.
     fallback_at: Option<u64>,
+    /// Whether a DS query that looks for a zone cut failed ([`Adapter::unsigned_delegation`]): the zone may be
+    /// an unsigned one, so a Bogus verdict counts as a failed request's.
+    cut_unknown: bool,
 }
 
 /// The time a validation spent waiting for `dnssec.max_per_minute` tokens (core.md §8: work
@@ -850,36 +857,57 @@ fn rtype_text(t: RecordType) -> String {
     t.to_string()
 }
 
-/// Changes the chain answer `m` to `q` where hickory 0.26.4 would call a provably insecure name Bogus
-/// (issue #2513). Neither change can make a Bogus name Insecure: for that hickory still wants a signed
-/// parent's validated denial of the DS.
-///
-/// - It looks for the zone cut above an unsigned name with NS queries, and passes over a zone that
-///   answers them with its SOA alone. That SOA names the zone's apex, so an NS record is put there;
-///   hickory reads only its owner. Can go with a hickory release that has its pull request 4028 or 4281.
-/// - It calls every DS without a signature Bogus, also below an insecure parent, where nothing is signed.
-///   Such a DS secures nothing. Without it hickory asks whether the parent is insecure.
-fn show_insecure_delegations(m: &mut Message, q: &Query) {
-    let apex = q.name();
-    let at_apex = |r: &Record, t: RecordType| r.record_type() == t && r.name == *apex;
-    match q.query_type() {
-        RecordType::NS
-            if m.metadata.response_code == ResponseCode::NoError
-                && !m.all_sections().any(|r| at_apex(r, RecordType::NS))
-                && m.authorities.iter().any(|r| at_apex(r, RecordType::SOA)) =>
-        {
-            m.answers
-                .push(Record::from_rdata(apex.clone(), 0, RData::NS(NS(apex.clone()))));
-        }
-        RecordType::DS
-            if !m.answers.iter().any(|r| {
-                matches!(&r.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().type_covered == RecordType::DS)
-            }) =>
-        {
-            m.answers.retain(|r| r.record_type() != RecordType::DS);
-        }
-        _ => {}
+/// Takes the DS records without a signature out of a chain answer to `q` (issue #2513). hickory 0.26.4 calls
+/// every such DS Bogus, also below an insecure parent, where nothing is signed. It secures nothing, and
+/// without it hickory asks whether the parent is insecure, so below a signed one the name stays Bogus.
+fn without_unsigned_ds(m: &mut Message, q: &Query) {
+    let signs_ds = |r: &Record| matches!(&r.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().type_covered == RecordType::DS);
+    if q.query_type() == RecordType::DS && !m.answers.iter().any(signs_ds) {
+        m.answers.retain(|r| r.record_type() != RecordType::DS);
     }
+}
+
+/// What the reply `m` to an NS query for `name` says about a zone that starts there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cut {
+    /// It has the NS records, or places the name in a zone above it by that zone's SOA.
+    Told,
+    /// The name owns the SOA, so it is a zone's, which doesn't return its NS records (issue #2513).
+    Hidden,
+    /// Neither. Some unsigned zones answer with nothing (#2590) or with an alias at their name (#2598), whose
+    /// reply has the target's SOA, if any.
+    Open,
+}
+
+fn cut_at(m: &Message, name: &Name) -> Cut {
+    let at_name = |r: &Record, t: RecordType| r.record_type() == t && r.name == *name;
+    let soa = |r: &Record| r.record_type() == RecordType::SOA && r.name.zone_of(name);
+    let alias = m.answers.iter().any(|r| at_name(r, RecordType::CNAME));
+    if m.all_sections().any(|r| at_name(r, RecordType::NS)) {
+        Cut::Told
+    } else if m.authorities.iter().any(|r| at_name(r, RecordType::SOA)) {
+        Cut::Hidden
+    } else if alias || !m.authorities.iter().any(soa) {
+        Cut::Open
+    } else {
+        Cut::Told
+    }
+}
+
+/// Whether the reply `m` to a DS query for `name` denies the DS with a record that an unsigned delegation
+/// there would have. An answer, such as an alias, makes the proofs those of another name. Only hickory
+/// verifies the record and that it is about `name`: this decides where it looks, not what it finds.
+fn delegation_claimed(m: &Message, name: &Name) -> bool {
+    let delegation = |types: &RecordTypeSet| {
+        types.contains(RecordType::NS) && !types.contains(RecordType::SOA) && !types.contains(RecordType::DS)
+    };
+    m.metadata.response_code == ResponseCode::NoError
+        && m.answers.is_empty()
+        && m.authorities.iter().any(|r| match &r.data {
+            RData::DNSSEC(DNSSECRData::NSEC(n)) => r.name == *name && delegation(n.type_set()),
+            RData::DNSSEC(DNSSECRData::NSEC3(n)) => n.opt_out() || delegation(n.type_set()),
+            _ => false,
+        })
 }
 
 impl Adapter {
@@ -1004,7 +1032,7 @@ impl Adapter {
         lowercase_signed_names(&mut resp);
         if of == Of::Chain {
             let mut m = resp.into_message();
-            show_insecure_delegations(&mut m, q);
+            without_unsigned_ds(&mut m, q);
             resp = DnsResponse::from_message(m).map_err(|e| self.fail(format!("a malformed answer: {e}")))?;
         }
         // hickory verifies this response next, as of `at` ([`AsOf`]).
@@ -1040,6 +1068,7 @@ impl Adapter {
         if !is_fallback && let Some((wire, by)) = self.shared.cache.get(&key) {
             self.note_answered(by.as_ref());
             self.record_chain(&q, &wire);
+            let wire = self.with_cut_shown(&q, wire).await;
             return self.respond(&q, wire, false, Of::Chain);
         }
         {
@@ -1052,7 +1081,7 @@ impl Adapter {
                 ));
             }
         }
-        let (wire, by) = match self.request_filled(&q).await {
+        let (wire, by) = match self.request_filled(&q, EMPTY_RETRIES).await {
             Ok(w) => w,
             Err(ResolveError::Unreachable(why)) => {
                 if let Ok(mut t) = self.trace.lock() {
@@ -1097,29 +1126,33 @@ impl Adapter {
     }
 
     /// Sends `q`, and again while the reply to a DNSKEY or DS query is empty ([`is_empty_reply`]), at most
-    /// [`EMPTY_RETRIES`] times. Resolvers sometimes answer so for a zone that has them (issue #2595), and
-    /// hickory calls a signed zone without them Bogus. Once per question: hickory asks for a zone's keys for
-    /// every signature, and a zone that never has them mustn't use up the check's requests. An empty reply stands when it is the last usable one.
-    async fn request_filled(&self, q: &Query) -> Result<(Vec<u8>, Option<Answered>), ResolveError> {
+    /// `retries` times. Resolvers sometimes answer so for a zone that has them (issue #2595), and hickory calls
+    /// a signed zone without them Bogus. An empty reply stands when it is the last usable one. A reply without
+    /// a record is remembered for this check: hickory asks for a zone's keys for every signature and walks up
+    /// a name more than once, which mustn't use up the check's requests.
+    async fn request_filled(&self, q: &Query, retries: usize) -> Result<Reply, ResolveError> {
+        let key = (q.name().to_lowercase().to_string(), u16::from(q.query_type()));
+        if let Ok(t) = self.trace.lock()
+            && let Some((_, got)) = t.empty.get(&key).filter(|(tried, _)| *tried >= retries)
+        {
+            return Ok(got.clone());
+        }
         let mut got = self.request(q).await?;
-        let empty = |wire: &[u8]| Message::from_vec(wire).is_ok_and(|m| is_empty_reply(&m));
-        if !matches!(q.query_type(), RecordType::DNSKEY | RecordType::DS) || !empty(&got.0) {
-            return Ok(got);
-        }
-        if let Ok(mut t) = self.trace.lock() {
-            if t.refilled.iter().any(|r| same_question(r, q)) {
-                return Ok(got);
-            }
-            t.refilled.push(q.clone());
-        }
-        for _ in 0..EMPTY_RETRIES {
-            if !empty(&got.0) {
+        let read = |wire: &[u8]| Message::from_vec(wire).ok().filter(usable_rcode);
+        let refill = matches!(q.query_type(), RecordType::DNSKEY | RecordType::DS);
+        for _ in 0..retries {
+            if !(refill && read(&got.0).is_some_and(|m| is_empty_reply(&m))) {
                 break;
             }
             match self.request(q).await {
-                Ok(again) if Message::from_vec(&again.0).is_ok_and(|m| usable_rcode(&m)) => got = again,
+                Ok(again) if read(&again.0).is_some() => got = again,
                 _ => break,
             }
+        }
+        if read(&got.0).is_some_and(|m| m.answers.is_empty() && m.authorities.is_empty())
+            && let Ok(mut t) = self.trace.lock()
+        {
+            t.empty.insert(key, (retries, got.clone()));
         }
         Ok(got)
     }
@@ -1149,43 +1182,70 @@ impl Adapter {
             .await
     }
 
-    /// The chain answer `wire` to `q`, with an NS record where the reply to an NS query is empty, without
-    /// even an SOA, and the name's DS is denied with proof records: hickory then takes the zone cut for
-    /// there and checks that proof, as after [`show_insecure_delegations`] (issue #2590). Such a server
-    /// answers so for every name, so the DS tells the cut from the names below it.
+    /// The chain answer `wire` to `q`, or for an NS query a reply with an NS record, where a zone starts at
+    /// the name without showing them ([`cut_at`]): when that is open, where the name's DS is denied as at an
+    /// unsigned delegation ([`delegation_claimed`]). hickory 0.26.4 finds a zone only by its NS records and
+    /// takes any other for a part of the zone above. It reads nothing of the record but its owner, then asks
+    /// for the DS itself and verifies the parent's proof. Can go with a hickory release that walks by DS (its
+    /// pull request 4281).
     async fn with_cut_shown(&self, q: &Query, wire: Vec<u8>) -> Vec<u8> {
-        let read = |w: &[u8]| {
-            Message::from_vec(w)
-                .ok()
-                .filter(|m| m.metadata.response_code == ResponseCode::NoError)
-        };
-        let Some(mut m) = read(&wire).filter(|m| q.query_type() == RecordType::NS && is_empty_reply(m))
-        else {
-            return wire;
-        };
-        let ds = Query::query(q.name().clone(), RecordType::DS);
-        let key = (ds.name().to_lowercase().to_string(), u16::from(RecordType::DS));
-        let reply = match self.shared.cache.get(&key) {
-            Some((w, _)) => read(&w),
-            // A failure here is no failure of the validation: hickory goes on above the name.
-            None => match self.request(&ds).await {
-                Ok((w, by)) => read(&w).inspect(|m| self.shared.cache.put(key, w.clone(), by, cache_ttl(m))),
-                Err(_) => None,
-            },
-        };
-        let denied = reply.is_some_and(|m| {
-            !m.answers.iter().any(|r| r.record_type() == RecordType::DS)
-                && m.authorities
-                    .iter()
-                    .any(|r| matches!(r.record_type(), RecordType::NSEC | RecordType::NSEC3))
-        });
-        if !denied {
+        let name = q.name();
+        if q.query_type() != RecordType::NS || name.is_root() {
             return wire;
         }
-        let name = q.name().clone();
-        m.answers
-            .push(Record::from_rdata(name.clone(), 0, RData::NS(NS(name))));
+        let Ok(mut m) = Message::from_vec(&wire) else {
+            return wire;
+        };
+        let shown = match cut_at(&m, name) {
+            Cut::Told => false,
+            Cut::Hidden => true,
+            // Some servers answer every query with nothing. An empty reply from one isn't asked for again: a
+            // long name would use up the check's requests.
+            Cut::Open => {
+                let silent = m.answers.is_empty() && m.authorities.is_empty();
+                self.unsigned_delegation(name, silent).await
+            }
+        };
+        if !shown {
+            return wire;
+        }
+        m.metadata.response_code = ResponseCode::NoError;
+        m.answers = vec![Record::from_rdata(name.clone(), 0, RData::NS(NS(name.clone())))];
+        m.authorities.clear();
         m.to_vec().unwrap_or(wire)
+    }
+
+    /// Whether the DS of `name`, asked for or cached, is denied as at an unsigned delegation. `silent`: an
+    /// empty reply isn't asked for again. After a failure hickory goes on above the name, and only a Bogus
+    /// verdict is held back for it ([`Trace::cut_unknown`]).
+    async fn unsigned_delegation(&self, name: &Name, silent: bool) -> bool {
+        let ds = Query::query(name.clone(), RecordType::DS);
+        let key = (name.to_lowercase().to_string(), u16::from(RecordType::DS));
+        if let Some((w, by)) = self.shared.cache.get(&key) {
+            self.note_answered(by.as_ref());
+            return Message::from_vec(&w).is_ok_and(|m| delegation_claimed(&m, name));
+        }
+        let asked = self
+            .request_filled(&ds, if silent { 0 } else { EMPTY_RETRIES })
+            .await;
+        if matches!(asked, Err(ResolveError::Unreachable(_)))
+            && let Ok(mut t) = self.trace.lock()
+        {
+            t.unreachable = true;
+        }
+        let reply = asked.ok().and_then(|(wire, by)| {
+            self.note_answered(by.as_ref());
+            let m = Message::from_vec(&wire).ok().filter(usable_rcode)?;
+            Some((m, wire, by))
+        });
+        let Some((m, wire, by)) = reply else {
+            if let Ok(mut t) = self.trace.lock() {
+                t.cut_unknown = true;
+            }
+            return false;
+        };
+        self.shared.cache.put(key, wire, by, cache_ttl(&m));
+        delegation_claimed(&m, name)
     }
 }
 
@@ -2480,6 +2540,10 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
     }
     if outcome.is_none() && v.failed.is_none() {
         v.failed = err_text.clone();
+    }
+    if outcome == Some(Outcome::Bogus) && t.cut_unknown {
+        v.failed
+            .get_or_insert_with(|| "a DS query that looks for the zone failed".into());
     }
     v.outcome = outcome;
     if matches!(outcome, Some(Outcome::Bogus) | Some(Outcome::Indeterminate)) {
