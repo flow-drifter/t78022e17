@@ -1201,6 +1201,10 @@ impl DnsHandle for Adapter {
 /// The outcome of hickory's result for `query`.
 fn outcome_of(result: &Result<DnsResponse, NetError>) -> (Option<Outcome>, Option<String>) {
     match result {
+        Ok(m) if lacks_its_soa(m) => (
+            Some(Outcome::Bogus),
+            Some("NXDOMAIN without its zone's verified SOA".into()),
+        ),
         Ok(m) => {
             let answers: Vec<&Record> = m
                 .answers
@@ -1266,6 +1270,27 @@ fn with_gaps_filled(result: Result<DnsResponse, NetError>) -> Result<DnsResponse
         *proof = Proof::Insecure;
     }
     result
+}
+
+/// Whether `m`, as hickory judged it, is an NXDOMAIN proved by NSEC records without the verified SOA of a
+/// zone, which such a denial has (RFC 2308 §2.1). An SOA that another zone than its owner signed is of no
+/// zone.
+fn lacks_its_soa(m: &Message) -> bool {
+    let verified = |t: RecordType| {
+        m.authorities
+            .iter()
+            .filter(move |r| r.proof == Proof::Secure && r.record_type() == t)
+    };
+    let of_its_zone = |soa: &Record| {
+        verified(RecordType::RRSIG).any(|s| {
+            s.name == soa.name
+                && matches!(&s.data, RData::DNSSEC(DNSSECRData::RRSIG(g))
+                    if g.input().type_covered == RecordType::SOA && g.input().signer_name == soa.name)
+        })
+    };
+    m.metadata.response_code == ResponseCode::NXDomain
+        && verified(RecordType::NSEC).next().is_some()
+        && !(verified(RecordType::SOA).next().is_some() && verified(RecordType::SOA).all(of_its_zone))
 }
 
 /// A hash in the text NSEC3 owners have (RFC 4648 base32hex, lowercase), which sorts as the hash does.
@@ -3038,12 +3063,13 @@ mod tests {
     /// every condition met. With any one of them missing the answer stays Bogus.
     #[test]
     fn an_opt_out_gap_needs_every_condition() {
+        const ITERATIONS: u16 = 0;
         use hickory_net::proto::dnssec::Nsec3HashAlgorithm;
         use hickory_net::proto::dnssec::rdata::NSEC3;
         const ZONE: &str = "v4.zone.test.";
         const NAME: &str = "a.gap.v4.zone.test.";
         let hash = |name: &str| {
-            let h = Nsec3HashAlgorithm::SHA1.hash(&[], &n(name), 0).unwrap();
+            let h = Nsec3HashAlgorithm::SHA1.hash(&[], &n(name), ITERATIONS).unwrap();
             h.as_ref().to_vec()
         };
         // One off a hash: the ends of the smallest range that covers it.
@@ -3064,7 +3090,7 @@ mod tests {
                 let d = NSEC3::try_new(
                     Nsec3HashAlgorithm::SHA1,
                     opt_out,
-                    0,
+                    ITERATIONS,
                     vec![],
                     next,
                     types.iter().copied(),
