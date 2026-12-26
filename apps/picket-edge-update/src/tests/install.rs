@@ -6,7 +6,7 @@ use std::path::Path;
 use super::{mode, mutating};
 use crate::accounts::{PICKET_GID, PICKET_UID, SYSUSERS_CONF};
 use crate::system::System;
-use crate::testing::World;
+use crate::testing::{World, mkdir_mode};
 use crate::units::{
     ACCOUNTS, EDGE, HELPER, NAMES_PATH, NAMES_SERVICE, TIMESYNC_PATH, TIMESYNC_SERVICE, UPDATE_PATH,
     UPDATE_SERVICE,
@@ -399,8 +399,8 @@ fn retires_unlisted_units_but_not_core_or_masks_and_deletes_a_leftover_snapshot(
         w.real("/etc/systemd/system/picket-edge-gone.service"),
     )
     .unwrap();
-    std::fs::create_dir_all(w.real("/data/picket/bin/.units-prev/units")).unwrap();
-    std::fs::create_dir_all(w.real("/data/picket/bin/.units-prev.tmp")).unwrap();
+    mkdir_mode(&w.root, "/data/picket/bin/.units-prev/units", 0o755);
+    mkdir_mode(&w.root, "/data/picket/bin/.units-prev.tmp", 0o755);
     w.sys.clear_calls();
     w.install("1.4.0", false).unwrap();
     assert_eq!(
@@ -517,7 +517,7 @@ fn data_dir_or_ssd_dir_overlapping_root_owned_paths_is_refused() {
 fn a_data_dir_under_a_directory_another_user_can_change_is_refused() {
     for loose in ["owned", "writable"] {
         let w = World::new();
-        crate::testing::mkdir_mode(&w.root, "/srv/edge", 0o755);
+        mkdir_mode(&w.root, "/srv/edge", 0o755);
         if loose == "owned" {
             w.sys.set_owner("/srv/edge", 880, 880);
         } else {
@@ -527,7 +527,7 @@ fn a_data_dir_under_a_directory_another_user_can_change_is_refused() {
             )
             .unwrap();
         }
-        std::fs::create_dir_all(w.real("/etc/systemd/system")).unwrap();
+        mkdir_mode(&w.root, "/etc/systemd/system", 0o755);
         std::os::unix::fs::symlink(w.real("/etc/systemd/system"), w.real("/srv/edge/link")).unwrap();
         std::fs::write(
             w.real("/data/picket/etc/edge.json"),
@@ -840,7 +840,7 @@ fn a_data_dir_parent_left_unfinished_is_finished_by_the_rerun() {
 
     // Under a setgid parent the new directory inherits the bit (3700); it is still finished.
     let w = World::new();
-    std::fs::create_dir_all(w.real("/srv")).unwrap();
+    mkdir_mode(&w.root, "/srv", 0o755);
     std::fs::set_permissions(w.real("/srv"), std::fs::Permissions::from_mode(0o2755)).unwrap();
     set_data_dir(&w, "/srv/new/picket");
     w.sys.st.borrow_mut().fail_chown.insert("/srv/new".into());
@@ -857,7 +857,7 @@ fn a_data_dir_parent_left_unfinished_is_finished_by_the_rerun() {
 fn a_current_link_aimed_outside_bin_is_repaired() {
     let w = World::new();
     w.install("1.4.0", false).unwrap();
-    std::fs::create_dir_all(w.real("/elsewhere/1.4.0")).unwrap();
+    mkdir_mode(&w.root, "/elsewhere/1.4.0", 0o755);
     let cur = w.real("/data/picket/bin/current");
     std::fs::remove_file(&cur).unwrap();
     std::os::unix::fs::symlink(w.real("/elsewhere/1.4.0"), &cur).unwrap();
@@ -1007,7 +1007,7 @@ mod ssd {
     #[test]
     fn a_foreign_marker_is_left_alone() {
         let w = ssd_world();
-        std::fs::create_dir_all(w.real("/volume1/.picket")).unwrap();
+        mkdir_mode(&w.root, "/volume1/.picket", 0o755);
         w.sys.set_owner("/volume1/.picket", 880, 880);
         let foreign = "0123456789abcdef0123456789abcdef\n";
         std::fs::write(w.real("/volume1/.picket/.picket-ssd"), foreign).unwrap();
@@ -1078,7 +1078,7 @@ mod ssd {
     #[test]
     fn one_bad_entry_does_not_stop_the_install() {
         let w = ssd_world();
-        std::fs::create_dir_all(w.real("/volume1/.picket")).unwrap();
+        mkdir_mode(&w.root, "/volume1/.picket", 0o755);
         w.sys.set_owner("/volume1/.picket", 880, 880);
         std::os::unix::fs::symlink("/etc", w.real("/volume1/.picket/spool")).unwrap();
         let rep = w.install("1.4.0", false).unwrap();
@@ -1108,7 +1108,7 @@ mod ssd {
 
         // 1. Nested path under `/volume/<uuid>`: `/volume/<uuid>/.srv/picket`.
         let w = World::new();
-        std::fs::create_dir_all(w.real(format!("{VOL}/.srv"))).unwrap();
+        mkdir_mode(&w.root, format!("{VOL}/.srv"), 0o755);
         w.sys.st.borrow_mut().mountinfo = MOUNTINFO.into();
         w.write_edge_json(Some(&format!("{VOL}/.srv/picket")));
         let rep = w.install("1.4.0", false).unwrap();
@@ -1123,7 +1123,7 @@ mod ssd {
 
         // 2. Symlinked `/srv -> /volume/<uuid>/.srv` with `ssd_dir = "/srv/picket"`.
         let w = World::new();
-        std::fs::create_dir_all(w.real(format!("{VOL}/.srv"))).unwrap();
+        mkdir_mode(&w.root, format!("{VOL}/.srv"), 0o755);
         std::os::unix::fs::symlink(format!("{VOL}/.srv"), w.real("/srv")).unwrap();
         w.sys.st.borrow_mut().mountinfo = MOUNTINFO.into();
         w.write_edge_json(Some("/srv/picket"));
@@ -1163,7 +1163,7 @@ mod ssd {
         // `ReadWritePaths` for either `/data` or `/srv` (preventing systemd from following `/srv`
         // into a root-owned path under `ProtectSystem=strict`).
         let w = World::new();
-        std::fs::create_dir_all(w.real("/data/picket/helper")).unwrap();
+        mkdir_mode(&w.root, "/data/picket/helper", 0o755);
         std::os::unix::fs::symlink("/data/picket/helper", w.real("/srv")).unwrap();
         w.sys.st.borrow_mut().mountinfo = MOUNTINFO.into();
         w.write_edge_json(Some("/srv/picket"));
@@ -1192,7 +1192,7 @@ mod ssd {
         // 7. Symlinked `/srv` pointing onto `data_dir`'s filesystem (`/data/other`) emits NO
         // `ReadWritePaths=-/srv`.
         let w = World::new();
-        std::fs::create_dir_all(w.real("/data/other")).unwrap();
+        mkdir_mode(&w.root, "/data/other", 0o755);
         std::os::unix::fs::symlink("/data/other", w.real("/srv")).unwrap();
         w.sys.st.borrow_mut().mountinfo = MOUNTINFO.into();
         w.write_edge_json(Some("/srv/picket"));
@@ -1234,6 +1234,110 @@ mod ssd {
         }
     }
 
+    const VOLUME: &str = "/volume/01234567-89ab-cdef-0123-456789abcdef";
+
+    /// A Cloud Gateway's own directories: `/srv` links to `.srv` on the drive.
+    fn gateway(srv_mode: u32) -> World {
+        let w = World::new();
+        for (dir, mode) in [
+            ("/volume", 0o755),
+            (VOLUME, 0o755),
+            (&format!("{VOLUME}/.srv"), srv_mode),
+        ] {
+            mkdir_mode(&w.root, dir, mode);
+        }
+        std::os::unix::fs::symlink(format!("{VOLUME}/.srv"), w.real("/srv")).unwrap();
+        w.sys.st.borrow_mut().mountinfo = format!(
+            "22 1 179:2 / / rw - ext4 /dev/root rw\n\
+             30 22 179:5 / /data rw - ext4 /dev/mmcblk0p5 rw\n\
+             40 22 259:1 / {VOLUME} rw - ext4 /dev/md3 rw\n"
+        );
+        w
+    }
+
+    /// Without an `ssd_dir`, and with the same path written out. The folder at the end is the edge's own
+    /// and isn't judged, also when install runs again.
+    #[test]
+    fn a_gateways_own_directories_pass_the_check_on_the_way_to_the_ssd() {
+        for ssd_dir in [None, Some("/srv/picket")] {
+            let w = gateway(0o755);
+            w.write_edge_json(ssd_dir);
+            for _ in 0..2 {
+                let rep = w.install("1.4.0", false).unwrap();
+                assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+                let picket = format!("{VOLUME}/.srv/picket");
+                assert_eq!(w.sys.owner_of(&picket), (880, 880));
+                assert_eq!(mode(&w.real(&picket)), 0o750);
+                let rw = format!("ReadWritePaths=-{VOLUME}\n");
+                assert!(w.unit_text(EDGE).unwrap().contains(&rw));
+                assert!(w.units()[EDGE].contains(&rw));
+            }
+        }
+    }
+
+    #[test]
+    fn a_directory_others_can_change_on_the_way_to_the_ssd_is_refused() {
+        let refused = |w: &World, dir: &str, what: &str| {
+            let rep = w.install("1.4.0", false).unwrap();
+            assert!(
+                rep.warnings.iter().any(
+                    |x| x.contains(&format!("{dir} is ")) && x.contains("Correct that directory's owner")
+                ),
+                "{what}: {:?}",
+                rep.warnings
+            );
+            assert!(
+                !w.unit_text(EDGE).unwrap().contains("ReadWritePaths=-/volume"),
+                "{what}"
+            );
+            assert!(!w.units()[EDGE].contains("ReadWritePaths=-/volume"), "{what}");
+        };
+        for ssd_dir in [None, Some("/srv/picket")] {
+            let w = gateway(0o777);
+            w.write_edge_json(ssd_dir);
+            let srv = format!("{VOLUME}/.srv");
+            refused(&w, &srv, &format!("{ssd_dir:?}"));
+            assert!(!w.exists(format!("{srv}/picket")));
+
+            // The same after an install that had found nothing wrong.
+            let w = gateway(0o755);
+            w.write_edge_json(ssd_dir);
+            w.install("1.4.0", false).unwrap();
+            assert!(w.units()[EDGE].contains("ReadWritePaths=-/volume"));
+            mkdir_mode(&w.root, &srv, 0o777);
+            assert!(!w.units()[EDGE].contains("ReadWritePaths=-/volume"));
+            refused(&w, &srv, &format!("{ssd_dir:?}, later"));
+        }
+        for (owner, mode) in [(1000, 0o755), (0, 0o775)] {
+            let w = World::new();
+            mkdir_mode(&w.root, "/volume1/shared", mode);
+            mkdir_mode(&w.root, "/volume1/shared/a", 0o755);
+            w.sys.set_owner("/volume1/shared", owner, 0);
+            w.write_edge_json(Some("/volume1/shared/a/picket"));
+            refused(&w, "/volume1/shared", "by hand");
+            assert!(!w.exists("/volume1/shared/a/picket"));
+        }
+    }
+
+    /// The dangling link of a gateway whose drive isn't there: absent, not refused.
+    #[test]
+    fn an_absent_drive_is_not_a_refused_one() {
+        let w = gateway(0o755);
+        w.write_edge_json(None);
+        w.install("1.4.0", false).unwrap();
+        std::fs::remove_dir_all(w.real(VOLUME)).unwrap();
+        w.sys.st.borrow_mut().mountinfo = "22 1 179:2 / / rw - ext4 /dev/root rw\n\
+             30 22 179:5 / /data rw - ext4 /dev/mmcblk0p5 rw\n"
+            .into();
+        let rep = w.install("1.4.0", false).unwrap();
+        assert!(
+            rep.warnings.iter().any(|x| x.contains("can't resolve /srv")),
+            "{:?}",
+            rep.warnings
+        );
+        assert!(w.unit_text(EDGE).unwrap().contains("ReadWritePaths=-/srv\n"));
+    }
+
     /// Ancestor symlink replacement after validation never redirects writes outside the validated
     /// SSD directory, and unmount/remount or wrong-device races are caught before writing.
     #[test]
@@ -1251,7 +1355,7 @@ mod ssd {
         let w = World::new();
         let orig_a = w.real(format!("{VOL}/user/a"));
         let moved_a = w.real(format!("{VOL}/user/a.orig"));
-        std::fs::create_dir_all(w.real(format!("{VOL}/user/a/systemd/system"))).unwrap();
+        mkdir_mode(&w.root, format!("{VOL}/user/a/systemd/system"), 0o755);
         w.sys.st.borrow_mut().mountinfo = MOUNTINFO.into();
         w.write_edge_json(Some(&format!("{VOL}/user/a/systemd/system/picket")));
         let orig_a_clone = orig_a.clone();
@@ -1273,7 +1377,7 @@ mod ssd {
 
         // 2. Unmount between opening the parent and checking mountinfo refuses without writing.
         let w = World::new();
-        std::fs::create_dir_all(w.real(format!("{VOL}/.srv"))).unwrap();
+        mkdir_mode(&w.root, format!("{VOL}/.srv"), 0o755);
         w.sys.st.borrow_mut().mountinfo = MOUNTINFO.into();
         w.write_edge_json(Some(&format!("{VOL}/.srv/picket")));
         w.sys.on_checkpoint("ssd_parent_opened", move |sys| {
@@ -1296,7 +1400,7 @@ mod ssd {
         // 3. Parent opened on rootfs (mount id 22) while mountinfo claims SSD (mount id 40)
         // (unmounted at open, remounted before mountinfo) is caught by the opened handle's mount ID.
         let w = World::new();
-        std::fs::create_dir_all(w.real(format!("{VOL}/.srv"))).unwrap();
+        mkdir_mode(&w.root, format!("{VOL}/.srv"), 0o755);
         w.sys.st.borrow_mut().mountinfo = MOUNTINFO.into();
         w.sys.set_mount_id(&format!("{VOL}/.srv"), 22);
         w.write_edge_json(Some(&format!("{VOL}/.srv/picket")));
@@ -1318,7 +1422,7 @@ mod ssd {
             ((0, 0), "owned by uid 0"),
         ] {
             let w = World::new();
-            std::fs::create_dir_all(w.real(format!("{VOL}/.srv/picket"))).unwrap();
+            mkdir_mode(&w.root, format!("{VOL}/.srv/picket"), 0o755);
             w.sys.st.borrow_mut().mountinfo = MOUNTINFO.into();
             w.sys.set_owner(&format!("{VOL}/.srv/picket"), owner.0, owner.1);
             w.sys.set_mount_id(&format!("{VOL}/.srv/picket"), 30);
@@ -1350,8 +1454,8 @@ mod ssd {
 41 22 259:2 / /volume/00000000-0000-4000-8000-00000000000b rw,relatime shared:10 - ext4 /dev/md4 rw
 ";
         let w = World::new();
-        std::fs::create_dir_all(w.real(format!("{VOL_A}/.srv"))).unwrap();
-        std::fs::create_dir_all(w.real(format!("{VOL_B}/.srv"))).unwrap();
+        mkdir_mode(&w.root, format!("{VOL_A}/.srv"), 0o755);
+        mkdir_mode(&w.root, format!("{VOL_B}/.srv"), 0o755);
         std::os::unix::fs::symlink(format!("{VOL_A}/.srv"), w.real("/srv")).unwrap();
         w.sys.st.borrow_mut().mountinfo = TWO_MOUNTS.into();
         w.write_edge_json(Some("/srv/picket"));
@@ -1409,7 +1513,7 @@ mod ssd {
         // 7. An overmount at `VOL` (id 50) hiding an older mount (id 40) and its child mount at
         // `VOL/.srv` (id 41) still validates and prepares on the visible overmount (id 50).
         let w = World::new();
-        std::fs::create_dir_all(w.real(format!("{VOL}/.srv"))).unwrap();
+        mkdir_mode(&w.root, format!("{VOL}/.srv"), 0o755);
         w.sys.st.borrow_mut().mountinfo = format!(
             "22 1 179:2 / / rw - ext4 /dev/root rw\n\
              30 22 179:5 / /data rw - ext4 /dev/mmcblk0p5 rw\n\
@@ -1430,7 +1534,7 @@ mod ssd {
         // 8. An unreadable mount table is treated as `Forbidden`, never falling back to
         // `ReadWritePaths=-<parent>` (since filesystem separation from `data_dir` can't be verified).
         let w = World::new();
-        std::fs::create_dir_all(w.real(format!("{VOL}/.srv"))).unwrap();
+        mkdir_mode(&w.root, format!("{VOL}/.srv"), 0o755);
         w.sys.st.borrow_mut().fail_mountinfo = true;
         w.write_edge_json(Some(&format!("{VOL}/.srv/picket")));
         let rep = w.install("1.4.0", false).unwrap();
@@ -1471,7 +1575,7 @@ mod ssd {
 31 22 0:25 / /run rw - tmpfs tmpfs rw
 ";
         let w = World::new();
-        std::fs::create_dir_all(w.real("/run/media/ssd")).unwrap();
+        mkdir_mode(&w.root, "/run/media/ssd", 0o755);
         w.sys.st.borrow_mut().mountinfo = tmpfs_mounts.into();
         w.write_edge_json(Some("/run/media/ssd/picket"));
         let rep = w.install("1.4.0", false).unwrap();
@@ -1485,7 +1589,7 @@ mod ssd {
         assert!(!w.units()[EDGE].contains("ReadWritePaths=-/run\n"));
 
         let w = World::new();
-        std::fs::create_dir_all(w.real("/run")).unwrap();
+        mkdir_mode(&w.root, "/run", 0o755);
         w.sys.st.borrow_mut().mountinfo = tmpfs_mounts.into();
         w.write_edge_json(Some("/run/picket"));
         let rep = w.install("1.4.0", false).unwrap();
@@ -1654,7 +1758,7 @@ fn a_source_directory_others_can_change_is_refused() {
 fn an_existing_ssd_folder_of_someone_else_is_left_alone() {
     use std::os::unix::fs::PermissionsExt;
     let w = ssd_world();
-    std::fs::create_dir_all(w.real("/volume1/.picket/bundles")).unwrap();
+    mkdir_mode(&w.root, "/volume1/.picket/bundles", 0o755);
     std::fs::set_permissions(w.real("/volume1/.picket"), std::fs::Permissions::from_mode(0o755)).unwrap();
     w.sys.set_owner("/volume1/.picket", 0, 0);
     w.sys.set_owner("/volume1/.picket/bundles", 0, 0);
@@ -1757,7 +1861,7 @@ mod auto_ssd {
     }
 
     fn link_srv(w: &World, vol: &str, mountinfo: &str) {
-        std::fs::create_dir_all(w.real(format!("{vol}/.srv"))).unwrap();
+        mkdir_mode(&w.root, format!("{vol}/.srv"), 0o755);
         if w.exists("/srv") {
             std::fs::remove_file(w.real("/srv")).unwrap();
         }
@@ -1898,7 +2002,7 @@ mod auto_ssd {
                     } else {
                         "/data/other"
                     };
-                    std::fs::create_dir_all(w.real(to)).unwrap();
+                    mkdir_mode(&w.root, to, 0o755);
                     std::fs::remove_file(&srv).unwrap();
                     std::os::unix::fs::symlink(to, &srv).unwrap();
                 }
@@ -1989,7 +2093,7 @@ mod auto_ssd {
         assert_eq!(granted(&w), None);
 
         w.write_edge_json(Some(&format!("{VOL}/user/picket")));
-        std::fs::create_dir(w.real(format!("{VOL}/user"))).unwrap();
+        mkdir_mode(&w.root, format!("{VOL}/user"), 0o755);
         let rep = w.install("1.4.0", false).unwrap();
         assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
         assert!(w.exists(format!("{VOL}/user/picket/.picket-ssd")));

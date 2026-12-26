@@ -19,7 +19,8 @@ use crate::hostinfo;
 use crate::lock::{self, LOCK_WAIT, LockError};
 use crate::platform::{
     LAYOUT, Layout, Purpose, SSD_ID, Settings, SsdMount, UNIT_DIR, check_host, check_root_only,
-    check_ssd_dir, check_ssd_mount_point, load_settings, ssd_recorded_in, unmounted_ssd_mount_state,
+    check_ssd_dir, check_ssd_mount_point, load_settings, open_ssd_parent, ssd_recorded_in,
+    unmounted_ssd_mount_state,
 };
 use crate::release::{BINARIES, INSTALLED_MODE};
 use crate::result;
@@ -1031,7 +1032,8 @@ pub(crate) fn parse_id(bytes: &[u8]) -> Option<String> {
 /// warning; one bad entry doesn't stop the rest or the install.
 ///
 /// Without an `ssd_dir` on UniFi, a gateway with no drive is no problem: unless an earlier install
-/// recorded one, it says nothing and the edge gets no SSD.
+/// recorded one, it says nothing and the edge gets no SSD, unless it refuses a directory others can
+/// change.
 fn ssd(
     root: &Root,
     sys: &dyn System,
@@ -1045,10 +1047,12 @@ fn ssd(
     };
     let drive = match find_drive(root, sys, layout, settings, ssd, data) {
         Ok(d) => d,
-        Err(_) if settings.ssd_auto && !ssd_recorded_in(data) => return SsdMount::Forbidden,
-        Err((state, why)) => {
-            rep.warnings.push(format!("SSD: {why}"));
-            return state;
+        Err(none) if settings.ssd_auto && !none.unsafe_dir && !ssd_recorded_in(data) => {
+            return SsdMount::Forbidden;
+        }
+        Err(none) => {
+            rep.warnings.push(format!("SSD: {}", none.why));
+            return none.mount;
         }
     };
     let prepared = prepare_ssd(sys, settings, ssd, &drive, data, rep);
@@ -1057,6 +1061,15 @@ fn ssd(
         return SsdMount::Forbidden;
     }
     prepared
+}
+
+/// Why there is no drive for `ssd_dir`.
+struct NoDrive {
+    /// What the units get.
+    mount: SsdMount,
+    why: String,
+    /// A directory on the way can be changed by others: said even if no drive was ever recorded.
+    unsafe_dir: bool,
 }
 
 /// The drive `ssd_dir` goes on.
@@ -1079,8 +1092,13 @@ fn find_drive(
     settings: &Settings,
     ssd: &str,
     data: &Dir,
-) -> std::result::Result<Drive, (SsdMount, String)> {
-    let refused = |why: String| (SsdMount::Forbidden, why);
+) -> std::result::Result<Drive, NoDrive> {
+    let none = |mount, why| NoDrive {
+        mount,
+        why,
+        unsafe_dir: false,
+    };
+    let refused = |why: String| none(SsdMount::Forbidden, why);
     let advice = if settings.ssd_auto {
         "Check the SSD mount point with findmnt. Re-run install once the SSD is mounted, or run \
          `picket-edge setup --ssd-dir none` if this gateway has none any more."
@@ -1099,14 +1117,23 @@ fn find_drive(
         .map(|d| d.logical().to_string_lossy().into_owned())
         .unwrap_or_else(|| settings.data_dir.clone());
     let unmounted = || unmounted_ssd_mount_state(root, layout, ssd, &settings.data_dir, &resolved_data);
-    let parent_dir = fsx::resolve_dir(root, parent).map_err(|e| {
+    let parent_dir = open_ssd_parent(root, sys, parent).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            return NoDrive {
+                unsafe_dir: true,
+                ..refused(format!(
+                    "{e}; not preparing {ssd}. Every directory on the way to it must belong to root, and only \
+                     root may write in it. Correct that directory's owner or mode, then re-run install."
+                ))
+            };
+        }
         let state = if e.kind() == std::io::ErrorKind::NotFound {
             unmounted()
         } else {
             SsdMount::Forbidden
         };
         let parent = parent.display();
-        (
+        none(
             state,
             format!("can't resolve {parent}: {e}; not preparing {ssd}. {advice}"),
         )
@@ -1139,7 +1166,7 @@ fn find_drive(
             | hostinfo::SsdMountError::SameFilesystem(_)
             | hostinfo::SsdMountError::NotAutomatic(_) => SsdMount::Forbidden,
         };
-        (state, format!("{why}; not preparing {ssd}. {advice}"))
+        none(state, format!("{why}; not preparing {ssd}. {advice}"))
     })?;
     check_ssd_mount_point(layout, &mount.mount_point, &settings.data_dir, &resolved_data).map_err(|e| {
         refused(format!(

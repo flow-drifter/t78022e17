@@ -123,6 +123,12 @@ pub fn relay_logs() {
     }));
 }
 
+/// `text` for a terminal or a log line, with every control character replaced. For names and messages
+/// that didn't come from the updater itself.
+pub(crate) fn printable(text: &str) -> String {
+    text.replace(char::is_control, "\u{fffd}")
+}
+
 /// One line to the journal (stderr under systemd), or to the edge's relay ([`relay_logs`]).
 pub fn log(msg: &str) {
     emit(&format!("picket-edge-update: {msg}"));

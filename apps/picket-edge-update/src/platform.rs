@@ -100,6 +100,8 @@ pub struct Settings {
     pub ssd_mount: SsdMount,
     /// minisign public keys (base64).
     pub release_keys: Vec<String>,
+    /// Whether an update the edge asks for may be installed. `install` by hand always may.
+    pub updates_enabled: bool,
     /// Why defaults replaced something from `edge.json`, for the journal.
     pub notes: Vec<String>,
     /// Why `edge.json`, though it is there, couldn't be read (`Update` only). The keys it may name are
@@ -115,6 +117,7 @@ impl Settings {
             ssd_auto: false,
             ssd_mount: SsdMount::FallbackParent,
             release_keys: default_release_keys(),
+            updates_enabled: true,
             notes: Vec::new(),
             unread: None,
         }
@@ -193,6 +196,15 @@ pub fn unmounted_ssd_mount_state(
     SsdMount::FallbackParent
 }
 
+/// Opens `parent`, `ssd_dir`'s parent. Every directory on the way must be one only root can change, as
+/// for `data_dir`; [`std::io::ErrorKind::PermissionDenied`] says which isn't.
+pub fn open_ssd_parent(root: &Root, sys: &dyn System, parent: &Path) -> std::io::Result<Dir> {
+    fsx::resolve_existing_dir_checked(root, parent, &mut |d| {
+        check_root_only(sys, &d.metadata()?, d.logical(), false)
+            .map_err(|why| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why))
+    })
+}
+
 /// Resolves `ssd_dir`'s parent (following symlinks inside `root`) to its containing non-root SSD
 /// mount point from `mountinfo`, verifying the opened directory's mount ID matches that visible
 /// mount, its filesystem differs from `data_dir`'s, and neither the target nor the containing
@@ -215,7 +227,7 @@ pub fn resolve_ssd_mount(
         .as_ref()
         .and_then(|d| d.logical().to_str().map(str::to_string))
         .unwrap_or_else(|| data_dir.to_string());
-    let parent_dir = match fsx::resolve_dir(root, parent) {
+    let parent_dir = match open_ssd_parent(root, sys, parent) {
         Ok(d) => d,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return unmounted_ssd_mount_state(root, layout, ssd_dir, data_dir, &resolved_data);
@@ -329,6 +341,7 @@ struct EdgeJson {
     data_dir: Option<String>,
     ssd_dir: Option<String>,
     release_keys: Option<Vec<String>>,
+    updates_enabled: Option<bool>,
 }
 
 const EDGE_JSON_MAX: u64 = 1024 * 1024;
@@ -418,6 +431,9 @@ pub fn load_settings(
                     "{} is invalid ({e}); using the defaults",
                     layout.edge_json
                 ));
+                // A mistake in another field doesn't allow what this one forbids.
+                let fields: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                s.updates_enabled = fields["updates_enabled"].as_bool().unwrap_or(true);
                 return Ok(s);
             }
         },
@@ -453,6 +469,7 @@ pub fn load_settings(
         s.notes.push(format!("{e}; using the default"));
         s.data_dir = layout.default_data_dir.to_string();
     }
+    s.updates_enabled = parsed.updates_enabled.unwrap_or(true);
     load_ssd(root, layout, sys, purpose, parsed.ssd_dir.is_none(), &mut s)?;
     if let Some(mut keys) = parsed.release_keys {
         if keys.len() > MAX_KEYS {
