@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -9,6 +10,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
+import { flushSync } from "react-dom";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Dialog } from "@base-ui/react/dialog";
 import { ArrowLeft, MonitorSmartphone, Router, Search, X } from "lucide-react";
@@ -1167,6 +1169,11 @@ function handleLivePopState(
 }
 
 const PRESET_REFRESH_MS = 30_000;
+/**
+ * How long such a window keeps moving in a hidden tab: long enough for going back and forth between
+ * two tabs, and then a forgotten one stops reading.
+ */
+const HIDDEN_REFRESH_MS = 5 * 60_000;
 
 function sameQueryWindow(a: LiveFilters | undefined, b: LiveFilters | undefined): boolean {
   return (["window", "from", "to", "parentFrom", "parentTo"] as const).every((key) => a?.[key] === b?.[key]);
@@ -1235,14 +1242,41 @@ function useLiveRouter(
 
   // Advance relative preset windows ("Last N hours") periodically so live views do not freeze at initial load time.
   const presetHours = range.hours;
+  const windowOverdue = useEffectEvent(() => Date.now() - range.to >= PRESET_REFRESH_MS);
   useEffect(() => {
     if (!active || presetHours === undefined) return;
-    const timer = window.setInterval(() => {
+    const move = () => {
       const next = presetRange(presetHours, Date.now());
       setActiveRange(next);
       setRoute((cur) => (cur.range?.hours === presetHours ? { ...cur, range: next } : cur));
-    }, PRESET_REFRESH_MS);
-    return () => window.clearInterval(timer);
+    };
+    let timer: number | undefined = window.setInterval(move, PRESET_REFRESH_MS);
+    let pause: number | undefined;
+    // After a new sign-in the page is still there, with the window it had.
+    if (windowOverdue()) move();
+    const onVisibility = () => {
+      window.clearTimeout(pause);
+      if (document.hidden) {
+        pause = window.setTimeout(() => {
+          window.clearInterval(timer);
+          timer = undefined;
+        }, HIDDEN_REFRESH_MS);
+        return;
+      }
+      // A browser may also hold back a hidden tab's timers itself: then the window is overdue too.
+      if (timer !== undefined && !windowOverdue()) return;
+      window.clearInterval(timer);
+      timer = window.setInterval(move, PRESET_REFRESH_MS);
+      // At once: the queries read again on return as well, and must do so for the new window only.
+      flushSync(move);
+    };
+    if (document.hidden) onVisibility();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.clearTimeout(pause);
+      window.clearInterval(timer);
+    };
   }, [active, presetHours]);
 
   const syncRangeForRoute = useCallback((cur: LiveRoute, next: LiveRoute, nextFallback: TimeSpan) => {
