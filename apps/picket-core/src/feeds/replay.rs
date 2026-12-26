@@ -127,7 +127,8 @@ pub(super) fn held(
 }
 
 /// Ends what a replay left when none is needed any more, as after a rollback to the version that
-/// read the entries: a wait for approval, and the alert.
+/// read the entries: a wait for approval, and the alert. So too the `feed_held` alert of an edit
+/// whose run was rejected, once the edit is undone.
 pub(super) async fn settle(state: &SharedState, feed: &str, want: IngestParams) -> Result<()> {
     let (f, alerts, clock) = (feed.to_string(), state.alerts.clone(), state.clock.clone());
     let left = state
@@ -138,7 +139,7 @@ pub(super) async fn settle(state: &SharedState, feed: &str, want: IngestParams) 
                      OR EXISTS (SELECT 1 FROM alerts WHERE dedupe_key = ?2 AND state = 'open')",
                 params![f, alert_key(&f)],
                 |r| r.get::<_, bool>(0),
-            )?)
+            )? || edit_rejected(c, &f)?)
         })
         .await?;
     if !left {
@@ -159,6 +160,10 @@ pub(super) async fn settle(state: &SharedState, feed: &str, want: IngestParams) 
                 let end = store::Resolution::new("superseded", "replay", head.id, None, clock.now_ts());
                 end_wait(&tx, &f, &end)?;
                 alerts.resolve_in(&tx, &alert_key(&f), Some(&json!({"run": head.id})), &mut ch)?;
+                if edit_rejected(&tx, &f)? {
+                    let by = json!({"run": head.id});
+                    alerts.resolve_in(&tx, &format!("feed_held:{f}"), Some(&by), &mut ch)?;
+                }
             }
             tx.commit()?;
             alerts.committed(&ch);
@@ -167,6 +172,18 @@ pub(super) async fn settle(state: &SharedState, feed: &str, want: IngestParams) 
         .await?;
     state.alerts.announce(ch);
     Ok(())
+}
+
+/// True when the open `feed_held` alert is about a run that read the accepted file again for an edit,
+/// and no update of the feed waits.
+fn edit_rejected(c: &Connection, feed: &str) -> rusqlite::Result<bool> {
+    let by_edit: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM alerts a JOIN feed_runs r ON r.id = a.details_json ->> '$.run'
+                        WHERE a.dedupe_key = 'feed_held:' || ?1 AND a.state = 'open' AND r.kind = 'reingest')",
+        [feed],
+        |r| r.get(0),
+    )?;
+    Ok(by_edit && !super::pending::waits(c, feed)?)
 }
 
 /// What a replay would read, whatever became of earlier ones: `None` when the current parser read
