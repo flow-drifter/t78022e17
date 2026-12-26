@@ -2715,8 +2715,12 @@ impl Feeds {
                             // Also a re-read or a parser replay the old gates rejected.
                             reingest.push(id.clone());
                         }
-                        if !old.enabled && def.enabled && def.is_manual() {
-                            start_manual.push(id.clone());
+                        if !old.enabled && def.enabled {
+                            match &def.provider {
+                                // Checked at once, like a new feed.
+                                Some(p) => new_provider_feeds.push(p.clone()),
+                                None => start_manual.push(id.clone()),
+                            }
                         }
                         if old.enabled && !def.enabled {
                             disabled.push(id.clone());

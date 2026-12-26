@@ -183,3 +183,29 @@ async fn a_check_dated_ahead_holds_no_later_check_back() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_feed_enabled_again_is_checked_before_the_next_cron_time() {
+    let (srv, body) = list_server().await;
+    *body.lock().unwrap() = names("a", 3);
+    let time = at("2026-11-21T10:00:00Z");
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    create_feed(&c, daily("f")).await;
+    first_run(&c, "f").await;
+    let mut feed = get_json(&c, "/feeds/f").await;
+    for enabled in [false, true] {
+        feed["enabled"] = json!(enabled);
+        let seen = c.state.config.subscribe();
+        let r = ui(&c, Method::PUT, "/feeds/f").json(&feed).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        feed = get_json(&c, "/feeds/f").await;
+        wait_until("the edit", || async {
+            c.state.feeds.config_seen().get() >= *seen.borrow()
+        })
+        .await;
+    }
+    let before = checks(&c, "f").await;
+    time.advance(Duration::from_secs(3600));
+    let _ = picket_core::feeds::check_turn(&c.state);
+    wait_until("the check", || async { checks(&c, "f").await > before }).await;
+}
