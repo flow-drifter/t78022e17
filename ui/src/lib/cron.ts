@@ -1,17 +1,19 @@
 // A small 5-field cron reader (UTC) that previews a feed provider's next run times. Core accepts more
-// forms (seconds, `L`, `W`, `#`, `FRI-SUN`), so an expression this can't read has no preview but may
-// be right: core judges it on save.
+// forms (seconds, `L`, `W`, `#`, `FRI-SUN`, a `*` in a list of days), so an expression this can't read
+// has no preview but may be right: core judges it on save.
 
 interface Field {
   min: number;
   max: number;
   names?: ReadonlyMap<string, number>;
+  /** Day of month or day of week: `?` is `*` there. */
+  day?: boolean;
 }
 
 const FIELDS: readonly [Field, Field, Field, Field, Field] = [
   { min: 0, max: 59 },
   { min: 0, max: 23 },
-  { min: 1, max: 31 },
+  { min: 1, max: 31, day: true },
   {
     min: 1,
     max: 12,
@@ -33,6 +35,7 @@ const FIELDS: readonly [Field, Field, Field, Field, Field] = [
   {
     min: 0,
     max: 7,
+    day: true,
     names: new Map([
       ["sun", 0],
       ["mon", 1],
@@ -65,6 +68,8 @@ function parseValue(s: string, f: Field): number | null {
 
 function parseField(text: string, f: Field): Set<number> | null {
   const out = new Set<number>();
+  // Whether core takes such a list of days for every day depends on where its `*` stands.
+  if (f.day && text.includes(",") && /[*?]/.test(text)) return null;
   for (const part of text.split(",")) {
     const [range = "", stepText, extraStep] = part.split("/");
     if (extraStep !== undefined) return null;
@@ -72,22 +77,24 @@ function parseField(text: string, f: Field): Set<number> | null {
     if (!Number.isInteger(step) || step < 1) return null;
     let lo: number;
     let hi: number;
-    if (range === "*" || range === "?") {
+    if (range === "*" || (range === "?" && f.day)) {
       lo = f.min;
       hi = f.max;
     } else if (range.includes("-")) {
       const [a = "", b = "", extraBound] = range.split("-");
       if (extraBound !== undefined) return null;
       const pa = parseValue(a, f);
-      const pb = parseValue(b, f);
+      // Sunday ends a range as 7 in core, not as 0.
+      const pb = b.toLowerCase() === "sun" ? null : parseValue(b, f);
       if (pa === null || pb === null || pa > pb) return null;
       lo = pa;
       hi = pb;
     } else {
       const v = parseValue(range, f);
-      if (v === null) return null;
+      // Core refuses a step from a single value (`0/10`).
+      if (v === null || stepText !== undefined) return null;
       lo = v;
-      hi = stepText === undefined ? v : f.max;
+      hi = v;
     }
     for (let v = lo; v <= hi; v += step) out.add(v);
   }
