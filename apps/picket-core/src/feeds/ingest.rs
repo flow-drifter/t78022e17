@@ -1113,7 +1113,8 @@ pub(super) fn import_binding_refusal(
 
 impl IngestJob {
     /// A job for `feed`; `guard` keeps the feed busy and forgets an unfinished run when dropped.
-    pub fn new(state: SharedState, feed: &str, work: Work, guard: super::JobGuard) -> Self {
+    pub fn new(state: SharedState, feed: &str, work: Work, mut guard: super::JobGuard) -> Self {
+        guard.from_check = work.source_gen().is_some();
         Self {
             state,
             feed: feed.to_string(),
@@ -3116,11 +3117,11 @@ impl Run {
 
 impl IngestJob {
     /// What follows a failed job. A manual feed's saved file is run again in a minute, unless a run
-    /// has read it by then ([`super::manual::run`]); a provider's next check does that for a
-    /// download. A run that read the feed's file again is stored: a parser replay, which does not
-    /// start again by itself then, or one for an edit, which does later
-    /// ([`super::Feeds::reingest_failed`]). One that met a damaged store waits for the rebuild
-    /// instead.
+    /// has read it by then ([`super::manual::run`]); a provider's file is asked for again
+    /// after a backoff ([`super::JobGuard`]). A run that read the feed's file again is stored: a
+    /// parser replay, which does not start again by itself then, or one for an edit, which does
+    /// later ([`super::Feeds::reingest_failed`]). One that met a damaged store waits for the
+    /// rebuild instead.
     async fn job_failed(&mut self, error: &anyhow::Error) {
         let kind = match self.work {
             Work::Replay { .. } => RunKind::Replay,

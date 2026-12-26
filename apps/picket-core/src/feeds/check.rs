@@ -2368,6 +2368,10 @@ struct ChangedFile {
 /// none without one (feed-scheduling.md §3), so a changed ETag on the same bytes or a new feed
 /// fakes no change.
 fn change_times_of(b: &FeedBefore, c: &ChangedFile, now: Timestamp) -> Vec<ChangeTime> {
+    if b.st.run_owed > 0 && b.st.seen_blake3.as_deref() == Some(c.file.blake3()) {
+        // The file of a run that wasn't stored, fetched again: its change is recorded already.
+        return vec![];
+    }
     if b.st.last.is_some() {
         let t = checked_times(&c.change_times, b.st.last_ok_at, now);
         return if t.is_empty() {

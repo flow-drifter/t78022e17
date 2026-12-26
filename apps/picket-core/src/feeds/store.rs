@@ -6,7 +6,9 @@ use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
+use super::schedule;
 use super::types::{IngestParams, ParseSummary, PolicyCounts, RunKind, RunStatus, TypeCounts};
+use crate::config::model::Trigger;
 use crate::modules::download::{ChangeTime, LastRun, Listing};
 use crate::util::{parse_ts, ts};
 
@@ -49,6 +51,18 @@ impl FeedState {
     /// checked again at the start.
     pub fn owes_run(&self) -> bool {
         (1..=MAX_OWED_STARTS).contains(&self.run_owed)
+    }
+
+    /// When the source is asked again for a run that ended at `at` without being stored: after the
+    /// backoff of a failed check, and under `cron` not before the list's `! Expires:` allows.
+    pub fn owed_ask(&self, trigger: &Trigger, at: Timestamp) -> Option<Timestamp> {
+        if self.run_owed == 0 {
+            return None;
+        }
+        let retry = picket_api::time::saturating_add(at, schedule::backoff(self.run_owed));
+        let floor = schedule::expires_floor(self.last_download_at, self.expires_s)
+            .filter(|_| matches!(trigger, Trigger::Cron { .. }));
+        Some(floor.map_or(retry, |f| f.max(retry)))
     }
 }
 
