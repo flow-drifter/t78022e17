@@ -694,6 +694,27 @@ async fn store_lease(
     Err(Unstored { error, stale })
 }
 
+/// Tries again to store what is held, when `offered` is still the last lease core sent and no manifest
+/// comes for [`converge`] to do it. Another one held is superseded, and stays unstored.
+pub async fn store_again(edge: &Edge, offered: &AssignmentLease) {
+    let Some(h) = edge.assignment.held().filter(|h| h.lease == *offered) else {
+        return;
+    };
+    let st = edge.state.get();
+    let stored = st.unifi_assignment.as_ref() == Some(offered)
+        && st.unifi_assignment_paired.as_ref() == Some(&h.paired);
+    if stored && edge.assignment.to_store(&offered.id).is_none() {
+        return;
+    }
+    let _transition = edge.assignment.begin_transition();
+    if let Err(e) = store_lease(edge, offered, &h.paired, None).await {
+        if e.stale {
+            edge.assignment.store(None);
+        }
+        tracing::warn!("UniFi assignment: {}", crate::diag::cap_chain(&e.error));
+    }
+}
+
 async fn write_lease(
     edge: &Edge,
     lease: &AssignmentLease,

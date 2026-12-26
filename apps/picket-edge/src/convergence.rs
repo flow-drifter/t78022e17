@@ -894,6 +894,8 @@ pub struct Convergence {
     client: Arc<CoreClient>,
     timings: Timings,
     latest: Option<Fetched>,
+    /// The lease the last manifest named, also once a release-only reply superseded that.
+    offered: Option<picket_api::unifi::AssignmentLease>,
     /// A withdrawal can revoke temporary allows without replacing the policy.
     /// Keep the list for retry on a later round, including a 304.
     held_revocations: Option<Arc<Requests>>,
@@ -949,6 +951,7 @@ impl Convergence {
             client,
             timings,
             latest: None,
+            offered: None,
             held_revocations: None,
             pending_write: None,
             clean_up: false,
@@ -1061,6 +1064,11 @@ impl Convergence {
             }
         }
         self.ensure_persisted().await;
+        if self.latest.is_none()
+            && let Some(lease) = &self.offered
+        {
+            crate::assignment::store_again(&self.edge, lease).await;
+        }
         if self.latest.is_none() && self.retry_at.is_none_or(|t| Instant::now() >= t) {
             self.resume_revert().await;
         }
@@ -1080,6 +1088,7 @@ impl Convergence {
             self.edge.ap_guard.withdraw();
             return;
         };
+        self.offered.clone_from(&f.assignment);
         self.apply_secrets(&f).await;
         self.edge.controller.set_requests(f.requests.controller.clone());
         self.edge.ap_guard.set_desired(crate::ap_guard::ApGuardDesired {
