@@ -370,6 +370,9 @@ struct ProviderRt {
     /// Due at once (within `min_interval`) whatever `cause` is: a cause made it due now
     /// ([`Feeds::want_now`]), until its check is taken.
     force: bool,
+    /// The check that runs was: one that could not start is wanted at once again
+    /// ([`Feeds::defer`]).
+    forced: bool,
     /// A first check is wanted (a new provider, or a feed created again once its purge is done):
     /// it carries no `min_interval` over, whatever other cause joins it, until a check is taken.
     first: bool,
@@ -1251,12 +1254,12 @@ impl Feeds {
     }
 
     /// The running check of `provider` for `cause` could not start: the next one runs at `at`, for
-    /// the same cause where that doesn't wait for the trigger. Not queued behind the check, which
+    /// the same cause where that check didn't wait for the trigger. Not queued behind the check, which
     /// would start a "Check now" again at once.
     pub(crate) fn defer(&self, provider: &str, cause: Cause, at: Timestamp) {
         self.with(|i| {
             if let Some(p) = i.providers.get_mut(provider)
-                && cause.now_wanted()
+                && (p.forced || cause.now_wanted())
             {
                 p.cause = Some(Cause::merge(p.cause, cause));
                 p.force = true;
@@ -2419,7 +2422,7 @@ impl Feeds {
                 }
                 if d <= now {
                     p.checking = true;
-                    p.force = false;
+                    p.forced = std::mem::take(&mut p.force);
                     p.retry_at = None;
                     p.start_spread = None;
                     p.route_retry_at = None;
@@ -3428,6 +3431,7 @@ fn start_decision(
     p.checking = true;
     p.cause = None;
     p.force = false;
+    p.forced = true;
     p.first = false;
     p.retry_at = None;
     p.route_retry_at = None;
@@ -4560,6 +4564,39 @@ mod lifecycle_tests {
             assert!(tick(&f, now + secs(299)).is_empty(), "{cause:?}");
             assert_eq!(tick(&f, now + secs(301)), vec![cause]);
         }
+    }
+
+    /// So does one that something wants before the trigger's next time, though its cause is the
+    /// trigger: an owed run at the start, a feed left out of a check.
+    #[test]
+    fn a_deferred_check_wanted_at_once_does_not_wait_for_the_trigger() {
+        let time = crate::clock::ManualTime::new();
+        let mut f = feeds_with(0);
+        f.clock = Arc::new(crate::clock::Clock::with_time(Some(time.clone())));
+        let now = time.now();
+        rt(&f, |p| {
+            p.def.as_mut().unwrap().trigger = Trigger::Cron {
+                cron: "0 0 1 1 *".into(),
+                jitter: DurationStr::secs(0),
+                min_interval: DurationStr::secs(0),
+            };
+            p.last_check = Some(now - secs(60));
+            p.trigger_next = Some(now + secs(86_400));
+        });
+        f.want_now(P, Cause::Trigger);
+        for n in 0..3 {
+            let at = now + secs(n * 60);
+            assert_eq!(tick(&f, at), vec![Cause::Trigger], "{n}");
+            f.defer(P, Cause::Trigger, at + secs(60));
+            assert_eq!(f.complete(P, at), None);
+            assert!(tick(&f, at + secs(59)).is_empty(), "{n}");
+            time.advance(Duration::from_secs(60));
+        }
+        // Once it has run, the trigger decides again.
+        assert_eq!(tick(&f, time.now()), vec![Cause::Trigger]);
+        rt(&f, |p| p.last_check = Some(time.now()));
+        f.complete(P, time.now());
+        assert!(tick(&f, now + secs(3600)).is_empty());
     }
 
     #[test]

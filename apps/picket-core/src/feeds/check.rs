@@ -133,7 +133,7 @@ pub async fn run(state: SharedState, provider: String, cause: Cause) {
             let n = state.feeds.setup_failed(&provider);
             let due = state.clock.now() + schedule::backoff(n);
             tracing::warn!(provider = %provider, failures = n, error = %format!("{e:#}"), "feed provider check failed to run");
-            state.feeds.retry_at(&provider, due);
+            state.feeds.defer(&provider, cause, due);
         }
     }
     release.now();
