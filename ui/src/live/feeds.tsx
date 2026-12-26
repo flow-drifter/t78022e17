@@ -89,6 +89,7 @@ import {
   FeedParserAction,
   FeedParserNote,
   FeedPendingUpdateBanner,
+  IncludedFilesNote,
 } from "./feed-history";
 import { applicableModesForFeed, type FeedModeKey, FeedSettingsTab, MODE_LABELS } from "./feed-settings";
 import { FeedUsesSummary } from "./feed-uses";
@@ -1422,6 +1423,7 @@ function FeedOverviewTab({
         />
       )}
       {status?.parser && <FeedParserNote parser={status.parser} onInspectRun={onInspectRun} />}
+      <IncludedFilesNote includes={status?.includes} />
 
       <QuickActions>
         {pending && (

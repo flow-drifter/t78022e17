@@ -53,6 +53,7 @@ function baseFeedStatus(overrides: Partial<FeedStatus> & { feed: string; name: s
     hits_24h: { decisive: 10, also_matched: 2 },
     totals: { dns: 100, ip: 0, browser: 0 },
     original_signatures: 0,
+    includes: { files: 0, names: [] },
     active_by_kind: { ...emptyMatchKinds(), dns_exact: 100 },
     applicable: {},
     last_change: "2026-12-19T08:00:00Z",

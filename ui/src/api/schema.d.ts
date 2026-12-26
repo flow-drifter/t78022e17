@@ -4440,6 +4440,10 @@ export type FeedStatus = {
      */
     file?: string | null;
     hits_24h: Hits;
+    /**
+     * The files its list includes (`!#include`), which are not fetched: the feed lacks their rules.
+     */
+    includes: Includes;
     k?: number | null;
     /**
      * The source's update time of the latest applied run.
@@ -5171,6 +5175,20 @@ export type InUse = {
     at?: string | null;
     run: number;
     total: TypeCounts;
+};
+
+/**
+ * The files a list includes (`!#include filters-2020.txt`).
+ */
+export type Includes = {
+    /**
+     * How many.
+     */
+    files?: number;
+    /**
+     * The first few files, as written (cut).
+     */
+    names?: Array<string>;
 };
 
 /**
@@ -7555,6 +7573,10 @@ export type ParseSummary = {
      * An import into a provider feed: the entries of types it skipped (not `aggregate`).
      */
     import_skipped?: TypeCounts | null;
+    /**
+     * The files the list includes (`!#include`), which are not fetched: their rules are missing.
+     */
+    includes?: Includes;
     /**
      * Distinct entries kept after modes, `rule_policy` and duplicates.
      */
@@ -22675,6 +22697,7 @@ export interface components {
     ImpactOp: ImpactOp;
     Imported: Imported;
     InUse: InUse;
+    Includes: Includes;
     Installed: Installed;
     InterfaceView: InterfaceView;
     InterfacesView: InterfacesView;

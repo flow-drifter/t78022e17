@@ -244,6 +244,12 @@ pub async fn check_provider(c: &Core, provider: &str) -> Value {
 /// Checks a feed now through its provider and waits until the check is recorded and the feed is
 /// free again (its run, if any, stored).
 pub async fn check_now(c: &Core, feed: &str) {
+    // A feed just added has its provider once the scheduler has seen the edit.
+    let edited = c.state.config.subscribe();
+    wait_until("the feed's definition", || async {
+        c.state.feeds.config_seen().get() >= *edited.borrow()
+    })
+    .await;
     let provider = c
         .state
         .feeds
@@ -252,7 +258,6 @@ pub async fn check_now(c: &Core, feed: &str) {
         .unwrap_or_else(|| feed.to_string());
     // A check of the provider or a prior run/discard of the feed may still be finishing, and an
     // edit still to be acted on can queue one: a check that finds the feed busy leaves it out.
-    let edited = c.state.config.subscribe();
     wait_until("the provider and feed to be free", || async {
         c.state.feeds.config_seen().get() >= *edited.borrow()
             && !c.state.feeds.is_checking(&provider)

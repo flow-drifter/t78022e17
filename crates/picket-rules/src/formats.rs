@@ -198,6 +198,9 @@ pub struct ParseStats {
     pub entries: TypeCounts,
     /// The first parse errors.
     pub error_samples: Vec<ErrorSample>,
+    /// The files the list includes.
+    #[serde(default, skip_serializing_if = "Includes::is_empty")]
+    pub includes: Includes,
     /// The names [`DomainsAs`] applies to.
     pub bare_names: BareNames,
     /// The lines [`BareIps`] applies to, kept or not.
@@ -218,6 +221,44 @@ pub struct ParseStats {
     /// comments before the first rule; `None` without one or when it can't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_secs: Option<u64>,
+}
+
+/// How many files a run names of those a list includes.
+pub const MAX_INCLUDE_NAMES: usize = 20;
+
+/// The files an `adblock` or `plain` list includes (`!#include filters-2020.txt`). Nothing fetches them, so
+/// the feed lacks their rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Includes {
+    /// The files, one named again counted once while it is among `names`.
+    pub files: u64,
+    /// The first [`MAX_INCLUDE_NAMES`] files as written, each cut to 200 bytes.
+    pub names: Vec<String>,
+}
+
+impl Includes {
+    /// Counts the file of a comment's text after its `!`, if that includes one, as uBlock Origin reads it.
+    fn read(&mut self, comment: &str) {
+        let Some(rest) = comment.strip_prefix("#include") else {
+            return;
+        };
+        let Some(name) = rest.split_whitespace().next().filter(|_| rest.starts_with(' ')) else {
+            return;
+        };
+        let name = cut(name);
+        if self.names.contains(&name) {
+            return;
+        }
+        self.files = self.files.saturating_add(1);
+        if self.names.len() < MAX_INCLUDE_NAMES {
+            self.names.push(name);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files == 0
+    }
 }
 
 /// How many bare names of each kind a [`BareNames`] keeps as samples.
@@ -347,11 +388,15 @@ fn sample(line_no: u64, reason: String, text: &str) -> ErrorSample {
     ErrorSample {
         line_no,
         reason,
-        text: text
-            .get(..text.floor_char_boundary(200))
-            .unwrap_or("")
-            .to_string(),
+        text: cut(text),
     }
+}
+
+/// Text of a list as a run keeps it: its first 200 bytes.
+fn cut(text: &str) -> String {
+    text.get(..text.floor_char_boundary(200))
+        .unwrap_or("")
+        .to_string()
 }
 
 /// The value of a `picket-first-seen` directive.
@@ -505,6 +550,10 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
             let bang = cfg.format == Format::Adblock && text.starts_with('!');
             if bang && stats.rule_lines == 0 && stats.expires_secs.is_none() {
                 stats.expires_secs = parse_expires_header(body);
+            }
+            // A Plain list has `!` comments too.
+            if text.starts_with('!') {
+                stats.includes.read(body);
             }
             match parse_directive(body, cfg.run_time) {
                 Some(Directive::Date(t)) => first_seen = Some(t),
@@ -960,6 +1009,36 @@ mod tests {
             "1.2.3.4.example\n360.cn\nhost-1\n203.0.113.xn--p1ai\n",
         );
         assert_eq!((e.len(), s.errors), (4, 0));
+    }
+
+    /// What a list has in other files is missing from it: the run names them, a bounded number of them.
+    #[test]
+    fn included_files_are_named() {
+        let text = "! Title: parts\n!#include filters-1.txt\n!#if env_mobile\n!#include  sub/mobile.txt  \n!#endif\n\
+                    ||ads.example^\n!#include filters-1.txt\n!#include\n!#included x.txt\n! #include note.txt\n";
+        for format in [Format::Adblock, Format::Plain] {
+            let (_, s) = run(format, DomainsAs::Exact, text);
+            assert_eq!(s.includes.files, 2, "{format:?}");
+            assert_eq!(
+                s.includes.names,
+                ["filters-1.txt", "sub/mobile.txt"],
+                "{format:?}"
+            );
+        }
+        let long = "x".repeat(5000);
+        let many: String = (0..500).map(|n| format!("!#include {n}-{long}\n")).collect();
+        let (_, s) = run(Format::Adblock, DomainsAs::Exact, &many);
+        assert_eq!(
+            (s.includes.files, s.includes.names.len()),
+            (500, MAX_INCLUDE_NAMES)
+        );
+        assert!(s.includes.names.iter().all(|n| n.len() <= 200));
+        let (_, s) = run(
+            Format::Hosts,
+            DomainsAs::Exact,
+            "#!#include a.txt\n0.0.0.0 ads.example\n",
+        );
+        assert_eq!(s.includes, Includes::default());
     }
 
     fn read(format: Format, read: ReadOptions, text: &str) -> (Vec<Entry>, ParseStats) {
