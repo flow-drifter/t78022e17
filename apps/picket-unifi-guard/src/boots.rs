@@ -12,8 +12,9 @@
 //!
 //! [`load_config`]: crate::config::load_config
 
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use std::{fs, io};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -72,7 +73,7 @@ fn path(config_path: &Path) -> PathBuf {
 
 fn read(config_path: &Path) -> Result<Boots> {
     let path = path(config_path);
-    match fs::read(&path) {
+    match read_again(|| fs::read(&path)) {
         Ok(bytes) => {
             serde_json::from_slice(&bytes).with_context(|| format!("cannot read {}", path.display()))
         }
@@ -81,10 +82,29 @@ fn read(config_path: &Path) -> Result<Boots> {
     }
 }
 
-/// Changes the saved count, starting over if it can't be read.
+/// Runs `read` again, twice at most and after a moment, if it fails for another reason than that the
+/// file is missing: one failed read must not end the count, or the basic rules.
+fn read_again(read: impl Fn() -> io::Result<Vec<u8>>) -> io::Result<Vec<u8>> {
+    for wait_ms in [50, 200] {
+        match read() {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                eprintln!("WARNING: cannot read the count of boots: {err}; trying again");
+                std::thread::sleep(Duration::from_millis(wait_ms));
+            }
+            result => return result,
+        }
+    }
+    read()
+}
+
+/// Changes the saved count, starting over if it can't be read. Boots then count as if a LAN network had
+/// been found: a lost count must not end the protection while none comes up.
 fn update(config_path: &Path, change: impl FnOnce(&mut Boots)) -> Result<()> {
     let before = read(config_path).inspect_err(|err| eprintln!("WARNING: {err:#}; counting boots anew"));
-    let mut boots = before.as_ref().cloned().unwrap_or_default();
+    let mut boots = before.as_ref().cloned().unwrap_or(Boots {
+        lan_found: true,
+        ..Boots::default()
+    });
     change(&mut boots);
     if before.is_ok_and(|before| before == boots) {
         return Ok(());
@@ -309,11 +329,28 @@ mod tests {
         fs::write(path(&config), "{").unwrap();
         assert!(!load_config(&config).unwrap().basic);
         count(&config).unwrap();
-        assert_eq!(read(&config).unwrap().boot_id, boot_id().unwrap());
+        let anew = read(&config).unwrap();
+        assert_eq!(anew.boot_id, boot_id().unwrap());
+        assert!(anew.lan_found, "the next boots count");
 
         remove(&config).unwrap();
         remove(&config).unwrap();
         assert_eq!(read(&config).unwrap(), Boots::default());
+    }
+
+    #[test]
+    fn a_failed_read_is_tried_again() {
+        let run = |results: Vec<io::Result<Vec<u8>>>| {
+            let left = std::cell::RefCell::new(results.into_iter());
+            let result = read_again(|| left.borrow_mut().next().unwrap());
+            (result.map_err(|err| err.kind()), left.into_inner().count())
+        };
+        let fails = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(run(vec![fails(), fails(), Ok(vec![7])]), (Ok(vec![7]), 0));
+        let denied = Err(io::ErrorKind::PermissionDenied);
+        assert_eq!(run(vec![fails(), fails(), fails(), Ok(vec![7])]), (denied, 1));
+        let missing = Err(io::ErrorKind::NotFound.into());
+        assert_eq!(run(vec![missing, Ok(vec![7])]), (Err(io::ErrorKind::NotFound), 1));
     }
 
     #[test]
