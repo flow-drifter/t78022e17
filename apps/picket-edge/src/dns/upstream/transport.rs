@@ -6,7 +6,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use tokio::net::UdpSocket;
@@ -75,6 +75,11 @@ pub fn question_matches(answer: &[u8], question: &[u8]) -> bool {
     }
 }
 
+/// When a query without an answer is sent again, from its first packet on: one lost packet mustn't fail
+/// it. A dead server gets at most these packets more for each query, and few queries once its breaker
+/// is open.
+const UDP_RESEND: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(1_000)];
+
 /// A UDP server; TC answers are retried over TCP to the same address. Each query uses a new
 /// socket on a random port (RFC 5452 §9.2: source port randomisation against off-path spoofing):
 /// a socket is never reused across queries.
@@ -99,8 +104,9 @@ impl UdpTransport {
         if msg.len() < 12 {
             return Err(TxError::Transport("query size".into()));
         }
-        let deadline = Instant::now() + timeout;
-        let _p = tokio::time::timeout_at(deadline.into(), self.sem.acquire())
+        // Tokio's clock, which a test can pause.
+        let deadline = tokio::time::Instant::now() + timeout;
+        let _p = tokio::time::timeout_at(deadline, self.sem.acquire())
             .await
             .map_err(|_| TxError::Timeout)?
             .map_err(|_| TxError::Transport("closed".into()))?;
@@ -121,9 +127,21 @@ impl UdpTransport {
         sock.send(&q)
             .await
             .map_err(|e| TxError::Connect(crate::diag::cap(e)))?;
+        let sent = tokio::time::Instant::now();
+        let mut resends = UDP_RESEND.iter().map(|d| sent + *d).filter(|t| *t < deadline);
+        let mut wait = resends.next();
         let mut buf = vec![0u8; UDP_RECV];
         loop {
-            let n = match tokio::time::timeout_at(deadline.into(), sock.recv(&mut buf)).await {
+            let until = wait.unwrap_or(deadline);
+            let n = match tokio::time::timeout_at(until, sock.recv(&mut buf)).await {
+                // The same packet from the same port: the answer to any of them is the answer.
+                Err(_) if wait.is_some() => {
+                    sock.send(&q)
+                        .await
+                        .map_err(|e| TxError::Transport(crate::diag::cap(e)))?;
+                    wait = resends.next();
+                    continue;
+                }
                 Err(_) => return Err(TxError::Timeout),
                 Ok(Err(e)) => return Err(TxError::Transport(crate::diag::cap(e))),
                 Ok(Ok(n)) => n,
@@ -135,7 +153,7 @@ impl UdpTransport {
             }
             if picket_wire::answer::is_truncated_response(a, id) || n >= UDP_RECV {
                 // RFC 7766 §5: retry over TCP.
-                let left = deadline.saturating_duration_since(Instant::now());
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                 return self.tcp.query(msg, left, None).await.map(|a| (a, true));
             }
             let mut out = a.to_vec();
