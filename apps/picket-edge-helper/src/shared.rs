@@ -137,6 +137,8 @@ pub const WAKE_LOCK: u8 = 1 << 0;
 pub const WAKE_STATE: u8 = 1 << 1;
 pub const WAKE_FAST: u8 = 1 << 2;
 pub const WAKE_WATCH_EVENT: u8 = 1 << 3;
+/// A connection that wanted the rule for connection names closed ([`Shared::copies_wanted`]).
+pub const WAKE_COPIES: u8 = 1 << 4;
 
 #[derive(Debug, Default)]
 pub struct Shared {

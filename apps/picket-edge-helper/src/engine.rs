@@ -32,7 +32,7 @@ use crate::iptables::plan::{self, IfFinding, Obj, ObjState, Want};
 use crate::iptables::portal::{BRIDGE_TABLES, BridgeTable, Marks, uses_portal_mark};
 use crate::iptables::{ExecError, Family, TableName};
 use crate::rules::{Desired, RULES_FILE, RULES_MAX, RulesFile};
-use crate::shared::{Shared, WAKE_FAST, WAKE_LOCK, WAKE_STATE, WAKE_WATCH_EVENT};
+use crate::shared::{Shared, WAKE_COPIES, WAKE_FAST, WAKE_LOCK, WAKE_STATE, WAKE_WATCH_EVENT};
 use crate::snapshot::{self, SNAP_FILE};
 use crate::watch::LockWatch;
 use std::sync::PoisonError;
@@ -2490,6 +2490,8 @@ struct Schedule {
     immediate_due: Option<Instant>,
     last_table_end: Instant,
     last_self_restore: Option<Instant>,
+    /// Whether the rule for connection names is still wanted is to be looked at.
+    copies: bool,
 }
 
 impl Schedule {
@@ -2505,6 +2507,7 @@ impl Schedule {
             immediate_due: None,
             last_table_end: now,
             last_self_restore: startup_restored.then_some(now),
+            copies: false,
         }
     }
 
@@ -2512,6 +2515,7 @@ impl Schedule {
         if bits == 0 {
             return;
         }
+        self.copies |= bits & WAKE_COPIES != 0;
         let min_next = self.last_table_end + MIN_GAP;
         if bits & (WAKE_FAST | WAKE_WATCH_EVENT) != 0 {
             let due = now.max(min_next);
@@ -2731,6 +2735,10 @@ fn before_next_cmd<B: Backend>(
     }
     if sched.next_deadline() <= Instant::now() {
         handle_timeout(engine, watcher, sched);
+    }
+    if std::mem::take(&mut sched.copies) {
+        // By what is wanted now: a connection may have asked for it again.
+        engine.sync_copies();
     }
     applied
 }
@@ -3098,5 +3106,39 @@ COMMIT
         assert!(before_next_cmd(&mut e, &mut None, &mut sched));
         assert!(!answer.try_recv().unwrap().ok);
         assert!(reads(&b) > before, "the due pass");
+    }
+
+    #[test]
+    fn a_closed_connections_wish_goes_by_what_is_wanted_when_it_is_looked_at() {
+        let (b, mut e, mut sched) = started();
+        let there = |b: &crate::fake::FakeBackend| {
+            let t = b.table(Family::V4, TableName::Mangle);
+            t.chain(NAMES).is_some()
+        };
+        let shared = e.shared.clone();
+        let (tx, rx) = sync_channel(CMD_QUEUE);
+        let first = shared.want_copies();
+        assert!(e.copies().in_place && there(&b));
+        // Closed, and another one asks before the engine looks.
+        drop(first);
+        for _ in 0..2 * CMD_QUEUE {
+            crate::watch::wake(&shared, &tx, WAKE_COPIES);
+        }
+        let second = shared.want_copies();
+        before_next_cmd(&mut e, &mut None, &mut sched);
+        assert!(there(&b), "wanted again");
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Trigger)));
+        assert!(
+            rx.try_recv().is_err(),
+            "however many closed, one place in the queue"
+        );
+
+        // Taken while the queue is drained after an apply, the wish isn't lost either.
+        drop(second);
+        crate::watch::wake(&shared, &tx, WAKE_COPIES);
+        assert!(recv_next_cmd(&rx, &shared, &mut sched, true).is_err());
+        assert!(there(&b));
+        before_next_cmd(&mut e, &mut None, &mut sched);
+        assert!(!there(&b));
     }
 }
