@@ -78,7 +78,7 @@ impl Harness {
             "lock watcher should arm on tempdir lock file"
         );
         let mut e = Engine::new(b.clone(), shared.clone());
-        e.startup();
+        e.startup().unwrap();
         let mut req = lan();
         if with_nat {
             req.redirect = vec![redirect()];
@@ -408,7 +408,7 @@ fn udapi_state_atomic_replace_triggers_repair() {
     let (etx, erx) = sync_channel::<Cmd>(engine::CMD_QUEUE);
     let _udapi = watch_udapi(&state_path, shared.clone(), etx.clone()).expect("udapi watcher arms");
     let mut e = Engine::new(b.clone(), shared.clone());
-    e.startup();
+    e.startup().unwrap();
     assert!(e.apply(&lan()).unwrap().rules_ok);
     let _ = shared.take_wake();
     let handle = std::thread::spawn(move || engine::run_with_watcher(e, erx, None));
@@ -463,7 +463,7 @@ async fn lock_and_state_burst_never_causes_busy_on_disable() {
     let _udapi = watch_udapi(&state_path, shared.clone(), etx.clone()).unwrap();
     let watcher = LockWatch::new(lock_path.clone(), shared.clone(), etx.clone());
     let mut e = Engine::new(b.clone(), shared.clone());
-    e.startup();
+    e.startup().unwrap();
     assert!(e.apply(&lan()).unwrap().rules_ok);
     let _ = shared.take_wake();
     let engine_thread = std::thread::spawn(move || engine::run_with_watcher(e, erx, Some(watcher)));
@@ -577,7 +577,7 @@ fn lock_created_during_apply_stays_on_two_second_reassert() {
     let watcher = LockWatch::new(lock_path.clone(), shared.clone(), etx.clone());
     assert!(!watcher.is_healthy());
     let mut e = Engine::new(b.clone(), shared.clone());
-    e.startup();
+    e.startup().unwrap();
     let engine_thread = std::thread::spawn(move || engine::run_with_watcher(e, erx, Some(watcher)));
 
     // Hold restore during apply, create the lock file mid-pass, then wipe v4 without touching the
@@ -704,7 +704,7 @@ fn address_read_failure_leaves_rules_ok_true_when_filter_verifies() {
     b.st().addrs = fixture_addrs();
     let shared = Shared::new();
     let mut e = Engine::new(b.clone(), shared);
-    e.startup();
+    e.startup().unwrap();
     let mut r = lan();
     r.redirect = vec![redirect()];
     assert!(e.apply(&r).unwrap().rules_ok);

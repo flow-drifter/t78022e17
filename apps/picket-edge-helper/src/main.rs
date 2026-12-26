@@ -488,7 +488,7 @@ fn run(state_dir: &Path, socket: &Path, edge_user: &str, socket_group: Option<&s
 
     // Start-up pass, before READY=1.
     let mut engine = Engine::new(b.clone(), shared.clone());
-    let rep = engine.startup();
+    let rep = engine.startup()?;
     tracing::info!(
         rules_ok = rep.rules_ok,
         disabled = engine.disabled(),

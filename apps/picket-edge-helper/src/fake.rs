@@ -284,6 +284,8 @@ pub struct FakeState {
     pub saves: Vec<(Family, TableName)>,
     /// Every set created, in order.
     pub created: Vec<String>,
+    /// While set, file reads fail.
+    pub read_fail: bool,
     /// While set, file writes fail (a full or read-only disk).
     pub write_fail: bool,
     /// How often the gateway's addresses were read.
@@ -366,6 +368,7 @@ impl FakeBackend {
                 restores: Vec::new(),
                 saves: Vec::new(),
                 created: Vec::new(),
+                read_fail: false,
                 write_fail: false,
                 addr_reads: 0,
                 addr_fail: false,
@@ -886,6 +889,9 @@ impl Backend for FakeBackend {
     }
 
     fn read_file(&self, name: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
+        if self.st().read_fail {
+            return Err(io::Error::other("read failed"));
+        }
         match self.st().files.get(name) {
             Some(b) if b.len() as u64 > max => Err(io::Error::new(io::ErrorKind::InvalidData, "too large")),
             Some(b) => Ok(Some(b.clone())),

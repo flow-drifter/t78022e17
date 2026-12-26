@@ -155,7 +155,7 @@ fn reactivating_an_interface_after_interrupted_cleanup_starts_empty() {
         .files
         .insert(RULES_FILE.into(), serde_json::to_vec(&file).unwrap());
     let mut restarted = Engine::new(g.b.clone(), Shared::new());
-    restarted.startup();
+    restarted.startup().unwrap();
     assert!(restarted.apply(&lan()).unwrap().rules_ok);
     assert_eq!(g.b.members(&pair(true, "br0")).len(), 1);
     assert!(g.b.members(&pair(true, "br10")).is_empty());
@@ -180,7 +180,7 @@ fn startup_while_disabled_creates_no_set_and_no_rule() {
         .insert(RULES_FILE.into(), serde_json::to_vec(&file).unwrap());
     snapshot_with(&b, &[(sets::PICKET4, Some("192.168.1.10"), "1.1.1.1", 300)]);
     let mut e = Engine::new(b.clone(), Shared::new());
-    let rep = e.startup();
+    let rep = e.startup().unwrap();
     assert!(b.st().sets.is_empty());
     assert!(b.st().restores.is_empty());
     assert!(
@@ -200,8 +200,29 @@ fn temporary_files_are_deleted_at_start() {
     let b = Arc::new(FakeBackend::new());
     b.st().files.insert("rules.json.tmp".into(), b"x".to_vec());
     b.st().files.insert("snap.json.tmp".into(), b"x".to_vec());
-    Engine::new(b.clone(), Shared::new()).startup();
+    Engine::new(b.clone(), Shared::new()).startup().unwrap();
     assert!(b.st().files.is_empty());
+}
+
+/// A failed read isn't a missing file: the start ends with the firewall and `rules.json` as they were,
+/// so the next one still knows that the owner disabled the helper.
+#[test]
+fn a_failed_read_of_rules_json_ends_the_start_and_keeps_the_file() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    assert!(g.apply(&lan()).rules_ok);
+    g.e.disable();
+    let files = g.b.st().files.clone();
+    g.b.st().read_fail = true;
+    let mut e = Engine::new(g.b.clone(), Shared::new());
+    e.startup().unwrap_err();
+    e.redirects_left().unwrap_err();
+    let left = Engine::new(g.b.clone(), Shared::new()).remove();
+    assert!(left.iter().any(|l| l.contains("rules.json")), "{left:?}");
+    assert_eq!(g.b.st().files, files);
+
+    g.b.st().read_fail = false;
+    let mut e = Engine::new(g.b.clone(), Shared::new());
+    assert!(e.startup().unwrap().conditions.helper_disabled);
 }
 
 #[test]
@@ -221,7 +242,7 @@ fn oversized_rules_json_is_not_trusted() {
         .files
         .insert(RULES_FILE.into(), serde_json::to_vec(&file).unwrap());
     let mut e = Engine::new(b.clone(), Shared::new());
-    e.startup();
+    e.startup().unwrap();
     assert!(e.desired().interfaces.is_empty());
 }
 
@@ -279,7 +300,7 @@ fn rules_on_br0(b: &Arc<FakeBackend>) {
 
 fn boot(b: &Arc<FakeBackend>) -> Engine<FakeBackend> {
     let mut e = Engine::new(b.clone(), Shared::new());
-    e.startup();
+    e.startup().unwrap();
     e
 }
 
@@ -560,7 +581,7 @@ fn disable_removes_jumps_keeps_sets_and_chains_and_survives_restart() {
     let file: RulesFile = serde_json::from_slice(&g.b.st().files[RULES_FILE]).unwrap();
     assert!(file.disabled);
     let mut e2 = Engine::new(g.b.clone(), Shared::new());
-    assert!(e2.startup().conditions.helper_disabled);
+    assert!(e2.startup().unwrap().conditions.helper_disabled);
     // Enable re-adds the jumps (the chains came back too).
     let r = e2.enable();
     assert!(r.rules_ok && !r.conditions.helper_disabled, "{r:?}");
@@ -730,7 +751,7 @@ fn enable_after_disabled_boot_reports_created_sets() {
     let shared = Shared::new();
     let m = shared.subscribe();
     let mut e = Engine::new(b.clone(), shared.clone());
-    e.startup();
+    e.startup().unwrap();
     e.enable();
     let ev = m.take().repaired.expect("rules_repaired");
     let mut sets_: Vec<String> = ev.recreated_sets.clone();
@@ -1081,7 +1102,7 @@ fn the_ipv6_reject_answers_port_unreachable_and_replaces_another_kind() {
     g.b.st().tables.insert((Family::V6, TableName::Filter), t);
     g.b.st().restores.clear();
     g.e = Engine::new(g.b.clone(), Shared::new());
-    g.e.startup();
+    g.e.startup().unwrap();
     let resp = g.apply(&r);
     assert!(resp.rules_ok, "{resp:?}");
     assert!(resp.conditions.redirect_missing.is_empty(), "{resp:?}");
@@ -1484,7 +1505,7 @@ fn rules_json_is_applied_at_start_after_a_reboot() {
     );
     b.st().files.insert(RULES_FILE.into(), saved);
     let mut e = Engine::new(b.clone(), Shared::new());
-    let rep = e.startup();
+    let rep = e.startup().unwrap();
     assert!(rep.rules_ok, "{:?}", rep.pending);
     for f in [Family::V4, Family::V6] {
         let rules = b.rules(f, WAN);
@@ -1504,7 +1525,7 @@ fn timed_set_first_created_after_startup_is_named_in_recreated_sets() {
     let shared = Shared::new();
     let events = shared.subscribe();
     let mut e = Engine::new(b.clone(), shared);
-    let rep = e.startup();
+    let rep = e.startup().unwrap();
     assert!(
         rep.pending
             .contains(&"set:picket4-br0:netlink_timeout".to_string()),
@@ -1537,7 +1558,7 @@ fn corrupt_rules_and_snapshot_files_are_survived() {
     );
     b.st().files.insert(SNAP_FILE.into(), snap.into_bytes());
     let mut e = Engine::new(b.clone(), Shared::new());
-    let rep = e.startup();
+    let rep = e.startup().unwrap();
     assert!(
         e.desired().interfaces.is_empty(),
         "no rules from a corrupt rules.json"
@@ -2311,7 +2332,7 @@ fn the_local_dns_bypass_skips_every_redirect_until_off() {
         &fx("filter6-block-all-reject.rules"),
     );
     let mut restarted = Engine::new(g.b.clone(), Shared::new());
-    let rep = restarted.startup();
+    let rep = restarted.startup().unwrap();
     assert!(rep.conditions.dns_bypass, "{:?}", rep.conditions);
     assert_eq!(rep.conditions.redirect_missing, vec!["ipv4", "ipv6"]);
     for f in [Family::V4, Family::V6] {
@@ -2895,7 +2916,7 @@ fn removing_and_readding_network_while_disabled_succeeds_and_retires_sets() {
     g.e.disable();
     let shared2 = Shared::new();
     let mut e2 = Engine::new(Arc::clone(&g.b), shared2);
-    e2.startup();
+    e2.startup().unwrap();
     let r2 = e2.apply(&req(&[("br0", FwMode::Enforce)])).unwrap();
     assert!(r2.ok && r2.pending.is_empty(), "{r2:?}");
     assert!(g.b.ipset_header(&pair(true, "br10")).unwrap().is_none());

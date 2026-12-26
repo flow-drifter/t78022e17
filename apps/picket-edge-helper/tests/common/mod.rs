@@ -125,7 +125,7 @@ fn env_with(f4: &str, f6: &str, addrs: &str) -> Env {
     let shared = Shared::new();
     let events = shared.subscribe();
     let mut e = Engine::new(b.clone(), shared.clone());
-    e.startup();
+    e.startup().unwrap();
     Env { b, shared, e, events }
 }
 

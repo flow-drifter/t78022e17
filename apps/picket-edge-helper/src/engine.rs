@@ -382,13 +382,14 @@ impl<B: Backend> Engine<B> {
     /// Start-up step 1 (edge-firewall.md §5): delete leftover temporary files, read
     /// `rules.json`, create the sets if missing and restore the snapshot into the ones it had
     /// to create, delete the snapshot, then apply the last rules. While `disable` is in force
-    /// it creates no set and no rule.
-    pub fn startup(&mut self) -> PassReport {
+    /// it creates no set and no rule. Fails if `rules.json` can't be read, with the firewall and the
+    /// file untouched: starting without it would undo a `disable` and then overwrite the file.
+    pub fn startup(&mut self) -> std::io::Result<PassReport> {
         for tmp in [format!("{RULES_FILE}.tmp"), format!("{SNAP_FILE}.tmp")] {
             #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
             let _ = self.b.remove_file(&tmp);
         }
-        self.load_rules();
+        self.load_rules()?;
         if !self.disabled {
             let mut created = Vec::new();
             for (d, ingress) in kernel_sets(&self.desired.pair_interfaces()) {
@@ -418,16 +419,24 @@ impl<B: Backend> Engine<B> {
         if let Err(e) = self.b.remove_file(SNAP_FILE) {
             tracing::warn!(error = %e, "cannot delete the snapshot");
         }
-        self.pass(Mode::Startup)
+        Ok(self.pass(Mode::Startup))
     }
 
-    fn load_rules(&mut self) {
+    /// Loads `rules.json`. A missing, malformed or too large one leaves the engine without rules; any
+    /// other failed read says nothing about the file and is returned.
+    fn load_rules(&mut self) -> std::io::Result<()> {
         let bytes = match self.b.read_file(RULES_FILE, RULES_MAX) {
             Ok(Some(b)) => b,
-            Ok(None) => return,
+            Ok(None) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                tracing::error!(error = %e, "rules.json is damaged; starting without rules");
+                return Ok(());
+            }
             Err(e) => {
-                tracing::error!(error = %e, "cannot read rules.json; starting without rules");
-                return;
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("cannot read rules.json: {e}"),
+                ));
             }
         };
         self.persisted = Some(bytes.clone());
@@ -435,7 +444,7 @@ impl<B: Backend> Engine<B> {
             Ok(f) => f,
             Err(e) => {
                 tracing::error!(error = %e, "rules.json is malformed; starting without rules");
-                return;
+                return Ok(());
             }
         };
         self.disabled = file.disabled;
@@ -449,6 +458,7 @@ impl<B: Backend> Engine<B> {
                 Err(e) => tracing::error!(error = %e, "rules.json holds an invalid apply; ignoring it"),
             }
         }
+        Ok(())
     }
 
     fn persist(&mut self) -> Result<(), String> {
@@ -666,12 +676,15 @@ impl<B: Backend> Engine<B> {
     /// do, then Picket's chains and sets by their fixed names. Writes nothing to the state
     /// directory, so the service would start with the rules it had. Returns what is left.
     pub fn remove(&mut self) -> Vec<String> {
-        self.load_rules();
+        let unread = self.load_rules().err();
         let pairs = self.desired.pair_interfaces();
         self.desired = Desired::default();
         self.disabled = true;
         self.dns_bypass = false;
         let mut left = self.pass(Mode::Apply).pending;
+        if let Some(e) = unread {
+            left.push(format!("the ipsets of the interfaces it names: {e}"));
+        }
         if self.copies.failed {
             left.push(format!("the chain {NAMES} in the mangle tables"));
         }
@@ -704,7 +717,7 @@ impl<B: Backend> Engine<B> {
     /// none in `DNSFILTER`, since UniFi's web and content filters keep such rules of their own. What the edge last asked for doesn't matter: it may have
     /// given a redirect up that UniFi hasn't dropped yet. A table or address list that can't be read is an error.
     pub fn redirects_left(&mut self) -> Result<Vec<String>, String> {
-        self.load_rules();
+        self.load_rules().map_err(|e| e.to_string())?;
         let addrs = self.b.addresses().map_err(|e| e.to_string())?;
         let local = |to: &str| {
             to.parse::<std::net::SocketAddr>()

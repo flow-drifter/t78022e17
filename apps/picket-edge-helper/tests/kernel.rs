@@ -177,7 +177,7 @@ fn kernel_inner() {
     }
     let shared = Shared::new();
     let mut e = Engine::new(b.clone(), shared.clone());
-    let rep = e.startup();
+    let rep = e.startup().unwrap();
     assert!(
         rep.pending.is_empty(),
         "the engine couldn't set up its sets and chains: {:?} (a set's kernel_error: ip_set or one of its hash types isn't available; exec_failed: iptables refused the rules, often a missing match or target module)",
@@ -868,7 +868,7 @@ fn kernel_grants() {
         assert!(restore_raw(n.f, t.as_bytes(), true), "{t}");
     }
     let mut e = Engine::new(back.clone(), Shared::new());
-    e.startup();
+    e.startup().unwrap();
     let both = ApplyRequest {
         interfaces: vec![
             InterfaceMode {
@@ -1100,7 +1100,7 @@ fn unifi_layouts() {
         assert!(restore_raw(f, t.as_bytes(), false), "{t}");
     }
     let mut e = Engine::new(b.clone(), Shared::new());
-    e.startup();
+    e.startup().unwrap();
     let lan = ApplyRequest {
         interfaces: vec![
             InterfaceMode {
