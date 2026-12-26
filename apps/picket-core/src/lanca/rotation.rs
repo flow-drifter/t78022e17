@@ -482,22 +482,22 @@ fn stage_cert(next: &Path, ca: &LanCa) -> Result<()> {
 /// Renames the key into place if it is still in `staged`, fsync'd (module docs, step 4). The
 /// certificate follows ([`promote_cert`]).
 fn promote_key(dir: &Path, staged: &Path) -> Result<()> {
-    let key = staged.join(CA_KEY);
-    if fs::symlink_metadata(&key).is_ok() {
-        fs::rename(&key, dir.join(CA_KEY)).context("rename the staged ca.key")?;
-        crate::util::fsync_dir(dir)?;
-    }
-    Ok(())
+    promote(dir, staged, CA_KEY)
 }
 
 /// Renames the certificate into place if it is still in `staged`, fsync'd, after the key.
 fn promote_cert(dir: &Path, staged: &Path) -> Result<()> {
-    let crt = staged.join(CA_CERT);
-    if fs::symlink_metadata(&crt).is_ok() {
-        fs::rename(&crt, dir.join(CA_CERT)).context("rename the staged ca.crt")?;
-        crate::util::fsync_dir(dir)?;
+    promote(dir, staged, CA_CERT)
+}
+
+/// Only a file that isn't there counts as renamed before: after any other error it may still be in
+/// `staged`, which the caller must then keep, as it may hold the only copy of the root's key.
+fn promote(dir: &Path, staged: &Path, name: &str) -> Result<()> {
+    match fs::rename(staged.join(name), dir.join(name)) {
+        Ok(()) => crate::util::fsync_dir(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("rename the staged {name}")),
     }
-    Ok(())
 }
 
 /// Removes a staging directory and what is left in it.
@@ -521,12 +521,19 @@ fn staged_fingerprint(staged: &Path) -> Option<String> {
 /// the certificate still staged there (if any is left) is that root.
 fn recover(dir: &Path, committed: Option<&str>) -> Result<()> {
     let ours = committed.map(|c| staging_dir(dir, c));
-    let mut staged: Vec<PathBuf> = fs::read_dir(dir)
-        .with_context(|| format!("read {}", dir.display()))?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with("next"))
-        .map(|e| e.path())
-        .collect();
+    // An entry that can't be read may be the committed root's directory: starting without it would
+    // go on with the old root, and the next start would discard the new one.
+    let mut staged = fs::read_dir(dir)
+        .and_then(|entries| {
+            entries
+                .map(|e| Ok(e?.path()))
+                .collect::<std::io::Result<Vec<PathBuf>>>()
+        })
+        .with_context(|| format!("read {}", dir.display()))?;
+    staged.retain(|p| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("next"))
+    });
     staged.sort();
     for s in staged {
         let finish = ours.as_deref() == Some(s.as_path())
@@ -1073,6 +1080,20 @@ mod tests {
                 assert!(leftovers(d.path()).is_empty(), "{stop:?} commit={commit}");
             }
         }
+    }
+
+    /// A staged file that can't be reached isn't one already renamed: recovery ends with the error and
+    /// keeps the staging directory, which may hold the only copy of the committed root's key.
+    #[test]
+    fn recovery_keeps_a_staged_root_that_it_cannot_reach() {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), &ca(&["home.arpa"]));
+        let new = ca(&["lan.example"]);
+        // A link to itself: every access through it fails, but it can be removed.
+        let staged = staging_dir(d.path(), &new.fingerprint());
+        std::os::unix::fs::symlink(&staged, &staged).unwrap();
+        recover(d.path(), Some(&new.fingerprint())).unwrap_err();
+        assert!(fs::symlink_metadata(&staged).is_ok());
     }
 
     /// R1 (module docs, step 2 and Recovery): two roots staged at once never mix. Each has a
