@@ -9,7 +9,7 @@ the rules written here.
 Anything that writes a wall-clock time core can't take back waits until the clock is
 synchronised: systemd-timesyncd's flag, or `timedatectl`'s `NTPSynchronized`
 (`apps/picket-core/src/clock.rs`). That covers dating certificates (edges' CSRs, rotated
-LAN CA roots), retention's wall-clock deletes, expiry sweeps and the other jobs that check
+LAN CA roots), the end of a new temporary allow, retention's wall-clock deletes, expiry sweeps and the other jobs that check
 `clock.synced()`. Until then they are refused or deferred and change nothing: a CSR gets `503`
 with code `clock` and the edge keeps serving the certificate it has; a rotation (`lanca.zones`
 change) gets `503` and no root is staged.

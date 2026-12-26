@@ -375,6 +375,14 @@ pub async fn create(
                     "configuration changed while authorising this temporary allow; retry".into(),
                 ));
             }
+            // The edge ends the allow at a time of core's clock, however far ahead that is.
+            if !clock.synced() {
+                return Err(CoreError::Unavailable(
+                    "core's clock isn't synchronised yet, so it can't tell when a temporary allow \
+                     ends. Try again once it is"
+                        .into(),
+                ));
+            }
             let now = clock.now();
             let now_s = crate::util::ts(&now);
             let raw = crate::unifi::store::load_inputs_from(&tx)?;
