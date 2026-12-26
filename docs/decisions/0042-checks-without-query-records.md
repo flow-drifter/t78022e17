@@ -98,7 +98,8 @@ record of their own that carries only what the checks use.
   how many of its answers that provider's alert has counted, so each counts once.
 - **Answers** in profiles alerting on providers are real answers whose names a provider could
   block (`picket_wire::log::checked_answer`, the rule for `q` and `check` records alike): not a
-  managed name the edge answered itself (step 0 `local`), nor a private-range reverse name,
+  managed name the edge answered itself (step 0 `local`) or a forward zone's (step 0 `forward`),
+  which Picket never filters, nor a private-range reverse name,
   whose PTR answers come from the LAN.
 - **Evidence**: a `category_answered` alert for a recorded answer gets an evidence rule. Its details
   say `evidence_retained`, true only when such a profile has `query_log: all` (`query_log: blocked_and_problems` keeps

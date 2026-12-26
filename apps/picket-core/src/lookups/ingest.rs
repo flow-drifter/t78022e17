@@ -989,7 +989,6 @@ mod tests {
         assert_eq!(i.client.as_deref(), Some("10.0.0.2"));
         let fwd = rec(serde_json::json!({"reason": {"step": 0, "kind": "forward", "stage": "query"}}));
         assert!(!QueryInfo::of(&fwd, false).allowed_late());
-        assert!(QueryInfo::of(&fwd, false).real_answer());
         let rw = rec(
             serde_json::json!({"decision": "rewrite", "reason": {"step": 3, "kind": "rich", "stage": "query"}}),
         );
@@ -1000,7 +999,9 @@ mod tests {
         );
         let nx = rec(serde_json::json!({"rcode": "NXDOMAIN"}));
         assert!(QueryInfo::of(&nx, false).allowed_late() && !QueryInfo::of(&nx, false).real_answer());
-        // Names no provider blocks: a managed name the edge answered, a private-range PTR.
+        // Names no provider blocks: a forward zone's, a managed name the edge answered, a
+        // private-range PTR.
+        assert!(!QueryInfo::of(&fwd, false).real_answer());
         let local = rec(serde_json::json!({"reason": {"step": 0, "kind": "local", "stage": "query"}}));
         assert!(!QueryInfo::of(&local, false).real_answer());
         let ptr = rec(serde_json::json!({"qname": "1.1.168.192.in-addr.arpa", "qtype": "PTR"}));
