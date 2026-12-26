@@ -18046,7 +18046,8 @@ export type SearchLogsData = {
          */
         profile?: string;
         /**
-         * A query name.
+         * A query name. An international one can be given as it is written; for a substring, whole
+         * labels of it.
          */
         qname?: string;
         /**
@@ -18142,7 +18143,8 @@ export type GetLogTotalsData = {
          */
         profile?: string;
         /**
-         * A query name.
+         * A query name. An international one can be given as it is written; for a substring, whole
+         * labels of it.
          */
         qname?: string;
         /**
