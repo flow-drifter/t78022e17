@@ -711,12 +711,9 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     else {
         // The light lane is full: try again in a minute, nothing recorded; the retry holds
         // through the check's end (#45).
-        if cause == Cause::Sqs {
-            state.feeds.want_now(provider, Cause::Sqs);
-        }
         state
             .feeds
-            .retry_at(provider, now + jiff::SignedDuration::from_mins(1));
+            .defer(provider, cause, now + jiff::SignedDuration::from_mins(1));
         return Ok(());
     };
     release.lane(h);
@@ -742,11 +739,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     };
     let (history, outcome, incomplete, cooldown) = match h.await {
         Ok(LaneOut::Paused(u)) => {
-            if cause == Cause::Sqs {
-                state.feeds.want_now(provider, Cause::Sqs);
-                state.feeds.retry_at(provider, u);
-            }
-            state.feeds.set_due(provider, u);
+            state.feeds.defer(provider, cause, u);
             return Ok(());
         }
         Ok(LaneOut::Done {
