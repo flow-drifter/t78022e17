@@ -106,6 +106,9 @@ pub struct State {
     pub etag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_modified: Option<String>,
+    /// The digest of the final redirect target the validators belong to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_hash: Option<String>,
     /// SHA-256 of the whole body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
@@ -277,6 +280,7 @@ impl Module {
             method: method_state,
             etag: full.etag.clone(),
             last_modified: full.last_modified.as_ref().map(|(s, _)| s.clone()),
+            target_hash: Some(full.target_hash.clone()),
             sha256: Some(full.file.sha256().to_string()),
             size: Some(full.file.size()),
             head_sha256: Some(full.head_sha256.clone()),
@@ -384,19 +388,9 @@ impl Module {
         ctx: &Ctx,
         st: &State,
         re: Option<&regex::Regex>,
-        req: Req,
-        method: &'static str,
+        resp: Resp,
     ) -> Result<Transfer, CheckError> {
-        let resp = ctx.send(req).await?;
         match resp.status {
-            http::StatusCode::NOT_MODIFIED if method == "conditional" => {
-                Ok(Transfer::File(CheckOutcome::Unchanged {
-                    state: None,
-                    observed: vec![],
-                    bytes: HEAD_COST,
-                    method,
-                }))
-            }
             http::StatusCode::OK => {
                 // The whole file came back (also to a conditional GET): a full download.
                 let full = full_from(ctx, cfg, resp, re).await?;
@@ -442,7 +436,21 @@ impl Module {
                 if let Some(lm) = &st.last_modified {
                     r = r.header("if-modified-since", lm)?;
                 }
-                self.full_check(cfg, ctx, &st, re, r, "conditional").await
+                let mut resp = ctx.send(r).await?;
+                if resp.status == http::StatusCode::NOT_MODIFIED {
+                    if st.target_hash.as_ref() == Some(&target_hash(&resp)) {
+                        return Ok(Transfer::File(CheckOutcome::Unchanged {
+                            state: None,
+                            observed: vec![],
+                            bytes: HEAD_COST,
+                            method: "conditional",
+                        }));
+                    }
+                    // The redirect leads elsewhere now, and the validators say nothing about that body.
+                    resp.discard();
+                    resp = ctx.send(base_get(url, &cfg.headers)?).await?;
+                }
+                self.full_check(cfg, ctx, &st, re, resp).await
             }
             "range" => {
                 let full_due = st.last_full.is_none_or(|t| ctx.now - t >= FULL_EVERY);
@@ -493,12 +501,12 @@ impl Module {
                         _ => return Err(missing_or_bad(&resp)),
                     }
                 }
-                let r = base_get(url, &cfg.headers)?;
-                self.full_check(cfg, ctx, &st, re, r, "full").await
+                let resp = ctx.send(base_get(url, &cfg.headers)?).await?;
+                self.full_check(cfg, ctx, &st, re, resp).await
             }
             _ => {
-                let r = base_get(url, &cfg.headers)?;
-                self.full_check(cfg, ctx, &st, re, r, "full").await
+                let resp = ctx.send(base_get(url, &cfg.headers)?).await?;
+                self.full_check(cfg, ctx, &st, re, resp).await
             }
         }
     }
