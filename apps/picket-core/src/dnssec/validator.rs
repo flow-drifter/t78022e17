@@ -2699,6 +2699,40 @@ mod tests {
                 sig("*.wild.test.", RecordType::NSEC, "test.", 3)
             ]
         )));
+        // An NSEC of the zone that doesn't cover the name proves nothing: the name may exist, and
+        // the wildcard's answer be passed off as its own.
+        for (owner, next) in [
+            ("a.wild.test.", "m.wild.test."),
+            ("y.wild.test.", "z.wild.test."),
+            ("w.wild.test.", "a.test."),
+        ] {
+            assert!(
+                !expansions_proved(&answer("x.wild.test.", 2, proof(owner, next, "test."))),
+                "{owner} {next}"
+            );
+        }
+        // The zone's last NSEC, back to its start, covers all names after it.
+        assert!(expansions_proved(&answer(
+            "x.wild.test.",
+            2,
+            proof("w.wild.test.", "test.", "test.")
+        )));
+        // The signature must be the NSEC's.
+        assert!(!expansions_proved(&answer(
+            "x.wild.test.",
+            2,
+            vec![
+                secure(nsec("*.wild.test.", "www.test.")),
+                secure(sig("*.wild.test.", RecordType::A, "test.", 3)),
+                secure(sig("other.test.", RecordType::NSEC, "test.", 2)),
+            ]
+        )));
+        // Every expansion needs its proof, not just one.
+        let mut two = answer("x.wild.test.", 2, wild());
+        two.answers.push(secure(cname("x.else.test.", "gone.test.")));
+        two.answers
+            .push(secure(sig("x.else.test.", RecordType::CNAME, "test.", 2)));
+        assert!(!expansions_proved(&two));
         // A child zone's NSEC never denies its parent's names.
         assert!(!expansions_proved(&answer(
             "x.wild.test.",

@@ -1247,3 +1247,63 @@ async fn allow_on_one_interface_does_not_hide_block_on_another() {
         "granted on both enforcing interfaces"
     );
 }
+
+/// A grant that waited for its ack counts only if its device still has the address, on the network
+/// it was granted on: a batch is taken back otherwise.
+#[tokio::test]
+async fn a_grant_stands_only_while_its_device_has_the_address_there() {
+    let (c, mut rx, _d) = two_networks();
+    let ip: IpAddr = "192.0.2.50".parse().unwrap();
+    let dst: IpAddr = "8.8.4.4".parse().unwrap();
+    let device = crate::neighbours::format_mac(&A);
+    c.neighbours.replace_on(&[(ip, A, BR0)]);
+    let undo = {
+        let grant = c.grant_allow_checked_with_undo(&device, std::slice::from_ref(&ip), dst, 600);
+        let ack = async {
+            let op = rx.recv().await.unwrap();
+            c.complete(op, &OpResult::Ok);
+        };
+        tokio::join!(grant, ack).0.unwrap()
+    };
+    let on = |mac| {
+        (
+            c.undo_still_held(&undo),
+            c.keys_held_on_link(mac, &undo.keys, &c.neighbours.snapshot()),
+        )
+    };
+    assert_eq!(on(A), (true, true));
+    assert_eq!(on(B), (true, false), "not another device's");
+    // The same device, on its other network.
+    c.neighbours.replace_on(&[(ip, A, BR10)]);
+    assert_eq!(on(A), (false, false));
+    // Another device has the address there now.
+    c.neighbours.replace_on(&[(ip, B, BR0)]);
+    assert_eq!(on(A), (false, false));
+    c.neighbours.replace_on(&[(ip, A, BR0)]);
+    assert_eq!(on(A), (true, true));
+}
+
+/// After an update of the gateway, the edge goes on only with its helper and its redirect in place,
+/// if its config needs them.
+#[tokio::test]
+async fn the_firewall_is_checked_after_a_gateway_update_when_it_is_needed() {
+    let cfg = EdgeConfig::default();
+    let (_dir, edge, _bypass, _rt) =
+        crate::bypass::tests::build_offline_test_edge_with_fw_tuning(&cfg, FwTuning::default());
+    let (c, _rx, _d) = two_networks();
+    let (helper, redirect) = (HelperCheck(Arc::clone(&c)), RedirectSelfCheck(Arc::clone(&c)));
+    let redirects = |on: bool| {
+        c.view.store(Arc::new(View {
+            redirect: on,
+            ..View::default()
+        }));
+    };
+    for (needed, redirected) in [(false, false), (false, true), (true, false), (true, true)] {
+        c.set_needed(needed);
+        redirects(redirected);
+        assert_eq!(helper.applies(&edge), needed);
+        assert_eq!(redirect.applies(&edge), needed && redirected);
+    }
+    assert!(!helper.passes(&edge).await, "no helper answers");
+    assert!(!redirect.passes(&edge).await);
+}
