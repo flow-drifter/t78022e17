@@ -666,28 +666,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
             }
             bundles.extend(lp.settings.scope.include_bundles.iter().cloned());
             bundles.extend(lp.settings.scope.exclude_bundles.iter().cloned());
-            let trust = crate::config::trust::roots_of(model, lp.trust_store.as_deref());
-            cfg.lookup_providers.insert(
-                pid.clone(),
-                LookupProviderConfig {
-                    module: lp.module.clone(),
-                    // A shared upstream group in the config goes as its members (#11): the edge
-                    // never resolves a reference, and restarts without core. Validation refuses
-                    // a group that can't be resolved, so the fallback only keeps an invalid
-                    // stored config from stopping the render.
-                    config: crate::config::shared::runtime_lookup_config(model, lp)
-                        .unwrap_or_else(|_| lp.config.clone()),
-                    cache_generation: lp.cache_generation.clone(),
-                    // The provider's trust store as its certificates and flag (#73): an edge
-                    // restarts without core, and a rotation is a new config.
-                    trust_store: trust.pem,
-                    mozilla_roots: trust.mozilla_roots,
-                    // Its own routes (#66): an inherited DNS group is none, the edge's default.
-                    proxy: crate::config::shared::provider_proxy(lp).map(str::to_owned),
-                    dns_group: crate::config::shared::provider_dns_group(lp).map(str::to_owned),
-                    settings: lp.settings.clone(),
-                },
-            );
+            cfg.lookup_providers.insert(pid.clone(), edge_provider(model, lp));
             if let Some(p) = crate::config::shared::provider_proxy(lp).and_then(|p| model.proxies.get(p)) {
                 cfg.proxies.insert(p.id.clone(), edge_proxy(model, p));
             }
@@ -753,13 +732,6 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
         bundle_budget_mib: s.bundle_budget_mib,
         overlay_budget_mib: s.overlay_budget_mib,
     };
-    // Saves refuse credentials written into a provider config instead of a `${secret:…}`
-    // reference; should one be there anyway, it never leaves core in a config (README §2
-    // Secrets), so what is served and what is stored are the same bytes.
-    for p in cfg.lookup_providers.values_mut() {
-        p.config = crate::config::credentials::mask(&p.config);
-    }
-
     let targets = Targets {
         bundles: heads,
         verdict_sets,
@@ -779,6 +751,65 @@ pub struct Targets {
     pub missing_verdict_sets: Vec<String>,
 }
 
+/// A lookup provider as an edge runs it. Saves refuse credentials written into its config instead of
+/// a `${secret:…}` reference; should one be there anyway, it never leaves core in a config, so what is
+/// served and what is stored are the same bytes.
+fn edge_provider(model: &Model, lp: &crate::config::model::LookupProviderDef) -> LookupProviderConfig {
+    let trust = crate::config::trust::roots_of(model, lp.trust_store.as_deref());
+    let mut out = LookupProviderConfig {
+        module: lp.module.clone(),
+        // A shared upstream group in the config goes as its members (#11): the edge
+        // never resolves a reference, and restarts without core. Validation refuses
+        // a group that can't be resolved, so the fallback only keeps an invalid
+        // stored config from stopping the render.
+        config: crate::config::shared::runtime_lookup_config(model, lp).unwrap_or_else(|_| lp.config.clone()),
+        cache_generation: lp.cache_generation.clone(),
+        // The provider's trust store as its certificates and flag (#73): an edge
+        // restarts without core, and a rotation is a new config.
+        trust_store: trust.pem,
+        mozilla_roots: trust.mozilla_roots,
+        // Its own routes (#66): an inherited DNS group is none, the edge's default.
+        proxy: crate::config::shared::provider_proxy(lp).map(str::to_owned),
+        dns_group: crate::config::shared::provider_dns_group(lp).map(str::to_owned),
+        settings: lp.settings.clone(),
+    };
+    out.config = crate::config::credentials::mask(&out.config);
+    out
+}
+
+/// Clears the lookup caches of a held config that were cleared since: a provider takes its new
+/// `cache_generation`, and its verdict set, made of the cleared verdicts, goes. A provider that was
+/// edited too gets a generation of its own until the hold ends, as what the old definition answers
+/// meanwhile must not count under the new one. Returns whether anything changed.
+pub(super) fn clear_lookups(
+    model: &Model,
+    cfg: &mut EdgeConfig,
+    verdict_sets: &mut BTreeMap<String, String>,
+) -> bool {
+    let mut changed = false;
+    for (id, held) in &mut cfg.lookup_providers {
+        let Some(lp) = model.lookup_providers.get(id) else {
+            continue;
+        };
+        if held.cache_generation == lp.cache_generation {
+            continue;
+        }
+        let mut next = held.clone();
+        next.cache_generation.clone_from(&lp.cache_generation);
+        if next != edge_provider(model, lp) {
+            let own = serde_json::json!([next]);
+            let id = picket_api::ids::object_id(&picket_api::ids::canonical_json(&own));
+            next.cache_generation = id.chars().take(16).collect();
+        }
+        if *held != next {
+            *held = next;
+            verdict_sets.remove(id);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Keeps `config` and `targets` (a config held while a bundle new to the edge doesn't fit its
 /// budget) with this state's secrets, release offer and requests, withdrawing obsolete network
 /// authority and ended trial assignments so a hold never keeps extra trial collection running.
@@ -796,6 +827,7 @@ pub fn keep(
     let mut config = config;
     withdraw_networks(&mut config, state);
     withdraw_ended_trials(model, &mut config, &mut targets.bundles);
+    clear_lookups(model, &mut config, &mut targets.verdict_sets);
     // Keep the controller in a held config in sync with the controller in force:
     // - same key secret and trust settings (ignoring `refresh_s`): adopt the address, and the
     //   rotated generation/key revision when readable, preserve the working revision while the same
@@ -2103,6 +2135,53 @@ mod tests {
         );
         assert!(r2.manifest.release.is_none());
         assert!(render(&model(), "nope", &s2).is_err());
+    }
+
+    /// #2518: "Clear cache" reaches an edge whose config is held.
+    #[test]
+    fn a_held_config_takes_a_cleared_lookup_cache() {
+        let (mut m, mut s) = (model(), state());
+        s.verdict_set_heads.insert("am-rt".into(), "aa".repeat(32));
+        let old = render(&m, "e-01", &s).unwrap();
+        let sets = old.manifest.verdict_sets.clone();
+        assert!(sets.contains_key("am-rt"));
+        let held = |m: &Model, config: &EdgeConfig| {
+            let targets = Targets {
+                verdict_sets: sets.clone(),
+                ..Targets::default()
+            };
+            keep(m, "e-01", config.clone(), targets, &s).unwrap()
+        };
+        let same = held(&m, &old.config);
+        assert_eq!(same.config_id, old.config_id, "nothing cleared");
+        assert_eq!(same.manifest.verdict_sets, sets);
+
+        m.lookup_providers.get_mut("am-rt").unwrap().cache_generation = "1111111111111111".into();
+        let cleared = held(&m, &old.config);
+        let mut expected = old.config.clone();
+        expected
+            .lookup_providers
+            .get_mut("am-rt")
+            .unwrap()
+            .cache_generation = "1111111111111111".into();
+        assert_eq!(cleared.config, expected);
+        assert!(!cleared.manifest.verdict_sets.contains_key("am-rt"));
+
+        // Edited as well: neither the cleared verdicts count, nor the old definition's afterwards.
+        m.lookup_providers
+            .get_mut("am-rt")
+            .unwrap()
+            .settings
+            .before_answer_timeout_ms += 1;
+        let edited = held(&m, &old.config);
+        let generation = |r: &Rendered| r.config.lookup_providers["am-rt"].cache_generation.clone();
+        assert!(picket_api::ids::is_id64(&generation(&edited)));
+        assert!(![generation(&old), generation(&cleared)].contains(&generation(&edited)));
+        assert_eq!(
+            held(&m, &edited.config).config_id,
+            edited.config_id,
+            "it stays so"
+        );
     }
 
     /// A held config gives up what no longer applies to a network, and gains nothing.
