@@ -2540,11 +2540,24 @@ async fn an_assignment_that_cant_be_saved_is_applied_and_saved_later() {
     }))));
     assert!(wait_until(T, || after_restart() == Some((ids[2].clone(), 3600))).await);
 
+    // Core has only a release to offer by the time the disk takes writes.
+    mode("", 0o500);
+    offer(&ids[1], 3600, -9, "two");
+    assert!(wait_until(T, || applied(&ids[1], 3600)).await);
+    let update = core.update_only(Value::Null, Value::Null);
+    let fetched = || edge.convergence.load().fetched.as_deref() == Some(update.as_str());
+    assert!(wait_until(T, fetched).await);
+    mode("", 0o700);
+    edge.fetch_now.notify_one();
+    assert!(wait_until(T, || after_restart() == Some((ids[1].clone(), 3600))).await);
+    offer(&ids[2], 3600, -8, "two");
+    assert!(wait_until(T, || after_restart() == Some((ids[2].clone(), 3600))).await);
+
     // Neither the write nor the deletion works.
     mode("assignments", 0o500);
     mode("", 0o500);
     // A shorter lease: a restart would have the longer one.
-    offer(&ids[2], 1000, -10, "two");
+    offer(&ids[2], 1000, -7, "two");
     assert!(wait_until(T, || edge.assignment.held().is_none()).await);
     mode("", 0o700);
     mode("assignments", 0o700);
