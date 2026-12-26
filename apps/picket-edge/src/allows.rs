@@ -180,7 +180,8 @@ pub struct AllowsStore {
     logs: LogProducer,
     /// The file lags the memory (a held commit's write failed); changed under `write`.
     dirty: AtomicBool,
-    /// The file that lags could not be moved aside either: a restart would read it.
+    /// The file that lags is still there: it couldn't be moved aside either, or the start couldn't
+    /// read it. A restart would read it.
     stale: AtomicBool,
     /// A [`Self::spawn_flush`] task runs.
     flushing: AtomicBool,
@@ -191,8 +192,11 @@ pub struct AllowsStore {
 impl AllowsStore {
     /// Loads `allows.json`. A missing or unreadable file starts empty (core's revoke list is still
     /// acknowledged, edge.md §12), with a journal line for the unreadable case. One that doesn't
-    /// parse is moved aside to `allows.json.bad` for inspection rather than overwritten.
+    /// parse is moved aside to `allows.json.bad` for inspection rather than overwritten. One that is
+    /// still there is stale until it is written again ([`Self::spawn_flush`]): the next start may read
+    /// it, with allows that ended meanwhile.
     pub fn load(path: &Path, logs: LogProducer) -> Arc<Self> {
+        let mut stale = false;
         let unknown = |unknown| AllowsFile {
             unknown,
             ..AllowsFile::default()
@@ -208,6 +212,7 @@ impl AllowsStore {
                 );
                 if let Err(e) = std::fs::rename(path, &aside) {
                     tracing::warn!("can't move {} aside: {}", path.display(), crate::diag::cap(e));
+                    stale = true;
                 }
                 unknown(true)
             }),
@@ -215,6 +220,7 @@ impl AllowsStore {
                 unknown(std::fs::symlink_metadata(aside(path)).is_ok())
             }
             Err(e) => {
+                stale = true;
                 tracing::warn!(
                     "can't read {}, starting with no allows: {}",
                     path.display(),
@@ -228,8 +234,8 @@ impl AllowsStore {
             current: ArcSwap::from_pointee(file),
             write: Mutex::new(()),
             logs,
-            dirty: AtomicBool::new(false),
-            stale: AtomicBool::new(false),
+            dirty: AtomicBool::new(stale),
+            stale: AtomicBool::new(stale),
             flushing: AtomicBool::new(false),
             settling: AtomicBool::new(false),
         })
@@ -765,6 +771,33 @@ pub(crate) mod tests {
         s.end(&["a-huge".into()], AllowAction::Revoked, "core");
         assert!(!s.dirty() && !s.stale(), "written once it can be");
         assert!(!AllowsStore::load(&p, logs).unknown());
+    }
+
+    /// A file that the start couldn't read is still there: until it is written again, the store says that
+    /// a restart may bring back what ends.
+    #[test]
+    fn a_file_that_could_not_be_read_is_stale_until_it_is_written() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("allows.json");
+        let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
+        let load = || AllowsStore::load(&p, logs.clone());
+        load().upsert(allow("a-1", AllowKind::Dns, 3600)).unwrap();
+        let mode = |m| std::fs::set_permissions(&p, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        let s = load();
+        mode(0o600);
+        assert!(s.end(&["a-1".into()], AllowAction::Revoked, "core").is_empty());
+        assert!(s.stale() && s.dirty() && s.unknown());
+        assert_eq!(load().list().len(), 1, "a restart has it again");
+        s.flush().unwrap();
+        assert!(!s.stale());
+        let restarted = load();
+        assert!(restarted.list().is_empty() && !restarted.stale());
+        assert!(
+            restarted.unknown(),
+            "the firewall may still hold any allow's entry"
+        );
     }
 
     /// What an allow opened is remembered until the firewall is seen without it, or an allow of the same
