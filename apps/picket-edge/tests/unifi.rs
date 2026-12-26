@@ -3558,6 +3558,20 @@ mod nat_rules {
         assert_eq!(f.writes_seen().len(), n);
     }
 
+    /// UniFi's reply to a create is cut, so the new rule's id isn't known: only the redirect that was
+    /// asked for is taken as Picket's, never another rule that nobody claims.
+    #[tokio::test]
+    async fn a_created_redirect_without_a_reply_is_told_from_other_rules() {
+        let (f, c, mut sim, x) = nat_setup(vec![admin_rule()]).await;
+        let i = managed("k", "192.168.20.1:53");
+        f.with(|s| s.malformed_write_reply = true);
+        let out = sim.pass_one(&c, &x, &i).await;
+        let res = &out.results["k"];
+        assert_eq!(res.state, NatState::Verified, "{res:?}");
+        assert_eq!((rules(&f).len(), &rules(&f)[0]), (2, &admin_rule()));
+        assert_eq!(res.rule_id.as_deref(), rules(&f)[1]["_id"].as_str());
+    }
+
     /// A create whose answer is lost is found at the next pass by the redirect it asked for, not
     /// created twice; a rule merely named like Picket's is never taken for it.
     #[tokio::test]
@@ -4713,6 +4727,71 @@ mod nat_rules {
             "{policies:?}"
         );
         r.shutdown().await;
+    }
+
+    /// Lets every write go, and takes over all policies for an administrator (renamed, without
+    /// Picket's prefix) as the pass asks for its first one.
+    struct TakenOverMidPass<'a>(&'a Fixture, std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl dns_firewall::Gate for TakenOverMidPass<'_> {
+        async fn may_write(&self) -> Result<(), ControllerError> {
+            if !self.1.swap(true, SeqCst) {
+                self.0.with(|s| {
+                    for p in &mut s.sites[0].firewall_policies {
+                        p["name"] = json!("Ours now");
+                    }
+                });
+            }
+            Ok(())
+        }
+    }
+
+    /// An administrator takes over Picket's policies while a pass puts them right: past the write
+    /// already on its way, none is changed.
+    #[tokio::test]
+    async fn policies_taken_over_during_a_pass_are_left_alone() {
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let out = reconcile(&c, "default", &[], &Default::default(), &AlwaysGate).await;
+        assert_eq!(out.tracked.len(), 12, "{out:?}");
+        // Every policy needs putting right.
+        f.with(|s| {
+            for p in &mut s.sites[0].firewall_policies {
+                p["loggingEnabled"] = json!(false);
+            }
+        });
+        let gate = TakenOverMidPass(&f, Default::default());
+        let out = reconcile(&c, "default", &out.tracked, &Default::default(), &gate).await;
+        let policies = firewall_policies(&f);
+        assert_eq!(policies.len(), 12, "none deleted, none made again");
+        let changed: Vec<_> = policies
+            .iter()
+            .filter(|p| p["name"] != "Ours now" || p["loggingEnabled"] == true)
+            .collect();
+        assert_eq!(changed.len(), 1, "{changed:?}");
+        assert_eq!(out.tracked.iter().filter(|t| t.released).count(), 11);
+    }
+
+    /// A zone list that can't be right writes nothing: which zone a policy is for would be a guess.
+    #[tokio::test]
+    async fn a_zone_listed_twice_or_without_an_id_writes_nothing() {
+        for (id, name) in [("zone-internal", "Again"), ("not an id", "Odd")] {
+            let f = with_zone_firewall().await;
+            f.with(|s| {
+                s.sites[0].firewall_zones.as_mut().unwrap().push(json!({
+                    "id": id, "name": name, "networkIds": [], "metadata": {"origin": "USER_DEFINED"}
+                }));
+            });
+            let c = client(&f.config());
+            let out = reconcile(&c, "default", &[], &Default::default(), &AlwaysGate).await;
+            assert_eq!(
+                out.error.map(|e| e.code).as_deref(),
+                Some(code::INCOMPATIBLE),
+                "{id}"
+            );
+            assert!(f.writes_seen().is_empty(), "{id}: {:?}", f.writes_seen());
+        }
     }
 
     /// Connecting a UniFi controller with write authority arms zone-wide DNS/DoT/DoH block
