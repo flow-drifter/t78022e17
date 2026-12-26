@@ -134,14 +134,15 @@ pub fn confirmed_format(c: &Connection, feed: &str) -> rusqlite::Result<Option<S
 #[derive(Clone, Debug, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct ProviderFileFormat {
     pub detected_format: Option<String>,
-    /// `detected`, `empty`, `ambiguous`, `unrecognized`, or `unknown`.
+    /// `detected`, `empty`, `ambiguous`, `unrecognized`, `unsupported`, or `unknown`.
     pub outcome: String,
     pub candidates: Vec<String>,
     pub confirmed_format: Option<String>,
     pub probed_at: Option<String>,
     /// The file's lines are addresses and CIDR blocks alone, but for a few.
     pub addresses_only: bool,
-    /// Why the file couldn't be read, since when, and whether it was over the download limit since.
+    /// Why the file couldn't be read, or what it is if that is unsupported, since when, and whether it
+    /// was over the download limit since.
     pub error: Option<String>,
     pub failed_since: Option<String>,
     pub over_limit: bool,
@@ -211,7 +212,7 @@ pub fn upsert_provider_file_probe(
         "INSERT INTO feed_provider_file_formats
              (provider_id, file, detected_format, outcome, candidates_json, probed_at,
               addresses_only, previews_json, error, failed_since, over_limit)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, CASE WHEN ?9 IS NULL THEN NULL ELSE ?6 END, ?10)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, CASE WHEN ?4 = 'error' THEN ?6 END, ?10)
          ON CONFLICT(provider_id, file) DO UPDATE SET
              detected_format = excluded.detected_format,
              outcome = excluded.outcome,
@@ -220,9 +221,9 @@ pub fn upsert_provider_file_probe(
              addresses_only = excluded.addresses_only,
              previews_json = excluded.previews_json,
              error = excluded.error,
-             failed_since = CASE WHEN excluded.error IS NULL THEN NULL
-                                 ELSE coalesce(failed_since, excluded.failed_since) END,
-             over_limit = excluded.error IS NOT NULL AND (over_limit OR excluded.over_limit)",
+             failed_since = CASE WHEN excluded.outcome = 'error'
+                                 THEN coalesce(failed_since, excluded.failed_since) END,
+             over_limit = excluded.outcome = 'error' AND (over_limit OR excluded.over_limit)",
         params![
             provider_id,
             probe.file,
@@ -1244,6 +1245,19 @@ pub fn file_parse(c: &Connection, feed: &str) -> rusqlite::Result<Option<ParseSu
         None => one_run(c, READ, feed)?,
     };
     Ok(run.and_then(|r| r.parse))
+}
+
+/// Whether a block bundle takes the feed's DNS or IP rules.
+pub fn blocks_in_dns(c: &Connection, feed: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM bundle_feeds f JOIN bundles b ON b.id = f.bundle_id
+             WHERE f.feed_id = ?1 AND b.purpose = 'block'
+               AND (f.rule_types_json IS NULL
+                    OR EXISTS (SELECT 1 FROM json_each(f.rule_types_json) WHERE value IN ('dns', 'ip'))))",
+        [feed],
+        |r| r.get(0),
+    )
 }
 
 pub fn run_by_id(c: &Connection, id: i64) -> rusqlite::Result<Option<RunRow>> {

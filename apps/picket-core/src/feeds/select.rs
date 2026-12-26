@@ -681,7 +681,7 @@ fn apply_selection(
             (s.template.clone(), confirmed)
         } else {
             let Some(fmt) = resolved_file_format(&file_formats, &s.file) else {
-                // Ambiguous, empty, unrecognized, or unprobed: require operator choice in Files.
+                // No format was found, or several, or it is unprobed: require operator choice in Files.
                 continue;
             };
             let mut obj = s

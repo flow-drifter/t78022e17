@@ -4476,6 +4476,11 @@ export type FeedStatus = {
      */
     next_check?: string | null;
     /**
+     * A block bundle takes the DNS and IP rules of this downloaded list, but none of its lines gives one,
+     * and it doesn't look like a list for browsers.
+     */
+    nothing_for_dns: boolean;
+    /**
      * Active original Suricata signatures stored for this feed (separate from extracted records).
      */
     original_signatures: number;
@@ -4609,7 +4614,8 @@ export type FileFormatProbe = {
     error?: string | null;
     file: string;
     /**
-     * `detected`, `empty`, `ambiguous`, `unrecognized`, or `error`.
+     * `detected`, `empty`, `ambiguous`, `unrecognized`, `unsupported` (a format Picket knows and doesn't
+     * read, which `error` names), or `error`.
      */
     outcome: string;
     /**
@@ -7588,7 +7594,12 @@ export type ParseSummary = {
      */
     misp_type?: string | null;
     /**
-     * The first few of those rules: line, reason, text (cut).
+     * None of its rule lines gives a DNS or IP rule, and it doesn't look like a list for browsers: it
+     * may be in a format Picket doesn't read.
+     */
+    nothing_for_dns?: boolean;
+    /**
+     * The first few of those rules for each reason: line, reason, text (cut).
      */
     notice_samples?: Array<ErrorSample>;
     /**
@@ -8522,7 +8533,12 @@ export type ProviderFile = {
      */
     detect_candidates: Array<string>;
     /**
-     * Probe outcome (`detected`, `empty`, `ambiguous`, `unrecognized`), when probed.
+     * Why the probe failed, or for an `unsupported` file, what it is.
+     */
+    detect_error?: string | null;
+    /**
+     * Probe outcome (`detected`, `empty`, `ambiguous`, `unrecognized`, `unsupported`, `error`), when
+     * probed.
      */
     detect_outcome?: string | null;
     /**

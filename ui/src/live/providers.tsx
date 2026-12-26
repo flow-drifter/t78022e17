@@ -82,7 +82,7 @@ import { useShellOverlay } from "../../console/overlay-context";
 import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
-import { allRulesText, bareNamesText, IncludedFilesNote } from "./feed-history";
+import { allRulesText, bareNamesText, IncludedFilesNote, NothingForDnsNote } from "./feed-history";
 import {
   composeProviderSettingsSave,
   fetchProviderResolved,
@@ -1513,6 +1513,7 @@ function fileFormatBadge(file: ProviderFile): string {
   }
   if (file.detect_outcome === "empty") return "Empty (manual format required)";
   if (file.detect_outcome === "unrecognized") return "Unrecognized (manual format required)";
+  if (file.detect_outcome === "unsupported") return `Not supported: ${escapeControl(file.detect_error ?? "")}`;
   if (file.detect_outcome === "error") return "Probe error";
   return "Not probed";
 }
@@ -1962,6 +1963,7 @@ function ProviderFilesBatchPanel({
                 <code>{escapeControl(f.file)}</code>
               </strong>
               <FilePreviewFacts preview={preview} chosen={formatChoices} />
+              {preview.parse.nothing_for_dns && <NothingForDnsNote />}
               <IncludedFilesNote includes={preview.parse.includes} />
             </section>
           )
@@ -2520,6 +2522,7 @@ function ProviderFilesTab({
           nextMap.set(path, {
             ...file,
             detect_outcome: p.outcome,
+            detect_error: p.error ?? null,
             detected_format: p.detected_format ?? null,
             detect_candidates: p.candidates,
             previews: p.previews,

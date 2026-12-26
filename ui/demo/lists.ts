@@ -550,6 +550,7 @@ function manualFeed(s: DemoState, f: FeedDef, now: number) {
     delay: { median_s: null, p90_s: null, sample: { exact: 0, interval_only: 0 }, window_s: 604_800 },
     applicable: manualApplicable(f), active_by_kind: manualKinds(f, rules, totals),
     original_signatures: f.format === "suricata" ? rules.length : saved?.original_signatures ?? 0,
+    nothing_for_dns: false,
     includes: { files: 0, names: [] },
     latest_run: latest ?? null, version: latest?.version ?? null, last_change: changed,
     saved_at: edits[0]?.updated_at ?? saved?.saved_at ?? null,

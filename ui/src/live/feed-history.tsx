@@ -181,6 +181,18 @@ export function bareNamesText(bare: NonNullable<ParseSummary["bare_names"]>): st
   return parts.join(" · ");
 }
 
+/** Warns that a list gives no DNS or IP rule and doesn't look like one for browsers. */
+export function NothingForDnsNote() {
+  return (
+    <Note severity="warning" title="This list blocks nothing in DNS">
+      <p>
+        None of its lines gives a rule for a name or an address. It may be in a format that Picket doesn&apos;t read. If it is
+        meant for browsers only, let its bundle take only its browser rules.
+      </p>
+    </Note>
+  );
+}
+
 /** Warns that a list has rules in other files, by name: Picket doesn't fetch them. */
 export function IncludedFilesNote({ includes }: Readonly<{ includes: ParseSummary["includes"] }>) {
   if (!includes?.files) return null;

@@ -1363,11 +1363,12 @@ impl IngestJob {
         self.set_up_with = Some(params.clone());
         let has_source =
             matches!(self.work, Work::Reingest) || due.as_ref().is_some_and(|d| d.source.is_some());
-        let confirmed = !def.is_manual() && confirmed_fmt.as_deref() == Some(def.format.as_str());
+        let confirmed = confirmed_fmt.as_deref() == Some(def.format.as_str());
         let refusal = self
             .refuse_unread(
                 blob.as_deref(),
                 has_source,
+                !def.is_manual(),
                 confirmed.then(|| params.rules_format()),
             )
             .await?;
@@ -1456,12 +1457,14 @@ impl IngestJob {
     }
 
     /// Why the run refuses `blob` before it reads it (gate, reason): a replay or re-ingest whose
-    /// accepted file (`replays_source`) is gone, or content that is not in the format `confirmed` for a
-    /// provider's feed, on a fresh download and any later evaluation. The active data stays.
+    /// accepted file (`replays_source`) is gone, or a `provider`'s file that is not in the feed's `confirmed`
+    /// format or is in one Picket knows and doesn't read, on a fresh download and any later evaluation. The
+    /// active data stays.
     async fn refuse_unread(
         &mut self,
         blob: Option<&str>,
         replays_source: bool,
+        provider: bool,
         confirmed: Option<picket_rules::formats::Format>,
     ) -> Result<Option<(&'static str, String)>> {
         let dir = self.state.data_dir.clone();
@@ -1482,11 +1485,11 @@ impl IngestJob {
                 | Work::Regate { .. }
                 | Work::Accept { .. }
         );
-        let (true, Some(expected), Some(blob)) = (judged, confirmed, blob.map(str::to_string)) else {
+        let (true, Some(blob)) = (judged && provider, blob.map(str::to_string)) else {
             return Ok(None);
         };
         let check = blocking(move || {
-            picket_rules::detect::check_compatible_reader(expected, || {
+            picket_rules::detect::check_compatible_reader(confirmed, || {
                 crate::blobs::open_text(&dir, &blob)
                     .map(std::io::BufReader::new)
                     .map_err(std::io::Error::other)

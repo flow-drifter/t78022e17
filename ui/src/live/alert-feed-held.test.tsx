@@ -80,6 +80,7 @@ function makeFeedStatus(pending: PendingUpdate | null): FeedStatus {
       ip_range: 0,
     },
     original_signatures: 0,
+    nothing_for_dns: false,
     includes: { files: 0, names: [] },
     applicable: {},
   };

@@ -198,6 +198,10 @@ pub struct ParseStats {
     pub entries: TypeCounts,
     /// The first parse errors.
     pub error_samples: Vec<ErrorSample>,
+    /// The list has rule lines, but none gives a DNS or IP rule, and hardly any looks like a rule for
+    /// browsers: it may be in a format that isn't read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nothing_for_dns: bool,
     /// The files the list includes.
     #[serde(default, skip_serializing_if = "Includes::is_empty")]
     pub includes: Includes,
@@ -518,6 +522,8 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
     let mut first_seen: Option<Timestamp> = None;
     let mut if_depth: u32 = 0;
     let mut gives = Gives::Both;
+    // Counted until a DNS or IP rule comes, after which nobody asks.
+    let mut browser_lines: u64 = 0;
     loop {
         let read = read_bounded_line(&mut reader, &mut buf, cfg.max_line_len)?;
         let too_long = match read {
@@ -643,8 +649,29 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
         if let Some(e) = line_error {
             stats.error(line_no, e, text);
         }
+        if stats.entries.dns == 0 && stats.entries.ip == 0 && has_browser_syntax(text) {
+            browser_lines = browser_lines.saturating_add(1);
+        }
     }
+    // Suricata rules that give no name or address still go to an intrusion detection system.
+    stats.nothing_for_dns = cfg.format != Format::Suricata
+        && stats.rule_lines > 0
+        && stats.entries.dns == 0
+        && stats.entries.ip == 0
+        && browser_lines.saturating_mul(100) < stats.rule_lines;
     Ok(stats)
+}
+
+/// A line with syntax that only a list for browsers has: a cosmetic rule, an option or an exception.
+/// Even a list of network rules alone has some of these (2 % in the lowest seen), while Adblock reads the lines of nearly any other
+/// format as parts of addresses, without them.
+fn has_browser_syntax(line: &str) -> bool {
+    line.starts_with("@@")
+        || ["##", "#@", "#?", "#$", "#%"].iter().any(|m| line.contains(m))
+        || line
+            .split('$')
+            .skip(1)
+            .any(|option| option.starts_with(|c: char| c == '~' || c.is_ascii_alphabetic()))
 }
 
 /// Reads an `Expires:` header from a comment's text after its `!` (`! Expires: 4 days (update
@@ -1039,6 +1066,38 @@ mod tests {
             "#!#include a.txt\n0.0.0.0 ads.example\n",
         );
         assert_eq!(s.includes, Includes::default());
+    }
+
+    /// A list that does nothing in DNS says so, unless browsers are what it is for.
+    #[test]
+    fn a_list_without_a_dns_rule_is_told_from_one_for_browsers() {
+        for (format, text, want) in [
+            (Format::Adblock, "zone=/ads.example/\nzone=/ads.test/\n", true),
+            (
+                Format::Adblock,
+                "http://ads.example/a.js\nhttp://ads.test/b\n",
+                true,
+            ),
+            (Format::Hosts, "127.0.0.1 localhost\n", true),
+            (Format::Adblock, "zone=/ads.example/\n||ads.test^\n", false),
+            (Format::Adblock, "zone=/ads.example/\n192.0.2.1\n", false),
+            (Format::Adblock, "##.ad\nexample.org###banner\n", false),
+            (Format::Adblock, "/ad.js$script\n/ads/*\n&ad_box=\n", false),
+            (Format::Adblock, "*$removeparam=utm_source\n", false),
+            (Format::Adblock, "@@/ads/ok.js\n", false),
+            // Scripts for browsers that uBlock Origin can't run.
+            (Format::Adblock, "example.org#%#window.ads = 1;\n", false),
+            (Format::Adblock, "! nothing yet\n", false),
+        ] {
+            let (_, s) = read(format, downloaded(), text);
+            assert_eq!(s.nothing_for_dns, want, "{text}");
+        }
+        let unconverted = "alert tcp any any -> any any (msg:\"x\"; content:\"abc\"; sid:1; rev:1;)\n";
+        assert!(
+            !run(Format::Suricata, DomainsAs::Exact, unconverted)
+                .1
+                .nothing_for_dns
+        );
     }
 
     fn read(format: Format, read: ReadOptions, text: &str) -> (Vec<Entry>, ParseStats) {

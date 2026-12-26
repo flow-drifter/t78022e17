@@ -306,6 +306,10 @@ pub struct ParseSummary {
     pub kept: u64,
     /// The first parse errors: line, reason, text (cut).
     pub error_samples: Vec<ErrorSample>,
+    /// None of its rule lines gives a DNS or IP rule, and it doesn't look like a list for browsers: it
+    /// may be in a format Picket doesn't read.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub nothing_for_dns: bool,
     /// The files the list includes (`!#include`), which are not fetched: their rules are missing.
     #[serde(skip_serializing_if = "Includes::is_empty")]
     pub includes: Includes,
@@ -510,6 +514,7 @@ impl ParseSummary {
             },
             kept: 0,
             error_samples: s.error_samples.iter().map(ErrorSample::from_parse).collect(),
+            nothing_for_dns: s.nothing_for_dns,
             includes: Includes {
                 files: s.includes.files,
                 names: s

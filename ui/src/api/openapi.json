@@ -8724,6 +8724,10 @@
               "null"
             ]
           },
+          "nothing_for_dns": {
+            "description": "A block bundle takes the DNS and IP rules of this downloaded list, but none of its lines gives one,\nand it doesn't look like a list for browsers.",
+            "type": "boolean"
+          },
           "original_signatures": {
             "description": "Active original Suricata signatures stored for this feed (separate from extracted records).",
             "format": "uint64",
@@ -8813,6 +8817,7 @@
           "totals",
           "active_by_kind",
           "original_signatures",
+          "nothing_for_dns",
           "includes",
           "delay",
           "hits_24h",
@@ -8973,7 +8978,7 @@
             "type": "string"
           },
           "outcome": {
-            "description": "`detected`, `empty`, `ambiguous`, `unrecognized`, or `error`.",
+            "description": "`detected`, `empty`, `ambiguous`, `unrecognized`, `unsupported` (a format Picket knows and doesn't\nread, which `error` names), or `error`.",
             "type": "string"
           },
           "previews": {
@@ -16197,6 +16202,10 @@
               "null"
             ]
           },
+          "nothing_for_dns": {
+            "description": "None of its rule lines gives a DNS or IP rule, and it doesn't look like a list for browsers: it\nmay be in a format Picket doesn't read.",
+            "type": "boolean"
+          },
           "notice_samples": {
             "description": "The first few of those rules for each reason: line, reason, text (cut).",
             "items": {
@@ -18361,8 +18370,15 @@
             },
             "type": "array"
           },
+          "detect_error": {
+            "description": "Why the probe failed, or for an `unsupported` file, what it is.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "detect_outcome": {
-            "description": "Probe outcome (`detected`, `empty`, `ambiguous`, `unrecognized`), when probed.",
+            "description": "Probe outcome (`detected`, `empty`, `ambiguous`, `unrecognized`, `unsupported`, `error`), when\nprobed.",
             "type": [
               "string",
               "null"
