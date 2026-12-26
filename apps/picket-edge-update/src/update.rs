@@ -290,7 +290,21 @@ impl Run<'_> {
         let version = pending.version.clone();
         let request_id = pending.request_id.clone();
 
-        let current = self.read_current();
+        let fail = |failed_stage, reason: String| {
+            log(&format!("{failed_stage}: {reason}"));
+            self.finish(
+                &pending_file,
+                Outcome::Failed,
+                Some(failed_stage),
+                request_id.clone(),
+                version.clone(),
+            )
+        };
+        // Without it, this run could neither go back nor tell which release to keep.
+        let current = match self.read_current() {
+            Ok(current) => current,
+            Err(e) => return fail(stage::STAGE, format!("can't read bin/current: {e}")),
+        };
         if current.as_deref() == Some(version.as_str()) {
             log(&format!("{version} is already installed"));
             return self.finish(&pending_file, Outcome::Ok, None, request_id, version);
@@ -311,16 +325,6 @@ impl Run<'_> {
             );
         }
 
-        let fail = |failed_stage, reason: String| {
-            log(&format!("{failed_stage}: {reason}"));
-            self.finish(
-                &pending_file,
-                Outcome::Failed,
-                Some(failed_stage),
-                request_id.clone(),
-                version.clone(),
-            )
-        };
         // Recovery couldn't record the block.
         if self.interrupted_too_often(&version) {
             return fail(
@@ -479,8 +483,21 @@ impl Run<'_> {
         }
     }
 
-    fn read_current(&self) -> Option<String> {
-        read_current(&self.bin)
+    fn read_current(&self) -> Result<Option<String>> {
+        self.sd
+            .retry("read bin/current", || read_current(&self.bin).map_err(Into::into))
+    }
+
+    /// Whether `bin/current` points at `version`. `None` if it can't be read: the version may be the
+    /// active one then, so it must not be deleted.
+    fn is_current(&self, version: &str) -> Option<bool> {
+        match self.read_current() {
+            Ok(current) => Some(current.as_deref() == Some(version)),
+            Err(e) => {
+                log(&format!("can't read bin/current: {e}"));
+                None
+            }
+        }
     }
 
     /// Records every current `picket-edge*` unit, `bin/current`, the enabled and active states and
@@ -686,7 +703,7 @@ impl Run<'_> {
         let (request_id, version) = (snap.manifest.request_id.clone(), snap.manifest.version.clone());
         let transfer_id = nonzero_transfer(snap.manifest.transfer_id);
         // Counted as `recover` does, in case this run is cut off before its result, which settles it.
-        if self.read_current().as_deref() == Some(version.as_str()) {
+        if self.is_current(&version) == Some(true) {
             self.count_interruption(&snap.manifest);
         }
         match self.roll_back(snap, true) {
@@ -729,8 +746,8 @@ impl Run<'_> {
         snapshot::delete(&self.bin, self.sys).with_context(|| format!("can't delete {}", snapshot::NAME))?;
         let m = &snap.manifest;
         if m.created_version_dir
-            && self.read_current().as_deref() != Some(m.version.as_str())
             && is_release_version(&m.version)
+            && self.is_current(&m.version) == Some(false)
             && let Err(e) = self.bin.remove(&m.version)
         {
             log(&format!("can't delete bin/{}: {e}", m.version));
@@ -739,8 +756,9 @@ impl Run<'_> {
     }
 
     /// A finished run may still have its boot trigger. Retire only its own
-    /// request before dropping the snapshot that identifies this result.
-    fn finish_recorded(&self, snap: &Snapshot) -> Result<Option<RunEnd>> {
+    /// request before dropping the snapshot that identifies this result. After a success the version
+    /// directory is the installed release and stays.
+    fn finish_recorded(&self, snap: &Snapshot, outcome: Outcome) -> Result<Option<RunEnd>> {
         let m = &snap.manifest;
         let Some(data) = self.open_data() else {
             crate::bail!("can't check whether the finished request is still pending");
@@ -757,7 +775,12 @@ impl Run<'_> {
             // The previous unlink may have succeeded but failed to sync.
             dir.sync().context("can't sync the request directory")?;
         }
-        self.forget_snapshot(snap)?;
+        if outcome == Outcome::Ok {
+            snapshot::delete(&self.bin, self.sys)
+                .with_context(|| format!("can't delete {}", snapshot::NAME))?;
+        } else {
+            self.forget_snapshot(snap)?;
+        }
         Ok(duplicate.then_some(RunEnd::Duplicate))
     }
 
@@ -775,7 +798,7 @@ impl Run<'_> {
                 r.result_id
             ));
             self.settle_interruptions(r);
-            return self.finish_recorded(snap);
+            return self.finish_recorded(snap, r.outcome);
         }
         let same_boot = self.sys.boot_id().map(|b| b == m.boot_id).unwrap_or(false);
         log(&format!(
@@ -788,7 +811,7 @@ impl Run<'_> {
             }
         ));
         // Counted before the link goes back: afterwards nothing shows the switch took place.
-        if recorded.is_none() && self.read_current().as_deref() == Some(m.version.as_str()) {
+        if recorded.is_none() && self.is_current(&m.version) == Some(true) {
             self.count_interruption(m);
         }
         if let Err(e) = self.roll_back(snap, same_boot) {
@@ -808,7 +831,7 @@ impl Run<'_> {
         }
         if let Some(r) = recorded {
             self.settle_interruptions(r);
-            return self.finish_recorded(snap);
+            return self.finish_recorded(snap, r.outcome);
         }
         if self.interrupted_too_often(&m.version) {
             // Under the interrupted run's ID, so a crash from here on finds that run finished.
@@ -826,13 +849,13 @@ impl Run<'_> {
                 self.forget_snapshot(snap)?;
                 return Ok(Some(RunEnd::Result(r)));
             }
-            return Ok(self.finish_recorded(snap)?.map(|_| RunEnd::Result(r)));
+            return Ok(self.finish_recorded(snap, r.outcome)?.map(|_| RunEnd::Result(r)));
         }
         // Return the interrupted run's own directory to staging. A retry
         // can reuse its files without leaving a damaged release published.
         if m.created_version_dir
             && is_release_version(&m.version)
-            && self.read_current().as_deref() != Some(m.version.as_str())
+            && self.is_current(&m.version) == Some(false)
             && self.open_data().is_some_and(|data| {
                 matches!(read_pending(&data).state, PendingState::Valid(p)
                     if p.request_id == m.request_id && p.version == m.version)
@@ -1017,7 +1040,7 @@ impl Run<'_> {
             && cur != ".."
         {
             sd.retry("point bin/current back", || {
-                if self.read_current().as_deref() == Some(cur.as_str()) {
+                if read_current(&self.bin).is_ok_and(|c| c.as_ref() == Some(cur)) {
                     return Ok(());
                 }
                 self.bin
@@ -1165,15 +1188,21 @@ impl Run<'_> {
 
 /// The version `bin/current` points at: a link to `<version>` (as the updater writes it) or to
 /// `<bin>/<version>`. Anything else (a link elsewhere, even to a directory of that name, a name
-/// that isn't a version, or no link) is `None`, so `install` repairs it rather than trusting it.
-pub fn read_current(bin: &Dir) -> Option<String> {
-    let target = bin.read_link(CURRENT).ok().flatten()?;
-    let name = target.file_name()?.to_str()?;
+/// that isn't a version, or nothing) is `None`, so `install` repairs it rather than trusting it. An
+/// entry that can't be read as a link is an error: which version is active is unknown then.
+pub fn read_current(bin: &Dir) -> std::io::Result<Option<String>> {
+    let Some(target) = bin.read_link(CURRENT)? else {
+        return Ok(None);
+    };
     let parent_ok = match target.parent() {
         None => true,
         Some(p) => p.as_os_str().is_empty() || p == bin.logical(),
     };
-    (parent_ok && is_release_version(name)).then(|| name.to_string())
+    Ok(target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| parent_ok && is_release_version(name))
+        .map(String::from))
 }
 
 /// Reads `<data_dir>/releases/pending.json` (untrusted) without following links.
