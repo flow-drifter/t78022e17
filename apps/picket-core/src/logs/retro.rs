@@ -55,7 +55,9 @@
 //!   registrable domain) for profiles whose
 //!   `traffic_alerts.feed_categories` include the feed's category: a step's matches are grouped
 //!   by alert key and each key is raised once with their count. A feed the profile only trials
-//!   never counts, nor does a record kept only for a trial (`trial_only`).
+//!   never counts, nor does a record kept only for a trial (`trial_only`), nor one no block bundle
+//!   was asked about: a forward zone's or local name, or one a temporary allow or an allow bundle
+//!   let through ([`super::trial::eligible`]).
 //!
 //! Work on one partition holds that partition's retro lock, so a close, a run's match and a late
 //! record never race.
@@ -1020,9 +1022,10 @@ fn match_records(
     Ok((last, false, skipped))
 }
 
-/// Whether retro-match takes `r`: an answered record that isn't kept only for a trial.
+/// Whether retro-match takes `r`: an answered record a block bundle could have blocked, as for a trial
+/// ([`super::trial::eligible`]), that isn't kept only for one.
 fn counts(r: &Rec) -> bool {
-    !r.trial_only && r.answered()
+    !r.trial_only && super::trial::eligible(r)
 }
 
 /// Distinct (value, profile) rows.

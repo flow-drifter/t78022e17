@@ -632,7 +632,16 @@ async fn retro_match_raises_category_answered_for_the_enforcing_profile() {
     trialled["device"] = json!("laptop");
     let mut via_target = s.q("b-r", 3, then, "front.example", "allow", Value::Null);
     via_target["cname"] = json!(["edge.later.example"]);
+    // Picket never filters these, so no entry would have blocked them.
+    let unfiltered = |seq: u64, step: u8, kind: &str| {
+        let reason = json!({"step": step, "kind": kind, "stage": "query"});
+        s.q("b-r", seq, then, "later.example", "allow", reason)
+    };
     s.post(vec![
+        unfiltered(11, 0, "forward"),
+        unfiltered(12, 0, "local"),
+        unfiltered(13, 1, "temp_allow"),
+        unfiltered(14, 2, "exact"),
         s.q("b-r", 1, then, "later.example", "allow", Value::Null),
         trialled,
         via_target,

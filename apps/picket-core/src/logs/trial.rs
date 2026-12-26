@@ -402,7 +402,8 @@ impl TrialOutcome {
     }
 }
 
-/// True when the record is checked against trial bundles (see the module docs).
+/// True when a block bundle could have blocked the record's answer: it is then checked against trial
+/// bundles (see the module docs) and by retro-match.
 pub fn eligible(r: &Rec) -> bool {
     if !r.answered() {
         return false;
