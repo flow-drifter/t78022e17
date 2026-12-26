@@ -40,8 +40,8 @@ The edge learns how its previous run ended from two sources.
   gives way to a kill for memory, which would otherwise go unreported. An attempt the first run
   left marked is still counted, now as a kill for memory. A start reads the note before it
   records itself, so a start that dies in between finds the same note next time.
-- Core keeps only the first 256 conditions of a hello. A welcome therefore counts as delivery
-  only when `oom_killed` was among them.
+- Core keeps at most 256 conditions of a hello and cuts only the kinds with the most. `oom_killed`
+  is one of its kind, so a welcome counts as delivery when the hello held it.
 - **The attempt mark.** Before each attempt, `state.json` records it (`attempt`). That happens
   before the target's config is fetched and parsed, since a parse can run out of memory too. The
   mark carries the kernel's out-of-memory kill counts: the unit cgroup's `memory.events`

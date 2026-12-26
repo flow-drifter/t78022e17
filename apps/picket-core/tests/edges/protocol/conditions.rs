@@ -1243,6 +1243,63 @@ async fn an_open_condition_alert_follows_a_changed_reason_without_counting_again
     assert_eq!(al.id, first.id);
 }
 
+/// More conditions than core keeps: one crowded kind neither hides another nor ends the alerts of
+/// what was cut. Those end once a report that fits doesn't carry them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crowded_condition_kind_neither_hides_nor_ends_what_still_holds() {
+    let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let now = Timestamp::now(); // flaky-ok: every condition began an hour before
+    let holds = |kind: &str, key: &str| json!({"kind": kind, "key": key, "since": ts(now - jiff::SignedDuration::from_hours(1))});
+    let conflicts = |from: usize, to: usize| -> Vec<Value> {
+        let mac = |i: usize| format!("group:02:00:00:00:{:02x}:{:02x}", i / 256, i % 256);
+        (from..to)
+            .map(|i| holds("unifi_assignment_conflict", &mac(i)))
+            .collect()
+    };
+    let mut beats = 0;
+    let mut report = async |list: Vec<Value>| {
+        beats += 1;
+        let mut hb = heartbeat("b1", now, beats * 1000, 0);
+        hb["conditions"] = json!(list);
+        send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+        let stored = || async {
+            let live = c.state.edges.hub.live(&a.id);
+            live.heartbeat.as_ref().is_some_and(|h| h.up_ms == beats * 1000)
+        };
+        assert!(eventually(stored).await);
+    };
+    let last = format!("edge_unifi_assignment_conflict:{}:group:02:00:00:00:01:8f", a.id);
+    let down = format!("edge_upstream_down:{}:one", a.id);
+    let new = format!("edge_upstream_down:{}:two", a.id);
+    let mut few = conflicts(399, 400);
+    few.push(holds("upstream_down", "one"));
+    report(few).await;
+    assert!(alert_open(&c, &last).await && alert_open(&c, &down).await);
+
+    // In the order an edge sends them.
+    let mut many = conflicts(0, 400);
+    many.push(holds("upstream_down", "one"));
+    many.push(holds("upstream_down", "two"));
+    report(many).await;
+    assert!(alert_open(&c, &down).await, "it still holds");
+    assert!(alert_open(&c, &new).await, "a new failure is seen");
+    assert!(alert_open(&c, &last).await, "it was cut, not cleared");
+    assert!(c.state.edges.hub.live(&a.id).conditions.len() <= picket_api::session::MAX_CONDITIONS);
+
+    // What wasn't cut ends as before.
+    let mut many = conflicts(0, 400);
+    many.push(holds("upstream_down", "two"));
+    report(many).await;
+    assert!(!alert_open(&c, &down).await);
+    assert!(alert_open(&c, &new).await && alert_open(&c, &last).await);
+
+    report(conflicts(0, 1)).await;
+    assert!(!alert_open(&c, &new).await && !alert_open(&c, &last).await);
+}
+
 /// #394: the watcher builds a condition's alert from the stored condition that authorizes the
 /// raise, so a heartbeat that changed the reason after the watcher's snapshot opens the alert
 /// with the new reason.

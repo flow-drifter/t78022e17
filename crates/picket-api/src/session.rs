@@ -224,7 +224,8 @@ pub struct ApGuardResult {
 }
 /// Most interfaces one report carries (README §2 Bounded).
 pub const MAX_INTERFACES: usize = 128;
-/// The conditions core keeps of a hello or heartbeat, in the order sent: the rest are dropped.
+/// The conditions core keeps of a hello or heartbeat. Of a longer list it cuts the kinds with the
+/// most entries, so a kind with few always comes through.
 pub const MAX_CONDITIONS: usize = 256;
 /// Most addresses one interface carries in a report.
 pub const MAX_INTERFACE_ADDRESSES: usize = 16;

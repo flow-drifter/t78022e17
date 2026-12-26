@@ -55,7 +55,8 @@ use jiff::Timestamp;
 use picket_api::edge_config::{DNS_LISTENER, DOH_LISTENER, DOT_LISTENER};
 use picket_api::logs::{BundleVersion, Versions, event_kind};
 use picket_api::session::{
-    ApGuardResult, Condition, ExternalHealthEntry, Heartbeat, Hello, UpdateOutcome, condition_kind,
+    ApGuardResult, Condition, ExternalHealthEntry, Heartbeat, Hello, MAX_CONDITIONS, UpdateOutcome,
+    condition_kind,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
@@ -822,13 +823,15 @@ struct AlertApply<'a> {
 
 /// Applies a condition snapshot (a hello or a stored heartbeat) in `tx`: each held condition
 /// raises once past its threshold, and each open (or resolved by hand) condition alert of the
-/// edge that `list` doesn't carry resolves. Resolving against the alerts, not against the
+/// edge that `list` doesn't carry resolves, but for those of the kinds `cut` from it
+/// ([`cut_conditions`]): whether they still hold isn't known. Resolving against the alerts, not against the
 /// previous report, also clears an alert raised late by the watcher.
 fn apply_snapshot_in(
     ctx: &AlertApply<'_>,
     tx: &Transaction<'_>,
     specs: &[ConditionAlert],
     list: &[Condition],
+    cut: &BTreeSet<String>,
     retain_keys: &std::collections::HashSet<String>,
     ch: &mut Changes,
 ) -> rusqlite::Result<()> {
@@ -841,7 +844,16 @@ fn apply_snapshot_in(
             condition_alert(&c.kind).map(|(k, _)| condition_key(k.kind(), ctx.edge_id, c.key.as_deref()))
         })
         .collect();
-    let kinds = serde_json::to_string(CONDITION_ALERT_KINDS).unwrap_or_else(|_| "[]".into());
+    let cut: Vec<&str> = cut
+        .iter()
+        .filter_map(|kind| condition_alert(kind).map(|(k, _)| k.kind()))
+        .collect();
+    let whole: Vec<&str> = CONDITION_ALERT_KINDS
+        .iter()
+        .copied()
+        .filter(|k| !cut.contains(k))
+        .collect();
+    let kinds = serde_json::to_string(&whole).unwrap_or_else(|_| "[]".into());
     let open: Vec<String> = {
         let mut st = tx.prepare_cached(
             "SELECT dedupe_key FROM alerts WHERE edge_id = ?1 AND (state = 'open' OR resolved_by_hand = 1)
@@ -1430,6 +1442,37 @@ fn replace_external_health(
     Ok(())
 }
 
+/// Cuts `list` to [`MAX_CONDITIONS`] and returns the kinds it cut from. Every kind keeps up to the
+/// same number of entries, the largest with which all fit, so one with many never hides another.
+pub fn cut_conditions(list: &mut Vec<Condition>) -> BTreeSet<String> {
+    let mut cut = BTreeSet::new();
+    if list.len() <= MAX_CONDITIONS {
+        return cut;
+    }
+    let mut of_kind: BTreeMap<String, usize> = BTreeMap::new();
+    for c in list.iter() {
+        *of_kind.entry(c.kind.clone()).or_default() += 1;
+    }
+    let fits = |share: &usize| of_kind.values().map(|n| n.min(share)).sum::<usize>() <= MAX_CONDITIONS;
+    let share = (0..=MAX_CONDITIONS).rev().find(fits).unwrap_or(0);
+    let mut kept: BTreeMap<String, usize> = BTreeMap::new();
+    list.retain(|c| {
+        let n = kept.entry(c.kind.clone()).or_default();
+        *n += 1;
+        if *n > share {
+            cut.insert(c.kind.clone());
+        }
+        *n <= share
+    });
+    cut
+}
+
+fn warn_cut(edge: &str, cut: &BTreeSet<String>) {
+    if !cut.is_empty() {
+        tracing::warn!(edge, kinds = ?cut, "an edge reports more than {MAX_CONDITIONS} conditions; some of these kinds are left out");
+    }
+}
+
 /// Puts each condition's `since` on core's clock: `now` less how long it has held, as the edge
 /// measures it against the report's own time (`sent`). The edge's wall clock may be far off
 /// before it synchronises (#1410); only the span between its two readings counts, so an edge
@@ -1479,6 +1522,8 @@ pub async fn on_hello(
 ) -> CoreResult<bool> {
     let now = state.clock.now();
     let now_s = crate::util::ts(&now);
+    let cut = cut_conditions(&mut hello.conditions);
+    warn_cut(&edge.id, &cut);
     // A new session: what the last one reported may have cleared since.
     rebase_conditions(&mut hello.conditions, hello.ts, now, &[]);
     hello
@@ -1610,7 +1655,7 @@ pub async fn on_hello(
                 now,
             };
             let retain_keys = nat_retain_keys_in(&tx, &edge_id, &h.applied, true)?;
-            apply_snapshot_in(&alert_ctx, &tx, &specs, &h.conditions, &retain_keys, &mut ch)?;
+            apply_snapshot_in(&alert_ctx, &tx, &specs, &h.conditions, &cut, &retain_keys, &mut ch)?;
             apply_nat_alerts_in(&alert_ctx, &tx, &h.applied, &mut ch)?;
             alerts.resolve_in(
                 &tx,
@@ -1824,6 +1869,8 @@ pub async fn on_heartbeat(
     let hub = state.edges.hub.clone();
     // The live copy holds what this session reported last (its hello or a heartbeat).
     let prev = hub.live(&edge.id);
+    let cut = cut_conditions(&mut hb.conditions);
+    warn_cut(&edge.id, &cut);
     rebase_conditions(&mut hb.conditions, hb.ts, now, &prev.conditions);
     // After the rebase, which reads the edge's own time.
     hb.ts = picket_api::time::clamp_to_now(hb.ts, now);
@@ -2032,7 +2079,15 @@ pub async fn on_heartbeat(
                 now,
             };
             let retain_keys = nat_retain_keys_in(&tx, &edge_id, &hb2.applied, false)?;
-            apply_snapshot_in(&alert_ctx, &tx, &specs, &hb2.conditions, &retain_keys, &mut ch)?;
+            apply_snapshot_in(
+                &alert_ctx,
+                &tx,
+                &specs,
+                &hb2.conditions,
+                &cut,
+                &retain_keys,
+                &mut ch,
+            )?;
             apply_nat_alerts_in(&alert_ctx, &tx, &hb2.applied, &mut ch)?;
             if let Some(guard) = &hb2.guard {
                 let guard_key = format!("guard_missing:{edge_id}");
