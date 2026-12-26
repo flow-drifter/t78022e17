@@ -574,6 +574,23 @@ pub fn check(env: &Env<'_>, r: &Rec, stored: &[WouldBlock]) -> anyhow::Result<Tr
     check_bundles(env, r, &bundles, stored)
 }
 
+/// Whether the edge matched `t` with the head of a deleted bundle, while the profile now tries one
+/// created since with its id: an edge whose config is held goes on with the old one. A match whose
+/// version isn't stored any more counts as the bundle's own.
+fn of_a_deleted_bundle(
+    c: &rusqlite::Connection,
+    profile: Option<&str>,
+    t: &picket_api::logs::TrialMatch,
+) -> rusqlite::Result<bool> {
+    c.prepare_cached(
+        "SELECT 1 FROM bundle_versions v
+         JOIN bundles b ON b.id = v.bundle_id AND b.incarnation <> v.incarnation
+         JOIN profile_trials p ON p.bundle_id = b.id AND p.profile_id = ?1
+         WHERE v.bundle_id = ?2 AND v.head_id = ?3",
+    )?
+    .exists(params![profile, t.bundle, t.head])
+}
+
 /// Checks one record against `bundles` (each on its own, at its current head); a bundle with no
 /// head yet goes into `pending`; a bundle with a would-block in `stored` keeps it, unchecked.
 pub fn check_bundles(
@@ -597,7 +614,10 @@ pub fn check_bundles(
             out.would_blocks.push(wb.clone());
             continue;
         }
-        let edge_match = r.trials.iter().find(|t| t.bundle == *bundle);
+        let edge_match = match r.trials.iter().find(|t| t.bundle == *bundle) {
+            Some(t) if of_a_deleted_bundle(env.c, r.profile.as_deref(), t)? => None,
+            t => t,
+        };
         let fallback_edge = |em: &picket_api::logs::TrialMatch| WouldBlock {
             bundle: bundle.clone(),
             head: em.head.clone(),
