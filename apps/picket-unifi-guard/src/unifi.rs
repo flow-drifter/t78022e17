@@ -475,9 +475,15 @@ fn push_wan_excludes(
 
     for (i, extra) in cfg.unifi.extra_allow.iter().enumerate() {
         let IpNet::V4(net) = extra.dst else { continue };
+        // UniFi refuses a single address with its prefix.
+        let address = if net.prefix_len() == 32 {
+            net.addr().to_string()
+        } else {
+            net.to_string()
+        };
         let mut dst_filter = json!({
             "filter_type": "ADDRESS_AND_PORT",
-            "address": net.to_string(),
+            "address": address,
             "invert_address": false,
         });
         if let Some(dport) = extra.dport
@@ -4378,6 +4384,34 @@ mod tests {
                 unprovision_unifi(&cfg, &mut client, false, Some(&state_path)).unwrap();
                 assert_eq!(client.0.sites[0].networks[0]["wan_sla"], renamed);
             }
+        }
+    }
+
+    /// UniFi takes a single address only without its prefix, and lists it that way.
+    #[test]
+    fn a_single_address_is_allowed_once_and_stays_up_to_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("unifi-state.json");
+        let (mut fake, ips) = backstop_fixture();
+        for (dst, address) in [
+            ("203.0.113.1/32", "203.0.113.1"),
+            ("203.0.113.1", "203.0.113.1"),
+            ("203.0.113.2/31", "203.0.113.2/31"),
+        ] {
+            let extra =
+                json!([{"kernel": true, "proto": "udp", "dst": dst, "dport": 51820, "comment": "wg"}]);
+            let cfg = parse_config_str(&json!({"unifi": {"extra_allow": extra}}).to_string()).unwrap();
+            provision_unifi(&cfg, &mut fake, ready_opts(), &ips, Some(&state_path)).unwrap();
+            let sent: Vec<&Value> = fake
+                .nat_rules()
+                .iter()
+                .filter(|r| r["description"].as_str().unwrap().contains("wg"))
+                .map(|r| &r["destination_filter"]["address"])
+                .collect();
+            assert_eq!(sent, [address], "{dst}");
+            fake.0.requests.clear();
+            provision_unifi(&cfg, &mut fake, ready_opts(), &ips, Some(&state_path)).unwrap();
+            assert!(fake.0.requests.iter().all(|(method, _)| method == "GET"), "{dst}");
         }
     }
 
