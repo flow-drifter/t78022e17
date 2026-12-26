@@ -61,11 +61,12 @@ can be exchanged.
   does the edge. Without a token the path doesn't exist. A wrong one is refused before the body is
   read, and counted. It takes nothing from the budget DoH clients share for their bodies, and the
   number of connections is limited for each source.
-- **Limits.** 256 names and 128 KiB a request, one body at a time, a queue of 1024 names. A
+- **Limits.** 256 names and 128 KiB a request, one body at a time, a queue of 16,384 names. A
   request that doesn't fit gets a 503 and is sent again. One task judges the names, at most 200 a
   second. Reading a batch and judging a name are each followed by a rest ten times as long, so
   either takes at most about a tenth of a CPU core, whatever one name costs. DNS never waits for it,
-  except for the drive when both read a cold part.
+  except for the drive when both read a cold part. A full queue is empty again after about 82 seconds if
+  no name takes long, well within the 5 minutes below. It takes memory only for the names in it.
 - **The reply** is empty and doesn't depend on what is decided about any name.
 - **Time.** A name seen more than 5 minutes ago or over 30 seconds ahead is dropped and counted.
   Without a synchronised clock everything is uncertain.

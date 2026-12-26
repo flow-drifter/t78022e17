@@ -1199,7 +1199,7 @@ async fn the_sensors_intake_takes_one_token_and_a_limited_amount() {
     // At most 200 names a second leave the queue.
     let batch = serde_json::to_vec(&many(256)).unwrap();
     let mut last = 202;
-    for _ in 0..40 {
+    for _ in 0..200 {
         last = post(&env, &ca, SENSOR_TOKEN, &batch).await.0;
         if last != 202 {
             break;
