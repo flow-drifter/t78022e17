@@ -2555,7 +2555,8 @@ async fn the_self_check_agrees_with_the_edges_matcher() {
         "||ad*.example^\n/^track[0-9]+\\.example$/\n||rw.example^$dnsrewrite=NOERROR;A;192.0.2.9\n||192.0.2.77^\n\
          ||tie1.*.example.com^\n||tie1.*.deep.example.com^\n\
          ||tie2.*.deep.example.com^\n||tie2.*.example.com^\n\
-         ||host1.*.example.com^\n||host2.*.example.com^\n||host3.*.example.com^\n||198.51.*.21^\n",
+         ||host1.*.example.com^\n||host2.*.example.com^\n||host3.*.example.com^\n||198.51.*.21^\n\
+         ||198.51.*.22^$important\n||198.51.*.23^$dnstype=A\n",
     )
     .await;
     // Names listed before the patterns, after them, and in the cold part.
@@ -2692,6 +2693,22 @@ async fn the_self_check_agrees_with_the_edges_matcher() {
             "b-diff",
             &diff,
             "a pattern, then a range",
+        ),
+        (
+            "cdn.example",
+            1,
+            Some("198.51.100.22"),
+            "b-diff",
+            &diff,
+            "a range and an important pattern",
+        ),
+        (
+            "cdn.example",
+            1,
+            Some("198.51.100.23"),
+            "b-diff",
+            &diff,
+            "a range and a pattern with a condition",
         ),
     ];
     let mut lines = Vec::new();

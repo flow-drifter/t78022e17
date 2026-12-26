@@ -421,7 +421,7 @@ answer. The edge (`picket_bundle::Bundle`) and core's reference (`BundleMatcher`
 - **An address goes before a pattern** because the edge's IPv4 fast path blocks a listed address
   without running the patterns. One difference remains: where a block pattern with conditions or
   `$important` matches a listed address too, core names the pattern and the fast path the address. The
-  same goes for a name rule that matches the address's text, such as `||100.21^$important`.
+  self-check knows that case. The same goes for a name rule that matches the address's text, such as `||100.21^$important`.
 - **A shorter name can stand for a longer one** on the edge: the compiled bundle leaves out a name that
   one above it already blocks, and a name in memory decides before a cold one is looked for. Core then
   names the longer one, and the self-check takes the shorter for the same decision.
