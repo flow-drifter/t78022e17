@@ -202,7 +202,7 @@ const MAX_KEY_SHORTEN_SEQ: usize = 4_096;
 /// Most devices whose grants are tracked (README §2 Bounded).
 pub const MAX_GRANT_DEVICES: usize = 65_536;
 /// Most grants one device holds: its share of both pair sets (a grant is at least one live key
-/// in its share, unless it waits for the device's first address in the family).
+/// in its share, unless none of the device's addresses gets one now).
 pub const MAX_GRANTS_PER_DEVICE: usize = 2 * (sets::MAXELEM as usize / 4);
 /// Most grants held in total: what both pair sets can hold.
 pub const MAX_GRANTS: usize = 2 * sets::MAXELEM as usize;
