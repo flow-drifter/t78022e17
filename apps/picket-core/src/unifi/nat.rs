@@ -494,6 +494,14 @@ pub fn load_rules(c: &Connection) -> rusqlite::Result<Vec<RuleRow>> {
     st.query_map([], rule_row)?.collect()
 }
 
+/// The markers of `edge`'s rules that are tombstones.
+pub fn tombstones(c: &Connection, edge: &str) -> rusqlite::Result<BTreeSet<String>> {
+    let mut st = c.prepare_cached(
+        "SELECT marker FROM unifi_nat_rules WHERE owner_edge = ?1 AND state IN ('removed', 'dismissed')",
+    )?;
+    st.query_map([edge], |r| r.get(0))?.collect()
+}
+
 fn rule(c: &Connection, marker: &str) -> rusqlite::Result<Option<RuleRow>> {
     c.query_row(
         &format!("SELECT {RULE_COLUMNS} FROM unifi_nat_rules WHERE marker = ?1"),
