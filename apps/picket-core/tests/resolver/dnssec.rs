@@ -1927,6 +1927,64 @@ async fn a_bogus_answer_stays_bogus_when_its_second_judgement_finds_no_cut() {
     assert_eq!(s.outcome("www.other.test").await, "bogus");
 }
 
+/// A DS denied from further up is judged by itself after the verdict. When that can't run, the check is tried
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ds_denial_that_could_not_be_judged_is_tried_again() {
+    use hickory_proto::rr::rdata::NS;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let w = World::standard();
+    let test = name("test.");
+    let proof = [
+        w.nsec3_at(&test, &name("ent.test."), Some(&[])),
+        w.nsec3_at(&test, &name("u.ent.test."), None),
+    ]
+    .concat();
+    // How often the zone's keys are asked for, the last time for that judgement; then that one fails.
+    let mut last = usize::MAX;
+    for want in ["insecure", "retry"] {
+        let s = Setup::new(None).await;
+        s.c.state.dnssec.set_trust_anchors(w.anchors());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (count, proof) = (asked.clone(), proof.clone());
+        let chain: Rewrite = Arc::new(move |n, t, m| {
+            if *n == name("test.") && t == RecordType::DNSKEY {
+                // Not to be cached.
+                m.answers.iter_mut().for_each(|r| r.ttl = 0);
+                if count.fetch_add(1, Ordering::SeqCst) + 1 >= last {
+                    m.answers.clear();
+                    m.metadata.response_code = ResponseCode::ServFail;
+                }
+            } else if *n == name("u.ent.test.") && matches!(t, RecordType::NS | RecordType::DS) {
+                m.metadata.response_code = ResponseCode::NoError;
+                (m.answers, m.authorities) = if t == RecordType::DS {
+                    (vec![], proof.clone())
+                } else {
+                    let ns = RData::NS(NS(name("ns.test.")));
+                    (vec![Record::from_rdata(n.clone(), 300, ns)], vec![])
+                };
+            }
+        });
+        s.c.state
+            .dnssec
+            .set_resolver(Arc::new(Changed(ZoneResolver(w.clone()), chain)));
+        let mut m = w.answer_message(&name("u.ent.test."), RecordType::A);
+        m.metadata.response_code = ResponseCode::NoError;
+        let a = RData::A(A(Ipv4Addr::new(192, 0, 2, 61)));
+        m.answers = vec![Record::from_rdata(name("u.ent.test."), 300, a)];
+        m.authorities.clear();
+        s.post(s.logged("u.ent.test", "A", m.to_vec().unwrap(), s.c.state.clock.now()))
+            .await;
+        s.run().await;
+        if want == "retry" {
+            assert!(s.results("u.ent.test").await.is_empty(), "it waits for a retry");
+        } else {
+            assert_eq!(s.outcome("u.ent.test").await, want);
+            last = asked.load(Ordering::SeqCst);
+        }
+    }
+}
+
 /// A client's own NS question for an unsigned zone that doesn't show its NS records: the search for the zone
 /// asks for itself, so the answer is Insecure as any other of the zone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

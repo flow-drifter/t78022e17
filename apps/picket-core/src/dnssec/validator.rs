@@ -707,8 +707,6 @@ struct Trace {
     cut_unknown: bool,
     /// The DS denials by NSEC3 of a zone further up than the name's parent.
     denied_above: Vec<Part>,
-    /// Whether such a denial was no proof ([`ds_denied_from_above`]).
-    unproved_ds: bool,
 }
 
 /// The time a validation spent waiting for `dnssec.max_per_minute` tokens (core.md §8: work
@@ -2594,41 +2592,29 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
             }
         }
     };
-    // A DS denied from further up needs the whole proof, so each such reply is judged by itself.
+    // A DS denied from further up needs the whole proof. Only an Insecure verdict can rest on such a reply, so
+    // for one each is judged by itself.
     let fut = {
-        let (fresh, trace, captured, part) = (&fresh, trace.clone(), captured.clone(), &part);
+        let (fresh, trace, part) = (&fresh, trace.clone(), &part);
         async move {
-            let looked = fut.await;
-            let (replies, before) = trace
-                .lock()
-                .map(|mut t| {
-                    (
-                        std::mem::take(&mut t.denied_above),
-                        (t.failed.clone(), t.unreachable),
-                    )
-                })
-                .unwrap_or_default();
-            let errors = captured.lock().map_or(0, |c| c.len());
+            let (looked, diags) = fut.await;
+            let verdict = looked.verdict();
             let mut unproved = false;
-            for p in replies {
-                let q = p.question.clone();
-                if let Ok(mut g) = part.lock() {
-                    *g = Some(p);
+            if verdict.0 == Some(Outcome::Insecure) {
+                let replies = trace
+                    .lock()
+                    .map(|mut t| std::mem::take(&mut t.denied_above))
+                    .unwrap_or_default();
+                for p in replies {
+                    let q = p.question.clone();
+                    if let Ok(mut g) = part.lock() {
+                        *g = Some(p);
+                    }
+                    let judged = fresh().lookup(q, opts).first_answer().await;
+                    unproved |= judged.is_ok_and(|m| ds_denied_from_above(&m));
                 }
-                let judged = fresh().lookup(q, opts).first_answer().await;
-                unproved |= judged.is_ok_and(|m| ds_denied_from_above(&m));
             }
-            if let Ok(mut t) = trace.lock() {
-                // A proof may be missing for a request that failed: then the check is retried.
-                if !unproved {
-                    (t.failed, t.unreachable) = before;
-                }
-                t.unproved_ds = unproved;
-            }
-            if let Ok(mut c) = captured.lock() {
-                c.truncate(errors);
-            }
-            looked
+            (verdict, diags, unproved)
         }
     };
     let fut = tracing::instrument::WithSubscriber::with_subscriber(fut, capture_dispatch());
@@ -2642,7 +2628,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
     let mut fut = std::pin::pin!(fut);
     let mut deadline = tokio::time::Instant::now() + VALIDATION_TIMEOUT;
     let mut credited = Duration::ZERO;
-    let (looked, diags) = loop {
+    let ((mut outcome, mut err_text, result, decided), diags, unproved_ds) = loop {
         match tokio::time::timeout_at(deadline, fut.as_mut()).await {
             Ok(r) => break r,
             Err(_) => {
@@ -2650,8 +2636,9 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 let extra = waited.saturating_sub(credited);
                 if extra.is_zero() {
                     break (
-                        Looked::Plain(Err(NetError::from("the validation timed out"))),
+                        Looked::Plain(Err(NetError::from("the validation timed out"))).verdict(),
                         Vec::new(),
+                        false,
                     );
                 }
                 credited = waited;
@@ -2659,9 +2646,8 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
             }
         }
     };
-    let (mut outcome, mut err_text, result, decided) = looked.verdict();
     let mut t = std::mem::take(&mut *trace.lock().unwrap_or_else(PoisonError::into_inner));
-    if outcome == Some(Outcome::Insecure) && t.unproved_ds {
+    if unproved_ds {
         (outcome, err_text) = (Some(Outcome::Bogus), Some(DS_UNPROVED.into()));
     }
     // The deciding lookup's proof errors, response and signatures; else whatever the validation
