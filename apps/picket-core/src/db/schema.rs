@@ -1108,7 +1108,7 @@ CREATE TABLE feed_state (
     sig_digest TEXT,
     -- What a stop must not lose: run_owed, the successful checks in a row whose run isn't stored
     -- yet (0: none); accept_run, the held run an admin accepted, until that is judged, and
-    -- accept_starts, the starts that took it up again.
+    -- accept_starts, its runs that have started.
     run_owed INTEGER NOT NULL DEFAULT 0,
     accept_run INTEGER,
     accept_starts INTEGER NOT NULL DEFAULT 0,

@@ -513,7 +513,7 @@ pub async fn accept(s: &SharedState, feed: &str, run: i64, blob: String) -> ApiR
             .write(move |c| {
                 let newest = store::newest_download(c, &f2)?.map(|r| (r.id, r.status, r.blob));
                 if newest == Some((run, Some(RunStatus::Held), Some(blob.clone()))) {
-                    store::set_accept(c, &f2, Some(run))?;
+                    store::set_accept(c, &f2, run)?;
                     feeds.feeds.queue_accept(&f2, run, blob);
                     return Ok(None);
                 }
@@ -718,7 +718,7 @@ async fn write_discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRo
                 )?;
             }
             store::set_held_since(&tx, &f, None)?;
-            store::set_accept(&tx, &f, None)?;
+            store::end_accept(&tx, &f, run)?;
             let mut ch = crate::alerts::Changes::default();
             alerts.resolve_in(
                 &tx,

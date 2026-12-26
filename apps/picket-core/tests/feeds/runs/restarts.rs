@@ -454,6 +454,98 @@ async fn applied(c: &Core) {
     assert_eq!(q_i64(c, owed, "f").await, 0);
 }
 
+/// Core starts although it can't write about an accept a stop dropped, as on a full disk. The accept
+/// waits, and is applied once writes work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_cannot_write_keeps_an_owed_accept() {
+    let (srv, body) = list_server().await;
+    let time = at("2026-11-21T10:00:00Z");
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    let held = held_update(&c, &body).await;
+    block_runs(&c).await;
+    accept(&c, &held).await;
+    exec(
+        &c,
+        "CREATE TRIGGER refuse BEFORE UPDATE OF accept_starts ON feed_state
+           BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END",
+    )
+    .await;
+    let c = restarted(c, &srv, &time).await;
+    for minutes in [1, 2] {
+        wait_until("the accept to wait", || async {
+            !c.state.feeds.is_busy("f") && c.state.feeds.accept_pending("f").is_some_and(|a| !a.running)
+        })
+        .await;
+        if minutes == 1 {
+            // Nothing runs before the clock moves.
+            let status = get_json(&c, "/feeds/f/status").await;
+            assert_eq!(status["pending_update"]["accept"], "queued", "{status}");
+        }
+        time.advance(Duration::from_secs(60 * minutes));
+    }
+    exec(&c, "DROP TRIGGER refuse").await;
+    wait_until("the accept", || async {
+        // A try that has just failed may set its next one after any advance.
+        time.advance(Duration::from_secs(60));
+        newest_run(&c, "f").await["status"] == "accepted"
+    })
+    .await;
+    applied(&c).await;
+}
+
+/// The end of an accept whose update was replaced leaves the accept of the newer update alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_superseded_accept_does_not_end_the_next_ones() {
+    let (srv, body) = list_server().await;
+    let time = at("2026-11-21T10:00:00Z");
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    let old = held_update(&c, &body).await;
+    let gates = [(); 2].map(|()| tokio_util::sync::CancellationToken::new());
+    let block = |n: usize| {
+        let gate = gates[n].clone();
+        let lane = &c.state.scheduler.heavy;
+        lane.submit_fn("test", &format!("block{n}"), Priority::P1, move || async move {
+            gate.cancelled().await;
+            Ok(())
+        });
+    };
+    let blocked = async |n: usize| {
+        let job = format!("test:block{n}");
+        wait_until("the blocking job", || async {
+            c.state.scheduler.heavy.stats().running.as_deref() == Some(job.as_str())
+        })
+        .await;
+    };
+    block(0);
+    blocked(0).await;
+    // A newer download waits for the lane, the accept of the old one for the feed.
+    *body.lock().unwrap() = names("c", 50);
+    time.advance(Duration::from_secs(3600));
+    let _ = check_request(&c, "f").await;
+    wait_until("the download's run to wait", || async {
+        c.state.feeds.is_busy("f") && !c.state.feeds.is_checking("f")
+    })
+    .await;
+    assert_eq!(accept(&c, &old).await, "queued");
+    block(1);
+    gates[0].cancel();
+    blocked(1).await;
+    wait_until("the old accept's run to wait", || async {
+        c.state.feeds.accept_pending("f").is_some_and(|a| a.running)
+    })
+    .await;
+    let new = newest_run(&c, "f").await;
+    assert_eq!(new["status"], "held");
+    assert_ne!(new["id"], old["id"]);
+    accept(&c, &new).await;
+    gates[1].cancel();
+    wait_until("the new accept", || async {
+        newest_run(&c, "f").await["status"] == "accepted" && !c.state.feeds.is_busy("f")
+    })
+    .await;
+    assert!(open_keys(&c, "f").iter().all(|k| k.contains("example.c")));
+}
+
 /// An accept the full heavy lane refuses waits for room, and says so.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_accept_the_full_lane_refuses_is_tried_again() {
