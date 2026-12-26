@@ -79,6 +79,18 @@ pub struct Site {
     /// Integration API v1 policy ordering per `(src_zone_id, dst_zone_id)` pair:
     /// `(beforeSystemDefined, afterSystemDefined)`.
     pub firewall_policy_ordering: BTreeMap<(String, String), (Vec<String>, Vec<String>)>,
+    /// A `PUT` without this field of a policy, or of a NAT rule's source filter, keeps it.
+    pub kept_by_put: Option<&'static str>,
+}
+
+/// Copies the field `kept` of `before` that `after` leaves out.
+fn keep_field(kept: Option<&str>, before: &Value, after: &mut Value) {
+    if let Some(k) = kept
+        && let Some(v) = before.get(k)
+        && after.get(k).is_none()
+    {
+        after[k] = v.clone();
+    }
 }
 
 /// Standard system-defined UniFi Zone-Based Firewall zones for tests.
@@ -384,6 +396,7 @@ impl Site {
                 updated["id"] = id.into();
                 updated["index"] = index;
                 updated["metadata"] = metadata;
+                keep_field(self.kept_by_put, existing, &mut updated);
                 *existing = updated.clone();
                 ok(updated)
             }
@@ -666,6 +679,7 @@ impl Site {
             ("PUT", Some(id)) => by_id(rules, id).map_or_else(
                 || status(404),
                 |r| {
+                    keep_field(self.kept_by_put, &r["source_filter"], &mut body["source_filter"]);
                     *r = body.clone();
                     ok(body)
                 },

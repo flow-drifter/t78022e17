@@ -2378,7 +2378,8 @@ async fn a_release_only_reply_withdraws_the_grant() {
 mod nat_rules {
     use super::*;
     use picket_api::unifi_nat::{Family, NatIntent, NatRule, NatState, RuleState};
-    use picket_edge::controller::nat;
+    use picket_edge::controller::{dns_firewall, nat};
+    use picket_unifi::ledger::TrackedResource;
 
     /// What `state.json` keeps, in memory, and how many more times writing is allowed (`None`:
     /// always).
@@ -2493,6 +2494,7 @@ mod nat_rules {
             now: 1_800_000_000,
             boot: 1_000,
             absent: BTreeMap::new(),
+            stuck: BTreeMap::new(),
         }
     }
 
@@ -4191,7 +4193,7 @@ mod nat_rules {
     }
 
     async fn taken_over_at_a_new_address(gateway_away: bool) {
-        use picket_unifi::ledger::{LedgerConsole, ManagedOwner, ResourceKind, StateLedger, TrackedResource};
+        use picket_unifi::ledger::{LedgerConsole, ManagedOwner, ResourceKind, StateLedger};
 
         let core = MockCore::start().await;
         let d = dirs();
@@ -4412,6 +4414,17 @@ mod nat_rules {
         r.shutdown().await;
     }
 
+    /// A pass that remembers no write that left a field.
+    async fn reconcile(
+        c: &ControllerClient,
+        site: &str,
+        tracked: &[TrackedResource],
+        redirects: &Redirects,
+        gate: &dyn dns_firewall::Gate,
+    ) -> dns_firewall::Outcome {
+        dns_firewall::reconcile(c, site, tracked, redirects, &Default::default(), gate).await
+    }
+
     /// `s1n2` ("Kids"), redirected to `target`.
     fn kids_redirected(target: &str, held: &[u16]) -> Redirects {
         let intent = NatIntent {
@@ -4445,8 +4458,6 @@ mod nat_rules {
     /// through a port change and another zone, until the profile is taken away (#2015).
     #[tokio::test]
     async fn a_redirected_network_may_reach_the_edges_dns_port_from_any_zone() {
-        use picket_edge::controller::dns_firewall::reconcile;
-
         let f = with_zone_firewall().await;
         f.with(|s| s.sites[0].move_to_zone("s1n2", "zone-hotspot"));
         let c = client(&f.config());
@@ -4521,8 +4532,6 @@ mod nat_rules {
     /// theirs that blocks the port stays in force, and is reported.
     #[tokio::test]
     async fn an_administrators_policy_keeps_its_place_and_a_block_is_reported() {
-        use picket_edge::controller::dns_firewall::reconcile;
-
         let f = with_zone_firewall().await;
         let policy = |id: &str, action: &str, ports: Option<Value>| {
             let mut p = json!({
@@ -4611,8 +4620,6 @@ mod nat_rules {
     /// An edited policy is put back; one whose marker was removed is the administrator's.
     #[tokio::test]
     async fn an_edited_allow_policy_is_repaired_and_a_released_one_left_alone() {
-        use picket_edge::controller::dns_firewall::reconcile;
-
         let f = with_zone_firewall().await;
         let c = client(&f.config());
         let redirects = kids_redirected("192.168.20.1:5335", &[]);
@@ -4674,12 +4681,177 @@ mod nat_rules {
         assert_eq!(out.error, None);
     }
 
+    fn edit_policy(f: &Fixture, name: &str, change: impl FnOnce(&mut Value)) {
+        f.with(|s| {
+            let mut policies = s.sites[0].firewall_policies.iter_mut();
+            change(policies.find(|p| p["name"] == name).unwrap());
+        });
+    }
+
+    /// Whatever else is set on one of Picket's policies may narrow it, so it is put back. Fields a
+    /// controller lists without using them change nothing (#2479).
+    #[tokio::test]
+    async fn a_narrowed_policy_is_put_back() {
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let out = reconcile(&c, "default", &[], &Default::default(), &AlwaysGate).await;
+        let wanted = firewall_policies(&f);
+        let port_443 = json!({"type": "PORTS", "matchOpposite": false,
+            "items": [{"type": "PORT_NUMBER", "value": 443}]});
+        for (name, pointer, field, value) in [
+            ("DNS-GW", "", "ipsecFilter", json!("MATCH_ENCRYPTED")),
+            ("DNS-Ext", "", "ipsecFilter", json!("MATCH_ENCRYPTED")),
+            ("DNS-App", "", "ipsecFilter", json!("MATCH_ENCRYPTED")),
+            ("DNS-App", "/destination/trafficFilter", "portFilter", port_443),
+            ("DNS-App", "", "connectionStateFilter", json!(["NEW"])),
+            ("DNS-Ext", "", "schedule", json!({"mode": "EVERY_DAY"})),
+            (
+                "DNS-App",
+                "/ipProtocolScope",
+                "protocolFilter",
+                json!({"type": "PRESET"}),
+            ),
+            (
+                "DNS-Ext",
+                "/source",
+                "trafficFilter",
+                json!({"type": "IP_ADDRESS"}),
+            ),
+            ("DNS-Ext", "/source", "laterFilter", json!({"type": "X"})),
+            ("DNS-Ext", "/ipProtocolScope", "laterFilter", json!(7)),
+            (
+                "DNS-Ext",
+                "/destination/trafficFilter/portFilter/items/0",
+                "later",
+                json!("X"),
+            ),
+        ] {
+            edit_policy(&f, &format!("PicketEdge:{name}:Internal"), |p| {
+                p.pointer_mut(pointer).unwrap()[field] = value;
+            });
+            let out = reconcile(&c, "default", &out.tracked, &Default::default(), &AlwaysGate).await;
+            assert_eq!(firewall_policies(&f), wanted, "{name} {pointer} {field}");
+            assert_eq!(out.error, None);
+            assert!(out.external_dot_armed && out.gateway_dns_armed);
+        }
+
+        edit_policy(&f, "PicketEdge:DNS-App:Internal", |p| {
+            p["ipsecFilter"] = Value::Null;
+            p["schedule"] = json!({"mode": "ALWAYS"});
+            p["connectionStateFilter"] = json!([]);
+            p["destination"]["trafficFilter"]["portFilter"] = Value::Null;
+            p["source"]["laterFilter"] = json!({"items": []});
+            p["destination"]["trafficFilter"]["applicationFilter"]["matchOpposite"] = false.into();
+            p["metadata"]["configurable"] = true.into();
+        });
+        let writes = f.writes_seen().len();
+        let out = reconcile(&c, "default", &out.tracked, &Default::default(), &AlwaysGate).await;
+        assert_eq!(f.writes_seen().len(), writes);
+        assert!(out.external_dot_armed && out.gateway_dns_armed);
+    }
+
+    /// A field that UniFi keeps through the write is reported while it is there, its policy isn't
+    /// counted on, and the write isn't repeated (#2479).
+    #[tokio::test]
+    async fn a_field_a_write_doesnt_remove_is_reported_and_written_once() {
+        let f = with_zone_firewall().await;
+        f.with(|s| s.sites[0].kept_by_put = Some("ipsecFilter"));
+        let c = client(&f.config());
+        let redirects = kids_redirected("192.168.20.1:5335", &[]);
+        let none = Default::default();
+        let mut out = dns_firewall::reconcile(&c, "default", &[], &redirects, &none, &AlwaysGate).await;
+        let names = ["DNS-GW", "DNS-Ext", "DNS-Allow4"].map(|n| format!("PicketEdge:{n}:Internal"));
+        for name in &names {
+            edit_policy(&f, name, |p| p["ipsecFilter"] = json!("MATCH_ENCRYPTED"));
+        }
+        let writes = f.writes_seen().len();
+        for _ in 0..3 {
+            out = dns_firewall::reconcile(&c, "default", &out.tracked, &redirects, &out.stuck, &AlwaysGate)
+                .await;
+            let e = out.error.as_ref().unwrap();
+            assert_eq!(e.code, code::MISMATCH);
+            assert!(e.detail.contains("ipsecFilter"), "{e:?}");
+            assert!(!out.external_dot_armed && !out.gateway_dns_armed);
+            let blocked = out.redirects_blocked.as_ref().unwrap();
+            assert!(blocked[0].why.contains("ipsecFilter"), "{blocked:?}");
+            assert_eq!(f.writes_seen().len(), writes + 3, "one write each");
+        }
+
+        // Another change is still put back.
+        edit_policy(&f, &names[0], |p| p["enabled"] = false.into());
+        out = dns_firewall::reconcile(&c, "default", &out.tracked, &redirects, &out.stuck, &AlwaysGate).await;
+        assert_eq!(f.writes_seen().len(), writes + 4);
+        assert!(!out.gateway_dns_armed);
+
+        // Gone, then back: that is a new change.
+        for (value, more) in [(Value::Null, 4), (json!("MATCH_ENCRYPTED"), 7)] {
+            for name in &names {
+                edit_policy(&f, name, |p| p["ipsecFilter"] = value.clone());
+            }
+            out = dns_firewall::reconcile(&c, "default", &out.tracked, &redirects, &out.stuck, &AlwaysGate)
+                .await;
+            assert_eq!(out.external_dot_armed && out.gateway_dns_armed, value.is_null());
+            assert_eq!(out.error.is_none(), value.is_null());
+            assert_eq!(f.writes_seen().len(), writes + more);
+        }
+    }
+
+    /// Later passes of the running edge remember what a write didn't change (#2479).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_edge_doesnt_repeat_a_write_that_leaves_a_field() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_zone_firewall().await;
+        let mut t = tuning(&d);
+        t.controller.min_refresh = Duration::from_millis(50);
+        t.controller.retry = Duration::from_millis(50);
+        let (r, env) = integrated(&core, &d, &f, t).await;
+        let mut want = managed("k4", "192.168.20.1:5335");
+        want.generation = "gen1".into();
+        reserve_and_own_nat(&core, &r, &env, &f, &want).await;
+        let failed = || {
+            let held = r.edge.conditions.snapshot();
+            ["dns_firewall_failed", "unverified"]
+                .iter()
+                .all(|k| held.iter().any(|c| c.key.as_deref() == Some(*k)))
+        };
+        assert!(wait_until(T, || allow_policies(&f).len() == 1).await);
+
+        let puts = || count(&f, Method::PUT);
+        let before = puts();
+        f.with(|s| {
+            let site = &mut s.sites[0];
+            site.kept_by_put = Some("ipsecFilter");
+            site.nat.as_mut().unwrap()[0]["source_filter"]["ipsecFilter"] = json!("MATCH_ENCRYPTED");
+        });
+        edit_policy(&f, "PicketEdge:DNS-Ext:Internal", |p| {
+            p["ipsecFilter"] = json!("MATCH_ENCRYPTED");
+        });
+        // Every pass reads: the next ones come by themselves.
+        let mut cfg = f.config();
+        cfg.refresh_s = 0;
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": cfg},
+            "controller_authority": grant("gen1"),
+            "controller_nat": [want],
+            "controller_nat_rules": r.edge.state.get().applied.controller_nat_rules.values().collect::<Vec<_>>(),
+        })));
+        core.changed(&m);
+        assert!(wait_until(T, failed).await, "{:?}", r.edge.conditions.snapshot());
+        for list in ["/firewall/policies", "/nat"] {
+            let reads = f.reads_of(list);
+            assert!(wait_until(T, || f.reads_of(list) > reads + 3).await, "{list}");
+        }
+        assert_eq!(puts(), before + 2, "one write each");
+        assert!(failed());
+        r.shutdown().await;
+    }
+
     /// A pass that can't read the networks leaves the policies there are. A network in no zone is
     /// named.
     #[tokio::test]
     async fn a_network_without_a_known_zone_is_reported() {
-        use picket_edge::controller::dns_firewall::reconcile;
-
         let f = with_zone_firewall().await;
         let c = client(&f.config());
         let redirects = kids_redirected("192.168.20.1:5335", &[]);
@@ -4717,8 +4889,6 @@ mod nat_rules {
     /// The most redirected networks an edge takes, in one zone.
     #[tokio::test]
     async fn every_redirected_network_of_a_zone_is_in_its_policy() {
-        use picket_edge::controller::dns_firewall::reconcile;
-
         let most = picket_api::unifi_nat::MAX_REDIRECTED_NETWORKS;
         let mut s = site("s1", "default", "admin");
         s.networks = (0..most)
@@ -4852,7 +5022,6 @@ mod nat_rules {
     /// `POST` (502) is adopted on retry without duplicating.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn dns_firewall_ordering_drift_release_zone_removal_and_lost_create() {
-        use picket_edge::controller::dns_firewall;
         use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger};
 
         let f = with_zone_firewall().await;
@@ -4902,7 +5071,7 @@ mod nat_rules {
         });
 
         let c = client(&f.config());
-        let out1 = dns_firewall::reconcile(&c, "default", &[], &Default::default(), &AlwaysGate).await;
+        let out1 = reconcile(&c, "default", &[], &Default::default(), &AlwaysGate).await;
         assert!(out1.read_ok && out1.error.is_none(), "{out1:?}");
         // 5 target zones (Internal, Vpn, Dmz, Hotspot, IoT) * 3 = 15 managed policies.
         assert_eq!(out1.tracked.len(), 15);
@@ -4943,8 +5112,7 @@ mod nat_rules {
 
         // Steady-state second pass: zero writes!
         let writes_before = f.writes_seen().len();
-        let out2 =
-            dns_firewall::reconcile(&c, "default", &out1.tracked, &Default::default(), &AlwaysGate).await;
+        let out2 = reconcile(&c, "default", &out1.tracked, &Default::default(), &AlwaysGate).await;
         assert!(out2.read_ok && out2.error.is_none());
         assert_eq!(f.writes_seen().len(), writes_before);
 
@@ -4973,8 +5141,7 @@ mod nat_rules {
                 .retain(|z| z["id"] != "zone-iot");
         });
 
-        let out3 =
-            dns_firewall::reconcile(&c, "default", &out2.tracked, &Default::default(), &AlwaysGate).await;
+        let out3 = reconcile(&c, "default", &out2.tracked, &Default::default(), &AlwaysGate).await;
         assert!(out3.read_ok && out3.error.is_none(), "{out3:?}");
         // IoT's 3 policies deleted -> 12 remain (including the 1 released policy).
         assert_eq!(out3.tracked.len(), 12);
@@ -5011,11 +5178,9 @@ mod nat_rules {
                 "metadata": {"origin": "USER_DEFINED"}
             }));
         });
-        let out4 =
-            dns_firewall::reconcile(&c, "default", &out3.tracked, &Default::default(), &AlwaysGate).await;
+        let out4 = reconcile(&c, "default", &out3.tracked, &Default::default(), &AlwaysGate).await;
         assert!(out4.error.is_some() && out4.retry);
-        let out5 =
-            dns_firewall::reconcile(&c, "default", &out4.tracked, &Default::default(), &AlwaysGate).await;
+        let out5 = reconcile(&c, "default", &out4.tracked, &Default::default(), &AlwaysGate).await;
         assert!(out5.read_ok && out5.error.is_none(), "{out5:?}");
         assert_eq!(out5.tracked.len(), 15);
         let guest_gw_count = firewall_policies(&f)
@@ -5197,9 +5362,8 @@ mod nat_rules {
     /// until confirmed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn dns_firewall_dpi_faults_zone_isolation_controller_switch_and_trial_mode() {
-        use picket_edge::controller::dns_firewall;
         use picket_edge_update::update::READY_FILE;
-        use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger, TrackedResource};
+        use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger};
 
         // 1. DPI endpoint 500 on fresh controller: Rules A & B still arm for all 4 zones (8 rules),
         // error is reported and retry is set.
@@ -5208,7 +5372,7 @@ mod nat_rules {
             st.fail.insert("dpi/applications".into(), 500);
         });
         let c = client(&f.config());
-        let out_dpi_500 = dns_firewall::reconcile(&c, "default", &[], &Default::default(), &AlwaysGate).await;
+        let out_dpi_500 = reconcile(&c, "default", &[], &Default::default(), &AlwaysGate).await;
         assert!(out_dpi_500.read_ok);
         assert!(out_dpi_500.error.is_some() && out_dpi_500.retry);
         assert!(
@@ -5225,7 +5389,7 @@ mod nat_rules {
         f.with(|st| {
             st.fail.remove("dpi/applications");
         });
-        let out_full = dns_firewall::reconcile(
+        let out_full = reconcile(
             &c,
             "default",
             &out_dpi_500.tracked,
@@ -5242,8 +5406,7 @@ mod nat_rules {
         f.with(|st| {
             st.dpi_applications = Some(vec![json!({"id": 1_310_917, "name": "DNS over TLS"})]);
         });
-        let out_partial =
-            dns_firewall::reconcile(&c, "default", &out_full.tracked, &Default::default(), &AlwaysGate).await;
+        let out_partial = reconcile(&c, "default", &out_full.tracked, &Default::default(), &AlwaysGate).await;
         assert!(out_partial.read_ok && out_partial.error.is_some() && out_partial.retry);
         assert_eq!(
             out_partial.tracked.len(),
@@ -5259,7 +5422,7 @@ mod nat_rules {
         f.with(|st| {
             st.fail.insert("dpi/applications".into(), 404);
         });
-        let out_404 = dns_firewall::reconcile(
+        let out_404 = reconcile(
             &c,
             "default",
             &out_partial.tracked,
@@ -5296,7 +5459,7 @@ mod nat_rules {
             );
         });
         let c_iso = client(&f_iso.config());
-        let out_iso = dns_firewall::reconcile(&c_iso, "default", &[], &Default::default(), &AlwaysGate).await;
+        let out_iso = reconcile(&c_iso, "default", &[], &Default::default(), &AlwaysGate).await;
         assert!(out_iso.read_ok && out_iso.error.is_some() && out_iso.retry);
         assert!(
             !out_iso.external_dot_armed,

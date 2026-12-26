@@ -8,6 +8,8 @@
 //! The 32-character limit on names is the UniFi web UI's, not the API's: the API takes 64 for a
 //! firewall group and sets none on a NAT rule's description (Network 11.1.61).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::client::endpoint;
@@ -534,6 +536,9 @@ pub struct FirewallPolicyEndpoint {
     pub zone_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub traffic_filter: Option<serde_json::Value>,
+    /// Fields Picket doesn't know, by name.
+    #[serde(flatten)]
+    pub other: BTreeMap<String, serde_json::Value>,
 }
 
 /// IP version and protocol filter scope of an Integration API v1 firewall policy.
@@ -544,6 +549,9 @@ pub struct FirewallIpProtocolScope {
     pub ip_version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol_filter: Option<serde_json::Value>,
+    /// Fields Picket doesn't know, by name.
+    #[serde(flatten)]
+    pub other: BTreeMap<String, serde_json::Value>,
 }
 
 /// One firewall policy returned by Integration API v1 `GET`/`POST`/`PUT` firewall policy endpoints.
@@ -566,6 +574,9 @@ pub struct FirewallPolicy {
     pub schedule: Option<serde_json::Value>,
     pub logging_enabled: bool,
     pub metadata: IntegrationMetadata,
+    /// Fields Picket doesn't know, by name.
+    #[serde(flatten)]
+    pub other: BTreeMap<String, serde_json::Value>,
 }
 
 /// Request body for `POST` and `PUT` on Integration API v1 firewall policies.

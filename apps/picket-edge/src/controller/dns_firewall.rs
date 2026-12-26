@@ -236,6 +236,7 @@ impl DesiredPolicy {
                 source: FirewallPolicyEndpoint {
                     zone_id: zone.id.clone(),
                     traffic_filter: None,
+                    other: BTreeMap::new(),
                 },
                 destination: FirewallPolicyEndpoint {
                     zone_id: external_zone_id.to_owned(),
@@ -245,10 +246,12 @@ impl DesiredPolicy {
                             "applicationIds": app_ids,
                         },
                     })),
+                    other: BTreeMap::new(),
                 },
                 ip_protocol_scope: FirewallIpProtocolScope {
                     ip_version: "IPV4_AND_IPV6".into(),
                     protocol_filter: None,
+                    other: BTreeMap::new(),
                 },
                 logging_enabled: true,
             },
@@ -318,6 +321,7 @@ fn port_policy_request(
         source: FirewallPolicyEndpoint {
             zone_id: src_zone_id.to_owned(),
             traffic_filter: None,
+            other: BTreeMap::new(),
         },
         destination: FirewallPolicyEndpoint {
             zone_id: dst_zone_id.to_owned(),
@@ -329,6 +333,7 @@ fn port_policy_request(
                     "items": items,
                 },
             })),
+            other: BTreeMap::new(),
         },
         ip_protocol_scope: FirewallIpProtocolScope {
             ip_version: "IPV4_AND_IPV6".into(),
@@ -336,6 +341,7 @@ fn port_policy_request(
                 "type": "PRESET",
                 "preset": {"name": "TCP_UDP"},
             })),
+            other: BTreeMap::new(),
         },
         logging_enabled: true,
     }
@@ -343,6 +349,80 @@ fn port_policy_request(
 
 fn field_eq_ci(v: &Value, expected: &str) -> bool {
     v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(expected))
+}
+
+/// The first field in use in `live` that `want` doesn't have, at any depth: what else a filter
+/// matches by may narrow the rule, whether Picket knows the field or not. A controller lists fields
+/// it doesn't use as `null`, `false` or empty.
+pub(super) fn added_field(live: &Value, want: &Value) -> Option<String> {
+    match (live, want) {
+        (Value::Object(live), Value::Object(want)) => live.iter().find_map(|(k, v)| match want.get(k) {
+            Some(want) => added_field(v, want),
+            None => in_use(v).then(|| k.clone()),
+        }),
+        (Value::Array(live), Value::Array(want)) => {
+            let want = want.first()?;
+            live.iter().find_map(|v| added_field(v, want))
+        }
+        _ => None,
+    }
+}
+
+fn in_use(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => o.values().any(in_use),
+        Value::Bool(true) | Value::Number(_) => true,
+    }
+}
+
+/// The first field in use in `live` that may narrow the policy and that `want` doesn't have.
+fn added_policy_field(live: &FirewallPolicy, want: &FirewallPolicyRequest) -> Option<String> {
+    let unknown = [
+        &live.other,
+        &live.source.other,
+        &live.destination.other,
+        &live.ip_protocol_scope.other,
+    ];
+    let schedule = live.schedule.as_ref();
+    let filters = [
+        (
+            "trafficFilter",
+            &live.source.traffic_filter,
+            &want.source.traffic_filter,
+        ),
+        (
+            "trafficFilter",
+            &live.destination.traffic_filter,
+            &want.destination.traffic_filter,
+        ),
+        (
+            "protocolFilter",
+            &live.ip_protocol_scope.protocol_filter,
+            &want.ip_protocol_scope.protocol_filter,
+        ),
+        ("connectionStateFilter", &live.connection_state_filter, &None),
+        (
+            "schedule",
+            &schedule.filter(|s| !field_eq_ci(&s["mode"], "ALWAYS")).cloned(),
+            &None,
+        ),
+    ];
+    unknown
+        .into_iter()
+        .flatten()
+        .find_map(|(k, v)| in_use(v).then(|| k.clone()))
+        .or_else(|| {
+            filters.into_iter().find_map(|(name, live, want)| {
+                let live = live.as_ref()?;
+                match want {
+                    Some(want) => added_field(live, want),
+                    None => in_use(live).then(|| name.to_owned()),
+                }
+            })
+        })
 }
 
 fn port_filter_matches(live: &FirewallPolicy, want_ports: &BTreeSet<u16>) -> bool {
@@ -379,14 +459,6 @@ fn port_filter_matches(live: &FirewallPolicy, want_ports: &BTreeSet<u16>) -> boo
 }
 
 fn dpi_filter_matches(live: &FirewallPolicy, want_apps: &BTreeSet<u64>) -> bool {
-    if live
-        .ip_protocol_scope
-        .protocol_filter
-        .as_ref()
-        .is_some_and(|v| !v.is_null())
-    {
-        return false;
-    }
     let Some(tf) = live.destination.traffic_filter.as_ref() else {
         return false;
     };
@@ -417,8 +489,6 @@ fn source_matches(live: &FirewallPolicy, want: Option<&BTreeSet<String>>) -> boo
     };
     field_eq_ci(&tf["type"], "NETWORK")
         && !nf["matchOpposite"].as_bool().unwrap_or(false)
-        && tf["portFilter"].is_null()
-        && tf["macAddressFilter"].is_null()
         && ids.len() == want.len()
         && ids.iter().all(|i| i.as_str().is_some_and(|i| want.contains(i)))
 }
@@ -437,20 +507,9 @@ fn policy_matches_desired(live: &FirewallPolicy, want: &DesiredPolicy) -> bool {
         && live
             .ip_protocol_scope
             .ip_version
-            .eq_ignore_ascii_case(&want.request.ip_protocol_scope.ip_version);
+            .eq_ignore_ascii_case(&want.request.ip_protocol_scope.ip_version)
+        && added_policy_field(live, &want.request).is_none();
     if !core_ok {
-        return false;
-    }
-    let has_state_filter = live
-        .connection_state_filter
-        .as_ref()
-        .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty));
-    let non_always_schedule = live
-        .schedule
-        .as_ref()
-        .filter(|v| !v.is_null())
-        .is_some_and(|sched| !field_eq_ci(&sched["mode"], "ALWAYS"));
-    if has_state_filter || non_always_schedule {
         return false;
     }
     if let Some(want_ports) = &want.expected_ports
@@ -863,6 +922,10 @@ fn encode_json<T: serde::Serialize>(what: &str, v: &T) -> Result<Value, Controll
     serde_json::to_value(v).map_err(|e| ControllerError::new(code::INVALID, format!("encode {what}: {e}")))
 }
 
+/// The policies that kept a field Picket doesn't set through its last write, by `id`: each as it was
+/// read back, and what was sent. While both stay the same, the write isn't repeated.
+pub type Stuck = BTreeMap<String, (FirewallPolicy, FirewallPolicyRequest)>;
+
 /// Outcome of one managed DNS firewall policy reconciliation pass.
 #[derive(Clone, Debug, Default)]
 pub struct Outcome {
@@ -898,6 +961,8 @@ pub struct Outcome {
     /// The redirected networks, by `_id`, whose policy is in UniFi but couldn't be brought up to
     /// date: it may let through only the port their redirect goes to now.
     pub redirects_outdated: BTreeSet<String>,
+    /// What the next pass gets as `stuck`.
+    pub stuck: Stuck,
     /// Whether the pass should be retried soon.
     pub retry: bool,
 }
@@ -1083,6 +1148,9 @@ impl ZoneRedirects {
 }
 
 struct ReconcileCtx<'a> {
+    stuck: &'a Stuck,
+    /// The policies created or changed in this pass.
+    written: BTreeSet<String>,
     redirected: &'a [ZoneRedirects],
     client: &'a ControllerClient,
     gate: &'a dyn Gate,
@@ -1184,6 +1252,51 @@ impl<'a> ReconcileCtx<'a> {
         }
     }
 
+    fn is_stuck(&self, live: &FirewallPolicy, want: &DesiredPolicy) -> bool {
+        self.stuck
+            .get(&live.id)
+            .is_some_and(|(kept, sent)| kept == live && *sent == want.request)
+    }
+
+    /// Reports the policies that still have a field Picket's write should have removed.
+    fn find_stuck(
+        &mut self,
+        desired: &[DesiredPolicy],
+        live_by_id: &BTreeMap<&str, &FirewallPolicy>,
+    ) -> Stuck {
+        let mut out = Stuck::new();
+        for want in desired {
+            let own = self
+                .tracked
+                .iter()
+                .find(|t| t.logical_key == want.logical_key && !t.released);
+            let Some(live) = own
+                .and_then(|t| live_by_id.get(t.unifi_id.as_str()))
+                .filter(|live| is_owned_live(live, &want.marker))
+                .filter(|live| self.written.contains(&live.id) || self.is_stuck(live, want))
+            else {
+                continue;
+            };
+            let Some(field) = added_policy_field(live, &want.request) else {
+                continue;
+            };
+            out.insert(live.id.clone(), ((*live).clone(), want.request.clone()));
+            let e = ControllerError::new(
+                code::MISMATCH,
+                format!(
+                    "UniFi's policy {:?} may be narrowed by its field {:?}, which Picket's write didn't remove",
+                    crate::diag::truncate(&live.name, 64),
+                    crate::diag::truncate(&field, 64),
+                ),
+            );
+            if want.kind == PolicyKind::RedirectDns {
+                self.redirect_errors.insert(want.logical_key.clone(), e.clone());
+            }
+            self.record_local_error(e);
+        }
+        out
+    }
+
     async fn repair_tracked_policy(&mut self, idx: usize, want: &DesiredPolicy) -> Option<String> {
         let id = self.tracked[idx].unifi_id.clone();
         let drifted = self
@@ -1203,7 +1316,7 @@ impl<'a> ReconcileCtx<'a> {
             .live_by_id
             .get(&id)
             .is_some_and(|live| !policy_matches_desired(live, want));
-        if !still_drifted {
+        if !still_drifted || self.is_stuck(&self.live_by_id[&id], want) {
             return Some(id);
         }
         let body = match encode_json("firewall policy", &want.request) {
@@ -1217,6 +1330,7 @@ impl<'a> ReconcileCtx<'a> {
         match send_json(self.client, self.gate, Method::PUT, &path, Some(&body)).await {
             Ok(v) => {
                 self.wrote_any = true;
+                self.written.insert(id.clone());
                 if want.kind == PolicyKind::GatewayDns {
                     self.gateway_dns_repaired = true;
                 }
@@ -1268,6 +1382,7 @@ impl<'a> ReconcileCtx<'a> {
                     released: false,
                     extra: BTreeMap::new(),
                 });
+                self.written.insert(id.clone());
                 self.live_by_id.insert(id.clone(), created);
                 Some(id)
             }
@@ -1641,12 +1756,13 @@ fn place_redirects(
 ///
 /// `existing_tracked` holds the `ResourceKind::FirewallPolicy` entries currently recorded for
 /// `legacy_site_name` in `unifi-state.json`. Every mutating request calls `gate.may_write()`
-/// immediately beforehand.
+/// immediately beforehand. `stuck` is the [`Outcome::stuck`] of the last pass that read the policies.
 pub async fn reconcile(
     client: &ControllerClient,
     legacy_site_name: &str,
     existing_tracked: &[TrackedResource],
     redirects: &Redirects,
+    stuck: &Stuck,
     gate: &dyn Gate,
 ) -> Outcome {
     let mut out = Outcome {
@@ -1713,6 +1829,8 @@ pub async fn reconcile(
     });
 
     let mut ctx = ReconcileCtx {
+        stuck,
+        written: BTreeSet::new(),
         redirected: &redirected,
         client,
         gate,
@@ -1767,6 +1885,11 @@ pub async fn reconcile(
     let (live_policies, refreshed_ok) = ctx.final_policies().await;
     let live_by_id: BTreeMap<&str, &FirewallPolicy> =
         live_policies.iter().map(|p| (p.id.as_str(), p)).collect();
+    out.stuck = if refreshed_ok {
+        ctx.find_stuck(&desired, &live_by_id)
+    } else {
+        stuck.clone()
+    };
     let policy_verified =
         |kind: PolicyKind, zone_id: &str| ctx.verified(&desired, &live_by_id, kind, zone_id);
 
@@ -1832,15 +1955,18 @@ mod tests {
             source: FirewallPolicyEndpoint {
                 zone_id: "zone-internal".into(),
                 traffic_filter: None,
+                other: BTreeMap::new(),
             },
             destination: FirewallPolicyEndpoint {
                 zone_id: "zone-external".into(),
                 traffic_filter: has_dst_filter.then(|| json!({"type": "IP"})),
+                other: BTreeMap::new(),
             },
             ip_protocol_scope: FirewallIpProtocolScope {
                 ip_version: "IPV4_AND_IPV6".into(),
                 protocol_filter: has_proto_filter
                     .then(|| json!({"type": "PRESET", "preset": {"name": "TCP_UDP"}})),
+                other: BTreeMap::new(),
             },
             connection_state_filter: None,
             schedule: None,
@@ -1848,6 +1974,7 @@ mod tests {
             metadata: picket_unifi::api::IntegrationMetadata {
                 origin: "USER_DEFINED".into(),
             },
+            other: BTreeMap::new(),
         }
     }
 

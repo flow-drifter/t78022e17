@@ -63,6 +63,7 @@ use picket_unifi::ledger::{
 };
 
 use super::client::{ControllerClient, MAX_SMALL, code, decode, error};
+use super::dns_firewall::added_field;
 use super::read::MAX_META_BYTES;
 
 /// Where the rules core hasn't acknowledged are kept between passes and restarts. A save must
@@ -92,7 +93,13 @@ pub struct Context {
     /// The creates without an id that earlier passes found no rule for, by marker, and since
     /// when (`boot`): [`Outcome::absent`] of the pass before.
     pub absent: BTreeMap<String, i64>,
+    /// [`Outcome::stuck`] of the last pass that read the rules.
+    pub stuck: Stuck,
 }
+
+/// The rules whose filters kept a field Picket doesn't set through its last write, by `_id`: each as
+/// it was read back, and the body wanted. While both stay the same, the write isn't repeated.
+pub type Stuck = BTreeMap<String, (Value, Value)>;
 
 /// How long a create without an id, whose answer was lost, stays `creating` while no rule
 /// matches it: a controller may make it late, and only a rule found can be removed.
@@ -111,8 +118,29 @@ pub fn is_edge_nat_description(desc: &str) -> bool {
     desc.starts_with(NAT_DESCRIPTION_PREFIX_COLON)
 }
 
+/// The filters of Picket's rules: any source, and port 53 of any destination.
+fn filters() -> [(&'static str, Value); 2] {
+    [
+        (
+            "source_filter",
+            json!({
+                "filter_type": "NONE", "address": "", "port": "", "firewall_group_ids": [],
+                "invert_address": false, "invert_port": false,
+            }),
+        ),
+        (
+            "destination_filter",
+            json!({
+                "filter_type": "ADDRESS_AND_PORT", "port": DNS_PORT.to_string(),
+                "firewall_group_ids": [], "invert_address": false, "invert_port": false,
+            }),
+        ),
+    ]
+}
+
 /// The body of the rule Picket keeps for `intent` at `target`.
 pub fn desired_body(intent: &NatIntent, target: SocketAddr) -> Value {
+    let [(_, source), (_, destination)] = filters();
     json!({
         "type": "DNAT",
         "description": nat_description(intent.network_name.as_deref(), intent.family),
@@ -124,14 +152,8 @@ pub fn desired_body(intent: &NatIntent, target: SocketAddr) -> Value {
         "protocol": "tcp_udp",
         "ip_address": target.ip().to_canonical().to_string(),
         "port": target.port().to_string(),
-        "source_filter": {
-            "filter_type": "NONE", "address": "", "port": "", "firewall_group_ids": [],
-            "invert_address": false, "invert_port": false,
-        },
-        "destination_filter": {
-            "filter_type": "ADDRESS_AND_PORT", "port": DNS_PORT.to_string(),
-            "firewall_group_ids": [], "invert_address": false, "invert_port": false,
-        },
+        "source_filter": source,
+        "destination_filter": destination,
         "setting_preference": "manual",
         "pppoe_use_base_interface": false,
     })
@@ -223,6 +245,13 @@ impl Rule {
         ingress_ok && fam_ok && proto_ok && port_ok
     }
 
+    /// The first field in use in the rule's filters that Picket's don't have ([`added_field`]).
+    fn added_field(&self) -> Option<String> {
+        filters()
+            .iter()
+            .find_map(|(k, want)| added_field(self.raw.get(k)?, want))
+    }
+
     /// Whether the rule matches Picket's DNAT filter/protocol/port-53/target shape for
     /// `(network, family, target)`, independent of its `enabled` flag or description prefix.
     fn matches_redirect_shape(&self, network: &str, family: Family, target: SocketAddr) -> bool {
@@ -236,7 +265,9 @@ impl Rule {
                 .is_none_or(Vec::is_empty)
         };
         let src_any = (s(&src, "filter_type").is_none_or(|t| t.eq_ignore_ascii_case("NONE"))
-            || (empty(&src, "address") && empty(&src, "port")))
+            || (s(&src, "filter_type").is_some_and(|t| t.eq_ignore_ascii_case("ADDRESS_AND_PORT"))
+                && empty(&src, "address")
+                && empty(&src, "port")))
             && no_groups(&src)
             && !flag(&src, "invert_address")
             && !flag(&src, "invert_port");
@@ -255,6 +286,7 @@ impl Rule {
             && s(r, "protocol").is_some_and(|p| p.eq_ignore_ascii_case("tcp_udp"))
             && src_any
             && dst_53
+            && self.added_field().is_none()
             && target_ok
     }
 
@@ -457,6 +489,8 @@ pub struct Outcome {
     pub read_ok: bool,
     /// [`Context::absent`] after this pass.
     pub absent: BTreeMap<String, i64>,
+    /// [`Context::stuck`] of the next pass.
+    pub stuck: Stuck,
     /// Something failed and should be retried soon.
     pub retry: bool,
 }
@@ -1325,7 +1359,24 @@ async fn verify_written_nat_rule(
                 code::MISMATCH,
                 "the read-back doesn't show the wanted rule",
             ));
+            if let Some(m) = made {
+                keep_stuck(&m, desired_body(intent, written.target), out, res);
+            }
         }
+    }
+}
+
+/// Reports a rule whose filters still have a field Picket's write should have removed.
+fn keep_stuck(rule: &Rule, sent: Value, out: &mut Outcome, res: &mut NatResult) {
+    if let Some(field) = rule.added_field() {
+        res.error = Some(ControllerError::new(
+            code::MISMATCH,
+            format!(
+                "the rule may be narrowed by its field {:?}, which Picket's write didn't remove",
+                crate::diag::truncate(&field, 64)
+            ),
+        ));
+        out.stuck.insert(rule.id.clone(), (rule.raw.clone(), sent));
     }
 }
 
@@ -1398,6 +1449,18 @@ async fn one(pass: &PassCtx<'_>, intent: &NatIntent, rules: &mut Vec<Rule>, out:
         return res;
     }
     res.drift = own.is_some();
+    if let Some((m, r)) = &own
+        && let Some((kept, sent)) = pass.ctx.stuck.get(&r.id)
+        && *kept == r.raw
+        && *sent == desired_body(intent, target)
+    {
+        if let Some(rec) = out.rules.get_mut(m) {
+            rec.target = Some(target);
+        }
+        res.state = NatState::Accepted;
+        keep_stuck(r, sent.clone(), out, &mut res);
+        return res;
+    }
     if let Some(written) = write_nat_rule(pass, intent, target, own.as_ref(), rules, out, &mut res).await {
         verify_written_nat_rule(pass, intent, &written, rules, out, &mut res).await;
     }
@@ -1702,6 +1765,7 @@ mod tests {
             now: 1_700_000_000,
             boot: 100,
             absent: BTreeMap::new(),
+            stuck: BTreeMap::new(),
         };
         let mut out = Outcome::default();
         let intents = [&i];
@@ -1767,6 +1831,7 @@ mod tests {
             now: 200,
             boot: 200,
             absent: BTreeMap::new(),
+            stuck: BTreeMap::new(),
         };
         let mut absent = BTreeMap::new();
         prove(&ctx, &intents, &rules, &mut recorded, &mut absent);
@@ -1846,6 +1911,7 @@ mod tests {
             now: 1_700_000_000,
             boot: 100,
             absent: BTreeMap::new(),
+            stuck: BTreeMap::new(),
         }
     }
 
@@ -2022,6 +2088,76 @@ mod tests {
         assert_eq!(out.rules[M].state, RuleState::Removed);
         assert!(disk.live().is_empty());
         assert_eq!(disk.sent(Method::PUT) + disk.sent(Method::POST), 0);
+    }
+
+    /// A filter that limits the redirect to some sources or destinations is put back (#2479).
+    #[tokio::test]
+    async fn a_narrowed_redirect_is_put_back() {
+        for (filter, field, value) in [
+            (
+                "source_filter",
+                "network_conf_id",
+                json!("bbbbbbbbbbbbbbbbbbbbbbbb"),
+            ),
+            ("source_filter", "later_filter", json!(["x"])),
+            ("source_filter", "filter_type", json!("LATER")),
+            (
+                "destination_filter",
+                "network_conf_id",
+                json!("bbbbbbbbbbbbbbbbbbbbbbbb"),
+            ),
+        ] {
+            let disk = Disk::with_rule_at(T1, BTreeMap::new()).await;
+            let wanted = disk.live();
+            disk.controller.with(|s| {
+                let rule = &mut s.sites[0].nat.as_mut().unwrap()[0];
+                rule[filter]["filter_type"] = json!("ADDRESS_AND_PORT");
+                rule[filter][field] = value;
+            });
+            let out = disk.pass(&[intent(Some(T1))], &[mine(Some(R1), T1)]).await;
+            assert_eq!(out.results["k"].state, NatState::Verified);
+            assert_eq!(disk.live(), wanted, "{filter} {field}");
+            assert_eq!(disk.sent(Method::PUT), 1);
+        }
+    }
+
+    /// A filter field that UniFi keeps through the write is reported while it is there, and the
+    /// write isn't repeated (#2479).
+    #[tokio::test]
+    async fn a_filter_field_a_write_doesnt_remove_is_written_once() {
+        let disk = Disk::with_rule_at(T1, BTreeMap::new()).await;
+        disk.controller.with(|s| {
+            s.sites[0].kept_by_put = Some("network_conf_id");
+            let rule = &mut s.sites[0].nat.as_mut().unwrap()[0];
+            rule["source_filter"]["network_conf_id"] = json!("bbbbbbbbbbbbbbbbbbbbbbbb");
+        });
+        let client = ControllerClient::with_trust(&disk.controller.url(), KEY, Trust::Loopback).unwrap();
+        let mut ctx = pass_ctx();
+        for (target, puts) in [(T1, 1), (T1, 1), (T2, 2), (T2, 2)] {
+            let intents = [intent(Some(target))];
+            let known = [mine(Some(R1), T1)];
+            let out = reconcile(&client, &ctx, &intents, &known, &disk.saved(), &disk).await;
+            let res = &out.results["k"];
+            assert_eq!(res.state, NatState::Accepted);
+            assert!(res.error.as_ref().unwrap().detail.contains("network_conf_id"));
+            assert_eq!(disk.sent(Method::PUT), puts);
+            // Core still acknowledges the old target.
+            assert_eq!(out.rules[M].target, at(target));
+            assert_eq!(
+                disk.saved().get(M).and_then(|r| r.target),
+                at(target).filter(|_| target == T2)
+            );
+            ctx.stuck = out.stuck;
+        }
+
+        let known = [removal(mine(Some(R1), T2))];
+        let out = reconcile(&client, &ctx, &[], &known, &disk.saved(), &disk).await;
+        assert_eq!(
+            out.rules[M].state,
+            RuleState::Released,
+            "changed, so not Picket's to delete"
+        );
+        assert_eq!(disk.sent(Method::DELETE), 0);
     }
 
     /// An update read back stale, still at the old target, keeps the new target recorded: the
