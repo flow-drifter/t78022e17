@@ -1090,7 +1090,14 @@ async fn checker_group(c: &common::Core) {
 }
 
 async fn crosscheck_setup(on: bool) -> (Setup, Arc<FakeResolver>) {
-    let s = Setup::new(None).await;
+    crosscheck_setup_at(on, None).await
+}
+
+async fn crosscheck_setup_at(
+    on: bool,
+    time: Option<&picket_core::clock::ManualTime>,
+) -> (Setup, Arc<FakeResolver>) {
+    let s = Setup::with_time(None, time).await;
     checker_group(&s.c).await;
     if on {
         let r = ui(&s.c, Method::PUT, "/settings")
@@ -2967,6 +2974,53 @@ async fn queued_until(
     })
     .await
     .unwrap_or_else(|_| panic!("dnssec_queued counts so far: {sums:?}"));
+}
+
+/// Counts the refused deletes from `table`: what ends a check there can't be stored.
+async fn refuse_ends(s: &Setup, trigger: &'static str) -> Arc<std::sync::atomic::AtomicUsize> {
+    let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = tries.clone();
+    common::on_write(&s.c.state.db, trigger, move || {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    })
+    .await;
+    tries
+}
+
+/// Neither queue tries again at once when a result can't be stored, though the claim it drops wakes
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_whose_result_cannot_be_stored_waits_before_the_next_try() {
+    for crosscheck in [false, true] {
+        let time = picket_core::clock::ManualTime::new();
+        let (s, f) = crosscheck_setup_at(crosscheck, Some(&time)).await;
+        let wire = s.world.answer(&name("blocked.unsigned.test."), RecordType::A);
+        s.post(s.logged("blocked.unsigned.test", "A", wire, time.now()))
+            .await;
+        if crosscheck {
+            s.run().await;
+            assert_eq!(s.sql::<i64>("SELECT count(*) FROM crosscheck_queue").await, 1);
+        } else {
+            picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+            assert_eq!(s.sql::<i64>("SELECT count(*) FROM dnssec_queue").await, 1);
+        }
+        let tries = refuse_ends(
+            &s,
+            if crosscheck {
+                "CREATE TEMP TRIGGER full BEFORE DELETE ON crosscheck_queue
+                 BEGIN SELECT happened(); SELECT RAISE(FAIL, 'database or disk is full'); END"
+            } else {
+                "CREATE TEMP TRIGGER full BEFORE DELETE ON dnssec_queue
+                 BEGIN SELECT happened(); SELECT RAISE(FAIL, 'database or disk is full'); END"
+            },
+        )
+        .await;
+        s.c.state.dnssec.set_paused(false);
+        s.c.state.dnssec.crosscheck.wake();
+        common::one_try_per_wait(&time, &tries).await;
+        let tries = tries.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(f.asked.lock().unwrap().len() <= tries + 1, "one query per try");
+    }
 }
 
 /// Makes every item of `table` due now.

@@ -920,6 +920,63 @@ async fn a_provider_slot_wait_excludes_the_running_row_from_delayed_depth() {
     assert_eq!(s.module.calls(), 2);
 }
 
+/// A re-check whose start can't be stored is tried again once per wait, with no call, and holds up no
+/// other provider's lookups meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lookup_whose_start_cannot_be_stored_waits_before_the_next_try() {
+    use std::sync::atomic::AtomicUsize;
+    let time = picket_core::clock::ManualTime::new();
+    let (module, asked) = recording();
+    let s = Setup::with_time(
+        vec![
+            named_provider(
+                "q9",
+                json!({"recheck": {"enabled": true, "after": ["1h"], "jitter": "0s"}}),
+            ),
+            named_provider("q2", json!({})),
+        ],
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [
+            {"provider": "q9", "timing": "before_answer"}, {"provider": "q2", "timing": "after_answer"}]}),
+        module,
+        Some(&time),
+        true,
+    )
+    .await;
+    let tries = Arc::new(AtomicUsize::new(0));
+    let count = tries.clone();
+    common::on_write(
+        &s.c.state.db,
+        "CREATE TEMP TRIGGER full BEFORE INSERT ON lookup_recheck_days
+         BEGIN SELECT happened(); SELECT RAISE(FAIL, 'database or disk is full'); END",
+        move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        },
+    )
+    .await;
+    s.observe(s.query("first.example")).await;
+    // The query is stamped with the real clock, a little ahead of this one.
+    time.advance(Duration::from_secs(2 * 3_600));
+    common::one_try_per_wait(&time, &tries).await;
+    // The clock stands still, so the re-check's claim is held, but no slot of the shared lane, and the
+    // other provider is asked all the same.
+    wait_for("the lane's slots to be free", 10, || async {
+        s.c.state.scheduler.light.running() == 0
+    })
+    .await;
+    s.observe(s.query("second.example")).await;
+    wait_for("the other provider's answer", 10, || async {
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_verdicts WHERE name = 'second.example' AND provider_id = 'q2'",
+        )
+        .await
+            == 1
+    })
+    .await;
+    let asked = asked.lock().unwrap().clone();
+    assert!(!asked.iter().any(|(url, _)| url.contains("q9")), "{asked:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_in_flight_answer_completes_both_same_kind_admissions() {
     let (s, entered, release) = held_lookup(false).await;

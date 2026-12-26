@@ -63,6 +63,18 @@ pub trait ItemQueue: Send + Sync + 'static {
     fn turn(state: &SharedState) -> impl Future<Output = anyhow::Result<Duration>> + Send;
 }
 
+/// How long a queue waits after a turn that failed, and holds a claim whose work couldn't start: the
+/// release of a claim wakes the queue, which would otherwise try again at once.
+pub const FAILED_WAIT: Duration = Duration::from_secs(5);
+
+/// Waits [`FAILED_WAIT`], or until core stops.
+pub async fn wait_after_failure(state: &crate::state::AppState) {
+    tokio::select! {
+        () = state.shutdown.cancelled() => {}
+        () = state.clock.sleep_until(state.clock.instant() + FAILED_WAIT) => {}
+    }
+}
+
 pub async fn run<Q: ItemQueue>(state: SharedState) {
     loop {
         if state.shutdown.is_cancelled() {
@@ -75,7 +87,10 @@ pub async fn run<Q: ItemQueue>(state: SharedState) {
             Ok(delay) => delay,
             Err(error) => {
                 tracing::warn!(queue = std::any::type_name::<Q>(), %error, "queue turn failed");
-                Duration::from_secs(5)
+                // The claims it dropped have woken the queue. A wake keeps its permit, and the
+                // next turn reads the clock itself, so neither is lost meanwhile.
+                wait_after_failure(&state).await;
+                continue;
             }
         };
         tokio::select! {
@@ -320,6 +335,10 @@ pub struct Claim<K: Eq + Hash> {
 }
 
 impl<K: Eq + Hash + Send + Sync + 'static> Claim<K> {
+    pub(crate) fn key(&self) -> &K {
+        &self.key
+    }
+
     /// Marks an already slotted item as running (several DNSSEC items share a lane slot).
     pub(crate) fn start(&mut self) {
         let started = Instant::now();

@@ -888,13 +888,22 @@ async fn dispatch_group(
                 for claim in &mut claims {
                     claim.start();
                 }
+                let mut unstarted = Vec::new();
                 if st.clock.synced()
                     && st.lookups.queue_refusal(&provider).is_none()
-                    && let Err(e) = process_group(&st, &provider, rows, Some(&slot)).await
+                    && let Err(e) = process_group(&st, &provider, rows, Some(&slot), &mut unstarted).await
                 {
                     tracing::warn!(%provider, error = %format!("{e:#}"), "a lookup queue item failed");
                 }
-                drop(claims);
+                // The others' claims go now. Those whose rows are still due wait before their
+                // release wakes the dispatcher, in a task of their own: this job's slot is free.
+                claims.retain(|claim| unstarted.contains(&claim.key().1));
+                if !claims.is_empty() {
+                    tokio::spawn(async move {
+                        crate::queues::wait_after_failure(&st).await;
+                        drop(claims);
+                    });
+                }
             });
         busy |= spawned.is_none();
     }
@@ -1350,7 +1359,8 @@ pub async fn process(state: &AppState, provider: &str, name: &str) -> anyhow::Re
     let Some(snapshot) = snapshot(state, provider, name).await? else {
         return Ok(());
     };
-    process_group(state, provider, vec![(name.to_owned(), snapshot)], None).await
+    let rows = vec![(name.to_owned(), snapshot)];
+    process_group(state, provider, rows, None, &mut Vec::new()).await
 }
 
 /// A provider call can already have used its daily allowance. Keep the claim and its
@@ -1403,12 +1413,14 @@ struct Group<'a> {
 }
 
 /// Hold a lane slot for one request. Scope checks, reservations and reconciliation remain
-/// per row. An error on one row must never abandon another row's reservation or result.
+/// per row. An error on one row must never abandon another row's reservation or result. `unstarted`
+/// gets the names whose rows couldn't be read or stored before the request: they are still due.
 async fn process_group(
     state: &AppState,
     provider: &str,
     rows: Vec<(String, Snapshot)>,
     slot: Option<&crate::scheduler::LightSlot>,
+    unstarted: &mut Vec<String>,
 ) -> anyhow::Result<()> {
     if !state.clock.synced() {
         return Ok(());
@@ -1419,17 +1431,15 @@ async fn process_group(
         .get(provider)
         .zip(state.lookups.client(provider))
     else {
+        let mut error = None;
         for (name, snapshot) in rows {
-            finish(
-                state,
-                provider,
-                &name,
-                &snapshot,
-                Outcome::reload(state.lookups.now()),
-            )
-            .await?;
+            let reload = Outcome::reload(state.lookups.now());
+            if let Err(e) = finish(state, provider, &name, &snapshot, reload).await {
+                unstarted.push(name);
+                error = Some(e);
+            }
         }
-        return Ok(());
+        return error.map_or(Ok(()), Err);
     };
     let group = Group {
         state,
@@ -1443,13 +1453,16 @@ async fn process_group(
     let mut error = None;
     let mut reserved = false;
     for (name, snapshot) in rows {
-        match prepare(&group, name, snapshot, reserved).await {
+        match prepare(&group, name.clone(), snapshot, reserved).await {
             Ok(Some(row)) => {
                 reserved |= row.reserved.is_some();
                 ready.push(row);
             }
             Ok(None) => {}
-            Err(e) => error = Some(e),
+            Err(e) => {
+                unstarted.push(name);
+                error = Some(e);
+            }
         }
     }
     if ready.is_empty() {

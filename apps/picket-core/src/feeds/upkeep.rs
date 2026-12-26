@@ -32,8 +32,7 @@ use crate::state::SharedState;
 pub const DEADLINE: Duration = Duration::from_secs(300);
 /// The longest the queue sleeps before it reads the tasks again.
 const MAX_SLEEP: Duration = Duration::from_secs(60);
-/// How long the queue waits while the light lane admits no more jobs, and a task whose run
-/// couldn't start waits before it is tried again.
+/// How long the queue waits while the light lane admits no more jobs.
 const BACKOFF: Duration = Duration::from_secs(5);
 
 /// The runs queued or under way, by provider and task.
@@ -134,11 +133,7 @@ async fn run(state: SharedState, provider: String, task: String, slot: LightSlot
             tracing::warn!(provider = %provider, task = %task, error = %format!("{e:#}"), "cannot start a provider maintenance task");
             // The task is still due: the claim waits, without the lane slot, before its release
             // wakes the queue, which would otherwise start it again at once.
-            drop(slot);
-            tokio::select! {
-                () = state.shutdown.cancelled() => {}
-                () = state.clock.sleep_until(state.clock.instant() + BACKOFF) => {}
-            }
+            slot.released(crate::queues::wait_after_failure(&state)).await;
             return;
         }
     };
