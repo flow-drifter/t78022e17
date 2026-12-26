@@ -2301,22 +2301,15 @@ async fn over_budget_alerts(
                     let key = format!("{prefix}verdict:directories");
                     let details = serde_json::json!({"edge": edge, "directory_bytes": required,
                         "budget_bytes": r.budget, "changes_waiting": true});
-                    let previous: Option<String> = tx.query_row(
-                        "SELECT details_json FROM alerts WHERE dedupe_key = ?1 AND state = 'open'",
-                        [&key], |row| row.get(0),
-                    ).optional()?;
-                    if let Some(previous) = previous {
-                        if serde_json::from_str::<serde_json::Value>(&previous).ok().as_ref() != Some(&details) {
-                            alerts.update_details_in(&tx, &key, &details, &[], &mut ch)?;
-                        }
-                    } else {
-                        let spec = crate::alerts::RaiseSpec::new(
-                            "bundle_over_budget", crate::alerts::Severity::Warning, key,
-                            format!("The verdict sets edge {edge}'s lookup providers need don't fit its bundle budget. Its configuration changes are waiting."),
-                            details,
-                        ).edge(edge.clone());
-                        alerts.raise_in(&tx, &spec, &mut ch)?;
-                    }
+                    let spec = crate::alerts::RaiseSpec::new(
+                        "bundle_over_budget",
+                        crate::alerts::Severity::Warning,
+                        key,
+                        format!("The verdict sets edge {edge}'s lookup providers need don't fit its bundle budget. Its configuration changes are waiting."),
+                        details,
+                    )
+                    .edge(edge.clone());
+                    alerts.raise_or_refresh_in(&tx, &spec, &mut ch)?;
                     // Bundle fallbacks have not been evaluated while the directories alone
                     // exceed the limit. Leave their existing alerts until the next evaluation.
                     continue;
@@ -2325,9 +2318,6 @@ async fn over_budget_alerts(
                 for (bundle, kept, wanted) in &r.kept {
                     let key = format!("{prefix}{bundle}");
                     keep.insert(key.clone());
-                    if crate::alerts::Alerts::is_open_in(&tx, &key)? {
-                        continue;
-                    }
                     let waiting = r.hold.is_some();
                     let which = match (r.total > r.budget, r.overlay > r.overlay_budget) {
                         (true, true) => "bundle and overlay budgets",
@@ -2355,7 +2345,7 @@ async fn over_budget_alerts(
                     )
                     .edge(edge.clone())
                     .bundle(bundle.clone());
-                    alerts.raise_in(&tx, &spec, &mut ch)?;
+                    alerts.raise_or_refresh_in(&tx, &spec, &mut ch)?;
                 }
                 let open: Vec<String> = {
                     let mut st = tx.prepare(

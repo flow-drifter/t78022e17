@@ -1180,7 +1180,9 @@ async fn record_nudges(
                 json!({"queue": q, "failing": which, "since": since.map(|s| crate::util::ts(&s)), "last_error": st.last_error}),
             );
             let mut ch = AlertChanges::default();
-            alerts.condition_in(&tx, &spec, since, threshold, now, &mut ch)?;
+            if alerts.condition_in(&tx, &spec, since, threshold, now, &mut ch)? {
+                alerts.refresh_open_in(&tx, &spec, &mut ch)?;
+            }
             tx.commit()?;
             alerts.committed(&ch);
             Ok(Ok((ch, nudged)))
@@ -2311,11 +2313,24 @@ mod tests {
         assert_eq!(announced[0].count, Some(1));
         assert_eq!(state.alerts.dropped(), 0);
 
-        // Further failures while already open make no durable alert change and emit nothing.
-        let (outcome, events) =
-            record_capturing(&state, &owner, &cancel, Event::ReceiveFailed("still offline")).await;
-        assert_eq!(outcome, Recorded::Stored);
-        assert!(alert_events(&events).is_empty(), "{events:?}");
+        // Another error while already open is announced as the same occurrence, the same one not at
+        // all.
+        for announced in [1, 0] {
+            let (outcome, events) =
+                record_capturing(&state, &owner, &cancel, Event::ReceiveFailed("access denied")).await;
+            assert_eq!(outcome, Recorded::Stored);
+            let events = alert_events(&events);
+            assert_eq!(events.len(), announced, "{events:?}");
+            assert!(events.iter().all(|e| e.count == Some(1)), "{events:?}");
+        }
+        let now = state
+            .alerts
+            .get_by_key("sqs_queue_down:q")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(now.details["last_error"], "access denied");
+        assert_eq!((now.id, now.count), (alert.id, 1));
         assert_eq!(state.alerts.dropped(), 0);
 
         // Recovery resolves the alert and announces the resolution once.

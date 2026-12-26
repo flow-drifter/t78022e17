@@ -634,6 +634,11 @@ async fn an_edges_failed_credentials_hide_neither_its_open_breaker_nor_its_pause
     let down = alert("lookup_provider_down").await.unwrap();
     assert_eq!(down.details["breaker_open_on_edges"], json!([]));
     assert_eq!(down.details["paused_on_edges"], json!([s.edge.id]));
+
+    // The credentials' alert follows too: this report gives no retry time.
+    let after = alert("lookup_provider_auth_failed").await.unwrap();
+    assert_eq!(after.details["retry_at"], json!(null), "{}", after.details);
+    assert_eq!((after.id, after.count), (auth.id, auth.count));
 }
 
 /// A rate-limited edge counts as paused while its pause runs. Its state stays `rate_limited` until

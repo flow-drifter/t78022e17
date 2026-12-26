@@ -1055,8 +1055,8 @@ pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
                 }
             }
             for spec in &object_alerts {
-                if want.insert(spec.dedupe_key.clone()) && !open.contains(&(spec.dedupe_key.clone(), true)) {
-                    alerts.raise_in(&tx, spec, &mut ch)?;
+                if want.insert(spec.dedupe_key.clone()) {
+                    alerts.raise_or_refresh_in(&tx, spec, &mut ch)?;
                 }
             }
             let cleared = serde_json::json!({"cleared": crate::util::ts(&now)});

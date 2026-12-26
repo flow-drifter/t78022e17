@@ -1338,6 +1338,9 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
             f64::from(u8::from(breaker)),
         ));
         gauges.push(("lookup_paused".into(), l, f64::from(u8::from(paused))));
+        // To the minute: each sample computes it anew, some moments apart, and the open alert is
+        // written when its details change.
+        let auth_retry_wall = auth_retry_wall.and_then(|t| t.round(jiff::Unit::Minute).ok());
         let auth_spec = crate::alerts::RaiseSpec::new(
             "lookup_provider_auth_failed",
             crate::alerts::Severity::Warning,
@@ -1352,7 +1355,7 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
         );
         if let Err(e) = state
             .alerts
-            .condition(auth_spec, auth_failed.then_some(now), Duration::ZERO, now)
+            .condition_following(auth_spec, auth_failed.then_some(now), Duration::ZERO, now)
             .await
         {
             tracing::debug!(error = %e, "lookup_provider_auth_failed check failed");

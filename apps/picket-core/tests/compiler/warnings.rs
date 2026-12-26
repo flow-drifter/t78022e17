@@ -260,8 +260,19 @@ async fn a_lowered_budget_keeps_the_current_config() {
             .as_deref(),
         Some("open")
     );
-    // Rendering again keeps the alert open (it isn't resolved while the edge can't move).
+    // Rendering again keeps the alert open (it isn't resolved while the edge can't move), and it
+    // names the budget of now without counting again.
+    let alert = async || {
+        let key = format!("bundle_over_budget:{}:block-common", e.id);
+        c.state.alerts.get_by_key(&key).await.unwrap().unwrap()
+    };
+    let first = alert().await;
+    assert_eq!(first.details["budget_bytes"], json!(16u64 << 20));
+    set_budget(17).await;
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let after = alert().await;
+    assert_eq!(after.details["budget_bytes"], json!(17u64 << 20));
+    assert_eq!((after.id, after.count), (first.id, first.count));
     assert_eq!(
         alert_state(&c, &format!("bundle_over_budget:{}:block-common", e.id))
             .await

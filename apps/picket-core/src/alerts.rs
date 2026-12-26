@@ -1006,6 +1006,22 @@ impl Alerts {
         Ok(true)
     }
 
+    /// Raises `spec`'s alert, or brings the open one to what `spec` says now
+    /// ([`Alerts::refresh_open_in`]).
+    pub fn raise_or_refresh_in(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        spec: &RaiseSpec,
+        ch: &mut Changes,
+    ) -> rusqlite::Result<()> {
+        if Self::is_open_in(tx, &spec.dedupe_key)? {
+            self.refresh_open_in(tx, spec, ch)?;
+        } else {
+            self.raise_in(tx, spec, ch)?;
+        }
+        Ok(())
+    }
+
     /// Replaces an alert's details without raising it again (its count, state, `last_seen` and
     /// history stay), e.g. a record joining a `dnssec_bogus` alert's names (core.md §8); the
     /// change is announced like a raise. `seen_on` are the edges whose records the details now
