@@ -234,8 +234,8 @@ async fn the_journal_lists_one_objects_changes() {
 }
 
 /// A-51: identity says when core started, and an offline edge says since when core counts it
-/// offline and after how long it alerts; a never-connected edge counts from when it was added,
-/// never before core's start.
+/// offline and after how long it alerts; a never-connected edge counts from when core first knew of
+/// it, never before core's start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn core_start_and_offline_since_are_served() {
     let c = core().await;
@@ -251,7 +251,12 @@ async fn core_start_and_offline_since_are_served() {
     assert_eq!(status["alert_after_s"], 300, "edge_offline's default delay");
     let (_, edges) = get(&c, "/edges").await;
     let row = &edges["items"][0]["status"];
-    assert_eq!(row["offline_since"], status["offline_since"], "{edges}");
+    // Each reading measures it anew on the clock that never steps.
+    let listed = picket_core::util::parse_ts(row["offline_since"].as_str().unwrap()).unwrap();
+    assert!(
+        (listed - since).abs() < jiff::SignedDuration::from_secs(1),
+        "{edges}"
+    );
 }
 
 /// A-61: a DNSSEC result and an evidence copy are read by id; one that isn't kept is `404`. A-30:
