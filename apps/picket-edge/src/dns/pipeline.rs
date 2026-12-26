@@ -44,7 +44,7 @@ use picket_wire::{EdeOption, NameRef, QName, Query, ReplyTo, ServeParams, StaleS
 use super::assigned::{MacText, Resolved};
 use super::cache::{Entry, KeyRef, Lookup};
 use super::cold::ColdBudget;
-use super::filter::{self, BundleHit, LadderOut, Target, TempAllowHit, Verdict, Who};
+use super::filter::{self, BundleHit, LadderOut, Scope, Target, TempAllowHit, Verdict, Who};
 use super::profiles::{Choice, Device, DeviceKey};
 use super::runtime::{DnsRuntime, NameRoute, ProfileRt};
 use super::trace::{Recorder, Trace};
@@ -922,6 +922,15 @@ enum Got {
     },
 }
 
+/// What the sync lookups of a query came to.
+#[derive(Default)]
+struct Lookups {
+    results: Vec<LookupRes>,
+    /// The include bundles that couldn't tell whether the name is in the scope of a lookup with
+    /// `fail_mode: closed`. That lookup wasn't made, so the name is unchecked, whatever its type.
+    unchecked: Vec<Arc<str>>,
+}
+
 /// A lookup's outcome with its provider and fail mode.
 struct LookupRes {
     provider: Arc<str>,
@@ -1137,14 +1146,14 @@ impl<'a> Ctx<'a> {
             if lookups_on {
                 self.run_lookups(&who, true).await
             } else {
-                vec![]
+                Lookups::default()
             }
         });
         // [4] wins over [5] (rules.md §5: the lower step decides).
-        if let Some(o) = self.lookup_block(log, &looks) {
+        if let Some(o) = self.lookup_refusal(log, &looks) {
             return o;
         }
-        self.log_lookups(log, &looks);
+        self.log_lookups(log, &looks.results);
         // [5] response checks.
         if !temp_allowed
             && profile.cfg.response_checks.apply(allowed)
@@ -1162,10 +1171,10 @@ impl<'a> Ctx<'a> {
     async fn run_any_query(&self, log: &mut QLog<'_>, who: &Who<'_>, allowed: bool) -> Outbound {
         if !allowed {
             let looks = self.run_lookups(who, false).await;
-            if let Some(o) = self.lookup_block(log, &looks) {
+            if let Some(o) = self.lookup_refusal(log, &looks) {
                 return o;
             }
-            self.log_lookups(log, &looks);
+            self.log_lookups(log, &looks.results);
         }
         let ttl = self.ttl(ANY_TTL);
         let out = self.write_reply(&self.to, 512, |b| reply::write_any_minimal(b, &self.to, ttl));
@@ -1176,21 +1185,22 @@ impl<'a> Ctx<'a> {
     }
 
     fn note_cold(&self, log: &mut QLog<'_>, lad: &LadderOut) {
-        for (b, miss) in &lad.cold_unchecked {
-            let s = b.to_string();
-            if !log.rec.cold_unchecked.contains(&s) {
-                log.rec.cold_unchecked.push(s);
-            }
+        log_unchecked(log, lad.unread.bundles.iter().map(|(b, _)| b));
+        self.note_unread(&lad.unread);
+    }
+
+    fn note_unread(&self, unread: &filter::Unread) {
+        for (b, miss) in &unread.bundles {
             self.edge.metrics.cold.get(b).unchecked.fetch_add(1, Relaxed);
             // The bundle's `cold_unchecked` condition, with the reason (#120).
             self.edge.dns.cold.health.note(b, *miss);
         }
-        for b in &lad.slow {
+        for b in &unread.slow {
             self.edge.metrics.cold.get(b).slow.fetch_add(1, Relaxed);
         }
         // Page files that failed their checksum, are missing or cut short are deleted and fetched
         // again, logged as `page_file_refetched` (bundles.md §4 "Reading").
-        for f in &lad.refetch {
+        for f in &unread.refetch {
             self.edge.bundles.request_refetch(f);
         }
     }
@@ -1570,8 +1580,9 @@ impl<'a> Ctx<'a> {
     }
 
     /// The SERVFAIL for a name, or for an answer's alias or address, that a block bundle couldn't be
-    /// asked about: it may be blocked, and neither a block nor the answer may be kept for it. The
-    /// client asks again. EDE 14 *Not Ready*; the record names the bundles in `cold_unchecked`.
+    /// asked about, or for a name that a `fail_mode: closed` lookup may have to judge: it may be
+    /// blocked, and neither a block nor the answer may be kept for it. The client asks again. EDE 14
+    /// *Not Ready*; the record names the bundles in `cold_unchecked`.
     fn unchecked(&self, log: &mut QLog<'_>) -> Outbound {
         let ede = EdeOption::unchecked();
         let out = self.write_reply(&self.to, 512, |b| {
@@ -1941,38 +1952,41 @@ impl<'a> Ctx<'a> {
 
     /// Runs the profile's sync lookups in scope (edge.md §10). `call`: false for a cache-only
     /// pass (ANY).
-    async fn run_lookups(&self, who: &Who<'_>, call: bool) -> Vec<LookupRes> {
+    async fn run_lookups(&self, who: &Who<'_>, call: bool) -> Lookups {
         let q = self.q;
         let name_text = q.qname().as_name().log_text();
         let qtype_text = picket_wire::types::TypeText(q.qtype).to_string();
-        let mut futs = vec![];
+        let mut unread = filter::Unread::default();
+        let mut unchecked: Vec<Arc<str>> = vec![];
+        // Every scope is judged first: a cold read for one must not use up another lookup's time.
+        let mut asked = vec![];
         for att in &self.profile.sync {
             // The provider as the query's snapshot holds it (#153 §3.6).
             let Some(client) = self.active.services.lookup(&att.provider) else {
                 continue;
             };
             let settings = client.settings();
-            let bundles = &self.active.bundles;
-            let excluded = settings
-                .scope
-                .exclude_bundles
-                .iter()
-                .chain(att.exclude.iter())
-                .any(|b| filter::excluded_by(bundles, b, q.qname(), who, q.qtype));
-            if excluded {
-                continue;
+            let scope = filter::scope(
+                &self.active.bundles,
+                [&settings.scope.include_bundles, &att.include],
+                [&settings.scope.exclude_bundles, &att.exclude],
+                q.qname(),
+                who,
+                q.qtype,
+                &self.cold,
+                &mut unread,
+            )
+            .await;
+            match scope {
+                Scope::In => asked.push((att, client)),
+                Scope::Unknown(by) if settings.fail_mode == FailMode::Closed => unchecked.extend(by),
+                Scope::Out | Scope::Excluded(_) | Scope::Unknown(_) => {}
             }
-            let included = [&settings.scope.include_bundles, &att.include]
-                .iter()
-                .all(|list| {
-                    list.is_empty()
-                        || list
-                            .iter()
-                            .any(|b| filter::in_bundle(bundles, b, q.qname(), who, q.qtype))
-                });
-            if !included {
-                continue;
-            }
+        }
+        self.note_unread(&unread);
+        let mut futs = vec![];
+        for (att, client) in asked {
+            let settings = client.settings();
             let types = &settings.scope.qtypes;
             let in_scope = types.iter().any(|t| t.eq_ignore_ascii_case(&qtype_text));
             let calls = if !call || q.qtype == rtype::ANY {
@@ -2026,7 +2040,24 @@ impl<'a> Ctx<'a> {
                 }
             });
         }
-        futures_util::future::join_all(futs).await
+        Lookups {
+            results: futures_util::future::join_all(futs).await,
+            unchecked,
+        }
+    }
+
+    /// The reply when a lookup keeps the name from the client: a block, or a refusal when one with
+    /// `fail_mode: closed` couldn't tell whether the name is in its scope.
+    fn lookup_refusal(&self, log: &mut QLog<'_>, looks: &Lookups) -> Option<Outbound> {
+        if let Some(o) = self.lookup_block(log, &looks.results) {
+            return Some(o);
+        }
+        if looks.unchecked.is_empty() {
+            return None;
+        }
+        self.log_lookups(log, &looks.results);
+        log_unchecked(log, looks.unchecked.iter());
+        Some(self.unchecked(log))
     }
 
     fn log_lookups(&self, log: &mut QLog<'_>, looks: &[LookupRes]) {
@@ -2243,6 +2274,16 @@ fn served_addrs(
         }
     }
     seen
+}
+
+/// Names bundles in the record's `cold_unchecked`: a check they could have decided wasn't made.
+fn log_unchecked<'b>(log: &mut QLog<'_>, bundles: impl Iterator<Item = &'b Arc<str>>) {
+    for b in bundles {
+        let s = b.to_string();
+        if !log.rec.cold_unchecked.contains(&s) {
+            log.rec.cold_unchecked.push(s);
+        }
+    }
 }
 
 fn lookup_verdict_text(v: picket_api::logs::LookupVerdict) -> &'static str {

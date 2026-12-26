@@ -6030,6 +6030,153 @@ async fn a_lost_exclusion_list_keeps_every_name_from_the_provider() {
     r.shutdown().await;
 }
 
+async fn explained(r: &Running, name: &str) -> Value {
+    picket_edge::dns::explain::explain(Arc::clone(&r.edge), json!({"name": name}))
+        .await
+        .unwrap()
+}
+
+/// An edge whose only provider looks up the names of an include bundle, which a restart can't load.
+/// It returns the provider, which was asked about one name before the restart.
+async fn lost_include(
+    fail_mode: &str,
+    include: Value,
+) -> (
+    Dirs,
+    MockCore,
+    FakeUpstream,
+    Running,
+    Arc<picket_lookup::testkit::ScriptedModule>,
+) {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let s = build_bundle("s", &["||in.example^"], None);
+    let other = build_bundle("other", &["||held.example^"], None);
+    let mut c = lookup_config(&up, json!({}));
+    c["bundles"] = json!({"s": publish(&core, &s.head, &s.blobs),
+        "other": publish(&core, &other.head, &other.blobs)});
+    c["lookup_providers"]["vp"]["scope"]["include_bundles"] = include;
+    c["lookup_providers"]["vp"]["fail_mode"] = fail_mode.into();
+    let cfg = core.set_config(&c);
+    let (module, reg) = scripted();
+    let tuned = || {
+        let mut t = tuning(&d, true);
+        t.lookup_registry = Some(Arc::clone(&reg));
+        t
+    };
+    let r = start(&d, tuned()).await;
+    wait_live(&r, &cfg).await;
+    assert!(answered(&r, "a.in.example").await && answered(&r, "out.example").await);
+    assert_eq!(module.calls(), 1);
+    r.shutdown().await;
+
+    std::fs::remove_dir_all(d.data.join("bundles/s")).unwrap();
+    withhold(&core, &s, true);
+    let r = start(&d, tuned()).await;
+    assert!(wait_until(T, || r.edge.active().config.is_some()).await);
+    (d, core, up, r, module)
+}
+
+/// #2478: while an include bundle can't be loaded, nothing tells which names the provider may see. It is
+/// asked about none, and with `fail_mode: closed` they are refused, unless another bundle of the list
+/// has the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_include_list_refuses_what_a_closed_lookup_would_have_judged() {
+    let (_d, core, _up, r, module) = lost_include("closed", json!(["s", "other"])).await;
+    assert!(refused(&r, "b.in.example").await && refused(&r, "out.example").await);
+    let m = udp_q(dns_addr(&r).await, &Q::new("b.in.example", 16)).await;
+    assert_eq!(m.rcode, 2, "whatever its type");
+    assert_eq!(module.calls(), 1);
+    assert!(answered(&r, "held.example").await);
+    assert_eq!(module.calls(), 2);
+    assert_eq!(cold_reason(&r, "s").as_deref(), Some("storage_unavailable"));
+    assert_eq!(unchecked_in_log(&core, "b.in.example").await, json!(["s"]));
+    let e = explained(&r, "b.in.example").await;
+    assert_eq!(
+        (&e["decision"], &e["unchecked"]),
+        (&json!("servfail"), &json!(["s"]))
+    );
+    assert_eq!(e["lookups"][0]["in_scope"], false, "{e}");
+    let e = explained(&r, "held.example").await;
+    assert_eq!((&e["decision"], &e["unchecked"]), (&json!("resolve"), &json!([])));
+    assert_eq!(e["lookups"][0]["in_scope"], true, "{e}");
+    r.shutdown().await;
+}
+
+/// #2478: with `fail_mode: open` the names are answered, and the edge reports the bundle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_include_list_is_reported_by_an_open_lookup() {
+    let (_d, core, _up, r, module) = lost_include("open", json!(["s"])).await;
+    assert_eq!(cold_reason(&r, "s").as_deref(), Some("storage_unavailable"));
+    assert!(answered(&r, "b.in.example").await);
+    assert_eq!(module.calls(), 1);
+    // Core would count a name in the record's list as a missed block.
+    assert_eq!(unchecked_in_log(&core, "b.in.example").await, Value::Null);
+    let e = explained(&r, "b.in.example").await;
+    assert_eq!((&e["decision"], &e["unchecked"]), (&json!("resolve"), &json!([])));
+    assert_eq!(e["lookups"][0]["unchecked"], json!(["s"]), "{e}");
+    r.shutdown().await;
+}
+
+/// #2475: a scope reads its bundles' cold parts. A name that such a part may hold, and that can't be read,
+/// is kept from the provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lookup_scope_reads_the_cold_parts_of_its_bundles() {
+    for list in ["exclude_bundles", "include_bundles"] {
+        let include = list == "include_bundles";
+        let up = FakeUpstream::plain(ok_upstream()).await;
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let b = hot_and_cold_bundle("hot", "cold");
+        let mut c = lookup_config(&up, json!({}));
+        c["bundles"]["b"] = publish(&core, &b.head, &b.blobs).into();
+        c["lookup_providers"]["vp"]["scope"][list] = json!(["b"]);
+        c["lookup_providers"]["vp"]["fail_mode"] = "closed".into();
+        let cfg = core.set_config(&c);
+        let (module, reg) = scripted();
+        let mut t = tuning(&d, true);
+        t.lookup_registry = Some(reg);
+        t.dns.cold_budget = T;
+        let r = start(&d, t).await;
+        wait_live(&r, &cfg).await;
+        let loaded = || {
+            let active = r.edge.active();
+            active.bundles.get("b").is_some_and(|b| !b.cold_not_loaded())
+        };
+        assert!(wait_until(T, loaded).await);
+        assert!(wait_until(T, || r.edge.convergence.load().in_progress.is_none()).await);
+        r.edge.bundles.follow_locations(&r.edge).await;
+        for name in ["hot.example", "a.cold.example"] {
+            let before = module.calls();
+            assert!(answered(&r, name).await, "{list} {name}");
+            assert_eq!(module.calls() - before, u64::from(include), "{list} {name}");
+            assert_eq!(explained(&r, name).await["lookups"][0]["in_scope"], include);
+        }
+        let before = module.calls();
+        assert!(answered(&r, "other.example").await);
+        assert_eq!(module.calls() - before, u64::from(!include), "{list}");
+
+        withhold(&core, &b, true);
+        let page = page_files(&b.head, &b.blobs).remove(0);
+        std::fs::remove_file(d.data.join("bundles/b/cold").join(page)).unwrap();
+        let before = module.calls();
+        let decision = if include {
+            assert!(refused(&r, "b.cold.example").await);
+            "servfail"
+        } else {
+            assert!(answered(&r, "b.cold.example").await);
+            "resolve"
+        };
+        assert_eq!(module.calls(), before, "{list}");
+        assert_eq!(explained(&r, "b.cold.example").await["decision"], decision);
+        assert!(wait_until(T, || cold_reason(&r, "b").is_some()).await, "{list}");
+        r.shutdown().await;
+    }
+}
+
 /// #2337: a restart in the middle of the copy goes on with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_in_the_middle_of_the_copy_finishes_it() {

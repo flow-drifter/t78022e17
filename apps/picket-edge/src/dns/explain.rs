@@ -7,13 +7,14 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use picket_api::edge_config::BlockResponseType;
+use picket_api::edge_config::{BlockResponseType, FailMode};
 use picket_api::logs::Refusal;
 use picket_rules::matcher::{Outcome, host_mapping_rewrites};
 use picket_wire::QName;
 use picket_wire::types::rtype;
 
-use super::filter::Who;
+use super::cold::ColdBudget;
+use super::filter::{self, Scope, Who};
 use super::profiles::Choice;
 use super::reached::{Reached, reached};
 use super::runtime::NameRoute;
@@ -311,12 +312,13 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
             steps.push(s);
         }
     }
-    // The block bundles that can't be asked: DNS refuses the name when nothing decides it.
-    let mut unchecked: Vec<&str> = vec![];
+    // The block bundles, and the include bundles of lookups with `fail_mode: closed`, that can't be
+    // asked: DNS refuses the name when nothing decides it.
+    let mut unchecked: Vec<String> = vec![];
     for id in &profile.cfg.block {
         let Some(b) = active.bundles.get(id) else {
             if active.bundles.missing.iter().any(|(m, _)| **m == **id) {
-                unchecked.push(id);
+                unchecked.push(id.clone());
             }
             steps.push(json!({"step": 3, "bundle": id, "loaded": false}));
             continue;
@@ -336,7 +338,7 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
             }
         }
         if !cold.is_null() || matches!(d.cold, picket_bundle::ColdCheck::Unchecked { .. }) {
-            unchecked.push(id);
+            unchecked.push(id.clone());
         }
         let s = json!({
             "step": 3, "bundle": id, "head": picket_api::ids::short_id(b.head()),
@@ -373,22 +375,39 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
             continue;
         };
         let s = c.settings();
-        let excluded = s
-            .scope
-            .exclude_bundles
-            .iter()
-            .chain(att.exclude.iter())
-            .find(|b| super::filter::excluded_by(&active.bundles, b, &qn, &who, qtype));
-        let included = [&s.scope.include_bundles, &att.include].iter().all(|l| {
-            l.is_empty()
-                || l.iter()
-                    .any(|b| super::filter::in_bundle(&active.bundles, b, &qn, &who, qtype))
-        });
+        let scope = filter::scope(
+            &active.bundles,
+            [&s.scope.include_bundles, &att.include],
+            [&s.scope.exclude_bundles, &att.exclude],
+            &qn,
+            &who,
+            qtype,
+            &ColdBudget::new(&edge.dns.cold),
+            &mut filter::Unread::default(),
+        )
+        .await;
+        let excluded = match &scope {
+            Scope::Excluded(b) => Some(&**b),
+            _ => None,
+        };
+        let cant_tell: &[Arc<str>] = match &scope {
+            Scope::Unknown(by) => by,
+            _ => &[],
+        };
+        if !allowed && s.fail_mode == FailMode::Closed {
+            for b in cant_tell {
+                if !unchecked.iter().any(|u| *u == **b) {
+                    unchecked.push(b.to_string());
+                }
+            }
+        }
         let qt = picket_wire::types::TypeText(qtype).to_string();
         looks.push(json!({
             "provider": &*att.provider,
-            "in_scope": !allowed && excluded.is_none() && included,
+            "in_scope": !allowed && scope == Scope::In,
             "excluded_by": excluded,
+            // Include bundles that can't tell: the provider isn't asked.
+            "unchecked": cant_tell.iter().map(|b| &**b).collect::<Vec<_>>(),
             "calls_for_type": s.scope.qtypes.iter().any(|t| t.eq_ignore_ascii_case(&qt))
                 || active.without_verdict_set(&att.provider),
             "fail_mode": s.fail_mode,

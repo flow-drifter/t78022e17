@@ -5508,9 +5508,14 @@ async fn doh_freshness_never_outlives_the_served_ttls() {
     env.shutdown().await;
 }
 
-/// A block bundle whose keys are all in its cold part (no page reader in tests, so every cold
-/// lookup is unchecked: edge.md §9).
+/// A block bundle whose keys are all in its cold part, which isn't loaded: every cold lookup is
+/// unchecked.
 fn cold_bundle(name: &str, rules: &[&str]) -> Arc<picket_bundle::matcher::Bundle> {
+    cold_bundle_with(name, rules, false)
+}
+
+/// [`cold_bundle`], with its cold part `loaded` or not.
+fn cold_bundle_with(name: &str, rules: &[&str], loaded: bool) -> Arc<picket_bundle::matcher::Bundle> {
     use picket_bundle::compile::{BuildOptions, CompileOptions, build, compile_rules, load_bundle};
     use picket_rules::formats::{DomainsAs, Format, ParseConfig, parse_lines};
     let cfg = ParseConfig::new(Format::Adblock, DomainsAs::Exact, Timestamp::now());
@@ -5522,15 +5527,93 @@ fn cold_bundle(name: &str, rules: &[&str]) -> Arc<picket_bundle::matcher::Bundle
     o.part_of = Some(&cold);
     let built = build(&compiled, &o).unwrap();
     assert!(!built.cold_keys.is_empty());
+    let pages = picket_bundle::page::MemPages {
+        files: built
+            .blobs
+            .iter()
+            .map(|(id, b)| (id.clone(), b.to_vec()))
+            .collect(),
+    };
     Arc::new(
         load_bundle(
             &built.head_blob.bytes,
             &built.blobs,
-            None,
+            loaded.then_some(&pages as _),
             picket_bundle::patterns::DEFAULT_BUDGET,
         )
         .unwrap(),
     )
+}
+
+/// A drive that answers only after longer than the lookups below may take, and then fails.
+#[derive(Default)]
+struct SlowPages(std::sync::atomic::AtomicU32);
+
+impl picket_bundle::page::PageReader for SlowPages {
+    fn read_page(
+        &self,
+        _: &str,
+        _: u64,
+        _: &mut [u8; picket_bundle::page::PAGE_SIZE],
+    ) -> std::io::Result<()> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1200)); // flaky-ok: the drive's time, the test waits for its end
+        Err(std::io::ErrorKind::Other.into())
+    }
+}
+
+/// A cold read for the scope of one lookup doesn't use up the time of another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_scope_leaves_the_other_lookups_their_time() {
+    use picket_lookup::testkit::ScriptedModule;
+    use picket_lookup::{Answer, Verdict};
+    let module = ScriptedModule::new("scripted", |_cfg, _name, _n| {
+        Box::pin(async {
+            Ok(Answer {
+                verdict: Verdict::Block {
+                    score: None,
+                    reason: "malware".into(),
+                },
+                detail: None,
+            })
+        })
+    });
+    let mut reg = picket_lookup::Registry::empty();
+    reg.insert(module);
+    let reg = Arc::new(reg);
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["profiles"]["default"]["lookup_providers"] = json!([
+        {"provider": "first", "timing": "before_answer"},
+        {"provider": "scoped", "timing": "before_answer"}]);
+    cfg["profiles"]["default"]["before_answer_budget_ms"] = 1000.into();
+    let provider = |include: Value| {
+        json!({"module": "scripted", "config": {}, "cache_generation": "0123456789abcdef",
+            "before_answer_timeout_ms": 1000, "after_answer_timeout_ms": 5000, "fail_mode": "open",
+            "scope": {"include_bundles": include, "exclude_bundles": [], "qtypes": ["A"]}})
+    };
+    cfg["lookup_providers"] = json!({"first": provider(json!([])), "scoped": provider(json!(["cold"]))});
+    let env = start(cfg, |t| {
+        t.lookup_registry = Some(Arc::clone(&reg));
+        t.dns.cold_budget = T;
+    })
+    .await;
+    let slow = Arc::new(SlowPages::default());
+    let cold = cold_bundle_with("cold", &["||bad.example^"], true);
+    set_bundles(env.edge(), vec![("cold", cold)]);
+    let mut next = picket_edge::edge::ActiveState::clone(&env.edge().active());
+    let mut bundles = picket_edge::dns::filter::ActiveBundles::clone(&next.bundles);
+    bundles.pages = Some(Arc::clone(&slow) as _);
+    next.bundles = Arc::new(bundles);
+    env.edge().active.store(Arc::new(next));
+    let m = udp_q(env.dns(), &Q::new("bad.example", 1)).await;
+    assert!(
+        m.ede().iter().any(|e| e.1.starts_with("lookup=first ")),
+        "{:?}",
+        m.ede()
+    );
+    assert_eq!(slow.0.load(std::sync::atomic::Ordering::SeqCst), 1, "it was read");
+    env.shutdown().await;
 }
 
 /// ER7 (edge.md §11; api.md §5): with `query_log: blocked_and_problems` and `response_checks: all`, an allowed answer

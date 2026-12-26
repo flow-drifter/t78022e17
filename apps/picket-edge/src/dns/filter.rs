@@ -43,7 +43,8 @@ pub struct ActiveBundles {
     /// Reads cold page files (on the SSD; edge-unifi.md §1). `None`: cold parts can't be read and
     /// every cold check is unchecked.
     pub pages: Option<Arc<dyn PageReader>>,
-    /// Bundles a start from disk couldn't load, and whether a profile blocks with them. One that core
+    /// Bundles a start from disk couldn't load, and whether a name can go unchecked for that: a profile
+    /// blocks with them, or the scope of one of its `before_answer` lookups names them. One that core
     /// hasn't built yet isn't here: it protects nobody so far.
     pub missing: Vec<(Arc<str>, bool)>,
 }
@@ -158,22 +159,54 @@ pub enum Verdict {
     /// No step decided. The exception of the first block bundle that had one for the target, if
     /// any: the query record names it as its `reason`.
     Pass(Option<BundleHit>),
-    /// No step decided, and a block bundle couldn't be asked ([`LadderOut::cold_unchecked`]): it may
+    /// No step decided, and a block bundle couldn't be asked ([`LadderOut::unread`]): it may
     /// block the target.
     Unchecked,
 }
 
-/// The ladder's result plus the bundles whose cold check couldn't be made.
+/// The ladder's result plus the block bundles whose cold check couldn't be made.
 #[derive(Clone, Debug)]
 pub struct LadderOut {
     pub verdict: Verdict,
-    /// The block bundles that couldn't be asked, each with why: a cold part or a page that couldn't
-    /// be read, or a bundle that isn't loaded.
-    pub cold_unchecked: Vec<(Arc<str>, Miss)>,
+    pub unread: Unread,
+}
+
+/// What a name's checks couldn't read.
+#[derive(Clone, Debug, Default)]
+pub struct Unread {
+    /// The bundles that couldn't be asked, each with why: a cold part or a page that couldn't be read,
+    /// or a bundle that isn't loaded.
+    pub bundles: Vec<(Arc<str>, Miss)>,
     /// The bundle at whose cold read the query's waits came to over [`super::cold::SLOW`].
     pub slow: Vec<Arc<str>>,
     /// Page files that failed their checksum (deleted and fetched again: [`crate::bundles`]).
     pub refetch: Vec<String>,
+}
+
+impl Unread {
+    /// Notes bundle `id`'s decision, whose reads began with `start` of the budget spent.
+    fn note(
+        &mut self,
+        id: &Arc<str>,
+        d: &Decision,
+        miss: Option<Miss>,
+        start: std::time::Duration,
+        budget: &ColdBudget<'_>,
+    ) {
+        // Once for a query, at the bundle whose read passes the limit.
+        if start <= super::cold::SLOW && budget.spent() > super::cold::SLOW {
+            self.slow.push(Arc::clone(id));
+        }
+        if let ColdCheck::Unchecked { refetch } = &d.cold {
+            self.bundles
+                .push((Arc::clone(id), miss.unwrap_or(Miss::ReadError)));
+            for f in refetch {
+                if !self.refetch.contains(f) {
+                    self.refetch.push(f.clone());
+                }
+            }
+        }
+    }
 }
 
 /// What is matched: a name or an address.
@@ -377,9 +410,7 @@ pub async fn ladder(
 ) -> LadderOut {
     let mut out = LadderOut {
         verdict: Verdict::Pass(None),
-        cold_unchecked: vec![],
-        slow: vec![],
-        refetch: vec![],
+        unread: Unread::default(),
     };
     // Step 1.
     if let Target::Name(q) = target
@@ -419,25 +450,14 @@ pub async fn ladder(
     for id in &profile.cfg.block {
         let Some((id, b)) = bundles.entry(id) else {
             let missing = bundles.missing.iter().find(|(m, _)| **m == **id);
-            out.cold_unchecked
+            out.unread
+                .bundles
                 .extend(missing.map(|(id, _)| (Arc::clone(id), Miss::NotLoaded)));
             continue;
         };
         let start = budget.spent();
         let (d, miss) = decide(b, target, &ctx, pages, budget).await;
-        // Once for a query, at the bundle whose read passes the limit.
-        if start <= super::cold::SLOW && budget.spent() > super::cold::SLOW {
-            out.slow.push(Arc::clone(id));
-        }
-        if let ColdCheck::Unchecked { refetch } = &d.cold {
-            out.cold_unchecked
-                .push((Arc::clone(id), miss.unwrap_or(Miss::ReadError)));
-            for f in refetch {
-                if !out.refetch.contains(f) {
-                    out.refetch.push(f.clone());
-                }
-            }
-        }
+        out.unread.note(id, &d, miss, start, budget);
         let reason = d.reason;
         match (d.outcome, reason) {
             (Outcome::Block, Some(r)) => {
@@ -458,7 +478,7 @@ pub async fn ladder(
             _ => {}
         }
     }
-    out.verdict = if out.cold_unchecked.is_empty() {
+    out.verdict = if out.unread.bundles.is_empty() {
         Verdict::Pass(exception)
     } else {
         Verdict::Unchecked
@@ -466,30 +486,105 @@ pub async fn ladder(
     out
 }
 
-/// True when `name` is in bundle `id` (lookup scopes, edge.md §10): its rules match the name
-/// (a block, rewrite, mapping, allow or scope match; an exception or nothing isn't). A bundle the
-/// edge doesn't hold matches nothing.
-pub fn in_bundle(bundles: &ActiveBundles, id: &str, name: &QName, who: &Who<'_>, qtype: u16) -> bool {
-    bundles.get(id).is_some_and(|b| holds(b, name, &who.ctx(qtype)))
+/// Whether a lookup provider may be asked about a name ([`scope`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// In each list of included bundles, and in no excluded one.
+    In,
+    /// In none of an include list's bundles.
+    Out,
+    /// This `exclude_bundles` entry holds the name, or can't tell.
+    Excluded(Arc<str>),
+    /// Not known to be in an include list, as these bundles of it can't tell. Asking the provider
+    /// could send it a name the scope keeps back.
+    Unknown(Vec<Arc<str>>),
 }
 
-/// True when bundle `id` excludes `name` from a lookup scope (an `exclude_bundles` entry, edge.md
-/// §10): `name` is in it ([`in_bundle`]), or, while the bundle is in union mode (a degraded
-/// transition swapping it part by part, #153 §3.9), in the version it ran before, so a name either
-/// version excludes stays excluded until phase 3 drops that version. One that couldn't be loaded
-/// excludes every name: none of its own may reach the provider.
-pub fn excluded_by(bundles: &ActiveBundles, id: &str, name: &QName, who: &Who<'_>, qtype: u16) -> bool {
-    let Some(b) = bundles.get(id) else {
-        return bundles.missing.iter().any(|(m, _)| **m == *id);
-    };
+/// Judges `name` by a lookup scope: `include` (the provider's list and the attachment's; an empty one
+/// takes every name) and `exclude`. A bundle can't tell when it couldn't be loaded, or when its cold
+/// part is needed and can't be read. Those bundles go into `unread`. One the edge doesn't hold for
+/// another reason (core hasn't built it yet) holds nothing.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the ladder's inputs, each from another owner"
+)]
+pub async fn scope(
+    bundles: &ActiveBundles,
+    include: [&[String]; 2],
+    exclude: [&[String]; 2],
+    name: &QName,
+    who: &Who<'_>,
+    qtype: u16,
+    budget: &ColdBudget<'_>,
+    unread: &mut Unread,
+) -> Scope {
     let ctx = who.ctx(qtype);
-    holds(b, name, &ctx) || b.previous().is_some_and(|p| holds(p, name, &ctx))
+    for id in exclude.into_iter().flatten() {
+        if holds(bundles, id, name, &ctx, budget, unread, true).await != Some(false) {
+            return Scope::Excluded(id.as_str().into());
+        }
+    }
+    let mut unknown: Vec<Arc<str>> = vec![];
+    for list in include.into_iter().filter(|l| !l.is_empty()) {
+        let mut cant_tell: Vec<Arc<str>> = vec![];
+        let mut found = false;
+        for id in list {
+            match holds(bundles, id, name, &ctx, budget, unread, false).await {
+                Some(true) => {
+                    found = true;
+                    break;
+                }
+                Some(false) => {}
+                None => cant_tell.push(id.as_str().into()),
+            }
+        }
+        if found {
+            continue;
+        }
+        if cant_tell.is_empty() {
+            return Scope::Out;
+        }
+        unknown.extend(cant_tell);
+    }
+    if unknown.is_empty() {
+        Scope::In
+    } else {
+        Scope::Unknown(unknown)
+    }
 }
 
-/// [`in_bundle`]'s test on one version of a bundle.
-fn holds(b: &Bundle, name: &QName, ctx: &QueryCtx<'_>) -> bool {
-    let d = b.lookup_name(name, ctx);
-    !matches!(d.outcome, Outcome::None | Outcome::Exception)
+/// True when `name` is in bundle `id`: its rules match the name (a block, rewrite, mapping, allow or
+/// scope match; an exception or nothing isn't). `None` when the bundle can't tell. With `previous`,
+/// also the version the bundle ran before counts while it is in union mode (a degraded transition
+/// swapping it part by part, #153 §3.9): a name either version excludes stays excluded until phase 3
+/// drops that version.
+async fn holds(
+    bundles: &ActiveBundles,
+    id: &str,
+    name: &QName,
+    ctx: &QueryCtx<'_>,
+    budget: &ColdBudget<'_>,
+    unread: &mut Unread,
+    previous: bool,
+) -> Option<bool> {
+    let Some((id, b)) = bundles.entry(id) else {
+        let Some((id, _)) = bundles.missing.iter().find(|(m, _)| **m == *id) else {
+            return Some(false);
+        };
+        unread.bundles.push((Arc::clone(id), Miss::NotLoaded));
+        return None;
+    };
+    let mut known = true;
+    for b in std::iter::once(b).chain(b.previous().filter(|_| previous)) {
+        let start = budget.spent();
+        let (d, miss) = decide(b, Target::Name(name), ctx, bundles.pages.as_ref(), budget).await;
+        unread.note(id, &d, miss, start, budget);
+        if !matches!(d.outcome, Outcome::None | Outcome::Exception) {
+            return Some(true);
+        }
+        known &= !matches!(d.cold, ColdCheck::Unchecked { .. });
+    }
+    known.then_some(false)
 }
 
 /// A block id (edge.md §4 EDE `block=`, §12): what a DNS allow names. Eight lowercase base32

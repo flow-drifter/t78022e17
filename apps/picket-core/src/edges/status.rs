@@ -351,7 +351,7 @@ fn condition_title(c: &Condition, name: &str) -> String {
         "fw_drift" => "kernel firewall entries differ from the edge's own".into(),
         "firmware_check_failed" => "the self-check after a firmware change failed".into(),
         "cold_unchecked" => format!(
-            "it REFUSES names it can't check against bundle {key} ({})",
+            "it can't check names against bundle {key}, and REFUSES those that may be blocked ({})",
             match c.detail.as_ref().and_then(|d| d["reason"].as_str()) {
                 Some("storage_unavailable") => "the bundle's files aren't loaded or can't be read",
                 Some("page_file_bad") => "a file is missing or damaged and is being fetched again",
@@ -584,7 +584,9 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
                 .into(),
         ),
         "cold_unchecked" => Some(
-            "Devices get SERVFAIL for these names and ask again, so that no blocked name gets through. Names \
+            "Devices get SERVFAIL for these names and ask again, so that no blocked name gets through. A lookup \
+             whose scope names the bundle isn't made for them either; with fail_mode open the name is answered \
+             all the same. Names \
              that a list in memory blocks, that a rule allows or that the edge answers itself work as ever. The \
              edge gets the files back from its SSD, or from core onto the gateway's own storage. If it lasts, \
              see whether the edge reaches core and has free space. Until then, allow a name that must work."
