@@ -1339,6 +1339,17 @@ fn op_upserts_release_changed_cold_drop_and_ip_spills_match_oracle() {
             .collect();
         oracle.write(&upserts).unwrap();
         kv.write(&upserts).unwrap();
+        // Enough passes over the same keys to merge spilled runs: the last write still wins.
+        for pass in 0..4u64 {
+            let mut ops = first_pass.clone();
+            for (i, op) in ops.iter_mut().enumerate() {
+                op.new = (i as u64 % 7 != pass).then_some((Part::Hot, 0, 1000 * (pass + 1) + i as u64));
+            }
+            ops.retain(|op| upserts.iter().all(|u| u.key != op.key) && op.key != changed[1]);
+            oracle.write(&ops).unwrap();
+            kv.write(&ops).unwrap();
+        }
+        assert!(keys.scratch.work_of(B).test_counters().1 > 0, "runs were merged");
         compare_build(&oracle, &kv, &changed, &dir, &dir, &[]);
     }
     // Commit the spilled upsert build on both sides and compare full KeyState (including `tier`

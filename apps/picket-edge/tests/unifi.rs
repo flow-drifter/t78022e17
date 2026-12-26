@@ -2728,6 +2728,37 @@ mod nat_rules {
                 .get("k4")
                 .is_some_and(|g| !g.fully_verified)
         );
+
+        // A gap that isn't verified yet stays, whatever core acknowledges, and a restart keeps when
+        // it began.
+        let gap = result().unwrap().repaired.unwrap();
+        let acknowledge = |detected_at: &str| {
+            core.send(picket_api::session::SessionMessage::AckNatRepairs(vec![
+                picket_api::session::NatRepairAck {
+                    key: "k4".into(),
+                    detected_at: detected_at.into(),
+                },
+            ]));
+        };
+        acknowledge(&gap.detected_at);
+        // Messages are taken in order, so the acknowledgement is through once this one is answered.
+        let fetches = || core.with(|s| s.fetches.len());
+        let before = fetches();
+        core.changed(&core.config_id());
+        assert!(wait_until(T, || fetches() > before).await);
+        r.shutdown().await;
+
+        f.with(|s| s.requests.clear());
+        let r = start(&d, tuning(&d)).await;
+        // Only an open gap has the rules looked at again and again without a new read of the
+        // controller, which lists them once itself, as its first check of them does.
+        assert!(wait_until(T, || f.reads_of("/nat") > 2 * f.reads_of("/stat/device") + 1).await);
+        let after = r.edge.state.get().unifi_nat_repairs["k4"].clone();
+        assert!(!after.fully_verified);
+        assert_eq!(
+            (after.detected_at, after.unprotected_from),
+            (gap.detected_at, gap.unprotected_from)
+        );
         r.shutdown().await;
     }
 
@@ -6125,6 +6156,39 @@ mod nat_rules {
 
 // ---------------------------------------------------------------------------------------------
 // `cleanup-unifi`
+
+/// Without `--api-key-file` the cleanup signs in with the key in the edge's stored secrets, and only
+/// with the revision its stored config names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_uses_the_stored_api_key() {
+    use picket_edge::controller::cleanup::build_cleanup_client;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let (r, _) = integrated(&core, &d, &f, tuning(&d)).await;
+    let state = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || state
+            .state
+            .get()
+            .configs
+            .first()
+            .is_some_and(|c| c.hash == core.config_id()))
+        .await
+    );
+    r.shutdown().await;
+
+    let layout = picket_edge::paths::DataLayout::new(d.data.clone());
+    let unifi = build_cleanup_client(&layout, &Default::default()).unwrap();
+    assert!(read::read(&unifi, &f.config(), "r1".into()).await.complete);
+
+    let stored = layout.config_dir().join(format!("{}.json", core.config_id()));
+    let mut cfg: Value = serde_json::from_slice(&std::fs::read(&stored).unwrap()).unwrap();
+    cfg["unifi"]["controller"]["api_key_revision"] = "r2".into();
+    std::fs::write(&stored, cfg.to_string()).unwrap();
+    let e = build_cleanup_client(&layout, &Default::default()).unwrap_err();
+    assert!(e.to_string().contains("--api-key-file"), "{e}");
+}
 
 /// After `cleanup-unifi --yes` core is told which rules UniFi no longer lists, and of which site.
 /// None through another address or trust, and never one still listed, of another controller

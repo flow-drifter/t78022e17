@@ -973,6 +973,26 @@ async fn ip_allows_go_through_the_firewall_and_the_ptr_probe_sees_them() {
         "{:?}",
         h.members("picket4-lo")
     );
+    // The gateway's own command revokes one too, once.
+    let allow = json!([{"ip": "1.2.3.4", "expires_at": now() + 600}]);
+    let (_, v) = e.ext("PATCH", Some(allow.clone())).await;
+    let id = v[0]["allow_id"].clone();
+    let revoke = || {
+        edge.admin
+            .call(Arc::clone(&edge), "allows.revoke", json!({"id": id}))
+    };
+    assert_eq!(revoke().await.unwrap(), json!({"revoked": id}));
+    assert!(wait_until(T, || !h.has("picket4-lo", Some("127.0.0.1"), "1.2.3.4")).await);
+    assert_eq!(revoke().await.unwrap_err().code, "not_found");
+    // An allow that can't be stored is refused, and the entry the helper took for it goes. (A
+    // non-empty directory is where allows.json goes: no rename replaces it.)
+    let path = e._d.data.join("allows.json");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir_all(path.join("x")).unwrap();
+    let (st, v) = e.ext("PATCH", Some(allow)).await;
+    assert_eq!((st, &v["error"]["code"]), (503, &json!("storage")), "{v}");
+    assert!(edge.allows.list().is_empty());
+    assert!(wait_until(T, || !h.has("picket4-lo", Some("127.0.0.1"), "1.2.3.4")).await);
     e.r.shutdown().await;
 }
 

@@ -1389,6 +1389,41 @@ mod tests {
         );
     }
 
+    /// Only records of the type asked for, at the name or at the end of its aliases, are data.
+    #[test]
+    fn data_is_looked_for_along_the_aliases() {
+        use hickory_net::proto::op::{MessageType, OpCode};
+        use hickory_net::proto::rr::rdata::{CNAME, TXT};
+        use hickory_net::proto::rr::{Name, Record};
+
+        let name = |s: &str| Name::from_ascii(s).unwrap();
+        let mut m = Message::new(1, MessageType::Response, OpCode::Query);
+        for (owner, target) in [
+            ("a.test.", "B.test."),
+            ("b.test.", "c.test."),
+            ("x.test.", "y.test."),
+            ("y.test.", "x.test."),
+        ] {
+            m.add_answer(Record::from_rdata(
+                name(owner),
+                60,
+                RData::CNAME(CNAME(name(target))),
+            ));
+        }
+        m.add_answer(Record::from_rdata(
+            name("c.test."),
+            60,
+            RData::TXT(TXT::try_new(std::iter::once(&b"t"[..])).unwrap()),
+        ));
+        assert!(has_data(&m, &name("A.test."), RecordType::TXT));
+        assert!(!has_data(&m, &name("a.test."), RecordType::A), "another type");
+        assert!(
+            !has_data(&m, &name("other.test."), RecordType::TXT),
+            "another name"
+        );
+        assert!(!has_data(&m, &name("x.test."), RecordType::TXT), "a loop ends");
+    }
+
     /// core.md §8 Queue (final check, round 3): a turn takes about a minute of queries.
     #[test]
     fn turns_follow_the_rate() {

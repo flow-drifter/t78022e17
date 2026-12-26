@@ -933,6 +933,9 @@ async fn rewrites_host_mappings_and_cname_rewrites() {
                     &[
                         "||a.example^$dnsrewrite=NOERROR;A;192.0.2.1",
                         "||txt.example^$dnsrewrite=NOERROR;TXT;hello",
+                        "||ptr.example^$dnsrewrite=NOERROR;PTR;host.test.",
+                        "||mx.example^$dnsrewrite=NOERROR;MX;10 mail.test",
+                        "||srv.example^$dnsrewrite=NOERROR;SRV;1 2 5060 sip.test",
                         "||c.example^$dnsrewrite=NOERROR;CNAME;target.example",
                         "||local-alias.example^$dnsrewrite=NOERROR;CNAME;app.localhost",
                         "||missing-alias.example^$dnsrewrite=NOERROR;CNAME;missing.test",
@@ -962,6 +965,15 @@ async fn rewrites_host_mappings_and_cname_rewrites() {
     assert_eq!((m.rcode, m.answers.len()), (0, 0));
     let m = udp_q(addr, &Q::new("txt.example", 16)).await;
     assert_eq!(m.types(), vec![16]);
+    for (name, qtype, fields, target) in [
+        ("ptr.example", 12, vec![], "host.test"),
+        ("mx.example", 15, vec![0, 10], "mail.test"),
+        ("srv.example", 33, vec![0, 1, 0, 2, 0x13, 0xC4], "sip.test"),
+    ] {
+        let m = udp_q(addr, &Q::new(name, qtype)).await;
+        let rdata = [fields, wire(target)].concat();
+        assert_eq!(m.answers, [(name.to_owned(), qtype, 10, rdata)]);
+    }
     // A CNAME rewrite: the CNAME plus the target's records under the original question.
     let m = udp_q(addr, &Q::new("c.example", 1)).await;
     assert_eq!(m.types(), vec![5, 1]);

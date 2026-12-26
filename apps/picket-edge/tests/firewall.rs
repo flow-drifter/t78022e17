@@ -233,6 +233,14 @@ async fn seeding_apply_and_answers_in_the_set_before_the_reply() {
         "{:?}",
         h.members("picket4-br0")
     );
+    // With global granularity an answer's address opens for the whole network at once.
+    cfg["unifi"]["networks"][0]["granularity"] = "global".into();
+    let id = core.set_config(&cfg);
+    core.changed(&id);
+    live(&r, &id).await;
+    assert!(!h.has("picket-g4", None, "93.184.216.34"));
+    let _ = udp_q(addr(&r), &Q::new("www.example.com", 1)).await;
+    assert!(h.has("picket-g4", None, "93.184.216.34"));
     // A heartbeat carries the helper's numbers.
     assert!(
         wait_until(T, || core.with(|s| s.heartbeats.iter().any(|hb| hb.fw.is_some()))).await,

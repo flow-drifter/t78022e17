@@ -254,6 +254,24 @@ async fn alerts_of_an_open_session_use_the_edges_new_name() {
     assert!(eventually(|| alert_open(&c, &key)).await);
     let alert = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
     assert_eq!(alert.title, "Picket Guard is not installed on edge-renamed");
+
+    // Not knowing doesn't end it; a guard that is there does.
+    for (seq, guard, open) in [
+        (1, json!({"state": "unknown"}), true),
+        (2, json!({"state": "ok", "installed": true}), false),
+    ] {
+        let mut hb = heartbeat("b1", time.now(), 1000 + seq, 0);
+        hb["guard"] = guard.clone();
+        send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+        assert!(
+            eventually(|| async {
+                let v = picket_core::edges::status::view(&c.state, &a.id).await.unwrap();
+                serde_json::to_value(&v).unwrap()["guard"]["state"] == guard["state"]
+            })
+            .await
+        );
+        assert_eq!(alert_open(&c, &key).await, open, "{guard}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

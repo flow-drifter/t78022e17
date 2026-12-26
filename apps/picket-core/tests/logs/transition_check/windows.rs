@@ -563,6 +563,20 @@ async fn indeterminate_only_window_raises_nothing_and_counts_separately() {
         Some(aid),
     );
     r_cold["cold_unchecked"] = json!(["b-cold"]);
+    // The same for a value of the answer: its alias is the cold key.
+    let mut r_cold_alias = q_with(
+        &s,
+        "boot-1",
+        213,
+        t0,
+        "p-ind",
+        "known.example",
+        "allow",
+        Value::Null,
+        Some(aid),
+    );
+    r_cold_alias["cold_unchecked"] = json!(["b-cold"]);
+    r_cold_alias["cname"] = json!(["coldblock.example"]);
     // (5) Non-bundle outcomes: forward, local, temp_allow, servfail, refused, ANY.
     let r_fwd = q_with(
         &s,
@@ -677,12 +691,13 @@ async fn indeterminate_only_window_raises_nothing_and_counts_separately() {
         r_any,
         r_trunc,
         r_ans_miss,
+        r_cold_alias,
         ev(
             "boot-1",
-            213,
+            214,
             t0,
             "activation_completed",
-            json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 200, "seq_end": 213}),
+            json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 200, "seq_end": 214}),
         ),
     ];
     s.post(lines).await;
@@ -690,9 +705,9 @@ async fn indeterminate_only_window_raises_nothing_and_counts_separately() {
 
     let w = window_row(&s, aid).await;
     assert_eq!(w["status"], "checked", "{w}");
-    assert_eq!(w["checked_count"], 12, "{w}");
+    assert_eq!(w["checked_count"], 13, "{w}");
     assert_eq!(w["determined_count"], 0, "{w}");
-    assert_eq!(w["indeterminate_count"], 12, "{w}");
+    assert_eq!(w["indeterminate_count"], 13, "{w}");
     assert_eq!(w["false_blocks"], 0, "{w}");
     assert_eq!(w["false_allows"], 0, "{w}");
     assert!(alerts_of_kind(&s, "transition_false_block").await.is_empty());

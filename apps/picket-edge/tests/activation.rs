@@ -379,6 +379,79 @@ async fn base_deltas_hot_cold_moves_and_a_head_without_a_cold_part() {
     r.shutdown().await;
 }
 
+/// IP shards swap one by one: one takes a delta, one arrives and one goes. An attempt that fails
+/// after such swaps puts each of them back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ip_shards_change_arrive_go_and_come_back_with_a_revert() {
+    // `192-0-2-1.example` has the address 192.0.2.1.
+    let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
+        let ip = m.qname.trim_end_matches(".example").replace('-', ".");
+        Act::Answer(Ans::records(vec![a(&m.qname, &ip, 300)]))
+    })
+    .await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let v1 = build_bundle("b", &["||192.0.2.1^", "||198.51.100.1^"], None);
+    let c1 = core.set_config(&config(&up, json!({"b": publish(&core, &v1.head, &v1.blobs)})));
+    let mut t = tuning(&d, true);
+    t.bundles.revert = true;
+    // The failed attempt below isn't tried again within this test.
+    t.convergence.retry_min = Duration::from_secs(600);
+    t.convergence.retry_max = Duration::from_secs(600);
+    let r = start(&d, t).await;
+    wait_live(&r, &c1).await;
+    assert!(blocked(&r, "192-0-2-1.example").await);
+
+    let v2 = build_bundle("b", &["||192.0.2.2^", "||203.0.113.1^"], None);
+    let (h2, blobs2) = with_ip_deltas(&v1, &v2, 1);
+    let id2 = publish(&core, &h2, &blobs2);
+    let c2 = core.set_config(&config(&up, json!({"b": id2})));
+    core.changed(&c2);
+    wait_live(&r, &c2).await;
+    wait_head(&r, "b", &id2).await;
+    let runs_v2 = async |when: &str| {
+        for (name, want) in [
+            ("192-0-2-1", false),
+            ("192-0-2-2", true),
+            ("192-0-2-3", false),
+            ("198-51-100-1", false),
+            ("198-51-100-2", false),
+            ("203-0-113-1", true),
+        ] {
+            let m = udp_q(dns_addr(&r).await, &Q::new(&format!("{name}.example"), 1)).await;
+            let answer: Vec<std::net::IpAddr> = vec![name.replace('-', ".").parse().unwrap()];
+            assert_eq!(m.ips(), if want { vec![] } else { answer }, "{name} {when}");
+            assert_eq!(m.ede_codes().contains(&15), want, "{name} {when}");
+        }
+    };
+    runs_v2("after the update").await;
+    let base = format!("blobs/{}", v1.head.ip_shards[0].base);
+    assert_eq!(
+        core.with(|s| s.object_gets[&base]),
+        1,
+        "the delta went onto the shard held"
+    );
+
+    // v3 changes the same three shards, then stops at its patterns.
+    let v3 = build_bundle("b", &["||192.0.2.3^", "||198.51.100.2^", "/^x[0-9]+y$/"], None);
+    let patterns = v3.head.segment(picket_bundle::head::PATTERNS).unwrap();
+    core.with(|s| s.unavailable.insert(format!("blobs/{patterns}")));
+    let id3 = publish(&core, &v3.head, &v3.blobs);
+    core.changed(&core.set_config(&config(&up, json!({"b": id3}))));
+    assert!(wait_until(T, || !events(&core, "activation_reverted").is_empty()).await);
+    let swapped: Vec<Value> = events(&core, "activated")
+        .iter()
+        .filter(|e| e["head"] == picket_api::ids::short_id(&id3))
+        .map(|e| e["part"].clone())
+        .collect();
+    for part in ["ip_shards/v4/192", "ip_shards/v4/198", "ip_shards/v4/203"] {
+        assert!(swapped.contains(&part.into()), "{part}: {swapped:?}");
+    }
+    runs_v2("after the revert").await;
+    r.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_page_failing_its_checksum_fails_open_and_is_refetched() {
     let up = FakeUpstream::plain(ok_upstream()).await;

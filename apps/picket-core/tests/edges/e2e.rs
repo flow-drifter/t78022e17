@@ -486,6 +486,27 @@ async fn the_real_edge_activates_a_bundle_and_blocks_a_name() {
     );
     assert!(blocked(addr, "second.example").await, "the delta's key blocks");
     assert!(blocked(addr, "blocked.example").await);
+    // The console's proxy test asks the connected edge too.
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let px = json!({"id": "px", "name": "px", "protocol": "http", "address": proxy.local_addr().unwrap().to_string(),
+        "reachable_from": {"core": false, "edges": [id]}});
+    let ui = |path: &str| common::feeds::ui(&c, http::Method::POST, path);
+    assert!(
+        ui("/proxies")
+            .json(&px)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let v: serde_json::Value = ui("/proxies/px/test").send().await.unwrap().json().await.unwrap();
+    let sender = v["senders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sender"] == id.as_str());
+    assert_eq!(sender.unwrap()["state"], "reachable", "{v}");
     r.shutdown().await;
 }
 

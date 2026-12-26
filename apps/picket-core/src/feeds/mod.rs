@@ -3801,6 +3801,24 @@ mod lifecycle_tests {
         assert!(f.is_checking(P));
     }
 
+    /// A provider that waits for a route is checked once when the routes change, not at its retry.
+    #[test]
+    fn a_provider_without_a_route_is_checked_when_the_routes_change() {
+        let f = feeds_with(0);
+        let now = Timestamp::now();
+        claimed(&f, now);
+        rt(&f, |p| p.last_check = Some(now - secs(60)));
+        f.set_route_waiting(P, now + secs(30));
+        f.complete(P, now);
+        assert!(tick(&f, now + secs(1)).is_empty(), "it waits");
+        f.wake_route_waiting(now + secs(1));
+        assert_eq!(tick(&f, now + secs(1)).len(), 1);
+        rt(&f, |p| p.last_check = Some(now + secs(1)));
+        f.complete(P, now + secs(1));
+        f.wake_route_waiting(now + secs(2));
+        assert!(tick(&f, now + secs(2)).is_empty(), "nothing waits any more");
+    }
+
     #[test]
     fn a_retry_holds_through_completion_and_recomputation() {
         let f = feeds_with(0);

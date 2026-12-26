@@ -598,7 +598,12 @@ mod tests {
     /// unless the provider sets its own.
     #[tokio::test]
     async fn https_to_ip_literals_checks_the_ip_name() {
-        for (bind, host) in [("127.0.0.1:0", "127.0.0.1"), ("[::1]:0", "[::1]")] {
+        let both: &[&[u8]] = &[b"h2", b"http/1.1"];
+        for (bind, host, alpn) in [
+            ("127.0.0.1:0", "127.0.0.1", both),
+            ("[::1]:0", "[::1]", both),
+            ("127.0.0.1:0", "127.0.0.1", &[b"http/1.1"]),
+        ] {
             let Ok(l) = tokio::net::TcpListener::bind(bind).await else {
                 eprintln!("skipped {bind}: no such address here");
                 continue;
@@ -618,7 +623,7 @@ mod tests {
             .with_no_client_auth()
             .with_single_cert(vec![cert.der().clone()], key)
             .unwrap();
-            sc.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            sc.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
             let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(sc));
             let port = l.local_addr().unwrap().port();
             let server = tokio::spawn(async move {
@@ -627,7 +632,8 @@ mod tests {
                     let Ok(tls) = acceptor.accept(c).await else {
                         continue;
                     };
-                    // Answers with the request's `User-Agent` fields, one per line.
+                    // Answers with the request's `User-Agent` fields, one per line, and in a header
+                    // with its version, target and `Host`.
                     let svc =
                         hyper::service::service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
                             let agents: Vec<&[u8]> = req
@@ -636,9 +642,10 @@ mod tests {
                                 .iter()
                                 .map(|v| v.as_bytes())
                                 .collect();
-                            Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(Bytes::from(
-                                agents.join(&b'\n'),
-                            ))))
+                            let host = req.headers().get(header::HOST).map(|h| h.to_str().unwrap());
+                            let line = format!("{:?} {} {host:?}", req.version(), req.uri());
+                            let body = Full::new(Bytes::from(agents.join(&b'\n')));
+                            hyper::Response::builder().header("x-request", line).body(body)
                         });
                     tokio::spawn(async move {
                         #[expect(
@@ -661,6 +668,10 @@ mod tests {
                 // One field, Chrome's, whichever major the process names now.
                 let agent = String::from_utf8_lossy(&r.body);
                 assert_eq!(r.status, 200, "{host}");
+                if alpn.len() == 1 {
+                    let line = format!("HTTP/1.1 /v1/x Some(\"{host}:{port}\")");
+                    assert_eq!(r.headers["x-request"], line);
+                }
                 assert!(
                     agent.starts_with("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
                         && agent.contains(" Chrome/")

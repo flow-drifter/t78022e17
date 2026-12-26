@@ -6876,6 +6876,25 @@ pub(crate) mod tests {
             assert!(edge.allows.list().is_empty());
         }
 
+        // The same across the second allow's: both new keys go.
+        {
+            let (_dir, edge, _bypass, mut backend, recheck_task, op1, first_dst, second_dst) =
+                start_two_allow_catchup_at_first_barrier(1800).await;
+            op1.ack_ok();
+            let op2 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("second allow emits Ensure")
+                .unwrap();
+            let rt_off = DnsRuntime::build(Arc::new(test_bypass_cfg(false, true))).unwrap();
+            edge.active.store(Arc::new(active(Arc::new(rt_off))));
+            op2.ack_ok();
+            recheck_task.await.unwrap();
+            for dst in [first_dst, second_dst] {
+                assert!(!edge.fw.holds_allow(dev, &v4_pair_key(src_new, dst)));
+            }
+            assert!(edge.allows.list().is_empty());
+        }
+
         // (c) Second allow expires across earlier allow's ack wait.
         {
             let (_dir, edge, bypass, mut backend, recheck_task, op1, _first_dst, second_dst) =
