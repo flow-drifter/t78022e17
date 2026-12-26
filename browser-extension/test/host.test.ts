@@ -16,6 +16,12 @@ describe('hostOf', () => {
     expect(hostOf('https://[::ffff:192.0.2.1]/')).toEqual({ kind: 'ip', version: 4, ip: '192.0.2.1' });
   });
 
+  it('takes only IPv4-mapped addresses for IPv4', () => {
+    for (const ip of ['::1:ffff:c000:201', '::fffe:c000:201', '1::ffff:c000:201']) {
+      expect(hostOf(`http://[${ip}]/`)).toEqual({ kind: 'ip', version: 6, ip });
+    }
+  });
+
   it('ignores other schemes and bad URLs', () => {
     for (const u of ['file:///etc/passwd', 'about:blank', 'chrome://settings', 'not a url', 'ftp://x.example/']) {
       expect(hostOf(u), u).toBeNull();
@@ -70,6 +76,16 @@ describe('reverseName', () => {
 });
 
 describe('printable', () => {
+  it('escapes each character that ends a line or changes the direction of text, and no neighbour', () => {
+    const hidden = [0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069];
+    for (const c of hidden) {
+      expect(printable(`a${String.fromCodePoint(c)}b`)).toBe(String.raw`a\u{${c.toString(16)}}b`);
+    }
+    for (const c of [0x20, 0x7e, 0xa0, 0x2027, 0x202f, 0x2065, 0x206a]) {
+      expect(printable(String.fromCodePoint(c))).toBe(String.fromCodePoint(c));
+    }
+  });
+
   it('escapes control and bidi characters and keeps the rest', () => {
     expect(printable('a\u0000b\nc\u007f')).toBe('a\\x00b\\x0ac\\x7f');
     expect(printable('evil‮com')).toBe('evil\\u{202e}com');
