@@ -2192,6 +2192,7 @@ mod tests {
             .iter()
             .filter(|e| {
                 e.message == "alert raised"
+                    || e.message == "alert updated"
                     || e.message == "alert resolved"
                     || e.message.starts_with("alert dropped:")
             })
@@ -2326,7 +2327,7 @@ mod tests {
             assert_eq!(outcome, Recorded::Stored);
             let events = alert_events(&events);
             assert_eq!(events.len(), announced, "{events:?}");
-            assert!(events.iter().all(|e| e.count == Some(1)), "{events:?}");
+            assert!(events.iter().all(|e| e.message == "alert updated"), "{events:?}");
         }
         let now = state
             .alerts

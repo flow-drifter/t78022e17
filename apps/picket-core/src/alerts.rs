@@ -477,12 +477,16 @@ pub type EvidenceHook = Arc<dyn Fn() + Send + Sync>;
 /// back, drop them.
 #[derive(Debug, Default)]
 pub struct Changes {
-    changed: Vec<Alert>,
+    /// Each alert as a change left it, and whether that only updated what the alert says.
+    changed: Vec<(Alert, Updated)>,
     /// Alerts deleted inside the caller's transaction: `(id, dedupe_key, kind, count)`.
     deleted: Vec<(i64, String, String, i64)>,
     /// Kinds of new alerts dropped at a cap.
     dropped: Vec<String>,
 }
+
+/// See [`Changes::changed`].
+type Updated = bool;
 
 impl Changes {
     pub fn is_empty(&self) -> bool {
@@ -854,7 +858,7 @@ impl Alerts {
             [id],
             row_to_alert,
         )?;
-        ch.changed.push(a.clone());
+        ch.changed.push((a.clone(), false));
         Ok(Some(a))
     }
 
@@ -893,11 +897,11 @@ impl Alerts {
                 )?;
                 trim_history(tx, a.id, self.history_cap)?;
             }
-            ch.changed.extend(cleared);
+            ch.changed.extend(cleared.map(|a| (a, false)));
             return Ok(None);
         };
         let a = resolve_in_tx(tx, id, false, detail, &self.clock.now_ts())?;
-        ch.changed.push(a.clone());
+        ch.changed.push((a.clone(), false));
         Ok(Some(a))
     }
 
@@ -1002,7 +1006,7 @@ impl Alerts {
             [&spec.dedupe_key],
             row_to_alert,
         )?;
-        ch.changed.push(a);
+        ch.changed.push((a, true));
         Ok(true)
     }
 
@@ -1057,7 +1061,7 @@ impl Alerts {
             [dedupe_key],
             row_to_alert,
         )?;
-        ch.changed.push(a);
+        ch.changed.push((a, true));
         Ok(true)
     }
 
@@ -1090,7 +1094,7 @@ impl Alerts {
             [dedupe_key],
             row_to_alert,
         )?;
-        ch.changed.push(a);
+        ch.changed.push((a, true));
         Ok(true)
     }
 
@@ -1149,7 +1153,7 @@ impl Alerts {
             [id],
             row_to_alert,
         )?;
-        ch.changed.push(a);
+        ch.changed.push((a, true));
         Ok(true)
     }
 
@@ -1220,7 +1224,7 @@ impl Alerts {
         {
             hook();
         }
-        for a in &ch.changed {
+        for (a, _) in &ch.changed {
             mark(&self.open, &a.dedupe_key, cached(a));
             self.events
                 .coalesced()
@@ -1276,8 +1280,9 @@ impl Alerts {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(kind = %kind, "alert dropped: its kind, its edge's share or the alert table is at its cap");
         }
-        for a in ch.changed {
+        for (a, updated) in ch.changed {
             match a.state {
+                _ if updated => tracing::info!(kind = %a.kind, id = a.id, "alert updated"),
                 AlertState::Open => {
                     tracing::info!(kind = %a.kind, id = a.id, count = a.count, "alert raised")
                 }
@@ -1381,7 +1386,7 @@ impl Alerts {
                 let a = read(&tx)?;
                 tx.commit()?;
                 me.committed(&Changes {
-                    changed: vec![a.clone()],
+                    changed: vec![(a.clone(), false)],
                     ..Changes::default()
                 });
                 Ok(a)
@@ -1942,6 +1947,57 @@ mod tests {
         let events = UiEvents::new();
         let rx = events.subscribe();
         (d, Alerts::new(db, events, Arc::default()), rx)
+    }
+
+    /// What [`Alerts::announce`] logs of a change: the raise of an alert, and an update of what it says.
+    #[tokio::test]
+    async fn an_updated_alert_is_not_logged_as_raised() {
+        use tracing_subscriber::fmt::MakeWriter;
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for Log {
+            type Writer = Log;
+            fn make_writer(&'a self) -> Log {
+                self.clone()
+            }
+        }
+        let (_d, a, _rx) = engine();
+        let spec = |title: &str| {
+            RaiseSpec::new(
+                "feed_held",
+                Severity::Warning,
+                "feed_held:x",
+                title.to_owned(),
+                Value::Null,
+            )
+        };
+        for (title, want) in [("Feed x held", "alert raised"), ("Feed X held", "alert updated")] {
+            let (me, s) = (a.clone(), spec(title));
+            let ch =
+                a.db.write(move |c| {
+                    let tx = c.transaction()?;
+                    let mut ch = Changes::default();
+                    me.raise_or_refresh_in(&tx, &s, &mut ch)?;
+                    tx.commit()?;
+                    Ok::<_, CoreError>(ch)
+                })
+                .await
+                .unwrap();
+            let log = Log::default();
+            let subscriber = tracing_subscriber::fmt().with_writer(log.clone()).finish();
+            tracing::subscriber::with_default(subscriber, || a.announce(ch));
+            let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert!(text.contains(want) && text.lines().count() == 1, "{want}: {text}");
+        }
     }
 
     #[tokio::test]
