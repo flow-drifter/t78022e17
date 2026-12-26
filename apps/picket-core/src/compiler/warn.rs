@@ -60,7 +60,7 @@ use picket_rules::exclusion::next_left;
 use picket_rules::ip::IpRange;
 use picket_rules::name::reverse_dotted;
 use picket_rules::{BundleMatcher, Flags, Rule};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
 use serde_json::json;
 
 use super::BuildCx;
@@ -1792,7 +1792,7 @@ pub fn apply(
                         params![kind, by_bundle, value, feed, bundle],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
-                    .ok();
+                    .optional()?;
                 match existing {
                     Some((id, status)) => {
                         tx.execute(
@@ -1965,7 +1965,8 @@ async fn has_open(cx: &BuildCx, col: &'static str, id: &str) -> bool {
                     [id],
                     |_| Ok(()),
                 )
-                .is_ok(),
+                .optional()?
+                .is_some(),
             )
         })
         .await
@@ -2069,7 +2070,7 @@ pub async fn resume(cx: &BuildCx, model: &Model) -> Result<String> {
             let tx = c.transaction()?;
             let stored: Option<String> = tx
                 .query_row("SELECT digest FROM warning_pairing WHERE id = 1", [], |r| r.get(0))
-                .ok();
+                .optional()?;
             let changed = stored.as_deref().is_some_and(|s| s != d);
             tx.execute(
                 "INSERT INTO warning_pairing(id, digest) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET digest = ?1",
@@ -3233,6 +3234,46 @@ pub fn pairing_digest(model: &Model) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A read error of the stored warning is an error, never "no such warning": that would store
+    /// the warning twice.
+    #[tokio::test]
+    async fn an_unreadable_warning_is_not_taken_for_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(crate::db::DbOptions::core(dir.path())).unwrap();
+        db.write(|c| crate::db::schema::create(c, &crate::db::schema::CORE))
+            .await
+            .unwrap();
+        let alerts = crate::alerts::Alerts::new(db.clone(), crate::state::UiEvents::new(), Arc::default());
+        db.write(move |c| {
+            // A table of this connection's own hides the real one and takes a status no text can hold.
+            c.execute_batch(
+                "CREATE TEMP TABLE warnings AS SELECT * FROM main.warnings;
+                 INSERT INTO warnings(id, kind, by_bundle_id, value, feed_id, bundle_id, first_seen, last_seen, status)
+                 VALUES (1, 'warn', 'wr', 'a.example', 'f', 'b', '', '', x'00');",
+            )?;
+            let hold = WarnOp::Hold {
+                kind: "warn",
+                by_bundle: "wr".into(),
+                by_feed: "ref".into(),
+                value: "a.example".into(),
+                feed: "f".into(),
+                raw: String::new(),
+                bundle: "b".into(),
+            };
+            let tx = c.transaction()?;
+            let done = apply(&tx, &alerts, &[hold], "2026-12-01T00:00:00.000000Z", &mut Changes::default());
+            assert!(
+                matches!(done, Err(rusqlite::Error::InvalidColumnType(..))),
+                "{done:?}"
+            );
+            let n: i64 = tx.query_row("SELECT count(*) FROM warnings", [], |r| r.get(0))?;
+            assert_eq!(n, 1);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    }
 
     /// The checks of a build end only the open warnings that no longer hold: with none open, what
     /// matches nothing gives no change at all, however many feeds and allow bundles there are.
