@@ -44,7 +44,8 @@ Gzip is recognised by its magic bytes and compression method, ZIP by its signatu
 tar only by a first header with a valid checksum. A `ustar` marker or leading zero bytes
 alone leave the file a single response. Only an explicit `tar` setting reads an archive
 that starts with end-of-archive blocks, which is an empty archive.
-`none` keeps the single-file probe, range, conditional and full-download behaviour.
+`none` keeps the single-file probe, range, conditional and full-download behaviour. There too,
+a 304 from a different redirect target requires a new unconditional request.
 A standalone gzip stream yields the decompressed `response`. Tar and gzip-wrapped tar
 yield a complete listing of their regular files. A new auto provider starts with its
 historic `response` selection. Once core discovers an archive the Files tab can select

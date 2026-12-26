@@ -980,3 +980,136 @@ fn a_date_line_regex_is_bounded() {
     assert!(compile_regex(Some(r"Updated: (\d{4}-\d{2}-\d{2})")).is_ok());
     assert!(compile_regex(Some("(")).is_err());
 }
+
+/// A 304 counts only from the redirect target that gave the validators, whichever part of its
+/// address changed. The same target stays one cheap 304.
+#[tokio::test]
+async fn plain_validators_belong_to_the_final_redirect_target() {
+    const MIRROR: &str = "mirror.example";
+    for (from, to) in [
+        (format!("https://{HOST}/a"), format!("https://{HOST}/b")),
+        (
+            format!("https://{HOST}/a?list=1"),
+            format!("https://{HOST}/a?list=2"),
+        ),
+        (format!("https://{HOST}/a"), format!("https://{MIRROR}/a")),
+    ] {
+        for validator in ["etag", "last-modified"] {
+            let target = Arc::new(Mutex::new(from.clone()));
+            let srv = TestServer::start(&[HOST, MIRROR], {
+                let (target, from) = (target.clone(), from.clone());
+                move |s| {
+                    if s.path == "/entry" {
+                        return Reply::status(302).header("location", &target.lock().unwrap());
+                    }
+                    if s.header("if-none-match").is_some() || s.header("if-modified-since").is_some() {
+                        return Reply::status(304);
+                    }
+                    let body = if *target.lock().unwrap() == from {
+                        "||a.example^\n"
+                    } else {
+                        "||b.example^\n"
+                    };
+                    let value = if validator == "etag" {
+                        "\"shared\""
+                    } else {
+                        "Wed, 01 Oct 2025 00:00:00 GMT"
+                    };
+                    Reply::ok(body).header(validator, value)
+                }
+            })
+            .await;
+            let dir = Staging::new();
+            let c = ctx(srv.client(), dir.path(), None);
+            let cfg = json!({"url": format!("https://{HOST}/entry")});
+            let last = last_of(&check1(&Module, &c, &cfg, None).await.unwrap());
+            assert_eq!(method_of(&last), "conditional");
+
+            srv.clear();
+            let same = check1(&Module, &c, &cfg, Some(&last)).await.unwrap();
+            assert!(
+                matches!(
+                    same,
+                    CheckOutcome::Unchanged {
+                        method: "conditional",
+                        state: None,
+                        ..
+                    }
+                ),
+                "{same:?}"
+            );
+            assert_eq!(srv.seen().len(), 2, "the redirect and its 304");
+
+            *target.lock().unwrap() = to.clone();
+            let out = check1(&Module, &c, &cfg, Some(&last)).await.unwrap();
+            let moved = last_of(&out);
+            assert_ne!(moved.state["sha256"], last.state["sha256"], "{from} to {to}");
+            let seen = srv.seen();
+            let full = seen.last().unwrap();
+            assert!(full.header("if-none-match").is_none() && full.header("if-modified-since").is_none());
+
+            srv.clear();
+            let again = check1(&Module, &c, &cfg, Some(&moved)).await.unwrap();
+            assert!(
+                matches!(
+                    again,
+                    CheckOutcome::Unchanged {
+                        method: "conditional",
+                        ..
+                    }
+                ),
+                "{again:?}"
+            );
+            assert_eq!(srv.seen().len(), 2, "the new target is kept");
+        }
+    }
+}
+
+/// The same body at a new target is unchanged, and the new target is kept for the next check.
+#[tokio::test]
+async fn an_unchanged_body_at_a_new_target_keeps_the_target() {
+    let target = Arc::new(Mutex::new("/a"));
+    let srv = TestServer::start(&[HOST], {
+        let target = target.clone();
+        move |s| {
+            if s.path == "/entry" {
+                return Reply::status(302).header("location", *target.lock().unwrap());
+            }
+            if s.header("if-none-match").is_some() {
+                return Reply::status(304);
+            }
+            Reply::ok("||a.example^\n").header("etag", "\"v1\"")
+        }
+    })
+    .await;
+    let dir = Staging::new();
+    let c = ctx(srv.client(), dir.path(), None);
+    let cfg = json!({"url": format!("https://{HOST}/entry")});
+    let mut last = last_of(&check1(&Module, &c, &cfg, None).await.unwrap());
+    *target.lock().unwrap() = "/b";
+    match check1(&Module, &c, &cfg, Some(&last)).await.unwrap() {
+        CheckOutcome::Unchanged {
+            state: Some(state),
+            method: "full",
+            ..
+        } => {
+            assert_ne!(state["target_hash"], last.state["target_hash"]);
+            assert_eq!(state["method"], "conditional");
+            last.state = state;
+        }
+        o => panic!("{o:?}"),
+    }
+    srv.clear();
+    let again = check1(&Module, &c, &cfg, Some(&last)).await.unwrap();
+    assert!(
+        matches!(
+            again,
+            CheckOutcome::Unchanged {
+                method: "conditional",
+                ..
+            }
+        ),
+        "{again:?}"
+    );
+    assert_eq!(srv.seen().len(), 2);
+}
