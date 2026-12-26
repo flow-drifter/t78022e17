@@ -346,8 +346,9 @@ const RULES: &[Rule] = &[
     },
     // UniFi topology (#729), past the query-log window (at least as long as an alert's device
     // context may still be filled, `unifi::topology::ENRICH_MS`). A MAC keeps its last row
-    // before the window (its state at the window's start), and its last snapshot (the addresses
-    // it held), while it is still in use there: it has rows in the window, or it was connected
+    // before the window (its state at the window's start), its last snapshot (the addresses it
+    // held) and its last connected snapshot (the name a history row after it shows), while it is
+    // still in use there: it has rows in the window, or it was connected
     // and its site's topology is still collected (spans reach into the window; a replaced
     // generation's or an unserved site's never do again). While it has rows in the window it
     // also keeps its last connected row before the window, the place a departure there left
@@ -362,7 +363,8 @@ const RULES: &[Rule] = &[
             EXISTS (SELECT 1 FROM unifi_topology n WHERE n.generation = unifi_topology.generation
               AND n.site_id = unifi_topology.site_id AND n.mac = unifi_topology.mac AND n.at < ?1
               AND (n.at_ms > unifi_topology.at_ms OR (n.at_ms = unifi_topology.at_ms AND n.id > unifi_topology.id))
-              AND (unifi_topology.source != 'snapshot' OR n.source = 'snapshot' OR NOT (
+              AND (unifi_topology.source != 'snapshot'
+                OR (n.source = 'snapshot' AND (unifi_topology.kind = 'disconnected' OR n.kind != 'disconnected')) OR NOT (
                 EXISTS (SELECT 1 FROM unifi_topology l WHERE l.generation = unifi_topology.generation
                   AND l.site_id = unifi_topology.site_id AND l.mac = unifi_topology.mac AND l.at >= ?1)
                 OR (EXISTS (SELECT 1 FROM unifi_topology_spans s WHERE s.generation = unifi_topology.generation
@@ -788,6 +790,8 @@ pub fn schedule(state: SharedState) -> tokio::task::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::unifi::topology::{Facts, context_at, store_batch};
+    use picket_api::unifi::{Topology, TopologyEvent, TopologyKind, TopologySource, Uplink};
 
     /// #149: the reserve is the builds' working set between a floor (a tenth of the pages in
     /// use, at most 64 MiB) and a cap (512 MiB).
@@ -826,9 +830,14 @@ mod tests {
 
     /// Runs every rule on `table` to its end with `cutoff`, as a run does.
     fn run_rules(c: &rusqlite::Connection, table: &str, cutoff: &str) {
+        run_rules_in(c, table, cutoff, CHUNK);
+    }
+
+    /// [`run_rules`] with at most `chunk` rows a statement.
+    fn run_rules_in(c: &rusqlite::Connection, table: &str, cutoff: &str, chunk: i64) {
         for rule in RULES.iter().filter(|r| r.table == table) {
             let sql = format!(
-                "DELETE FROM {t} WHERE {k} IN (SELECT {cols} FROM {t} WHERE {c} LIMIT {CHUNK})",
+                "DELETE FROM {t} WHERE {k} IN (SELECT {cols} FROM {t} WHERE {c} LIMIT {chunk})",
                 t = rule.table,
                 k = rule.key,
                 cols = rule.key.trim_start_matches('(').trim_end_matches(')'),
@@ -1078,6 +1087,178 @@ mod tests {
             .query_row("SELECT count(*) FROM unifi_topology", [], |r| r.get(0))
             .unwrap();
         assert_eq!(remaining, 0);
+    }
+
+    const HOUR_MS: i64 = 3_600_000;
+    const T0: i64 = 1_780_000_000_000;
+    const MAC: &str = "aa:00:00:00:00:01";
+    const OTHER: &str = "aa:00:00:00:00:02";
+
+    fn hour(h: i64) -> String {
+        crate::util::ts(&jiff::Timestamp::from_millisecond(T0 + h * HOUR_MS).unwrap())
+    }
+
+    fn wifi() -> Uplink {
+        Uplink {
+            ap_mac: Some("dd:00:00:00:00:11".into()),
+            ..Default::default()
+        }
+    }
+
+    fn port(number: u16, label: Option<&str>) -> Uplink {
+        Uplink {
+            switch_mac: Some("dd:00:00:00:00:01".into()),
+            port: Some(number),
+            port_name: label.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    /// `mac` as a read at hour `h` found it.
+    fn snapshot(h: i64, mac: &str, name: Option<&str>, uplink: Uplink) -> TopologyEvent {
+        TopologyEvent {
+            kind: TopologyKind::Observed,
+            source: TopologySource::Snapshot,
+            name: name.map(str::to_owned),
+            ..joined(h, mac, uplink)
+        }
+    }
+
+    /// `mac` connecting at hour `h`, from the controller's history, which gives no name or label.
+    fn joined(h: i64, mac: &str, uplink: Uplink) -> TopologyEvent {
+        TopologyEvent {
+            key: format!("{h}:{mac}"),
+            at_ms: T0 + h * HOUR_MS,
+            mac: mac.into(),
+            kind: TopologyKind::Connected,
+            source: TopologySource::History,
+            uplink,
+            network: Some("n1".into()),
+            ..Default::default()
+        }
+    }
+
+    fn left(h: i64, mac: &str, source: TopologySource) -> TopologyEvent {
+        TopologyEvent {
+            kind: TopologyKind::Disconnected,
+            source,
+            network: None,
+            ..joined(h, mac, Uplink::default())
+        }
+    }
+
+    /// A database with `events`, stored as a controller's reads are.
+    fn topology_of(events: impl IntoIterator<Item = TopologyEvent>) -> rusqlite::Connection {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+        c.execute(
+            "INSERT INTO unifi_assignments(edge_id, assignment_id, generation, site_id, created_at, body_json)
+             VALUES ('e1', 'a1', 'g1', 's1', ?1, '{}')",
+            [hour(0)],
+        )
+        .unwrap();
+        for e in events {
+            let batch = Topology {
+                batch_id: e.key.clone(),
+                generation: "g1".into(),
+                site: "s1".into(),
+                events: vec![e],
+                ..Default::default()
+            };
+            assert_eq!(store_batch(&c, &batch, T0 + 30 * HOUR_MS).unwrap().duplicates, 0);
+        }
+        c
+    }
+
+    fn topology_rows(c: &rusqlite::Connection) -> i64 {
+        c.query_row("SELECT count(*) FROM unifi_topology", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// Pruning doesn't change what a query in the window shows of a device whose last row before
+    /// the window is from the controller's history: its name (the last connected snapshot's before
+    /// that row, or none when that one cleared it) and its port's label (the last snapshot's of
+    /// the port before the query).
+    #[test]
+    fn topology_pruning_keeps_the_name_and_label_of_a_history_row() {
+        let (snap, hist) = (TopologySource::Snapshot, TopologySource::History);
+        // Each: what came before the window, and the name and label a query in it shows.
+        let cases = [
+            (
+                "a snapshot disconnect",
+                vec![
+                    snapshot(1, MAC, Some("laptop"), wifi()),
+                    left(3, MAC, snap),
+                    joined(5, MAC, wifi()),
+                ],
+                Some("laptop"),
+                None,
+            ),
+            (
+                "a history disconnect",
+                vec![
+                    snapshot(1, MAC, Some("laptop"), wifi()),
+                    left(3, MAC, hist),
+                    joined(5, MAC, wifi()),
+                ],
+                Some("laptop"),
+                None,
+            ),
+            (
+                "a rename before the window",
+                vec![
+                    snapshot(1, MAC, Some("old"), wifi()),
+                    snapshot(2, MAC, Some("laptop"), wifi()),
+                    left(3, MAC, snap),
+                    joined(5, MAC, wifi()),
+                ],
+                Some("laptop"),
+                None,
+            ),
+            (
+                // The first row outlives the third: the other device's row needs its port label
+                // while that device is seen in the window.
+                "a cleared name",
+                vec![
+                    snapshot(1, MAC, Some("old"), port(7, Some("Desk"))),
+                    joined(2, OTHER, port(7, None)),
+                    snapshot(3, MAC, None, wifi()),
+                    left(4, MAC, snap),
+                    joined(5, MAC, wifi()),
+                    joined(12, OTHER, wifi()),
+                ],
+                None,
+                None,
+            ),
+        ];
+        for (chunk, (case, events, name, label)) in
+            [1, 500].into_iter().flat_map(|n| cases.clone().map(|c| (n, c)))
+        {
+            let in_window = snapshot(20, MAC, Some("renamed"), port(7, Some("New")));
+            let c = topology_of(events.into_iter().chain([in_window]));
+            let shown = |at: i64| {
+                let query = Facts::of(&crate::logs::record::Rec {
+                    edge: "e1".into(),
+                    ts: hour(at),
+                    mac: Some(MAC.into()),
+                    assignment: Some("a1".into()),
+                    ..Default::default()
+                });
+                let ctx = context_at(&c, &query, "").unwrap();
+                (ctx.name, ctx.port_name)
+            };
+            let want = (name.map(str::to_owned), label.map(str::to_owned));
+            let later = (Some("renamed".to_owned()), Some("New".to_owned()));
+            assert_eq!(shown(15), want, "{case}, before pruning");
+            for _ in 0..2 {
+                run_rules_in(&c, "unifi_topology", &hour(10), chunk);
+                assert_eq!(shown(15), want, "{case}, after pruning by {chunk}");
+                assert_eq!(shown(25), later, "{case}, after pruning by {chunk}");
+            }
+            // Nothing in the window any more, and the site no longer read: every row goes.
+            run_rules_in(&c, "unifi_topology", &hour(40), chunk);
+            assert_eq!(topology_rows(&c), 0, "{case}");
+        }
     }
 
     /// A single retention run removes both wireless and wired departed devices' earlier rows,
