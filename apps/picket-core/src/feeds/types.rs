@@ -306,6 +306,9 @@ pub struct ParseSummary {
     pub kept: u64,
     /// The first parse errors: line, reason, text (cut).
     pub error_samples: Vec<ErrorSample>,
+    /// The files the list includes (`!#include`), which are not fetched: their rules are missing.
+    #[serde(skip_serializing_if = "Includes::is_empty")]
+    pub includes: Includes,
     /// The names `format_options.domains_as` applies to.
     #[serde(skip_serializing_if = "BareNames::is_empty")]
     pub bare_names: BareNames,
@@ -342,6 +345,22 @@ pub struct ParseSummary {
     /// A run that read the feed with another parser version than its entries: what changes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replay: Option<ReplaySummary>,
+}
+
+/// The files a list includes (`!#include filters-2020.txt`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct Includes {
+    /// How many.
+    pub files: u64,
+    /// The first few files, as written (cut).
+    pub names: Vec<String>,
+}
+
+impl Includes {
+    pub fn is_empty(&self) -> bool {
+        self.files == 0
+    }
 }
 
 /// The bare names of a file: what `format_options.domains_as` decides, whichever it is.
@@ -491,6 +510,15 @@ impl ParseSummary {
             },
             kept: 0,
             error_samples: s.error_samples.iter().map(ErrorSample::from_parse).collect(),
+            includes: Includes {
+                files: s.includes.files,
+                names: s
+                    .includes
+                    .names
+                    .iter()
+                    .map(|n| crate::util::sanitize_for_message(n, 200))
+                    .collect(),
+            },
             bare_names: BareNames {
                 names: s.bare_names.names,
                 suffixes: s.bare_names.suffixes,

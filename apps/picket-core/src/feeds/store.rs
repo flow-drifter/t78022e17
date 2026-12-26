@@ -1235,6 +1235,17 @@ fn one_run(c: &Connection, where_: &str, feed: &str) -> rusqlite::Result<Option<
     .optional()
 }
 
+/// The parse of the file the feed reads: its newest accepted one, else the newest one.
+pub fn file_parse(c: &Connection, feed: &str) -> rusqlite::Result<Option<ParseSummary>> {
+    const READ: &str = "coalesce(kind, 'download') NOT IN ('expire', 'import')
+                        AND json_extract(parse_json, '$.lines') > 0";
+    let run = match one_run(c, &format!("status = 'accepted' AND {READ}"), feed)? {
+        Some(run) => Some(run),
+        None => one_run(c, READ, feed)?,
+    };
+    Ok(run.and_then(|r| r.parse))
+}
+
 pub fn run_by_id(c: &Connection, id: i64) -> rusqlite::Result<Option<RunRow>> {
     c.query_row(
         &format!("SELECT {RUN_COLUMNS} FROM feed_runs WHERE id = ?1"),

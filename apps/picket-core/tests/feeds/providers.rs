@@ -4127,6 +4127,45 @@ async fn adding_a_file_named_like_a_pattern_keeps_the_exclude_pattern() {
     }
 }
 
+/// A list that has its rules in other files names them, before it is added and on the feed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_names_the_files_it_includes() {
+    let (srv, repo) = github::fake().await;
+    let list = "! Title: Parts\n!#include part-1.txt\n!#include part-2.txt\n||ads.example^\n";
+    repo.lock().unwrap().set(1, &[("parts.txt", list)]);
+    let c = core_with(Some(&srv), None).await;
+    let provider =
+        json!({"id": "gh", "name": "GH", "module": "github", "config": {"owner": "o", "repo": "r"}});
+    let (st, v) = post(&c, "/feed-providers", provider).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    check_provider(&c, "gh").await;
+    settle(&c, "gh").await;
+    let includes = json!({"files": 2, "names": ["part-1.txt", "part-2.txt"]});
+    let (st, probes) = post(
+        &c,
+        "/feed-providers/gh/files/probe",
+        json!({"files": ["parts.txt"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{probes}");
+    assert_eq!(
+        probes[0]["previews"][0]["parse"]["includes"], includes,
+        "{probes}"
+    );
+
+    let (st, v) = post(
+        &c,
+        "/feed-providers/gh/files/apply",
+        json!({"add": [{"file": "parts.txt"}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let id = v["added"][0].as_str().unwrap().to_owned();
+    common::feeds::check_now(&c, &id).await;
+    let status = get_json(&c, &format!("/feeds/{id}/status")).await;
+    assert_eq!(status["includes"], includes, "{status}");
+}
+
 /// Content-based format detection, atomic `files/apply` validation (ambiguous requires manual
 /// choice, bundle compatibility enforced, single glob pattern limit), prospective pattern edits,
 /// and confirmed-format guard rejecting incompatible later downloads without replacing active data.

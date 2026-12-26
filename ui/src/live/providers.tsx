@@ -82,7 +82,7 @@ import { useShellOverlay } from "../../console/overlay-context";
 import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
-import { allRulesText, bareNamesText } from "./feed-history";
+import { allRulesText, bareNamesText, IncludedFilesNote } from "./feed-history";
 import {
   composeProviderSettingsSave,
   fetchProviderResolved,
@@ -1962,6 +1962,7 @@ function ProviderFilesBatchPanel({
                 <code>{escapeControl(f.file)}</code>
               </strong>
               <FilePreviewFacts preview={preview} chosen={formatChoices} />
+              <IncludedFilesNote includes={preview.parse.includes} />
             </section>
           )
         );

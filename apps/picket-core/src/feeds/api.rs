@@ -136,6 +136,8 @@ pub struct FeedStatus {
     /// waits for; null when it accounts for all of them.
     pub parser: Option<super::replay::ParserStatus>,
     pub latest_run: Option<RunRow>,
+    /// The files its list includes (`!#include`), which are not fetched: the feed lacks their rules.
+    pub includes: super::types::Includes,
     /// The learned pattern in words.
     pub pattern: Option<String>,
     pub k: Option<f64>,
@@ -181,7 +183,7 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
     let week = crate::util::ts(&(now - jiff::SignedDuration::from_hours(24 * 7)));
     let f = id.clone();
     let manual = def.is_manual();
-    let (st, last_error, latest, change, counts, delays, file, inexact, active_store, orig_sigs) = s
+    let (st, last_error, latest, change, counts, delays, file, inexact, active_store, orig_sigs, parsed) = s
         .db
         .read(move |c| {
             let file = if manual { store::manual_file(c, &f)? } else { None };
@@ -199,6 +201,7 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
                 )
                 .ok();
             let change = store::latest_change(c, &f)?;
+            let parsed = store::file_parse(c, &f)?.unwrap_or_default();
             let active_store = if store::purge_pending(c, &f)? {
                 None
             } else {
@@ -228,7 +231,7 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
                     Some((b - a).as_millis() as f64 / 1000.0)
                 })
                 .collect();
-            Ok::<_, anyhow::Error>((st, last_error, latest, change, counts, delays, file, inexact, active_store, orig_sigs))
+            Ok::<_, anyhow::Error>((st, last_error, latest, change, counts, delays, file, inexact, active_store, orig_sigs, parsed))
         })
         .await?;
     let mut delays = delays;
@@ -297,6 +300,7 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
         pending_update: super::pending::current(s, &id).await?,
         parser: super::replay::status(s, def).await?,
         latest_run: latest,
+        includes: parsed.includes,
         pattern: learner
             .as_ref()
             .map(|l| l.describe(super::schedule::to_secs(now))),

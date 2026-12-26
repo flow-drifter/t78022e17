@@ -181,6 +181,21 @@ export function bareNamesText(bare: NonNullable<ParseSummary["bare_names"]>): st
   return parts.join(" · ");
 }
 
+/** Warns that a list has rules in other files, by name: Picket doesn't fetch them. */
+export function IncludedFilesNote({ includes }: Readonly<{ includes: ParseSummary["includes"] }>) {
+  if (!includes?.files) return null;
+  const names = includes.names ?? [];
+  const more = includes.files > names.length;
+  return (
+    <Note severity="warning" title="This list includes files that Picket doesn't fetch">
+      <p>
+        Their rules are missing: {names.map(escapeControl).join(", ")}
+        {more && "…"}. Add each file as a feed of its own to use them.
+      </p>
+    </Note>
+  );
+}
+
 type AllRules = NonNullable<ParseSummary["all_rules"]>;
 
 /** How many `||name^` rules with `$all`, `$document` or `$popup` of a file an option turns on, by example ({@link allRulesOf}). Null for none. */

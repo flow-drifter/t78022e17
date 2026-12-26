@@ -8642,6 +8642,10 @@
           "hits_24h": {
             "$ref": "#/components/schemas/Hits"
           },
+          "includes": {
+            "$ref": "#/components/schemas/Includes",
+            "description": "The files its list includes (`!#include`), which are not fetched: the feed lacks their rules."
+          },
           "k": {
             "format": "double",
             "type": [
@@ -8808,6 +8812,7 @@
           "totals",
           "active_by_kind",
           "original_signatures",
+          "includes",
           "delay",
           "hits_24h",
           "applicable"
@@ -10086,6 +10091,27 @@
           "run",
           "total"
         ],
+        "type": "object"
+      },
+      "Includes": {
+        "description": "The files a list includes (`!#include filters-2020.txt`).",
+        "properties": {
+          "files": {
+            "default": 0,
+            "description": "How many.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "names": {
+            "default": [],
+            "description": "The first few files, as written (cut).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
         "type": "object"
       },
       "Installed": {
@@ -16145,6 +16171,10 @@
               }
             ],
             "description": "An import into a provider feed: the entries of types it skipped (not `aggregate`)."
+          },
+          "includes": {
+            "$ref": "#/components/schemas/Includes",
+            "description": "The files the list includes (`!#include`), which are not fetched: their rules are missing."
           },
           "kept": {
             "default": 0,
