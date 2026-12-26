@@ -1590,7 +1590,7 @@ function HttpConfigEditor({
       ? dnsGroups.unavailable(dnsGroup, { requireEdges })
       : undefined;
   const groupOptions = useMemo(
-    () => buildGroupSelectOptions(groups, dnsGroup, "Use Core DNS default", groupsError),
+    () => buildGroupSelectOptions(groups, dnsGroup, "Use default DNS", groupsError),
     [groups, dnsGroup, groupsError],
   );
   const proxyOptions = useMemo(
@@ -1751,7 +1751,8 @@ function HttpConfigEditor({
       <InheritedField
         inline
         label="DNS group for direct connections"
-        source="Core DNS default"
+        source="default DNS"
+        help="By default, Core uses its own resolver. A gateway uses the upstream group with the ID “cloudflare” if one of its profiles uses that group, otherwise the first group it has."
         reset={hasNested(draft.stored, ["dns_group"]) ? () => onResetStored(["dns_group"]) : undefined}
       >
         <Choice
@@ -2423,15 +2424,19 @@ function LookupPolicySections({
           Fail closed blocks before-answer timeouts, errors, and unknown verdicts using the profile’s configured block
           response, not SERVFAIL.
         </p>
-        <InheritedField inline label="Retry failed background checks" reset={resetFor(["retries"])}>
+        <InheritedField inline label="Retry failed before-answer checks" reset={resetFor(["retries"])}>
           <Toggle
             inline
-            label="Retry failed background checks"
+            label="Retry failed before-answer checks"
             value={retries}
             edited={hasNested(draft.stored, ["retries"])}
             onChange={(v) => onSetStored(["retries"], v)}
           />
         </InheritedField>
+        <p className="hint">
+          When a before-answer check fails, Core checks the name again in the background. After-answer checks are
+          retried whatever this says.
+        </p>
       </Section>
 
       <Section title="Verdict cache lifetimes">

@@ -331,7 +331,7 @@ const LOOKUP_COMMON_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "lookups", field: "Before-answer timeout (ms)", aliases: "lookup timeout inline sync before answer" },
   { page: "lookups", field: "Background timeout (ms)", aliases: "lookup timeout async after answer background" },
   { page: "lookups", field: "Failure mode", aliases: "lookup fail mode open closed before answer timeout error" },
-  { page: "lookups", field: "Retry failed background checks", aliases: "lookup retries async background" },
+  { page: "lookups", field: "Retry failed before-answer checks", aliases: "lookup retries async background" },
   { page: "lookups", field: "Block verdict lifetime (seconds)", aliases: "lookup cache ttl block" },
   { page: "lookups", field: "Clean verdict lifetime (seconds)", aliases: "lookup cache ttl clean" },
   { page: "lookups", field: "Unknown verdict lifetime (seconds)", aliases: "lookup cache ttl unknown" },

@@ -857,7 +857,7 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
               <InheritedField
                 inline
                 label="Firewall acknowledgement wait (ms)"
-                help="How long the gateway waits for the firewall to confirm access when a network requires confirmation before answering."
+                help="How long an answer waits for the firewall to confirm access to its addresses. After that it is sent anyway, unless its network is set to confirm before answering: then the device gets an error."
                 source="Picket default"
                 baseline={inheritedAckWaitText || "Core default"}
                 reset={
@@ -1516,7 +1516,7 @@ const EDGE_SETTING_GROUPS: readonly EdgeSettingGroupDef[] = [
       {
         path: "firewall.ack_wait_ms",
         label: "Firewall acknowledgement wait (ms)",
-        help: "How long the gateway waits for the firewall to confirm access when a network requires confirmation before answering.",
+        help: "How long an answer waits for the firewall to confirm access to its addresses. After that it is sent anyway, unless its network is set to confirm before answering: then the device gets an error.",
         kind: "int",
         min: 0,
         max: 2_000,
@@ -1546,7 +1546,7 @@ const EDGE_SETTING_GROUPS: readonly EdgeSettingGroupDef[] = [
       {
         path: "logging.spool_max_mib",
         label: "Spool limit (MiB)",
-        help: "Disk space for undelivered records. When it fills, the oldest records are dropped, leaving a gap in the query log.",
+        help: "Disk space for undelivered records in the gateway's own storage, used while its SSD is missing, failing or full. When it fills, the oldest records are dropped, leaving a gap in the query log.",
         kind: "int",
         min: 1,
         max: 1_048_576,
@@ -1554,7 +1554,7 @@ const EDGE_SETTING_GROUPS: readonly EdgeSettingGroupDef[] = [
       {
         path: "logging.ssd_spool_max_mib",
         label: "SSD limit (MiB)",
-        help: "Limits pending records on gateways with an SSD. Leave blank to set no separate cap, or use Reset to inherit the default.",
+        help: "Disk space for undelivered records on the gateway's SSD. The spool limit doesn't apply there. Leave blank for no limit (some free space is always left), or use Reset to inherit the default.",
         kind: "int",
         min: 1,
         max: 1_048_576,
