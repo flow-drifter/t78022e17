@@ -13,11 +13,12 @@
 //! Defaults here are the spec's defaults, so a document that leaves a field out means the
 //! default.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::DurationStr;
 
@@ -831,6 +832,58 @@ impl Proxy {
         .into_iter()
         .flatten()
         .filter_map(|v| v.strip_prefix("${secret:")?.strip_suffix('}'))
+    }
+}
+
+impl EdgeConfig {
+    /// Every secret name it references: its lookup providers, proxies and UniFi controller.
+    pub fn secret_names(&self) -> BTreeSet<String> {
+        let mut out: BTreeSet<String> = self
+            .lookup_providers
+            .values()
+            .flat_map(|p| secret_refs_in(&p.config))
+            .collect();
+        for p in self.proxies.values() {
+            out.extend(p.secret_refs().map(str::to_owned));
+        }
+        if let Some(c) = &self.unifi.controller {
+            let name = c
+                .api_key
+                .strip_prefix("${secret:")
+                .and_then(|r| r.strip_suffix('}'));
+            out.extend(name.map(str::to_owned));
+        }
+        out
+    }
+}
+
+/// Secret names referenced as `${secret:name}` anywhere in `v`, sorted, once each.
+pub fn secret_refs_in(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_secret_refs(v, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn collect_secret_refs(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => {
+            let mut rest = s.as_str();
+            while let Some(i) = rest.find("${secret:") {
+                let after = &rest[i + 9..];
+                match after.find('}') {
+                    Some(j) => {
+                        out.push(after[..j].to_string());
+                        rest = &after[j + 1..];
+                    }
+                    None => break,
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| collect_secret_refs(x, out)),
+        Value::Object(m) => m.values().for_each(|x| collect_secret_refs(x, out)),
+        _ => {}
     }
 }
 

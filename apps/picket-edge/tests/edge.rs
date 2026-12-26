@@ -2343,6 +2343,131 @@ async fn a_routed_group_restarts_offline_and_follows_a_credential_rotation() {
     r.shutdown().await;
 }
 
+/// #2517: a config that can't go live yet and no longer names the proxy's secret leaves the
+/// running config its value, also over a restart without core. The value goes with that config, or
+/// at once when core withdraws it from the running config itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_config_leaves_the_running_one_its_secrets() {
+    let (dot, dot_pem, _) = dot_fixture().await;
+    let require = Arc::new(std::sync::Mutex::new(basic("edge:one")));
+    let (proxy, _) = auth_proxy(Arc::clone(&require)).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let doc = |routed: bool, flush: Option<&str>, secrets: Option<&str>, stuck: bool| {
+        let mut extra = json!({
+            "profiles": {"default": {"upstream_group": "g"}},
+            "upstreams": {"dot": {"protocol": "dot", "ip": "127.0.0.1", "port": dot.port(),
+                                  "tls_host": "upstream.test", "trust_store": dot_pem}},
+            "upstream_groups": {"g": {"upstreams": ["dot"], "strategy": "failover"}},
+        });
+        if routed {
+            extra["upstream_groups"]["g"]["proxy"] = json!("relay");
+            extra["proxies"] = json!({"relay": {"protocol": "http", "address": proxy.to_string(),
+                                  "username": "edge", "password": "${secret:relay_pw}"}});
+        }
+        if let Some(s) = secrets {
+            extra["secrets"] = json!({"id": s});
+        }
+        if stuck {
+            extra["bundles"] = json!({"block-common": "a".repeat(64)});
+        }
+        config_doc(8, flush, extra)
+    };
+    let ask = |edge: &Edge| {
+        let pool = Arc::clone(&edge.dns.pool);
+        async move {
+            let req = picket_edge::dns::upstream::ResolveRequest {
+                group: pool.group("g").unwrap(),
+                qname: picket_wire::WireName::from_text("routed.example").unwrap(),
+                qtype: 1,
+                qclass: 1,
+                do_up: true,
+                cd: false,
+                exclude: None,
+                reject_stale: false,
+            };
+            pool.resolve(&req).await.is_ok()
+        }
+    };
+    // Requests are applied after the manifest's secrets.
+    let flushed = |edge: &Edge, id: &str| edge.state.get().applied.flush_dns.as_deref() == Some(id);
+
+    core.set_config(&doc(true, None, None, false));
+    let r = start(&d, tuning(&d), |_| {}).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(wait_until(T, || core.edge_secrets_key().is_some()).await);
+    let key = core.edge_secrets_key().unwrap();
+    let env1 = core.seal_secrets(&key, &[("relay_pw", "r1", "one"), ("gone", "r1", "unused")]);
+    core.changed(&core.set_config(&doc(true, None, Some(&env1), false)));
+    assert!(
+        wait_until(T, || edge.secrets.have() == [env1.as_str()]
+            && edge.dns.pool.group("g").is_some())
+        .await
+    );
+    let running = edge.active().config_hash.clone();
+    assert!(ask(&edge).await, "resolved through the proxy");
+
+    // The group goes direct, and no secret is named any more.
+    core.changed(&core.set_config(&doc(false, Some("1111111111111111"), None, true)));
+    assert!(wait_until(T, || flushed(&edge, "1111111111111111")).await);
+    assert_eq!(edge.active().config_hash, running, "the old config runs");
+    assert!(ask(&edge).await, "its proxy keeps the password");
+    assert_eq!(
+        edge.secrets.held().values.keys().collect::<Vec<_>>(),
+        ["relay_pw"]
+    );
+    assert!(edge.secrets.have().is_empty(), "core's envelope isn't in use");
+
+    // The waiting config names another secret: it is taken at once, beside the kept one.
+    let env2 = core.seal_secrets(&key, &[("other", "r1", "value")]);
+    core.changed(&core.set_config(&doc(false, Some("2222222222222222"), Some(&env2), true)));
+    assert!(wait_until(T, || flushed(&edge, "2222222222222222")).await);
+    assert_eq!(edge.secrets.have(), [env2.as_str()]);
+    assert_eq!(edge.secrets.held().values["other"], "value");
+    assert!(ask(&edge).await);
+    assert_eq!(edge.state.get().secrets, [env2.clone(), env1.clone()]);
+    r.shutdown().await;
+
+    // Core is gone: the stored config starts with the value it needs.
+    write_edge_json(&d.config, None, json!({}));
+    let r = start(&d, tuning(&d), |_| {}).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(wait_until(T, || edge.dns.pool.group("g").is_some()).await);
+    assert_eq!(edge.active().config_hash, running);
+    assert!(ask(&edge).await, "resolved through the proxy without core");
+    r.shutdown().await;
+
+    // The new config goes live: the old one's value goes with the old one.
+    write_edge_json(&d.config, Some(&core), json!({}));
+    core.set_config(&doc(false, None, Some(&env2), false));
+    let r = start(&d, tuning(&d), |_| {}).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || edge.active().config_hash != running
+            && edge.state.get().secrets == [env2.clone()])
+        .await
+    );
+    assert!(!edge.secrets.held().values.contains_key("relay_pw"));
+    let stored = d.data.join(format!("secrets/{env1}.json"));
+    assert!(wait_until(T, || !stored.exists()).await);
+
+    // Core withdraws the value from the config that runs.
+    let env3 = core.seal_secrets(&key, &[("relay_pw", "r2", "one")]);
+    core.changed(&core.set_config(&doc(true, None, Some(&env3), false)));
+    assert!(
+        wait_until(T, || edge.active().config_hash == running
+            && edge.secrets.have() == [env3.as_str()])
+        .await
+    );
+    assert!(ask(&edge).await);
+    core.changed(&core.set_config(&doc(true, Some("3333333333333333"), None, false)));
+    assert!(wait_until(T, || flushed(&edge, "3333333333333333")).await);
+    assert!(edge.secrets.held().values.is_empty());
+    assert!(!ask(&edge).await, "the proxy refuses");
+    r.shutdown().await;
+}
+
 /// An HTTPS API on loopback for `api.example` answering every request with `{"risk": 9}`, with
 /// its certificate (PEM) and how many connections it accepted.
 async fn api_fixture() -> (std::net::SocketAddr, String, Arc<std::sync::atomic::AtomicUsize>) {

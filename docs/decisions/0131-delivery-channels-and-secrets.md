@@ -228,8 +228,14 @@ envelopes sealed to it and the edge's manifests. The rest of the key's life is h
   `key_unreadable` until someone fixes the file or rotates the key.
 - **Envelope problems:** an envelope that doesn't verify or open is reported as `unopened`, and
   one that can't be fetched as `fetch`. In both cases the values in use stay in use.
-- **Offline restart:** the envelope is stored on the edge as it came (sealed, 0600, at most two),
-  together with `state.json` `secrets`. A start without core opens it with the key and runs.
+- **A config that waits on the edge:** the envelope holds what the newest config names, and that one
+  may not go live for long (a bundle still downloads, or doesn't fit). The new envelope is used at
+  once all the same. A value that it lacks and the running config names stays in use, with the
+  envelope it came from, until that config is replaced. Under a manifest that names the running
+  config itself, the envelope alone counts, so a value core withdraws there goes at once.
+- **Offline restart:** each envelope with values in use is stored on the edge as it came (sealed,
+  0600), and `state.json` `secrets` names them, newest first. A start without core opens them with the
+  key and runs.
 
 **Delivery state (#169).** `have.secrets` names the envelope whose values the lookup clients use
 now. It is sent only after they took it. Core reads that envelope's revisions from

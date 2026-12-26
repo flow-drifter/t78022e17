@@ -17,10 +17,13 @@
 //!   (#154). It is stored as it came (`secrets/<id>.json`: sealed, 0600) so a start without core
 //!   opens it again. A value is never written to disk, logged or shown; one the edge can't open
 //!   leaves the values it has in use.
+//! - **A config that waits:** core seals what the newest config names. A value that only the config
+//!   still running names is kept, with its envelope, until that config is replaced
+//!   ([`Held::keeping`]).
 //! - The envelopes protect the config files and what is copied from them; they don't protect
 //!   secrets from someone who runs code on the edge or also holds its key.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
@@ -34,9 +37,6 @@ use crate::fsutil::{self, WriteOpts};
 use crate::identity::SecretsKeys;
 use crate::paths::DataLayout;
 
-/// Envelopes kept on disk: the one in use and the one before it.
-pub const KEEP_ENVELOPES: usize = 2;
-
 /// Why the edge can't use the secrets core sent (`secrets_unavailable`'s `reason`).
 pub mod reason {
     /// `secrets.key` was gone at start; a new one was made and the stored envelope can't open.
@@ -49,12 +49,60 @@ pub mod reason {
     pub const FETCH: &str = "fetch";
 }
 
-/// The values in use, and the envelope they came from. The values never show in `Debug`.
+/// The values in use, and the envelopes they came from. The values never show in `Debug`.
 #[derive(Clone, Default)]
 pub struct Held {
+    /// The newest envelope: what the manifest names.
     pub envelope: Option<String>,
     pub revisions: BTreeMap<String, String>,
     pub values: Arc<BTreeMap<String, String>>,
+    /// Older envelopes, newest first, each with the names whose values come from it.
+    pub kept: Vec<(String, BTreeSet<String>)>,
+}
+
+impl Held {
+    /// Every envelope with values in use, newest first.
+    pub fn envelopes(&self) -> Vec<String> {
+        let kept = self.kept.iter().map(|(id, _)| id);
+        self.envelope.iter().chain(kept).cloned().collect()
+    }
+
+    /// Without the values of older envelopes.
+    pub fn alone(&self) -> Self {
+        let older: BTreeSet<&String> = self.kept.iter().flat_map(|(_, names)| names).collect();
+        let mut revisions = self.revisions.clone();
+        revisions.retain(|n, _| !older.contains(n));
+        let mut values = BTreeMap::clone(&self.values);
+        values.retain(|n, _| !older.contains(n));
+        Self {
+            envelope: self.envelope.clone(),
+            revisions,
+            values: Arc::new(values),
+            kept: Vec::new(),
+        }
+    }
+
+    /// These values, and `old`'s for each of `names` (`None`: for any name) this has none for.
+    pub fn keeping(mut self, old: &Self, names: Option<&BTreeSet<String>>) -> Self {
+        let mut values = BTreeMap::clone(&self.values);
+        let newest = old
+            .envelope
+            .iter()
+            .map(|id| (id.clone(), old.alone().values.keys().cloned().collect()));
+        for (id, mut from) in newest.chain(old.kept.iter().cloned()) {
+            from.retain(|n| names.is_none_or(|names| names.contains(n)) && !values.contains_key(n));
+            for n in &from {
+                values.extend(old.values.get(n).map(|v| (n.clone(), v.clone())));
+                self.revisions
+                    .extend(old.revisions.get(n).map(|r| (n.clone(), r.clone())));
+            }
+            if !from.is_empty() {
+                self.kept.push((id, from));
+            }
+        }
+        self.values = Arc::new(values);
+        self
+    }
 }
 
 impl std::fmt::Debug for Held {
@@ -62,6 +110,7 @@ impl std::fmt::Debug for Held {
         f.debug_struct("Held")
             .field("envelope", &self.envelope)
             .field("revisions", &self.revisions)
+            .field("kept", &self.kept)
             .finish_non_exhaustive()
     }
 }
@@ -185,22 +234,13 @@ impl EdgeSecrets {
             envelope: Some(id.to_owned()),
             revisions: opened.revisions,
             values: Arc::new(opened.values),
+            kept: Vec::new(),
         })
     }
 
     /// Puts `held` in use and clears `secrets_unavailable`.
     pub fn install(&self, held: Held) {
         self.held.store(Arc::new(held));
-        if !self.keys.load().unreadable {
-            self.conditions.clear(condition_kind::SECRETS_UNAVAILABLE, None);
-        }
-    }
-
-    /// No secrets needed: none in use, and nothing to say about them.
-    pub fn clear(&self) {
-        if self.held.load().envelope.is_some() {
-            self.held.store(Arc::new(Held::default()));
-        }
         if !self.keys.load().unreadable {
             self.conditions.clear(condition_kind::SECRETS_UNAVAILABLE, None);
         }
@@ -289,6 +329,43 @@ mod tests {
         assert!(!format!("{e:#}").contains("s3cret"));
         s.install(held);
         assert_eq!(s.have(), vec![id]);
+    }
+
+    /// #2517: each name keeps its newest value, and an envelope that gives none any more goes.
+    #[test]
+    fn older_envelopes_give_only_what_the_running_config_names() {
+        let held = |id: &str, values: &[(&str, &str)]| {
+            let map = |f: fn(&str) -> String| values.iter().map(|(n, v)| (n.to_string(), f(v))).collect();
+            Held {
+                envelope: Some(id.to_owned()),
+                revisions: map(|v| format!("rev-{v}")),
+                values: Arc::new(map(str::to_owned)),
+                kept: Vec::new(),
+            }
+        };
+        let names = BTreeSet::from(["a".to_owned(), "b".to_owned()]);
+        let first = held("e1", &[("a", "a1"), ("b", "b1")]);
+        // A waiting config that shares `a` (rotated), and names `c`.
+        let second = held("e2", &[("a", "a2"), ("c", "c2")]).keeping(&first, Some(&names));
+        assert_eq!(second.envelopes(), ["e2", "e1"]);
+        assert_eq!((&*second.values["a"], &*second.values["b"]), ("a2", "b1"));
+        assert_eq!(second.revisions["b"], "rev-b1");
+        // Another one names neither: `a` stays rotated, and `c`, which nothing runs, goes.
+        let third = held("e3", &[("d", "d3")]).keeping(&second, Some(&names));
+        assert_eq!(third.envelopes(), ["e3", "e2", "e1"]);
+        assert_eq!((&*third.values["a"], &*third.values["b"]), ("a2", "b1"));
+        assert!(!third.values.contains_key("c"));
+        // One that names both again leaves nothing to keep.
+        let both = held("e4", &[("a", "a4"), ("b", "b4")]);
+        assert_eq!(both.clone().keeping(&third, Some(&names)).envelopes(), ["e4"]);
+        // While it can't be told which config runs, every value stays.
+        assert_eq!(both.keeping(&third, None).envelopes(), ["e4", "e3"]);
+        let alone = third.alone();
+        assert_eq!(alone.envelopes(), ["e3"]);
+        assert_eq!(*alone.values, BTreeMap::from([("d".to_owned(), "d3".to_owned())]));
+        // No secret named at all: the running config's stay.
+        let none = Held::default().keeping(&third, Some(&names));
+        assert_eq!(none.envelopes(), ["e2", "e1"]);
     }
 
     #[test]

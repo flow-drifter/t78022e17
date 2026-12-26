@@ -35,8 +35,8 @@ pub const KEEP_CONFIGS: usize = 1;
 pub struct State {
     /// `config/<id>.json` files, newest first, at most [`KEEP_CONFIGS`].
     pub configs: Vec<StoredConfig>,
-    /// `secrets/<id>.json` envelopes, the one whose values are in use first, at most
-    /// [`crate::secrets::KEEP_ENVELOPES`] (decision record 0131).
+    /// `secrets/<id>.json` envelopes with values in use, newest first: core's, and older ones
+    /// whose values only the running config names (decision record 0131).
     pub secrets: Vec<String>,
     /// The running version once a listener binds or an update trial is ready.
     pub ready_version: Option<String>,

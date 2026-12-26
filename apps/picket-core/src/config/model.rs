@@ -934,7 +934,7 @@ impl SqsQueueDef {
     pub fn secret_refs(&self) -> Vec<String> {
         let mut out = Vec::new();
         for v in [&self.access_key_id, &self.secret_access_key] {
-            collect_secret_refs(&Value::String(v.clone()), &mut out);
+            out.extend(secret_refs_in(&Value::String(v.clone())));
         }
         out.sort();
         out.dedup();
@@ -1482,35 +1482,7 @@ impl LookupProviderDef {
     }
 }
 
-/// Secret names referenced as `${secret:name}` anywhere in `v`, sorted, once each.
-pub fn secret_refs_in(v: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    collect_secret_refs(v, &mut out);
-    out.sort();
-    out.dedup();
-    out
-}
-
-fn collect_secret_refs(v: &Value, out: &mut Vec<String>) {
-    match v {
-        Value::String(s) => {
-            let mut rest = s.as_str();
-            while let Some(i) = rest.find("${secret:") {
-                let after = &rest[i + 9..];
-                match after.find('}') {
-                    Some(j) => {
-                        out.push(after[..j].to_string());
-                        rest = &after[j + 1..];
-                    }
-                    None => break,
-                }
-            }
-        }
-        Value::Array(a) => a.iter().for_each(|x| collect_secret_refs(x, out)),
-        Value::Object(m) => m.values().for_each(|x| collect_secret_refs(x, out)),
-        _ => {}
-    }
-}
+pub use picket_api::edge_config::secret_refs_in;
 
 // ---------------------------------------------------------------------------------------------
 // Secrets (security.md §4)
