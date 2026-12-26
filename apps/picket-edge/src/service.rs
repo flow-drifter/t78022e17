@@ -279,6 +279,9 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         );
     }
     let allows = AllowsStore::load(&layout.allows_json(), logs.clone());
+    if allows.dirty() {
+        allows.spawn_flush();
+    }
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (sup, fatal_rx) = Supervisor::new(
         logs.clone(),
