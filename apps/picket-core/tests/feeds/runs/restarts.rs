@@ -711,7 +711,8 @@ async fn a_clock_not_synchronised_yet_keeps_the_start_of_a_hold() {
     assert!(checks::held_since(&c, "f").await < since);
 }
 
-/// An accept whose run meets a damaged store no longer runs while the store is rebuilt.
+/// An accept whose run meets a damaged store no longer runs while the store is rebuilt, and is applied
+/// afterwards.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_accept_that_meets_a_damaged_store_waits_for_the_rebuild() {
     let (srv, body) = list_server().await;
@@ -731,6 +732,52 @@ async fn an_accept_that_meets_a_damaged_store_waits_for_the_rebuild() {
         c.state.feeds.accept_pending("f").is_none_or(|a| !a.running)
     })
     .await;
-    assert!(c.state.feeds.is_busy("f"), "the rebuild waits for the lane");
+    wait_until("the rebuild to wait for the lane", || async {
+        c.state.feeds.is_busy("f")
+    })
+    .await;
+    let status = get_json(&c, "/feeds/f/status").await;
+    assert_eq!(status["pending_update"]["accept"], "queued", "{status}");
     second.cancel();
+    wait_until("the accept", || async {
+        time.advance(Duration::from_secs(60));
+        newest_run(&c, "f").await["status"] == "accepted"
+    })
+    .await;
+    applied(&c).await;
+}
+
+/// An accept none of whose runs can be stored is given up after three, and the update waits for the
+/// admin again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accept_whose_runs_all_fail_is_given_up() {
+    let (srv, body) = list_server().await;
+    let time = at("2026-11-21T10:00:00Z");
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    let held = held_update(&c, &body).await;
+    exec(
+        &c,
+        "CREATE TRIGGER refuse BEFORE UPDATE OF status ON feed_runs
+           BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END",
+    )
+    .await;
+    accept(&c, &held).await;
+    let started = "SELECT accept_starts FROM feed_state WHERE feed_id = ?1";
+    for n in 1..=3 {
+        wait_until("a failed run", || async {
+            q_i64(&c, started, "f").await == n && !c.state.feeds.is_busy("f")
+        })
+        .await;
+        assert!(
+            c.state.feeds.accept_pending("f").is_some_and(|a| !a.running),
+            "{n}"
+        );
+        time.advance(Duration::from_secs(240));
+    }
+    let owed = "SELECT count(*) FROM feed_state WHERE feed_id = ?1 AND accept_run IS NOT NULL";
+    wait_until("the accept's end", || async {
+        q_i64(&c, owed, "f").await == 0 && c.state.feeds.accept_pending("f").is_none()
+    })
+    .await;
+    assert_eq!(newest_run(&c, "f").await["status"], "held");
 }

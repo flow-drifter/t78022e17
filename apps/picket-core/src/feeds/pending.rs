@@ -511,6 +511,11 @@ pub async fn accept(s: &SharedState, feed: &str, run: i64, blob: String) -> ApiR
         let newest = s2
             .db
             .write(move |c| {
+                let same = |a: super::AcceptReq| a.run == run && a.blob == blob;
+                if feeds.feeds.accept_pending(&f2).is_some_and(same) {
+                    // Another request for it was first: its runs stay counted.
+                    return Ok(None);
+                }
                 let newest = store::newest_download(c, &f2)?.map(|r| (r.id, r.status, r.blob));
                 if newest == Some((run, Some(RunStatus::Held), Some(blob.clone()))) {
                     store::set_accept(c, &f2, run)?;
