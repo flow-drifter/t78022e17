@@ -57,6 +57,8 @@ fails, connections go on as if it weren't there.
 
 ## What it can't see
 
+- Which device sent a packet: an alert goes by the source address alone, which doesn't prove it. Confirm the
+  device before you act.
 - Encrypted names: with ECH only the provider's outer name is visible. A list that blocks the outer name
   raises an alert although the device asked for another name.
 - A connection without a name, or with a false one.

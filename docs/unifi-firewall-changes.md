@@ -61,7 +61,10 @@ cleared.
 1. Run `picket-edge-helper disable` on the edge. This affects every network.
    Confirm the helper reports disabled, there are no pending removals and
    the jumps have been removed in both families. Leave the UniFi blocks in
-   place.
+   place. If the command lists `persist` as pending, it couldn't store the change,
+   which then holds only while the helper runs: keep it running and correct the
+   cause, such as a full disk. The helper tries again by itself. Reboot or update
+   only once `persist` is no longer listed.
 2. Make the firewall change in UniFi. Check both address families.
 3. Run `picket-edge-helper enable`. Check for pending repairs, then check
    `fw_networks` for each expected block, state and guard count. Investigate
