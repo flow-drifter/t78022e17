@@ -1822,6 +1822,99 @@ async fn a_member_added_in_unifi_during_a_profile_write_is_kept_or_reported() {
     assert_eq!(f.writes_seen().len(), 2, "{:?}", f.writes_seen());
 }
 
+/// An administrator adds `mac` to the site's client group at `group`.
+fn add_member(f: &Fixture, group: usize, mac: &str) {
+    f.with(|s| {
+        s.sites[0].groups[group]["members"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(mac));
+    });
+}
+
+/// Taking a client out of a group puts the group back as it is listed after the last check, so a
+/// member an administrator adds meanwhile stays.
+#[tokio::test]
+async fn a_member_added_in_unifi_during_a_removal_is_kept() {
+    let mut s = site("s1", "default", "admin");
+    s.groups[1]["members"] = json!(["aa:bb:cc:00:00:01", "aa:bb:cc:00:00:09"]);
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let c = client(&f.config());
+    let remove = w(
+        "w1",
+        WriteOp::RemoveMember {
+            mac: "aa:bb:cc:00:00:09".into(),
+            group: "g2".into(),
+        },
+    );
+    let gate = || {
+        add_member(&f, 1, "aa:bb:cc:00:00:07");
+        Ok(())
+    };
+    let done = write::apply(&c, "default", &remove, &gate).await.unwrap();
+    assert!(done.verified, "{done:?}");
+    assert_eq!(
+        f.with(|s| s.sites[0].groups[1]["members"].clone()),
+        json!(["aa:bb:cc:00:00:01", "aa:bb:cc:00:00:07"])
+    );
+}
+
+/// A member an administrator adds to either of two duplicates during their merge is moved with the
+/// rest, or keeps the merge from deleting anything.
+#[tokio::test]
+async fn a_member_added_in_unifi_during_a_merge_is_kept() {
+    let mac = |n: u8| format!("aa:bb:cc:00:00:{n:02x}");
+    let name = "Picket:Default:kids";
+    let merge = w(
+        "m",
+        WriteOp::MergeGroups {
+            kind: GroupKind::ClientGroup,
+            name: name.into(),
+            keep: "g1".into(),
+            from: "g2".into(),
+        },
+    );
+    // `(check, group, member)`: who is added to which group at which check. `left`: the members of
+    // each group afterwards, or of the one left.
+    let run = async |from: Value, adds: &[(usize, usize, u8)], left: &[&[u8]]| {
+        let mut s = site("s1", "default", "admin");
+        s.groups = vec![
+            json!({"id": "g1", "name": name, "type": "CLIENTS", "members": [mac(1)]}),
+            json!({"id": "g2", "name": name, "type": "CLIENTS", "members": from}),
+        ];
+        let f = Fixture::start(vec![s], Duration::ZERO).await;
+        let c = client(&f.config());
+        let checks = AtomicUsize::new(0);
+        let gate = || {
+            let now = checks.fetch_add(1, SeqCst);
+            for (_, group, member) in adds.iter().filter(|(at, ..)| *at == now) {
+                add_member(&f, *group, &mac(*member));
+            }
+            Ok(())
+        };
+        let done = write::apply(&c, "default", &merge, &gate).await;
+        let groups: Vec<Value> = f.with(|s| s.sites[0].groups.iter().map(|g| g["members"].clone()).collect());
+        let left: Vec<Value> = left
+            .iter()
+            .map(|g| g.iter().map(|m| json!(mac(*m))).collect())
+            .collect();
+        assert_eq!(groups, left, "{adds:?}: {done:?}");
+        done
+    };
+    let two = json!([mac(1), mac(2)]);
+    // Before the members move.
+    let done = run(two.clone(), &[(0, 0, 3), (0, 1, 4)], &[&[1, 3, 2, 4]]).await;
+    assert!(done.unwrap().verified);
+    // Between the two requests, to the one to delete, and to the one kept.
+    for (group, left) in [(1, [&[1, 2][..], &[1, 2, 5]]), (0, [&[1, 2, 5], &[1, 2]])] {
+        let e = run(two.clone(), &[(1, group, 5)], &left).await.unwrap_err();
+        assert_eq!(e.code, code::MISMATCH);
+    }
+    // With nothing to move at first.
+    let done = run(json!([mac(1)]), &[(0, 1, 6)], &[&[1, 6]]).await;
+    assert!(done.unwrap().verified);
+}
+
 /// What the read right before a put finds decides it: a change someone already made sends
 /// nothing (so a check that stops the next put stops the write with nothing sent), and a group
 /// renamed meanwhile is left alone.
