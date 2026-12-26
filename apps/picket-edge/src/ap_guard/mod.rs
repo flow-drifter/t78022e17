@@ -503,7 +503,8 @@ fn hex_lower(bytes: &[u8]) -> String {
 
 /// Loads or creates the persistent self-signed ECDSA P-256 certificate for the LAN AP guard
 /// HTTPS report receiver, returning its `rustls::ServerConfig`, which lets in only `certs`, and
-/// 64-hex SHA-256 leaf pin.
+/// 64-hex SHA-256 leaf pin. A failed read of an existing one is an error: the access points pin it, and
+/// each would refuse a new one until the edge has set it up again.
 fn load_or_create_listener_tls(
     dir: &Path,
     san_host: Option<&str>,
@@ -516,6 +517,14 @@ fn load_or_create_listener_tls(
         fsutil::read_bounded(&key_path, 64 << 10),
     ) {
         (Ok(c), Ok(k)) => (c, k),
+        (Err(e), _) | (_, Err(e))
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Err(e).context("reading the AP guard receiver's certificate and key");
+        }
         _ => {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("creating AP guard directory {}", dir.display()))?;
@@ -881,11 +890,13 @@ fn host_key_mac_prefix(mac: &str) -> String {
 }
 
 /// Returns true when `known_hosts` already contains a pinned entry for `alias`.
-fn known_hosts_has_alias(known_hosts: &Path, alias: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(known_hosts) else {
-        return false;
+fn known_hosts_has_alias(known_hosts: &Path, alias: &str) -> Result<bool> {
+    let text = match std::fs::read_to_string(known_hosts) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", known_hosts.display())),
     };
-    text.lines().any(|line| {
+    Ok(text.lines().any(|line| {
         let trimmed = line.trim();
         !trimmed.is_empty()
             && !trimmed.starts_with('#')
@@ -893,7 +904,7 @@ fn known_hosts_has_alias(known_hosts: &Path, alias: &str) -> bool {
                 .split_whitespace()
                 .next()
                 .is_some_and(|hosts| hosts.split(',').any(|h| h == alias))
-    })
+    }))
 }
 
 /// Stores `key_lines` under `alias` in `known_hosts` while pruning any older aliases for `mac`
@@ -1139,7 +1150,7 @@ async fn ensure_verified_host_key(
     known_hosts: &Path,
     alias: &str,
 ) -> Result<()> {
-    if known_hosts_has_alias(known_hosts, alias) {
+    if known_hosts_has_alias(known_hosts, alias)? {
         return Ok(());
     }
 
@@ -2893,7 +2904,7 @@ mod tests {
             &["ssh-ed25519 AAAA9".to_owned()],
         )
         .unwrap();
-        assert!(known_hosts_has_alias(&kh, &alias1));
+        assert!(known_hosts_has_alias(&kh, &alias1).unwrap());
 
         // Factory reset rotates alias for MAC 01 without touching MAC 02.
         upsert_known_host_alias(
@@ -2903,14 +2914,32 @@ mod tests {
             &["ssh-ed25519 AAAA2".to_owned()],
         )
         .unwrap();
-        assert!(!known_hosts_has_alias(&kh, &alias1));
-        assert!(known_hosts_has_alias(&kh, &alias2));
-        assert!(known_hosts_has_alias(&kh, &other));
+        assert!(!known_hosts_has_alias(&kh, &alias1).unwrap());
+        assert!(known_hosts_has_alias(&kh, &alias2).unwrap());
+        assert!(known_hosts_has_alias(&kh, &other).unwrap());
 
         // Pruning removed MACs drops MAC 02.
         prune_known_hosts(&kh, &BTreeSet::from(["02:00:00:00:00:01"]));
-        assert!(known_hosts_has_alias(&kh, &alias2));
-        assert!(!known_hosts_has_alias(&kh, &other));
+        assert!(known_hosts_has_alias(&kh, &alias2).unwrap());
+        assert!(!known_hosts_has_alias(&kh, &other).unwrap());
+
+        // A failed read is no missing file: neither the pinned certificate nor a pinned host key is replaced.
+        let mode = |name: &str, mode| {
+            std::fs::set_permissions(
+                tmp.path().join(name),
+                std::os::unix::fs::PermissionsExt::from_mode(mode),
+            )
+            .unwrap();
+        };
+        for (name, before) in [("listener.crt", 0o644), ("listener.key", 0o600)] {
+            mode(name, 0o000);
+            assert!(load_or_create_listener_tls(tmp.path(), Some("192.0.2.1"), Arc::default()).is_err());
+            mode(name, before);
+            assert_eq!(listener().pin_sha256, first.pin_sha256, "{name}");
+        }
+        mode("known_hosts", 0o000);
+        known_hosts_has_alias(&kh, &alias2).unwrap_err();
+        mode("known_hosts", 0o600);
 
         // Certificate rotation on device_id change and revocation on removal.
         let mut store = CertStore::load(tmp.path().join(CERTS_FILE)).unwrap();

@@ -128,7 +128,7 @@ pub(super) fn locate(
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| anyhow!("the UniFi controller gives no IPv4 address for it"))?;
     let alias = host_key_alias(mac, device_id);
-    if !known_hosts_has_alias(known_hosts, &alias) {
+    if !known_hosts_has_alias(known_hosts, &alias)? {
         bail!("the edge has no SSH host key stored for it");
     }
     Ok((ip, alias))
