@@ -227,13 +227,18 @@ export function QueueRowsList({ rows }: Readonly<{ rows: QueueHealthRow[] }>) {
   );
 }
 
-export function buildQueueFacts(queueSummary: BackgroundQueuesSummary, historical = false): FactRow[] {
-  const suffix = historical ? " (current)" : "";
+export function buildQueueFacts(
+  queueSummary: BackgroundQueuesSummary,
+  opts: { historical?: boolean; loading?: boolean } = {},
+): FactRow[] {
+  const suffix = opts.historical ? " (current)" : "";
+  // Until the queues are read, a count would read as an empty queue.
+  const known = (value: string) => (opts.loading ? "Loading…" : value);
   const rows: FactRow[] = [
-    { label: `Light lane waiting${suffix}`, value: fmt(queueSummary.lightWaiting) },
-    { label: `Light lane running${suffix}`, value: fmt(queueSummary.lightInFlight) },
-    { label: `Heavy lane waiting${suffix}`, value: fmt(queueSummary.heavyWaiting) },
-    { label: `Heavy worker${suffix}`, value: queueSummary.heavyRunning ? "Running" : "Idle" },
+    { label: `Light lane waiting${suffix}`, value: known(fmt(queueSummary.lightWaiting)) },
+    { label: `Light lane running${suffix}`, value: known(fmt(queueSummary.lightInFlight)) },
+    { label: `Heavy lane waiting${suffix}`, value: known(fmt(queueSummary.heavyWaiting)) },
+    { label: `Heavy worker${suffix}`, value: known(queueSummary.heavyRunning ? "Running" : "Idle") },
   ];
   if (queueSummary.droppedUnavailable) {
     rows.push({ label: "Dropped in range", value: "Unavailable" });

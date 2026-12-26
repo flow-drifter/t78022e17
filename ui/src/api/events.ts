@@ -9,9 +9,8 @@ import { useQueryClient, type Query, type QueryClient, type QueryFilters } from 
 import { API_BASE, ApiError, request } from "./http";
 import { isPagedList, pagesLoaded, qk, refreshPagedLists, resetPagedLists } from "./queries";
 import { WS_SESSION_ENDED, session, withDeadline, type Confirmation, type SessionView } from "./session";
-import type { AlertEvent, AlertEventItem, DnssecEvent, FeedRunEvent, FeedRunItem, JobEvent, JobsView, LancaEvent, TempAllowEvent, UiEventFrame } from "./types";
+import type { AlertEvent, AlertEventItem, DnssecEvent, FeedRunEvent, FeedRunItem, JobEvent, LancaEvent, TempAllowEvent, UiEventFrame } from "./types";
 import { timeOrder } from "@/lib/format";
-import { advanceJobsResyncFence, applyJobsEvent, prepareJobsReplacement, reconcileJobsQuery } from "./jobs-order";
 
 export interface UiEvent {
   type: string;
@@ -90,7 +89,6 @@ export function parseEvent(raw: unknown): UiEvent | null {
  * their rows first (`resetPagedLists`).
  */
 export function invalidateAll(qc: QueryClient, replaced = false) {
-  advanceJobsResyncFence(qc);
   if (replaced) resetPagedLists(qc);
   const target = (q: Query) => q.queryKey[0] !== qk.manualFile("")[0] && !(replaced && isPagedList(q));
   void qc.cancelQueries({ predicate: target }, { silent: true });
@@ -151,11 +149,9 @@ export function invalidateFresh(qc: QueryClient, filters: QueryFilters | QueryFi
  * file again (manual-line.ts `replaced`).
  */
 export function resync(qc: QueryClient, replaced = false) {
-  if (replaced) prepareJobsReplacement(qc);
   invalidateAll(qc, replaced);
   if (replaced) {
     qc.removeQueries({ queryKey: qk.manualFile("").slice(0, 1), type: "inactive" });
-    qc.removeQueries({ queryKey: qk.jobs, exact: true, type: "inactive" });
   }
   for (const l of listeners) l({ type: "resync", data: replaced ? { replaced: true } : null });
 }
@@ -455,18 +451,10 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       inv(qk.settings);
       break;
     case "job": {
-      // A heavy job's start or end with the lanes' state as `GET jobs` gives it (JobEvent):
-      // ordered by `(snapshot_epoch, snapshot_seq)` against `GET /jobs` (api/jobs-order.ts), so
-      // newer snapshots update `qk.jobs` directly without an extra request, older or retired-epoch
-      // snapshots are skipped, and unseen foreign epochs or invalidated caches reconcile via one
-      // bounded `GET /jobs`. Lifecycle delivery (`useJobReports`), bundle status invalidations,
-      // and `dropped > 0` invalidations always run independently of snapshot skipping.
+      // A heavy job's start or end (JobEvent): what it built and the queues are read again. The
+      // lanes' state it also carries isn't used: `GET queues` has it.
       const j = ev.data as JobEvent | null;
       if (!j || typeof j !== "object" || typeof j.kind !== "string") break;
-      const snapshot = jobsOf(j);
-      if (applyJobsEvent(qc, snapshot) === "reconcile") {
-        reconcileJobsQuery(qc);
-      }
       if (j.kind === JOB_KIND.build) {
         inv(qk.bundleStatus);
         inv(qk.bundle(j.target, "status"));
@@ -479,10 +467,9 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
         }
       }
       inv(["queues"]);
-      // Core dropped job reports before this one (its waiting reports were bounded, README §2):
+      // Core dropped job reports before this one (its waiting reports are bounded):
       // some jobs' starts or ends never came, so what the reports would have refreshed is read
-      // again (JobEvent.dropped: "refetch GET jobs and the runs"; the lanes came with this event),
-      // and views holding a report check it against those reads (api/order.ts).
+      // again, and views holding a report check it against those reads (api/order.ts).
       if (typeof j.dropped === "number" && j.dropped > 0) stale.push({ predicate: (q) => missedByJobs(q.queryKey) });
       break;
     }
@@ -543,12 +530,6 @@ function missedByJobs(key: readonly unknown[]): boolean {
   if (key[0] !== "bundles" && key[0] !== "feeds" && key[0] !== "feed-providers") return false;
   // ["bundles", "status"] and its kin (every one's), or ["bundles", id, "status"].
   return key[1] === "status" || key[2] === "status" || key[2] === "runs";
-}
-
-/** The lanes' state a `job` event carries (the fields of `GET jobs`). */
-export function jobsOf(j: JobEvent): JobsView {
-  const { snapshot_epoch, snapshot_seq, light_depth, light_dropped, heavy_depth, heavy_dropped, heavy_completed, heavy_failed, heavy_running } = j;
-  return { snapshot_epoch, snapshot_seq, light_depth, light_dropped, heavy_depth, heavy_dropped, heavy_completed, heavy_failed, heavy_running: heavy_running ?? null };
 }
 
 type Listener = (ev: UiEvent) => void;

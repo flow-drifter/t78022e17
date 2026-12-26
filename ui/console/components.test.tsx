@@ -927,11 +927,18 @@ describe("chart ranges, status windows, and queue labels", () => {
     const range: TimeSpan = { from: b0, to: b2 };
 
     // SystemStatus summary uses active jobs (waiting + running) across both lanes.
-    render(<SystemStatus demo={demo} data={data} range={range} onRangeChange={() => {}} />);
+    render(<SystemStatus demo={demo} data={data} range={preset(24)} onRangeChange={() => {}} />);
     const bgSummary = screen.getByText("Background jobs").closest("summary");
     expect(bgSummary).not.toBeNull();
     expect(within(bgSummary as HTMLElement).getByText(/3 active/)).toBeInTheDocument();
     expect(bgSummary).not.toHaveTextContent(/waiting/i);
+    cleanup();
+
+    // A range before the kept history has no counts, which isn't the same as no jobs.
+    const old: TimeSpan = { from: Date.parse("2026-01-01T00:00:00Z"), to: Date.parse("2026-01-01T01:00:00Z") };
+    render(<SystemStatus demo={demo} data={data} range={old} onRangeChange={() => {}} />);
+    expect(screen.getByText("Background jobs").closest("summary")).toHaveTextContent("Unavailable");
+    expect(screen.queryByText("Light lane waiting")).not.toBeInTheDocument();
     cleanup();
 
     // QueueDepthHistory heading, filters, tooltip, and single-lane isolation match active jobs.

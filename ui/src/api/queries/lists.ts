@@ -626,7 +626,6 @@ export function useBuildBundleNow() {
       stampOrder(await unwrap(client.POST("/api/ui/v1/bundles/{id}/build", { params: { path: { id } } }))),
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: ["bundles"] });
-      void qc.invalidateQueries({ queryKey: qk.jobs });
     },
   });
 }

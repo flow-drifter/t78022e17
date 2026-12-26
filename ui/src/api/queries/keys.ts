@@ -60,7 +60,6 @@ export const qk = {
   unifiClients: ["unifi", "clients"] as const,
   profileReach: (id: string, from: string, to: string, edge = "all") =>
     ["profiles", id, "reach", from, to, edge] as const,
-  jobs: ["jobs"] as const,
   browserLists: ["browser-lists"] as const,
   browserExtension: ["browser-extension"] as const,
   bundleStatus: ["bundles", "status"] as const,

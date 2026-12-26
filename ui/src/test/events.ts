@@ -61,8 +61,8 @@ export const truncatedRunFrame = (runs: RunLike[] = []) => feedRunFrame([...othe
 let lastRun = 0;
 const started = new Map<string, number>();
 
-/** Default `snapshot_epoch` shared by `fixtures/core.json`'s `/jobs` and `jobFrame`. */
-export const DEFAULT_JOBS_EPOCH = "test-jobs-epoch";
+/** The `snapshot_epoch` of `jobFrame`. */
+const DEFAULT_JOBS_EPOCH = "test-jobs-epoch";
 let lastJobSnapshotSeq = 1;
 
 /**

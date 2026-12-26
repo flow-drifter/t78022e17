@@ -1,5 +1,5 @@
 import type { components } from "@/api/schema";
-import type { Chart, JobsView } from "@/api/types";
+import type { Chart } from "@/api/types";
 import { label, QUEUE_DROP, QUEUE_STATE, QUEUE_WAIT, term } from "@/lib/terms";
 import type { AlertSummaryRef } from "./catalogue";
 import type { StepInterval } from "./metrics";
@@ -138,12 +138,11 @@ export function buildQueueDepthHistory(
 
 /**
  * Summarises background queue health, intervention conditions, windowed drops, and linked
- * open alerts from `GET /api/ui/v1/queues` + `GET /api/ui/v1/jobs`.
+ * open alerts from `GET /api/ui/v1/queues`, whose rows always include both lanes.
  * Intentionally excludes individual retry counts, next-retry timestamps, and internal job timings.
  */
 export function summarizeBackgroundQueues(
   queues: readonly QueueRow[] | undefined,
-  jobs: Pick<JobsView, "light_depth" | "heavy_depth" | "heavy_running"> | null | undefined,
   alerts: readonly AlertSummaryRef[] | undefined,
 ): BackgroundQueuesSummary {
   const openQueueAlerts = (alerts ?? []).filter(
@@ -246,15 +245,11 @@ export function summarizeBackgroundQueues(
 
   const lightRow = rows.find((r) => r.id === "light");
   const heavyRow = rows.find((r) => r.id === "heavy");
-  // Both lanes define active depth consistently as waiting + running (`ready + delayed + in_flight`),
-  // matching `queue_depth{queue=light|heavy}` and `/jobs` (`light_depth` + `heavy_depth` + running).
+  // Active is waiting + running in both lanes, as in `queue_depth{queue=light|heavy}`.
   const lightWaiting = lightRow ? lightRow.ready + lightRow.delayed : 0;
-  const lightInFlight = lightRow ? lightRow.inFlight : (jobs?.light_depth ?? 0);
-  const heavyWaiting = heavyRow ? heavyRow.ready + heavyRow.delayed : (jobs?.heavy_depth ?? 0);
-  const heavyRunning = heavyRow ? heavyRow.inFlight > 0 : Boolean(jobs?.heavy_running);
-  const lightActive = lightRow ? lightWaiting + lightInFlight : (jobs?.light_depth ?? 0);
-  const heavyInFlight = heavyRow ? heavyRow.inFlight : Number(heavyRunning);
-  const heavyActive = heavyWaiting + heavyInFlight;
+  const lightInFlight = lightRow?.inFlight ?? 0;
+  const heavyWaiting = heavyRow ? heavyRow.ready + heavyRow.delayed : 0;
+  const heavyInFlight = heavyRow?.inFlight ?? 0;
 
   const droppedByReason = [...dropTotals.entries()]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -262,11 +257,11 @@ export function summarizeBackgroundQueues(
   const droppedTotal = droppedByReason.reduce((sum, [, , count]) => sum + count, 0);
 
   return {
-    activeNow: lightActive + heavyActive,
+    activeNow: lightWaiting + lightInFlight + heavyWaiting + heavyInFlight,
     lightWaiting,
     lightInFlight,
     heavyWaiting,
-    heavyRunning,
+    heavyRunning: heavyInFlight > 0,
     rows,
     attentionRows: rows.filter((r) => r.needsIntervention),
     relatedAlerts: openQueueAlerts,
