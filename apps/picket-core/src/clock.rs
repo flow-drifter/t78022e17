@@ -355,6 +355,11 @@ impl<K: Ord + Clone> Starts<K> {
         Some(*self.starts.entry(key.clone()).or_insert(mono))
     }
 
+    /// The start noted for `key`.
+    pub fn get(&self, key: &K) -> Option<tokio::time::Instant> {
+        self.starts.get(key).copied()
+    }
+
     /// Keeps only the keys `keep` accepts (a deleted subject's start goes).
     pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
         self.starts.retain(|k, _| keep(k));

@@ -270,16 +270,23 @@ async fn an_edge_that_left_before_the_clock_stepped_back_is_offline() {
 }
 
 /// An edge added after core's start that hasn't connected yet has its delay from then, also when the
-/// clock steps back meanwhile.
+/// clock steps back meanwhile: the whole delay, and no more, though the time it was added is to come,
+/// or comes within the delay.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_edge_has_its_whole_delay_after_a_clock_step() {
     let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
     let c = common::start_core_at(plain(), &time).await;
     time.advance(Duration::from_secs(3 * 86_400));
-    let a = FakeEdge::registered(&c, "edge-a").await;
-    time.step_wall(-jiff::SignedDuration::from_mins(10));
-    picket_core::edges::status::watch_once(&c.state).await.unwrap();
-    assert!(!alert_open(&c, &format!("edge_offline:{}", a.id)).await);
+    for (name, back) in [("edge-a", 180), ("edge-b", 4)] {
+        let a = FakeEdge::registered(&c, name).await;
+        time.step_wall(-jiff::SignedDuration::from_mins(back));
+        let offline = format!("edge_offline:{}", a.id);
+        for (after, open) in [(0, false), (299, false), (2, true)] {
+            time.advance(Duration::from_secs(after));
+            picket_core::edges::status::watch_once(&c.state).await.unwrap();
+            assert_eq!(alert_open(&c, &offline).await, open, "{name}, {after} s later");
+        }
+    }
 }
 
 /// A session outlives a rename: an alert its next heartbeat raises has the edge's new name.
