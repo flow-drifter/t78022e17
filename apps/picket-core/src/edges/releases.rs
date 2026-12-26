@@ -150,14 +150,16 @@ impl Releases {
         !self.storage_failed() && self.offer.load().is_none()
     }
 
-    /// Whether the last registration failed only to store verified files, or did not commit.
+    /// Whether the last registration failed only to read the release or store its verified files, or
+    /// did not commit.
     pub fn storage_failed(&self) -> bool {
         self.storage_failed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Registers core's own release again, with growing pauses (30 s doubling to 15 min), while
-    /// the last registration failed only to store verified files; stops on success, on a
-    /// failure a check decided, or at shutdown. A storage failure (a directory sync, a full disk)
+    /// the last registration failed only to read the release or store its verified files; stops on
+    /// success, on a failure a check decided, or at shutdown. A storage failure (a failed read, a
+    /// directory sync, a full disk)
     /// withdraws the offer, as any failure does, but must not keep it withdrawn once storage
     /// recovers.
     pub async fn retry_while_storage_fails(self: std::sync::Arc<Self>, state: crate::state::SharedState) {
@@ -235,18 +237,25 @@ impl Releases {
         .await?;
         let mut files = BTreeMap::new();
         let mut failures = Vec::new();
+        // Whether a check refused anything: only then does the failure stand.
+        let mut refused = false;
         for (arch, r) in found {
             match r {
                 Ok(Some(f)) => {
                     files.insert(arch, f);
                 }
                 Ok(None) => {}
-                Err(e) => failures.push(format!("{arch}: {e}")),
+                Err(Bad::Refused(e)) => {
+                    refused = true;
+                    failures.push(format!("{arch}: {e}"));
+                }
+                Err(Bad::Unread(e)) => failures.push(format!("{arch}: {e}")),
             }
         }
+        let guard_unread = matches!(found_guard, Err(Bad::Unread(_)));
         let guard_file = match found_guard {
             Ok(g) => g,
-            Err(e) => {
+            Err(Bad::Refused(e) | Bad::Unread(e)) => {
                 tracing::warn!(
                     version,
                     arch = GUARD_ARCH,
@@ -282,14 +291,15 @@ impl Releases {
             failures.is_empty(),
         )
         .await?;
-        let guard_storage_failed = !guard_copy_err.is_empty() && guard_copy_err.iter().all(|(io, _)| *io);
+        let guard_storage_failed =
+            guard_unread || !guard_copy_err.is_empty() && guard_copy_err.iter().all(|(io, _)| *io);
         let guard_registered = select_registered_guard(version, guard_file, &guard_copy_err);
         let guard_offer = guard_registered.as_ref().map(GuardReleaseFile::offer);
-        // Fail closed either way; a storage failure alone is retried (no check refused the files).
+        // Fail closed either way; a failed read or copy alone is retried (no check refused the files).
         // Recovery stays pending until this registration's transaction commits: a database
         // failure below leaves the flag set, so the retry runs again.
         let edge_storage_failed =
-            failures.is_empty() && !copied.is_empty() && copied.iter().all(|(io, _)| *io);
+            !refused && !(failures.is_empty() && copied.is_empty()) && copied.iter().all(|(io, _)| *io);
         let storage_failed =
             edge_storage_failed || (failures.is_empty() && copied.is_empty() && guard_storage_failed);
         self.storage_failed
@@ -308,12 +318,17 @@ impl Releases {
                 .collect(),
         });
         let key = "release_invalid";
+        let title = if edge_storage_failed {
+            format!("The edge release {version} bundled with core can't be read or stored; core tries again")
+        } else {
+            format!("The edge release {version} bundled with core fails its signature check")
+        };
         let raise = (!failures.is_empty()).then(|| {
             RaiseSpec::new(
                 "release_invalid",
                 Severity::Critical,
                 key,
-                format!("The edge release {version} bundled with core fails its signature check"),
+                title,
                 serde_json::json!({"version": version, "failures": failures}),
             )
         });
@@ -512,7 +527,7 @@ fn log_registration_outcome(
     if resolve {
         tracing::info!(version, arches = ?registered.keys().collect::<Vec<_>>(), "edge release registered");
     } else if failed {
-        tracing::warn!(version, failures = ?failures, "the bundled edge release fails its check; no release offered");
+        tracing::warn!(version, failures = ?failures, "the bundled edge release can't be offered");
     }
     if let Some(g) = guard_offer {
         tracing::info!(
@@ -687,23 +702,49 @@ fn guard_release_dir(version: &str, arch: &str) -> String {
     format!("picket-unifi-guard-{version}-{arch}")
 }
 
+/// Why a bundled release can't be offered.
+enum Bad {
+    /// A check refused it. That stands: its files don't change while core runs.
+    Refused(String),
+    /// Its files couldn't be read, which says nothing about them: read again
+    /// ([`Releases::retry_while_storage_fails`]).
+    Unread(String),
+}
+
+impl From<std::io::Error> for Bad {
+    fn from(e: std::io::Error) -> Self {
+        // The checks of `picket_release` answer `InvalidData`; a missing file is an incomplete release.
+        match e.kind() {
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::NotFound => Bad::Refused(e.to_string()),
+            _ => Bad::Unread(format!("can't be read: {e}")),
+        }
+    }
+}
+
+fn not_a_file(what: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("expected a regular {what} file"),
+    )
+}
+
 fn verify_guard_file(
     dir: &Path,
     version: &str,
     arch: &str,
     keys: &[String],
-) -> Result<Option<GuardReleaseFile>, String> {
+) -> Result<Option<GuardReleaseFile>, Bad> {
     let dir = dir.join(guard_release_dir(version, arch));
     match dir.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-        Ok(m) if !m.is_dir() => return Err("invalid guard release directory".into()),
+        Err(e) => return Err(e.into()),
+        Ok(m) if !m.is_dir() => return Err(Bad::Refused("invalid guard release directory".into())),
         Ok(_) => {}
     }
     let open = |name: &str| -> std::io::Result<std::fs::File> {
         let path = dir.join(name);
         if !path.symlink_metadata()?.is_file() {
-            return Err(std::io::Error::other("expected a regular guard release file"));
+            return Err(not_a_file("guard release"));
         }
         std::fs::File::open(path)
     };
@@ -712,48 +753,44 @@ fn verify_guard_file(
         open(name)?.take(limit + 1).read_to_end(&mut bytes)?;
         Ok(bytes)
     };
-    let bytes = read("manifest.json", MAX_MANIFEST).map_err(|e| e.to_string())?;
-    let sig = read("manifest.json.minisig", MAX_SIGNATURE).map_err(|e| e.to_string())?;
-    let manifest =
-        GuardManifest::verify(&bytes[..], &sig[..], keys, version, arch).map_err(|e| e.to_string())?;
-    let bin = open(GUARD_BINARY).map_err(|e| e.to_string())?;
-    if !manifest.matches(bin).map_err(|e| e.to_string())? {
-        return Err(format!("{GUARD_BINARY} does not match signed guard manifest"));
+    let bytes = read("manifest.json", MAX_MANIFEST)?;
+    let sig = read("manifest.json.minisig", MAX_SIGNATURE)?;
+    let manifest = GuardManifest::verify(&bytes[..], &sig[..], keys, version, arch)?;
+    let bin = open(GUARD_BINARY)?;
+    if !manifest.matches(bin)? {
+        return Err(Bad::Refused(format!(
+            "{GUARD_BINARY} does not match signed guard manifest"
+        )));
     }
     Ok(Some(GuardReleaseFile {
         version: version.into(),
         arch: arch.into(),
         blake3: manifest.id().to_string(),
-        minisig: String::from_utf8(sig).map_err(|e| e.to_string())?,
+        minisig: String::from_utf8(sig).map_err(|e| Bad::Refused(e.to_string()))?,
         size: bytes.len() as u64,
         manifest,
     }))
 }
 
-fn scan(dir: &Path, version: &str, keys: &[String]) -> Vec<(String, Result<Option<ReleaseFile>, String>)> {
+fn scan(dir: &Path, version: &str, keys: &[String]) -> Vec<(String, Result<Option<ReleaseFile>, Bad>)> {
     ARCHES
         .iter()
         .map(|arch| (arch.to_string(), verify_file(dir, version, arch, keys)))
         .collect()
 }
 
-fn verify_file(
-    dir: &Path,
-    version: &str,
-    arch: &str,
-    keys: &[String],
-) -> Result<Option<ReleaseFile>, String> {
+fn verify_file(dir: &Path, version: &str, arch: &str, keys: &[String]) -> Result<Option<ReleaseFile>, Bad> {
     let dir = dir.join(release_dir(version, arch));
     match dir.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-        Ok(m) if !m.is_dir() => return Err("invalid release directory".into()),
+        Err(e) => return Err(e.into()),
+        Ok(m) if !m.is_dir() => return Err(Bad::Refused("invalid release directory".into())),
         Ok(_) => {}
     }
     let open = |name: &str| -> std::io::Result<std::fs::File> {
         let path = dir.join(name);
         if !path.symlink_metadata()?.is_file() {
-            return Err(std::io::Error::other("expected a regular release file"));
+            return Err(not_a_file("release"));
         }
         std::fs::File::open(path)
     };
@@ -762,15 +799,15 @@ fn verify_file(
         open(name)?.take(limit + 1).read_to_end(&mut bytes)?;
         Ok(bytes)
     };
-    let bytes = read("manifest.json", MAX_MANIFEST).map_err(|e| e.to_string())?;
-    let sig = read("manifest.json.minisig", MAX_SIGNATURE).map_err(|e| e.to_string())?;
-    let manifest = Manifest::verify(&bytes[..], &sig[..], keys, version, arch).map_err(|e| e.to_string())?;
-    manifest.verify_files(open).map_err(|e| e.to_string())?;
+    let bytes = read("manifest.json", MAX_MANIFEST)?;
+    let sig = read("manifest.json.minisig", MAX_SIGNATURE)?;
+    let manifest = Manifest::verify(&bytes[..], &sig[..], keys, version, arch)?;
+    manifest.verify_files(open)?;
     Ok(Some(ReleaseFile {
         version: version.into(),
         arch: arch.into(),
         blake3: manifest.id().to_string(),
-        minisig: String::from_utf8(sig).map_err(|e| e.to_string())?,
+        minisig: String::from_utf8(sig).map_err(|e| Bad::Refused(e.to_string()))?,
         size: bytes.len() as u64,
         manifest,
     }))

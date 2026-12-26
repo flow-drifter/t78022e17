@@ -1119,6 +1119,40 @@ async fn a_storage_failure_is_retried_until_the_release_is_offered_again() {
     let (_, _, restored) = edge.manifest(None).await;
     assert_eq!(restored["requests"]["install_now"]["id"], request);
 
+    // A binary that can't be read says nothing about its signature: read again later, and not refused.
+    let binary = rel
+        .path()
+        .join(VERSION)
+        .join(format!("picket-edge-{VERSION}-x86_64/picket-edge"));
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(
+        releases.register(&c.state).await.unwrap().is_none(),
+        "not offered"
+    );
+    assert!(releases.storage_failed(), "marked for another registration");
+    let alert = c
+        .state
+        .alerts
+        .get_by_key("release_invalid")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        alert.title.ends_with("can't be read or stored; core tries again"),
+        "{}",
+        alert.title
+    );
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pause = std::time::Duration::from_millis(10);
+    releases
+        .clone()
+        .retry_with_pauses(c.state.clone(), pause, pause)
+        .await;
+    assert!(
+        releases.offer().is_some() && !releases.storage_failed(),
+        "offered again"
+    );
+
     // A check's failure (another key's signature) is not a storage failure.
     let other = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     write_release(
