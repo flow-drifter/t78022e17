@@ -102,6 +102,9 @@ pub const MAX_CHAIN_EVIDENCE: usize = 16;
 pub const MEMO_ANSWERS: usize = 4096;
 /// Requests one validation may make (hickory bounds its depth; this bounds the breadth).
 pub const MAX_REQUESTS_PER_VALIDATION: u32 = 64;
+/// How often a DNSKEY or DS query answered with nothing is sent again. With a third of the replies empty,
+/// under 1 % of the checks still end with one.
+const EMPTY_RETRIES: usize = 4;
 
 // ---------------------------------------------------------------------------------------------
 // Outcomes
@@ -419,6 +422,19 @@ impl ChainCache {
     }
 }
 
+/// A reply that says whether there are records, or that there is no such name.
+fn usable_rcode(m: &Message) -> bool {
+    matches!(
+        m.metadata.response_code,
+        ResponseCode::NoError | ResponseCode::NXDomain
+    )
+}
+
+/// NOERROR with nothing in it: no records, and no SOA or proof that there are none.
+fn is_empty_reply(m: &Message) -> bool {
+    m.metadata.response_code == ResponseCode::NoError && m.answers.is_empty() && m.authorities.is_empty()
+}
+
 /// How long a chain answer may be cached: the smallest TTL of its records (an SOA's for a
 /// negative answer), capped.
 fn cache_ttl(m: &Message) -> u32 {
@@ -651,6 +667,8 @@ struct Trace {
     unreachable: bool,
     stale: bool,
     requests: u32,
+    /// The questions asked again as their reply was empty ([`Adapter::request_filled`]).
+    refilled: Vec<Query>,
     rcode: Option<String>,
     /// The logged answer's RRSIG validity boundaries (inception, expiration + 1): the receive
     /// times its verdict holds for.
@@ -1029,7 +1047,7 @@ impl Adapter {
                 ));
             }
         }
-        let (wire, by) = match self.request(&q).await {
+        let (wire, by) = match self.request_filled(&q).await {
             Ok(w) => w,
             Err(ResolveError::Unreachable(why)) => {
                 if let Ok(mut t) = self.trace.lock() {
@@ -1056,14 +1074,11 @@ impl Adapter {
                 t.stale = true;
             }
         }
-        match rcode {
-            ResponseCode::NoError | ResponseCode::NXDomain => {}
-            other => {
-                if is_fallback && let Ok(mut t) = self.trace.lock() {
-                    t.rcode = Some(rcode_text(other));
-                }
-                return Err(self.fail(format!("{} {}: {other}", q.name(), q.query_type())));
+        if !usable_rcode(&msg) {
+            if is_fallback && let Ok(mut t) = self.trace.lock() {
+                t.rcode = Some(rcode_text(rcode));
             }
+            return Err(self.fail(format!("{} {}: {rcode}", q.name(), q.query_type())));
         }
         if !is_fallback {
             self.shared.cache.put(key, wire.clone(), by, cache_ttl(&msg));
@@ -1074,6 +1089,34 @@ impl Adapter {
         }
         let wire = self.with_cut_shown(&q, wire).await;
         self.respond(&q, wire, false, Of::Chain)
+    }
+
+    /// Sends `q`, and again while the reply to a DNSKEY or DS query is empty ([`is_empty_reply`]), at most
+    /// [`EMPTY_RETRIES`] times. Resolvers sometimes answer so for a zone that has them (issue #2595), and
+    /// hickory calls a signed zone without them Bogus. Once per question: hickory asks for a zone's keys for
+    /// every signature, and a zone that never has them mustn't use up the check's requests. An empty reply stands when it is the last usable one.
+    async fn request_filled(&self, q: &Query) -> Result<(Vec<u8>, Option<Answered>), ResolveError> {
+        let mut got = self.request(q).await?;
+        let empty = |wire: &[u8]| Message::from_vec(wire).is_ok_and(|m| is_empty_reply(&m));
+        if !matches!(q.query_type(), RecordType::DNSKEY | RecordType::DS) || !empty(&got.0) {
+            return Ok(got);
+        }
+        if let Ok(mut t) = self.trace.lock() {
+            if t.refilled.iter().any(|r| same_question(r, q)) {
+                return Ok(got);
+            }
+            t.refilled.push(q.clone());
+        }
+        for _ in 0..EMPTY_RETRIES {
+            if !empty(&got.0) {
+                break;
+            }
+            match self.request(q).await {
+                Ok(again) if Message::from_vec(&again.0).is_ok_and(|m| usable_rcode(&m)) => got = again,
+                _ => break,
+            }
+        }
+        Ok(got)
     }
 
     /// Sends one query, counted and paced.
@@ -1111,8 +1154,8 @@ impl Adapter {
                 .ok()
                 .filter(|m| m.metadata.response_code == ResponseCode::NoError)
         };
-        let empty = |m: &Message| m.answers.is_empty() && m.authorities.is_empty();
-        let Some(mut m) = read(&wire).filter(|m| q.query_type() == RecordType::NS && empty(m)) else {
+        let Some(mut m) = read(&wire).filter(|m| q.query_type() == RecordType::NS && is_empty_reply(m))
+        else {
             return wire;
         };
         let ds = Query::query(q.name().clone(), RecordType::DS);

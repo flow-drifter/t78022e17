@@ -1767,6 +1767,112 @@ async fn a_signed_zone_without_a_ds_is_insecure_when_its_dnskey_is_missing() {
     assert_eq!(bogus_alerts(&s).await, 1);
 }
 
+/// Serves a world, but its first `empty` replies for one name and type are NOERROR with nothing in them,
+/// and the later ones `then`, if given.
+struct EmptyAtFirst {
+    world: ZoneResolver,
+    question: (&'static str, RecordType),
+    empty: usize,
+    then: Option<ResponseCode>,
+}
+
+#[async_trait::async_trait]
+impl picket_core::dnssec::validator::ChainResolver for EmptyAtFirst {
+    async fn query(
+        &self,
+        n: &hickory_proto::rr::Name,
+        t: RecordType,
+    ) -> Result<Vec<u8>, picket_core::dnssec::validator::ResolveError> {
+        let wire = self.world.query(n, t).await?;
+        let (name, qtype) = self.question;
+        if *n != name.parse().unwrap() || t != qtype {
+            return Ok(wire);
+        }
+        let rcode = match self.world.0.asked(name, &t.to_string()) > self.empty {
+            true => self.then,
+            false => Some(ResponseCode::NoError),
+        };
+        let Some(rcode) = rcode else { return Ok(wire) };
+        let mut m = Message::from_vec(&wire).unwrap();
+        m.answers.clear();
+        m.authorities.clear();
+        m.metadata.response_code = rcode;
+        Ok(m.to_vec().unwrap())
+    }
+}
+
+/// Issue #2595: a resolver that sometimes answers a zone's DNSKEY or DS query with nothing is asked again
+/// at once, so that one such reply makes no alert. A zone it never has them for stays Bogus.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_key_reply_is_asked_for_again() {
+    for qtype in [RecordType::DNSKEY, RecordType::DS] {
+        for (empty, then, want) in [
+            (0, None, "secure"),
+            (1, None, "secure"),
+            (4, None, "secure"),
+            (usize::MAX, None, "bogus"),
+            // A failed retry leaves the empty reply to be judged.
+            (1, Some(ResponseCode::ServFail), "bogus"),
+        ] {
+            let s = Setup::new(None).await;
+            s.c.state.dnssec.set_resolver(Arc::new(EmptyAtFirst {
+                world: ZoneResolver(s.world.clone()),
+                question: ("other.test.", qtype),
+                empty,
+                then,
+            }));
+            let wire = s.world.answer(&name("www.other.test."), RecordType::A);
+            s.post(s.logged("www.other.test", "A", wire, s.c.state.clock.now()))
+                .await;
+            s.run().await;
+            assert_eq!(s.outcome("www.other.test").await, want, "{qtype}, {empty} empty");
+            if want == "secure" {
+                assert_eq!(
+                    s.world.asked("other.test.", &qtype.to_string()),
+                    empty + 1,
+                    "{qtype}"
+                );
+            }
+        }
+    }
+}
+
+/// Issue #2595: a zone whose keys never come is Bogus also for an answer that needs them many times. Were
+/// each of its empty replies asked for again, the check would run out of requests and end without a verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_zone_without_keys_stays_bogus_however_often_they_are_needed() {
+    let s = Setup::new(None).await;
+    s.c.state.dnssec.set_resolver(Arc::new(EmptyAtFirst {
+        world: ZoneResolver(s.world.clone()),
+        question: ("test.", RecordType::DNSKEY),
+        empty: usize::MAX,
+        then: None,
+    }));
+    // An alias to a denial in the same zone, its signatures twice, as in a key rollover.
+    let mut m = s.world.answer_message(&name("alias-nx.test."), RecordType::A);
+    for section in [&mut m.answers, &mut m.authorities] {
+        let mut second = section.clone();
+        second.retain(|r| r.record_type() == RecordType::RRSIG);
+        for r in &mut second {
+            r.ttl -= 1;
+            if let RData::DNSSEC(hickory_proto::dnssec::rdata::DNSSECRData::RRSIG(g)) = &r.data {
+                let mut input = g.input().clone();
+                input.key_tag ^= 1;
+                r.data = RData::DNSSEC(hickory_proto::dnssec::rdata::DNSSECRData::RRSIG(
+                    hickory_proto::dnssec::rdata::RRSIG::from_sig(input, g.sig().to_vec()),
+                ));
+            }
+        }
+        section.extend(second);
+    }
+    s.post(s.logged("alias-nx.test", "A", m.to_vec().unwrap(), s.c.state.clock.now()))
+        .await;
+    s.run().await;
+    assert_eq!(s.outcome("alias-nx.test").await, "bogus");
+    let asked = s.world.asked("test.", "DNSKEY");
+    assert!(asked > 10, "the answer needs the keys often: {asked}");
+}
+
 /// The recorded replies of `dnssec_unsigned_replies.txt`. A query it doesn't hold fails.
 struct Recorded;
 
