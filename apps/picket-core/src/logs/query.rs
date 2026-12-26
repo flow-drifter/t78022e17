@@ -1713,6 +1713,7 @@ pub fn detail(
     core: &Connection,
     id: &str,
     now: jiff::Timestamp,
+    held: impl FnOnce(&str) -> Option<crate::edges::grants::HeldPolicy>,
 ) -> Result<Option<LogDetail>> {
     let now_s = crate::util::ts(&now);
     let Some((hour, edge, boot, seq)) = record::parse_record_id(id) else {
@@ -1840,7 +1841,13 @@ pub fn detail(
     let temporary_allow = if r.decision == "block" {
         let raw = crate::unifi::store::load_inputs_from(core)?;
         let inputs = crate::unifi::inputs_from_raw(raw, now);
-        Some(crate::edges::grants::eligibility_for_record(&model, &inputs, &r))
+        Some(crate::edges::grants::eligibility_for_record(
+            core,
+            &model,
+            &inputs,
+            &r,
+            held(&r.edge).as_ref(),
+        ))
     } else {
         None
     };

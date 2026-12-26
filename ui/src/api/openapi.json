@@ -31239,7 +31239,7 @@
                 }
               }
             },
-            "description": "`not_a_block`: the record is not a block with a block id; `profile_gone`: its profile no longer exists; `too_long`: over the profile's temporary_allows.max_duration; `too_many_grants`: as many grants as an edge's object carries already wait. Nothing was asked for. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`not_a_block`: the record is not a block with a block id; `profile_gone`: its profile no longer exists; `too_long`: over the profile's temporary_allows.max_duration; `config_held`: core holds back a newer configuration, and the one the edge runs doesn't permit this allow; `too_many_grants`: as many grants as an edge's object carries already wait. Nothing was asked for. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "content": {

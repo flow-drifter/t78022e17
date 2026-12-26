@@ -9,7 +9,9 @@
 //!   doesn't permit temporary allows (403 `forbidden`: `temporary_allows.self_service` is `false`
 //!   or `max_duration` is below [`MIN_DURATION_S`]), or a duration over the governing
 //!   `temporary_allows.max_duration` (409 `too_long`); a duration under [`MIN_DURATION_S`] or
-//!   another edge's record is 422. One record has one live grant: asking again while one waits or
+//!   another edge's record is 422. While core holds a newer config back, the one the edge runs must
+//!   permit the allow too, as the edge judges it by that one, and a refusal would be final (409
+//!   `config_held`). One record has one live grant: asking again while one waits or
 //!   is in force answers that one (`created: false`). At most [`MAX_WAITING`] grants wait per edge
 //!   (409 `too_many_grants`).
 //! - **Listed** in the edge's `granted_allows` while `requested`, unexpired and not revoked. It
@@ -291,7 +293,11 @@ fn new_grant_id() -> String {
 }
 
 /// `POST edges/{id}/allows` (module docs).
-pub async fn create(state: &AppState, edge: &str, body: GrantBody) -> CoreResult<GrantAnswer> {
+pub async fn create(
+    state: &crate::state::SharedState,
+    edge: &str,
+    body: GrantBody,
+) -> CoreResult<GrantAnswer> {
     if body.duration_s < MIN_DURATION_S {
         return Err(CoreError::Invalid(format!(
             "duration_s: at least {MIN_DURATION_S} seconds"
@@ -339,7 +345,15 @@ pub async fn create(state: &AppState, edge: &str, body: GrantBody) -> CoreResult
         .profile
         .clone()
         .ok_or_else(|| CoreError::ConflictCode("profile_gone", "the record names no profile".into()))?;
+    // Read first, and checked again in the transaction: so the publisher's decision below, whether it
+    // holds a config back, is about this revision.
     let (model, checked_revision) = state.config.model_at_revision().await?;
+    state
+        .edges
+        .publisher
+        .render(state, Some(BTreeSet::from([edge.to_owned()])))
+        .await?;
+    let held = HeldPolicy::of(&state.edges.publisher, edge);
     let clock = state.clock.clone();
     let (edge_s, record) = (edge.to_string(), body.record.clone());
     let duration_s = body.duration_s;
@@ -365,7 +379,7 @@ pub async fn create(state: &AppState, edge: &str, body: GrantBody) -> CoreResult
             let now_s = crate::util::ts(&now);
             let raw = crate::unifi::store::load_inputs_from(&tx)?;
             let inputs = crate::unifi::inputs_from_raw(raw, now);
-            authorize_grant_create(&model, &inputs, &edge_s, &rec, duration_s)?;
+            authorize_grant_create(&tx, &model, &inputs, &edge_s, &rec, duration_s, held.as_ref())?;
             // Only after the check above: a duration without a limit overflows the timestamp.
             let expires = crate::util::ts(
                 &(now + jiff::SignedDuration::from_secs(crate::util::sat_i64(duration_s))),
@@ -670,6 +684,78 @@ enum PolicyRefusal {
     NotPermitted(String),
 }
 
+/// Whose temporary-allow settings count.
+#[derive(Clone, Copy)]
+enum PolicyOf<'a> {
+    /// The saved configuration's.
+    Saved(&'a crate::config::model::Model),
+    /// A config's that an edge runs.
+    Running(&'a picket_api::edge_config::EdgeConfig),
+}
+
+impl<'a> PolicyOf<'a> {
+    fn of(self, profile: &str) -> Option<&'a picket_api::edge_config::TemporaryAllows> {
+        match self {
+            PolicyOf::Saved(m) => m.profiles.get(profile).map(|p| &p.edge.temporary_allows),
+            PolicyOf::Running(c) => c.profiles.get(profile).map(|p| &p.temporary_allows),
+        }
+    }
+}
+
+/// The policy of an edge whose newest config core holds back.
+pub struct HeldPolicy {
+    /// Why core holds it.
+    why: String,
+    /// What the edge is served instead; `None` when it gets no policy, and so no grants.
+    running: Option<std::sync::Arc<super::publish::Published>>,
+}
+
+impl HeldPolicy {
+    /// `edge`'s, or `None` when core holds nothing back.
+    pub fn of(publisher: &super::publish::Publisher, edge: &str) -> Option<Self> {
+        let (served, decision) = publisher.served(edge);
+        let held = decision.held?;
+        Some(Self {
+            why: held.message,
+            running: served.filter(|_| decision.update.is_none()),
+        })
+    }
+
+    fn refusal(&self, what: &str) -> CoreError {
+        CoreError::ConflictCode(
+            "config_held",
+            format!(
+                "core holds back a newer configuration for this edge, and {what}. {}",
+                self.why
+            ),
+        )
+    }
+
+    /// What the config the edge runs allows `device`, under the assignment it was sent with.
+    fn evaluate(
+        &self,
+        c: &rusqlite::Connection,
+        model: &crate::config::model::Model,
+        inputs: &crate::unifi::Inputs,
+        issued: &crate::unifi::Issued,
+        device: &GrantDevice<'_>,
+        profile: &str,
+    ) -> CoreResult<EvaluatedPolicy> {
+        let Some(p) = &self.running else {
+            return Err(self.refusal("the edge gets no temporary allows meanwhile"));
+        };
+        let sent = match p.manifest.assignment.as_ref().filter(|l| l.id != issued.lease.id) {
+            Some(l) => crate::unifi::store::assignment_body(c, &p.edge, &l.id)?
+                .and_then(|(body, _)| serde_json::from_slice::<picket_api::unifi::Assignment>(&body).ok()),
+            None => None,
+        };
+        let assignment = sent.as_ref().unwrap_or(&issued.assignment);
+        let policy = PolicyOf::Running(&p.config);
+        evaluate_governing(model, policy, inputs, &p.edge, assignment, device, profile)
+            .map_err(|_| self.refusal("the one it runs doesn't permit this temporary allow"))
+    }
+}
+
 /// The device a temporary allow is for, as its query had it.
 struct GrantDevice<'a> {
     mac: &'a str,
@@ -682,14 +768,15 @@ struct GrantDevice<'a> {
 /// ask this, so Core never makes an allow that it refuses at its next check.
 fn evaluate_governing(
     model: &crate::config::model::Model,
+    policy: PolicyOf<'_>,
     inputs: &crate::unifi::Inputs,
     edge: &str,
-    issued: &crate::unifi::Issued,
+    assignment: &picket_api::unifi::Assignment,
     device: &GrantDevice<'_>,
     block_profile: &str,
 ) -> Result<EvaluatedPolicy, PolicyRefusal> {
     let (mut governing, authorised) = governing_profiles_for(
-        &issued.assignment,
+        assignment,
         inputs.snapshots.get(edge).map(|s| s.inventory.as_ref()),
         device.mac,
         device.network,
@@ -714,10 +801,9 @@ fn evaluate_governing(
         limiting_profile_name: display_name(block_profile),
     };
     for id in governing {
-        let Some(p) = model.profiles.get(&id) else {
+        let Some(allows) = policy.of(&id) else {
             return Err(PolicyRefusal::ProfileGone(id));
         };
-        let allows = &p.edge.temporary_allows;
         let max_duration_s = allows.max_duration.as_secs().min(BYPASS_MAX_DURATION_S);
         if !allows.self_service || max_duration_s < MIN_DURATION_S {
             return Err(PolicyRefusal::NotPermitted(id));
@@ -738,14 +824,17 @@ fn evaluate_governing(
 }
 
 /// Evaluates whether a temporary allow may be requested for `rec` on `edge` under `model` and
-/// `inputs`. Shared between `POST edges/{id}/allows` enforcement and `GET logs/{id}` eligibility
+/// `inputs`, and under the config the edge runs while core holds a newer one back (`held`): the second
+/// result, when that one permits less time. Shared between `POST edges/{id}/allows` enforcement and `GET logs/{id}` eligibility
 /// preview so the UI never reimplements Core policy rules.
 fn evaluate_grant_policy(
+    c: &rusqlite::Connection,
     model: &crate::config::model::Model,
     inputs: &crate::unifi::Inputs,
     edge: &str,
     rec: &crate::logs::record::Rec,
-) -> CoreResult<EvaluatedPolicy> {
+    held: Option<&HeldPolicy>,
+) -> CoreResult<(EvaluatedPolicy, Option<EvaluatedPolicy>)> {
     let has_block_id =
         rec.decision == "block" && rec.reason.as_ref().and_then(|r| r.block_id.as_deref()).is_some();
     if !has_block_id {
@@ -793,7 +882,17 @@ fn evaluate_grant_policy(
         network: rec.network.as_deref(),
         client_ip: &rec.client_ip,
     };
-    evaluate_governing(model, inputs, edge, &issued, &device, profile_id).map_err(|refusal| match refusal {
+    let saved = PolicyOf::Saved(model);
+    let eval = evaluate_governing(
+        model,
+        saved,
+        inputs,
+        edge,
+        &issued.assignment,
+        &device,
+        profile_id,
+    )
+    .map_err(|refusal| match refusal {
         PolicyRefusal::ProfileGone(id) => {
             CoreError::ConflictCode("profile_gone", format!("profile {id:?} no longer exists"))
         }
@@ -804,17 +903,25 @@ fn evaluate_grant_policy(
             "profile {id:?} doesn't permit temporary allows: the edge would \
              revoke the allow at its next check"
         )),
-    })
+    })?;
+    let running = held
+        .map(|h| h.evaluate(c, model, inputs, &issued, &device, profile_id))
+        .transpose()?
+        .filter(|r| r.max_duration_s < eval.max_duration_s);
+    Ok((eval, running))
 }
 
 /// Evaluates temporary-allow eligibility for a logged block record (`GET logs/{id}`).
 pub fn eligibility_for_record(
+    c: &rusqlite::Connection,
     model: &crate::config::model::Model,
     inputs: &crate::unifi::Inputs,
     rec: &crate::logs::record::Rec,
+    held: Option<&HeldPolicy>,
 ) -> TemporaryAllowEligibility {
-    match evaluate_grant_policy(model, inputs, &rec.edge, rec) {
-        Ok(eval) => {
+    match evaluate_grant_policy(c, model, inputs, &rec.edge, rec, held) {
+        Ok((eval, running)) => {
+            let eval = running.unwrap_or(eval);
             let limited = eval.max_duration_s < BYPASS_MAX_DURATION_S;
             TemporaryAllowEligibility {
                 eligible: true,
@@ -841,13 +948,15 @@ pub fn eligibility_for_record(
 /// UniFi assignment, or when device identity (verified MAC), profile authorisation, or any
 /// governing profile's `temporary_allows` policy is missing.
 fn authorize_grant_create(
+    c: &rusqlite::Connection,
     model: &crate::config::model::Model,
     inputs: &crate::unifi::Inputs,
     edge: &str,
     rec: &crate::logs::record::Rec,
     duration_s: u64,
+    held: Option<&HeldPolicy>,
 ) -> CoreResult<()> {
-    let eval = evaluate_grant_policy(model, inputs, edge, rec)?;
+    let (eval, running) = evaluate_grant_policy(c, model, inputs, edge, rec, held)?;
     if duration_s > eval.max_duration_s {
         return Err(CoreError::ConflictCode(
             "too_long",
@@ -856,6 +965,14 @@ fn authorize_grant_create(
                 eval.max_duration_s, eval.limiting_profile
             ),
         ));
+    }
+    if let (Some(h), Some(r)) = (held, running)
+        && duration_s > r.max_duration_s
+    {
+        return Err(h.refusal(&format!(
+            "the one it runs permits temporary allows of at most {} seconds",
+            r.max_duration_s
+        )));
     }
     Ok(())
 }
@@ -1007,7 +1124,15 @@ fn evaluate_pending_grant(
         network: row.network.as_deref(),
         client_ip: &row.client_ip,
     };
-    match evaluate_governing(model, inputs, &row.edge_id, issued, &device, profile_id) {
+    match evaluate_governing(
+        model,
+        PolicyOf::Saved(model),
+        inputs,
+        &row.edge_id,
+        &issued.assignment,
+        &device,
+        profile_id,
+    ) {
         Ok(eval) => PendingDecision::Allow {
             max_duration_s: eval.max_duration_s,
         },
