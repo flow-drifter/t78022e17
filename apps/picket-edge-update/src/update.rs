@@ -328,6 +328,10 @@ impl Run<'_> {
                 format!("{MAX_INTERRUPTED} attempts to install {version} were cut off after the switch"),
             );
         }
+        // The same request may try again: nothing is known against the release.
+        if let Some(why) = &self.settings.unread {
+            return fail(stage::STAGE, format!("{why}; it may name the release's key"));
+        }
         let manifest =
             match release::authenticate(&pending, &self.settings.release_keys, &self.sys.host_arch()) {
                 Ok(manifest) => manifest,

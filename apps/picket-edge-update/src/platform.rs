@@ -102,6 +102,9 @@ pub struct Settings {
     pub release_keys: Vec<String>,
     /// Why defaults replaced something from `edge.json`, for the journal.
     pub notes: Vec<String>,
+    /// Why `edge.json`, though it is there, couldn't be read (`Update` only). The keys it may name are
+    /// unknown then, so no release is judged by the others.
+    pub unread: Option<String>,
 }
 
 impl Settings {
@@ -113,6 +116,7 @@ impl Settings {
             ssd_mount: SsdMount::FallbackParent,
             release_keys: default_release_keys(),
             notes: Vec::new(),
+            unread: None,
         }
     }
 
@@ -392,7 +396,7 @@ pub fn check_ssd_dir(layout: &Layout, ssd_dir: &str, data_dir: &str) -> Result<(
 }
 
 /// Reads the settings. `Install` and `Units` refuse a bad `edge.json`; `Update` falls back to the
-/// defaults and notes why. `data_dir`, if given, takes the place of the file's: an update keeps the
+/// defaults and notes why, or says that it can't be read ([`Settings::unread`]). `data_dir`, if given, takes the place of the file's: an update keeps the
 /// directory it runs in, whatever `edge.json` says since.
 pub fn load_settings(
     root: &Root,
@@ -419,7 +423,7 @@ pub fn load_settings(
         },
         Err(e) if purpose != Purpose::Update => return Err(e),
         Err(e) => {
-            s.notes.push(format!("{e}; using the defaults"));
+            s.unread = Some(e.to_string());
             return Ok(s);
         }
     };
@@ -462,7 +466,8 @@ pub fn load_settings(
         match purpose {
             Purpose::Update => match edge_json_trusted(root, layout, sys) {
                 Ok(()) => s.release_keys = keys,
-                Err(why) => s.notes.push(format!(
+                Err(NotTrusted::Unread(why)) => s.unread = Some(why),
+                Err(NotTrusted::Refused(why)) => s.notes.push(format!(
                     "not trusting release_keys in {}: {why}; using the compiled-in key",
                     layout.edge_json
                 )),
@@ -526,25 +531,43 @@ fn read_edge_json(root: &Root, layout: &Layout) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// Why the updater doesn't take `edge.json`'s keys.
+#[derive(Debug)]
+pub enum NotTrusted {
+    /// Someone other than root could have written them.
+    Refused(String),
+    /// That couldn't be looked at.
+    Unread(String),
+}
+
 /// `edge.json` and every directory above it must be root-owned and writable by root alone, so
 /// picket-edge can't have chosen the keys the updater trusts (edge.md §2, security.md §3).
-pub fn edge_json_trusted(root: &Root, layout: &Layout, sys: &dyn System) -> std::result::Result<(), String> {
-    let dir = Dir::open(root, layout.config_dir).map_err(|e| format!("{}: {e}", layout.config_dir))?;
+pub fn edge_json_trusted(
+    root: &Root,
+    layout: &Layout,
+    sys: &dyn System,
+) -> std::result::Result<(), NotTrusted> {
+    let dir = Dir::open(root, layout.config_dir)
+        .map_err(|e| NotTrusted::Unread(format!("{}: {e}", layout.config_dir)))?;
     let (file, meta) = dir
         .open_regular("edge.json")
-        .map_err(|e| format!("{}: {e}", layout.edge_json))?;
+        .map_err(|e| NotTrusted::Unread(format!("{}: {e}", layout.edge_json)))?;
     drop(file);
-    check_root_only(sys, &meta, Path::new(layout.edge_json), false)?;
+    check_root_only(sys, &meta, Path::new(layout.edge_json), false).map_err(NotTrusted::Refused)?;
     if meta.nlink() != 1 {
-        return Err(format!("{} has more than one hard link", layout.edge_json));
+        return Err(NotTrusted::Refused(format!(
+            "{} has more than one hard link",
+            layout.edge_json
+        )));
     }
     let mut p = PathBuf::from(layout.config_dir);
     loop {
-        let meta = std::fs::symlink_metadata(root.real(&p)).map_err(|e| format!("{}: {e}", p.display()))?;
+        let meta = std::fs::symlink_metadata(root.real(&p))
+            .map_err(|e| NotTrusted::Unread(format!("{}: {e}", p.display())))?;
         if !meta.file_type().is_dir() {
-            return Err(format!("{} isn't a directory", p.display()));
+            return Err(NotTrusted::Refused(format!("{} isn't a directory", p.display())));
         }
-        check_root_only(sys, &meta, &p, false)?;
+        check_root_only(sys, &meta, &p, false).map_err(NotTrusted::Refused)?;
         if !p.pop() {
             break;
         }

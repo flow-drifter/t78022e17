@@ -326,6 +326,65 @@ fn untrusted_settings_cannot_choose_the_release_key() {
     }
 }
 
+/// An `edge.json` that is there but can't be read may name the key of the release: the attempt ends
+/// without a verdict on it, and an interrupted update is rolled back all the same. Only a missing file
+/// means the defaults.
+#[test]
+fn an_unreadable_edge_json_ends_the_attempt_and_blocks_no_release() {
+    let w = installed();
+    let before = unit_texts(&w);
+    w.release("1.5.0", None);
+    let file = w.real("/data/picket/etc/edge.json");
+    let kept = file.with_extension("kept");
+    std::fs::rename(&file, &kept).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    w.pending("1.5.0", Some("req-1"), false);
+    let r = failed(&w, stage::STAGE);
+    assert_eq!(r.request_id.as_deref(), Some("req-1"));
+    assert!(!crate::api::blocks_reinstall(
+        r.outcome,
+        r.stage.as_deref(),
+        &r.version
+    ));
+    assert_unchanged(&w, &before);
+
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&kept, &file).unwrap();
+    w.pending("1.5.0", Some("req-1"), false);
+    let r = result(w.update());
+    assert_eq!(r.outcome, Outcome::Ok, "{r:?}");
+    assert_eq!(w.current().as_deref(), Some("1.5.0"));
+
+    // Missing: the compiled-in key, which didn't sign this one.
+    w.release("1.6.0", None);
+    std::fs::remove_file(&file).unwrap();
+    w.pending("1.6.0", Some("req-2"), false);
+    failed(&w, stage::VERIFY);
+}
+
+#[test]
+fn an_unreadable_edge_json_leaves_the_rollback_of_an_interrupted_update() {
+    let w = installed();
+    w.sys.st.borrow_mut().ready = Ready::Except(vec!["1.5.0".into()]);
+    w.sys.fail("systemctl reenable picket-edge.service", 4);
+    w.release("1.5.0", None);
+    w.pending("1.5.0", Some("req-1"), false);
+    failed(&w, stage::ROLLBACK);
+    assert!(w.snapshot_exists());
+    w.sys.st.borrow_mut().ready = Ready::All;
+    let file = w.real("/data/picket/etc/edge.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    crate::update::run(&crate::update::Env {
+        root: &w.root,
+        sys: &w.sys,
+        data_dir: None,
+    })
+    .unwrap();
+    assert!(!w.snapshot_exists(), "rolled back");
+    assert_eq!(w.current().as_deref(), Some("1.4.0"));
+}
+
 /// A fault of the host while staging (here the staging directory can't be given to root, as on
 /// a filesystem that turned read-only; a full disk fails the copy the same way) ends the run at
 /// `stage`, not `verify`, and the same release installs once the fault is gone (#167).
