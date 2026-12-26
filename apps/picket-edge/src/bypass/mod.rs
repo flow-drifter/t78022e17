@@ -2274,7 +2274,13 @@ impl Bypass {
     }
 
     /// Judges one grant of core's, before anything is written: the allow to make, `Some(Ok(None))`
-    /// when `existing` holds it already, a refusal code, or `None` when it has expired.
+    /// when `existing` holds it already, a refusal code, or `None` to leave it open: it has expired, or
+    /// the active policy refuses or shortens it while another config is `waiting` to be activated,
+    /// under which core made it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "judges one grant against one captured ActiveState snapshot"
+    )]
     fn evaluate_single_grant(
         edge: &Edge,
         active_state: &crate::edge::ActiveState,
@@ -2283,6 +2289,7 @@ impl Bypass {
         now: Timestamp,
         existing: &[StoredAllow],
         made_count: usize,
+        waiting: bool,
     ) -> Option<Result<Option<StoredAllow>, &'static str>> {
         if existing.iter().any(|a| a.allow_id == g.id) {
             return Some(Ok(None));
@@ -2318,12 +2325,16 @@ impl Bypass {
             AllowKind::Dns,
             g.profile.as_deref(),
         ) else {
-            return Some(Err("bypass_off"));
+            return (!waiting).then_some(Err("bypass_off"));
         };
         let refs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
         let Some(lim) = limits(&refs, AllowKind::Dns) else {
-            return Some(Err("bypass_off"));
+            return (!waiting).then_some(Err("bypass_off"));
         };
+        let ends = ends_by(now, lim.max_duration);
+        if waiting && ends < expires {
+            return None;
+        }
         if existing.len() + made_count >= crate::allows::MAX_ALLOWS {
             return Some(Err("limit"));
         }
@@ -2341,7 +2352,7 @@ impl Bypass {
             block_ttl: None,
             addresses: vec![],
             created_at: now,
-            expires_at: expires.min(ends_by(now, lim.max_duration)),
+            expires_at: expires.min(ends),
             extra: Default::default(),
         })))
     }
@@ -2353,7 +2364,16 @@ impl Bypass {
     /// edge holds no allow for is left out (core stops listing it). An `Err` (no synchronised
     /// clock, no active config, no usable UniFi assignment, the write failed) reports nothing: the
     /// grants are tried again with the next object, and one saved already counts as `made` then.
-    pub async fn grant(&self, edge: &Edge, grants: &[GrantedAllow]) -> anyhow::Result<Vec<(String, String)>> {
+    ///
+    /// Core judged the grants by `config`, the one its manifest names. While the edge still runs
+    /// another, a grant that the running policy refuses or would shorten is left out as well, and
+    /// judged again once `config` is active. At its expiry it ends in either case.
+    pub async fn grant(
+        &self,
+        edge: &Edge,
+        grants: &[GrantedAllow],
+        config: Option<&str>,
+    ) -> anyhow::Result<Vec<(String, String)>> {
         let _g = self.ops.lock().await;
         if !edge.clock.synced() {
             anyhow::bail!("the edge's clock isn't synchronised yet");
@@ -2371,12 +2391,14 @@ impl Bypass {
         ) {
             anyhow::bail!("no usable UniFi assignment ({why})");
         }
+        let waiting = config.is_some_and(|c| active_state.config_version.as_deref() != Some(c));
         let now = Timestamp::now();
         let all = edge.allows.list();
         let mut out: Vec<(String, String)> = Vec::new();
         let mut made: Vec<StoredAllow> = Vec::new();
         for g in grants.iter().take(picket_api::edge_config::MAX_GRANTED_ALLOWS) {
-            let Some(res) = Self::evaluate_single_grant(edge, &active_state, &rt, g, now, &all, made.len())
+            let Some(res) =
+                Self::evaluate_single_grant(edge, &active_state, &rt, g, now, &all, made.len(), waiting)
             else {
                 continue;
             };
@@ -9681,7 +9703,7 @@ pub(crate) mod tests {
         };
 
         let err = bypass
-            .grant(&edge, std::slice::from_ref(&g))
+            .grant(&edge, std::slice::from_ref(&g), None)
             .await
             .expect_err("grant must bail instead of refusing when assignment is unusable");
         assert!(err.to_string().contains("assignment"), "{err}");
@@ -9692,7 +9714,7 @@ pub(crate) mod tests {
 
         // Once a valid assignment lease is restored, the same grant succeeds.
         crate::testkit::hold(&edge, a, CONFIG);
-        let results = bypass.grant(&edge, &[g]).await.expect("grant succeeds");
+        let results = bypass.grant(&edge, &[g], None).await.expect("grant succeeds");
         assert_eq!(
             results,
             vec![(
@@ -10487,7 +10509,7 @@ pub(crate) mod tests {
         };
 
         let res = bypass
-            .grant(&edge, &[g_ll, g_overlap, g_no_link])
+            .grant(&edge, &[g_ll, g_overlap, g_no_link], None)
             .await
             .expect("grant batch runs");
         assert_eq!(

@@ -117,13 +117,15 @@ pub trait RequestHandler: Send + Sync {
     async fn revoke_allows(&self, edge: &Edge, list: &RevokedAllows) -> anyhow::Result<()>;
     /// `granted_allows` (UI need A-26): make the allows the edge holds none for yet
     /// ([`crate::bypass::Bypass::grant`]); what became of each, `made` or a refusal code. An
-    /// `Err` records nothing (tried again with the next object).
+    /// `Err` records nothing (tried again with the next object). `config` is the id of the config
+    /// that the manifest with the grants names.
     async fn grant_allows(
         &self,
         edge: &Edge,
         grants: &[GrantedAllow],
+        config: Option<&str>,
     ) -> anyhow::Result<Vec<(String, String)>> {
-        Arc::clone(&edge.bypass).grant(edge, grants).await
+        Arc::clone(&edge.bypass).grant(edge, grants, config).await
     }
 }
 
