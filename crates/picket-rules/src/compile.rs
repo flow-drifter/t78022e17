@@ -3,6 +3,8 @@
 //! guardrail, and the flag-level decision the DNS-blocked-name conditions use.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use crate::adguard::{MatchTarget, URL_PREFIX, pattern_ascii_regex, shortcut_present};
 use crate::analysis::{Budget, IPV4_TEXT, IPV6_TEXT, build_regex, may_match, running_work};
@@ -257,9 +259,24 @@ pub fn has_scoped_audience(rule: &Rule) -> bool {
     (positive_client || positive_tag) && !broad_range
 }
 
-/// A single-label key with a subdomain flag: `||com^`, `*.zip^`, `.com^` (block or allow).
+/// Top-level names that networks use without delegation.
+const LOCAL_TLDS: [&str; 5] = ["corp", "home", "internal", "lan", "local"];
+
+/// A top-level domain with a subdomain flag: `||com^`, `*.zip^`, `.com^` (block or allow), one of
+/// [`LOCAL_TLDS`], or a number, which also matches the addresses that end in it. Another name of one
+/// label, such as malware's `||aynfksddnnfwkd^`, covers next to nothing.
 pub fn is_whole_tld(rule: &Rule) -> bool {
-    rule.kind == Kind::Name && !rule.key.contains('.') && rule.flags.intersects(Flags::ALL_SUBS)
+    let key = rule.key.as_str();
+    if rule.kind != Kind::Name || key.contains('.') || !rule.flags.intersects(Flags::ALL_SUBS) {
+        return false;
+    }
+    // The Public Suffix List has every delegated domain, some only below it (`*.ck`, `co.za`).
+    static DELEGATED: OnceLock<HashSet<&str>> = OnceLock::new();
+    let delegated = DELEGATED.get_or_init(|| {
+        let rules = crate::psl::bundled().rules().iter().filter(|r| r.icann);
+        rules.filter_map(|r| r.rule.rsplit('.').next()).collect()
+    });
+    delegated.contains(key) || LOCAL_TLDS.contains(&key) || key.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The work that running a pattern on the probe names may take: enough for a regex of half a megabyte, three
@@ -481,6 +498,12 @@ mod tests {
         assert!(is_broad(&rule("||com^")));
         assert!(is_broad(&rule("||zip^")));
         assert!(is_broad(&rule("*.com^")));
+        for tld in ["COM", "com.", "lan", "corp", "ck", "xn--p1ai", "рф", "arpa", "1"] {
+            assert!(is_broad(&rule(&format!("||{tld}^"))), "{tld}");
+        }
+        for label in ["aynfksddnnfwkd", "khh5cmzh5q7yp7th", "v5t5z6a55ksmt3oh", "comm"] {
+            assert!(!is_broad(&rule(&format!("||{label}^"))), "{label}");
+        }
         assert!(!is_broad(&rule("|com^")));
         assert!(!is_broad(&rule("||example.com^")));
         assert!(is_broad(&rule("||*^")));
