@@ -979,6 +979,55 @@ fn a_wildcard_alias_keeps_its_proof_when_its_target_has_no_data() {
     }
 }
 
+/// #2597: who signs the kept SOA counts as a zone whose proofs stay, but only at or above the SOA's owner.
+#[test]
+fn only_a_zone_at_or_above_the_soa_signs_for_its_proofs() {
+    // (the signers of the SOA at x.example.com, the zones whose proofs stay)
+    let cases: [(&[&str], &[&str]); 5] = [
+        (&["example.com"], &["example.com"]),
+        (&["x.example.com", "example.com"], &["example.com"]),
+        (&["x.example.com"], &[]),
+        (&["other.net", "y.example.com", "a.x.example.com"], &[]),
+        (&[], &[]),
+    ];
+    for (signers, want) in cases {
+        let mut m = Msg::response(ID, "host.x.example.com", rtype::HTTPS, 0);
+        let owner = n("x.example.com");
+        m.rr(
+            2,
+            &owner,
+            rtype::SOA,
+            300,
+            &soa(&n("ns.example.com"), &n("h.example.com"), 1, 60),
+        );
+        for s in signers {
+            m.rr(2, &owner, rtype::RRSIG, 300, &rrsig(rtype::SOA, 3, 300, s));
+        }
+        for zone in ["example.com", "other.net", "y.example.com"] {
+            m.rr(
+                2,
+                &n(&format!("abcdef.{zone}")),
+                rtype::NSEC3,
+                60,
+                &nsec3(&[rtype::A]),
+            );
+        }
+        let s = check(&m, "host.x.example.com", rtype::HTTPS).unwrap();
+        let kept: Vec<String> = decode(s.wire())
+            .authorities
+            .iter()
+            .filter(|r| r.record_type() == hickory_proto::rr::RecordType::NSEC3)
+            .map(|r| r.name.to_string())
+            .collect();
+        let want: Vec<String> = match want {
+            // y.example.com is below example.com.
+            [_] => vec!["abcdef.example.com.".into(), "abcdef.y.example.com.".into()],
+            _ => vec![],
+        };
+        assert_eq!(kept, want, "{signers:?}");
+    }
+}
+
 #[test]
 fn ipv4_mapped_answers() {
     let mut m = Msg::response(ID, "mapped.example", rtype::AAAA, 0);
