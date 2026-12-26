@@ -1906,6 +1906,7 @@ function NetworkPolicyEditor({
               options={options(FW_MODE)}
               onChange={(v) => patchDraft({ destination: v === "enforce" || v === "monitor" ? v : "off" })}
             />
+            {policyRow.enforce_warning && <small>{policyRow.enforce_warning}</small>}
           </div>
           {destination !== "off" && (
             <>

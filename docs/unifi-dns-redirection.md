@@ -52,7 +52,8 @@ An edge also sets the destination access of each UniFi network, by the network's
 destinations; Enforce opens destinations only above a verified UniFi block. Picket itself blocks no
 destination: UniFi's `Block All` does, and Enforce lets through what a lookup opened. Use the action
 *Reject* for it: with *Block*, refused connections time out
-([Changing UniFi firewall rules](unifi-firewall-changes.md)).
+([Changing UniFi firewall rules](unifi-firewall-changes.md)). Enforce can't work on a guest network
+([Guest networks](#guest-networks)).
 
 An edge sets at most 64 network policies and redirects at most 64 networks; each redirected network
 is one NAT intent in that edge's own manifest. A routed (VPN) network is never redirected over
@@ -269,6 +270,13 @@ page and can't sign in. This affects every guest network with a portal, whether 
 not, and Picket raises no alert for it. For guests, use a network with a profile and a Wi-Fi password
 instead of the portal. Letting guests who haven't signed in through would give them UniFi's resolver,
 which Picket doesn't filter (#2096).
+
+**Enforce can't work on a guest network in the `Hotspot` zone.** UniFi puts a jump of its own below the
+administrator's policies in the zone's internet chain. It leads to a chain that accepts guests who have
+signed in and drops all others. Picket's rule would accept traffic before that check, so the helper
+holds it back: the network's destination state is `unavailable`, and the reason names the guest portal.
+**Guests have no internet access while a block covers the network, whichever mode is set.** Use Monitor
+or Off, or move the network to another zone. The jump is UniFi's and can't be changed or removed.
 
 - **Other networks** stay `redirect` as long as the helper can show that their packets can't carry
   the mark. While the rule is there, each pass also reads `ebtables` (`broute`, `nat`, `filter`)

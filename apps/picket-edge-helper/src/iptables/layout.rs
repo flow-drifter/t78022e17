@@ -32,6 +32,9 @@ pub const POLICY_TAG: &str = "FIREWALL_POLICY";
 pub const PREDEF_TAG: &str = "PREDEF_FW_RULE";
 /// UniFi's Object rules (edge-unifi.md §4).
 pub const OBJECT_TAGS: [&str; 2] = ["GEN_BLK_FP", "GEN_ALW_FP"];
+/// Accepts guests who have signed in at UniFi's portal and drops all others. UniFi jumps to it from a
+/// guest zone's External chain, below the administrator's policies.
+const PORTAL_CHAIN: &str = "UBIOS_AUTHORIZED_GUESTS_USER";
 pub const UNIFI_FORWARD_IN: &str = "UBIOS_FORWARD_IN_USER";
 pub const LOCAL_ZONED_SUFFIX: &str = "local_zoned_subnets";
 
@@ -1382,6 +1385,9 @@ fn proven_block(base: &Base<'_>, i: usize) -> bool {
 /// their own insertion point. Administrator rules above the block run first, as without Picket;
 /// administrator denies below it are listed as guards. A block whose source set can't be read
 /// leaves the network without a place: which rule is its block would be a guess.
+///
+/// A chain with UniFi's jump to its guest portal is unsafe wherever the jump is and whatever the block
+/// is: with none yet, or one for some connection states, completing it is no help either.
 pub fn place_network(t: &Table, iface: &str, scopes: &Scopes) -> NetPlace {
     let (ca, shadowed, scan_end) = place_with_index(t, iface);
     let (chain, end) = match (&ca, scan_end) {
@@ -1391,6 +1397,23 @@ pub fn place_network(t: &Table, iface: &str, scopes: &Scopes) -> NetPlace {
     let Some(c) = t.chain(chain) else {
         return NetPlace::plain(CatchAll::Unknown(format!("no chain {chain}")), shadowed, iface);
     };
+    let mut p = place_in_chain(t, c, (&ca, end, shadowed), iface, scopes);
+    let portal = |s: &&Spec| s.target_name() == Some(PORTAL_CHAIN) && may_see(s.in_if.as_ref(), iface);
+    if Base::of(c).specs.iter().any(portal) {
+        p.unsafe_reason = Some(picket_helper_api::helper::GUEST_PORTAL.into());
+    }
+    p
+}
+
+/// [`place_network`] in the interface's zone→External chain `c`, whose own catch-all is `ca`.
+fn place_in_chain(
+    t: &Table,
+    c: &Chain,
+    (ca, end, shadowed): (&CatchAll, usize, bool),
+    iface: &str,
+    scopes: &Scopes,
+) -> NetPlace {
+    let chain = &c.name;
     let base = Base::of(c);
     let specs = &base.specs;
     // The network's own block above the chain's catch-all (or final state-limited policy), if any.
@@ -1444,12 +1467,12 @@ pub fn place_network(t: &Table, iface: &str, scopes: &Scopes) -> NetPlace {
                 Some(i),
             )
         }
-        None => match &ca {
+        None => match ca {
             CatchAll::At { index, .. } => (
                 ca.clone(),
                 (*index..specs.len()).find(|&i| !base.opaque[i] && !is_log(specs[i])),
             ),
-            _ => return NetPlace::plain(ca, shadowed, iface),
+            _ => return NetPlace::plain(ca.clone(), shadowed, iface),
         },
     };
     let mut p = NetPlace::plain(catch_all, shadowed, iface);

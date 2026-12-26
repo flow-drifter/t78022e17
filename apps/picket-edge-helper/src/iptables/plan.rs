@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use ipnet::IpNet;
 use picket_helper_api::FwMode;
-use picket_helper_api::helper::{IfName, sets};
+use picket_helper_api::helper::{GUEST_PORTAL, IfName, sets};
 
 use super::layout::{self, CatchAll, DNS6, FWD, Found, MON, NetPlace, OUR_CHAINS, Scopes, is_ours};
 use super::model::{Chain, Table, norm_text};
@@ -211,8 +211,16 @@ impl IfFinding {
         }
         self.place.unsafe_reason.as_deref()
     }
+    /// An `enforce` network that UniFi's guest portal decides for ([`layout::place_network`]): no jump,
+    /// whatever its block is.
+    fn held_by_portal(&self) -> bool {
+        self.mode == FwMode::Enforce && self.place.unsafe_reason.as_deref() == Some(GUEST_PORTAL)
+    }
     /// Why the network has no jump, if it has none.
     pub fn reason(&self) -> Option<String> {
+        if self.held_by_portal() {
+            return Some(GUEST_PORTAL.into());
+        }
         match &self.catch_all {
             CatchAll::Unknown(r) => Some(r.clone()),
             CatchAll::Partial { chain } if self.mode != FwMode::Enforce => Some(format!(
@@ -225,6 +233,9 @@ impl IfFinding {
     /// block), `no_block` (nothing refuses the network's traffic: UniFi decides), `unavailable`
     /// (no jump, or not in place), or `partial` (a state-limited last policy).
     pub fn state(&self) -> &'static str {
+        if self.held_by_portal() {
+            return "unavailable";
+        }
         match &self.catch_all {
             CatchAll::Unknown(_) => "unavailable",
             CatchAll::Partial { .. } => "partial",
@@ -246,14 +257,16 @@ impl IfFinding {
     /// one, which has no `fw_catch_all`, is reported here.
     pub fn layout_unknown(&self) -> bool {
         match self.catch_all {
+            _ if self.held_by_portal() => true,
             CatchAll::Unknown(_) => true,
             CatchAll::Partial { .. } => self.mode != FwMode::Enforce,
             CatchAll::At { .. } => self.withheld().is_some(),
         }
     }
-    /// The `fw_catch_all` finding: only for `enforce` interfaces.
+    /// The `fw_catch_all` finding: only for `enforce` interfaces, and not where UniFi's guest portal
+    /// holds the jump back: no change to the block helps there.
     pub fn found(&self) -> Option<Found> {
-        if self.mode != FwMode::Enforce {
+        if self.mode != FwMode::Enforce || self.held_by_portal() {
             return None;
         }
         match &self.catch_all {
