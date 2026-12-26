@@ -1006,9 +1006,6 @@ fn snapshot_alert_for_edge(
     };
     let key = format!("{kind}:{edge}");
     want.insert(key.clone());
-    if open.contains(&(key.clone(), true)) {
-        return None;
-    }
     let observed_s = observed.map(|o| crate::util::ts(&o));
     let detail = serde_json::json!({"edge": edge, "observed_at": observed_s, "max_age_s": c.max_age_s});
     Some(RaiseSpec::new(kind, severity, key, title, detail).edge(edge))
@@ -1051,7 +1048,7 @@ pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
                 if let Some(spec) =
                     snapshot_alert_for_edge(c, edge_name, times.get(&c.edge), &open, now, &mut want)
                 {
-                    alerts.raise_in(&tx, &spec, &mut ch)?;
+                    alerts.raise_or_refresh_in(&tx, &spec, &mut ch)?;
                 }
             }
             // Open alerts come first, so new ones only take the room they leave. A problem without
