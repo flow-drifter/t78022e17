@@ -781,3 +781,39 @@ async fn an_accept_whose_runs_all_fail_is_given_up() {
     .await;
     assert_eq!(newest_run(&c, "f").await["status"], "held");
 }
+
+/// An accept whose feed changed right before its run was stored is tried again, not only at the next
+/// start.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accept_whose_feed_changes_during_its_run_is_tried_again() {
+    use picket_core::feeds::ingest::{IngestJob, Work};
+    let (srv, body) = list_server().await;
+    let time = at("2026-11-21T10:00:00Z");
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    let held = held_update(&c, &body).await;
+    let (run, blob) = (held["id"].as_i64().unwrap(), held["blob"].as_str().unwrap());
+    // The runs of the edit wait: this test takes the accept's steps itself.
+    let _blocked = block(&c, "first");
+    blocked(&c, "first").await;
+    let mut def = daily("f");
+    def["format_options"] = json!({"domains_as": "exact", "strict_hostnames": true});
+    update_feed(&c, "f", def).await;
+    exec(
+        &c,
+        &format!("UPDATE feed_state SET accept_run = {run} WHERE feed_id = 'f'"),
+    )
+    .await;
+    let guard = picket_core::feeds::JobGuard::new(c.state.clone(), "f");
+    let work = Work::Accept {
+        run_id: run,
+        blob: blob.into(),
+    };
+    let mut job = IngestJob::new(c.state.clone(), "f", work, guard);
+    step_to_final(&mut job).await;
+    // What the edit lets through has to be reviewed for this bundle.
+    replays::put_bundle(&c, "passes", "allow", &["f"]).await;
+    assert_eq!(job.step().await.unwrap(), Step::Done);
+    assert_eq!(newest_run(&c, "f").await["status"], "held");
+    let pending = c.state.feeds.accept_pending("f");
+    assert!(pending.is_some_and(|a| a.run == run && !a.running));
+}
