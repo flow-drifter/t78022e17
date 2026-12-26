@@ -3476,6 +3476,34 @@ mod tests {
         // An ancestor that exists and isn't one: the range must cover the name below that.
         let (q, m) = reply(RecordType::A, &[matching(gap, &[]), covering(NAME, true)]);
         assert!(opt_out_gap(&q, &m));
+
+        // This zone denies the DS of a name further down: it must show that none lies between.
+        let from_above = |m: Message| {
+            let (outcome, why) = outcome_of(&DnsResponse::from_message(m).map_err(NetError::from));
+            let refused = why.as_deref() == Some(DS_UNPROVED);
+            assert_eq!(refused, outcome == Some(Outcome::Bogus), "{why:?}");
+            refused
+        };
+        let ds = |records: &[Vec<Record>]| {
+            let (_, mut m) = reply(RecordType::DS, records);
+            m.authorities.iter_mut().for_each(|r| r.proof = Proof::Secure);
+            m
+        };
+        let unproved = [matching(ZONE, &apex), covering(NAME, true)];
+        assert!(from_above(ds(&unproved)));
+        assert!(!from_above(ds(&[
+            matching(ZONE, &apex),
+            covering(NAME, true),
+            covering(gap, true)
+        ])));
+        assert!(!from_above(ds(&[matching(ZONE, &apex), covering(NAME, false)])));
+        assert!(!from_above(ds(&[
+            matching(ZONE, &apex),
+            matching(NAME, &[RecordType::NS])
+        ])));
+        let (_, mut m) = reply(RecordType::A, &unproved);
+        m.authorities.iter_mut().for_each(|r| r.proof = Proof::Secure);
+        assert!(!from_above(m), "another question");
     }
 
     fn judged(proofs: &[Proof]) -> Result<DnsResponse, NetError> {

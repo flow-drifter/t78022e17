@@ -295,6 +295,22 @@ fn a_run_cut_short_while_deleting_is_finished_by_the_next() {
     }
 }
 
+/// Picket installed anew over a data directory that a run cut short had yet to delete: both go.
+#[test]
+fn a_new_install_after_a_run_cut_short_can_be_removed_too() {
+    let (w, before) = installed();
+    w.sys.st.borrow_mut().crash_at = Some(("uninstall_data".into(), 1));
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&w, yes()))).unwrap_err();
+    w.sys.set_owner("/data/picket/var.uninstalled", 880, 880);
+    assert!(w.exists("/data/picket/var.uninstalled/state.json"));
+    w.write_edge_json(None);
+    w.install("1.4.0", false).unwrap();
+    write_mode(w.real("/data/picket/var/state.json"), "{}", 0o640);
+    let (r, text) = run(&w, yes());
+    r.unwrap();
+    assert_eq!(tree(&w), before, "{text}");
+}
+
 #[test]
 fn only_the_matching_flag_goes_on_without_unifi_or_an_access_point() {
     for (step, unifi) in [

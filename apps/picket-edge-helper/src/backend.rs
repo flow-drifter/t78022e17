@@ -355,6 +355,26 @@ mod tests {
 
     use super::*;
 
+    /// Without its rules file the helper starts with no rules, so only a missing one counts as none.
+    #[test]
+    fn a_state_file_that_cant_be_read_is_not_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, b"{}").unwrap();
+        // Its folder is a file.
+        let b = RealBackend::new(file);
+        assert!(b.read_file("rules.json", 100).is_err());
+        assert!(b.open_file("rules.json").is_err());
+        assert!(b.remove_file("rules.json").is_err());
+        // As large as allowed.
+        let b = RealBackend::new(dir.path().to_path_buf());
+        assert_eq!(b.read_file("file", 2).unwrap().unwrap(), b"{}");
+        assert_eq!(
+            b.read_file("file", 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
     #[test]
     fn state_files_are_written_atomically_and_privately() {
         let dir = tempfile::tempdir().unwrap();

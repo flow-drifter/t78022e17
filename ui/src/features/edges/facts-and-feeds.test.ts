@@ -21,6 +21,7 @@ import {
   releaseNextWords,
   releaseOf,
   resolveControllerPin,
+  summarizeDeviceProtection,
   summarizeEdgePoliciesForDelete,
   unavailableCapabilities,
   validateEdgeIntField,
@@ -29,7 +30,7 @@ import {
 import { bundlesOf, declaredOption, feedState, FEED_STATE, importMismatch, sum } from "@/features/feeds/state";
 import { MAX_TTL_S, scopeRefusal } from "@/features/lookup-providers/policy";
 import { withValueAt } from "@/features/lists/value";
-import type { BundleDef, EdgeStatusView, FeedStatus, LookupProviderDef, PolicyRow, ProfileDef } from "@/api/types";
+import type { BundleDef, EdgeStatusView, FeedStatus, LookupProviderDef, PolicyRow, ProfileDef, UnifiDeviceView, UnifiEdgeStatus } from "@/api/types";
 
 describe("edge facts and release wording", () => {
   it("validates edge key fingerprints and formats arbitrary detail payloads", () => {
@@ -252,6 +253,62 @@ describe("edge facts and release wording", () => {
       "device tags",
       "NAT rules",
     ]);
+  });
+
+  it("calls a device's assignment active only when the gateway runs it", () => {
+    const device = (over: object = {}) =>
+      ({
+        edge: "e1",
+        generation: "g1",
+        adoption: "adopted",
+        effective: [
+          { edge: "e2", assignment: "a9", ordinary: { profile: "guests" }, named: { profiles: [] } },
+          { edge: "e1", assignment: "a1", ordinary: { profile: "kids" }, named: { profiles: ["home"] } },
+        ],
+        ...over,
+      }) as unknown as UnifiDeviceView;
+    const status = (over: object = {}) =>
+      ({
+        edge: "e1",
+        controller: { generation: "g1" },
+        site: { freshness: "fresh" },
+        state: "active",
+        assignment: "a1",
+        applied: "a1",
+        waiting: null,
+        ...over,
+      }) as unknown as UnifiEdgeStatus;
+    const profiles = [{ id: "kids", name: "Children" }] as ProfileDef[];
+    const summary = (edgeUnifi: UnifiEdgeStatus | undefined, over: object = {}) => {
+      const s = summarizeDeviceProtection({ device: device(), edgeUnifi, edgeOnline: true, profiles, ...over });
+      return [s.statusLabel, s.isActiveOnGateway, s.warnings.map((w) => w.title)];
+    };
+    expect(summary(status())).toEqual(["Active on gateway", true, []]);
+    const good = summarizeDeviceProtection({ device: device(), edgeUnifi: status(), profiles });
+    expect([good.ordinaryLabel, good.namedLabels]).toEqual(["Children", ["home"]]);
+
+    const stale = { site: { freshness: "stale" } };
+    for (const [over, label, active, warnings] of [
+      [{ state: "expired" }, "Expired", false, ["Assignment lease expired"]],
+      [{ site: { freshness: "expired" } }, "Expired", false, ["Assignment lease expired"]],
+      [{ controller: { generation: "g2" } }, "Inventory outdated", false, ["Controller replaced"]],
+      [{ waiting: { reason: "A list is missing", profiles: ["kids"] } }, "Held", false, ["Assignment held back"]],
+      [{ state: "missing" }, "No assignment", false, ["No active assignment"]],
+      [{ site: { freshness: "missing" } }, "No assignment", false, ["No active assignment"]],
+      [{ state: "pending" }, "Pending activation", false, ["Not yet active on gateway"]],
+      [{ applied: "a0" }, "Pending activation", false, ["Not yet active on gateway"]],
+      [{ applied: null }, "Pending activation", false, ["Not yet active on gateway"]],
+      [stale, "Stale", true, ["Site inventory is stale"]],
+    ] as const) {
+      expect(summary(status(over)), JSON.stringify(over)).toEqual([label, active, warnings]);
+    }
+    expect(summary(status(), { edgeOnline: false })).toEqual(["Offline (last active)", false, ["Gateway offline"]]);
+    expect(summary(status(), { device: device({ adoption: "pending" }) })).toEqual(["Pending adoption", false, ["Pending adoption"]]);
+    expect(summary(status(), { device: device({ adoption: null }) })).toEqual(["Adoption unverified", false, ["Adoption unverified"]]);
+    // Without the gateway's status nothing says that the assignment is active.
+    expect(summary(undefined, { statusLoading: true })).toEqual(["Checking assignment", false, []]);
+    expect(summary(undefined, { statusError: new Error("down") })).toEqual(["Status unavailable", false, ["Assignment status unavailable"]]);
+    expect(summary(undefined)).toEqual(["Unverified", false, ["No controller status"]]);
   });
 
   it("names a guest network UniFi answers before sign-in in the deletion summary", () => {

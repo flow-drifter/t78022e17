@@ -589,6 +589,29 @@ mod tests {
         assert!(ctrl_lock.try_exists().unwrap());
     }
 
+    /// A lock counts only while its path still leads to the file that is locked: another run may have
+    /// removed it, and a third one made a new one.
+    #[test]
+    fn a_lock_file_that_was_replaced_is_not_the_locked_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONTROLLER_LOCK_FILENAME);
+        let aside = dir.path().join("aside");
+        fs::write(&path, b"").unwrap();
+        let opened = fs::metadata(&path).unwrap();
+        assert!(lock_path_matches_open_file(&path, &opened).unwrap());
+        fs::rename(&path, &aside).unwrap();
+        assert!(!lock_path_matches_open_file(&path, &opened).unwrap(), "removed");
+        std::os::unix::fs::symlink(&aside, &path).unwrap();
+        assert!(
+            !lock_path_matches_open_file(&path, &opened).unwrap(),
+            "a link to it"
+        );
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"").unwrap();
+        assert!(!lock_path_matches_open_file(&path, &opened).unwrap(), "a new one");
+        assert!(lock_path_matches_open_file(&aside.join("below"), &opened).is_err());
+    }
+
     #[test]
     fn a_lock_another_run_keeps_is_given_up_on() {
         let tmp = tempfile::tempdir().unwrap();
