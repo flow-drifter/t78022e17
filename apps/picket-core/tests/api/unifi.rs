@@ -888,6 +888,58 @@ async fn an_old_snapshot_expires() {
     assert_eq!(alerts["items"], json!([]), "{alerts}");
 }
 
+/// An open alert about an old snapshot names its edge as it is called now, without being raised
+/// again, and a round that changes nothing about it writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_snapshot_alert_follows_its_edges_name() {
+    let time = picket_core::clock::ManualTime::new();
+    let (c, e1, _e2) = setup_at(json!({"refresh_s": 60, "max_age_s": 900}), &time).await;
+    let (st, v) = post_read(&c, &e1, &read("r1", time.now(), true, "Emma")).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    for (kind, name) in [
+        ("unifi_snapshot_stale", "Attic"),
+        ("unifi_snapshot_expired", "Cellar"),
+    ] {
+        let open = async || {
+            check(&c).await;
+            let (_, v) = get(&c, &format!("/alerts?kind={kind}&state=open")).await;
+            let items = v["items"].as_array().unwrap().clone();
+            assert_eq!(items.len(), 1, "{kind}: {v}");
+            items[0].clone()
+        };
+        // Stale at 180 s and expired at 900 s.
+        time.advance(Duration::from_secs(500));
+        let raised = open().await;
+        let mut def = c.state.config.model().await.unwrap().edges[&e1.id].clone();
+        def.name = name.into();
+        update_edge(&c, &e1.id, &def).await;
+        let renamed = open().await;
+        assert!(
+            renamed["title"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("Edge {name}: ")),
+            "{renamed}"
+        );
+        for field in ["id", "count", "last_seen", "details"] {
+            assert_eq!(renamed[field], raised[field], "{kind}: {field}");
+        }
+        let sql = |sql: &'static str| {
+            c.state.db.write(move |db| {
+                db.execute_batch(sql)?;
+                Ok::<_, picket_core::error::CoreError>(())
+            })
+        };
+        sql("CREATE TRIGGER no_update BEFORE UPDATE ON alerts
+             BEGIN SELECT RAISE(FAIL, 'an alert was written'); END")
+        .await
+        .unwrap();
+        time.advance(Duration::from_secs(1));
+        assert_eq!(open().await, renamed, "{kind}");
+        sql("DROP TRIGGER no_update").await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_controller_edit_is_refused() {
     let (c, edge, _) = setup(json!({"url":"https://console.example"})).await;
