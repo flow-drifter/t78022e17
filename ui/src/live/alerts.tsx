@@ -2422,6 +2422,16 @@ function reportedFailures(alert: Alert): string[] {
   return [...new Set(wholeFailures(failures.filter((f): f is string => typeof f === "string" && f.length > 0)))];
 }
 
+/** How many names an `edge_names_skipped` alert is about, and since when. */
+function skippedNames(alert: Alert): FactRow[] {
+  const { skipped, since } = asRecord(alert.details);
+  if (alert.kind !== "edge_names_skipped" || typeof skipped !== "number" || typeof since !== "string") return [];
+  return [
+    { label: "Names skipped", value: fmt(skipped) },
+    { label: "Skipped since", value: timestamp(since) },
+  ];
+}
+
 function GenericAlertSummary({
   alert,
   edges,
@@ -2448,6 +2458,7 @@ function GenericAlertSummary({
     { label: "Occurrences", value: fmt(alert.count) },
     { label: "First seen", value: timestamp(alert.first_seen) },
     { label: "Last seen", value: relativeTime(alert.last_seen) },
+    ...skippedNames(alert),
   ];
   if (alert.edge) rows.push({ label: "Gateway", value: edgeName(edges, alert.edge) });
   if (!omitSteps && networkId) {

@@ -27844,6 +27844,7 @@
                 "edge_helper_unreachable",
                 "edge_ssd_unavailable",
                 "edge_name_reader_down",
+                "edge_names_skipped",
                 "edge_state_not_saved",
                 "edge_update_result_unread",
                 "edge_diag_off_ssd",

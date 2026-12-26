@@ -7,19 +7,22 @@
 
 use base64::Engine as _;
 use picket_api::logs::EventRecord;
-use picket_api::session::{NameReaderStatus, SensorStats};
+use picket_api::session::{Heartbeat, NameReaderStatus, SensorStats};
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::alerts::{MAX_PER_EDGE_KIND, RaiseSpec, Severity};
+use crate::alerts::{Alerts, Changes, MAX_PER_EDGE_KIND, RaiseSpec, Severity, open_by_dedupe_keys};
 use crate::error::{CoreError, CoreResult};
 use crate::logs::decode::event_str;
 use crate::state::AppState;
 
 /// The alert's kind, and the event's that raises it.
 pub const KIND: &str = picket_api::logs::event_kind::BLOCKED_NAME_REACHED;
+
+/// The kind of the alert for names that weren't checked.
+const SKIPPED: &str = "edge_names_skipped";
 
 /// A new token, shown this once.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -206,4 +209,60 @@ pub fn alert(tx: &Transaction<'_>, edge: &str, e: &EventRecord) -> rusqlite::Res
     .edge(edge)
     .occurrences(connections);
     Ok(Some(spec))
+}
+
+/// Raises the alert if the gateway's reader skipped names since the last stored heartbeat, as too many
+/// came at once. Called before `hb` is stored in the same transaction, so each name counts once, also across
+/// a restart of core. Without an earlier heartbeat there is nothing to compare with.
+pub fn raise_skipped_in(
+    alerts: &Alerts,
+    tx: &Transaction<'_>,
+    edge: &str,
+    edge_name: &str,
+    hb: &Heartbeat,
+    ch: &mut Changes,
+) -> rusqlite::Result<()> {
+    let Some(total) = hb.name_reader.as_ref().map(|r| r.dropped).filter(|n| *n > 0) else {
+        return Ok(());
+    };
+    let before: Option<String> = tx
+        .prepare_cached("SELECT heartbeat_json FROM edge_status WHERE edge_id = ?1")?
+        .query_row([edge], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let Some(before) = before.and_then(|j| serde_json::from_str::<Heartbeat>(&j).ok()) else {
+        return Ok(());
+    };
+    // The edge counts from 0 after its start, and after the reader was off.
+    let told = before
+        .name_reader
+        .filter(|_| before.boot == hb.boot)
+        .map_or(0, |r| r.dropped);
+    let new = total.checked_sub(told).unwrap_or(total);
+    if new == 0 {
+        return Ok(());
+    }
+    let key = format!("{SKIPPED}:{edge}");
+    let open = open_by_dedupe_keys(tx, std::slice::from_ref(&key))?
+        .pop()
+        .map(|a| a.details);
+    let had = |k: &str| open.as_ref().and_then(|d| d.get(k));
+    let skipped = had("skipped")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+        .saturating_add(new);
+    let since = had("since")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let since = since.unwrap_or_else(|| alerts.now_ts());
+    let spec = RaiseSpec::new(
+        SKIPPED,
+        Severity::Warning,
+        key,
+        format!("Edge {edge_name}: too many new connections at once to check every name"),
+        json!({ "edge": edge, "skipped": skipped, "since": since }),
+    )
+    .edge(edge);
+    alerts.raise_in(tx, &spec, ch)?;
+    Ok(())
 }

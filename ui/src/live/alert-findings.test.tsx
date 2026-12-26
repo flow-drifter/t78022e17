@@ -44,7 +44,7 @@ function makeDetail(overrides: Partial<AlertDetail["alert"]>): AlertDetail {
 }
 
 describe("Alert catalogue fixture sync (#1332 check 2)", () => {
-  it("matches the OpenAPI alert kind enum with all 100 kinds", () => {
+  it("matches the OpenAPI alert kind enum with every kind", () => {
     const params = openapi.paths["/api/ui/v1/alerts"].get.parameters;
     const kindParam = params.find((p) => "name" in p && p.name === "kind");
     const enumKinds =
@@ -53,7 +53,7 @@ describe("Alert catalogue fixture sync (#1332 check 2)", () => {
         : [];
     const fixtureKinds = alertKindsFixture.map((k) => k.kind).sort((a, b) => a.localeCompare(b));
     expect(fixtureKinds).toEqual(enumKinds);
-    expect(fixtureKinds).toHaveLength(102);
+    expect(fixtureKinds).toHaveLength(103);
     for (const expected of [
       "guard_missing",
       "network_cleanup_failed",
@@ -63,6 +63,29 @@ describe("Alert catalogue fixture sync (#1332 check 2)", () => {
     ]) {
       expect(fixtureKinds).toContain(expected);
     }
+  });
+});
+
+describe("Skipped names of connections", () => {
+  it("shows how many and since when", async () => {
+    const detail = makeDetail({
+      id: 141,
+      kind: "edge_names_skipped",
+      type: "operational",
+      area: "health",
+      edge: "e1",
+      title: "Edge e1: too many new connections at once to check every name",
+      details: { edge: "e1", skipped: 1234, since: "2026-12-20T10:00:00.000Z" },
+    });
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [detail.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/141", body: detail },
+    ]);
+
+    renderLive("/alerts/141");
+
+    expect((await screen.findByText("Names skipped")).closest("div")).toHaveTextContent("1,234");
+    expect(screen.getByText("Skipped since")).toBeInTheDocument();
   });
 });
 

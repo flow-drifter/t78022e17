@@ -217,6 +217,14 @@ while Core holds a newer config back, with the same exception as for a sensor's 
 and its totals. If it hasn't worked steadily for two minutes, the edge reports `name_reader_down` with the reason, which
 raises `edge_name_reader_down` two minutes later. One that keeps stopping counts as not working. So silence isn't taken for "nothing found".
 
+A name that waited over 5 minutes counts as skipped, like one a full queue had no room for. If names were
+skipped, Core raises `edge_names_skipped` at the next heartbeat it stores. It takes the number from the
+growth of the edge's total since the heartbeat stored before, so nothing counts twice and a restart of
+Core loses nothing. The first heartbeat Core stores of an edge only gives it a total to compare with.
+Further ones go into the same alert, with their sum and since when. Only an admin
+resolves it, as names that were skipped stay unchecked. After that new ones
+open it again and count from 0.
+
 **Names under load.** The trial lost up to 21% of the names at 1,000 connections a second, because the client
 used the same source ports again within the 5 seconds for which Suricata remembers a connection whose end it
 can't see. With the change to Suricata a new SYN begins a new connection. In a network namespace all
@@ -235,7 +243,8 @@ can't see. With the change to Suricata a new SYN begins a new connection. In a n
   gateway sees it.
 - For the reader on the gateway: traffic within one network, which isn't routed, other ports than 80 and
   443, and a QUIC connection that uses the same ports as another within a few seconds.
-- More than about 200 names a second for long: the rest is counted as not judged.
+- More than about 200 names a second for so long that the queue is full: the rest is counted as not
+  judged, and an alert says so.
 
 ## Alternatives
 

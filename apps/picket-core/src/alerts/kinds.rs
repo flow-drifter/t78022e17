@@ -625,6 +625,16 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
+        "edge_names_skipped",
+        O,
+        H,
+        "Names of connections skipped",
+        "More new connections came at once than an edge can check, so the reader of connection names skipped some. If a blocked name was among them, no alert told of it. DNS blocking and the firewall aren't affected. The alert counts the skipped names until you resolve it.",
+        EVENT,
+        ByHand,
+        NotRaised,
+    ),
+    k(
         "edge_state_not_saved",
         O,
         H,
@@ -1816,7 +1826,7 @@ mod tests {
             .filter(|d| d.resolves == ByHand)
             .map(|d| d.kind)
             .collect();
-        assert_eq!(by_hand.len(), 20, "{by_hand:?}");
+        assert_eq!(by_hand.len(), 21, "{by_hand:?}");
     }
 
     /// Every edge condition's alert waits for its delay (`edges::status::condition_alerts`

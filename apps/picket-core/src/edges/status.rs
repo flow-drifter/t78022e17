@@ -2107,6 +2107,9 @@ pub async fn on_heartbeat(
             if interfaces_json.is_some() {
                 cols.push(("interfaces_json", &interfaces_json));
             }
+            // Apply alert updates atomically in this transaction.
+            let mut ch = Changes::default();
+            crate::edges::sensor::raise_skipped_in(&alerts, &tx, &edge_id, &edge_name, &hb2, &mut ch)?;
             upsert_status(&tx, &edge_id, &cols)?;
             replace_external_health(&tx, &edge_id, &hb2.external_health)?;
             if let Some(Some(old)) = stored
@@ -2120,8 +2123,6 @@ pub async fn on_heartbeat(
             if let Some(u) = &hb2.update {
                 fx.update = reconcile_update(&tx, &edge_id, update_record(u, now))?;
             }
-            // Apply alert updates atomically in this transaction.
-            let mut ch = Changes::default();
             // Not `now`: what is acknowledged may have been committed while this write waited.
             let acked_at = clock.now_ts();
             fx.acked = crate::edges::requests::ack_revoke_list(
