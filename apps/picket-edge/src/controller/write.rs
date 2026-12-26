@@ -9,8 +9,9 @@
 //!   membership change stopped (or failed) after one of its requests went through is
 //!   `accepted` with the error: the read-back and later reads say what took effect.
 //! - What a group change or deletion goes by is read after that check, right before the request, so a
-//!   member someone adds meanwhile isn't undone. A client group read back with other members than
-//!   were sent fails the write (`mismatch`).
+//!   member someone adds meanwhile isn't undone. The edge then looks once more at what it holds itself
+//!   ([`Gate::still_open`]), as the grant or the write may have been withdrawn during that read. A
+//!   client group read back with other members than were sent fails the write (`mismatch`).
 //! - A member is never added to a group (or tag) at [`MAX_GROUP_MEMBERS`]: no read could take
 //!   it whole after that.
 //! - The removal of a membership left behind ([`WriteOp::RemoveMember`]) reads the saved and
@@ -163,10 +164,14 @@ impl Done {
     }
 }
 
-/// Whether the edge may still write, asked right before each write request.
+/// Whether the edge may still write.
 #[async_trait::async_trait]
 pub trait Gate: Sync {
+    /// Has core confirm it, before each write request and the read that request goes by.
     async fn check(&self) -> Result<(), ControllerError>;
+    /// Whether anything this edge knows has taken that back since, asked right before each request
+    /// goes out.
+    fn still_open(&self) -> Result<(), ControllerError>;
 }
 
 #[cfg(feature = "testkit")]
@@ -174,6 +179,10 @@ pub trait Gate: Sync {
 impl<F: Fn() -> Result<(), ControllerError> + Sync> Gate for F {
     async fn check(&self) -> Result<(), ControllerError> {
         self()
+    }
+
+    fn still_open(&self) -> Result<(), ControllerError> {
+        Ok(())
     }
 }
 
@@ -224,17 +233,19 @@ async fn send(
     body: impl Into<Option<&Value>>,
 ) -> Result<Value, ControllerError> {
     gate.check().await?;
-    send_now(client, method, path, body.into()).await
+    send_now(client, gate, method, path, body.into()).await
 }
 
-/// [`send`] without asking the gate.
+/// [`send`] once core has confirmed the write ([`Gate::check`]) and what it goes by was read after that.
 async fn send_now(
     client: &ControllerClient,
+    gate: &dyn Gate,
     method: Method,
     path: &str,
     body: Option<&Value>,
 ) -> Result<Value, ControllerError> {
-    let r = match client.call(method, path, body, MAX_SMALL).await {
+    let still = || gate.still_open();
+    let r = match client.call_while(method, path, body, MAX_SMALL, &still).await {
         Ok(r) => r,
         // The controller may have made it: the read-back decides, as for a cut body.
         Err(e) if e.code == code::NO_REPLY => return Ok(Value::Null),
@@ -381,7 +392,7 @@ async fn put_member(
     let one = [target.to_owned()];
     let (adds, removes): (&[String], &[String]) = if add { (&one, &[]) } else { (&[], &one) };
     let body = change(o.kind, raw, adds, removes)?;
-    send_now(o.client, Method::PUT, &o.path(Some(id)), Some(&body)).await?;
+    send_now(o.client, gate, Method::PUT, &o.path(Some(id)), Some(&body)).await?;
     Ok(Some(match o.kind {
         GroupKind::ClientGroup => members(&body, field(o.kind))?
             .into_iter()
@@ -516,14 +527,15 @@ impl Objects<'_> {
         }
     }
 
-    /// Deletes `id` without asking the gate, and reads the list again: verified when `shows` finds
+    /// Deletes `id` as [`send_now`] does, and reads the list again: verified when `shows` finds
     /// the outcome there.
     async fn remove(
         &self,
+        gate: &dyn Gate,
         id: &str,
         shows: impl Fn(&[Value]) -> Result<bool, ControllerError>,
     ) -> Result<Done, ControllerError> {
-        send_now(self.client, Method::DELETE, &self.delete_path(id), None).await?;
+        send_now(self.client, gate, Method::DELETE, &self.delete_path(id), None).await?;
         let after = self.list().await.and_then(|l| shows(&l));
         Ok(Done::read_back(None, after, None))
     }
@@ -645,7 +657,7 @@ async fn remove_member(
     }
     let g = only(&list, id_key(kind), id, "client group")?;
     let body = change(kind, g, &[], &[target.to_owned()])?;
-    send_now(client, Method::PUT, &o.path(Some(id)), Some(&body)).await?;
+    send_now(client, gate, Method::PUT, &o.path(Some(id)), Some(&body)).await?;
     let after = o.list().await.and_then(|l| {
         let there = o.lists(&l, id).then(|| listed(&l)).transpose()?;
         Ok(there.map(|mut now| (now.remove(target), now)))
@@ -732,7 +744,7 @@ async fn merge(
     };
     if !lacks.is_empty() {
         let body = change(kind, &k, &lacks, &[])?;
-        send_now(client, Method::PUT, &o.path(Some(keep)), Some(&body)).await?;
+        send_now(client, gate, Method::PUT, &o.path(Some(keep)), Some(&body)).await?;
         all.extend(lacks);
         // What stops it from here leaves both, and asking again goes on from there. This read is
         // also the last before the deletion.
@@ -753,7 +765,7 @@ async fn merge(
             }
         }
     }
-    o.remove(from, |l| merged(l, &all)).await
+    o.remove(gate, from, |l| merged(l, &all)).await
 }
 
 async fn delete(
@@ -769,7 +781,7 @@ async fn delete(
     if o.named(&o.list().await?, id, name)?.is_none() {
         return Ok(nothing_to_do(None));
     }
-    o.remove(id, |l| Ok(!o.lists(l, id))).await
+    o.remove(gate, id, |l| Ok(!o.lists(l, id))).await
 }
 
 #[cfg(test)]
