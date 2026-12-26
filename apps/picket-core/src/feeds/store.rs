@@ -36,6 +36,20 @@ pub struct FeedState {
     pub warm_span_at: Option<Timestamp>,
     /// Persisted format confirmed for this feed; later downloads incompatible with it are rejected.
     pub confirmed_format: Option<String>,
+    /// The successful checks in a row whose run isn't stored yet.
+    pub run_owed: u32,
+}
+
+/// How often a start takes up a run that a stop interrupted: one that stops core each time (it
+/// runs out of memory) must not do so for ever.
+const MAX_OWED_STARTS: u32 = 3;
+
+impl FeedState {
+    /// The last check found something, and core stopped before its run was stored: the feed is
+    /// checked again at the start.
+    pub fn owes_run(&self) -> bool {
+        (1..=MAX_OWED_STARTS).contains(&self.run_owed)
+    }
 }
 
 fn t(s: Option<String>) -> Option<Timestamp> {
@@ -46,7 +60,7 @@ pub fn load_state(c: &Connection, feed: &str) -> rusqlite::Result<FeedState> {
     Ok(c.query_row(
         "SELECT last_json, next_check_at, last_check_at, last_ok_at, failures, failing_since, held_since,
                 expires_s, last_download_at, next_ask_at, epoch_at, seen_blake3, stale_ref_json, warm_started_at,
-                warm_span_at, confirmed_format
+                warm_span_at, confirmed_format, run_owed
          FROM feed_state WHERE feed_id = ?1",
         [feed],
         |r| {
@@ -69,6 +83,7 @@ pub fn load_state(c: &Connection, feed: &str) -> rusqlite::Result<FeedState> {
                 warm_started_at: t(r.get(13)?),
                 warm_span_at: t(r.get(14)?),
                 confirmed_format: r.get(15)?,
+                run_owed: u32::try_from(r.get::<_, i64>(16)?).unwrap_or(u32::MAX),
             })
         },
     )
@@ -944,6 +959,45 @@ pub fn delete_import(c: &Connection, id: i64, feed: &str, source_gen: Option<i64
         params![id, feed, source_gen],
     )?;
     Ok(())
+}
+
+/// A successful check's run is queued (`owed`), or it needs none.
+pub fn set_run_owed(c: &Connection, feed: &str, owed: bool) -> rusqlite::Result<()> {
+    ensure_state(c, feed)?;
+    c.execute(
+        "UPDATE feed_state SET run_owed = CASE WHEN ?2 THEN run_owed + 1 ELSE 0 END WHERE feed_id = ?1",
+        params![feed, owed],
+    )?;
+    Ok(())
+}
+
+/// The held run of `feed` an admin accepted, until that is judged.
+pub fn set_accept(c: &Connection, feed: &str, run: Option<i64>) -> rusqlite::Result<()> {
+    ensure_state(c, feed)?;
+    c.execute(
+        "UPDATE feed_state SET accept_run = ?2, accept_starts = 0 WHERE feed_id = ?1",
+        params![feed, run],
+    )?;
+    Ok(())
+}
+
+/// Start-up: the accepts a stop interrupted, as (feed, run, the content accepted), each taken up
+/// again [`MAX_OWED_STARTS`] times at most.
+pub fn take_accepts(c: &Connection) -> rusqlite::Result<Vec<(String, i64, String)>> {
+    c.execute(
+        "UPDATE feed_state SET accept_starts = accept_starts + 1 WHERE accept_run IS NOT NULL",
+        [],
+    )?;
+    c.execute(
+        "UPDATE feed_state SET accept_run = NULL WHERE accept_starts > ?1",
+        [MAX_OWED_STARTS],
+    )?;
+    let mut st = c.prepare(
+        "SELECT s.feed_id, r.id, r.blob FROM feed_state s JOIN feed_runs r ON r.id = s.accept_run
+         WHERE r.feed_id = s.feed_id AND r.status = 'held' AND r.blob IS NOT NULL ORDER BY s.feed_id",
+    )?;
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect()
 }
 
 pub fn set_held_since(c: &Connection, feed: &str, at: Option<Timestamp>) -> rusqlite::Result<()> {

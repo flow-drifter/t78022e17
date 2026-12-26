@@ -267,7 +267,7 @@ pub struct Schema {
 /// `edge_guard_releases.binary_size`, `lanca_roots.cert_pem` and `zones_json`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 113,
+    version: 114,
     sql: CORE_SQL,
 };
 
@@ -1103,6 +1103,12 @@ CREATE TABLE feed_state (
     -- Cached active count and deterministic BLAKE3 digest of original Suricata signatures.
     sig_count INTEGER NOT NULL DEFAULT 0,
     sig_digest TEXT,
+    -- What a stop must not lose: run_owed, the successful checks in a row whose run isn't stored
+    -- yet (0: none); accept_run, the held run an admin accepted, until that is judged, and
+    -- accept_starts, the starts that took it up again.
+    run_owed INTEGER NOT NULL DEFAULT 0,
+    accept_run INTEGER,
+    accept_starts INTEGER NOT NULL DEFAULT 0,
     -- Open entries that may still be what an earlier parser version made, per rule type, and the
     -- lines of a few of them (a JSON array): neither a replayed file nor their own line accounts
     -- for them.

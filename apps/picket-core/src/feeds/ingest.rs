@@ -2671,6 +2671,13 @@ impl IngestJob {
                         ],
                     )?;
                 }
+                // The check's or the admin's run is stored: no start owes it any more.
+                if check_gen.is_some() && source_ok {
+                    store::set_run_owed(tx, &feed, false)?;
+                }
+                if judged_by == Some("admin") {
+                    store::set_accept(tx, &feed, None)?;
+                }
                 if let Some(last) = new_last.as_ref().filter(|_| source_ok) {
                     store::set_last(tx, &feed, Some(last))?;
                 }
@@ -3119,6 +3126,10 @@ impl IngestJob {
                 self.state.feeds.reingest_failed(&self.state, &self.feed);
                 return;
             }
+            Work::Accept { .. } if !self.state.scheduler.heavy.is_closed() => {
+                self.accept_ended().await;
+                return;
+            }
             _ => return,
         };
         let state = &self.state;
@@ -3160,6 +3171,21 @@ impl IngestJob {
             Ok(None) => {}
             Err(e) => tracing::warn!(feed = %self.feed, run, error = %format!("{e:#}"),
                 "cannot store why reading a feed's file again failed"),
+        }
+    }
+
+    /// An accept that applied nothing: the update waits for the admin again, also after a restart.
+    async fn accept_ended(&mut self) {
+        if !matches!(self.work, Work::Accept { .. }) {
+            return;
+        }
+        let feed = self.feed.clone();
+        let cleared = self
+            .state
+            .db
+            .write(move |c| Ok::<_, anyhow::Error>(store::set_accept(c, &feed, None)?));
+        if let Err(e) = cleared.await {
+            tracing::warn!(feed = %self.feed, error = %format!("{e:#}"), "cannot forget an accept that has ended");
         }
     }
 
@@ -3219,6 +3245,7 @@ impl IngestJob {
         match std::mem::replace(&mut self.phase, Phase::Done) {
             Phase::Setup => {
                 if !self.setup().await? {
+                    self.accept_ended().await;
                     self.guard.finished();
                     return Ok(Step::Done);
                 }

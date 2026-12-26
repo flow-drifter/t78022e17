@@ -498,6 +498,9 @@ pub async fn accept(s: &SharedState, feed: &str, run: i64, blob: String) -> ApiR
             resolution: None,
         });
     }
+    let f = feed.to_string();
+    s.db.write(move |c| Ok::<_, anyhow::Error>(store::set_accept(c, &f, Some(run))?))
+        .await?;
     s.feeds.start_accept(s, feed, run, blob.clone());
     let a = s.feeds.accept_pending(feed).filter(|a| a.run == run);
     Ok(AcceptOutcome {
@@ -683,6 +686,7 @@ async fn write_discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRo
                 )?;
             }
             store::set_held_since(&tx, &f, None)?;
+            store::set_accept(&tx, &f, None)?;
             let mut ch = crate::alerts::Changes::default();
             alerts.resolve_in(
                 &tx,

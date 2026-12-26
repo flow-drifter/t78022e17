@@ -2517,6 +2517,7 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
             store::record_check(&tx, &rec)?;
             store::set_ask(&tx, &f, ask)?;
             store::set_seen_blake3(&tx, &f, &blob)?;
+            store::set_run_owed(&tx, &f, true)?;
             let mut ch = AlertChanges::default();
             alerts.resolve_in(
                 &tx,
@@ -2742,6 +2743,7 @@ async fn on_unchanged(
                 return Ok::<_, anyhow::Error>(None);
             }
             store::record_check(&tx, &rec)?;
+            store::set_run_owed(&tx, &f, confirm.is_some())?;
             store::set_ask(&tx, &f, ask)?;
             if let Some(l) = &new_last {
                 store::set_last(&tx, &f, Some(l))?;
