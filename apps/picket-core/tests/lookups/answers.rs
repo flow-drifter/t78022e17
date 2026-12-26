@@ -1126,7 +1126,7 @@ async fn provider_alerts_each_device_and_keep_unrecorded_answers_apart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unrecorded_names_under_one_domain_local_and_private_reverse_answers_and_long_names() {
+async fn unrecorded_names_under_one_domain_unfiltered_and_private_reverse_answers_and_long_names() {
     let s = Setup::new(
         http_json(json!({})),
         json!({"id": "kids", "name": "Kids", "traffic_alerts": {"lookup_providers": ["q9"]}}),
@@ -1196,29 +1196,39 @@ async fn unrecorded_names_under_one_domain_local_and_private_reverse_answers_and
     assert_eq!(alert_a.count, 1);
     assert_eq!(alert_b.count, 1);
 
-    // 2. Local step-0 answers and private reverse PTR answers are excluded from answered-name scan.
+    // 2. Answers Picket never filters (its own local names and a forward zone's) and private
+    // reverse PTR answers raise nothing, whether the answer or the Block comes first.
     let mut local_q = common::edge::query("b1", s.next(), &at(3), "printer.local.example", None);
     local_q["profile"] = json!("kids");
     local_q["reason"] = json!({"step": 0, "kind": "local", "stage": "query"});
+    let forward = || {
+        let mut v = common::edge::query("b1", s.next(), &at(3), "nas.forward.example", None);
+        v["profile"] = json!("kids");
+        v["reason"] = json!({"step": 0, "kind": "forward", "stage": "query"});
+        v
+    };
     let mut rev_q = common::edge::query("b1", s.next(), &at(3), "1.0.168.192.in-addr.arpa", None);
     rev_q["profile"] = json!("kids");
     rev_q["qtype"] = json!("PTR");
-    s.post(vec![local_q, rev_q]).await;
+    s.post(vec![local_q, forward(), rev_q]).await;
     s.post(vec![
         s.late("q9", "printer.local.example", "block", &now_ts()),
+        s.late("q9", "nas.forward.example", "block", &now_ts()),
         s.late("q9", "1.0.168.192.in-addr.arpa", "block", &now_ts()),
     ])
     .await;
     blocks_checked(&s.c).await;
-    let local_alerts: i64 = q(
+    s.post(vec![forward()]).await;
+    let unfiltered_alerts: i64 = q(
         &s.c,
         "SELECT count(*) FROM alerts WHERE kind = 'category_answered'
-           AND (dedupe_key LIKE '%printer.local.example%' OR dedupe_key LIKE '%in-addr.arpa%')",
+           AND (dedupe_key LIKE '%local.example%' OR dedupe_key LIKE '%forward.example%'
+                OR dedupe_key LIKE '%in-addr.arpa%')",
     )
     .await;
     assert_eq!(
-        local_alerts, 0,
-        "local step-0 and private reverse answers must not raise"
+        unfiltered_alerts, 0,
+        "local, forwarded and private reverse answers must not raise"
     );
 
     // 3. Extremely long escaped binary-label name (> 900 bytes, valid <=63-octet DNS labels)

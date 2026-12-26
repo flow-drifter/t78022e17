@@ -106,8 +106,8 @@ mod tests {
     use super::*;
     use crate::answer::{AddrSource, AnswerAddr};
 
-    /// The checked-answer rule: a managed name the edge answered and a private-range reverse
-    /// name are left out; a public reverse name and a forward zone's answer are checked.
+    /// The checked-answer rule: a managed name the edge answered, a forward zone's name and a
+    /// private-range reverse name are left out; a public reverse name is checked.
     #[test]
     fn answers_no_provider_blocks_are_not_checked() {
         let n = |s: &str| crate::name::QName::from_text(s).unwrap();
@@ -115,7 +115,7 @@ mod tests {
             |reason, name: &str| checked_answer(Decision::Allow, reason, true, true, n(name).as_name());
         assert!(allow(None, "x.example"));
         assert!(!allow(Some((0, MatchKind::Local)), "dns.home.arpa"));
-        assert!(allow(Some((0, MatchKind::Forward)), "corp.example"));
+        assert!(!allow(Some((0, MatchKind::Forward)), "corp.example"));
         assert!(!allow(None, "1.1.168.192.in-addr.arpa"));
         assert!(!allow(Some((0, MatchKind::Forward)), "1.1.168.192.in-addr.arpa"));
         assert!(allow(None, "8.8.8.8.in-addr.arpa"));

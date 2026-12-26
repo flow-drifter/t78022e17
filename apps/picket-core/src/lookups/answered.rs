@@ -965,9 +965,9 @@ pub fn new_by_device<'a>(
         .collect())
 }
 
-/// The real answers of `name` in `profiles` since `since`, newest first by [`AnswerKey`] (the
-/// order the counted answers are kept in, module docs; partitions hold the hours of their
-/// records' times), at most `limit` (read-only; a partition that can't be read is skipped).
+/// The real answers of `name` in `profiles` since `since`, by the rule of
+/// [`picket_wire::log::checked_answer`], newest first by [`AnswerKey`] (the order the counted
+/// answers are kept in, module docs; partitions hold the hours of their records' times), at most `limit` (read-only; a partition that can't be read is skipped).
 pub fn scan_answers(
     store: &crate::logs::LogStore,
     name: &str,
@@ -1008,7 +1008,7 @@ pub fn scan_answers(
                  FROM events
                  WHERE qname = ?1 AND ts >= ?2 AND profile IN (SELECT value FROM json_each(?3))
                    AND rcode = 'NOERROR' AND trial_only = 0
-                   AND (coalesce(step, -1) <> 0 OR coalesce(match_kind, '') <> 'local')
+                   AND (coalesce(step, -1) <> 0 OR coalesce(match_kind, '') NOT IN ('local', 'forward'))
                    AND (decision = 'allow' OR (decision = 'rewrite' AND (coalesce(answers_json, '[]') <> '[]'
                         OR coalesce(targets_json, '[]') <> '[]' OR coalesce(cname_json, '[]') <> '[]'
                         OR response IS NOT NULL)))

@@ -913,9 +913,10 @@ pub fn allowed_late(decision: Decision, reason: Option<(u8, MatchKind)>) -> bool
 
 /// A real answer (core.md §7: what is checked against lookup providers' Blocks for
 /// `category_answered`): NOERROR, and allowed, or rewritten with records (a `$dnsrewrite` that
-/// returns only an rcode counts as a block); not a managed name the edge answered itself (ladder
-/// step 0 `local`, edge.md §4): no provider blocks those. `reason` is the record's `(step, kind)`,
-/// as [`allowed_late`]'s. The one rule for the edge and core, with
+/// returns only an rcode counts as a block); not a name Picket never filters (ladder step 0): a
+/// managed name the edge answered itself (`local`) or a forward zone's (`forward`), as a provider's
+/// Block would have changed nothing. `reason` is the record's `(step, kind)`, as
+/// [`allowed_late`]'s. The one rule for the edge and core, with
 /// `picket_wire::log::checked_answer`, which also leaves out private-range reverse names.
 pub fn real_answer(
     decision: Decision,
@@ -924,7 +925,7 @@ pub fn real_answer(
     has_records: bool,
 ) -> bool {
     noerror
-        && !matches!(reason, Some((0, MatchKind::Local)))
+        && !matches!(reason, Some((0, MatchKind::Local | MatchKind::Forward)))
         && match decision {
             Decision::Allow => true,
             Decision::Rewrite => has_records,
@@ -1542,7 +1543,7 @@ mod tests {
             assert!(!real_answer(d, None, true, true));
         }
         assert!(
-            real_answer(Allow, Some((0, MatchKind::Forward)), true, true),
+            !real_answer(Allow, Some((0, MatchKind::Forward)), true, true),
             "a forward zone's"
         );
         assert!(

@@ -432,8 +432,9 @@ pub struct ProfileChecks {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allowed_late: Vec<String>,
     /// Real answers whose names a provider could block (`picket_wire::log::checked_answer`: not
-    /// a managed name the edge answered, nor a private-range reverse name): the profile alerts on
-    /// the Blocks of a lookup provider it attaches or names in its `traffic_alerts.lookup_providers`
+    /// a managed name the edge answered or a forward zone's, nor a private-range reverse name): the
+    /// profile alerts on the Blocks of a lookup provider it attaches or names in its
+    /// `traffic_alerts.lookup_providers`
     /// (`category_answered`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub answers: bool,
