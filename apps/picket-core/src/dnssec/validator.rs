@@ -49,6 +49,8 @@
 //!   wildcard one label below its parent Bogus. Where it does, a positive answer whose every
 //!   expansion has RFC 4035 §5.3.4's closest-encloser proof among the NSEC records hickory
 //!   verified is judged by its records' signatures instead ([`with_expansions_proved`]).
+//! - **Unsigned names in an NSEC3 opt-out range** (issue #2590) are Insecure, where hickory 0.26.4 knows
+//!   the proof for DS queries alone ([`opt_out_gap`]).
 //! - **A signed zone without a DS** (issue #2503) is Insecure, also when its DNSKEY query gets no
 //!   record, which hickory 0.26.4 judges Bogus: a Bogus response is judged once more without the
 //!   signatures that didn't verify ([`unverified_removed`]), and an Insecure result is taken.
@@ -1206,6 +1208,133 @@ fn with_expansions_proved(result: Result<DnsResponse, NetError>) -> Result<DnsRe
     }
 }
 
+/// hickory's result, but for what it calls Bogus and is proved here: a wildcard's expansion
+/// ([`with_expansions_proved`]), or a name that may be unsigned ([`opt_out_gap`]), which is Insecure.
+fn with_gaps_filled(result: Result<DnsResponse, NetError>) -> Result<DnsResponse, NetError> {
+    let mut result = with_expansions_proved(result);
+    if let Err(NetError::Dns(DnsError::Nsec {
+        query,
+        response,
+        proof,
+        ..
+    })) = &mut result
+        && *proof == Proof::Bogus
+        && opt_out_gap(query, response)
+    {
+        *proof = Proof::Insecure;
+    }
+    result
+}
+
+/// A hash in the text NSEC3 owners have (RFC 4648 base32hex, lowercase), which sorts as the hash does.
+fn base32hex(hash: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hash.len().div_ceil(5) * 8);
+    for five in hash.chunks(5) {
+        let mut b = [0u8; 8];
+        b[3..3 + five.len()].copy_from_slice(five);
+        let bits = u64::from_be_bytes(b);
+        let digits = (0..(five.len() * 8).div_ceil(5)).map(|i| (bits >> (35 - 5 * i)) & 31);
+        out.extend(digits.filter_map(|d| b"0123456789abcdefghijklmnopqrstuv".get(usize::try_from(d).ok()?)));
+    }
+    out
+}
+
+/// Whether `m`, a NOERROR reply without an answer, proves that `q`'s name isn't a signed one (issue #2590).
+/// A zone with NSEC3 opt-out has no NSEC3 for its unsigned delegations, nor for the empty names that exist
+/// only above them. RFC 5155 with erratum 3441 lets it deny data there with the proof that hickory 0.26.4
+/// takes for DS alone: the NSEC3 of the closest ancestor that exists, and one with the opt-out flag whose
+/// range covers the next name below it. Every signed name, every signed delegation and every empty name
+/// above one has an NSEC3 of its own, so no true record's range covers it. Only records whose signatures
+/// hickory verified count, all of one zone, and any doubt leaves the answer Bogus.
+fn opt_out_gap(q: &Query, m: &Message) -> bool {
+    use hickory_net::proto::dnssec::rdata::NSEC3;
+    /// hickory's soft limit: past it the answer is Insecure or refused already.
+    const MAX_ITERATIONS: u16 = 100;
+    if m.metadata.response_code != ResponseCode::NoError
+        || !m.answers.is_empty()
+        || q.query_type() == RecordType::DS
+    {
+        return false;
+    }
+    let nsec3s: Vec<(&Record, &NSEC3)> = m
+        .authorities
+        .iter()
+        .filter_map(|r| match &r.data {
+            RData::DNSSEC(DNSSECRData::NSEC3(n)) => Some((r, n)),
+            _ => None,
+        })
+        .collect();
+    let Some((first, params)) = nsec3s.first() else {
+        return false;
+    };
+    let zone = first.name.base_name();
+    let signed_by_zone = |r: &Record| {
+        r.proof == Proof::Secure
+            && m.authorities.iter().any(|s| {
+                s.proof == Proof::Secure
+                    && s.name == r.name
+                    && matches!(&s.data, RData::DNSSEC(DNSSECRData::RRSIG(g))
+                        if g.input().type_covered == RecordType::NSEC3 && g.input().signer_name == zone)
+            })
+    };
+    let sound = |(r, n): &(&Record, &NSEC3)| {
+        r.name.base_name() == zone
+            && signed_by_zone(r)
+            && n.hash_algorithm() == params.hash_algorithm()
+            && n.salt() == params.salt()
+            && n.iterations() == params.iterations()
+    };
+    if params.iterations() > MAX_ITERATIONS
+        || !nsec3s.iter().all(sound)
+        || m.authorities
+            .iter()
+            .any(|r| r.record_type() == RecordType::SOA && r.name != zone)
+        || !zone.zone_of(q.name())
+    {
+        return false;
+    }
+    let hash = |n: &Name| {
+        params
+            .hash_algorithm()
+            .hash(params.salt(), n, params.iterations())
+            .ok()
+            .map(|h| base32hex(h.as_ref()))
+    };
+    let owner = |r: &Record| r.name.iter().next().map(<[u8]>::to_ascii_lowercase);
+    let matching = |h: &[u8]| nsec3s.iter().find(|(r, _)| owner(r).as_deref() == Some(h));
+    let opted_out = |h: &[u8]| {
+        nsec3s.iter().any(|(r, n)| {
+            let next = base32hex(n.next_hashed_owner_name());
+            n.opt_out()
+                && owner(r).is_some_and(|o| {
+                    let (after, before) = (*h > *o, *h < *next);
+                    if *o < *next {
+                        after && before
+                    } else {
+                        after || before
+                    }
+                })
+        })
+    };
+    let mut below = q.name().clone();
+    let Some(mut below_hash) = hash(&below) else {
+        return false;
+    };
+    if matching(&below_hash).is_some() {
+        return false;
+    }
+    while below != zone {
+        let ancestor = below.base_name();
+        let Some(h) = hash(&ancestor) else { return false };
+        if let Some((_, n)) = matching(&h) {
+            // The parent's record at a delegation says nothing about the names below it.
+            return !n.is_ancestor_delegation() && opted_out(&below_hash);
+        }
+        (below, below_hash) = (ancestor, h);
+    }
+    false
+}
+
 /// Whether `m` is a NOERROR answer with at least one RRset hickory verified through a wildcard
 /// signature, each proved by RFC 4035 §5.3.4 from the NSEC records hickory verified: an NSEC
 /// the signer's zone signed covers the expanded name, and the closest encloser it proves is the
@@ -2046,7 +2175,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                     .unwrap_or_default()
             };
             let sigs_seen = || trace.lock().map(|t| t.rrsigs.len()).unwrap_or(0);
-            let whole = with_expansions_proved(fresh().lookup(query.clone(), opts).first_answer().await);
+            let whole = with_gaps_filled(fresh().lookup(query.clone(), opts).first_answer().await);
             let fetched = match &logged_msg {
                 Some(_) => None,
                 None => trace.lock().ok().and_then(|t| t.original.clone()),
@@ -2087,7 +2216,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                         .unwrap_or_default()
                 };
                 let before = failures();
-                let again = with_expansions_proved(fresh().lookup(q.clone(), opts).first_answer().await);
+                let again = with_gaps_filled(fresh().lookup(q.clone(), opts).first_answer().await);
                 kinds();
                 if outcome_of(&again).0 == Some(Outcome::Insecure) {
                     return again;
@@ -2126,8 +2255,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                         if let Ok(mut g) = part.lock() {
                             *g = Some(p);
                         }
-                        let first =
-                            with_expansions_proved(fresh().lookup(q.clone(), opts).first_answer().await);
+                        let first = with_gaps_filled(fresh().lookup(q.clone(), opts).first_answer().await);
                         let diag = Diag {
                             kinds: kinds(),
                             message,
@@ -2767,6 +2895,154 @@ mod tests {
         nx.metadata.response_code = ResponseCode::NXDomain;
         assert!(!expansions_proved(&nx));
         assert!(!expansions_proved(&answer("x.wild.test.", 3, wild())));
+    }
+
+    /// Issue #2590: `v4.zone.test.`'s NSEC3 opt-out range proves `gap.v4.zone.test.` possibly unsigned, with
+    /// every condition met. With any one of them missing the answer stays Bogus.
+    #[test]
+    fn an_opt_out_gap_needs_every_condition() {
+        use hickory_net::proto::dnssec::Nsec3HashAlgorithm;
+        use hickory_net::proto::dnssec::rdata::NSEC3;
+        const ZONE: &str = "v4.zone.test.";
+        const NAME: &str = "a.gap.v4.zone.test.";
+        let hash = |name: &str| {
+            let h = Nsec3HashAlgorithm::SHA1.hash(&[], &n(name), 0).unwrap();
+            h.as_ref().to_vec()
+        };
+        // One off a hash: the ends of the smallest range that covers it.
+        let near = |h: &[u8], up: bool| {
+            let mut h = h.to_vec();
+            let last = h.last_mut().unwrap();
+            *last = if up {
+                last.checked_add(1)
+            } else {
+                last.checked_sub(1)
+            }
+            .unwrap();
+            h
+        };
+        let nsec3 =
+            |owner: &[u8], next: Vec<u8>, opt_out: bool, types: &[RecordType], signer: &str, zone: &str| {
+                let owner = format!("{}.{zone}", String::from_utf8(base32hex(owner)).unwrap());
+                let d = NSEC3::try_new(
+                    Nsec3HashAlgorithm::SHA1,
+                    opt_out,
+                    0,
+                    vec![],
+                    next,
+                    types.iter().copied(),
+                )
+                .unwrap();
+                let mut pair = [
+                    r(&owner, RData::DNSSEC(DNSSECRData::NSEC3(d))),
+                    sig(&owner, RecordType::NSEC3, signer, 4),
+                ];
+                pair.iter_mut().for_each(|r| r.proof = Proof::Secure);
+                pair.to_vec()
+            };
+        let apex = [RecordType::SOA, RecordType::NS, RecordType::DNSKEY];
+        let matching = |name: &str, types: &[RecordType]| {
+            nsec3(&hash(name), near(&hash(name), true), true, types, ZONE, ZONE)
+        };
+        let covering = |name: &str, opt_out: bool| {
+            nsec3(
+                &near(&hash(name), false),
+                near(&hash(name), true),
+                opt_out,
+                &[],
+                ZONE,
+                ZONE,
+            )
+        };
+        let gap = "gap.v4.zone.test.";
+        let reply = |qtype: RecordType, records: &[Vec<Record>]| {
+            let (q, mut m) = msg(NAME, qtype, ResponseCode::NoError, vec![]);
+            m.authorities = records.concat();
+            m.authorities.push(soa(ZONE));
+            (q, m)
+        };
+        let good = [matching(ZONE, &apex), covering(gap, true)];
+        let (q, m) = reply(RecordType::A, &good);
+        assert!(opt_out_gap(&q, &m));
+        let no = |what: &str, (q, m): (Query, Message)| assert!(!opt_out_gap(&q, &m), "{what}");
+        let changed = |change: fn(&mut Message)| {
+            let (q, mut m) = reply(RecordType::A, &good);
+            change(&mut m);
+            (q, m)
+        };
+        no(
+            "NXDOMAIN",
+            changed(|m| m.metadata.response_code = ResponseCode::NXDomain),
+        );
+        no("an answer", changed(|m| m.answers.push(a(NAME))));
+        no("a DS question", reply(RecordType::DS, &good));
+        no("no NSEC3", reply(RecordType::A, &[]));
+        no(
+            "an unverified NSEC3",
+            changed(|m| m.authorities[2].proof = Proof::Bogus),
+        );
+        no(
+            "an NSEC3 without a verified signature",
+            changed(|m| m.authorities[3].proof = Proof::Bogus),
+        );
+        no(
+            "another zone's SOA",
+            changed(|m| m.authorities[4] = soa("zone.test.")),
+        );
+        let (o, x) = (near(&hash(gap), false), near(&hash(gap), true));
+        no(
+            "signed by another zone",
+            reply(
+                RecordType::A,
+                &[
+                    matching(ZONE, &apex),
+                    nsec3(&o, x.clone(), true, &[], "zone.test.", ZONE),
+                ],
+            ),
+        );
+        no(
+            "a second zone's NSEC3",
+            reply(
+                RecordType::A,
+                &[
+                    matching(ZONE, &apex),
+                    nsec3(&o, x, true, &[], "zone.test.", "zone.test."),
+                ],
+            ),
+        );
+        no(
+            "no opt-out",
+            reply(RecordType::A, &[matching(ZONE, &apex), covering(gap, false)]),
+        );
+        no(
+            "the next name isn't covered",
+            reply(RecordType::A, &[matching(ZONE, &apex), covering(NAME, true)]),
+        );
+        no("no ancestor", reply(RecordType::A, &[covering(gap, true)]));
+        no(
+            "the name exists",
+            reply(
+                RecordType::A,
+                &[
+                    matching(ZONE, &apex),
+                    covering(gap, true),
+                    matching(NAME, &[RecordType::A]),
+                ],
+            ),
+        );
+        // A signed delegation (NS, DS) or an alias of a whole tree above the name: its own zone decides.
+        for types in [&[RecordType::NS, RecordType::DS][..], &[RecordType::DNAME]] {
+            no(
+                "the ancestor is a delegation",
+                reply(
+                    RecordType::A,
+                    &[matching(ZONE, &apex), matching(gap, types), covering(NAME, true)],
+                ),
+            );
+        }
+        // An ancestor that exists and isn't one: the range must cover the name below that.
+        let (q, m) = reply(RecordType::A, &[matching(gap, &[]), covering(NAME, true)]);
+        assert!(opt_out_gap(&q, &m));
     }
 
     fn judged(proofs: &[Proof]) -> Result<DnsResponse, NetError> {
