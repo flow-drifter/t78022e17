@@ -795,9 +795,18 @@ fn an_existing_data_dir_keeps_its_mode_and_owner() {
         }
         std::fs::set_permissions(w.real(data), std::fs::Permissions::from_mode(m)).unwrap();
         w.sys.set_owner(data, uid, uid);
-        w.install("1.4.0", false).unwrap();
+        let rep = w.install("1.4.0", false).unwrap();
         assert_eq!(mode(&w.real(data)), m, "{uid}");
         assert_eq!(w.sys.owner_of(data), (uid, uid));
+        // The edge can't start with it: say so, and what to do.
+        assert!(
+            rep.warnings.iter().any(|x| {
+                x.contains(&format!("{data} is owned by uid {uid}"))
+                    && x.contains(&format!("chown -R picket:picket {data}"))
+            }),
+            "{:?}",
+            rep.warnings
+        );
     }
 
     // The same for a parent on the way to a custom `data_dir`.

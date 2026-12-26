@@ -204,6 +204,7 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
         0o750,
         false,
     )?;
+    warn_foreign_data_dir(sys, &data, &mut rep)?;
     ensure_path(
         root,
         sys,
@@ -686,6 +687,23 @@ fn ensure_path(
     )
     .with_context(|| logical.to_string())?;
     Ok(dir)
+}
+
+/// An existing `data_dir` keeps its owner (it may be a folder named by mistake), but the edge can't
+/// start with one that isn't picket's, so this says so and how to correct it.
+fn warn_foreign_data_dir(sys: &dyn System, data: &Dir, rep: &mut InstallReport) -> Result<()> {
+    let dir = data.logical().display();
+    let md = data.metadata().with_context(|| format!("can't stat {dir}"))?;
+    let (uid, _) = sys.owner(&md, data.logical());
+    if uid != PICKET_UID {
+        rep.warnings.push(format!(
+            "{dir} is owned by uid {uid}, not picket; left alone, and picket-edge can't start with it. If it \
+             holds only Picket's data, run `chown -R picket:picket {dir}` and \
+             `systemctl restart picket-edge.service` as root. If not, set another data_dir in edge.json and \
+             re-run install"
+        ));
+    }
+    Ok(())
 }
 
 /// Opens [`UNIT_DIR`] (`/etc/systemd/system`) for `install`, validating each existing component

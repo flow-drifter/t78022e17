@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use crate::fsutil;
+use picket_edge_update::accounts::{PICKET_GID, PICKET_UID};
+
+use crate::fsutil::{self, Owner};
 
 /// The service account and group (security.md §3).
 pub const PICKET: &str = "picket";
@@ -48,14 +50,30 @@ fn field_lookup<T>(db: &Path, mut f: impl FnMut(&[&str]) -> Option<T>) -> Option
         .find_map(|l| f(&l.split(':').collect::<Vec<_>>()))
 }
 
-/// uid of `picket`, if the account exists.
-pub fn picket_uid() -> Option<u32> {
-    uid_by_name_in(Path::new("/etc/passwd"), PICKET)
-}
-
 /// gid of group `picket`, if it exists.
 pub fn picket_gid() -> Option<u32> {
     gid_by_name_in(Path::new("/etc/group"), PICKET)
+}
+
+/// The owner of the files a command run as root (`setup`, `key`) makes for the service: `picket`, by
+/// its fixed ids while `picket-edge-update install` hasn't made the account yet. None when this isn't
+/// root.
+pub fn service_owner() -> Owner {
+    if is_root() {
+        service_owner_in(Path::new("/etc/passwd"), Path::new("/etc/group"))
+    } else {
+        Owner::default()
+    }
+}
+
+/// An id that another account holds is never used: `install` refuses it, and that account must not
+/// get the edge's keys.
+fn service_owner_in(passwd: &Path, group: &Path) -> Owner {
+    let taken = |db: &Path, id: u32| name_by_uid_in(db, id).is_some_and(|n| n != PICKET);
+    Owner {
+        uid: uid_by_name_in(passwd, PICKET).or((!taken(passwd, PICKET_UID)).then_some(PICKET_UID)),
+        gid: gid_by_name_in(group, PICKET).or((!taken(group, PICKET_GID)).then_some(PICKET_GID)),
+    }
 }
 
 /// The effective uid.
@@ -95,5 +113,30 @@ mod tests {
         let g = d.path().join("group");
         std::fs::write(&g, "root:x:0:\npicket:x:620:\n").unwrap();
         assert_eq!(gid_by_name_in(&g, "picket"), Some(620));
+    }
+
+    /// `setup` and `key` may run before the first install makes the account.
+    #[test]
+    fn the_service_owns_its_files_before_its_account_exists() {
+        let d = tempfile::tempdir().unwrap();
+        let [passwd, group] = ["passwd", "group"].map(|n| d.path().join(n));
+        let owner = |p: &str, g: &str| {
+            std::fs::write(&passwd, p).unwrap();
+            std::fs::write(&group, g).unwrap();
+            let o = service_owner_in(&passwd, &group);
+            (o.uid, o.gid)
+        };
+        let root = ("root:x:0:0::/root:/bin/sh\n", "root:x:0:\n");
+        assert_eq!(owner(root.0, root.1), (Some(PICKET_UID), Some(PICKET_GID)));
+        assert_eq!(
+            owner("picket:x:620:621::/:/x\n", "picket:x:621:\n"),
+            (Some(620), Some(621)),
+            "an account that exists counts"
+        );
+        assert_eq!(
+            owner("other:x:880:880::/:/x\n", "other:x:880:\n"),
+            (None, None),
+            "never another account's ids"
+        );
     }
 }

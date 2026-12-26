@@ -16,7 +16,7 @@ use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PublicKeyData
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
-use crate::fsutil::{self, Owner, WriteOpts};
+use crate::fsutil::{self, WriteOpts};
 use crate::paths::DataLayout;
 use crate::users;
 
@@ -92,22 +92,9 @@ pub fn validate_name(n: &str) -> Result<()> {
     Ok(())
 }
 
-/// The owner new identity files get: `picket` when root runs this (so the service can read
-/// them), else whoever runs it.
-fn file_owner() -> Owner {
-    if users::is_root() {
-        Owner {
-            uid: users::picket_uid(),
-            gid: users::picket_gid(),
-        }
-    } else {
-        Owner::default()
-    }
-}
-
 fn open_identity_dir(layout: &DataLayout) -> Result<OwnedFd> {
     let dir = layout.identity_dir();
-    fsutil::ensure_dir_nofollow(&dir, 0o700, file_owner())
+    fsutil::ensure_dir_nofollow(&dir, 0o700, users::service_owner())
         .with_context(|| format!("identity directory {}", dir.display()))
 }
 
@@ -137,7 +124,7 @@ pub fn load_or_create(layout: &DataLayout) -> Result<Identity> {
                 KeyPair::generate_for(&rcgen::PKCS_ED25519).map_err(|e| anyhow!("generating key: {e}"))?;
             let opts = WriteOpts {
                 mode: 0o600,
-                owner: file_owner(),
+                owner: users::service_owner(),
             };
             fsutil::atomic_write_at(&dir, KEY_FILE, key.serialize_pem().as_bytes(), opts)
                 .with_context(|| format!("writing {}", layout.identity_dir().join(KEY_FILE).display()))?;
@@ -174,7 +161,7 @@ fn issue(dir: &OwnedFd, key: &KeyPair, name: &str) -> Result<Identity> {
         .map_err(|e| anyhow!("issuing certificate: {e}"))?;
     let opts = WriteOpts {
         mode: 0o600,
-        owner: file_owner(),
+        owner: users::service_owner(),
     };
     fsutil::atomic_write_at(dir, CERT_FILE, cert.pem().as_bytes(), opts).context("writing cert.pem")?;
     build(key, cert.der().clone())
@@ -276,7 +263,7 @@ fn write_secrets_key(dir: &OwnedFd, name: &str, k: &picket_api::envelope::KeyPai
     bytes.push(b'\n');
     let opts = WriteOpts {
         mode: 0o600,
-        owner: file_owner(),
+        owner: users::service_owner(),
     };
     fsutil::atomic_write_at(dir, name, &bytes, opts).with_context(|| format!("writing {name}"))
 }

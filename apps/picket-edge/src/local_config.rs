@@ -360,7 +360,7 @@ pub fn write_setup(path: &Path, pin: Option<(&CoreUrl, &str)>, ssd: Option<&SsdS
     let dir_owner = if users::is_root() {
         Owner {
             uid: Some(0),
-            gid: users::picket_gid(),
+            gid: users::service_owner().gid,
         }
     } else {
         Owner::default()
@@ -388,7 +388,7 @@ pub fn write_setup(path: &Path, pin: Option<(&CoreUrl, &str)>, ssd: Option<&SsdS
             let owner = if users::is_root() {
                 Owner {
                     uid: Some(0),
-                    gid: users::picket_gid(),
+                    gid: users::service_owner().gid,
                 }
             } else {
                 Owner::default()

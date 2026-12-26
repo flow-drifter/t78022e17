@@ -33,7 +33,7 @@ use crate::conditions::Conditions;
 use crate::convergence::{self, Convergence};
 use crate::core_client::CoreClient;
 use crate::edge::{ActiveState, ConvergenceStatus, CoreState, Edge, SessionStatus};
-use crate::fsutil::{self, Owner};
+use crate::fsutil;
 use crate::hooks::Hooks;
 use crate::local_config::{self, LocalConfig};
 use crate::logs::shipper::{self, LogControl, LogSink, PostOutcome, Shipper};
@@ -157,15 +157,7 @@ pub fn ensure_data_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fsutil::create_dir_all_mode(parent, 0o755)?;
     }
-    let owner = if users::is_root() {
-        Owner {
-            uid: users::picket_uid(),
-            gid: users::picket_gid(),
-        }
-    } else {
-        Owner::default()
-    };
-    fsutil::ensure_dir_nofollow(path, 0o750, owner)
+    fsutil::ensure_dir_nofollow(path, 0o750, users::service_owner())
         .with_context(|| format!("data_dir {}", path.display()))?;
     Ok(())
 }
