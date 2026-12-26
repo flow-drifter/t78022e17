@@ -1196,6 +1196,22 @@ impl Feeds {
         self.claims.wake.notify_one();
     }
 
+    /// The running check of `provider` for `cause` could not start: the next one runs at `at`, for
+    /// the same cause where that doesn't wait for the trigger. Not queued behind the check, which
+    /// would start a "Check now" again at once.
+    pub(crate) fn defer(&self, provider: &str, cause: Cause, at: Timestamp) {
+        self.with(|i| {
+            if let Some(p) = i.providers.get_mut(provider)
+                && cause.now_wanted()
+            {
+                p.cause = Some(Cause::merge(p.cause, cause));
+                p.force = true;
+                p.first |= cause == Cause::First;
+            }
+        });
+        self.retry_at(provider, at);
+    }
+
     /// The retry a provider's next check waits for, if one holds ([`Feeds::retry_at`]; tests).
     #[doc(hidden)]
     pub fn retry_pending(&self, provider: &str) -> Option<Timestamp> {
@@ -4383,6 +4399,28 @@ mod lifecycle_tests {
         assert_eq!(f.complete(P, now), None, "paused: not started");
         assert!(tick(&f, now + secs(299)).is_empty());
         assert_eq!(tick(&f, now + secs(301)), vec![Cause::CheckNow]);
+    }
+
+    /// A check that could not start, for a pause or a full light lane, keeps what asked for it.
+    #[test]
+    fn a_deferred_check_keeps_its_cause() {
+        for cause in [Cause::CheckNow, Cause::First, Cause::Edit, Cause::Sqs] {
+            let f = feeds_with(0);
+            let now = Timestamp::now();
+            claimed(&f, now);
+            rt(&f, |p| {
+                p.def.as_mut().unwrap().trigger = Trigger::Cron {
+                    cron: "0 0 1 1 *".into(),
+                    jitter: DurationStr::secs(0),
+                    min_interval: DurationStr::secs(0),
+                };
+                p.trigger_next = Some(now + secs(86_400));
+            });
+            f.defer(P, cause, now + secs(300));
+            assert_eq!(f.complete(P, now), None, "{cause:?}: not at once");
+            assert!(tick(&f, now + secs(299)).is_empty(), "{cause:?}");
+            assert_eq!(tick(&f, now + secs(301)), vec![cause]);
+        }
     }
 
     #[test]
