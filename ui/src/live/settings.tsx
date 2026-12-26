@@ -776,7 +776,7 @@ function DnssecSettingsSection({
           <InheritedField
             inline
             label="Audit repeat interval"
-            help="How long Core reuses a DNSSEC check for the same answer (1m to 30d, default 24h)."
+            help="How long Core reuses a DNSSEC result for a name it had to look up again because the reply was too large to log or failed (1m to 30d, default 24h). Short-term storage limits it. Replies in the query log are each checked."
             baseline="24h"
             reset={ctx.resetAction("dnssec.dedupe_window")}
           >

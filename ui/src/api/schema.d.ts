@@ -2101,6 +2101,10 @@ export type Crosscheck = {
      */
     group?: string | null;
     max_per_minute?: number;
+    /**
+     * Check unsigned NXDOMAIN, SERVFAIL and NODATA answers. The DNSSEC audit tells which answers are
+     * unsigned: with `dnssec.audit.enabled` off nothing is checked.
+     */
     negative?: boolean;
     sinkhole?: boolean;
 };
@@ -2828,6 +2832,10 @@ export type DnssecResultPage = {
 
 export type DnssecSettings = {
     audit?: DnssecAudit;
+    /**
+     * How long a result is reused for a name core has to look up again, as its answer wasn't logged or
+     * was a SERVFAIL. `retention.short_term` limits it. Logged answers are each validated.
+     */
     dedupe_window?: Duration;
     /**
      * The upstream group the audit's chain and fallback queries go to, from core: all DoT or DoH
@@ -10593,6 +10601,10 @@ export type SettingsPatch = {
          */
         group?: string | null | null;
         max_per_minute?: number | null;
+        /**
+         * Check unsigned NXDOMAIN, SERVFAIL and NODATA answers. The DNSSEC audit tells which answers are
+         * unsigned: with `dnssec.audit.enabled` off nothing is checked.
+         */
         negative?: boolean | null;
         sinkhole?: boolean | null;
     } | null;
@@ -11360,7 +11372,7 @@ export type TrafficAlerts = {
 export type TrialCoverage = {
     /**
      * The profile's `query_log` now: `all` (every query is logged), `blocked_and_problems` (blocks, rewrites,
-     * REFUSED, firewall SERVFAILs, and allowed queries only after a lookup failure or an unchecked cold lookup: a
+     * REFUSED, SERVFAILs of the edge, and allowed queries only after a lookup failure or an unchecked cold lookup: a
      * selective subset of allowed traffic). `null`: no such
      * profile (records already stored are still checked).
      */
