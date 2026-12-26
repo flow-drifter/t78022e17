@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow};
 use picket_rules::compile::Part;
-use rusqlite::params;
+use rusqlite::{OptionalExtension as _, params};
 use serde_json::json;
 
 use super::BuildCx;
@@ -353,7 +353,8 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                         params![b, hb.id],
                         |_| Ok(()),
                     )
-                    .is_ok();
+                    .optional()?
+                    .is_some();
                 if prev_head.as_deref() != Some(hb.id.as_str()) && known {
                     tx.execute(
                         "UPDATE bundle_versions SET last_used_at = ?3 WHERE bundle_id = ?1 AND head_id = ?2",
