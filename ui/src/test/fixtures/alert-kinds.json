@@ -492,8 +492,8 @@
  },
  {
   "kind": "edge_fw_set_full",
-  "title": "Firewall set full",
-  "description": "An edge's firewall address set is full, so new blocked addresses aren't added.",
+  "title": "Firewall set nearly full",
+  "description": "An edge's firewall set of the destinations devices may connect to is at least 80% full. Once it is full, newly allowed addresses aren't let through.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1042,8 +1042,8 @@
  },
  {
   "kind": "edge_firmware_check_failed",
-  "title": "Firmware check failed",
-  "description": "An edge couldn't read the gateway's firmware version.",
+  "title": "Self-check after a firmware change failed",
+  "description": "An edge's self-checks failed after the gateway's firmware changed. It keeps running, but the new firmware may have broken part of its setup. It checks again every 10 minutes.",
   "area": "health",
   "type": "operational",
   "delay": {

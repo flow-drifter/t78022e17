@@ -954,7 +954,7 @@ function buildCopyFactRows(params: {
   const profilesLoaded = !catalog.profilesPending && !catalog.profilesError;
   const edgeName = catalog.edges.find((e) => e.id === item.edge)?.name || item.edge;
   const parsedReason = asReason(item.reason);
-  const words = reasonWords(item.decision, item.reason, item.profile);
+  const words = reasonWords(item.decision, item.reason, item.profile, item.lookups);
   const triggerCtx = extractTriggerAlertContext(alert, item);
   const recordedClient = item.device || item.source_addr;
   const verifiedDevice = resolveVerifiedDeviceTarget({

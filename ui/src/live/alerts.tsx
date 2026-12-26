@@ -2500,6 +2500,40 @@ function GenericAlertSummary({
   );
 }
 
+/** The connection behind a `blocked_name_reached` alert, and the rule that blocks its name. */
+function BlockedNameReachedSection({ alert, flagged, go }: Readonly<{ alert: Alert; flagged: ReadonlySet<string>; go: Go }>) {
+  const d = asRecord(alert.details);
+  const [name, server, source, profile, bundle, rule, last] = [
+    "name",
+    "server",
+    "source_addr",
+    "profile",
+    "bundle",
+    "key",
+    "last",
+  ].map((field) => strField(d, field));
+  const link = (page: "profiles" | "bundles", id: string) => (
+    <a className="text-link" {...go.link(page, id)}>
+      {escapeControl(id)}
+    </a>
+  );
+  const rows: FactRow[] = [];
+  if (name) rows.push({ label: "Name", value: displayText(name, flagged) });
+  if (server) rows.push({ label: "Server", value: escapeControl(server) });
+  if (typeof d.port === "number") rows.push({ label: "Port", value: String(d.port) });
+  if (source) rows.push({ label: "Device's address", value: escapeControl(source) });
+  if (profile) rows.push({ label: "Profile", value: link("profiles", profile) });
+  if (bundle) rows.push({ label: "Blocked by bundle", value: link("bundles", bundle) });
+  if (rule) rows.push({ label: "Rule", value: displayText(rule, flagged) });
+  if (last) rows.push({ label: "Latest connection", value: timestamp(last) });
+  if (rows.length === 0) return null;
+  return (
+    <Section title="Connection">
+      <FactList rows={rows} />
+    </Section>
+  );
+}
+
 function AlertStateAction({
   alert,
   busy,
@@ -2643,6 +2677,13 @@ function AlertKindBody({
             <p>Picket Guard installation was confirmed absent on this gateway.</p>
           </Section>
           <GenericAlertSummary alert={a} edges={edges} kindInfo={kindInfo} go={go} omitSteps />
+        </>
+      );
+    case "blocked_name_reached":
+      return (
+        <>
+          <BlockedNameReachedSection alert={a} flagged={flagged} go={go} />
+          <GenericAlertSummary alert={a} edges={edges} kindInfo={kindInfo} go={go} />
         </>
       );
     case "temporary_allow_refused":

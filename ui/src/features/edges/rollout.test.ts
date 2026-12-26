@@ -476,7 +476,7 @@ describe("gateway held configuration, rollout exceptions, partial activation, an
       },
     ];
 
-    const cond = { kind: "unifi_assignment", key: "expired", since: T0, detail: null };
+    const cond = { kind: "unifi_assignment", key: "expired", since: T0, detail: null, critical: true };
     const mismatch = findMatchingConditionAlert("e1", cond, alerts);
     expect(mismatch).toBeNull();
 

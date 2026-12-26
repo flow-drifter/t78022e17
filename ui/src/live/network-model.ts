@@ -409,9 +409,34 @@ function missingNatFamiliesOf(policyRow: PolicyRow): readonly "ipv4"[] {
   return policyRow.redirect && !verified ? ["ipv4"] : [];
 }
 
+/** Why what a gateway last reported isn't current, as a label's ending. */
+function staleSuffixOf(unread: boolean, edgeOffline: boolean): string {
+  // Nothing has been checked since an offline gateway's last report.
+  if (edgeOffline) return " (gateway offline)";
+  return unread ? " (stale)" : "";
+}
+
+function unredirectedSummary(
+  unread: boolean,
+  staleSuffix: string,
+  missingNatFamilies: readonly "ipv4"[],
+  helper: ReturnType<typeof checkHelperVerification>,
+): NetworkProtectionSummary {
+  if (helper.destProblem) {
+    return makeProtectionSummary("Firewall unverified" + staleSuffix, "amber", {
+      needsAttention: true,
+      missingNatFamilies,
+      missingHelperFamilies: helper.missingHelperFamilies,
+      helperIssue: helper.helperIssue,
+    });
+  }
+  // That it is off is Core's own setting, whether the gateway is online or not.
+  return makeProtectionSummary(unread ? "Off (stale)" : "Off", unread ? "amber" : "gray", { needsAttention: unread });
+}
+
 export function networkProtectionSummary(
   policyRow: PolicyRow | undefined,
-  opts: { loading: boolean; error: boolean; hasData: boolean },
+  opts: { loading: boolean; error: boolean; hasData: boolean; edgeOffline: boolean },
 ): NetworkProtectionSummary {
   if (opts.loading && !opts.hasData) return makeProtectionSummary("Loading…", "gray");
   if (opts.error && !opts.hasData) {
@@ -422,8 +447,8 @@ export function networkProtectionSummary(
   }
   if (!policyRow) return makeProtectionSummary("—", "gray");
 
-  const stale = opts.error && opts.hasData;
-  const staleSuffix = stale ? " (stale)" : "";
+  const unread = opts.error && opts.hasData;
+  const staleSuffix = staleSuffixOf(unread, opts.edgeOffline);
   const effectiveDestination: NetworkPolicy["destination"] = policyRow.suspended
     ? "off"
     : (policyRow.policy.destination ?? "off");
@@ -434,19 +459,9 @@ export function networkProtectionSummary(
   const fault = summarizeNatFault(policyRow.nat, staleSuffix, missingNatFamilies, helper.missingHelperFamilies);
   if (fault) return fault;
 
-  if (!policyRow.redirect) {
-    if (helper.destProblem) {
-      return makeProtectionSummary("Firewall unverified" + staleSuffix, "amber", {
-        needsAttention: true,
-        missingNatFamilies,
-        missingHelperFamilies: helper.missingHelperFamilies,
-        helperIssue: helper.helperIssue,
-      });
-    }
-    return makeProtectionSummary("Off" + staleSuffix, stale ? "amber" : "gray", { needsAttention: stale });
-  }
+  if (!policyRow.redirect) return unredirectedSummary(unread, staleSuffix, missingNatFamilies, helper);
 
-  return summarizeRedirectVerification(policyRow, stale, staleSuffix, missingNatFamilies, helper);
+  return summarizeRedirectVerification(policyRow, unread || opts.edgeOffline, staleSuffix, missingNatFamilies, helper);
 }
 
 export function buildUnifiedNetworkRows(params: {

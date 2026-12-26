@@ -373,13 +373,12 @@ export function LiveNetworksPage({
     [networks, networksQuery.data, bindings, policies, edgeNames, edgesQuery.data, edgeStatusMap],
   );
 
-  const protections = useMemo(() => {
-    const map = new Map<string, NetworkProtectionSummary>();
-    for (const r of allRows) {
-      map.set(r.key, networkProtectionSummary(r.policyRow, policyState));
-    }
-    return map;
-  }, [allRows, policyState]);
+  const protectionOf = useMemo(() => {
+    const offline = new Set((edgesQuery.data ?? []).filter((e) => e.status?.online === false).map((e) => e.id));
+    return (row: UnifiedNetworkRow) =>
+      networkProtectionSummary(row.policyRow, { ...policyState, edgeOffline: offline.has(row.edge) });
+  }, [policyState, edgesQuery.data]);
+  const protections = useMemo(() => new Map(allRows.map((r) => [r.key, protectionOf(r)])), [allRows, protectionOf]);
 
   const gatewayOptions = useMemo(() => {
     const seen = new Map<string, string>();
@@ -414,7 +413,7 @@ export function LiveNetworksPage({
 
   const visible = useMemo(() => {
     const filtered = allRows.filter((row) => {
-      const protection = protections.get(row.key) ?? networkProtectionSummary(row.policyRow, policyState);
+      const protection = protections.get(row.key) ?? protectionOf(row);
       if (stateFilter === "assigned" && !row.primary) return false;
       if (stateFilter === "unassigned" && Boolean(row.primary)) return false;
       if (stateFilter === "attention" && !networkRowNeedsAttention(row, protection)) return false;
@@ -438,6 +437,7 @@ export function LiveNetworksPage({
   }, [
     allRows,
     protections,
+    protectionOf,
     policyState,
     stateFilter,
     edgeFilter,
@@ -561,7 +561,7 @@ export function LiveNetworksPage({
                 bindingsError={Boolean(bindingsQuery.error)}
                 bindingsHasData={bindingsQuery.data !== undefined}
                 policyState={policyState}
-                protection={protections.get(row.key) ?? networkProtectionSummary(row.policyRow, policyState)}
+                protection={protections.get(row.key) ?? protectionOf(row)}
                 rowLink={rowLink}
                 selectRow={selectRow}
               />
@@ -2946,7 +2946,8 @@ export function LiveNetworkInspector({
     error: Boolean(policiesQuery.error),
     hasData: policiesQuery.data !== undefined,
   };
-  const protection = networkProtectionSummary(policyRow, policyState);
+  const edgeOffline = edgesQuery.data?.find((e) => e.id === parsed?.edge)?.status?.online === false;
+  const protection = networkProtectionSummary(policyRow, { ...policyState, edgeOffline });
   const title = resolveNetworkInspectorTitle(network, policyRow, primary, additional, parsed?.networkId || networkKey);
 
   if (!parsed) {

@@ -31,6 +31,24 @@ describe("why a query got its decision", () => {
 
   it("names a lookup provider, a temporary allow, a forward zone and a name the edge answers", () => {
     expect(reasonWords("block", { kind: "lookup", provider: "lp1" })).toMatchObject({ short: "Lookup provider", subject: { kind: "provider", id: "lp1" } });
+    const lookup = (verdict: string) =>
+      reasonWords("block", { kind: "lookup", provider: "lp1" }, "kids", [
+        { provider: "lp0", verdict: "block" },
+        { provider: "lp1", verdict },
+      ]);
+    expect(lookup("block")).toMatchObject({ short: "Lookup provider" });
+    expect(lookup("block").sentence).toContain("gave a block verdict");
+    // Refused under fail mode closed: an outage of the provider, not its verdict.
+    for (const [verdict, words] of [
+      ["timeout", "did not answer in time"],
+      ["error", "could not be asked, or its answer was an error"],
+      ["rejected", "rejected the request, or is paused after rejecting an earlier one"],
+      ["unknown", "had no verdict on the name"],
+    ] as const) {
+      expect(lookup(verdict)).toMatchObject({ short: "No lookup verdict", subject: { kind: "provider", id: "lp1" } });
+      expect(lookup(verdict).sentence).toContain(`The lookup provider lp1 ${words}, and the profile kids blocks a query`);
+      expect(lookup(verdict).sentence).not.toContain("gave a block verdict");
+    }
     expect(reasonWords("allow", { kind: "temp_allow", allow_id: "a-7" })).toMatchObject({ short: "Temporary allow", subject: { kind: "allow", id: "a-7" } });
     expect(reasonWords("allow", { kind: "forward" }).short).toBe("Forward zone");
     expect(reasonWords("allow", { kind: "local" }).short).toBe("Answered by the edge");
