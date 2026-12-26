@@ -235,6 +235,50 @@ async fn a_trial_never_takes_the_head_of_a_deleted_bundle_with_its_id() {
     assert_eq!(waiting().await, 0);
 }
 
+/// Makes `bundle` one created again under a deleted one's id: what is stored of it so far is the
+/// deleted one's.
+async fn create_again(s: &Setup, bundle: &'static str) {
+    let again = move |c: &mut rusqlite::Connection| {
+        let n = c.execute(
+            "UPDATE bundles SET incarnation = ~incarnation WHERE id = ?1",
+            [bundle],
+        )?;
+        assert_eq!(n, 1);
+        Ok::<_, anyhow::Error>(())
+    };
+    s.c.state.db.write(again).await.unwrap();
+}
+
+/// An edge whose config is held runs a trial's deleted bundle on, and reports what it matched. For the
+/// trial of a bundle created since with the id, core goes by that bundle's own head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_bundles_match_is_not_a_result_of_the_next_ones_trial() {
+    use serde_json::json;
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    let old = common::bundles::settle(&s.c, "trial-b").await.expect("a head");
+    create_again(&s, "trial-b").await;
+    common::bundles::save(&s.c, "f-trial", "||other.example^\n").await;
+    let new = common::bundles::build(&s.c, "trial-b")
+        .await
+        .expect("its own head");
+    assert_ne!(old, new);
+    let at = time.now();
+    let matched = |seq: u64, name: &str| {
+        let mut r = s.q("b-held", seq, at, name, "allow", Value::Null);
+        r["trials"] = json!([{"bundle": "trial-b", "head": old, "stage": "query", "key": name}]);
+        r
+    };
+    s.post(vec![matched(1, "trial.example"), matched(2, "other.example")])
+        .await;
+    s.drain().await;
+    let found: String = s.part(
+        at,
+        "SELECT coalesce(group_concat(seq || ' ' || head_id), '') FROM would_blocks WHERE boot = 'b-held'",
+    );
+    assert_eq!(found, format!("2 {new}"));
+}
+
 /// A head that can't be read (here: another compiler version built it) checks nothing: the records wait
 /// for the next build, and the trial view doesn't call them complete meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
