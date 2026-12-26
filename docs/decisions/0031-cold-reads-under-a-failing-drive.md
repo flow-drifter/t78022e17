@@ -32,7 +32,7 @@ also where `destination` isn't `enforce`.
   administrator's own decision.
 - *Which bundles count:* the block bundles of the client's profile whose cold part or page can't be
   read, or that a start from disk couldn't load. One without a cold part never causes a refusal, nor
-  does one core hasn't built yet: it protects nobody so far.
+  does a block bundle core hasn't built yet: it protects nobody so far.
 - *How many names:* with a cold part loaded, its filter in memory tells which names need a page. Those
   on the list are refused, and a few that hit the filter by chance. Without the filter every
   undecided name of the profiles that use the bundle is. That is a restart without the bundle's files
@@ -49,12 +49,22 @@ also where `destination` isn't `enforce`.
   scope: nothing else on the edge knows the names in the set.
 - *A bundle in a lookup's scope* that can't tell whether it holds a name keeps the name from the
   provider, which could else see one that the scope keeps back. That is every name while the bundle can't
-  be loaded, and those that need a page that can't be read. For `exclude_bundles` the lookup counts as out
+  be loaded or core hasn't built it yet, and those that need a page that can't be read. For `exclude_bundles` the lookup counts as out
   of scope. For `include_bundles`, unless another bundle of the list holds the name, a lookup with
   `fail_mode: closed` makes the name unchecked, whatever its type; with `fail_mode: open` the name is
   answered without the lookup (#2475, #2478). The bundle is reported as `cold_unchecked` in every case.
   Core refuses scopes with cold-capable bundles, so a cold part is met only while the edge still runs a
   version from before the bundle was made hot.
+- *A scope with a bundle that core hasn't built yet* (#2496) isn't sent to an edge that runs a
+  configuration: that one goes on, other changes wait, and the edge's status names the bundle. Else a
+  first build that never comes would refuse every name of a profile with a `fail_mode: closed` lookup.
+  - A new edge gets its first configuration all the same. Without one it answers no name of any profile.
+    With one, the edge treats the bundle as above, so only profiles with such a lookup are refused.
+    Later changes go out too, its other bundles' first builds among them. That includes one by which
+    another profile's `fail_mode: closed` lookup includes the bundle: that profile is refused then.
+  - Core's own lookups after the answer keep the rule of decision 0310 for now (#2546).
+- *A verdict set before the clock is synchronised* can't tell either, as no record's expiry can be judged:
+  the provider is asked, also for a type outside its scope.
 - *In the logs*, a listed name that was refused is `refused_listed` in core's own check, not a missed
   block.
 

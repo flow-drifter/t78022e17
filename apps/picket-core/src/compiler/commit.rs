@@ -152,9 +152,8 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
         .as_ref()
         .and_then(|a| a.overrides.as_ref())
         .map_or(0, |o| o.ram);
-    if let Some(p) = &ctx.patterns {
-        st.patterns_digest = Some(p.digest.clone());
-    }
+    // With the blob above: a build without a patterns pass writes an empty segment.
+    st.patterns_digest = ctx.patterns.as_ref().map(|p| p.digest.clone());
     let (hot_keys, cold_keys) = assembly.as_ref().map_or((0, 0), |a| {
         a.shard_rows
             .iter()

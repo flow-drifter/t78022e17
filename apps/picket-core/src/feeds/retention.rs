@@ -116,7 +116,7 @@ const GONE_RUN_DELETABLE: &str = "
       FROM json_each(?1) p) WHERE a IS NOT NULL)";
 
 /// What retained bundle versions record, and what each bundle's last build recorded (the run an
-/// incremental build replays from: warn and browser-only bundles publish no version, and any
+/// incremental build replays from: warn and IDS bundles publish no version, and any
 /// bundle's builds may fail for longer than the window): the recorded runs of each feed id.
 pub struct Recorded {
     by_feed: BTreeMap<String, BTreeSet<i64>>,

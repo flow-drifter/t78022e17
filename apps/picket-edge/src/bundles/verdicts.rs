@@ -18,8 +18,9 @@
 //!   and a replaced or dropped set's page file stays registered, and on disk, as long
 //!   ([`PublishedSets`]).
 //! - **Clock** (README §2 Clocks): the client judges a record's expiry by the wall clock, which
-//!   can't be trusted before it is synchronised; until then the verdict set answers nothing (a
-//!   miss), so no record is used past its real expiry.
+//!   can't be trusted before it is synchronised; until then the verdict set can't tell
+//!   (an error, as for a page that can't be read), so no record is used past its real expiry and the
+//!   provider is asked.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -205,7 +206,7 @@ fn stored(r: &VerdictRecord) -> StoredVerdict {
 impl picket_lookup::VerdictSet for SetAdapter {
     async fn get(&self, name: &str) -> anyhow::Result<Option<SetRecord>> {
         if !self.clock.synced() {
-            return Ok(None);
+            anyhow::bail!("the clock isn't synchronised, so no record's expiry can be judged");
         }
         // Delta overlays live in RAM: answer upserts and tombstones directly without taking a
         // blocking read slot or waiting on a slow drive.
@@ -787,8 +788,8 @@ mod tests {
             gate,
         );
         assert!(
-            unsynced.get("delta.example").await.unwrap().is_none(),
-            "unsynced clock still suppresses overlay hits"
+            unsynced.get("delta.example").await.is_err(),
+            "without a clock the set can't tell, not even from memory"
         );
 
         release.send(()).unwrap();

@@ -8,6 +8,7 @@ type RolloutItem = NonNullable<EdgeStatusView["rollout"]["config"]>;
 
 const HELD_REASON_LABELS: Readonly<Record<string, string>> = {
   over_budget: "Memory budget exceeded",
+  unbuilt_bundle: "Lookup scope bundle not built yet",
   unsupported_release: "Gateway release unsupported",
   missing_module: "Required lookup module unavailable on gateway",
   too_large: "Configuration exceeds gateway size limit",
@@ -373,7 +374,7 @@ function collectDependencyGaps(status: EdgeStatusLike): DependencyGap[] {
       kind: "missing_heads",
       label: "Missing bundle builds",
       items: missingHeads,
-      detail: "These referenced bundles have no published build yet; the gateway keeps its previous versions or waits.",
+      detail: "These referenced bundles have no published build yet; the gateway runs without them. A lookup whose scope names one isn't made for names it can't judge.",
     });
   }
   if (missingVerdictSets.length > 0) {

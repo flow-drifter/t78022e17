@@ -6193,6 +6193,53 @@ async fn a_lost_include_list_is_reported_by_an_open_lookup() {
     r.shutdown().await;
 }
 
+/// #2496: core sends a new edge its first configuration though a bundle in a lookup's scope has no build
+/// yet. Until it has one, the edge treats it as a bundle it couldn't load, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scope_bundle_without_a_build_keeps_names_from_the_provider() {
+    for (list, fail_mode) in [
+        ("exclude_bundles", "closed"),
+        ("include_bundles", "closed"),
+        ("include_bundles", "open"),
+    ] {
+        let up = FakeUpstream::plain(ok_upstream()).await;
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let mut c = lookup_config(&up, json!({}));
+        c["lookup_providers"]["vp"]["scope"][list] = json!(["s"]);
+        c["lookup_providers"]["vp"]["fail_mode"] = fail_mode.into();
+        let cfg = core.set_config(&c);
+        let (module, reg) = scripted();
+        let mut t = tuning(&d, true);
+        t.lookup_registry = Some(reg);
+        let r = start(&d, t).await;
+        wait_live(&r, &cfg).await;
+        let what = format!("{list} {fail_mode}");
+        if (list, fail_mode) == ("include_bundles", "closed") {
+            assert!(refused(&r, "a.in.example").await, "{what}");
+        } else {
+            assert!(answered(&r, "a.in.example").await, "{what}");
+        }
+        assert_eq!(module.calls(), 0, "{what}");
+        let reason = || cold_reason(&r, "s");
+        assert!(
+            wait_until(T, || reason().as_deref() == Some("storage_unavailable")).await,
+            "{what}"
+        );
+
+        let s = build_bundle("s", &["||in.example^"], None);
+        c["bundles"] = json!({"s": publish(&core, &s.head, &s.blobs)});
+        let cfg = core.set_config(&c);
+        core.changed(&cfg);
+        wait_live(&r, &cfg).await;
+        assert!(answered(&r, "b.in.example").await && answered(&r, "out.example").await);
+        assert_eq!(module.calls(), 1, "{what}");
+        assert!(wait_until(T, || reason().is_none()).await, "{what}");
+        r.shutdown().await;
+    }
+}
+
 /// #2475: a scope reads its bundles' cold parts. A name that such a part may hold, and that can't be read,
 /// is kept from the provider.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

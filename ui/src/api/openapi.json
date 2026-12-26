@@ -5821,6 +5821,11 @@
             "type": "string"
           },
           {
+            "const": "unbuilt_bundle",
+            "description": "The scope of a lookup that profiles make before they answer names a bundle with no published\nbuild yet. The edge couldn't tell which names the lookup's provider may see.",
+            "type": "string"
+          },
+          {
             "const": "unsupported_release",
             "description": "The edge needs a supported release before core can send it new policy.",
             "type": "string"

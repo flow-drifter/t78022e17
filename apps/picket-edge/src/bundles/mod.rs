@@ -95,7 +95,7 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
-use picket_api::edge_config::{EdgeConfig, LookupTiming};
+use picket_api::edge_config::EdgeConfig;
 
 use crate::desired::Desired;
 use picket_api::logs::{Versions, event_kind};
@@ -1205,25 +1205,9 @@ fn cold_ok(edge: &Edge) -> bool {
     edge.active().config.is_some() || edge.storage.bundles_root().is_some()
 }
 
-/// Whether names go unchecked while bundle `b` isn't loaded: a profile blocks with it, or the scope of a
-/// lookup it makes before it answers names it.
-fn checks_with(c: &EdgeConfig, b: &String) -> bool {
-    c.profiles.values().any(|p| {
-        p.block.contains(b)
-            || p.lookup_providers
-                .iter()
-                .filter(|l| l.timing == LookupTiming::BeforeAnswer)
-                .any(|l| {
-                    let own = c.lookup_providers.get(&l.provider).map(|p| &p.settings.scope);
-                    l.include_bundles.contains(b)
-                        || l.exclude_bundles.contains(b)
-                        || own.is_some_and(|s| s.include_bundles.contains(b) || s.exclude_bundles.contains(b))
-                })
-    })
-}
-
 /// The `cold_unchecked` conditions follow what is active (`ab`): a bundle whose cold part isn't
-/// loaded, or that isn't loaded at all, holds one, a bundle that left ends its own (#120).
+/// loaded, or that isn't loaded at all, holds one, a bundle that left ends its own (#120). So does one
+/// in the scope of a lookup that core has no build of yet: its names are kept from the provider.
 fn sync_cold(edge: &Edge, ab: &ActiveBundles) {
     let loaded = ab
         .bundles
@@ -1232,8 +1216,12 @@ fn sync_cold(edge: &Edge, ab: &ActiveBundles) {
     let missing = ab
         .missing
         .iter()
-        .filter(|(id, checks)| *checks && ab.get(id).is_none());
-    let missing = missing.map(|(id, _)| (Arc::clone(id), true));
+        .filter(|(_, blocks)| *blocks)
+        .map(|(id, _)| Arc::clone(id));
+    let config = edge.active().config.clone();
+    let scoped = config.iter().flat_map(|c| c.scope_bundles()).map(Arc::from);
+    let missing: HashSet<Arc<str>> = missing.chain(scoped).filter(|id| ab.get(id).is_none()).collect();
+    let missing = missing.into_iter().map(|id| (id, true));
     let cold: Vec<(Arc<str>, bool)> = loaded.chain(missing).collect();
     edge.dns.cold.health.sync(&cold);
 }
@@ -3535,10 +3523,9 @@ impl BundleManager {
         let prev = edge.active();
         let mut ab = ActiveBundles::clone(&prev.bundles);
         ab.pages = Some(self.pages.clone() as Arc<dyn picket_bundle::page::PageReader>);
+        let blocks = |b: &String| cfg.profiles.values().any(|p| p.block.contains(b));
         let gone = fallen.iter().filter(|(_, f)| f.serves.is_none());
-        ab.missing = gone
-            .map(|(b, _)| (b.as_str().into(), checks_with(&cfg, b)))
-            .collect();
+        ab.missing = gone.map(|(b, _)| (b.as_str().into(), blocks(b))).collect();
         // Phase 3 (#153 §3.5): the staged group goes live with the config; the versions it
         // replaces are freed once the queries holding them end.
         let mut staged: Vec<(String, Arc<Bundle>)> =

@@ -2949,7 +2949,7 @@ export type EdgeConfigHeld = {
     reason: EdgeConfigHeldReason;
 };
 
-export type EdgeConfigHeldReason = 'over_budget' | 'unsupported_release' | 'missing_module' | 'too_large' | 'cannot_seal';
+export type EdgeConfigHeldReason = 'over_budget' | 'unbuilt_bundle' | 'unsupported_release' | 'missing_module' | 'too_large' | 'cannot_seal';
 
 /**
  * A registered edge and its per-edge settings.

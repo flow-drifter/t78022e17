@@ -176,11 +176,11 @@ impl Spec {
             .collect()
     }
 
-    /// True when the bundle has an edge bundle (bundles.md §1): not a warn bundle, and at least
-    /// one member takes `dns` or `ip` rules.
+    /// True when the bundle has an edge bundle: not a warn or IDS bundle. One without `dns` and `ip`
+    /// rules has an empty one, so that an edge can tell it from one that isn't built yet: a lookup scope
+    /// that names the latter is held back (#2496).
     pub fn has_edge_bundle(&self) -> bool {
-        self.purpose != BundlePurpose::Reference
-            && self.members.iter().any(|m| !self.compiled_types(m).is_empty())
+        !matches!(self.purpose, BundlePurpose::Reference | BundlePurpose::Ids)
     }
 
     /// True when the bundle compiles keys at all (warn bundles do, for warning checks, but
@@ -377,6 +377,12 @@ mod tests {
         let s = Spec::of(&def, &m);
         assert_eq!(s.compiled_types(&s.members[0]), vec![RuleType::Dns]);
         assert!(s.has_edge_bundle() && !s.has_browser_list());
+        def.feeds.clear();
+        assert!(Spec::of(&def, &m).has_edge_bundle(), "an empty one");
+        def.feeds = vec![BundleFeed {
+            feed: "a".into(),
+            ..Default::default()
+        }];
         def.purpose = BundlePurpose::Reference;
         let w = Spec::of(&def, &m);
         assert!(!w.has_edge_bundle() && w.compiles());

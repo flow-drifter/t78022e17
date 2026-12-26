@@ -1181,9 +1181,9 @@ async fn aaaa_ipv4_mapped_response_preserves_aaaa_rrtype_for_dnstype_rules() {
     assert_eq!(fb_items[0]["qname"], "mapped-wrong-type.example", "{fb_ev}");
 }
 
-/// 32. Bundles named by a profile or provider scope that have no head in `manifest.bundles`
-/// (`missing_heads` in `edges/render.rs`) are skipped as no match rather than turning the whole
-/// window `unavailable`; a head that IS named in `manifest.bundles` but missing from storage
+/// 32. Bundles named by a profile that have no head in `manifest.bundles` (`missing_heads` in
+/// `edges/render.rs`) are skipped as no match rather than turning the whole window `unavailable`, and a
+/// scope bundle without rules holds no name; a head that IS named in `manifest.bundles` but missing from storage
 /// still marks the window `unavailable`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn headless_bundle_in_profile_and_scope_skips_as_no_match() {
@@ -1192,8 +1192,8 @@ async fn headless_bundle_in_profile_and_scope_skips_as_no_match() {
     s.edge.report_modules(&s.c).await;
     s.c.state.clock.pin(true);
 
-    // Create head-less bundles (never built, so `edges/render.rs` omits them from `manifest.bundles`)
-    // alongside one compiled block bundle `b1`.
+    // Bundles without rules, two of which lose their heads below (so `edges/render.rs` omits them from
+    // `manifest.bundles`), alongside one compiled block bundle `b1`.
     put_entity(
         &s.c,
         "bundles",
@@ -1261,6 +1261,8 @@ async fn headless_bundle_in_profile_and_scope_skips_as_no_match() {
         }),
     )
     .await;
+    s.without_head("allow-empty").await;
+    s.without_head("block-empty").await;
 
     save(&s.c, "f-sec", "||bad.example^\n").await;
     build(&s.c, "b1").await.unwrap();
