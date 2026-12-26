@@ -175,18 +175,30 @@ pub fn title_name(info: &str, max: usize) -> String {
 /// Each event's file name: its title ([`title_name`]). Events that share one are ordered by id,
 /// then UUID: the first keeps the title, each other gets ` [<uuid>]` after it, so a new event
 /// with an old event's title leaves the old event's file alone. An event without a title is
-/// named by its UUID.
+/// named by its UUID. A title that is another event's UUID or ends in one like that gets the suffix
+/// too, so no title takes a name made here.
 pub fn names(events: Vec<Event>) -> BTreeMap<String, Event> {
+    // True when `title` ends in the UUID of another event than `own`.
+    let ends_in_other = |title: &str, own: &str| {
+        let at = title.len().saturating_sub(own.len());
+        title.get(at..).is_some_and(|end| is_uuid(end) && end != own)
+    };
     let mut groups: BTreeMap<String, Vec<Event>> = BTreeMap::new();
+    let mut later = Vec::new();
     for e in events {
         let mut title = title_name(&e.info, MAX_NAME);
         if title.is_empty() {
             title.clone_from(&e.uuid);
         }
-        groups.entry(title).or_default().push(e);
+        if title.strip_suffix(']').is_some_and(|t| ends_in_other(t, &e.uuid))
+            || ends_in_other(&title, &e.uuid)
+        {
+            later.push((title, e));
+        } else {
+            groups.entry(title).or_default().push(e);
+        }
     }
     let mut out = BTreeMap::new();
-    let mut later = Vec::new();
     for (title, mut group) in groups {
         group.sort_by(|a, b| (a.id.unwrap_or(u64::MAX), &a.uuid).cmp(&(b.id.unwrap_or(u64::MAX), &b.uuid)));
         let mut group = group.into_iter();
@@ -202,7 +214,7 @@ pub fn names(events: Vec<Event>) -> BTreeMap<String, Event> {
         } else {
             format!("{base} [{}]", e.uuid)
         };
-        out.entry(name).or_insert(e);
+        out.insert(name, e);
     }
     out
 }

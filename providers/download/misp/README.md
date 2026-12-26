@@ -19,7 +19,7 @@ The events of a [MISP](https://www.misp-project.org/) server, one file per event
 - **Files:** one per event the key can see, named by the event's title. White space and control
   characters become single spaces, `/` becomes `-`, and the name is cut to 128 characters (a
   feed takes its file's name). Events that share a title are ordered by id: the first keeps it,
-  each later one gets ` [<uuid>]` after it. `files` selects which events become feeds; none do by
+  each later one gets ` [<uuid>]` after it, as does a title that already ends in another event's UUID. `files` selects which events become feeds; none do by
   default. A renamed event is another file: the old one's feed reports it missing, and the new
   title is listed in its place. Deleting or renaming the first of several events that share a
   title gives the title to the next one.
