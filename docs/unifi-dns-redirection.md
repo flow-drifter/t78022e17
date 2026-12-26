@@ -50,7 +50,9 @@ restarts.
 An edge also sets the destination access of each UniFi network, by the network's controller id:
 `destination` is `off` (default), `monitor` or `enforce`. Monitor counts misses without opening
 destinations; Enforce opens destinations only above a verified UniFi block. Picket itself blocks no
-destination: UniFi's `Block All` does, and Enforce lets through what a lookup opened.
+destination: UniFi's `Block All` does, and Enforce lets through what a lookup opened. Use the action
+*Reject* for it: with *Block*, refused connections time out
+([Changing UniFi firewall rules](unifi-firewall-changes.md)).
 
 An edge sets at most 64 network policies and redirects at most 64 networks; each redirected network
 is one NAT intent in that edge's own manifest. A routed (VPN) network is never redirected over

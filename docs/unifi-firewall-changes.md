@@ -6,6 +6,12 @@ that chain it checks applicable administrator denies before accepting a
 temporary destination permission. A matching deny sends the packet back to
 the network’s block.
 
+Give the block the action **Reject** and every connection state, and keep it below the zone's other
+policies for the internet. *Block* protects the network just as well, but sends no reply, so refused
+connections time out instead of failing at once. Picket raises a warning for it. With a block for only
+some connection states, or without one as the last policy, Enforce opens nothing itself and the alert
+is critical.
+
 ## Reading the result
 
 Check `fw_networks` for each network and address family.

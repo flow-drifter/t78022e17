@@ -135,7 +135,15 @@ fn condition_severity(c: &Condition) -> Option<Severity> {
     if c.kind == condition_kind::LISTENER_FAILED && c.key.as_deref() == Some(DNS_LISTENER) {
         return Some(Severity::Critical);
     }
+    if silent_block(c) {
+        return Some(Severity::Warning);
+    }
     condition_alert(&c.kind).map(|(_, severity)| severity)
+}
+
+/// Whether an `enforce` network's block is complete and only sends no reply (UniFi's action *Block*).
+fn silent_block(c: &Condition) -> bool {
+    c.kind == condition_kind::FW_CATCH_ALL && c.detail.as_ref().and_then(Value::as_str) == Some("drop")
 }
 
 /// `c` as the edge reported it, with its [`condition_severity`].
@@ -361,6 +369,10 @@ fn condition_title(c: &Condition, name: &str) -> String {
                  its clients may not be able to open new connections"
             )
         }
+        "fw_catch_all" if silent_block(c) => format!(
+            "{}'s block drops connections without a reply, so refused ones time out",
+            format_catch_all_subject(c.key.as_deref())
+        ),
         "fw_catch_all" => format!(
             "{}'s catch-all isn't a Block All policy with action Reject",
             format_catch_all_subject(c.key.as_deref())
@@ -574,6 +586,12 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
              read, and it stays so, see picket-edge-helper's log on the edge."
                 .into(),
         ),
+        "fw_catch_all" if silent_block(c) => Some(format!(
+            "The block works, but a device waits for a refused connection to time out. For refused connections to fail \
+             at once, end {}'s zone → External policies in the UniFi Network app with a Block All policy. \
+             Use the action Reject for it, not Block.",
+            format_catch_all_subject(c.key.as_deref())
+        )),
         "fw_catch_all" => Some(format!(
             "Add a Block All policy with action Reject for every connection state as the catch-all of \
              {}'s zone → External chain in the UniFi Network app.",
@@ -775,7 +793,7 @@ pub fn start_allowance_end(
         .and_then(|t| t.checked_add(start).ok()))
 }
 
-/// A held condition's alert in `tx`: raised once past its threshold, and while open its title
+/// A held condition's alert in `tx`: raised once past its threshold, and while open its severity, title
 /// and details follow the condition's latest detail without counting another occurrence.
 fn condition_alert_in(
     alerts: &Alerts,
@@ -798,6 +816,9 @@ fn condition_alert_in(
         spec.details["profiles"] = json!(profiles_blocking_with(tx, bundle)?);
     }
     if alerts.condition_in(tx, &spec, Some(since), a.threshold, now, ch)? {
+        if Alerts::open_severity_in(tx, &spec.dedupe_key)? != Some(spec.severity) {
+            alerts.reclassify_in(tx, &spec.dedupe_key, spec.severity, &spec.title, &Value::Null, ch)?;
+        }
         alerts.refresh_open_in(tx, &spec, ch)?;
     }
     Ok(())
@@ -3932,30 +3953,85 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fw_catch_all_title_and_steps_name_the_family() {
-        let mk = |key: &str, found: &str| Condition {
+    fn fw_catch_all(key: &str, found: &str) -> Condition {
+        Condition {
             kind: "fw_catch_all".into(),
             key: Some(key.into()),
             since: Timestamp::UNIX_EPOCH,
             detail: Some(json!(found)),
-        };
-        assert_eq!(
-            condition_title(&mk("br0:ipv4", "allow"), "gw"),
-            "Edge gw: br0 (IPv4)'s catch-all isn't a Block All policy with action Reject"
-        );
-        assert_eq!(
-            condition_title(&mk("br0:ipv6", "drop"), "gw"),
-            "Edge gw: br0 (IPv6)'s catch-all isn't a Block All policy with action Reject"
-        );
-        assert_eq!(
-            condition_title(&mk("br0", "allow"), "gw"),
-            "Edge gw: br0's catch-all isn't a Block All policy with action Reject"
-        );
-        let steps_v4 = condition_steps(&mk("br0:ipv4", "allow"), &dns(5335)).unwrap();
-        assert!(steps_v4.contains("br0 (IPv4)"), "{steps_v4}");
-        let steps_v6 = condition_steps(&mk("br0:ipv6", "drop"), &dns(5335)).unwrap();
-        assert!(steps_v6.contains("br0 (IPv6)"), "{steps_v6}");
+        }
+    }
+
+    #[test]
+    fn fw_catch_all_says_what_is_wrong_with_the_block() {
+        let missing = "'s catch-all isn't a Block All policy with action Reject";
+        let silent = "'s block drops connections without a reply, so refused ones time out";
+        for (key, subject) in [
+            ("br0:ipv4", "br0 (IPv4)"),
+            ("br0:ipv6", "br0 (IPv6)"),
+            ("br0", "br0"),
+        ] {
+            // Some or all traffic isn't refused, against a complete block that only stays silent.
+            for (found, severity, title, step) in [
+                ("allow", Severity::Critical, missing, "Add a Block All policy"),
+                ("partial", Severity::Critical, missing, "Add a Block All policy"),
+                ("drop", Severity::Warning, silent, "Use the action Reject"),
+            ] {
+                let c = fw_catch_all(key, found);
+                assert_eq!(condition_severity(&c), Some(severity), "{found}");
+                assert_eq!(
+                    condition_title(&c, "gw"),
+                    format!("Edge gw: {subject}{title}"),
+                    "{found}"
+                );
+                let steps = condition_steps(&c, &dns(5335)).unwrap();
+                assert!(
+                    steps.contains(step) && steps.contains(subject),
+                    "{found}: {steps}"
+                );
+            }
+        }
+    }
+
+    /// An open alert follows its cause: the administrator completes a block, or takes it away.
+    #[tokio::test]
+    async fn an_open_catch_all_alert_changes_with_its_cause() {
+        let (_dir, alerts, mut conn) = nat_alerts_db();
+        let tx = conn.transaction().unwrap();
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
+        let key = condition_key("edge_fw_catch_all", "e1", Some("br0:ipv4"));
+        let mut seen = Vec::new();
+        for found in ["allow", "drop", "partial"] {
+            let c = fw_catch_all("br0:ipv4", found);
+            let spec = RaiseSpec::new(
+                "edge_fw_catch_all",
+                condition_severity(&c).unwrap(),
+                key.clone(),
+                condition_title(&c, "Home"),
+                json!({"steps": condition_steps(&c, &dns(5335))}),
+            );
+            let a = ConditionAlert {
+                spec: spec.edge("e1"),
+                kind: c.kind.clone(),
+                key: c.key.clone(),
+                since: c.since,
+                threshold: Duration::ZERO,
+                after_start: false,
+            };
+            condition_alert_in(&alerts, &tx, "e1", &a, a.since, now, &mut Changes::default()).unwrap();
+            let row: (String, String, String, i64) = tx
+                .query_row(
+                    "SELECT severity, title, details_json, count FROM alerts WHERE dedupe_key = ?1 AND state = 'open'",
+                    [&key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(row.1, a.spec.title);
+            assert_eq!(row.2.contains("Use the action Reject"), found == "drop");
+            assert_eq!(row.3, 1, "the same alert");
+            seen.push(row.0);
+        }
+        assert_eq!(seen, ["critical", "warning", "critical"]);
     }
 
     #[test]
