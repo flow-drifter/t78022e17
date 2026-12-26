@@ -80,6 +80,7 @@ import {
   destinationStateLabel,
   displayedFirewallText,
   dnsStateLabel,
+  formatFirewallGranularity,
   formatFirewallSummary,
   isDefaultNetworkPolicy,
   isRoutedNetworkPurpose,
@@ -1705,11 +1706,41 @@ function describePolicy(p: PolicyFields): string {
   return `Firewall: ${formatFirewallSummary(p)}${full}`;
 }
 
+/**
+ * What entries off means here. A network of the same gateway with the gateway-wide scope still opens
+ * destinations for this one.
+ */
+function EntriesOffNote({ policyRow, policies }: Readonly<{ policyRow: PolicyRow; policies: readonly PolicyRow[] }>) {
+  const others = policies.filter((row) => {
+    const p = policyFields(row.policy);
+    return (
+      row.edge === policyRow.edge &&
+      row.network !== policyRow.network &&
+      !row.suspended &&
+      p.destination !== "off" &&
+      p.add_entries &&
+      p.granularity === "global"
+    );
+  });
+  if (others.length === 0) {
+    return <p>DNS answers will not open destination firewall access for devices on this network.</p>;
+  }
+  const all = others.map((row) => escapeControl(row.name || row.network));
+  const names = [all.slice(0, -1).join(", "), ...all.slice(-1)].filter(Boolean).join(" and ");
+  return (
+    <p>
+      Answers given on this network will not open destination firewall access. Answers given on {names} still open it
+      for devices on this network, because the scope there is “{formatFirewallGranularity("global")}”.
+    </p>
+  );
+}
+
 function NetworkPolicyEditor({
   policyRow,
+  policies,
   stale,
   onReload,
-}: Readonly<{ policyRow: PolicyRow; stale: boolean; onReload: () => Promise<void> }>) {
+}: Readonly<{ policyRow: PolicyRow; policies: readonly PolicyRow[]; stale: boolean; onReload: () => Promise<void> }>) {
   const { notify } = useLiveSession();
   const savePolicy = useSaveNetworkPolicy();
   const saved = policyFields(policyRow.policy);
@@ -1957,7 +1988,7 @@ function NetworkPolicyEditor({
                   )}
                 </>
               ) : (
-                <p>DNS answers will not open destination firewall access for devices on this network.</p>
+                <EntriesOffNote policyRow={policyRow} policies={policies} />
               )}
             </>
           )}
@@ -3101,6 +3132,7 @@ export function LiveNetworkInspector({
         <NetworkPolicyEditor
           key={`policy:${policyRow.edge}:${policyRow.network}:${policyRow.generation ?? ""}`}
           policyRow={policyRow}
+          policies={policiesQuery.data ?? []}
           stale={policiesQuery.isError || networksQuery.isError}
           onReload={async () => {
             const result = await policiesQuery.refetch();
