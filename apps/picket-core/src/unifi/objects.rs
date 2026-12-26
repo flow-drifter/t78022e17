@@ -32,8 +32,8 @@ use crate::state::AppState;
 /// Most writes of the plan waiting for an edge at once: the rest of
 /// [`MAX_CONTROLLER_WRITES`](picket_api::unifi::MAX_CONTROLLER_WRITES) is an operator's.
 const MAX_WAITING: usize = 16;
-/// Most `unifi_profile_object` alerts raised per edge.
-const MAX_ALERTS: usize = 20;
+/// Most `unifi_profile_object` alerts raised per edge: further problems wait until one of them ends.
+pub(super) const MAX_ALERTS: usize = 20;
 
 /// The kind of alert this module raises.
 pub const ALERT: &str = "unifi_profile_object";
@@ -173,7 +173,8 @@ fn word(kind: GroupKind) -> &'static str {
     }
 }
 
-/// The alerts of one edge: its untracked objects, and the writes of its plan that last failed.
+/// The alerts of one edge: its untracked objects, and the writes of its plan that last failed. Every
+/// one, also past [`MAX_ALERTS`]: an open alert must not end because others came before it.
 fn problems(
     edge: &str,
     inv: &SiteInventory,
@@ -224,12 +225,11 @@ fn problems(
             serde_json::json!({"edge": edge, "kind": kind, "name": name, "reason": what, "error": w.error}),
         ));
     }
-    out.truncate(MAX_ALERTS);
     out
 }
 
-/// One round for every edge with a snapshot: asks for the writes its plan lacks, and gives the
-/// alerts that should be open.
+/// One round for every edge with a snapshot: asks for the writes its plan lacks, and gives every
+/// problem that calls for an alert.
 pub async fn reconcile(state: &AppState, model: &Model, inputs: &Inputs) -> CoreResult<Vec<RaiseSpec>> {
     let now = inputs.now;
     let mut alerts = Vec::new();

@@ -1866,6 +1866,50 @@ async fn an_untracked_group_and_a_failed_change_are_reported() {
     assert!(!asked(&c, &e1).await.iter().any(|(_, o)| *o == op));
 }
 
+/// An edge opens at most 20 alerts about its groups. Those open stay while their group does, whatever
+/// new problem comes before them; one whose group is gone closes and leaves its room to another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn more_untracked_groups_than_alerts_close_none_that_still_holds() {
+    let time = picket_core::clock::ManualTime::new();
+    let (c, e1, _e2) = setup_at(json!({}), &time).await;
+    let shown = |n: std::ops::Range<u32>| n.map(|i| format!("g-{i:02}")).collect::<Vec<_>>();
+    let open_with = async |read_id: &str, ids: Vec<String>| {
+        time.advance(Duration::from_secs(1));
+        let mut r = read(read_id, time.now(), true, "Emma");
+        let groups = r["site"]["groups"].as_array_mut().unwrap();
+        groups.extend(
+            ids.iter()
+                .map(|id| json!({"id": id, "name": format!("Picket:Default:x{id}"), "members": []})),
+        );
+        let (st, v) = post_read(&c, &e1, &r).await;
+        assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+        check(&c).await;
+        let (_, v) = get(&c, "/alerts?kind=unifi_profile_object&state=open&limit=100").await;
+        let mut open: Vec<String> = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["details"]["id"].as_str().unwrap().to_owned())
+            .collect();
+        open.sort();
+        open
+    };
+    let first = shown(5..25);
+    assert_eq!(open_with("r1", first.clone()).await, first);
+    assert_eq!(
+        open_with("r2", shown(0..25)).await,
+        first,
+        "five more, all listed before"
+    );
+    let mut left = vec!["g-01".to_owned()];
+    left.extend(shown(5..24));
+    assert_eq!(
+        open_with("r3", shown(1..24)).await,
+        left,
+        "the last one is gone, so one that waited has its alert"
+    );
+}
+
 const GONE: &str = "aa:00:00:00:00:09";
 const OPEN: &str = "&state=open";
 
