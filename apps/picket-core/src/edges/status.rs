@@ -2813,34 +2813,28 @@ fn spike_decision(
 /// When `edge` was last seen, measured on the monotonic clock where core saw it itself. After a
 /// restart it is core's start: an edge can't reconnect to a core that isn't running, so an outage of
 /// core never counts towards `edge_offline`, and the stored time only says that it had been there. One
-/// never seen counts from when it was added ([`added_at`]), if that was later.
-fn last_seen(live: &EdgeLive, added: Timestamp, core_started: Timestamp, now: Timestamp) -> Timestamp {
+/// never seen counts from when core first knew of it ([`known_since`]).
+fn last_seen(live: &EdgeLive, known: Timestamp, core_started: Timestamp, now: Timestamp) -> Timestamp {
     if let Some(m) = live.last_seen_mono {
         return crate::clock::held_since(Some(m), tokio::time::Instant::now(), now).unwrap_or(now);
     }
     if live.last_seen.is_some() {
         return core_started;
     }
-    added.max(core_started)
+    known
 }
 
-/// When `edge` was added. A time to come is from before the clock was set back: it counts then from when
-/// core first found it so, on the monotonic clock, also once the clock has caught up. A new edge keeps
-/// its whole delay so, and one that never connects still goes offline.
-fn added_at(state: &AppState, edge: &str, created: Option<&str>, now: Timestamp) -> Timestamp {
-    let past = created.and_then(crate::util::parse_ts).filter(|t| *t <= now);
-    let mono = state.clock.instant();
+/// Since when this core process knows of `edge` as it was added at `created`, on the monotonic clock.
+/// The time it was added can be off by any step of the clock since: a new edge has its whole delay so,
+/// and one that never connects goes offline.
+fn known_since(state: &AppState, edge: &str, created: Option<&str>) -> Option<tokio::time::Instant> {
     let key = (edge.to_owned(), created.map(str::to_owned));
-    let mut ahead = state
+    let mut known = state
         .edges
-        .added_ahead
+        .known
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let found = match past {
-        None => ahead.note(&key, true, mono),
-        Some(_) => ahead.get(&key),
-    };
-    crate::clock::held_since(found, mono, now).or(past).unwrap_or(now)
+    known.note(&key, true, state.clock.instant())
 }
 
 /// A-51: while `edge` is offline, the time `edge_offline`'s delay is counted from
@@ -2858,8 +2852,12 @@ pub fn offline_accounting(
         .threshold(crate::alerts::delayed::EDGE_OFFLINE)
         .as_secs();
     let core_started = state.edges.core_started_at(&state.clock);
-    let since = (!online(&live, core_started, now))
-        .then(|| last_seen(&live, added_at(state, edge, created, now), core_started, now));
+    let since = (!online(&live, core_started, now)).then(|| {
+        // Both clocks read together: `now` can be from before a wait.
+        let known = known_since(state, edge, created);
+        let known = crate::clock::held_since(known, state.clock.instant(), state.clock.now()).unwrap_or(now);
+        last_seen(&live, known, core_started, now)
+    });
     (since, after)
 }
 
@@ -2899,8 +2897,8 @@ pub async fn watch_once(state: &SharedState) -> CoreResult<()> {
     let settings = state.settings();
     let now = state.clock.now();
     let hour_ago = crate::util::ts(&(now - jiff::SignedDuration::from_hours(1)));
-    if let Ok(mut ahead) = state.edges.added_ahead.lock() {
-        ahead.retain(|(id, created)| model.edges.get(id).is_some_and(|e| e.created_at == *created));
+    if let Ok(mut known) = state.edges.known.lock() {
+        known.retain(|(id, created)| model.edges.get(id).is_some_and(|e| e.created_at == *created));
     }
     for (id, def) in &model.edges {
         let live = state.edges.hub.live(id);
@@ -3153,14 +3151,15 @@ async fn offline_tick(
     let alerts = state.alerts.clone();
     let clock = state.clock.clone();
     let core_started = state.edges.core_started_at(&state.clock);
-    let added = added_at(state, edge, created.as_deref(), clock.now());
+    let known = known_since(state, edge, created.as_deref());
     let (edge, name) = (edge.to_string(), name.to_string());
     let ch = state
         .db
         .write(move |c| {
             let live = hub.live(&edge);
             let now = clock.now();
-            let seen = last_seen(&live, added, core_started, now);
+            let known = crate::clock::held_since(known, clock.instant(), now).unwrap_or(now);
+            let seen = last_seen(&live, known, core_started, now);
             let offline = !online(&live, core_started, now);
             let spec = RaiseSpec::new(
                 "edge_offline",

@@ -24040,7 +24040,7 @@
             ]
           },
           "offline_since": {
-            "description": "While the edge is offline: the time `edge_offline`'s delay is counted from (its last\nheartbeat, else when it was added, but never before core's own start, A-51). Null while\nonline.",
+            "description": "While the edge is offline: the time `edge_offline`'s delay is counted from (its last\nheartbeat; else core's start, or when core first knew of the edge if that was later, A-51).\nNull while online.",
             "type": [
               "string",
               "null"

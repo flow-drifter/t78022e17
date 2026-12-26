@@ -65,8 +65,8 @@ pub struct Runtime {
     /// When this core process started (monotonic): no edge can have been seen later than its
     /// stored last-seen time and earlier than this (core.md §9 `edge_offline`).
     started: tokio::time::Instant,
-    /// Since when edges were found to be added at a time to come (`status::added_at`).
-    added_ahead: std::sync::Mutex<crate::clock::Starts<(String, Option<String>)>>,
+    /// Since when this process knows of each edge (`status::known_since`).
+    known: std::sync::Mutex<crate::clock::Starts<(String, Option<String>)>>,
     /// Added to the time since start (tests stand for an older core process).
     #[cfg(feature = "testkit")]
     backdate_ms: std::sync::atomic::AtomicU64,
@@ -86,7 +86,7 @@ impl Runtime {
             fw_ack_late: Arc::new(status::FwAckLateTracker::default()),
             config_seen: crate::config::Seen::default(),
             started: clock.instant(),
-            added_ahead: Default::default(),
+            known: Default::default(),
             #[cfg(feature = "testkit")]
             backdate_ms: std::sync::atomic::AtomicU64::new(0),
         }
@@ -786,8 +786,8 @@ pub struct StatusSummary {
     /// Open conditions as last reported (`[{kind, key?, since, detail?}]`).
     pub conditions: serde_json::Value,
     /// While the edge is offline: the time `edge_offline`'s delay is counted from (its last
-    /// heartbeat, else when it was added, but never before core's own start, A-51). Null while
-    /// online.
+    /// heartbeat; else core's start, or when core first knew of the edge if that was later, A-51).
+    /// Null while online.
     pub offline_since: Option<String>,
     /// `edge_offline`'s delay in seconds (`settings.alerts.delays`): the alert opens once the
     /// edge has been offline this long since `offline_since`.

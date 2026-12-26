@@ -11138,8 +11138,8 @@ export type StatusSummary = {
     last_seen?: string | null;
     /**
      * While the edge is offline: the time `edge_offline`'s delay is counted from (its last
-     * heartbeat, else when it was added, but never before core's own start, A-51). Null while
-     * online.
+     * heartbeat; else core's start, or when core first knew of the edge if that was later, A-51).
+     * Null while online.
      */
     offline_since?: string | null;
     online: boolean;
