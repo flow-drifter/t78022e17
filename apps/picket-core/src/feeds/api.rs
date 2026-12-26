@@ -3382,12 +3382,7 @@ fn build_prospective_apply(
         apply_prospective_add(&model_after_remove, &mut p_next, input.md, item);
     }
     let pid = p_next.id.as_str();
-    let remaining_provider_files = model_after_remove
-        .feeds
-        .values()
-        .filter(|f| f.provider.as_deref() == Some(pid))
-        .filter_map(|f| f.file.clone())
-        .collect();
+    let remaining_provider_files = provider_files(&model_after_remove, pid);
     (
         ProspectiveApply {
             p_next,
@@ -3397,6 +3392,15 @@ fn build_prospective_apply(
         },
         model_after_remove,
     )
+}
+
+/// The files of provider `pid` that have a feed.
+fn provider_files(m: &crate::config::Model, pid: &str) -> std::collections::BTreeSet<String> {
+    m.feeds
+        .values()
+        .filter(|f| f.provider.as_deref() == Some(pid))
+        .filter_map(|f| f.file.clone())
+        .collect()
 }
 
 struct CapacityCheck<'a> {
@@ -3415,12 +3419,13 @@ fn validate_prospective_capacity(c: &CapacityCheck<'_>, issues: &mut Vec<crate::
     let pid = c.prospective.p_next.id.as_str();
     let add_files: std::collections::BTreeSet<&str> =
         c.resolved_adds.iter().map(|a| a.file.as_str()).collect();
-    let new_feeds_count = if let Some(m) = c.md
-        && let Some(proposed) = super::select::selected(&c.prospective.p_next, m, c.listing)
-    {
-        proposed
+    // The files `p` selects that have no feed yet, among `with_feed`, and would get one.
+    let without_feed = |p: &crate::config::model::FeedProviderDef,
+                        with_feed: &std::collections::BTreeSet<String>| {
+        let proposed = super::select::selected(p, c.md?, c.listing)?;
+        let would_get_one = proposed
             .iter()
-            .filter(|s| !c.prospective.remaining_provider_files.contains(&s.file))
+            .filter(|s| !with_feed.contains(&s.file))
             .filter(|s| {
                 let has_explicit = s
                     .template
@@ -3431,18 +3436,32 @@ fn validate_prospective_capacity(c: &CapacityCheck<'_>, issues: &mut Vec<crate::
                 has_explicit
                     || add_files.contains(s.file.as_str())
                     || super::select::resolved_file_format(c.file_formats, &s.file).is_some()
-            })
-            .count()
-    } else {
-        c.resolved_adds
-            .iter()
-            .filter(|a| !c.prospective.remaining_provider_files.contains(&a.file))
-            .count()
+            });
+        Some(would_get_one.count())
     };
+    let new_feeds_count =
+        if let Some(n) = without_feed(&c.prospective.p_next, &c.prospective.remaining_provider_files) {
+            n
+        } else {
+            c.resolved_adds
+                .iter()
+                .filter(|a| !c.prospective.remaining_provider_files.contains(&a.file))
+                .count()
+        };
 
     let cap = c.before.settings.feeds.max_per_provider as usize;
     let projected_provider = c.prospective.remaining_provider_files.len() + new_feeds_count;
-    if projected_provider > cap {
+    // A provider that selects more files than it may have feeds keeps the rest without one: only
+    // selecting more is refused, not ignoring a file or removing its feed.
+    let selected_before = c.before.feed_providers.get(pid).map_or(0, |p| {
+        let files = provider_files(c.before, pid);
+        files.len() + without_feed(p, &files).unwrap_or(0)
+    });
+    let adds_feed = add_files
+        .iter()
+        .any(|f| !c.prospective.remaining_provider_files.contains(*f));
+    let selects_more = adds_feed || projected_provider > selected_before;
+    if projected_provider > cap && selects_more {
         issues.push(provider_apply_issue(
             pid,
             "add",
@@ -3455,7 +3474,7 @@ fn validate_prospective_capacity(c: &CapacityCheck<'_>, issues: &mut Vec<crate::
         .model_after_remove
         .count(EntityKind::Feed)
         .saturating_add(new_feeds_count);
-    if projected_total > max_feeds {
+    if projected_total > max_feeds && selects_more {
         issues.push(provider_apply_issue(
             pid,
             "add",
