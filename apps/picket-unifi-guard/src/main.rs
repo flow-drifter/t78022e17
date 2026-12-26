@@ -27,9 +27,9 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 
 use crate::check::{
-    BACKSTOP_SNAT_WAIT_ATTEMPTS, clear_stale_default_status, format_probe_outcome_line,
+    BACKSTOP_SNAT_WAIT_ATTEMPTS, REBOOT_ONCE, clear_stale_default_status, format_probe_outcome_line,
     remove_public_status_file, run_check, run_check_ap, run_probe_connect, settle_backstop_snat,
-    unknown_backstop_coverage_message, wait_backstop_snat_gone, write_startup_failure_status,
+    unknown_backstop_coverage_message, wait_backstop_snat_gone, was_monitoring, write_startup_failure_status,
 };
 use crate::command::limit_run;
 use crate::config::{
@@ -322,7 +322,12 @@ fn apply_and_clear(config_path: &Path, dry_run: bool) -> Result<bool> {
             )
         });
         match &result {
-            Ok(_) => clear_stale_default_status(status_file),
+            Ok(_) => {
+                if mode == Mode::Enforce && was_monitoring(status_file) {
+                    println!("{REBOOT_ONCE}");
+                }
+                clear_stale_default_status(status_file);
+            }
             Err(err) => {
                 record_failure_if_enabled(status_file, badge, mode, blackhole, &format!("{err:#}"));
             }

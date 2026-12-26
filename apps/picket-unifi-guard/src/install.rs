@@ -16,7 +16,7 @@ use picket_unifi::ledger::{
     sha256_hex,
 };
 
-use crate::check::{is_reserved_state_or_lock_path, remove_public_status_file};
+use crate::check::{REBOOT_ONCE, is_reserved_state_or_lock_path, remove_public_status_file};
 use crate::command::system_command;
 use crate::config::{
     DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, DEFAULT_UBNTHAL_SYSTEM_INFO, Role,
@@ -568,6 +568,7 @@ fn install_with(
     let files_dropin = render_unifi_core_files_dropin(&abs_install, &abs_config)?;
 
     install_program_files(&abs_install, &abs_config, role)?;
+    let first = !abs_systemd.join(GUARD_UNIT).try_exists()?;
 
     fs::create_dir_all(&abs_systemd).with_context(|| format!("cannot create {}", abs_systemd.display()))?;
     let check_timer = render_unit_check_timer_for_role(role);
@@ -646,10 +647,15 @@ fn install_with(
     )?;
 
     match role {
-        Role::Gateway => println!(
-            "Installed binary, systemd units, and unifi-core integration drop-in into {}",
-            abs_systemd.display()
-        ),
+        Role::Gateway => {
+            println!(
+                "Installed binary, systemd units, and unifi-core integration drop-in into {}",
+                abs_systemd.display()
+            );
+            if first {
+                println!("{REBOOT_ONCE}");
+            }
+        }
         Role::Ap => println!(
             "Installed binary and AP-mode systemd units into {}",
             abs_systemd.display()

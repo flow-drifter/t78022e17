@@ -173,7 +173,11 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
        and `check.status_file` exist) serves the full health report behind UniFi OS auth for the
        top-right status popover, including an `Open Picket` link auto-discovered from `picket-edge`'s
        Core-supplied config when `picket-edge` is installed (set `console_badge.picket_ui_url` to
-       override it; leaving it unset or `""` uses auto-discovery).
+       override it; leaving it unset or `""` uses auto-discovery). Its host is Core's own name or address
+       if that can only be local: a private or link-local address, a name without a dot, or one under
+       `home.arpa`, `internal`, `lan`, `local`, `home` or `localdomain`. Otherwise it is the host of
+       `core_url` in `edge.json`. So if Core has a name in a public domain of yours and `core_url` is an
+       address, set `console_badge.picket_ui_url`.
      - When `console_badge.hide_remote_access_notice` is `true` (default), a CSS rule hides the
        `unifi.ui.com` remote-access promotional box on `/login` while leaving ISP outage notices
        untouched.
@@ -325,6 +329,10 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
 
 ## Known Limitations
 
+- **Connections opened before the guard enforced:** they can no longer send while their program holds
+  them, but once it closes them the kernel still sends what they had queued. Once the guard is set
+  up and enforces for the first time, and after a switch from `monitor` to `enforce`, reboot the gateway
+  so that none is left.
 - **`AF_PACKET` raw sockets:** Link-layer `AF_PACKET` sockets bypass Linux netfilter `OUTPUT`
   hooks completely. Blocking them requires removing `CAP_NET_RAW` or running a separate firewall
   outside the gateway.
