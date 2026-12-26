@@ -10,11 +10,14 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tokio_util::task::TaskTracker;
 
 use picket_api::session::{Applied, UpdateOutcome};
@@ -301,6 +304,10 @@ pub struct StateStore {
     /// During a trial, keep changes in memory and publish only readiness.
     /// The original state stays byte-for-byte readable by the rollback release.
     trial: Mutex<Option<String>>,
+    /// The file lags the memory ([`StateStore::update_held`]); changed under `trial`.
+    unsaved: AtomicBool,
+    /// Wakes [`StateStore::keep_saved`].
+    lagging: Notify,
     /// The saves handed to blocking threads, which go on when the task that waits for them is
     /// aborted ([`StateStore::saved`]).
     saves: TaskTracker,
@@ -347,6 +354,8 @@ impl StateStore {
             path: path.to_path_buf(),
             current: ArcSwap::from_pointee(state),
             trial: Mutex::new(None),
+            unsaved: AtomicBool::new(false),
+            lagging: Notify::new(),
             saves: TaskTracker::new(),
         }
     }
@@ -388,10 +397,25 @@ impl StateStore {
     /// Serialize all state changes with trial confirmation. Failed writes
     /// leave the previous value visible to readers.
     pub fn update<R>(&self, f: impl FnOnce(&mut State) -> R) -> Result<R> {
+        self.change(f, false)
+    }
+
+    /// [`Self::update`] for what this run goes by whether or not it can be stored, as on a full disk:
+    /// a failed write is logged, and tried again until it works ([`Self::keep_saved`]).
+    pub fn update_held(&self, f: impl FnOnce(&mut State)) {
+        if let Err(e) = self.change(f, true) {
+            tracing::warn!(
+                "{}; the edge goes on without it, and tries again",
+                crate::diag::cap_chain(&e)
+            );
+        }
+    }
+
+    fn change<R>(&self, f: impl FnOnce(&mut State) -> R, hold: bool) -> Result<R> {
         let trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
         let mut next = State::clone(&self.current.load());
         let r = f(&mut next);
-        if *self.current.load_full() != next {
+        if *self.current.load_full() != next || self.unsaved() {
             if let Some(id) = trial.as_ref() {
                 if let Some(version) = &next.ready_version
                     && next.ready_version != self.current.load().ready_version
@@ -407,11 +431,44 @@ impl StateStore {
                     )?;
                 }
             } else {
-                self.save(&next)?;
+                if let Err(e) = self.save(&next) {
+                    if hold {
+                        self.current.store(Arc::new(next));
+                        self.unsaved.store(true, SeqCst);
+                        self.lagging.notify_one();
+                    }
+                    return Err(e);
+                }
+                if self.unsaved.swap(false, SeqCst) {
+                    tracing::info!("{} written", self.path.display());
+                    // What the note says is stored now, and this run's own comes once it ends.
+                    crate::oom::remove_note(&DataLayout::new(self.path.parent().unwrap_or(Path::new("."))));
+                }
             }
             self.current.store(Arc::new(next));
         }
         Ok(r)
+    }
+
+    /// Whether the file lags the memory.
+    pub(crate) fn unsaved(&self) -> bool {
+        self.unsaved.load(SeqCst)
+    }
+
+    /// Stores what [`Self::update_held`] couldn't: after a second, then less often, up to once a
+    /// minute.
+    pub(crate) async fn keep_saved(self: Arc<Self>) -> Result<()> {
+        loop {
+            self.lagging.notified().await;
+            let mut wait = Duration::from_secs(1);
+            while self.unsaved() {
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(60));
+                if let Err(e) = self.update_async(|_| ()).await {
+                    tracing::debug!("{}", crate::diag::cap_chain(&e));
+                }
+            }
+        }
     }
 
     /// [`Self::update`] off the async worker threads (it fsyncs).
@@ -420,6 +477,17 @@ impl StateStore {
         f: impl FnOnce(&mut State) -> R + Send + 'static,
     ) -> Result<R> {
         self.blocking(move |me| me.update(f)).await
+    }
+
+    /// [`Self::update_held`] off the async worker threads.
+    pub(crate) async fn update_held_async(self: &Arc<Self>, f: impl FnOnce(&mut State) + Send + 'static) {
+        let saved = self.blocking(move |me| {
+            me.update_held(f);
+            Ok(())
+        });
+        if let Err(e) = saved.await {
+            tracing::warn!("{}", crate::diag::cap_chain(&e));
+        }
     }
 
     /// [`Self::confirm_trial`] off the async worker threads.
@@ -447,14 +515,14 @@ impl StateStore {
     }
 
     /// Startup step 1 (edge.md §3): `ready_version` null and one more start since the last
-    /// session, written before `READY=1`, with the mark of the start from disk that follows.
-    pub fn record_start(&self, mark: Option<crate::starts::StartMark>) -> Result<u32> {
-        self.update(|s| {
+    /// session, written before `READY=1`, with the mark of the start from disk that follows. A disk
+    /// that takes no writes doesn't stop the start: DNS doesn't need what this stores.
+    pub fn record_start(&self, mark: Option<crate::starts::StartMark>) {
+        self.update_held(|s| {
             s.start = mark;
             s.ready_version = None;
             s.starts = s.starts.saturating_add(1);
-            s.starts
-        })
+        });
     }
 
     /// A trial with no previously working listener can signal admin readiness.
@@ -507,12 +575,14 @@ mod tests {
         let p = d.path().join("state.json");
         let s = StateStore::load(&p).unwrap();
         s.mark_ready("1.4.0").unwrap();
-        assert_eq!(s.record_start(None).unwrap(), 1);
+        s.record_start(None);
+        assert_eq!(s.get().starts, 1);
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.contains("\"ready_version\": null"), "{text}");
         drop(s);
         let s = StateStore::load(&p).unwrap();
-        assert_eq!(s.record_start(None).unwrap(), 2);
+        s.record_start(None);
+        assert_eq!(s.get().starts, 2);
         s.reset_starts().unwrap();
         assert_eq!(StateStore::load(&p).unwrap().get().starts, 0);
     }

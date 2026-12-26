@@ -1318,6 +1318,17 @@ fn clear_stale_listener_conditions(edge: &Edge, want_ids: &HashSet<Arc<str>>) {
     }
 }
 
+/// Notes the running release as ready. A trial reports it to the updater, so that must be written.
+async fn mark_ready(edge: &Edge) -> anyhow::Result<()> {
+    let ready =
+        |s: &mut crate::state::State| s.ready_version = Some(picket_api::release_version().to_owned());
+    if edge.state.is_trial() {
+        return edge.state.update_async(ready).await;
+    }
+    edge.state.update_held_async(ready).await;
+    Ok(())
+}
+
 async fn update_watchdog_and_ready(
     edge: &Edge,
     n_serving: usize,
@@ -1342,10 +1353,7 @@ async fn update_watchdog_and_ready(
         && edge.fw.incompatible().is_none()
         && can_confirm_dns(edge, required_listeners).await
         && !mgr.ready_marked.swap(true, Relaxed)
-        && let Err(e) = edge
-            .state
-            .update_async(|s| s.ready_version = Some(picket_api::release_version().to_owned()))
-            .await
+        && let Err(e) = mark_ready(edge).await
     {
         mgr.ready_marked.store(false, Relaxed);
         tracing::warn!("writing ready_version: {}", crate::diag::cap_chain(&e));

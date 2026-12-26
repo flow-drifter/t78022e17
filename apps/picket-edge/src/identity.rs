@@ -312,7 +312,14 @@ pub fn load_or_create_secrets_keys(layout: &DataLayout) -> Result<SecretsKeys> {
         Ok(None) => {
             let k = picket_api::envelope::KeyPair::generate()
                 .map_err(|_| anyhow!("generating the secrets key"))?;
-            write_secrets_key(&dir, SECRETS_KEY, &k)?;
+            if let Err(e) = write_secrets_key(&dir, SECRETS_KEY, &k) {
+                // One core sealed to and a restart lost would be no use. The rest of the edge goes on.
+                return Ok(SecretsKeys {
+                    previous,
+                    unreadable: Some(crate::diag::cap_chain(&e)),
+                    ..SecretsKeys::default()
+                });
+            }
             Ok(SecretsKeys {
                 current: Some(k),
                 previous,

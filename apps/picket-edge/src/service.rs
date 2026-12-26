@@ -225,19 +225,13 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     // Before the start is recorded, which clears `ready_version`: a start that dies in between
     // finds the same note and the same release that ran next time.
     let ran = state.get().ready_version.clone();
-    let ended = crate::oom::at_start(&layout, &state, ran.as_deref()).unwrap_or_else(|e| {
-        tracing::warn!(
-            "recording how the previous run ended: {}",
-            crate::diag::cap_chain(&e)
-        );
-        crate::oom::Ended::default()
-    });
+    let ended = crate::oom::at_start(&layout, &state, ran.as_deref());
     // A trial isn't marked: the updater rolls back a release that can't start.
     let closed = trial
         .as_ref()
         .map_or_else(|| starts::closes(&state.get()), |t| t.closed(&state.get()));
     let mark = (trial.is_none() && !state.get().configs.is_empty()).then(starts::StartMark::now);
-    state.record_start(mark).context("writing state.json at start")?;
+    state.record_start(mark);
     let identity = identity::load_or_create(&layout)?;
 
     let boot = picket_api::ids::new_boot_id();
@@ -351,8 +345,7 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     // The UniFi assignment and any retained plain DNS listeners the last run stored apply from
     // the start.
     let initial_state = state.get();
-    let assignment = crate::assignment::Assignments::load_on_start(&layout, &state)
-        .context("writing state.json at start")?;
+    let assignment = crate::assignment::Assignments::load_on_start(&layout, &state);
     dns.listeners.seed_from_state(&initial_state);
     let initial_assignment_slot = assignment.slot();
     let local_core_url = local.core_url.as_ref().map(|u| u.text.clone());
@@ -700,6 +693,10 @@ fn spawn_background_tasks(
     is_trial: bool,
 ) {
     let sup = &edge.supervisor;
+    let s = Arc::clone(&edge.state);
+    sup.spawn("state-file", Kind::Background, move || {
+        Arc::clone(&s).keep_saved()
+    });
     let s = Arc::clone(&edge.storage);
     sup.spawn("storage", Kind::Background, move || Arc::clone(&s).run());
     let c = Arc::clone(&edge.clock);

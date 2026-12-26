@@ -1,6 +1,6 @@
 # 0340: A start from disk that crashes or can't run
 
-Issues: #2304, #2392, #2403. Related: [0230](0230-an-edge-out-of-memory.md) (crashes during an activation).
+Issues: #2304, #2392, #2403, #2562. Related: [0230](0230-an-edge-out-of-memory.md) (crashes during an activation).
 
 ## Context
 
@@ -58,7 +58,23 @@ end during an activation attempt counts for that attempt only. Another release s
 **The mark goes right before the config goes live**, not after. The listeners open once it is live.
 A client that knows a query that crashes the edge could otherwise repeat it during the write and
 take the newest config away. If that write fails, as on a disk that filled up since the start began,
-the mark stays, and a crash of that run counts.
+the mark stays on the disk until a write works, and a crash of that run counts.
+
+**A disk that takes no writes doesn't stop the start** (#2562), as when the data directory is full or
+read-only. The home would have no DNS until someone frees space at the gateway, although all that DNS
+needs is stored. What the start would write to `state.json` stays in memory, with a warning, and is
+written as soon as the disk takes it:
+
+- *The mark, and how the last run ended.* The third crash in a row closes the edge even if its count
+  can't be stored.
+- *The time that UniFi leases are judged by.* A run that stopped cleanly stores the time it had
+  reached, and the next boot goes on from there without the allowance for a run that didn't. That
+  boot has to note first that the time is no longer a stopped run's. If it can't, it judges leases
+  by the same time all the same, so nothing opens in this run. A lease could last longer only if
+  this run then ends before any write works, and the clock is set back at the next start as well. That is worth less than DNS for the whole network.
+
+If `secrets.key` is lost and a new one can't be stored, the edge starts without its secrets and says
+so. The next start, or `secrets-key rotate`, makes the key. An unreadable `state.json` and a new identity that can't be stored still end the start.
 
 **The way back.** Nothing stored is deleted. Core's current config is tried at once, as any
 activation, with 0230's limits; once it runs, the edge is open again. Without core, the start after a
@@ -88,6 +104,10 @@ bundle's load, and more state. Leaving bundles out would open what they block.
   known.
 - A crash that reboots the gateway. It looks like a power cut.
 - Crashes systemd's note says nothing about, because it couldn't be written.
-- A loop of exits with a status other than a panic's, such as a data directory that takes no writes.
+- A loop of exits with a status other than a panic's.
+- What a full disk does to a UniFi assignment later (#2567): one that core replaces, or a lease that
+  it renews, has to be stored, so DNS stops until that works.
+- Crashes at start while the data directory takes no writes. Neither the mark nor the count
+  outlives the run then, so they don't add up, unless two in a row were stored before.
 - What [0230](0230-an-edge-out-of-memory.md) leaves out: a load outside an attempt, and an attempt
   whose mark couldn't be written.

@@ -349,7 +349,7 @@ pub(crate) fn remove_note(layout: &DataLayout) {
 /// `ran`: the release whose listeners were last bound (`ready_version` before this start cleared
 /// it). A note or mark another release wrote is set aside: a rollback to a release without them
 /// left them behind, and the release that ran since lived on.
-pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> anyhow::Result<Ended> {
+pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> Ended {
     // A note says which release had bound its listeners when the run stopped; a mark, which
     // release made the attempt. Another release ran since if `ran` names another.
     let note = read_exit_note(layout).filter(|n| n.ready.as_deref() == ran);
@@ -382,7 +382,7 @@ pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> a
     let e = ended.clone();
     // The trial of a closed edge's update is closed too, and goes on saying why.
     let trial = state.is_trial();
-    state.update(move |s| {
+    state.update_held(move |s| {
         s.attempt = None;
         s.start = None;
         // What killed another release says nothing about this one.
@@ -418,9 +418,9 @@ pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> a
                 delivered: false,
             });
         }
-    })?;
-    // Read (or unreadable, or set aside): gone either way.
-    if !state.is_trial() {
+    });
+    // Read (or unreadable, or set aside): gone either way, once what it said is stored.
+    if !state.is_trial() && !state.unsaved() {
         remove_note(layout);
     }
     if let Some(source) = ended.oom {
@@ -441,7 +441,7 @@ pub fn at_start(layout: &DataLayout, state: &StateStore, ran: Option<&str>) -> a
             k.kills
         );
     }
-    Ok(ended)
+    ended
 }
 
 /// The targets of a config object: its config and the bundle and verdict-set heads it names, as
@@ -645,7 +645,7 @@ mod tests {
         let layout = DataLayout::new(d.path());
         let state = StateStore::load(&layout.state_json()).unwrap();
         // A clean start: nothing found, nothing written.
-        assert_eq!(at_start(&layout, &state, None).unwrap(), Ended::default());
+        assert_eq!(at_start(&layout, &state, None), Ended::default());
         assert_eq!(state.get().killed, None);
 
         let mut m = AttemptMark::now("t1", "o1", "c1", false);
@@ -653,7 +653,7 @@ mod tests {
             let m2 = m.clone();
             state.update(move |s| s.attempt = Some(m2)).unwrap();
             write_exit_note(&layout, &note("oom-kill")).unwrap();
-            let e = at_start(&layout, &state, None).unwrap();
+            let e = at_start(&layout, &state, None);
             assert_eq!(e.oom, Some("systemd"));
             let st = state.get();
             assert_eq!(st.attempt, None, "the mark is cleared");
@@ -670,7 +670,7 @@ mod tests {
         m.target = "t2".into();
         state.update(move |s| s.attempt = Some(m)).unwrap();
         write_exit_note(&layout, &note("watchdog")).unwrap();
-        at_start(&layout, &state, None).unwrap();
+        at_start(&layout, &state, None);
         let k = state.get().killed.clone().unwrap();
         assert_eq!(
             (k.target.as_str(), k.kills, k.cause.as_str()),
@@ -678,7 +678,7 @@ mod tests {
         );
         // A kill while serving: recorded, nothing counted.
         write_exit_note(&layout, &note("oom-kill")).unwrap();
-        let e = at_start(&layout, &state, None).unwrap();
+        let e = at_start(&layout, &state, None);
         assert_eq!((e.oom, e.attempt), (Some("systemd"), None));
         assert_eq!(state.get().oom_kill.clone().unwrap().during, None);
         assert_eq!(state.get().killed.clone().unwrap().kills, 1);
@@ -695,7 +695,7 @@ mod tests {
             load().mark_ready("1.0.0").unwrap();
             let start = |state: &StateStore| {
                 let ran = state.get().ready_version.clone();
-                at_start(&layout, state, ran.as_deref()).unwrap().oom
+                at_start(&layout, state, ran.as_deref()).oom
             };
             // The previous release's clean stop, then the candidate's kill.
             assert!(note_exit(&layout, &note("success")).unwrap());
@@ -742,7 +742,7 @@ mod tests {
         assert_eq!(read_exit_note(&layout), None);
         // A start removes even one it can't read: it would hold every later note back.
         let state = StateStore::load(&layout.state_json()).unwrap();
-        at_start(&layout, &state, None).unwrap();
+        at_start(&layout, &state, None);
         assert!(!layout.exit_note().exists());
     }
 
@@ -766,10 +766,7 @@ mod tests {
         // update the new one: it doesn't count); 0.9.0, rolled back to, ran with its listeners
         // bound since.
         seed(&state);
-        assert_eq!(
-            at_start(&layout, &state, Some("0.9.0")).unwrap(),
-            Ended::default()
-        );
+        assert_eq!(at_start(&layout, &state, Some("0.9.0")), Ended::default());
         let st = state.get();
         assert_eq!(
             (st.attempt.clone(), st.killed.clone(), st.oom_kill.clone()),
@@ -778,14 +775,14 @@ mod tests {
         assert!(!layout.exit_note().exists(), "set aside for good");
         // The release that ran is the last that bound its listeners: they count.
         seed(&state);
-        let e = at_start(&layout, &state, Some("1.0.0")).unwrap();
+        let e = at_start(&layout, &state, Some("1.0.0"));
         assert_eq!(e.oom, Some("systemd"));
         assert!(e.attempt.is_some());
         // A run that never bound its listeners, and no other since: they count too.
         let m = mark("b", 5, None);
         state.update(move |s| s.attempt = Some(m)).unwrap();
         write_exit_note(&layout, &note("oom-kill")).unwrap();
-        let e = at_start(&layout, &state, None).unwrap();
+        let e = at_start(&layout, &state, None);
         assert_eq!(e.oom, Some("systemd"));
         assert!(e.attempt.is_some());
     }
@@ -810,7 +807,7 @@ mod tests {
                     version: counted.into(),
                 };
                 state.update(|s| s.killed = Some(killed)).unwrap();
-                at_start(&layout, &state, ran).unwrap();
+                at_start(&layout, &state, ran);
                 assert_eq!(state.get().killed.is_some(), kept, "{counted} {ran:?}");
             }
         }
@@ -819,7 +816,7 @@ mod tests {
         m.version = "0.0.1".into();
         state.update(move |s| s.attempt = Some(m)).unwrap();
         write_exit_note(&layout, &note("oom-kill")).unwrap();
-        let e = at_start(&layout, &state, None).unwrap();
+        let e = at_start(&layout, &state, None);
         assert_eq!((e.oom, e.attempt.is_some()), (Some("systemd"), true));
         assert_eq!(state.get().killed, None);
     }
@@ -887,10 +884,7 @@ mod tests {
         // A start that failed before reading it ends with its own result: the first stays.
         assert!(!note_exit(&layout, &note("exit-code")).unwrap());
         assert_eq!(read_exit_note(&layout).unwrap().result, "oom-kill");
-        assert_eq!(
-            at_start(&layout, &state, Some("1.0.0")).unwrap().oom,
-            Some("systemd")
-        );
+        assert_eq!(at_start(&layout, &state, Some("1.0.0")).oom, Some("systemd"));
         // Read: the next is written. A stop by itself gives way to a kill, never the reverse.
         assert!(note_exit(&layout, &note("success")).unwrap());
         assert!(note_exit(&layout, &note("oom-kill")).unwrap());

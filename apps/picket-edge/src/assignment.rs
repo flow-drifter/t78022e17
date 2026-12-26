@@ -271,10 +271,10 @@ impl Assignments {
     }
 
     /// [`Self::load`] as the edge starts ([`started`]).
-    pub fn load_on_start(layout: &DataLayout, store: &StateStore) -> Result<Arc<Self>> {
+    pub fn load_on_start(layout: &DataLayout, store: &StateStore) -> Arc<Self> {
         let (boot_id, boot) = (crate::sysinfo::boot_id(), Now::read().boot);
-        let state = started(store, boot_id.as_deref(), boot)?;
-        Ok(Self::load_at(layout, &state, boot_id, boot))
+        let state = started(store, boot_id.as_deref(), boot);
+        Self::load_at(layout, &state, boot_id, boot)
     }
 
     /// [`Self::load`] in boot `boot_id`, its boot clock reading `boot`.
@@ -746,19 +746,21 @@ pub async fn converge(
 /// again as this boot's, at this reading, before anything judges a lease, so a run that ends
 /// without storing its floor is never taken for one that stopped. During an update trial, which
 /// keeps `state.json` as it was until it is confirmed, it is stored as not stopped but not as
-/// this boot's, so another boot counts the allowance.
-fn started(store: &StateStore, boot_id: Option<&str>, boot: i64) -> Result<Arc<State>> {
+/// this boot's, so another boot counts the allowance. If it can't be stored, this run judges by it all
+/// the same. Only a restart after this run ends before any write works, with the clock set back as
+/// well, would then judge a lease by the earlier floor (decision record 0340).
+fn started(store: &StateStore, boot_id: Option<&str>, boot: i64) -> Arc<State> {
     let state = store.get();
     let Some(mut f) = state.unifi_clock_floor.clone().filter(|f| f.stopped) else {
-        return Ok(state);
+        return state;
     };
     f.stopped = false;
     if !store.is_trial() && (f.boot_id.is_none() || f.boot_id.as_deref() != boot_id) {
         f.boot_id = boot_id.map(str::to_owned);
         f.boot_s = boot;
     }
-    store.update(|s| s.unifi_clock_floor = Some(f))?;
-    Ok(store.get())
+    store.update_held(|s| s.unifi_clock_floor = Some(f));
+    store.get()
 }
 
 /// Whether the run loop stores `mark` for `held`, given what it stored last: as
@@ -1759,7 +1761,7 @@ mod tests {
         /// Starts the edge as [`Assignments::load_on_start`] does, in the current boot.
         fn start(&self) -> Arc<Assignments> {
             let boot = self.now().boot;
-            let state = started(&self.store, self.boot.0.as_deref(), boot).unwrap();
+            let state = started(&self.store, self.boot.0.as_deref(), boot);
             Assignments::load_at(&self.layout, &state, self.boot.0.clone(), boot)
         }
 
@@ -1942,7 +1944,7 @@ mod tests {
 
         // Another boot takes it as its own, at its boot-clock reading.
         let store = with(&tmp.path().join("other"));
-        let state = started(&store, Some("b2"), 5).unwrap();
+        let state = started(&store, Some("b2"), 5);
         let taken = ClockFloor {
             at: 1000,
             boot_id: Some("b2".into()),
@@ -1976,7 +1978,7 @@ mod tests {
 
         // The same boot keeps its reading, so the restart continues by the boot clock.
         let same = with(&tmp.path().join("same"));
-        let state = started(&same, Some("b1"), 160).unwrap();
+        let state = started(&same, Some("b1"), 160);
         assert_eq!(state.unifi_clock_floor.as_ref().unwrap().boot_s, 100);
         let restarted = Assignments::load_at(&layout, &state, Some("b1".into()), 160);
         assert_eq!(restarted.time(Now { wall: 0, boot: 160 }), 1060);
@@ -1985,7 +1987,7 @@ mod tests {
         let trial_dir = tmp.path().join("trial");
         let mut trial = with(&trial_dir);
         trial.begin_trial("t".into());
-        let state = started(&trial, Some("b2"), 5).unwrap();
+        let state = started(&trial, Some("b2"), 5);
         let mut kept = mark.clone();
         kept.stopped = false;
         assert_eq!(state.unifi_clock_floor.as_ref(), Some(&kept));
@@ -1995,10 +1997,11 @@ mod tests {
         trial.confirm_trial(&DataLayout::new(&trial_dir)).unwrap();
         assert!(!on_disk(&trial_dir).stopped);
 
-        // A write that fails: the start fails.
+        // A write that fails: this run judges by the same floor.
         let gone = tmp.path().join("gone");
         let failing = with(&gone);
         std::fs::remove_dir_all(&gone).unwrap();
-        assert!(started(&failing, Some("b2"), 5).is_err());
+        let state = started(&failing, Some("b2"), 5);
+        assert_eq!(state.unifi_clock_floor.as_ref(), Some(&taken));
     }
 }
