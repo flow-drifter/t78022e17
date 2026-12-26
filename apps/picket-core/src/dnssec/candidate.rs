@@ -242,22 +242,15 @@ pub enum Class {
     Servfail,
 }
 
-/// True for a SERVFAIL the edge's firewall put in the place of the upstream's answer (`fw.servfail`):
-/// the edge's own reply, which says nothing about the upstream the record names.
-fn firewall_servfail(r: &Rec) -> bool {
-    r.fw_json
-        .as_deref()
-        .and_then(|j| serde_json::from_str::<picket_api::logs::FwInfo>(j).ok())
-        .is_some_and(|f| f.servfail.is_some())
-}
-
-/// Classifies `r` (core.md §8 "Candidates" and "Coverage": the first class that fits).
+/// Classifies `r`: the first class that fits. The edge records an upstream's SERVFAIL as it does any
+/// answer, with the decision `allow`; the decision `servfail` is a SERVFAIL of its own (no upstream
+/// answered, or its firewall refused the answer), which says nothing about the name.
 pub fn classify(r: &Rec, parts: &ConfigParts, enabled: bool) -> Class {
-    let decision = r.decision.as_str();
-    if decision != "allow" && decision != "servfail" {
+    let own = r.decision == "servfail";
+    if r.decision != "allow" && !own {
         return Class::NotAnswer;
     }
-    let Some(up) = upstream_of(r).filter(|_| !firewall_servfail(r)) else {
+    let Some(up) = upstream_of(r).filter(|_| !own) else {
         return Class::Unchecked("edge");
     };
     if parts.in_forward_zone(r.profile.as_deref(), &r.qname) {
@@ -269,7 +262,7 @@ pub fn classify(r: &Rec, parts: &ConfigParts, enabled: bool) -> Class {
     if !enabled {
         return Class::Unchecked("off");
     }
-    if decision == "servfail" {
+    if r.rcode == "SERVFAIL" {
         return Class::Servfail;
     }
     if r.answer_id.is_some() && !r.answer_missing && !r.truncated && r.answer_wire.is_some() {
@@ -408,13 +401,26 @@ mod tests {
         assert_eq!(classify(&r, &p, true), Class::Answer);
         r.answer_missing = true;
         assert_eq!(classify(&r, &p, true), Class::Fallback);
-        let r = rec("servfail", Some(r#"{"group":"cloudflare"}"#));
+        // An upstream's SERVFAIL, its reply held or not; from a plain upstream or a forward zone it
+        // stays out, as every answer from there.
+        r.rcode = "SERVFAIL".into();
         assert_eq!(classify(&r, &p, true), Class::Servfail);
-        let mut r = r;
-        r.fw_json = Some(r#"{"added":1}"#.into());
+        r.answer_missing = false;
         assert_eq!(classify(&r, &p, true), Class::Servfail);
-        r.fw_json = Some(r#"{"added":0,"servfail":"ack_timeout"}"#.into());
-        assert_eq!(classify(&r, &p, true), Class::Unchecked("edge"));
+        assert_eq!(classify(&r, &p, false), Class::Unchecked("off"));
+        r.upstream_json = Some(r#"{"group":"local","upstream":"dnsmasq"}"#.into());
+        assert_eq!(classify(&r, &p, true), Class::Unchecked("plain_upstream"));
+        r.qname = "nas.home.arpa".into();
+        assert_eq!(classify(&r, &p, true), Class::Unchecked("forward_zone"));
+        // The edge's own: no upstream answered, or its firewall refused the answer.
+        for up in [
+            r#"{"group":"cloudflare","upstream":null,"cause":"timeout"}"#,
+            r#"{"group":"cloudflare","upstream":"cf"}"#,
+        ] {
+            let mut r = rec("servfail", Some(up));
+            r.rcode = "SERVFAIL".into();
+            assert_eq!(classify(&r, &p, true), Class::Unchecked("edge"));
+        }
     }
 
     #[test]
