@@ -460,7 +460,8 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     // own last check is older: the others were just checked and keep their `min_interval`
     // (#135).
     let min = jiff::SignedDuration::from_secs(crate::util::sat_i64(pdef.trigger.min_interval().as_secs()));
-    let within_min = |t: Timestamp| picket_api::time::saturating_add(t, min) > now;
+    // A check later than now was dated by a clock that was ahead.
+    let within_min = |t: Timestamp| t <= now && picket_api::time::saturating_add(t, min) > now;
     if state.feeds.last_check(provider).is_some_and(within_min) {
         let fids: Vec<String> = candidates.iter().map(|f| f.id.clone()).collect();
         let lasts = state

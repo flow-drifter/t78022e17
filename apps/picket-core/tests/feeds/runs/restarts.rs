@@ -54,6 +54,16 @@ fn daily(id: &str) -> Value {
     def
 }
 
+async fn check_request(c: &Core, provider: &str) -> Value {
+    let r = ui(c, Method::POST, &format!("/feed-providers/{provider}/check"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::ACCEPTED);
+    r.json().await.unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_download_whose_run_a_stop_dropped_is_fetched_again_at_the_start() {
     let (srv, body) = list_server().await;
@@ -117,4 +127,59 @@ async fn an_accept_whose_run_a_stop_dropped_is_applied_after_the_start() {
     let owed =
         "SELECT count(*) FROM feed_state WHERE feed_id = ?1 AND (run_owed > 0 OR accept_run IS NOT NULL)";
     assert_eq!(q_i64(&c, owed, "f").await, 0);
+}
+
+/// Whether the clock is corrected while core runs or before it starts again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_dated_ahead_holds_no_later_check_back() {
+    let (srv, body) = list_server().await;
+    *body.lock().unwrap() = format!("! Expires: 14 days\n{}", names("a", 3));
+    let right: Timestamp = "2026-11-21T10:00:00Z".parse().unwrap();
+    for restart in [false, true] {
+        let mut time = at("2028-11-21T10:00:00Z");
+        let mut c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+        let mut def = daily("f");
+        def["format"] = json!("adblock");
+        def["format_options"] = json!({});
+        create_feed(&c, def).await;
+        first_run(&c, "f").await;
+        wait_until("the provider to be free", || async {
+            !c.state.feeds.is_checking("f")
+        })
+        .await;
+        if restart {
+            time = ManualTime::starting_at(right);
+            c = restarted(c, &srv, &time).await;
+        } else {
+            time.step_wall(right.duration_since(time.now()));
+        }
+        let _ = picket_core::feeds::check_turn(&c.state);
+        let next = c.state.feeds.next_due("f").unwrap();
+        assert!(
+            next > right && next <= right + SignedDuration::from_hours(14 * 24 + 1),
+            "restart {restart}: {next}"
+        );
+        let before = checks(&c, "f").await;
+        let v = check_request(&c, "f").await;
+        let starts: Timestamp = v["at"].as_str().map_or(right, |t| t.parse().unwrap());
+        assert!(starts <= right + SignedDuration::from_hours(1), "{v}");
+        time.advance(Duration::from_secs(3600));
+        let _ = picket_core::feeds::check_turn(&c.state);
+        wait_until("the check", || async { checks(&c, "f").await > before }).await;
+        if restart {
+            wait_until("the provider to be free", || async {
+                !c.state.feeds.is_checking("f") && !c.state.feeds.is_busy("f")
+            })
+            .await;
+            // As a check answered with 304 leaves it: only the download is still dated ahead.
+            exec(
+                &c,
+                "UPDATE feed_state SET last_download_at = '2028-11-21T10:00:00.000000Z' WHERE feed_id = 'f'",
+            )
+            .await;
+            c = restarted(c, &srv, &time).await;
+            let next = c.state.feeds.next_due("f").unwrap();
+            assert!(next < right + SignedDuration::from_hours(48), "{next}");
+        }
+    }
 }
