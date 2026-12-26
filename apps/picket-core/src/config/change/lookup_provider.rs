@@ -33,7 +33,15 @@ impl Handler for LookupProvider {
     const EDGE_MODULES: bool = true;
     const PRESETS: bool = true;
 
-    fn decode(m: &Model, body: Value, _cx: &mut Decode) -> CoreResult<LookupProviderDef> {
+    fn decode(m: &Model, mut body: Value, _cx: &mut Decode) -> CoreResult<LookupProviderDef> {
+        // Edges compare a query's type with these as text, so each is stored as they write it.
+        if let Some(types) = body.pointer_mut("/scope/qtypes").and_then(Value::as_array_mut) {
+            for t in types {
+                if let Some(n) = t.as_str().and_then(picket_wire::types::rtype_from_text) {
+                    *t = picket_wire::types::TypeText(n).to_string().into();
+                }
+            }
+        }
         let (managed, stored) = live::split(&body);
         object(Self::KIND, &body)?;
         Ok(live::resolve(&m.modules, &managed, &stored)

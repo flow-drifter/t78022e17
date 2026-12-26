@@ -791,6 +791,8 @@ async fn managed_children_and_any_follow_the_edges_early_paths() {
         ("a.LoCaLhOsT", "AAAA", "NOERROR", Some("::1")),
         ("LOCALHOST", "A", "NOERROR", Some("127.0.0.1")),
         ("localhost", "TXT", "NOERROR", None),
+        ("localhost", "WALLET", "NOERROR", None),
+        ("localhost", "TYPE1234", "NOERROR", None),
         ("test", "A", "NXDOMAIN", None),
         ("unit.onion", "A", "NXDOMAIN", None),
         ("invalid", "A", "NXDOMAIN", None),

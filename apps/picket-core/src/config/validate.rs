@@ -3591,16 +3591,13 @@ fn provider_rules(m: &Model, o: &mut Out) {
             );
         }
         for q in &s.scope.qtypes {
-            if q.is_empty()
-                || q.len() > 10
-                || !q.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-            {
+            if picket_wire::types::rtype_from_text(q).is_none() {
                 o.err(
                     e,
                     id,
                     Some("scope.qtypes"),
                     "bad_qtype",
-                    format!("{q:?} is not a query type (e.g. A, AAAA, HTTPS)"),
+                    format!("{q:?} is not a query type (e.g. A, AAAA, HTTPS or TYPE65)"),
                 );
             }
         }

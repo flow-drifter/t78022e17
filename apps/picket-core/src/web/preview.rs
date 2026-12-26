@@ -44,7 +44,7 @@ fn name(text: &str) -> ApiResult<picket_wire::QName> {
 }
 
 fn qtype(text: &str) -> ApiResult<u16> {
-    picket_rules::rrtype::parse_rr_type(&text.to_ascii_uppercase())
+    picket_wire::types::rtype_from_text(text)
         .filter(|t| *t != 0)
         .ok_or_else(|| ApiError::bad_request("qtype: a DNS record type"))
 }

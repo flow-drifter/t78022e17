@@ -1324,7 +1324,7 @@ async fn explain(
         return Err(ApiError::bad_request("block: the name or a parent of it"));
     }
     let qtype = match &q.qtype {
-        Some(t) => picket_rules::rrtype::parse_rr_type(t)
+        Some(t) => picket_wire::types::rtype_from_text(t)
             .ok_or_else(|| ApiError::bad_request("qtype: a record type"))?,
         None => 1,
     };
