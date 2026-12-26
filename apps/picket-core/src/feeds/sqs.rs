@@ -1172,11 +1172,16 @@ async fn record_nudges(
             .into_iter()
             .flatten()
             .collect();
+            let fails = match which.as_slice() {
+                ["delete"] => "its messages can't be deleted",
+                ["receive", "delete"] => "it can't be read, and its messages can't be deleted",
+                _ => "it can't be read",
+            };
             let spec = RaiseSpec::new(
                 "sqs_queue_down",
                 Severity::Warning,
                 alert_key(q),
-                format!("SQS queue {q}: it can't be read"),
+                format!("SQS queue {q}: {fails}"),
                 json!({"queue": q, "failing": which, "since": since.map(|s| crate::util::ts(&s)), "last_error": st.last_error}),
             );
             let mut ch = AlertChanges::default();
@@ -2350,6 +2355,41 @@ mod tests {
         assert_eq!(announced[0].kind.as_deref(), Some("sqs_queue_down"));
         assert_eq!(announced[0].id, Some(alert.id));
         assert_eq!(state.alerts.dropped(), 0);
+    }
+
+    /// The title follows what fails now, receives or deletes or both, while the alert stays open.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_alert_title_says_what_fails() {
+        let (_dir, state, time, owner, cancel) = sqs_record_fixture().await;
+        record(&state, &owner, &cancel, Event::DeleteFailed("denied")).await;
+        time.advance(Duration::from_secs(3600));
+        for (event, title) in [
+            (
+                Event::DeleteFailed("denied"),
+                "SQS queue q: its messages can't be deleted",
+            ),
+            (
+                Event::ReceiveFailed("denied"),
+                "SQS queue q: it can't be read, and its messages can't be deleted",
+            ),
+            (Event::DeleteDone, "SQS queue q: it can't be read"),
+        ] {
+            assert_eq!(
+                record(&state, &owner, &cancel, event).await,
+                Recorded::Stored,
+                "{title}"
+            );
+            let a = state
+                .alerts
+                .get_by_key("sqs_queue_down:q")
+                .await
+                .unwrap()
+                .expect("alert stored");
+            assert_eq!(
+                (a.title.as_str(), a.state, a.count),
+                (title, crate::alerts::AlertState::Open, 1)
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
