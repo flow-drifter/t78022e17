@@ -1373,6 +1373,50 @@ async fn special_names_forward_zones_and_any() {
     env.shutdown().await;
 }
 
+/// Issue #2516: the rule `manual-allow` starts with lets the NAT64 name's answers pass a list of
+/// reserved networks, as FireHOL level 1 is, for that name alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_nat64_name_passes_a_list_of_reserved_networks() {
+    let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
+        Act::Answer(Ans::records(vec![
+            a(&m.qname, "192.0.0.170", 60),
+            a(&m.qname, "192.0.0.171", 60),
+        ]))
+    })
+    .await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["profiles"]["default"]["block"] = json!(["reserved"]);
+    cfg["profiles"]["default"]["allow"] = json!(["allow-common"]);
+    let env = start(cfg, |_| {}).await;
+    set_bundles(
+        env.edge(),
+        vec![
+            (
+                "reserved",
+                bundle("reserved", BundlePurpose::Block, &["192.0.0.0/24"]),
+            ),
+            (
+                "allow-common",
+                bundle("allow-common", BundlePurpose::Allow, &["|ipv4only.arpa^"]),
+            ),
+        ],
+    );
+    let m = udp_q(env.dns(), &Q::new("ipv4only.arpa", 1)).await;
+    let want = ["192.0.0.170", "192.0.0.171"].map(|a| a.parse::<std::net::IpAddr>().unwrap());
+    assert_eq!(m.ips(), want);
+    // Core raises its warning for a blocked record.
+    let rec = env.q_record("ipv4only.arpa").await;
+    assert_eq!(
+        (&rec["decision"], &rec["reason"]["step"]),
+        (&json!("allow"), &json!(2))
+    );
+    for name in ["sub.ipv4only.arpa", "other.example"] {
+        udp_q(env.dns(), &Q::new(name, 1)).await;
+        assert_eq!(env.q_record(name).await["decision"], "block", "{name}");
+    }
+    env.shutdown().await;
+}
+
 /// Issue #2528: a forward zone's `default` fallback is for a group that is down. A server that answers
 /// other names but not this one keeps the name to itself: the public upstream never hears of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

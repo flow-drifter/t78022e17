@@ -1433,7 +1433,8 @@ async fn heads_are_those_the_table_store_gave() {
 ///
 /// Both were regenerated when each rule of a hosts line with several names got a line of its own
 /// as its raw text (#609): only the raw text of `h2.example` and `h3.example` changed.
-const ORACLE_ENTRIES: (usize, &str, &str) = (1830, "55ff7b49179b5beb", "26610b0d146705ca");
+/// The second again when `manual-allow` got a pre-loaded rule (#2516): each id is one higher.
+const ORACLE_ENTRIES: (usize, &str, &str) = (1830, "55ff7b49179b5beb", "18bb9cdb3ea01a84");
 
 /// One line of [`oracle_entries`] after the feed and the id: what a stored entry is, its line,
 /// its runs, and whether its source dropped it.

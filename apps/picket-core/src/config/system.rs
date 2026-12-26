@@ -1,7 +1,7 @@
 //! System objects (core.md §2): created at every start when missing; editable, never deletable.
 //!
-//! - manual feeds `manual-allow`, `manual-block`, `manual-warn`, `lookup-exclude` (pre-loaded with
-//!   `||local^`, `||lan^`, `||arpa^`, `||home.arpa^`) and `canaries` (the three NXDOMAIN rewrites);
+//! - manual feeds `manual-allow` (pre-loaded with [`MANUAL_ALLOW_FILE`]), `manual-block`,
+//!   `manual-warn`, `lookup-exclude` (pre-loaded with `||local^`, `||lan^`, `||arpa^`, `||home.arpa^`) and `canaries` (the three NXDOMAIN rewrites);
 //! - the scope bundle `lookup-exclude`; bundles `allow-common`, `block-common`, the warn bundle
 //!   `warn-common` and the IDS bundle `ids-common` (no feeds until a preset adds some);
 //! - the upstream group `cloudflare` with its upstreams, the DNSSEC audit's group by
@@ -47,6 +47,13 @@ const SYSTEM_BUNDLES: &[(&str, BundlePurpose, &[&str])] = &[
     ("ids-common", BundlePurpose::Ids, &[]),
 ];
 
+/// `manual-allow`'s pre-loaded file. The name exactly: only it has the answers of RFC 7050.
+pub const MANUAL_ALLOW_FILE: &str = "\
+! Phones and computers ask for this name to find out whether the network has NAT64 (RFC 7050).
+! Its public answers are in the reserved network 192.0.0.0/24, which address lists such as
+! FireHOL level 1 block. Remove the rule to let them.
+|ipv4only.arpa^
+";
 /// `lookup-exclude`'s pre-loaded file.
 pub const LOOKUP_EXCLUDE_FILE: &str = "||local^\n||lan^\n||arpa^\n||home.arpa^\n";
 /// `canaries`' pre-loaded file: NXDOMAIN whatever `block_response` is, because Firefox and Apple
@@ -83,7 +90,7 @@ fn manual_feed(id: &str, name: &str) -> FeedDef {
 
 fn system_feeds() -> Vec<(FeedDef, &'static str)> {
     vec![
-        (manual_feed("manual-allow", "Manual allow"), ""),
+        (manual_feed("manual-allow", "Manual allow"), MANUAL_ALLOW_FILE),
         (manual_feed("manual-block", "Manual block"), ""),
         (manual_feed("manual-warn", "Manual warn"), ""),
         (
@@ -102,7 +109,7 @@ fn system_bundle(id: &str, purpose: BundlePurpose, feeds: &[&str]) -> BundleDef 
         ),
         "allow-common" => (
             "Common allows",
-            "Names answered even when a block bundle lists them, for the profiles that allow with it. Starts with the Manual allow feed.",
+            "Names answered even when a block bundle lists them, for the profiles that allow with it. Starts with the Manual allow feed, which has the name that devices look for NAT64 with (ipv4only.arpa).",
         ),
         "block-common" => (
             "Common blocks",
@@ -283,6 +290,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(lookup_exclude, LOOKUP_EXCLUDE_FILE.as_bytes());
+        let allow = store::read_manual_file(&tx, d.path(), "manual-allow")
+            .unwrap()
+            .unwrap();
+        assert_eq!(allow, MANUAL_ALLOW_FILE.as_bytes());
         let canaries = store::read_manual_file(&tx, d.path(), "canaries")
             .unwrap()
             .unwrap();
