@@ -446,6 +446,9 @@ pub fn new_id() -> String {
 pub struct AtStart {
     /// An install waits for this start to confirm it.
     pub unconfirmed: Option<String>,
+    /// Why the last recovery, a restore, was given up before anything moved, while core hasn't run
+    /// properly since: it may be what the administrator needs when this start fails too.
+    pub given_up: Option<String>,
 }
 
 /// Runs before anything opens a database, holding the data directory's lock: finishes an
@@ -503,12 +506,8 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
                         // Nothing was moved yet: the current state stays as it was.
                         tracing::error!(operation = %op.id, error = %format!("{e:#}"), "the backup can't be installed");
                         op.error = Some(bound_diagnostic(&format!("the backup can't be installed: {e:#}")));
+                        // The candidate goes once this is recorded ([`expire`]).
                         op.set(Phase::Failed);
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort cleanup; expire() retries"
-                        )]
-                        let _ = remove_any(&candidate_dir(data_dir, &op.id));
                     }
                     Err(e) if matches!(op.step, Some(Step::Park | Step::Place)) => {
                         // The live state is (partly) parked and a step keeps failing: core goes
@@ -554,6 +553,12 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
         without_operation(write_state(data_dir, &st))?;
     }
     expire(data_dir, &st, None);
+    out.given_up = st
+        .latest()
+        .filter(|o| o.phase == Phase::Failed && o.upgrade_to.is_none() && o.installed_at.is_none())
+        // Retention, which a running core does, has dated it ([`retire`]).
+        .filter(|o| o.awaiting_clock)
+        .and_then(|o| o.error.clone());
     // Let rollback finish and persist its block before deciding whether to start.
     st.require_unblocked_release()?;
     Ok(out)
@@ -746,8 +751,16 @@ pub fn confirm_start(data_dir: &Path, at: &AtStart) -> Result<()> {
 
 /// After a start failed: records why on the install it ran with, so the next start rolls back
 /// naming it. The start's exit code becomes 1 (never 78), so the supervisor starts core again
-/// to roll back.
+/// to roll back. The reason an earlier restore was given up comes last ([`AtStart::given_up`]).
 pub fn start_failed(data_dir: &Path, at: &AtStart, e: ExitError) -> ExitError {
+    let mut e = trial_failed(data_dir, at, e);
+    if let Some(why) = &at.given_up {
+        e.message = format!("{}\nThe last restore was given up: {why}", e.message);
+    }
+    e
+}
+
+fn trial_failed(data_dir: &Path, at: &AtStart, e: ExitError) -> ExitError {
     let Some(id) = at.unconfirmed.as_deref() else {
         return e;
     };
@@ -1435,9 +1448,139 @@ mod tests {
         assert_eq!(st.recent[0].phase, Phase::Failed);
     }
 
-    /// A current core.db that can't be read past its first page (here: a table the carry reads is
-    /// gone) carries nothing, and the recovery goes on; one without an admin account keeps the
-    /// backup's.
+    /// The remedy for a broken core.db: whatever is wrong with the file itself, the recovery goes on
+    /// without the administrator's help, and with the backup's password.
+    #[test]
+    fn a_broken_core_db_never_stops_a_recovery() {
+        type Break = fn(&Path, u64);
+        let breaks: [(&str, Break); 6] = [
+            ("half of it", |db, len| {
+                fs::write(db, &fs::read(db).unwrap()[..usize::try_from(len / 2).unwrap()]).unwrap()
+            }),
+            ("a page and a bit", |db, _| {
+                fs::write(db, &fs::read(db).unwrap()[..4196]).unwrap()
+            }),
+            ("less than its header", |db, _| {
+                fs::write(db, &fs::read(db).unwrap()[..50]).unwrap()
+            }),
+            ("garbage", |db, len| {
+                fs::write(db, vec![0xa5; usize::try_from(len).unwrap()]).unwrap()
+            }),
+            ("garbage after the first page", |db, _| {
+                let mut b = fs::read(db).unwrap();
+                b[4096..].fill(0xa5);
+                fs::write(db, b).unwrap();
+            }),
+            ("empty", |db, _| fs::write(db, b"").unwrap()),
+        ];
+        for (what, damage) in breaks {
+            let d = tempfile::tempdir().unwrap();
+            let id = accepted(d.path());
+            let db = d.path().join("core.db");
+            damage(&db, fs::metadata(&db).unwrap().len());
+            let at = at_start(d.path()).unwrap();
+            assert_eq!(at.unconfirmed.as_deref(), Some(id.as_str()), "{what}");
+            assert_eq!((tag_of(d.path()).as_str(), at.given_up), ("new", None), "{what}");
+        }
+    }
+
+    /// One that can't be read (here: a directory in its place) may be whole: nothing moves, and the
+    /// reason and the way out are kept. Moved away as they say, a new recovery goes on.
+    #[test]
+    fn a_core_db_that_cannot_be_read_gives_the_recovery_up_before_anything_moves() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let id = accepted(dir);
+        let (db, kept) = (dir.join("core.db"), dir.join("kept"));
+        fs::rename(&db, &kept).unwrap();
+        fs::create_dir(&db).unwrap();
+        let at = at_start(dir).unwrap();
+        assert!(at.unconfirmed.is_none());
+        assert!(!previous_dir(dir, &id).exists() && !candidate_dir(dir, &id).exists());
+        assert_eq!(
+            (file(dir, "feeds/x"), file(dir, "secrets.key")),
+            ("old".into(), "old".into())
+        );
+        let st = read_state(dir).unwrap();
+        assert_eq!(
+            (st.recent[0].phase, &st.recent[0].installed_at),
+            (Phase::Failed, &None)
+        );
+        let why = st.recent[0].error.clone().unwrap();
+        let way_out = format!(
+            "move core.db, core.db-wal and core.db-shm out of {} and run `picket-core recover` again: the \
+             backup's admin password applies afterwards",
+            dir.display()
+        );
+        assert!(why.contains(&way_out) && why.contains("unable to open"), "{why}");
+        // The last thing any later start says that fails too.
+        for _ in 0..2 {
+            let at = at_start(dir).unwrap();
+            let e = start_failed(dir, &at, ExitError::config("cannot open core.db"));
+            assert_eq!(e.code, crate::error::EXIT_CONFIG);
+            assert!(
+                e.message.starts_with("cannot open core.db\n") && e.message.ends_with(&why),
+                "{}",
+                e.message
+            );
+        }
+
+        // Once core has run properly, it is no news any more.
+        retire(dir, host_now()).unwrap();
+        assert_eq!(at_start(dir).unwrap().given_up, None);
+
+        // It was only for a moment: the same backup again takes over what stays local.
+        fs::remove_dir(&db).unwrap();
+        fs::rename(&kept, &db).unwrap();
+        accept_another(dir);
+        let at = at_start(dir).unwrap();
+        assert!(at.unconfirmed.is_some() && at.given_up.is_none());
+        assert_eq!(
+            (tag_of(dir), file(dir, "feeds/x")),
+            ("old".into(), "newer".into())
+        );
+    }
+
+    /// While the end of a restore can't be recorded, its candidate stays for the next start.
+    #[test]
+    fn a_given_up_restore_keeps_its_candidate_until_it_is_recorded() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let id = accepted(dir);
+        let db = dir.join("core.db");
+        fs::rename(&db, dir.join("kept")).unwrap();
+        fs::create_dir(&db).unwrap();
+        refuse_writes(dir);
+        at_start(dir).unwrap_err();
+        assert!(
+            candidate_dir(dir, &id)
+                .join(archive::DATA)
+                .join("core.db")
+                .exists()
+        );
+        remove_any(&super::dir(dir).join(".state.json.tmp")).unwrap();
+        assert!(at_start(dir).unwrap().given_up.unwrap().contains("move core.db"));
+        assert!(!candidate_dir(dir, &id).exists());
+    }
+
+    /// An upgrade that the same start tries after it gave a restore up keeps its own reason, and the way
+    /// out still comes last.
+    #[test]
+    fn the_way_out_comes_after_a_failed_upgrade_and_is_not_its_reason() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        accepted(dir);
+        let mut at = at_start(dir).unwrap();
+        at.given_up = Some("move core.db away".into());
+        let e = start_failed(dir, &at, ExitError::config("the port is busy"));
+        assert_eq!(e.code, 1);
+        assert!(e.message.ends_with("move core.db away"), "{}", e.message);
+        let op = read_state(dir).unwrap().current.unwrap();
+        assert_eq!(op.error.as_deref(), Some("the port is busy"));
+    }
+
+    /// A current core.db without a table the carry reads carries nothing, and the recovery goes on; one
+    /// without an admin account keeps the backup's.
     #[test]
     fn a_damaged_current_database_carries_nothing() {
         for damage in ["DROP TABLE edge_grants", "DELETE FROM ui_account"] {
@@ -1742,6 +1885,7 @@ mod tests {
             "d-1".into(),
             AtStart {
                 unconfirmed: Some("r-1".into()),
+                ..AtStart::default()
             },
         );
         assert!(

@@ -211,7 +211,7 @@ pub fn roll_back(
 /// A table's rows, each value in column order.
 type Rows = Vec<Vec<rusqlite::types::Value>>;
 
-/// What stays local, as read from the current database (`cur`): its admin account, its edges'
+/// What stays local, as read from the current database: its admin account, its edges'
 /// ids and keys, and each of [`EDGE_TABLES`] (each row led by its `edge_id`).
 struct Local {
     account: Rows,
@@ -226,16 +226,105 @@ fn rows(c: &rusqlite::Connection, sql: &str) -> rusqlite::Result<Rows> {
         .collect()
 }
 
-/// Reads only `cur`, into memory: the edges' own state is a few rows per edge.
-fn read_local(c: &rusqlite::Connection) -> rusqlite::Result<Local> {
-    Ok(Local {
-        account: rows(c, "SELECT * FROM cur.ui_account")?,
-        edges: rows(c, "SELECT id, key_sha256 FROM cur.edges")?,
+/// Into memory: the edges' own state is a few rows per edge. `None` for another schema version.
+fn read_local(current: &Path) -> rusqlite::Result<Option<Local>> {
+    use rusqlite::OpenFlags;
+    // Never created here: it is there, or it says so.
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let c = rusqlite::Connection::open_with_flags(current, flags)?;
+    c.busy_timeout(std::time::Duration::from_secs(5))?;
+    let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v != i64::from(crate::db::schema::CORE.version) {
+        return Ok(None);
+    }
+    Ok(Some(Local {
+        account: rows(&c, "SELECT * FROM ui_account")?,
+        edges: rows(&c, "SELECT id, key_sha256 FROM edges")?,
         tables: EDGE_TABLES
             .iter()
-            .map(|t| Ok((*t, rows(c, &format!("SELECT edge_id, * FROM cur.\"{t}\""))?)))
+            .map(|t| Ok((*t, rows(&c, &format!("SELECT edge_id, * FROM \"{t}\""))?)))
             .collect::<rusqlite::Result<_>>()?,
-    })
+    }))
+}
+
+/// Whether SQLite takes the database for damaged, or it isn't core's: a recovery may be the remedy for
+/// it. Any other failure (no free file descriptor, a full disk) says nothing about it.
+///
+/// Nor does this alone: a read that fails with `EIO` past the first page is "malformed" to SQLite as
+/// well ([`reads_whole`]).
+fn seems_damaged(e: &rusqlite::Error) -> bool {
+    use rusqlite::ffi;
+    let rusqlite::Error::SqliteFailure(f, _) = e else {
+        // A row that isn't what its table says.
+        return true;
+    };
+    match f.extended_code.get() {
+        // Shorter than its header says, or what SQLite makes of a read error.
+        ffi::SQLITE_IOERR_SHORT_READ | ffi::SQLITE_IOERR_CORRUPTFS | ffi::SQLITE_IOERR_DATA => true,
+        code => matches!(
+            code & 0xff,
+            // `SQLITE_ERROR`: a table or column is missing.
+            ffi::SQLITE_CORRUPT | ffi::SQLITE_NOTADB | ffi::SQLITE_ERROR | ffi::SQLITE_TOOBIG
+        ),
+    }
+}
+
+/// Reads the database's files to their end: what SQLite takes for damage is damage only if they can be
+/// read at all.
+fn reads_whole(db: &Path) -> std::io::Result<()> {
+    for file in [db.to_owned(), db.with_extension("db-wal")] {
+        match fs::File::open(&file) {
+            Ok(mut f) => std::io::copy(&mut f, &mut std::io::sink())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e),
+        };
+    }
+    Ok(())
+}
+
+/// What stays local from the data directory's `core.db`; `None` when there is none, or a damaged one.
+/// One that can't be read is an error, after two more tries: it may be whole, and going on would
+/// silently give up its admin password.
+fn current_local(data_dir: &Path) -> Result<Option<Local>> {
+    let current = data_dir.join("core.db");
+    let mut waits = [50, 200].into_iter();
+    loop {
+        let (mut why, damaged) = match exists(&current) {
+            Ok(false) => return Ok(None),
+            Err(e) => (format!("{e:#}"), false),
+            Ok(true) => match read_local(&current) {
+                Ok(Some(local)) => return Ok(Some(local)),
+                Ok(None) => {
+                    tracing::warn!(
+                        "the current core.db has another schema version; nothing is carried into the recovered instance"
+                    );
+                    return Ok(None);
+                }
+                Err(e) => (e.to_string(), seems_damaged(&e)),
+            },
+        };
+        if let Some(ms) = waits.next() {
+            tracing::warn!(error = %why, "cannot read the current core.db; trying again");
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            continue;
+        }
+        if damaged {
+            match reads_whole(&current) {
+                Ok(()) => {
+                    tracing::warn!(error = %why, "the current core.db is damaged; nothing is carried into the recovered instance");
+                    return Ok(None);
+                }
+                Err(e) => why = e.to_string(),
+            }
+        }
+        bail!(
+            "core.db can't be read, so its admin password and the edges' state can't be taken over. \
+             Nothing was changed. If this stays so, stop core, move core.db, core.db-wal and \
+             core.db-shm out of {} and run `picket-core recover` again: the backup's admin password \
+             applies afterwards. Reason: {why}",
+            data_dir.display()
+        );
+    }
 }
 
 fn insert(c: &rusqlite::Connection, table: &str, row: &[rusqlite::types::Value]) -> rusqlite::Result<()> {
@@ -247,19 +336,9 @@ fn insert(c: &rusqlite::Connection, table: &str, row: &[rusqlite::types::Value])
     Ok(())
 }
 
-/// Copies what stays local from the attached current database (`cur`): its admin account, when it
-/// has one, and the edges' own state for edges whose id and key match (module docs).
-fn carry_local(c: &rusqlite::Connection) -> Result<()> {
-    // 1. Only `cur` is read here: an error is the current core.db that can't be read, and
-    //    nothing is carried.
-    let local = match read_local(c) {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::warn!(error = %e, "the current core.db can't be read; nothing is carried into the recovered instance");
-            return Ok(());
-        }
-    };
-    // 2. Only the candidate (`main`) from here: any error fails the install (nothing moved yet).
+/// Copies `local` into the candidate: the admin account, when there is one, and the edges' own state for
+/// edges whose id and key match (module docs). Any error fails the install (nothing moved yet).
+fn carry_local(c: &rusqlite::Connection, local: &Local) -> Result<()> {
     if !local.account.is_empty() {
         c.execute("DELETE FROM main.ui_account", [])
             .context("carry the admin account into the candidate")?;
@@ -319,40 +398,17 @@ fn carry_local(c: &rusqlite::Connection) -> Result<()> {
 /// - No named version shows when it was applied until the edge reports it again: every
 ///   `edge_named` row is named anew, with no activation.
 ///
-/// A current `core.db` that can't be read (a damaged instance: the recovery is its remedy)
-/// carries nothing, with a warning.
+/// A damaged current `core.db` (the recovery is its remedy) carries nothing, with a warning. One that
+/// can't be read is an error ([`current_local`]).
 pub fn carry(data_dir: &Path, cand_db: &Path) -> Result<String> {
+    let local = current_local(data_dir)?;
     let mut c = rusqlite::Connection::open(cand_db).with_context(|| format!("open {}", cand_db.display()))?;
     c.busy_timeout(std::time::Duration::from_secs(5))?;
-    let current = data_dir.join("core.db");
-    let attached = exists(&current)?
-        && match c
-            .execute("ATTACH DATABASE ?1 AS cur", [current.to_string_lossy()])
-            .and_then(|_| {
-                let v: i64 = c.query_row("PRAGMA cur.user_version", [], |r| r.get(0))?;
-                let w: i64 = c.query_row("PRAGMA main.user_version", [], |r| r.get(0))?;
-                Ok(v == w)
-            }) {
-            Ok(true) => true,
-            Ok(false) => {
-                tracing::warn!(
-                    "the current core.db has another schema version; nothing is carried into the recovered instance"
-                );
-                false
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "the current core.db can't be read; nothing is carried into the recovered instance");
-                false
-            }
-        };
     let now = crate::clock::host_now_ts();
     let dataset = super::new_dataset_id();
     let tx = c.transaction()?;
-    if attached {
-        // A current core.db that can't be read past its first page (the damage a recovery may be
-        // the remedy for) carries nothing, and the recovery goes on; a failed write to the
-        // candidate fails the install before anything moved.
-        carry_local(&tx)?;
+    if let Some(local) = &local {
+        carry_local(&tx, local)?;
     }
     tx.execute("UPDATE edge_named SET active_at = NULL, named_at = ?1", [&now])?;
     tx.execute("DELETE FROM dataset", [])?;
@@ -361,8 +417,5 @@ pub fn carry(data_dir: &Path, cand_db: &Path) -> Result<String> {
         rusqlite::params![dataset, now],
     )?;
     tx.commit()?;
-    if attached {
-        c.execute("DETACH DATABASE cur", [])?;
-    }
     Ok(dataset)
 }
