@@ -30,7 +30,8 @@
 //!   session is told `changed {etag}`. So what is served, what is stored and what is announced
 //!   follow one another in commit order, and a restart serves the same bytes
 //!   ([`Publisher::restore`]).
-//! - **Holding back:** an edge keeps the config it has when the newer one doesn't fit its memory
+//! - **Holding back:** an edge keeps the config it has when a bundle in the scope of a lookup before
+//!   answering has no build yet, or when the newer config doesn't fit its memory
 //!   budgets (its secrets, release offer and requests still go out, under the config it keeps),
 //!   and the last working policy when a module is missing, an object is too large or sealing
 //!   fails. A [`Decision`] records why and carries any separate update. The decision is kept with
@@ -308,6 +309,9 @@ pub enum HeldReason {
     /// what it runs, or the verdict sets its lookup providers need are larger than its whole
     /// bundle budget on their own.
     OverBudget,
+    /// The scope of a lookup that profiles make before they answer names a bundle with no published
+    /// build yet. The edge couldn't tell which names the lookup's provider may see.
+    UnbuiltBundle,
     /// The edge needs a supported release before core can send it new policy.
     UnsupportedRelease,
     /// A synchronous lookup provider needs a module the edge doesn't report.
@@ -423,6 +427,22 @@ impl Held {
 }
 
 impl Decision {
+    /// The decision for an edge by its bundles: its budgets', and else whether a lookup scope waits for a
+    /// first build.
+    fn of_bundles(
+        model: &crate::config::Model,
+        def: &crate::config::model::EdgeDef,
+        current: Option<&Published>,
+        resolved: &crate::compiler::budget::Resolved,
+        heads: &BTreeMap<String, String>,
+    ) -> Self {
+        let mut decision = Self::of_budget(&def.key, current.is_some(), resolved);
+        if decision.held.is_none() {
+            decision.held = current.and_then(|p| unbuilt_held(model, heads, p));
+        }
+        decision
+    }
+
     /// The budgets' decision for an edge. While it holds, an edge core serves keeps its config
     /// and targets, and its secrets, release offer and requests still go out (decision record
     /// 0131); an edge core serves nothing yet waits for its first manifest.
@@ -1076,7 +1096,7 @@ impl Publisher {
             es.bundle_heads = resolved.heads.clone();
             let omitted_trials =
                 Self::admit_optional_trials(&model, &shared, &resolved, &mut es.bundle_heads);
-            let decision = Decision::of_budget(&def.key, current.is_some(), &resolved);
+            let decision = Decision::of_bundles(&model, def, current.as_deref(), &resolved, &es.bundle_heads);
             budgets.push((edge.clone(), resolved));
             let mut cand = match self.build_edge_candidate(
                 RenderCtx {
@@ -1177,8 +1197,8 @@ impl Publisher {
     ) -> CoreResult<EdgeBuild> {
         let edge = &ctx.def.id;
         let rendered = match (&decision.held, ctx.current) {
-            // Over its budgets (a bundle new to the edge, or the verdict directories): its
-            // config and targets stay as they are, and the decision says why; its secrets,
+            // Over its budgets (a bundle new to the edge, or the verdict directories), or a lookup
+            // scope has a bundle that isn't built: its config and targets stay as they are, and the decision says why; its secrets,
             // release offer and requests still go out (#154).
             (Some(_), Some(p)) => {
                 es.requests.assignment.clone_from(&held_lease);
@@ -2389,6 +2409,30 @@ async fn store_assignment(state: &AppState, edge: &str, es: &mut EdgeState) -> C
         return Err(e);
     }
     Ok(())
+}
+
+/// The hold while a lookup scope names a bundle that has no head for the edge. Not for an edge's first
+/// config: without one the edge answers no name at all, and with it only the lookups concerned are
+/// held up (docs/decisions/0031). A bundle that the running config already names in a scope without a head
+/// holds nothing either: the other bundles of a new edge would wait for it.
+fn unbuilt_held(
+    model: &crate::config::Model,
+    heads: &BTreeMap<String, String>,
+    running: &Published,
+) -> Option<Held> {
+    let already = running.config.scope_bundles();
+    let already = |b: &str| already.contains(b) && !running.manifest.bundles.contains_key(b);
+    let missing: Vec<String> = super::render::scope_bundles(model)
+        .into_iter()
+        .filter(|b| !heads.contains_key(b) && !already(b))
+        .collect();
+    (!missing.is_empty()).then(|| Held {
+        reason: HeldReason::UnbuiltBundle,
+        message: format!(
+            "The scope of a lookup before answering names {}, which has no published build yet. Core keeps serving the current configuration, and other changes wait. Secrets and requests still go out.",
+            missing.join(", ")
+        ),
+    })
 }
 
 fn unsupported_held(why: &str) -> Held {

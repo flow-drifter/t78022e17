@@ -43,9 +43,8 @@ pub struct ActiveBundles {
     /// Reads cold page files (on the SSD; edge-unifi.md §1). `None`: cold parts can't be read and
     /// every cold check is unchecked.
     pub pages: Option<Arc<dyn PageReader>>,
-    /// Bundles a start from disk couldn't load, and whether a name can go unchecked for that: a profile
-    /// blocks with them, or the scope of one of its `before_answer` lookups names them. One that core
-    /// hasn't built yet isn't here: it protects nobody so far.
+    /// Bundles a start from disk couldn't load, and whether a profile blocks with them. One that core
+    /// hasn't built yet isn't here: as a block bundle it protects nobody so far.
     pub missing: Vec<(Arc<str>, bool)>,
 }
 
@@ -497,9 +496,9 @@ pub enum Scope {
 }
 
 /// Judges `name` by a lookup scope: `include` (the provider's list and the attachment's; an empty one
-/// takes every name) and `exclude`. A bundle can't tell when it couldn't be loaded, or when its cold
-/// part is needed and can't be read. Those bundles go into `unread`. One the edge doesn't hold for
-/// another reason (core hasn't built it yet) holds nothing.
+/// takes every name) and `exclude`. A bundle can't tell when the edge doesn't have it (it couldn't be
+/// loaded, or core hasn't built it yet), or when its cold part is needed and can't be read. Those
+/// bundles go into `unread`.
 #[allow(
     clippy::too_many_arguments,
     reason = "the ladder's inputs, each from another owner"
@@ -564,10 +563,7 @@ async fn holds(
     previous: bool,
 ) -> Option<bool> {
     let Some((id, b)) = bundles.entry(id) else {
-        let Some((id, _)) = bundles.missing.iter().find(|(m, _)| **m == *id) else {
-            return Some(false);
-        };
-        unread.bundles.push((Arc::clone(id), Miss::NotLoaded));
+        unread.bundles.push((id.into(), Miss::NotLoaded));
         return None;
     };
     let mut known = true;

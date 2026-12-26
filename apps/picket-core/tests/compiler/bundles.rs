@@ -1622,6 +1622,27 @@ async fn pattern_budget_tracks_builds_and_old_heads() {
         .unwrap();
 }
 
+/// #2496: a bundle without feeds has an empty build, which edges can tell from none. The feed's patterns
+/// are back when the feed is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bundle_emptied_and_filled_again_has_its_patterns() {
+    use picket_bundle::head::PATTERNS;
+    let c = core().await;
+    manual_feed(&c, "pf", json!({})).await;
+    let bundle = |feeds: Value| json!({"id": "pb", "name": "pb", "feeds": feeds});
+    put_entity(&c, "bundles", "pb", bundle(json!([{"feed": "pf"}]))).await;
+    save_only(&c, "pf", "||a.example^\n||ad*.example^\n", &["pb"]).await;
+    let mut patterns = vec![];
+    for feeds in [json!([{"feed": "pf"}]), json!([]), json!([{"feed": "pf"}])] {
+        put_entity(&c, "bundles", "pb", bundle(feeds)).await;
+        settle(&c, "pb").await;
+        let head = build(&c, "pb").await.expect("a version");
+        patterns.push(load(&c, &head).2.segment(PATTERNS).unwrap().to_owned());
+    }
+    assert_ne!(patterns[1], patterns[0], "none without the feed");
+    assert_eq!(patterns[2], patterns[0]);
+}
+
 /// The reader picks its shortcut index by the pattern budget, so the same `patterns.bin` takes
 /// another amount of memory once the budget changes: the head says what it takes under its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

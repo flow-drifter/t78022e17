@@ -4212,8 +4212,9 @@ fn in_scope_bundle(
     client_ctx: &ClientCtx,
     qtype: u16,
 ) -> Result<ScopeBundleMatch> {
+    // The edge can't tell either while core has no build of it.
     let Some(head_id) = rev.config.bundles.get(bid) else {
-        return Ok(ScopeBundleMatch::Miss);
+        return Ok(ScopeBundleMatch::Partial);
     };
     let at = BundleAt::resolve(env.caches, env.c, bid, &BundleVersion::Plain(head_id.clone()))?;
     if let Some(u) = at.unavailable() {

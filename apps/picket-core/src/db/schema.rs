@@ -2206,7 +2206,7 @@ CREATE TABLE tier_dry_runs (
     cutoff_hash TEXT
 ) STRICT;
 
--- One row per bundle the compiler has built (warn and browser-only bundles included, which
+-- One row per bundle the compiler has built (warn and IDS bundles included, which
 -- publish no edge version): the feed runs and definition hash the last build recorded (start
 -- re-derivation, bundles.md §2 "At start"), the head it published (null: no edge bundle), its
 -- status (ok, failed) and error, the stats the UI shows, and the tiering cutoffs (bundles.md §2

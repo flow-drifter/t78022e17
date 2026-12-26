@@ -369,7 +369,7 @@ fn condition_title(c: &Condition, name: &str) -> String {
         "cold_unchecked" => format!(
             "it can't check names against bundle {key}, and REFUSES those that may be blocked ({})",
             match c.detail.as_ref().and_then(|d| d["reason"].as_str()) {
-                Some("storage_unavailable") => "the bundle's files aren't loaded or can't be read",
+                Some("storage_unavailable") => "the edge has no version of the bundle, or its files aren't loaded or can't be read",
                 Some("page_file_bad") => "a file is missing or damaged and is being fetched again",
                 Some("read_error") => "the drive returns read errors",
                 Some("slow") => "the drive answers too slowly",

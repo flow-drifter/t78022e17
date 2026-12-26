@@ -13,7 +13,7 @@
 //! Defaults here are the spec's defaults, so a document that leaves a field out means the
 //! default.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use schemars::JsonSchema;
@@ -109,6 +109,24 @@ impl EdgeConfig {
             .networks
             .iter()
             .any(crate::unifi_nat::AppliedNetwork::needs_helper)
+    }
+
+    /// The bundles in the scopes of the lookups that profiles make before they answer.
+    pub fn scope_bundles(&self) -> BTreeSet<&str> {
+        self.profiles
+            .values()
+            .flat_map(|p| &p.lookup_providers)
+            .filter(|l| l.timing == LookupTiming::BeforeAnswer)
+            .flat_map(|l| {
+                let own = self.lookup_providers.get(&l.provider).map(|p| &p.settings.scope);
+                let own = own
+                    .into_iter()
+                    .flat_map(|s| [&s.include_bundles, &s.exclude_bundles]);
+                own.chain([&l.include_bundles, &l.exclude_bundles])
+            })
+            .flatten()
+            .map(String::as_str)
+            .collect()
     }
 
     /// The unique profile id whose DNS name (DoH path segment / DoT label) is `label`; `None`

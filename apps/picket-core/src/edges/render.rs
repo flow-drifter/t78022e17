@@ -146,6 +146,26 @@ pub struct EdgeState {
     pub chrome_major: u16,
 }
 
+/// The bundles in the scopes of the lookups that profiles make before they answer.
+pub fn scope_bundles(model: &Model) -> BTreeSet<String> {
+    model
+        .profiles
+        .values()
+        .flat_map(|p| &p.edge.lookup_providers)
+        .filter(|a| a.timing == LookupTiming::BeforeAnswer)
+        .flat_map(|a| {
+            let own = model.lookup_providers.get(&a.provider).map(|p| &p.settings.scope);
+            let own = own
+                .into_iter()
+                .flat_map(|s| [&s.include_bundles, &s.exclude_bundles]);
+            own.chain([&a.include_bundles, &a.exclude_bundles])
+        })
+        .flatten()
+        .filter(|b| model.bundles.contains_key(*b))
+        .cloned()
+        .collect()
+}
+
 impl EdgeState {
     /// Inputs that give the largest config the model alone decides: a head for every bundle and
     /// verdict set an edge's manifest names, every lookup module, a value for every secret the

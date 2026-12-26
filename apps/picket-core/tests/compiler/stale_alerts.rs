@@ -210,7 +210,7 @@ async fn a_failed_first_build_after_id_reuse_resolves_the_old_bundles_alerts() {
 }
 
 /// The pattern and entity warnings and `cant_split` resolve when an edit leaves the bundle
-/// compiling nothing (only `browser` rules), and when it leaves it with nothing to assemble (a
+/// compiling nothing (only `browser` rules, for which edges get an empty version), and when it leaves it with nothing to assemble (a
 /// `reference` bundle).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn aggregates_resolve_when_a_bundle_stops_compiling_or_assembling() {
@@ -244,7 +244,12 @@ async fn aggregates_resolve_when_a_bundle_stops_compiling_or_assembling() {
             raise(&c, "bundle_guardrail", key, id).await;
         }
         put_entity(&c, "bundles", id, edit).await;
-        assert_eq!(build(&c, id).await, None, "{id}: no edge bundle");
+        let head = build(&c, id).await;
+        assert_eq!(
+            head.is_some(),
+            id == "nc1",
+            "{id}: no edge bundle for a reference"
+        );
         for key in &keys {
             assert_cleared(&c, key).await;
         }

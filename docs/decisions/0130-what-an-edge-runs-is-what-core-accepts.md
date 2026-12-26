@@ -89,7 +89,7 @@ already did for a missing lookup module, and records why.
 serves the edge (`Publisher::current`). Its body comes from the served bytes with secret
 values blanked, exactly as stored in `edge_configs`. The response adds when the object was
 first published, and the publisher's last decision for the edge (`edges::publish::Decision`):
-`held`, with a reason (`over_budget`, `missing_module` or `too_large`) and a message, while a
+`held`, with a reason (such as `over_budget`, `missing_module` or `too_large`) and a message, while a
 newer object is held back; and `kept_bundles`, the bundles the budgets keep on an older
 version or out of the object.
 
