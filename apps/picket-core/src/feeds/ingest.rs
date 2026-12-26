@@ -3161,14 +3161,9 @@ impl IngestJob {
                 self.state.feeds.reingest_failed(&self.state, &self.feed);
                 return;
             }
-            Work::Accept { run_id, ref blob } if !self.state.scheduler.heavy.is_closed() => {
-                let blob = blob.clone();
-                // It didn't start, or can't be ended: on a full disk, say.
-                if self.guard.run().is_none() || !self.accept_ended().await {
-                    self.state
-                        .feeds
-                        .accept_later(&self.state, &self.feed, run_id, blob);
-                }
+            Work::Accept { .. } if !self.state.scheduler.heavy.is_closed() => {
+                // The disk was full, say, or the feed's store is rebuilt first. Its runs are counted.
+                self.accept_again();
                 return;
             }
             _ => return,
@@ -3215,22 +3210,27 @@ impl IngestJob {
         }
     }
 
+    /// Tries an accept again later, whose run stored nothing.
+    fn accept_again(&self) {
+        if let Work::Accept { run_id, blob } = &self.work {
+            let feeds = &self.state.feeds;
+            feeds.accept_later(&self.state, &self.feed, *run_id, blob.clone());
+        }
+    }
+
     /// An accept that applied nothing: the update waits for the admin again, also after a restart.
-    /// False when that can't be stored.
-    async fn accept_ended(&mut self) -> bool {
+    async fn accept_ended(&mut self) {
         let Work::Accept { run_id: run, .. } = self.work else {
-            return true;
+            return;
         };
         let feed = self.feed.clone();
         let cleared = self
             .state
             .db
             .write(move |c| Ok::<_, anyhow::Error>(store::end_accept(c, &feed, run)?));
-        let cleared = cleared.await;
-        if let Err(e) = &cleared {
+        if let Err(e) = cleared.await {
             tracing::warn!(feed = %self.feed, error = %format!("{e:#}"), "cannot forget an accept that has ended");
         }
-        cleared.is_ok()
     }
 
     async fn finish_parse(&mut self, parsed: Parsed) -> anyhow::Result<Phase> {
