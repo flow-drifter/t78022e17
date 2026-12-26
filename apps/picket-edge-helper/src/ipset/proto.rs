@@ -258,6 +258,9 @@ pub struct SetHeader {
     pub maxelem: Option<u32>,
     pub elements: Option<u32>,
     pub references: Option<u32>,
+    /// The memory its entries take, in bytes, with expired ones that the kernel hasn't collected yet
+    /// (`elements` may leave those out).
+    pub memsize: Option<u32>,
     /// The set's default timeout; present only on sets created with timeout support.
     pub timeout: Option<u32>,
     /// Members of a `LIST` that didn't decode (skipped).
@@ -785,6 +788,7 @@ fn decode_list_with<M>(
                         IPSET_ATTR_MAXELEM => header.maxelem = d.be32(),
                         IPSET_ATTR_ELEMENTS => header.elements = d.be32(),
                         IPSET_ATTR_REFERENCES => header.references = d.be32(),
+                        IPSET_ATTR_MEMSIZE => header.memsize = d.be32(),
                         IPSET_ATTR_TIMEOUT => header.timeout = d.be32(),
                         _ => {}
                     }

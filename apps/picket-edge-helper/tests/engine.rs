@@ -2257,6 +2257,7 @@ fn list_set_local_networks_fail_closed_on_unusable_children_cycles_and_limits() 
             maxelem: Some(65536),
             elements: Some(1),
             references: Some(1),
+            memsize: None,
             timeout: None,
             undecoded: 0,
         },

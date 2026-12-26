@@ -65,6 +65,8 @@ pub trait Backend: Send + Sync + 'static {
     fn ipset_add(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>>;
     fn ipset_del(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>>;
     fn ipset_probe(&self) -> Result<(), IpsetError>;
+    /// [`Self::ipset_header`] on the fast path's socket.
+    fn ipset_fill(&self, name: &str) -> Result<Option<SetHeader>, IpsetError>;
 
     // iptables and addresses
     /// `iptables-save` output, with bytes that aren't UTF-8 escaped ([`exec::save_text`]).
@@ -221,6 +223,9 @@ impl Backend for RealBackend {
     }
     fn ipset_probe(&self) -> Result<(), IpsetError> {
         Self::with(&self.fast, |s| s.probe())
+    }
+    fn ipset_fill(&self, name: &str) -> Result<Option<SetHeader>, IpsetError> {
+        Self::with(&self.fast, |s| s.header(name))
     }
 
     fn save(&self, family: Family, table: TableName) -> Result<String, ExecError> {
