@@ -1414,6 +1414,47 @@ async fn a_backup_of_another_host_starts_after_its_listeners_are_reset() {
     assert_eq!(core.state.settings().web.bind, None);
 }
 
+/// The way out for a core.db that can't be read, end to end: the start says it last, also when the
+/// instance can't start without core.db either; then the restore goes through, and the backup's
+/// password signs in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_goes_through_once_an_unreadable_core_db_is_moved_away() {
+    let (old, backed_up, _, _) = common::init_dir();
+    let bytes = offline_backup(old.path()).unwrap();
+    let (dir, other, _, _) = common::init_dir();
+    assert_ne!(backed_up.password, other.password);
+    let data = dir.path().to_str().unwrap();
+    let db = dir.path().join("core.db");
+    let away = tempfile::tempdir().unwrap();
+    std::fs::rename(&db, away.path().join("core.db")).unwrap();
+    std::fs::create_dir(&db).unwrap();
+    let out = recover_dir(dir.path(), &bytes);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for _ in 0..2 {
+        let out = common::run_bin(&["run", "--any-port", "--data-dir", data]);
+        assert!(!out.status.success());
+        let said = String::from_utf8(out.stderr).unwrap();
+        let last = said.trim_end().lines().last().unwrap();
+        let way_out = format!("move core.db, core.db-wal and core.db-shm out of {data} and run");
+        assert!(last.contains(&way_out), "{said}");
+    }
+
+    std::fs::rename(&db, away.path().join("unreadable")).unwrap();
+    let out = recover_dir(dir.path(), &bytes);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let c = common::start_core_in(dir, backed_up.clone(), Default::default()).await;
+    let done = recovery::read_state(c.dir.path()).unwrap();
+    assert_eq!(done.recent[0].phase, recovery::Phase::Completed);
+    assert_eq!(c.state.marker.instance_id, backed_up.marker.instance_id);
+    let hash = q_text(&c, "SELECT password_argon2id FROM ui_account")
+        .await
+        .unwrap();
+    assert!(picket_core::web::auth::verify_password(
+        &backed_up.password,
+        &hash
+    ));
+}
+
 /// An install confirmed before the clock is synchronised keeps the replaced instance undated;
 /// retention sets its time once the clock is.
 #[tokio::test(flavor = "multi_thread")]

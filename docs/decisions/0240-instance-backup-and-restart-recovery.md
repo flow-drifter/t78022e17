@@ -141,8 +141,17 @@ endpoint (`POST instance/recovery` and in-place `execve` restart were removed in
 2. **Install** at the next start (`systemctl start picket-core`, `docker start`, or
    `picket-core run`), under the data directory's lock and before any database is opened
    (`recovery::at_start`). First, what stays local is written into the candidate's `core.db`
-   (below), with a new dataset id. A current `core.db` that can't be read carries nothing: the
-   recovery may be the remedy for it. Then the current instance is parked under
+   (below), with a new dataset id. A damaged current `core.db` carries nothing: the recovery may be
+   the remedy for it. Damaged means that its schema isn't this release's, or that SQLite says so
+   (malformed, not a database, shorter than its header says) though its files can be read to their
+   end: SQLite also calls a database malformed when a read fails. Any other error says nothing about
+   it (a failed read, no free file descriptor), and going on would silently give up its admin
+   password: after two more tries the recovery is given up before anything moved (`failed`), and core
+   starts with the instance it has. Where the error lasts, as on a failing disk, the administrator
+   moves `core.db`, `core.db-wal` and `core.db-shm` out of the data directory and runs `recover`
+   again. A missing `core.db` carries nothing, so the backup's admin password applies. The operation's
+   error says this, and so does the last line of every start that fails until core has run again with
+   a synchronised clock. Then the current instance is parked under
    `recovery/previous/<op>`, and the candidate is moved into its place. Each move is a rename on
    the same file system, and each step is recorded in `state.json` before it starts, so an
    interrupted install finishes at the next start. Moving `core.db-wal` and `core.db-shm` with

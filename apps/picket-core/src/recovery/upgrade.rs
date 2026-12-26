@@ -12,17 +12,22 @@ use crate::{error::ExitError, instance, util::fsync_dir};
 /// Called with the directory locked and all databases still closed.
 pub(crate) fn prepare(dir: &Path) -> Result<AtStart, ExitError> {
     let mut at = super::at_start(dir)?;
+    prepare_release(dir, &mut at).map_err(|e| super::start_failed(dir, &at, e))?;
+    Ok(at)
+}
+
+fn prepare_release(dir: &Path, at: &mut AtStart) -> Result<(), ExitError> {
     let marker = instance::require_marker(dir)?;
     let target = picket_api::release_version();
     if marker.confirmed_release == target || at.unconfirmed.is_some() {
-        return Ok(at);
+        return Ok(());
     }
     crate::db::schema::check_core_using(dir, &[])?;
     at.unconfirmed = Some(
         begin(dir, target)
             .map_err(|e| ExitError::config(format!("cannot prepare the upgrade to {target}: {e:#}")))?,
     );
-    Ok(at)
+    Ok(())
 }
 
 fn begin(dir: &Path, target: &str) -> Result<String> {
