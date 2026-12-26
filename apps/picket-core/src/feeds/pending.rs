@@ -106,7 +106,7 @@ pub struct PendingUpdate {
     pub next: Next,
     /// What an admin can do: `accept` (held), `discard`, `check_now` (a provider feed).
     pub actions: Vec<String>,
-    /// An admin's accept of this run: `queued` (behind the feed's job in progress) or
+    /// An admin's accept of this run: `queued` (behind the feed's job in progress, or until its next try) or
     /// `running`; null when none.
     pub accept: Option<String>,
     /// A re-judging after an edit of the feed's settings waits for the feed to be free.
@@ -364,7 +364,7 @@ pub struct AcceptBody {
 pub struct AcceptOutcome {
     /// The run asked for.
     pub run: i64,
-    /// `queued` (behind the feed's job in progress), `running`, `accepted` or `rejected` (another
+    /// `queued` (behind the feed's job in progress, or until its next try), `running`, `accepted` or `rejected` (another
     /// gate rejected the content: `gate`, `reason`).
     pub state: String,
     /// `accepted`: the id the run moved to.

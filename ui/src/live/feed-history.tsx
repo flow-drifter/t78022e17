@@ -583,7 +583,7 @@ export function FeedPendingUpdateBanner({
         <p className="under">
           {pending.accept === "running"
             ? "Accepted update is applying now."
-            : "Accepted update is queued behind the current job."}
+            : "Accepted update is queued. It is applied when it can run."}
         </p>
       )}
       {pending.regate_queued && (

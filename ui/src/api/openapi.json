@@ -107,7 +107,7 @@
             "type": "integer"
           },
           "state": {
-            "description": "`queued` (behind the feed's job in progress), `running`, `accepted` or `rejected` (another\ngate rejected the content: `gate`, `reason`).",
+            "description": "`queued` (behind the feed's job in progress, or until its next try), `running`, `accepted` or `rejected` (another\ngate rejected the content: `gate`, `reason`).",
             "type": "string"
           }
         },
@@ -16551,7 +16551,7 @@
         "description": "A feed's held or rejected update (`FeedStatus.pending_update`, and the `feed_held` alert's\n`details.pending_update`).",
         "properties": {
           "accept": {
-            "description": "An admin's accept of this run: `queued` (behind the feed's job in progress) or\n`running`; null when none.",
+            "description": "An admin's accept of this run: `queued` (behind the feed's job in progress, or until its next try) or\n`running`; null when none.",
             "type": [
               "string",
               "null"
