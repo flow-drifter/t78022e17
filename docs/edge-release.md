@@ -100,7 +100,10 @@ This group grants access to the admin socket, so the reader of connection names
    recovery can distinguish the original file from a new automatic attempt
    at the same version. Only an explicit core request has a request ID.
 2. The updater checks the request against `bin/current` and verifies the
-   manifest independently against its own keys and host architecture. It opens
+   manifest independently against its own keys and host architecture. Unless the
+   link is `<version>` or `/data/picket/bin/<version>`, as Picket writes it, the
+   request fails at `stage`: there would be nothing to go back to.
+   `picket-edge-update install` repairs the link. The updater then opens
    `bin/.update.sock` for one edge connection (root and group picket only).
    The edge checks the 32 raw digest bytes sent by the updater.
 3. The updater rechecks completed files, removes partial or mismatched ones and
