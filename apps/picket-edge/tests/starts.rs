@@ -302,6 +302,80 @@ async fn no_answer(addr: std::net::SocketAddr) -> bool {
     reply.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
+/// Whether the edge's data directory, with all in it, takes writes.
+fn writable(d: &Dirs, yes: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut dirs = vec![d.data.clone()];
+    while let Some(dir) = dirs.pop() {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                dirs.push(e.path());
+            }
+        }
+        if !yes {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+    }
+}
+
+/// #2562: a start whose data directory takes no writes answers DNS from what is stored, and stores
+/// its state once it does. A crash before it still counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_that_cannot_write_answers_and_stores_its_state_later() {
+    let (up, core, d) = (upstream().await, MockCore::start().await, dirs());
+    let b = build_bundle("b", &["||blocked.example^"], None);
+    let cfg = config(&up, Some(&publish(&core, &b.head, &b.blobs)), false);
+    store(&core, &d, std::slice::from_ref(&cfg)).await;
+    // The last run stopped in another boot, so the start has a clock floor to store as well.
+    let layout = DataLayout::new(&d.data);
+    let floor = picket_edge::assignment::ClockFloor {
+        at: 1000,
+        boot_id: Some("another".into()),
+        boot_s: 0,
+        stopped: true,
+    };
+    let stored = StateStore::load(&layout.state_json()).unwrap();
+    stored.update(|s| s.unifi_clock_floor = Some(floor)).unwrap();
+    std::fs::remove_file(d.data.join("identity/secrets.key")).unwrap();
+    let before = state(&d);
+
+    writable(&d, false);
+    let r = start(&d).await;
+    answers(&r).await;
+    assert_eq!(*state(&d), *before, "nothing could be stored");
+    let ready = || r.edge.state.get().ready_version.is_some();
+    assert!(wait_until(T, ready).await);
+    assert_eq!(r.edge.state.get().starts, before.starts + 1);
+    writable(&d, true);
+    assert!(wait_until(T, || state(&d).starts == before.starts + 1).await);
+    let now = state(&d);
+    assert_eq!(now.start, None, "the start is over");
+    assert!(!now.unifi_clock_floor.as_ref().unwrap().stopped);
+    r.shutdown().await;
+
+    // The third crash in a row can't be stored, and closes the edge all the same.
+    crashed(&d, 2);
+    let layout = DataLayout::new(&d.data);
+    StateStore::load(&layout.state_json())
+        .unwrap()
+        .record_start(Some(StartMark::now()));
+    let note = ExitNote {
+        result: "core-dump".into(),
+        ..Default::default()
+    };
+    assert!(note_exit(&layout, &note).unwrap());
+    writable(&d, false);
+    let r = start(&d).await;
+    assert!(r.edge.closed);
+    writable(&d, true);
+    let crashes = || state(&d).failed_starts.as_ref().map(|f| f.crashes);
+    assert!(wait_until(T, || crashes() == Some(3)).await);
+    assert!(wait_until(T, || !layout.exit_note().exists()).await);
+    r.shutdown().await;
+}
+
 /// A client's queries before the crashes, while the edge is closed, and once core sent a config
 /// that runs. Core hears of it in the closed edge's first hello.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -450,13 +524,13 @@ pub fn crashed(d: &Dirs, times: u32) {
     let layout = DataLayout::new(&d.data);
     for _ in 0..times {
         let store = StateStore::load(&layout.state_json()).unwrap();
-        store.record_start(Some(StartMark::now())).unwrap();
+        store.record_start(Some(StartMark::now()));
         let note = ExitNote {
             result: "core-dump".into(),
             ..Default::default()
         };
         assert!(note_exit(&layout, &note).unwrap());
-        picket_edge::oom::at_start(&layout, &store, None).unwrap();
+        picket_edge::oom::at_start(&layout, &store, None);
     }
 }
 
@@ -614,7 +688,7 @@ fn old_marks_and_a_cut_write_count_nothing() {
         // A power cut in the middle of a write leaves the file it was to replace, and a part.
         std::fs::write(tmp.path().join(".state.json.tmp"), b"{\"start\": {\"st").unwrap();
         let store = StateStore::load_or_reset(&layout.state_json()).unwrap();
-        picket_edge::oom::at_start(&layout, &store, None).unwrap();
+        picket_edge::oom::at_start(&layout, &store, None);
         let st = store.get();
         assert_eq!(st.start, None);
         st.failed_starts.as_ref().map_or(0, |f| f.crashes)

@@ -138,9 +138,7 @@ pub async fn closed(edge: &Edge) {
 }
 
 async fn write(edge: &Edge, f: impl FnOnce(&mut State) + Send + 'static) {
-    if let Err(e) = edge.state.update_async(f).await {
-        tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-    }
+    edge.state.update_held_async(f).await;
 }
 
 /// The stored config can't run, so the edge has none (`for_good`: trying it again won't help). Said
