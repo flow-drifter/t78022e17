@@ -154,6 +154,20 @@ fn tool(program: &str) -> Command {
     cmd
 }
 
+/// From util-linux, which UniFi OS and Debian have.
+const SETSID: &str = "/usr/bin/setsid";
+
+/// `program` as another user, in a session of its own without a terminal. `setsid` replaces itself
+/// with the program as long as it doesn't lead a process group, so the child to kill on a timeout
+/// stays the same: don't add `process_group(0)`, with which it would fork.
+fn as_user(program: &Path, args: &[&str], (uid, gid): (u32, u32)) -> Command {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = tool(SETSID);
+    // As root, std also clears the supplementary groups.
+    cmd.arg(program).args(args).uid(uid).gid(gid);
+    cmd
+}
+
 fn to_output(b: Bounded) -> CmdOutput {
     CmdOutput {
         status: b.status.code(),
@@ -225,16 +239,20 @@ impl System for RealSystem {
     }
 
     fn run(&self, program: &Path, args: &[&str], user: Option<(u32, u32)>) -> io::Result<CmdOutput> {
-        use std::os::unix::process::CommandExt;
-        let mut cmd = tool(&program.to_string_lossy());
-        cmd.args(args);
-        if let Some((uid, gid)) = user {
-            // As root, std also clears the supplementary groups.
-            cmd.uid(uid).gid(gid);
-        }
+        let cmd = match user {
+            Some(ids) => as_user(program, args, ids),
+            None => {
+                let mut cmd = tool(&program.to_string_lossy());
+                cmd.args(args);
+                cmd
+            }
+        };
         run_bounded(cmd, RUN_TIMEOUT, OUTPUT_CAP)
             .map(to_output)
-            .map_err(run_err_to_io)
+            .map_err(|e| match e {
+                RunError::Spawn(e) if user.is_some() => io::Error::new(e.kind(), format!("{SETSID}: {e}")),
+                e => run_err_to_io(e),
+            })
     }
 
     fn is_root(&self) -> bool {
@@ -535,6 +553,40 @@ mod tests {
         // Exactly at the cap is fine.
         let out = run_bounded(sh("head -c 1000 /dev/zero"), Duration::from_secs(5), 1000).unwrap();
         assert_eq!(out.stdout.len(), 1000);
+    }
+
+    /// The real `setsid`, as this user: the program is the child itself, leads a session of its own
+    /// without a terminal, and goes when the run is given up.
+    #[test]
+    fn as_another_user_the_program_has_a_session_of_its_own() {
+        let me = std::fs::metadata("/proc/self").unwrap();
+        let ids = (me.uid(), me.gid());
+        let sh = Path::new("/bin/sh");
+        let script = "read -r stat < /proc/$$/stat; echo \"$$ ${stat##*) }\"; echo oops >&2; exit 7";
+        let out = RealSystem::default().run(sh, &["-c", script], Some(ids)).unwrap();
+        assert_eq!((out.status, out.stderr.as_str()), (Some(7), "oops\n"));
+        // pid, state, ppid, pgrp, session, tty
+        let f: Vec<&str> = out.stdout.split_whitespace().collect();
+        assert_eq!((f[3], f[4], f[5]), (f[0], f[0], "0"), "{}", out.stdout);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pid = tmp.path().join("pid");
+        let script = r#"echo $$ > "$0.new"; mv "$0.new" "$0"; exec sleep 600"#;
+        let cmd = as_user(sh, &["-c", script, pid.to_str().unwrap()], ids);
+        let r = run_bounded_with_observer(cmd, Duration::from_millis(100), 1000, |_| {
+            // However slow its start is, the time runs out only once the program runs.
+            let start = Instant::now();
+            while !pid.exists() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(60),
+                    "the program didn't start"
+                );
+                thread::yield_now();
+            }
+        });
+        assert!(matches!(r, Err(RunError::Timeout)), "{:?}", r.err());
+        let pid = std::fs::read_to_string(pid).unwrap();
+        assert!(!Path::new("/proc").join(pid.trim()).exists(), "{pid} still runs");
     }
 
     #[test]

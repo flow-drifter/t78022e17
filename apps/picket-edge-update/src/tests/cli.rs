@@ -35,6 +35,21 @@ fn units_prints_what_install_writes_and_changes_nothing() {
     assert!(printed.units[crate::units::EDGE].contains("ReadWritePaths=-/volume1\n"));
 }
 
+/// What the edge's own commands print may hold any name; the terminal gets no control character.
+#[test]
+fn uninstall_prints_no_control_characters() {
+    let w = World::new();
+    w.install("1.4.0", false).unwrap();
+    std::fs::write(w.real("/data/picket/var/state.json"), "{}").unwrap();
+    w.sys.st.borrow_mut().run_stdout = "Büro\u{1b}[2J 東京\u{9b}1m\n".into();
+    w.sys.st.borrow_mut().run_stderr = "Lager\r\u{7}\n".into();
+    let (code, out) = run(&w, None, &["uninstall"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("  Büro\u{fffd}[2J 東京\u{fffd}1m\n"), "{out:?}");
+    assert!(out.contains("  Lager\u{fffd}\u{fffd}\n"), "{out:?}");
+    assert!(!out.contains(|c: char| c.is_control() && c != '\n'), "{out:?}");
+}
+
 /// `--data-dir` takes the place of `edge.json`'s `data_dir` in the units and in what the SSD is
 /// checked against, even when the file's own isn't usable.
 #[test]

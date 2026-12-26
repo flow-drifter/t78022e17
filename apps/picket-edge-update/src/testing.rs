@@ -87,6 +87,9 @@ pub struct State {
     pub mount_id_overrides: BTreeMap<u64, u32>,
     /// When true, `mountinfo()` fails with an I/O error.
     pub fail_mountinfo: bool,
+    /// What the release's programs print.
+    pub run_stdout: String,
+    pub run_stderr: String,
 }
 
 type CheckpointHook = (String, Box<dyn FnOnce(&FakeSystem)>);
@@ -141,6 +144,8 @@ impl FakeSystem {
                 job_cost: Duration::ZERO,
                 mount_id_overrides: BTreeMap::new(),
                 fail_mountinfo: false,
+                run_stdout: String::new(),
+                run_stderr: String::new(),
             }),
             on_checkpoint: RefCell::new(None),
         }
@@ -651,7 +656,8 @@ impl System for FakeSystem {
                 std::fs::write(self.real(db), kept.map(|l| format!("{l}\n")).collect::<String>())?;
             }
         }
-        out(0, "", "")
+        let st = self.st.borrow();
+        out(0, &st.run_stdout, &st.run_stderr)
     }
 
     fn is_root(&self) -> bool {

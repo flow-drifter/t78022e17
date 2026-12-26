@@ -44,6 +44,10 @@ const READY_POLL: Duration = Duration::from_millis(500);
 const PENDING_MAX: u64 = 512 * 1024;
 pub const READY_FILE: &str = ".update-ready.json";
 const REQUEST_ID_MAX: usize = 256;
+/// As long as a signed release may name.
+const VERSION_MAX: usize = 64;
+/// How much of a parse error is logged: it may quote the file.
+const PARSE_ERROR_MAX: usize = 200;
 pub const CURRENT: &str = "current";
 /// `bin/.update-interrupted.json`: attempts at one release that ended after the switch without a
 /// result. In `bin/`, so it survives a reboot and is read by whichever release's updater runs.
@@ -336,7 +340,7 @@ impl Run<'_> {
             );
         }
 
-        if let Some((failed_stage, why)) = self.held_by_interruptions(&version) {
+        if let Some((failed_stage, why)) = self.held_back(&version) {
             return fail(failed_stage, why);
         }
         // The same request may try again: nothing is known against the release.
@@ -898,8 +902,13 @@ impl Run<'_> {
         })
     }
 
-    /// The stage and reason that `version` must not be tried now, for the attempts that were cut off.
-    fn held_by_interruptions(&self, version: &str) -> Option<(&'static str, String)> {
+    /// The stage and reason that `version` must not be tried now: the administrator's setting, or the
+    /// attempts that were cut off.
+    fn held_back(&self, version: &str) -> Option<(&'static str, String)> {
+        if !self.settings.updates_enabled {
+            let why = format!("updates_enabled is false in {}", self.layout.edge_json);
+            return Some((stage::PENDING, why));
+        }
         if self.uncounted.borrow().as_deref() == Some(version) {
             return Some((stage::STAGE, "can't count the interrupted attempt".into()));
         }
@@ -1323,7 +1332,14 @@ fn read_pending(data: &Dir) -> PendingFile {
 
 /// Parses `pending.json`. Public for the fuzz target.
 pub fn parse_pending_bytes(bytes: &[u8]) -> std::result::Result<Pending, String> {
-    let p: Pending = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let p: Pending = serde_json::from_slice(bytes).map_err(|e| {
+        let mut why = crate::printable(&e.to_string());
+        why.truncate(why.floor_char_boundary(PARSE_ERROR_MAX));
+        why
+    })?;
+    if p.version.len() > VERSION_MAX {
+        return Err(format!("version longer than {VERSION_MAX} bytes"));
+    }
     if p.request_id.as_ref().is_some_and(|id| id.len() > REQUEST_ID_MAX) {
         return Err(format!("request_id longer than {REQUEST_ID_MAX} bytes"));
     }

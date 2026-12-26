@@ -182,6 +182,109 @@ fn duplicate_request_id_changes_nothing() {
     assert_eq!(result(w.update()).outcome, Outcome::Ok);
 }
 
+fn set_updates_enabled(w: &World, value: &str) {
+    let json = w.real("/data/picket/etc/edge.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
+    v["updates_enabled"] = serde_json::from_str(value).unwrap();
+    std::fs::write(json, v.to_string()).unwrap();
+}
+
+/// The administrator's setting in `edge.json` holds here too, but only for new work the edge asks for.
+#[test]
+fn updates_enabled_false_refuses_an_update() {
+    let w = installed();
+    w.release("1.5.0", None);
+    set_updates_enabled(&w, "false");
+    w.pending("1.5.0", Some("req-1"), false);
+    let r = failed(&w, stage::PENDING);
+    assert_eq!(
+        (r.version.as_str(), r.request_id.as_deref()),
+        ("1.5.0", Some("req-1"))
+    );
+    assert_eq!(w.current().as_deref(), Some("1.4.0"));
+    assert!(mutating(&w.sys.calls()).is_empty());
+    assert_eq!(w.update(), RunEnd::Nothing, "the request is over");
+    // The same request again is a duplicate, and the installed release needs no update.
+    w.pending("1.5.0", Some("req-1"), false);
+    assert_eq!(w.update(), RunEnd::Duplicate);
+    w.pending("1.4.0", Some("req-2"), false);
+    assert_eq!(result(w.update()).outcome, Outcome::Ok);
+
+    // A mistake elsewhere in the file doesn't lift it.
+    let odd = installed();
+    odd.release("1.5.0", None);
+    std::fs::write(
+        odd.real("/data/picket/etc/edge.json"),
+        r#"{"updates_enabled": false, "ssd_dir": 7}"#,
+    )
+    .unwrap();
+    odd.pending("1.5.0", None, false);
+    failed(&odd, stage::PENDING);
+
+    for on in ["true", "null"] {
+        let w = installed();
+        w.release("1.5.0", None);
+        set_updates_enabled(&w, on);
+        w.pending("1.5.0", None, false);
+        assert_eq!(result(w.update()).outcome, Outcome::Ok, "{on}");
+    }
+    // By hand it always may.
+    set_updates_enabled(&w, "false");
+    w.install("1.6.0", false).unwrap();
+    assert_eq!(w.current().as_deref(), Some("1.6.0"));
+}
+
+/// An update cut short is still taken back.
+#[test]
+fn updates_enabled_false_leaves_the_recovery_alone() {
+    let w = installed();
+    w.release("1.5.0", None);
+    w.pending("1.5.0", Some("req-1"), false);
+    w.update_crashing("switched", 1);
+    assert_eq!(w.current().as_deref(), Some("1.5.0"));
+    set_updates_enabled(&w, "false");
+    let r = result(w.update());
+    assert_eq!((r.outcome, r.version.as_str()), (Outcome::Failed, "1.5.0"));
+    assert!(!w.snapshot_exists());
+    assert_eq!(w.current().as_deref(), Some("1.4.0"));
+}
+
+#[test]
+fn long_or_odd_pending_fields_are_refused_in_few_words() {
+    let parse = |v: serde_json::Value| crate::update::parse_pending_bytes(v.to_string().as_bytes());
+    let version = |digits: usize| format!("1.{}.0", "1".repeat(digits - 4));
+    parse(serde_json::json!({"version": version(64)})).unwrap();
+    assert_eq!(
+        parse(serde_json::json!({"version": version(65)})).unwrap_err(),
+        "version longer than 64 bytes"
+    );
+    // serde quotes a value of the wrong type.
+    let why = parse(serde_json::json!({"transfer_id": "é\u{9b}".repeat(5000)})).unwrap_err();
+    assert!(why.len() <= 200 && !why.contains(char::is_control), "{why:?}");
+    assert!(why.starts_with("invalid type: string"), "{why:?}");
+}
+
+/// Every field as long as a request may make it, and as many results as are kept.
+#[test]
+fn a_full_result_history_stays_readable() {
+    let w = installed();
+    for i in 0..20 {
+        let id = format!("{i:02}{}", "\"".repeat(254));
+        w.pending(&format!("1.{}.{i:02}", "1".repeat(59)), Some(&id), false);
+        failed(&w, stage::VERIFY);
+    }
+    let kept = w.results();
+    assert_eq!(kept.len(), crate::result::MAX_PREVIOUS_RESULTS + 1);
+    assert!(
+        kept.last()
+            .unwrap()
+            .request_id
+            .as_ref()
+            .unwrap()
+            .starts_with("19")
+    );
+}
+
 #[test]
 fn superseded_unless_rollback() {
     let w = World::new();

@@ -34,7 +34,52 @@ pub struct Handoff {
 }
 const STALL: Duration = Duration::from_secs(30);
 // Leave time for a competing installer to acquire bin/.lock.
-const TRANSFER: Duration = Duration::from_secs(240);
+const EXCHANGE: Duration = Duration::from_secs(240);
+
+/// The connection to the edge while the updater asks for files and the policy. Each read and write
+/// may take [`STALL`], and all of them together end at the deadline.
+struct Exchange {
+    stream: UnixStream,
+    deadline: Instant,
+}
+
+impl Exchange {
+    fn wait(&self) -> io::Result<Option<Duration>> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "release transfer deadline",
+            ));
+        }
+        Ok(Some(left.min(STALL)))
+    }
+
+    /// The connection for the acknowledgement, which has [`STALL`] of its own.
+    fn finish(self) -> io::Result<UnixStream> {
+        self.stream.set_read_timeout(Some(STALL))?;
+        self.stream.set_write_timeout(Some(STALL))?;
+        Ok(self.stream)
+    }
+}
+
+impl Read for Exchange {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(self.wait()?)?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Exchange {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(self.wait()?)?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
 
 pub fn authenticate(pending: &Pending, keys: &[String], arch: &str) -> io::Result<Manifest> {
     let release = Manifest::verify(
@@ -81,20 +126,9 @@ fn check_space(available: u64, required: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn receive(stream: &mut UnixStream, out: &mut File, mut remaining: u64, deadline: Instant) -> io::Result<()> {
+fn receive(stream: &mut Exchange, out: &mut File, mut remaining: u64) -> io::Result<()> {
     let mut buf = [0u8; 32 << 10];
-    stream.set_read_timeout(Some(STALL))?;
     while remaining > 0 {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "release transfer deadline",
-            ));
-        }
-        if left < STALL {
-            stream.set_read_timeout(Some(left))?;
-        }
         let limit = usize::try_from(remaining).unwrap_or(usize::MAX).min(buf.len());
         let count = stream.read(&mut buf[..limit])?;
         if count == 0 {
@@ -144,18 +178,20 @@ pub fn stage(
     };
     // A socket loss releases the running edge's activation lock. Reuse
     // verified files, but ask the live edge for its current policy on every run.
-    let mut stream = sys.release_stream(bin, gid)?;
-    stream.set_write_timeout(Some(STALL))?;
+    let mut stream = Exchange {
+        stream: sys.release_stream(bin, gid)?,
+        deadline: Instant::now() + EXCHANGE,
+    };
     stream.write_all(manifest.id().as_bytes())?;
     if !installed {
         transfer(bin, sys, gid, manifest, &mut stream)?;
     }
-    stream.set_read_timeout(Some(STALL))?;
     stream.write_all(&[u8::MAX])?;
     let mut policy = [0; 32];
     stream.read_exact(&mut policy)?;
     let mut listeners = [0; 8];
     stream.read_exact(&mut listeners)?;
+    let stream = stream.finish()?;
     let handoff = Handoff {
         version: version.to_owned(),
         result_id: result_id.to_owned(),
@@ -178,7 +214,7 @@ fn transfer(
     sys: &dyn System,
     gid: u32,
     manifest: &Manifest,
-    stream: &mut UnixStream,
+    stream: &mut Exchange,
 ) -> io::Result<()> {
     if bin.lstat(INCOMING)?.is_none() {
         bin.mkdir(INCOMING, 0o700)?;
@@ -193,11 +229,10 @@ fn transfer(
         stat.f_bavail.saturating_mul(stat.f_frsize),
         needed.iter().map(|(_, _, size)| size).sum(),
     )?;
-    let deadline = Instant::now() + TRANSFER;
     for (index, name, size) in needed {
         let mut out = dir.create_new(name, 0o600)?;
         stream.write_all(&[index])?;
-        receive(stream, &mut out, size, deadline)?;
+        receive(stream, &mut out, size)?;
         let mut end = [0];
         stream.read_exact(&mut end)?;
         if end != [index] {
@@ -219,12 +254,47 @@ fn transfer(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn exchange(left: Duration) -> (Exchange, UnixStream) {
+        let (stream, edge) = UnixStream::pair().unwrap();
+        let deadline = Instant::now() + left;
+        (Exchange { stream, deadline }, edge)
+    }
+
+    #[test]
+    fn each_read_and_write_gets_the_smaller_of_the_stall_time_and_the_time_left() {
+        for (left, most) in [(STALL * 3, STALL), (STALL / 2, STALL / 2)] {
+            let (mut x, mut edge) = exchange(left);
+            edge.write_all(&[1]).unwrap();
+            x.read_exact(&mut [0]).unwrap();
+            x.write_all(&[2]).unwrap();
+            let set = [x.stream.read_timeout(), x.stream.write_timeout()].map(|t| t.unwrap().unwrap());
+            assert!(set.iter().all(|t| *t <= most), "{set:?}");
+            // The acknowledgement comes after the snapshot and doesn't inherit what was left.
+            let stream = x.finish().unwrap();
+            assert_eq!(stream.write_timeout().unwrap(), Some(STALL));
+        }
+    }
+
+    #[test]
+    fn past_the_deadline_nothing_more_is_read_or_written() {
+        let (mut x, mut edge) = exchange(Duration::ZERO);
+        // The bytes are there: it isn't the wait for them that ends it.
+        edge.write_all(&[7; 40]).unwrap();
+        assert_eq!(
+            x.read_exact(&mut [0; 40]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(x.write_all(&[1]).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
     #[test]
     fn space_for_metadata_is_required_before_requesting_bytes() {
         assert_eq!(
-            super::check_space(1 << 20, 1).unwrap_err().kind(),
-            std::io::ErrorKind::StorageFull
+            check_space(1 << 20, 1).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
         );
-        super::check_space((1 << 20) + 1, 1).unwrap();
+        check_space((1 << 20) + 1, 1).unwrap();
     }
 }

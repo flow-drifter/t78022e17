@@ -36,8 +36,12 @@ or a virtual one (`/dev/mmcblk*`, `/dev/mtdblock*`, `/dev/loop*`, `/dev/zram*`).
   picks up a new drive.
 - `picket-edge-update units` and the edge use `/srv/picket` only if `<data_dir>/ssd-id` exists.
   `units` gives the edge write access to the drive only if it also holds the folder `install` made.
-- If `install` finds no usable drive and none is recorded, it says nothing and the edge runs
-  without an SSD. Use `--ssd-dir` with a path for a drive that doesn't meet the rules above.
+- If `install` finds no usable drive and none is recorded, it says nothing, except about a directory
+  it refuses (below), and the edge runs without an SSD. Use `--ssd-dir` with a path for a drive that
+  doesn't meet the rules above.
+- Every directory on the way to the SSD directory, links followed, must belong to root and be writable
+  by root alone, as UniFi OS makes them. Otherwise `install` names the directory in a warning and the edge
+  gets no SSD.
 - If a drive is recorded but missing, `install` warns and the edge reports `ssd_unavailable`. After
   replacing the drive, run `install` again: the new drive gets the recorded id. If the gateway no
   longer has a drive, run `picket-edge setup --ssd-dir none`.
@@ -82,6 +86,9 @@ The edge service decides where diagnostic lines go. This covers its own lines, t
   the socket doesn't take goes to the sender's own stderr. This happens when the service isn't
   running or isn't routing (no SSD), or when its queue is full. Only the update the service runs
   relays its lines; `install` and `units` keep stderr.
+- The updater's lines take the same way through the edge. It sends the journal no copy of a line the edge
+  took. The outcome of each update is also in `update-result.json` in the install directory's `bin`, which
+  only root can change.
 - A panic is written like any other line. This includes a start-up failure, and in the helper
   and the edge, a panic on any thread.
 - A run on a terminal keeps its lines on the terminal.

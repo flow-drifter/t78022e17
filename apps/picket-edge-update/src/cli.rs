@@ -22,7 +22,7 @@ use crate::platform::{LAYOUT, Purpose, load_settings};
 use crate::system::System;
 use crate::uninstall::{UninstallOptions, uninstall};
 use crate::update::{self, Env, RunEnd};
-use crate::{log, units};
+use crate::{log, printable, units};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -188,12 +188,15 @@ pub fn run<S: AsRef<str>>(
         Command::Uninstall(opts) => {
             let mut say = |line: &str| {
                 #[expect(clippy::let_underscore_must_use, reason = "best-effort CLI output write")]
-                let _ = writeln!(out, "{line}").and_then(|()| out.flush());
+                let _ = writeln!(out, "{}", printable(line)).and_then(|()| out.flush());
             };
             match uninstall(root, sys, &opts, &mut say) {
                 Ok(()) => 0,
                 Err(e) => {
-                    eprintln!("picket-edge-update uninstall: {e}");
+                    eprintln!(
+                        "picket-edge-update uninstall: {}",
+                        printable(&e.to_string().replace('\n', " "))
+                    );
                     1
                 }
             }
