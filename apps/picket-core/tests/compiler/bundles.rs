@@ -2982,6 +2982,58 @@ async fn versions_reach_edge_configs_within_budgets() {
             assert_eq!(view["kept_bundles"][0]["wanted"], h3.as_str(), "{view}");
         }
     }
+    // Verdict sets whose overlays alone pass the overlay budget: they are named, not the bundles, and
+    // the alert of a bundle that isn't looked at meanwhile stays.
+    let sets = |sql: &'static str| {
+        c.state.db.write(move |db| {
+            db.execute_batch(sql)?;
+            Ok::<_, anyhow::Error>(())
+        })
+    };
+    sets(
+        "CREATE TRIGGER stays_large AFTER UPDATE ON verdict_set_state WHEN NEW.overlay_bytes < 1073741824
+         BEGIN UPDATE verdict_set_state SET overlay_bytes = 1073741824 WHERE provider_id = NEW.provider_id; END;
+         UPDATE verdict_set_state SET overlay_bytes = 1073741824;",
+    )
+    .await
+    .unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let overlay_alert = format!("bundle_over_budget:{}:verdict:overlays", edge.id);
+    let (state, details) = alert(&c, &overlay_alert).await.expect("the sets' own alert");
+    assert_eq!(
+        (state.as_str(), &details["overlay_bytes"]),
+        ("open", &json!(1 << 30))
+    );
+    assert_eq!(alert(&c, &bundle_alert).await.unwrap().0, "open");
+    let (_, view) = get(&c, &format!("/edges/{}/config", edge.id)).await;
+    let message = view["held"]["message"].as_str().unwrap();
+    assert!(message.contains("verdict sets"), "{message}");
+    assert_eq!(view["kept_bundles"], json!([]), "{view}");
+    // The sets' overlays fit again, but not with the bundle's, and now their directories don't fit: the
+    // alert about their overlays is over all the same.
+    sets(
+        "DROP TRIGGER stays_large;
+         CREATE TRIGGER stays_large AFTER UPDATE ON verdict_set_state WHEN NEW.index_bytes < 1073741824
+         BEGIN UPDATE verdict_set_state SET index_bytes = 1073741824 WHERE provider_id = NEW.provider_id; END;
+         UPDATE verdict_set_state SET overlay_bytes = 0, index_bytes = 1073741824;
+         UPDATE bundle_versions SET stats_json = json_set(stats_json, '$.overlay_bytes', 1073741824)
+          WHERE bundle_id = 'block-common';",
+    )
+    .await
+    .unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    assert_eq!(alert(&c, &directory_alert).await.unwrap().0, "open");
+    assert_eq!(alert(&c, &overlay_alert).await.unwrap().0, "resolved");
+    sets(
+        "DROP TRIGGER stays_large; UPDATE verdict_set_state SET index_bytes = 0;
+         UPDATE bundle_versions SET stats_json = json_set(stats_json, '$.overlay_bytes', 0)
+          WHERE bundle_id = 'block-common';",
+    )
+    .await
+    .unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    assert_eq!(alert(&c, &overlay_alert).await.unwrap().0, "resolved");
+    assert_eq!(alert(&c, &bundle_alert).await.unwrap().0, "open");
     // Serving the config pins the head it names.
     let r = edge
         .http

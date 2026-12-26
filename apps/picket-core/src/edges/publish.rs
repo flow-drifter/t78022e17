@@ -468,7 +468,7 @@ impl Decision {
             )),
             (None, Some(Hold::VerdictSets)) => Some(format!(
                 "The overlays of the verdict sets this edge's lookup providers need take {} of {} available bytes, more than its whole overlay budget. {serving} Core rebuilds the sets without overlays; if this stays, raise memory.overlay_budget_mib.{still}",
-                r.overlay, r.overlay_budget
+                r.sets_overlay, r.overlay_budget
             )),
             (None, Some(Hold::Bundle(b))) if has_current => Some(format!(
                 "Bundle {b} doesn't fit the edge's memory budgets. Core keeps serving the current configuration while other changes to it wait. The bundles need {} of {} available bytes and the overlays need {} of {}.{still}",
@@ -2383,7 +2383,7 @@ async fn over_budget_alerts(
                     alerts.raise_or_refresh_in(&tx, &spec, &mut ch)?;
                     // Bundle fallbacks have not been evaluated while the directories alone
                     // exceed the limit. Leave their existing alerts until the next evaluation.
-                    if r.overlay <= r.overlay_budget {
+                    if r.sets_overlay <= r.overlay_budget {
                         let fits = serde_json::json!({"fits": true});
                         alerts.resolve_in(&tx, &format!("{prefix}verdict:overlays"), Some(&fits), &mut ch)?;
                     }
@@ -2398,7 +2398,7 @@ async fn over_budget_alerts(
                         crate::alerts::Severity::Warning,
                         key,
                         format!("The overlays of the verdict sets edge {edge}'s lookup providers need don't fit its overlay budget. Its configuration changes are waiting."),
-                        serde_json::json!({"edge": edge, "overlay_bytes": r.overlay,
+                        serde_json::json!({"edge": edge, "overlay_bytes": r.sets_overlay,
                             "overlay_budget_bytes": r.overlay_budget, "changes_waiting": true}),
                     )
                     .edge(edge.clone());
@@ -2444,8 +2444,14 @@ async fn over_budget_alerts(
                     st.query_map([edge], |row| row.get(0))?
                         .collect::<rusqlite::Result<_>>()?
                 };
+                // While the verdict sets hold, no bundle is evaluated: the alert of one the edge needs
+                // stays until one is.
+                let evaluated = |k: &str| {
+                    let bundle = k.strip_prefix(&prefix).unwrap_or_default();
+                    r.hold != Some(Hold::VerdictSets) || !r.heads.contains_key(bundle)
+                };
                 for k in open {
-                    if !keep.contains(&k) {
+                    if !keep.contains(&k) && evaluated(&k) {
                         alerts.resolve_in(&tx, &k, Some(&serde_json::json!({"fits": true})), &mut ch)?;
                     }
                 }
