@@ -375,6 +375,23 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Core bounds what it keeps of a queue by this size.
+    #[test]
+    fn a_messages_size_counts_its_body_and_attributes() {
+        let m = SqsMessage {
+            body: "12345".into(),
+            attributes: BTreeMap::from([
+                ("ab".to_owned(), SqsAttribute::string("xyz")),
+                ("c".to_owned(), SqsAttribute::binary(vec![1, 2])),
+            ]),
+            id: String::new(),
+            sent_at: None,
+            message_group_id: None,
+            received_at: Timestamp::UNIX_EPOCH,
+        };
+        assert_eq!(m.byte_len(), 5 + (2 + 6 + 3) + (1 + 6 + 2));
+    }
+
     #[test]
     fn parses_direct_and_sns_documents() {
         let plain = parse_document(r#"{"group": "malware"}"#).unwrap();

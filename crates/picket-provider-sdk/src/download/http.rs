@@ -413,6 +413,59 @@ pub fn redirect(
 mod tests {
     use super::*;
 
+    /// URLs are stored and shown as they are; a password belongs in a header with a secret.
+    #[test]
+    fn urls_carry_no_credentials() {
+        assert!(check_url("https://lists.example/a").is_ok());
+        for url in [
+            "https://user@lists.example/a",
+            "https://:password@lists.example/a",
+            "https://user:password@lists.example/a",
+        ] {
+            assert!(check_url(url).is_err(), "{url}");
+            assert!(refuse_user_info(&url.parse().unwrap()).is_err(), "{url}");
+        }
+        let long = |n: usize| format!("https://lists.example/{}", "a".repeat(n - 22));
+        assert!(check_url(&long(MAX_URL)).is_ok());
+        assert!(check_url(&long(MAX_URL + 1)).is_err());
+    }
+
+    #[test]
+    fn redirects_are_bounded_and_change_the_method_as_the_fetch_standard_does() {
+        let from: Url = "https://lists.example/a".parse().unwrap();
+        let go = |method: Method, status: u16, to: &str, done: usize| {
+            redirect(
+                &from,
+                &method,
+                StatusCode::from_u16(status).unwrap(),
+                Some(to),
+                done,
+                2,
+            )
+        };
+        let next = go(Method::GET, 302, "https://user:pw@cdn.example/b", 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.url.as_str(), "https://cdn.example/b");
+        assert!(go(Method::GET, 302, "/b", 2).is_err(), "the third of two allowed");
+        assert!(go(Method::GET, 302, "http://lists.example/b", 0).is_err());
+        assert!(matches!(go(Method::GET, 304, "/b", 0), Ok(None)));
+        for (method, status, to_get) in [
+            (Method::POST, 301, true),
+            (Method::POST, 302, true),
+            (Method::POST, 303, true),
+            (Method::PUT, 303, true),
+            (Method::POST, 307, false),
+            (Method::POST, 308, false),
+            (Method::PUT, 301, false),
+            (Method::PUT, 302, false),
+        ] {
+            let r = go(method.clone(), status, "/b", 0).unwrap().unwrap();
+            let want = if to_get { Method::GET } else { method.clone() };
+            assert_eq!((r.method, r.keep_body), (want, !to_get), "{method} {status}");
+        }
+    }
+
     #[test]
     fn cooldowns_from_429_and_503() {
         let now: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
