@@ -221,6 +221,8 @@ pub struct QueueState {
     #[cfg(feature = "testkit")]
     pub receipts: super::receipts::Receipts,
     last_refresh: Mutex<Option<tokio::time::Instant>>,
+    /// When lookups that couldn't be started were last logged as a warning.
+    unstarted_logged: Mutex<Option<tokio::time::Instant>>,
     /// Approximate rows per provider: counted from the table, moved by every commit that adds or
     /// removes a row (right after it commits), and how many such moves there have been. A count
     /// read from the table replaces the map only if no move happened while it was read: a move
@@ -247,12 +249,27 @@ impl Default for QueueState {
             #[cfg(feature = "testkit")]
             receipts: Default::default(),
             last_refresh: Default::default(),
+            unstarted_logged: Default::default(),
             depths: Mutex::new(Depths::default()),
         }
     }
 }
 
 impl QueueState {
+    /// Whether to warn of lookups that can't be started at `now`: once per
+    /// [`FAILED_WAIT`](crate::queues::FAILED_WAIT). A full disk stops every due one at once.
+    fn warns_of_unstarted(&self, now: tokio::time::Instant) -> bool {
+        let mut last = self
+            .unstarted_logged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let due = last.is_none_or(|t| now.saturating_duration_since(t) >= crate::queues::FAILED_WAIT);
+        if due {
+            *last = Some(now);
+        }
+        due
+    }
+
     /// The room left now (call it on the writer, so no other admission commits meanwhile).
     pub fn room(&self) -> Room {
         let rows = self.depths.lock().map(|d| d.rows.clone()).unwrap_or_default();
@@ -895,7 +912,14 @@ async fn dispatch_group(
                     && st.lookups.queue_refusal(&provider).is_none()
                     && let Err(e) = process_group(&st, &provider, rows, Some(&slot), &mut unstarted).await
                 {
-                    tracing::warn!(%provider, error = %format!("{e:#}"), "a lookup queue item failed");
+                    let error = format!("{e:#}");
+                    if unstarted.is_empty() {
+                        tracing::warn!(%provider, %error, "a lookup queue item failed");
+                    } else if st.lookups.queue.warns_of_unstarted(st.clock.instant()) {
+                        tracing::warn!(%provider, %error, "queued lookups can't be started; each is tried again");
+                    } else {
+                        tracing::debug!(%provider, %error, "a queued lookup can't be started");
+                    }
                 }
                 // The others' claims go now. Those whose rows are still due wait before their
                 // release wakes the dispatcher, in a task of their own: this job's slot is free.
@@ -2459,6 +2483,18 @@ mod tests {
     }
 
     /// The dispatcher's skip: a provider that isn't held has rows, read without paging.
+    #[test]
+    fn lookups_that_cannot_start_are_warned_of_once_per_wait() {
+        let queue = QueueState::default();
+        let start = tokio::time::Instant::now();
+        let wait = crate::queues::FAILED_WAIT;
+        let half = start + wait / 2;
+        assert!(queue.warns_of_unstarted(start));
+        assert!(!queue.warns_of_unstarted(start) && !queue.warns_of_unstarted(half));
+        assert!(queue.warns_of_unstarted(start + wait));
+        assert!(!queue.warns_of_unstarted(half + wait));
+    }
+
     #[test]
     fn unheld_rows_looks_past_held_providers() {
         let (_dir, mut db) = db();
