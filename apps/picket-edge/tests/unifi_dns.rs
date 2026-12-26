@@ -2539,9 +2539,9 @@ async fn a_grant_that_arrives_with_the_first_assignment_is_made_with_it() {
     env.r.shutdown().await;
 }
 
-/// A replacement under the same config whose old lease can't be taken out of `state.json` stops
-/// the old assignment, as a failed fetch does, rather than keeping what core superseded; once the
-/// write succeeds the replacement comes in.
+/// A replacement under the same config whose old lease can't be taken out of `state.json`, nor its
+/// file deleted, stops the old assignment, as a failed fetch does, rather than keeping what core
+/// superseded; once both work the replacement comes in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_old_lease_that_cant_be_taken_out_stops_granting() {
     use Heard::*;
@@ -2549,6 +2549,11 @@ async fn an_old_lease_that_cant_be_taken_out_stops_granting() {
     let edge = Arc::clone(env.edge());
     env.assign(&assignment(), 3600).await;
     assert_eq!(ask_lan(&env, "ok.example").await, Answered);
+    let assignments = |mode: u32| {
+        let dir = picket_edge::assignment::dir(&edge.layout);
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    };
+    assignments(0o500);
     let state = crate::support::block_state_writes(&edge);
     let mut next = assignment();
     next.clients.push(client(60, &["adults"]));
@@ -2558,6 +2563,7 @@ async fn an_old_lease_that_cant_be_taken_out_stops_granting() {
         "the old assignment stops"
     );
     assert_eq!(ask_lan(&env, "stopped.example").await, Refused);
+    assignments(0o700);
     std::fs::remove_dir(&state).unwrap();
     assert!(
         wait_until(T, || edge.assignment.held().is_some_and(|h| h.lease.id == id)).await,
@@ -3654,12 +3660,18 @@ async fn an_edge_that_loses_its_assignment_closes_its_networks() {
     let block = h.b.table(Family::V4, TableName::Filter).render("filter", false);
     assert!(block.contains("Block All\" -j REJECT"), "{block}");
 
+    let assignments = |mode: u32| {
+        let dir = picket_edge::assignment::dir(&edge.layout);
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    };
     for (n, way) in (1u8..).zip(["fetch", "store", "withdraw"]) {
         let mut blocked = None;
         let next = cfg(1 + u32::from(n), true);
         let m = match way {
             "fetch" => env.publish(&site(n), 3600, next, Some(Duration::MAX)).2,
             "store" => {
+                // Nor can the replaced one's file be deleted: it would come back with a restart.
+                assignments(0o500);
                 blocked = Some(crate::support::block_state_writes(&edge));
                 env.publish(&site(n), 3600, next, None).2
             }
@@ -3680,6 +3692,7 @@ async fn an_edge_that_loses_its_assignment_closes_its_networks() {
         assert_eq!(rejects(), rejected, "{way}: IPv6 DNS stays rejected");
         if let Some(path) = blocked {
             std::fs::remove_dir(path).unwrap();
+            assignments(0o700);
         }
         env.core.with(|s| s.unavailable.clear());
         // Another assignment: it serves again, by the same rules.
