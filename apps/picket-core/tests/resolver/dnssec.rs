@@ -1901,6 +1901,134 @@ impl picket_core::dnssec::validator::ChainResolver for Recorded {
     }
 }
 
+/// An NXDOMAIN needs the verified SOA of its zone, also for an alias's target and in a reply that core
+/// fetched itself. An empty NOERROR is proved without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_nxdomain_needs_its_zones_soa() {
+    let mut w = Arc::into_inner(World::standard()).unwrap();
+    let test = w.zones.iter_mut().find(|z| z.apex == name("test.")).unwrap();
+    let soa = SOA::new(
+        name("ns.test."),
+        name("hostmaster.test."),
+        1,
+        3600,
+        600,
+        86_400,
+        60,
+    );
+    test.records
+        .push(Record::from_rdata(name("w.test."), 300, RData::SOA(soa)));
+    let w = Arc::new(w);
+    let covers = |r: &Record, t: RecordType| {
+        matches!(&r.data, RData::DNSSEC(hickory_proto::dnssec::rdata::DNSSECRData::RRSIG(g))
+            if g.input().type_covered == t)
+    };
+    let soa = |r: &Record| r.record_type() == RecordType::SOA || covers(r, RecordType::SOA);
+    let denial = |n: &str, t: RecordType| w.answer_message(&name(n), t);
+    let without = |mut m: Message| {
+        m.authorities.retain(|r| !soa(r));
+        m
+    };
+    let unsigned = |mut m: Message| {
+        m.authorities.retain(|r| !covers(r, RecordType::SOA));
+        m
+    };
+    let mut other = without(denial("gone.test.", RecordType::A));
+    other.authorities.extend(
+        denial("gone.other.test.", RecordType::A)
+            .authorities
+            .into_iter()
+            .filter(soa),
+    );
+    // `w.test.` is a name in test., with an SOA record of its own.
+    let mut no_zone = without(denial("gone4.w.test.", RecordType::A));
+    no_zone
+        .authorities
+        .extend(w.answer_message(&name("w.test."), RecordType::SOA).answers);
+    // Such an SOA before the zone's own.
+    let mut two_soas = no_zone.clone();
+    let of_zone = denial("gone6.w.test.", RecordType::A);
+    two_soas.queries = of_zone.queries.clone();
+    two_soas
+        .authorities
+        .extend(of_zone.authorities.into_iter().filter(soa));
+    let mut beside = without(denial("gone5.test.", RecordType::A));
+    beside.answers = w.answer_message(&name("www.test."), RecordType::A).answers;
+    let cases = [
+        ("NXDOMAIN", denial("gone.test.", RecordType::A), "secure"),
+        ("NODATA", denial("www.test.", RecordType::AAAA), "secure"),
+        (
+            "NODATA of an empty name",
+            denial("ent.test.", RecordType::A),
+            "secure",
+        ),
+        (
+            "NXDOMAIN behind an alias",
+            denial("alias-nx.test.", RecordType::A),
+            "secure",
+        ),
+        (
+            "NODATA, no SOA",
+            without(denial("mail.test.", RecordType::AAAA)),
+            "secure",
+        ),
+        (
+            "NXDOMAIN, no SOA",
+            without(denial("gone1.test.", RecordType::A)),
+            "bogus",
+        ),
+        (
+            "NXDOMAIN, an unsigned SOA",
+            unsigned(denial("gone2.test.", RecordType::A)),
+            "bogus",
+        ),
+        ("NXDOMAIN, another zone's SOA", other, "bogus"),
+        ("NXDOMAIN, an SOA of no zone", no_zone, "bogus"),
+        ("NXDOMAIN, an SOA of no zone and its own", two_soas, "bogus"),
+        ("NXDOMAIN beside an answer, no SOA", beside, "bogus"),
+        (
+            "NODATA of an empty name, no SOA",
+            without(denial("ent.test.", RecordType::MX)),
+            "secure",
+        ),
+        (
+            "NXDOMAIN behind an alias, no SOA",
+            without(denial("alias-nx.test.", RecordType::MX)),
+            "bogus",
+        ),
+    ];
+    for (what, m, want) in cases {
+        let q = m.queries[0].clone();
+        let (qname, qtype) = (q.name().to_string(), q.query_type().to_string());
+        let qname = qname.trim_end_matches('.');
+        let s = Setup::new(None).await;
+        s.c.state.dnssec.set_trust_anchors(w.anchors());
+        s.c.state.dnssec.set_resolver(Arc::new(ZoneResolver(w.clone())));
+        s.post(s.logged(qname, &qtype, m.to_vec().unwrap(), s.c.state.clock.now()))
+            .await;
+        s.run().await;
+        assert_eq!(s.outcome(qname).await, want, "{what}");
+    }
+    // Core's own query gets such a reply.
+    let s = Setup::new(None).await;
+    s.c.state.dnssec.set_trust_anchors(w.anchors());
+    let chain: Rewrite = |n, t, m| {
+        if t == RecordType::A && *n == name("gone3.test.") {
+            m.authorities.retain(|r| {
+                r.record_type() == RecordType::NSEC
+                    || matches!(&r.data, RData::DNSSEC(hickory_proto::dnssec::rdata::DNSSECRData::RRSIG(g))
+                        if g.input().type_covered == RecordType::NSEC)
+            });
+        }
+    };
+    s.c.state
+        .dnssec
+        .set_resolver(Arc::new(Changed(ZoneResolver(w.clone()), chain)));
+    s.post(vec![fallback(&s, "gone3.test")]).await;
+    s.run().await;
+    assert_eq!(s.outcome("gone3.test").await, "bogus", "a reply core fetched");
+}
+
 /// Issue #2590: real replies for unsigned names that raised a false alert, under the real root keys: zones
 /// that answer NS with nothing at all, and an empty name in an NSEC3 opt-out range.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
