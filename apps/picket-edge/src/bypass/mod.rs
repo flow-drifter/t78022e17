@@ -901,11 +901,12 @@ pub fn allow_keys(a: &StoredAllow) -> Vec<FwKey> {
     let Ok(dst) = a.target.parse::<IpAddr>() else {
         return vec![];
     };
-    a.addresses.iter().filter_map(|src| allow_key(src, dst)).collect()
+    let srcs = a.addresses.iter().filter_map(|src| src.parse().ok());
+    srcs.filter_map(|src| allow_key(src, dst)).collect()
 }
 
-fn allow_key(src: &str, dst: IpAddr) -> Option<FwKey> {
-    let src = src.parse::<IpAddr>().ok()?.to_canonical();
+pub(crate) fn allow_key(src: IpAddr, dst: IpAddr) -> Option<FwKey> {
+    let src = src.to_canonical();
     let dst = dst.to_canonical();
     (src.is_ipv4() == dst.is_ipv4()).then_some(FwKey {
         set: SetId::pair(dst.is_ipv4()),
@@ -3868,7 +3869,7 @@ fn drop_others_addresses(
         owned_by_or_unknown_in(edge, map, x, m)
             || owned_by_or_unknown(edge, x, m)
             || dst
-                .and_then(|ip| allow_key(x, ip))
+                .and_then(|ip| allow_key(x.parse().ok()?, ip))
                 .is_some_and(|k| edge.fw.holds_allow(&n.device, &k))
     });
 }

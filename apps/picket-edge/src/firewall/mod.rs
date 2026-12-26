@@ -341,6 +341,8 @@ struct Op {
     /// slot ends with it.
     record: Option<Record>,
     reply: Option<oneshot::Sender<OpResult>>,
+    /// Held until the op is complete ([`FwClient::queued`]).
+    queued: Option<Arc<()>>,
     /// An `ensure`'s tag on the key's entry ([`Shadow::tag`]; 0: the map held no entry).
     tag: u16,
     /// How often the key's set had been recreated when the op was queued
@@ -833,7 +835,20 @@ fn reconcile_inflight_for_ip(
     }
 }
 
-fn match_seeded_allow_owner(allow_owners: &[u64], mac: Option<Mac>, has_link_info: bool) -> Option<u64> {
+/// The stored IP allows of one address pair, as a start finds them.
+#[derive(Default)]
+struct SeededAllow {
+    owners: Vec<u64>,
+    /// A device's allow of it has ended ([`crate::allows::AllowsFile::closing`]): on one of the
+    /// interfaces the entry may be that one's.
+    ended: bool,
+}
+
+fn match_seeded_allow_owner(allow: &SeededAllow, mac: Option<Mac>, has_link_info: bool) -> Option<u64> {
+    let allow_owners = &allow.owners;
+    if allow.ended && !has_link_info {
+        return None;
+    }
     match mac {
         Some(m) => {
             let owner = owner_of_mac(&m);
@@ -927,7 +942,8 @@ impl<'a> Outbox<'a> {
         }
     }
 
-    fn send(&mut self, op: Op) {
+    fn send(&mut self, mut op: Op) {
+        op.queued = Some(Arc::clone(&self.c.queued));
         if let Err(e) = self.c.fast_tx.try_send(op) {
             self.refuse(match e {
                 mpsc::error::TrySendError::Full(o) | mpsc::error::TrySendError::Closed(o) => o,
@@ -951,6 +967,7 @@ impl<'a> Outbox<'a> {
             Ok(place) => {
                 op.tag = sh.tag(&op.key);
                 op.epoch = self.c.repairs(op.key.set);
+                op.queued = Some(Arc::clone(&self.c.queued));
                 place.send(op);
             }
             Err(_) => {
@@ -1134,6 +1151,8 @@ pub struct FwClient {
     unread: AtomicBool,
     wake: Notify,
     fast_tx: mpsc::Sender<Op>,
+    /// Shared with every op on its way to the helper.
+    queued: Arc<()>,
     fast_rx: Mutex<Option<mpsc::Receiver<Op>>>,
     ctl_tx: mpsc::Sender<CtlReq>,
     ctl_rx: Mutex<Option<mpsc::Receiver<CtlReq>>>,
@@ -1407,6 +1426,7 @@ impl FwClient {
             unread: AtomicBool::new(false),
             wake: Notify::new(),
             fast_tx: ftx,
+            queued: Arc::new(()),
             fast_rx: Mutex::new(Some(frx)),
             ctl_tx: ctx,
             ctl_rx: Mutex::new(Some(crx)),
@@ -2248,6 +2268,7 @@ impl FwClient {
             timeout_s: timeout_s.clamp(1, MAX_TIMEOUT_S),
             record: None,
             reply,
+            queued: None,
             tag: 0,
             epoch: 0,
             until: 0,
@@ -2624,7 +2645,8 @@ impl FwClient {
                 let mut sh = self.shadow();
                 let inf = self.inflight();
                 for (&bulk, permit) in chunk.iter().zip(permits) {
-                    if let Some((op, rx)) = self.build_bulk_op(&mut sh, &inf, bulk, now) {
+                    if let Some((mut op, rx)) = self.build_bulk_op(&mut sh, &inf, bulk, now) {
+                        op.queued = Some(Arc::clone(&self.queued));
                         permit.send(op);
                         rxs.push(rx);
                     }
@@ -5382,30 +5404,26 @@ impl FwClient {
                 self.seed_entry(&mut sh, &nb, &allowed, k, t, now, cap);
             }
         }
-        drop(sh);
-        self.allows.seeded();
         Ok(())
     }
 
-    /// The devices whose stored IP allows list each key: none for one that only an allow of the start
-    /// listed, which ended or lost the address since.
-    fn seeded_ip_allows(&self) -> HashMap<FwKey, Vec<u64>> {
-        let mut allowed: HashMap<FwKey, Vec<u64>> = HashMap::new();
-        for a in self.allows.at_start().iter().flat_map(|f| &f.allows) {
-            if a.kind == picket_api::logs::AllowKind::Ip {
-                allowed.extend(crate::bypass::allow_keys(a).into_iter().map(|k| (k, Vec::new())));
+    /// The devices whose stored IP allows list each key.
+    fn seeded_ip_allows(&self) -> HashMap<FwKey, SeededAllow> {
+        let stored = self.allows.snapshot();
+        let mut allowed: HashMap<FwKey, SeededAllow> = HashMap::new();
+        for c in &stored.closing {
+            if let Some(k) = crate::bypass::allow_key(c.src, c.dst) {
+                allowed.entry(k).or_default().ended = true;
             }
         }
-        for a in self
-            .allows
-            .snapshot()
+        for a in stored
             .allows
             .iter()
             .filter(|a| a.kind == picket_api::logs::AllowKind::Ip)
         {
             let owner = owner_of(&a.device);
             for k in crate::bypass::allow_keys(a) {
-                let owners = allowed.entry(k).or_default();
+                let owners = &mut allowed.entry(k).or_default().owners;
                 if !owners.contains(&owner) {
                     owners.push(owner);
                 }
@@ -5422,7 +5440,7 @@ impl FwClient {
         &self,
         sh: &mut Shadow,
         nb: &crate::neighbours::NeighbourMap,
-        allowed: &HashMap<FwKey, Vec<u64>>,
+        allowed: &HashMap<FwKey, SeededAllow>,
         k: FwKey,
         t: u32,
         now: u64,
@@ -5456,8 +5474,8 @@ impl FwClient {
             // Any device's allow may have opened it. It goes the same way.
             return;
         }
-        if let Some(allow_owners) = allowed.get(&k.unscoped()) {
-            if let Some(owner) = match_seeded_allow_owner(allow_owners, mac, has_link_info) {
+        if let Some(allow) = allowed.get(&k.unscoped()) {
+            if let Some(owner) = match_seeded_allow_owner(allow, mac, has_link_info) {
                 sh.upsert(k, 0, Some(exp), owner, now);
                 sh.mark_seeded(&k);
             }
@@ -5477,6 +5495,10 @@ impl FwClient {
     async fn reconcile(self: &Arc<Self>, c: &mut Conn) -> Result<(), ConnError> {
         let asked = self.reconcile_asked.load(Relaxed);
         let start = self.now_s();
+        let stored = self.allows.snapshot();
+        // An `ensure` still on its way could open again, after the dump, what an allow that has ended had
+        // opened.
+        let settles = (stored.unknown || !stored.closing.is_empty()) && Arc::strong_count(&self.queued) == 1;
         let mut kernel: Vec<(SetId, Vec<(FwKey, u32)>)> = Vec::new();
         for s in SetId::ALL {
             kernel.push((s, self.dump_set(c, s).await?));
@@ -5491,9 +5513,13 @@ impl FwClient {
             .keys()
             .copied()
             .collect();
+        let mut open = None;
         let d = {
             let mut sh = self.shadow();
             let d = reconcile_diff(&sh, &kernel, now, start, &inflight);
+            if settles {
+                open = Some(unaccounted(&sh, &kernel, now, start, &inflight, &d));
+            }
             // The kernel lacks these, or holds them for less, until the re-send below is
             // acked: answers meanwhile send their own `ensure` and wait for it.
             for k in &d.short {
@@ -5502,6 +5528,9 @@ impl FwClient {
             self.prune_locked(&mut sh, now);
             d
         };
+        if let Some(open) = open {
+            self.allows.spawn_settle(stored, open);
+        }
         self.check_share_recovery();
         // The ops carry no expiry: each takes the key's when its chunk goes out, preserving
         // shortening intent so expired reconcile shortenings convert to deletes.
@@ -6272,6 +6301,32 @@ fn reconcile_diff(
         }
     }
     d
+}
+
+/// The per-device entries of the kernel that the map doesn't hold as an answer's alone, by address pair:
+/// what an allow that has ended opened may be among them. The map lets that go a little after the store.
+fn unaccounted(
+    sh: &Shadow,
+    kernel: &[(SetId, Vec<(FwKey, u32)>)],
+    now: u64,
+    start: u64,
+    inflight: &std::collections::HashSet<FwKey>,
+    d: &Diff,
+) -> std::collections::HashSet<crate::allows::Pair> {
+    let longer: std::collections::HashSet<&FwKey> = d.shortenings.iter().map(|(k, _)| k).collect();
+    let held = |k: &FwKey| {
+        !longer.contains(k)
+            && sh
+                .live(k, now)
+                .is_some_and(|e| e.allow_exp <= now && u64::from(e.changed) < start)
+    };
+    let dumped = kernel.iter().flat_map(|(_, entries)| entries).map(|(k, _)| k);
+    // One in flight may reach the kernel after the dump.
+    dumped
+        .filter(|k| !held(k))
+        .chain(inflight)
+        .filter_map(|k| Some((k.src?, k.dst)))
+        .collect()
 }
 
 impl View {
@@ -13944,6 +13999,91 @@ mod tests {
         assert_eq!(c.shadow().grants_of(&a, c.now_s()).len(), 1, "the answer's alone");
         let gone = |k: &FwKey| f.st().deleted.iter().any(|e| e.dst == k.dst);
         assert!(until(Duration::from_secs(3), || gone(&revoked) && gone(&moved)).await);
+    }
+
+    /// With one device's allow ended, another's of the same address pair takes an entry only where the
+    /// neighbour table places it: on the entry's own interface.
+    #[test]
+    fn an_ended_allow_leaves_its_entry_to_no_other_device() {
+        let mac: Mac = [0x02, 0, 0, 0, 0, 2];
+        let of = |ended| SeededAllow {
+            owners: vec![owner_of_mac(&mac)],
+            ended,
+        };
+        let owner = Some(owner_of_mac(&mac));
+        assert_eq!(match_seeded_allow_owner(&of(false), None, false), owner);
+        assert_eq!(match_seeded_allow_owner(&of(true), None, false), None);
+        assert_eq!(match_seeded_allow_owner(&of(true), Some(mac), false), None);
+        assert_eq!(match_seeded_allow_owner(&of(true), Some(mac), true), owner);
+    }
+
+    /// A revoked allow's entry outlives a restart in which nothing closed it: the next start still knows
+    /// that it isn't an answer's, until a reconcile finds it gone.
+    #[tokio::test]
+    async fn a_revoked_allows_entry_is_closed_after_another_restart() {
+        let f = fake(Duration::ZERO);
+        let k = pkey("192.168.1.50", "100.100.100.100");
+        f.st().dump.insert(sets::PICKET4.into(), vec![k.entry(300)]);
+        let mac = [0x02, 0, 0, 0, 0, 1];
+        let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("allows.json");
+        let load = || AllowsStore::load(&file, logs.clone());
+        let mut allow = crate::allows::tests::allow("a-1", picket_api::logs::AllowKind::Ip, 1800);
+        allow.device = crate::neighbours::format_mac(&mac);
+        allow.target = k.dst.to_string();
+        allow.addresses = vec![k.src.unwrap().to_string()];
+        load().upsert(allow).unwrap();
+        // The first start ends it, and stops before it reached the helper.
+        let action = picket_api::logs::AllowAction::Revoked;
+        assert_eq!(load().end(&["a-1".into()], action, "core").len(), 1);
+
+        let c = FwClient::new(
+            FwTuning {
+                socket: f.path.clone(),
+                ..FwTuning::default()
+            },
+            Neighbours::new(),
+            Interfaces::new(),
+            Conditions::new(logs.clone()),
+            logs.clone(),
+            Clock::fixed(true),
+            load(),
+        );
+        c.neighbours.replace(&[(k.src.unwrap(), mac)]);
+        let _ctl = tokio::spawn(Arc::clone(&c).run_control());
+        let _fast = tokio::spawn(Arc::clone(&c).run_fast());
+        ready(&c).await;
+        assert!(c.live_exp(&k).is_none(), "no answer's");
+        let deleted = || f.st().deleted.iter().any(|e| e.src == k.src);
+        assert!(until(Duration::from_secs(3), deleted).await);
+        assert_eq!(load().snapshot().closing.len(), 1, "not seen gone yet");
+        // Nor with an op on its way to the helper.
+        let op = Arc::clone(&c.queued);
+        // Nor is one whose allow the map still holds: the revocation is on its way to it.
+        {
+            let mut sh = c.shadow();
+            let now = c.now_s();
+            sh.upsert(k, now + 300, Some(now + 300), owner_of_mac(&mac), now);
+            sh.mark_seeded(&k);
+            let kernel = [(SetId::P4, vec![(k, 300)])];
+            let none = std::collections::HashSet::new();
+            let d = reconcile_diff(&sh, &kernel, now, now + 1, &none);
+            assert!(d.deletes.is_empty() && d.shortenings.is_empty());
+            assert_eq!(unaccounted(&sh, &kernel, now, now + 1, &none, &d).len(), 1);
+            sh.remove(&k);
+        }
+        f.st().dump.clear();
+        c.reconcile_soon();
+        assert!(until(Duration::from_secs(5), || !c.reconcile_due()).await);
+        assert_eq!(load().snapshot().closing.len(), 1);
+        drop(op);
+        // Asked again: the one before may still be at work.
+        let known = || {
+            c.reconcile_soon();
+            load().snapshot().closing.is_empty()
+        };
+        assert!(until(Duration::from_secs(5), known).await);
     }
 
     /// #2518: a start that can't tell which allows there were takes no device's entry for an answer's.
