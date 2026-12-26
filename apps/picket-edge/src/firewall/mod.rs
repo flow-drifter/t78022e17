@@ -2938,6 +2938,9 @@ impl FwClient {
     ) -> bool {
         // The policy may have changed since the query began.
         if self.closed_to_answers(&k) {
+            if !self.goes_without(a, &k) {
+                a.failed.push((ip, FwRefusal::AddressChanged));
+            }
             return false;
         }
         let (now, owner) = (a.now, a.owner);
@@ -3090,12 +3093,13 @@ impl FwClient {
             && waits
                 .iter()
                 .any(|w| w.rx.borrow().is_none() && a.requires(self, w.ip));
+        let mut failed: Vec<(FwKey, IpAddr, FwRefusal)> = Vec::new();
         for mut w in waits {
             let res = if down {
                 let ready = w.rx.borrow().clone();
                 if ready.is_none() {
                     if a.requires(self, w.ip) {
-                        a.failed.push((w.ip, FwRefusal::HelperUnreachable));
+                        failed.push((w.key, w.ip, FwRefusal::HelperUnreachable));
                     }
                     continue;
                 }
@@ -3105,7 +3109,7 @@ impl FwClient {
                     Ok(Ok(v)) => v.clone(),
                     // The fast task is gone.
                     Ok(Err(_)) => {
-                        a.failed.push((w.ip, FwRefusal::HelperUnreachable));
+                        failed.push((w.key, w.ip, FwRefusal::HelperUnreachable));
                         continue;
                     }
                     // No ack in time: the entry is recorded when the ack comes, never before.
@@ -3115,14 +3119,14 @@ impl FwClient {
                         } else {
                             FwRefusal::HelperUnreachable
                         };
-                        a.failed.push((w.ip, why));
+                        failed.push((w.key, w.ip, why));
                         continue;
                     }
                 }
             };
             let Some(r) = res else { continue };
             if r.generation != w.generation {
-                a.failed.push((w.ip, FwRefusal::AddressChanged));
+                failed.push((w.key, w.ip, FwRefusal::AddressChanged));
                 continue;
             }
             match r.result {
@@ -3134,15 +3138,11 @@ impl FwClient {
                     if r.acked < need_until && a.requires(self, w.ip) {
                         match again.as_deref_mut() {
                             Some(again) => again.push((w.key, w.ip, w.ttl)),
-                            None => a.failed.push((w.ip, FwRefusal::AckTimeout)),
+                            None => failed.push((w.key, w.ip, FwRefusal::AckTimeout)),
                         }
                     } else if w.mine {
                         a.added += 1;
                     }
-                }
-                // The policy lets answers open nothing there since. As one that begins now, this one
-                // goes without the entry.
-                OpResult::Failed(reason) if reason == "address_changed" && self.closed_to_answers(&w.key) => {
                 }
                 OpResult::Failed(reason) => {
                     let why = match reason.as_str() {
@@ -3153,9 +3153,14 @@ impl FwClient {
                             FwRefusal::HelperError
                         }
                     };
-                    a.failed.push((w.ip, why));
+                    failed.push((w.key, w.ip, why));
                 }
-                OpResult::Unreachable => a.failed.push((w.ip, FwRefusal::HelperUnreachable)),
+                OpResult::Unreachable => failed.push((w.key, w.ip, FwRefusal::HelperUnreachable)),
+            }
+        }
+        for (k, ip, why) in failed {
+            if !self.goes_without(a, &k) {
+                a.failed.push((ip, why));
             }
         }
     }
@@ -3211,6 +3216,20 @@ impl FwClient {
         }
     }
 
+    /// Whether the policy, changed while the answer waited, lets answers open nothing on its client's
+    /// network: like one that begins now, it goes without `k`. Not if only the scope of entries changed
+    /// there, as the answer needs another one then.
+    fn goes_without(&self, a: &mut Answer<'_>, k: &FwKey) -> bool {
+        let v = self.view.load();
+        v.closed_to_answers(k)
+            && (k.set.is_pair()
+                || match a.client_scope(self, &v) {
+                    Scope::On(i) => v.admits(i) != Some(true),
+                    Scope::Unprotected => true,
+                    Scope::Ambiguous => false,
+                })
+    }
+
     /// Verifies after waiting on flights that every required key of `req` still holds confirmed
     /// kernel coverage through `now + client_ttl + 1` at response time. Catches both earlier keys
     /// that acked before a delayed sibling key and keys accepted on the covered-entry fast path
@@ -3233,6 +3252,9 @@ impl FwClient {
             }
             let need_until = now + u64::from(addr.client_ttl) + 1;
             for k in self.keys(a, ip).0 {
+                if self.goes_without(a, &k) {
+                    continue;
+                }
                 if Self::confirmed_held_until(&sh, &a.confirmed, &k, now) >= need_until {
                     continue;
                 }
