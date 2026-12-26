@@ -7,6 +7,7 @@ import { makeQueryClient } from "@/lib/query-client";
 import { captureDownloads } from "@/test/downloads";
 import { alertFrame, feedRunFrame } from "@/test/events";
 import { mockApi, reply, type Call } from "@/test/mock-api";
+import { bundleStep, checkRoute, nameCheck } from "@/test/name-check";
 import { openSocket, socket } from "@/test/sockets";
 import { evidenceNeedsFullReconcile, joinEvidencePage } from "./alert-evidence";
 import { LiveApp } from "./app";
@@ -1035,14 +1036,12 @@ describe("current-feed check invalidation on list changes and metadata errors (#
           return source.read();
         },
       })),
-      {
-        path: "/bundles/block/explain",
-        body: {
-          bundle: "block", name: copy.qname, outcome: "block", step: "query", built: "same",
-          feed_runs: { main: 1 }, represents: { kind: "current_feeds", head: null, built_at: null },
-          matches: [{ feed: "main", line: 1, role: "decisive", rule: "||malware.example^" }],
-        },
-      },
+      checkRoute("kids", (asked) =>
+        nameCheck(asked, {
+          decision: { kind: "block", bundle: "block" },
+          steps: [bundleStep("block", "block", "decides", { outcome: "block", rule: ["main", "||malware.example^"] })],
+        }),
+      ),
     ]);
     const { qc } = renderLive("/alerts/1002/evidence");
     await screen.findByRole("button", { name: "Check current feeds" });
@@ -1173,20 +1172,12 @@ describe("current-feed check invalidation on list changes and metadata errors (#
           next_cursor: null,
         }),
       },
-      {
-        method: "GET",
-        path: "/bundles/b-main/explain",
-        body: {
-          bundle: "b-main",
-          name: "stale.example",
-          outcome: "block",
-          step: "query",
-          built: "same",
-          feed_runs: { "f-main": 1 },
-          represents: { kind: "current_feeds", head: null, built_at: null },
-          matches: [{ feed: "f-main", line: 1, role: "decisive", rule: "||stale.example^" }],
-        },
-      },
+      checkRoute("kids", (asked) =>
+        nameCheck(asked, {
+          decision: { kind: "block", bundle: "b-main" },
+          steps: [bundleStep("block", "b-main", "decides", { outcome: "block", rule: ["f-main", "||stale.example^"] })],
+        }),
+      ),
       { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
     ]);
 

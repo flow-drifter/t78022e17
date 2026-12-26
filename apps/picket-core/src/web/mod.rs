@@ -21,6 +21,7 @@ pub mod assets;
 pub mod attention;
 pub mod auth;
 pub mod browser_extension;
+pub mod check_name;
 pub mod diagnostics;
 pub mod download;
 pub mod error;

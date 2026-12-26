@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import { openSocket, socket } from "@/test/sockets";
 import { mockApi, reply, type Call } from "@/test/mock-api";
+import { bundleStep, checkRoute, checksAsked, nameCheck } from "@/test/name-check";
 import { LiveApp } from "./app";
 
 function renderLive(path: string) {
@@ -279,34 +280,15 @@ describe("live alert evidence current feed checks and retained context (#1069)",
           next_cursor: null,
         },
       },
-      {
-        method: "GET",
-        path: "/bundles/allow-manual/explain",
-        body: {
-          bundle: "allow-manual",
-          name: "sub.malware.example",
-          outcome: "allow",
-          step: "query",
-          built: "same",
-          feed_runs: { "manual-allow": 4 },
-          represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-          matches: [{ feed: "manual-allow", line: 2, role: "decisive", rule: "@@||sub.malware.example^" }],
-        },
-      },
-      {
-        method: "GET",
-        path: "/bundles/block-common/explain",
-        body: {
-          bundle: "block-common",
-          name: "sub.malware.example",
-          outcome: "block",
-          step: "query",
-          built: "same",
-          feed_runs: { "hagezi-tif": 12 },
-          represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-          matches: [{ feed: "hagezi-tif", line: 9, role: "decisive", rule: "||malware.example^" }],
-        },
-      },
+      checkRoute("kids", (asked) =>
+        nameCheck(asked, {
+          decision: { kind: "allow", bundle: "allow-manual" },
+          steps: [
+            bundleStep("allow", "allow-manual", "decides", { outcome: "allow", rule: ["manual-allow", "@@||sub.malware.example^"] }),
+            bundleStep("block", "block-common", "skipped", { outcome: "block", rule: ["hagezi-tif", "||malware.example^"] }),
+          ],
+        }),
+      ),
     ]);
 
     renderLive("/alerts/501");
@@ -345,17 +327,10 @@ describe("live alert evidence current feed checks and retained context (#1069)",
       within(checkSection).getByText(/The recorded decision and exported evidence stay unchanged/i),
     ).toBeInTheDocument();
 
-    // Every explain call carried full retained query context against current feeds and NEVER sent `head`.
-    const explainCalls = api.calls.filter((c) => c.path.endsWith("/explain"));
-    expect(explainCalls).toHaveLength(2);
-    for (const c of explainCalls) {
-      expect(c.query.get("name")).toBe("sub.malware.example");
-      expect(c.query.get("qtype")).toBe("AAAA");
-      expect(c.query.get("client")).toBe("02:11:22:33:44:55");
-      expect(c.query.get("source_addr")).toBe("192.0.2.21");
-      expect(c.query.get("tags")).toBe("picket_kids");
-      expect(c.query.get("head")).toBeNull();
-    }
+    // One request with the retained query context, for the lists as they stand now.
+    expect(checksAsked(api.calls)).toEqual([
+      { name: "sub.malware.example", qtype: "AAAA", client: "02:11:22:33:44:55", source_addr: "192.0.2.21", answers: [] },
+    ]);
 
     // Recorded copy decision stayed Blocked (separate from current Allowed outcome).
     expect(factValue(copySection, "Recorded decision")).toBe("Blocked");
@@ -365,7 +340,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     fireEvent.click(screen.getByRole("button", { name: /Export evidence/i }));
     await waitFor(() => expect(exportedBlobs).toHaveLength(2));
     expect(api.calls.filter((c) => c.path === "/alerts/501/evidence/export")).toHaveLength(2);
-    expect(api.calls.filter((c) => c.method !== "GET")).toHaveLength(0);
+    expect(api.calls.filter((c) => c.method !== "GET" && !c.path.endsWith("/check-name"))).toHaveLength(0);
     expect(exportedBlobs[1]).toBe(exportBefore);
     expect(JSON.parse(exportedBlobs[1]!) as unknown).toMatchObject({
       exported_at: "2026-12-18T14:00:00Z",
@@ -559,34 +534,17 @@ describe("live alert evidence current feed checks and retained context (#1069)",
           next_cursor: null,
         },
       },
-      {
-        method: "GET",
-        path: "/bundles/block-sec/explain",
-        body: (c: Call) => {
-          if (c.query.get("name") === "tracker.badcdn.example") {
-            return {
-              bundle: "block-sec",
-              name: "tracker.badcdn.example",
-              outcome: "block",
-              step: "query",
-              built: "differs",
-              feed_runs: { "hagezi-tif": 7 },
-              represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-              matches: [{ feed: "hagezi-tif", line: 42, role: "decisive", rule: "||tracker.badcdn.example^" }],
-            };
-          }
-          return {
-            bundle: "block-sec",
-            name: c.query.get("name") ?? "",
-            outcome: "none",
-            step: "query",
-            built: "same",
-            feed_runs: { "hagezi-tif": 7 },
-            represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-            matches: [],
-          };
-        },
-      },
+      checkRoute("kids", (asked) =>
+        nameCheck(asked, {
+          steps: [bundleStep("block", "block-sec", "passes")],
+          answers: [
+            {
+              decision: { kind: "block", bundle: "block-sec" },
+              steps: [bundleStep("block", "block-sec", "decides", { outcome: "block", built: "differs", rule: ["hagezi-tif", "||tracker.badcdn.example^"] })],
+            },
+          ],
+        }),
+      ),
     ]);
 
     renderLive("/alerts/502");
@@ -608,7 +566,6 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     expect(within(copy1Section).getByText("||tracker.badcdn.example^")).toBeInTheDocument();
 
     // Check current feeds on Copy 1: checks query name www.site.example first (Allowed), then CNAME answer target tracker.badcdn.example (Blocked).
-    const callsBeforeCheck = api.calls.length;
     fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
     const checkSection1 = screen.getByRole("heading", { name: "Current feeds check" }).closest("section")!;
     expect(
@@ -617,14 +574,10 @@ describe("live alert evidence current feed checks and retained context (#1069)",
       }),
     ).toBeInTheDocument();
     expect(within(checkSection1).getByText(/Published bundle builds may differ until rebuilt/i)).toBeInTheDocument();
-    const explainCalls = api.calls.slice(callsBeforeCheck).filter((c) => c.path === "/bundles/block-sec/explain");
-    expect(explainCalls.map((c) => [c.query.get("name"), c.query.get("qtype"), c.query.get("value_type")])).toEqual([
-      ["www.site.example", "A", "name"],
-      ["tracker.badcdn.example", "CNAME", "name"],
+    expect(checksAsked(api.calls)).toMatchObject([
+      { name: "www.site.example", qtype: "A", answers: [{ value: "tracker.badcdn.example", value_type: "name", qtype: "CNAME" }] },
     ]);
     expect(factValue(copy1Section, "Recorded decision")).toBe("Allowed");
-
-    const explainCountAfterCopy1 = api.calls.filter((c) => c.path.endsWith("/explain")).length;
 
     // Move to Copy 2 (non-trigger copy, deleted profile): alert's retro rule/feed must NOT leak onto Copy 2.
     fireEvent.click(within(copy1Section).getByRole("button", { name: "Next copy" }));
@@ -649,11 +602,11 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     expect(factValue(copy3Section, "Assignment")).toBe("Refused · No network profile");
     expect(screen.getByText(/No profile was applied to this query \(No network profile\)/i)).toBeInTheDocument();
 
-    // Select Copy 4 (root name "."): unavailable check explains why without calling explain.
+    // Select Copy 4 (root name "."): unavailable check explains why without asking Core.
     fireEvent.click(screen.getByRole("link", { name: /^\s*\.\s*$/ }));
     await screen.findByRole("heading", { name: /Evidence copy · rec-multi-4/i });
     expect(screen.getByText(/The retained name \(\.\) cannot be checked against current feeds/i)).toBeInTheDocument();
-    expect(api.calls.filter((c) => c.path.endsWith("/explain"))).toHaveLength(explainCountAfterCopy1);
+    expect(checksAsked(api.calls)).toHaveLength(1);
 
     // Return to Copy 1, simulate Core evicting it, emit WS resync -> shows "Evidence copy no longer retained".
     fireEvent.click(screen.getByRole("link", { name: /www\[\.\]site\[\.\]example/i }));
@@ -719,25 +672,21 @@ describe("live alert evidence current feed checks and retained context (#1069)",
         body: { items: [{ id: "block-sec", name: "Security blocks", purpose: "block", feeds: [{ feed: "sec" }] }], next_cursor: null },
       },
       { method: "GET", path: "/feeds", body: { items: [{ id: "sec", name: "Sec", format: "adblock", category: "security" }], next_cursor: null } },
-      {
-        method: "GET",
-        path: "/bundles/block-sec/explain",
-        body: (c: Call) => ({
-          bundle: "block-sec",
-          name: c.query.get("name") ?? "",
-          step: "query",
-          built: "same",
-          feed_runs: { sec: 3 },
-          represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-          // An address range, as Core applies it: to addresses only.
-          ...(c.query.get("name") === "198.51.100.9" && c.query.get("value_type") !== "name"
-            ? { outcome: "block", matches: [{ feed: "sec", line: 9, role: "decisive", rule: "198.51.100.0/24" }] }
-            : { outcome: "none", matches: [] }),
+      checkRoute("kids", (asked) =>
+        nameCheck(asked, {
+          steps: [bundleStep("block", "block-sec", "passes")],
+          answers: [
+            // An address range, as Core applies it: to addresses only.
+            asked.answers?.[0]?.value_type === "address"
+              ? {
+                  decision: { kind: "block", bundle: "block-sec" },
+                  steps: [bundleStep("block", "block-sec", "decides", { outcome: "block", rule: ["sec", "198.51.100.0/24"] })],
+                }
+              : {},
+          ],
         }),
-      },
+      ),
     ]);
-    const explained = () =>
-      api.calls.filter((c) => c.path === "/bundles/block-sec/explain").map((c) => ["name", "qtype", "value_type"].map((k) => c.query.get(k)));
     const check = async (id: string) => {
       const copy = (await screen.findByRole("heading", { name: `Evidence copy · ${id}` })).closest("section")!;
       await waitFor(() =>
@@ -759,15 +708,15 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     const headings = screen.queryAllByRole("heading", { name: /^Response check/ }).map((h) => h.textContent);
     expect(headings).toEqual(noun ? [`Response check · ${noun} ${value} (${checked})`] : []);
     expect(screen.queryAllByText("198.51.100.0/24")).toHaveLength(type === "address" ? 1 : 0);
-    const query = [qname, qtype, "name"];
-    expect(explained()).toEqual(noun ? [query, [value, checked, type]] : [query]);
+    const query = { name: qname, qtype };
+    const answers = noun ? [{ value, value_type: type, qtype: checked }] : [];
+    expect(checksAsked(api.calls)).toMatchObject([{ ...query, answers }]);
 
-    const before = explained().length;
     fireEvent.click(within(trigger).getByRole("button", { name: "Next copy" }));
     const other = await check("rec-other");
     expect(factValue(other, "Matched value")).toBeNull();
     expect(screen.queryByRole("heading", { name: /^Response check/ })).not.toBeInTheDocument();
-    expect(explained().slice(before)).toEqual([query]);
+    expect(checksAsked(api.calls).slice(1)).toMatchObject([{ ...query, answers: [] }]);
   });
 
   it.each([
@@ -806,19 +755,6 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     const profile = {
       id: "kids", name: "Kids", allow: ["ok"], block: ["lists"], trial_bundles: [], forward_zones: [], lookup_providers: [], response_checks,
     };
-    const explain = (bundle: string, rules: Record<string, [string, string]>) => ({
-      method: "GET",
-      path: `/bundles/${bundle}/explain`,
-      body: (c: Call) => {
-        const name = c.query.get("name") ?? "";
-        const [result, rule] = rules[name] ?? ["none", ""];
-        return {
-          bundle, name, outcome: result, step: "query", built: "same", feed_runs: {},
-          represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-          matches: rule ? [{ feed: bundle, line: 1, role: "decisive", rule }] : [],
-        };
-      },
-    });
     mockApi([
       { method: "GET", path: "/alerts", body: { items: [alert], next_cursor: null } },
       { method: "GET", path: "/alerts/511", body: { alert, history: [], history_dropped: 0, device_context: null, device_id: null } },
@@ -842,11 +778,22 @@ describe("live alert evidence current feed checks and retained context (#1069)",
         },
       },
       { method: "GET", path: "/feeds", body: { items: [{ id: "ok", name: "Ok", format: "adblock" }, { id: "lists", name: "Lists", format: "adblock" }], next_cursor: null } },
-      explain("ok", allows ? { "shop.example": ["allow", "||shop.example^"] } : {}),
-      explain("lists", {
-        "shop.example": ["exception", "@@||shop.example^"],
-        "cdn.tracker.example": ["block", "||tracker.example^"],
-      }),
+      checkRoute("kids", (asked) =>
+        nameCheck(asked, {
+          decision: allows ? { kind: "allow", bundle: "ok" } : { kind: "none", exception: "lists", rewrite: null },
+          checks_answer: checked,
+          steps: [
+            bundleStep("allow", "ok", allows ? "decides" : "passes", allows ? { outcome: "allow", rule: ["ok", "||shop.example^"] } : {}),
+            bundleStep("block", "lists", allows ? "skipped" : "exception", { outcome: "exception", rule: ["lists", "@@||shop.example^"] }),
+          ],
+          answers: [
+            {
+              decision: { kind: "block", bundle: "lists" },
+              steps: [bundleStep("allow", "ok", "passes"), bundleStep("block", "lists", "decides", { outcome: "block", rule: ["lists", "||tracker.example^"] })],
+            },
+          ],
+        }),
+      ),
     ]);
 
     renderLive("/alerts/511/evidence/rec-answer");
@@ -1111,83 +1058,37 @@ describe("live alert evidence current feed checks and retained context (#1069)",
         path: "/upstream-groups",
         body: { items: [{ id: "g-local", name: "Local Router", upstreams: ["u-lan"], strategy: "fastest" }], next_cursor: null },
       },
-      {
-        method: "GET",
-        path: "/bundles/allow-ok/explain",
-        body: (c: Call) => {
-          if (c.query.get("name") === "app.allowed.example") {
-            return {
-              bundle: "allow-ok",
-              name: "app.allowed.example",
-              outcome: "allow",
-              step: "query",
-              built: "same",
-              feed_runs: {},
-              represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-              matches: [{ feed: "allow-feed", line: 1, role: "decisive", rule: "@@||app.allowed.example^" }],
-            };
-          }
-          return {
-            bundle: "allow-ok",
-            name: c.query.get("name") ?? "",
-            outcome: "none",
-            step: "query",
-            built: "same",
-            feed_runs: {},
-            represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-            matches: [],
-          };
-        },
-      },
-      {
-        method: "GET",
-        path: "/bundles/block-ip/explain",
-        refuses: true,
-        body: (c: Call) => {
-          const name = c.query.get("name") ?? "";
-          if (name === "tracker.local") {
-            return {
-              bundle: "block-ip",
-              name: "tracker.local",
-              outcome: "block",
-              step: "query",
-              built: "same",
-              feed_runs: {},
-              represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-              matches: [{ feed: "ip-feed", line: 5, role: "decisive", rule: "||tracker.local^" }],
-            };
-          }
-          // An address range, as Core applies it: to addresses only.
-          if (name === "198.51.100.77" && c.query.get("value_type") !== "name") {
-            return {
-              bundle: "block-ip",
-              name,
-              outcome: "block",
-              step: "query",
-              built: "same",
-              feed_runs: {},
-              represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-              matches: [{ feed: "ip-feed", line: 9, role: "decisive", rule: "198.51.100.0/24" }],
-            };
-          }
-          if (name === "bad.svc.example" || name === "broken-q.example") {
-            return reply(500, { error: { code: "internal", message: "explain unavailable" } });
-          }
-          return {
-            bundle: "block-ip",
-            name,
-            outcome: "none",
-            step: "query",
-            built: "same",
-            feed_runs: {},
-            represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-            matches: [],
-          };
-        },
-      },
+      checkRoute("strict", (asked) => {
+        const passes = [bundleStep("allow", "allow-ok", "passes"), bundleStep("block", "block-ip", "passes")];
+        const unread = [bundleStep("allow", "allow-ok", "passes"), bundleStep("block", "block-ip", "unknown", { reason: "unreadable" })];
+        const blocked = (rule: string) => ({
+          decision: { kind: "block" as const, bundle: "block-ip" },
+          steps: [bundleStep("allow", "allow-ok", "passes"), bundleStep("block", "block-ip", "decides", { outcome: "block", rule: ["ip-feed", rule] })],
+        });
+        const unknown = { kind: "unknown", bundle: "block-ip" } as const;
+        switch (asked.name) {
+          case "www.cdn-hop.example":
+            return nameCheck(asked, { decision: { kind: "forward", zone: "z-lab", group: "g-local" } });
+          case "app.allowed.example":
+            return nameCheck(asked, {
+              decision: { kind: "allow", bundle: "allow-ok" },
+              checks_answer: true,
+              steps: [bundleStep("allow", "allow-ok", "decides", { outcome: "allow", rule: ["allow-feed", "@@||app.allowed.example^"] })],
+              answers: [blocked("||tracker.local^")],
+            });
+          case "svc.example":
+            return nameCheck(asked, { steps: passes, answers: [{ decision: unknown, steps: unread }] });
+          case "num-hint.example":
+            return nameCheck(asked, { steps: passes, answers: [blocked("198.51.100.0/24")] });
+          case "broken-q.example":
+            return nameCheck(asked, { decision: unknown, steps: unread, unread: ["block-ip"] });
+          default:
+            return nameCheck(asked, { steps: passes, answers: [{ steps: passes }] });
+        }
+      }),
     ]);
 
-    // 1. Copy A: query name matches forward zone z-lab -> Forwarded, skips answer check (0 explain calls).
+    // 1. Copy A: query name matches forward zone z-lab -> Forwarded, skips answer check.
     const first = renderLive("/alerts/503");
     await screen.findByRole("heading", { name: /Tablet was blocked from cdn-hop\[\.\]example/i });
     fireEvent.click(screen.getByRole("tab", { name: "Recorded evidence" }));
@@ -1200,7 +1101,6 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     const fwdCheck = screen.getByRole("heading", { name: "Current feeds check" }).closest("section")!;
     expect(await within(fwdCheck).findByText("Forwarded")).toBeInTheDocument();
     expect(within(fwdCheck).getByText(/Response checks do not run because the query-name step already decided/i)).toBeInTheDocument();
-    expect(api.calls.filter((c) => c.path.endsWith("/explain"))).toHaveLength(0);
 
     // 2. Copy B: query name allowed, response_checks=all -> checks CNAME target tracker.local with qtype=CNAME (NOT misreported as Local answer).
     fireEvent.click(screen.getByRole("button", { name: "Next copy" }));
@@ -1212,30 +1112,16 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     ).toBeInTheDocument();
     expect(within(cnameCheck).getByText("||tracker.local^")).toBeInTheDocument();
     expect(within(cnameCheck).queryByText("Local answer")).not.toBeInTheDocument();
-    expect(
-      api.calls.some(
-        (c) =>
-          c.path === "/bundles/block-ip/explain" &&
-          c.query.get("name") === "tracker.local" &&
-          c.query.get("qtype") === "CNAME",
-      ),
-    ).toBe(true);
+    expect(checksAsked(api.calls).at(-1)?.answers).toEqual([{ value: "tracker.local", value_type: "name", qtype: "CNAME" }]);
 
-    // 3. Copy C: SVCB target explain 500 -> Unknown (never guesses Allowed), with qtype=HTTPS.
+    // 3. Copy C: SVCB target that a bundle can't be read for -> Unknown (never guesses Allowed), with qtype=HTTPS.
     fireEvent.click(screen.getByRole("button", { name: "Next copy" }));
     await screen.findByRole("heading", { name: /Evidence copy · rec-svcb/i });
     fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
     const svcbCheck = screen.getByRole("heading", { name: "Current feeds check" }).closest("section")!;
     expect(await within(svcbCheck).findByText("Unknown")).toBeInTheDocument();
-    expect(within(svcbCheck).getByText(/Could not check Response blocklist: explain unavailable/i)).toBeInTheDocument();
-    expect(
-      api.calls.some(
-        (c) =>
-          c.path === "/bundles/block-ip/explain" &&
-          c.query.get("name") === "bad.svc.example" &&
-          c.query.get("qtype") === "HTTPS",
-      ),
-    ).toBe(true);
+    expect(within(svcbCheck).getByText(/Could not check Response blocklist: Core could not read its rules/i)).toBeInTheDocument();
+    expect(checksAsked(api.calls).at(-1)?.answers).toEqual([{ value: "bad.svc.example", value_type: "name", qtype: "HTTPS" }]);
     // Copies with the same text as a service target and as an address hint: a name is not an address.
     fireEvent.click(screen.getByRole("button", { name: "Next copy" }));
     await screen.findByRole("heading", { name: /Evidence copy · rec-num-target/i });
@@ -1250,15 +1136,12 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
     const hintCheck = screen.getByRole("heading", { name: "Current feeds check" }).closest("section")!;
     expect(await within(hintCheck).findByText("198.51.100.0/24")).toBeInTheDocument();
-    const numericCalls = api.calls.filter(
-      (c) => c.path === "/bundles/block-ip/explain" && c.query.get("name") === "198.51.100.77",
-    );
-    expect(numericCalls.map((c) => [c.query.get("qtype"), c.query.get("value_type")])).toEqual([
-      ["HTTPS", "name"],
-      ["HTTPS", "address"],
+    expect(checksAsked(api.calls).slice(-2).map((asked) => asked.answers)).toEqual([
+      [{ value: "198.51.100.77", value_type: "name", qtype: "HTTPS" }],
+      [{ value: "198.51.100.77", value_type: "address", qtype: "HTTPS" }],
     ]);
 
-    // 3b. Copy D: query-name explain 500 -> Unknown and response-skip text explains the query check could not complete.
+    // 3b. Copy D: query name that can't be checked -> Unknown and response-skip text explains the query check could not complete.
     fireEvent.click(screen.getByRole("button", { name: "Next copy" }));
     await screen.findByRole("heading", { name: /Evidence copy · rec-qerr/i });
     fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
@@ -1269,7 +1152,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
         /Response checks did not run because the query-name check could not be completed against current feeds\./i,
       ),
     ).toBeInTheDocument();
-    expect(api.calls.some((c) => c.query.get("name") === "198.51.100.9")).toBe(false);
+    expect(within(qerrCheck).queryByRole("heading", { name: /^Response check/ })).not.toBeInTheDocument();
     first.unmount();
 
     // 4. wire_mismatch with 0 copies has no noisy "Current feed check unavailable" notice.
@@ -1328,8 +1211,15 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     let failProfiles = true;
     let failZones = true;
     let profileBlockList = ["block-a"];
-    let failScopes = true;
-    let resolveSlowExplain: ((value: unknown) => void) | null = null;
+    let resolveSlowCheck: ((value: unknown) => void) | null = null;
+
+    const blocked = nameCheck(
+      { name: "one.race.example" },
+      {
+        decision: { kind: "block", bundle: "block-a" },
+        steps: [bundleStep("block", "block-a", "decides", { outcome: "block", rule: ["f-a", "||one.race.example^"] })],
+      },
+    );
 
     const api = mockApi([
       { method: "GET", path: "/alerts", body: { items: [alert], next_cursor: null } },
@@ -1404,12 +1294,6 @@ describe("live alert evidence current feed checks and retained context (#1069)",
       { method: "GET", path: "/lookup-providers", body: { items: [], next_cursor: null } },
       {
         method: "GET",
-        path: "/profiles/kids/lookup-scopes",
-        refuses: true,
-        body: () => (failScopes ? reply(500, { error: { code: "internal", message: "scopes down" } }) : { items: [] }),
-      },
-      {
-        method: "GET",
         path: "/bundles",
         body: {
           items: [{ id: "block-a", name: "Block A", purpose: "block", feeds: [{ feed: "f-a" }] }],
@@ -1417,14 +1301,14 @@ describe("live alert evidence current feed checks and retained context (#1069)",
         },
       },
       { method: "GET", path: "/feeds", body: { items: [{ id: "f-a", name: "Feed A", format: "adblock" }], next_cursor: null } },
-      {
-        method: "GET",
-        path: "/bundles/block-a/explain",
-        body: () =>
+      checkRoute(
+        "kids",
+        () =>
           new Promise((resolve) => {
-            resolveSlowExplain = resolve;
+            resolveSlowCheck = resolve;
           }),
-      },
+      ),
+      checkRoute("empty-profile", (asked) => nameCheck(asked)),
     ]);
 
     const { qc, unmount } = renderLive("/alerts/506");
@@ -1441,82 +1325,47 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     failZones = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 
-    // Lookup scopes prerequisite error alone -> Retry refetches them.
-    expect(await screen.findByText(/scopes down/i)).toBeInTheDocument();
-    failScopes = false;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-
     // 3. Start slow check on Copy 1, verify invalid source_addr is omitted, then switch to Copy 2 mid-flight.
     await waitFor(() =>
       expect(screen.getByRole("button", { name: /Check current feeds/i })).not.toHaveAttribute("aria-disabled", "true"),
     );
     fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
-    await waitFor(() => expect(resolveSlowExplain).not.toBeNull());
-    const slowCall = api.calls.find((c) => c.path === "/bundles/block-a/explain");
-    expect(slowCall?.query.get("source_addr")).toBeNull();
+    await waitFor(() => expect(resolveSlowCheck).not.toBeNull());
+    expect(checksAsked(api.calls)[0]).not.toHaveProperty("source_addr");
 
-    // Switch to Copy 2 BEFORE Copy 1's explain resolves, then resolve Copy 1's stale response.
+    // Switch to Copy 2 BEFORE Copy 1's check resolves, then resolve Copy 1's stale response.
     fireEvent.click(screen.getByRole("button", { name: "Next copy" }));
     await screen.findByRole("heading", { name: /Evidence copy · rec-race-2/i });
     act(() => {
-      resolveSlowExplain?.({
-        bundle: "block-a",
-        name: "one.race.example",
-        outcome: "block",
-        step: "query",
-        built: "same",
-        feed_runs: {},
-        represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-        matches: [{ feed: "f-a", line: 1, role: "decisive", rule: "||one.race.example^" }],
-      });
+      resolveSlowCheck?.(blocked);
     });
     // Copy 1's result must NEVER appear on Copy 2.
     expect(screen.queryByText("||one.race.example^")).not.toBeInTheDocument();
 
-    // Empty-bundle profile on Copy 2 succeeds without calling explain.
-    const explainsBeforeCopy2 = api.calls.filter((c) => c.path.endsWith("/explain")).length;
+    // Empty-bundle profile on Copy 2 succeeds.
     fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
     expect(
       await screen.findByText(/No allow, block, or trial bundles are assigned to this profile\./i),
     ).toBeInTheDocument();
-    expect(api.calls.filter((c) => c.path.endsWith("/explain"))).toHaveLength(explainsBeforeCopy2);
 
     // 4. Switch back to Copy 1, start check, Hide mid-check -> resolving late does not reopen result.
-    resolveSlowExplain = null;
+    resolveSlowCheck = null;
     fireEvent.click(screen.getByRole("button", { name: "Previous copy" }));
     await screen.findByRole("heading", { name: /Evidence copy · rec-race-1/i });
     fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
-    await waitFor(() => expect(resolveSlowExplain).not.toBeNull());
+    await waitFor(() => expect(resolveSlowCheck).not.toBeNull());
     fireEvent.click(screen.getByRole("button", { name: "Hide" }));
     act(() => {
-      resolveSlowExplain?.({
-        bundle: "block-a",
-        name: "one.race.example",
-        outcome: "block",
-        step: "query",
-        built: "same",
-        feed_runs: {},
-        represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-        matches: [{ feed: "f-a", line: 1, role: "decisive", rule: "||one.race.example^" }],
-      });
+      resolveSlowCheck?.(blocked);
     });
     expect(screen.queryByText("||one.race.example^")).not.toBeInTheDocument();
 
     // 5. Run check to completion on Copy 1, then change profile's block list -> stale configuration warning appears.
-    resolveSlowExplain = null;
+    resolveSlowCheck = null;
     fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
-    await waitFor(() => expect(resolveSlowExplain).not.toBeNull());
+    await waitFor(() => expect(resolveSlowCheck).not.toBeNull());
     act(() => {
-      resolveSlowExplain?.({
-        bundle: "block-a",
-        name: "one.race.example",
-        outcome: "block",
-        step: "query",
-        built: "same",
-        feed_runs: {},
-        represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-        matches: [{ feed: "f-a", line: 1, role: "decisive", rule: "||one.race.example^" }],
-      });
+      resolveSlowCheck?.(blocked);
     });
     expect(await screen.findByText("||one.race.example^")).toBeInTheDocument();
 
@@ -1526,7 +1375,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     });
     expect(await screen.findByText("Profile configuration changed since this check")).toBeInTheDocument();
 
-    // 6. Start a check and unmount mid-flight -> late explain settlement causes no errors or leaks.
+    // 6. Start a check and unmount mid-flight -> late settlement causes no errors or leaks.
     profileBlockList = ["block-a"];
     await act(async () => {
       await qc.invalidateQueries({ queryKey: ["config", "profiles"] });
@@ -1534,21 +1383,12 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     await waitFor(() =>
       expect(screen.queryByText("Profile configuration changed since this check")).not.toBeInTheDocument(),
     );
-    resolveSlowExplain = null;
+    resolveSlowCheck = null;
     fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
-    await waitFor(() => expect(resolveSlowExplain).not.toBeNull());
+    await waitFor(() => expect(resolveSlowCheck).not.toBeNull());
     unmount();
     act(() => {
-      resolveSlowExplain?.({
-        bundle: "block-a",
-        name: "one.race.example",
-        outcome: "block",
-        step: "query",
-        built: "same",
-        feed_runs: {},
-        represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-        matches: [{ feed: "f-a", line: 1, role: "decisive", rule: "||one.race.example^" }],
-      });
+      resolveSlowCheck?.(blocked);
     });
   });
 });

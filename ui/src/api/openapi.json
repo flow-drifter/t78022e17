@@ -1283,6 +1283,54 @@
         ],
         "type": "object"
       },
+      "AnswerCheck": {
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/CheckDecision"
+          },
+          "qtype": {
+            "type": "string"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/CheckStep"
+            },
+            "type": "array"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "value",
+          "qtype",
+          "steps",
+          "decision"
+        ],
+        "type": "object"
+      },
+      "AnswerValue": {
+        "additionalProperties": false,
+        "properties": {
+          "qtype": {
+            "description": "The record type the edge checks the value with.",
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          },
+          "value_type": {
+            "$ref": "#/components/schemas/ExplainValueType",
+            "description": "A CNAME or service target can be spelled like an address."
+          }
+        },
+        "required": [
+          "value",
+          "value_type",
+          "qtype"
+        ],
+        "type": "object"
+      },
       "AnswerView": {
         "description": "The upstream answer a record references, as evidence.",
         "properties": {
@@ -2446,6 +2494,43 @@
         ],
         "type": "string"
       },
+      "BundleAnswer": {
+        "description": "A bundle's answer for one value from its feeds as they stand now.",
+        "properties": {
+          "built": {
+            "$ref": "#/components/schemas/BuiltMatch",
+            "description": "Whether the bundle's built version, which edges get, holds this content."
+          },
+          "matches": {
+            "description": "The matching rules, at most 128 and the deciding ones.",
+            "items": {
+              "$ref": "#/components/schemas/ExplainMatch"
+            },
+            "type": "array"
+          },
+          "more_matches": {
+            "description": "Matching rules left out of `matches`.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/MatcherOutcome"
+          },
+          "rewrite_order_unknown": {
+            "description": "Several rewrites match and it isn't known which answers, so the outcome, and a decision by it,\ncan be wrong.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "outcome",
+          "matches",
+          "more_matches",
+          "rewrite_order_unknown",
+          "built"
+        ],
+        "type": "object"
+      },
       "BundleDef": {
         "properties": {
           "description": {
@@ -3399,6 +3484,190 @@
         ],
         "type": "object"
       },
+      "CheckDecision": {
+        "oneOf": [
+          {
+            "description": "The edge answers a special name itself.",
+            "properties": {
+              "addresses": {
+                "items": {
+                  "format": "ip",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "const": "local",
+                "type": "string"
+              },
+              "rcode": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "rcode",
+              "addresses"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "group": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "forward",
+                "type": "string"
+              },
+              "zone": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "zone",
+              "group"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "bundle": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "allow",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "bundle"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "bundle": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "block",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "bundle"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A rewrite or host mapping answers. `records`: with records; false for an error code or an\nempty answer, which counts as a block.",
+            "properties": {
+              "bundle": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "replace",
+                "type": "string"
+              },
+              "records": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "kind",
+              "bundle",
+              "records"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "No list decides. `exception`: the first bundle where an exception cancelled a block.\n`rewrite`: the bundle whose rewrite ended the check of an answer value, which it leaves as is.",
+            "properties": {
+              "exception": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "const": "none",
+                "type": "string"
+              },
+              "rewrite": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "`bundle` couldn't be checked, and nothing before it decides.",
+            "properties": {
+              "bundle": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "unknown",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "bundle"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "CheckNameBody": {
+        "additionalProperties": false,
+        "properties": {
+          "answers": {
+            "description": "Names and addresses in an answer, each checked as the edge checks it after the name.",
+            "items": {
+              "$ref": "#/components/schemas/AnswerValue"
+            },
+            "maxItems": 32,
+            "type": "array"
+          },
+          "client": {
+            "description": "The client's MAC (`$client`). An edge names a client by nothing else, so other text counts as none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "qtype": {
+            "default": "A",
+            "description": "The query type (default A). OPT and meta types 128–254 are refused: the edge answers NOTIMP.",
+            "type": "string"
+          },
+          "source_addr": {
+            "description": "The client's address, for `$client` rules: without it, and without `client`, a rule limited to\nclients counts as for a client it doesn't name.",
+            "format": "ip",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
       "CheckNow": {
         "description": "What \"Check now\" did.",
         "properties": {
@@ -3415,6 +3684,47 @@
           }
         },
         "required": [
+          "result"
+        ],
+        "type": "object"
+      },
+      "CheckStep": {
+        "properties": {
+          "id": {
+            "description": "The bundle, forward zone or lookup provider; the name itself for `special_name`.",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StepReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "result": {
+            "$ref": "#/components/schemas/StepResult"
+          },
+          "rules": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BundleAnswer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the bundle's rules make of the value, whether or not the step was reached. Null when no\nrules were read."
+          },
+          "step": {
+            "$ref": "#/components/schemas/StepKind"
+          }
+        },
+        "required": [
+          "step",
+          "id",
           "result"
         ],
         "type": "object"
@@ -15075,6 +15385,59 @@
         ],
         "type": "object"
       },
+      "NameCheck": {
+        "properties": {
+          "answers": {
+            "description": "The checks of the request's `answers`, in their order; empty unless `checks_answer`.",
+            "items": {
+              "$ref": "#/components/schemas/AnswerCheck"
+            },
+            "type": "array"
+          },
+          "checks_answer": {
+            "description": "After this decision the edge checks the names and addresses in the answer too.",
+            "type": "boolean"
+          },
+          "decision": {
+            "$ref": "#/components/schemas/CheckDecision"
+          },
+          "edge_names_first": {
+            "description": "The edge's own names and Core's are answered before this decision: the name could be one.",
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "qtype": {
+            "type": "string"
+          },
+          "steps": {
+            "description": "The feeds as they stand now, in the edge's order. An edge runs the bundle versions it applied.",
+            "items": {
+              "$ref": "#/components/schemas/CheckStep"
+            },
+            "type": "array"
+          },
+          "unread": {
+            "description": "Bundles of the profile or its lookups' scopes that couldn't be checked for the name.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "qtype",
+          "steps",
+          "decision",
+          "edge_names_first",
+          "checks_answer",
+          "unread",
+          "answers"
+        ],
+        "type": "object"
+      },
       "NameReaderStatus": {
         "description": "The reader of connection names on the gateway (`docs/decisions/0330-names-seen-by-a-sensor.md`).\n`names` and `dropped` count since the edge started or the reader was switched on.",
         "properties": {
@@ -24074,6 +24437,90 @@
           "edges"
         ],
         "type": "object"
+      },
+      "StepKind": {
+        "enum": [
+          "special_name",
+          "forward_zone",
+          "allow_bundle",
+          "block_bundle",
+          "trial_bundle",
+          "lookup"
+        ],
+        "type": "string"
+      },
+      "StepReason": {
+        "oneOf": [
+          {
+            "const": "missing",
+            "description": "The bundle or lookup provider doesn't exist.",
+            "type": "string"
+          },
+          {
+            "const": "too_many_patterns",
+            "description": "The bundle has too many wildcard and regular expression rules to check here.",
+            "type": "string"
+          },
+          {
+            "const": "unreadable",
+            "description": "The bundle's rules couldn't be read.",
+            "type": "string"
+          },
+          {
+            "const": "out_of_scope",
+            "description": "The lookup's scope leaves the name out.",
+            "type": "string"
+          },
+          {
+            "const": "scope_unknown",
+            "description": "A bundle of the lookup's scope couldn't be checked.",
+            "type": "string"
+          },
+          {
+            "const": "query_type",
+            "description": "The provider isn't asked for this query type. A verdict it already gave can still apply.",
+            "type": "string"
+          }
+        ]
+      },
+      "StepResult": {
+        "oneOf": [
+          {
+            "const": "decides",
+            "description": "It settles what happens to the name.",
+            "type": "string"
+          },
+          {
+            "const": "passes",
+            "description": "Nothing here decides.",
+            "type": "string"
+          },
+          {
+            "const": "exception",
+            "description": "An exception cancelled its own feed's block, and no other feed of the bundle blocks.",
+            "type": "string"
+          },
+          {
+            "const": "would_block",
+            "description": "A trial bundle's match: recorded, and the reply stays the same.",
+            "type": "string"
+          },
+          {
+            "const": "asked",
+            "description": "A lookup provider is asked when a device queries the name. It isn't asked here.",
+            "type": "string"
+          },
+          {
+            "const": "skipped",
+            "description": "Not consulted: see `reason`, or an earlier step decided.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "Core couldn't tell.",
+            "type": "string"
+          }
+        ]
       },
       "StoreCoverage": {
         "description": "What one store holds now (A-1 `GET coverage`).",
@@ -38175,6 +38622,102 @@
           }
         ],
         "summary": "Replace one of the profiles",
+        "tags": [
+          "profiles"
+        ]
+      }
+    },
+    "/api/ui/v1/profiles/{id}/check-name": {
+      "post": {
+        "operationId": "checkProfileName",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckNameBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NameCheck"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Invalid name, query type or answer value"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "No such profile"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "What the profile's lists, forward zones and lookups do with a name, and with the names and addresses of an answer, by the feeds as they stand now; no edge is asked",
         "tags": [
           "profiles"
         ]

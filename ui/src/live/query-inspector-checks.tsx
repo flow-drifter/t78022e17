@@ -19,21 +19,18 @@ import { escapeControl } from "@/lib/text";
 import { ActionHint, Note, Section, State } from "../../console/primitives";
 import {
   asResponseStage,
-  evaluateAnswerValueCurrentFeeds,
-  evaluateProfileCurrentFeeds,
+  checkProfileName,
   prerequisiteError,
   ProfileBundleStepList,
   profileCheckEventAffectsScope,
   profileCheckScope,
   profileCheckSnapshot,
   responseCheckSkipReason,
-  shouldRunResponseChecks,
   stageQtype,
   stageValueType,
   useAsyncCheckRunner,
   validateStageValue,
-  type AnswerCheckResult,
-  type ProfileCurrentCheckResult,
+  type ProfileCheckResult,
   type ResponseStage,
 } from "./profile-check";
 
@@ -43,10 +40,9 @@ interface QueryAnswerTarget {
   qtype: string;
 }
 
-interface QueryProfileCheckOutcome {
+interface QueryProfileCheckOutcome extends ProfileCheckResult {
   snapshot: string;
-  query: ProfileCurrentCheckResult;
-  answers: Array<{ target: QueryAnswerTarget; result: AnswerCheckResult }>;
+  answerTargets: readonly QueryAnswerTarget[];
   answersSkippedReason: string | null;
 }
 
@@ -262,77 +258,43 @@ async function runQueryProfileCheck(params: {
   catalog: QueryCheckCatalog;
   snapshot: string;
   signal: AbortSignal;
-  isCurrent: () => boolean;
-}): Promise<QueryProfileCheckOutcome | null> {
-  const { detail, qname, profile, answerTargets, catalog, snapshot, signal, isCurrent } = params;
-  const zones = catalog.zones ?? [];
-  const groups = catalog.groups ?? [];
-  const bundles = catalog.bundles ?? [];
-  const feeds = catalog.feeds ?? [];
-  const providers = catalog.providers ?? [];
-  const sharedCtx = {
-    client: detail.device?.trim() || null,
-    source_addr: detail.source_addr.trim() || null,
-    tags: detail.ctag?.trim() || null,
-  };
-
-  const query = await evaluateProfileCurrentFeeds({
+}): Promise<QueryProfileCheckOutcome> {
+  const { detail, qname, profile, answerTargets, catalog, snapshot, signal } = params;
+  const result = await checkProfileName({
+    profile: profile.id ?? "",
     name: qname,
-    profile,
-    zones,
-    groups,
-    bundles,
-    feeds,
-    providers,
+    qtype: detail.qtype.trim() || "A",
+    client: detail.device?.trim(),
+    source_addr: detail.source_addr.trim(),
+    answers: answerTargets.map((t) => ({ value: t.value, value_type: stageValueType(t.stage), qtype: t.qtype })),
+    names: {
+      zones: catalog.zones ?? [],
+      groups: catalog.groups ?? [],
+      bundles: catalog.bundles ?? [],
+      feeds: catalog.feeds ?? [],
+      providers: catalog.providers ?? [],
+    },
     signal,
-    isCurrent,
-    ctx: { ...sharedCtx, qtype: detail.qtype.trim() || "A" },
   });
-  if (!query || !isCurrent()) return null;
-
-  if (answerTargets.length === 0) {
-    return { snapshot, query, answers: [], answersSkippedReason: null };
-  }
-  if (!shouldRunResponseChecks(profile, query.preview.decision)) {
-    return {
-      snapshot,
-      query,
-      answers: [],
-      answersSkippedReason: responseCheckSkipReason(profile, query.preview.decision.kind),
-    };
-  }
-
-  const answers: Array<{ target: QueryAnswerTarget; result: AnswerCheckResult }> = [];
-  for (const target of answerTargets) {
-    if (!isCurrent()) return null;
-    const result = await evaluateAnswerValueCurrentFeeds({
-      target: target.value,
-      qtype: target.qtype,
-      valueType: stageValueType(target.stage),
-      profile,
-      bundles,
-      feeds,
-      signal,
-      isCurrent,
-      ctx: sharedCtx,
-    });
-    if (!result || !isCurrent()) return null;
-    answers.push({ target, result });
-  }
-  return { snapshot, query, answers, answersSkippedReason: null };
+  const skipped = answerTargets.length > 0 && !result.check.checks_answer;
+  return {
+    ...result,
+    snapshot,
+    answerTargets,
+    answersSkippedReason: skipped ? responseCheckSkipReason(profile, result.check.decision.kind) : null,
+  };
 }
 
 function collectIncompleteWarnings(outcome: QueryProfileCheckOutcome): string[] {
   const warnings: string[] = [];
-  if (outcome.query.missing.length > 0) {
-    warnings.push(
-      `Profile references missing bundle(s): ${outcome.query.missing.map((id) => escapeControl(id)).join(", ")}.`,
-    );
+  const missing = outcome.check.steps.filter((s) => s.step !== "lookup" && s.reason === "missing").map((s) => s.id);
+  if (missing.length > 0) {
+    warnings.push(`Profile references missing bundle(s): ${missing.map((id) => escapeControl(id)).join(", ")}.`);
   }
-  const failedBundles = new Set<string>(Object.keys(outcome.query.explainErrors));
+  const failedBundles = new Set<string>(outcome.check.unread);
   for (const entry of outcome.answers) {
     // A bundle that comes after the deciding one has no part in the result, read or not.
-    for (const step of entry.result.steps) if (step.result === "unknown") failedBundles.add(step.id);
+    for (const step of entry.check.steps) if (step.result === "unknown") failedBundles.add(step.id);
   }
   if (failedBundles.size > 0) {
     warnings.push(
@@ -344,21 +306,19 @@ function collectIncompleteWarnings(outcome: QueryProfileCheckOutcome): string[] 
 
 function QueryProfileCheckResultView({
   outcome,
-  answerTargets,
   bundles,
   feeds,
   flagged,
   contextWarnings,
 }: Readonly<{
   outcome: QueryProfileCheckOutcome;
-  answerTargets: readonly QueryAnswerTarget[];
   bundles: readonly BundleDef[];
   feeds: readonly FeedDef[];
   flagged: ReadonlySet<string>;
   contextWarnings: readonly string[];
 }>) {
   const incompleteWarnings = collectIncompleteWarnings(outcome);
-  const queryIncomplete = outcome.query.preview.decision.kind === "unknown";
+  const queryIncomplete = outcome.check.decision.kind === "unknown";
 
   return (
     <>
@@ -373,48 +333,49 @@ function QueryProfileCheckResultView({
         </Note>
       ))}
       <output className="check-result">
-        <State tone={outcome.query.formatted.tone}>{outcome.query.formatted.label}</State>{" "}
-        {outcome.query.formatted.reason}
-        {outcome.query.formatted.notes.map((note) => (
+        <State tone={outcome.formatted.tone}>{outcome.formatted.label}</State>{" "}
+        {outcome.formatted.reason}
+        {outcome.formatted.notes.map((note) => (
           <p key={note}>{note}</p>
         ))}
       </output>
       <ProfileBundleStepList
-        steps={outcome.query.preview.steps}
-        explainErrors={outcome.query.explainErrors}
+        check={outcome.check}
         bundles={bundles}
         feeds={feeds}
         emptyMessage={
-          !queryIncomplete && outcome.query.preview.decision.kind === "none"
+          !queryIncomplete && outcome.check.decision.kind === "none"
             ? "No allow, block, or trial bundles are assigned to this profile."
             : undefined
         }
       />
-      {answerTargets.length > 0 && outcome.answersSkippedReason && (
+      {outcome.answersSkippedReason && (
         <p>
-          Recorded response targets ({answerTargets.map((t) => displayText(t.value, flagged)).join(", ")}):{" "}
+          Recorded response targets ({outcome.answerTargets.map((t) => displayText(t.value, flagged)).join(", ")}):{" "}
           {outcome.answersSkippedReason}
         </p>
       )}
-      {outcome.answers.map(({ target, result }) => (
+      {outcome.answers.map(({ check, formatted }, i) => {
+        const target = outcome.answerTargets[i];
+        return target && (
         <div key={`${target.stage}:${target.value}`}>
           <h4>
-            Response check · {stageNoun(target)} {displayText(target.value, flagged)} ({escapeControl(result.qtype)})
+            Response check · {stageNoun(target)} {displayText(target.value, flagged)} ({escapeControl(check.qtype)})
           </h4>
           <output className="check-result">
-            <State tone={result.formatted.tone}>{result.formatted.label}</State> {result.formatted.reason}
-            {result.formatted.notes.map((note) => (
+            <State tone={formatted.tone}>{formatted.label}</State> {formatted.reason}
+            {formatted.notes.map((note) => (
               <p key={note}>{note}</p>
             ))}
           </output>
           <ProfileBundleStepList
-            steps={result.steps}
-            explainErrors={result.explainErrors}
+            check={check}
             bundles={bundles}
             feeds={feeds}
           />
         </div>
-      ))}
+        );
+      })}
     </>
   );
 }
@@ -487,7 +448,7 @@ function AvailableQueryProfileCheck({
 
   function executeCheck() {
     setOpen(true);
-    void runner.run((signal, isCurrent) =>
+    void runner.run((signal) =>
       runQueryProfileCheck({
         detail,
         qname,
@@ -496,7 +457,6 @@ function AvailableQueryProfileCheck({
         catalog,
         snapshot: currentSnapshot,
         signal,
-        isCurrent,
       }),
     );
   }
@@ -565,7 +525,6 @@ function AvailableQueryProfileCheck({
           {outcome && (
             <QueryProfileCheckResultView
               outcome={outcome}
-              answerTargets={answerTargets}
               bundles={bundles}
               feeds={feeds}
               flagged={flagged}

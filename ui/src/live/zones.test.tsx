@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { EdgeView, ForwardZoneDef, ProfileDef, ProxyDef, UpstreamDef, UpstreamGroupDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
+import { checkRoute, nameCheck } from "@/test/name-check";
 import { LiveApp } from "./app";
 
 function renderLive(path: string) {
@@ -775,6 +776,12 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
       { method: "GET", path: "/upstreams", pure: true, body: { items: upstreams, next_cursor: null } },
       { method: "GET", path: "/proxies", pure: true, body: { items: proxies, next_cursor: null } },
       { method: "GET", path: "/edges", pure: true, body: { items: edges, next_cursor: null } },
+      checkRoute("home", (asked) => {
+        const local = (rcode: string, ...addresses: string[]) => ({ kind: "local", rcode, addresses }) as const;
+        if (asked.name === "nas.home.arpa") return nameCheck(asked, { decision: { kind: "forward", zone: "assigned-zone", group: "g-all" } });
+        if (asked.name === "app.localhost") return nameCheck(asked, { decision: local("NOERROR", "127.0.0.1"), edge_names_first: false });
+        return nameCheck(asked, { decision: local("NXDOMAIN") });
+      }),
       { method: "GET", path: "/profiles", pure: true, body: { items: profiles, next_cursor: null } },
       {
         method: "GET",

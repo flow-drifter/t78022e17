@@ -626,28 +626,6 @@ export function trialChoices(v: Lists & Pick<ProfileValues, "lookup_providers">,
 }
 
 // ---------------------------------------------------------------------------------------------
-// Lookup scope (edge: dns/pipeline.rs; the same lists on core for after-answer lookups)
-
-export interface EffectiveScope {
-  /** A name in any of these bundles is not sent. */
-  skips: string[];
-  /** When not empty, a name is sent only if it is in one bundle of each list. */
-  onlyIn: string[][];
-  qtypes: string[];
-}
-
-/** Which names an attached lookup provider is asked about: the provider's scope and the attachment's, together. */
-export function effectiveScope(a: Attachment, provider: LookupProviderDef | undefined): EffectiveScope | null {
-  if (!provider) return null;
-  const s = provider.scope;
-  return {
-    skips: [...new Set([...(s?.exclude_bundles ?? []), ...a.exclude_bundles])],
-    onlyIn: [s?.include_bundles ?? [], a.include_bundles].filter((l) => l.length > 0),
-    qtypes: s?.qtypes ?? [],
-  };
-}
-
-// ---------------------------------------------------------------------------------------------
 // Trials (apps/picket-core/src/logs/trial.rs)
 
 /** What a trial records for a profile's queries under its current query log setting. */

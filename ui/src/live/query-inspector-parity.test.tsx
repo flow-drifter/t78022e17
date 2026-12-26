@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
+import { bundleStep, checkRoute, checksAsked, nameCheck, undecided } from "@/test/name-check";
 import { openSocket, socket } from "@/test/sockets";
 import { baseQueryRoutes, makeLog, makeTotals, renderLive } from "./queries-test-helpers";
 
@@ -180,37 +181,16 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
 
     const api = mockApi(
       inspectorRoutes(detail, [
-        {
-          method: "GET",
-          path: "/bundles/allow-vip/explain",
-          body: (c: Call) => ({
-            bundle: "allow-vip",
-            name: c.query.get("name"),
-            outcome: c.query.get("name") === "allowed.example" ? "allow" : "no_match",
-            step: "query",
-            built: { status: "same" },
-            feed_runs: { "allow-manual": 1 },
-            represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-            matches:
-              c.query.get("name") === "allowed.example"
-                ? [{ feed: "allow-manual", line: 2, role: "decisive", rule: "@@||allowed.example^" }]
-                : [],
+        checkRoute("family", (asked) =>
+          nameCheck(asked, {
+            decision: { kind: "allow", bundle: "allow-vip" },
+            checks_answer: true,
+            steps: [
+              bundleStep("allow", "allow-vip", "decides", { outcome: "allow", rule: ["allow-manual", "@@||allowed.example^"] }),
+              bundleStep("block", "block-common", "skipped", { outcome: "block", rule: ["block-manual", "||allowed.example^"] }),
+            ],
           }),
-        },
-        {
-          method: "GET",
-          path: "/bundles/block-common/explain",
-          body: (c: Call) => ({
-            bundle: "block-common",
-            name: c.query.get("name"),
-            outcome: "block",
-            step: "query",
-            built: { status: "same" },
-            feed_runs: { "block-manual": 4 },
-            represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-            matches: [{ feed: "block-manual", line: 9, role: "decisive", rule: "||allowed.example^" }],
-          }),
-        },
+        ),
       ]),
     );
 
@@ -229,11 +209,16 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
     expect(screen.getByText(/Response check · CNAME target tracker\.cname\.example/i)).toBeInTheDocument();
     expect(screen.getByText("Recorded context incomplete")).toBeInTheDocument();
 
-    // Verify retained request context was forwarded to explain.
-    const explainCall = api.calls.find((c) => c.path === "/bundles/allow-vip/explain");
-    expect(explainCall?.query.get("client")).toBe("aa:bb:cc:dd:ee:01");
-    expect(explainCall?.query.get("source_addr")).toBe("192.0.2.15");
-    expect(explainCall?.query.get("tags")).toBe("family");
+    // One request holds the record's context and every value of its answer.
+    expect(checksAsked(api.calls)).toEqual([
+      {
+        name: "allowed.example",
+        qtype: "A",
+        client: "aa:bb:cc:dd:ee:01",
+        source_addr: "192.0.2.15",
+        answers: [{ value: "tracker.cname.example", value_type: "name", qtype: "CNAME" }],
+      },
+    ]);
 
     // An unrelated feed_run event must NOT spuriously mark this check stale.
     sendWsFrame({
@@ -270,21 +255,7 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
       cname: [],
       targets: [],
     });
-    const explain = (bundle: string): Route => ({
-      method: "GET",
-      path: `/bundles/${bundle}/explain`,
-      body: (c: Call) => ({
-        bundle,
-        name: c.query.get("name"),
-        outcome: "no_match",
-        step: "query",
-        built: { status: "same" },
-        feed_runs: {},
-        represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-        matches: [],
-      }),
-    });
-    const api = mockApi(inspectorRoutes(detail, [explain("allow-vip"), explain("block-common")]));
+    const api = mockApi(inspectorRoutes(detail, [checkRoute("family", (asked) => nameCheck(asked))]));
 
     renderLive(`/queries/${recId}`);
     fireEvent.click(await screen.findByRole("button", { name: /Check current profile lists/i }));
@@ -292,9 +263,7 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
     const checks = await screen.findAllByRole("heading", { name: /Response check ·/i });
     expect(checks).toHaveLength(1);
     expect(checks[0]).toHaveTextContent(/SVCB\/HTTPS address hint .+ \(HTTPS\)$/);
-    const hintCalls = api.calls.filter((c) => c.path === "/bundles/block-common/explain" && c.query.get("name") === "192.0.2.7");
-    expect(hintCalls.map((c) => c.query.get("qtype"))).toEqual(["HTTPS"]);
-    expect(hintCalls.map((c) => c.query.get("value_type"))).toEqual(["address"]);
+    expect(checksAsked(api.calls)[0]?.answers).toEqual([{ value: "192.0.2.7", value_type: "address", qtype: "HTTPS" }]);
   });
 
   it("ends the check of an answer value at a rewrite, and still checks the next value (#1719)", async () => {
@@ -309,19 +278,6 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
     const profile = {
       id: "family", name: "Family", allow: [], block: ["a", "b", "c"], trial_bundles: [], forward_zones: [], lookup_providers: [],
     };
-    const explain = (bundle: string, rules: Record<string, [unknown, string]>): Route => ({
-      method: "GET",
-      path: `/bundles/${bundle}/explain`,
-      body: (c: Call) => {
-        const name = c.query.get("name") ?? "";
-        const [outcome, rule] = rules[name] ?? ["none", ""];
-        return {
-          bundle, name, outcome, step: "query", built: "same", feed_runs: {},
-          represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-          matches: rule ? [{ feed: "block-manual", line: 1, role: "decisive", rule }] : [],
-        };
-      },
-    });
     mockApi(
       inspectorRoutes(detail, [
         { method: "GET", path: "/profiles", body: { items: [profile], next_cursor: null } },
@@ -333,23 +289,29 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
             next_cursor: null,
           },
         },
-        explain("a", {
-          "alias.example": [{ rewrite: { records: [[1, { ip: "192.0.2.1" }]] } }, "||alias.example^$dnsrewrite=NOERROR;A;192.0.2.1"],
-        }),
-        explain("b", {
-          "alias.example": ["block", "||alias.example^"],
-          "tracker.example": ["block", "||tracker.example^"],
-        }),
-        // Read after the bundle that decides each value: a failure changes no result.
-        {
-          method: "GET",
-          path: "/bundles/c/explain",
-          refuses: true,
-          body: (c: Call) =>
-            c.query.get("name") === "www.example"
-              ? { bundle: "c", name: "www.example", outcome: "none", step: null, built: "same", feed_runs: {}, represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false, matches: [] }
-              : reply(503, { error: { code: "busy", message: "busy" } }),
-        },
+        checkRoute("family", (asked) =>
+          nameCheck(asked, {
+            answers: [
+              {
+                decision: { ...undecided, rewrite: "a" },
+                steps: [
+                  bundleStep("block", "a", "passes", { outcome: { rewrite: { records: [[1, { ip: "192.0.2.1" }]] } } }),
+                  bundleStep("block", "b", "skipped", { outcome: "block" }),
+                  bundleStep("block", "c", "skipped", { reason: "unreadable" }),
+                ],
+              },
+              {
+                decision: { kind: "block", bundle: "b" },
+                steps: [
+                  bundleStep("block", "a", "passes"),
+                  bundleStep("block", "b", "decides", { outcome: "block", rule: ["block-manual", "||tracker.example^"] }),
+                  // Read after the bundle that decides: a failure changes no result.
+                  bundleStep("block", "c", "skipped", { reason: "unreadable" }),
+                ],
+              },
+            ],
+          }),
+        ),
       ]),
     );
 
@@ -385,25 +347,22 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
       ...detail.response,
       decoded: { id: 1, rcode: "NOERROR", flags: ["qr"], question: [], answer: [record], authority: [], additional: [], complete: true },
     } as unknown as typeof detail.response;
-    const explain = (bundle: string): Route => ({
-      method: "GET",
-      path: `/bundles/${bundle}/explain`,
-      // As Core applies an address rule limited to AAAA.
-      body: (c: Call) => {
-        const matched = bundle === "block-common" && c.query.get("value_type") !== "name" && c.query.get("qtype") === "AAAA";
-        return {
-          bundle,
-          name: c.query.get("name") ?? "",
-          outcome: matched ? "block" : "none",
-          step: matched ? "network" : null,
-          built: "same",
-          feed_runs: {},
-          represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-          matches: matched ? [{ feed: "block-manual", line: 3, role: "decisive", rule }] : [],
-        };
-      },
-    });
-    const api = mockApi(inspectorRoutes(detail, [explain("allow-vip"), explain("block-common")]));
+    const api = mockApi(
+      inspectorRoutes(detail, [
+        checkRoute("family", (asked) =>
+          nameCheck(asked, {
+            answers: [
+              blocked
+                ? {
+                    decision: { kind: "block", bundle: "block-common" },
+                    steps: [bundleStep("block", "block-common", "decides", { outcome: "block", rule: ["block-manual", rule] })],
+                  }
+                : {},
+            ],
+          }),
+        ),
+      ]),
+    );
 
     renderLive(`/queries/${recId}`);
     fireEvent.click(await screen.findByRole("button", { name: /Check current profile lists/i }));
@@ -412,11 +371,7 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
     expect(heading).toHaveTextContent(new RegExp(`\\(${type}\\)$`));
     expect(within(heading.parentElement!).queryAllByText(rule)).toHaveLength(blocked ? 1 : 0);
     expect(screen.queryAllByText(rule)).toHaveLength(blocked ? 1 : 0);
-    const calls = api.calls.filter((c) => c.path === "/bundles/block-common/explain");
-    expect(calls.map((c) => ["name", "qtype", "value_type"].map((k) => c.query.get(k)))).toEqual([
-      [ip, qtype, "name"],
-      [ip, type, "address"],
-    ]);
+    expect(checksAsked(api.calls)).toMatchObject([{ name: ip, qtype, answers: [{ value: ip, value_type: "address", qtype: type }] }]);
   });
 
   it("reports removed profiles, unavailable inputs with retry, and failed bundle checks without claiming a clean result", async () => {
@@ -432,32 +387,19 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
     ).toBeInTheDocument();
     view1.unmount();
 
-    // Failed bundle explain check must show Unknown and incomplete warning — never Allowed.
+    // A bundle that can't be checked must show Unknown and incomplete warning — never Allowed.
     const failedId = "2026112401_e-home_boot1_103";
     mockApi(
       inspectorRoutes(
         makeDetail({ id: failedId, qname: "err.example", decision: "allow", profile: "family" }),
         [
-          {
-            method: "GET",
-            path: "/bundles/allow-vip/explain",
-            body: {
-              bundle: "allow-vip",
-              name: "err.example",
-              outcome: "no_match",
-              step: "query",
-              built: { status: "same" },
-              feed_runs: {},
-              represents: { kind: "current_feeds", head: null, built_at: null }, block_cancelled_in: [], allow_cancelled_by: [], allow_leaves_answer: false,
-              matches: [],
-            },
-          },
-          {
-            method: "GET",
-            path: "/bundles/block-common/explain",
-            refuses: true,
-            body: () => reply(503, { error: { code: "unavailable", message: "bundle compiler busy" } }),
-          },
+          checkRoute("family", (asked) =>
+            nameCheck(asked, {
+              decision: { kind: "unknown", bundle: "block-common" },
+              unread: ["block-common"],
+              steps: [bundleStep("allow", "allow-vip", "passes"), bundleStep("block", "block-common", "unknown", { reason: "unreadable" })],
+            }),
+          ),
         ],
       ),
     );

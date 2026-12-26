@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ProfileUsage } from "@/api/types";
 import { qk } from "@/api/queries/keys";
 import { mockApi, reply, type Call } from "@/test/mock-api";
+import { bundleStep, checkRoute, nameCheck } from "@/test/name-check";
 import {
   emptyProfileSupportRoutes,
   makeDeferred as deferred,
@@ -373,24 +374,17 @@ describe("profile draft protection, conflicts, delete guard, and hosts check (#1
         },
       },
       ...emptyProfileSupportRoutes(),
-      {
-        method: "GET",
-        path: "/bundles/b-hosts/explain",
-        body: {
-          outcome: { host_mapping: ["192.0.2.50"] },
-          matches: [{ feed: "f1", rule: "192.0.2.50 ads.example.com", kind: "host_mapping" }],
-          built: "same",
-        },
-      },
-      {
-        method: "GET",
-        path: "/bundles/b-trial/explain",
-        body: {
-          outcome: "block",
-          matches: [{ feed: "f2", rule: "||ads.example.com^", kind: "block" }],
-          built: "same",
-        },
-      },
+      checkRoute("home", (asked) => {
+        if (asked.name === "printer.local") return nameCheck(asked, { decision: { kind: "local", rcode: "NXDOMAIN", addresses: [] } });
+        const rewrites = blockResponseType === "null_ip";
+        return nameCheck(asked, {
+          decision: rewrites ? { kind: "replace", bundle: "b-hosts", records: true } : { kind: "block", bundle: "b-hosts" },
+          steps: [
+            bundleStep("block", "b-hosts", "decides", { outcome: { host_mapping: ["192.0.2.50"] }, rule: ["f1", "192.0.2.50 ads.example.com"] }),
+            bundleStep("trial", "b-trial", rewrites ? "would_block" : "skipped", { outcome: "block" }),
+          ],
+        });
+      }),
     ]);
 
     const { qc } = renderLive("/profiles/home");

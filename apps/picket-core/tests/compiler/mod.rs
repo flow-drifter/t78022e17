@@ -4,6 +4,7 @@
 mod browser_lists;
 mod builds;
 mod bundles;
+mod check_name;
 mod entity_cap;
 mod exceptions;
 mod first_split;

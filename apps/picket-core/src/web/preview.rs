@@ -8,7 +8,7 @@ use std::rc::Rc;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use picket_api::edge_config::{BlockResponseType, EdgeConfig, LookupTiming};
+use picket_api::edge_config::{BlockResponseType, EdgeConfig, LookupTiming, Profile, ZoneFallback};
 use picket_api::logs::Refusal;
 use picket_api::unifi::{Assignment, AssignmentLease, Source};
 use picket_rules::matcher::{BundleMatcher, MatchResult, Outcome, OverriddenBy, Role, host_mapping_rewrites};
@@ -30,10 +30,11 @@ const MAX_RULES: usize = 4096;
 const PAST_WORK: &str = "Proposed rule inputs are incomplete at the cumulative 4096-entry work bound";
 
 mod types;
+pub(super) use types::PreviewResponse;
 use types::*;
 pub use types::{Preview, PreviewBody};
 
-fn name(text: &str) -> ApiResult<picket_wire::QName> {
+pub(super) fn name(text: &str) -> ApiResult<picket_wire::QName> {
     if text.is_empty()
         || text.strip_suffix('.').unwrap_or(text).len() > 253
         || text.chars().any(char::is_control)
@@ -43,20 +44,63 @@ fn name(text: &str) -> ApiResult<picket_wire::QName> {
     picket_wire::QName::from_text(text).map_err(|e| ApiError::bad_request(format!("name: {e}")))
 }
 
-fn qtype(text: &str) -> ApiResult<u16> {
+pub(super) fn qtype(text: &str) -> ApiResult<u16> {
     picket_wire::types::rtype_from_text(text)
         .filter(|t| *t != 0)
         .ok_or_else(|| ApiError::bad_request("qtype: a DNS record type"))
 }
 
-fn validate(b: &PreviewBody) -> ApiResult<u16> {
-    name(&b.name)?;
-    let qt = qtype(&b.qtype)?;
+/// The type of a question an edge evaluates policy for.
+pub(super) fn question_type(text: &str) -> ApiResult<u16> {
+    let qt = qtype(text)?;
     if qt == 41 || (128..=254).contains(&qt) {
         return Err(ApiError::bad_request(
             "qtype: meta query types are not previewed; the edge answers NOTIMP before policy evaluation",
         ));
     }
+    Ok(qt)
+}
+
+/// The order in which an edge asks a profile's bundles about a value: the first allow bundle that
+/// allows it, then the first block bundle that blocks or rewrites it. A block bundle's exception only
+/// cancels blocks of its own feed: the next bundles are still asked, and the first such exception is
+/// what is left when none of them decides. `decide` gives a bundle's outcome, and what to return with
+/// it.
+pub(super) fn ladder<'p, D, E>(
+    p: &'p Profile,
+    mut decide: impl FnMut(&'p str) -> Result<(Outcome, Option<D>), E>,
+) -> Result<(Outcome, Option<D>), E> {
+    for id in &p.allow {
+        let (o, detail) = decide(id)?;
+        if o == Outcome::Allow {
+            return Ok((o, detail));
+        }
+    }
+    let mut exception = None;
+    for id in &p.block {
+        let (o, detail) = decide(id)?;
+        match o {
+            Outcome::Block | Outcome::HostMapping(_) | Outcome::Rewrite(_) => {
+                return Ok((o, detail));
+            }
+            Outcome::Exception if exception.is_none() => exception = detail,
+            _ => {}
+        }
+    }
+    Ok(match exception {
+        Some(detail) => (Outcome::Exception, Some(detail)),
+        None => (Outcome::None, None),
+    })
+}
+
+/// True when a bundle with this outcome for a name holds it, for the scope of a lookup.
+pub(super) fn in_scope(outcome: &Outcome) -> bool {
+    !matches!(outcome, Outcome::None | Outcome::Exception)
+}
+
+fn validate(b: &PreviewBody) -> ApiResult<u16> {
+    name(&b.name)?;
+    let qt = question_type(&b.qtype)?;
     if b.device.is_empty() || b.device.len() > 256 {
         return Err(ApiError::bad_request("device: a device key or address"));
     }
@@ -576,48 +620,17 @@ impl Evaluator<'_> {
 
     fn ladder(
         &mut self,
-        p: &picket_api::edge_config::Profile,
+        p: &Profile,
         value: &replay::Value,
         qt: u16,
         stage: PreviewStage,
     ) -> ApiResult<(Outcome, Option<MatcherStage>)> {
-        for id in &p.allow {
-            let (o, detail) = self.bundle(id, value, qt, stage)?;
-            if o == Outcome::Allow {
-                return Ok((o, detail));
-            }
-        }
-        let mut exception = None;
-        for id in &p.block {
-            let (o, detail) = self.bundle(id, value, qt, stage)?;
-            match o {
-                Outcome::Block | Outcome::HostMapping(_) | Outcome::Rewrite(_) => {
-                    return Ok((o, detail));
-                }
-                Outcome::Exception if exception.is_none() => exception = detail,
-                _ => {}
-            }
-        }
-        Ok((
-            if exception.is_some() {
-                Outcome::Exception
-            } else {
-                Outcome::None
-            },
-            exception,
-        ))
+        ladder(p, |id| self.bundle(id, value, qt, stage))
     }
 
     fn in_bundles(&mut self, ids: &[String], value: &replay::Value, qt: u16) -> ApiResult<bool> {
         for id in ids {
-            if matches!(
-                self.bundle(id, value, qt, PreviewStage::ProviderScope)?.0,
-                Outcome::Block
-                    | Outcome::Rewrite(_)
-                    | Outcome::HostMapping(_)
-                    | Outcome::Allow
-                    | Outcome::InScope
-            ) {
+            if in_scope(&self.bundle(id, value, qt, PreviewStage::ProviderScope)?.0) {
                 return Ok(true);
             }
         }
@@ -1055,13 +1068,29 @@ fn grant(
 /// Route an IN question without resolving it, including a CNAME rewrite's target.
 fn preview_route(
     cfg: &EdgeConfig,
-    p: &picket_api::edge_config::Profile,
+    p: &Profile,
     qn: picket_wire::NameRef<'_>,
     qt: u16,
 ) -> Option<PreviewResponse> {
-    use picket_wire::special::SpecialName;
-    let special = SpecialName::of(qn);
-    let local = |ips: Option<&[IpAddr]>| PreviewResponse::Local {
+    if let Some(answer) = fixed_route(qn, qt) {
+        return Some(answer);
+    }
+    if crate::edges::render::is_edge_name(&cfg.listeners, qn) {
+        return Some(PreviewResponse::EdgeName);
+    }
+    if crate::edges::render::is_core_name(&cfg.core, qn) {
+        return Some(local_answer(Some(&cfg.core.addresses), qt));
+    }
+    let zone_of = |id: &str| {
+        let z = cfg.forward_zones.get(id)?;
+        Some((z.zone.as_str(), z.group.as_str(), z.fallback))
+    };
+    zone_route(p, zone_of, qn, qt)
+}
+
+/// An answer of the edge's own: `ips` of the asked family, or that there is no such name.
+fn local_answer(ips: Option<&[IpAddr]>, qt: u16) -> PreviewResponse {
+    PreviewResponse::Local {
         rcode: if ips.is_some() { "NOERROR" } else { "NXDOMAIN" }.into(),
         addresses: ips
             .unwrap_or_default()
@@ -1069,17 +1098,25 @@ fn preview_route(
             .copied()
             .filter(|a| (qt == 1 && a.is_ipv4()) || (qt == 28 && a.is_ipv6()))
             .collect(),
-    };
-    if let Some(answer) = special.fixed() {
-        return Some(local(answer));
     }
-    if crate::edges::render::is_edge_name(&cfg.listeners, qn) {
-        return Some(PreviewResponse::EdgeName);
-    }
-    if crate::edges::render::is_core_name(&cfg.core, qn) {
-        return Some(local(Some(&cfg.core.addresses)));
-    }
-    let private = special.private_route(
+}
+
+/// The answer of a special name that comes before the edge's own names and any forward zone.
+pub(super) fn fixed_route(qn: picket_wire::NameRef<'_>, qt: u16) -> Option<PreviewResponse> {
+    let answer = picket_wire::special::SpecialName::of(qn).fixed()?;
+    Some(local_answer(answer, qt))
+}
+
+/// Where a name goes that isn't one of the edge's own: to the profile's longest forward zone that
+/// holds it (`zone_of`: a zone's name, group and fallback), else a private name is answered here.
+/// `None`: the profile's lists decide.
+pub(super) fn zone_route<'z>(
+    p: &Profile,
+    zone_of: impl Fn(&str) -> Option<(&'z str, &'z str, ZoneFallback)>,
+    qn: picket_wire::NameRef<'_>,
+    qt: u16,
+) -> Option<PreviewResponse> {
+    let private = picket_wire::special::SpecialName::of(qn).private_route(
         qn,
         picket_wire::types::class::IN,
         p.private_reverse == picket_api::edge_config::PrivateReverse::Nxdomain,
@@ -1091,10 +1128,10 @@ fn preview_route(
         .iter()
         .take(picket_api::edge_limits::PROFILE_FORWARD_ZONES)
     {
-        let Some(z) = cfg.forward_zones.get(id) else {
+        let Some((zone, group, fallback)) = zone_of(id) else {
             continue;
         };
-        let Ok(zone) = picket_wire::WireName::from_text(&z.zone) else {
+        let Ok(zone) = picket_wire::WireName::from_text(zone) else {
             continue;
         };
         let n = zone.as_name();
@@ -1104,17 +1141,13 @@ fn preview_route(
         if qn.is_at_or_below(n) && depth.is_none_or(|old| old < n.wire_len()) {
             best = Some(PreviewResponse::ForwardZone {
                 zone: id.clone(),
-                group: z.group.clone(),
-                fallback: if private {
-                    picket_api::edge_config::ZoneFallback::None
-                } else {
-                    z.fallback
-                },
+                group: group.into(),
+                fallback: if private { ZoneFallback::None } else { fallback },
             });
             depth = Some(n.wire_len());
         }
     }
-    best.or_else(|| private.then(|| local(None)))
+    best.or_else(|| private.then(|| local_answer(None, qt)))
 }
 
 #[allow(

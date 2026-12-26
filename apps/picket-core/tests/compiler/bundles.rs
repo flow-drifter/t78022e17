@@ -3246,6 +3246,28 @@ async fn explain_says_when_it_left_the_patterns_out() {
         assert_eq!(e["outcome"], outcome, "{e}");
         assert_eq!(e["partial"], true, "{e}");
     }
+
+    // "Check a name" then knows nothing of the name, even one that a rule by name blocks.
+    let feeds = json!([{"feed": "pf"}]);
+    put_entity(
+        &c,
+        "bundles",
+        "bb",
+        json!({"id": "bb", "name": "bb", "feeds": feeds}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "profiles",
+        "pp",
+        json!({"id": "pp", "name": "pp", "block": ["bb"]}),
+    )
+    .await;
+    let (_, v) = check_name(&c, "pp", json!({"name": "keyed.example"})).await;
+    assert_eq!(v["decision"], json!({"kind": "unknown", "bundle": "bb"}), "{v}");
+    assert_eq!(v["steps"][0]["reason"], "too_many_patterns", "{v}");
+    assert_eq!(v["unread"], json!(["bb"]), "{v}");
+    assert_eq!(v["steps"][0]["rules"], json!(null), "{v}");
 }
 
 /// A CNAME or service target can be spelled like an address: `value_type` says which it is, for the

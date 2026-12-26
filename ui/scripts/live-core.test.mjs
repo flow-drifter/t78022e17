@@ -832,6 +832,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   const status401 = [];
   const badStatuses = [];
   const explainRequests = [];
+  const checkRequests = [];
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
@@ -841,6 +842,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
     if (u.pathname.endsWith("/explain")) {
       explainRequests.push(`${u.pathname}?${u.searchParams.toString()}`);
     }
+    if (u.pathname.endsWith("/check-name")) checkRequests.push(res.status());
     if (res.status() === 401) {
       status401.push(`${res.request().method()} ${u.pathname}`);
     } else if (res.status() >= 400) {
@@ -1059,18 +1061,17 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   });
   assert.equal(resolvedWork.stored.temporary_allows, undefined);
 
-  // 6. Saved-profile Check a name: malformed input, forward-zone routing to expected group, and Core bundle explains.
+  // 6. Saved-profile Check a name: malformed input, forward-zone routing to expected group, and one Core check a name.
   const domainInput = overviewPanel.getByLabel("Domain name");
   const checkBtn = overviewPanel.getByRole("button", { name: "Check" });
 
-  explainRequests.length = 0;
   await domainInput.fill("www..example.net");
   await checkBtn.click();
   await overviewPanel.getByText(/Enter a valid domain name/i).waitFor();
   await domainInput.fill("192.0.2.1");
   await checkBtn.click();
   await overviewPanel.getByText(/Enter a valid domain name/i).waitFor();
-  assert.equal(explainRequests.length, 0);
+  assert.deepEqual(checkRequests, []);
 
   await domainInput.fill("app.lab.example");
   await checkBtn.click();
@@ -1078,7 +1079,6 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   await overviewPanel
     .locator(".check-result", { hasText: /Matches forward zone lab\.example and routes to Lab Resolver\./ })
     .waitFor();
-  assert.equal(explainRequests.length, 0);
 
   await domainInput.fill("blocked.example");
   await checkBtn.click();
@@ -1089,7 +1089,8 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   await checkBtn.click();
   await overviewPanel.locator(".check-result .state", { hasText: "Allowed" }).waitFor();
   await overviewPanel.locator(".check-result", { hasText: /Prof allow/ }).waitFor();
-  assert.ok(explainRequests.length >= 2, "Expected real Core /explain requests");
+  assert.deepEqual(checkRequests, [200, 200, 200]);
+  assert.deepEqual(explainRequests, []);
 
   // 7. Malformed input check in live bundle Check a name against Core.
   await page.goto(core.adminUrl + "/bundles/prof-block");
