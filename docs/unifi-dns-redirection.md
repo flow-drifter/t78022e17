@@ -122,8 +122,8 @@ In each zone that holds a redirected network the edge therefore keeps one more p
   Picket in spite of a `Block All`. To keep a network from Picket's DNS, take its profile away.
   An administrator's narrower policy above it, such as a block of the port, stays there and wins. A
   block of the port has to come before the first such `Block All`: below it, it has no effect.
-- **Changes:** it follows a network to another zone at the next controller read, and goes when the
-  last redirected network of the zone loses its profile. An edited policy is put back; one whose
+- **Changes:** it follows a network to another zone at the next controller read, and goes once the
+  last redirect of the zone is gone, after its network lost its profile. An edited policy is put back; one whose
   `PicketEdge:` prefix or marker was removed is the administrator's from then on.
 
 When the edge can't put the policy in place, finds no zone for a network, or finds a policy above

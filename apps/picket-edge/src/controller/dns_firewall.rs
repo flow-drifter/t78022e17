@@ -65,6 +65,8 @@ const MAX_DPI_APPS: usize = 16_384;
 #[async_trait]
 pub trait Gate: Send + Sync {
     async fn may_write(&self) -> Result<(), ControllerError>;
+    /// As [`super::nat::Store::still_open`].
+    fn still_open(&self) -> Result<(), ControllerError>;
 }
 
 /// Which of the managed DNS policies a tracked entry represents.
@@ -975,7 +977,8 @@ async fn send_json(
     body: Option<&Value>,
 ) -> Result<Value, ControllerError> {
     gate.may_write().await?;
-    let reply = client.call(method, path, body, MAX_SMALL).await?;
+    let still = || gate.still_open();
+    let reply = client.call_while(method, path, body, MAX_SMALL, &still).await?;
     if reply.status.is_success() && !reply.body.as_ref().is_ok_and(|b| !b.is_empty()) {
         return Ok(Value::Null);
     }

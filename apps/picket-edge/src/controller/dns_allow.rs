@@ -22,8 +22,8 @@ pub struct Redirects {
 }
 
 impl Redirects {
-    /// Core's intents, and the rules Picket still has in UniFi that core doesn't want removed (it
-    /// withholds the intents of a suspended network but keeps the redirect). `held` are the ports
+    /// Core's intents, and the rules Picket still has in UniFi: of a suspended network, whose intents core
+    /// withholds, and those to remove, whose DNS needs its way until they are gone. `held` are the ports
     /// the edge keeps open until every redirect has left them.
     pub fn new<'a>(
         generation: &str,
@@ -39,7 +39,6 @@ impl Redirects {
         }
         for r in rules.filter(|r| {
             r.generation == generation
-                && !r.remove
                 && matches!(
                     r.state,
                     RuleState::Owned | RuleState::Creating | RuleState::Unknown

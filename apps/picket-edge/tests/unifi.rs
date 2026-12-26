@@ -2711,6 +2711,10 @@ mod nat_rules {
                 None => Ok(()),
             }
         }
+
+        fn still_open(&self) -> Result<(), ControllerError> {
+            Ok(())
+        }
     }
 
     /// Core and one edge's `state.json`: core lists every rule it knows, marking for
@@ -2884,6 +2888,10 @@ mod nat_rules {
         async fn may_write(&self) -> Result<(), ControllerError> {
             Ok(())
         }
+
+        fn still_open(&self) -> Result<(), ControllerError> {
+            Ok(())
+        }
     }
 
     fn prepare_trial_handoff(d: &Dirs, active_cfg_hash: &str, run_id: &str) {
@@ -3052,6 +3060,131 @@ mod nat_rules {
             "{:?}",
             rules(&f)
         );
+        r.shutdown().await;
+    }
+
+    /// A redirect that isn't written as core took the grant back is no fault of UniFi's: no warning says
+    /// so, which nothing would end while the grant is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_redirect_write_without_a_grant_raises_no_unifi_warning() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_nat(vec![]).await;
+        let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+        let mut intent = managed("k4", "192.0.2.1:5353");
+        intent.generation = "gen1".into();
+        serve_nat(&core, &env, &f, std::slice::from_ref(&intent), &[]);
+        assert!(wait_until(T, || nat_rule_in_state(&r, RuleState::Creating).is_some()).await);
+        let rec = nat_rule_in_state(&r, RuleState::Creating).unwrap();
+        // The pass that reserved it is over before the one to look at begins: a read follows it.
+        core.set_config(&doc(json!({
+            "secrets": {"id": env}, "unifi": {"controller": f.config()},
+            "controller_nat": [intent], "controller_nat_rules": [rec],
+        })));
+        core.changed(&core.config_id());
+        assert!(wait_until(T, || r.edge.controller.requests().authority.is_none()).await);
+        let reads = f.reads_of("/stat/device");
+        r.edge.controller.hint();
+        assert!(wait_until(T, || f.reads_of("/stat/device") > reads).await);
+        let mut steps = core.step_config_fetches();
+        serve_nat(&core, &env, &f, &[intent], &[rec]);
+        // Core confirms the create once before the edge prepares it, and not again at its request.
+        let mut asked = 0;
+        while asked < 2 {
+            let (inm, permit) = tokio::time::timeout(T, steps.recv()).await.unwrap().unwrap();
+            asked += usize::from(inm.is_none());
+            if asked == 2 {
+                core.set_config(&doc(json!({
+                    "secrets": {"id": env}, "unifi": {"controller": f.config()},
+                })));
+            }
+            permit.send(()).unwrap();
+        }
+        core.resume_config_fetches();
+        drop(steps);
+        let result = || r.edge.state.get().applied.controller_nat.get("k4").cloned();
+        let refused = || {
+            result()
+                .and_then(|x| x.error)
+                .is_some_and(|e| e.code == code::NOT_GRANTED)
+        };
+        assert!(wait_until(T, refused).await, "{:?}", result());
+        assert_eq!(
+            result().unwrap().state,
+            NatState::Failed,
+            "refused at its request"
+        );
+        assert!(rules(&f).is_empty());
+        let warned = r.edge.conditions.is_set("unifi_nat", Some("failed"));
+        assert!(!warned, "{:?}", r.edge.conditions.snapshot());
+        r.shutdown().await;
+    }
+
+    /// Core drops a redirect while the edge is about to open the firewall for it: nothing is opened, though
+    /// core still grants writes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_firewall_isnt_opened_for_a_redirect_core_dropped_meanwhile() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_zone_firewall().await;
+        let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+        assert!(wait_until(T, || firewall_policies(&f).len() == 12).await);
+        let mut intent = managed("k4", "192.0.2.1:5353");
+        intent.generation = "gen1".into();
+        let mut steps = core.step_config_fetches();
+        serve_nat(&core, &env, &f, &[intent], &[]);
+        loop {
+            let (inm, permit) = tokio::time::timeout(T, steps.recv()).await.unwrap().unwrap();
+            if inm.is_none() {
+                assert!(!r.edge.controller.requests().nat.is_empty());
+                serve_nat(&core, &env, &f, &[], &[]);
+                permit.send(()).unwrap();
+                break;
+            }
+            permit.send(()).unwrap();
+        }
+        core.resume_config_fetches();
+        drop(steps);
+        assert!(wait_until(T, || r.edge.controller.requests().nat.is_empty()).await);
+        // The passes after this read are over once the next one begins.
+        for _ in 0..2 {
+            let reads = f.reads_of("/stat/device");
+            r.edge.controller.hint();
+            assert!(wait_until(T, || f.reads_of("/stat/device") > reads).await);
+        }
+        assert_eq!(f.writes_seen().len(), 12, "{:?}", f.writes_seen());
+        r.shutdown().await;
+    }
+
+    /// A redirect that core wants gone goes before the policy that lets its DNS through: stopped between
+    /// the two, the network would have no DNS.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_redirect_goes_before_its_way_through_the_firewall() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_zone_firewall().await;
+        let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+        let mut intent = managed("k4", "192.0.2.1:5353");
+        intent.generation = "gen1".into();
+        let mut rec = reserve_and_own_nat(&core, &r, &env, &f, &intent).await;
+        let allow = || {
+            let all = firewall_policies(&f);
+            let allow = |p: &&Value| p["name"].as_str().unwrap().starts_with("PicketEdge:DNS-Allow4:");
+            all.iter()
+                .find(allow)
+                .map(|p| p["id"].as_str().unwrap().to_owned())
+        };
+        assert!(wait_until(T, || allow().is_some()).await);
+        let policy = allow().unwrap();
+        rec.remove = true;
+        serve_nat(&core, &env, &f, &[], &[rec]);
+        assert!(wait_until(T, || rules(&f).is_empty() && allow().is_none()).await);
+        let deleted = |what: &str| {
+            let writes = f.writes_seen();
+            let hit = |(m, p): &(Method, String)| *m == Method::DELETE && p.contains(what);
+            writes.iter().position(hit).unwrap()
+        };
+        assert!(deleted("/nat/") < deleted(&policy), "{:?}", f.writes_seen());
         r.shutdown().await;
     }
 
@@ -4823,6 +4956,73 @@ mod nat_rules {
                 });
             }
             Ok(())
+        }
+
+        fn still_open(&self) -> Result<(), ControllerError> {
+            Ok(())
+        }
+    }
+
+    /// Core confirms every write; what this edge knows calls off each one after the first `.1`.
+    struct ClosesAfter<'a>(&'a Fixture, usize);
+
+    #[async_trait::async_trait]
+    impl dns_firewall::Gate for ClosesAfter<'_> {
+        async fn may_write(&self) -> Result<(), ControllerError> {
+            Ok(())
+        }
+
+        fn still_open(&self) -> Result<(), ControllerError> {
+            if self.0.writes_seen().len() >= self.1 {
+                return Err(ControllerError::new(code::NOT_GRANTED, "revoked"));
+            }
+            Ok(())
+        }
+    }
+
+    /// A pass called off before any of its requests, between a policy and its place in the order too,
+    /// sends no further one. The next pass goes on from there and makes nothing twice.
+    #[tokio::test]
+    async fn a_firewall_pass_called_off_between_its_requests_is_finished_by_the_next() {
+        // Picket's policies have to go above an administrator's block of everything.
+        let start = async || {
+            let f = with_zone_firewall().await;
+            f.with(|s| {
+                let s = &mut s.sites[0];
+                s.firewall_policies.push(json!({
+                    "id": "admin-block-all", "enabled": true, "name": "Block All", "description": "",
+                    "index": 10_000, "action": {"type": "REJECT"},
+                    "source": {"zoneId": "zone-internal"}, "destination": {"zoneId": "zone-external"},
+                    "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"}, "loggingEnabled": true,
+                    "metadata": {"origin": "USER_DEFINED"}
+                }));
+                s.firewall_policy_ordering.insert(
+                    ("zone-internal".into(), "zone-external".into()),
+                    (vec!["admin-block-all".into()], vec![]),
+                );
+            });
+            f
+        };
+        let whole = start().await;
+        let c = client(&whole.config());
+        reconcile(&c, "default", &[], &Default::default(), &AlwaysGate).await;
+        let requests: Vec<Method> = whole.writes_seen().into_iter().map(|(m, _)| m).collect();
+        let (creates, order) = requests.split_at(12);
+        assert!(creates.iter().all(|m| m == Method::POST) && order == [Method::PUT]);
+        for sent in 0..requests.len() {
+            let f = start().await;
+            let c = client(&f.config());
+            let gate = ClosesAfter(&f, sent);
+            let out = reconcile(&c, "default", &[], &Default::default(), &gate).await;
+            assert_eq!(f.writes_seen().len(), sent);
+            assert!(out.retry && !out.external_dot_armed, "{sent}: {out:?}");
+            let out = reconcile(&c, "default", &out.tracked, &Default::default(), &AlwaysGate).await;
+            assert_eq!(f.writes_seen().len(), requests.len(), "{sent}");
+            assert!(
+                out.external_dot_armed && out.gateway_dns_armed && !out.retry,
+                "{sent}"
+            );
+            assert_eq!(firewall_policies(&f).len(), 13, "{sent}");
         }
     }
 
