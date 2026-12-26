@@ -1669,7 +1669,8 @@ impl Convergence {
     async fn apply_release(&self, offer: &ReleaseOffer) -> Result<()> {
         let edge = &self.edge;
         let state = edge.state.get();
-        let blocked = crate::update::blocks_version_async(edge, &offer.version).await;
+        // While that can't be told, no request is answered: an answer uses it up. The next round asks again.
+        let blocked = crate::update::blocks_version_async(edge, &offer.version).await?;
         let rollback_from = blocked
             .then_some(offer.version.as_str())
             .or(state.rollback_from.as_deref());

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 
 use picket_api::edge_config::{InstallNow, ReleaseOffer};
 use picket_api::logs::event_kind;
@@ -81,7 +81,15 @@ pub fn is_downgrade_from(req: &InstallNow, running: &str) -> bool {
 /// carries no usable result.
 pub fn read_results(path: &Path) -> Result<Vec<UpdateResult>> {
     let (bytes, mtime) = match std::fs::metadata(path) {
-        Ok(m) => (fsutil::read_bounded(path, MAX_RESULT)?, m.modified().ok()),
+        Ok(m) => match fsutil::read_bounded(path, MAX_RESULT) {
+            Ok(b) => (b, m.modified().ok()),
+            // Too large to be the updater's: no more a result than one that doesn't parse.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                tracing::warn!("{}", crate::diag::cap(e));
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(e.into()),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
@@ -175,35 +183,35 @@ fn blocks_reinstall(r: &UpdateResult) -> bool {
 }
 
 /// True when `version` is blocked either by persisted `rollback_from` or by an unimported
-/// terminal failure still waiting in `bin/update-result.json`.
-pub fn blocks_version(state: &State, result_path: Option<&Path>, version: &str) -> bool {
+/// terminal failure still waiting in `bin/update-result.json`. An error while that can't be read:
+/// nothing is installed then, and the caller asks again later.
+pub fn blocks_version(state: &State, result_path: Option<&Path>, version: &str) -> Result<bool> {
     if state.rollback_from.as_deref() == Some(version) {
-        return true;
+        return Ok(true);
     }
     let Some(path) = result_path else {
-        return false;
+        return Ok(false);
     };
-    let Ok(results) = read_results(path) else {
-        return false;
-    };
-    results
+    let results = read_results(path).with_context(|| format!("can't read {}", path.display()))?;
+    Ok(results
         .iter()
-        .any(|r| !state.has_seen_result(&r.result_id) && blocks_reinstall(r) && r.version == version)
+        .any(|r| !state.has_seen_result(&r.result_id) && blocks_reinstall(r) && r.version == version))
 }
 
+/// Why nothing is installed while [`blocks_version`] can't tell.
+pub const RESULT_UNREAD: &str = "the last update's result can't be read; trying again later";
+
 /// Async wrapper around [`blocks_version`] so callers do not block tokio workers on flash I/O.
-pub async fn blocks_version_async(edge: &Arc<Edge>, version: &str) -> bool {
+pub async fn blocks_version_async(edge: &Arc<Edge>, version: &str) -> Result<bool> {
     let state = edge.state.get();
     if state.rollback_from.as_deref() == Some(version) {
-        return true;
+        return Ok(true);
     }
     let Some(path) = edge.update_result.clone() else {
-        return false;
+        return Ok(false);
     };
     let version = version.to_owned();
-    tokio::task::spawn_blocking(move || blocks_version(&state, Some(&path), &version))
-        .await
-        .unwrap_or(false)
+    tokio::task::spawn_blocking(move || blocks_version(&state, Some(&path), &version)).await?
 }
 
 /// Record unimported terminal install IDs and release blocks at startup before any handoff,

@@ -232,8 +232,14 @@ impl Job {
             if path.try_exists()? {
                 return Ok(Prep::Later("another handoff is pending"));
             }
-            if crate::update::blocks_version(&state_store.get(), update_result.as_deref(), &version_check) {
-                return Ok(Prep::Later("the offered release was rolled back from"));
+            match crate::update::blocks_version(&state_store.get(), update_result.as_deref(), &version_check)
+            {
+                Ok(false) => {}
+                Ok(true) => return Ok(Prep::Later("the offered release was rolled back from")),
+                Err(e) => {
+                    tracing::warn!("{}", crate::diag::cap_chain(&e));
+                    return Ok(Prep::Later(crate::update::RESULT_UNREAD));
+                }
             }
             fsutil::atomic_write(&path, &serde_json::to_vec(&pending)?, WriteOpts::mode(0o640))?;
             Ok(Prep::Ready(dir))
@@ -377,8 +383,14 @@ impl ReleaseHandoff {
         if pending_path.try_exists()? {
             return Ok(Next::Later("another handoff is pending"));
         }
-        if crate::update::blocks_version(&edge.state.get(), edge.update_result.as_deref(), &offer.version) {
-            return Ok(Next::Later("the offered release was rolled back from"));
+        match crate::update::blocks_version(&edge.state.get(), edge.update_result.as_deref(), &offer.version)
+        {
+            Ok(false) => {}
+            Ok(true) => return Ok(Next::Later("the offered release was rolled back from")),
+            Err(e) => {
+                tracing::warn!("{}", crate::diag::cap_chain(&e));
+                return Ok(Next::Later(crate::update::RESULT_UNREAD));
+            }
         }
         let Some(bin) = self.bin.clone() else {
             return Ok(Next::Later("no installation directory"));
@@ -546,7 +558,9 @@ pub async fn update_command(edge: &Arc<Edge>, install: bool) -> Result<serde_jso
         Some("updates_enabled is false in edge.json")
     } else if offer.version == picket_api::release_version() {
         Some("already running the offered release")
-    } else if blocked {
+    } else if blocked.is_err() {
+        Some(crate::update::RESULT_UNREAD)
+    } else if matches!(blocked, Ok(true)) {
         Some(
             "the offered release failed here and was rolled back; it is not tried again until core offers \
              another one (to install it anyway, run that release's `picket-edge-update install` by hand)",
