@@ -1180,6 +1180,8 @@ fn reconcile_ntp(
     };
     if current.as_ref() == Some(&desired) {
         println!("UniFi NTP servers already match config.");
+        // The reply to the write that made it so may have been lost.
+        keep_only_ntp_written(&desired, dry_run, ledger, state_path)?;
         return Ok(());
     }
     let desired_ntp = json!(desired);
@@ -1203,12 +1205,23 @@ fn reconcile_ntp(
     }
     let _ = client.request("PUT", &settings_path(site, Some("ntp")), Some(&desired_ntp))?;
     println!("Configured manual UniFi NTP servers: {servers:?}.");
-    // An earlier one of the guard's would now be the administrator's choice.
-    if ledger.prior.ntp_written.len() > 1 {
-        ledger.prior.ntp_written = vec![desired];
-        save_unifi_ledger(state_path, ledger)?;
+    keep_only_ntp_written(&desired, dry_run, ledger, state_path)
+}
+
+/// UniFi has `current`: another setting the guard wrote earlier would now be the administrator's
+/// choice. So is `current` itself if the guard never wrote it and it only matches the config.
+fn keep_only_ntp_written(
+    current: &NtpSetting,
+    dry_run: bool,
+    ledger: &mut StateLedger,
+    state_path: Option<&Path>,
+) -> Result<()> {
+    let written = &mut ledger.prior.ntp_written;
+    if dry_run || written.iter().all(|w| w == current) {
+        return Ok(());
     }
-    Ok(())
+    written.retain(|w| w == current);
+    save_unifi_ledger(state_path, ledger)
 }
 
 fn list_firewall_groups(site: &str, client: &mut dyn UnifiTransport) -> Result<Vec<FirewallGroup>> {
@@ -4555,6 +4568,74 @@ mod tests {
         let cfg = parse_config_str("{}").unwrap();
         unprovision_unifi(&cfg, &mut fake, true, Some(&state_path)).unwrap();
         assert_eq!(fake.ntp()["ntp_server_1"], "192.0.2.1");
+    }
+
+    /// So is one from before a write whose reply was lost, once a later run found that write made.
+    #[test]
+    fn a_confirmed_ntp_change_leaves_only_its_own_setting_the_guards() {
+        struct LoseNtpReply<'a>(&'a mut FakeUnifi);
+        impl UnifiTransport for LoseNtpReply<'_> {
+            fn request(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+                let reply = self.0.request(method, path, body);
+                if method == "PUT" && path.ends_with("/ntp") {
+                    bail!("no reply");
+                }
+                reply
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("unifi-state.json");
+        let ips = ["198.51.100.10".parse().unwrap()];
+        let mut fake = settings_fixture();
+        let cfg = |server: &str| {
+            parse_config_str(&json!({"unifi": {"ntp_servers": [server]}}).to_string()).unwrap()
+        };
+        let run = |client: &mut dyn UnifiTransport, server: &str| {
+            provision_unifi(&cfg(server), client, ready_opts(), &ips, Some(&state_path))
+        };
+        run(&mut fake, "192.0.2.1").unwrap();
+        run(&mut LoseNtpReply(&mut fake), "192.0.2.2").unwrap_err();
+        assert_eq!(fake.ntp()["ntp_server_1"], "192.0.2.2", "made all the same");
+        run(&mut fake, "192.0.2.2").unwrap();
+        choose_ntp(&mut fake, "192.0.2.1");
+        unprovision_unifi(&cfg("192.0.2.2"), &mut fake, true, Some(&state_path)).unwrap();
+        assert_eq!(fake.ntp()["ntp_server_1"], "192.0.2.1");
+    }
+
+    /// So is one from before the administrator set the config's new servers by hand.
+    #[test]
+    fn an_administrators_setting_that_matches_the_config_ends_the_guards_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("unifi-state.json");
+        let ips = ["198.51.100.10".parse().unwrap()];
+        let mut fake = settings_fixture();
+        let cfg = |server: &str| {
+            parse_config_str(&json!({"unifi": {"ntp_servers": [server]}}).to_string()).unwrap()
+        };
+        provision_unifi(
+            &cfg("192.0.2.1"),
+            &mut fake,
+            ready_opts(),
+            &ips,
+            Some(&state_path),
+        )
+        .unwrap();
+        choose_ntp(&mut fake, "192.0.2.2");
+        provision_unifi(
+            &cfg("192.0.2.2"),
+            &mut fake,
+            ready_opts(),
+            &ips,
+            Some(&state_path),
+        )
+        .unwrap();
+        for server in ["192.0.2.2", "192.0.2.1"] {
+            choose_ntp(&mut fake, server);
+            let before = std::fs::read(&state_path).unwrap();
+            unprovision_unifi(&cfg("192.0.2.2"), &mut fake, true, Some(&state_path)).unwrap();
+            assert_eq!(fake.ntp()["ntp_server_1"], server);
+            std::fs::write(&state_path, before).unwrap();
+        }
     }
 
     /// The guard's SLA was deleted in UniFi and the WAN still names it: that is no choice of the
