@@ -768,6 +768,7 @@ impl Publisher {
             let mut config = (*p.config).clone();
             let mut config_changed = super::render::withdraw_networks(&mut config, es);
             config_changed |= super::render::withdraw_ended_trials(model, &mut config, &mut manifest.bundles);
+            config_changed |= super::render::clear_lookups(model, &mut config, &mut manifest.verdict_sets);
             // A held config cannot keep polling a replaced or removed controller while Core
             // rejects its uploads under the new generation. The same one follows its address.
             if let Some(held_c) = &mut config.unifi.controller {
