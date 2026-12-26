@@ -1767,13 +1767,11 @@ async fn a_signed_zone_without_a_ds_is_insecure_when_its_dnskey_is_missing() {
     assert_eq!(bogus_alerts(&s).await, 1);
 }
 
-/// Serves a world, but its first `empty` replies for one name and type are NOERROR with nothing in them,
-/// and the later ones `then`, if given.
+/// Serves a world, but its first `empty` replies for one name and type are NOERROR with nothing in them.
 struct EmptyAtFirst {
     world: ZoneResolver,
     question: (&'static str, RecordType),
     empty: usize,
-    then: Option<ResponseCode>,
 }
 
 #[async_trait::async_trait]
@@ -1788,15 +1786,13 @@ impl picket_core::dnssec::validator::ChainResolver for EmptyAtFirst {
         if *n != name.parse().unwrap() || t != qtype {
             return Ok(wire);
         }
-        let rcode = match self.world.0.asked(name, &t.to_string()) > self.empty {
-            true => self.then,
-            false => Some(ResponseCode::NoError),
-        };
-        let Some(rcode) = rcode else { return Ok(wire) };
+        if self.world.0.asked(name, &t.to_string()) > self.empty {
+            return Ok(wire);
+        }
         let mut m = Message::from_vec(&wire).unwrap();
         m.answers.clear();
         m.authorities.clear();
-        m.metadata.response_code = rcode;
+        m.metadata.response_code = ResponseCode::NoError;
         Ok(m.to_vec().unwrap())
     }
 }
@@ -1806,20 +1802,12 @@ impl picket_core::dnssec::validator::ChainResolver for EmptyAtFirst {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_empty_key_reply_is_asked_for_again() {
     for qtype in [RecordType::DNSKEY, RecordType::DS] {
-        for (empty, then, want) in [
-            (0, None, "secure"),
-            (1, None, "secure"),
-            (4, None, "secure"),
-            (usize::MAX, None, "bogus"),
-            // A failed retry leaves the empty reply to be judged.
-            (1, Some(ResponseCode::ServFail), "bogus"),
-        ] {
+        for (empty, want) in [(0, "secure"), (1, "secure"), (4, "secure"), (usize::MAX, "bogus")] {
             let s = Setup::new(None).await;
             s.c.state.dnssec.set_resolver(Arc::new(EmptyAtFirst {
                 world: ZoneResolver(s.world.clone()),
                 question: ("other.test.", qtype),
                 empty,
-                then,
             }));
             let wire = s.world.answer(&name("www.other.test."), RecordType::A);
             s.post(s.logged("www.other.test", "A", wire, s.c.state.clock.now()))
@@ -1833,6 +1821,77 @@ async fn an_empty_key_reply_is_asked_for_again() {
                     "{qtype}"
                 );
             }
+        }
+    }
+}
+
+/// What a chain query that gets no records leads to, in one place. A failure or a refusal says nothing, so the
+/// check is tried again, and ends as Indeterminate when that goes on. An empty reply to a DNSKEY or DS query is
+/// asked for again at once; when all are empty the zone has none, which is Bogus. That goes for the DS that is
+/// asked for where an empty NS reply leaves open whether a zone starts at the name, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_refused_and_empty_replies_lead_to_a_retry_or_a_verdict() {
+    use ResponseCode::{Refused, ServFail};
+    let (keys, ds, cut) = (
+        ("www.other.test", "other.test.", RecordType::DNSKEY),
+        ("www.other.test", "other.test.", RecordType::DS),
+        ("www.unsigned.test", "unsigned.test.", RecordType::DS),
+    );
+    // The replies: so many empty ones, then this rcode, or the world's own reply.
+    for ((qname, zone, qtype), empty, then, want) in [
+        (keys, 0, Some(ServFail), "retry"),
+        (keys, 0, Some(Refused), "retry"),
+        (keys, 1, Some(ServFail), "retry"),
+        (keys, 1, Some(Refused), "retry"),
+        (keys, 1, None, "secure"),
+        (keys, usize::MAX, None, "bogus"),
+        (ds, 0, Some(ServFail), "retry"),
+        (ds, 1, Some(ServFail), "retry"),
+        (ds, 1, Some(Refused), "retry"),
+        (ds, 1, None, "secure"),
+        (ds, usize::MAX, None, "bogus"),
+        (cut, 0, Some(ServFail), "retry"),
+        (cut, 0, Some(Refused), "retry"),
+        (cut, 0, None, "insecure"),
+        (cut, usize::MAX, None, "bogus"),
+    ] {
+        let case = format!("{zone} {qtype}, {empty} empty, then {then:?}");
+        let s = Setup::new(None).await;
+        let world = s.world.clone();
+        let chain: Rewrite = Arc::new(move |n, t, m| {
+            let rcode = if *n == name(zone) && t == qtype {
+                match world.asked(zone, &t.to_string()) > empty {
+                    true => then,
+                    false => Some(ResponseCode::NoError),
+                }
+            } else {
+                // The zone's NS reply shows no cut.
+                (*n == name("unsigned.test.") && t == RecordType::NS).then_some(ResponseCode::NoError)
+            };
+            if let Some(rcode) = rcode {
+                m.answers.clear();
+                m.authorities.clear();
+                m.metadata.response_code = rcode;
+            }
+        });
+        s.c.state
+            .dnssec
+            .set_resolver(Arc::new(Changed(ZoneResolver(s.world.clone()), chain)));
+        let wire = s.world.answer(&name(&format!("{qname}.")), RecordType::A);
+        s.post(s.logged(qname, "A", wire, s.c.state.clock.now())).await;
+        s.run().await;
+        if want == "retry" {
+            assert!(s.results(qname).await.is_empty(), "{case}: it waits for a retry");
+            s.c.state
+                .db
+                .write(|db| Ok::<_, anyhow::Error>(db.execute("UPDATE dnssec_queue SET attempts = 9", [])?))
+                .await
+                .unwrap();
+            due_now(&s, "dnssec_queue").await;
+            s.run().await;
+            assert_eq!(s.outcome(qname).await, "indeterminate", "{case}: at last");
+        } else {
+            assert_eq!(s.outcome(qname).await, want, "{case}");
         }
     }
 }
@@ -1933,7 +1992,6 @@ async fn a_zone_without_keys_stays_bogus_however_often_they_are_needed() {
         world: ZoneResolver(s.world.clone()),
         question: ("test.", RecordType::DNSKEY),
         empty: usize::MAX,
-        then: None,
     }));
     // An alias to a denial in the same zone, its signatures twice, as in a key rollover.
     let mut m = s.world.answer_message(&name("alias-nx.test."), RecordType::A);
