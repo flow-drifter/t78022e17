@@ -8927,6 +8927,114 @@ async fn a_lower_overlay_budget_goes_live_with_the_split_that_fits_it() {
     lowered_overlay_budget(16, 4, false).await;
 }
 
+/// A verdict set of `n` names for provider `p`: in a delta over an almost empty base, so in its
+/// overlay, or compacted into the base.
+fn names_set(p: &str, n: usize, compacted: bool) -> (picket_bundle::verdict::VerdictHead, Store) {
+    use picket_bundle::verdict::{VerdictChange, VerdictRecord, write_delta};
+    let generation = "0123456789abcdef";
+    let names: Vec<String> = (0..n).map(|i| format!("n{i}.{p}.example")).collect();
+    if compacted {
+        let all: Vec<_> = names.iter().map(|n| (n.as_str(), VerdictKind::Clean)).collect();
+        return verdict_set(p, generation, &all);
+    }
+    let (mut head, mut store) = verdict_set(p, generation, &[("first.example", VerdictKind::Clean)]);
+    let new = VerdictRecord {
+        verdict: VerdictKind::Clean,
+        obtained_at: Timestamp::now(),
+        score: None,
+        reason: None,
+    };
+    let change = |name| VerdictChange {
+        name,
+        old: None,
+        new: Some(new.clone()),
+    };
+    let changes: Vec<_> = names.into_iter().map(change).collect();
+    let (blob, hdr) = write_delta(p, generation, &head.base, 1, head.checksum, &changes, CREATED).unwrap();
+    head.deltas.push(blob.delta_ref(hdr.seq, hdr.ops, hdr.raw));
+    head.seq = 1;
+    head.checksum = hdr.new_checksum;
+    store.insert(blob.id.clone(), blob.bytes.clone());
+    (head, store)
+}
+
+/// #2564: a verdict set that the config replaces with a compacted one counts no more against
+/// `overlay_budget_mib`, whatever grows or shrinks with it. What goes live is held to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compacted_verdict_set_makes_room_in_the_overlay_budget() {
+    let base: Vec<String> = (0..64).map(|i| format!("||k{i}.b.demo^")).collect();
+    let b1 = build_sharded("b", &str_refs(&base), None, 1 << 20);
+    let grown = overlaid(&b1, &base, "b", 3 << 20);
+    // About 3 MiB of overlay each. Built once, so that a set that stays keeps its head.
+    let sets = ["vp", "vq"].map(|p| [false, true].map(|overlay| names_set(p, 30_000, !overlay)));
+    // Whether bundle b, set vp and set vq have their overlays, before and after, and the limits.
+    for (before, after, limits) in [
+        ([false, true, false], [true, false, false], (5, 5)),
+        // Sets are loaded in order: the one that grows comes first, and b's growth below adds to it.
+        ([false, false, true], [false, true, false], (5, 5)),
+        ([true, true, false], [false, false, false], (8, 1)),
+        ([false, true, true], [false, false, false], (8, 1)),
+    ] {
+        let up = FakeUpstream::plain(ok_upstream()).await;
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let compacted = build_sharded("b", &str_refs(&grown.lines), None, 1 << 20);
+        let cfg = |[b, vp, vq]: [bool; 3], limit: u32| {
+            let b = if b {
+                publish(&core, &grown.head, &grown.store)
+            } else {
+                publish(&core, &compacted.head, &compacted.blobs)
+            };
+            let set = |i: usize, overlay: bool| {
+                let (head, store) = &sets[i][usize::from(overlay)];
+                publish_set(&core, head, store)
+            };
+            let mut c = lookup_config(&up, json!({"vp": set(0, vp), "vq": set(1, vq)}));
+            c["lookup_providers"]["vq"] = c["lookup_providers"]["vp"].clone();
+            c["profiles"]["default"]["lookup_providers"] = json!([
+                {"provider": "vp", "timing": "before_answer"},
+                {"provider": "vq", "timing": "before_answer"},
+            ]);
+            c["profiles"]["default"]["block"] = json!(["b"]);
+            c["bundles"] = json!({"b": b});
+            c["memory"] = json!({"bundle_budget_mib": 64, "overlay_budget_mib": limit});
+            core.set_config(&c)
+        };
+        let case = format!("{before:?} -> {after:?}");
+        let refused = || {
+            let failed = events(&core, "activation_failed");
+            failed.into_iter().find(|e| e["stage"] == "budget")
+        };
+        let first = cfg(before, limits.0);
+        let mut t = tuning(&d, true);
+        t.lookup_registry = Some(scripted().1);
+        let r = start(&d, t).await;
+        let live = |id: &str| r.edge.active().object_id.as_deref() == Some(id);
+        assert!(
+            wait_until(T, || live(&first) || refused().is_some()).await,
+            "{case}"
+        );
+        assert_eq!(refused(), None, "{case}");
+        let next = cfg(after, limits.1);
+        core.changed(&next);
+        assert!(
+            wait_until(T, || live(&next) || refused().is_some()).await,
+            "{case}"
+        );
+        assert_eq!(refused(), None, "{case}");
+        // More than the limit allows to be live at once.
+        let over = cfg([true, true, false], limits.1);
+        core.changed(&over);
+        assert!(
+            wait_until(T, || refused().is_some()).await,
+            "{case}: over the limit"
+        );
+        assert!(!live(&over), "{case}");
+        r.shutdown().await;
+    }
+}
+
 /// `staged`: the profile changes too, so the new version goes live only with the config.
 async fn lowered_overlay_budget(shard: u64, next_shard: u64, staged: bool) {
     let up = FakeUpstream::plain(ok_upstream()).await;
