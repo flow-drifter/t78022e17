@@ -1337,24 +1337,28 @@ impl Feeds {
         self.claims.wake.notify_one();
     }
 
-    /// Advances every feed provider currently waiting on route recovery.
+    /// Advances every feed provider currently waiting on route recovery. One whose last check skipped
+    /// only some files is due by its retry at the latest: `min_interval` holds for a forced check too.
     pub(crate) fn wake_route_waiting(&self, now: Timestamp) {
         let mut woke = false;
         self.with(|i| {
-            let waiting: Vec<String> = i
+            let waiting: Vec<(String, Timestamp)> = i
                 .providers
                 .iter_mut()
                 .filter_map(|(id, p)| {
-                    if p.route_retry_at.take().is_some() {
-                        p.force = true;
-                        Some(id.clone())
-                    } else {
-                        None
-                    }
+                    let retry = p.route_retry_at.take()?;
+                    p.force = true;
+                    Some((id.clone(), retry))
                 })
                 .collect();
-            for id in waiting {
+            for (id, retry) in waiting {
                 recompute_due_in(i, &id, now);
+                if let Some(p) = i.providers.get_mut(&id)
+                    && p.due.is_some_and(|d| d > retry)
+                {
+                    p.route_retry_at = Some(retry);
+                    recompute_due_in(i, &id, now);
+                }
                 woke = true;
             }
         });
@@ -4109,6 +4113,41 @@ mod lifecycle_tests {
         assert_eq!(started(t0 + secs(8)), ["a", "b", "f", "h", "i"]);
         assert_eq!(started(t0 + secs(21)), ["c", "d", "g"]);
         assert!(started(t0 + secs(49)).is_empty());
+    }
+
+    /// A route change never puts off a check that waits for a route. One that skipped only some files
+    /// was the last check, which `min_interval` counts from.
+    #[test]
+    fn a_route_change_keeps_or_advances_the_retry_for_lack_of_a_route() {
+        let t0: Timestamp = "2026-06-15T12:00:00Z".parse().unwrap();
+        let time = crate::clock::ManualTime::starting_at(t0);
+        let f = Feeds {
+            clock: Arc::new(crate::clock::Clock::with_time(Some(time.clone()))),
+            ..Feeds::default()
+        };
+        let retry = t0 + jiff::SignedDuration::from_secs(30);
+        let hour = jiff::SignedDuration::from_secs(3600);
+        for (id, last_check, due) in [("some", t0, retry), ("all", t0 - hour - hour, t0)] {
+            f.with(|i| {
+                let p = i.providers.entry(id.into()).or_default();
+                p.def = Some(FeedProviderDef {
+                    id: id.into(),
+                    module: "http".into(),
+                    trigger: Trigger::Dynamic {
+                        min_interval: DurationStr::secs(3600),
+                    },
+                    enabled: true,
+                    ..Default::default()
+                });
+                p.last_check = Some(last_check);
+            });
+            f.set_route_waiting(id, retry);
+            f.wake_route_waiting(t0);
+            assert_eq!(f.next_due(id), Some(due), "{id}");
+            f.recompute_due(id);
+            f.wake_route_waiting(t0);
+            assert_eq!(f.next_due(id), Some(due), "{id}: again");
+        }
     }
 
     /// A start that waits for its first read of the definitions spreads the checks still
