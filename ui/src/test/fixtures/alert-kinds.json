@@ -917,8 +917,8 @@
  },
  {
   "kind": "edge_fw_catch_all",
-  "title": "Firewall catch-all missing",
-  "description": "A network's zone has no catch-all reject rule, so blocked traffic can leave by another path.",
+  "title": "Destination block isn't a full Reject",
+  "description": "A network with Enforce has no UniFi Block All policy that rejects every connection. Without one, or with one for only some connection states, devices may reach destinations that Picket didn't let through. With the action Block it works, but refused connections time out.",
   "area": "health",
   "type": "operational",
   "delay": {
