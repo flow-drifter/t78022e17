@@ -968,15 +968,17 @@ fn apply_nat_cleanup_alerts_in(
 ) -> rusqlite::Result<()> {
     let mut cleanup_groups: BTreeMap<(&str, picket_api::unifi_nat::Family), CleanupGroup<'_>> =
         BTreeMap::new();
+    // The edge may report a rule again before it learns that core forgot it. After that it never
+    // mentions the rule again, so an alert raised now would stay open.
+    let forgotten = crate::unifi::nat::tombstones(tx, ctx.edge_id)?;
     for r in applied.controller_nat_rules.values() {
+        let gone = r.state == picket_api::unifi_nat::RuleState::Removed || forgotten.contains(&r.marker);
         let entry = cleanup_groups.entry((r.network.as_str(), r.family)).or_default();
-        if r.remove && r.error.is_some() && r.state != picket_api::unifi_nat::RuleState::Removed {
+        if r.remove && r.error.is_some() && !gone {
             if entry.failed.is_none_or(|prev| r.marker < prev.marker) {
                 entry.failed = Some(r);
             }
-        } else if (r.state == picket_api::unifi_nat::RuleState::Removed || !r.remove)
-            && entry.settled_marker.is_none()
-        {
+        } else if (gone || !r.remove) && entry.settled_marker.is_none() {
             entry.settled_marker = Some(r.marker.as_str());
         }
     }
@@ -4450,6 +4452,66 @@ mod tests {
         assert_eq!(state_after(true, true), "open");
         assert_eq!(state_after(true, false), "open", "still to be removed");
         assert_eq!(state_after(false, false), "resolved");
+    }
+
+    /// A person dismissed a rule that couldn't be removed. A report the edge sent before it learnt
+    /// that doesn't raise the alert again: nothing could settle it any more.
+    #[tokio::test]
+    async fn a_late_report_leaves_a_dismissed_cleanup_settled() {
+        use picket_api::unifi_nat::{Family, NatRule, RuleState};
+
+        let (_dir, alerts, mut conn) = nat_alerts_db();
+        let tx = conn.transaction().unwrap();
+        let ctx = AlertApply {
+            alerts: &alerts,
+            edge_id: "e1",
+            edge_name: "Home",
+            now: Timestamp::from_second(1_800_000_000).unwrap(),
+        };
+        let marker = "aaaa000000000001";
+        let mut applied = picket_api::session::Applied::default();
+        applied.controller_nat_rules.insert(
+            marker.into(),
+            NatRule {
+                marker: marker.into(),
+                key: "e1:lan:ipv4".into(),
+                generation: "g0".into(),
+                edge: "e1".into(),
+                network: "lan".into(),
+                family: Family::Ipv4,
+                rule_id: Some("r1".into()),
+                remove: true,
+                state: RuleState::Unproven,
+                error: Some(picket_api::unifi::ControllerError::new(
+                    "unproven",
+                    "another controller",
+                )),
+                ..Default::default()
+            },
+        );
+        let now = "2026-12-19T00:00:00Z";
+        let report = || {
+            crate::unifi::nat::note_rules(&tx, "e1", &applied.controller_nat_rules, now).unwrap();
+            apply_nat_alerts_in(&ctx, &tx, &applied, &mut Changes::default()).unwrap();
+        };
+        let state = || -> String {
+            tx.query_row(
+                "SELECT state FROM alerts WHERE dedupe_key = 'network_cleanup_failed:e1:lan:ipv4'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        report();
+        assert_eq!(state(), "open");
+        let Ok(rule) = crate::unifi::nat::dismiss(&tx, marker, now).unwrap() else {
+            panic!("not dismissed");
+        };
+        crate::unifi::nat::resolve_cleanup_alert(&tx, &alerts, &rule, "dismissed", &mut Changes::default())
+            .unwrap();
+        assert_eq!(state(), "resolved");
+        report();
+        assert_eq!(state(), "resolved");
     }
 
     /// A redirect gap is held for its own network: another network that never gets a target doesn't
