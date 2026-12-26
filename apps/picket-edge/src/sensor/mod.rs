@@ -30,7 +30,7 @@ use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::Incoming;
 use picket_api::edge_limits::TTL_MAX_S;
-use picket_api::logs::event_kind;
+use picket_api::logs::{MAX_EVENT_TEXT, event_kind};
 use picket_api::sensor::{MAX_BATCH, MAX_BODY, Observation, Source};
 use picket_api::session::SensorStats;
 use picket_api::time::Timestamp;
@@ -364,6 +364,17 @@ fn checked(mut o: Observation) -> Option<Observation> {
     Some(o)
 }
 
+/// `rule` as an event carries it: a list's line may be longer than core takes, which would drop the
+/// event and its alert.
+fn event_text(rule: &str) -> String {
+    const CUT: &str = "…";
+    if rule.len() <= MAX_EVENT_TEXT {
+        return rule.to_owned();
+    }
+    let end = rule.floor_char_boundary(MAX_EVENT_TEXT - CUT.len());
+    format!("{}{CUT}", &rule[..end])
+}
+
 fn log(edge: &Edge, b: &Block, seen: &Observation, connections: u64) {
     let mac = format_mac(&b.mac);
     edge.logs.event(
@@ -381,7 +392,7 @@ fn log(edge: &Edge, b: &Block, seen: &Observation, connections: u64) {
             ("profile", (*b.profile).into()),
             ("bundle", (*b.bundle).into()),
             ("head", b.head.clone().into()),
-            ("key", b.key.clone().into()),
+            ("key", event_text(&b.key).into()),
             ("connections", connections.into()),
         ]),
     );

@@ -1107,6 +1107,23 @@ async fn a_sensors_blocked_names_become_events_and_its_allowed_ones_vanish() {
     env.r.shutdown().await;
 }
 
+/// A rule longer than core takes in an event is cut, so its block is told of too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_blocked_by_a_very_long_rule_becomes_an_event_core_takes() {
+    let (env, ca) = start_sensor().await;
+    let names: Vec<String> = (0..2500).map(|i| format!("long{i:04}")).collect();
+    let rule = format!("/^({})\\.example$/", names.join("|"));
+    let b = bundle("b", BundlePurpose::Block, &[&rule]);
+    set_bundles(env.edge(), vec![("b", b)]);
+    see(&env, &ca, &[sighting("long0001.example", 0)]).await;
+    let events = name_events(&env).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let key = events[0]["key"].as_str().unwrap();
+    assert!(key.contains("long0000|long0001|") && key.ends_with('…'), "{key}");
+    assert!(key.len() <= picket_api::logs::MAX_EVENT_TEXT, "{}", key.len());
+    env.r.shutdown().await;
+}
+
 /// Allowing a name silences it: later connections raise nothing, and neither do those counted
 /// before the allow.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
