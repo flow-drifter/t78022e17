@@ -1018,6 +1018,11 @@ pub fn set_download(
     Ok(())
 }
 
+/// The `! Expires:` of the feed's list, once it is applied.
+pub fn set_expires(c: &Connection, feed: &str, expires_s: Option<u64>) -> rusqlite::Result<()> {
+    set_state_column(c, feed, "expires_s", expires_s.map(crate::util::sat_i64))
+}
+
 /// A check's record (`feed_checks`) and what it changes in `feed_state`.
 #[derive(Clone, Debug)]
 pub struct CheckRecord {

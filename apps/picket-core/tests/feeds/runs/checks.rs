@@ -69,6 +69,46 @@ async fn cron_feeds_honour_expires_from_the_new_file() {
     assert!(c.state.feeds.next_due("cr").unwrap() > Timestamp::now() + jiff::SignedDuration::from_hours(23));
 }
 
+/// The `! Expires:` of a file that isn't applied holds no check back; once it is accepted, it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_not_applied_sets_no_expires_floor() {
+    let list = |prefix: &str, n: usize| {
+        let rules: String = (0..n).map(|i| format!("||{prefix}{i}.example^\n")).collect();
+        format!("! Expires: 14 days\n{rules}")
+    };
+    let (srv, body) = list_server().await;
+    let time = picket_core::clock::ManualTime::starting_at("2026-11-21T10:00:00Z".parse().unwrap());
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    *body.lock().unwrap() = names("a", 50);
+    let mut def = feed_def("cr", "exact");
+    def["format"] = json!("adblock");
+    def["schedule"] = json!({"kind": "cron", "cron": "0 3 * * *", "jitter": "0s"});
+    def["update_gates"]["min_entries"] = json!(10);
+    create_feed(&c, def).await;
+    first_run(&c, "cr").await;
+    let next_cron: Timestamp = "2026-11-22T03:00:00Z".parse().unwrap();
+    for (n, status) in [(5, "rejected"), (50, "held")] {
+        *body.lock().unwrap() = list("b", n);
+        check_now(&c, "cr").await;
+        assert_eq!(newest_run(&c, "cr").await["status"], status);
+        assert_eq!(c.state.feeds.next_due("cr"), Some(next_cron), "{status}");
+        let expires = "SELECT count(*) FROM feed_state WHERE feed_id = ?1 AND expires_s IS NOT NULL";
+        assert_eq!(q_i64(&c, expires, "cr").await, 0, "{status}");
+    }
+    let held = newest_run(&c, "cr").await;
+    let r = ui(&c, Method::POST, &format!("/feeds/cr/runs/{}/accept", held["id"]))
+        .json(&json!({"blob": held["blob"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    wait_until("the accept", || async { !c.state.feeds.is_busy("cr") }).await;
+    assert_eq!(
+        c.state.feeds.next_due("cr"),
+        Some("2026-12-05T10:00:00Z".parse().unwrap())
+    );
+}
+
 /// F16: a failure before the provider is called is a recorded failed check that backs off; one
 /// that can't be recorded backs off in memory.
 #[tokio::test(flavor = "multi_thread")]
