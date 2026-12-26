@@ -1866,6 +1866,64 @@ async fn a_bogus_answer_stays_bogus_when_its_second_judgement_finds_no_cut() {
     assert_eq!(s.outcome("www.other.test").await, "bogus");
 }
 
+/// A client's own NS question for an unsigned zone that doesn't show its NS records: the search for the zone
+/// asks for itself, so the answer is Insecure as any other of the zone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ns_question_for_a_zone_without_ns_records_is_insecure() {
+    let zone = name("unsigned.test.");
+    let soa = SOA::new(name("ns.test."), name("h.test."), 1, 3600, 600, 86_400, 60);
+    let to = RData::CNAME(CNAME(name("elsewhere.unsigned.test.")));
+    for (what, answers, authorities) in [
+        (
+            "its SOA",
+            vec![],
+            vec![Record::from_rdata(zone.clone(), 300, RData::SOA(soa))],
+        ),
+        ("nothing", vec![], vec![]),
+        (
+            "an alias",
+            vec![Record::from_rdata(zone.clone(), 300, to)],
+            vec![],
+        ),
+    ] {
+        for held in [true, false] {
+            let s = Setup::new(None).await;
+            let (answers, authorities) = (answers.clone(), authorities.clone());
+            let mut m = s.world.answer_message(&zone, RecordType::NS);
+            (m.answers, m.authorities) = (answers.clone(), authorities.clone());
+            let chain: Rewrite = Arc::new(move |n, t, m| {
+                if *n == name("unsigned.test.") && t == RecordType::NS {
+                    (m.answers, m.authorities) = (answers.clone(), authorities.clone());
+                }
+            });
+            s.c.state
+                .dnssec
+                .set_resolver(Arc::new(Changed(ZoneResolver(s.world.clone()), chain)));
+            // The answer from the log, or fetched by Core as the log doesn't hold it.
+            let lines = if held {
+                s.logged("unsigned.test", "NS", m.to_vec().unwrap(), s.c.state.clock.now())
+            } else {
+                vec![s.q(
+                    "unsigned.test",
+                    "NS",
+                    "NOERROR",
+                    "allow",
+                    None,
+                    &[],
+                    json!({"truncated": true}),
+                )]
+            };
+            s.post(lines).await;
+            s.run().await;
+            assert_eq!(
+                s.outcome("unsigned.test").await,
+                "insecure",
+                "{what}, held: {held}"
+            );
+        }
+    }
+}
+
 /// Issue #2595: a zone whose keys never come is Bogus also for an answer that needs them many times. Were
 /// each of its empty replies asked for again, the check would run out of requests and end without a verdict.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

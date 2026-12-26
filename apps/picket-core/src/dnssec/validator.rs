@@ -1084,12 +1084,15 @@ impl Adapter {
             });
             return self.respond(&q, p.wire, p.target, of);
         }
+        // Only the check's first request is for the answer itself. The search for a zone may ask the same later.
+        let first = self.trace.lock().is_ok_and(|t| t.original.is_none());
         if let Some(l) = &self.logged
+            && first
             && same_question(&l.0, &q)
         {
             return self.respond(&q, l.1.clone(), true, Of::Logged);
         }
-        let is_fallback = self.fallback.as_ref().is_some_and(|f| same_question(f, &q));
+        let is_fallback = first && self.fallback.as_ref().is_some_and(|f| same_question(f, &q));
         let key = (q.name().to_lowercase().to_string(), u16::from(q.query_type()));
         if !is_fallback && let Some((wire, by)) = self.shared.cache.get(&key) {
             self.note_answered(by.as_ref());
