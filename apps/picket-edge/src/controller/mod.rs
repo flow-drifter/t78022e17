@@ -628,16 +628,11 @@ impl Worker {
         self.next_read = Some(self.next_read.map_or(at, |n| n.min(at)));
     }
 
-    /// The controller config the active config gives this edge.
-    fn config(&self) -> Option<ControllerConfig> {
-        self.edge
-            .active()
-            .config
-            .as_ref()?
-            .policy
-            .unifi
-            .controller
-            .clone()
+    /// The controller config the active config gives this edge. The outer `None`: no config runs,
+    /// which says nothing about the controller.
+    fn config(&self) -> Option<Option<ControllerConfig>> {
+        let active = self.edge.active();
+        Some(active.config.as_ref()?.policy.unifi.controller.clone())
     }
 
     /// Builds (or drops) the client for the config and key in force. `Err`: the config can't be
@@ -715,7 +710,9 @@ impl Worker {
         let _ = self.recover_interrupted().await;
         // Before any return below: a pass that makes no writes still clears a marker left over.
         let _ = self.save_unstarted().await;
-        let cfg = self.config();
+        let running = self.config();
+        let runs = running.is_some();
+        let cfg = running.flatten();
         let connected = cfg.is_some();
         if let Err(e) = self.sync_client(cfg) {
             self.client = None;
@@ -747,9 +744,11 @@ impl Worker {
             self.dns_fw_due = None;
             self.dns_fw_seen = None;
             let st = self.edge.state.get();
-            if !st.applied.controller_nat.is_empty()
-                || st.applied.controller_nat_rules != st.unifi_nat
-                || st.unifi_nat_repairs.values().any(|r| !r.fully_verified)
+            // A stored config may only start later, with its controller and any open gap.
+            if runs
+                && (!st.applied.controller_nat.is_empty()
+                    || st.applied.controller_nat_rules != st.unifi_nat
+                    || st.unifi_nat_repairs.values().any(|r| !r.fully_verified))
             {
                 let wal = st.unifi_nat.clone();
                 self.save_state(move |s| {
