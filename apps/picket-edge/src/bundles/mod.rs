@@ -3485,13 +3485,9 @@ impl BundleManager {
             });
         }
 
-        // A lower limit also applies when every named head stays on its current version.
         if prepared.is_empty()
-            && edge.active().config.as_ref().is_some_and(|current| {
-                cfg.memory.bundle_budget_mib < current.memory.bundle_budget_mib
-                    || cfg.memory.overlay_budget_mib < current.memory.overlay_budget_mib
-            })
-            && let Err(e) = self.check_set_budget(edge, &cfg, &prepared, None)
+            && !t.from_disk
+            && let Err(e) = self.check_target_budget(edge, &cfg)
         {
             return self.reverted(edge, t, &before, cold_ok, outcome(e)).await;
         }
@@ -6602,6 +6598,21 @@ impl BundleManager {
             after_readers: bundle_budget.saturating_sub(resident),
             retired: self.retired_directory_bytes(running_bytes),
             replaced,
+        }
+    }
+
+    /// Holds all that goes live together to the budgets, when no verdict set was loaded, which checks
+    /// the same ([`Self::check_set_budget`]). Each bundle was checked without what the others' new
+    /// versions hold, and a lower limit applies to versions that stay as well. What only waits for
+    /// readers matters where a limit got lower. Not for a start, which runs what ran before.
+    fn check_target_budget(&self, edge: &Edge, cfg: &Desired) -> Result<(), StepError> {
+        let lowered = edge.active().config.as_ref().is_some_and(|current| {
+            cfg.memory.bundle_budget_mib < current.memory.bundle_budget_mib
+                || cfg.memory.overlay_budget_mib < current.memory.overlay_budget_mib
+        });
+        match self.check_set_budget(edge, cfg, &[], None) {
+            Err(e) if lowered || e.permanent => Err(e),
+            _ => Ok(()),
         }
     }
 

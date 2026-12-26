@@ -9035,6 +9035,58 @@ async fn a_compacted_verdict_set_makes_room_in_the_overlay_budget() {
     }
 }
 
+/// #2575: two bundles that one config moves to new bases, each with overlays that fit alone, are held
+/// to `overlay_budget_mib` together. The profile changes as well, so both go live only with the config.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bundles_that_grow_together_share_the_overlay_budget() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let [small, grown] = [false, true].map(|grown| {
+        ["a", "b"].map(|name| {
+            let names = if grown { 0..64 } else { 0..8 };
+            let base: Vec<String> = names.map(|i| format!("||k{i}.{name}.demo^")).collect();
+            let built = build_sharded(name, &str_refs(&base), None, 1 << 20);
+            if !grown {
+                return publish(&core, &built.head, &built.blobs);
+            }
+            let o = overlaid(&built, &base, name, 3 << 20);
+            publish(&core, &o.head, &o.store)
+        })
+    });
+    let more = build_bundle("c", &["||one.example^"], None);
+    let more = publish(&core, &more.head, &more.blobs);
+    let cfg = |[a, b]: [&String; 2], limit: u32| {
+        let mut c = config(&up, json!({"a": a, "b": b}));
+        c["profiles"]["default"]["block"] = json!(["a", "b"]);
+        if *a != small[0] {
+            c["bundles"]["c"] = json!(more);
+            c["profiles"]["default"]["block"] = json!(["a", "b", "c"]);
+        }
+        c["memory"] = json!({"bundle_budget_mib": 64, "overlay_budget_mib": limit});
+        core.set_config(&c)
+    };
+    let first = cfg([&small[0], &small[1]], 5);
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &first).await;
+    let refused = || {
+        let failed = events(&core, "activation_failed");
+        failed.into_iter().any(|e| e["stage"] == "budget")
+    };
+    let live = |id: &str| r.edge.active().object_id.as_deref() == Some(id);
+    let both = cfg([&grown[0], &grown[1]], 5);
+    core.changed(&both);
+    assert!(wait_until(T, || refused() || live(&both)).await);
+    assert!(refused() && !live(&both));
+    for (heads, limit) in [([&grown[0], &small[1]], 5), ([&grown[0], &grown[1]], 8)] {
+        let next = cfg(heads, limit);
+        core.changed(&next);
+        wait_live(&r, &next).await;
+    }
+    r.shutdown().await;
+}
+
 /// `staged`: the profile changes too, so the new version goes live only with the config.
 async fn lowered_overlay_budget(shard: u64, next_shard: u64, staged: bool) {
     let up = FakeUpstream::plain(ok_upstream()).await;
