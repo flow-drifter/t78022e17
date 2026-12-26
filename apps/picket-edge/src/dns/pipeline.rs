@@ -1223,9 +1223,17 @@ impl<'a> Ctx<'a> {
         )
     }
 
+    /// `fallback`: a name goes to the profile's group only while no upstream of the zone's group
+    /// can be reached, which its breakers tell: three failures in a row without an answer. One query
+    /// that fails may be about that name alone, and sending it on would tell the profile's upstream a
+    /// private name.
     async fn fetch_zone(&self, name: NameRef<'_>, zone: &super::zones::ZoneMatch, fallback: bool) -> Got {
         let got = self.fetch_name(&zone.group, name, true).await;
-        if fallback && matches!(got, Got::Fail { .. }) {
+        let down = || {
+            let group = self.active.services.group(&zone.group);
+            group.is_none_or(|g| self.edge.dns.resolver.pool.all_down(g))
+        };
+        if fallback && matches!(got, Got::Fail { .. }) && down() {
             return self.fetch_name(&self.profile.group, name, false).await;
         }
         got
