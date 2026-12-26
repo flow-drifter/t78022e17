@@ -661,6 +661,9 @@ async fn overrides_and_answers_follow_the_reference_across_builds() {
         let def = json!({"id": id, "name": id, "purpose": purpose, "feeds": feeds});
         put_entity(&c, "bundles", id, def).await;
     }
+    // The test's own builds only: one that a save sets off could come right after step 5 takes the side
+    // index away, and build it again.
+    let _no_other = c.state.feeds.dirty().suppress_dispatch();
     let rules = |blocks: &str, allow: &str, answer: &str| {
         format!(
             "||ads.example^\n@@||ok.ads.example^\n||imp.example^\n@@||imp.example^$important\n\

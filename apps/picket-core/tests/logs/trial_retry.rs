@@ -32,9 +32,9 @@ async fn trial_new_setup(time: &picket_core::clock::ManualTime) -> Setup {
     s
 }
 
-/// Gives `trial-new` its first head, blocking new.example.
+/// Gives `trial-new` its first head, blocking new.example. No other build follows the save.
 async fn give_trial_new_a_head(s: &Setup) {
-    common::bundles::save(&s.c, "f-new", "||new.example^\n").await;
+    common::bundles::save_only(&s.c, "f-new", "||new.example^\n", &["trial-new"]).await;
     common::bundles::build(&s.c, "trial-new")
         .await
         .expect("trial-new head");
@@ -196,6 +196,8 @@ async fn a_trial_retry_isolates_a_record_whose_check_keeps_failing() {
 /// Leaves `bundle`'s build row as a deleted bundle's whose id was used again: the row is of another
 /// incarnation until the new bundle's first build. A second call gives it back.
 async fn swap_incarnation(s: &Setup, bundle: &'static str) {
+    // The compiler may still be about to build after the last configuration change.
+    common::idle(&s.c).await;
     let swap = move |c: &mut rusqlite::Connection| {
         let n = c.execute(
             "UPDATE bundle_builds SET incarnation = ~incarnation WHERE bundle_id = ?1",
@@ -238,6 +240,9 @@ async fn a_trial_never_takes_the_head_of_a_deleted_bundle_with_its_id() {
 /// Makes `bundle` one created again under a deleted one's id: what is stored of it so far is the
 /// deleted one's.
 async fn create_again(s: &Setup, bundle: &'static str) {
+    // A build after the last configuration change that came only now would store the same list as a
+    // version of the new bundle.
+    common::idle(&s.c).await;
     let again = move |c: &mut rusqlite::Connection| {
         let n = c.execute(
             "UPDATE bundles SET incarnation = ~incarnation WHERE id = ?1",
@@ -340,10 +345,11 @@ async fn a_waiting_record_with_a_deleted_bundles_match_is_checked_after_the_tria
     s.drain().await;
     let waiting = async || s.scalar_core::<i64>("SELECT count(*) FROM trial_pending").await;
     assert_eq!(waiting().await, 1, "the bundle has no head of its own yet");
+    // The list first: the compiler builds after a configuration change by itself.
+    common::bundles::save(&s.c, "f-trial", "||trial.example^\n||more.example^\n").await;
     time.advance(std::time::Duration::from_secs(1));
     let ended = json!({"id": "p1", "name": "p1", "block": ["b1"]});
     common::bundles::put_entity(&s.c, "profiles", "p1", ended).await;
-    common::bundles::save(&s.c, "f-trial", "||trial.example^\n||more.example^\n").await;
     common::bundles::build(&s.c, "trial-b")
         .await
         .expect("its own head");
