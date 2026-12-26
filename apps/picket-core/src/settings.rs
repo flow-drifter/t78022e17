@@ -479,6 +479,8 @@ pub struct DnssecSettings {
     /// default the system `cloudflare` group.
     #[schemars(extend("x-picket-ref" = "upstream_group"))]
     pub group: String,
+    /// How long a result is reused for a name core has to look up again, as its answer wasn't logged or
+    /// was a SERVFAIL. `retention.short_term` limits it. Logged answers are each validated.
     pub dedupe_window: DurationStr,
     /// Network requests per minute (chain lookups and fallback queries).
     pub max_per_minute: u32,
@@ -519,10 +521,10 @@ pub struct Crosscheck {
     /// and not one of them.
     #[schemars(extend("x-picket-ref" = "upstream_group"))]
     pub group: Option<String>,
-    pub negative: bool,
-    pub sinkhole: bool,
     /// Check unsigned NXDOMAIN, SERVFAIL and NODATA answers. The DNSSEC audit tells which answers are
     /// unsigned: with `dnssec.audit.enabled` off nothing is checked.
+    pub negative: bool,
+    pub sinkhole: bool,
     pub dedupe_window: DurationStr,
     pub max_per_minute: u32,
 }

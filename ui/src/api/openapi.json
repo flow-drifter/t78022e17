@@ -4070,6 +4070,7 @@
           },
           "negative": {
             "default": true,
+            "description": "Check unsigned NXDOMAIN, SERVFAIL and NODATA answers. The DNSSEC audit tells which answers are\nunsigned: with `dnssec.audit.enabled` off nothing is checked.",
             "type": "boolean"
           },
           "sinkhole": {
@@ -5581,7 +5582,8 @@
           },
           "dedupe_window": {
             "$ref": "#/components/schemas/Duration",
-            "default": "1d"
+            "default": "1d",
+            "description": "How long a result is reused for a name core has to look up again, as its answer wasn't logged or\nwas a SERVFAIL. `retention.short_term` limits it. Logged answers are each validated."
           },
           "group": {
             "default": "cloudflare",
@@ -22657,12 +22659,14 @@
                     "anyOf": [
                       {
                         "default": true,
+                        "description": "Check unsigned NXDOMAIN, SERVFAIL and NODATA answers. The DNSSEC audit tells which answers are\nunsigned: with `dnssec.audit.enabled` off nothing is checked.",
                         "type": "boolean"
                       },
                       {
                         "type": "null"
                       }
-                    ]
+                    ],
+                    "description": "Check unsigned NXDOMAIN, SERVFAIL and NODATA answers. The DNSSEC audit tells which answers are\nunsigned: with `dnssec.audit.enabled` off nothing is checked."
                   },
                   "sinkhole": {
                     "anyOf": [
@@ -22706,7 +22710,8 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/Duration",
-                    "default": "1d"
+                    "default": "1d",
+                    "description": "How long a result is reused for a name core has to look up again, as its answer wasn't logged or\nwas a SERVFAIL. `retention.short_term` limits it. Logged answers are each validated."
                   },
                   {
                     "type": "null"
@@ -24573,7 +24578,7 @@
                 "type": "null"
               }
             ],
-            "description": "The profile's `query_log` now: `all` (every query is logged), `blocked_and_problems` (blocks, rewrites,\nREFUSED, firewall SERVFAILs, and allowed queries only after a lookup failure or an unchecked cold lookup: a\nselective subset of allowed traffic). `null`: no such\nprofile (records already stored are still checked)."
+            "description": "The profile's `query_log` now: `all` (every query is logged), `blocked_and_problems` (blocks, rewrites,\nREFUSED, SERVFAILs of the edge, and allowed queries only after a lookup failure or an unchecked cold lookup: a\nselective subset of allowed traffic). `null`: no such\nprofile (records already stored are still checked)."
           },
           "records_pending": {
             "description": "Records of the profile in the range core hasn't checked against the bundle yet (A-19):\nnot analysed yet, or waiting for the bundle's first build. Filled by the API.",
