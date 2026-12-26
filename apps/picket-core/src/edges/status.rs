@@ -125,6 +125,7 @@ pub fn condition_alert(kind: &str) -> Option<(crate::alerts::Delayed, Severity)>
         c::AP_GUARD_DEPLOY_FAILED => (delayed::EDGE_AP_GUARD_DEPLOY_FAILED, Severity::Warning),
         c::AP_GUARD_LEFT_BEHIND => (delayed::EDGE_AP_GUARD_LEFT_BEHIND, Severity::Warning),
         c::NAME_READER_DOWN => (delayed::EDGE_NAME_READER_DOWN, Severity::Warning),
+        c::STATE_NOT_SAVED => (delayed::EDGE_STATE_NOT_SAVED, Severity::Warning),
         _ => return None,
     })
 }
@@ -454,6 +455,14 @@ fn condition_title(c: &Condition, name: &str) -> String {
                 Some(other) => crate::util::sanitize_for_message(other, 256),
             }
         ),
+        "state_not_saved" => format!(
+            "it can't store its state, so changes to UniFi clients and updates wait ({})",
+            match c.detail.as_ref().and_then(|d| d["reason"].as_str()) {
+                Some("no_room") => "no space is free in its data directory",
+                Some("read_only") => "its data directory is read-only",
+                _ => "writes to its data directory fail",
+            }
+        ),
         "spool_off_ssd" => format!(
             "its log spool writes {key} records to the gateway's own storage instead of its SSD ({})",
             match c.detail.as_ref().and_then(|d| d["reason"].as_str()) {
@@ -545,6 +554,21 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
              If it crashes with every configuration, update the edge to another release."
                 .into(),
         ),
+        "state_not_saved" => {
+            let dns = match c.detail.as_ref().and_then(|d| d["reason"].as_str()) {
+                Some("no_room") => "DNS goes on",
+                // The replaced assignment can't be deleted there either.
+                _ => "DNS goes on, but the edge refuses it once core changes its UniFi assignment",
+            };
+            Some(format!(
+                "Free space in the edge's data directory (/data/picket/var on a UniFi gateway; df -h /data/picket/var \
+                 shows how much is left). If it is read-only or writes to it fail, check the gateway's storage. {dns}. \
+                 This ends by itself once the edge can write again. Until then a requested change to a UniFi client, \
+                 device or group waits, and expires after 15 minutes. If you can, don't restart the gateway or the edge \
+                 before that: the edge would start with the configuration and assignment it stored last, and may refuse \
+                 DNS until it reaches core."
+            ))
+        }
         "listener_failed" => {
             let (who, port) = match c.key.as_deref() {
                 Some(DOT_LISTENER) => ("Devices that use DNS over TLS", dns.dot_port),
@@ -697,6 +721,7 @@ pub const CONDITION_ALERT_KINDS: &[&str] = &[
     "edge_ap_guard_deploy_failed",
     "edge_ap_guard_left_behind",
     "edge_name_reader_down",
+    "edge_state_not_saved",
 ];
 
 /// A held condition's alert: what to raise once it has held for `threshold` since `since`.
@@ -3865,6 +3890,7 @@ mod tests {
             "external_health_failed",
             "external_health_repaired",
             "name_reader_down",
+            "state_not_saved",
             "ap_guard_deploy_failed",
             "ap_guard_left_behind",
         ] {
@@ -3891,7 +3917,7 @@ mod tests {
             .unwrap();
             assert_eq!((&view["kind"], &view["severity"]), (&json!(kind), &severity));
         }
-        assert_eq!(CONDITION_ALERT_KINDS.len(), 31);
+        assert_eq!(CONDITION_ALERT_KINDS.len(), 32);
 
         for (detail, why) in [
             (json!({"crashes": 3}), "3 crashes in a row"),

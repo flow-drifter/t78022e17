@@ -962,6 +962,44 @@ async fn a_stale_controller_edit_is_refused() {
     assert_eq!(get(&c, &controller).await.1["refresh_s"], 120);
 }
 
+/// #2587: an edge that can't store its state makes no write. An alert says so and what to do, a waiting
+/// write says why it waits, and both end once the edge can store it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_waits_for_an_edge_that_cannot_store_its_state() {
+    let time = picket_core::clock::ManualTime::new();
+    let (c, edge, _) = setup_at(json!({"url":"https://console.example"}), &time).await;
+    let now = c.state.clock.now();
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    post_read(&c, &edge, &read("r1", now, true, "Before")).await;
+    let w = request_write(&c, &edge, json!({"rename_client":{"mac":MAC1,"name":"After"}})).await;
+    assert_eq!(w["waits_for"], Value::Null);
+    let (mut ws, _) = edge.session(hello("b1")).await;
+    let since = common::logs::ts(now - jiff::SignedDuration::from_mins(2));
+    let mut hb = heartbeat("b1", now, 1000, 0);
+    hb["conditions"] = json!([{"kind":"state_not_saved","since":since,"detail":{"reason":"no_room"}}]);
+    stored_heartbeat(&c, &edge, &mut ws, json!({"type":"heartbeat","data":hb})).await;
+    let write = &get(&c, "/unifi/writes").await.1[0];
+    assert_eq!(
+        (&write["state"], &write["waits_for"]),
+        (&json!("requested"), &json!("state_not_saved"))
+    );
+    let key = format!("edge_state_not_saved:{}", edge.id);
+    let alert = || async { c.state.alerts.get_by_key(&key).await.unwrap() };
+    until("the alert", || async { alert().await.is_some() }).await;
+    let a = alert().await.unwrap();
+    assert!(a.title.contains("no space is free"), "{}", a.title);
+
+    let hb = heartbeat("b1", now, 1000, 0);
+    stored_heartbeat(&c, &edge, &mut ws, json!({"type":"heartbeat","data":hb})).await;
+    assert_eq!(get(&c, "/unifi/writes").await.1[0]["waits_for"], Value::Null);
+    until("the alert's end", || async {
+        alert()
+            .await
+            .is_some_and(|a| a.state == picket_core::alerts::AlertState::Resolved)
+    })
+    .await;
+}
+
 /// Deleting an edge deletes its controller with it: there is no other way to remove one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleting_an_edge_deletes_its_controller() {

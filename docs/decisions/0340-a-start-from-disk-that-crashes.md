@@ -85,6 +85,11 @@ restart would apply is kept right all the while:
   If core made the lease shorter, the file is deleted as well, and if that fails too, the edge refuses
   DNS.
 
+**Core says so** (#2587). While `state.json` can't be written, the edge reports the condition
+`state_not_saved`, from its first hello on, and core raises an alert. Requested changes
+to UniFi and new redirect rules wait until a write works, since a restart couldn't tell which of them
+it had made. An update usually waits too, since its handoff is written to the same directory.
+
 If `secrets.key` is lost and a new one can't be stored, the edge starts without its secrets and says
 so. The next start, or `secrets-key rotate`, makes the key. An unreadable `state.json` and a new
 identity that can't be stored still end the start.

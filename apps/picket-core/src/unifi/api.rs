@@ -1636,6 +1636,15 @@ pub enum WriteViewState {
     Expired,
 }
 
+/// What keeps the edge from taking a requested write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteWait {
+    /// The edge can't store its state (its `state_not_saved` condition), so it makes no write: it
+    /// couldn't tell after a restart which ones it had made.
+    StateNotSaved,
+}
+
 /// Whether the write's edge applies the change: the write is verified, and the edge
 /// applies the assignment issued now, whose lease holds and whose read is no older than the one
 /// that verified the write and still shows it.
@@ -1655,6 +1664,9 @@ pub struct WriteView {
     pub op: WriteOp,
     pub requested_at: String,
     pub state: WriteViewState,
+    /// What a `requested` write waits for, if the edge reports a reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<WriteWait>,
     pub error: Option<ControllerError>,
     /// The id of a group or tag it created.
     pub created: Option<String>,
@@ -1700,11 +1712,24 @@ pub enum WriteRequest {
     RemoveMember { mac: String, group: String },
 }
 
+/// Whether `edge` is connected and reports that it can't store its state.
+fn state_not_saved(s: &SharedState, edge: &str) -> bool {
+    s.edges.hub.connected(edge)
+        && s.edges
+            .hub
+            .live(edge)
+            .conditions
+            .iter()
+            .any(|c| c.kind == picket_api::session::condition_kind::STATE_NOT_SAVED)
+}
+
+/// `unsaved`: whether an edge can't store its state now ([`state_not_saved`]).
 fn write_view(
     w: store::WriteRow,
     model: &Model,
     inputs: &Inputs,
     states: &BTreeMap<String, store::EdgeStateRow>,
+    unsaved: &dyn Fn(&str) -> bool,
     issued: &mut HashMap<String, Option<super::Issued>>,
 ) -> WriteView {
     let now = inputs.now;
@@ -1747,6 +1772,8 @@ fn write_view(
         })
         .into_iter()
         .collect();
+    let waits_for =
+        (state == WriteViewState::Requested && unsaved(&w.edge)).then_some(WriteWait::StateNotSaved);
     WriteView {
         id: w.id,
         generation: w.generation,
@@ -1754,6 +1781,7 @@ fn write_view(
         op: w.op,
         requested_at: w.requested_at,
         state,
+        waits_for,
         error: w.error,
         created: w.created,
         reported_at: w.reported_at,
@@ -1880,9 +1908,10 @@ async fn list_writes(
         })
         .await?;
     let mut issued = HashMap::new();
+    let unsaved = |edge: &str| state_not_saved(&s, edge);
     Ok(Json(
         rows.into_iter()
-            .map(|w| write_view(w, &model, &inputs, &states, &mut issued))
+            .map(|w| write_view(w, &model, &inputs, &states, &unsaved, &mut issued))
             .collect(),
     ))
 }
@@ -1998,7 +2027,14 @@ async fn create_write(
     s.edges.publisher.trigger(Some(&c.edge));
     Ok((
         StatusCode::ACCEPTED,
-        Json(write_view(row, &model, &inputs, &states, &mut HashMap::new())),
+        Json(write_view(
+            row,
+            &model,
+            &inputs,
+            &states,
+            &|edge| state_not_saved(&s, edge),
+            &mut HashMap::new(),
+        )),
     ))
 }
 
@@ -2570,13 +2606,34 @@ mod tests {
 
         // Unverified writes never build or cache an assignment.
         let mut issued = HashMap::new();
-        let v0 = write_view(mk("w0", "Alice", false), &model, &inputs, &states, &mut issued);
+        let v0 = write_view(
+            mk("w0", "Alice", false),
+            &model,
+            &inputs,
+            &states,
+            &|_| false,
+            &mut issued,
+        );
         assert!(!v0.activation[0].active);
         assert!(issued.is_empty());
 
         // Multiple verified writes on one edge reuse a single cached assignment build.
-        let v1 = write_view(mk("w1", "Alice", true), &model, &inputs, &states, &mut issued);
-        let v2 = write_view(mk("w2", "Reverted", true), &model, &inputs, &states, &mut issued);
+        let v1 = write_view(
+            mk("w1", "Alice", true),
+            &model,
+            &inputs,
+            &states,
+            &|_| false,
+            &mut issued,
+        );
+        let v2 = write_view(
+            mk("w2", "Reverted", true),
+            &model,
+            &inputs,
+            &states,
+            &|_| false,
+            &mut issued,
+        );
         assert!(v1.activation[0].active);
         assert!(!v2.activation[0].active);
         assert_eq!(issued.len(), 1);
