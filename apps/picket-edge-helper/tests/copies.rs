@@ -163,7 +163,9 @@ fn a_failure_is_tried_again_and_isnt_the_firewalls() {
 
     drop(wanted);
     let shared = picket_edge_helper::shared::Shared::new();
-    picket_edge_helper::engine::Engine::new(e.b.clone(), shared).startup();
+    picket_edge_helper::engine::Engine::new(e.b.clone(), shared)
+        .startup()
+        .unwrap();
     assert_gone(&e);
 }
 

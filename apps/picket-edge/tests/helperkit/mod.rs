@@ -60,7 +60,7 @@ pub fn start() -> Helper {
     );
     let shared = Shared::new();
     let mut e = Engine::new(b.clone(), shared.clone());
-    e.startup();
+    e.startup().unwrap();
     let (etx, erx) = sync_channel::<Cmd>(16);
     std::thread::spawn(move || engine::run(e, erx));
     let fast = fast::spawn(b.clone(), shared.clone(), etx.clone()).expect("the fast worker starts");
