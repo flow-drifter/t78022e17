@@ -1813,7 +1813,11 @@ async fn real_unsigned_names_with_odd_replies_are_insecure() {
     }
 }
 
-const REAL: [&str; 2] = ["ripe-hackathon4.nlnetlabs.nl", "www.ractg.net"];
+const REAL: [&str; 3] = [
+    "ripe-hackathon4.nlnetlabs.nl",
+    "www.ractg.net",
+    "nawij-a.v4.dfn.nl",
+];
 
 /// Issue #2503: when the second judgement's own requests fail, the first one stands: a Bogus
 /// answer is neither retried nor left Indeterminate for it.
