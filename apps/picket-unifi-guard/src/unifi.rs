@@ -319,13 +319,30 @@ pub fn select_wans_and_gateway_ips(
     })
 }
 
-fn next_free_index(used: &mut BTreeSet<i64>, start: i64) -> i64 {
-    let mut idx = start;
-    while used.contains(&idx) {
-        idx += 1;
+/// The indexes planned rules get.
+struct RuleIndices {
+    used: BTreeSet<i64>,
+    /// By logical key, the index of each allow rule that is updated in place.
+    kept: BTreeMap<String, i64>,
+    last_allow: i64,
+}
+
+impl RuleIndices {
+    fn next_free(&mut self, start: i64) -> i64 {
+        let mut idx = start;
+        while self.used.contains(&idx) {
+            idx += 1;
+        }
+        self.used.insert(idx);
+        idx
     }
-    used.insert(idx);
-    idx
+
+    fn for_allow(&mut self, logical_key: &str) -> i64 {
+        let kept = self.kept.get(logical_key).copied();
+        let idx = kept.unwrap_or_else(|| self.next_free(1));
+        self.last_allow = self.last_allow.max(idx);
+        idx
+    }
 }
 
 fn normalized_prefix_delimiter(prefix: &str) -> String {
@@ -399,18 +416,17 @@ fn push_wan_excludes(
     wan_id: &str,
     wtag: &str,
     groups: &ManagedGroupIds,
-    used_indices: &mut BTreeSet<i64>,
+    indices: &mut RuleIndices,
     excludes: &mut Vec<PlannedNatRule>,
-    max_exclude_index: &mut i64,
 ) {
     let prefix = &cfg.backstop.rule_prefix;
     let src_filter = gateway_group_src_filter(&groups.gateway_ips);
 
     if let Some(icmp_gid) = &groups.icmp_targets {
-        let idx = next_free_index(used_indices, 1);
-        *max_exclude_index = (*max_exclude_index).max(idx);
+        let logical_key = format!("nat:allow_sla:{wan_id}");
+        let idx = indices.for_allow(&logical_key);
         excludes.push(PlannedNatRule {
-            logical_key: format!("nat:allow_sla:{wan_id}"),
+            logical_key,
             body: json!({
                 "type": "MASQUERADE",
                 "enabled": true,
@@ -432,10 +448,10 @@ fn push_wan_excludes(
     }
 
     if let (Some(ntp_gid), Some(ntp_port_gid)) = (&groups.ntp_servers, &groups.ntp_port) {
-        let idx = next_free_index(used_indices, 1);
-        *max_exclude_index = (*max_exclude_index).max(idx);
+        let logical_key = format!("nat:allow_ntp:{wan_id}");
+        let idx = indices.for_allow(&logical_key);
         excludes.push(PlannedNatRule {
-            logical_key: format!("nat:allow_ntp:{wan_id}"),
+            logical_key,
             body: json!({
                 "type": "MASQUERADE",
                 "enabled": true,
@@ -475,10 +491,10 @@ fn push_wan_excludes(
         } else {
             format!("{}{wtag}", extra.comment)
         };
-        let idx = next_free_index(used_indices, 1);
-        *max_exclude_index = (*max_exclude_index).max(idx);
+        let logical_key = format!("nat:extra:{i}:{wan_id}");
+        let idx = indices.for_allow(&logical_key);
         excludes.push(PlannedNatRule {
-            logical_key: format!("nat:extra:{i}:{wan_id}"),
+            logical_key,
             body: json!({
                 "type": "MASQUERADE",
                 "enabled": true,
@@ -496,16 +512,18 @@ fn push_wan_excludes(
     }
 }
 
+/// `kept_indices`: by logical key, the index of each allow rule that is updated in place.
 pub fn plan_unifi_nat_rules(
     cfg: &GuardConfig,
     selected: &SelectedGateway,
     groups: &ManagedGroupIds,
     existing_nat_rules: &[Value],
     tracked_nat_ids: &BTreeSet<String>,
+    kept_indices: BTreeMap<String, i64>,
     avoid_tracked_indices: bool,
 ) -> Result<Vec<PlannedNatRule>> {
     let prefix = &cfg.backstop.rule_prefix;
-    let mut used_indices: BTreeSet<i64> = existing_nat_rules
+    let used: BTreeSet<i64> = existing_nat_rules
         .iter()
         .filter(|r| {
             avoid_tracked_indices
@@ -522,23 +540,19 @@ pub fn plan_unifi_nat_rules(
     let total_wans = selected.wans.len();
 
     let mut excludes = Vec::new();
-    let mut max_exclude_index: i64 = 0;
+    let mut indices = RuleIndices {
+        used,
+        kept: kept_indices,
+        last_allow: 0,
+    };
 
     for (wan_idx, wan) in selected.wans.iter().enumerate() {
         let wan_id = wan.id.as_str();
         let wtag = wan_tag(wan_idx, total_wans);
-        push_wan_excludes(
-            cfg,
-            wan_id,
-            &wtag,
-            groups,
-            &mut used_indices,
-            &mut excludes,
-            &mut max_exclude_index,
-        );
+        push_wan_excludes(cfg, wan_id, &wtag, groups, &mut indices, &mut excludes);
     }
 
-    let catch_all_start = (max_exclude_index + 1).max(10);
+    let catch_all_start = (indices.last_allow + 1).max(10);
     let mut catch_alls = Vec::new();
     for (wan_idx, wan) in selected.wans.iter().enumerate() {
         let wan_id = wan.id.as_str();
@@ -549,7 +563,7 @@ pub fn plan_unifi_nat_rules(
                 "type": "SNAT",
                 "enabled": true,
                 "description": format_unifi_name(prefix, &format!("Block GW{wtag}")),
-                "rule_index": next_free_index(&mut used_indices, catch_all_start),
+                "rule_index": indices.next_free(catch_all_start),
                 "ip_address": bh_v4,
                 "protocol": "all",
                 "logging": false,
@@ -1556,12 +1570,23 @@ fn groups_in_use(nat_list: &[Value], deleted: impl Fn(&str) -> bool) -> BTreeSet
         .collect()
 }
 
+fn is_exclude(rule: &Value) -> bool {
+    rule.get("exclude").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn rule_index(rule: &Value) -> i64 {
+    rule.get("rule_index").and_then(Value::as_i64).unwrap_or(0)
+}
+
 /// Whether an enabled NAT rule on the controller translates its source to `target`.
 fn nat_rule_snats_to(rule: &Value, target: Ipv4Addr) -> bool {
-    let flag = |key: &str, default: bool| rule.get(key).and_then(Value::as_bool).unwrap_or(default);
+    rule.get("enabled").and_then(Value::as_bool).unwrap_or(true) && is_block_rule(rule, target)
+}
+
+/// Whether a NAT rule on the controller, enabled or not, translates its source to `target`.
+fn is_block_rule(rule: &Value, target: Ipv4Addr) -> bool {
     rule.get("type").and_then(Value::as_str) == Some("SNAT")
-        && flag("enabled", true)
-        && !flag("exclude", false)
+        && !is_exclude(rule)
         && rule
             .get("ip_address")
             .and_then(Value::as_str)
@@ -1649,6 +1674,98 @@ fn release_nat_rules(
     Ok(())
 }
 
+/// The lowest index of a `Block GW` rule that is no longer the guard's, such as one an administrator
+/// renamed. The guard's allow rules have to come before it as well.
+fn first_foreign_block(
+    cfg: &GuardConfig,
+    nat_list: &[Value],
+    tracked_nat_ids: &BTreeSet<String>,
+    ledger: &StateLedger,
+) -> Option<i64> {
+    let mut targets = ledger.backstop_snat_targets.clone();
+    targets.insert(cfg.backstop.blackhole_ipv4);
+    nat_list
+        .iter()
+        .filter(|rule| {
+            let id = rule.get("_id").and_then(Value::as_str);
+            !id.is_some_and(|id| tracked_nat_ids.contains(id))
+        })
+        .filter(|rule| targets.iter().any(|target| is_block_rule(rule, *target)))
+        .map(rule_index)
+        .min()
+}
+
+/// Whether every allow rule in `managed` comes before every `Block GW` rule, the foreign ones included.
+fn allows_come_first(managed: &[&Value], foreign_block: Option<i64>) -> bool {
+    let (allows, blocks): (Vec<&Value>, Vec<&Value>) = managed.iter().partition(|rule| is_exclude(rule));
+    let first_block = blocks.into_iter().map(rule_index).chain(foreign_block).min();
+    let last_allow = allows.into_iter().map(rule_index).max();
+    last_allow.is_none_or(|allow| first_block.is_none_or(|block| allow < block))
+}
+
+/// By logical key, the allow rules in `managed` that come before a foreign `Block GW` rule. None
+/// without such a rule: the guard then makes all of its rules again.
+fn allows_to_keep<'a>(
+    managed: &[&'a Value],
+    foreign_block: Option<i64>,
+    ledger: &StateLedger,
+) -> BTreeMap<String, &'a Value> {
+    managed
+        .iter()
+        .filter(|rule| is_exclude(rule) && foreign_block.is_some_and(|block| rule_index(rule) < block))
+        .filter_map(|rule| {
+            let id = rule.get("_id").and_then(Value::as_str)?;
+            let res = ledger.find_resource_by_id(ResourceKind::NatRule, id)?;
+            Some((res.logical_key.clone(), *rule))
+        })
+        .collect()
+}
+
+fn warn_if_allows_come_late(planned: &[PlannedNatRule], foreign_block: Option<i64>) {
+    if let Some(block) = foreign_block
+        && planned
+            .iter()
+            .any(|r| is_exclude(&r.body) && rule_index(&r.body) > block)
+    {
+        eprintln!(
+            "WARNING: a NAT rule at index {block} that isn't the guard's also translates to its blackhole address, \
+             and not all of the guard's allow rules fit before it now: it may block the gateway's allowed traffic. \
+             Run 'provision-unifi' again; if this warning stays, delete that rule in UniFi first"
+        );
+    }
+}
+
+/// Makes the planned `rule`, or updates `live` to it.
+fn write_nat_rule(
+    site: &str,
+    client: &mut dyn UnifiTransport,
+    rule: &PlannedNatRule,
+    live: Option<&Value>,
+) -> Result<TrackedResource> {
+    let stored = if let Some(live) = live {
+        let mut body = live.clone();
+        if let (Some(body), Some(planned)) = (body.as_object_mut(), rule.body.as_object()) {
+            body.extend(planned.clone());
+        }
+        let id = body.get("_id").and_then(Value::as_str);
+        let _ = client.request("PUT", &nat_path(site, id), Some(&body))?;
+        body
+    } else {
+        client.request("POST", &nat_path(site, None), Some(&rule.body))?
+    };
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(ToString::to_string);
+    Ok(TrackedResource {
+        logical_key: rule.logical_key.clone(),
+        kind: ResourceKind::NatRule,
+        unifi_id: text(&stored, "_id").context("created NAT rule missing _id")?,
+        name: text(&rule.body, "description"),
+        site: Some(site.to_string()),
+        marker: None,
+        released: false,
+        extra: BTreeMap::new(),
+    })
+}
+
 fn reconcile_nat_backstop(
     cfg: &GuardConfig,
     client: &mut dyn UnifiTransport,
@@ -1670,7 +1787,7 @@ fn reconcile_nat_backstop(
         .map(|r| r.unifi_id.clone())
         .collect();
 
-    let mut managed: Vec<&Value> = nat_list
+    let managed: Vec<&Value> = nat_list
         .iter()
         .filter(|r| {
             r.get("_id")
@@ -1678,7 +1795,6 @@ fn reconcile_nat_backstop(
                 .is_some_and(|id| tracked_nat_ids.contains(id))
         })
         .collect();
-    managed.sort_by_key(|r| r.get("rule_index").and_then(Value::as_i64).unwrap_or(0));
 
     // Record the target before any UniFi rule can SNAT to it, so removal checks still see it after
     // the configured target changes or the backstop is disabled.
@@ -1745,15 +1861,25 @@ fn reconcile_nat_backstop(
         client,
     )?;
 
-    let mut desired_for_cmp =
-        plan_unifi_nat_rules(cfg, selected, &groups, nat_list, &tracked_nat_ids, false)?;
-    desired_for_cmp.sort_by_key(|r| r.body.get("rule_index").and_then(Value::as_i64).unwrap_or(0));
-
-    let cur_norm: Vec<_> = managed.iter().map(|r| normalize_nat_rule(r)).collect();
-    let des_norm: Vec<_> = desired_for_cmp
-        .iter()
-        .map(|r| normalize_nat_rule(&r.body))
-        .collect();
+    let desired_for_cmp = plan_unifi_nat_rules(
+        cfg,
+        selected,
+        &groups,
+        nat_list,
+        &tracked_nat_ids,
+        BTreeMap::new(),
+        false,
+    )?;
+    // The order of the allow rules among themselves makes no difference.
+    let normalized = |rules: &mut dyn Iterator<Item = &Value>| {
+        let mut rules: Vec<_> = rules.map(normalize_nat_rule).collect();
+        rules.sort_by_cached_key(|rule| json!(rule).to_string());
+        rules
+    };
+    let foreign_block = first_foreign_block(cfg, nat_list, &tracked_nat_ids, ledger);
+    let up_to_date = normalized(&mut managed.iter().copied())
+        == normalized(&mut desired_for_cmp.iter().map(|r| &r.body))
+        && allows_come_first(&managed, foreign_block);
     let all_tracked_live = managed.len() == tracked_nat_ids.len();
 
     // Build the set of non-NAT resources that stay active (active groups + tracked WAN SLAs).
@@ -1768,7 +1894,7 @@ fn reconcile_nat_backstop(
 
     // If a firewall group was just updated in place, udapi-server automatically reloads the ipset;
     // only force-recreate NAT rules when kernel rules were missing despite unchanged groups.
-    if (!opts.force_recreate || groups_changed) && all_tracked_live && cur_norm == des_norm {
+    if (!opts.force_recreate || groups_changed) && all_tracked_live && up_to_date {
         println!(
             "UniFi SNAT backstop already up to date ({} rules).",
             managed.len()
@@ -1797,47 +1923,49 @@ fn reconcile_nat_backstop(
 
     // Plan non-colliding indices against BOTH unmanaged and old tracked rules so we can create
     // the new backstop rules BEFORE deleting the old ones (no unguarded gap on mid-way error).
-    let mut desired_create = plan_unifi_nat_rules(cfg, selected, &groups, nat_list, &tracked_nat_ids, true)?;
-    desired_create.sort_by_key(|r| r.body.get("rule_index").and_then(Value::as_i64).unwrap_or(0));
+    // UniFi takes no two rules with one index, so with a foreign `Block GW` rule there may be too few
+    // free ones before it: the allow rules that are before it already are updated in place.
+    let kept = allows_to_keep(&managed, foreign_block, ledger);
+    let kept_indices = kept
+        .iter()
+        .map(|(key, rule)| (key.clone(), rule_index(rule)))
+        .collect();
+    let mut desired_create = plan_unifi_nat_rules(
+        cfg,
+        selected,
+        &groups,
+        nat_list,
+        &tracked_nat_ids,
+        kept_indices,
+        true,
+    )?;
+    desired_create.sort_by_key(|r| rule_index(&r.body));
+    warn_if_allows_come_late(&desired_create, foreign_block);
 
     if opts.dry_run {
+        let updated: BTreeSet<&str> = desired_create
+            .iter()
+            .filter_map(|r| kept.get(&r.logical_key)?.get("_id")?.as_str())
+            .collect();
         println!(
-            "[dry-run] Would create {} new managed NAT rules and then delete {} previous rules:",
-            desired_create.len(),
-            tracked_nat_ids.len()
+            "[dry-run] Would create {} new managed NAT rules, update {} in place and then delete {} previous rules:",
+            desired_create.len() - updated.len(),
+            updated.len(),
+            tracked_nat_ids.len() - updated.len()
         );
         for r in &desired_create {
             println!("  {}", r.body);
         }
         release_nat_rules(&renamed, opts.dry_run, ledger, state_path)?;
-        let obsolete = ledger.obsolete_resources(&keep_non_nat);
+        let mut obsolete = ledger.obsolete_resources(&keep_non_nat);
+        obsolete.retain(|r| !updated.contains(r.unifi_id.as_str()));
         delete_obsolete_nat_and_groups(site, &obsolete, nat_list, true, ledger, state_path, client)?;
         return Ok(());
     }
 
     let mut new_active = keep_non_nat;
     for rule in &desired_create {
-        let created = client.request("POST", &nat_endpoint, Some(&rule.body))?;
-        let new_id = created
-            .get("_id")
-            .and_then(Value::as_str)
-            .context("created NAT rule missing _id")?
-            .to_string();
-        let desc = rule
-            .body
-            .get("description")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let tracked = TrackedResource {
-            logical_key: rule.logical_key.clone(),
-            kind: ResourceKind::NatRule,
-            unifi_id: new_id,
-            name: desc,
-            site: Some(site.clone()),
-            marker: None,
-            released: false,
-            extra: BTreeMap::new(),
-        };
+        let tracked = write_nat_rule(site, client, rule, kept.get(&rule.logical_key).copied())?;
         // Persist each newly created _id immediately before deleting any superseded _id so a crash
         // mid-pass never leaves an untracked rule behind.
         ledger.record_resource(tracked.clone());
@@ -4250,6 +4378,63 @@ mod tests {
                 unprovision_unifi(&cfg, &mut client, false, Some(&state_path)).unwrap();
                 assert_eq!(client.0.sites[0].networks[0]["wan_sla"], renamed);
             }
+        }
+    }
+
+    /// An administrator who renames a `Block GW` rule keeps it. The guard's allow rules still come
+    /// before it, however many there are, in this run and in later ones that add or replace rules.
+    #[test]
+    fn allow_rules_come_before_a_renamed_block_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("unifi-state.json");
+        let wans =
+            ["wan1", "wan2"].map(|id| json!({"_id": id, "name": id, "purpose": "wan", "enabled": true}));
+        let mut fake = FakeUnifi::new(wans.to_vec(), vec![]);
+        let ips = ["198.51.100.10".parse().unwrap()];
+        let cfg = |extra: &[&str]| {
+            let extra: Vec<Value> = extra
+                .iter()
+                .map(|dst| json!({"dst": dst, "proto": "tcp", "dport": 443, "kernel": true}))
+                .collect();
+            parse_config_str(&json!({"unifi": {"extra_allow": extra}}).to_string()).unwrap()
+        };
+        let one = cfg(&["203.0.113.1/32"]);
+        provision_unifi(&one, &mut fake, ready_opts(), &ips, Some(&state_path)).unwrap();
+        let first = fake.nat.as_mut().unwrap().iter_mut();
+        let block = first
+            .filter(|r| r["type"] == "SNAT")
+            .min_by_key(|r| rule_index(r))
+            .unwrap();
+        block["description"] = json!("Mine");
+        let mine = block.clone();
+
+        let recreate = ProvisionOptions {
+            force_recreate: true,
+            ..ready_opts()
+        };
+        let two = cfg(&["203.0.113.2/32", "203.0.113.3/32"]);
+        for (cfg, opts, allows) in [
+            (&one, ready_opts(), 6),
+            (&one, recreate, 6),
+            (&two, ready_opts(), 8),
+            (&one, ready_opts(), 6),
+        ] {
+            provision_unifi(cfg, &mut fake, opts, &ips, Some(&state_path)).unwrap();
+            let rules = fake.nat_rules();
+            assert!(rules.contains(&mine));
+            let indices = |allow: bool| {
+                rules
+                    .iter()
+                    .filter(move |r| is_exclude(r) == allow)
+                    .map(rule_index)
+            };
+            assert_eq!((indices(true).count(), indices(false).count()), (allows, 3));
+            assert!(indices(true).max() < indices(false).min(), "{rules:#?}");
+            // Every rule the guard has is tracked, and a further run has nothing to change.
+            assert_eq!(untracked_rules(&fake, &state_path), std::slice::from_ref(&mine));
+            fake.0.requests.clear();
+            provision_unifi(cfg, &mut fake, ready_opts(), &ips, Some(&state_path)).unwrap();
+            assert!(fake.0.requests.iter().all(|(method, _)| method == "GET"));
         }
     }
 
