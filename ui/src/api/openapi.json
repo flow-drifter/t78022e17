@@ -3387,7 +3387,7 @@
             "type": "integer"
           },
           "t": {
-            "description": "The bucket's start, Unix seconds.",
+            "description": "The bucket's start, Unix seconds rounded down. Buckets run from the range's exact `from`:\nbucket `k` starts `k * step_s` after it.",
             "format": "int64",
             "type": "integer"
           }

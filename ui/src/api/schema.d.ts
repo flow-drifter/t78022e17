@@ -1753,7 +1753,8 @@ export type CheckBucket = {
     ms_p50?: number | null;
     ok: number;
     /**
-     * The bucket's start, Unix seconds.
+     * The bucket's start, Unix seconds rounded down. Buckets run from the range's exact `from`:
+     * bucket `k` starts `k * step_s` after it.
      */
     t: number;
 };

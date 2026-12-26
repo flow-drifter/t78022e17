@@ -43,7 +43,8 @@ pub struct ActivityQuery {
 /// The provider's checks in one bucket.
 #[derive(Clone, Debug, Default, Serialize, JsonSchema)]
 pub struct CheckBucket {
-    /// The bucket's start, Unix seconds.
+    /// The bucket's start, Unix seconds rounded down. Buckets run from the range's exact `from`:
+    /// bucket `k` starts `k * step_s` after it.
     pub t: i64,
     pub ok: u64,
     pub failed: u64,
@@ -166,7 +167,13 @@ async fn activity(
         .parse(false, now)?
         .unwrap_or_else(|| Range::ending(now, DEFAULT_S));
     let step = step_for(r.secs(), 60);
-    let n = usize::try_from((r.secs() + step - 1) / step).unwrap_or(0).max(1);
+    // At the microseconds records store: a range that starts or ends within a second keeps the
+    // events of its first and last part.
+    let (start_us, step_us) = (r.from.as_microsecond(), step.saturating_mul(1_000_000));
+    let span_us = r.to.as_microsecond() - start_us;
+    let n = usize::try_from((span_us + step_us - 1) / step_us)
+        .unwrap_or(0)
+        .max(1);
     let (from_s, to_s) = (crate::util::ts(&r.from), crate::util::ts(&r.to));
     let i = id.clone();
     type Rows = (
@@ -231,11 +238,11 @@ async fn activity(
     if checks.len() > MAX_ROWS || runs.len() > MAX_ROWS {
         used.cut("row_cap");
     }
-    let start_s = r.from.as_second();
+    let start_s = start_us.div_euclid(1_000_000);
     let bucket = |t: &Timestamp| -> Option<usize> {
-        let off = t.as_second() - start_s;
+        let off = t.as_microsecond() - start_us;
         (off >= 0)
-            .then(|| usize::try_from(off / step).ok())
+            .then(|| usize::try_from(off / step_us).ok())
             .flatten()
             .filter(|b| *b < n)
     };
