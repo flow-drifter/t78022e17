@@ -71,7 +71,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures_util::stream::{self, BoxStream};
 use hickory_net::dnssec::DnssecDnsHandle;
-use hickory_net::proto::dnssec::rdata::{DNSSECRData, RRSIG};
+use hickory_net::proto::dnssec::rdata::{DNSSECRData, NSEC3, RRSIG};
 use hickory_net::proto::dnssec::{Proof, TrustAnchors};
 use hickory_net::proto::op::{
     DnsRequest, DnsRequestOptions, DnsResponse, Edns, Message, Query, ResponseCode,
@@ -701,6 +701,10 @@ struct Trace {
     /// Whether a DS query that looks for a zone cut failed ([`Adapter::unsigned_delegation`]): the zone may be
     /// an unsigned one, so a Bogus verdict counts as a failed request's.
     cut_unknown: bool,
+    /// The DS denials by NSEC3 of a zone further up than the name's parent.
+    denied_above: Vec<Part>,
+    /// Whether such a denial was no proof ([`ds_denied_from_above`]).
+    unproved_ds: bool,
 }
 
 /// The time a validation spent waiting for `dnssec.max_per_minute` tokens (core.md §8: work
@@ -829,6 +833,8 @@ struct Part {
     wire: Vec<u8>,
     /// The target's denial: it stands for the validated question's answer (its rcode, its proof).
     target: bool,
+    /// What it is checked as of, when that isn't the validated question's answer.
+    of: Option<Of>,
 }
 
 /// What a response is checked as of ([`Adapter::respond`]).
@@ -859,11 +865,14 @@ fn rtype_text(t: RecordType) -> String {
 
 /// Takes the DS records without a signature out of a chain answer to `q` (issue #2513). hickory 0.26.4 calls
 /// every such DS Bogus, also below an insecure parent, where nothing is signed. It secures nothing, and
-/// without it hickory asks whether the parent is insecure, so below a signed one the name stays Bogus.
+/// without it hickory asks whether the parent is insecure, so below a signed one the name stays Bogus. The DS
+/// records of another name, which an alias brings, go too: they say nothing about the name asked for.
 fn without_unsigned_ds(m: &mut Message, q: &Query) {
     let signs_ds = |r: &Record| matches!(&r.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().type_covered == RecordType::DS);
-    if q.query_type() == RecordType::DS && !m.answers.iter().any(signs_ds) {
-        m.answers.retain(|r| r.record_type() != RecordType::DS);
+    if q.query_type() == RecordType::DS {
+        let signed = m.answers.iter().any(signs_ds);
+        m.answers
+            .retain(|r| r.record_type() != RecordType::DS || (signed && r.name == *q.name()));
     }
 }
 
@@ -1035,6 +1044,23 @@ impl Adapter {
             without_unsigned_ds(&mut m, q);
             resp = DnsResponse::from_message(m).map_err(|e| self.fail(format!("a malformed answer: {e}")))?;
         }
+        // The question is the one asked, whatever the reply says.
+        resp.queries = vec![q.clone()];
+        let above =
+            |r: &Record| r.record_type() == RecordType::NSEC3 && r.name.base_name() != q.name().base_name();
+        if of == Of::Chain
+            && q.query_type() == RecordType::DS
+            && resp.authorities.iter().any(above)
+            && let Ok(wire) = resp.to_vec()
+            && let Ok(mut t) = self.trace.lock()
+        {
+            t.denied_above.push(Part {
+                question: q.clone(),
+                wire,
+                target: false,
+                of: Some(of),
+            });
+        }
         // hickory verifies this response next, as of `at` ([`AsOf`]).
         verify_next_as_of(at);
         DnsError::from_response(resp).map_err(NetError::from)
@@ -1051,11 +1077,11 @@ impl Adapter {
             .ok()
             .and_then(|mut p| p.take_if(|p| same_question(&p.question, &q)));
         if let Some(p) = part {
-            let of = if self.logged.is_some() {
+            let of = p.of.unwrap_or(if self.logged.is_some() {
                 Of::Logged
             } else {
                 Of::Fallback
-            };
+            });
             return self.respond(&q, p.wire, p.target, of);
         }
         if let Some(l) = &self.logged
@@ -1270,6 +1296,11 @@ fn outcome_of(result: &Result<DnsResponse, NetError>) -> (Option<Outcome>, Optio
             Some(Outcome::Bogus),
             Some("NXDOMAIN without its zone's verified SOA".into()),
         ),
+        Ok(m) if ds_denied_from_above(m) => (Some(Outcome::Bogus), Some(DS_UNPROVED.into())),
+        Ok(m) if expansion_unproved(m) => (
+            Some(Outcome::Bogus),
+            Some("a wildcard's answer without proof that no closer name exists".into()),
+        ),
         Ok(m) => {
             let answers: Vec<&Record> = m
                 .answers
@@ -1380,90 +1411,157 @@ fn base32hex(hash: &[u8]) -> Vec<u8> {
 /// answers has none, so its denial can pass here (`docs/decisions/0040-dnssec-assurance.md`). Only records whose signatures
 /// hickory verified count, all of one zone, and any doubt leaves the answer Bogus.
 fn opt_out_gap(q: &Query, m: &Message) -> bool {
-    use hickory_net::proto::dnssec::rdata::NSEC3;
-    if m.metadata.response_code != ResponseCode::NoError
-        || !m.answers.is_empty()
-        || q.query_type() == RecordType::DS
-    {
-        return false;
-    }
-    let nsec3s: Vec<(&Record, &NSEC3)> = m
+    let count = m
         .authorities
         .iter()
-        .filter_map(|r| match &r.data {
-            RData::DNSSEC(DNSSECRData::NSEC3(n)) => Some((r, n)),
-            _ => None,
-        })
-        .collect();
-    let Some((first, params)) = nsec3s.first() else {
-        return false;
-    };
-    let zone = first.name.base_name();
-    let signed_by_zone = |r: &Record| {
-        r.proof == Proof::Secure
-            && m.authorities.iter().any(|s| {
-                s.proof == Proof::Secure
-                    && s.name == r.name
-                    && matches!(&s.data, RData::DNSSEC(DNSSECRData::RRSIG(g))
-                        if g.input().type_covered == RecordType::NSEC3 && g.input().signer_name == zone)
-            })
-    };
-    let sound = |(r, n): &(&Record, &NSEC3)| {
-        r.name.base_name() == zone
-            && signed_by_zone(r)
-            && n.hash_algorithm() == params.hash_algorithm()
-            && n.salt() == params.salt()
-            && n.iterations() == params.iterations()
-    };
-    if params.iterations() > MAX_NSEC3_ITERATIONS
-        || !nsec3s.iter().all(sound)
-        || m.authorities
+        .filter(|r| r.record_type() == RecordType::NSEC3)
+        .count();
+    let Some(zone) = nsec3_zone(m) else { return false };
+    m.metadata.response_code == ResponseCode::NoError
+        && m.answers.is_empty()
+        && q.query_type() != RecordType::DS
+        && !m
+            .authorities
             .iter()
             .any(|r| r.record_type() == RecordType::SOA && r.name != zone)
-        || !zone.zone_of(q.name())
-    {
-        return false;
-    }
-    let hash = |n: &Name| {
-        params
-            .hash_algorithm()
-            .hash(params.salt(), n, params.iterations())
-            .ok()
-            .map(|h| base32hex(h.as_ref()))
-    };
-    let owner = |r: &Record| r.name.iter().next().map(<[u8]>::to_ascii_lowercase);
-    let matching = |h: &[u8]| nsec3s.iter().find(|(r, _)| owner(r).as_deref() == Some(h));
-    let opted_out = |h: &[u8]| {
-        nsec3s.iter().any(|(r, n)| {
-            let next = base32hex(n.next_hashed_owner_name());
-            n.opt_out()
-                && owner(r).is_some_and(|o| {
-                    let (after, before) = (*h > *o, *h < *next);
-                    if *o < *next {
-                        after && before
-                    } else {
-                        after || before
-                    }
+        && Nsec3s::of(m, zone).is_some_and(|n| n.records.len() == count && n.opted_out(q.name()))
+}
+
+/// The zone of `m`'s first verified NSEC3.
+fn nsec3_zone(m: &Message) -> Option<Name> {
+    m.authorities
+        .iter()
+        .find(|r| r.proof == Proof::Secure && r.record_type() == RecordType::NSEC3)
+        .map(|r| r.name.base_name())
+}
+
+/// The NSEC3 records of `zone` in a reply whose signatures hickory verified, all of the same parameters.
+struct Nsec3s<'a> {
+    zone: Name,
+    /// Each with its owner's hash, as text in lowercase.
+    records: Vec<(Vec<u8>, &'a NSEC3)>,
+}
+
+impl<'a> Nsec3s<'a> {
+    /// `None` without one, or when their parameters differ or are past [`MAX_NSEC3_ITERATIONS`].
+    fn of(m: &'a Message, zone: Name) -> Option<Self> {
+        let signed_by_zone = |r: &Record| {
+            r.proof == Proof::Secure
+                && m.authorities.iter().any(|s| {
+                    s.proof == Proof::Secure
+                        && s.name == r.name
+                        && matches!(&s.data, RData::DNSSEC(DNSSECRData::RRSIG(g))
+                            if g.input().type_covered == RecordType::NSEC3 && g.input().signer_name == zone)
                 })
-        })
-    };
-    let mut below = q.name().clone();
-    let Some(mut below_hash) = hash(&below) else {
-        return false;
-    };
-    if matching(&below_hash).is_some() {
-        return false;
+        };
+        let records: Vec<(Vec<u8>, &NSEC3)> = m
+            .authorities
+            .iter()
+            .filter(|r| r.name.base_name() == zone && signed_by_zone(r))
+            .filter_map(|r| match &r.data {
+                RData::DNSSEC(DNSSECRData::NSEC3(n)) => Some((r.name.iter().next()?.to_ascii_lowercase(), n)),
+                _ => None,
+            })
+            .collect();
+        let (_, first) = records.first()?;
+        let alike = |n: &NSEC3| {
+            n.hash_algorithm() == first.hash_algorithm()
+                && n.salt() == first.salt()
+                && n.iterations() == first.iterations()
+        };
+        (first.iterations() <= MAX_NSEC3_ITERATIONS && records.iter().all(|(_, n)| alike(n)))
+            .then_some(Self { zone, records })
     }
-    while below != zone {
-        let ancestor = below.base_name();
-        let Some(h) = hash(&ancestor) else { return false };
-        if let Some((_, n)) = matching(&h) {
-            // The parent's record at a delegation says nothing about the names below it.
-            return !n.is_ancestor_delegation() && opted_out(&below_hash);
+
+    fn hash(&self, name: &Name) -> Option<Vec<u8>> {
+        let (_, n) = self.records.first()?;
+        let h = n.hash_algorithm().hash(n.salt(), name, n.iterations()).ok()?;
+        Some(base32hex(h.as_ref()))
+    }
+
+    fn matching(&self, hash: &[u8]) -> Option<&NSEC3> {
+        self.records.iter().find(|(o, _)| o == hash).map(|(_, n)| *n)
+    }
+
+    /// The records whose range covers `hash`.
+    fn covering(&self, hash: &[u8]) -> impl Iterator<Item = &NSEC3> {
+        self.records
+            .iter()
+            .filter(move |(owner, n)| {
+                let next = base32hex(n.next_hashed_owner_name());
+                let (after, before) = (*hash > **owner, *hash < *next);
+                if *owner < next {
+                    after && before
+                } else {
+                    after || before
+                }
+            })
+            .map(|(_, n)| *n)
+    }
+
+    /// The hash of the next name below the closest ancestor of `name` that has an NSEC3, when `name` has none.
+    fn next_closer(&self, name: &Name) -> Option<Vec<u8>> {
+        let mut below = name.clone();
+        let mut below_hash = self.hash(&below).filter(|h| self.matching(h).is_none())?;
+        while self.zone.zone_of(&below) && below != self.zone {
+            let ancestor = below.base_name();
+            let h = self.hash(&ancestor)?;
+            if let Some(n) = self.matching(&h) {
+                // The parent's record at a delegation says nothing about the names below it.
+                return (!n.is_ancestor_delegation()).then_some(below_hash);
+            }
+            (below, below_hash) = (ancestor, h);
         }
-        (below, below_hash) = (ancestor, h);
+        None
     }
-    false
+
+    /// Whether they prove that `name`, which has none, is in an opt-out range: the next closer name is.
+    fn opted_out(&self, name: &Name) -> bool {
+        self.next_closer(name)
+            .is_some_and(|h| self.covering(&h).any(NSEC3::opt_out))
+    }
+}
+
+const DS_UNPROVED: &str = "a DS denied by a zone further up, without proof that none lies between";
+
+/// Whether `m`, as hickory judged it, denies a DS by an opt-out range of a zone further up than the name's
+/// parent, without the proof that no zone lies between (RFC 5155 §8.6): that the next closer name has no
+/// record. A name with an NSEC3 of its own needs none.
+fn ds_denied_from_above(m: &Message) -> bool {
+    let Some(q) = m.queries.first().filter(|q| q.query_type() == RecordType::DS) else {
+        return false;
+    };
+    let unproved = |n: &Nsec3s| {
+        let next = n.next_closer(q.name());
+        n.hash(q.name())
+            .is_some_and(|h| n.matching(&h).is_none() && n.covering(&h).any(NSEC3::opt_out))
+            && !next.is_some_and(|h| n.covering(&h).next().is_some())
+    };
+    !m.answers.iter().any(|r| r.record_type() == RecordType::DS)
+        && m.authorities
+            .iter()
+            .filter(|r| r.proof == Proof::Secure && r.record_type() == RecordType::NSEC3)
+            .map(|r| r.name.base_name())
+            .filter(|zone| *zone != q.name().base_name() && zone.zone_of(q.name()))
+            .any(|zone| Nsec3s::of(m, zone).as_ref().is_some_and(unproved))
+}
+
+/// Whether `m`, as hickory judged it, has an answer from a wildcard without an NSEC3 that covers the next
+/// name below the wildcard's parent (RFC 5155 §8.8): a closer name may exist. hickory verifies the signature
+/// that says which wildcard. A reply without NSEC3 is judged by its NSEC records.
+fn expansion_unproved(m: &Message) -> bool {
+    let proved = |name: &Name, g: &RRSIG| {
+        let next = name.trim_to(usize::from(g.input().num_labels) + 1);
+        Nsec3s::of(m, g.input().signer_name.clone())
+            .is_some_and(|n| n.hash(&next).is_some_and(|h| n.covering(&h).next().is_some()))
+    };
+    nsec3_zone(m).is_some()
+        && m.answers.iter().any(|r| {
+            matches!(&r.data, RData::DNSSEC(DNSSECRData::RRSIG(g))
+                if r.proof == Proof::Secure
+                    && g.input().num_labels < r.name.num_labels()
+                    && !proved(&r.name, g))
+        })
 }
 
 /// Whether `m` is a NOERROR answer with at least one RRset hickory verified through a wildcard
@@ -1947,6 +2045,7 @@ fn parts(
             question: question_in(&key.0, key.1, class),
             wire: positive_part(m, key, class).to_vec().ok()?,
             target: false,
+            of: None,
         })
     };
     let denial = |name: &Name| {
@@ -1954,6 +2053,7 @@ fn parts(
             question: question_in(name, query.query_type(), class),
             wire: denial_part(m, name, query.query_type(), class).to_vec().ok()?,
             target: true,
+            of: None,
         })
     };
     chain
@@ -2364,7 +2464,8 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
     // Each lookup's proof errors are kept apart, so the verdict's details are those of the
     // lookup that decided it ([`Diag`]).
     let fut = {
-        let (fresh, query, trace, captured) = (&fresh, query.clone(), trace.clone(), captured.clone());
+        let (fresh, query, trace, captured, part) =
+            (&fresh, query.clone(), trace.clone(), captured.clone(), &part);
         async move {
             let kinds = || {
                 captured
@@ -2404,6 +2505,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                         question: q.clone(),
                         wire,
                         target: false,
+                        of: None,
                     });
                 }
                 let failures = || {
@@ -2481,6 +2583,43 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
             }
         }
     };
+    // A DS denied from further up needs the whole proof, so each such reply is judged by itself.
+    let fut = {
+        let (fresh, trace, captured, part) = (&fresh, trace.clone(), captured.clone(), &part);
+        async move {
+            let looked = fut.await;
+            let (replies, before) = trace
+                .lock()
+                .map(|mut t| {
+                    (
+                        std::mem::take(&mut t.denied_above),
+                        (t.failed.clone(), t.unreachable),
+                    )
+                })
+                .unwrap_or_default();
+            let errors = captured.lock().map_or(0, |c| c.len());
+            let mut unproved = false;
+            for p in replies {
+                let q = p.question.clone();
+                if let Ok(mut g) = part.lock() {
+                    *g = Some(p);
+                }
+                let judged = fresh().lookup(q, opts).first_answer().await;
+                unproved |= judged.is_ok_and(|m| ds_denied_from_above(&m));
+            }
+            if let Ok(mut t) = trace.lock() {
+                // A proof may be missing for a request that failed: then the check is retried.
+                if !unproved {
+                    (t.failed, t.unreachable) = before;
+                }
+                t.unproved_ds = unproved;
+            }
+            if let Ok(mut c) = captured.lock() {
+                c.truncate(errors);
+            }
+            looked
+        }
+    };
     let fut = tracing::instrument::WithSubscriber::with_subscriber(fut, capture_dispatch());
     let times = Arc::new(AsOf {
         logged: as_of,
@@ -2509,8 +2648,11 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
             }
         }
     };
-    let (outcome, err_text, result, decided) = looked.verdict();
+    let (mut outcome, mut err_text, result, decided) = looked.verdict();
     let mut t = std::mem::take(&mut *trace.lock().unwrap_or_else(PoisonError::into_inner));
+    if outcome == Some(Outcome::Insecure) && t.unproved_ds {
+        (outcome, err_text) = (Some(Outcome::Bogus), Some(DS_UNPROVED.into()));
+    }
     // The deciding lookup's proof errors, response and signatures; else whatever the validation
     // saw.
     let diag = decided.and_then(|i| diags.into_iter().nth(i)).unwrap_or_default();

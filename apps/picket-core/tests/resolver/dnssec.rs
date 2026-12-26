@@ -2056,6 +2056,7 @@ async fn an_nsec3_denial_with_many_iterations_has_to_prove_it() {
     let cases = [
         ("NXDOMAIN", "gone.test.", RecordType::A, 150, "secure"),
         ("NODATA", "test.", RecordType::A, 150, "secure"),
+        ("NXDOMAIN for a DS", "a.gone.test.", RecordType::DS, 0, "secure"),
         ("NODATA of a type it lists", "test.", RecordType::MX, 150, "bogus"),
         ("few iterations", "test.", RecordType::MX, 5, "bogus"),
         ("too many iterations", "gone.test.", RecordType::A, 501, "bogus"),
@@ -2083,6 +2084,129 @@ async fn an_nsec3_denial_with_many_iterations_has_to_prove_it() {
         .await;
         s.run().await;
         assert_eq!(s.outcome(qname).await, want, "{what}");
+    }
+}
+
+/// A DS reply counts for the name it was asked for, and an NSEC3 denial of a DS only from the zone right
+/// above that name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ds_reply_counts_only_for_its_name_and_from_its_parent() {
+    use hickory_proto::rr::rdata::NS;
+    let (deleg, signed) = ([RecordType::NS], [RecordType::NS, RecordType::DS]);
+    let w = World::standard();
+    let test = name("test.");
+    let at = |n: &str, types: Option<&[RecordType]>| w.nsec3_at(&test, &name(n), types);
+    let mut other = w.signed_ds(&name("nokey.test."));
+    let alias = |to: &str| Record::from_rdata(name("www.other.test."), 300, RData::CNAME(CNAME(name(to))));
+    other.insert(0, alias("nokey.test."));
+    let cases = [
+        ("another name's DS", "www.other.test.", other, vec![], "bogus"),
+        (
+            "the parent's opt-out range",
+            "u.test.",
+            vec![],
+            at("u.test.", None),
+            "insecure",
+        ),
+        (
+            "an empty name between",
+            "u.ent.test.",
+            vec![],
+            [at("ent.test.", Some(&[])), at("u.ent.test.", None)].concat(),
+            "insecure",
+        ),
+        (
+            "an unsigned delegation of its own",
+            "u.ent.test.",
+            vec![],
+            at("u.ent.test.", Some(&deleg)),
+            "insecure",
+        ),
+        (
+            "no proof of what is between",
+            "www.other.test.",
+            vec![],
+            at("www.other.test.", None),
+            "bogus",
+        ),
+        (
+            "no proof of what is between, beside an answer",
+            "www.other.test.",
+            w.answer_message(&name("mail.test."), RecordType::A).answers,
+            at("www.other.test.", None),
+            "bogus",
+        ),
+        (
+            "a signed zone between",
+            "www.other.test.",
+            vec![],
+            [at("other.test.", Some(&signed)), at("www.other.test.", None)].concat(),
+            "bogus",
+        ),
+    ];
+    for (what, q, answers, authorities, want) in cases {
+        let s = Setup::new(None).await;
+        s.c.state.dnssec.set_trust_anchors(w.anchors());
+        let cut = name(q);
+        let chain: Rewrite = Arc::new(move |n, t, m| {
+            if *n != cut || !matches!(t, RecordType::NS | RecordType::DS) {
+                return;
+            }
+            m.metadata.response_code = ResponseCode::NoError;
+            (m.answers, m.authorities) = if t == RecordType::DS {
+                (answers.clone(), authorities.clone())
+            } else {
+                let ns = RData::NS(NS(name("ns.test.")));
+                (vec![Record::from_rdata(n.clone(), 300, ns)], vec![])
+            };
+        });
+        s.c.state
+            .dnssec
+            .set_resolver(Arc::new(Changed(ZoneResolver(w.clone()), chain)));
+        let mut m = w.answer_message(&name(q), RecordType::A);
+        m.metadata.response_code = ResponseCode::NoError;
+        m.answers = vec![Record::from_rdata(
+            name(q),
+            300,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 60))),
+        )];
+        m.authorities.clear();
+        let q = q.trim_end_matches('.');
+        s.post(s.logged(q, "A", m.to_vec().unwrap(), s.c.state.clock.now()))
+            .await;
+        s.run().await;
+        assert_eq!(s.outcome(q).await, want, "{what}");
+    }
+}
+
+/// A wildcard's answer needs an NSEC3 that covers the next name below the wildcard's parent, whatever else
+/// is in the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wildcards_answer_needs_the_next_closer_name_covered() {
+    let w = World::standard();
+    let q = name("x.y.wdata.test.");
+    let more = w.answer_message(&name("www.other.test."), RecordType::A).answers;
+    for (what, covered, before, want) in [
+        ("covered", "y.wdata.test.", vec![], "secure"),
+        ("not covered", "x.y.wdata.test.", vec![], "bogus"),
+        (
+            "not covered, and another answer",
+            "x.y.wdata.test.",
+            more,
+            "bogus",
+        ),
+    ] {
+        let mut m = w.answer_message(&q, RecordType::A);
+        let own = std::mem::replace(&mut m.answers, before);
+        m.answers.extend(own);
+        m.authorities = w.nsec3_at(&name("test."), &name(covered), None);
+        let s = Setup::new(None).await;
+        s.c.state.dnssec.set_trust_anchors(w.anchors());
+        s.c.state.dnssec.set_resolver(Arc::new(ZoneResolver(w.clone())));
+        s.post(s.logged("x.y.wdata.test", "A", m.to_vec().unwrap(), s.c.state.clock.now()))
+            .await;
+        s.run().await;
+        assert_eq!(s.outcome("x.y.wdata.test").await, want, "{what}");
     }
 }
 
