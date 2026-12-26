@@ -675,3 +675,33 @@ async fn a_trigger_edit_after_the_clock_is_corrected_schedules_from_now() {
     let c = restarted(c, &srv, &time).await;
     assert_eq!(c.state.feeds.ask("f"), ask);
 }
+
+/// A clock that is behind, before it is synchronised, says nothing about when a hold began: counted
+/// from then, `confirm_after` would seem over once the clock is right.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clock_not_synchronised_yet_keeps_the_start_of_a_hold() {
+    let (srv, body) = list_server().await;
+    let time = at("2026-11-21T10:00:00Z");
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    held_update(&c, &body).await;
+    let since = checks::held_since(&c, "f").await;
+    assert!(since.is_some());
+    c.state.clock.pin(false);
+    time.step_wall(SignedDuration::from_hours(-72));
+    let checked = async || {
+        let before = checks(&c, "f").await;
+        let _ = check_request(&c, "f").await;
+        time.advance(Duration::from_secs(600));
+        let _ = picket_core::feeds::check_turn(&c.state);
+        wait_until("the check", || async {
+            checks(&c, "f").await > before && !c.state.feeds.is_checking("f")
+        })
+        .await;
+    };
+    checked().await;
+    assert_eq!(checks::held_since(&c, "f").await, since);
+    // The same time from a synchronised clock: the hold was dated ahead.
+    c.state.clock.pin(true);
+    checked().await;
+    assert!(checks::held_since(&c, "f").await < since);
+}
