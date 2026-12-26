@@ -1328,6 +1328,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     let failProfiles = true;
     let failZones = true;
     let profileBlockList = ["block-a"];
+    let failScopes = true;
     let resolveSlowExplain: ((value: unknown) => void) | null = null;
 
     const api = mockApi([
@@ -1374,7 +1375,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
                 block: profileBlockList,
                 trial_bundles: [],
                 forward_zones: ["z-1"],
-                lookup_providers: [],
+                lookup_providers: [{ provider: "lp-1", timing: "before_answer" }],
               },
               {
                 id: "empty-profile",
@@ -1400,6 +1401,13 @@ describe("live alert evidence current feed checks and retained context (#1069)",
         },
       },
       { method: "GET", path: "/upstream-groups", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/lookup-providers", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/profiles/kids/lookup-scopes",
+        refuses: true,
+        body: () => (failScopes ? reply(500, { error: { code: "internal", message: "scopes down" } }) : { items: [] }),
+      },
       {
         method: "GET",
         path: "/bundles",
@@ -1431,6 +1439,11 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     // 2. Forward zones prerequisite error -> Retry refetches /forward-zones.
     expect(await screen.findByText(/Could not load forward zones: zones down/i)).toBeInTheDocument();
     failZones = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    // Lookup scopes prerequisite error alone -> Retry refetches them.
+    expect(await screen.findByText(/scopes down/i)).toBeInTheDocument();
+    failScopes = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 
     // 3. Start slow check on Copy 1, verify invalid source_addr is omitted, then switch to Copy 2 mid-flight.
