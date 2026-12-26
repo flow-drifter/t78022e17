@@ -4112,3 +4112,28 @@ async fn suricata_provider_merge_respects_ignore_and_refuses_replace_mode() {
         .unwrap();
     assert_eq!(rules_resp.status(), StatusCode::NOT_FOUND);
 }
+
+/// An `!#if` left open in the feed's own file takes in no imported line.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_ends_a_condition_the_feeds_file_left_open() {
+    let c = core_with(None).await;
+    create_feed(
+        &c,
+        json!({"id": "own", "name": "Own", "format": "adblock", "modes": {"browser": {"mode": "replace"}}}),
+    )
+    .await;
+    let left_open = "||own.example^\n!#if env_mobile\n!#if env_firefox\nown.example##.ad\n!#endif\n";
+    save(&c, "own", left_open).await;
+    runs_done(&c, "own", 1).await;
+    let base = get_json(&c, "/feeds/own/file").await["version"].clone();
+    let path = format!(
+        "/feeds/own/import?mode=merge&base_version={}",
+        base.as_str().unwrap()
+    );
+    let (st, v) = import(&c, &path, b"other.example##.ad\n".to_vec()).await;
+    assert!(st.is_success(), "{v}");
+    runs_done(&c, "own", 2).await;
+    let raws: Vec<String> = entries(&c, "own").into_iter().map(|e| e.1).collect();
+    assert!(raws.iter().any(|r| r == "other.example##.ad"), "{raws:?}");
+    assert!(!raws.iter().any(|r| r == "own.example##.ad"), "{raws:?}");
+}
