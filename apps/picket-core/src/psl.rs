@@ -173,4 +173,21 @@ mod tests {
         assert_eq!(registrable_domain(".example.com"), None);
         assert_eq!(registrable_domain("a..example.com"), None);
     }
+
+    /// A block of a delegated top-level domain is broad, however the lists are refreshed.
+    #[test]
+    fn a_block_of_any_delegated_domain_is_broad() {
+        for tld in super::ROOT.lines().skip(1) {
+            let line = format!("||{tld}^");
+            let items = picket_rules::classify::classify_adblock_line(&line, false);
+            let picket_rules::classify::Line::Items(items) = items else {
+                panic!("{line}: skipped");
+            };
+            let broad = items.iter().any(|i| match i {
+                picket_rules::classify::Item::Rule(r) => picket_rules::compile::is_broad(r),
+                _ => false,
+            });
+            assert!(broad, "{line}");
+        }
+    }
 }
