@@ -1542,6 +1542,8 @@ edge_install() {
 	unpack_release >"$work/rel"
 	rel=$(cat "$work/rel")
 	host_state > "$out/host-before.txt" || die "can't record the host's state"
+	# setup and key may run before the first install, which makes the account their files belong to.
+	check "the edge's key is made before the first install" as_root "$rel/picket-edge" key
 	check "install" as_root "$rel/picket-edge-update" install
 	check "binaries installed as root:picket 0755 and current points to $v" installed_release "$v"
 	for b in picket-edge picket-edge-helper picket-edge-update suricata; do
@@ -1553,6 +1555,7 @@ edge_install() {
 		[ \"\$(stat -c '%a %U:%G' /data/picket/var)\" = '750 picket:picket' ] &&
 		[ \"\$($SUDO stat -c '%a %U:%G' /data/picket/helper)\" = '700 picket-helper:picket-helper' ] &&
 		[ \"\$(stat -c '%a %U:%G' /data/picket/etc)\" = '750 root:picket' ]"
+	check "the key made before the install belongs to picket" sh -c "[ -z \"\$($SUDO find /data/picket/var ! -user picket -o ! -group picket)\" ]"
 	check "units on disk are what \`units\` prints" units_match
 	# shellcheck disable=SC2086 # the unit list
 	check "units pass systemd-analyze verify" sh -c "cd /etc/systemd/system && $SUDO systemd-analyze verify --man=no $EDGE_UNITS > '$work/verify' 2>&1; s=\$?; cat '$work/verify' >&2; [ \$s -eq 0 ] && [ ! -s '$work/verify' ]"
