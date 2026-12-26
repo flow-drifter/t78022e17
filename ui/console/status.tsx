@@ -110,6 +110,7 @@ function DeliveryStatusRow({
 
 function BackgroundJobsStatusRow({
   queueSummary,
+  unavailable,
   chart,
   intervals,
   range,
@@ -117,6 +118,7 @@ function BackgroundJobsStatusRow({
   go,
 }: Readonly<{
   queueSummary: BackgroundQueuesSummary;
+  unavailable: boolean;
   chart: Chart;
   intervals: { time: number; end: number }[];
   range: TimeSpan;
@@ -125,17 +127,20 @@ function BackgroundJobsStatusRow({
 }>) {
   const needsAttention = queueSummary.attentionRows.length > 0 || queueSummary.relatedAlerts.length > 0;
   const rows = buildQueueFacts(queueSummary);
-  const summary: ReactNode = needsAttention ? (
-    <State attention tone={queueSummary.tone === "critical" ? "red" : "amber"}>
-      {fmt(queueSummary.activeNow)} active · Needs attention
-    </State>
-  ) : (
-    `${fmt(queueSummary.activeNow)} active`
-  );
+  let summary: ReactNode = `${fmt(queueSummary.activeNow)} active`;
+  if (unavailable) {
+    summary = <span className="amber">Unavailable</span>;
+  } else if (needsAttention) {
+    summary = (
+      <State attention tone={queueSummary.tone === "critical" ? "red" : "amber"}>
+        {fmt(queueSummary.activeNow)} active · Needs attention
+      </State>
+    );
+  }
 
   return (
     <StatusRow icon={ListChecks} title="Background jobs" summary={summary}>
-      <FactList rows={rows} />
+      {unavailable ? <p className="amber">Queue counts are unavailable for this range.</p> : <FactList rows={rows} />}
       {needsAttention && (
         <div className="status-alerts">
           {queueSummary.relatedAlerts.map((alert) => {
@@ -243,7 +248,7 @@ export function SystemStatus({
   onRangeChange: (next: TimeSpan) => void;
   go?: Go;
 }>) {
-  const { core, jobs, chart, queues, alertKinds } = useMemo(
+  const { core, chart, queues, alertKinds } = useMemo(
     () => demo.systemStatus(range),
     [demo, range],
   );
@@ -294,8 +299,8 @@ export function SystemStatus({
     [alertKinds, data.alerts, coreResources.diskSizeBytes],
   );
   const queueSummary = useMemo(
-    () => summarizeBackgroundQueues(queues, jobs, data.alerts),
-    [queues, jobs, data.alerts],
+    () => summarizeBackgroundQueues(queues, data.alerts),
+    [queues, data.alerts],
   );
 
   const coreFacts: FactRow[] = [
@@ -325,6 +330,7 @@ export function SystemStatus({
         <DeliveryStatusRow deliveryResult={deliveryResult} data={data} range={range} />
         <BackgroundJobsStatusRow
           queueSummary={queueSummary}
+          unavailable={!queues}
           chart={chart}
           intervals={intervals}
           range={range}

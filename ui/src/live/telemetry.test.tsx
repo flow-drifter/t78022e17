@@ -235,6 +235,37 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect(api.calls.filter((c) => c.path === "/devices").map((c) => c.query.get("limit"))).toEqual(["1"]);
   });
 
+  it("shows the lanes as loading, never as empty, until Core has answered, and says when it can't", async () => {
+    let answer: (v: unknown) => void = () => undefined;
+    let first = true;
+    mockApi([
+      {
+        method: "GET",
+        path: "/queues",
+        body: () => {
+          if (!first) return [makeQueueRow("light", "Light lane", { ready: 2 }), makeQueueRow("heavy", "Heavy lane", { in_flight: 1 })];
+          first = false;
+          return new Promise((resolve) => (answer = resolve));
+        },
+      },
+    ]);
+    renderLive("/health");
+    const fact = (name: string) => screen.getByText(name).nextElementSibling;
+    fireEvent.click(await screen.findByText("Background jobs"));
+    for (const lane of ["Light lane waiting", "Light lane running", "Heavy lane waiting", "Heavy worker"])
+      expect(fact(lane)).toHaveTextContent("Loading…");
+    expect(screen.queryByText("0 active")).not.toBeInTheDocument();
+
+    act(() => answer(reply(400, { error: { code: "invalid", message: "No queues today." } })));
+    expect(await screen.findByText("Could not load background queues")).toBeInTheDocument();
+    expect(screen.queryByText("Light lane waiting")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("3 active")).toBeInTheDocument();
+    expect(fact("Light lane waiting")).toHaveTextContent("2");
+    expect(fact("Heavy worker")).toHaveTextContent("Running");
+  });
+
   it("wires live System status: Core resources, container limit, catalogue thresholds (including absent), delivery, queues, historical ranges, pagination, and WS job invalidation", async () => {
     const histFrom = "2026-11-22T00:00:00.000Z";
     const histTo = "2026-11-22T02:00:00.000Z";
@@ -291,21 +322,6 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
         body: () => {
           queueCalls += 1;
           return sevenQueues;
-        },
-      },
-      {
-        method: "GET",
-        path: "/jobs",
-        body: {
-          snapshot_epoch: "ep-1",
-          snapshot_seq: 1,
-          light_depth: 3,
-          light_dropped: 0,
-          heavy_depth: 1,
-          heavy_dropped: 4,
-          heavy_completed: 10,
-          heavy_failed: 0,
-          heavy_running: "bundle_build:block-common",
         },
       },
       {
@@ -394,19 +410,12 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     const beforeCalls = queueCalls;
     act(() => {
       socket().emit(
-        jobFrame("bundle_build", "block-common", "end", {
-          snapshot_epoch: "ep-1",
-          snapshot_seq: 2,
-          light_depth: 0,
-          light_dropped: 0,
-          heavy_depth: 0,
-          heavy_dropped: 4,
-          heavy_completed: 11,
-          heavy_failed: 0,
-        }),
+        jobFrame("bundle_build", "block-common", "end"),
       );
     });
     await waitFor(() => expect(queueCalls).toBeGreaterThan(beforeCalls));
+    // The lanes come from /queues alone.
+    expect(api.calls.some((c) => c.path === "/jobs")).toBe(false);
   });
 
   it("wires Gateway Activity traffic split (device vs exclude_device + pagination) and Performance (cache hit rate, p50/p99, router CPU/memory)", async () => {
@@ -975,21 +984,6 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
         }),
       },
       { method: "GET", path: "/queues", body: [] },
-      {
-        method: "GET",
-        path: "/jobs",
-        body: {
-          snapshot_epoch: "ep-1",
-          snapshot_seq: 1,
-          light_depth: 0,
-          light_dropped: 0,
-          heavy_depth: 0,
-          heavy_dropped: 0,
-          heavy_completed: 0,
-          heavy_failed: 0,
-          heavy_running: null,
-        },
-      },
       { method: "GET", path: "/alert-kinds", body: [] },
       { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
       {
@@ -1171,21 +1165,6 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
         },
       },
       { method: "GET", path: "/queues", body: [] },
-      {
-        method: "GET",
-        path: "/jobs",
-        body: {
-          snapshot_epoch: "ep-1",
-          snapshot_seq: 1,
-          light_depth: 0,
-          light_dropped: 0,
-          heavy_depth: 0,
-          heavy_dropped: 0,
-          heavy_completed: 0,
-          heavy_failed: 0,
-          heavy_running: null,
-        },
-      },
       { method: "GET", path: "/alert-kinds", body: [] },
       { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
       {
@@ -1394,21 +1373,6 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
       },
       { method: "GET", path: "/queues", body: [] },
       { method: "GET", path: "/alert-kinds", body: [] },
-      {
-        method: "GET",
-        path: "/jobs",
-        body: {
-          snapshot_epoch: "ep-1",
-          snapshot_seq: 1,
-          light_depth: 0,
-          light_dropped: 0,
-          heavy_depth: 0,
-          heavy_dropped: 0,
-          heavy_completed: 0,
-          heavy_failed: 0,
-          heavy_running: null,
-        },
-      },
     ]);
 
     const overview = renderLive("/");
@@ -1749,21 +1713,6 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
               dropped: { window_s: 21600, by_reason: {} },
             },
           ];
-        },
-      },
-      {
-        method: "GET",
-        path: "/jobs",
-        body: {
-          snapshot_epoch: "ep-1",
-          snapshot_seq: 1,
-          light_depth: 0,
-          light_dropped: 0,
-          heavy_depth: 0,
-          heavy_dropped: 0,
-          heavy_completed: 0,
-          heavy_failed: 0,
-          heavy_running: null,
         },
       },
       { method: "GET", path: "/alert-kinds", body: [] },

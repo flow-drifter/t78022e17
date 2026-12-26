@@ -97,7 +97,6 @@ describe("summarizeBackgroundQueues", () => {
 
     const summary = summarizeBackgroundQueues(
       queues,
-      { light_depth: 5, heavy_depth: 1, heavy_running: "bundle_build:block-common" },
       [
         { id: 77, kind: "dnssec_unavailable", state: "open", severity: "warning", title: "DNSSEC validation stalled" },
         { id: 78, kind: "lookup_provider_down", state: "resolved", severity: "warning", title: "Resolved alert" },
@@ -159,7 +158,6 @@ describe("summarizeBackgroundQueues", () => {
     ];
     const summary = summarizeBackgroundQueues(
       queues,
-      { light_depth: 2, heavy_depth: 0, heavy_running: null },
       [],
     );
     expect(summary.activeNow).toBe(2);
@@ -207,7 +205,7 @@ describe("summarizeBackgroundQueues", () => {
       }),
     ];
 
-    const summary = summarizeBackgroundQueues(queues, null, []);
+    const summary = summarizeBackgroundQueues(queues, []);
     // Heavy lane `full: 5` already totals `bundle_build` (3) + `feed_ingest` (2); only `attempts: 1` adds to it.
     expect(summary.droppedTotal).toBe(6);
     expect(summary.droppedByReason).toEqual([
@@ -226,29 +224,6 @@ describe("summarizeBackgroundQueues", () => {
     expect(summary.rows.find((r) => r.id === "feed_ingest")?.needsIntervention).toBe(false);
   });
 
-  it("derives activeNow consistently across both lanes from /jobs when /queues rows are absent", () => {
-    const busy = summarizeBackgroundQueues(
-      undefined,
-      { light_depth: 3, heavy_depth: 2, heavy_running: "feed_ingest:hagezi-tif" },
-      [],
-    );
-    // 3 active light jobs + (2 queued + 1 running) heavy jobs = 6 active.
-    expect(busy.activeNow).toBe(6);
-    expect(busy.lightInFlight).toBe(3);
-    expect(busy.heavyWaiting).toBe(2);
-    expect(busy.heavyRunning).toBe(true);
-
-    const idle = summarizeBackgroundQueues(
-      undefined,
-      { light_depth: 0, heavy_depth: 0, heavy_running: null },
-      [],
-    );
-    expect(idle.activeNow).toBe(0);
-    expect(idle.lightWaiting).toBe(0);
-    expect(idle.heavyWaiting).toBe(0);
-    expect(idle.heavyRunning).toBe(false);
-  });
-
   it("flags invalid_credentials as immediate critical intervention and includes the row in attentionRows", () => {
     const queues: QueueRow[] = [
       row({
@@ -260,7 +235,7 @@ describe("summarizeBackgroundQueues", () => {
       }),
     ];
 
-    const summary = summarizeBackgroundQueues(queues, null, []);
+    const summary = summarizeBackgroundQueues(queues, []);
     const lookupRow = summary.rows.find((r) => r.id === "lookup")!;
 
     expect(lookupRow.waitingReason).toBe("invalid_credentials");
@@ -295,7 +270,7 @@ describe("summarizeBackgroundQueues", () => {
       title: "Lookup provider rejected credentials",
     };
 
-    const summary = summarizeBackgroundQueues(queues, null, [authAlert]);
+    const summary = summarizeBackgroundQueues(queues, [authAlert]);
     const lookupRow = summary.rows.find((r) => r.id === "lookup")!;
 
     expect(lookupRow.alerts).toEqual([authAlert]);
@@ -324,7 +299,7 @@ describe("summarizeBackgroundQueues", () => {
       title: "Independent DNS checks paused",
     };
 
-    const summary = summarizeBackgroundQueues(queues, null, [pausedAlert]);
+    const summary = summarizeBackgroundQueues(queues, [pausedAlert]);
     const crosscheckRow = summary.rows.find((r) => r.id === "crosscheck")!;
 
     expect(crosscheckRow.alerts).toEqual([pausedAlert]);
@@ -352,7 +327,6 @@ describe("summarizeBackgroundQueues", () => {
           status: { state: "idle", waiting_reason: null },
         }),
       ],
-      null,
       [
         { id: 91, kind: "lookup_provider_auth_failed", state: "open", severity: "warning", title: "Auth failed" },
         { id: 92, kind: "crosscheck_paused", state: "open", severity: "warning", title: "Paused" },
@@ -376,7 +350,6 @@ describe("summarizeBackgroundQueues", () => {
           status: { state: "idle", waiting_reason: null },
         }),
       ],
-      null,
       [
         { id: 91, kind: "lookup_provider_auth_failed", state: "resolved", severity: "warning", title: "Auth failed" },
         { id: 92, kind: "crosscheck_paused", state: "resolved", severity: "warning", title: "Paused" },
@@ -415,7 +388,6 @@ describe("summarizeBackgroundQueues", () => {
           status: { state: "waiting", waiting_reason: reason },
         }),
       ),
-      null,
       [],
     );
 
@@ -436,7 +408,6 @@ describe("summarizeBackgroundQueues", () => {
           status: { state: "waiting", waiting_reason: reason },
         }),
       ),
-      null,
       [],
     );
 

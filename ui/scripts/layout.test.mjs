@@ -1545,19 +1545,6 @@ async function installLiveCoreStub(
     if (apiPath === "/references" && req.method() === "GET") {
       return json(200, { used_by: [], uses: [] });
     }
-    if (apiPath === "/jobs" && req.method() === "GET") {
-      return json(200, {
-        snapshot_epoch: "ep-1",
-        snapshot_seq: 1,
-        light_depth: 0,
-        light_dropped: 0,
-        heavy_depth: 0,
-        heavy_dropped: 0,
-        heavy_completed: 0,
-        heavy_failed: 0,
-        heavy_running: null,
-      });
-    }
     if (apiPath === "/metrics" && req.method() === "GET") {
       if (typeof data.metrics === "function") {
         return json(200, data.metrics(url));

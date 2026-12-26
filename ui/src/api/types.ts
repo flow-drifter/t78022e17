@@ -69,7 +69,6 @@ export type IdentityInfo = S["IdentityInfo"];
 export type Imported = S["Imported"];
 export type Issue = S["Issue"];
 export type JobEvent = S["JobEvent"];
-export type JobsView = S["JobsView"];
 export type LookupProviderDef = S["LookupProviderDef"];
 export type ModuleInfo = S["ModuleInfo"];
 export type Outcome = S["Outcome"];

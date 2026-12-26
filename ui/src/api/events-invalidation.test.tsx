@@ -1,4 +1,4 @@
-// Event-driven invalidation, first-open refresh, in-flight read preservation, and socket lifecycle.
+// Event-driven invalidation, first-open refresh, in-flight read preservation, job reports, and socket lifecycle.
 import * as React from "react";
 import { describe, expect, it, vi } from "vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
@@ -6,8 +6,9 @@ import { InfiniteQueryObserver, QueryClient, QueryClientProvider, QueryObserver,
 import { mockApi, type Call } from "@/test/mock-api";
 import { W5, capturedEvent } from "@/test/core-w5";
 import { alertFrame, feedRunFrame, jobFrame, truncatedAlertFrame, truncatedRunFrame, type AlertLike } from "@/test/events";
-import { applyEvent, invalidateAll, invalidateFresh, keptByEvents, lancaEventOf, sessionCheck, useConnection, useEventStream, type UiEvent } from "@/api/events";
+import { applyEvent, invalidateAll, invalidateFresh, keptByEvents, lancaEventOf, sessionCheck, useConnection, useEventStream, useJobReports, type UiEvent } from "@/api/events";
 import { client, unwrap } from "@/api/http";
+import { nextOrder } from "@/api/order";
 import { qk, useAlertMutation, useAlerts, useAttention, useEntities, useFeedResolved, useFeedStatuses, useIdentity, useOpenAlerts } from "@/api/queries";
 import { session, WS_SESSION_ENDED } from "@/api/session";
 import { makeQueryClient } from "@/lib/query-client";
@@ -206,7 +207,6 @@ describe("first-open refresh and kept-fresh event map", () => {
       [...qk.dnssecResults, "all"],
       qk.dnssecQueue,
       qk.metricsRange(["queries"], "2026-11-24T00:00:00Z", "2026-11-24T01:00:00Z", "all"),
-      qk.jobs,
       qk.browserLists,
       qk.bundleStatus,
       qk.bundle("block-common", "status"),
@@ -629,5 +629,67 @@ describe("event socket lifecycle, session confirmation, and reconnect suppressio
     await pause(80);
     expect(gets(calls, "/session")).toHaveLength(beforeCached);
     h2.unmount();
+  });
+});
+
+describe("job event invalidation and report retention", () => {
+  it("invalidates targeted bundle status, and refreshes all statuses on dropped > 0", () => {
+    const qcBuild = new QueryClient();
+    qcBuild.setQueryData(qk.bundle("block-common", "status"), { x: 1 });
+    qcBuild.setQueryData(qk.bundle("other", "status"), { x: 1 });
+    applyEvent(qcBuild, jobFrame("bundle_build", "block-common", "end"));
+    expect(qcBuild.getQueryState(qk.bundle("block-common", "status"))?.isInvalidated).toBe(true);
+    expect(qcBuild.getQueryState(qk.bundle("other", "status"))?.isInvalidated).toBe(false);
+
+    const qcDrop = new QueryClient();
+    const keys = [
+      qk.bundle("other", "status"),
+      qk.bundleStatus,
+      qk.feedStatus,
+      qk.feed("f", "status"),
+      qk.feed("f", "runs"),
+      qk.providerStatus,
+      qk.provider("p", "status"),
+    ];
+    const untouched = [qk.bundle("other", "versions"), qk.edgeStatus("e1")];
+    for (const k of [...keys, ...untouched]) qcDrop.setQueryData(k, { x: 1 });
+
+    applyEvent(qcDrop, jobFrame("feed_ingest", "x", "end"));
+    expect(keys.some((k) => qcDrop.getQueryState(k)?.isInvalidated)).toBe(false);
+
+    applyEvent(qcDrop, jobFrame("feed_ingest", "x", "end", { dropped: 1 }));
+    for (const k of keys) expect(qcDrop.getQueryState(k)?.isInvalidated, JSON.stringify(k)).toBe(true);
+    for (const k of untouched) expect(qcDrop.getQueryState(k)?.isInvalidated, JSON.stringify(k)).toBe(false);
+  });
+
+  it("retains at most 50 job reports per job key, keeping the latest report at the end", () => {
+    mockApi();
+    const qc = new QueryClient();
+    const since = nextOrder();
+    const { result, unmount } = renderHook(
+      () => {
+        useEventStream(true);
+        return useJobReports(since, (j) => j.kind === "bundle_build");
+      },
+      { wrapper: makeWrapper(qc) },
+    );
+    openSocket();
+
+    act(() => {
+      for (let i = 0; i < 60; i++) {
+        socket().emit(jobFrame("bundle_build", `b-${i}`, "start"));
+      }
+      // Update an already-retained job (b-30) and verify it moves to the end without duplicating.
+      socket().emit(jobFrame("bundle_build", "b-30", "end"));
+    });
+
+    const jobIds = result.current.map((r) => r.job);
+    expect(result.current).toHaveLength(50);
+    expect(new Set(jobIds).size).toBe(50);
+    expect(jobIds).not.toContain("bundle_build:b-5");
+    expect(jobIds.filter((j) => j === "bundle_build:b-30")).toHaveLength(1);
+    expect(result.current.at(-1)?.job).toBe("bundle_build:b-30");
+    expect(result.current.at(-1)?.phase).toBe("end");
+    unmount();
   });
 });

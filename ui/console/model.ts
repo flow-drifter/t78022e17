@@ -69,7 +69,6 @@ import type {
   ClientView,
   DeviceView,
   IdentityInfo,
-  JobsView,
   NetworkView,
   StatusView,
   PolicyRow,
@@ -1555,8 +1554,7 @@ export function session() {
       const queuesReply = handle(state, "GET", "/queues", queueParams, undefined, clock);
       return {
         core,
-        jobs: api("/jobs") as JobsView,
-        queues: queuesReply.status >= 400 ? [] : (queuesReply.body as QueueRow[]),
+        queues: queuesReply.status >= 400 ? undefined : (queuesReply.body as QueueRow[]),
         alertKinds: api("/alert-kinds") as AlertKindView[],
         chart: metricsReply.status >= 400 ? emptyChart(active) : (metricsReply.body as Chart),
       };

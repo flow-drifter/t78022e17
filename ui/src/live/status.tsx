@@ -10,7 +10,6 @@ import {
 } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useAlertKinds, useOpenAlerts } from "@/api/queries/alerts";
-import { useJobs } from "@/api/queries/core";
 import { useEdges } from "@/api/queries/edges";
 import { useMetricsRange, useQueues } from "@/api/queries/metrics";
 import type { Alert, Chart, EdgeView } from "@/api/types";
@@ -202,7 +201,7 @@ function LiveBackgroundJobsRow({
   onResetRange: (next: TimeSpan) => void;
 }>) {
   const needsAttention = queueSummary.attentionRows.length > 0 || queueSummary.relatedAlerts.length > 0;
-  const rows = buildQueueFacts(queueSummary, historical);
+  const rows = buildQueueFacts(queueSummary, { historical, loading: queuesLoading });
 
   let summary: ReactNode;
   if (queuesError) {
@@ -462,7 +461,6 @@ export function LiveSystemStatus({
     keepPrevious,
     refetchInterval: range.hours ? undefined : QUEUE_LIVE_REFRESH_MS,
   });
-  const jobsQuery = useJobs();
   const alertKindsQuery = useAlertKinds();
   const openAlertsQuery = useOpenAlerts();
   const edgesQuery = useEdges();
@@ -500,8 +498,8 @@ export function LiveSystemStatus({
     [alertKindsQuery.data],
   );
   const queueSummary = useMemo(
-    () => summarizeBackgroundQueues(queuesQuery.data, jobsQuery.data, openAlerts),
-    [queuesQuery.data, jobsQuery.data, openAlerts],
+    () => summarizeBackgroundQueues(queuesQuery.data, openAlerts),
+    [queuesQuery.data, openAlerts],
   );
 
   const rssLabel = historical ? "Core resident memory (at range end)" : "Core resident memory";
