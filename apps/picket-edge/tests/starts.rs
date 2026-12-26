@@ -292,14 +292,28 @@ async fn answers(r: &Running) -> std::net::SocketAddr {
     addr
 }
 
-/// Whether a client's query to `addr` finds nobody there.
+/// Whether a client's query to `addr` finds nobody there. Asked again like a client does: the query or
+/// the kernel's refusal can get lost.
 async fn no_answer(addr: std::net::SocketAddr) -> bool {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     socket.connect(addr).await.unwrap();
     let query = Q::new("allowed.example", 1).bytes();
-    socket.send(&query).await.unwrap();
-    let reply = tokio::time::timeout(T, socket.recv(&mut [0; 512])).await.unwrap();
-    reply.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+    let refused = |e: std::io::Error| e.kind() == std::io::ErrorKind::ConnectionRefused;
+    let ask = async {
+        loop {
+            // An earlier query's refusal can come as this one is sent.
+            if let Err(e) = socket.send(&query).await {
+                return refused(e);
+            }
+            let wait = std::time::Duration::from_secs(1);
+            if let Ok(reply) = tokio::time::timeout(wait, socket.recv(&mut [0; 512])).await {
+                return reply.is_err_and(refused);
+            }
+        }
+    };
+    tokio::time::timeout(T, ask)
+        .await
+        .expect("an answer or a refusal")
 }
 
 /// Whether the edge's data directory, with all in it, takes writes.
