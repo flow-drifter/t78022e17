@@ -194,6 +194,13 @@ impl Entry {
         self.value.ttl().unwrap_or(0)
     }
 
+    /// The entry's age at `now` in whole seconds, while it may still be served: within its TTL,
+    /// or less than `stale_max_s` past it.
+    pub fn servable_age(&self, now: Instant, stale_max_s: u32) -> Option<u32> {
+        let age = self.value.age_s(now);
+        (u64::from(age) < u64::from(self.ttl()) + u64::from(stale_max_s)).then_some(age)
+    }
+
     /// Counts a hit served `elapsed` after the answer arrived; true when the entry is due for a
     /// prefetch: `min_hits` hits during the last 10 % of its TTL (edge.md §8). The caller then
     /// starts one with [`Self::try_refresh`].
@@ -322,15 +329,14 @@ impl DnsCache {
         now: Instant,
         stale_max_s: u32,
     ) -> Lookup {
-        if entry.epoch == epoch {
-            let age = entry.value.age_s(now);
-            let ttl = entry.ttl();
-            if age < ttl {
-                return Lookup::Fresh { entry, age };
-            }
-            if u64::from(age) < u64::from(ttl) + u64::from(stale_max_s) {
-                return Lookup::Expired { entry, age };
-            }
+        if entry.epoch == epoch
+            && let Some(age) = entry.servable_age(now, stale_max_s)
+        {
+            return if age < entry.ttl() {
+                Lookup::Fresh { entry, age }
+            } else {
+                Lookup::Expired { entry, age }
+            };
         }
         // A flush or refresh can replace the entry between reading it and deciding to evict it.
         self.cache.remove_if(key, |current| Arc::ptr_eq(current, &entry));
@@ -513,6 +519,22 @@ mod tests {
         assert_eq!(c.settings().stale_max_s, 86_400);
         assert!(matches!(c.get(&key, later, 0), Lookup::Miss));
         assert!(c.is_empty());
+    }
+
+    /// An entry is servable until `stale_max_s` past its 300 s TTL, and no longer at that instant.
+    #[test]
+    fn an_entry_is_servable_until_the_stale_deadline() {
+        let received = Instant::now();
+        let entry = Entry::new(value(received), "up".into(), 0);
+        let age = |ms, stale_max_s| {
+            entry.servable_age(received + std::time::Duration::from_millis(ms), stale_max_s)
+        };
+        assert_eq!(age(299_999, 0), Some(299), "within the TTL");
+        assert_eq!(age(300_000, 0), None, "no stale window");
+        assert_eq!(age(300_000, 10), Some(300));
+        assert_eq!(age(309_999, 10), Some(309), "the window's last moment");
+        assert_eq!(age(310_000, 10), None, "at the deadline");
+        assert_eq!(age(400_000, 10), None, "past it");
     }
 
     /// An answer for `www.example. IN A`: `rcode`, an address with the TTL `ttl` if given, and an
