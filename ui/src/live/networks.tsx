@@ -1688,6 +1688,18 @@ function policyOver(draft: NetworkPolicyDraft, saved: PolicyFields): PolicyField
   return changesDependents ? normalizePolicy(merged) : merged;
 }
 
+/**
+ * The draft as far as it still counts, and as far as it holds something to save. It can differ only in settings that
+ * don't apply, such as a confirmation chosen before a switch to Monitor. It is kept then for the switch back, but
+ * holds nothing to save, and gives way to a policy saved since.
+ */
+function draftState(draft: NetworkPolicyDraft | null, saved: PolicyFields) {
+  if (!draft) return { current: null, unsaved: null };
+  const base = policyFields(draft.base);
+  if (!sameJson(normalizePolicy(draft.fields), normalizePolicy(base))) return { current: draft, unsaved: draft };
+  return { current: sameJson(base, saved) ? draft : null, unsaved: null };
+}
+
 function describePolicy(p: PolicyFields): string {
   const full = p.destination !== "off" && p.on_full === "servfail" ? " · SERVFAIL when set is full" : "";
   return `Firewall: ${formatFirewallSummary(p)}${full}`;
@@ -1711,6 +1723,8 @@ function NetworkPolicyEditor({
   const canFullEdit = policyRow.editable && !policyRow.off_only;
   const canTurnOffOnly = policyRow.editable && policyRow.off_only;
   const savedIsDefault = isDefaultNetworkPolicy(saved);
+  const { current, unsaved } = draftState(draft, saved);
+  const edits = canFullEdit ? unsaved : null;
 
   function resetDraft() {
     setDraft(null);
@@ -1721,11 +1735,11 @@ function NetworkPolicyEditor({
 
   function patchDraft(patch: Partial<PolicyFields>) {
     if (!canFullEdit) return;
-    const base = draft?.base ?? policyRow.policy;
-    const fields = { ...(draft?.fields ?? saved), ...patch };
+    const base = current?.base ?? policyRow.policy;
+    const fields = { ...(current?.fields ?? saved), ...patch };
     if (sameJson(normalizePolicy(fields), normalizePolicy(policyFields(base)))) {
-      resetDraft();
-      return;
+      setConflict(false);
+      setReloadError("");
     }
     setActionError("");
     setDraft({ base, fields });
@@ -1737,9 +1751,9 @@ function NetworkPolicyEditor({
     granularity,
     on_full: onFull,
     confirm_before_answer: confirmBeforeAnswer,
-  } = draft?.fields ?? saved;
+  } = current?.fields ?? saved;
 
-  const hasLocalEdits = canFullEdit && draft !== null;
+  const hasLocalEdits = edits !== null;
   const needsReconfirm = Boolean(policyRow.suspended) && canFullEdit;
 
   async function savePolicyPayload(base: NetworkPolicy, policy: NetworkPolicy, successNotice: string) {
@@ -1752,7 +1766,7 @@ function NetworkPolicyEditor({
       resetDraft();
       notify(successNotice);
     } catch (e) {
-      if (draft && isIntentChangedError(e)) {
+      if (edits && isIntentChangedError(e)) {
         setConflict(true);
         await reloadPolicy();
       }
@@ -1776,8 +1790,8 @@ function NetworkPolicyEditor({
 
   async function handleSave() {
     await savePolicyPayload(
-      draft?.base ?? policyRow.policy,
-      draft ? policyOver(draft, policyFields(draft.base)) : saved,
+      edits?.base ?? policyRow.policy,
+      edits ? policyOver(edits, policyFields(edits.base)) : saved,
       needsReconfirm && !hasLocalEdits ? "Network policy confirmed" : "Network policy saved",
     );
   }
@@ -1854,13 +1868,13 @@ function NetworkPolicyEditor({
           </Note>
         </div>
       )}
-      {conflict && hasLocalEdits && (
+      {conflict && edits && (
         <EntityConflictBanner
           title="Network policy changed elsewhere"
           message={
             stale || reloading
               ? "Someone saved this network’s policy after you started editing. Your edits are kept."
-              : `Someone saved this network’s policy after you started editing. Now saved: ${describePolicy(saved)}. With your edits over it: ${describePolicy(policyOver(draft, saved))}.`
+              : `Someone saved this network’s policy after you started editing. Now saved: ${describePolicy(saved)}. With your edits over it: ${describePolicy(policyOver(edits, saved))}.`
           }
           busy={stale || savePolicy.isPending}
           reloading={reloading}
@@ -1868,7 +1882,7 @@ function NetworkPolicyEditor({
           onReload={() => void reloadPolicy().then((loaded) => loaded && resetDraft())}
           onOverwrite={() =>
             void runAction(() =>
-              savePolicyPayload(policyRow.policy, policyOver(draft, saved), "Network policy saved"),
+              savePolicyPayload(policyRow.policy, policyOver(edits, saved), "Network policy saved"),
             )
           }
         />
@@ -1890,12 +1904,7 @@ function NetworkPolicyEditor({
               value={destination}
               disabled={!canFullEdit}
               options={options(FW_MODE)}
-              onChange={(v) =>
-                patchDraft({
-                  destination: v === "enforce" || v === "monitor" ? v : "off",
-                  ...(v !== "enforce" ? { confirm_before_answer: false } : {}),
-                })
-              }
+              onChange={(v) => patchDraft({ destination: v === "enforce" || v === "monitor" ? v : "off" })}
             />
           </div>
           {destination !== "off" && (
@@ -1903,9 +1912,7 @@ function NetworkPolicyEditor({
               <Toggle
                 label="Admit entries from DNS answers"
                 value={addEntries}
-                onChange={(next) =>
-                  patchDraft({ add_entries: next, ...(next ? {} : { confirm_before_answer: false }) })
-                }
+                onChange={(next) => patchDraft({ add_entries: next })}
               />
               {addEntries ? (
                 <>
