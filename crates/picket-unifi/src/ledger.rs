@@ -227,6 +227,10 @@ pub struct PriorValues {
     /// Prior `setting/ntp` configuration before Picket modified it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ntp: Option<NtpSetting>,
+    /// The `setting/ntp` values Picket wrote, or tried to, over `ntp`. Any other value is an
+    /// administrator's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ntp_written: Vec<NtpSetting>,
     /// Preserved unknown fields for forward/backward rollback compatibility.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -234,7 +238,7 @@ pub struct PriorValues {
 
 impl PriorValues {
     pub fn is_empty(&self) -> bool {
-        self.wan_slas.is_empty() && self.ntp.is_none() && self.extra.is_empty()
+        self.wan_slas.is_empty() && self.ntp.is_none() && self.ntp_written.is_empty() && self.extra.is_empty()
     }
 }
 

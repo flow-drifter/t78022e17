@@ -142,7 +142,7 @@ enum Commands {
         /// Override backstop.api_key_file from config.
         #[arg(long)]
         api_key_file: Option<PathBuf>,
-        /// Also restore prior UniFi NTP settings (or "auto" if no prior state was recorded).
+        /// Also restore the UniFi NTP setting from before the guard, if it still has the guard's.
         #[arg(long)]
         restore_ntp: bool,
     },
