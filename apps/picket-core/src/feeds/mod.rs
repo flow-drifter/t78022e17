@@ -528,6 +528,46 @@ fn recompute_due_in(i: &mut Inner, provider: &str, now: Timestamp) {
     p.due = Some(next_due);
 }
 
+/// The clock was set back since a provider's last check: that check and the times counted from it
+/// move back to now with the clock, or no check would run, nor "Check now", until the clock is there
+/// again.
+fn follow_clock_back(i: &mut Inner, now: Timestamp) {
+    let longest = picket_api::time::saturating_add(now, crate::modules::download::dates::MAX_COOLDOWN);
+    for until in i.pauses.values_mut() {
+        *until = (*until).min(longest);
+    }
+    let ahead: Vec<(String, jiff::SignedDuration)> = i
+        .providers
+        .iter()
+        .filter_map(|(id, p)| Some((id.clone(), p.last_check?.duration_since(now))))
+        .filter(|(_, by)| by.is_positive())
+        .collect();
+    for (id, by) in ahead {
+        let back = |t: &mut Option<Timestamp>| *t = t.map(|t| picket_api::time::saturating_sub(t, by));
+        if let Some(p) = i.providers.get_mut(&id) {
+            for t in [
+                &mut p.last_check,
+                &mut p.ask,
+                &mut p.retry_at,
+                &mut p.route_retry_at,
+            ] {
+                back(t);
+            }
+            p.trigger_next = match &p.def {
+                Some(def) => schedule::trigger_next(&def.trigger, now, p.last_check),
+                None => None,
+            };
+        }
+        for f in i.feeds.values_mut() {
+            if f.def.as_ref().and_then(|d| d.provider.as_ref()) == Some(&id) {
+                back(&mut f.ask);
+                back(&mut f.floor);
+            }
+        }
+        recompute_due_in(i, &id, now);
+    }
+}
+
 fn schedule_retry_delay(attempts: u32) -> jiff::SignedDuration {
     let secs = 1i64 << attempts.saturating_sub(1).min(6);
     jiff::SignedDuration::from_secs(secs.min(60))
@@ -1910,7 +1950,11 @@ impl Feeds {
     /// rate-limit pause of its scope: a server's cooldown holds "Check now" too).
     pub fn trigger_provider(&self, state: &SharedState, provider: &str, cause: Cause) -> Triggered {
         let now = self.clock.now();
-        match self.with(|i| start_decision(self.registry(), i, provider, cause, now)) {
+        let decided = self.with(|i| {
+            follow_clock_back(i, now);
+            start_decision(self.registry(), i, provider, cause, now)
+        });
+        match decided {
             None => Triggered::Unknown,
             Some(Err(r)) => {
                 self.claims.wake.notify_one();
@@ -2211,6 +2255,7 @@ impl Feeds {
     /// imports and failed schedule writes whose retry is due; and when the loop should wake next.
     fn take_due(&self, now: Timestamp) -> DueWork {
         self.with(|i| {
+            follow_clock_back(i, now);
             let pauses = i.pauses.clone();
             let mut due = Vec::new();
             let mut manual = Vec::new();
@@ -3498,7 +3543,9 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
             // `next_ask_at`) must still trigger `Cause::Edit` on the initial reload.
             f.restored = st.last_check_at.is_some();
             f.ask = st.next_ask_at;
-            f.floor = schedule::expires_floor(st.last_download_at, st.expires_s).filter(|_| !st.owes_run());
+            // None from a download dated by a clock that was ahead.
+            f.floor = schedule::expires_floor(st.last_download_at.filter(|t| *t <= now), st.expires_s)
+                .filter(|_| !st.owes_run());
         }
         for (n, (id, st)) in pstates.into_iter().enumerate() {
             restore_provider(i, n, id, &st, now);
@@ -3544,7 +3591,8 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
         }
     }
     for feed in owed {
-        if let Some(provider) = state.feeds.def(&feed).and_then(|d| d.provider) {
+        let def = state.feeds.def(&feed).filter(|d| d.enabled);
+        if let Some(provider) = def.and_then(|d| d.provider) {
             state.feeds.want_now(&provider, Cause::Trigger);
         }
     }
