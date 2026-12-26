@@ -305,6 +305,7 @@ mod tests {
             ssd_mount: crate::platform::SsdMount::FallbackParent,
             release_keys: vec![],
             notes: vec![],
+            unread: None,
         }
     }
 
