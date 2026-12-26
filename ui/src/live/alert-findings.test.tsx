@@ -215,6 +215,43 @@ describe("Non-traffic security findings (#1203)", () => {
   });
 });
 
+describe("A device that reached a blocked name", () => {
+  it("shows the connection and the rule that blocks the name", async () => {
+    const detail = makeDetail({
+      id: 150,
+      kind: "blocked_name_reached",
+      area: "traffic",
+      edge: "e1",
+      title: "A sensor saw Laptop reach ads.example, which Picket blocks for it",
+      details: {
+        name: "ads.example",
+        server: "192.0.2.7",
+        port: 443,
+        source_addr: "192.168.1.50",
+        profile: "kids",
+        bundle: "ads",
+        key: "||ads.example^",
+        last: "2026-12-19T09:58:00Z",
+      },
+    });
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [detail.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/150", body: detail },
+    ]);
+
+    renderLive("/alerts/150");
+
+    const section = (await screen.findByRole("heading", { name: "Connection" })).closest("section") as HTMLElement;
+    for (const shown of ["192.0.2.7", "443", "192.168.1.50"]) {
+      expect(within(section).getByText(shown)).toBeInTheDocument();
+    }
+    expect(within(section).getByRole("link", { name: "kids" })).toHaveAttribute("href", expect.stringContaining("/profiles/kids"));
+    expect(within(section).getByRole("link", { name: "ads" })).toHaveAttribute("href", expect.stringContaining("/bundles/ads"));
+    expect(within(section).getByText("Rule")).toBeInTheDocument();
+    expect(within(section).getByText("Latest connection")).toBeInTheDocument();
+  });
+});
+
 describe("LAN CA and trust store findings (#1203)", () => {
   it("renders lanca_listener_other_root with listeners, root, unsynchronised clock, guidance, and LAN CA link", async () => {
     const detail = makeDetail({

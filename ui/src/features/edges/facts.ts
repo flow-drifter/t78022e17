@@ -171,6 +171,8 @@ export interface Condition {
   since: string | null;
   /** The edge's own words about it, when it gave any. */
   detail: string | null;
+  /** Whether Core rates it critical. */
+  critical: boolean;
 }
 
 const text = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null);
@@ -197,7 +199,7 @@ export function conditionsOf(raw: unknown): Condition[] {
       // Why the edge can't use its secrets, in words rather than its code.
       const reason = kind === "secrets_unavailable" ? text((r.detail as { reason?: unknown } | null | undefined)?.reason) : null;
       const detail = reason ? `${term(SECRETS_UNAVAILABLE_REASON, reason).label}. ${term(SECRETS_UNAVAILABLE_REASON, reason).help ?? ""}`.trim() : detailText(r.detail);
-      return kind ? { kind, key: text(r.key), since: text(r.since), detail } : null;
+      return kind ? { kind, key: text(r.key), since: text(r.since), detail, critical: r.severity === "critical" } : null;
     })
     .filter((c): c is Condition => c !== null);
 }
@@ -236,18 +238,6 @@ export function conditionWords(c: Condition): { title: string; effect: string } 
   const effect = [t.help, c.detail ? `The edge says: ${c.detail}` : null].filter(Boolean).join(" ");
   return { title, effect: effect || "The edge reports this condition without saying more." };
 }
-
-/** Conditions that stop part of the edge's work rather than degrade it. */
-const CRITICAL = new Set([
-  "upstream_down",
-  "listener_failed",
-  "redirect_missing",
-  "helper_disabled",
-  "fw_catch_all",
-  "fw_layout_unknown",
-  "unifi_assignment",
-]);
-export const conditionTone = (kind: string): "critical" | "attention" => (CRITICAL.has(kind) ? "critical" : "attention");
 
 /**
  * Where an edge's diagnostics go (#248), in words: on its SSD, or in the system journal (on UniFi,

@@ -1,7 +1,6 @@
 // Edge status facts, feed state precedence, import mismatch rules, lookup scope refusals, and path updates.
 import { describe, expect, it } from "vitest";
 import {
-  conditionTone,
   conditionWords,
   conditionsOf,
   connectionWords,
@@ -50,14 +49,15 @@ describe("edge facts and release wording", () => {
 
   it("reads conditions, secrets_unavailable explanations, tones, diagnostics destination, and connection wording", () => {
     const conds = conditionsOf([
-      { kind: "upstream_down", key: "cf", since: "2026-12-01T00:00:00Z", detail: "timeout" },
+      { kind: "upstream_down", key: "cf", since: "2026-12-01T00:00:00Z", detail: "timeout", severity: "warning" },
       { kind: "secrets_unavailable", detail: { reason: "key_lost" } },
       { kind: "secrets_unavailable", detail: { reason: "key_unreadable" } },
       { kind: "" },
+      { kind: "start_fallback", severity: "critical" },
     ]);
-    expect(conds).toHaveLength(3);
-    expect(conditionTone("upstream_down")).toBe("critical");
-    expect(conditionTone("secrets_unavailable")).toBe("attention");
+    expect(conds).toHaveLength(4);
+    // How severe a condition is comes from Core.
+    expect(conds.map((c) => c.critical)).toEqual([false, false, false, true]);
     expect(conditionWords(conds[0]!).title).toContain("cf");
     expect(conditionWords(conds[0]!).effect).toContain("The edge says: timeout");
     expect(conds[1]!.detail).toContain("Its secrets key was lost.");

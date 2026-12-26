@@ -3226,6 +3226,10 @@ export type EdgeStatusView = {
     ap_guard: {
         [key: string]: ApGuardResult;
     };
+    /**
+     * Its conditions as last reported (`[{kind, key?, since, detail?, severity}]`), each with the
+     * severity of the alert it raises (`critical` or `warning`); null for a kind that raises none.
+     */
     conditions: Array<unknown>;
     /**
      * The config core serves the edge now (its id: what the edge reports running).

@@ -4,7 +4,6 @@ import { useFlushEdgeCache } from "@/api/queries/edges";
 import type { ActivationFailure, Alert, EdgeStatusView } from "@/api/types";
 import {
   conditionsOf,
-  conditionTone,
   conditionWords,
   diagLogWords,
   eventWords,
@@ -613,7 +612,7 @@ export function EdgeConditionsAndAlertsSection({
         <Section title="Open conditions">
           {conditions.map((c) => {
             const words = conditionWords(c);
-            const isCritical = conditionTone(c.kind) === "critical";
+            const isCritical = c.critical;
             const matchedAlert = findMatchingConditionAlert(edgeId, c, openAlerts);
             return (
               <Note

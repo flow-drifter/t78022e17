@@ -57,22 +57,82 @@ export function uncheckedWords(decision: string | undefined, reason: unknown, un
   };
 }
 
+/** What a lookup gave instead of a verdict, by the record's `lookups[].verdict`. */
+const NO_VERDICT: Record<string, string> = {
+  timeout: "did not answer in time",
+  error: "could not be asked, or its answer was an error",
+  rejected: "rejected the request, or is paused after rejecting an earlier one",
+  unknown: "had no verdict on the name",
+};
+
+type Lookups = readonly { provider: string; verdict: string | null }[];
+
+function wordsWithoutReason(decision: string | undefined, by: string): ReasonWords {
+  if (decision === "allow") return { short: "No rule matched", sentence: `No rule of the bundles ${by} uses matched, so the query was answered normally.` };
+  if (decision === "refused") return { short: "Not admitted", sentence: "The edge refused the query: the source or the query was not admitted." };
+  if (decision === "servfail") return { short: "No answer", sentence: "No answer could be produced, so the device got SERVFAIL." };
+  return { short: "Not reported", sentence: "The edge did not report what decided this query." };
+}
+
+function lookupWords(decision: string | undefined, r: Reason, by: string, where: string, lookups: Lookups | undefined): ReasonWords {
+  const p = r.provider ?? "a lookup provider";
+  const subject = r.provider ? { kind: "provider" as const, id: r.provider } : undefined;
+  if (decision !== "block") return { short: "Lookup provider", subject, sentence: `The lookup provider ${p} decided this query.${where}` };
+  const failed = NO_VERDICT[lookups?.find((l) => l.provider === r.provider)?.verdict ?? ""];
+  if (failed) {
+    return {
+      short: "No lookup verdict",
+      subject,
+      sentence: `The lookup provider ${p} ${failed}, and ${by} blocks a query when this lookup gives no verdict (fail mode closed).`,
+    };
+  }
+  return {
+    short: "Lookup provider",
+    subject,
+    sentence: `The lookup provider ${p} gave a block verdict before the answer was sent, so the query was blocked.${where}`,
+  };
+}
+
+function bundleWords(decision: string | undefined, r: Reason, bundle: string, by: string, where: string): ReasonWords {
+  const subject = { kind: "bundle" as const, id: bundle };
+  const key = r.key ? ` on the entry ${r.key}` : "";
+  const part = r.cold ? " The entry is in the bundle's on-disk part." : "";
+  if (decision === "block")
+    return { short: "Block bundle", subject, sentence: `The block bundle ${bundle} matched${key}, and ${by} uses that bundle, so the query was blocked.${where}${part}` };
+  // Step 3 with an answer: an exception rule inside a block bundle let the name past that bundle
+  // only (edge dns/filter.rs `ladder`: the other block bundles were still read, and none blocked).
+  if (decision === "allow" && r.step === 3)
+    return {
+      short: "Exception rule",
+      subject,
+      sentence: `An exception rule in the block bundle ${bundle} matched${key}, which passes the name over that bundle only. No other block bundle of ${by} blocked it, so the query was answered.${where}${part}`,
+    };
+  if (decision === "allow")
+    return { short: "Allow bundle", subject, sentence: `The allow bundle ${bundle} matched${key}, so the query was answered even if a block bundle lists the name.${where}${part}` };
+  if (decision === "rewrite") return { short: "Rewrite rule", subject, sentence: `A rule of the bundle ${bundle} matched${key} and replaced the answer.${where}${part}` };
+  return { short: "Bundle", subject, sentence: `The bundle ${bundle} matched${key}.${where}${part}` };
+}
+
+/** Where it matched, when that wasn't the name asked for. */
+function whereMatched(r: Reason): string {
+  if (!r.stage || r.stage === "query") return "";
+  const value = r.value ? ` (${r.value})` : "";
+  return ` It matched ${stageText(r.stage)}${value}, not the name asked for.`;
+}
+
 /**
  * Why a query got its decision. `decision` is the record's; the reason alone does not say whether
- * a bundle allowed or blocked.
+ * a bundle allowed or blocked, nor whether a lookup gave a verdict: `lookups` does.
  */
-export function reasonWords(decision: string | undefined, reason: unknown, profile?: string | null): ReasonWords {
+export function reasonWords(
+  decision: string | undefined,
+  reason: unknown,
+  profile?: string | null,
+  lookups?: Lookups,
+): ReasonWords {
   const r = asReason(reason);
   const by = profile ? `the profile ${profile}` : "the profile";
-  if (!r) {
-    if (decision === "allow") return { short: "No rule matched", sentence: `No rule of the bundles ${by} uses matched, so the query was answered normally.` };
-    if (decision === "refused") return { short: "Not admitted", sentence: "The edge refused the query: the source or the query was not admitted." };
-    if (decision === "servfail") return { short: "No answer", sentence: "No answer could be produced, so the device got SERVFAIL." };
-    return { short: "Not reported", sentence: "The edge did not report what decided this query." };
-  }
-  const value = r.value ? ` (${r.value})` : "";
-  const where = r.stage && r.stage !== "query" ? ` It matched ${stageText(r.stage)}${value}, not the name asked for.` : "";
-  const key = r.key ? ` on the entry ${r.key}` : "";
+  if (!r) return wordsWithoutReason(decision, by);
   if (r.kind === "temp_allow" || r.allow_id) {
     return {
       short: "Temporary allow",
@@ -80,37 +140,9 @@ export function reasonWords(decision: string | undefined, reason: unknown, profi
       sentence: "A temporary allow let this through: the device had allowed the blocked name for itself for a limited time.",
     };
   }
-  if (r.kind === "lookup" || r.provider) {
-    const p = r.provider ?? "a lookup provider";
-    return {
-      short: "Lookup provider",
-      subject: r.provider ? { kind: "provider", id: r.provider } : undefined,
-      sentence:
-        decision === "block"
-          ? `The lookup provider ${p} gave a block verdict before the answer was sent, so the query was blocked.${where}`
-          : `The lookup provider ${p} decided this query.${where}`,
-    };
-  }
+  if (r.kind === "lookup" || r.provider) return lookupWords(decision, r, by, whereMatched(r), lookups);
   if (r.kind === "forward") return { short: "Forward zone", sentence: "A forward zone answered this query. Filtering rules did not decide it." };
   if (r.kind === "local") return { short: "Answered by the edge", sentence: "The edge answers this special name itself. Filtering rules did not decide it." };
-  if (r.bundle) {
-    const subject = { kind: "bundle" as const, id: r.bundle };
-    const part = r.cold ? " The entry is in the bundle's on-disk part." : "";
-    if (decision === "block")
-      return { short: "Block bundle", subject, sentence: `The block bundle ${r.bundle} matched${key}, and ${by} uses that bundle, so the query was blocked.${where}${part}` };
-    // Step 3 with an answer: an exception rule inside a block bundle let the name past that bundle
-    // only (edge dns/filter.rs `ladder`: the other block bundles were still read, and none blocked).
-    if (decision === "allow" && r.step === 3)
-      return {
-        short: "Exception rule",
-        subject,
-        sentence: `An exception rule in the block bundle ${r.bundle} matched${key}, which passes the name over that bundle only. No other block bundle of ${by} blocked it, so the query was answered.${where}${part}`,
-      };
-    if (decision === "allow")
-      return { short: "Allow bundle", subject, sentence: `The allow bundle ${r.bundle} matched${key}, so the query was answered even if a block bundle lists the name.${where}${part}` };
-    if (decision === "rewrite") return { short: "Rewrite rule", subject, sentence: `A rule of the bundle ${r.bundle} matched${key} and replaced the answer.${where}${part}` };
-    return { short: "Bundle", subject, sentence: `The bundle ${r.bundle} matched${key}.${where}${part}` };
-  }
-  if (r.step === 6 || decision === "allow") return { short: "No rule matched", sentence: `No rule of the bundles ${by} uses matched, so the query was answered normally.` };
-  return { short: "Not reported", sentence: "The edge did not report what decided this query." };
+  if (r.bundle) return bundleWords(decision, r, r.bundle, by, whereMatched(r));
+  return wordsWithoutReason(r.step === 6 || decision === "allow" ? "allow" : undefined, by);
 }

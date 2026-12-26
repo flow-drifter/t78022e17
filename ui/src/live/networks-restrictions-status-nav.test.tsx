@@ -691,6 +691,51 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     expect(await screen.findByText(/Redirected to Picket after sign-in · UniFi's own resolver/)).toBeInTheDocument();
   });
 
+  it("doesn't call a redirect verified while the gateway is offline", async () => {
+    const policy = (network: string, name: string, redirect: boolean) => ({
+      edge: "e1",
+      network,
+      name,
+      generation: "g1",
+      policy: {
+        network,
+        destination: "off",
+        add_entries: true,
+        granularity: "per_device",
+        on_full: "reply_anyway",
+        confirm_before_answer: false,
+      },
+      redirect,
+      status: {
+        network,
+        interface: "br10",
+        families: [
+          { family: "ipv4", dns: redirect ? "redirect" : "off", destination: "off" },
+          { family: "ipv6", dns: redirect ? "reject" : "off", destination: "off" },
+        ],
+      },
+      status_at: "2026-12-19T12:00:00Z",
+      nat: redirect ? [{ key: "e1:lan:ipv4", generation: "g1", family: "ipv4", state: "verified", at: 1_766_145_600 }] : [],
+      editable: true,
+      off_only: false,
+    });
+    mockApi(
+      baseRoutes({
+        edges: () => ({ items: [{ id: "e1", name: "Home Gateway", status: { online: false } }], next_cursor: null }),
+        policies: () => [policy("lan", "Main LAN", true), policy("lab", "Lab LAN", false)],
+      }),
+    );
+    renderLive("/networks");
+    const row = (await screen.findByText(/Main LAN/)).closest("tr") as HTMLElement;
+    expect(await within(row).findByText("Verified (gateway offline)")).toBeInTheDocument();
+    // Off is Core's own setting: that needs no report.
+    const off = screen.getByText(/Lab LAN/).closest("tr") as HTMLElement;
+    expect(within(off).queryByText(/gateway offline/)).not.toBeInTheDocument();
+    fireEvent.click(within(row).getByRole("link", { name: /Main LAN/i }));
+    expect(await screen.findByRole("heading", { name: "Gateway helper verification" })).toBeInTheDocument();
+    expect(screen.getAllByText("Verified (gateway offline)").length).toBeGreaterThan(1);
+  });
+
   it("never reports Network not found when initial inventory read fails (#1172)", async () => {
     mockApi(
       baseRoutes({

@@ -128,6 +128,22 @@ pub fn condition_alert(kind: &str) -> Option<(crate::alerts::Delayed, Severity)>
     })
 }
 
+/// How severe `c` is, for its alert and for the UI; `None` for a kind that raises no alert.
+fn condition_severity(c: &Condition) -> Option<Severity> {
+    // Every redirected network depends on it.
+    if c.kind == condition_kind::LISTENER_FAILED && c.key.as_deref() == Some(DNS_LISTENER) {
+        return Some(Severity::Critical);
+    }
+    condition_alert(&c.kind).map(|(_, severity)| severity)
+}
+
+/// `c` as the edge reported it, with its [`condition_severity`].
+fn condition_view(c: &Condition) -> Option<Value> {
+    let mut view = serde_json::to_value(c).ok()?;
+    view["severity"] = json!(condition_severity(c));
+    Some(view)
+}
+
 /// The dedupe key of a condition's alert: one per edge, kind and key.
 pub fn condition_key(alert_kind: &str, edge: &str, key: Option<&str>) -> String {
     match key {
@@ -684,13 +700,10 @@ impl ConditionContext {
         let edge = self.edge.as_str();
         let mut out = Vec::new();
         for c in list {
-            let Some((delayed, mut severity)) = condition_alert(&c.kind) else {
+            let (Some((delayed, _)), Some(severity)) = (condition_alert(&c.kind), condition_severity(c))
+            else {
                 continue;
             };
-            // Every redirected network depends on it.
-            if c.kind == condition_kind::LISTENER_FAILED && c.key.as_deref() == Some(DNS_LISTENER) {
-                severity = Severity::Critical;
-            }
             let kind = delayed.kind();
             let mut details = json!({"edge": edge, "condition": c.kind, "key": c.key, "since": crate::util::ts(&c.since), "detail": c.detail});
             if let Some(steps) = condition_steps(c, &self.settings.edge_dns) {
@@ -3203,6 +3216,8 @@ pub struct EdgeStatusView {
     pub guard: Option<picket_api::session::GuardStatus>,
     /// Active DNS, DoT and DoH endpoints as last reported in heartbeat.
     pub dns_endpoints: Vec<picket_api::session::DnsEndpoint>,
+    /// Its conditions as last reported (`[{kind, key?, since, detail?, severity}]`), each with the
+    /// severity of the alert it raises (`critical` or `warning`); null for a kind that raises none.
     pub conditions: Vec<Value>,
     /// Positive external health status and versions reported by gateway and AP guards.
     pub external_health: Vec<ExternalHealthEntry>,
@@ -3402,11 +3417,7 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
             .as_ref()
             .map(|h| h.dns_endpoints.clone())
             .unwrap_or_default(),
-        conditions: live
-            .conditions
-            .iter()
-            .filter_map(|c| serde_json::to_value(c).ok())
-            .collect(),
+        conditions: live.conditions.iter().filter_map(condition_view).collect(),
         external_health: live.external_health.clone(),
         ap_guard: live.applied.ap_guard.clone(),
         config: published.as_ref().map(|p| p.config_id.clone()),
@@ -3731,6 +3742,23 @@ mod tests {
             assert!(CONDITION_ALERT_KINDS.contains(&alert), "{alert}");
         }
         assert!(condition_alert("future_kind").is_none());
+        // The UI is told how severe each is, as its alert is.
+        for (kind, key, severity) in [
+            ("start_fallback", None, json!("critical")),
+            ("upstream_down", Some("up"), json!("warning")),
+            ("listener_failed", Some("dot"), json!("warning")),
+            ("listener_failed", Some(DNS_LISTENER), json!("critical")),
+            ("future_kind", None, Value::Null),
+        ] {
+            let view = condition_view(&Condition {
+                kind: kind.into(),
+                key: key.map(Into::into),
+                since: Timestamp::UNIX_EPOCH,
+                detail: None,
+            })
+            .unwrap();
+            assert_eq!((&view["kind"], &view["severity"]), (&json!(kind), &severity));
+        }
         assert_eq!(CONDITION_ALERT_KINDS.len(), 31);
 
         for (detail, why) in [

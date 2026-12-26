@@ -283,10 +283,10 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
       alert_after_s: 180,
       diag_log: { destination: "journal", reason: "unmounted", lost: 4 },
       conditions: [
-        { kind: "unifi_assignment", key: "expired", since: T0, detail: { assignment: "asgn-1" } },
-        { kind: "unifi_controller", key: "unauthorized", since: T0, detail: { detail: "API key refused" } },
-        { kind: "unifi_assignment_conflict", key: "group:02:00:00:00:00:11", since: T0, detail: null },
-        { kind: "unifi_nat", key: "conflict", since: T0, detail: { keys: ["lan:v4"] } },
+        { kind: "unifi_assignment", key: "expired", since: T0, detail: { assignment: "asgn-1" }, severity: "critical" },
+        { kind: "unifi_controller", key: "unauthorized", since: T0, detail: { detail: "API key refused" }, severity: "warning" },
+        { kind: "unifi_assignment_conflict", key: "group:02:00:00:00:00:11", since: T0, detail: null, severity: "warning" },
+        { kind: "unifi_nat", key: "conflict", since: T0, detail: { keys: ["lan:v4"] }, severity: "warning" },
       ],
       heartbeat: {
         metrics: { cache_hits: 900, cache_misses: 100, stale_served: 12, fw_ack_late: 3, fw_servfail: { set_full: 2, ack_timeout: 0 } },
