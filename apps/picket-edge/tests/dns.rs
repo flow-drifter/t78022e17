@@ -1373,6 +1373,53 @@ async fn special_names_forward_zones_and_any() {
     env.shutdown().await;
 }
 
+/// Issue #2588, #2529: an upstream's SERVFAIL is an answer: allowed, with the reply. Core's DNSSEC audit
+/// goes by that record, and `blocked_and_problems` keeps it, as the site didn't open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upstreams_servfail_is_logged_as_its_answer() {
+    let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
+        let rcode = match m.qname.as_str() {
+            "broken.example" => 2,
+            "refused.example" => 5,
+            _ => 3,
+        };
+        let ede = if rcode == 2 {
+            vec![(9, String::new())]
+        } else {
+            vec![]
+        };
+        Act::Answer(Ans {
+            rcode,
+            ede,
+            ..Default::default()
+        })
+    })
+    .await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["profiles"]["default"]["query_log"] = "blocked_and_problems".into();
+    let env = start(cfg, |_| {}).await;
+    for (name, rcode, text) in [
+        ("gone.example", 3, ""),
+        ("broken.example", 2, "SERVFAIL"),
+        ("refused.example", 5, "REFUSED"),
+    ] {
+        assert_eq!(udp_q(env.dns(), &Q::new(name, 1)).await.rcode, rcode, "{name}");
+        if text.is_empty() {
+            continue;
+        }
+        let rec = env.q_record(name).await;
+        assert_eq!(
+            (&rec["decision"], &rec["rcode"]),
+            (&json!("allow"), &json!(text)),
+            "{rec}"
+        );
+        assert_eq!(rec["upstream"]["upstream"], "up1", "{rec}");
+        assert!(rec["answer_id"].is_string(), "core gets the reply: {rec}");
+    }
+    assert!(!env.q_records().iter().any(|r| r["qname"] == "gone.example"));
+    env.shutdown().await;
+}
+
 /// Issue #2516: the rule `manual-allow` starts with lets the NAT64 name's answers pass a list of
 /// reserved networks, as FireHOL level 1 is, for that name alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -11376,7 +11376,7 @@ export type TrafficAlerts = {
 export type TrialCoverage = {
     /**
      * The profile's `query_log` now: `all` (every query is logged), `blocked_and_problems` (blocks, rewrites,
-     * REFUSED, SERVFAILs of the edge, and allowed queries only after a lookup failure or an unchecked cold lookup: a
+     * REFUSED, SERVFAIL, and allowed queries only after a lookup failure or an unchecked cold lookup: a
      * selective subset of allowed traffic). `null`: no such
      * profile (records already stored are still checked).
      */
