@@ -51,9 +51,9 @@ async fn records_past_the_waiting_room_take_one_outbox_row() {
         .db
         .write(move |c| {
             c.execute(
-                "INSERT INTO trial_pending(hour, rowid_, bundle)
+                "INSERT INTO trial_pending(hour, rowid_, bundle, incarnation)
                  WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
-                 SELECT '2000-01-01T00', i, 'x' FROM n",
+                 SELECT '2000-01-01T00', i, 'x', 0 FROM n",
                 [full],
             )?;
             Ok::<_, anyhow::Error>(())
@@ -247,6 +247,52 @@ async fn create_again(s: &Setup, bundle: &'static str) {
         Ok::<_, anyhow::Error>(())
     };
     s.c.state.db.write(again).await.unwrap();
+}
+
+/// A record that waits for a trial bundle's first head is that bundle's: a later one with its id
+/// checks nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_record_is_not_checked_against_a_later_bundle_with_the_id() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = trial_new_setup(&time).await;
+    let at = time.now();
+    s.post(vec![s.q("b-later", 1, at, "new.example", "allow", Value::Null)])
+        .await;
+    s.drain().await;
+    let waiting = async || s.scalar_core::<i64>("SELECT count(*) FROM trial_pending").await;
+    assert_eq!(waiting().await, 1);
+    create_again(&s, "trial-new").await;
+    give_trial_new_a_head(&s).await;
+    picket_core::logs::trial::retry_pending(&s.c.state).await.unwrap();
+    let found = "SELECT count(*) FROM would_blocks WHERE boot = 'b-later'";
+    assert_eq!((waiting().await, s.part::<i64>(at, found)), (0, 0));
+}
+
+/// Nor is one from before the trial that runs now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_record_is_not_checked_for_a_trial_that_started_after_it() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = trial_new_setup(&time).await;
+    let at = time.now();
+    s.post(vec![s.q("b-before", 1, at, "new.example", "allow", Value::Null)])
+        .await;
+    s.drain().await;
+    let waiting = async || s.scalar_core::<i64>("SELECT count(*) FROM trial_pending").await;
+    assert_eq!(waiting().await, 1);
+    let restarted = common::logs::ts(at + jiff::SignedDuration::from_secs(1));
+    let restart = move |c: &mut rusqlite::Connection| {
+        let n = c.execute(
+            "UPDATE profile_trials SET started_at = ?1 WHERE bundle_id = 'trial-new'",
+            [restarted],
+        )?;
+        assert_eq!(n, 1);
+        Ok::<_, anyhow::Error>(())
+    };
+    s.c.state.db.write(restart).await.unwrap();
+    give_trial_new_a_head(&s).await;
+    picket_core::logs::trial::retry_pending(&s.c.state).await.unwrap();
+    let found = "SELECT count(*) FROM would_blocks WHERE boot = 'b-before'";
+    assert_eq!((waiting().await, s.part::<i64>(at, found)), (0, 0));
 }
 
 /// An edge whose config is held runs a trial's deleted bundle on, and reports what it matched. For the
