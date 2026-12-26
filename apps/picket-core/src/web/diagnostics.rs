@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::api::limit_param;
-use super::error::{ApiError, ApiQuery, ApiResult};
+use super::error::{ApiError, ApiPath, ApiQuery, ApiResult};
 use crate::diag::{BUFFER, Cursor, DiagPage, EXPORT_BYTES, Filter, PAGE_RECORDS, Severity};
 use crate::state::SharedState;
 
@@ -265,7 +265,7 @@ impl From<picket_api::diag::Page> for EdgeDiagPage {
 /// the edge over its session.
 pub async fn edge(
     State(s): State<SharedState>,
-    axum::extract::Path(edge): axum::extract::Path<String>,
+    ApiPath(edge): ApiPath<String>,
     ApiQuery(q): ApiQuery<EdgeDiagQuery>,
 ) -> ApiResult<Json<EdgeDiagPage>> {
     use crate::edges::hub::DiagFailure;
@@ -440,7 +440,7 @@ fn format_edge_export_page(
 /// line saying older ones were left out). Read from the edge a page at a time, as the viewer does.
 pub async fn edge_export(
     State(s): State<SharedState>,
-    axum::extract::Path(edge): axum::extract::Path<String>,
+    ApiPath(edge): ApiPath<String>,
     ApiQuery(q): ApiQuery<EdgeDiagExportQuery>,
 ) -> ApiResult<Response> {
     use crate::edges::hub::DiagFailure;

@@ -267,6 +267,14 @@ async fn an_edges_page_is_read_from_it_over_its_session() {
         (StatusCode::SERVICE_UNAVAILABLE, &json!("offline")),
         "{v}"
     );
+    for path in ["/diagnostics/edges/%FF", "/diagnostics/edges/%FF/export"] {
+        let (st, v) = get(&c, path).await;
+        assert_eq!(
+            (st, &v["error"]["code"]),
+            (StatusCode::BAD_REQUEST, &json!("bad_request")),
+            "{path}: {v}"
+        );
+    }
     let (st, _) = get(&c, "/diagnostics/edges/no-such-edge").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
