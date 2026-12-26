@@ -1837,6 +1837,35 @@ async fn an_empty_key_reply_is_asked_for_again() {
     }
 }
 
+/// A Bogus answer stays Bogus when its second judgement can't tell whether a zone starts at its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bogus_answer_stays_bogus_when_its_second_judgement_finds_no_cut() {
+    let s = Setup::new(None).await;
+    let chain: Rewrite = Arc::new(|n, t, m| {
+        if *n == name("www.other.test.") && matches!(t, RecordType::NS | RecordType::DS) {
+            m.answers.clear();
+            m.authorities.clear();
+            m.metadata.response_code = match t {
+                RecordType::DS => ResponseCode::ServFail,
+                _ => ResponseCode::NoError,
+            };
+        }
+    });
+    s.c.state
+        .dnssec
+        .set_resolver(Arc::new(Changed(ZoneResolver(s.world.clone()), chain)));
+    let mut m = s.world.answer_message(&name("www.other.test."), RecordType::A);
+    for r in &mut m.answers {
+        if let RData::A(a) = &mut r.data {
+            *a = A(Ipv4Addr::new(192, 0, 2, 66));
+        }
+    }
+    s.post(s.logged("www.other.test", "A", m.to_vec().unwrap(), s.c.state.clock.now()))
+        .await;
+    s.run().await;
+    assert_eq!(s.outcome("www.other.test").await, "bogus");
+}
+
 /// Issue #2595: a zone whose keys never come is Bogus also for an answer that needs them many times. Were
 /// each of its empty replies asked for again, the check would run out of requests and end without a verdict.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
