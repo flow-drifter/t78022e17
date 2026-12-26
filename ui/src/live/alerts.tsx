@@ -148,7 +148,7 @@ function asSeverity(severity: string): AlertSeverity {
   return "info";
 }
 
-function edgeName(edges: readonly EdgeView[] | undefined, edgeId: string | null | undefined): string {
+export function edgeName(edges: readonly EdgeView[] | undefined, edgeId: string | null | undefined): string {
   if (!edgeId) return "—";
   const found = edges?.find((e) => e.id === edgeId);
   return escapeControl(found?.name || edgeId);

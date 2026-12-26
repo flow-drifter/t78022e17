@@ -1636,6 +1636,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
         body: [{ kind: "edge_offline", title: "Gateway offline", area: "health", default_severity: "critical", default_delay_s: 90, effective_delay_s: 90 }],
       },
       ...makeOverviewRoutes({
+        edges: [{ id: "e-home", name: "Home gateway", online: true }],
         from: new Date(t0 * 1000).toISOString(),
         to: new Date((t0 + 300) * 1000).toISOString(),
         metrics: (c) => ({
@@ -1654,7 +1655,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect(screen.getByRole("link", { name: /2 gateways awaiting enrollment/i })).toHaveAttribute("href", "/new/unifi");
     expect(screen.getByRole("link", { name: /1 secret has no value/i })).toHaveAttribute("href", "/secrets");
     expect(screen.getByText("Pending alerts")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Gateway offline · e-home/i })).toHaveAttribute("href", "/unifi/e-home");
+    expect(await screen.findByRole("link", { name: /Gateway offline · Home gateway/i })).toHaveAttribute("href", "/unifi/e-home");
     // Sidebar nav badges reflect pending work without open alerts.
     expect(screen.getByRole("link", { name: "UniFi Devices, 2 pending keys" })).toBeInTheDocument();
     view1.unmount();
