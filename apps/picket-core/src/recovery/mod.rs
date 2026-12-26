@@ -28,7 +28,8 @@
 //!    The parked state is kept for [`WINDOW`] after a completed recovery.
 //!
 //! An operation outlives the cores that run it and parts of it run with none, so its times are the
-//! host's ([`crate::clock::host_now`]), never a core's clock.
+//! host's ([`crate::clock::host_now`]), never a core's clock. How long an ended one's files are kept
+//! is counted, and they are removed, only while the clock is synchronised ([`retire`]).
 //!
 //! What stays with the instance being replaced, and why, is decision record 0240's.
 
@@ -251,6 +252,10 @@ pub struct Operation {
     /// Until when the state it replaced is kept (`recovery/previous/<id>`), once completed.
     #[serde(default)]
     pub previous_kept_until: Option<String>,
+    /// It ended, and the time its files are kept for hasn't begun: that waits until core's clock is
+    /// synchronised.
+    #[serde(default)]
+    pub awaiting_clock: bool,
     /// The dataset id the recovered instance got.
     #[serde(default)]
     pub dataset: Option<String>,
@@ -277,6 +282,7 @@ impl Operation {
             installed_at: None,
             finished_at: phase.is_final().then_some(now),
             previous_kept_until: None,
+            awaiting_clock: false,
             dataset: None,
             step: None,
         }
@@ -287,6 +293,7 @@ impl Operation {
         self.updated_at = host_now_ts();
         if phase.is_final() {
             self.finished_at = Some(self.updated_at.clone());
+            self.awaiting_clock = true;
         }
     }
 }
@@ -316,9 +323,8 @@ impl State {
         Ok(())
     }
 
-    /// Moves a final current operation into `recent`. Keep the last [`RECENT`] operations,
-    /// failure diagnostics for [`WINDOW`] and any operation whose parked state [`expire`]
-    /// still needs to preserve.
+    /// Moves a final current operation into `recent`. Keep the last [`RECENT`] operations, and
+    /// older ones that failed or whose files may still be kept until [`retire`] drops them.
     pub fn settle(&mut self) {
         if let Some(op) = self.current.take_if(|o| o.phase.is_final()) {
             if op.phase == Phase::Failed
@@ -328,11 +334,14 @@ impl State {
             }
             self.recent.insert(0, op);
         }
-        let now = host_now();
+        self.keep_recent(|o| o.awaiting_clock || o.previous_kept_until.is_some() || o.phase == Phase::Failed);
+    }
+
+    fn keep_recent(&mut self, beyond: impl Fn(&Operation) -> bool) {
         let mut n = 0;
         self.recent.retain(|o| {
             n += 1;
-            n <= RECENT || keep_beyond_recent(o, now)
+            n <= RECENT || beyond(o)
         });
     }
 
@@ -441,7 +450,7 @@ pub struct AtStart {
 
 /// Runs before anything opens a database, holding the data directory's lock: finishes an
 /// interrupted install or rollback, installs an accepted candidate, rolls back one whose first
-/// start didn't confirm, and removes what has outlived [`WINDOW`] (module docs).
+/// start didn't confirm, and removes what no operation keeps (module docs).
 pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
     let fail = |e: anyhow::Error| {
         ExitError::failed(format!(
@@ -533,7 +542,7 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
     }
     st.settle();
     write_state(data_dir, &st).map_err(fail)?;
-    expire(data_dir, &st);
+    expire(data_dir, &st, None);
     // Let rollback finish and persist its block before deciding whether to start.
     st.require_unblocked_release()?;
     Ok(out)
@@ -544,6 +553,82 @@ fn keep_beyond_recent(o: &Operation, now: jiff::Timestamp) -> bool {
     until(o.previous_kept_until.as_deref()).is_some_and(|u| u > now)
         || (o.phase == Phase::Failed
             && until(o.finished_at.as_deref()).is_some_and(|at| plus_window(at) > now))
+}
+
+/// Starts the time that the files of ended operations are kept for, and removes what has outlived
+/// it. `now` comes from a synchronised clock: a wrong one would remove them too early. An operation
+/// under way leaves everything as it is.
+pub fn retire(data_dir: &Path, now: jiff::Timestamp) -> Result<()> {
+    if !exists(&dir(data_dir).join(STATE_FILE))? {
+        return Ok(());
+    }
+    let mut st = read_state(data_dir)?;
+    if st.current.is_some() {
+        return Ok(());
+    }
+    let before = st.clone();
+    for op in st.recent.iter_mut().filter(|o| o.awaiting_clock) {
+        op.awaiting_clock = false;
+        if op.phase == Phase::Completed {
+            let until = if op.upgrade_to.is_some() {
+                now.checked_add(jiff::SignedDuration::from_hours(72))
+                    .unwrap_or_else(|_| plus_window(now))
+            } else {
+                plus_window(now)
+            };
+            op.previous_kept_until = Some(crate::util::ts(&until));
+        } else {
+            op.finished_at = Some(crate::util::ts(&now));
+        }
+    }
+    st.keep_recent(|o| keep_beyond_recent(o, now));
+    if st != before {
+        write_state(data_dir, &st)?;
+    }
+    expire(data_dir, &st, Some(now));
+    Ok(())
+}
+
+/// The retention hook that runs [`retire`]: retention waits for a synchronised clock.
+pub(crate) struct Retire {
+    data_dir: PathBuf,
+    /// Held until the files are gone, also when core stops meanwhile: a recovery accepted then
+    /// would lose its candidate.
+    lock: Arc<crate::instance::DataDirLock>,
+}
+
+impl Retire {
+    pub(crate) fn of(state: &crate::state::AppState) -> Self {
+        Self {
+            data_dir: state.data_dir.clone(),
+            lock: Arc::clone(&state.dir_lock),
+        }
+    }
+
+    /// Runs [`retire`] now (blocking).
+    pub(crate) fn run(&self) -> Result<()> {
+        retire(&self.data_dir, host_now())
+    }
+}
+
+impl crate::retention::RetentionHook for Retire {
+    fn name(&self) -> &str {
+        "recovery"
+    }
+
+    fn step<'a>(
+        &'a self,
+        _cx: &'a crate::retention::RetentionCx,
+    ) -> crate::scheduler::BoxFuture<'a, Result<crate::scheduler::Step>> {
+        let held = Self {
+            data_dir: self.data_dir.clone(),
+            lock: Arc::clone(&self.lock),
+        };
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || held.run()).await??;
+            Ok(crate::scheduler::Step::Done)
+        })
+    }
 }
 
 fn plus_window(t: jiff::Timestamp) -> jiff::Timestamp {
@@ -564,17 +649,19 @@ pub fn write_op(data_dir: &Path, op: &Operation) -> Result<()> {
 }
 
 /// Best-effort cleanup after the restored files and journal are durable.
-/// A failed upgrade only needs its diagnostic and retry block from here on.
-fn expire(data_dir: &Path, st: &State) {
-    let now = host_now();
+/// A failed upgrade only needs its diagnostic and retry block from here on. Without `now`, the
+/// clock may be wrong, and what an operation keeps for a time stays.
+fn expire(data_dir: &Path, st: &State, now: Option<jiff::Timestamp>) {
+    let after_now = |t: jiff::Timestamp| now.is_none_or(|now| t > now);
     let current = st.current.as_ref().map(|o| o.id.as_str());
     let keep_previous = |id: &str| {
         st.recent.iter().any(|o| {
             o.id == id
-                && o.previous_kept_until
-                    .as_deref()
-                    .and_then(crate::util::parse_ts)
-                    .is_some_and(|until| until > now)
+                && (o.awaiting_clock
+                    || o.previous_kept_until
+                        .as_deref()
+                        .and_then(crate::util::parse_ts)
+                        .is_some_and(after_now))
         })
     };
     let keep_failed = |id: &str| {
@@ -584,7 +671,7 @@ fn expire(data_dir: &Path, st: &State) {
                 && o.finished_at
                     .as_deref()
                     .and_then(crate::util::parse_ts)
-                    .is_some_and(|at| plus_window(at) > now)
+                    .is_some_and(|at| after_now(plus_window(at)))
         })
     };
     for (name, keep) in [
@@ -624,19 +711,12 @@ pub fn confirm_start(data_dir: &Path, at: &AtStart) -> Result<()> {
     };
     upgrade::confirm(data_dir)?;
     op.set(Phase::Completed);
-    let until = if op.upgrade_to.is_some() {
-        host_now()
-            .checked_add(jiff::SignedDuration::from_hours(72))
-            .unwrap_or_else(|_| plus_window(host_now()))
-    } else {
-        plus_window(host_now())
-    };
-    op.previous_kept_until = Some(crate::util::ts(&until));
     tracing::info!(operation = %id, "the recovered instance started");
     // One parked state at a time (decision record 0240, Disk): an earlier recovery's goes once
     // this one is confirmed, first from the history, then from the disk (or by `expire`).
     for o in &mut st.recent {
         o.previous_kept_until = None;
+        o.awaiting_clock &= o.phase == Phase::Failed;
     }
     st.settle();
     write_state(data_dir, &st)?;
@@ -1163,7 +1243,7 @@ mod tests {
         assert!(st.blocked_upgrades.contains("0.0.1"));
         assert!(st.current.is_none());
         assert_eq!(st.recent[0].phase, Phase::Completed);
-        assert!(st.recent[0].previous_kept_until.is_some());
+        assert!(st.recent[0].awaiting_clock);
         assert!(st.recent[0].dataset.is_some());
         // The next start leaves it alone, and the parked state stays within the window.
         let at = at_start(d.path()).unwrap();
@@ -1461,6 +1541,54 @@ mod tests {
         assert_eq!(file(d.path(), "feeds/x"), "old");
     }
 
+    /// A wrong clock at the install or at a start never shortens the time the replaced instance, or
+    /// a failed one, is kept: it is counted, and ends, by a synchronised clock alone.
+    #[test]
+    fn only_a_synchronised_clock_retires_a_kept_instance() {
+        let day = |n: i64| {
+            crate::util::parse_ts("2026-12-26T00:00:00.000000Z").unwrap()
+                + jiff::SignedDuration::from_hours(24 * n)
+        };
+        for fails in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let id = accepted(d.path());
+            let at = at_start(d.path()).unwrap();
+            let kept = if fails {
+                start_failed(d.path(), &at, ExitError::config("broken"));
+                at_start(d.path()).unwrap();
+                failed_dir(d.path(), &id)
+            } else {
+                confirm_start(d.path(), &at).unwrap();
+                previous_dir(d.path(), &id)
+            };
+            // As a clock far behind would have dated it.
+            let mut st = read_state(d.path()).unwrap();
+            st.recent[0].finished_at = Some("2000-01-01T00:00:00.000000Z".into());
+            write_state(d.path(), &st).unwrap();
+            at_start(d.path()).unwrap();
+            assert!(kept.exists(), "undated: fails {fails}");
+            retire(d.path(), day(0)).unwrap();
+            retire(d.path(), day(6)).unwrap();
+            assert!(kept.exists(), "within its time: fails {fails}");
+            // Past its time, but a start can't tell whether the clock is right.
+            let mut st = read_state(d.path()).unwrap();
+            let past = Some("2000-01-01T00:00:00.000000Z".to_string());
+            let dated = std::mem::replace(&mut st.recent[0].finished_at, past.clone());
+            let until = st.recent[0].previous_kept_until.take();
+            if !fails {
+                st.recent[0].previous_kept_until = past;
+            }
+            write_state(d.path(), &st).unwrap();
+            at_start(d.path()).unwrap();
+            assert!(kept.exists(), "at a start: fails {fails}");
+            st.recent[0].finished_at = dated;
+            st.recent[0].previous_kept_until = until;
+            write_state(d.path(), &st).unwrap();
+            retire(d.path(), day(8)).unwrap();
+            assert!(!kept.exists(), "after its time: fails {fails}");
+        }
+    }
+
     /// A second accepted candidate ("newer") beside the instance a first recovery installed.
     fn accept_another(dir: &Path) -> String {
         let id = new_id();
@@ -1482,6 +1610,7 @@ mod tests {
         let first = accepted(d.path());
         let at = at_start(d.path()).unwrap();
         confirm_start(d.path(), &at).unwrap();
+        retire(d.path(), host_now()).unwrap();
         let kept = |d: &Path| {
             let st = read_state(d).unwrap();
             st.recent

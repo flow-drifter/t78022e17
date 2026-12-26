@@ -452,10 +452,20 @@ async fn confirm_install(state: SharedState) -> Result<SharedState, ExitError> {
     }
     let dir = state.data_dir.clone();
     let at = state.recovery.at_start.clone();
-    tokio::task::spawn_blocking(move || crate::recovery::confirm_start(&dir, &at))
-        .await
-        .map_err(|e| failed(format!("cannot confirm the instance recovery: {e}")))?
-        .map_err(|e| failed(format!("cannot confirm the instance recovery: {e:#}")))?;
+    let retire = state.clock.synced().then(|| crate::recovery::Retire::of(&state));
+    tokio::task::spawn_blocking(move || {
+        crate::recovery::confirm_start(&dir, &at)?;
+        // Otherwise retention does, once the clock is synchronised.
+        if let Some(retire) = retire
+            && let Err(e) = retire.run()
+        {
+            tracing::warn!(error = %format!("{e:#}"), "cannot set how long the replaced instance is kept");
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(|e| failed(format!("cannot confirm the instance recovery: {e}")))?
+    .map_err(|e| failed(format!("cannot confirm the instance recovery: {e:#}")))?;
     state.recovery.set_confirmed();
     Ok(state)
 }
@@ -538,6 +548,9 @@ async fn start_opened(
     state
         .retention
         .register(Arc::new(crate::feeds::retention::FeedRetention::of(&state)));
+    state
+        .retention
+        .register(Arc::new(crate::recovery::Retire::of(&state)));
     state
         .retention
         .register(Arc::new(crate::alerts::AlertRetention::of(&state)));

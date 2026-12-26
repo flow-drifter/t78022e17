@@ -75,8 +75,8 @@ device. A supported hello resumes normal publication.
    Keep this command out of the service's automatic restart sequence.
 
 The deployment system owns all binary and image changes. After a successful upgrade,
-the previous snapshot is eligible for cleanup on a start after 72 hours or when the
-next replacement confirms.
+retention removes the previous snapshot after 72 hours, counted while core's clock is
+synchronised, or core does when the next replacement confirms.
 
 During rollback, core moves the failed trial to `recovery/failed/<id>` while it
 restores the original files. Once the restored state and journal are durable, core

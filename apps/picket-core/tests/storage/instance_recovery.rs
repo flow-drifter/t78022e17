@@ -1367,13 +1367,30 @@ async fn a_backup_of_another_host_starts_after_its_listeners_are_reset() {
             String::from_utf8(out.stderr).unwrap(),
         )
     };
-    run(&["backup", "--data-dir", old.path().to_str().unwrap(), "--output", file.to_str().unwrap()]);
+    run(&[
+        "backup",
+        "--data-dir",
+        old.path().to_str().unwrap(),
+        "--output",
+        file.to_str().unwrap(),
+    ]);
 
     let (dir, init, _, _) = common::init_dir();
     common::set_settings(dir.path(), json!({"web": {"port": 9443}}));
     let data = dir.path().to_str().unwrap().to_owned();
-    let (_, warned) = run(&["recover", "--data-dir", &data, "--archive", file.to_str().unwrap()]);
-    for want in ["web.bind is 192.0.2.1", "downloads.bind is 192.0.2.2", "/nonexistent/web.crt", "reset-listeners"] {
+    let (_, warned) = run(&[
+        "recover",
+        "--data-dir",
+        &data,
+        "--archive",
+        file.to_str().unwrap(),
+    ]);
+    for want in [
+        "web.bind is 192.0.2.1",
+        "downloads.bind is 192.0.2.2",
+        "/nonexistent/web.crt",
+        "reset-listeners",
+    ] {
         assert!(warned.contains(want), "{want}: {warned}");
     }
     assert!(!warned.contains("metrics.bind"), "metrics are off: {warned}");
@@ -1386,11 +1403,41 @@ async fn a_backup_of_another_host_starts_after_its_listeners_are_reset() {
 
     let (reset, _) = run(&["reset-listeners", "--data-dir", &data]);
     assert!(reset.contains(&id), "{reset}");
-    assert_eq!(settings(dir.path()).web.port, 9443, "the live instance stays as it is");
+    assert_eq!(
+        settings(dir.path()).web.port,
+        9443,
+        "the live instance stays as it is"
+    );
     let core = common::start_core_in(dir, init, Default::default()).await;
     let done = recovery::read_state(core.dir.path()).unwrap();
     assert_eq!(done.recent[0].phase, recovery::Phase::Completed);
     assert_eq!(core.state.settings().web.bind, None);
+}
+
+/// An install confirmed before the clock is synchronised keeps the replaced instance undated;
+/// retention sets its time once the clock is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_replaced_instance_is_dated_once_the_clock_is_synchronised() {
+    let (dir, init, _, _) = common::init_dir();
+    let bytes = offline_backup(dir.path()).unwrap();
+    let out = recover_dir(dir.path(), &bytes);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let unsynced = picket_core::run::StartOptions {
+        clock_synced: Some(false),
+        ..Default::default()
+    };
+    let c = common::start_core_in(dir, init, unsynced).await;
+    let last = || recovery::read_state(c.dir.path()).unwrap().recent.remove(0);
+    assert_eq!(last().phase, recovery::Phase::Completed);
+    assert!(last().awaiting_clock && last().previous_kept_until.is_none());
+    c.state.clock.pin(true);
+    common::logs::run_retention(&c).await;
+    assert!(!last().awaiting_clock && last().previous_kept_until.is_some());
+    assert!(
+        recovery::previous_dir(c.dir.path(), &last().id)
+            .join("core.db")
+            .exists()
+    );
 }
 
 /// Real binary end-to-end: `picket-core run` serves an online backup, stops and releases the

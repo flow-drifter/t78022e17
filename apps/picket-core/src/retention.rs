@@ -634,6 +634,7 @@ fn hook_phase(name: &str) -> &'static str {
         "bundle_key_hits" => "Expire bundle key hits",
         "bundles" => "Remove old bundle versions",
         "alerts" => "Expire resolved alerts",
+        "recovery" => "Remove kept earlier instances",
         _ => "Expire stored data",
     }
 }
