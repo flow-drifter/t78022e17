@@ -546,6 +546,38 @@ async fn a_superseded_accept_does_not_end_the_next_ones() {
     assert!(open_keys(&c, "f").iter().all(|k| k.contains("example.c")));
 }
 
+/// A check that the start wants for an owed run, and that can't even be recorded, is tried again after
+/// its backoff, not at the next cron time.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owed_check_that_cannot_be_recorded_is_tried_again() {
+    let (srv, body) = list_server().await;
+    *body.lock().unwrap() = names("a", 3);
+    let time = at("2026-11-21T10:00:00Z");
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    block_runs(&c).await;
+    create_feed(&c, daily("f")).await;
+    wait_until("the check", || async {
+        checks(&c, "f").await == 1 && !c.state.feeds.is_checking("f")
+    })
+    .await;
+    exec(
+        &c,
+        "CREATE TRIGGER refuse BEFORE UPDATE OF check_started_at ON feed_provider_state
+           BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END",
+    )
+    .await;
+    time.advance(Duration::from_secs(3600));
+    let c = restarted(c, &srv, &time).await;
+    wait_until("the refused check", || async {
+        c.state.feeds.retry_pending("f").is_some() && !c.state.feeds.is_checking("f")
+    })
+    .await;
+    exec(&c, "DROP TRIGGER refuse").await;
+    time.advance(Duration::from_secs(600));
+    let _ = picket_core::feeds::check_turn(&c.state);
+    first_run(&c, "f").await;
+}
+
 /// An accept the full heavy lane refuses waits for room, and says so.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_accept_the_full_lane_refuses_is_tried_again() {
