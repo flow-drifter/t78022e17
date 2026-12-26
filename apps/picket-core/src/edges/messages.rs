@@ -22,7 +22,6 @@ pub const MAX_MESSAGE: usize = 1 << 20;
 /// Bounds on what one message may carry (README §2, Bounded).
 pub const MAX_HAVE_IDS: usize = 8;
 pub const MAX_HAVE_TARGETS: usize = 512;
-pub const MAX_CONDITIONS: usize = picket_api::session::MAX_CONDITIONS;
 pub const MAX_FLUSH_LOOKUPS: usize = 256;
 /// Upstreams an edge reports, a member of a routed group as `<upstream>@<group>` (#66).
 pub const MAX_UPSTREAMS: usize = picket_api::edge_limits::UPSTREAMS + picket_api::edge_limits::ROUTED_MEMBERS;
@@ -295,9 +294,10 @@ fn sanitize_activation(a: &mut ActivationStatus) {
     }
 }
 
+/// Bounds each condition. The list itself is cut where its alerts are applied
+/// ([`super::status::cut_conditions`]), which must know what was cut.
 fn sanitize_conditions(list: &mut Vec<Condition>) {
     list.retain(|c| crate::logs::decode::is_kind(&c.kind));
-    list.truncate(MAX_CONDITIONS);
     for Condition {
         kind: _,
         key,

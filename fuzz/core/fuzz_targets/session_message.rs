@@ -10,9 +10,10 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     match messages::decode(text) {
-        Ok(Incoming::Hello(h)) => {
+        Ok(Incoming::Hello(mut h)) => {
             assert!(h.have.config.len() <= messages::MAX_HAVE_IDS);
-            assert!(h.conditions.len() <= messages::MAX_CONDITIONS);
+            let _ = picket_core::edges::status::cut_conditions(&mut h.conditions);
+            assert!(h.conditions.len() <= picket_api::session::MAX_CONDITIONS);
             // cert_roots (core.md §11): bounded, every root a certificate fingerprint.
             assert!(h.cert_roots.len() <= messages::MAX_CERT_ROOTS);
             assert!(

@@ -508,13 +508,11 @@ pub async fn end(edge: &Edge, target: &str, done: bool) {
 
 /// A hello core welcomed carried `conditions` (core applies a hello's conditions before it
 /// welcomes it; a heartbeat sent is no proof, it can be dropped or rate-limited): one holding
-/// `oom_killed` among those core keeps delivers the kill, so later starts don't hold it again.
+/// `oom_killed` delivers the kill, so later starts don't hold it again. Core never cuts it from a
+/// long list, as it is one of its kind.
 pub async fn note_delivered(edge: &Edge, conditions: &[picket_api::session::Condition]) {
-    use picket_api::session::{MAX_CONDITIONS, condition_kind::OOM_KILLED};
-    if !conditions
-        .iter()
-        .take(MAX_CONDITIONS)
-        .any(|c| c.kind == OOM_KILLED)
+    use picket_api::session::condition_kind::OOM_KILLED;
+    if !conditions.iter().any(|c| c.kind == OOM_KILLED)
         || !edge.state.get().oom_kill.as_ref().is_some_and(|o| !o.delivered)
     {
         return;
