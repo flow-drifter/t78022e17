@@ -164,8 +164,9 @@ pub fn classify_query(q: &QueryRecord) -> Class {
 }
 
 /// Whether a profile's `query_log` admits a `q` record (edge.md §11): `all` everything,
-/// `blocked_and_problems` only blocks, rewrites, REFUSED, answers the firewall replaced by SERVFAIL
-/// (`fw.servfail`), lookup failures and unchecked cold lookups. The query
+/// `blocked_and_problems` only blocks, rewrites, REFUSED, the edge's SERVFAILs (no upstream answered,
+/// or the firewall refused the answer), lookup failures and unchecked cold lookups. In an outage that
+/// is at most what `all` keeps, under the same limits (the buffer and the spool). The query
 /// pipeline ([`crate::dns::pipeline`]) calls this before emitting. A record it doesn't admit still
 /// goes, as a `transition` record, when an activation attempt's snapshot served the query: core's
 /// transition replay checks every one of those (decision record 0043).
@@ -175,17 +176,16 @@ pub fn query_admitted(level: QueryLog, q: &QueryRecord) -> bool {
         QueryLog::BlockedAndProblems => {
             matches!(
                 q.decision,
-                Decision::Block | Decision::Rewrite | Decision::Refused
-            ) || q.fw.as_ref().is_some_and(|f| f.servfail.is_some())
+                Decision::Block | Decision::Rewrite | Decision::Refused | Decision::Servfail
+            ) || q.fw.as_ref().is_some_and(|f| f.servfail.is_some()) // before the decision says so
                 || q.lookups.iter().any(|l| {
-                    matches!(
-                        l.verdict,
-                        LookupVerdict::Timeout | LookupVerdict::Error | LookupVerdict::Rejected
-                    ) || l.timed_out
-                        || l.rejected == Some(true)
-                        || l.retry
-                })
-                || !q.cold_unchecked.is_empty()
+                matches!(
+                    l.verdict,
+                    LookupVerdict::Timeout | LookupVerdict::Error | LookupVerdict::Rejected
+                ) || l.timed_out
+                    || l.rejected == Some(true)
+                    || l.retry
+            }) || !q.cold_unchecked.is_empty()
         }
     }
 }
@@ -1042,6 +1042,10 @@ pub(crate) mod tests {
         assert!(query_admitted(
             QueryLog::BlockedAndProblems,
             &q(Decision::Refused)
+        ));
+        assert!(query_admitted(
+            QueryLog::BlockedAndProblems,
+            &q(Decision::Servfail)
         ));
         assert!(query_admitted(QueryLog::BlockedAndProblems, &failed));
         assert!(query_admitted(QueryLog::BlockedAndProblems, &cold));

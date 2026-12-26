@@ -5082,6 +5082,12 @@ async fn log_levels_keep_records_as_their_profile_says() {
         !env.q_records().iter().any(|r| r["qname"] == "allowed.example"),
         "blocked: allowed answers aren't kept"
     );
+    // Issue #2529: a name that got no answer from any upstream is a problem.
+    up.set(|_m: &Msg, _q: &[u8]| Act::Drop);
+    assert_eq!(udp_q(addr, &Q::new("failed.example", 1)).await.rcode, 2);
+    let rec = env.q_record("failed.example").await;
+    assert_eq!(rec["decision"], "servfail");
+    assert_eq!(rec["upstream"]["cause"], "timeout");
     cfg["profiles"]["default"]["query_log"] = "all".into();
     env.set_config(&cfg).await;
     udp_q(addr, &Q::new("allowed.example", 1)).await;
