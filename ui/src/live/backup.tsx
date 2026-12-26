@@ -4,7 +4,12 @@ import { errorMessage } from "@/api/errors";
 import { useInstanceRecovery } from "@/api/queries/core";
 import type { RecoveryOperation } from "@/api/types";
 import { formatBytes, formatNumber } from "@/lib/format";
-import { OFFLINE_BACKUP_COMMAND, offlineRecoveryCommand } from "@/lib/recovery";
+import {
+  OFFLINE_BACKUP_COMMAND,
+  offlineRecoveryCommand,
+  resetListenersCommand,
+  startCoreCommand,
+} from "@/lib/recovery";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
 import { FactList, Note, State, type FactRow } from "../../console/primitives";
@@ -77,7 +82,7 @@ function outcomeSummary(op: RecoveryOperation): string {
         ? "First start failed after upgrading; Core rolled back to the previous instance and blocked automatic retries of this release."
         : "First start failed after installation; Core automatically rolled back to the previous instance.";
     case "accepted":
-      return "Validated archive staged; the next start of Core installs it. Offline edits such as reset-listeners and edges add are refused until then.";
+      return "Validated archive staged; the next start of Core installs it. Until then, reset-listeners changes the archive's listeners, and edges add is refused.";
     case "installing":
       return "Installation is in progress or was interrupted; start a compatible Core to finish recovery.";
     case "starting":
@@ -568,14 +573,29 @@ function OfflineRecoverySection({
         )}
       </p>
       <CopyValue key={container ? "docker" : "systemd"} label="Copy recovery commands" value={command} />
+      <p>
+        <code>recover</code> warns if this host doesn't have a listener address or TLS file that the backup names. Core
+        can't start with the backup then: first reset its listeners. They listen on every address afterwards, so check
+        the host firewall.
+      </p>
+      <CopyValue
+        key={container ? "docker-reset" : "systemd-reset"}
+        label="Copy listener reset command"
+        value={resetListenersCommand(container)}
+      />
+      <p>Start Core to install the backup:</p>
+      <CopyValue
+        key={container ? "docker-start" : "systemd-start"}
+        label="Copy start command"
+        value={startCoreCommand(container)}
+      />
       <FactList
         rows={[
           {
             label: "Archive refused",
             value: (
               <>
-                Core starts only if <code>recover</code> accepts the archive (exit <code>0</code>).{" "}
-                <code>recover</code> exits <code>1</code> when the archive is refused or another recovery is pending,{" "}
+                <code>recover</code> exits <code>0</code> when it accepts the archive. It exits <code>1</code> when the archive is refused or another recovery is pending,{" "}
                 <code>75</code> while Core is running, and <code>78</code> if the release is unsupported, blocked after
                 a rolled-back upgrade, or a previous install was interrupted. If the archive is refused, leave Core
                 stopped, check the error output, and fix the archive or release mismatch before retrying — or start the
@@ -587,10 +607,9 @@ function OfflineRecoverySection({
             label: "Accepted, awaiting startup",
             value: (
               <>
-                An accepted archive is staged as a candidate for the next start to install. Offline edits that change{" "}
-                <code>core.db</code> — including <code>picket-core reset-listeners</code> and{" "}
-                <code>picket-core edges add</code> — are refused (exit <code>78</code>) until Core starts and installs
-                it.
+                An accepted archive is staged as a candidate for the next start to install. Until then,{" "}
+                <code>picket-core reset-listeners</code> changes the listeners of the archive, not of the current
+                instance, and <code>picket-core edges add</code> is refused (exit <code>78</code>).
               </>
             ),
           },
@@ -612,10 +631,11 @@ function OfflineRecoverySection({
             label: "Listener lockouts",
             value: (
               <>
-                Do not run <code>picket-core reset-listeners</code> when restored settings prevent startup: it is
-                refused during pending or interrupted recovery, and after rollback it would modify the previous
-                instance instead. Reserve <code>picket-core reset-listeners --data-dir &lt;data-dir&gt;</code>{" "}
-                strictly for ordinary listener or TLS lockouts outside recovery.
+                If restored listener or TLS settings prevented startup, start Core once more so that it rolls back. Stop
+                it, run <code>recover</code> again, and run <code>picket-core reset-listeners</code> before the next
+                start. After a rollback without a new <code>recover</code>, it changes the previous instance. It also
+                resets the names and addresses the console answers to. In a container, pass the host's address with{" "}
+                <code>--web-addresses</code>.
               </>
             ),
           },

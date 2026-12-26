@@ -476,7 +476,7 @@ try {
     await nav("Backup and recovery");
     assert.equal(JSON.parse(await download("Download sample")).preview, true);
     await btn("Docker");
-    assert.match(await at(".admin-page pre").innerText(), /docker run/);
+    assert.match(await at(".admin-page pre").first().innerText(), /docker run/);
     for (const label of ["Backup and recovery", "LAN CA"]) {
       await page.setViewportSize({ width: 340, height: 640 });
       assert.ok(await at(".admin-page").evaluate((el) => el.scrollWidth <= el.clientWidth), label);

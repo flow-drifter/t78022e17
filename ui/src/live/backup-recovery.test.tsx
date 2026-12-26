@@ -148,7 +148,7 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
     expect(screen.getByText("picket-core backup --data-dir <data-dir> --output <file>")).toBeInTheDocument();
   });
 
-  it("gives accurate systemd and Docker offline recovery guidance without recommending reset-listeners after a failed restore", async () => {
+  it("gives accurate systemd and Docker offline recovery guidance with the listener reset between recover and start", async () => {
     mockApi([
       { method: "GET", path: "/identity", pure: true, body: () => baseIdentity() },
       { method: "GET", path: "/instance/recovery", pure: true, body: () => emptyRecovery() },
@@ -174,6 +174,11 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
     expect(screen.getByText("75")).toBeInTheDocument();
     expect(screen.getAllByText("78").length).toBeGreaterThanOrEqual(2);
 
+    // The start is a command of its own: recover can ask for a listener reset before it.
+    expect(screen.getByText(/warns if this host doesn't have/)).toBeInTheDocument();
+    expect(screen.getByText(/^sudo -u picket-core picket-core reset-listeners/)).toBeInTheDocument();
+    expect(screen.getByText("sudo systemctl start picket-core")).toBeInTheDocument();
+
     expect(screen.getByText("Accepted, awaiting startup")).toBeInTheDocument();
     expect(screen.getByText("picket-core edges add")).toBeInTheDocument();
 
@@ -183,11 +188,9 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
     expect(screen.getByText("recovery/previous/<op>")).toBeInTheDocument();
     expect(screen.getByText(/72 hours for automatic release upgrades/i)).toBeInTheDocument();
 
-    // Explicitly forbids reset-listeners for failed restores and reserves it for ordinary lockouts outside recovery.
-    expect(screen.queryByText(/If a listener binding blocks startup after restoring/i)).not.toBeInTheDocument();
-    expect(screen.getByText(/Do not run/i)).toBeInTheDocument();
-    expect(screen.getByText(/after rollback it would modify the previous instance instead/i)).toBeInTheDocument();
-    expect(screen.getByText(/strictly for ordinary listener or TLS lockouts outside recovery/i)).toBeInTheDocument();
+    // After a failed first start: roll back, recover again, then reset the archive's listeners.
+    expect(screen.getByText(/start Core once more so that it rolls back/i)).toBeInTheDocument();
+    expect(screen.getByText(/it changes the previous instance/i)).toBeInTheDocument();
 
     // Preserved local state for admin and matching gateways.
     expect(
@@ -198,7 +201,8 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
     fireEvent.click(screen.getByRole("button", { name: "Docker" }));
     expect(screen.getByRole("button", { name: "Docker" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByText(/docker stop picket-core && \\/)).toBeInTheDocument();
-    expect(screen.getByText(/docker start picket-core/)).toBeInTheDocument();
+    expect(screen.getByText("docker start picket-core")).toBeInTheDocument();
+    expect(screen.getByText(/reset-listeners .*--web-addresses <host-address>/)).toBeInTheDocument();
     expect(screen.getAllByText(/7443:7443/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/docker logs picket-core/)).toBeInTheDocument();
   });

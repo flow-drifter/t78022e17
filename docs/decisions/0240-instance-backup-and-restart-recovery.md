@@ -132,6 +132,12 @@ endpoint (`POST instance/recovery` and in-place `execve` restart were removed in
    The operation is recorded in `recovery/state.json` once validation finishes (`accepted`, or
    `rejected` with the reason after removing the unpacked candidate), so a stop halfway leaves
    only an orphan candidate directory that the next start removes.
+
+   A backup may name listener addresses and TLS files that this host doesn't have, and core can't
+   start without them. `recover` tries each and names what is missing, but changes nothing: a reset
+   opens the listeners on every address, so the administrator asks for it with `picket-core
+   reset-listeners`. While a recovery is accepted, that command edits the candidate's `core.db`
+   (#2522). `edges add` stays refused.
 2. **Install** at the next start (`systemctl start picket-core`, `docker start`, or
    `picket-core run`), under the data directory's lock and before any database is opened
    (`recovery::at_start`). First, what stays local is written into the candidate's `core.db`
