@@ -652,19 +652,27 @@ fn backup_with_margins(data_dir: &Path, output: &Path, margins: (u64, u64)) -> R
     crate::db::schema::check_core_using(data_dir, &[output_parent(output).to_path_buf()])?;
     crate::recovery::check_snapshot_room(data_dir, margins)
         .map_err(|room| ExitError::failed(format!("cannot take the backup: {}", room.shortage_message())))?;
-    let snap = crate::recovery::backup::snapshot(&crate::recovery::backup::Origin {
+    let written = crate::recovery::backup::snapshot(&crate::recovery::backup::Origin {
         data_dir: data_dir.to_path_buf(),
         store_root: data_dir.to_path_buf(),
         core: None,
     })
-    .map_err(|e| ExitError::failed(format!("cannot take the backup: {e:#}")))?;
-    let n = write_backup_output(output, |w| snap.write(w))?;
+    .map_err(|e| ExitError::failed(format!("cannot take the backup: {e:#}")))
+    .and_then(|snap| {
+        let n = write_backup_output(output, |w| snap.write(w))?;
+        Ok((n, snap.manifest.clone()))
+    });
+    // The snapshot is gone; its directory goes too. The lock is held, so no other backup uses it.
+    if let Err(e) = crate::recovery::remove_any(&crate::recovery::work_dir(data_dir)) {
+        eprintln!("warning: cannot remove the backup's work directory: {e:#}");
+    }
+    let (n, manifest) = written?;
     println!(
         "Wrote {} ({} MiB): instance {}, {} files. It holds core's keys and secrets.key: keep it as private as the data directory.",
         output.display(),
         n >> 20,
-        crate::recovery::archive::diagnostic_id(&snap.manifest.instance_id),
-        snap.manifest.entries
+        crate::recovery::archive::diagnostic_id(&manifest.instance_id),
+        manifest.entries
     );
     Ok(())
 }

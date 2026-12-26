@@ -892,9 +892,8 @@ pub fn unpack(
         n: 0,
         cap: limits.unpacked.saturating_add(overhead),
     };
-    fs::create_dir(out).with_context(|| format!("create {}", out.display()))?;
     let data = out.join(DATA);
-    fs::create_dir(&data)?;
+    super::ensure_private_dir(&data)?;
     let manifest = {
         let mut ar = Ustar {
             inner: &mut capped,
@@ -1155,11 +1154,11 @@ fn data_path(name: &str) -> Result<(&str, Kind), Refusal> {
 }
 
 /// Creates the file an entry unpacks to: never one that exists (a name twice in the backup), and
-/// never through a link.
+/// never through a link. It gets the owner of its directory, as that one does: the candidate
+/// becomes core's own data.
 fn create_file(dest: &Path, name: &str) -> Result<fs::File, Refusal> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = dest.parent().context("the file has no directory")?;
+    super::ensure_private_dir(parent)?;
     let f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1171,8 +1170,9 @@ fn create_file(dest: &Path, name: &str) -> Result<fs::File, Refusal> {
     {
         return Err(invalid(format!("{name} is in the backup twice")));
     }
-    f.with_context(|| format!("create {}", dest.display()))
-        .map_err(Refusal::Other)
+    let f = f.with_context(|| format!("create {}", dest.display()))?;
+    crate::util::take_owner_of_dir(&f, parent)?;
+    Ok(f)
 }
 
 /// An entry of `data/` about to be unpacked ([`copy_entry`]).

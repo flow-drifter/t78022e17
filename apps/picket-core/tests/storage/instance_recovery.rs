@@ -675,6 +675,85 @@ async fn the_offline_backup_writes_a_complete_archive() {
     assert!(!out.status.success());
 }
 
+/// Everything under `dir`, itself included, with its owner.
+fn owners(dir: &Path) -> Vec<(PathBuf, (u32, u32))> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(dir).unwrap();
+    let mut out = vec![(dir.to_path_buf(), (m.uid(), m.gid()))];
+    if m.is_dir() {
+        for e in std::fs::read_dir(dir).unwrap() {
+            out.extend(owners(&e.unwrap().path()));
+        }
+    }
+    out
+}
+
+/// Run as root, the offline commands must leave core, which runs as another user, files it can
+/// read. As another user than root the test gives the data directory another group of that user.
+#[test]
+fn what_the_offline_commands_create_belongs_to_the_data_directorys_owner() {
+    use std::os::unix::fs::{MetadataExt, chown};
+    let (d, _, _, _) = common::init_dir();
+    let dir = d.path();
+    let before = std::fs::metadata(dir).unwrap();
+    let given = if rustix::process::geteuid().is_root() {
+        chown(dir, Some(1), Some(1)).is_ok()
+    } else {
+        rustix::process::getgroups()
+            .unwrap()
+            .into_iter()
+            .any(|g| g.as_raw() != before.gid() && chown(dir, None, Some(g.as_raw())).is_ok())
+    };
+    if !given {
+        eprintln!("skipped: this user can't give a directory another owner");
+        return;
+    }
+    let owner = std::fs::metadata(dir).map(|m| (m.uid(), m.gid())).unwrap();
+    assert_ne!(owner, (before.uid(), before.gid()));
+    let kept = std::fs::metadata(dir.join("core.db")).unwrap();
+    let recovery = recovery::dir(dir);
+    let all_handed_over = |what: &str| {
+        for (path, of) in owners(&recovery) {
+            assert_eq!(of, owner, "{what}: {}", path.display());
+        }
+    };
+    let run = |args: &[&str]| {
+        let out = common::run_bin(&[args, &["--data-dir", dir.to_str().unwrap()]].concat());
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    let files = tempfile::tempdir().unwrap();
+    let file = files.path().join("b.tar.zst");
+    let file = file.to_str().unwrap();
+    run(&["backup", "--output", file]);
+    all_handed_over("backup");
+    assert!(!recovery::work_dir(dir).exists(), "no scratch is left behind");
+
+    // A journal that root wrote comes back too: it is written anew.
+    let release = picket_api::release_version().to_string();
+    recovery::write_state(
+        dir,
+        &recovery::State {
+            blocked_upgrades: [release].into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    chown(recovery.join("state.json"), None, Some(before.gid())).unwrap();
+    run(&["retry-upgrade"]);
+    all_handed_over("retry-upgrade");
+
+    run(&["recover", "--archive", file]);
+    let st = recovery::read_state(dir).unwrap();
+    let candidate = recovery::candidate_dir(dir, &st.current.unwrap().id);
+    assert!(candidate.join("data/core.db").is_file());
+    all_handed_over("recover");
+
+    // What was there before keeps its owner, also what the backup linked to.
+    let now = std::fs::metadata(dir.join("core.db")).unwrap();
+    assert_eq!((now.uid(), now.gid()), (kept.uid(), kept.gid()));
+}
+
 fn unpacked(file: &Path, out: &Path) -> (archive::Manifest, Vec<archive::Unpacked>) {
     let mut seen = Vec::new();
     let m = archive::unpack(

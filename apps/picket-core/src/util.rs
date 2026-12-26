@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -46,8 +46,25 @@ pub fn fsync_dir(dir: &Path) -> Result<()> {
     f.sync_all().with_context(|| format!("fsync {}", dir.display()))
 }
 
-/// Writes `bytes` to `path` atomically: a temporary file next to it (mode `mode`), fsync,
-/// rename, fsync of the directory. A crash leaves the old file or the new one, plus at most the
+/// Gives `new`, which this process has just created in `dir`, the owner of `dir`: a command an
+/// administrator runs as root must leave core files it can read. Another user may only do this
+/// within its own groups, so there a failure is no error.
+pub fn take_owner_of_dir(new: &File, dir: &Path) -> Result<()> {
+    let of = |m: &fs::Metadata| (m.uid(), m.gid());
+    let owner = of(&fs::metadata(dir).with_context(|| format!("stat {}", dir.display()))?);
+    if of(&new.metadata()?) == owner {
+        return Ok(());
+    }
+    match std::os::unix::fs::fchown(new, Some(owner.0), Some(owner.1)) {
+        Err(e) if rustix::process::geteuid().is_root() => {
+            Err(e).with_context(|| format!("give a new file the owner of {}", dir.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Writes `bytes` to `path` atomically: a temporary file next to it (mode `mode`, the directory's
+/// owner), fsync, rename, fsync of the directory. A crash leaves the old file or the new one, plus at most the
 /// temporary file, which its owner deletes at start.
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let dir = path.parent().context("path has no parent")?;
@@ -65,6 +82,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
             .mode(mode)
             .open(&tmp)
             .with_context(|| format!("create {}", tmp.display()))?;
+        take_owner_of_dir(&f, dir)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }

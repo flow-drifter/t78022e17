@@ -1444,6 +1444,12 @@ core_lifecycle() {
 	check "restart: core answers" wait_core 60
 	check "restart: initial password unchanged" test "$(as_root sha256sum /var/lib/picket-core/initial-password | cut -d' ' -f1)" = "$pw_sum"
 
+	as_root systemctl stop picket-core.service
+	check "stopped: root takes an offline backup" as_root /usr/bin/picket-core backup --data-dir /var/lib/picket-core --output "$work/offline.tar.zst"
+	check "stopped: what root created belongs to picket-core" sh -c "[ -z \"\$($SUDO find /var/lib/picket-core ! -user picket-core -o ! -group picket-core)\" ]"
+	as_root systemctl start picket-core.service
+	check "start after root's backup: core answers" wait_core 60
+
 	check "reinstall the same .deb over itself" apt_deb install --reinstall "$deb"
 	check "reinstall: core answers" wait_core 60
 	check "reinstall: same identity" test "$(as_root /usr/bin/picket-core identity --data-dir /var/lib/picket-core 2>/dev/null || true)" = "$identity"
