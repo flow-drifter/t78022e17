@@ -870,6 +870,69 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       expect(core.stored).toEqual(enforced);
     });
 
+    const confirmSwitch = () => screen.getByRole("switch", { name: "Confirm before answering (Enforce)" });
+    const admitSwitch = () => screen.getByRole("switch", { name: "Admit entries from DNS answers" });
+
+    it.each([
+      ["Off", { ...monitored, destination: "off" }],
+      ["Monitor", monitored],
+      ["Enforce", enforced],
+    ])("keeps the choice to confirm before answering through other modes, saved as %s", async (mode, stored) => {
+      const { core } = policyCore();
+      core.stored = stored;
+      renderLive("/networks/e1%3Alan/settings");
+      await screen.findByRole("combobox", { name: "Destination firewall" });
+      if (mode !== "Enforce") await selectChoice("Destination firewall", "Enforce");
+      fireEvent.click(confirmSwitch());
+
+      await selectChoice("Destination firewall", mode === "Off" ? "Off" : "Monitor");
+      expect(screen.queryByRole("switch", { name: "Confirm before answering (Enforce)" })).not.toBeInTheDocument();
+      // Only a hidden choice differs from a policy saved in this mode: there is nothing to save.
+      if (mode !== "Enforce") expect(document.querySelector("[data-unsaved]")).toBeNull();
+      await selectChoice("Destination firewall", "Enforce");
+      expect(confirmSwitch()).toBeChecked();
+
+      fireEvent.click(admitSwitch());
+      fireEvent.click(admitSwitch());
+      expect(confirmSwitch()).toBeChecked();
+      fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
+      expect(await screen.findByText("Network policy saved")).toBeInTheDocument();
+      expect(core.stored).toEqual({ ...stored, destination: "enforce", confirm_before_answer: true });
+    });
+
+    it.each([
+      ["Monitor", () => selectChoice("Destination firewall", "Monitor"), { ...enforced, destination: "monitor" }],
+      ["without DNS entries", () => Promise.resolve(fireEvent.click(admitSwitch())), { ...perDevice, add_entries: false }],
+    ])("saves no confirmation for a policy that is %s", async (_name, change, expected) => {
+      const { core } = policyCore();
+      core.stored = { ...enforced, confirm_before_answer: true };
+      renderLive("/networks/e1%3Alan/settings");
+      await screen.findByRole("combobox", { name: "Destination firewall" });
+      await change();
+      expect(screen.queryByRole("switch", { name: "Confirm before answering (Enforce)" })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Save policy" }));
+      expect(await screen.findByText("Network policy saved")).toBeInTheDocument();
+      expect(core.stored).toEqual(expected);
+    });
+
+    it("shows a newer saved policy over choices that left nothing to save", async () => {
+      const { core } = policyCore();
+      core.stored = monitored;
+      const { qc } = renderLive("/networks/e1%3Alan/settings");
+      await screen.findByRole("combobox", { name: "Destination firewall" });
+      await selectChoice("Destination firewall", "Enforce");
+      fireEvent.click(confirmSwitch());
+      await selectChoice("Destination firewall", "Monitor");
+
+      core.stored = perDevice;
+      await qc.refetchQueries({ queryKey: ["unifi"] });
+      await waitFor(() =>
+        expect(screen.getByRole("combobox", { name: "Destination firewall" })).toHaveTextContent("Enforce"),
+      );
+      expect(confirmSwitch()).not.toBeChecked();
+      expect(document.querySelector("[data-unsaved]")).toBeNull();
+    });
+
     it("keeps firewall settings nobody edited as they were saved, and names them", async () => {
       const { core } = policyCore();
       const newer = { ...monitored, on_full: "servfail" };
