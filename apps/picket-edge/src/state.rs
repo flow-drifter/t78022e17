@@ -8,10 +8,11 @@
 //! Readers take a lock-free snapshot ([`StateStore::get`]); writers serialise through
 //! [`StateStore::update`]. A trial keeps changes in memory until the updater confirms it.
 
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -20,9 +21,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::task::TaskTracker;
 
-use picket_api::session::{Applied, UpdateOutcome};
+use picket_api::session::{Applied, UpdateOutcome, condition_kind};
 use picket_api::time::Timestamp;
 
+use crate::conditions::Conditions;
 use crate::fsutil::{self, WriteOpts};
 use crate::paths::DataLayout;
 use std::sync::PoisonError;
@@ -301,9 +303,9 @@ fn read_state(path: &Path) -> std::result::Result<State, LoadError> {
         Ok(b) => serde_json::from_slice(&b).map_err(|e| {
             LoadError::Damaged(anyhow!("{} isn't valid: {}", path.display(), crate::diag::cap(e)))
         }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(State::default()),
         Err(e) => {
-            let too_large = e.kind() == std::io::ErrorKind::InvalidData;
+            let too_large = e.kind() == ErrorKind::InvalidData;
             let e = anyhow!("can't read {}: {}", path.display(), crate::diag::cap(e));
             Err(if too_large {
                 LoadError::Damaged(e)
@@ -321,8 +323,11 @@ pub struct StateStore {
     /// During a trial, keep changes in memory and publish only readiness.
     /// The original state stays byte-for-byte readable by the rollback release.
     trial: Mutex<Option<String>>,
-    /// The file lags the memory ([`StateStore::update_held`]); changed under `trial`.
+    /// The last write failed, so the file may lag the memory ([`StateStore::update_held`]); changed
+    /// under `trial`.
     unsaved: AtomicBool,
+    /// Where a failing write is reported ([`StateStore::report_to`]).
+    conditions: OnceLock<Arc<Conditions>>,
     /// Wakes [`StateStore::keep_saved`].
     lagging: Notify,
     /// The saves handed to blocking threads, which go on when the task that waits for them is
@@ -370,6 +375,7 @@ impl StateStore {
             current: ArcSwap::from_pointee(state),
             trial: Mutex::new(None),
             unsaved: AtomicBool::new(false),
+            conditions: OnceLock::new(),
             lagging: Notify::new(),
             saves: TaskTracker::new(),
         }
@@ -402,11 +408,51 @@ impl StateStore {
         Ok(())
     }
 
+    /// Reports writes that fail as `state_not_saved` from now on. One that failed before is tried
+    /// again here, so that the first hello says so if it still does.
+    pub(crate) fn report_to(&self, conditions: &Arc<Conditions>) {
+        let trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.conditions.set(Arc::clone(conditions)).is_ok()
+            && trial.is_none()
+            && self.unsaved()
+            && let Err(e) = self.save(&self.current.load())
+        {
+            tracing::debug!("{}", crate::diag::cap_chain(&e));
+        }
+    }
+
+    /// Called with `trial` locked. After a failure [`Self::keep_saved`] writes until it works, so the
+    /// condition ends by itself.
     fn save(&self, state: &State) -> Result<()> {
         let mut bytes = serde_json::to_vec_pretty(state)?;
         bytes.push(b'\n');
-        fsutil::atomic_write(&self.path, &bytes, WriteOpts::mode(0o640))
-            .map_err(|e| anyhow!("writing {}: {}", self.path.display(), crate::diag::cap(e)))
+        let written = fsutil::atomic_write(&self.path, &bytes, WriteOpts::mode(0o640));
+        if let Some(conditions) = self.conditions.get() {
+            let detail = written.as_ref().err().map(|e| {
+                let reason = match e.kind() {
+                    ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "no_room",
+                    ErrorKind::ReadOnlyFilesystem => "read_only",
+                    _ => "write_failed",
+                };
+                serde_json::json!({ "reason": reason })
+            });
+            conditions.set_if(detail.is_some(), condition_kind::STATE_NOT_SAVED, None, detail);
+        }
+        if let Err(e) = written {
+            self.unsaved.store(true, SeqCst);
+            self.lagging.notify_one();
+            return Err(anyhow!(
+                "writing {}: {}",
+                self.path.display(),
+                crate::diag::cap(e)
+            ));
+        }
+        if self.unsaved.swap(false, SeqCst) {
+            tracing::info!("{} written", self.path.display());
+            // What the note says is stored now, and this run's own comes once it ends.
+            crate::oom::remove_note(&DataLayout::new(self.path.parent().unwrap_or(Path::new("."))));
+        }
+        Ok(())
     }
 
     /// Serialize all state changes with trial confirmation. Failed writes
@@ -449,15 +495,8 @@ impl StateStore {
                 if let Err(e) = self.save(&next) {
                     if hold {
                         self.current.store(Arc::new(next));
-                        self.unsaved.store(true, SeqCst);
-                        self.lagging.notify_one();
                     }
                     return Err(e);
-                }
-                if self.unsaved.swap(false, SeqCst) {
-                    tracing::info!("{} written", self.path.display());
-                    // What the note says is stored now, and this run's own comes once it ends.
-                    crate::oom::remove_note(&DataLayout::new(self.path.parent().unwrap_or(Path::new("."))));
                 }
             }
             self.current.store(Arc::new(next));
@@ -465,12 +504,12 @@ impl StateStore {
         Ok(r)
     }
 
-    /// Whether the file lags the memory.
+    /// Whether the last write failed, so that the file may lag the memory.
     pub(crate) fn unsaved(&self) -> bool {
         self.unsaved.load(SeqCst)
     }
 
-    /// Stores what [`Self::update_held`] couldn't: after a second, then less often, up to once a
+    /// Writes again after a write that failed: after a second, then less often, up to once a
     /// minute.
     pub(crate) async fn keep_saved(self: Arc<Self>) -> Result<()> {
         loop {
@@ -638,5 +677,46 @@ mod tests {
         let s = StateStore::load(&p).unwrap();
         assert!(s.update(|s| s.starts = 5).is_err());
         assert_eq!(s.get().starts, 0);
+    }
+
+    /// #2587: any write that fails is reported, also one before the conditions were there, and the
+    /// report ends once the file is written again, though nothing else changes.
+    #[tokio::test]
+    async fn a_failing_write_is_a_condition_until_one_works() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("data");
+        let state = || Arc::new(StateStore::load(&dir.join("state.json")).unwrap());
+        let conditions = || Conditions::new(crate::logs::LogProducer::new("b".into(), Arc::default()).0);
+        let held = |c: &Conditions| c.is_set(condition_kind::STATE_NOT_SAVED, None);
+
+        let (s, c) = (state(), conditions());
+        s.record_start(None);
+        s.report_to(&c);
+        assert!(held(&c), "from the start");
+        std::fs::create_dir(&dir).unwrap();
+        s.update(|s| s.starts = 7).unwrap();
+        assert!(!held(&c));
+
+        let (s, c) = (state(), conditions());
+        s.report_to(&c);
+        assert!(!held(&c));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(s.update(|s| s.starts = 8).is_err());
+        assert_eq!(
+            c.snapshot()[0].detail,
+            Some(serde_json::json!({"reason": "write_failed"}))
+        );
+        std::fs::create_dir(&dir).unwrap();
+        let writer = tokio::spawn(Arc::clone(&s).keep_saved());
+        let written = async {
+            while held(&c) {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), written)
+            .await
+            .unwrap();
+        writer.abort();
+        assert_eq!(state().get().starts, 7, "the refused change isn't stored");
     }
 }

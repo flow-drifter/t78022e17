@@ -206,8 +206,9 @@ async fn alert_kinds_say_which_delays_apply_and_settings_refuse_the_rest() {
     // `edge_unifi_assignment_conflict` and `edge_unifi_nat`, #735 `edge_external_health_failed` and
     // `edge_external_health_repaired`, #991 `edge_ap_guard_deploy_failed` and
     // #1895 `edge_ap_guard_left_behind` (raised at once), #2304 `edge_start_fallback` (at once),
-    // #2337 `edge_bundles_off_ssd`, #2465 `edge_name_reader_down`.
-    assert_eq!(applicable.len(), 42, "{applicable:?}");
+    // #2337 `edge_bundles_off_ssd`, #2465 `edge_name_reader_down`, #2587 `edge_state_not_saved` and
+    // `edge_update_result_unread`.
+    assert_eq!(applicable.len(), 44, "{applicable:?}");
     let off = by("edge_offline");
     assert_eq!(off["area"], "health");
     assert_eq!(off["type"], "operational");

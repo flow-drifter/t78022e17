@@ -390,6 +390,29 @@ async fn a_start_that_cannot_write_answers_and_stores_its_state_later() {
     r.shutdown().await;
 }
 
+/// #2587: an edge that starts while its data directory takes no writes says so in its first hello, and
+/// no longer once it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn core_hears_that_an_edge_cannot_store_its_state() {
+    let (up, core, d) = (upstream().await, MockCore::start().await, dirs());
+    let cfg = config(&up, None, false);
+    store(&core, &d, std::slice::from_ref(&cfg)).await;
+    core.with(|s| s.hellos.clear());
+    write_edge_json(&d.config, Some(&core), json!({}));
+    writable(&d, false);
+    let r = start(&d).await;
+    let hello = wait_until(T, || core.with(|s| !s.hellos.is_empty())).await;
+    let told = core.with(|s| s.hellos.first().map(|h| h.conditions.clone()));
+    writable(&d, true);
+    assert!(hello);
+    assert!(
+        told.iter().flatten().any(|c| c.kind == "state_not_saved"),
+        "{told:?}"
+    );
+    assert!(wait_until(T, || !r.edge.conditions.is_set("state_not_saved", None)).await);
+    r.shutdown().await;
+}
+
 /// A client's queries before the crashes, while the edge is closed, and once core sent a config
 /// that runs. Core hears of it in the closed edge's first hello.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

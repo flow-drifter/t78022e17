@@ -239,6 +239,7 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     let (logs, logs_rx) = LogProducer::new(boot.clone(), Arc::clone(&dropped));
     let metrics = Metrics::new();
     let conditions = Conditions::new(logs.clone());
+    state.report_to(&conditions);
     // The key core seals this edge's secrets to (decision record 0131): read, or made at first
     // start. One that can't be read is reported as such, never replaced on its own.
     let secrets = crate::secrets::EdgeSecrets::new(

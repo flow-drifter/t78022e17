@@ -1722,9 +1722,14 @@ pub async fn forget_run(db: &crate::db::Db, run: i64) -> anyhow::Result<bool> {
     .await
 }
 
-/// Start-up (decision 0003): the runs a stop interrupted are forgotten. Returns how many.
+/// Start-up (decision 0003): the runs a stop interrupted are forgotten. Returns how many. Without
+/// any it writes nothing, which a full disk would refuse: SQLite writes a page for a `DELETE`
+/// without a condition even when the table is empty.
 pub async fn forget_open_runs(db: &crate::db::Db) -> anyhow::Result<usize> {
     db.write(|c| {
+        if !c.query_row("SELECT EXISTS (SELECT 1 FROM feed_runs_open)", [], |r| r.get(0))? {
+            return Ok(0);
+        }
         let tx = c.transaction()?;
         tx.execute(
             "DELETE FROM feed_run_ids WHERE id IN (SELECT run_id FROM feed_runs_open)",
