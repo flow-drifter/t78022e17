@@ -576,12 +576,7 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
                 gives = g;
             }
             if bang {
-                let d = body.trim_start();
-                if d.starts_with("#if") {
-                    if_depth = if_depth.saturating_add(1);
-                } else if d.starts_with("#endif") {
-                    if_depth = if_depth.saturating_sub(1);
-                }
+                track_condition(body, &mut if_depth);
             }
             continue;
         }
@@ -674,6 +669,16 @@ fn has_browser_syntax(line: &str) -> bool {
             .split('$')
             .skip(1)
             .any(|option| option.starts_with(|c: char| c == '~' || c.is_ascii_alphabetic()))
+}
+
+/// Counts an adblock list's open `!#if`s in `depth`, given the text of a comment after its `!`.
+pub fn track_condition(comment: &str, depth: &mut u32) {
+    let d = comment.trim_start();
+    if d.starts_with("#if") {
+        *depth = depth.saturating_add(1);
+    } else if d.starts_with("#endif") {
+        *depth = depth.saturating_sub(1);
+    }
 }
 
 /// Reads an `Expires:` header from a comment's text after its `!` (`! Expires: 4 days (update

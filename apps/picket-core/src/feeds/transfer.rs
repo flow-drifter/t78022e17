@@ -1117,6 +1117,25 @@ fn copy(path: &std::path::Path, out: &mut SyncStageWriter, max: u64) -> Result<(
     }
 }
 
+/// How many `!#if`s the adblock list at `path` leaves without their `!#endif`.
+fn open_conditions(path: &std::path::Path) -> std::io::Result<u32> {
+    use picket_rules::formats::{DEFAULT_MAX_LINE_LEN, ReadLine, read_bounded_line, track_condition};
+    let mut r = std::io::BufReader::new(std::fs::File::open(path)?);
+    let (mut line, mut depth) = (Vec::new(), 0);
+    loop {
+        match read_bounded_line(&mut r, &mut line, DEFAULT_MAX_LINE_LEN)? {
+            ReadLine::Eof => return Ok(depth),
+            ReadLine::TooLong => {}
+            ReadLine::Line => {
+                let text = std::str::from_utf8(&line).unwrap_or_default();
+                if let Some(comment) = text.trim_start_matches('\u{feff}').trim().strip_prefix('!') {
+                    track_condition(comment, &mut depth);
+                }
+            }
+        }
+    }
+}
+
 /// Merges an imported file into a manual feed's current one: line formats add the imported lines
 /// between `picket-first-seen: none` lines, so neither side's dates (nor, in a `suricata` file, what
 /// its lines give) reach the other's lines; MISP lists join their lists and `picket_first_seen` maps
@@ -1150,6 +1169,12 @@ fn merge_files(
         }
         if last.is_some_and(|b| b != b'\n') {
             out.write(b"\n").map_err(werr)?;
+        }
+        if format == FeedFormat::Adblock {
+            // An `!#if` left open would take in the imported lines.
+            for _ in 0..open_conditions(cur).map_err(anyhow::Error::from)? {
+                out.write(b"!#endif\n").map_err(werr)?;
+            }
         }
     }
     let mut reset = format!("{c} picket-first-seen: none\n");
