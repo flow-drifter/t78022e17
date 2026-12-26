@@ -570,6 +570,9 @@ pub fn check(env: &Env<'_>, r: &Rec, stored: &[WouldBlock]) -> anyhow::Result<Tr
     if !eligible(r) {
         return Ok(out);
     }
+    // One view of the bundles: whose trial it is, and its head.
+    let tx = env.c.unchecked_transaction()?;
+    let env = &Env { c: &tx, ..*env };
     let mut bundles = collect_trial_bundles_for_record(env, r)?;
     // A stored result stands even when its bundle left the list since (checked once).
     for wb in stored {
@@ -584,21 +587,22 @@ pub fn check(env: &Env<'_>, r: &Rec, stored: &[WouldBlock]) -> anyhow::Result<Tr
     check_bundles(env, r, &bundles, stored)
 }
 
-/// Whether the edge matched `t` with the head of a deleted bundle, while the profile now tries one
-/// created since with its id: an edge whose config is held goes on with the old one. A match whose
-/// version isn't stored any more counts as the bundle's own.
-fn of_a_deleted_bundle(
-    c: &rusqlite::Connection,
-    profile: Option<&str>,
-    t: &picket_api::logs::TrialMatch,
-) -> rusqlite::Result<bool> {
+/// Whether the edge matched `t` with the head of a deleted bundle whose id another has now: an edge
+/// whose config is held goes on with the old one. A match whose version isn't stored any more counts
+/// as the bundle's own.
+fn of_a_deleted_bundle(c: &rusqlite::Connection, t: &picket_api::logs::TrialMatch) -> rusqlite::Result<bool> {
     c.prepare_cached(
         "SELECT 1 FROM bundle_versions v
          JOIN bundles b ON b.id = v.bundle_id AND b.incarnation <> v.incarnation
-         JOIN profile_trials p ON p.bundle_id = b.id AND p.profile_id = ?1
-         WHERE v.bundle_id = ?2 AND v.head_id = ?3",
+         WHERE v.bundle_id = ?1 AND v.head_id = ?2",
     )?
-    .exists(params![profile, t.bundle, t.head])
+    .exists(params![t.bundle, t.head])
+}
+
+/// Whether `bundle`'s trial runs in the profile.
+fn runs(c: &rusqlite::Connection, profile: Option<&str>, bundle: &str) -> rusqlite::Result<bool> {
+    c.prepare_cached("SELECT 1 FROM profile_trials WHERE profile_id = ?1 AND bundle_id = ?2")?
+        .exists(params![profile, bundle])
 }
 
 /// Checks one record against `bundles` (each on its own, at its current head); a bundle with no
@@ -625,7 +629,14 @@ pub fn check_bundles(
             continue;
         }
         let edge_match = match r.trials.iter().find(|t| t.bundle == *bundle) {
-            Some(t) if of_a_deleted_bundle(env.c, r.profile.as_deref(), t)? => None,
+            Some(t) if of_a_deleted_bundle(env.c, t)? => {
+                // The trial that runs is the bundle's own. Of one that ended it isn't known whether it
+                // was, so the match counts for neither.
+                if !runs(env.c, r.profile.as_deref(), bundle)? {
+                    continue;
+                }
+                None
+            }
             t => t,
         };
         let fallback_edge = |em: &picket_api::logs::TrialMatch| WouldBlock {
@@ -946,12 +957,14 @@ type Awaited = Vec<(String, i64)>;
 type Waiting = (i64, Awaited);
 
 /// Those of the bundles `r` waits for that it may be checked against: the one it waits for, not a
-/// later one with its id, for a trial that was running at the record's time. `windows` holds what
-/// was read so far, by profile and bundle.
+/// later one with its id, for a trial that was running at the record's time. And those it was checked
+/// against by a pass that stopped before it was counted (`stored`). `windows` holds what was read so
+/// far, by profile and bundle.
 fn still_waited_for(
     env: &Env<'_>,
     r: &Rec,
     bundles: &[(String, i64)],
+    stored: &[WouldBlock],
     windows: &mut BTreeMap<(String, String), Option<TrialWindow>>,
 ) -> anyhow::Result<Vec<String>> {
     let (Some(profile_id), Ok(at)) = (r.profile.as_deref(), r.ts.parse::<jiff::Timestamp>()) else {
@@ -959,6 +972,10 @@ fn still_waited_for(
     };
     let mut out = Vec::new();
     for (bundle, incarnation) in bundles {
+        if stored.iter().any(|wb| wb.bundle == *bundle) {
+            out.push(bundle.clone());
+            continue;
+        }
         if crate::compiler::store::incarnation(env.c, bundle)? != Some(*incarnation) {
             continue;
         }
@@ -1060,7 +1077,10 @@ async fn retry_hour(
                                 anyhow::bail!("a poisoned record (test)");
                             }
                             // The rows of the others go with this check, which says nothing of them.
-                            let bundles = still_waited_for(&env, &r, &bundles, &mut windows)?;
+                            // One view of the bundles: whose head it waits for, and the head.
+                            let tx = env.c.unchecked_transaction()?;
+                            let env = Env { c: &tx, ..env };
+                            let bundles = still_waited_for(&env, &r, &bundles, &stored, &mut windows)?;
                             check_bundles(&env, &r, &bundles, &stored)
                         }));
                         match one {

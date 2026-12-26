@@ -216,7 +216,11 @@ async fn partial_trial_retry_preserves_first_checked_head() {
     s.c.state
         .db
         .write(|c| {
-            c.execute_batch("DROP TRIGGER stop_pending;")?;
+            // Started again meanwhile, the trial no longer covers the record; what was found stands.
+            c.execute_batch(
+                "DROP TRIGGER stop_pending;
+                 UPDATE profile_trials SET started_at = '2999-01-01T00:00:00.000000Z';",
+            )?;
             Ok::<_, anyhow::Error>(())
         })
         .await
