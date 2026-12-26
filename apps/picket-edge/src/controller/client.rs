@@ -97,6 +97,33 @@ impl ControllerClient {
         self.0.call(method, path, body, max).await.map_err(error)
     }
 
+    /// [`Self::call`] while `still` allows it, asked last right before the request goes out
+    /// ([`picket_unifi::Client::call_if`]).
+    pub async fn call_while(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        max: u64,
+        still: &(dyn Fn() -> Result<(), ControllerError> + Sync),
+    ) -> Result<Reply, ControllerError> {
+        let refusal = std::sync::OnceLock::new();
+        let go = || match still() {
+            Ok(()) => true,
+            Err(e) => refusal.set(e).is_err(),
+        };
+        let sent = self
+            .0
+            .call_if(method, path, body, max, &go)
+            .await
+            .map_err(error)?;
+        sent.ok_or_else(|| {
+            refusal
+                .into_inner()
+                .unwrap_or_else(|| ControllerError::new(code::INVALID, "the request wasn't sent"))
+        })
+    }
+
     /// GET `path` and decode a 200 reply as `T`, at most `max` bytes.
     pub async fn get<T: DeserializeOwned>(&self, path: &str, max: u64) -> Result<T, ControllerError> {
         self.0.get(path, max).await.map_err(error)

@@ -506,7 +506,25 @@ impl Client {
         body: Option<&serde_json::Value>,
         max: u64,
     ) -> Result<Reply, Error> {
+        self.call_if(method, path, body, max, &|| true)
+            .await?
+            .ok_or_else(|| Error::new(code::INVALID, "the request wasn't sent"))
+    }
+
+    /// [`Self::call`], unless `go` says no right before the request goes out: `None` then. Waiting for a
+    /// connection can take seconds, in which the reason for a write may end.
+    pub async fn call_if(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        max: u64,
+        go: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<Reply>, Error> {
         let mut slot = self.conn.lock().await;
+        if !go() {
+            return Ok(None);
+        }
         let reused = slot.take().filter(|s| !s.is_closed() && s.is_ready());
         let retry = method == Method::GET;
         if let Some(sender) = reused {
@@ -519,7 +537,7 @@ impl Client {
                         .is_some_and(|e| e.code == code::UNREACHABLE);
                     if !retry || !body_lost {
                         *slot = keep;
-                        return Ok(reply);
+                        return Ok(Some(reply));
                     }
                 }
                 Err(e) if retry && e.code == code::UNREACHABLE => {}
@@ -527,9 +545,13 @@ impl Client {
             }
         }
         let sender = self.connect().await?;
+        if !go() {
+            *slot = Some(sender);
+            return Ok(None);
+        }
         let (reply, keep) = self.send_once(sender, &method, path, body, max, retry).await?;
         *slot = keep;
-        Ok(reply)
+        Ok(Some(reply))
     }
 
     /// Sends a JSON `POST` request to `path` and reads up to `max` reply bytes.
@@ -1052,6 +1074,31 @@ mod tests {
             2,
             "POST must not replay automatically"
         );
+        task.abort();
+    }
+
+    /// A write is asked about again once there is a connection for it, a first or a new one.
+    #[tokio::test]
+    async fn a_write_called_off_while_connecting_is_not_sent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (addr, hits, task) = start_reused_fault_server(ReusedFault::DropMidBody).await;
+        let client = Client::new(&format!("http://{addr}"), "k", Trust::Loopback, "test/1").unwrap();
+        let asked = AtomicUsize::new(0);
+        // Yes before the connection, no after it.
+        let once = || asked.fetch_add(1, Ordering::SeqCst) == 0;
+        let sent = client
+            .call_if(Method::DELETE, "/write", None, MAX_SMALL, &once)
+            .await
+            .unwrap();
+        assert!(sent.is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let sent = client
+            .call_if(Method::DELETE, "/write", None, MAX_SMALL, &|| true)
+            .await
+            .unwrap();
+        assert!(sent.is_some());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
         task.abort();
     }
 

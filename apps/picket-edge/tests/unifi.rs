@@ -2197,6 +2197,85 @@ async fn a_write_core_withdrew_is_never_sent() {
     r.shutdown().await;
 }
 
+/// A group change is read after core confirmed it. When core takes the grant back, or drops the write,
+/// while the controller answers that read, nothing is sent any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_withdrawn_during_the_last_read_stops_the_write() {
+    let member = json!({"mac": "aa:bb:cc:00:00:09", "group": "g1"});
+    let kids = "Picket:Default:kids";
+    let delete = json!({"delete_group": {"kind": "client_group", "id": "g1", "name": kids}});
+    let merge = json!({"merge_groups": {"kind": "client_group", "name": kids, "keep": "g1", "from": "g3"}});
+    for (op, dropped) in [
+        (delete.clone(), false),
+        (delete, true),
+        (merge, false),
+        (json!({ "remove_member": member }), false),
+    ] {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let mut s = site("s1", "default", "admin");
+        s.groups[0]["members"]
+            .as_array_mut()
+            .unwrap()
+            .push("aa:bb:cc:00:00:09".into());
+        s.groups
+            .push(json!({"id": "g3", "name": kids, "type": "CLIENTS", "members": ["aa:bb:cc:00:00:08"]}));
+        let f = Fixture::start(vec![s], Duration::ZERO).await;
+        let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+        let edge = Arc::clone(&r.edge);
+        let mut steps = core.step_config_fetches();
+        let write = json!({"id": "w1", "generation": "gen1", "site": "s1", "op": op});
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env}, "unifi": {"controller": f.config()},
+            "controller_writes": [write], "controller_authority": grant("gen1"),
+        })));
+        core.changed(&m);
+        // Core confirms the write twice (a fetch without `If-None-Match`): before it is marked as
+        // started, and before its request.
+        let mut confirmed = 0;
+        while confirmed < 2 {
+            let (inm, permit) = tokio::time::timeout(T, steps.recv()).await.unwrap().unwrap();
+            confirmed += usize::from(inm.is_none());
+            if confirmed < 2 {
+                permit.send(()).unwrap();
+                continue;
+            }
+            // The controller answers nothing while its state is held here.
+            tokio::task::block_in_place(|| {
+                f.with(|_| {
+                    let idle = f.inflight.load(SeqCst);
+                    permit.send(()).unwrap();
+                    // flaky-ok: only ends the wait with a message when no read comes
+                    let asked = std::time::Instant::now();
+                    while f.inflight.load(SeqCst) == idle {
+                        assert!(asked.elapsed() < T, "the group is read once core has confirmed");
+                        std::thread::yield_now();
+                    }
+                    assert_eq!(edge.state.get().unifi_writes_started, ["w1"]);
+                    if dropped {
+                        let mut now = (*edge.controller.requests()).clone();
+                        now.writes.clear();
+                        edge.controller.set_requests(now);
+                    } else {
+                        edge.controller.withdraw();
+                    }
+                });
+            });
+        }
+        let settled = || edge.state.get().unifi_writes_started.is_empty();
+        assert!(wait_until(T, settled).await, "{op}");
+        assert!(f.writes_seen().is_empty(), "{op}: {:?}", f.writes_seen());
+        // The result of a write that core dropped goes with it.
+        if !dropped {
+            let result = edge.state.get().applied.controller_writes["w1"].clone();
+            assert_eq!(result.state, WriteState::Failed, "{op}: {result:?}");
+            assert_eq!(result.error.unwrap().code, code::NOT_GRANTED, "{op}");
+        }
+        core.resume_config_fetches();
+        r.shutdown().await;
+    }
+}
+
 /// An edge cut off from core writes nothing under the grant it holds (its designation may have
 /// moved meanwhile); the write waits, unmarked, and goes once core confirms the grant again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

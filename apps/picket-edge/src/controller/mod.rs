@@ -241,25 +241,48 @@ pub async fn may_write(
     confirmed_requests(edge, built, write).await.map(|_| ())
 }
 
-async fn confirmed_requests(
+const IN_TRIAL: &str = "writes are paused during an unconfirmed update trial";
+
+fn refused(m: &str) -> ControllerError {
+    ControllerError::new(code::NOT_GRANTED, m)
+}
+
+/// The part of [`may_write`] that asks core nothing: whether what this edge holds now, the config in
+/// force and core's latest manifest, still allows the write.
+fn still_granted(
     edge: &Edge,
     built: &ControllerConfig,
     write: Option<&ControllerWrite>,
-) -> Result<ControllerRequests, ControllerError> {
-    let refused = |m: &str| ControllerError::new(code::NOT_GRANTED, m);
+) -> Result<(), ControllerError> {
     if edge.state.is_trial() {
-        return Err(refused("writes are paused during an unconfirmed update trial"));
+        return Err(refused(IN_TRIAL));
     }
-    let now = current_requests(edge).await?;
     let active = edge.active();
     let same = active
         .config
         .as_ref()
         .and_then(|c| c.policy.unifi.controller.as_ref())
         == Some(built);
-    if !same || !granted(built, edge.controller.requests().authority.as_ref()) {
+    let held = edge.controller.requests();
+    if !same || !granted(built, held.authority.as_ref()) {
         return Err(refused("writes to this controller aren't granted now"));
     }
+    if write.is_some_and(|w| !held.writes.contains(w)) {
+        return Err(refused("core no longer asks for this write"));
+    }
+    Ok(())
+}
+
+async fn confirmed_requests(
+    edge: &Edge,
+    built: &ControllerConfig,
+    write: Option<&ControllerWrite>,
+) -> Result<ControllerRequests, ControllerError> {
+    if edge.state.is_trial() {
+        return Err(refused(IN_TRIAL));
+    }
+    let now = current_requests(edge).await?;
+    still_granted(edge, built, write)?;
     if !granted(built, now.authority.as_ref()) {
         return Err(refused("core no longer grants writes to this controller"));
     }
@@ -309,6 +332,10 @@ struct Fence<'a> {
 impl write::Gate for Fence<'_> {
     async fn check(&self) -> Result<(), ControllerError> {
         may_write(self.edge, self.cfg, Some(self.write)).await
+    }
+
+    fn still_open(&self) -> Result<(), ControllerError> {
+        still_granted(self.edge, self.cfg, Some(self.write))
     }
 }
 
