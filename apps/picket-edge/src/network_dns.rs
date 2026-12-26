@@ -529,6 +529,24 @@ pub fn proven_redirects(
     (endpoints, all)
 }
 
+/// The networks whose IPv4 redirect the helper's last report doesn't find.
+pub fn missing_redirects(edge: &Edge) -> BTreeSet<String> {
+    let active = edge.active();
+    let Some(cfg) = active.config.as_ref().map(|c| &c.policy) else {
+        return BTreeSet::new();
+    };
+    let ing = edge.fw.ingress();
+    let st = edge.fw.state.load();
+    let missing = |network: &str| {
+        let link = ing.link(network).ok()?;
+        Some(coverage(&st.conditions, &link.interface, Family::Ipv4)?.coverage == "missing")
+    };
+    policies(cfg)
+        .filter(|p| p.redirect && missing(&p.network) == Some(true))
+        .map(|p| p.network.clone())
+        .collect()
+}
+
 /// How often ingress is re-resolved without a change notice.
 const EVERY: Duration = Duration::from_secs(10);
 

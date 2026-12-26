@@ -2783,6 +2783,76 @@ mod nat_rules {
         r.shutdown().await;
     }
 
+    /// The helper no longer finds a redirect of Picket's: the edge reads the controller at once and
+    /// puts the rule right, and doesn't read again while the redirect stays missing (#2552).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_missing_redirect_is_looked_up_in_unifi_once() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_nat(vec![]).await;
+        let helper = crate::helperkit::start();
+        let mut t = tuning(&d);
+        t.firewall.socket = helper.path.clone();
+        t.interfaces = Some(picket_edge::dns::interfaces::Interfaces::simulated(
+            picket_edge::testkit::link_table("lo"),
+        ));
+        let (r, env) = integrated(&core, &d, &f, t).await;
+        let mut intent = managed("k4", "192.0.2.1:5353");
+        intent.generation = "gen1".into();
+        reserve_and_own_nat(&core, &r, &env, &f, &intent).await;
+        // Unchanged below: other rules from core would have them checked without a read.
+        let known = r.edge.controller.requests().nat_rules.clone();
+        let reads = || f.reads_of("/stat/device");
+        let before = reads();
+
+        // Someone changes the rule in UniFi, and the gateway has no redirect for the network. The
+        // helper looks for one from this config on.
+        f.with(|s| s.sites[0].nat.as_mut().unwrap()[0]["port"] = json!("53"));
+        let a = picket_api::unifi::Assignment {
+            site: "s1".into(),
+            generation: "gen1".into(),
+            networks: vec![picket_api::unifi::NetworkAssignment {
+                id: intent.network.clone(),
+                subnets: picket_edge::testkit::SUBNETS.map(Into::into).to_vec(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&a).unwrap();
+        let id = picket_api::ids::object_id(&bytes);
+        let object = format!("assignments/{}/{id}.json", r.edge.identity.fp_path());
+        core.with(|s| s.objects.insert(object, bytes));
+        let now = jiff::Timestamp::now().as_second(); // flaky-ok: a lease far from its end
+        let port = crate::dns::free_dualstack_port();
+        let m = core.set_config(&doc(json!({
+            "listeners": [{"id": "lan-dns", "proto": "dns", "bind": format!("[::]:{port}")}],
+            "secrets": {"id": env},
+            "unifi": {
+                "controller": f.config(),
+                "networks": [{"network": intent.network, "redirect": true}],
+            },
+            "assignment": {"id": id, "observed_at": now - 10, "expires_at": now + 3600},
+            "controller_authority": grant("gen1"),
+            "controller_nat": [intent],
+            "controller_nat_rules": known,
+        })));
+        core.changed(&m);
+        assert!(
+            wait_until(T, || rules(&f)[0]["port"] == "5353").await,
+            "{:?} {:?}",
+            rules(&f),
+            r.edge.fw.state.load().conditions
+        );
+        assert_eq!(reads(), before + 1);
+
+        // Still missing: only a hint has the controller read again.
+        assert!(!picket_edge::network_dns::missing_redirects(&r.edge).is_empty());
+        r.edge.controller.hint();
+        assert!(wait_until(T, || reads() > before + 1).await);
+        assert_eq!(reads(), before + 2);
+        r.shutdown().await;
+    }
+
     /// A controller that can't be read leaves a verified redirect unproven. Without the helper's
     /// proof of the kernel redirect (none runs here), protection counts as lost: the gap is
     /// reported at once and stays unverified after the same rule is read back, since only the

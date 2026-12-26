@@ -5576,6 +5576,51 @@ async fn an_upstream_outage_serves_an_expired_nxdomain_stale_with_ede_19() {
     env.shutdown().await;
 }
 
+/// An expired answer whose `stale_max_s` runs out while the upstream is asked is not served stale
+/// once the upstream fails: the client gets SERVFAIL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_passes_stale_max_while_the_upstream_is_asked_is_not_served() {
+    use picket_edge::dns::cache::{Entry, KeyRef};
+    use std::time::{Instant, SystemTime};
+    let up = FakeUpstream::plain(|_m: &Msg, _q: &[u8]| Act::Drop).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["upstream_groups"]["g"]["optimistic"] = false.into();
+    cfg["cache"] = json!({"stale_max_s": 1});
+    // Longer than the 1 s the expired answer has left.
+    let env = start(cfg, |t| t.dns.attempt_timeout = Duration::from_millis(1200)).await;
+    let q = Q::new("lapsing.example", 1);
+    let name = picket_wire::QName::from_text(&q.name).unwrap();
+    let insert = |ttl: u32, received: Instant| {
+        let msg = q.bytes();
+        let wire = answer(&msg, &Ans::records(vec![a(&q.name, "192.0.2.5", ttl)]));
+        let sent = picket_wire::SentQuery {
+            id: q.id,
+            qname: name.as_name(),
+            qtype: 1,
+            qclass: 1,
+        };
+        let checked = picket_wire::check_answer(&wire, &sent, &Default::default()).unwrap();
+        let dns = &env.edge().dns;
+        let generation = dns.pool.group("g").unwrap().generation;
+        let key = KeyRef::new(name.as_name(), 1, 1, false, false, "g", generation);
+        let value = picket_wire::CacheValue::new(checked, SystemTime::now(), received);
+        let entry = Entry::new(value, "up1".into(), dns.resolver.cache.epoch());
+        dns.resolver.cache.insert(key.to_owned(), Arc::new(entry));
+    };
+    // The client's query finds what is inserted here.
+    insert(300, Instant::now());
+    let m = udp_q(env.dns(), &q).await;
+    assert_eq!((m.rcode, m.answers.len(), up.count()), (0, 1, 0));
+
+    // Just expired: servable for one more second, less than the upstream takes to time out.
+    insert(1, Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
+    let m = udp_q(env.dns(), &q).await;
+    assert_eq!((m.rcode, m.answers.len()), (2, 0));
+    assert_eq!(m.ede(), vec![(23, "cause=timeout".to_owned())]);
+    assert_eq!(up.count(), 1);
+    env.shutdown().await;
+}
+
 /// The `max-age` of a DoH reply's `Cache-Control`.
 fn max_age(h: &http::HeaderMap) -> u32 {
     let cc = h[http::header::CACHE_CONTROL].to_str().unwrap();
@@ -6599,7 +6644,7 @@ fn free_dualstack_port_excluding(exclude: &[u16]) -> u16 {
     tcp.local_addr().unwrap().port()
 }
 
-fn free_dualstack_port() -> u16 {
+pub fn free_dualstack_port() -> u16 {
     free_dualstack_port_excluding(&[])
 }
 
