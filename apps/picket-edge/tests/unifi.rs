@@ -859,7 +859,7 @@ async fn integrated(core: &MockCore, d: &Dirs, f: &Fixture, t: Tuning) -> (Runni
 }
 
 /// A closed edge (`picket_edge::starts`) leaves UniFi as its last config left it: it asks the
-/// controller nothing, where the same edge read it and wrote to it before.
+/// controller nothing, where the same edge read it and wrote to it before, and forgets nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_edge_sends_nothing_to_its_controller() {
     let core = MockCore::start().await;
@@ -880,6 +880,13 @@ async fn a_closed_edge_sends_nothing_to_its_controller() {
     );
     r.shutdown().await;
     crate::starts::crashed(&d, 3);
+    let path = d.data.join("state.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    state["unifi_nat_repairs"] = json!({"k4": {
+        "generation": "gen1", "detected_at": "2026-01-01T00:00:00Z",
+        "uninterrupted_protection": false, "fully_verified": false,
+    }});
+    std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
     core.with(|s| {
         s.config = None;
         s.heartbeats.clear();
@@ -890,6 +897,8 @@ async fn a_closed_edge_sends_nothing_to_its_controller() {
     assert!(wait_until(T, || core.with(|s| s.heartbeats.len() >= 5)).await);
     assert_eq!(r.edge.active().config, None);
     f.with(|s| assert_eq!(s.requests, []));
+    // An open redirect gap waits for the config that names the controller (#2490).
+    assert!(r.edge.state.get().unifi_nat_repairs.contains_key("k4"));
     r.shutdown().await;
 }
 
