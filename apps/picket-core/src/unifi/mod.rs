@@ -1054,8 +1054,20 @@ pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
                     alerts.raise_in(&tx, &spec, &mut ch)?;
                 }
             }
-            for spec in &object_alerts {
-                if want.insert(spec.dedupe_key.clone()) {
+            // Open alerts come first, so new ones only take the room they leave. A problem without
+            // room is wanted all the same: what is known of it doesn't end.
+            let is_open: BTreeSet<&str> = open.iter().filter(|(_, o)| *o).map(|(k, _)| k.as_str()).collect();
+            let (held, new): (Vec<_>, Vec<_>) = object_alerts
+                .iter()
+                .partition(|s| is_open.contains(s.dedupe_key.as_str()));
+            let mut per_edge: BTreeMap<Option<&str>, usize> = BTreeMap::new();
+            for spec in held.into_iter().chain(new) {
+                if !want.insert(spec.dedupe_key.clone()) {
+                    continue;
+                }
+                let n = per_edge.entry(spec.edge_id.as_deref()).or_default();
+                if *n < objects::MAX_ALERTS || is_open.contains(spec.dedupe_key.as_str()) {
+                    *n += 1;
                     alerts.raise_or_refresh_in(&tx, spec, &mut ch)?;
                 }
             }
