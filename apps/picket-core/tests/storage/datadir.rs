@@ -1264,7 +1264,9 @@ fn upgrade_failure_restores_the_stopped_instance_and_requires_an_explicit_retry(
     assert_eq!(state.blocked_upgrades, earlier);
     assert_eq!(state.recent[0].phase, recovery::Phase::Completed);
     assert_eq!(state.recent[1].phase, recovery::Phase::Failed);
-    assert!(state.recent.contains(failure));
+    // Once the clock is synchronised, core dates it anew.
+    let kept = state.recent.iter().find(|op| op.id == failure.id).unwrap();
+    assert_eq!((kept.phase, &kept.error), (failure.phase, &failure.error));
     assert_eq!(
         instance::require_marker(dir).unwrap().confirmed_release,
         picket_api::VERSION
