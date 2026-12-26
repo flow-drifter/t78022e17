@@ -405,6 +405,32 @@ FireHOL level 1 2,465 queries).
 | owner: several `$badfilter` | 2/12 agree; the 10 others are exactly the listed deviations |
 | owner: path rules × `/` names | 0/12 agree; exactly the decisions path rules change |
 
+## Which rule is named
+
+Where several rules of the deciding level match, one is logged as the reason. That never changes the
+answer. The edge (`picket_bundle::Bundle`) and core's reference (`BundleMatcher`) use one order:
+
+1. the rule with the most conditions (`$dnstype`, `$ctag`, `$client`, `$denyallow`);
+2. an address or range, then a pattern, then a name;
+3. of two names the longer, and of two patterns the first in the bundle.
+
+- **A pattern goes before a name** because the edge reads the cold part only when the hot part didn't
+  decide. Patterns are always hot, so a pattern decides before a cold name is looked for. With names
+  first, core would name the cold one, or the edge would have to read a page from disk for a name that is
+  already blocked.
+- **An address goes before a pattern** because the edge's IPv4 fast path blocks a listed address
+  without running the patterns. One difference remains: where a block pattern with conditions or
+  `$important` matches a listed address too, core names the pattern and the fast path the address. The
+  same goes for a name rule that matches the address's text, such as `||100.21^$important`.
+- **A shorter name can stand for a longer one** on the edge: the compiled bundle leaves out a name that
+  one above it already blocks, and a name in memory decides before a cold one is looked for. Core then
+  names the longer one, and the self-check takes the shorter for the same decision.
+- AdGuard asks host rules last. The compiled bundle doesn't hold which names came from a plain or hosts
+  list, so core puts them last only among rules for the same name, which are one key on the edge.
+
+`tests/parity.rs` of picket-bundle compares the rule named for each name, but not for addresses, with
+the reference's.
+
 ## Semantics followed where urlfilter is quirky
 
 - Inline `#` in host rules: urlfilter cuts the line one byte *before* the `#`

@@ -20,6 +20,7 @@
 //! matched-rule order ([`crate::order`]), not list order; the compiler stores each rewrite rule's
 //! [`crate::order::MatchOrder`] in `rich.json`.
 
+use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
@@ -1388,15 +1389,17 @@ impl BundleMatcher {
         live.sort_by_key(|c| c.rule);
         live.dedup_by_key(|c| c.rule);
         let rules = &self.rules;
-        let spec_of = |c: &Cand| -> u32 {
-            let n = rules.get(c.rule).map_or(0, |r| r.spec.specifier_count());
-            n.saturating_mul(1000).saturating_add(c.depth)
-        };
-        let rank_of = |c: &Cand| -> (u8, u32) {
-            let host = rules
-                .get(c.rule)
-                .is_some_and(|r| (r.kind == Kind::Name && r.spec.pattern.is_none()) || r.spec.host_rule);
-            (u8::from(host), spec_of(c))
+        // The edge ranks alike (picket-bundle's matcher), from what the compiled bundle holds.
+        let rank_of = |c: &Cand| -> Rank {
+            let r = rules.get(c.rule);
+            let kind = match c.how {
+                MatchHow::IpRange => 0,
+                MatchHow::Pattern => 1,
+                MatchHow::Key { .. } => 2,
+            };
+            let host = kind == 2 && r.is_some_and(|r| r.kind == Kind::Name && r.spec.pattern.is_none());
+            let conditions = r.map_or(0, |r| r.spec.specifier_count());
+            (Reverse(conditions), kind, Reverse(c.depth), host)
         };
         let mk_by = |c: &Cand, role: Role, by: Option<usize>| RuleMatch {
             rule: c.rule,
@@ -1547,7 +1550,7 @@ impl BundleMatcher {
             }
         }
 
-        // 2. Network rules (host rules fold in as level-4 blocks; they rank last within it).
+        // 2. Network rules (host rules fold in as level-4 blocks).
         let basic = active.iter().filter(|c| !is_rewrite(c) && !is_mapping(c));
         if let Some(best) = best_of(basic, &rank_of) {
             let level = best.applying.top_level();
@@ -1767,24 +1770,18 @@ fn as_ip_text<T>(ip: IpAddr, f: impl FnOnce(IpAddr, &str, &[&[u8]]) -> T) -> T {
     f(ip, &text, &labels)
 }
 
-/// The top candidate: highest level, then network rules before host rules (AdGuard Home consults
-/// host rules only when no network rule matched), then most specific, then first in bundle order.
-/// `spec` gives (host-rule rank, specificity).
-fn best_of<'a>(
-    cands: impl IntoIterator<Item = &'a Cand>,
-    spec: &dyn Fn(&Cand) -> (u8, u32),
-) -> Option<&'a Cand> {
+/// Ranks the candidates of one level: the most conditions, then an address before a pattern before a
+/// name, then the longest prefix or name, then a network rule before a host rule for the same name.
+type Rank = (Reverse<u32>, u8, Reverse<u32>, bool);
+
+/// The top candidate: highest level, then `rank`, then first in bundle order.
+fn best_of<'a>(cands: impl IntoIterator<Item = &'a Cand>, rank: &dyn Fn(&Cand) -> Rank) -> Option<&'a Cand> {
     cands
         .into_iter()
         .filter(|c| c.applying.top_level().is_some())
         .min_by_key(|c| {
-            let (host, sp) = spec(c);
-            (
-                c.applying.top_level().map_or(u8::MAX, Level::number),
-                host,
-                std::cmp::Reverse(sp),
-                c.rule,
-            )
+            let level = c.applying.top_level().map_or(u8::MAX, Level::number);
+            (level, rank(c), c.rule)
         })
 }
 

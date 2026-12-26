@@ -6,7 +6,7 @@ use picket_bundle::matcher::{Bundle, ColdCheck, Decision};
 use picket_bundle::page::PageReader;
 use picket_rules::QueryCtx;
 use picket_rules::ip::netip_string;
-use picket_rules::matcher::{BundleMatcher, Outcome};
+use picket_rules::matcher::{BundleMatcher, MatchResult, Outcome};
 use picket_rules::rewrite::RewriteAnswer;
 
 /// A query: name labels or an address, with its context.
@@ -97,12 +97,16 @@ fn with_ctx<R>(q: &Query, f: impl FnOnce(&QueryCtx<'_>) -> R) -> R {
 
 /// The reference matcher's outcome.
 pub fn reference_outcome(m: &BundleMatcher, q: &Query) -> Outcome {
+    reference_result(m, q).outcome
+}
+
+pub fn reference_result(m: &BundleMatcher, q: &Query) -> MatchResult {
     with_ctx(q, |ctx| match &q.target {
         Target::Name(l) => {
             let labels: Vec<&[u8]> = l.iter().map(Vec::as_slice).collect();
-            m.match_name(&labels, ctx).outcome
+            m.match_name(&labels, ctx)
         }
-        Target::Ip(ip) => m.match_ip(*ip, ctx).outcome,
+        Target::Ip(ip) => m.match_ip(*ip, ctx),
     })
 }
 

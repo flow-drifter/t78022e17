@@ -12,7 +12,8 @@
 //! answer first, ordered by urlfilter's matched-rule order; otherwise the top flag level among the
 //! other matches (`IMP_A` 1, `IMP_B` 2, `A` 3, `B` 4) decides (BLOCK, or an exception: no result);
 //! a host-IP mapping answers only if nothing but rewrites matched. An allow bundle allows on any
-//! match; a scope bundle's match puts the name in scope.
+//! match; a scope bundle's match puts the name in scope. Of several matches of one level, the
+//! reference names the same one as the reason (`crates/picket-rules/PARITY.md`, "Which rule is named").
 //!
 //! **Cold stage** (block bundles with a cold part): only when the hot part found no rewrite, block
 //! or exception. A cold match then blocks, even over a host-IP mapping. Page reads go through the
@@ -67,6 +68,9 @@ const REV_CAP: usize = 256;
 /// `http://` + the longest text form (every byte escaped as `\DDD`).
 const URL_CAP: usize = 7 + 4 * 255 + 128;
 const URL_PREFIX: &[u8] = b"http://";
+/// The depths [`rank`] takes for an address and a pattern: above every name's, and below 1,000.
+const ADDRESS_DEPTH: usize = 999;
+const PATTERN_DEPTH: usize = 998;
 
 /// Which part a match came from (api.md §5 `versions` keys).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -602,6 +606,15 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
+    /// Whether this match, not `held`, gives the reason when both have the same level. Patterns are
+    /// stored in bundle order but found in another, so of two that rank alike the first stored does.
+    fn goes_before(&self, rank: u32, held: &Source<'_>, held_rank: u32) -> bool {
+        rank > held_rank
+            || (rank == held_rank
+                && self.part == held.part
+                && matches!((self.key, held.key), (ReasonKey::Pattern { index }, ReasonKey::Pattern { index: first }) if index < first))
+    }
+
     fn reason(&self, level: Option<Level>) -> Reason {
         Reason {
             kind: self.kind,
@@ -657,7 +670,7 @@ impl<'a> Gather<'a> {
             let bits = lvl.exact_flag().union(lvl.exact_flag().exact_as_subs());
             if applying.intersects(bits)
                 && let Some(slot) = self.best.get_mut(i)
-                && slot.is_none_or(|(r, _)| rank > r)
+                && slot.is_none_or(|(r, held)| src.goes_before(rank, &held, r))
             {
                 *slot = Some((rank, src));
             }
@@ -684,6 +697,8 @@ fn important(f: Flags) -> bool {
     ))
 }
 
+/// Ranks the matches of one level, as the reference does: the number of conditions, then an address,
+/// a pattern, and a name by its labels.
 fn rank(spec: u32, depth: usize) -> u32 {
     spec.saturating_mul(1000)
         .saturating_add(u32::try_from(depth).unwrap_or(u32::MAX))
@@ -1527,7 +1542,7 @@ impl Bundle {
                     rich,
                     set,
                     true,
-                    0,
+                    PATTERN_DEPTH,
                     NameSemantics::Text,
                     src,
                     v.labels(),
@@ -1537,7 +1552,7 @@ impl Bundle {
                 ),
                 None => {
                     let f = p.flags();
-                    g.plain(f, rank(u32::from(important(f)), 0), src);
+                    g.plain(f, rank(u32::from(important(f)), PATTERN_DEPTH), src);
                 }
             }
         });
@@ -1587,13 +1602,13 @@ impl Bundle {
             cold: false,
         };
         let plain = value.levels().applying(true);
-        g.plain(plain, rank(u32::from(important(plain)), 0), src);
+        g.plain(plain, rank(u32::from(important(plain)), ADDRESS_DEPTH), src);
         if let Some(set) = value.rich_idx() {
             self.gather_rich(
                 rich,
                 set,
                 true,
-                0,
+                ADDRESS_DEPTH,
                 NameSemantics::Labels,
                 src,
                 v.labels(),
@@ -1673,7 +1688,7 @@ impl Bundle {
             let Some(l) = c.applying.top_level() else { continue };
             let better = match top {
                 None => true,
-                Some((tl, tr, _)) => l < tl || (l == tl && c.rank > tr),
+                Some((tl, tr, held)) => l < tl || (l == tl && c.src.goes_before(c.rank, &held, tr)),
             };
             if better {
                 top = Some((l, c.rank, c.src));
@@ -1972,7 +1987,7 @@ fn best_reason(g: &Gather<'_>) -> Option<Reason> {
         let Some(l) = c.applying.top_level() else { continue };
         let better = match top {
             None => true,
-            Some((tl, tr, _)) => l < tl || (l == tl && c.rank > tr),
+            Some((tl, tr, held)) => l < tl || (l == tl && c.src.goes_before(c.rank, &held, tr)),
         };
         if better {
             top = Some((l, c.rank, c.src));

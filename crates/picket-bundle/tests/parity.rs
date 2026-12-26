@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 
 use crate::common::*;
-use picket_rules::matcher::{BundleMatcher, BundlePurpose, Outcome};
+use picket_bundle::matcher::ReasonKey;
+use picket_rules::matcher::{BundleMatcher, BundlePurpose, MatchHow, MatchResult, Outcome};
 
 fn corpus_tokens(s: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -175,6 +176,39 @@ fn check_case(
     );
 }
 
+/// How the compiled bundle's reason for a name names another rule than the reference: a pattern where
+/// it has a name or another pattern, or another name. A shorter name may stand for the names below it,
+/// if a rule of the same level holds it.
+fn other_rule(
+    loaded: &Loaded,
+    q: &Query,
+    d: &picket_bundle::Decision,
+    result: &MatchResult,
+    parsed: &[picket_rules::Rule],
+) -> Option<String> {
+    let (Target::Name(labels), Some(reason)) = (&q.target, &d.reason) else {
+        return None;
+    };
+    // Of rewrites and host mappings, several can decide together.
+    if !matches!(
+        d.outcome,
+        Outcome::Block | Outcome::Allow | Outcome::Exception | Outcome::InScope
+    ) {
+        return None;
+    }
+    let decisive = result.decisive().next()?;
+    let labels: Vec<&[u8]> = labels.iter().map(Vec::as_slice).collect();
+    let key = reason.key_text(&loaded.bundle, &labels);
+    let same = match (decisive.how, reason.key) {
+        (MatchHow::Pattern, ReasonKey::Pattern { .. }) => parsed[decisive.rule].key == key,
+        (MatchHow::Key { .. }, ReasonKey::Suffix { labels: n }) => result.matches.iter().any(|m| {
+            m.level == decisive.level && matches!(m.how, MatchHow::Key { labels, .. } if labels == n)
+        }),
+        _ => false,
+    };
+    (!same).then(|| format!("compiled names {key}, reference {:?}", parsed[decisive.rule].key))
+}
+
 /// [`check_case`] over parsed rules; with `feeds` (each rule's), the feeds are isolated.
 fn check_rules(
     title: &str,
@@ -203,13 +237,20 @@ fn check_rules(
             c.patterns += loaded.bundle.patterns().patterns.len();
         });
         for q in queries {
-            let want = match reference_outcome(&reference, q) {
+            let result = reference_result(&reference, q);
+            let want = match result.outcome.clone() {
                 // The edge has no exception to name: the blocks it cancels aren't there.
                 Outcome::Exception if feeds.is_some() => decision(&Outcome::None),
                 o => decision(&o),
             };
             let d = compiled_decision(&loaded, q);
             let got = decision(&d.outcome);
+            if let Some(differs) = other_rule(&loaded, q, &d, &result, parsed) {
+                failures.push(format!(
+                    "[{title}] {purpose:?} {tiering:?} rules={rules:?} query={:?}: {differs}",
+                    q.target
+                ));
+            }
             COVERAGE.with(|c| {
                 let mut c = c.borrow_mut();
                 *c.decisions

@@ -62,11 +62,11 @@ name:other.example	28	kid	none -
 name:1.10.0.0	1	-	block Subs/Suffix { labels: 3 }/hot
 name:1.10.0.0	28	kid	block Subs/Suffix { labels: 3 }/hot
 ip:1.2.3.4	1	-	block Ip/Address/hot
-ip:1.2.3.5	1	-	allow Exact/Suffix { labels: 4 }/hot
+ip:1.2.3.5	1	-	allow Ip/Address/hot
 ip:1.2.3.6	1	-	none -
 ip:10.0.0.9	1	-	none -
 ip:1.10.0.0	1	-	block Subs/Suffix { labels: 3 }/hot
-ip:198.51.100.7	1	-	allow Exact/Suffix { labels: 4 }/hot
+ip:198.51.100.7	1	-	allow Ip/Address/hot
 ip:198.51.100.8	1	-	block Ip/Address/hot
 ip:203.0.113.5	1	-	block Ip/Address/hot
 ip:203.0.113.99	1	-	none -
