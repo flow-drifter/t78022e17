@@ -2855,7 +2855,8 @@ pub fn offline_accounting(
     let since = (!online(&live, core_started, now)).then(|| {
         // Both clocks read together: `now` can be from before a wait.
         let known = known_since(state, edge, created);
-        let known = crate::clock::held_since(known, state.clock.instant(), state.clock.now()).unwrap_or(now);
+        let now = state.clock.now();
+        let known = crate::clock::held_since(known, state.clock.instant(), now).unwrap_or(now);
         last_seen(&live, known, core_started, now)
     });
     (since, after)

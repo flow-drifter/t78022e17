@@ -291,6 +291,23 @@ async fn a_new_edge_has_its_whole_delay_after_a_clock_step() {
     }
 }
 
+/// A page can read the clock and then wait for the database: since when an edge is offline doesn't
+/// depend on that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_read_moves_no_edges_offline_time() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
+    let c = common::start_core_at(plain(), &time).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    c.state.edges.hub.update_live(&a.id, |l| {
+        l.last_seen = Some(time.now());
+        l.last_seen_mono = tokio::time::Instant::now().checked_sub(Duration::from_secs(120));
+    });
+    let read_before = time.now() - jiff::SignedDuration::from_mins(10);
+    let (since, _) = picket_core::edges::status::offline_accounting(&c.state, &a.id, None, read_before);
+    let ago = (time.now() - since.expect("offline")).as_secs();
+    assert!((120..180).contains(&ago), "{ago} s ago");
+}
+
 /// A session outlives a rename: an alert its next heartbeat raises has the edge's new name.
 #[tokio::test(flavor = "multi_thread")]
 async fn alerts_of_an_open_session_use_the_edges_new_name() {
