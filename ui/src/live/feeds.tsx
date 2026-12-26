@@ -1172,7 +1172,7 @@ function matchesHeldUpdateAlert(alert: Alert, feedId: string, pendingRun: number
 
 function acceptInFlightReason(accept: string | null | undefined): string | null {
   if (accept === "running") return "Accepted update is applying now.";
-  if (accept === "queued") return "Accepted update is queued behind the current job.";
+  if (accept === "queued") return "Accepted update is queued. It is applied when it can run.";
   return null;
 }
 
@@ -1317,7 +1317,7 @@ function FeedPendingActions({
           </Action>
         ))}
       {canDiscard &&
-        (inFlightReason ? (
+        (pending.accept === "running" ? (
           <UnavailableAction reason={inFlightReason}>Discard update</UnavailableAction>
         ) : (
           <Action

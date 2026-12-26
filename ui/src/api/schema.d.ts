@@ -34,7 +34,7 @@ export type AcceptOutcome = {
      */
     run: number;
     /**
-     * `queued` (behind the feed's job in progress), `running`, `accepted` or `rejected` (another
+     * `queued` (behind the feed's job in progress, or until its next try), `running`, `accepted` or `rejected` (another
      * gate rejected the content: `gate`, `reason`).
      */
     state: string;
@@ -7786,7 +7786,7 @@ export type PendingState = 'waiting' | 'source_changed' | 'bundle_missing' | 're
  */
 export type PendingUpdate = {
     /**
-     * An admin's accept of this run: `queued` (behind the feed's job in progress) or
+     * An admin's accept of this run: `queued` (behind the feed's job in progress, or until its next try) or
      * `running`; null when none.
      */
     accept?: string | null;

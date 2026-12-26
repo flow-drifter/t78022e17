@@ -2261,6 +2261,18 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     });
     expect(screen.queryByRole("button", { name: "Discard update" })).not.toBeInTheDocument();
 
+    // An accept that only waits can still be discarded; one that runs can't.
+    for (const accept of ["queued", "running"]) {
+      pending = { ...pending, accept, actions: ["accept", "discard", "check_now"] };
+      await act(async () => {
+        await qc.invalidateQueries({ queryKey: qk.feed("prov-held", "status") });
+      });
+      await waitFor(() => {
+        const discard = screen.getByRole("button", { name: "Discard update" });
+        expect(discard.getAttribute("aria-disabled")).toBe(accept === "running" ? "true" : null);
+      });
+    }
+
     fireEvent.click(screen.getByRole("button", { name: "Check provider now" }));
     await waitFor(() => {
       expect(api.calls.some((c) => c.method === "POST" && c.path === "/feed-providers/prov-a/check")).toBe(true);
