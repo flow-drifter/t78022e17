@@ -305,19 +305,27 @@ impl Run<'_> {
         };
         // Without it, this run could neither go back nor tell which release to keep.
         let current = match self.read_current() {
-            Ok(current) => current,
+            Ok(Some(current)) => current,
+            Ok(None) => {
+                return fail(
+                    stage::STAGE,
+                    "bin/current is missing or doesn't name a release as Picket writes it, so there would be \
+                     nothing to go back to; run `picket-edge-update install` from the installed release's \
+                     directory in bin"
+                        .into(),
+                );
+            }
             Err(e) => return fail(stage::STAGE, format!("can't read bin/current: {e}")),
         };
-        if current.as_deref() == Some(version.as_str()) {
+        if current == version {
             log(&format!("{version} is already installed"));
             return self.finish(&pending_file, Outcome::Ok, None, request_id, version);
         }
-        if let Some(cur) = &current
-            && compare_versions(cur, &version) == Some(std::cmp::Ordering::Greater)
-            && (pending.request_id.is_none() || pending.downgrade_from.as_ref() != Some(cur))
+        if compare_versions(&current, &version) == Some(std::cmp::Ordering::Greater)
+            && (pending.request_id.is_none() || pending.downgrade_from.as_ref() != Some(&current))
         {
             log(&format!(
-                "{cur} is newer than {version}, which isn't marked as a rollback"
+                "{current} is newer than {version}, which isn't marked as a rollback"
             ));
             return self.finish(
                 &pending_file,
@@ -376,7 +384,7 @@ impl Run<'_> {
         // Closing without a receipt makes the edge back off on a snapshot
         // fault. A disconnected source can change policy, so don't switch.
         let staged = self
-            .take_snapshot(&new_units, &pending, created_version_dir, current.clone())
+            .take_snapshot(&new_units, &pending, created_version_dir, Some(current.clone()))
             .and_then(|snapshot| {
                 sender
                     .write_all(&[u8::MAX])

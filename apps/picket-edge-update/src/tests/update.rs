@@ -2119,6 +2119,54 @@ mod interrupted {
         assert_eq!(w.version_dirs(), ["1.4.0", "1.5.0"]);
     }
 
+    /// Nor does it without a `bin/current` that names a release the way Picket writes it, as with a link
+    /// made by hand: a release that doesn't get ready would stay.
+    #[test]
+    fn no_update_starts_without_a_release_to_go_back_to() {
+        for link in [None, Some("./1.4.0"), Some("../bin/1.4.0")] {
+            let w = installed();
+            w.release("1.5.0", None);
+            w.pending("1.5.0", Some("req"), false);
+            w.sys.st.borrow_mut().ready = Ready::Except(vec!["1.5.0".into()]);
+            let units = w.units();
+            let current = w.real("/data/picket/bin/current");
+            std::fs::remove_file(&current).unwrap();
+            if let Some(link) = link {
+                std::os::unix::fs::symlink(link, &current).unwrap();
+            }
+            let r = failed(&w, stage::STAGE);
+            assert_eq!(r.request_id.as_deref(), Some("req"), "{link:?}");
+            let now = std::fs::read_link(&current).ok();
+            assert_eq!(now.as_deref(), link.map(Path::new));
+            assert_eq!(w.version_dirs(), ["1.4.0"], "{link:?}");
+            assert!(!w.exists("/data/picket/bin/.incoming") && !w.snapshot_exists());
+            assert_eq!(w.units(), units);
+            assert!(mutating(&w.sys.calls()).is_empty(), "{:?}", w.sys.calls());
+
+            // What the message asks for.
+            w.install("1.4.0", false).unwrap();
+            w.sys.st.borrow_mut().ready = Ready::All;
+            w.pending("1.5.0", Some("req"), false);
+            assert_eq!(result(w.update()).outcome, Outcome::Ok, "{link:?}");
+        }
+    }
+
+    /// Both forms of the link that count.
+    #[test]
+    fn an_update_goes_back_to_what_a_bare_or_an_absolute_link_names() {
+        for link in ["1.4.0", "/data/picket/bin/1.4.0"] {
+            let w = installed();
+            w.release("1.5.0", None);
+            w.pending("1.5.0", None, false);
+            w.sys.st.borrow_mut().ready = Ready::Except(vec!["1.5.0".into()]);
+            let current = w.real("/data/picket/bin/current");
+            std::fs::remove_file(&current).unwrap();
+            std::os::unix::fs::symlink(link, &current).unwrap();
+            failed(&w, stage::READINESS);
+            assert_eq!(w.current().as_deref(), Some("1.4.0"), "{link}");
+        }
+    }
+
     #[test]
     fn an_unreadable_snapshot_fails_at_rollback() {
         let w = installed();
