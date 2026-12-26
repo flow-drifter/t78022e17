@@ -552,7 +552,7 @@ pub struct AlertsSettings {
     /// (`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).
     /// Kinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,
     /// `edge_redirect_missing`, `edge_fw_layout_unknown`, `edge_fw_catch_all` and `edge_name_reader_down` 2 min;
-    /// `edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller`, `edge_unifi_nat` and `edge_state_not_saved` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
+    /// `edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller`, `edge_unifi_nat`, `edge_state_not_saved` and `edge_update_result_unread` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
     /// `edge_spool_off_ssd`, `edge_bundles_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
     /// `feed_provider_down`, `feed_files_failing`, `sqs_queue_down` and `dnssec_unavailable` 60 min;
     /// `lookup_provider_down` 15 min; any other kind at once.

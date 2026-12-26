@@ -981,6 +981,8 @@ pub mod condition_kind {
     /// The edge can't write `state.json`: requested changes to UniFi and new redirect rules wait, and
     /// a restart starts with what it stored last. Detail `{"reason": …}`: `no_room`, `read_only` or `write_failed`.
     pub const STATE_NOT_SAVED: &str = "state_not_saved";
+    /// The edge can't read what the updater wrote about the last updates, so it installs none.
+    pub const UPDATE_RESULT_UNREAD: &str = "update_result_unread";
     pub const UPSTREAM_DOWN: &str = "upstream_down";
     pub const REDIRECT_MISSING: &str = "redirect_missing";
     pub const HELPER_UNREACHABLE: &str = "helper_unreachable";

@@ -126,6 +126,7 @@ pub fn condition_alert(kind: &str) -> Option<(crate::alerts::Delayed, Severity)>
         c::AP_GUARD_LEFT_BEHIND => (delayed::EDGE_AP_GUARD_LEFT_BEHIND, Severity::Warning),
         c::NAME_READER_DOWN => (delayed::EDGE_NAME_READER_DOWN, Severity::Warning),
         c::STATE_NOT_SAVED => (delayed::EDGE_STATE_NOT_SAVED, Severity::Warning),
+        c::UPDATE_RESULT_UNREAD => (delayed::EDGE_UPDATE_RESULT_UNREAD, Severity::Warning),
         _ => return None,
     })
 }
@@ -455,6 +456,9 @@ fn condition_title(c: &Condition, name: &str) -> String {
                 Some(other) => crate::util::sanitize_for_message(other, 256),
             }
         ),
+        "update_result_unread" => {
+            "it can't read how its last update ended, so it installs no update".into()
+        }
         "state_not_saved" => format!(
             "it can't store its state, so changes to UniFi clients and updates wait ({})",
             match c.detail.as_ref().and_then(|d| d["reason"].as_str()) {
@@ -552,6 +556,13 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
             "The edge tries the current configuration as soon as it has it; its rollout status shows why that doesn't run. \
              Change the configuration, for example remove the block list named there, and the edge tries it at once. \
              If it crashes with every configuration, update the edge to another release."
+                .into(),
+        ),
+        "update_result_unread" => Some(
+            "On the gateway, look at bin/update-result.json in Picket's install directory \
+             (/data/picket/bin/update-result.json on a UniFi gateway); picket-edge's log says why it can't be read. \
+             If its permissions are wrong, set them back so that the edge's user can read it. If reading it gives an \
+             input/output error, check the gateway's storage. The edge tries again every few seconds."
                 .into(),
         ),
         "state_not_saved" => {
@@ -722,6 +733,7 @@ pub const CONDITION_ALERT_KINDS: &[&str] = &[
     "edge_ap_guard_left_behind",
     "edge_name_reader_down",
     "edge_state_not_saved",
+    "edge_update_result_unread",
 ];
 
 /// A held condition's alert: what to raise once it has held for `threshold` since `since`.
@@ -3891,6 +3903,7 @@ mod tests {
             "external_health_repaired",
             "name_reader_down",
             "state_not_saved",
+            "update_result_unread",
             "ap_guard_deploy_failed",
             "ap_guard_left_behind",
         ] {
@@ -3917,7 +3930,7 @@ mod tests {
             .unwrap();
             assert_eq!((&view["kind"], &view["severity"]), (&json!(kind), &severity));
         }
-        assert_eq!(CONDITION_ALERT_KINDS.len(), 32);
+        assert_eq!(CONDITION_ALERT_KINDS.len(), 33);
 
         for (detail, why) in [
             (json!({"crashes": 3}), "3 crashes in a row"),

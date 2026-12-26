@@ -1301,6 +1301,25 @@ async fn update_results_import_once_even_with_a_bad_version() {
     r.shutdown().await;
 }
 
+/// The edge reports while it can't read what the updater wrote, and no longer once it can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_result_that_cannot_be_read_is_a_condition() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let r = start(&d, tuning(&d), |_| {}).await;
+    let told = || r.edge.conditions.is_set("update_result_unread", None);
+    std::fs::create_dir_all(d.result.parent().unwrap()).unwrap();
+    std::fs::write(&d.result, "{}").unwrap();
+    let mode = |m| std::fs::set_permissions(&d.result, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    assert!(wait_until(T, told).await);
+    mode(0o600);
+    assert!(wait_until(T, || !told()).await);
+    r.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tofu_setup_pins_only_a_verified_key() {
     let core = MockCore::start().await;
