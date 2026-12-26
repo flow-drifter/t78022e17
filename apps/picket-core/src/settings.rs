@@ -521,6 +521,8 @@ pub struct Crosscheck {
     pub group: Option<String>,
     pub negative: bool,
     pub sinkhole: bool,
+    /// Check unsigned NXDOMAIN, SERVFAIL and NODATA answers. The DNSSEC audit tells which answers are
+    /// unsigned: with `dnssec.audit.enabled` off nothing is checked.
     pub dedupe_window: DurationStr,
     pub max_per_minute: u32,
 }
