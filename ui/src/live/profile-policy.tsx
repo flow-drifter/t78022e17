@@ -1189,6 +1189,13 @@ export function ProfileDnsPolicySections({
               <small>{QUERY_LOG[values.query_log]?.help}</small>
             </div>
           )}
+          {warnings.query_log && (
+            <div className="field">
+              <Note severity="warning">
+                <p>{warnings.query_log}</p>
+              </Note>
+            </div>
+          )}
           {warnings.trial && (
             <div className="field">
               <Note severity="warning">

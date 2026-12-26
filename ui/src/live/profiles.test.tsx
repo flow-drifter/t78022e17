@@ -153,7 +153,13 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     fireEvent.change(screen.getByLabelText("Lookup time budget (ms)"), { target: { value: "250" } });
 
     // Query logging -> Blocked and problem queries.
+    expect(screen.queryByText(/DNSSEC audit and the comparison/)).not.toBeInTheDocument();
     await pickChoice("Query log", "Blocked and problem queries");
+    expect(screen.getByText(/a feed lists later raises almost no alert.*DNSSEC audit/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Alert on Security feeds" }));
+    expect(screen.queryByText(/a feed lists later raises almost no alert/)).not.toBeInTheDocument();
+    expect(screen.getByText(/DNSSEC audit and the comparison/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Alert on Security feeds" }));
 
     // Block response -> Custom address: validate missing IP and bad IPv4 before entering valid IPs.
     await pickChoice("Block response", "Custom address");
@@ -245,7 +251,10 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
 
     // Switch back to Settings: Reset Query log to default & switch Block response away from custom_ip (strips custom IPs).
     fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Reset Query log to default" }));
+    const reset = await screen.findByRole("button", { name: "Reset Query log to default" });
+    expect(screen.getByText(/DNSSEC audit and the comparison/)).toBeInTheDocument();
+    fireEvent.click(reset);
+    expect(screen.queryByText(/DNSSEC audit and the comparison/)).not.toBeInTheDocument();
     await pickChoice("Block response", "No such name (NXDOMAIN)");
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Profile saved")).toBeInTheDocument();

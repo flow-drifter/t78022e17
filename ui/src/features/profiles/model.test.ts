@@ -261,6 +261,14 @@ describe("trial and block list", () => {
 });
 
 describe("what a change warns of", () => {
+  it("names the alerts that a log of blocked and problem queries loses", () => {
+    const lossy = base({ query_log: "blocked_and_problems", traffic_alerts: { feed_categories: ["security"], lookup_providers: null } });
+    expect(profileWarnings(lossy).query_log).toMatch(/a feed lists later.*DNSSEC audit.*other resolvers.*Choose All queries/);
+    const noFeeds = { ...lossy, traffic_alerts: { ...lossy.traffic_alerts, feed_categories: [] } };
+    expect(profileWarnings(noFeeds).query_log).toMatch(/^The DNSSEC audit.*other resolvers.*Choose All queries/);
+    expect(profileWarnings({ ...lossy, query_log: "all" }).query_log).toBeUndefined();
+  });
+
   it("warns that a new DNS name cuts off clients set up with the old one, and of each problem of a blocked reply", () => {
     const saved = base({ block: ["a", "b"], trial_bundles: ["t"], allow: ["ok"] });
     const renamed = { ...saved, dns_name: "children" };
