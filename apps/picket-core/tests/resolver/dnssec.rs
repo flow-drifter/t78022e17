@@ -16,9 +16,9 @@ use std::time::Duration;
 use common::bundles::{put_entity, ui};
 use common::edge::FakeEdge;
 use common::zones::{Key, World, Zone, ZoneResolver, name, now};
-use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query};
+use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::opt::EdnsOption;
-use hickory_proto::rr::rdata::{A, CNAME};
+use hickory_proto::rr::rdata::{A, CNAME, SOA};
 use hickory_proto::rr::{RData, Record, RecordType};
 use jiff::Timestamp;
 use picket_lookup::{DnsClientError, DnsServer, DnsServerClient};
@@ -1793,6 +1793,111 @@ impl picket_core::dnssec::validator::ChainResolver for NoNameServers {
             ));
         }
         self.0.query(n, t).await
+    }
+}
+
+/// What a chain query for (name, type) gets instead of the world's answer.
+type Rewrite = fn(&hickory_proto::rr::Name, RecordType, &mut Message);
+
+/// Serves a world, its chain answers changed.
+struct Changed(ZoneResolver, Rewrite);
+
+#[async_trait::async_trait]
+impl picket_core::dnssec::validator::ChainResolver for Changed {
+    async fn query(
+        &self,
+        n: &hickory_proto::rr::Name,
+        t: RecordType,
+    ) -> Result<Vec<u8>, picket_core::dnssec::validator::ResolveError> {
+        let mut m = Message::from_vec(&self.0.query(n, t).await?).unwrap();
+        (self.1)(n, t, &mut m);
+        Ok(m.to_vec().unwrap())
+    }
+}
+
+/// Issue #2513: unsigned names that hickory alone calls Bogus are Insecure, and what an attacker makes
+/// look like them stays Bogus. `kid.unsigned.test.` is a signed zone whose DS is in an unsigned one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn insecure_delegations_that_hickory_misses_are_insecure() {
+    let time = picket_core::clock::ManualTime::new();
+    let mut w = Arc::into_inner(World::standard()).unwrap();
+    let t = u32::try_from(time.now().as_second()).unwrap();
+    w.zones.push(Zone {
+        apex: name("kid.unsigned.test."),
+        key: Some(Key::generate()),
+        published: None,
+        ds_key: None,
+        window: (t - 86_400, t + 86_400),
+        data_window: None,
+        records: vec![Record::from_rdata(
+            name("www.kid.unsigned.test."),
+            300,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 30))),
+        )],
+    });
+    let w = Arc::new(w);
+    // Every zone below `test.` answers NS with its SOA alone, and so does `www.test.`, which is no zone.
+    let no_ns: Rewrite = |n, t, m| {
+        if t == RecordType::NS && n.num_labels() > 1 {
+            let soa = SOA::new(name("ns.test."), name("h.test."), 1, 3600, 600, 86_400, 60);
+            m.answers.clear();
+            m.authorities = vec![Record::from_rdata(n.clone(), 300, RData::SOA(soa))];
+            m.metadata.response_code = ResponseCode::NoError;
+        }
+    };
+    let unsigned_ds: Rewrite = |_, t, m| {
+        if t == RecordType::DS {
+            m.answers.retain(|r| r.record_type() != RecordType::RRSIG);
+        }
+    };
+    let unchanged: Rewrite = |_, _, _| {};
+    let signed = |n: &str| w.answer(&name(n), RecordType::A);
+    let stripped = |n: &str| w.stripped(&name(n), RecordType::A);
+    for (what, chain, qname, wire, want) in [
+        (
+            "no NS, no DS",
+            no_ns,
+            "www.unsigned.test",
+            signed("www.unsigned.test."),
+            "insecure",
+        ),
+        (
+            "no NS, a DS",
+            no_ns,
+            "www.other.test",
+            stripped("www.other.test."),
+            "bogus",
+        ),
+        (
+            "no NS, no zone",
+            no_ns,
+            "www.test",
+            stripped("www.test."),
+            "bogus",
+        ),
+        (
+            "a DS in an unsigned zone",
+            unchanged,
+            "www.kid.unsigned.test",
+            signed("www.kid.unsigned.test."),
+            "insecure",
+        ),
+        (
+            "a DS stripped of its signature",
+            unsigned_ds,
+            "www.other.test",
+            signed("www.other.test."),
+            "bogus",
+        ),
+    ] {
+        let s = Setup::with_time(None, Some(&time)).await;
+        s.c.state.dnssec.set_trust_anchors(w.anchors());
+        s.c.state
+            .dnssec
+            .set_resolver(Arc::new(Changed(ZoneResolver(w.clone()), chain)));
+        s.post(s.logged(qname, "A", wire, time.now())).await;
+        s.run().await;
+        assert_eq!(s.outcome(qname).await, want, "{what}");
     }
 }
 
