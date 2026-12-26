@@ -1586,6 +1586,7 @@ impl IngestJob {
                 &run.params.update_gates,
                 run.manual || import,
                 &run.parse,
+                &run.policy_counts,
                 run.staged_totals
                     .total()
                     .saturating_sub(run.outside)

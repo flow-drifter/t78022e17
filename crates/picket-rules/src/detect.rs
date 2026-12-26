@@ -6,7 +6,9 @@ use std::io::{self, BufRead, Read};
 use serde::{Deserialize, Serialize};
 
 use crate::classify::{self, Item, Line};
-use crate::formats::{DEFAULT_MAX_LINE_LEN, Format, ReadLine, ReadOptions, read_bounded_line, slash_comment};
+use crate::formats::{
+    DEFAULT_MAX_LINE_LEN, Format, ReadLine, ReadOptions, address_row, read_bounded_line, slash_comment,
+};
 use crate::ip::IpRange;
 use crate::name::{RuleName, literal_ace, malformed_address, root_path_host};
 use crate::suricata::parse_original_signature;
@@ -124,11 +126,13 @@ fn looks_html_or_xml(text: &str) -> bool {
     text.starts_with('<') && text.lines().any(|l| is_page_tag(l.trim_start()))
 }
 
-/// A row of a hosts file: an address and at least one name, as the Hosts parser reads them.
+/// A row of a hosts file: an address and at least one name, as the Hosts parser reads them. A number
+/// or an address after it is a column of an IP list.
 fn is_hosts_mapping_line(line: &str) -> bool {
     classify::hosts_line_names(line)
         .and_then(|(_, mut names)| names.next())
-        .is_some_and(|n| is_name(root_path_host(n).unwrap_or(n)))
+        .map(|n| root_path_host(n).unwrap_or(n))
+        .is_some_and(|n| is_name(n) && !malformed_address(n))
 }
 
 /// A name, or one a list has although its `xn--` label is not valid: the parsers count both.
@@ -195,7 +199,7 @@ fn has_adblock_only_syntax_outside_comments(line: &str) -> bool {
     if is_hosts_mapping_line(line) {
         return has_adblock_only_syntax(line.split('#').next().unwrap_or(""));
     }
-    plain_value(line).is_none() && has_adblock_only_syntax(line)
+    plain_value(line).is_none() && address_row(line).is_none() && has_adblock_only_syntax(line)
 }
 
 /// A line of a web page's styles or scripts, by its end. No list has many of these.
@@ -374,6 +378,8 @@ struct LineStats {
     /// The [`is_zone_line`]s among them, with every line of an SOA record in parentheses.
     zone: usize,
     in_soa: bool,
+    /// Those among them with further columns, which only Plain reads ([`address_row`]).
+    address_rows: usize,
     /// The format a header names.
     declared: Option<Format>,
 }
@@ -469,7 +475,11 @@ impl LineStats {
         if is_hosts_mapping_line(line) {
             add(&mut self.hosts_ok);
         }
-        if let Some(value) = plain_value(line) {
+        let row = address_row(line);
+        if row.is_some() {
+            add(&mut self.address_rows);
+        }
+        if let Some(value) = row.as_deref().or_else(|| plain_value(line)) {
             add(&mut self.plain_ok);
             if address(value).is_some() {
                 add(&mut self.addresses);
@@ -584,10 +594,11 @@ fn classify_line_stats(s: &LineStats) -> Detection {
     }
     // 5. Names, addresses and ranges alone: a Plain list, though an Adblock list reads them too.
     if s.plain_ok > 0 && s.pct(s.plain_ok) >= 80 {
-        return Detection {
-            candidates: vec![Format::Plain, Format::Adblock],
-            ..detected(Format::Plain)
-        };
+        let mut plain = detected(Format::Plain);
+        if s.address_rows == 0 {
+            plain.candidates.push(Format::Adblock);
+        }
+        return plain;
     }
     // 6. Lines of several formats: the one the file names, if it reads half of them, else a choice.
     let cands: Vec<Format> = [Format::Adblock, Format::Hosts, Format::Plain, Format::Suricata]
@@ -912,6 +923,34 @@ mod tests {
             detect_format(after_500.as_bytes()).detected_format(),
             Some(Format::Adblock)
         );
+    }
+
+    /// Rows of an address and a count, or of a block's ends and its prefix length, list addresses: a
+    /// number or an address is no host's name.
+    #[test]
+    fn an_ip_list_with_further_columns_is_a_plain_list() {
+        let counted = "# address count\n192.0.2.1\t10\n192.0.2.2\t9\n2001:db8::1 1\n";
+        let blocks = "# Start End Netmask\n192.0.2.0\t192.0.2.255\t24\t812\tEXAMPLE\tZZ\tabuse@example.net\n";
+        let commented = "192.0.2.1 10\n192.0.2.2 9\n192.0.2.3 8\n192.0.2.4 7\n192.0.2.9 4 # AS*EXAMPLE\n";
+        for text in [counted, blocks, commented] {
+            let got = detect_format(text.as_bytes());
+            assert_eq!(got.outcome, DetectOutcome::Detected(Format::Plain), "{text}");
+            assert_eq!(got.candidates, [Format::Plain], "{text}");
+            assert!(got.addresses_only, "{text}");
+            assert!(check_compatible(Format::Plain, text.as_bytes()).is_ok());
+        }
+        // Hosts files stay what they are, whatever a few of their rows map.
+        for text in [
+            "127.0.0.1 localhost\n255.255.255.255 broadcasthost\n0.0.0.0 0.0.0.0\n0.0.0.0 a.example\n0.0.0.0 b.example\n",
+            "0.0.0.0 1.example\n0.0.0.0 163.example\n",
+            "192.0.2.1 nas 10\n192.0.2.2 printer\n",
+        ] {
+            assert_eq!(
+                detect_format(text.as_bytes()).detected_format(),
+                Some(Format::Hosts),
+                "{text}"
+            );
+        }
     }
 
     /// The feed's format was chosen: a later file must still read in it, not look like nothing else.
