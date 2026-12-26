@@ -554,6 +554,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// Holds `allows` in memory only: a full store, without writing each of them.
+    pub fn hold(store: &AllowsStore, allows: Vec<StoredAllow>) {
+        store.current.store(Arc::new(AllowsFile {
+            allows,
+            ..AllowsFile::clone(&store.snapshot())
+        }));
+    }
+
     #[test]
     fn persists_ends_and_logs() {
         let d = tempfile::tempdir().unwrap();

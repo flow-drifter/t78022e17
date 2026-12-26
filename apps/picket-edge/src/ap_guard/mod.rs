@@ -2799,6 +2799,43 @@ mod tests {
         assert_eq!(parsed["guard_version"], "0.1.0");
     }
 
+    /// The receiver takes `burst` reports at once, then one every `every`.
+    #[test]
+    fn reports_are_limited_to_a_burst_and_a_rate() {
+        let mut b = Bucket::new(2, Duration::from_secs(10));
+        let start = b.at;
+        let mut take = |s: u64| b.take(start + Duration::from_secs(s));
+        assert_eq!([take(0), take(0), take(0)], [true, true, false]);
+        assert_eq!([take(9), take(10), take(10)], [false, true, false]);
+        // Never more than the burst, however long it was quiet.
+        assert_eq!([take(500), take(500), take(500)], [true, true, false]);
+    }
+
+    /// The URL goes into every AP's config: only the report path over HTTPS, and nothing secret.
+    #[test]
+    fn the_report_url_is_https_to_the_report_path_and_nothing_else() {
+        let check = |url: String| {
+            ApGuardConfig {
+                report_url: Some(url),
+                ..ApGuardConfig::default()
+            }
+            .validate()
+            .is_ok()
+        };
+        let good = format!("https://gw.example:8449{REPORT_PATH}");
+        assert!(check(good.clone()));
+        for bad in [
+            format!("http://gw.example{REPORT_PATH}"),
+            format!("https://user@gw.example{REPORT_PATH}"),
+            format!("https://:password@gw.example{REPORT_PATH}"),
+            format!("{good}?q=1"),
+            format!("{good}#f"),
+            "https://gw.example/other".to_owned(),
+        ] {
+            assert!(!check(bad.clone()), "{bad}");
+        }
+    }
+
     #[test]
     fn ssh_user_validation_and_placeholder_fingerprint_detection() {
         assert!(validate_ssh_user("admin", "test").is_ok());
@@ -2806,6 +2843,8 @@ mod tests {
         assert!(validate_ssh_user("-oProxyCommand=true", "test").is_err());
         assert!(validate_ssh_user("", "test").is_err());
         assert!(validate_ssh_user("root;id", "test").is_err());
+        assert!(validate_ssh_user(&"u".repeat(64), "test").is_ok());
+        assert!(validate_ssh_user(&"u".repeat(65), "test").is_err());
 
         assert!(is_placeholder_hostkey_fingerprint(
             "ba:d0:ba:d0:ba:d0:ba:d0:ba:d0:ba:d0:ba:d0:ba:d0"
@@ -3289,6 +3328,7 @@ mod tests {
                 },
                 crate::service::Tuning {
                     interfaces: Some(crate::dns::interfaces::Interfaces::simulated(Default::default())),
+                    neighbours: Some(crate::neighbours::Neighbours::new()),
                     ..Default::default()
                 },
                 |_| {},
@@ -3491,6 +3531,166 @@ mod tests {
         h.reconcile(&desired).await;
         assert_eq!(h.deploy_failures(), vec![Some("release".to_owned())]);
 
+        h.running.shutdown().await;
+    }
+
+    /// An AP's host key is trusted only at an address its own MAC answers for: another device
+    /// there, or none known, gets no login.
+    #[tokio::test]
+    async fn an_address_must_belong_to_the_aps_mac() {
+        let h = Harness::start().await;
+        let target = ap_target();
+        let check = || verify_neighbor_mac(h.edge(), target.ip, &target.mac).is_ok();
+        assert!(!check(), "nothing known about the address");
+        let seen = |mac: &str| {
+            let mac = crate::neighbours::parse_mac(mac).unwrap();
+            h.edge().neighbours.replace_on(&[(IpAddr::V4(target.ip), mac, 2)]);
+        };
+        seen("02:00:00:00:00:09");
+        assert!(!check(), "another device has it");
+        seen(&target.mac);
+        assert!(check());
+        h.running.shutdown().await;
+    }
+
+    /// The fingerprint UniFi shows for an AP, in either form, matches its own key and no other.
+    #[tokio::test]
+    async fn a_host_key_is_told_by_its_fingerprint() {
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGxJpvYfmtC54BjjXmXVeq2bHraRmJgVtaktEvDRsTZa";
+        let md5 = "bf:29:05:14:2f:ad:00:1a:de:bd:95:20:5c:15:f7:cf";
+        let sha256 = "KimBA8/8rJ8d02stJKHLQHxzUQkcjPNrG021e/kydOE";
+        let seen = key_fingerprints(key).await.expect("ssh-keygen runs");
+        for own in [
+            md5.to_owned(),
+            format!("MD5:{md5}"),
+            sha256.to_owned(),
+            format!("SHA256:{sha256}"),
+        ] {
+            assert!(fingerprint_matches(&own, &seen), "{own}");
+        }
+        let (md5, sha256) = (md5.replace("bf", "be"), sha256.replace("Kim", "Kin"));
+        for other in [
+            md5.clone(),
+            format!("MD5:{md5}"),
+            sha256.clone(),
+            format!("SHA256:{sha256}"),
+        ] {
+            assert!(!fingerprint_matches(&other, &seen), "{other}");
+        }
+    }
+
+    /// The login for the APs: `edge.json`'s key, else the password UniFi has for them.
+    #[tokio::test]
+    async fn the_ssh_login_comes_from_edge_json_or_unifi() {
+        let mgmt = |user: &str, password: &str| WMgmtSetting {
+            x_ssh_enabled: Some(true),
+            x_ssh_username: Some(user.into()),
+            x_ssh_password: Some(password.into()),
+            ..WMgmtSetting::default()
+        };
+        let login = |cfg: ApGuardConfig, m: Result<WMgmtSetting>| async move {
+            ssh_auth(&cfg, std::future::ready(m))
+                .await
+                .ok()
+                .map(|a| (a.user, a.key_path.is_some(), a.password))
+        };
+        let own = ApGuardConfig::default;
+        let with_key = || ApGuardConfig {
+            ssh_key_path: Some("/etc/picket/ap.key".into()),
+            ..own()
+        };
+        let named = |cfg: ApGuardConfig| ApGuardConfig {
+            ssh_user: Some("picket".into()),
+            ..cfg
+        };
+        let password = |user: &str| Some((user.to_owned(), false, Some("pw".to_owned())));
+        let key = |user: &str| Some((user.to_owned(), true, None));
+        assert_eq!(login(own(), Ok(mgmt("ubnt", "pw"))).await, password("ubnt"));
+        assert_eq!(
+            login(named(own()), Ok(mgmt("ubnt", "pw"))).await,
+            password("picket")
+        );
+        for bad in [mgmt("", "pw"), mgmt("ubnt", ""), mgmt("-oProxyCommand=x", "pw")] {
+            assert_eq!(login(own(), Ok(bad)).await, None);
+        }
+        for enabled in [None, Some(false)] {
+            let off = WMgmtSetting {
+                x_ssh_enabled: enabled,
+                ..mgmt("ubnt", "pw")
+            };
+            assert_eq!(login(own(), Ok(off)).await, None, "SSH is off in UniFi");
+        }
+        assert_eq!(login(own(), Err(anyhow!("no answer"))).await, None);
+        // A key needs nothing from UniFi, and never sends a password.
+        assert_eq!(login(with_key(), Ok(mgmt("ubnt", "pw"))).await, key("ubnt"));
+        assert_eq!(login(with_key(), Ok(mgmt("", "pw"))).await, key("root"));
+        assert_eq!(login(with_key(), Err(anyhow!("no answer"))).await, key("root"));
+        assert_eq!(
+            login(named(with_key()), Err(anyhow!("no answer"))).await,
+            key("picket")
+        );
+    }
+
+    /// The password reaches `ssh` as it is through a file only its owner can read, for as long as
+    /// the login takes.
+    #[test]
+    fn the_password_file_is_private_and_goes_away() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let password = r#"a'b"c $HOME \n %s"#;
+        let file = TempAskpass::create(password).unwrap();
+        let path = file.path.clone();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let out = std::process::Command::new("sh").arg(&path).output().unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("{password}\n"));
+        drop(file);
+        assert!(!path.exists());
+    }
+
+    /// Output past the limit is read to its end, so the command isn't cut off, but not kept.
+    #[tokio::test]
+    async fn remote_output_is_kept_up_to_a_limit() {
+        for (len, limit, kept) in [(10, 20, 10), (20, 20, 20), (10_000, 5_000, 5_000)] {
+            let mut left = &vec![b'x'; len][..];
+            assert_eq!(read_capped(&mut left, limit).await.unwrap().len(), kept);
+            assert!(left.is_empty());
+        }
+    }
+
+    /// Asked again right before a deploy logs in to an AP: the release and the AP, by all that
+    /// identifies it, must still be what core wants.
+    #[tokio::test]
+    async fn a_deploy_needs_the_same_release_and_the_same_ap_as_core_wants_now() {
+        let h = Harness::start().await;
+        let (target, offer) = (ap_target(), undeliverable_offer());
+        let wants = |t: ApGuardTarget| {
+            h.edge().ap_guard.set_desired(ApGuardDesired {
+                guard_release: Some(offer.clone()),
+                targets: Some(vec![t]),
+            });
+            target_still_authorized(h.edge(), &target, &offer)
+        };
+        let changed = |change: &dyn Fn(&mut ApGuardTarget)| {
+            let mut t = target.clone();
+            change(&mut t);
+            t
+        };
+        assert!(wants(target.clone()));
+        assert!(wants(changed(&|t| t.name = "Renamed".into())));
+        assert!(!wants(changed(&|t| t.connected = false)));
+        assert!(!wants(changed(&|t| t.mac = "02:00:00:00:00:02".into())));
+        assert!(!wants(changed(&|t| t.device_id = Some("dev-2".into()))));
+        assert!(!wants(changed(&|t| t.ip = Ipv4Addr::new(192, 0, 2, 21))));
+        assert!(wants(target.clone()));
+        let other = GuardReleaseOffer {
+            version: "0.1.2".into(),
+            ..offer.clone()
+        };
+        assert!(!target_still_authorized(h.edge(), &target, &other));
+        h.edge().ap_guard.withdraw();
+        assert!(!target_still_authorized(h.edge(), &target, &offer));
         h.running.shutdown().await;
     }
 
