@@ -1578,7 +1578,7 @@ impl Worker {
                 }
             } else {
                 // Keep reporting any persisted verified incident until Core acknowledges it.
-                if let Some(saved) = persisted_repairs.get(&intent.key) {
+                if let Some(saved) = next_persisted.get(&intent.key) {
                     res.repaired = Some(saved.clone());
                 }
                 if controller_ok && let Some(target) = intent.target {

@@ -2731,6 +2731,48 @@ mod nat_rules {
         r.shutdown().await;
     }
 
+    /// A gap stored under an earlier controller generation isn't reported after a restart: the
+    /// redirect of this one is verified (#2483).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_gap_of_an_earlier_generation_is_dropped_at_a_restart() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_nat(vec![]).await;
+        let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+        let mut intent = managed("k4", "192.0.2.1:5353");
+        intent.generation = "gen1".into();
+        let rec = reserve_and_own_nat(&core, &r, &env, &f, &intent).await;
+        serve_nat(&core, &env, &f, &[intent], &[rec]);
+        let verified = |r: &Running| {
+            let st = r.edge.state.get();
+            let res = st.applied.controller_nat.get("k4").cloned();
+            res.filter(|x| x.state == NatState::Verified)
+        };
+        assert!(wait_until(T, || verified(&r).is_some()).await);
+        // Stored, so that the next start has the controller's config from its first pass on.
+        let id = core.config_id();
+        let stored = || {
+            let st = r.edge.state.get();
+            st.attempt.is_none() && st.configs.first().is_some_and(|c| c.hash == id)
+        };
+        assert!(wait_until(T, stored).await);
+        r.shutdown().await;
+
+        let path = d.data.join("state.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        state["unifi_nat_repairs"] = json!({"k4": {
+            "generation": "gen0", "detected_at": "2026-01-01T00:00:00Z",
+            "uninterrupted_protection": false, "fully_verified": false,
+        }});
+        std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let r = start(&d, tuning(&d)).await;
+        // The pass that drops the gap saves its results with it.
+        let dropped = || r.edge.state.get().unifi_nat_repairs.is_empty() && verified(&r).is_some();
+        assert!(wait_until(T, dropped).await);
+        assert_eq!(verified(&r).unwrap().repaired, None);
+        r.shutdown().await;
+    }
+
     #[tokio::test]
     async fn nat_transitions_wake_heartbeat_immediately() {
         let core = MockCore::start().await;
