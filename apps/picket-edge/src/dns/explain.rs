@@ -235,6 +235,10 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
             ))
         }
         NameRoute::Core(ips) => Some((Some(ips), "core's own name, answered with core's addresses")),
+        NameRoute::Local(Some(none @ [])) => Some((
+            Some(none),
+            "asks for the resolver's own encrypted DNS, answered locally: none is offered",
+        )),
         NameRoute::Local(Some(ips)) => Some((Some(ips), "localhost loopback")),
         NameRoute::Local(None) => Some((None, "the edge answers this name locally with NXDOMAIN")),
         NameRoute::Zone(z, fallback) => {

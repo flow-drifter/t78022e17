@@ -1252,6 +1252,13 @@ async fn special_names_forward_zones_and_any() {
         assert_eq!(m.rcode, 0);
         assert!(m.types().is_empty());
     }
+    // RFC 9462: a client asking for the resolver's own encrypted DNS learns nothing of the upstream's.
+    for n in ["_dns.resolver.arpa", "resolver.arpa"] {
+        for qt in [64, 1] {
+            let m = udp_q(addr, &Q::new(n, qt)).await;
+            assert_eq!((m.rcode, m.types()), (0, vec![]), "{n} {qt}");
+        }
+    }
     assert_eq!(up.count(), 0);
     assert_eq!(local.count(), 0);
     for n in ["lab.test", "build.lab.test", "printer.something"] {
@@ -3667,6 +3674,18 @@ async fn listeners_rebind_and_keep_unchanged_sockets() {
         .unwrap();
     assert_eq!(v["decision"], "resolve");
     assert_eq!(v["profile"], "default");
+    let v = picket_edge::admin::call(
+        &sock,
+        "explain",
+        json!({"name": "_dns.resolver.arpa", "type": "SVCB"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (&v["decision"], &v["rcode"]),
+        (&json!("local"), &json!("NOERROR"))
+    );
+    assert!(v["why"].as_str().unwrap().contains("encrypted DNS"), "{v}");
     env.shutdown().await;
 }
 

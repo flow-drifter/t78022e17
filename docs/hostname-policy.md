@@ -263,7 +263,8 @@ the new parser.
 
 The edge answers IN queries for `.invalid` and `.onion` with NXDOMAIN. For `.localhost` it
 returns 127.0.0.1 for A, ::1 for AAAA, and NODATA for other types. These defaults cover the
-apex and its descendants. Unconfigured `.test` names receive NXDOMAIN. To resolve `lab.test`
+apex and its descendants. `resolver.arpa` and the names below it, with which clients ask for the
+resolver's own encrypted DNS (RFC 9462), get NODATA and are never forwarded. Unconfigured `.test` names receive NXDOMAIN. To resolve `lab.test`
 or `.something` privately, create a forward zone with that suffix and the upstream group
 for your DNS server. Attach it to the profile and select `fallback: none` (the default).
 A zone at or below `.test` uses only its selected group, even if default fallback is requested.
