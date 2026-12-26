@@ -2845,7 +2845,7 @@ pub struct TrialPartial {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct TrialCoverage {
     /// The profile's `query_log` now: `all` (every query is logged), `blocked_and_problems` (blocks, rewrites,
-    /// REFUSED, firewall SERVFAILs, and allowed queries only after a lookup failure or an unchecked cold lookup: a
+    /// REFUSED, SERVFAILs of the edge, and allowed queries only after a lookup failure or an unchecked cold lookup: a
     /// selective subset of allowed traffic). `null`: no such
     /// profile (records already stored are still checked).
     pub query_log: Option<picket_api::edge_config::QueryLog>,

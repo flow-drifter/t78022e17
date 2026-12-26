@@ -61,7 +61,7 @@ afterEach(() => {
 });
 
 describe("query logging admission alignment with Edge query_admitted", () => {
-  it("keeps plain upstream SERVFAIL timeouts distinct from firewall SERVFAIL, lookup failures, cold unchecked, and trial hits", () => {
+  it("admits problems of every kind, but no plain allows", () => {
     const plainAllow = { decision: "allow", cold_unchecked: [] };
     const upstreamServfail = {
       decision: "servfail",
@@ -90,17 +90,16 @@ describe("query logging admission alignment with Edge query_admitted", () => {
       expect(queryLogged("all", q)).toBe(true);
     }
 
-    // Blocked and problems excludes plain allows and plain upstream SERVFAIL timeouts,
-    // while admitting blocks, rewrites, refused, firewall SERVFAIL, lookup failures, and cold unchecked.
+    // Blocked and problems excludes plain allows, while admitting blocks, rewrites, refused, SERVFAIL,
+    // lookup failures, and cold unchecked.
     expect(queryAdmitted("blocked_and_problems", plainAllow)).toBe(false);
-    expect(queryAdmitted("blocked_and_problems", upstreamServfail)).toBe(false);
     expect(queryAdmitted("blocked_and_problems", fwAllowedOnly)).toBe(false);
     expect(queryAdmitted("blocked_and_problems", plainAllow, cleanLookup)).toBe(false);
-    expect(queryAdmitted("blocked_and_problems", upstreamServfail, cleanLookup)).toBe(false);
 
     expect(queryAdmitted("blocked_and_problems", block)).toBe(true);
     expect(queryAdmitted("blocked_and_problems", rewrite)).toBe(true);
     expect(queryAdmitted("blocked_and_problems", refused)).toBe(true);
+    expect(queryAdmitted("blocked_and_problems", upstreamServfail)).toBe(true);
     expect(queryAdmitted("blocked_and_problems", fwServfailSetFull)).toBe(true);
     expect(queryAdmitted("blocked_and_problems", fwServfailAck)).toBe(true);
     expect(queryAdmitted("blocked_and_problems", coldUnchecked)).toBe(true);
@@ -126,8 +125,8 @@ describe("query logging admission alignment with Edge query_admitted", () => {
     const fixedNow = Date.parse("2026-12-19T12:00:00Z");
     const seeded = seed(structuredClone({ ...wave5, ...core }), fixedNow);
 
-    // Guests uses blocked_and_problems: traffic contains plain allows and plain upstream SERVFAIL
-    // timeouts, but historical logs admit only blocks/problems.
+    // Guests uses blocked_and_problems: traffic contains plain allows and upstream SERVFAIL timeouts,
+    // and historical logs admit only blocks and problems.
     const guestTraffic = seeded.traffic.filter((r) => r.profile === "guests");
     const guestLogs = seeded.logs.filter((r) => r.profile === "guests");
     expect(guestTraffic.some((r) => r.decision === "allow")).toBe(true);
@@ -135,7 +134,7 @@ describe("query logging admission alignment with Edge query_admitted", () => {
     expect(guestLogs.length).toBeGreaterThan(0);
     expect(guestLogs.some((r) => r.decision === "block")).toBe(true);
     expect(guestLogs.some((r) => r.decision === "allow")).toBe(false);
-    expect(guestLogs.some((r) => r.decision === "servfail")).toBe(false);
+    expect(guestLogs.some((r) => r.decision === "servfail")).toBe(true);
 
     // Default uses all: historical logs keep allows, blocks, and plain upstream SERVFAIL timeouts.
     const defaultLogs = seeded.logs.filter((r) => r.profile === "default");
@@ -143,10 +142,10 @@ describe("query logging admission alignment with Edge query_admitted", () => {
     expect(defaultLogs.some((r) => r.decision === "block")).toBe(true);
     expect(defaultLogs.some((r) => r.decision === "servfail")).toBe(true);
 
-    // Console session historical queries also exclude plain allows and plain upstream SERVFAIL for Guests.
+    // Console session historical queries also exclude plain allows for Guests.
     const consoleGuests = session().read().queries.filter((q) => q.profile === "guests");
     expect(consoleGuests.length).toBeGreaterThan(0);
-    expect(consoleGuests.every((q) => q.decision === "block")).toBe(true);
+    expect(consoleGuests.every((q) => q.decision === "block" || q.decision === "servfail")).toBe(true);
   });
 
   it("matches Edge logging modes for live Follow samples with and without trials", () => {
@@ -167,13 +166,13 @@ describe("query logging admission alignment with Edge query_admitted", () => {
     const problemsOnly = runCycle("blocked_and_problems", false);
     expect(problemsOnly.some((q) => q.decision === "block")).toBe(true);
     expect(problemsOnly.some((q) => q.decision === "allow")).toBe(false);
-    expect(problemsOnly.some((q) => q.decision === "servfail")).toBe(false);
+    expect(problemsOnly.some((q) => q.decision === "servfail")).toBe(true);
 
     const problemsWithTrial = runCycle("blocked_and_problems", true);
     expect(problemsWithTrial.some((q) => q.decision === "block")).toBe(true);
     expect(problemsWithTrial.some((q) => q.decision === "allow" && (q.trials?.length ?? 0) > 0)).toBe(true);
     expect(problemsWithTrial.some((q) => q.decision === "allow" && (q.trials?.length ?? 0) === 0)).toBe(false);
-    expect(problemsWithTrial.some((q) => q.decision === "servfail")).toBe(false);
+    expect(problemsWithTrial.some((q) => q.decision === "servfail")).toBe(true);
 
     // Follow also preserves seeded investigation queries added to state.logs (e.g. alert fixtures).
     const fullDemo = session();
