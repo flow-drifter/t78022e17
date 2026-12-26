@@ -541,6 +541,7 @@ export interface QueryLookupSignal {
 
 export interface QueryAdmissionRecord {
   decision: string;
+  rcode?: string;
   cold_unchecked?: readonly string[] | null;
   lookups?: readonly QueryLookupSignal[];
 }
@@ -560,7 +561,7 @@ function hasLookupFailure(lookups: readonly QueryLookupSignal[]): boolean {
 /**
  * Mirrors `query_admitted` in `apps/picket-edge/src/logs/mod.rs`:
  * `all` admits every query, and `blocked_and_problems` admits blocks,
- * rewrites, refused queries, the edge's SERVFAILs, lookup failures, and unchecked cold lookups
+ * rewrites, refused queries, SERVFAIL and REFUSED (an upstream's own has the decision `allow`), lookup failures, and unchecked cold lookups
  * while excluding ordinary allowed queries.
  */
 export function queryAdmitted(
@@ -571,6 +572,7 @@ export function queryAdmitted(
   if ((level ?? "all") === "all") return true;
   if (q.decision === "block" || q.decision === "rewrite" || q.decision === "refused" || q.decision === "servfail")
     return true;
+  if (q.rcode === "SERVFAIL" || q.rcode === "REFUSED") return true;
   if ((q.cold_unchecked?.length ?? 0) > 0) return true;
   return hasLookupFailure([...(q.lookups ?? []), ...lookups]);
 }

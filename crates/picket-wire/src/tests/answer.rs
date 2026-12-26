@@ -912,6 +912,73 @@ fn negative_proofs_kept() {
     assert_eq!(s.facts.cache_ttl, Some(300));
 }
 
+/// #2589: an alias made from a wildcard needs its own zone's proof that no closer name exists, also
+/// when its target, in another signed zone, has no data. Proofs of other zones still go, and without
+/// a signature from the alias's zone its proofs go too.
+#[test]
+fn a_wildcard_alias_keeps_its_proof_when_its_target_has_no_data() {
+    for (rcode, signed) in [(0, true), (3, true), (0, false)] {
+        let mut m = Msg::response(ID, "www.alias.example", rtype::AAAA, rcode);
+        m.rr(1, &ptr(12), rtype::CNAME, 300, &n("host.target.net"));
+        if signed {
+            m.rr(
+                1,
+                &ptr(12),
+                rtype::RRSIG,
+                300,
+                &rrsig(rtype::CNAME, 2, 300, "alias.example"),
+            );
+        }
+        let mut proof = |owner: &str, ttl: u32, zone: &str| {
+            m.rr(2, &n(owner), rtype::NSEC3, ttl, &nsec3(&[rtype::A]));
+            m.rr(
+                2,
+                &n(owner),
+                rtype::RRSIG,
+                ttl,
+                &rrsig(rtype::NSEC3, 3, ttl, zone),
+            );
+        };
+        proof("abcdef.alias.example", 120, "alias.example");
+        proof("abcdef.target.net", 300, "target.net");
+        proof("abcdef.unrelated.org", 30, "unrelated.org");
+        let s = {
+            m.rr(
+                2,
+                &n("target.net"),
+                rtype::SOA,
+                3600,
+                &soa(&n("ns.target.net"), &n("h.target.net"), 1, 300),
+            );
+            m.opt(1232, 0, 0, true, &[]);
+            check(&m, "www.alias.example", rtype::AAAA).unwrap()
+        };
+        let kept: Vec<String> = decode(s.wire())
+            .authorities
+            .iter()
+            .map(|r| format!("{} {}", r.name, r.record_type()))
+            .collect();
+        let mut want = vec![
+            "abcdef.target.net. NSEC3",
+            "abcdef.target.net. RRSIG",
+            "target.net. SOA",
+        ];
+        if signed {
+            want.splice(
+                0..0,
+                ["abcdef.alias.example. NSEC3", "abcdef.alias.example. RRSIG"],
+            );
+        }
+        assert_eq!(kept, want, "rcode {rcode}, signed {signed}");
+        // The answer lasts no longer than the proofs it carries.
+        assert_eq!(s.facts.cache_ttl, Some(if signed { 120 } else { 300 }));
+        // Checked again, as core does with the logged copy, it stays as it is.
+        let sent = sent_for(ID, "www.alias.example", rtype::AAAA);
+        let again = check_answer(s.wire(), &sent.sent(), &AnswerLimits::default());
+        assert_eq!(again.map(|a| a.wire().to_vec()), Ok(s.wire().to_vec()));
+    }
+}
+
 #[test]
 fn ipv4_mapped_answers() {
     let mut m = Msg::response(ID, "mapped.example", rtype::AAAA, 0);

@@ -24585,7 +24585,7 @@
                 "type": "null"
               }
             ],
-            "description": "The profile's `query_log` now: `all` (every query is logged), `blocked_and_problems` (blocks, rewrites,\nREFUSED, SERVFAILs of the edge, and allowed queries only after a lookup failure or an unchecked cold lookup: a\nselective subset of allowed traffic). `null`: no such\nprofile (records already stored are still checked)."
+            "description": "The profile's `query_log` now: `all` (every query is logged), `blocked_and_problems` (blocks, rewrites,\nREFUSED, SERVFAIL, and allowed queries only after a lookup failure or an unchecked cold lookup: a\nselective subset of allowed traffic). `null`: no such\nprofile (records already stored are still checked)."
           },
           "records_pending": {
             "description": "Records of the profile in the range core hasn't checked against the bundle yet (A-19):\nnot analysed yet, or waiting for the bundle's first build. Filled by the API.",
