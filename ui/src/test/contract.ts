@@ -794,8 +794,9 @@ export function contractViolations(method: string, path: string, query: URLSearc
     if (lines.some((l) => typeof l === "string" && /[\r\n]/.test(l))) out.push("POST /feeds/{id}/file/lines: a line holds a line break");
   }
   // config/validate.rs `RESERVED_IDS`: the API's own paths take these names (`GET /edges/pending`,
-  // `POST /feeds/import`), so core refuses an edge or a feed so named (`422`, issue `reserved_id`).
-  if (method === "POST" && found.template === "/edges" && (body as { id?: unknown } | null)?.id === "pending") out.push('POST /edges: 422 reserved_id: "pending" can\'t be used as the id of an edge');
+  // `POST /feeds/import`) and filters take `all` and `each` for every edge, so core refuses an edge or a feed so named (`422`, issue `reserved_id`).
+  const edgeId = (body as { id?: unknown } | null)?.id;
+  if (method === "POST" && found.template === "/edges" && (edgeId === "pending" || edgeId === "all" || edgeId === "each")) out.push(`POST /edges: 422 reserved_id: "${edgeId}" can't be used as the id of an edge`);
   if (method === "POST" && found.template === "/feeds" && (body as { id?: unknown } | null)?.id === "import") out.push('POST /feeds: 422 reserved_id: "import" can\'t be used as the id of a feed');
   // web/api.rs `fp_from_path`: pending-edge approve and delete take the unpadded 43-char base64url key_path, never the `SHA256:` display fingerprint.
   if (

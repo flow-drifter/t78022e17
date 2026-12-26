@@ -866,18 +866,16 @@ fn a_problem_left_by_an_older_release_doesnt_block_other_saves() {
 
 /// `GET /edges/pending` and `POST /feeds/import` are operations of their own: an edge with the id
 /// `pending` or a feed with the id `import` could never be read, replaced or deleted under its own
-/// path, so it can't be saved, and neither can a provider whose one feed would take that id.
+/// path, so it can't be saved, and neither can a provider whose one feed would take that id. Filters
+/// take `all` and `each` for every edge.
 #[test]
-fn ids_the_api_uses_for_its_own_paths_are_refused() {
+fn ids_the_api_uses_itself_are_refused() {
     let mut c = Cfg::new();
     let key = format!("SHA256:{}", "A".repeat(43));
-    refused(
-        c.create(
-            EntityKind::Edge,
-            json!({"id": "pending", "name": "an edge", "key": key}),
-        ),
-        "reserved_id",
-    );
+    for id in ["pending", "all", "each"] {
+        let edge = json!({"id": id, "name": "an edge", "key": key});
+        refused(c.create(EntityKind::Edge, edge), "reserved_id");
+    }
     refused(c.create(EntityKind::Feed, feed("import")), "reserved_id");
     let mut import = fp("import", "http", json!({"url": "https://lists.example/a.txt"}));
     refused(c.create(EntityKind::FeedProvider, import.clone()), "reserved_id");
@@ -906,10 +904,16 @@ fn ids_the_api_uses_for_its_own_paths_are_refused() {
         c.update(EntityKind::FeedProvider, "import", import),
         "reserved_id",
     );
-    // Every literal segment the API routes beside an entity's `{id}` is reserved for it.
+    // Every literal segment the API routes beside an entity's `{id}` is reserved for it, and the
+    // words of the edge filter.
     assert_eq!(
         picket_core::config::validate::RESERVED_IDS,
-        [("edge", "pending"), ("feed", "import")]
+        [
+            ("edge", "pending"),
+            ("edge", "all"),
+            ("edge", "each"),
+            ("feed", "import")
+        ]
     );
 }
 
