@@ -639,7 +639,7 @@ pub fn event_str<'a>(e: &'a EventRecord, key: &str) -> Option<&'a str> {
     e.fields
         .get(key)
         .and_then(serde_json::Value::as_str)
-        .filter(|s| s.len() <= MAX_NAME)
+        .filter(|s| s.len() <= picket_api::logs::MAX_EVENT_TEXT)
 }
 
 #[cfg(test)]

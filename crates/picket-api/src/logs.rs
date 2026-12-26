@@ -17,6 +17,8 @@ pub const MAX_ANSWER_WIRE: usize = 4096;
 pub const MAX_RESPONSE_WIRE: usize = 2048;
 /// Most preview IPs (`answers`) and target names (`targets`).
 pub const MAX_PREVIEW: usize = 4;
+/// Longest text core reads from one field of an `event` record, in bytes.
+pub const MAX_EVENT_TEXT: usize = 1100;
 
 /// One log record. Unknown kinds deserialize as `Unknown` and are dropped by core.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
