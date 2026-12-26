@@ -306,7 +306,8 @@ On Network 11.1.61 the rule is a DNAT with the network's id as ingress, any sour
 destination address, TCP and UDP to port 53, translated to the network's gateway address and
 the port every edge answers plain DNS on (`edge_dns.port`, 5335 by default). UniFi OS holds
 port 53 itself. The rule's description is `PicketEdge:DNS:<network>:IPv4`, with the
-network's name cut to fit 32 characters. Picket changes only rules it proves its own, with `PUT`
+network's name cut to fit 32 characters; after a rename it keeps the old name until Picket next has
+to rewrite the rule. Picket changes only rules it proves its own, with `PUT`
 under the same id. Outside an unconfirmed update trial, the edge also mirrors its tracked and
 released NAT rule ids to `<data_dir>/unifi-state.json` (mode `0640`) for offline inspection and
 cleanup.
@@ -435,9 +436,12 @@ they go on bypassing the filter after the edge is back:
   `cleanup_pending` on their network's row (a row of their own when the network is gone from
   the read) until the edge reads the removal back. Core sets `dns_cleanup_pending` in the edge's
   config while a removed redirect still awaits cleanup, keeping any retained plain DNS listener
-  open until removal completes. Deleting the edge in Core deletes its controller with it, and
-  leaves its rules for a person to remove in UniFi and dismiss: remove the edge from its gateway
-  first ([edge-uninstall.md](edge-uninstall.md)), or run `picket-edge cleanup-unifi` there.
+  open until removal completes. **Before you delete a network in UniFi, take its profile away in Picket
+  and wait until its `cleanup_pending` is gone:** UniFi refuses to delete a network that a NAT rule
+  names (`NETWORK_IS_USED_IN_NAT_RULES`), and the redirect names it. Deleting the edge in Core deletes
+  its controller with it, and leaves its rules for a person to remove in UniFi and dismiss: remove the
+  edge from its gateway first ([edge-uninstall.md](edge-uninstall.md)), or run `picket-edge
+  cleanup-unifi` there.
 - **A new `core.db`.** The new Core doesn't know the redirect rules that an edge made for the old one. On a
   network with a profile each is a conflict that names the rule. Remove it in UniFi, IPv4 and IPv6 alike.
   Until then the old IPv4 rule keeps redirecting. **Once it is gone, clients of the network have no DNS

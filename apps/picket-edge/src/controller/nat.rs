@@ -1349,6 +1349,7 @@ async fn verify_written_nat_rule(
         rec.state = RuleState::Owned;
         rec.generation.clone_from(&pass.ctx.generation);
         res.rule_id = Some(m.id.clone());
+        res.rule_description = Some(m.description().to_owned());
     }
     *rules = after;
     match made {
@@ -1415,6 +1416,8 @@ async fn one(pass: &PassCtx<'_>, intent: &NatIntent, rules: &mut Vec<Rule>, out:
     });
     let own = mine.first().cloned();
     if let Some((m, r)) = &own {
+        // The rule keeps its description when its network is renamed.
+        res.rule_description = Some(r.description().to_owned());
         res.rule_id = Some(r.id.clone());
         res.marker = Some(m.clone());
     }
@@ -2088,6 +2091,34 @@ mod tests {
         assert_eq!(out.rules[M].state, RuleState::Removed);
         assert!(disk.live().is_empty());
         assert_eq!(disk.sent(Method::PUT) + disk.sent(Method::POST), 0);
+    }
+
+    /// The rule keeps its description when its network is renamed, and the status reports that one
+    /// until Picket rewrites the rule for another reason.
+    #[tokio::test]
+    async fn the_status_reports_the_description_the_rule_has() {
+        let disk = Disk::with_rule_at(T1, BTreeMap::new()).await;
+        let known = [mine(Some(R1), T1)];
+        let renamed = |target| NatIntent {
+            network_name: Some("Home".into()),
+            ..intent(Some(target))
+        };
+        let reported = |out: &Outcome| out.results["k"].rule_description.clone().unwrap();
+        let out = disk.pass(&[renamed(T1)], &known).await;
+        assert_eq!(out.results["k"].state, NatState::Verified);
+        assert_eq!(reported(&out), "PicketEdge:DNS:LAN:IPv4");
+        assert_eq!(disk.sent(Method::PUT), 0, "a name alone is no reason to write");
+
+        disk.controller.with(|s| s.fail.insert(format!("/nat/{R1}"), 500));
+        let out = disk.pass(&[renamed(T2)], &known).await;
+        assert_eq!(out.results["k"].state, NatState::Failed);
+        assert_eq!(reported(&out), "PicketEdge:DNS:LAN:IPv4");
+        disk.controller.with(|s| s.fail.clear());
+
+        let out = disk.pass(&[renamed(T2)], &known).await;
+        assert_eq!(out.results["k"].state, NatState::Verified);
+        assert_eq!(reported(&out), "PicketEdge:DNS:Home:IPv4");
+        assert_eq!(disk.live()[0]["description"], "PicketEdge:DNS:Home:IPv4");
     }
 
     /// A filter that limits the redirect to some sources or destinations is put back (#2479).
