@@ -1070,7 +1070,11 @@ impl Publisher {
             let current = self.current(edge);
             // The assignment to send should the edge keep this config.
             let held_lease = crate::unifi::held_lease(state, &shared.unifi, &es, current.as_deref()).await;
-            let named = current.as_ref().map(|p| &p.manifest.bundles);
+            // Of a bundle that took a deleted one's id the edge runs no head yet.
+            let named = current.as_ref().map(|p| -> BTreeMap<String, String> {
+                let heads = p.manifest.bundles.iter().map(|(b, h)| (b.clone(), h.clone()));
+                heads.filter(|x| shared.own_heads.contains(x)).collect()
+            });
             // Both budgets, against what the edge would run (bundles.md §2 Budget, §5).
             let resolved = crate::compiler::budget::resolve(
                 &crate::compiler::budget::Budgets {
@@ -1083,7 +1087,7 @@ impl Publisher {
                 },
                 &shared.needed,
                 &shared.bundle_heads,
-                named,
+                named.as_ref(),
                 &shared.head_sizes,
                 &shared.overlay_parts,
             );
@@ -1962,6 +1966,9 @@ pub struct SharedInputs {
     pub keys: BTreeMap<String, EdgeKey>,
     /// Each bundle's current head (before per-edge budgets).
     pub bundle_heads: BTreeMap<String, String>,
+    /// The heads the edges' configs name now that are still their bundle's own: those an edge may stay
+    /// on for want of room ([`crate::compiler::store::own_heads`]).
+    pub own_heads: BTreeSet<(String, String)>,
     /// The in-memory sizes of the current heads and of the heads the edges' configs name now
     /// (bundles.md §2 Budget).
     pub head_sizes: BTreeMap<String, crate::compiler::store::HeadSize>,
@@ -2053,7 +2060,7 @@ impl SharedInputs {
         }
         let secrets = state.config.secret_reads(names.into_iter().collect()).await?;
         // Heads the edges' current manifests name: the budget keeps an edge on them.
-        let mut named: Vec<(String, String)> = Vec::new();
+        let mut named: BTreeSet<(String, String)> = BTreeSet::new();
         for e in model.edges.keys() {
             if let Some(p) = state.edges.publisher.current(e) {
                 named.extend(p.manifest.bundles.iter().map(|(b, h)| (b.clone(), h.clone())));
@@ -2064,6 +2071,7 @@ impl SharedInputs {
         let sync: BTreeSet<_> = crate::lookups::sync_providers(model).into_iter().collect();
         let (
             bundle_heads,
+            own_heads,
             verdict_sets,
             head_sizes,
             overlay_parts,
@@ -2074,7 +2082,8 @@ impl SharedInputs {
             .db
             .read(move |c| {
                 let heads = current_bundle_heads(c)?;
-                let mut all = named;
+                let own = crate::compiler::store::own_heads(c, &named)?;
+                let mut all: Vec<_> = named.into_iter().collect();
                 all.extend(heads.iter().map(|(b, h)| (b.clone(), h.clone())));
                 let sizes = crate::compiler::store::head_sizes(c, &all)?;
                 let parts = crate::compiler::store::overlay_parts(c, needed2.iter())?;
@@ -2096,7 +2105,16 @@ impl SharedInputs {
                         directory_bytes = directory_bytes.saturating_add(row.get(3)?);
                     }
                 }
-                Ok::<_, CoreError>((heads, sets, sizes, parts, overlay, directory_bytes, edge_keys(c)?))
+                Ok::<_, CoreError>((
+                    heads,
+                    own,
+                    sets,
+                    sizes,
+                    parts,
+                    overlay,
+                    directory_bytes,
+                    edge_keys(c)?,
+                ))
             })
             .await?;
         Ok(Self {
@@ -2106,6 +2124,7 @@ impl SharedInputs {
             overlay_parts,
             head_sizes,
             bundle_heads,
+            own_heads,
             verdict_sets,
             verdict_overlays,
             verdict_directories,
@@ -2685,6 +2704,7 @@ mod tests {
         let mut shared = SharedInputs {
             secrets: BTreeMap::new(),
             keys: BTreeMap::from([("e1".into(), k)]),
+            own_heads: BTreeSet::new(),
             bundle_heads: BTreeMap::new(),
             head_sizes: BTreeMap::new(),
             needed: BTreeSet::new(),

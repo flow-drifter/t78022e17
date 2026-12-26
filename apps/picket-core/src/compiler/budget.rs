@@ -11,7 +11,8 @@
 //!   it publishes a delta).
 //! - A head that would push the edge past either isn't named: the edge keeps the head its current
 //!   config names (the bundles whose new head grew most go first), and `bundle_over_budget` names
-//!   the edge and the bundle.
+//!   the edge and the bundle. A deleted bundle's head is no such way out for a bundle created since
+//!   with its id: that one is new to the edge.
 //! - When that isn't enough (a config change added a bundle, or the edge's budgets were lowered
 //!   below what it runs), the whole object holds: the edge keeps its current config, later config
 //!   changes for it wait too, and the alert says changes are waiting ([`Resolved::hold`]). An edge
@@ -95,7 +96,8 @@ pub struct Resolved {
 }
 
 /// Picks `edge`'s heads: the current head of each bundle it needs, unless that would pass one of
-/// its budgets (see the module docs). `named` is what its current config names; `parts` holds the
+/// its budgets (see the module docs). `named` is what its current config names, without the heads of
+/// deleted bundles whose id another has now; `parts` holds the
 /// current heads' parts with an overlay (bundle → (part id, bytes)).
 pub fn resolve(
     budgets: &Budgets,

@@ -401,6 +401,28 @@ async fn serving_proposed_historical_and_source_selection_are_explicit() {
     c.stop.cancel();
 }
 
+/// An edge whose config is held can still run a deleted bundle whose id another has now. What a
+/// proposed change would do is judged by the bundle there is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proposal_is_not_judged_by_a_deleted_bundle_that_a_held_config_names() {
+    let (c, edge) = setup().await;
+    common::bundles::created_again_too_large(&c, "preview-block").await;
+    save(&c, "||new.preview.demo^\n").await;
+    let mut b = body(&edge, "exact.preview.demo");
+    b["after"] = json!("proposed");
+    let mut changed = profile();
+    changed["name"] = json!("Renamed");
+    b["proposed_change"] = json!({"kind":"profile","id":"preview-profile","op":"put","body":changed});
+    let r = preview(&c, b.clone()).await;
+    assert_eq!(r["before"]["outcome"], "block_response", "the held config: {r}");
+    assert_eq!(r["after"]["outcome"], "answer", "{r}");
+    b["name"] = json!("new.preview.demo");
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["outcome"], "answer", "{r}");
+    assert_eq!(r["after"]["outcome"], "block_response", "{r}");
+    c.stop.cancel();
+}
+
 /// A `$badfilter` cancels only its own feed's rules, keyed or patterns, in every preview of a
 /// block bundle: the serving version (replayed from its published inputs), a proposed change of a
 /// member's rule types (evaluated from the feeds), and an older version whose member took other

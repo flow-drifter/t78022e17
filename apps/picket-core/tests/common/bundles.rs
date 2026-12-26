@@ -244,6 +244,30 @@ pub async fn build(c: &Core, bundle: &str) -> Option<String> {
     settle(c, bundle).await
 }
 
+/// From the next build of `bundle` on it is one created again under a deleted one's id, and its
+/// versions pass every edge's budget. In one step with that build, so that no render comes between:
+/// an edge would get a configuration without the bundle.
+pub async fn created_again_too_large(c: &Core, bundle: &str) {
+    let b = bundle.to_string();
+    c.state
+        .db
+        .write(move |db| {
+            let was: i64 = db.query_row("SELECT incarnation FROM bundles WHERE id = ?1", [&b], |r| r.get(0))?;
+            db.execute_batch(&format!(
+                "CREATE TRIGGER too_large AFTER INSERT ON bundle_versions WHEN NEW.bundle_id = '{b}'
+                 BEGIN UPDATE bundle_versions SET stats_json = json_set(stats_json, '$.edge_mem_bytes', 1073741824)
+                       WHERE bundle_id = NEW.bundle_id AND head_id = NEW.head_id; END;
+                 CREATE TRIGGER created_again AFTER UPDATE OF head_id ON bundle_builds
+                 WHEN NEW.bundle_id = '{b}' AND NEW.incarnation = {was}
+                 BEGIN UPDATE bundles SET incarnation = ~{was} WHERE id = '{b}';
+                       UPDATE bundle_builds SET incarnation = ~{was} WHERE bundle_id = '{b}'; END;"
+            ))?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+}
+
 /// Makes version `head` take `bytes` of an edge's memory, as the budgets count it.
 pub async fn resize_bundle(c: &Core, head: &str, bytes: i64) {
     let head = head.to_owned();

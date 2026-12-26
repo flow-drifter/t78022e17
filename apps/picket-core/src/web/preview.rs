@@ -1151,6 +1151,10 @@ fn evaluate(
         PreviewPolicy::Named(PreviewPolicyName::Serving) => (PreviewKind::Serving, served.clone()),
         PreviewPolicy::Named(PreviewPolicyName::Proposed) => {
             let m = proposed.ok_or_else(|| ApiError::bad_request("missing proposed change"))?;
+            // A held config can name a deleted bundle's head: the one that has its id now never gets it.
+            let named = heads.clone().into_iter().collect();
+            let own = crate::compiler::store::own_heads(c, &named).map_err(anyhow::Error::from)?;
+            heads = own.into_iter().collect();
             for (id, head) in crate::edges::publish::current_bundle_heads(c).map_err(anyhow::Error::from)? {
                 heads.entry(id).or_insert(head);
             }

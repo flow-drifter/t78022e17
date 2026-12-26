@@ -412,8 +412,8 @@ async fn offered(c: &common::Core, edge: &str, bundle: &str, head: &str, config:
         .write(move |conn| {
             let now = picket_core::clock::host_now_ts();
             conn.execute(
-                "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, definition_json, published_at, compiler)
-                 VALUES (?1, ?2, '{}', '{}', 'x', '', ?3, 1)",
+                "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, definition_json, published_at, compiler, incarnation)
+                 VALUES (?1, ?2, '{}', '{}', 'x', '', ?3, 1, 0)",
                 rusqlite::params![bundle, head, now],
             )?;
             conn.execute(

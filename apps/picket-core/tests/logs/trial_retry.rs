@@ -290,9 +290,9 @@ async fn a_trials_coverage_goes_by_the_head_it_runs() {
     let write = |c: &mut rusqlite::Connection| {
         c.execute(
             "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash,
-                published_at, stats_json, definition_json, compiler)
+                published_at, stats_json, definition_json, compiler, incarnation)
              SELECT bundle_id, 'hot-only', heads_json, feed_runs_json, definition_hash,
-                '2999-01-01T00:00:00.000000Z', '{\"cold_keys\": 0}', definition_json, compiler
+                '2999-01-01T00:00:00.000000Z', '{\"cold_keys\": 0}', definition_json, compiler, incarnation
              FROM bundle_versions WHERE bundle_id = 'trial-b' LIMIT 1",
             [],
         )?;

@@ -597,6 +597,25 @@ pub fn current_heads(c: &Connection) -> rusqlite::Result<BTreeMap<String, String
     st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
 }
 
+/// Those of `heads` (bundle, head) that are versions of their bundle as it is defined now, not of a
+/// deleted one that had its id. A version that isn't stored any more isn't among them.
+pub fn own_heads(
+    c: &Connection,
+    heads: &BTreeSet<(String, String)>,
+) -> rusqlite::Result<BTreeSet<(String, String)>> {
+    let mut st = c.prepare_cached(
+        "SELECT 1 FROM bundle_versions v JOIN bundles b ON b.id = v.bundle_id AND b.incarnation = v.incarnation
+          WHERE v.bundle_id = ?1 AND v.head_id = ?2",
+    )?;
+    let mut own = BTreeSet::new();
+    for (bundle, head) in heads {
+        if st.exists(params![bundle, head])? {
+            own.insert((bundle.clone(), head.clone()));
+        }
+    }
+    Ok(own)
+}
+
 /// A version's in-memory size on an edge and its overlays, from its stats.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeadSize {
