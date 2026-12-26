@@ -2448,6 +2448,7 @@ dependencies = [
  "idna",
  "jiff",
  "picket-api",
+ "picket-wire",
  "regex-automata",
  "regex-syntax",
  "schemars",

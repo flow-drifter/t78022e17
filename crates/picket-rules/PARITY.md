@@ -457,6 +457,9 @@ FireHOL level 1 2,465 queries).
   a new feed, but not in one where the rule was moved there. Knowing the current order of every rule would
   take a write for each line that moved.
 - `@@…$dnsrewrite=…` with an MX, SRV or HTTPS/SVCB value cancels nothing (Go compares pointers).
+- An HTTPS or SVCB `$dnsrewrite` with a parameter Picket can't encode (an unknown key, a port that is no
+  number) is refused when the list is read, as an invalid modifier value. AdGuard Home takes the rule and
+  leaves that parameter out of its answer.
 - `$denyallow` rules never match IP text; entities follow `matchWildcard` (public suffix from
   `x/net/publicsuffix`, ICANN only, and its text test); `||1.2.3.4^` also decides the name `1.2.3.4`
   and its subdomains; `||10.0.0^` matches the address text's last labels (`1.10.0.0`, not `10.0.0.7`).

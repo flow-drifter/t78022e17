@@ -103,7 +103,8 @@ impl DnsRewrite {
     }
 }
 
-/// Parses an option value (urlfilter `parseDNSRewrite`). `None` when AdGuard refuses it.
+/// Parses an option value (urlfilter `parseDNSRewrite`). `None` when AdGuard refuses it, or when it is
+/// an HTTPS or SVCB record that Picket can't encode.
 pub fn parse_dnsrewrite(s: &str) -> Option<DnsRewrite> {
     parse_dnsrewrite_with(s, false).ok().flatten()
 }
@@ -236,6 +237,9 @@ fn parse_normal(
                 params.push(((*k).to_string(), (*val).to_string()));
             }
             params.sort();
+            // AdGuard Home leaves a parameter it doesn't know out of its answer. Refused here, the list's
+            // report says so instead.
+            picket_wire::svcb::rewrite_rdata(priority, &target, &params)?;
             v(RewriteValue::Svcb {
                 priority,
                 target,
@@ -440,6 +444,14 @@ mod tests {
             "1 . alpn=h2 ipv4hint=1.2.3.4"
         );
         assert!(parse_dnsrewrite("NOERROR;HTTPS;1 . alpn").is_none());
+        for params in ["ech=AQID", "ech=AQIDBA", "dohpath=/dns-query{?dns}"] {
+            let text = p(&format!("NOERROR;SVCB;1 . {params}")).value.unwrap().to_text();
+            assert_eq!(text, format!("1 . {params}"));
+        }
+        for params in ["foo=bar", "alpn=h2 foo=bar", "port=x", "ipv4hint=::1", "ech=A"] {
+            let rule = format!("NOERROR;HTTPS;1 . {params}");
+            assert!(parse_dnsrewrite(&rule).is_none(), "{params}");
+        }
         assert_eq!(p("NOERROR;NS;x").value, None);
         assert_eq!(
             p("SERVFAIL;A;1.2.3.4"),
