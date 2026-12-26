@@ -273,6 +273,10 @@ struct FeedRt {
     pending_regate: bool,
     /// An admin's accept of a held run (#126): waiting for the feed to be free, then running.
     accept: Option<AcceptReq>,
+    /// When the waiting accept is tried again, after its run could not start.
+    accept_at: Option<tokio::time::Instant>,
+    /// How long it waited last; `None` for a new accept.
+    accept_wait: Option<Duration>,
     /// The feed's ask (feed-scheduling.md §5): its model's, or its error backoff.
     ask: Option<Timestamp>,
     /// The feed id is busy with the purge of a deleted feed's data (its run id).
@@ -588,6 +592,19 @@ struct DueWork {
     imports: Vec<String>,
     schedule_retries: Vec<(String, u64)>,
     next: Option<Timestamp>,
+}
+
+impl FeedRt {
+    /// Takes an idle feed busy for its queued accept, unless that waits for its time.
+    fn take_accept(&mut self) -> Option<AcceptReq> {
+        if self.busy || self.def.is_none() || self.accept_at.is_some() {
+            return None;
+        }
+        let a = self.accept.as_mut().filter(|a| !a.running)?;
+        a.running = true;
+        self.busy = true;
+        Some(a.clone())
+    }
 }
 
 impl ProviderRt {
@@ -1652,7 +1669,7 @@ impl Feeds {
                 };
                 // Asked for again meanwhile: that look at the feed frees its bundles.
                 replayed = std::mem::take(&mut f.replaying) && !(f.pending_reingest && f.def.is_some());
-                let accept = f.accept.take().filter(|a| !a.running && f.def.is_some());
+                f.accept.take_if(|a| a.running);
                 f.busy = false;
                 if f.def.is_none() {
                     // A deleted feed: nothing waits for it any more.
@@ -1666,6 +1683,7 @@ impl Feeds {
                 let save = std::mem::take(&mut f.queued_save);
                 let reingest = std::mem::take(&mut f.pending_reingest);
                 let regate = std::mem::take(&mut f.pending_regate);
+                let accept = f.take_accept();
                 let imports = f.imports && f.import_retry.is_none();
                 let imports_guard = imports.then(|| FollowUpGuard::track(&f.follow_up, &self.activity));
                 let accept_guard = accept
@@ -1700,7 +1718,7 @@ impl Feeds {
             });
         }
         if let Some(a) = accept {
-            self.start_accept(state, feed, a.run, a.blob);
+            self.run_accept(state, feed, a);
             drop(accept_guard);
         }
         if reingest || regate {
@@ -2168,31 +2186,91 @@ impl Feeds {
         }
     }
 
-    /// Runs an admin's accept of held run `run` with the content `blob` (#126): now, or when the
-    /// feed's job in progress ends. The run checks again that it is still the newest held run
-    /// with that content.
-    pub(crate) fn start_accept(&self, state: &SharedState, feed: &str, run: i64, blob: String) {
-        let start = self
-            .with(|i| {
-                let Some(f) = i.feeds.get_mut(feed) else {
-                    return false;
-                };
-                if f.def.is_none() {
-                    return false;
-                }
-                let running = !f.busy;
+    /// Queues an admin's accept of held run `run` with the content `blob` (#126), in place of an
+    /// earlier one; [`Self::begin_accept`] starts it. The run checks again that it is still the newest
+    /// held run with that content.
+    pub(crate) fn queue_accept(&self, feed: &str, run: i64, blob: String) {
+        self.with(|i| {
+            if let Some(f) = i.feeds.get_mut(feed).filter(|f| f.def.is_some()) {
                 f.accept = Some(AcceptReq {
                     run,
-                    blob: blob.clone(),
-                    running,
+                    blob,
+                    running: false,
                 });
-                f.busy = true;
-                running
-            })
-            .unwrap_or(false);
-        if start {
-            self.submit(state, feed, Work::Accept { run_id: run, blob });
+                f.accept_at = None;
+                f.accept_wait = None;
+            }
+        });
+    }
+
+    /// Runs the feed's queued accept, unless the feed is busy (its release does it then) or the accept
+    /// waits for its time.
+    pub(crate) fn begin_accept(&self, state: &SharedState, feed: &str) {
+        let accept = self.with(|i| i.feeds.get_mut(feed)?.take_accept()).flatten();
+        if let Some(a) = accept {
+            self.run_accept(state, feed, a);
         }
+    }
+
+    /// Queues the run of an accept that [`FeedRt::take_accept`] took.
+    fn run_accept(&self, state: &SharedState, feed: &str, a: AcceptReq) {
+        let work = Work::Accept {
+            run_id: a.run,
+            blob: a.blob.clone(),
+        };
+        if !self.submit(state, feed, work) && !state.scheduler.heavy.is_closed() {
+            self.accept_later(state, feed, a.run, a.blob);
+        }
+    }
+
+    /// Forgets the queued accept of `run`, which an admin discarded.
+    pub(crate) fn drop_accept(&self, feed: &str, run: i64) {
+        self.with(|i| {
+            if let Some(f) = i.feeds.get_mut(feed)
+                && f.accept.as_ref().is_some_and(|a| a.run == run && !a.running)
+            {
+                f.accept = None;
+                f.accept_at = None;
+            }
+        });
+    }
+
+    /// Tries an accept whose run could not start again after a wait, which doubles up to an hour.
+    /// Until then it is queued, and the feed is free for other work: a newer download ends it.
+    pub(crate) fn accept_later(&self, state: &SharedState, feed: &str, run: i64, blob: String) {
+        let at = self
+            .with(|i| {
+                let f = i.feeds.get_mut(feed).filter(|f| f.def.is_some())?;
+                if f.accept.as_ref().is_some_and(|a| a.run != run) {
+                    return None; // a newer update was accepted meanwhile
+                }
+                let wait = next_reread_retry(f.accept_wait);
+                let at = self.clock.instant() + wait;
+                f.accept_wait = Some(wait);
+                f.accept_at = Some(at);
+                f.accept = Some(AcceptReq {
+                    run,
+                    blob,
+                    running: false,
+                });
+                Some(at)
+            })
+            .flatten();
+        let Some(at) = at else { return };
+        let (s, f) = (state.clone(), feed.to_string());
+        tokio::spawn(async move {
+            tokio::select! {
+                () = s.shutdown.cancelled() => return,
+                () = s.clock.sleep_until(at) => {}
+            }
+            let due = s
+                .feeds
+                .with(|i| i.feeds.get_mut(&f)?.accept_at.take_if(|t| *t == at))
+                .flatten();
+            if due.is_some() {
+                s.feeds.begin_accept(&s, &f);
+            }
+        });
     }
 
     /// Takes the feed busy for an admin's action on its runs (#126); false while busy. The
@@ -2724,6 +2802,7 @@ impl Feeds {
                         f.pending_reingest = false;
                         f.pending_regate = false;
                         f.accept = None;
+                        f.accept_at = None;
                     }
                 } else {
                     i.feeds.remove(k);
@@ -3668,7 +3747,8 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
         }
     }
     for (feed, run, blob) in accepts {
-        state.feeds.start_accept(state, &feed, run, blob);
+        state.feeds.queue_accept(&feed, run, blob);
+        state.feeds.begin_accept(state, &feed);
     }
     resume_imports(state).await;
     rebuild::spawn_watch(state);
