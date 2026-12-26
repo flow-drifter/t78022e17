@@ -715,7 +715,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "Destination block isn't a full Reject",
-        "A network with Enforce has no UniFi Block All policy that rejects every connection. Without one, or with one for only some connection states, devices may reach destinations that Picket didn't let through. With the action Block it works, but refused connections time out.",
+        "A network with Enforce has no UniFi Block All policy that rejects every connection. Without one, or with one for only some connection states, devices may reach destinations that Picket didn't let through. With the action Block it works, but refused connections time out. With other policies below it, it refuses everything, but Picket can't open anything.",
         Waits(delayed::EDGE_FW_CATCH_ALL),
         edge("fw_catch_all"),
         NotRaised,

@@ -10,7 +10,8 @@ Give the block the action **Reject** and every connection state, and keep it bel
 policies for the internet. *Block* protects the network just as well, but sends no reply, so refused
 connections time out instead of failing at once. Picket raises a warning for it. With a block for only
 some connection states, or without one as the last policy, Enforce opens nothing itself and the alert
-is critical.
+is critical. It is a warning if a complete Block All above the other policies is sure to refuse
+everything.
 
 ## Reading the result
 

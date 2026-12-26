@@ -46,6 +46,8 @@ pub enum Found {
     Allow,
     /// The last policy denies only some connection states: no jump in that chain.
     Partial,
+    /// A complete Block All above other policies: everything is refused, and Picket opens nothing.
+    Early,
     /// Action Block: refusals are silent.
     Drop,
 }
@@ -55,6 +57,7 @@ impl Found {
         match self {
             Found::Allow => "allow",
             Found::Partial => "partial",
+            Found::Early => "early",
             Found::Drop => "drop",
         }
     }
@@ -989,6 +992,8 @@ pub struct NetPlace {
     /// traffic. An accept in `PICKET-FWD` would skip them, so each is re-checked as a `RETURN`
     /// first (back to the block, which refuses).
     pub guards: Vec<String>,
+    /// UniFi's default accepts, but a policy above it is sure to refuse all the network's traffic.
+    pub early_block: bool,
     /// Why an accepting jump can't be made safe here: an `enforce` network then gets none.
     pub unsafe_reason: Option<String>,
 }
@@ -1001,6 +1006,7 @@ impl NetPlace {
             block: None,
             matches: format!("-i {iface}"),
             guards: Vec::new(),
+            early_block: false,
             unsafe_reason: None,
         }
     }
@@ -1418,6 +1424,7 @@ fn place_in_chain(
     let specs = &base.specs;
     // The network's own block above the chain's catch-all (or final state-limited policy), if any.
     let mut own = None;
+    let mut early_block = false;
     for i in 0..end.min(specs.len()) {
         let s = specs[i];
         if base.opaque[i] || is_log(s) || !may_see(s.in_if.as_ref(), iface) {
@@ -1425,6 +1432,13 @@ fn place_in_chain(
         }
         if broad_deny(s) {
             // Everything stops here: the chain-level catch-all decides (and reports it shadowed).
+            // The block is complete only if no rule above it may let the network's traffic pass.
+            early_block = shadowed
+                && s.matches_everything()
+                && proven_block(&base, i)
+                && specs[..i]
+                    .iter()
+                    .all(|r| is_log(r) || is_deny(r) || !may_see(r.in_if.as_ref(), iface));
             break;
         }
         if !blanket_deny(s) {
@@ -1476,6 +1490,7 @@ fn place_in_chain(
         },
     };
     let mut p = NetPlace::plain(catch_all, shadowed, iface);
+    p.early_block = early_block;
     if let Some(b) = block {
         p.block = Some(label_of(base.rules[b], specs[b]));
         if own.is_some() {

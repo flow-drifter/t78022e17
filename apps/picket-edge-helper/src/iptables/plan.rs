@@ -270,6 +270,10 @@ impl IfFinding {
             return None;
         }
         match &self.catch_all {
+            CatchAll::At {
+                found: Some(Found::Allow),
+                ..
+            } if self.place.early_block => Some(Found::Early),
             CatchAll::At { found, .. } => *found,
             CatchAll::Partial { .. } => Some(Found::Partial),
             CatchAll::Unknown(_) => None,
