@@ -1980,6 +1980,114 @@ impl picket_core::dnssec::validator::ChainResolver for Refusing {
     }
 }
 
+/// A record whose answer core doesn't hold: a candidate for the fallback query.
+fn fallback(s: &Setup, qname: &str) -> Value {
+    s.q(
+        qname,
+        "A",
+        "NOERROR",
+        "allow",
+        None,
+        &["192.0.2.1"],
+        json!({"truncated": true}),
+    )
+}
+
+/// Makes the queued items for names like `qname` wait since `ago` (an SQLite date modifier).
+async fn waiting_since(s: &Setup, qname: &'static str, ago: &'static str) {
+    s.c.state
+        .db
+        .write(move |db| {
+            Ok::<_, anyhow::Error>(db.execute(
+                "UPDATE dnssec_queue SET first_seen = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?2)
+                  WHERE qname LIKE ?1",
+                [qname, ago],
+            )?)
+        })
+        .await
+        .unwrap();
+}
+
+/// The open `dnssec_unavailable` alerts after a check.
+async fn stalled(s: &Setup) -> i64 {
+    picket_core::dnssec::unavailable_check(&s.c.state).await.unwrap();
+    s.sql("SELECT count(*) FROM alerts WHERE kind = 'dnssec_unavailable' AND state = 'open'")
+        .await
+}
+
+/// Issue #2498: the time in which Core wasn't running doesn't count towards
+/// `dnssec_unavailable`: nothing could be validated in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dnssec_unavailable_counts_from_cores_start() {
+    let s = Setup::new(None).await;
+    s.c.state.dnssec.set_resolver(Arc::new(Refusing));
+    s.post(vec![fallback(&s, "www.test"), fallback(&s, "bits.test")])
+        .await;
+    s.run().await;
+    waiting_since(&s, "%", "-10 hours").await;
+    assert_eq!(stalled(&s).await, 0, "Core has only just started");
+    s.c.state.edges.backdate_start(Duration::from_hours(2));
+    assert_eq!(stalled(&s).await, 1, "none validated since Core's start");
+}
+
+/// Issue #2498: one name that keeps failing in a quiet hour isn't a stalled audit; a second one
+/// that has waited as long is, and so is a group that can't be reached, whatever waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_failing_name_is_no_stalled_audit() {
+    let s = Setup::new(None).await;
+    s.c.state.dnssec.set_resolver(Arc::new(Refusing));
+    s.c.state.edges.backdate_start(Duration::from_hours(12));
+    s.post(vec![fallback(&s, "www.test"), fallback(&s, "bits.test")])
+        .await;
+    s.run().await;
+    waiting_since(&s, "www.test", "-2 hours").await;
+    assert_eq!(stalled(&s).await, 0, "the second name has only just failed");
+    waiting_since(&s, "bits.test", "-90 minutes").await;
+    assert_eq!(stalled(&s).await, 1, "two names");
+
+    let s = Setup::new(None).await;
+    s.c.state.edges.backdate_start(Duration::from_hours(12));
+    s.world
+        .unreachable
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    s.post(vec![fallback(&s, "www.test")]).await;
+    s.run().await;
+    waiting_since(&s, "www.test", "-2 hours").await;
+    assert_eq!(stalled(&s).await, 1, "no member of the group is reachable");
+}
+
+/// Issue #2498: an open `dnssec_unavailable` follows what holds now, and resolves once answers are
+/// validated again, though others still wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dnssec_unavailable_resolves_when_validation_runs_again() {
+    let s = Setup::new(None).await;
+    s.c.state.dnssec.set_resolver(Arc::new(Refusing));
+    s.c.state.edges.backdate_start(Duration::from_hours(12));
+    s.post(vec![fallback(&s, "www.test"), fallback(&s, "bits.test")])
+        .await;
+    s.run().await;
+    waiting_since(&s, "%", "-2 hours").await;
+    assert_eq!(stalled(&s).await, 1);
+    s.post(vec![fallback(&s, "x.ent.test")]).await;
+    s.run().await;
+    assert_eq!(stalled(&s).await, 1);
+    assert_eq!(
+        s.sql::<i64>("SELECT details_json ->> 'waiting' FROM alerts WHERE kind = 'dnssec_unavailable'")
+            .await,
+        3,
+        "the open alert's count follows"
+    );
+    // The group answers again: a new answer is validated while the three wait for their next try.
+    s.c.state
+        .dnssec
+        .set_resolver(Arc::new(ZoneResolver(s.world.clone())));
+    s.post(vec![fallback(&s, "mail.test")]).await;
+    s.run().await;
+    assert_eq!(s.outcome("mail.test").await, "secure");
+    assert_eq!(picket_core::dnssec::queue_depth(&s.c.state).await.unwrap(), 3);
+    assert_eq!(stalled(&s).await, 0, "validation runs again");
+}
+
 /// core.md §8: `dnssec_unavailable` while candidates wait and none is validated. An
 /// Indeterminate result (a SERVFAIL candidate whose one query the edge refused) validated
 /// nothing, so it doesn't hold the condition off.
@@ -1991,28 +2099,13 @@ async fn indeterminate_results_do_not_hold_off_dnssec_unavailable() {
         s.sql::<i64>("SELECT count(*) FROM alerts WHERE kind = 'dnssec_unavailable' AND state = 'open'")
             .await
     };
-    // A fallback candidate waiting for two hours, its requests refused and retried.
-    s.post(vec![s.q(
-        "www.test",
-        "A",
-        "NOERROR",
-        "allow",
-        None,
-        &["192.0.2.1"],
-        json!({"truncated": true}),
-    )])
-    .await;
+    // Fallback candidates waiting for two hours, their requests refused and retried.
+    for qname in ["www.test", "bits.test"] {
+        s.post(vec![fallback(&s, qname)]).await;
+    }
     s.run().await;
-    s.c.state
-        .db
-        .write(|db| {
-            Ok::<_, anyhow::Error>(db.execute(
-                "UPDATE dnssec_queue SET first_seen = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-2 hours')",
-                [],
-            )?)
-        })
-        .await
-        .unwrap();
+    waiting_since(&s, "%", "-2 hours").await;
+    s.c.state.edges.backdate_start(Duration::from_hours(3));
     // An upstream SERVFAIL now: its one query is refused too (never retried): Indeterminate.
     s.post(vec![s.q(
         "mail.test",

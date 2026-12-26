@@ -1603,11 +1603,14 @@ async fn drop_old(state: &SharedState) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `dnssec_unavailable` (core.md §8, §9): candidates wait and none is validated. The condition
-/// holds since the later of the oldest waiting item's admission and the last validation: a
-/// Secure, Insecure or Bogus result (an Indeterminate one, such as a SERVFAIL candidate whose
-/// query the edge refused, validated nothing). It survives restarts and clears when the queue is
-/// empty; it waits for a synchronised clock (README §2 Clocks).
+/// `dnssec_unavailable`: candidates wait and none is validated. The condition holds since the
+/// latest of core's start (nothing was validated while it was off), the last validation (a
+/// Secure, Insecure or Bogus result; an Indeterminate one, such as a SERVFAIL candidate whose
+/// query was refused, validated nothing) and the time from which two names have been waiting. One
+/// name that keeps failing says nothing about the audit, unless it waits because no member of the
+/// group is reachable: then its own admission counts. An open alert follows the group and the
+/// count, and clears when the queue is empty or answers are validated again. The check waits for a
+/// synchronised clock: the stamps it compares are wall-clock times.
 pub async fn unavailable_check(state: &SharedState) -> anyhow::Result<()> {
     if !state.clock.synced() {
         return Ok(());
@@ -1616,7 +1619,7 @@ pub async fn unavailable_check(state: &SharedState) -> anyhow::Result<()> {
     // were the unsynchronised clock's.
     restamp(state).await?;
     let enabled = state.settings().dnssec.audit.enabled;
-    let since = state
+    let (oldest, stuck, last) = state
         .db
         .read(|c| {
             let oldest: Option<String> = c.query_row(
@@ -1624,27 +1627,42 @@ pub async fn unavailable_check(state: &SharedState) -> anyhow::Result<()> {
                 [],
                 |r| r.get(0),
             )?;
+            let unreachable: Option<String> = c.query_row(
+                "SELECT min(first_seen) FROM dnssec_queue WHERE stamped = 1 AND waiting_upstream = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            let second: Option<String> = c
+                .query_row(
+                    "SELECT min(first_seen) AS t FROM dnssec_queue WHERE stamped = 1
+                      GROUP BY qname ORDER BY t LIMIT 1 OFFSET 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
             let last: Option<String> = c.query_row(
                 "SELECT max(at) FROM dnssec_results WHERE outcome IN ('secure', 'insecure', 'bogus')",
                 [],
                 |r| r.get(0),
             )?;
-            Ok::<_, anyhow::Error>((oldest, last))
+            Ok::<_, anyhow::Error>((oldest, [unreachable, second], last))
         })
         .await?;
     let now = state.clock.now();
-    let held: Option<Timestamp> = match since {
-        (Some(oldest), last) if enabled => {
-            let o = crate::util::parse_ts(&oldest);
-            let l = last.as_deref().and_then(crate::util::parse_ts);
-            match (o, l) {
-                (Some(o), Some(l)) => Some(o.max(l)),
-                (Some(o), None) => Some(o),
-                _ => None,
-            }
-        }
-        _ => None,
-    };
+    let threshold = state
+        .settings()
+        .alerts
+        .threshold(crate::alerts::delayed::DNSSEC_UNAVAILABLE);
+    let parse = |t: Option<String>| t.as_deref().and_then(crate::util::parse_ts);
+    let last = parse(last);
+    let validating =
+        last.is_some_and(|l| std::time::Duration::try_from(now - l).unwrap_or_default() < threshold);
+    let held: Option<Timestamp> = (enabled && oldest.is_some() && !validating).then(|| {
+        // One name alone: not held yet, which doesn't clear an open alert either.
+        let stuck = stuck.into_iter().filter_map(parse).min().unwrap_or(now);
+        let started = state.edges.core_started_at(&state.clock);
+        stuck.max(started).max(last.unwrap_or(started))
+    });
     let waiting = state
         .db
         .read(|c| {
@@ -1681,11 +1699,10 @@ pub async fn unavailable_check(state: &SharedState) -> anyhow::Result<()> {
             "members": members,
         }),
     );
-    let threshold = state
-        .settings()
+    state
         .alerts
-        .threshold(crate::alerts::delayed::DNSSEC_UNAVAILABLE);
-    state.alerts.condition(spec, held, threshold, now).await?;
+        .condition_following(spec, held, threshold, now)
+        .await?;
     Ok(())
 }
 
