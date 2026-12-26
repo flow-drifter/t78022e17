@@ -433,6 +433,8 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         .registry()
         .get(&pdef.module)
         .ok_or_else(|| anyhow!("{:?} is not a download module", pdef.module))?;
+    // Before the time it vouches for.
+    let synced = state.clock.synced();
     let now = state.clock.now();
     // A feed whose `! Expires:` floor ends moments from now is covered too: the provider's next
     // cron time, when it would be checked otherwise, is a whole period away.
@@ -510,8 +512,9 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                 let mut befores = HashMap::new();
                 for f in &fids {
                     let mut before = load_feed_before(&tx, f, now)?;
-                    if before.st.held_since.is_some_and(|t| t > now) {
-                        // Dated by a clock that was ahead: `confirm_after` counts from now.
+                    if synced && before.st.held_since.is_some_and(|t| t > now) {
+                        // Dated by a clock that was ahead: `confirm_after` counts from now. A clock
+                        // that isn't synchronised may itself be behind.
                         before.st.held_since = Some(now);
                         store::set_held_since(&tx, f, Some(now))?;
                     }
