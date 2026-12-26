@@ -3,18 +3,24 @@
 //! no exec, no dump, no file I/O — so an `ensure` never waits behind a `dump` page, an `apply` or
 //! an `iptables-restore` waiting for the xtables lock, and a hang here (a stalled netlink call)
 //! stops the watchdog pings.
+//!
+//! Every protected interface has per-device sets of its own, each with room for [`sets::MAXELEM`]
+//! entries. The edge keeps a family's sets within that many together. The worker, which adds nearly
+//! all of them, looks after a limit well above it ([`PairSets`]): a safety net for the kernel's memory
+//! and the size of the snapshot, which a normal edge never reaches.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 
-use picket_helper_api::helper::{EnsureResponse, EntryFailure, MAX_TIMEOUT_S, SetEntry, sets};
+use picket_helper_api::helper::{EnsureResponse, EntryFailure, IfName, MAX_TIMEOUT_S, SetEntry, sets};
 use tokio::sync::oneshot;
 
-use crate::backend::{Backend, SetOp};
+use crate::backend::{Backend, SetOp, kernel_set};
 use crate::engine::Cmd;
+use crate::ipset::proto::IPSET_ERR_HASH_FULL;
 use crate::ipset::{Elem, IpsetError};
 use crate::shared::{Shared, WAKE_FAST};
 
@@ -28,6 +34,19 @@ const QUEUE: usize = 32;
 const SET_FULL_EVERY: Duration = Duration::from_secs(10);
 /// At most one re-assert trigger this often from adds that found no set.
 const NO_SET_EVERY: Duration = Duration::from_secs(1);
+
+/// The most entries of a family's per-device sets together: twice what the edge ever holds.
+const MAX_PAIRS: u64 = 2 * sets::MAXELEM as u64;
+/// The most memory of theirs. An entry takes 224 bytes at most (IPv6, alone in its hash bucket; IPv4
+/// 128), so MAXELEM of them 59 MB over any number of sets, and 79 MB with a third more expired ones.
+/// The kernel keeps nearly empty buckets, so this follows the sum of the sets' highest fills ever, at about
+/// 112 bytes an entry, and only making the sets anew frees it. There is room for nine networks that
+/// each once held MAXELEM.
+const MAX_PAIR_BYTES: u64 = 256 << 20;
+/// Adds to a family after which its sets are looked at again: the kernel walks them for that.
+const LOOK_AFTER: usize = 32_768;
+/// How often they are looked at while over the limit, or while one can't be read.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 pub enum Job {
     Ensure(Vec<SetEntry>, oneshot::Sender<EnsureResponse>),
@@ -92,15 +111,113 @@ pub fn to_op(e: &SetEntry, with_timeout: bool) -> Result<SetOp, &'static str> {
     })
 }
 
+/// One family's per-device sets, all interfaces together.
+#[derive(Default)]
+struct PairSets {
+    /// The interfaces whose sets count: those protected at a look or that entries were added on, until
+    /// their set is gone.
+    on: HashSet<IfName>,
+    /// Adds since the last look.
+    added: usize,
+    looked: Option<Duration>,
+    /// Look again after [`LOOK_EVERY`].
+    again: bool,
+    full: bool,
+}
+
 struct Worker<B: Backend> {
     b: Arc<B>,
     shared: Arc<Shared>,
     engine: SyncSender<Cmd>,
     last_full: HashMap<&'static str, Instant>,
     last_trigger: Option<Instant>,
+    /// IPv4's and IPv6's.
+    pairs: [PairSets; 2],
+}
+
+/// Where [`Worker::pairs`] has the family of a per-device `op`; `None` for a global one.
+fn pair_family(op: &SetOp) -> Option<usize> {
+    op.ingress.map(|_| usize::from(op.set == sets::PICKET6))
 }
 
 impl<B: Backend> Worker<B> {
+    /// Whether a family's per-device sets hold more than they may, so that nothing is added to them. The
+    /// first look comes with the first add. A set that can't be read counts for nothing, so it never
+    /// keeps adds out.
+    fn over_limit(&mut self, family: usize) -> bool {
+        let now = self.b.mono();
+        let p = &mut self.pairs[family];
+        let due = match p.looked {
+            Some(at) => p.added >= LOOK_AFTER || (p.again && now.saturating_sub(at) >= LOOK_EVERY),
+            None => true,
+        };
+        if !due {
+            return p.full;
+        }
+        p.on.extend(crate::server::protected(&self.shared.snapshot().interfaces));
+        let set = [sets::PICKET4, sets::PICKET6][family];
+        let (mut entries, mut bytes, mut unread) = (0u64, 0u64, false);
+        for i in p.on.clone() {
+            match self.b.ipset_fill(&kernel_set(set, Some(&i))) {
+                Ok(Some(h)) => {
+                    entries += u64::from(h.elements.unwrap_or(0));
+                    bytes += u64::from(h.memsize.unwrap_or(0));
+                }
+                Ok(None) => {
+                    p.on.remove(&i);
+                }
+                Err(e) => {
+                    unread = true;
+                    // The others would each wait as long.
+                    if e.is_transport() {
+                        break;
+                    }
+                }
+            }
+        }
+        let full = entries > MAX_PAIRS || bytes > MAX_PAIR_BYTES;
+        if full && !p.full {
+            tracing::warn!(
+                family = ["ipv4", "ipv6"][family],
+                entries,
+                max_entries = MAX_PAIRS,
+                bytes,
+                max_bytes = MAX_PAIR_BYTES,
+                "the firewall sets of all networks together are over their limit: nothing more is added. \
+                 Turning the protection of a network off and on makes its set anew, as does a reboot"
+            );
+        }
+        (p.added, p.looked, p.full, p.again) = (0, Some(now), full, full || unread);
+        full
+    }
+
+    /// Adds `ops`, but nothing to a family over its limit.
+    fn add(&mut self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
+        let full = [0, 1].map(|f| ops.iter().any(|o| pair_family(o) == Some(f)) && self.over_limit(f));
+        let refused = |o: &SetOp| pair_family(o).is_some_and(|f| full[f]);
+        let sent: Vec<SetOp> = ops.iter().filter(|o| !refused(o)).copied().collect();
+        let mut done = if sent.is_empty() {
+            Vec::new()
+        } else {
+            self.b.ipset_add(&sent)
+        }
+        .into_iter();
+        let mut out = Vec::with_capacity(ops.len());
+        for o in ops {
+            if refused(o) {
+                out.push(Err(IpsetError::Kernel(IPSET_ERR_HASH_FULL)));
+                continue;
+            }
+            let r = done.next().unwrap_or(Err(IpsetError::Timeout));
+            if let (Ok(()), Some(f), Some(i)) = (&r, pair_family(o), o.ingress) {
+                self.pairs[f].added += 1;
+                self.pairs[f].on.insert(i);
+            }
+            out.push(r);
+        }
+        out
+    }
+
     fn run_ops(&mut self, entries: &[SetEntry], add: bool) -> EnsureResponse {
         let mut failed = Vec::new();
         let mut ops = Vec::with_capacity(entries.len());
@@ -120,7 +237,7 @@ impl<B: Backend> Worker<B> {
         let results = if ops.is_empty() {
             Vec::new()
         } else if add {
-            self.b.ipset_add(&ops)
+            self.add(&ops)
         } else {
             self.b.ipset_del(&ops)
         };
@@ -175,6 +292,7 @@ pub fn spawn<B: Backend>(
         engine,
         last_full: HashMap::new(),
         last_trigger: None,
+        pairs: Default::default(),
     };
     std::thread::Builder::new().name("fast".into()).spawn(move || {
         for job in rx {
@@ -271,5 +389,194 @@ mod tests {
         let mut scoped_global = entry("picket-g4", None, "1.1.1.1", 5);
         scoped_global.ingress = IfName::new("br0");
         assert_eq!(to_op(&scoped_global, true), Err("unexpected_ingress"));
+    }
+
+    use crate::fake::FakeBackend;
+    use crate::ipset::{SetFamily, SetType};
+    use picket_helper_api::FwMode;
+    use picket_helper_api::helper::InterfaceMode;
+
+    /// A worker, with br0, br1 and br2 protected.
+    fn worker() -> (Arc<FakeBackend>, Worker<FakeBackend>) {
+        let b = Arc::new(FakeBackend::new());
+        let shared = Shared::new();
+        for i in ["br0", "br1", "br2"] {
+            let on = IfName::new(i).unwrap();
+            b.put_set(
+                &sets::pair_set(true, &on),
+                SetType::HashNetNet,
+                SetFamily::Inet,
+                &[],
+            );
+            b.put_set(
+                &sets::pair_set(false, &on),
+                SetType::HashNetNet,
+                SetFamily::Inet6,
+                &[],
+            );
+            shared.update(|s| {
+                s.interfaces.push(InterfaceMode {
+                    name: i.into(),
+                    mode: FwMode::Enforce,
+                });
+            });
+        }
+        b.put_set(sets::PICKET_G4, SetType::HashIp, SetFamily::Inet, &[]);
+        let w = Worker {
+            b: b.clone(),
+            shared,
+            engine: sync_channel(1).0,
+            last_full: HashMap::new(),
+            last_trigger: None,
+            pairs: Default::default(),
+        };
+        (b, w)
+    }
+
+    /// What the kernel says of br0's to br2's sets of `v4`: entries and bytes each.
+    fn hold(b: &FakeBackend, v4: bool, fill: Option<(u32, Option<u32>)>) {
+        for i in ["br0", "br1", "br2"] {
+            let set = sets::pair_set(v4, &IfName::new(i).unwrap());
+            b.st().fill_override.insert(set, fill);
+        }
+    }
+
+    fn failed(r: &EnsureResponse) -> Vec<(usize, &str)> {
+        r.failed.iter().map(|f| (f.index, f.reason.as_str())).collect()
+    }
+
+    #[test]
+    fn a_family_over_its_limit_gets_no_adds_until_it_has_room_again() {
+        let over = |n: u64| u32::try_from(n / 3 + 1).unwrap();
+        for fill in [(over(MAX_PAIRS), Some(0)), (1, Some(over(MAX_PAIR_BYTES)))] {
+            let (b, mut w) = worker();
+            let held = [entry("picket4", Some("10.0.0.9"), "1.1.1.1", 60)];
+            assert!(w.run_ops(&held, true).ok);
+            w.pairs[0].looked = None;
+            hold(&b, true, Some(fill));
+            let mixed = [
+                entry("picket4", Some("10.0.0.1"), "1.1.1.1", 60),
+                entry("picket6", Some("fd00::1"), "2001:db8::1", 60),
+                entry("picket4", None, "1.1.1.1", 60),
+                entry("picket-g4", None, "1.1.1.1", 60),
+                entry("picket4", Some("10.0.0.1"), "1.1.1.2", 60),
+            ];
+            let r = w.run_ops(&mixed, true);
+            assert_eq!(
+                failed(&r),
+                [(0, "set_full"), (2, "missing_src"), (4, "set_full")],
+                "{fill:?}"
+            );
+            assert_eq!(
+                b.members("picket6-br0").len() + b.members(sets::PICKET_G4).len(),
+                2
+            );
+            assert_eq!(b.members("picket4-br0").len(), 1);
+            assert!(w.run_ops(&held, false).ok);
+            assert!(b.members("picket4-br0").is_empty(), "deletes go through");
+
+            // Looked at again a second later, not before.
+            hold(&b, true, Some((1, Some(1))));
+            b.st().fill_reads.clear();
+            assert!(!w.run_ops(&mixed[..1], true).ok);
+            assert!(b.st().fill_reads.is_empty());
+            b.advance(LOOK_EVERY);
+            assert!(w.run_ops(&mixed[..1], true).ok);
+        }
+    }
+
+    #[test]
+    fn what_a_normal_edge_holds_is_far_below_the_limit() {
+        // All of MAXELEM over three networks, a third more expired, at the most memory an entry takes.
+        let (b, mut w) = worker();
+        let n = sets::MAXELEM / 3;
+        for (v4, each) in [(true, 128), (false, 224)] {
+            hold(&b, v4, Some((n, Some(n / 3 * 4 * each))));
+        }
+        let one = [
+            entry("picket4", Some("10.0.0.1"), "1.1.1.1", 60),
+            entry("picket6", Some("fd00::1"), "2001:db8::1", 60),
+        ];
+        assert!(w.run_ops(&one, true).ok);
+        // A kernel that says nothing of the memory is judged by the entries.
+        hold(&b, true, Some((n, None)));
+        w.pairs[0].looked = None;
+        assert!(w.run_ops(&one, true).ok);
+    }
+
+    #[test]
+    fn the_sets_are_looked_at_with_the_first_add_and_then_seldom() {
+        let (b, mut w) = worker();
+        let batch = |n: usize| -> Vec<SetEntry> {
+            let at = |i: usize| {
+                std::net::Ipv4Addr::from(u32::try_from(0x0a00_0000 + n * MAX_ENTRIES + i).unwrap())
+            };
+            (0..MAX_ENTRIES)
+                .map(|i| entry("picket4", Some(&at(i).to_string()), "1.1.1.1", 60))
+                .collect()
+        };
+        assert!(w.run_ops(&batch(0), true).ok);
+        assert_eq!(
+            std::mem::take(&mut b.st().fill_reads).len(),
+            3,
+            "each network's, for IPv4 alone"
+        );
+        for n in 1..LOOK_AFTER / MAX_ENTRIES {
+            assert!(w.run_ops(&batch(n), true).ok);
+        }
+        b.advance(LOOK_EVERY * 100);
+        assert!(b.st().fill_reads.is_empty());
+        // The next one looks first, also at the sets of networks that aren't protected any more.
+        w.shared.update(|s| s.interfaces.clear());
+        assert!(w.run_ops(&batch(8), true).ok);
+        assert_eq!(std::mem::take(&mut b.st().fill_reads).len(), 3);
+        // Once a set is gone, it isn't read again.
+        b.destroy_behind_back("picket4-br1");
+        for (reads, n) in [(3, 9), (2, 10)] {
+            w.pairs[0].looked = None;
+            assert!(w.run_ops(&batch(n)[..1], true).ok);
+            assert_eq!(std::mem::take(&mut b.st().fill_reads).len(), reads);
+        }
+    }
+
+    #[test]
+    fn a_set_that_cannot_be_read_keeps_no_adds_out() {
+        let (b, mut w) = worker();
+        let one = [entry("picket4", Some("10.0.0.1"), "1.1.1.1", 60)];
+        hold(&b, true, Some((u32::MAX, None)));
+        assert!(!w.run_ops(&one, true).ok);
+        hold(&b, true, None);
+        b.advance(LOOK_EVERY);
+        for _ in 0..3 {
+            assert!(w.run_ops(&one, true).ok);
+        }
+        // It is tried again a second later, or after as many adds as always.
+        for adds in [false, true] {
+            hold(&b, true, Some((u32::MAX, None)));
+            assert!(w.run_ops(&one, true).ok);
+            if adds {
+                w.pairs[0].added = LOOK_AFTER;
+            } else {
+                b.advance(LOOK_EVERY);
+            }
+            assert!(!w.run_ops(&one, true).ok);
+            hold(&b, true, None);
+            b.advance(LOOK_EVERY);
+            assert!(w.run_ops(&one, true).ok);
+        }
+    }
+
+    /// The snapshot written at a stop is read back at the next start only up to a size.
+    #[test]
+    fn a_snapshot_of_sets_at_their_limit_can_be_read_back() {
+        let row = |a: &str, b: &str| (format!("[{a},{b},{MAX_TIMEOUT_S}],").len()) as u64;
+        let (v4, v6) = (
+            "\"255.255.255.255\"",
+            "\"ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff\"",
+        );
+        let most = MAX_PAIRS + (LOOK_AFTER + MAX_ENTRIES) as u64;
+        let globals = u64::from(sets::MAXELEM);
+        let size = most * (row(v4, v4) + row(v6, v6)) + globals * (row("null", v4) + row("null", v6));
+        assert!(size < crate::snapshot::SNAP_MAX / 2, "{size}");
     }
 }

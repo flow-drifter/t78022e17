@@ -304,6 +304,10 @@ pub struct FakeState {
     /// Optional header override returned by `ipset_list_sets` (simulates a set changing between
     /// `ipset_header` and `ipset_list_sets`).
     pub list_header_override: BTreeMap<String, SetHeader>,
+    /// What the fast path reads of a set's fill instead: entries and bytes, or `None` for a failed read.
+    pub fill_override: BTreeMap<String, Option<(u32, Option<u32>)>>,
+    /// Every set whose fill the fast path read, in order.
+    pub fill_reads: Vec<String>,
     /// Sets whose control-path adds and deletes fail with a netlink timeout.
     pub ctl_write_fail: Vec<String>,
     /// The next control-path add batches, one per call: each adds only its first `n` entries and
@@ -377,6 +381,8 @@ impl FakeBackend {
                 create_fail: Vec::new(),
                 list_fail: Vec::new(),
                 list_header_override: BTreeMap::new(),
+                fill_override: BTreeMap::new(),
+                fill_reads: Vec::new(),
                 ctl_write_fail: Vec::new(),
                 add_ctl_cuts: VecDeque::new(),
                 conntrack_flushes: Vec::new(),
@@ -594,6 +600,7 @@ impl Backend for FakeBackend {
                 maxelem: Some(s.maxelem),
                 elements: Some(s.members.len() as u32),
                 references: Some(refs),
+                memsize: None,
                 timeout: s.timeout,
                 undecoded: 0,
             }));
@@ -607,6 +614,7 @@ impl Backend for FakeBackend {
                 maxelem: None,
                 elements: Some(ls.members.len() as u32),
                 references: Some(refs),
+                memsize: None,
                 timeout: None,
                 undecoded: 0,
             }));
@@ -756,6 +764,22 @@ impl Backend for FakeBackend {
     }
     fn ipset_del(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
         self.do_del(ops)
+    }
+    fn ipset_fill(&self, name: &str) -> Result<Option<SetHeader>, IpsetError> {
+        let forced = {
+            let mut st = self.st();
+            st.fill_reads.push(name.to_owned());
+            st.fill_override.get(name).copied()
+        };
+        let mut h = self.ipset_header(name)?;
+        if let Some(forced) = forced {
+            let (elements, memsize) = forced.ok_or(IpsetError::Timeout)?;
+            if let Some(h) = h.as_mut() {
+                h.elements = Some(elements);
+                h.memsize = memsize;
+            }
+        }
+        Ok(h)
     }
     fn ipset_probe(&self) -> Result<(), IpsetError> {
         let mut waited = 0;

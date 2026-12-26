@@ -725,7 +725,7 @@ pub async fn feed_watchdog<B: Backend + ?Sized>(
 }
 
 /// The interfaces with per-device sets among `interfaces` (the rules in force).
-fn protected(
+pub(crate) fn protected(
     interfaces: &[picket_helper_api::helper::InterfaceMode],
 ) -> Vec<picket_helper_api::helper::IfName> {
     crate::rules::pair_interfaces(interfaces.iter().map(|i| (i.name.as_str(), i.mode)))

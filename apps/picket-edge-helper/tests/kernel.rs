@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use picket_edge_helper::backend::{Backend, RealBackend, SetOp, kernel_set};
 use picket_edge_helper::dump::{self, DumpStore};
-use picket_edge_helper::engine::{Engine, Mode, kernel_sets};
+use picket_edge_helper::engine::{Engine, Mode, SETS, kernel_sets};
 use picket_edge_helper::fake::FakeTable;
 use picket_edge_helper::fast::to_op;
 use picket_edge_helper::ipset::{CreateSpec, Elem, SetFamily, SetType};
@@ -145,6 +145,76 @@ fn kernel() {
             "kernel": kernel.trim(),
         });
         std::fs::write(&path, format!("{evidence}\n")).unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+}
+
+/// What the fast worker's limit for a family's per-device sets goes by, with as many IPv6 entries as the
+/// edge ever holds, over several networks: their memory is well below the limit, and one look at them
+/// takes milliseconds (printed). Expired entries keep their memory until the kernel collects them.
+fn fill_of_full_sets(b: &RealBackend) {
+    const NETWORKS: u32 = 8;
+    let on = |n: u32| ifname(&format!("fill{n}"));
+    let make = |n: u32| {
+        let spec = CreateSpec {
+            name: pair_set(false, &on(n)),
+            revision: 0,
+            ..SETS.iter().find(|d| d.name == sets::PICKET6).unwrap().spec()
+        };
+        b.ipset_create(&spec).unwrap();
+    };
+    let add = |n: u32, count: u32, timeout: u32| {
+        let ops: Vec<SetOp> = (0..count)
+            .map(|i| SetOp {
+                set: sets::PICKET6,
+                ingress: Some(on(n)),
+                elem: Elem::host_pair(
+                    std::net::Ipv6Addr::from(0xfd00_u128 << 112 | u128::from(i % 97)).into(),
+                    std::net::Ipv6Addr::from(0x2001_0db8_u128 << 96 | u128::from(i)).into(),
+                ),
+                timeout: Some(timeout),
+            })
+            .collect();
+        for ops in ops.chunks(4096) {
+            assert!(b.ipset_add(ops).iter().all(Result::is_ok));
+        }
+    };
+    let look = |networks: std::ops::Range<u32>| {
+        networks.fold((0u64, 0u64), |(entries, bytes), n| {
+            let h = b.ipset_fill(&pair_set(false, &on(n))).unwrap().unwrap();
+            let bytes = bytes + u64::from(h.memsize.expect("the kernel says how much memory"));
+            (entries + u64::from(h.elements.unwrap()), bytes)
+        })
+    };
+    for n in 0..NETWORKS {
+        make(n);
+        add(n, sets::MAXELEM / NETWORKS, 3600);
+    }
+    let took = (0..5).map(|_| {
+        let start = std::time::Instant::now();
+        look(0..NETWORKS);
+        start.elapsed()
+    });
+    let took = took.max().unwrap();
+    let (entries, bytes) = look(0..NETWORKS);
+    eprintln!("one look at {entries} IPv6 entries on {NETWORKS} networks: at most {took:?}, {bytes} bytes");
+    assert_eq!(entries, u64::from(sets::MAXELEM));
+    assert!(bytes > entries * 40 && bytes < 64 << 20, "{bytes}");
+
+    make(NETWORKS);
+    // Enough for a table that the kernel collects from piece by piece, over 100 s.
+    add(NETWORKS, 32_768, 2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let expired = loop {
+        let now = look(NETWORKS..NETWORKS + 1);
+        if now.0 == 0 {
+            break now;
+        }
+        assert!(std::time::Instant::now() < deadline, "{now:?}");
+        std::thread::yield_now();
+    };
+    assert!(expired.1 > 32_768 * 40 / 4, "{expired:?}");
+    for n in 0..=NETWORKS {
+        b.ipset_destroy(&pair_set(false, &on(n))).unwrap();
     }
 }
 
@@ -418,6 +488,7 @@ fn kernel_inner() {
 
     unifi_layouts();
     copies(&b, &shared, &mut e);
+    fill_of_full_sets(&b);
 
     // Per-device grants against real forwarding, in a network namespace of their own.
     let exe = std::env::current_exe().unwrap();
