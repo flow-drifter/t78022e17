@@ -1665,6 +1665,7 @@ impl Feeds {
                 let f = i.feeds.get_mut(feed)?;
                 f.rebuilding = false;
                 f.rereading = false;
+                f.accept.take_if(|a| a.running);
                 let run = f.pending_purge.take()?;
                 let guard = FollowUpGuard::track(&f.follow_up, &self.activity);
                 f.busy = false;
@@ -1698,7 +1699,6 @@ impl Feeds {
                 };
                 // Asked for again meanwhile: that look at the feed frees its bundles.
                 replayed = std::mem::take(&mut f.replaying) && !(f.pending_reingest && f.def.is_some());
-                f.accept.take_if(|a| a.running);
                 f.busy = false;
                 if f.def.is_none() {
                     // A deleted feed: nothing waits for it any more.
