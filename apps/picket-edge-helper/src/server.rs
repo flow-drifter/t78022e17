@@ -48,7 +48,7 @@ use crate::engine::Cmd;
 use crate::fast::{FastHandle, Job, MAX_ENTRIES};
 use crate::ipset::IpsetError;
 use crate::rules::Desired;
-use crate::shared::{CopiesWanted, Mailbox, Shared};
+use crate::shared::{CopiesWanted, Mailbox, Shared, WAKE_COPIES};
 use std::sync::PoisonError;
 
 /// Frames larger than this take a decode permit.
@@ -372,11 +372,7 @@ impl<B: Backend> Server<B> {
             self.shared.unsubscribe(&m);
         }
         if peer.copies.take().is_some() {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "a busy engine looks again at its next pass"
-            )]
-            let _ = self.engine.try_send(Cmd::Copies(oneshot::channel().0));
+            crate::watch::wake(&self.shared, &self.engine, WAKE_COPIES);
         }
     }
 
