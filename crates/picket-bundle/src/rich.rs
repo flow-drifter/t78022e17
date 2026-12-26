@@ -1000,6 +1000,16 @@ mod tests {
                 suppressor(Some("AAAA"), &["one.com"], &["two"]),
                 suppressor(Some("A"), &["two.com"], &[]),
             ],
+            // One that ends at its first name or entity is read on to its end for the next one's sake.
+            vec![
+                suppressor(None, &[], &["two", "three"]),
+                suppressor(Some("A"), &[], &[]),
+            ],
+            vec![
+                suppressor(Some("A"), &["one.com", "two.com"], &["three", "two"]),
+                suppressor(None, &["two.com"], &["two"]),
+                suppressor(Some("AAAA"), &[], &[]),
+            ],
             vec![
                 suppressor(None, &["one.com"], &["three"]),
                 suppressor(Some("AAAA"), &[], &["two"]),
