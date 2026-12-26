@@ -2663,13 +2663,13 @@ pub fn profile_allows(
 /// from [`summary_allows`], or for a profile from [`profile_allows`] with the devices this
 /// returns beside the summary: every (edge, device key) its records in the window name, at most
 /// [`MAX_DEVICES`]). Each partition of the window is opened once, at most
-/// [`SUMMARY_MAX_PARTITIONS`], newest first.
+/// [`SUMMARY_MAX_PARTITIONS`], newest first; the last value is false when older ones were left out.
 pub fn summary(
     store: &LogStore,
     subject: &Subject,
     scope: &Scope,
     temporary_allows: Vec<AllowView>,
-) -> Result<(Summary, Vec<EdgeDevice>)> {
+) -> Result<(Summary, Vec<EdgeDevice>, bool)> {
     let (cond, val) = match subject {
         Subject::Device(d) => ("AND device = ?3", d.clone()),
         Subject::Profile(p) => ("AND profile = ?3", p.clone()),
@@ -2691,11 +2691,12 @@ pub fn summary(
     let blocked_tmp = agg_table()?;
     let blocked_cond = format!("{cond} AND decision = 'block'");
     // An hour starting at `to` holds no record of the range: it takes no partition's place.
-    for hour in partitions_between(store, scope.from, scope.to)?
+    let hours: Vec<Timestamp> = partitions_between(store, scope.from, scope.to)?
         .into_iter()
         .filter(|h| *h < scope.to)
-        .take(SUMMARY_MAX_PARTITIONS)
-    {
+        .collect();
+    let complete = hours.len() <= SUMMARY_MAX_PARTITIONS;
+    for hour in hours.into_iter().take(SUMMARY_MAX_PARTITIONS) {
         let Some(p) = store.open(&hour, false)? else {
             continue;
         };
@@ -2799,6 +2800,7 @@ pub fn summary(
             range: None,
         },
         keys,
+        complete,
     ))
 }
 
@@ -4084,6 +4086,20 @@ mod totals_tests {
         .unwrap();
         assert!(!t.complete);
         assert_eq!(t.total, u64::try_from(TOTALS_MAX_PARTITIONS).unwrap());
+        // A summary of the same ranges says the same.
+        let whole = |hours: i64| {
+            let scope = Scope {
+                from: now - SignedDuration::from_hours(hours),
+                to: now,
+                step_s: 3600,
+                edge: None,
+            };
+            summary(&store, &Subject::Profile("p".into()), &scope, Vec::new())
+                .unwrap()
+                .2
+        };
+        assert!(whole(74));
+        assert!(!whole(75));
         // Half-open: a record at `to` is not counted, nor listed.
         let at = now + SignedDuration::from_mins(1);
         let t = totals(&store, &q(now, at), false, retention, end).unwrap();

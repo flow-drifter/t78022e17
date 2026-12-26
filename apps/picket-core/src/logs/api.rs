@@ -528,12 +528,6 @@ async fn summary(
         _ => return Err(ApiError::bad_request("name one device or one profile")),
     };
     let (sc, mut used) = scope(&s, q.window.as_deref(), &q.range, q.edge.as_deref())?;
-    if sc.secs() > crate::util::sat_i64(query::SUMMARY_MAX_PARTITIONS - 1) * 3600 {
-        used.cut(format!(
-            "a summary reads at most {} hourly partitions: the oldest hours are left out",
-            query::SUMMARY_MAX_PARTITIONS
-        ));
-    }
     // core.db first, its reader released before the partitions are read (README §2 Bounded: the
     // read pool is small and shared).
     let allows = {
@@ -544,10 +538,17 @@ async fn summary(
     };
     let store = s.logs.writer().store().clone();
     let (sub, sc2) = (subject.clone(), sc.clone());
-    let (mut out, devices) = tokio::task::spawn_blocking(move || query::summary(&store, &sub, &sc2, allows))
-        .await
-        .map_err(|e| ApiError::from(anyhow::anyhow!("summary task: {e}")))?
-        .map_err(|e| read_err(&s, e))?;
+    let (mut out, devices, complete) =
+        tokio::task::spawn_blocking(move || query::summary(&store, &sub, &sc2, allows))
+            .await
+            .map_err(|e| ApiError::from(anyhow::anyhow!("summary task: {e}")))?
+            .map_err(|e| read_err(&s, e))?;
+    if !complete {
+        used.cut(format!(
+            "a summary reads at most {} hourly partitions: the oldest hours are left out",
+            query::SUMMARY_MAX_PARTITIONS
+        ));
+    }
     // A profile's devices are known once the partitions are read: their allows come after, in a
     // read of their own (core.md §12 per-profile view).
     if matches!(subject, Subject::Profile(_)) {
