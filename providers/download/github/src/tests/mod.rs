@@ -896,6 +896,18 @@ fn url_forms() {
         (u.branch.as_deref(), u.path.as_str()),
         (Some("main"), "lists/a.txt")
     );
+    for form in ["raw", "blob"] {
+        let u = parse_url(&format!("https://github.com/o/r/{form}/refs/heads/dev/a/b.txt")).unwrap();
+        assert_eq!(
+            (u.branch.as_deref(), u.path.as_str()),
+            (Some("dev"), "a/b.txt"),
+            "{form}"
+        );
+        assert!(
+            parse_url(&format!("https://github.com/o/r/{form}/refs/heads/dev")).is_err(),
+            "{form}"
+        );
+    }
     assert!(parse_url("https://github.com/o/r").is_err());
     assert!(parse_url("http://raw.githubusercontent.com/o/r/main/a").is_err());
     assert!(
