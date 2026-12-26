@@ -244,6 +244,11 @@ pub struct View {
 }
 
 impl View {
+    /// Whether DNS answers open entries on interface `name` (`None`: its policy isn't known).
+    fn admits(&self, name: IfName) -> Option<bool> {
+        self.iface_policies.get(name.as_str()).map(|p| p.add_entries)
+    }
+
     /// The view of `cfg` with no network resolved.
     pub fn of(cfg: &EdgeConfig) -> View {
         View::with(cfg, &crate::network_dns::Ingress::default())
@@ -1826,6 +1831,46 @@ impl FwClient {
         removed > 0 || revoked_flights
     }
 
+    /// Whether the policy of `k`'s interface lets DNS answers open nothing there.
+    fn closed_to_answers(&self, k: &FwKey) -> bool {
+        k.ingress.and_then(|i| self.view.load().admits(i)) == Some(false)
+    }
+
+    /// Closes what DNS answers opened for a device on interfaces where they open nothing now: what an
+    /// earlier policy or run left there. A temporary allow stays.
+    fn close_answers(&self) {
+        let now = self.now_s();
+        let mut out = Outbox::new(self);
+        {
+            let mut sh = self.shadow();
+            // The policy now, which may be newer than the one just applied.
+            let v = self.view.load_full();
+            let closed = |k: &FwKey| k.ingress.and_then(|i| v.admits(i)) == Some(false);
+            let mut inf = self.inflight();
+            for (_, flight) in inf.iter_mut().filter(|(k, _)| closed(k)) {
+                flight.revoked = true;
+                flight.correct = true;
+            }
+            let answers = sh.map.iter().filter(|(k, e)| e.dns_exp > 0 && closed(k));
+            let answers: Vec<(FwKey, shadow::Entry)> = answers.map(|(k, e)| (*k, *e)).collect();
+            for (k, e) in answers {
+                if e.allow_exp > now {
+                    sh.set_exps(&k, 0, None, e.allow_exp, e.allow_owner, now);
+                    if e.allow_exp < e.exp() {
+                        sh.unconfirm(&k);
+                        out.ensure_shortening(&mut sh, k, e.allow_exp, now);
+                    }
+                } else {
+                    inf.undercut(&k);
+                    sh.remove(&k);
+                    out.delete(k);
+                }
+            }
+        }
+        out.finish();
+        self.check_share_recovery();
+    }
+
     /// Updates shadow and reconcile/replay triggers after the helper acknowledges an `APPLY`.
     fn finish_applied_policy(&self, v: &View, protected: &mut BTreeSet<String>, had_apply: bool) {
         let now: BTreeSet<String> = v
@@ -1835,6 +1880,7 @@ impl FwClient {
             .map(|(name, _)| name.clone())
             .collect();
         let retired = self.retire_unprotected_interfaces(&now);
+        self.close_answers();
         let shrank = !protected.is_subset(&now);
         // The helper starts a newly protected interface with an empty set: what the
         // stored allows opened there goes in again. When protection expands on an already-running
@@ -2674,6 +2720,9 @@ impl FwClient {
                         self.scope_of(&v, src, mac, None)
                     };
                     match scope {
+                        // The device's other address, on a network whose own policy lets no answer open
+                        // anything.
+                        Scope::On(ingress) if src != client && v.admits(ingress) != Some(true) => {}
                         Scope::On(ingress) => keys.push(FwKey {
                             set: SetId::pair(v4),
                             src: Some(src),
@@ -2817,12 +2866,13 @@ impl FwClient {
         true
     }
 
-    /// Whether the client's device, on a protected interface, has no address yet that could reach
-    /// `ip`: one that asks over IPv4 before the neighbour table has any IPv6 address of it.
+    /// Whether the client's device, asking from a protected interface for an address that none of its
+    /// own gets an entry for, may get one that does: it asks over IPv4 before the neighbour table has
+    /// any IPv6 address of it there.
     fn awaits_address(&self, a: &mut Answer<'_>, ip: IpAddr) -> bool {
         let v = self.view.load();
-        matches!(a.client_scope(self, &v), Scope::On(_))
-            && self.expand(a.req.client, a.req.device, ip.is_ipv4()).is_empty()
+        ip.is_ipv4() != a.req.client.to_canonical().is_ipv4()
+            && matches!(a.client_scope(self, &v), Scope::On(_))
     }
 
     #[allow(
@@ -2839,6 +2889,10 @@ impl FwClient {
         ip: IpAddr,
         ttl: u32,
     ) -> bool {
+        // The policy may have changed since the query began.
+        if self.closed_to_answers(&k) {
+            return false;
+        }
         let (now, owner) = (a.now, a.owner);
         let grace = a.grace_for(ttl);
         let fw_timeout = u64::from(ttl) + grace;
@@ -4669,7 +4723,12 @@ impl FwClient {
             return;
         };
         let owner = owner_of_mac(&mac);
-        let dns_exp = sh.dns_exp_for(&k, &mac, now, adopt);
+        // A temporary allow alone opens anything where answers don't.
+        let dns_exp = if self.closed_to_answers(&k) {
+            0
+        } else {
+            sh.dns_exp_for(&k, &mac, now, adopt)
+        };
         if adopt && e.dns_owner.is_none() && dns_exp > now {
             sh.grant(mac, k.set, k.dst, dns_exp);
         }
@@ -4869,10 +4928,16 @@ impl FwClient {
     ) {
         let owner = owner_of_mac(&mac);
         let v4 = ip.is_ipv4();
-        // The address follows the device's grants only on the interface it is verified on.
-        let scope = self.scope_of_in(&self.view.load(), nb, ip, Some(mac), None);
+        // The address follows the device's grants only on the interface it is verified on, and only
+        // where answers open entries.
+        let v = self.view.load();
+        let Scope::On(ingress) = self.scope_of_in(&v, nb, ip, Some(mac), None) else {
+            return;
+        };
+        if v.admits(ingress) != Some(true) {
+            return;
+        }
         for (set, dst, exp) in sh.grants_of(&mac, now) {
-            let Scope::On(ingress) = scope else { break };
             if dst.is_ipv4() != v4 {
                 continue;
             }
@@ -13917,6 +13982,95 @@ mod tests {
         );
         let known = || file.exists();
         assert!(until(Duration::from_secs(5), known).await, "the next start knows");
+    }
+
+    /// #2558: an answer given on one network opens nothing for the device's addresses on another whose
+    /// policy lets answers open no entries: not for one it has there, nor for a new one, nor for what an
+    /// earlier run left. A temporary allow does.
+    #[tokio::test]
+    async fn answers_open_nothing_on_a_network_with_entries_off() {
+        let f = fake(Duration::ZERO);
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let (on, off, off2, on2) = (
+            ip("192.168.1.50"),
+            ip("192.168.2.50"),
+            ip("192.168.2.51"),
+            ip("192.168.1.51"),
+        );
+        let (dst, dst2) = (ip("100.100.100.100"), ip("100.100.100.101"));
+        let key = |src: IpAddr, dst| FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst,
+            ingress: IfName::new(if src == on || src == on2 { "br0" } else { "br2" }),
+        };
+        let left = ip("100.100.100.102");
+        let dump = vec![key(on, left).entry(300), key(off, left).entry(300)];
+        f.st().dump.insert(sets::PICKET4.into(), dump);
+
+        let c = client(&f.path);
+        let mut tbl = crate::dns::interfaces::Table::default();
+        for (link, name, addr, net) in [
+            (2, "br0", "192.168.1.1", "192.168.1.0/24"),
+            (3, "br2", "192.168.2.1", "192.168.2.0/24"),
+        ] {
+            tbl.names.insert(link, Arc::from(name));
+            tbl.addrs.insert(ip(addr), link);
+            tbl.nets.push((net.parse().unwrap(), link));
+        }
+        c.interfaces.set(tbl);
+        let mac: Mac = [0x02, 0, 0, 0, 0, 1];
+        let mut at = vec![(on, mac, 2), (off, mac, 3)];
+        c.neighbours.replace_on(&at);
+        let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
+            "unifi": {"networks": [
+                {"network": "a", "destination": "enforce", "add_entries": true},
+                {"network": "b", "destination": "enforce", "add_entries": false},
+            ]},
+            "firewall": {"ack_wait_ms": 3000},
+        }))
+        .unwrap();
+        let mut a = crate::testkit::assignment("lan", vec![]);
+        a.networks = [("a", "192.168.1.1/24"), ("b", "192.168.2.1/24")]
+            .map(|(id, net)| picket_api::unifi::NetworkAssignment {
+                id: id.into(),
+                subnets: vec![net.into()],
+                profile: Some("lan".into()),
+                ..Default::default()
+            })
+            .into();
+        c.prepare(&cfg).await.unwrap();
+        c.config_active(&cfg, &crate::testkit::assignments(a));
+        let gone = |k: FwKey| f.st().deleted.iter().any(|e| (e.src, e.dst) == (k.src, k.dst));
+        assert!(until(Duration::from_secs(5), || gone(key(off, left))).await);
+        assert!(c.live_exp(&key(off, left)).is_none());
+        assert!(c.live_exp(&key(on, left)).is_some(), "the other network's stays");
+
+        // One device on both networks.
+        assert_eq!(ensure_mac(&c, on, mac, dst, 300).await.refusal, None);
+        assert!(c.live_exp(&key(on, dst)).is_some());
+        assert!(c.live_exp(&key(off, dst)).is_none());
+        // It moves there, and back.
+        for (new, link, opens) in [(off2, 3, false), (on2, 2, true)] {
+            at.push((new, mac, link));
+            c.neighbours.replace_on(&at);
+            c.neighbour_event(NeighbourEvent::Gained { mac, ip: new });
+            assert_eq!(c.live_exp(&key(new, dst)).is_some(), opens, "{new}");
+        }
+
+        // A query that began before entries were turned off there ends after it.
+        assert_eq!(ensure_mac(&c, off, mac, dst, 300).await.refusal, None);
+        assert!(c.live_exp(&key(off, dst)).is_none());
+
+        // A temporary allow opens it there, and no answer's time is added to it.
+        let device = crate::neighbours::format_mac(&mac);
+        let keys = c.grant_allow(&device, &[on, off], dst2, 60).await.unwrap();
+        assert_eq!(ensure_mac(&c, on, mac, dst2, 300).await.refusal, None);
+        c.neighbour_event(NeighbourEvent::Gained { mac, ip: off });
+        assert!(c.holds_allow(&device, &key(off, dst2)));
+        c.revoke_allow(&device, &keys);
+        assert!(c.live_exp(&key(off, dst2)).is_none());
+        assert!(c.live_exp(&key(on, dst2)).is_some(), "the answer's");
     }
 
     #[tokio::test]
