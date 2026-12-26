@@ -503,10 +503,34 @@ pub async fn accept(s: &SharedState, feed: &str, run: i64, blob: String) -> ApiR
             resolution: None,
         });
     }
-    let f = feed.to_string();
-    s.db.write(move |c| Ok::<_, anyhow::Error>(store::set_accept(c, &f, Some(run))?))
-        .await?;
-    s.feeds.start_accept(s, feed, run, blob.clone());
+    // In a task of its own, so a dropped request leaves no stored accept that nothing runs. The update
+    // is looked at again where the accept is stored: a newer one may have been held, and accepted.
+    let (s2, f) = (s.clone(), feed.to_string());
+    let task = tokio::spawn(async move {
+        let (feeds, f2) = (s2.clone(), f.clone());
+        let newest = s2
+            .db
+            .write(move |c| {
+                let newest = store::newest_download(c, &f2)?.map(|r| (r.id, r.status, r.blob));
+                if newest == Some((run, Some(RunStatus::Held), Some(blob.clone()))) {
+                    store::set_accept(c, &f2, Some(run))?;
+                    feeds.feeds.queue_accept(&f2, run, blob);
+                    return Ok(None);
+                }
+                Ok::<_, anyhow::Error>(Some(newest.map(|(id, status, _)| (id, status))))
+            })
+            .await?;
+        s2.feeds.begin_accept(&s2, &f);
+        Ok::<_, anyhow::Error>(newest)
+    });
+    match task
+        .await
+        .map_err(|e| anyhow::anyhow!("the accept's task failed: {e}"))??
+    {
+        None => {}
+        Some(Some((id, status))) if id == run => return Err(not_waiting(run, status)),
+        Some(newest) => return Err(superseded(run, newest.map(|(id, _)| id))),
+    }
     let a = s.feeds.accept_pending(feed).filter(|a| a.run == run);
     Ok(AcceptOutcome {
         run,
@@ -632,6 +656,9 @@ pub async fn discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRow>
     let task = tokio::spawn(
         async move {
             let r = write_discard(&taken.s, &taken.feed, run).await;
+            if r.is_ok() {
+                taken.s.feeds.drop_accept(&taken.feed, run);
+            }
             drop(taken);
             r
         }

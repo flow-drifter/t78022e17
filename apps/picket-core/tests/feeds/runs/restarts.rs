@@ -420,3 +420,91 @@ async fn a_retry_of_a_run_stored_after_all_waits_for_its_list_to_expire() {
     })
     .await;
 }
+
+/// A feed with 50 entries and a held update of 50 others, and the update's run and content.
+async fn held_update(c: &Core, body: &Mutex<String>) -> Value {
+    *body.lock().unwrap() = names("a", 50);
+    create_feed(c, daily("f")).await;
+    first_run(c, "f").await;
+    *body.lock().unwrap() = names("b", 50);
+    check_now(c, "f").await;
+    let held = newest_run(c, "f").await;
+    assert_eq!(held["status"], "held");
+    held
+}
+
+/// Accepts held update `held` of feed `f`; the state core answers.
+async fn accept(c: &Core, held: &Value) -> Value {
+    let r = ui(c, Method::POST, &format!("/feeds/f/runs/{}/accept", held["id"]))
+        .json(&json!({"blob": held["blob"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    r.json::<Value>().await.unwrap()["state"].clone()
+}
+
+async fn applied(c: &Core) {
+    wait_until("the accept", || async {
+        newest_run(c, "f").await["status"] == "accepted" && !c.state.feeds.is_busy("f")
+    })
+    .await;
+    assert!(open_keys(c, "f").iter().all(|k| k.contains("example.b")));
+    let owed = "SELECT count(*) FROM feed_state WHERE feed_id = ?1 AND accept_run IS NOT NULL";
+    assert_eq!(q_i64(c, owed, "f").await, 0);
+}
+
+/// An accept the full heavy lane refuses waits for room, and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accept_the_full_lane_refuses_is_tried_again() {
+    accept_with_a_full_lane(false).await;
+}
+
+/// Unless the update is discarded meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_discard_ends_an_accept_that_waits() {
+    accept_with_a_full_lane(true).await;
+}
+
+async fn accept_with_a_full_lane(discarded: bool) {
+    use picket_core::scheduler::{HeavyLane, Submitted};
+    let (srv, body) = list_server().await;
+    let time = at("2026-11-21T10:00:00Z");
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    let held = held_update(&c, &body).await;
+    let lane = &c.state.scheduler.heavy;
+    let room = tokio_util::sync::CancellationToken::new();
+    let wait = room.clone();
+    lane.submit_fn("test", "block", Priority::P0, move || async move {
+        wait.cancelled().await;
+        Ok(())
+    });
+    wait_until("the blocking job", || async {
+        lane.stats().running.as_deref() == Some("test:block")
+    })
+    .await;
+    for n in 0..HeavyLane::CAP {
+        if lane.submit_fn("fill", &format!("t{n}"), Priority::P3, || async { Ok(()) }) == Submitted::Dropped {
+            break;
+        }
+    }
+    assert_eq!(accept(&c, &held).await, "queued");
+    wait_until("the feed to be free", || async { !c.state.feeds.is_busy("f") }).await;
+    assert!(c.state.feeds.accept_pending("f").is_some_and(|a| !a.running));
+    room.cancel();
+    wait_until("the queue to drain", || async { lane.depth() == 0 }).await;
+    if discarded {
+        let r = ui(&c, Method::POST, &format!("/feeds/f/runs/{}/discard", held["id"]))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(c.state.feeds.accept_pending("f"), None);
+        let owed = "SELECT count(*) FROM feed_state WHERE feed_id = ?1 AND accept_run IS NOT NULL";
+        assert_eq!(q_i64(&c, owed, "f").await, 0);
+        return;
+    }
+    time.advance(Duration::from_secs(60));
+    applied(&c).await;
+}
