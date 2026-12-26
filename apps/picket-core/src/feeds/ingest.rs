@@ -2892,6 +2892,7 @@ impl IngestJob {
                         // Its source is asked, or its saved file read, again.
                         false => state.feeds.ask_again(&self.feed),
                     }
+                    self.accept_again();
                     // The guard forgets the run, which published nothing.
                     return Ok(());
                 }
