@@ -726,6 +726,19 @@ mod tests {
         );
     }
 
+    /// A proxy's credentials are resolved by core itself, and are masked as a module's are.
+    #[test]
+    fn values_core_resolved_itself_are_masked_too() {
+        remember_values(&BTreeMap::from([(
+            "proxy_password".to_owned(),
+            "remembered-value-47".to_owned(),
+        )]));
+        assert_eq!(
+            redact_resolved("got remembered-value-47 back"),
+            "got ${secret:proxy_password} back"
+        );
+    }
+
     // `resolve` adds every value it fills in to the process-wide record, which redacts the
     // `Debug` output of every test in this binary (`redact_resolved`). Values resolved here are
     // distinctive, so they can't redact another test's text (a short value such as "x" would

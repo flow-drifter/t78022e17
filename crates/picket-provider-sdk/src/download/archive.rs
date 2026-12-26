@@ -1067,6 +1067,21 @@ pub fn build_outcomes(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// What names a member in a config must be the path the archive's members are kept under.
+    #[test]
+    fn a_configured_member_is_a_plain_path() {
+        for file in ["list.txt", "a/b.txt", "a*b.txt"] {
+            assert_eq!(check_member_path(file, false), Ok(()), "{file}");
+        }
+        assert_eq!(check_member_path("a/*.txt", true), Ok(()));
+        for file in ["", "a/", "./a", "a//b", "../a", "a/../b", "/a"] {
+            for pattern in [false, true] {
+                assert!(check_member_path(file, pattern).is_err(), "{file:?} {pattern}");
+            }
+        }
+    }
+
     fn gzip(input: &[u8]) -> Vec<u8> {
         let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         out.write_all(input).unwrap();
