@@ -1108,10 +1108,10 @@ async fn explanation_caps_preserve_decisions_and_proposed_reads_stop_at_the_work
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rewrite_hints_grant_only_valid_encoded_records_of_the_query_type() {
+async fn rewrite_hints_grant_only_records_of_the_query_type() {
     let (c, edge) = setup().await;
     enforce_lan(&c, &edge).await;
-    save(&c, "||hints.preview.demo^$dnsrewrite=NOERROR;HTTPS;1 . alpn=h2 ipv4hint=192.0.2.71 ipv6hint=2001:db8::71\n||hints.preview.demo^$dnsrewrite=NOERROR;SVCB;1 . ipv4hint=192.0.2.73\n||bad-hints.preview.demo^$dnsrewrite=NOERROR;HTTPS;1 . ipv4hint=192.0.2.74 port=invalid\n||alias-hints.preview.demo^$dnsrewrite=NOERROR;HTTPS;0 alias.example ipv4hint=192.0.2.75\n").await;
+    save(&c, "||hints.preview.demo^$dnsrewrite=NOERROR;HTTPS;1 . alpn=h2 ipv4hint=192.0.2.71 ipv6hint=2001:db8::71\n||hints.preview.demo^$dnsrewrite=NOERROR;SVCB;1 . ipv4hint=192.0.2.73\n||alias-hints.preview.demo^$dnsrewrite=NOERROR;HTTPS;0 alias.example ipv4hint=192.0.2.75\n").await;
     for (name, qt, expected, records) in [
         (
             "hints.preview.demo",
@@ -1123,7 +1123,6 @@ async fn rewrite_hints_grant_only_valid_encoded_records_of_the_query_type() {
         ("hints.preview.demo", "A", vec![], 0),
         ("hints.preview.demo", "AAAA", vec![], 0),
         ("hints.preview.demo", "TXT", vec![], 0),
-        ("bad-hints.preview.demo", "HTTPS", vec![], 0),
         ("alias-hints.preview.demo", "HTTPS", vec![], 1),
     ] {
         let mut b = body(&edge, name);

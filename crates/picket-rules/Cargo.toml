@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 picket-api.workspace = true
+picket-wire.workspace = true
 idna.workspace = true
 icu_properties.workspace = true
 regex-automata.workspace = true

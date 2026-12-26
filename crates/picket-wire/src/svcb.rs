@@ -49,9 +49,17 @@ pub struct SvcbFacts {
     pub hints: Vec<IpAddr>,
 }
 
+const ECH_BASE64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+);
+
 /// Encodes an HTTPS/SVCB rewrite value (RFC 9460) with hickory: priority, target and the
 /// parameters AdGuard Home writes (`alpn`, `no-default-alpn`, `port`, `ipv4hint`, `ech`,
-/// `ipv6hint`, `mandatory`). A value with a parameter it can't encode is left out.
+/// `ipv6hint`, `mandatory`, `dohpath`). `ech` is base64, with or without its padding (a rule can't
+/// have it: a parameter holds one `=`). `None` for a value with a parameter it can't encode; the
+/// parser of `$dnsrewrite` refuses such a rule.
 pub fn rewrite_rdata(priority: u16, target: &str, params: &[(String, String)]) -> Option<Vec<u8>> {
     use base64::Engine as _;
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -87,12 +95,16 @@ pub fn rewrite_rdata(priority: u16, target: &str, params: &[(String, String)]) -
                 (SvcParamKey::Ipv6Hint, SvcParamValue::Ipv6Hint(IpHint(ips?)))
             }
             "ech" => {
-                let bytes = base64::engine::general_purpose::STANDARD.decode(v).ok()?;
+                let bytes = ECH_BASE64.decode(v).ok()?;
                 (
                     SvcParamKey::EchConfigList,
                     SvcParamValue::EchConfigList(EchConfigList(bytes)),
                 )
             }
+            "dohpath" => (
+                SvcParamKey::Unknown(DOHPATH),
+                SvcParamValue::Unknown(Unknown(v.clone().into_bytes())),
+            ),
             "mandatory" => {
                 let keys: Option<Vec<SvcParamKey>> = v
                     .split(',')
@@ -103,6 +115,7 @@ pub fn rewrite_rdata(priority: u16, target: &str, params: &[(String, String)]) -
                         "ipv4hint" => Some(SvcParamKey::Ipv4Hint),
                         "ech" => Some(SvcParamKey::EchConfigList),
                         "ipv6hint" => Some(SvcParamKey::Ipv6Hint),
+                        "dohpath" => Some(SvcParamKey::Unknown(DOHPATH)),
                         _ => None,
                     })
                     .collect();
@@ -327,28 +340,41 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let all = [
-            ("mandatory", "alpn,no-default-alpn,port,ipv4hint,ech,ipv6hint"),
+            (
+                "mandatory",
+                "alpn,no-default-alpn,port,ipv4hint,ech,ipv6hint,dohpath",
+            ),
             ("alpn", "h2"),
             ("no-default-alpn", ""),
             ("port", "443"),
             ("ipv4hint", "192.0.2.1"),
             ("ech", "AAEC"),
             ("ipv6hint", "2001:db8::1"),
+            ("dohpath", "/dns-query{?dns}"),
         ];
         let want = svcb_rdata(
             1,
             "pool.example",
             &[
-                (0, vec![0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6]),
+                (0, vec![0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7]),
                 (1, b"\x02h2".to_vec()),
                 (2, vec![]),
                 (3, vec![1, 187]),
                 (4, a("192.0.2.1")),
                 (5, vec![0, 1, 2]),
                 (6, aaaa("2001:db8::1")),
+                (7, b"/dns-query{?dns}".to_vec()),
             ],
         );
         assert_eq!(rewrite_rdata(1, "pool.example.", &p(&all)), Some(want));
+        // An ECH config of any length, padded or not.
+        for ech in ["AQIDBA", "AQIDBA=="] {
+            let want = svcb_rdata(1, ".", &[(5, vec![1, 2, 3, 4])]);
+            assert_eq!(rewrite_rdata(1, ".", &p(&[("ech", ech)])), Some(want), "{ech}");
+        }
+        for (k, v) in [("foo", "bar"), ("ech", "A"), ("port", "x"), ("mandatory", "foo")] {
+            assert_eq!(rewrite_rdata(1, ".", &p(&[(k, v)])), None, "{k}={v}");
+        }
         // An alias (priority 0) has a target but no hints: its parameters are ignored.
         let alias = rewrite_rdata(0, "pool.example", &p(&[("ipv4hint", "192.0.2.1")])).unwrap();
         let f = rdata_facts(rtype::HTTPS, &alias).unwrap();
