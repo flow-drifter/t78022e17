@@ -88,6 +88,9 @@ unsigned answer from a validating upstream is Insecure, never a failure; the cro
   a name whose upstream keeps failing is checked at most once in that time.
   The edge logs it as it does any answer: decision `allow`, `rcode` SERVFAIL. The decision `servfail`
   is the edge's own SERVFAIL, also when no upstream answered, and core asks nothing about it.
+- **NSEC3 opt-out** (#2590): in a zone that uses it, a forged denial of a name that only a signed wildcard
+  answers ends as Insecure, without an alert. The zone's own signed records allow it, since opt-out leaves
+  open whether an unsigned delegation is at that name; it never ends as Secure.
 - **Vantage point** (#72). Chain and fallback queries go from core to the members of
   `dnssec.group`, a shared upstream group whose members are all DoT or DoH (by default the system
   `cloudflare` group), with DO=1 and CD=1 (the upstream returns data it judges bogus, for core to
