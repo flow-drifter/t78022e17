@@ -3714,6 +3714,89 @@ async fn provider_activity_buckets_checks_updates_and_states() {
         [&json!({"state": "paused", "reason": "rate_limited", "from": from, "to": next})],
         "{a}"
     );
+    // A range that starts and ends within a second: exactly its checks, in buckets from its start.
+    // The check before it is read for its pause only.
+    let base = picket_core::logs::partition::hour_start(&now) - jiff::SignedDuration::from_hours(48);
+    let at = |ms: i64| picket_api::time::format_micros(&(base + jiff::SignedDuration::from_millis(ms)));
+    let rows: Vec<(String, i64, bool, Option<String>)> = vec![
+        (
+            at(200),
+            1,
+            false,
+            Some(format!("rate limited until {}", at(40_000))),
+        ),
+        (at(500), 2, true, None),
+        (at(60_499), 3, true, None),
+        (at(60_500), 4, false, None),
+        (at(300_200), 5, true, None),
+        (at(300_500), 6, true, None),
+    ];
+    c.state
+        .db
+        .write(move |db| {
+            for (t, ms, ok, error) in rows {
+                db.execute(
+                    "INSERT INTO feed_provider_checks(provider_id, t, cause, duration_ms, ok, error) VALUES ('hz', ?1, 'schedule', ?2, ?3, ?4)",
+                    rusqlite::params![t, ms, ok, error],
+                )?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let read = async |from: i64, to: i64| {
+        let path = format!(
+            "/feed-providers/hz/activity?from={}&to={}",
+            enc(&at(from)),
+            enc(&at(to))
+        );
+        let a = get_json(&c, &path).await;
+        let buckets: Vec<(u64, u64, Option<u64>)> = a["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["ok"].as_u64().unwrap(),
+                    b["failed"].as_u64().unwrap(),
+                    b["ms_max"].as_u64(),
+                )
+            })
+            .collect();
+        (buckets, a)
+    };
+    let (buckets, a) = read(500, 300_500).await;
+    assert_eq!(a["range"]["step_s"], 60, "{a}");
+    assert_eq!(
+        buckets,
+        [
+            (2, 0, Some(3)),
+            (0, 1, Some(4)),
+            (0, 0, None),
+            (0, 0, None),
+            (1, 0, Some(5))
+        ],
+        "{a}"
+    );
+    // The part of a second past a whole step is a bucket of its own.
+    let (buckets, a) = read(500, 300_501).await;
+    assert_eq!(
+        (buckets.len(), buckets.last()),
+        (6, Some(&(1, 0, Some(6)))),
+        "{a}"
+    );
+    // The pause from the check before the range ends at the next check: none is left in it, but
+    // one that starts between the two is paused until then.
+    let (buckets, a) = read(300, 60_300).await;
+    assert_eq!(buckets, [(1, 0, Some(2))], "{a}");
+    assert!(
+        a["states"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["state"] == "paused" && s["from"] == at(300) && s["to"] == at(500)),
+        "{a}"
+    );
     // A range at the start of time, less than a day after the earliest timestamp.
     let path = "/feed-providers/hz/activity?from=-009999-01-02T02:00:00Z&to=-009999-01-03T00:00:00Z";
     let first = get_json(&c, path).await;
