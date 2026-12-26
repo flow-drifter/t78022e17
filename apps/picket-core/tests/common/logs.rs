@@ -171,10 +171,11 @@ impl Setup {
 
     /// Leaves `bundle` (just defined, its feeds never run) with no head and no build racing the
     /// test: core builds a new bundle in the background, an empty feed's too, and that head can
-    /// land before or after the test's first analysis. Waits for that build, then takes its head
-    /// away.
+    /// land before or after the test's first analysis. Waits for that build, and for one that the
+    /// last configuration change may still set off, then takes its head away.
     pub async fn without_head(&self, bundle: &str) {
         crate::common::bundles::settle(&self.c, bundle).await;
+        crate::common::idle(&self.c).await;
         let b = bundle.to_string();
         self.c
             .state
