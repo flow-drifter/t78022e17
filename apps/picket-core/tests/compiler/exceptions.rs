@@ -434,14 +434,32 @@ async fn a_bundle_that_leaves_exceptions_out_is_no_lookup_exclusion() {
     for undecided in [true, false] {
         assert_eq!(in_scope_bundle(&c, "xb", &names, undecided).await, [undecided; 2]);
     }
-    // A bundle with no version yet holds nothing, as on the edge.
+    // So does a bundle with no version yet, whether it is to keep names back or to let them through.
+    // Its alert says that lookups wait for it.
     c.state.compiler.fail_next_build("nb", "injected failure");
     bundle(&c, "nb", &[("ly", "hot")]).await;
     wait("the first build to fail", || async {
         build_row(&c, "nb").await.is_some_and(|r| r.0 == "failed")
     })
     .await;
-    assert_eq!(in_scope_bundle(&c, "nb", &names, true).await, [false; 2]);
+    for undecided in [true, false] {
+        assert_eq!(in_scope_bundle(&c, "nb", &names, undecided).await, [undecided; 2]);
+    }
+    let pauses = async || {
+        let alerts = open_alerts(&c, "bundle_build_failed", "nb").await;
+        let text = "Lookups that exclude its names pause until its first version";
+        alerts.iter().any(|a| a.title.ends_with(text))
+    };
+    assert!(!pauses().await, "no lookup excludes it");
+    // A saved configuration builds again what failed.
+    c.state.compiler.fail_next_build("nb", "injected failure");
+    let mut excludes = provider;
+    excludes["id"] = json!("lp2");
+    excludes["name"] = json!("LP2");
+    excludes["scope"]["exclude_bundles"] = json!(["nb"]);
+    let (st, v) = post(&excludes).await;
+    assert_eq!(st, 201, "{v}");
+    wait("the next failure to say so", pauses).await;
 }
 
 /// None of the exceptions of a feed with more than 100,000 applies, those on its wildcards and

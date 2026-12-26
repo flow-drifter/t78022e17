@@ -802,7 +802,7 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str, incarnation: Option<i
                         let retired = keys.retire(tx, &b)?;
                         swaps.then(move || retired.install());
                     }
-                    let title = match previous {
+                    let mut title = match previous {
                         store::Previous::Version | store::Previous::Build => {
                             format!("Bundle {b} failed to build; the previous build is retained")
                         }
@@ -810,6 +810,10 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str, incarnation: Option<i
                             format!("Bundle {b} failed to build; no build has succeeded yet")
                         }
                     };
+                    // A build without a version, of a bundle that blocked nothing then, doesn't end that.
+                    if previous != store::Previous::Version && crate::lookups::scope::excludes(tx, &b)? {
+                        title.push_str(". Lookups that exclude its names pause until its first version");
+                    }
                     let spec = RaiseSpec::new(
                         "bundle_build_failed",
                         Severity::Warning,

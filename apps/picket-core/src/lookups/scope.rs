@@ -4,8 +4,9 @@
 //!
 //! A block bundle is read as its published version: that version's definition and feed runs. A name
 //! excluded from lookups because the bundle holds it is one it blocks, so rules that aren't
-//! published (a refused or failed build, or a run waiting for its build) exclude nothing yet. Any
-//! other bundle is read at its current definition and its member feeds' current runs: it blocks
+//! published (a refused or failed build, or a run waiting for its build) exclude nothing yet. Before
+//! its first version nothing says which names it is to keep back, so none is looked up, as on an edge.
+//! Any other bundle is read at its current definition and its member feeds' current runs: it blocks
 //! nothing, and an edit of a scope counts at once.
 //!
 //! The rules are matched by picket-rules' reference matcher, the semantics the edge's matcher is
@@ -59,9 +60,7 @@ struct Reading {
 /// What `in_bundle` reads of a bundle.
 enum Read {
     Rules(Box<Reading>),
-    /// A block bundle with no published version: edges hold nothing of it.
-    Unpublished,
-    /// The published version's rules can't be read any more.
+    /// A block bundle with no published version yet, or one whose rules can't be read any more.
     Unreadable,
 }
 
@@ -85,7 +84,7 @@ fn read(
         })));
     }
     let Some(head) = store::published_head(c, &def.id)? else {
-        return Ok(Read::Unpublished);
+        return Ok(Read::Unreadable);
     };
     Ok(match replay::load_version(c, entries, &def.id, &head)? {
         Ok(v) => Read::Rules(Box::new(Reading {
@@ -157,12 +156,12 @@ pub fn in_forward_zone(model: &Model, profile: &ProfileDef, name: &str) -> bool 
     })
 }
 
-/// True when `name` is in `bundle` (module docs). An unknown bundle holds nothing, nor does a block
-/// bundle with no published version, as on the edge. A bundle with more than [`MAX_PATTERNS`]
-/// pattern rules, or whose published version can no longer be read (a rebuild of a feed's store
-/// ended its runs, or another compiler version built it) until its next build, can't be decided and
-/// answers `undecided`: each caller passes the answer that makes no call (a name may be in an
-/// exclude or allow bundle, and may be outside an include bundle).
+/// True when `name` is in `bundle` (module docs). An unknown bundle holds nothing. A bundle with more
+/// than [`MAX_PATTERNS`] pattern rules, a block bundle before its first version, or one whose
+/// published version can no longer be read (a rebuild of a feed's store ended its runs, or another
+/// compiler version built it) until its next build, can't be decided and answers `undecided`: each
+/// caller passes the answer that makes no call (a name may be in an exclude or allow bundle, and may
+/// be outside an include bundle).
 pub fn in_bundle(
     c: &rusqlite::Connection,
     entries: &Entries,
@@ -176,7 +175,6 @@ pub fn in_bundle(
     };
     let read = match read(c, entries, model, def)? {
         Read::Rules(r) => r,
-        Read::Unpublished => return Ok(false),
         Read::Unreadable => return Ok(undecided),
     };
     let Reading { spec, runs, key, .. } = &*read;
