@@ -16,8 +16,9 @@
 //! bundle. A bundle made otherwise, or for another profile, is never deleted here. A start and a
 //! stop leave what every profile enforces as it was; keeping adds the bundle to this profile's
 //! block list, and a promotion enforces the feeds for every profile blocking with the bundle they
-//! join (the response's `effects` name the edges). A promotion never joins a trial's own bundle,
-//! which that trial's end could delete. A profile whose stored intent can't be read is refused
+//! join (the response's `effects` name the edges). A bundle that holds one of the feeds for fewer rule
+//! types is never widened: the promotion is refused (`422`). A promotion never joins a trial's own
+//! bundle, which that trial's end could delete. A profile whose stored intent can't be read is refused
 //! (`409 intent_unreadable`), as a read-modify-write of it would drop what it sets.
 
 use std::sync::Arc;
@@ -28,9 +29,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::config::applies::format_info;
 use crate::config::change::bundle_revision;
 use crate::config::layers::REVISION_PATTERN;
-use crate::config::model::{BundlePurpose, EntityKind, Model, ProfileDef};
+use crate::config::model::{
+    BundleDef, BundleFeed, BundlePurpose, EntityKind, Mode, Model, ProfileDef, RuleType,
+};
 use crate::config::store::{self, Actor, Committed, Effects, Op, SaveOpts};
 use crate::config::{layers, profile_live};
 use crate::error::CoreError;
@@ -86,7 +90,8 @@ pub struct TrialStart {
 #[serde(deny_unknown_fields)]
 pub struct TrialPromote {
     /// The block bundle the trial bundle's feeds join (those it doesn't hold already): every
-    /// profile blocking with it enforces them. Not a bundle a trial created.
+    /// profile blocking with it enforces them. Not a bundle a trial created, nor one that holds a
+    /// feed of the trial for fewer rule types.
     pub into: String,
 }
 
@@ -141,6 +146,35 @@ fn profile_body(p: &ProfileDef, block: &[String], trial: &[String]) -> Value {
     body.insert("block".into(), json!(block));
     body.insert("trial_bundles".into(), json!(trial));
     Value::Object(body)
+}
+
+/// The feeds of `trial` that `into` holds already, but without a rule type the trial takes and the
+/// feed keeps.
+fn narrower_in<'a>(m: &Model, trial: &'a BundleDef, into: &BundleDef) -> Vec<&'a str> {
+    let takes = |f: &BundleFeed, t: RuleType| f.rule_types.as_ref().is_none_or(|types| types.contains(&t));
+    let kept = |feed: &str, t: RuleType| {
+        m.feeds.get(feed).is_some_and(|f| {
+            let spec = match t {
+                RuleType::Dns => &f.modes.dns,
+                RuleType::Ip => &f.modes.ip,
+                RuleType::Browser => &f.modes.browser,
+            };
+            spec.mode != Mode::Drop && format_info(f.format).produces.contains(&t)
+        })
+    };
+    let all = [RuleType::Dns, RuleType::Ip, RuleType::Browser];
+    let narrower = |f: &&BundleFeed| {
+        into.feeds.iter().filter(|i| i.feed == f.feed).any(|i| {
+            all.iter()
+                .any(|&t| takes(f, t) && !takes(i, t) && kept(&f.feed, t))
+        })
+    };
+    trial
+        .feeds
+        .iter()
+        .filter(narrower)
+        .map(|f| f.feed.as_str())
+        .collect()
 }
 
 fn no_trial(profile: &str, bundle: &str) -> CoreError {
@@ -250,9 +284,15 @@ async fn run(
                                 "into: {into:?} is not another block bundle, or is one a trial created"
                             ))
                         })?;
-                    let missing: Vec<_> = before
-                        .bundles
-                        .get(&bundle)
+                    let ended = before.bundles.get(&bundle);
+                    let narrower = ended.map_or(Vec::new(), |b| narrower_in(&before, b, &target));
+                    if !narrower.is_empty() {
+                        return Err(CoreError::Invalid(format!(
+                            "into: {into:?} holds {} for fewer rule types than the trial: change that bundle's rule types first",
+                            narrower.join(", ")
+                        )));
+                    }
+                    let missing: Vec<_> = ended
                         .map_or(&[][..], |b| &b.feeds)
                         .iter()
                         .filter(|f| !target.feeds.iter().any(|t| t.feed == f.feed))
@@ -411,7 +451,7 @@ pub fn routes() -> Routes {
             .ok::<TrialOutcome>()
             .err("404", "`not_found`: no such profile, or the bundle isn't on its trial. Nothing changed.")
             .err("409", STALE_BUNDLE)
-            .err("422", "`invalid`: `into` isn't another block bundle, or is one a trial created; `validation`: the configuration after the change would be invalid. Nothing changed."),
+            .err("422", "`invalid`: `into` isn't another block bundle, is one a trial created, or holds a feed of the trial for fewer rule types; `validation`: the configuration after the change would be invalid. Nothing changed."),
             promote,
         )
         .route(

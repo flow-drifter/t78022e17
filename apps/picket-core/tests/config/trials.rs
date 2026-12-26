@@ -1167,3 +1167,41 @@ async fn promoting_a_feed_that_covers_subdomains_asks_where_lookups_are_skipped(
     assert_eq!(st, StatusCode::OK, "{v}");
     assert!(feeds(&bundle(&c, "base").await).contains(&"wide"));
 }
+
+/// A bundle that holds the trial's feed for fewer rule types doesn't enforce what the trial did:
+/// widening it is the administrator's choice, so the promotion is refused and the trial stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promotion_into_a_bundle_that_takes_fewer_rule_types_is_refused() {
+    let c = setup().await;
+    let base = |feeds: Value| json!({"id": "base", "name": "Base", "purpose": "block", "feeds": feeds});
+    put_entity(
+        &c,
+        "bundles",
+        "base",
+        base(json!([{"feed": "malware"}, {"feed": "ads", "rule_types": ["ip"]}])),
+    )
+    .await;
+    let trial = start(&c, "ads").await["bundle"].as_str().unwrap().to_owned();
+    let promote = format!("/profiles/kids/trials/{trial}/promote");
+    let before = bundle(&c, "base").await;
+    let (st, v) = send(&c, Method::POST, &promote, Some(json!({"into": "base"}))).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(v.to_string().contains("ads"), "names the feed: {v}");
+    assert_eq!(bundle(&c, "base").await, before);
+    assert_eq!(lists(&c, "kids").await, (json!(["base"]), json!([trial])));
+    assert!(!bundle(&c, &trial).await.is_null());
+
+    // Every type the feed keeps is enough.
+    let ads = json!({"modes": {"browser": {"mode": "drop"}}});
+    manual_feed(&c, "ads", ads).await;
+    put_entity(
+        &c,
+        "bundles",
+        "base",
+        base(json!([{"feed": "malware"}, {"feed": "ads", "rule_types": ["dns", "ip"]}])),
+    )
+    .await;
+    let (st, v) = send(&c, Method::POST, &promote, Some(json!({"into": "base"}))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["deleted"], true, "{v}");
+}
