@@ -547,6 +547,11 @@ async fn response_checks_cname_ipv4_mapped_and_svcb_hints() {
             cname("allowed.example", "edge.tracker.example", 60),
             a("edge.tracker.example", "198.51.100.7", 60),
         ])),
+        ("www.shop.example", 28) => Act::Answer(Ans::records(vec![cname(
+            "www.shop.example",
+            "edge.tracker.example",
+            60,
+        )])),
         _ => Act::Answer(Ans::records(vec![])),
     })
     .await;
@@ -592,6 +597,17 @@ async fn response_checks_cname_ipv4_mapped_and_svcb_hints() {
     assert!(span_end(check) <= reply["start_us"].as_u64().unwrap());
     assert_eq!(rec["reason"]["stage"], "cname");
     assert!(rec["answer_id"].is_string(), "the checked answer is referenced");
+    assert_eq!(rec["answers"], json!(["198.51.100.7"]));
+    // #2502: the same chain without an address of the type asked for. The record names the
+    // upstream's answer, so its `answers` never hold the edge's own block address.
+    let m = udp_q(addr, &Q::new("www.shop.example", 28)).await;
+    assert_eq!(m.ips(), vec!["::".parse::<std::net::IpAddr>().unwrap()]);
+    let rec = env
+        .q_record_where("www.shop.example", |r| r["qtype"] == "AAAA")
+        .await;
+    assert_eq!(rec["decision"], "block");
+    assert!(rec["answer_id"].is_string(), "the checked answer is referenced");
+    assert_eq!(rec["answers"], json!([]));
     // An IPv4-mapped IPv6 answer matches as its IPv4 address (rules.md §6).
     let m = udp_q(addr, &Q::new("v6.example", 28)).await;
     assert_eq!(m.ede_codes(), vec![15, 4]);
