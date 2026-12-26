@@ -79,9 +79,14 @@ pub async fn get_backup(
     })
     .await
     .map_err(|e| other(anyhow::anyhow!("the backup's snapshot stopped: {e}")))?;
+    // The reason goes to the administrator: a damaged file's names it and says what to do.
     let snap = snap
         .map_err(|e| other(anyhow::anyhow!("the backup's snapshot stopped: {e}")))?
-        .map_err(other)?;
+        .map_err(|e| {
+            let why = format!("cannot take the backup: {e:#}");
+            tracing::error!(error = %why, "a backup failed");
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "backup_failed", why)
+        })?;
     let name = backup_filename(&s.marker.instance_id, &s.clock.now());
     let body = stream(snap, slot, s.recovery.stream_idle());
     Ok((
