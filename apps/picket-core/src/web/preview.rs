@@ -710,8 +710,12 @@ pub async fn preview(
                 // Read observed edge state after acquiring the database reader, for this result.
                 let live = state.edges.hub.live(&b.edge);
                 let eval_now = state.clock.now();
-                let online =
-                    state.edges.hub.connected(&b.edge) && crate::edges::status::online(&live, eval_now);
+                let online = state.edges.hub.connected(&b.edge)
+                    && crate::edges::status::online(
+                        &live,
+                        state.edges.core_started_at(&state.clock),
+                        eval_now,
+                    );
                 evaluate(
                     c,
                     &entries,

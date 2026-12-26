@@ -669,7 +669,7 @@ pub struct EdgeView {
 async fn edge_views(s: &SharedState) -> ApiResult<Vec<(String, EdgeView)>> {
     let m = s.config.model().await?;
     let now = s.clock.now();
-    let statuses: BTreeMap<String, StatusSummary> = crate::edges::statuses(&s.db, now)
+    let statuses: BTreeMap<String, StatusSummary> = crate::edges::statuses(s)
         .await?
         .into_iter()
         .map(|mut st| {

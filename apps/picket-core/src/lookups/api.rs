@@ -546,6 +546,7 @@ struct EdgeLookupCtx<'a> {
     id: &'a str,
     cache_generation: &'a str,
     is_sync: bool,
+    core_started: jiff::Timestamp,
     now: jiff::Timestamp,
     edge_flush_reqs: &'a std::collections::HashMap<String, String>,
 }
@@ -564,7 +565,7 @@ fn edge_lookup_instance(
 ) -> Option<EdgeLookupEntry> {
     let hb = live.heartbeat.as_ref()?;
     let m = hb.metrics.lookups.get(ctx.id)?;
-    let online = crate::edges::status::online(live, ctx.now);
+    let online = crate::edges::status::online(live, ctx.core_started, ctx.now);
     let est = m.state;
     let edge_retry_anchor = live.heartbeat_at.unwrap_or(hb.ts);
     let edge_retry_wall = m
@@ -763,6 +764,7 @@ async fn status(
         id: &id,
         cache_generation: &p.cache_generation,
         is_sync,
+        core_started: s.edges.core_started_at(&s.clock),
         now,
         edge_flush_reqs: &edge_flush_reqs,
     };
@@ -1006,6 +1008,7 @@ fn summarize_provider_status(
         id,
         cache_generation: &p.cache_generation,
         is_sync,
+        core_started: ctx.s.edges.core_started_at(&ctx.s.clock),
         now: ctx.now,
         edge_flush_reqs: ctx.db.edge_flush_reqs.get(id).unwrap_or(&empty_reqs),
     };

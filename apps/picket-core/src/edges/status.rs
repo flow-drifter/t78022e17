@@ -2757,18 +2757,20 @@ fn spike_decision(
     (since.is_some() || resolve).then_some((spec, since, threshold))
 }
 
-/// When `edge` was last seen, measured on the monotonic clock where core saw it itself
-/// (README §2 Clocks); after a restart, the stored wall time (else when it was added), but no
-/// earlier than core's start: an edge can't reconnect to a core that isn't running, so an outage
-/// of core never counts towards `edge_offline` (core.md §9).
+/// When `edge` was last seen, measured on the monotonic clock where core saw it itself. After a
+/// restart it is core's start: an edge can't reconnect to a core that isn't running, so an outage of
+/// core never counts towards `edge_offline`, and the stored time only says that it had been there. One
+/// never seen counts from when it was added, if that was later.
 fn last_seen(live: &EdgeLive, created: Option<&str>, core_started: Timestamp, now: Timestamp) -> Timestamp {
     if let Some(m) = live.last_seen_mono {
         return crate::clock::held_since(Some(m), tokio::time::Instant::now(), now).unwrap_or(now);
     }
-    live.last_seen
-        .or_else(|| created.and_then(crate::util::parse_ts))
-        .map(|t| t.max(core_started))
-        .map(|t| picket_api::time::clamp_to_now(t, now))
+    if live.last_seen.is_some() {
+        return core_started;
+    }
+    created
+        .and_then(crate::util::parse_ts)
+        .map(|t| picket_api::time::clamp_to_now(t.max(core_started), now))
         .unwrap_or(now)
 }
 
@@ -2786,18 +2788,21 @@ pub fn offline_accounting(
         .alerts
         .threshold(crate::alerts::delayed::EDGE_OFFLINE)
         .as_secs();
-    let since = (!online(&live, now))
-        .then(|| last_seen(&live, created, state.edges.core_started_at(&state.clock), now));
+    let core_started = state.edges.core_started_at(&state.clock);
+    let since = (!online(&live, core_started, now)).then(|| last_seen(&live, created, core_started, now));
     (since, after)
 }
 
-/// True when `edge` is online: a hello or heartbeat within the last 90 s (core.md §4).
-pub fn online(live: &EdgeLive, now: Timestamp) -> bool {
+/// True when `edge` is online: a hello or heartbeat within the last 90 s. After a restart of core only
+/// the stored time tells. That is from before core's start (`core_started`): a later one means that the
+/// clock was set back since, and says nothing.
+pub fn online(live: &EdgeLive, core_started: Timestamp, now: Timestamp) -> bool {
     if let Some(m) = live.last_seen_mono {
         return m.elapsed() < crate::edges::OFFLINE_AFTER;
     }
     live.last_seen.is_some_and(|t| {
-        std::time::Duration::try_from(now - t).unwrap_or_default() < crate::edges::OFFLINE_AFTER
+        t <= core_started
+            && std::time::Duration::try_from(now - t).is_ok_and(|ago| ago < crate::edges::OFFLINE_AFTER)
     })
 }
 
@@ -3082,7 +3087,7 @@ async fn offline_tick(
             let live = hub.live(&edge);
             let now = clock.now();
             let seen = last_seen(&live, created.as_deref(), core_started, now);
-            let offline = !online(&live, now);
+            let offline = !online(&live, core_started, now);
             let spec = RaiseSpec::new(
                 "edge_offline",
                 Severity::Warning,
@@ -3483,7 +3488,7 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
     Ok(EdgeStatusView {
         edge: edge.to_string(),
         name: def.name.clone(),
-        online: online(&live, now),
+        online: online(&live, state.edges.core_started_at(&state.clock), now),
         last_seen: live.last_seen.map(|t| crate::util::ts(&t)),
         offline_since: offline_since.map(|t| crate::util::ts(&t)),
         alert_after_s,
