@@ -657,14 +657,6 @@ impl Storage {
         self.recheck.notify_one();
     }
 
-    /// Where the spool writes new segments.
-    pub fn spool_root(&self) -> PathBuf {
-        match (&self.ssd, self.ssd_passing()) {
-            (Some(s), true) => s.spool_dir(),
-            _ => self.data.spool_dir(),
-        }
-    }
-
     fn place(&self) -> std::sync::MutexGuard<'_, (BundlePlace, Limits)> {
         self.place.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1655,7 +1647,8 @@ mod tests {
         let copy = d.path().join("var/bundles");
         let s = open(Some(ssd.clone()));
         assert_eq!(s.bundles_root(), None, "may still mount");
-        assert_eq!(s.spool_root(), d.path().join("var/spool"));
+        let spool = s.dirs();
+        assert_eq!((spool.data, spool.ssd), (d.path().join("var/spool"), None));
         assert_eq!(s.check_now(), SsdState::Failing(SsdFailure::Unmounted));
         assert!(conds.is_set(condition_kind::SSD_UNAVAILABLE, None));
         assert_eq!(conds.snapshot()[0].detail, Some("unmounted".into()));
