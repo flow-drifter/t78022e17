@@ -450,7 +450,8 @@ pub struct AtStart {
 
 /// Runs before anything opens a database, holding the data directory's lock: finishes an
 /// interrupted install or rollback, installs an accepted candidate, rolls back one whose first
-/// start didn't confirm, and removes what no operation keeps (module docs).
+/// start didn't confirm, and removes what no operation keeps (module docs). Only an operation makes a
+/// failed write end the start: without one, core starts on a full disk too, where it can free space.
 pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
     let fail = |e: anyhow::Error| {
         ExitError::failed(format!(
@@ -462,10 +463,18 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
         return Ok(AtStart::default());
     }
     let mut st = read_state(data_dir).map_err(fail)?;
+    let before = st.clone();
+    let without_operation = |r: Result<()>| match r {
+        Err(e) if before.current.is_none() => {
+            tracing::warn!(error = %format!("{e:#}"), "cannot tidy the finished instance recoveries; the next start tries again");
+            Ok(())
+        }
+        r => r.map_err(fail),
+    };
     // Check under the lock before even recovery cleanup can change a refused instance.
     let source = install::source_dir(data_dir, st.current.as_ref()).map_err(fail)?;
     crate::instance::require_marker(&source)?;
-    remove_any(&work_dir(data_dir)).map_err(fail)?;
+    without_operation(remove_any(&work_dir(data_dir)))?;
     let mut out = AtStart::default();
     if let Some(mut op) = st.current.take() {
         let mut persist = |op: &Operation| write_op(data_dir, op);
@@ -541,7 +550,9 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
         st.current = Some(op);
     }
     st.settle();
-    write_state(data_dir, &st).map_err(fail)?;
+    if st != before {
+        without_operation(write_state(data_dir, &st))?;
+    }
     expire(data_dir, &st, None);
     // Let rollback finish and persist its block before deciding whether to start.
     st.require_unblocked_release()?;
@@ -582,11 +593,14 @@ pub fn retire(data_dir: &Path, now: jiff::Timestamp) -> Result<()> {
         }
     }
     st.keep_recent(|o| keep_beyond_recent(o, now));
-    if st != before {
-        write_state(data_dir, &st)?;
-    }
+    let written = if st == before {
+        Ok(())
+    } else {
+        write_state(data_dir, &st)
+    };
+    // Also when a full disk refused the write: this frees space.
     expire(data_dir, &st, Some(now));
-    Ok(())
+    written
 }
 
 /// The retention hook that runs [`retire`]: retention waits for a synchronised clock.
@@ -1072,6 +1086,64 @@ mod tests {
             serde_json::to_vec(&marker).unwrap(),
         )
         .unwrap();
+    }
+
+    /// Makes [`write_state`] fail, as on a full disk: its temporary file's name is taken.
+    fn refuse_writes(dir: &Path) {
+        fs::create_dir_all(super::dir(dir).join(".state.json.tmp/taken")).unwrap();
+    }
+
+    #[test]
+    fn a_start_without_an_operation_needs_no_write() {
+        let finished = |phase| Operation::new(new_id(), "cli", phase, 1);
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        instance(dir, "old");
+        for recent in [1, RECENT + 2] {
+            let st = State {
+                recent: (0..recent).map(|_| finished(Phase::Rejected)).collect(),
+                ..State::default()
+            };
+            write_state(dir, &st).unwrap();
+            let file = super::dir(dir).join(STATE_FILE);
+            let inode = |p: &Path| std::os::unix::fs::MetadataExt::ino(&fs::metadata(p).unwrap());
+            let before = inode(&file);
+            upgrade::prepare(dir).unwrap();
+            assert_eq!(inode(&file) == before, recent == 1, "written only when changed");
+            write_state(dir, &st).unwrap();
+            refuse_writes(dir);
+            upgrade::prepare(dir).unwrap();
+            assert_eq!(read_state(dir).unwrap(), st);
+            remove_any(&super::dir(dir).join(".state.json.tmp")).unwrap();
+        }
+    }
+
+    /// What ran is recorded before core goes on, whether it still has steps to take or only its end
+    /// is missing from the history.
+    #[test]
+    fn a_start_with_an_operation_fails_while_it_cannot_be_recorded() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let id = accepted(dir);
+        refuse_writes(dir);
+        for _ in 0..2 {
+            assert_eq!(at_start(dir).unwrap_err().code, 1);
+            assert_eq!(file(dir, "feeds/x"), "old");
+            assert_eq!(tag_of(dir), "old");
+            assert!(
+                candidate_dir(dir, &id)
+                    .join(archive::DATA)
+                    .join("feeds/x")
+                    .exists()
+            );
+        }
+        remove_any(&super::dir(dir).join(".state.json.tmp")).unwrap();
+        let mut st = read_state(dir).unwrap();
+        assert_eq!(st.current.as_ref().unwrap().phase, Phase::Accepted);
+        st.current.as_mut().unwrap().set(Phase::Failed);
+        write_state(dir, &st).unwrap();
+        refuse_writes(dir);
+        assert_eq!(at_start(dir).unwrap_err().code, 1);
     }
 
     #[test]
