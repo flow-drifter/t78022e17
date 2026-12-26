@@ -72,6 +72,7 @@ use hickory_net::proto::dnssec::{Proof, TrustAnchors};
 use hickory_net::proto::op::{
     DnsRequest, DnsRequestOptions, DnsResponse, Edns, Message, Query, ResponseCode,
 };
+use hickory_net::proto::rr::rdata::NS;
 use hickory_net::proto::rr::rdata::opt::EdnsCode;
 use hickory_net::proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_net::proto::serialize::binary::BinDecodable;
@@ -824,6 +825,38 @@ fn rtype_text(t: RecordType) -> String {
     t.to_string()
 }
 
+/// Changes the chain answer `m` to `q` where hickory 0.26.4 would call a provably insecure name Bogus
+/// (issue #2513). Neither change can make a Bogus name Insecure: for that hickory still wants a signed
+/// parent's validated denial of the DS.
+///
+/// - It looks for the zone cut above an unsigned name with NS queries, and passes over a zone that
+///   answers them with its SOA alone. That SOA names the zone's apex, so an NS record is put there;
+///   hickory reads only its owner. Can go with a hickory release that has its pull request 4028 or 4281.
+/// - It calls every DS without a signature Bogus, also below an insecure parent, where nothing is signed.
+///   Such a DS secures nothing. Without it hickory asks whether the parent is insecure.
+fn show_insecure_delegations(m: &mut Message, q: &Query) {
+    let apex = q.name();
+    let at_apex = |r: &Record, t: RecordType| r.record_type() == t && r.name == *apex;
+    match q.query_type() {
+        RecordType::NS
+            if m.metadata.response_code == ResponseCode::NoError
+                && !m.all_sections().any(|r| at_apex(r, RecordType::NS))
+                && m.authorities.iter().any(|r| at_apex(r, RecordType::SOA)) =>
+        {
+            m.answers
+                .push(Record::from_rdata(apex.clone(), 0, RData::NS(NS(apex.clone()))));
+        }
+        RecordType::DS
+            if !m.answers.iter().any(|r| {
+                matches!(&r.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().type_covered == RecordType::DS)
+            }) =>
+        {
+            m.answers.retain(|r| r.record_type() != RecordType::DS);
+        }
+        _ => {}
+    }
+}
+
 impl Adapter {
     /// Notes what a response carries. `logged`: the logged answer itself, checked as of `at`
     /// (its receive time); else a record checked as of `at` = now.
@@ -944,6 +977,11 @@ impl Adapter {
             t.rcode = Some(rcode_text(resp.metadata.response_code));
         }
         lowercase_signed_names(&mut resp);
+        if of == Of::Chain {
+            let mut m = resp.into_message();
+            show_insecure_delegations(&mut m, q);
+            resp = DnsResponse::from_message(m).map_err(|e| self.fail(format!("a malformed answer: {e}")))?;
+        }
         // hickory verifies this response next, as of `at` ([`AsOf`]).
         verify_next_as_of(at);
         DnsError::from_response(resp).map_err(NetError::from)
