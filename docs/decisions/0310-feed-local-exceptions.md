@@ -201,12 +201,17 @@ one that version blocks, also while a build is refused, failed or still to run.
 | The bundle | A name is in it when |
 | --- | --- |
 | Block, with a published version | that version blocks it |
-| Block, with none yet | never, as on an edge that doesn't hold the bundle |
+| Block, with none yet | undecided until its first build: no call is made |
 | Block, with a version core can't read (its feed runs are gone, or another compiler built it) | undecided until the next build: no call is made |
 | Any other purpose | its current definition matches it at the feeds' latest runs |
 
 The last row is on purpose. These bundles block nothing, so no name goes without both checks, and an
 edit of a scope counts at once.
+
+A bundle without a build held no name here at first, as on an edge without the bundle. The provider was
+then sent the names the bundle is to keep from it, for as long as its first build failed. An edge no
+longer does that (#2496), and core doesn't either (#2546). A name answered meanwhile isn't looked up
+after its answer.
 
 ### The limit on rules with conditions
 

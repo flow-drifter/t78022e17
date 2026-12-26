@@ -62,7 +62,6 @@ also where `destination` isn't `enforce`.
     With one, the edge treats the bundle as above, so only profiles with such a lookup are refused.
     Later changes go out too, its other bundles' first builds among them. That includes one by which
     another profile's `fail_mode: closed` lookup includes the bundle: that profile is refused then.
-  - Core's own lookups after the answer keep the rule of decision 0310 for now (#2546).
 - *A verdict set before the clock is synchronised* can't tell either, as no record's expiry can be judged:
   the provider is asked, also for a type outside its scope.
 - *In the logs*, a listed name that was refused is `refused_listed` in core's own check, not a missed
