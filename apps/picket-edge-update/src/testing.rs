@@ -152,7 +152,7 @@ impl FakeSystem {
         self.st.borrow_mut().mount_id_overrides.insert(ino, id);
     }
 
-    /// Runs `f` once when checkpoint `at` is reached.
+    /// Runs `f` once when checkpoint `at` is reached, or at the next sleep if `at` is `sleep`.
     pub fn on_checkpoint(&self, at: &str, f: impl FnOnce(&FakeSystem) + 'static) {
         *self.on_checkpoint.borrow_mut() = Some((at.to_string(), Box::new(f)));
     }
@@ -428,6 +428,15 @@ impl FakeSystem {
             std::fs::write(dir.join("pending.json.new"), content)?;
             std::fs::rename(dir.join("pending.json.new"), dir.join("pending.json"))?;
         }
+        self.run_hook(at);
+        if crash {
+            self.crash(at);
+        }
+        Ok(())
+    }
+
+    /// Runs the hook of [`FakeSystem::on_checkpoint`] if it waits for `at`.
+    fn run_hook(&self, at: &str) {
         let hook = {
             let mut slot = self.on_checkpoint.borrow_mut();
             match slot.take() {
@@ -441,10 +450,6 @@ impl FakeSystem {
         if let Some(f) = hook {
             f(self);
         }
-        if crash {
-            self.crash(at);
-        }
-        Ok(())
     }
 }
 
@@ -679,6 +684,7 @@ impl System for FakeSystem {
         if restarts && !self.edge_started() {
             self.st.borrow_mut().refused_starts += 1;
         }
+        self.run_hook("sleep");
     }
 
     fn boot_id(&self) -> io::Result<String> {

@@ -94,8 +94,9 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
     for d in [&install_dir, &bin] {
         fix_meta(sys, d.file(), d.logical(), (0, 0), 0o755, &mut rep)?;
     }
-    // Read bin/current again now that the lock is held.
-    let current = read_current(&bin);
+    // Read bin/current again now that the lock is held. One that can't be read is written anew, and
+    // no version is deleted.
+    let current = read_current(&bin).ok().flatten();
     // Temporary files a run cut short left behind.
     fsx::remove_temp_files(&bin, ".");
     if let Ok(d) = bin.subdir(&opts.version) {

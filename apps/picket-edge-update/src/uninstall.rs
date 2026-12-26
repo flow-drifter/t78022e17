@@ -166,7 +166,10 @@ impl Found {
             ..Default::default()
         };
         if let Ok(bin) = Dir::open(root, LAYOUT.bin_dir) {
-            f.release = read_current(&bin).map(|v| Path::new(LAYOUT.bin_dir).join(v));
+            f.release = read_current(&bin)
+                .ok()
+                .flatten()
+                .map(|v| Path::new(LAYOUT.bin_dir).join(v));
         }
         f.read_units(root)?;
         f.read_dirs(root, sys)?;

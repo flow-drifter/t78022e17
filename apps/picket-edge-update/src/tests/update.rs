@@ -1980,6 +1980,63 @@ mod interrupted {
         assert_eq!(w.result(), Some(r));
     }
 
+    /// Puts something that `readlink` fails on in place of `bin/current`.
+    fn hide_current(root: &Path) {
+        let current = root.join("data/picket/bin/current");
+        std::fs::rename(&current, current.with_extension("kept")).unwrap();
+        std::fs::write(&current, "").unwrap();
+    }
+
+    fn show_current(root: &Path) {
+        let current = root.join("data/picket/bin/current");
+        std::fs::rename(current.with_extension("kept"), &current).unwrap();
+    }
+
+    #[test]
+    fn a_finished_update_keeps_its_release_while_current_cannot_be_read() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", None, false);
+        w.update_crashing("result-written", 1);
+        hide_current(&w.sys.root);
+        assert_eq!(w.update(), RunEnd::Duplicate);
+        assert!(!w.snapshot_exists());
+        assert_eq!(w.version_dirs(), ["1.4.0", "1.5.0"]);
+    }
+
+    #[test]
+    fn a_rollback_deletes_no_release_while_current_cannot_be_read() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", None, false);
+        w.update_crashing("switched", 1);
+        std::fs::remove_file(w.pending_path()).unwrap();
+        w.sys
+            .on_checkpoint("snapshot-delete", |sys| hide_current(&sys.root));
+        assert_eq!(w.update(), RunEnd::Nothing);
+        assert!(!w.snapshot_exists());
+        assert_eq!(w.version_dirs(), ["1.4.0", "1.5.0"]);
+    }
+
+    /// Without `bin/current` a new update has no release to go back to, and would delete the one that runs.
+    #[test]
+    fn no_update_starts_while_current_cannot_be_read() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        hide_current(&w.sys.root);
+        let r = failed(&w, stage::STAGE);
+        assert_eq!(r.request_id.as_deref(), Some("req"));
+        assert_eq!(w.version_dirs(), ["1.4.0"]);
+
+        // One failed read is no reason to give up.
+        w.pending("1.5.0", Some("req"), false);
+        w.sys.on_checkpoint("sleep", |sys| show_current(&sys.root));
+        assert_eq!(result(w.update()).outcome, Outcome::Ok);
+        assert_eq!(w.current().as_deref(), Some("1.5.0"));
+        assert_eq!(w.version_dirs(), ["1.4.0", "1.5.0"]);
+    }
+
     #[test]
     fn an_unreadable_snapshot_fails_at_rollback() {
         let w = installed();
