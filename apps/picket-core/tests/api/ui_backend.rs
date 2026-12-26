@@ -2238,6 +2238,162 @@ async fn profile_dns_name_can_be_edited_independently_of_id() {
     );
 }
 
+/// #2488: while core holds an edge's newest config back, a grant must be permitted by the one the edge
+/// runs too. #2496: a lookup scope that names a bundle without a build is such a hold, but not for a new
+/// edge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_during_a_hold_is_judged_by_the_config_the_edge_runs() {
+    use picket_core::edges::publish::HeldReason;
+    let time = picket_core::clock::ManualTime::new();
+    let s = common::logs::Setup::new_at(None, &time).await;
+    let c = &s.c;
+    let edge = s.edge.id.clone();
+    let publisher = &c.state.edges.publisher;
+    const MAC: &str = "02:00:00:00:00:44";
+    let profile = |id: &'static str, allows: Value, lookups: Value| async move {
+        let body = json!({"id": id, "name": id, "block": ["b1"], "temporary_allows": allows,
+            "lookup_providers": lookups});
+        common::bundles::put_entity(c, "profiles", id, body).await;
+    };
+    let up_to = |max: &str| json!({"self_service": true, "max_duration": max});
+    profile("p1", up_to("10m"), json!([])).await;
+    profile("p2", json!({"self_service": false}), json!([])).await;
+    common::unifi::connect(c, &edge).await;
+    time.step_wall(jiff::SignedDuration::from_secs(1));
+    let at = picket_api::time::format_micros(&time.now());
+    let read = json!({
+        "read_id": "r-1", "started_at": at, "observed_at": at, "clock_synced": true, "complete": true,
+        "capabilities": {"groups": true, "tags": true, "adoption": true},
+        "site": {
+            "id": "s1", "name": "default", "desc": "Home",
+            "networks": [{"id": "lan", "name": "LAN", "purpose": "corporate",
+                "subnets": ["192.0.2.1/24"], "enabled": true}],
+            "clients": [{"id": "c-a", "mac": MAC, "name": "Tablet", "network_id": "lan",
+                "ips": ["192.0.2.20"], "active": true}],
+            "devices": [], "groups": [], "tags": []
+        }
+    });
+    let (st, v) = common::unifi::post_read(c, &s.edge, &read).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    for (id, additional) in [("p1", false), ("p2", true)] {
+        let b = json!({"object": "lan", "profile": id, "additional": additional});
+        common::unifi::bind(c, &s.edge, b).await;
+    }
+    let at = time.now() - jiff::SignedDuration::from_secs(1);
+    let blocked = |seq: u64, name: &str, profile: &str| {
+        let mut q = s.block("b1", seq, at, name, name);
+        q["profile"] = json!(profile);
+        q["source_addr"] = json!("192.0.2.20");
+        q["mac"] = json!(MAC);
+        q["network"] = json!("lan");
+        q["reason"]["block_id"] = json!(format!("blk-{seq}"));
+        q
+    };
+    s.post(vec![
+        blocked(1, "short.example", "p1"),
+        blocked(2, "long.example", "p1"),
+        blocked(3, "off.example", "p2"),
+    ])
+    .await;
+    let (_, logs) = get(c, "/logs?limit=10").await;
+    let record = |name: &str| {
+        let items = logs["items"].as_array().unwrap();
+        let r = items.iter().find(|r| r["qname"] == name).unwrap();
+        r["id"].as_str().unwrap().to_owned()
+    };
+    let grant = |name: &str, duration_s: u64| {
+        let body = json!({"record": record(name), "duration_s": duration_s});
+        let path = format!("/edges/{edge}/allows");
+        async move { common::unifi::send_ui(c, Method::POST, &path, Some(body)).await }
+    };
+
+    let (_ws, _) = s.edge.session(common::edge::hello("b1")).await;
+
+    // Held: the scope of a new lookup names a bundle that has no build.
+    common::bundles::put_entity(
+        c,
+        "bundles",
+        "unbuilt",
+        json!({"id": "unbuilt", "name": "unbuilt", "purpose": "lookup_scope", "feeds": []}),
+    )
+    .await;
+    s.without_head("unbuilt").await;
+    common::settled(c).await;
+    publisher.render(&c.state, None).await.unwrap();
+    let before = publisher.current(&edge).unwrap();
+    common::bundles::put_entity(
+        c,
+        "lookup-providers",
+        "lp",
+        json!({"id": "lp", "name": "lp", "module": "http_json", "recheck": {"enabled": false},
+            "config": {"url": "https://lookup.example/{domain}",
+                "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+            "scope": {"include_bundles": [], "exclude_bundles": ["unbuilt"]}}),
+    )
+    .await;
+    let lookups = json!([{"provider": "lp", "timing": "before_answer"}]);
+    profile("p1", up_to("2h"), lookups).await;
+    profile("p2", up_to("2h"), json!([])).await;
+    publisher.render(&c.state, None).await.unwrap();
+    let (served, decision) = publisher.served(&edge);
+    assert_eq!(served.unwrap().config_id, before.config_id, "it keeps its config");
+    let held = decision.held.unwrap();
+    assert_eq!(held.reason, HeldReason::UnbuiltBundle);
+    assert!(held.message.contains("unbuilt,"), "{}", held.message);
+    // A new edge gets its first config all the same.
+    let new = FakeEdge::registered(c, "new").await;
+    let (_new_ws, _) = new.session(common::edge::hello("new")).await;
+    publisher.render(&c.state, None).await.unwrap();
+    let served = publisher.current(&new.id).unwrap();
+    assert_eq!(served.missing_heads, ["unbuilt"]);
+    assert!(served.config.lookup_providers.contains_key("lp"));
+    assert_eq!(publisher.served(&new.id).1.held, None, "nor do later ones wait");
+
+    // What the running config permits goes out. The rest is refused at once, with the hold as the reason.
+    let (st, v) = grant("short.example", 600).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    publisher.render(&c.state, None).await.unwrap();
+    let sent = publisher.current(&edge).unwrap();
+    assert_eq!(sent.config_id, before.config_id);
+    assert_eq!(
+        json!(sent.manifest.requests.granted_allows[0].id),
+        v["grant"]["id"]
+    );
+    for (name, why) in [
+        ("long.example", "at most 600 seconds"),
+        ("off.example", "doesn't permit"),
+    ] {
+        let (st, v) = grant(name, 3600).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{name}: {v}");
+        assert_eq!(v["error"]["code"], "config_held", "{name}: {v}");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.contains(why) && message.contains(&held.message), "{v}");
+    }
+    let (_, d) = get(c, &format!("/logs/{}", enc(&record("long.example")))).await;
+    assert_eq!(d["temporary_allow"]["max_duration_s"], 600, "{d}");
+    let (_, d) = get(c, &format!("/logs/{}", enc(&record("off.example")))).await;
+    assert_eq!(d["temporary_allow"]["eligible"], false, "{d}");
+
+    // The first build ends the hold.
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE bundle_builds SET head_id = (SELECT head_id FROM bundle_versions
+                     WHERE bundle_id = 'unbuilt') WHERE bundle_id = 'unbuilt'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    for name in ["long.example", "off.example"] {
+        let (st, v) = grant(name, 3600).await;
+        assert_eq!(st, StatusCode::OK, "{name}: {v}");
+    }
+    assert_eq!(publisher.served(&edge).1.held, None);
+}
+
 /// Issue #1059: `POST /edges/{id}/allows` enforces governing profiles, duration bounds (1m–72h, 0s deny),
 /// verified UniFi identity, stale records, and offline-gateway policy rechecks across profile edits,
 /// UniFi binding changes, and inventory moves, raising linked refusal alerts and supporting revoke/expiry.

@@ -2436,7 +2436,7 @@ pub fn routes() -> Routes {
             .ok::<crate::edges::grants::GrantAnswer>()
             .err(
                 "409",
-                "`not_a_block`: the record is not a block with a block id; `profile_gone`: its profile no longer exists; `too_long`: over the profile's temporary_allows.max_duration; `too_many_grants`: as many grants as an edge's object carries already wait. Nothing was asked for.",
+                "`not_a_block`: the record is not a block with a block id; `profile_gone`: its profile no longer exists; `too_long`: over the profile's temporary_allows.max_duration; `config_held`: core holds back a newer configuration, and the one the edge runs doesn't permit this allow; `too_many_grants`: as many grants as an edge's object carries already wait. Nothing was asked for.",
             )
             .err(
                 "403",

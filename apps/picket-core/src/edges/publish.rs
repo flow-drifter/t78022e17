@@ -732,12 +732,11 @@ impl Publisher {
                 .filter(|(provider, _)| p.config.lookup_providers.contains_key(*provider))
                 .map(|(provider, id)| (provider.clone(), id.clone()))
                 .collect();
-            // The edge applies revocations before grants. Never reissue a withdrawn
-            // grant alongside its revoke, or introduce a new grant under old policy.
+            // Core judged each new grant by this config too (`grants::HeldPolicy`).
             manifest
                 .requests
                 .granted_allows
-                .retain(|g| es.requests.granted_allows.contains(g));
+                .clone_from(&es.requests.granted_allows);
             // The UniFi lease and writes don't wait for the held config (#729): a lease that
             // isn't renewed expires on the edge. The lease is the one `unifi::held_lease` chose.
             manifest.assignment.clone_from(&es.requests.assignment);
