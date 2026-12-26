@@ -985,8 +985,17 @@ pub fn set_run_owed(c: &Connection, feed: &str, owed: bool) -> rusqlite::Result<
     Ok(())
 }
 
+/// The accept of `run` has ended: a newer one of the feed stays.
+pub fn end_accept(c: &Connection, feed: &str, run: i64) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE feed_state SET accept_run = NULL, accept_starts = 0 WHERE feed_id = ?1 AND accept_run = ?2",
+        params![feed, run],
+    )?;
+    Ok(())
+}
+
 /// The held run of `feed` an admin accepted, until that is judged.
-pub fn set_accept(c: &Connection, feed: &str, run: Option<i64>) -> rusqlite::Result<()> {
+pub fn set_accept(c: &Connection, feed: &str, run: i64) -> rusqlite::Result<()> {
     ensure_state(c, feed)?;
     c.execute(
         "UPDATE feed_state SET accept_run = ?2, accept_starts = 0 WHERE feed_id = ?1",
@@ -995,17 +1004,19 @@ pub fn set_accept(c: &Connection, feed: &str, run: Option<i64>) -> rusqlite::Res
     Ok(())
 }
 
-/// Start-up: the accepts a stop interrupted, as (feed, run, the content accepted), each taken up
-/// again [`MAX_OWED_STARTS`] times at most.
-pub fn take_accepts(c: &Connection) -> rusqlite::Result<Vec<(String, i64, String)>> {
-    c.execute(
-        "UPDATE feed_state SET accept_starts = accept_starts + 1 WHERE accept_run IS NOT NULL",
-        [],
+/// Counts a run of the accept of `run` that starts now. False when [`MAX_OWED_STARTS`] have started
+/// and none was stored: the accept is given up.
+pub fn claim_accept(c: &Connection, feed: &str, run: i64) -> rusqlite::Result<bool> {
+    let n = c.execute(
+        "UPDATE feed_state SET accept_starts = accept_starts + 1
+         WHERE feed_id = ?1 AND accept_run = ?2 AND accept_starts < ?3",
+        params![feed, run, MAX_OWED_STARTS],
     )?;
-    c.execute(
-        "UPDATE feed_state SET accept_run = NULL WHERE accept_starts > ?1",
-        [MAX_OWED_STARTS],
-    )?;
+    Ok(n > 0)
+}
+
+/// Start-up: the accepts a stop interrupted, as (feed, run, the content accepted).
+pub fn owed_accepts(c: &Connection) -> rusqlite::Result<Vec<(String, i64, String)>> {
     let mut st = c.prepare(
         "SELECT s.feed_id, r.id, r.blob FROM feed_state s JOIN feed_runs r ON r.id = s.accept_run
          WHERE r.feed_id = s.feed_id AND r.status = 'held' AND r.blob IS NOT NULL ORDER BY s.feed_id",

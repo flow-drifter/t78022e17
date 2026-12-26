@@ -3660,14 +3660,10 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
         .db
         .read(|c| Ok::<_, anyhow::Error>(store::load_provider_states(c)?))
         .await?;
+    // Only read: a write would end the start on a full disk. Each run of one counts itself.
     let accepts = state
         .db
-        .write(|c| {
-            let tx = c.transaction()?;
-            let accepts = store::take_accepts(&tx)?;
-            tx.commit()?;
-            Ok::<_, anyhow::Error>(accepts)
-        })
+        .read(|c| Ok::<_, anyhow::Error>(store::owed_accepts(c)?))
         .await?;
     let owed: Vec<String> = states
         .iter()
@@ -3779,7 +3775,7 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
 /// Imports accepted before a stop whose runs weren't stored (feeds.md §4; README §2 Restarts):
 /// those of feeds deleted, created again or retargeted since go, the others run again.
 async fn resume_imports(state: &SharedState) {
-    let feeds = state
+    let cleared = state
         .db
         .write(|c| {
             c.execute(
@@ -3787,8 +3783,16 @@ async fn resume_imports(state: &SharedState) {
                    OR source_gen IS NOT (SELECT s.source_gen FROM feed_state s WHERE s.feed_id = feed_imports.feed_id)",
                 [],
             )?;
-            Ok::<_, anyhow::Error>(store::feeds_with_imports(c)?)
+            Ok::<_, anyhow::Error>(())
         })
+        .await;
+    if let Err(e) = cleared {
+        // Their runs find that they are stale.
+        tracing::warn!(error = %format!("{e:#}"), "cannot clear the imports of feeds that are gone");
+    }
+    let feeds = state
+        .db
+        .read(|c| Ok::<_, anyhow::Error>(store::feeds_with_imports(c)?))
         .await
         .unwrap_or_else(|e| {
             tracing::warn!(error = %format!("{e:#}"), "cannot read the pending feed imports");

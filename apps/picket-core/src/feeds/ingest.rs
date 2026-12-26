@@ -298,6 +298,14 @@ impl Work {
         }
     }
 
+    /// The waiting run an admin accepted.
+    fn accepts(&self) -> Option<i64> {
+        match self {
+            Self::Accept { run_id, .. } => Some(*run_id),
+            _ => None,
+        }
+    }
+
     /// The source generation of the check this run carries the result of (a download, a
     /// confirmation); `None` for runs that read only stored data.
     fn source_gen(&self) -> Option<Option<i64>> {
@@ -327,6 +335,20 @@ fn still_wanted(
         return Ok(false);
     }
     regate.map_or(Ok(true), |run| store::can_regate(c, &def.id, run, &want))
+}
+
+/// Counts the run that starts for accept `run`, if it is one; false when that was given up.
+fn may_accept(c: &rusqlite::Connection, feed: &str, run: Option<i64>) -> Result<bool> {
+    let Some(run) = run else { return Ok(true) };
+    let claimed = store::claim_accept(c, feed, run)?;
+    if !claimed {
+        tracing::warn!(
+            feed,
+            run,
+            "an accepted update is given up: none of its runs could be stored"
+        );
+    }
+    Ok(claimed)
 }
 
 /// A download waiting for its run.
@@ -1261,6 +1283,7 @@ impl IngestJob {
         let feed2 = feed.clone();
         let looked_up_for = due.is_some().then(|| params.clone());
         let regate = self.work.regates();
+        let accept = self.work.accepts();
         let check_gen = import_id
             .map(|(_, source_gen)| source_gen)
             .or_else(|| self.work.source_gen());
@@ -1289,7 +1312,9 @@ impl IngestJob {
                     }
                     return Ok::<_, anyhow::Error>(None);
                 };
-                if !still_wanted(&tx, &def, looked_up_for.as_ref(), regate)? {
+                if !still_wanted(&tx, &def, looked_up_for.as_ref(), regate)?
+                    || !may_accept(&tx, &def.id, accept)?
+                {
                     return Ok(None);
                 }
                 let (attempts, import) = match import_id {
@@ -2679,8 +2704,8 @@ impl IngestJob {
                 if check_gen.is_some() && source_ok {
                     store::set_run_owed(tx, &feed, false)?;
                 }
-                if judged_by == Some("admin") {
-                    store::set_accept(tx, &feed, None)?;
+                if let Some(run) = source.filter(|_| judged_by == Some("admin")) {
+                    store::end_accept(tx, &feed, run)?;
                 }
                 if let Some(last) = new_last.as_ref().filter(|_| source_ok) {
                     store::set_last(tx, &feed, Some(last))?;
@@ -3136,8 +3161,14 @@ impl IngestJob {
                 self.state.feeds.reingest_failed(&self.state, &self.feed);
                 return;
             }
-            Work::Accept { .. } if !self.state.scheduler.heavy.is_closed() => {
-                self.accept_ended().await;
+            Work::Accept { run_id, ref blob } if !self.state.scheduler.heavy.is_closed() => {
+                let blob = blob.clone();
+                // It didn't start, or can't be ended: on a full disk, say.
+                if self.guard.run().is_none() || !self.accept_ended().await {
+                    self.state
+                        .feeds
+                        .accept_later(&self.state, &self.feed, run_id, blob);
+                }
                 return;
             }
             _ => return,
@@ -3185,18 +3216,21 @@ impl IngestJob {
     }
 
     /// An accept that applied nothing: the update waits for the admin again, also after a restart.
-    async fn accept_ended(&mut self) {
-        if !matches!(self.work, Work::Accept { .. }) {
-            return;
-        }
+    /// False when that can't be stored.
+    async fn accept_ended(&mut self) -> bool {
+        let Work::Accept { run_id: run, .. } = self.work else {
+            return true;
+        };
         let feed = self.feed.clone();
         let cleared = self
             .state
             .db
-            .write(move |c| Ok::<_, anyhow::Error>(store::set_accept(c, &feed, None)?));
-        if let Err(e) = cleared.await {
+            .write(move |c| Ok::<_, anyhow::Error>(store::end_accept(c, &feed, run)?));
+        let cleared = cleared.await;
+        if let Err(e) = &cleared {
             tracing::warn!(feed = %self.feed, error = %format!("{e:#}"), "cannot forget an accept that has ended");
         }
+        cleared.is_ok()
     }
 
     async fn finish_parse(&mut self, parsed: Parsed) -> anyhow::Result<Phase> {
