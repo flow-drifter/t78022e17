@@ -643,11 +643,6 @@ impl Sessions {
         Ok(out)
     }
 
-    /// Moves the credential generation on and ends every session, with nothing to commit.
-    pub fn end_all(&self) {
-        let _ = self.change_credentials(|| Ok::<(), std::convert::Infallible>(()));
-    }
-
     /// Changes whenever sessions end other than by expiry. Every end removes the session before
     /// it moves this on, so a subscriber that checks its session right after subscribing misses
     /// none: an end before the subscription shows in the check, one after it in the receiver.
@@ -1249,7 +1244,8 @@ mod tests {
         let g = s.generation();
         let (a, _) = s.create(admin(), g, LIMITS).unwrap();
         let (b, _) = s.create(admin(), g, LIMITS).unwrap();
-        s.end_all();
+        s.change_credentials(|| Ok::<_, std::convert::Infallible>(()))
+            .unwrap();
         assert!(ended.has_changed().unwrap());
         ended.mark_unchanged();
         assert_eq!(s.check(&a, LIMITS, true), Check::Ended);
