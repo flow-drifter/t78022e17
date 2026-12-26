@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use picket_api::edge_config::EdgeConfig;
 use picket_api::histogram::Histogram;
 use picket_api::logs::LogRecord;
-use picket_api::session::LookupMetrics;
+use picket_api::session::{LookupMetrics, MAX_LOOKUP_PROVIDERS};
 use picket_lookup::{
     ClientOptions, ConnectionFactory, Connections, DnsClientError, DnsServer, DnsServerClient, LateAnswer,
     LookupClient, ProviderSpec, Registry, Role,
@@ -315,7 +315,7 @@ pub struct Lookups {
     clients: ArcSwap<HashMap<String, Arc<LookupClient>>>,
     registry: Arc<Registry>,
     connections: Arc<EdgeConnections>,
-    retired: Mutex<HashMap<String, LookupMetrics>>,
+    retired: Mutex<BTreeMap<String, LookupMetrics>>,
     logs: LogProducer,
     /// The secret values from the edge's envelope (`crate::secrets`), and the definitions the
     /// clients were last built from: a new envelope re-resolves them in place.
@@ -340,7 +340,7 @@ impl Lookups {
                 http_roots: http_roots.map(Arc::from),
                 http: Mutex::new(HashMap::new()),
             }),
-            retired: Mutex::new(HashMap::new()),
+            retired: Mutex::new(BTreeMap::new()),
             logs,
             secrets: ArcSwap::from_pointee(BTreeMap::new()),
             specs: Mutex::new(HashMap::new()),
@@ -512,20 +512,30 @@ impl Lookups {
         }
     }
 
-    /// The heartbeat's `lookups` (api.md §3): running totals per provider.
+    /// The heartbeat's `lookups`: running totals per provider. Every active provider is in it;
+    /// dropped ones only fill the room left up to [`MAX_LOOKUP_PROVIDERS`], as core cuts a longer
+    /// list by id and could cut an active one.
     pub fn metrics(&self) -> BTreeMap<String, LookupMetrics> {
         // Held to the end: `configure` moves a client from one map to the other under it.
         let retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut out: BTreeMap<String, LookupMetrics> =
-            retired.iter().map(|(id, m)| (id.clone(), m.clone())).collect();
-        for (id, c) in self.clients.load().iter() {
+        let clients = self.clients.load();
+        let mut out = BTreeMap::new();
+        for (id, c) in clients.iter() {
             // The live client's own metrics, so its state and gauges are what it reports now.
             let mut m = c.metrics();
-            if let Some(earlier) = out.get(id) {
+            if let Some(earlier) = retired.get(id) {
                 add_counters(&mut m, earlier);
             }
             out.insert(id.clone(), m);
         }
+        let room = MAX_LOOKUP_PROVIDERS.saturating_sub(out.len());
+        out.extend(
+            retired
+                .iter()
+                .filter(|(id, _)| !clients.contains_key(*id))
+                .take(room)
+                .map(|(id, m)| (id.clone(), m.clone())),
+        );
         out
     }
 }
@@ -725,6 +735,34 @@ mod tests {
         assert_eq!((m.calls, m.refused, m.auth_errors), (4, 1, 1));
         assert_eq!(m.state, LookupClientState::Active);
         assert_eq!(m.cache_generation.as_deref(), Some("fedcba9876543210"));
+    }
+
+    /// Core keeps the first [`MAX_LOOKUP_PROVIDERS`] ids of a heartbeat, so the totals of dropped
+    /// providers must not take an active one's place, whatever its id.
+    #[tokio::test]
+    async fn dropped_providers_never_push_an_active_one_out_of_the_heartbeat() {
+        let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
+        let registry = Arc::new(crate::modules::builtin_lookups());
+        let lk = Lookups::with_registry(Weak::new(), logs, registry, None);
+        let attach = |ids: &[&str]| {
+            let providers: serde_json::Map<String, serde_json::Value> = ids
+                .iter()
+                .map(|id| ((*id).to_owned(), provider("http_json", serde_json::json!({}))))
+                .collect();
+            lk.configure(&cfg(providers.into(), ids));
+            assert_eq!(lk.ids(), ids);
+        };
+        let ids: Vec<String> = (1..=MAX_LOOKUP_PROVIDERS).map(|i| format!("a{i:02}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        // As many at once as one profile attaches.
+        for some in ids.chunks(picket_api::edge_limits::PROFILE_SYNC_ATTACHMENTS) {
+            attach(some);
+        }
+        attach(&["z"]);
+
+        let m = lk.metrics();
+        assert_eq!(m.len(), MAX_LOOKUP_PROVIDERS);
+        assert_eq!(m["z"].cache_generation.as_deref(), Some("0123456789abcdef"));
     }
 
     fn cfg(providers: serde_json::Value, attach: &[&str]) -> EdgeConfig {
