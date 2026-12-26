@@ -19,7 +19,8 @@
 //!   (the oldest of the latest half goes when a new one comes), plus exact counts per client and
 //!   per name. Each alert tracks at most [`MAX_DISTINCT`] distinct clients and names; further
 //!   ones go into one "other" count (`client_other`, `name_other`), and the alert shows that its
-//!   breakdown is incomplete.
+//!   breakdown is incomplete. When the setting is lowered, the worker trims the alerts that hold
+//!   more (`trim_round`), `TRIM_STEP` copies in one transaction, and again after a restart.
 //! - Each upstream answer the copies reference is copied once per alert
 //!   (`alert_evidence_answers`, source `log`) and goes when no kept copy references it. A copy of
 //!   a record stored with `answer_missing` is marked incomplete.
@@ -59,6 +60,8 @@ pub const COUNT_ROW_BYTES: u64 = 64;
 /// Records one backfill step reads from a partition (rowids scanned when the rule needs each
 /// record's answer; records matching its name otherwise).
 const BACKFILL_STEP: i64 = 1024;
+/// Copies one transaction deletes at most of an alert over a lowered limit.
+const TRIM_STEP: i64 = 1024;
 /// Partitions one rule's backfill names at most (the log window is 72 h by default; a longer
 /// configured window keeps its newest hours).
 const MAX_BACKFILL_HOURS: usize = 24 * 90;
@@ -526,35 +529,9 @@ impl Capture {
                 }
                 tx.prepare_cached("UPDATE alert_evidence_rules SET copies = copies + 1 WHERE alert_id = ?1")?
                     .execute([alert_id])?;
-                // Half the first, half the latest: past the cap, the oldest of the latest half goes.
-                let count: i64 = tx
-                    .prepare_cached("SELECT count(*) FROM alert_evidence WHERE alert_id = ?1")?
-                    .query_row([alert_id], |row| row.get(0))?;
-                let cap = i64::from(per_alert.max(2));
-                if count > cap {
-                    let half = cap / 2;
-                    let victim: Option<(i64, i64, Option<String>)> = tx
-                        .prepare_cached(
-                            "SELECT id, octet_length(record_json), json_extract(record_json, '$.answer_id') FROM alert_evidence
-                             WHERE alert_id = ?1 ORDER BY ts, id LIMIT 1 OFFSET ?2",
-                        )?
-                        .query_row(params![alert_id, half], |row| {
-                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                        })
-                        .optional()?;
-                    if let Some((id, bytes, aid)) = victim {
-                        tx.prepare_cached("DELETE FROM alert_evidence WHERE id = ?1")?
-                            .execute([id])?;
-                        let mut freed = u64::try_from(bytes).unwrap_or(0);
-                        if let Some(aid) = aid {
-                            freed = freed.saturating_add(
-                                u64::try_from(drop_unreferenced_answer(tx, alert_id, &aid)?).unwrap_or(0),
-                            );
-                        }
-                        // Given back by the caller after its commit (a rollback restores the copy).
-                        out.freed = freed;
-                    }
-                }
+                // Two at most, so an alert over a lowered limit shrinks with its matches too. Given
+                // back by the caller after its commit (a rollback restores the copies).
+                out.freed = evict_in(tx, alert_id, per_alert, 2)?.0;
                 Ok(())
             })();
             if let Err(e) = insert_res {
@@ -601,29 +578,56 @@ impl Capture {
     }
 }
 
-/// Deletes alert `alert_id`'s copy of answer `aid` when no kept copy references it; returns the
-/// bytes freed.
-fn drop_unreferenced_answer(tx: &Transaction<'_>, alert_id: i64, aid: &str) -> rusqlite::Result<i64> {
-    let used = tx
-        .prepare_cached(
-            "SELECT 1 FROM alert_evidence WHERE alert_id = ?1 AND json_extract(record_json, '$.answer_id') = ?2 LIMIT 1",
-        )?
-        .exists(params![alert_id, aid])?;
-    if used {
-        return Ok(0);
+/// Deletes up to `most` of the copies alert `alert_id` holds beyond `per_alert`: half the first and
+/// half the latest stay, so the oldest of the latest half go. Then deletes the answers of those
+/// that no kept copy references. Returns the bytes freed, to give back once `tx` has committed, and
+/// whether more copies are over the limit.
+fn evict_in(tx: &Transaction<'_>, alert_id: i64, per_alert: u32, most: i64) -> rusqlite::Result<(u64, bool)> {
+    let count: i64 = tx
+        .prepare_cached("SELECT count(*) FROM alert_evidence WHERE alert_id = ?1")?
+        .query_row([alert_id], |row| row.get(0))?;
+    let cap = i64::from(per_alert.max(2));
+    let over = count - cap;
+    if over <= 0 {
+        return Ok((0, false));
     }
-    let bytes: i64 = tx
-        .query_row(
-            "SELECT coalesce(sum(octet_length(wire)), 0) FROM alert_evidence_answers WHERE alert_id = ?1 AND answer_id = ?2 AND source = 'log'",
-            params![alert_id, aid],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    tx.execute(
-        "DELETE FROM alert_evidence_answers WHERE alert_id = ?1 AND answer_id = ?2 AND source = 'log'",
-        params![alert_id, aid],
+    let mut freed = 0i64;
+    let mut answers: BTreeSet<String> = BTreeSet::new();
+    let mut st = tx.prepare_cached(
+        "DELETE FROM alert_evidence WHERE id IN (
+             SELECT id FROM alert_evidence WHERE alert_id = ?1 ORDER BY ts, id LIMIT ?3 OFFSET ?2)
+         RETURNING octet_length(record_json), json_extract(record_json, '$.answer_id')",
     )?;
-    Ok(bytes)
+    let mut rows = st.query(params![alert_id, cap / 2, over.min(most)])?;
+    while let Some(row) = rows.next()? {
+        freed += row.get::<_, i64>(0)?;
+        answers.extend(row.get::<_, Option<String>>(1)?);
+    }
+    // One pass over the kept copies for all the answers, only until each is found.
+    if !answers.is_empty() {
+        let mut st = tx.prepare_cached(
+            "SELECT json_extract(record_json, '$.answer_id') FROM alert_evidence WHERE alert_id = ?1",
+        )?;
+        let mut rows = st.query([alert_id])?;
+        while !answers.is_empty()
+            && let Some(row) = rows.next()?
+        {
+            if let Some(aid) = row.get::<_, Option<String>>(0)? {
+                answers.remove(&aid);
+            }
+        }
+    }
+    let mut drop_answer = tx.prepare_cached(
+        "DELETE FROM alert_evidence_answers WHERE alert_id = ?1 AND answer_id = ?2 AND source = 'log'
+         RETURNING octet_length(wire)",
+    )?;
+    for aid in &answers {
+        freed += drop_answer
+            .query_row(params![alert_id, aid], |row| row.get::<_, i64>(0))
+            .optional()?
+            .unwrap_or(0);
+    }
+    Ok((u64::try_from(freed).unwrap_or(0), over > most))
 }
 
 /// A rule's backfill (`alert_evidence_rules.backfill_json`): per partition, oldest first, the
@@ -864,6 +868,69 @@ pub async fn backfill_step(state: &AppState, alert_id: i64) -> anyhow::Result<St
     Ok(outcome)
 }
 
+/// Deletes up to `TRIM_STEP` of the copies alert `alert_id` holds beyond the limit set now, in one
+/// transaction; true when more are left.
+async fn trim_step(state: &AppState, alert_id: i64) -> anyhow::Result<bool> {
+    let per_alert = state.settings().alerts.evidence_per_alert;
+    let an = state.analysis.clone();
+    let alerts = state.alerts.clone();
+    state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            let (freed, more) = evict_in(&tx, alert_id, per_alert, TRIM_STEP)?;
+            tx.commit()?;
+            if freed > 0 {
+                an.capture.release(freed);
+                let mut touched = Touched::default();
+                touched.add(alert_id);
+                alerts.evidence_changed(c, &touched);
+            }
+            Ok::<_, anyhow::Error>(more)
+        })
+        .await
+}
+
+/// One step for each alert in `over`, those that hold more copies than the limit; the ones done
+/// leave it. They are listed again only when the limit is below `checked`, the one they were last
+/// listed for.
+async fn trim_round(state: &AppState, checked: &mut u32, over: &mut Vec<i64>) {
+    let per_alert = state.settings().alerts.evidence_per_alert;
+    if per_alert < *checked {
+        let listed = state
+            .db
+            .read(move |c| {
+                let mut s =
+                    c.prepare("SELECT alert_id FROM alert_evidence GROUP BY alert_id HAVING count(*) > ?1")?;
+                let v = s
+                    .query_map([per_alert], |r| r.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, anyhow::Error>(v)
+            })
+            .await;
+        match listed {
+            Ok(v) => *over = v,
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "cannot list the alerts over the evidence limit");
+            }
+        }
+    }
+    *checked = per_alert;
+    for id in std::mem::take(over) {
+        if state.shutdown.is_cancelled() {
+            return;
+        }
+        match trim_step(state, id).await {
+            Ok(true) => over.push(id),
+            Ok(false) => {}
+            // Left as it is until the worker's next look.
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), alert = id, "cannot trim an alert's evidence");
+            }
+        }
+    }
+}
+
 /// Drops the first partition of alert `alert_id`'s backfill (a step failing there again and
 /// again: README §2, a bad item never stalls the receiver).
 async fn skip_backfill_partition(state: &AppState, alert_id: i64) -> anyhow::Result<()> {
@@ -904,8 +971,8 @@ pub fn wake_backfills(state: &AppState) {
 /// Starts the backfill worker once (later calls only wake it): it recounts the budget before
 /// anything is admitted, then works through every rule with a backfill left, one step of each
 /// in turn (so one large backfill doesn't hold up the others), each step a light-lane job, and
-/// resumes what a restart interrupted (README §2 Restarts). It also hooks alert deletes, so the
-/// budget is recounted after one.
+/// resumes what a restart interrupted. In between it trims the alerts over a lowered limit
+/// (`trim_round`). It also hooks alert deletes, so the budget is recounted after one.
 pub fn start_backfills(state: &SharedState) {
     let cap = &state.analysis.capture;
     if cap.worker.swap(true, Ordering::SeqCst) {
@@ -924,7 +991,12 @@ pub fn start_backfills(state: &SharedState) {
             tracing::warn!(error = %format!("{e:#}"), "cannot count the evidence budget");
         }
         let mut failures: HashMap<i64, u32> = HashMap::new();
+        let mut config = st.config.subscribe();
+        // At start every alert is looked at: the limit may have been lowered before a restart.
+        let mut checked = u32::MAX;
+        let mut over: Vec<i64> = Vec::new();
         loop {
+            trim_round(&st, &mut checked, &mut over).await;
             let ids: Vec<i64> = match st
                 .db
                 .read(|c| {
@@ -944,12 +1016,15 @@ pub fn start_backfills(state: &SharedState) {
                     Vec::new()
                 }
             };
-            if ids.is_empty() {
+            if ids.is_empty() && over.is_empty() {
                 failures.clear();
                 tokio::select! {
                     _ = st.shutdown.cancelled() => return,
                     _ = st.analysis.capture.wake.notified() => {}
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {}
+                    changed = config.changed() => if changed.is_err() { return },
+                    // Looks at every alert again: a batch that began before the limit was lowered may
+                    // have added copies since, and a step may have failed.
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => checked = u32::MAX,
                 }
                 continue;
             }

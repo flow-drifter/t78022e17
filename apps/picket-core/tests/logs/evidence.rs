@@ -76,8 +76,13 @@ async fn raise(s: &Setup, key: &str, rule: EvidenceRule) -> Option<i64> {
 
 /// Live capture of `recs` in one transaction, as an analysis batch makes it.
 async fn live(s: &Setup, cap: Option<std::sync::Arc<Capture>>, recs: Vec<Rec>) -> usize {
+    let per = s.c.state.settings().alerts.evidence_per_alert;
+    live_within(s, cap, recs, per).await
+}
+
+/// [`live`] with the limit `per` on an alert's copies.
+async fn live_within(s: &Setup, cap: Option<std::sync::Arc<Capture>>, recs: Vec<Rec>, per: u32) -> usize {
     let settings = s.c.state.settings();
-    let per = settings.alerts.evidence_per_alert;
     let total = u64::from(settings.alerts.evidence_total_mib) * 1024 * 1024;
     let an = s.c.state.analysis.clone();
     let alerts = s.c.state.alerts.clone();
@@ -735,4 +740,253 @@ async fn evidence_changes_list_the_alert_in_an_alert_event() {
         (json!("open"), json!(1)),
         "{a}"
     );
+}
+
+/// Lowers (or raises) `alerts.evidence_per_alert` as the settings page does.
+async fn set_limit(s: &Setup, per_alert: u32) {
+    let r = common::bundles::ui(&s.c, reqwest::Method::PUT, "/settings")
+        .json(&json!({"alerts": {"evidence_per_alert": per_alert}}))
+        .send()
+        .await
+        .unwrap();
+    let status = r.status();
+    assert!(status.is_success(), "{status} {}", r.text().await.unwrap());
+}
+
+async fn copies(s: &Setup, id: i64) -> i64 {
+    s.scalar_core(&format!(
+        "SELECT count(*) FROM alert_evidence WHERE alert_id = {id}"
+    ))
+    .await
+}
+
+/// Waits until core has trimmed alert `id` to `n` copies.
+async fn trimmed(s: &Setup, id: i64, n: i64) {
+    common::wait::poll("the alert shrinks to the limit", || async {
+        copies(s, id).await == n
+    })
+    .await;
+}
+
+/// The budget holds exactly what is stored. The recount goes through the writer first, so the step
+/// a reader already sees has given its bytes back.
+async fn assert_budget_exact(s: &Setup) {
+    let stored = stored(s).await;
+    assert_eq!(s.c.state.analysis.capture.used(), stored);
+}
+
+/// Raises an alert for `shrink.example`.
+async fn raise_shrink(s: &Setup) -> i64 {
+    let rule = EvidenceRule {
+        domain: "shrink.example".into(),
+        ..Default::default()
+    };
+    raise(s, "category_blocked:tablet:shrink.example", rule)
+        .await
+        .unwrap()
+}
+
+/// Stores `n` copies in alert `id`, one second apart, each with its own answer (`a1`, `a2`, …).
+async fn store_copies(s: &Setup, id: i64, n: i64) {
+    let an = s.c.state.analysis.clone();
+    s.c.state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            tx.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+                 INSERT INTO alert_evidence(alert_id, edge_id, boot, seq, ts, record_json)
+                 SELECT ?1, 'e', 'b', i, printf('2026-01-01T00:%02d:%02d.000000Z', i / 60, i % 60),
+                        json_object('answer_id', 'a' || i) FROM n",
+                [id, n],
+            )?;
+            tx.execute(
+                "INSERT INTO alert_evidence_answers(alert_id, answer_id, source, wire)
+                 SELECT alert_id, 'a' || seq, 'log', zeroblob(100) FROM alert_evidence WHERE alert_id = ?1",
+                [id],
+            )?;
+            tx.commit()?;
+            an.capture.recount(c)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+}
+
+/// Lowering `alerts.evidence_per_alert` shrinks an alert that holds more, with no new match: the
+/// first and the latest halves stay, with the answers they reference and every count, and the
+/// alert's view is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lowered_limit_shrinks_an_alert_without_a_new_match() {
+    let s = Setup::new(None).await;
+    let t0 = previous_hour(&s);
+    let (mut lines, mut aids) = (Vec::new(), Vec::new());
+    for i in 0..30u8 {
+        // Record 15, which goes, has the answer of record 0, which stays.
+        let n = if i == 15 { 0 } else { i };
+        let name = format!("h{n}.shrink.example");
+        let at = t0 + jiff::SignedDuration::from_secs(i64::from(i));
+        let wire = answer_wire(&name, &[], &[[192, 0, 2, n]]);
+        let (aid, answer) = answer_record("b-ev", 100 + u64::from(i), at, &wire);
+        if i != 15 {
+            lines.push(answer);
+        }
+        let mut q = allowed(&s, 1 + u64::from(i), at, &name, "tablet");
+        q["answer_id"] = json!(aid);
+        q["received_at"] = json!(common::logs::ts(at));
+        q["age_s"] = json!(0);
+        lines.push(q);
+        aids.push(aid);
+    }
+    s.post(lines).await;
+    let mut rx = s.c.state.events.subscribe();
+    let id = raise_shrink(&s).await;
+    listed_in_event(&mut rx, id).await.expect("the raise's event");
+    assert_eq!(live(&s, None, records(&s, t0)).await, 30);
+    listed_in_event(&mut rx, id).await.expect("the capture's event");
+    let answers = format!(
+        "SELECT coalesce(group_concat(answer_id, ','), '') FROM
+         (SELECT answer_id FROM alert_evidence_answers WHERE alert_id = {id} ORDER BY answer_id)"
+    );
+    assert_eq!(s.scalar_core::<String>(&answers).await.split(',').count(), 29);
+
+    set_limit(&s, 10).await;
+    trimmed(&s, id, 10).await;
+    listed_in_event(&mut rx, id)
+        .await
+        .expect("the trim lists the alert");
+    let ev = evidence_of(&s, id).await;
+    let kept: Vec<usize> = (0..5).chain(25..30).collect();
+    let names: Vec<String> = kept.iter().map(|i| format!("h{i}.shrink.example")).collect();
+    assert_eq!(qnames(&ev), names);
+    let mut want: Vec<&str> = kept.iter().map(|i| aids[*i].as_str()).collect();
+    want.sort_unstable();
+    assert_eq!(s.scalar_core::<String>(&answers).await, want.join(","));
+    assert_eq!(ev["counts"]["client"]["tablet"], 30, "{ev}");
+    assert_eq!(ev["counts"]["name"].as_object().unwrap().len(), 29);
+    assert_budget_exact(&s).await;
+}
+
+/// With the evidence storage full no copy is admitted, so none evicts another: lowering the limit
+/// still frees the room, `alert_evidence_full` clears and copying goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lowered_limit_makes_room_in_a_full_budget() {
+    let s = Setup::new(Some(
+        json!({"alerts": {"evidence_per_alert": 100000, "evidence_total_mib": 1}}),
+    ))
+    .await;
+    let rule = EvidenceRule {
+        domain: "fill.example".into(),
+        ..Default::default()
+    };
+    let id = raise(&s, "category_blocked:tablet:fill.example", rule)
+        .await
+        .unwrap();
+    let t0 = previous_hour(&s);
+    let at = |i: i64| t0 + jiff::SignedDuration::from_millis(i);
+    s.post((1..=300i64).map(|i| large(&s, i.unsigned_abs(), at(i))).collect())
+        .await;
+    let copied = live(&s, None, records(&s, t0)).await;
+    assert!((11..300).contains(&copied), "the budget is full: {copied}");
+    let full = check(&s).await.unwrap();
+    assert_eq!((full.0.as_str(), full.1.as_str()), ("open", "critical"));
+
+    set_limit(&s, 10).await;
+    trimmed(&s, id, 10).await;
+    assert_budget_exact(&s).await;
+    assert_eq!(check(&s).await.unwrap().0, "resolved");
+    s.post(vec![large(&s, 301, at(301))]).await;
+    let next: Vec<Rec> = records(&s, t0).into_iter().filter(|r| r.seq == 301).collect();
+    assert_eq!(live(&s, None, next).await, 1, "copied again");
+    assert_eq!(copies(&s, id).await, 10);
+}
+
+/// An alert with more copies than one step deletes shrinks to the limit all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lowered_limit_takes_as_many_steps_as_the_copies_need() {
+    let s = Setup::new(Some(json!({"alerts": {"evidence_per_alert": 100000}}))).await;
+    let id = raise_shrink(&s).await;
+    store_copies(&s, id, 2500).await;
+    set_limit(&s, 10).await;
+    trimmed(&s, id, 10).await;
+    let kept = "1,2,3,4,5,2496,2497,2498,2499,2500";
+    assert_eq!(
+        s.scalar_core::<String>(&format!(
+            "SELECT group_concat(seq, ',') FROM (SELECT seq FROM alert_evidence WHERE alert_id = {id} ORDER BY seq)"
+        ))
+        .await,
+        kept
+    );
+    assert_eq!(
+        s.scalar_core::<String>(&format!(
+            "SELECT group_concat(n, ',') FROM (SELECT CAST(substr(answer_id, 2) AS INTEGER) AS n
+             FROM alert_evidence_answers WHERE alert_id = {id} ORDER BY n)"
+        ))
+        .await,
+        kept
+    );
+    assert_budget_exact(&s).await;
+}
+
+/// A limit lowered just before core stops shrinks the alerts after the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_limit_lowered_before_a_restart_shrinks_the_alerts_after_it() {
+    let s = Setup::new(None).await;
+    let id = raise_shrink(&s).await;
+    store_copies(&s, id, 30).await;
+    s.c.stop.cancel();
+    let copy = tempfile::tempdir().unwrap();
+    common::snapshot_dir(s.c.dir.path(), copy.path());
+    common::set_settings(copy.path(), json!({"alerts": {"evidence_per_alert": 10}}));
+    let stop = tokio_util::sync::CancellationToken::new();
+    let opts = picket_core::run::StartOptions {
+        release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+        any_port: true,
+        clock_synced: Some(true),
+        disk_watch: false,
+        ..Default::default()
+    };
+    let (state, _info) = picket_core::run::start_with(copy.path(), stop.clone(), opts)
+        .await
+        .unwrap();
+    common::wait::poll("the restarted core trims the alert", || async {
+        let n: i64 = state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT count(*) FROM alert_evidence WHERE alert_id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        n == 10
+    })
+    .await;
+    stop.cancel();
+}
+
+/// A copy evicts two of an alert over the limit, so one a batch leaves there after the limit was
+/// lowered still shrinks with its matches. (The setting itself stays, so core trims nothing here.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_copy_shrinks_an_alert_over_the_limit() {
+    let s = Setup::new(None).await;
+    let id = raise_shrink(&s).await;
+    let t0 = previous_hour(&s);
+    let lines = (1..=16u64).map(|i| {
+        let at = t0 + jiff::SignedDuration::from_secs(i as i64);
+        allowed(&s, i, at, &format!("h{i:02}.shrink.example"), "tablet")
+    });
+    s.post(lines.collect()).await;
+    let mut recs = records(&s, t0);
+    let later = recs.split_off(12);
+    assert_eq!(live(&s, None, recs).await, 12);
+    assert_eq!(live_within(&s, None, later, 10).await, 4);
+    let names: Vec<String> = (1..=5)
+        .chain(12..=16)
+        .map(|i| format!("h{i:02}.shrink.example"))
+        .collect();
+    assert_eq!(qnames(&evidence_of(&s, id).await), names);
+    assert_budget_exact(&s).await;
 }
