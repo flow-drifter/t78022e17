@@ -1420,6 +1420,43 @@ async fn an_upstreams_servfail_is_logged_as_its_answer() {
     env.shutdown().await;
 }
 
+/// Issue #2589: the proof of a signed alias made from a wildcard reaches a client that validates, from
+/// the upstream and from the cache alike, when the alias's target is in another zone and has no data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wildcard_aliass_proof_reaches_the_client_fresh_and_cached() {
+    let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
+        let nsec = |owner: &str| Rr {
+            owner: owner.into(),
+            rtype: 47,
+            ttl: 300,
+            // The next name, and a type bitmap with A.
+            rdata: [wire("z.example"), vec![0, 1, 0x40]].concat(),
+        };
+        Act::Answer(Ans {
+            answers: vec![cname(&m.qname, "host.target.test", 300), rrsig(&m.qname, 5, 300)],
+            authority: vec![
+                nsec("a.example.com"),
+                rrsig("a.example.com", 47, 300),
+                soa("target.test", 300, 300),
+            ],
+            opt: true,
+            ..Default::default()
+        })
+    })
+    .await;
+    let env = start(one_upstream(&up, "udp"), |_| {}).await;
+    let q = Q::new("www.example.com", 28).dnssec();
+    for from in ["the upstream", "the cache"] {
+        let m = udp_q(env.dns(), &q).await;
+        let types: Vec<(String, u16)> = m.authority.iter().map(|r| (r.0.clone(), r.1)).collect();
+        let want = [("a.example.com", 47), ("a.example.com", 46), ("target.test", 6)];
+        assert_eq!(types, want.map(|(n, t)| (n.to_owned(), t)), "from {from}");
+        assert_eq!(m.types(), vec![5, 46], "from {from}");
+    }
+    assert_eq!(up.count(), 1);
+    env.shutdown().await;
+}
+
 /// Issue #2516: the rule `manual-allow` starts with lets the NAT64 name's answers pass a list of
 /// reserved networks, as FireHOL level 1 is, for that name alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
