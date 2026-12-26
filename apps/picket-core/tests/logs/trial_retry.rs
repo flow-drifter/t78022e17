@@ -295,6 +295,63 @@ async fn a_waiting_record_is_not_checked_for_a_trial_that_started_after_it() {
     assert_eq!((waiting().await, s.part::<i64>(at, found)), (0, 0));
 }
 
+/// A trial can run for longer than the configuration's history is kept. When it isn't known any more
+/// when it began, its waiting records are still checked once it has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_record_of_a_long_trial_is_checked_after_the_trial_ended() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = trial_new_setup(&time).await;
+    let at = time.now();
+    s.post(vec![s.q("b-long", 1, at, "new.example", "allow", Value::Null)])
+        .await;
+    s.drain().await;
+    time.advance(std::time::Duration::from_secs(1));
+    let ended = serde_json::json!({"id": "p1", "name": "p1", "block": ["b1"]});
+    common::bundles::put_entity(&s.c, "profiles", "p1", ended).await;
+    let forget = |c: &mut rusqlite::Connection| {
+        let of_profile = "entity = 'profile' AND entity_id = 'p1'";
+        c.execute_batch(&format!(
+            "DELETE FROM config_changes WHERE {of_profile}
+               AND id < (SELECT max(id) FROM config_changes WHERE {of_profile})"
+        ))?;
+        Ok::<_, anyhow::Error>(())
+    };
+    s.c.state.db.write(forget).await.unwrap();
+    give_trial_new_a_head(&s).await;
+    picket_core::logs::trial::retry_pending(&s.c.state).await.unwrap();
+    let found = "SELECT count(*) FROM would_blocks WHERE boot = 'b-long'";
+    let waiting: i64 = s.scalar_core("SELECT count(*) FROM trial_pending").await;
+    assert_eq!((waiting, s.part::<i64>(at, found)), (0, 1));
+}
+
+/// A record that waits for the bundle's own head, as the edge matched it with a deleted one's, is checked
+/// against that head once there is one, also when the trial has ended by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_record_with_a_deleted_bundles_match_is_checked_after_the_trial_ended() {
+    use serde_json::json;
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    let old = common::bundles::settle(&s.c, "trial-b").await.expect("a head");
+    create_again(&s, "trial-b").await;
+    let at = time.now();
+    let mut r = s.q("b-both", 1, at, "trial.example", "allow", Value::Null);
+    r["trials"] = json!([{"bundle": "trial-b", "head": old, "stage": "query", "key": "trial.example"}]);
+    s.post(vec![r]).await;
+    s.drain().await;
+    let waiting = async || s.scalar_core::<i64>("SELECT count(*) FROM trial_pending").await;
+    assert_eq!(waiting().await, 1, "the bundle has no head of its own yet");
+    time.advance(std::time::Duration::from_secs(1));
+    let ended = json!({"id": "p1", "name": "p1", "block": ["b1"]});
+    common::bundles::put_entity(&s.c, "profiles", "p1", ended).await;
+    common::bundles::save(&s.c, "f-trial", "||trial.example^\n||more.example^\n").await;
+    common::bundles::build(&s.c, "trial-b")
+        .await
+        .expect("its own head");
+    picket_core::logs::trial::retry_pending(&s.c.state).await.unwrap();
+    let found = format!("SELECT count(*) FROM would_blocks WHERE boot = 'b-both' AND head_id <> '{old}'");
+    assert_eq!((waiting().await, s.part::<i64>(at, &found)), (0, 1));
+}
+
 /// An edge whose config is held runs a trial's deleted bundle on, and reports what it matched. For the
 /// trial of a bundle created since with the id, core goes by that bundle's own head.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
