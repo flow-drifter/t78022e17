@@ -1322,7 +1322,7 @@ impl<'a> Ctx<'a> {
                         group: Arc::clone(group),
                     };
                 }
-                stale_candidate = Some((entry, age));
+                stale_candidate = Some(entry);
             }
             Lookup::Miss => {}
         }
@@ -1385,25 +1385,32 @@ impl<'a> Ctx<'a> {
                     group: Arc::clone(group),
                 }
             }
-            Err(fail) => match stale_candidate {
+            Err(fail) => {
                 // RFC 8767: stale data when every upstream fails, negative answers included (an
-                // NXDOMAIN with EDE 19), never to a DO client.
-                Some((entry, age)) if !client_do => {
-                    m.stale_served.fetch_add(1, Relaxed);
-                    Got::Answer {
-                        entry,
-                        age,
-                        stale: Some(fail.cause.as_str()),
-                        cached: true,
-                        ms: 0,
-                        group: Arc::clone(group),
+                // NXDOMAIN with EDE 19), never to a DO client. Judged now: the entry may have
+                // passed `stale_max_s` while the upstreams were asked.
+                let stale = stale_candidate.filter(|_| !client_do).and_then(|entry| {
+                    let age = entry.servable_age(Instant::now(), settings.stale_max_s)?;
+                    Some((entry, age))
+                });
+                match stale {
+                    Some((entry, age)) => {
+                        m.stale_served.fetch_add(1, Relaxed);
+                        Got::Answer {
+                            entry,
+                            age,
+                            stale: Some(fail.cause.as_str()),
+                            cached: true,
+                            ms: 0,
+                            group: Arc::clone(group),
+                        }
                     }
+                    None => Got::Fail {
+                        cause: fail.cause,
+                        group: Arc::clone(group),
+                    },
                 }
-                _ => Got::Fail {
-                    cause: fail.cause,
-                    group: Arc::clone(group),
-                },
-            },
+            }
         }
     }
 
