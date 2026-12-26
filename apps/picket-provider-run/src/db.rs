@@ -572,7 +572,8 @@ pub fn record_unchanged(tx: &Transaction<'_>, file: &str, now: Timestamp) -> Res
 
 /// A line of a list file.
 pub enum Line<'a> {
-    /// A line kept as a record (trimmed), and what it gives in a `suricata` file.
+    /// A line kept as a record (trimmed), and what it gives in a `suricata` file. A rule there that its
+    /// publisher ships commented out is one too: core keeps it as a disabled signature.
     Entry(&'a str, Gives),
     /// A comment's text after its marker.
     Comment(&'a str),
@@ -602,6 +603,12 @@ pub fn for_each_line<R: BufRead>(
             continue;
         }
         match picket_rules::formats::comment_body(rules, text) {
+            Some(body)
+                if format == FeedFormat::Suricata
+                    && picket_rules::suricata::parse_disabled_signature(body).is_some() =>
+            {
+                f(Line::Entry(text, gives))?;
+            }
             Some(body) => {
                 // As picket-rules counts an adblock list's conditionals.
                 if format == FeedFormat::Adblock && text.starts_with('!') {

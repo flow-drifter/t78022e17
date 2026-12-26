@@ -623,6 +623,37 @@ async fn a_suricata_export_keeps_what_its_lines_give() {
     }
 }
 
+/// A rule its publisher ships commented out is kept: core stores it as a disabled signature. Other
+/// comments aren't.
+#[tokio::test]
+async fn a_disabled_suricata_rule_is_kept() {
+    let srv = TestServer::start(&["lists.example"], |_| Reply::status(404)).await;
+    let r = runner(&srv, &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let (db, list) = (dir.path().join("x.sqlite"), dir.path().join("et.txt"));
+    let dated = "# picket-first-seen: 2021-06-01T00:00:00.000000Z\n";
+    let rules = "# alert ip 192.0.2.1 any -> any any (sid:1;)\nalert ip 192.0.2.2 any -> any any (sid:2;)\n";
+    std::fs::write(&list, format!("{dated}# Emerging rules\n{rules}")).unwrap();
+    let args = [
+        "import",
+        "--db",
+        s(&db),
+        "--file",
+        "et",
+        "--format",
+        "suricata",
+        s(&list),
+    ];
+    assert_eq!(
+        run(&r, &args).await.unwrap(),
+        "imported 2 lines into et (2 new)\n"
+    );
+    let text = run(&r, &["export", "--db", s(&db), "--file", "et"])
+        .await
+        .unwrap();
+    assert_eq!(text, format!("{dated}{rules}# picket-first-seen: none\n"));
+}
+
 #[tokio::test]
 async fn import_takes_dates_from_directives_or_the_command_and_the_earliest_wins() {
     let srv = TestServer::start(&["lists.example"], |_| Reply::status(404)).await;
