@@ -11409,7 +11409,8 @@ export type TrialPartial = {
 export type TrialPromote = {
     /**
      * The block bundle the trial bundle's feeds join (those it doesn't hold already): every
-     * profile blocking with it enforces them. Not a bundle a trial created.
+     * profile blocking with it enforces them. Not a bundle a trial created, nor one that holds a
+     * feed of the trial for fewer rule types.
      */
     into: string;
 };
@@ -19513,7 +19514,7 @@ export type PromoteProfileTrialErrors = {
      */
     409: Error;
     /**
-     * `invalid`: `into` isn't another block bundle, or is one a trial created; `validation`: the configuration after the change would be invalid. Nothing changed.
+     * `invalid`: `into` isn't another block bundle, is one a trial created, or holds a feed of the trial for fewer rule types; `validation`: the configuration after the change would be invalid. Nothing changed.
      */
     422: Error;
     /**
