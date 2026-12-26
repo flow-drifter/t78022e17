@@ -118,6 +118,14 @@ function retentionNote(op: RecoveryOperation): ReactNode {
       </>
     );
   }
+  if (op.phase === "completed" && op.awaiting_clock) {
+    return (
+      <>
+        Previous state (<code>recovery/previous/{escapeControl(op.id)}</code>) is kept. The{" "}
+        {upgrade ? "72 hours" : "7 days"} it is kept for start once Core's clock is synchronised.
+      </>
+    );
+  }
   if (op.phase === "completed") {
     return "Previous state copy has already been retired.";
   }
@@ -227,7 +235,7 @@ function OperationHistoryRow({ op }: Readonly<{ op: RecoveryOperation }>) {
       <div>
         <div>
           <strong>{operationTitle(op)}</strong> · <code>{escapeControl(op.id)}</code> ·{" "}
-          {timestamp(op.finished_at ?? op.updated_at, undefined, { inline: true })}
+          {timestamp(op.updated_at, undefined, { inline: true })}
         </div>
         <p>{outcomeSummary(op)}</p>
         {op.error && <p>{escapeControl(op.error)}</p>}
@@ -563,7 +571,8 @@ function OfflineRecoverySection({
           <>
             Replace <code>&lt;data-dir&gt;</code>, the archive path, and <code>&lt;version&gt;</code> with your host
             paths and matching image tag. Ensure the mounted data directory and archive are readable by the container
-            user (UID/GID <code>7443:7443</code> by default).
+            user (UID/GID <code>7443:7443</code> by default). Use the same <code>--network</code> and <code>-v</code>{" "}
+            options as your Core container: <code>recover</code> checks listener addresses and TLS files as it sees them.
           </>
         ) : (
           <>

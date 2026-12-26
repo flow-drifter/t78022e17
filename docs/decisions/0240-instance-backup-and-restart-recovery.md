@@ -167,7 +167,8 @@ earlier recoveries keep: a parked instance within its window, and the instance a
 placed (`recovery/failed/`, 7 days). The parked instance is kept for 7 days after a completed
 recovery, or until the next recovery is confirmed: within its 7 days, an earlier one's parked
 instance stays through that recovery's install and first start, so a failed recovery doesn't
-remove it. Later refused recoveries don't shorten that (the history keeps its operation while it
+remove it. These times start, and end, only while core's clock is synchronised
+(`recovery::retire`, run by retention): a wrong clock would delete an instance too early. Later refused recoveries don't shorten that (the history keeps its operation while it
 lasts). Compression doesn't reduce any of this.
 
 **Compatibility.** A release restores only backups of its own `core.db` schema version, as `run`
