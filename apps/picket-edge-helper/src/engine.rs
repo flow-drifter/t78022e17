@@ -2863,6 +2863,41 @@ mod tests {
         }
     }
 
+    /// A set of Picket's name is used only when it can hold what Picket puts there.
+    #[test]
+    fn a_set_of_another_kind_is_not_used() {
+        let d = &SETS[0];
+        let made = SetHeader {
+            name: d.name.into(),
+            type_name: d.set_type.name().into(),
+            family: Some(d.family),
+            maxelem: Some(d.maxelem),
+            timeout: d.timeout,
+            ..SetHeader::default()
+        };
+        assert!(compatible(&made, d));
+        // An old kernel doesn't tell its size.
+        assert!(compatible(
+            &SetHeader {
+                maxelem: None,
+                ..made.clone()
+            },
+            d
+        ));
+        let changes: [fn(&mut SetHeader); 5] = [
+            |h| h.type_name = "hash:ip".into(),
+            |h| h.family = Some(SetFamily::Inet6),
+            |h| h.family = None,
+            |h| h.timeout = None,
+            |h| h.maxelem = Some(10),
+        ];
+        for change in changes {
+            let mut other = made.clone();
+            change(&mut other);
+            assert!(!compatible(&other, d), "{other:?}");
+        }
+    }
+
     /// Every interface's entry repeats its set, so a family's entries share one budget: past
     /// it, an entry is `too_large` rather than part of a frame too big to send.
     #[test]

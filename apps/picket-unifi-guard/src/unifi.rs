@@ -2576,6 +2576,52 @@ mod tests {
     };
     use crate::state::{ControllerLock, acquire_controller_lock, try_acquire_controller_lock};
 
+    /// UniFi takes the first rule that matches, so an allow rule after any block rule does nothing.
+    #[test]
+    fn allow_rules_count_only_before_every_block_rule() {
+        let allow =
+            |index: i64| json!({"_id": format!("allow-{index}"), "exclude": true, "rule_index": index});
+        let block = |index: i64| json!({"_id": format!("block-{index}"), "rule_index": index});
+        for (rules, foreign, first) in [
+            (vec![], None, true),
+            (vec![allow(5)], None, true),
+            (vec![block(5)], Some(1), true),
+            (vec![allow(1), allow(2), block(3)], None, true),
+            (vec![allow(1), allow(4), block(3)], None, false),
+            (vec![allow(1), allow(2), block(3)], Some(4), true),
+            (vec![allow(1), allow(3), block(4)], Some(2), false),
+            (vec![allow(2)], Some(2), false),
+        ] {
+            let managed: Vec<&Value> = rules.iter().collect();
+            assert_eq!(
+                allows_come_first(&managed, foreign),
+                first,
+                "{rules:?} {foreign:?}"
+            );
+        }
+
+        let mut ledger = StateLedger::new(ManagedOwner::Guard);
+        for id in ["allow-1", "allow-3", "block-2"] {
+            ledger.record_resource(TrackedResource {
+                logical_key: format!("nat:{id}"),
+                kind: ResourceKind::NatRule,
+                unifi_id: id.into(),
+                name: None,
+                site: None,
+                marker: None,
+                released: false,
+                extra: BTreeMap::new(),
+            });
+        }
+        let rules = [allow(1), block(2), allow(3), allow(0)];
+        let managed: Vec<&Value> = rules.iter().collect();
+        let kept =
+            |foreign| -> Vec<String> { allows_to_keep(&managed, foreign, &ledger).into_keys().collect() };
+        assert!(kept(None).is_empty());
+        assert_eq!(kept(Some(3)), ["nat:allow-1"]);
+        assert_eq!(kept(Some(4)), ["nat:allow-1", "nat:allow-3"]);
+    }
+
     /// The shared fake controller, with the one site the guard manages.
     struct FakeUnifi(State);
 

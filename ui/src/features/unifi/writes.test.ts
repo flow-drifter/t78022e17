@@ -11,6 +11,9 @@ import {
   isWritePendingCompleteRead,
   MAX_UNIFI_NAME_BYTES,
   validateUnifiName,
+  WRITE_POLL_MAX_AGE_MS,
+  writeMatchesMember,
+  writeOpsEqual,
 } from "./writes";
 
 const T0 = "2026-12-19T10:00:00Z";
@@ -369,6 +372,60 @@ describe("UniFi write classification and validation", () => {
         edgeUnifi: makeEdgeStatus({ state: "pending" }),
       }).kind,
     ).toBe("awaiting_activation");
+  });
+
+  it("tells the same change from another one", () => {
+    const [mac, other] = ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"];
+    const profiles = (over: object = {}) => ({ set_profiles: { kind: "client_group" as const, mac, profile: "kids", allowed: ["home", "work"], ...over } });
+    const renameClient = (m: string, name: string) => ({ rename_client: { mac: m, name } });
+    const renameDevice = (m: string, name: string) => ({ rename_device: { mac: m, name } });
+    const remove = (m: string, group: string) => ({ remove_member: { mac: m, group } });
+    for (const [a, b] of [
+      [profiles(), profiles({ mac: mac.toUpperCase(), allowed: ["work", "home", "kids", "none", "home"] })],
+      [profiles({ profile: null, allowed: [] }), profiles({ profile: undefined, allowed: undefined })],
+      [renameClient(mac, "Tablet"), renameClient(mac.toUpperCase(), "Tablet")],
+      [renameDevice(mac, "Hall"), renameDevice(mac.toUpperCase(), "Hall")],
+      [remove(mac, "g1"), remove(mac.toUpperCase(), "g1")],
+    ] as const) {
+      expect(writeOpsEqual(a, b), JSON.stringify(b)).toBe(true);
+    }
+    for (const [a, b] of [
+      [profiles(), profiles({ mac: other })],
+      [profiles(), profiles({ profile: "guests" })],
+      [profiles(), profiles({ allowed: ["home"] })],
+      [profiles(), profiles({ allowed: ["home", "guests"] })],
+      [renameClient(mac, "Tablet"), renameClient(other, "Tablet")],
+      [renameClient(mac, "Tablet"), renameClient(mac, "Phone")],
+      [renameDevice(mac, "Hall"), renameDevice(other, "Hall")],
+      [renameDevice(mac, "Hall"), renameDevice(mac, "Attic")],
+      [remove(mac, "g1"), remove(other, "g1")],
+      [remove(mac, "g1"), remove(mac, "g2")],
+      [renameClient(mac, "Tablet"), renameDevice(mac, "Tablet")],
+    ] as const) {
+      expect(writeOpsEqual(a, b), JSON.stringify([a, b])).toBe(false);
+    }
+    const w = makeWrite({ id: "w1", op: remove(mac, "g1") });
+    expect(writeMatchesMember(w, "e1", mac.toUpperCase(), "g1")).toBe(true);
+    expect(writeMatchesMember(w, "e2", mac, "g1")).toBe(false);
+    expect(writeMatchesMember(w, "e1", other, "g1")).toBe(false);
+    expect(writeMatchesMember(w, "e1", mac, "g2")).toBe(false);
+    expect(writeMatchesMember(makeWrite({ id: "w2", op: renameClient(mac, "g1") }), "e1", mac, "g1")).toBe(false);
+  });
+
+  it("asks often for an unconfirmed change only until the gateway's own times pass the bound", () => {
+    const at = (ms: number) => new Date(Date.parse(T0) + ms).toISOString();
+    const write = makeWrite({ id: "w1", op: { rename_client: { mac: "aa:bb:cc:dd:ee:01", name: "Tablet" } }, state: "accepted", reported_at: T0 });
+    const later = (edge: string, ms: number) =>
+      makeWrite({ id: "w2", edge, op: { rename_client: { mac: "aa:bb:cc:dd:ee:02", name: "Phone" } }, state: "failed", requested_at: at(ms) });
+    const bound = WRITE_POLL_MAX_AGE_MS;
+    expect(hasPendingUnifiWrites([write, later("e1", bound - 1)])).toBe(true);
+    expect(hasPendingUnifiWrites([write, later("e1", bound)])).toBe(false);
+    expect(hasPendingUnifiWrites([write, later("e2", bound)])).toBe(true);
+    // A controller read rarely gives its changes two reads' time.
+    const slow = makeEdgeStatus();
+    slow.controller.refresh_s = 3600;
+    expect(hasPendingUnifiWrites([write, later("e1", 7_200_000 - 1)], [slow])).toBe(true);
+    expect(hasPendingUnifiWrites([write, later("e1", 7_200_000)], [slow])).toBe(false);
   });
 
   it("validates UniFi names against control characters and 128-byte UTF-8 cap, and describes operations", () => {

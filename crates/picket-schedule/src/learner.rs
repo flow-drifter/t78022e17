@@ -1234,6 +1234,80 @@ mod tests {
         assert!(late <= DORMANT_MAX);
     }
 
+    /// A check of a sibling's that finds nothing leaves a feed's earlier ask alone.
+    #[test]
+    fn a_check_without_a_change_never_moves_an_ask_later() {
+        for (pending, fresh, t, changed, next) in [
+            (Some(20), 30, 10, false, 20),
+            (Some(20), 30, 10, true, 30),
+            (Some(20), 15, 10, false, 15),
+            (Some(10), 30, 10, false, 30),
+            (Some(5), 30, 10, false, 30),
+            (None, 30, 10, false, 30),
+        ] {
+            assert_eq!(
+                respace(pending, fresh, t, changed),
+                next,
+                "{pending:?} {fresh} {changed}"
+            );
+        }
+    }
+
+    /// The interval grows with the quiet time only after two days, and up to 6 h.
+    #[test]
+    fn the_safety_interval_follows_the_quiet_time() {
+        let t0 = 1_800_000_000.0;
+        let check = |t: f64, exact: Vec<f64>| Obs {
+            t,
+            exact,
+            interval: false,
+            history: false,
+        };
+        // Quiet since the last change, or without one since the first check.
+        for seen in [
+            vec![check(t0 - 30.0 * DAY, vec![]), check(t0, vec![t0])],
+            vec![check(t0, vec![])],
+        ] {
+            let l = Learner::replay(&seen);
+            for (quiet, interval) in [(0.0, H), (47.0 * H, H), (50.0 * H, 5.0 * H), (90.0 * H, 6.0 * H)] {
+                assert!(
+                    (l.safety(t0 + quiet) - interval).abs() < 1.0,
+                    "{quiet}: {}",
+                    l.safety(t0 + quiet)
+                );
+            }
+        }
+    }
+
+    /// How often a feed changed in the last week, in words.
+    #[test]
+    fn the_words_say_how_often_a_feed_changes() {
+        let t0 = 1_800_000_000.0;
+        let words = |days_ago: &[f64]| {
+            let check = |t: f64, exact: Vec<f64>| Obs {
+                t,
+                exact,
+                interval: false,
+                history: false,
+            };
+            let exact = days_ago.iter().map(|d| t0 - d * DAY).collect();
+            Learner::replay(&[check(t0 - 10.0 * DAY, vec![]), check(t0, exact)]).describe(t0)
+        };
+        for (days_ago, freq) in [
+            (vec![], "no change in the last week"),
+            (vec![7.5], "no change in the last week"),
+            (vec![7.5, 6.5, 3.0], "about 2 changes a week"),
+            (vec![6.5, 5.5, 4.5, 3.5, 2.5, 1.5], "about 6 changes a week"),
+            (
+                (0..21).rev().map(|i| f64::from(i) / 3.0).collect(),
+                "about 3 changes a day",
+            ),
+        ] {
+            let said = words(&days_ago);
+            assert!(said.ends_with(&format!("; {freq}")), "{days_ago:?}: {said}");
+        }
+    }
+
     #[test]
     fn interval_changes_and_bounds() {
         let mut l = Learner::new();

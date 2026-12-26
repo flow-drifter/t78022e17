@@ -1514,6 +1514,117 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Only a missing file counts as no record. One that can't be read or isn't a plain file may
+    /// hold what the owner made on the controller and the host.
+    #[test]
+    fn a_ledger_or_host_file_that_cant_be_read_is_not_a_missing_one() {
+        let dir = tmp_dir("unreadable");
+        // A good record, but not at a path of its own.
+        let file = dir.join("file");
+        StateLedger::new(ManagedOwner::Guard)
+            .save_atomic(&file, 0o600)
+            .unwrap();
+        let written = fs::read(&file).unwrap();
+        assert!(StateLedger::load(&file, ManagedOwner::Guard).is_ok());
+        // Not found, but for another reason than that it is missing: its parent is a file.
+        let below = file.join("unifi-state.json");
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let mut full = StateLedger::new(ManagedOwner::Guard);
+        full.backstop_snat_targets.insert("192.0.2.1".parse().unwrap());
+        for path in [&below, &link, &dir] {
+            assert!(StateLedger::load(path, ManagedOwner::Guard).is_err(), "{path:?}");
+            assert!(full.save_atomic(path, 0o600).is_err(), "{path:?}");
+            assert!(
+                StateLedger::new(ManagedOwner::Guard)
+                    .save_or_remove_atomic(path, 0o600)
+                    .is_err(),
+                "{path:?}"
+            );
+        }
+        assert_eq!(fs::read(&file).unwrap(), written);
+        let missing = dir.join("missing.json");
+        assert_eq!(
+            StateLedger::load(&missing, ManagedOwner::Guard).unwrap(),
+            StateLedger::new(ManagedOwner::Guard)
+        );
+
+        let entry = |path: &Path| TrackedHostFile {
+            logical_key: "nginx:csp".into(),
+            path: path.to_string_lossy().into_owned(),
+            sha256: sha256_hex(&written),
+            lifecycle: FileLifecycle::Persistent,
+            extra: BTreeMap::new(),
+        };
+        assert!(check_tracked_host_file(&entry(&below)).is_err());
+        for changed in [&link, &dir] {
+            assert_eq!(
+                check_tracked_host_file(&entry(changed)).unwrap(),
+                TrackedFileStatus::ModifiedExternally { actual_sha256: None }
+            );
+        }
+        let scan = |dir: &Path| {
+            let watched = WatchedDir {
+                dir,
+                filename_prefixes: &["link"],
+                scan_service_dropin_dirs: false,
+            };
+            find_untracked_host_files(&[watched], &[]).map(|found| found.len())
+        };
+        assert!(scan(&below).is_err());
+        assert_eq!(scan(&file).unwrap(), 0);
+        assert_eq!(scan(&missing).unwrap(), 0);
+        assert_eq!(scan(&dir).unwrap(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Entries are told apart by kind and id, and host files by their path.
+    #[test]
+    fn a_removal_takes_only_the_named_entry() {
+        let mut ledger = StateLedger::new(ManagedOwner::Guard);
+        let resource = |key: &str, kind: ResourceKind, id: &str| TrackedResource {
+            logical_key: key.into(),
+            kind,
+            unifi_id: id.into(),
+            name: None,
+            site: None,
+            marker: None,
+            released: false,
+            extra: BTreeMap::new(),
+        };
+        ledger.record_resource(resource("a", ResourceKind::NatRule, "1"));
+        ledger.record_resource(resource("a", ResourceKind::FirewallGroup, "1"));
+        ledger.record_resource(resource("b", ResourceKind::NatRule, "2"));
+        let found = |l: &StateLedger, key, kind| l.find_resource(key, kind).map(|r| r.unifi_id.clone());
+        assert_eq!(found(&ledger, "b", ResourceKind::NatRule).as_deref(), Some("2"));
+        assert_eq!(found(&ledger, "b", ResourceKind::FirewallGroup), None);
+        assert!(!ledger.remove_resource(ResourceKind::FirewallGroup, "2"));
+        assert!(ledger.remove_resource(ResourceKind::NatRule, "1"));
+        let left: Vec<_> = ledger
+            .resources
+            .iter()
+            .map(|r| (r.kind, r.unifi_id.as_str()))
+            .collect();
+        assert_eq!(
+            left,
+            [(ResourceKind::FirewallGroup, "1"), (ResourceKind::NatRule, "2")]
+        );
+
+        for path in ["/a", "/b"] {
+            ledger.record_host_file(TrackedHostFile {
+                logical_key: "nginx".into(),
+                path: path.into(),
+                sha256: String::new(),
+                lifecycle: FileLifecycle::Persistent,
+                extra: BTreeMap::new(),
+            });
+        }
+        assert!(!ledger.remove_host_file("/c"));
+        assert!(ledger.remove_host_file("/a"));
+        assert_eq!(ledger.host_files.len(), 1);
+        assert_eq!(ledger.host_files[0].path, "/b");
+    }
+
     #[test]
     fn save_or_remove_deletes_file_when_empty() {
         let dir = tmp_dir("remove-empty");

@@ -163,6 +163,46 @@ describe("the form's own checks", () => {
     expect(Object.keys(validateProfile(hidden, ctx)).sort()).toEqual(["block_response.ttl", "ttl.max", "ttl.min"]);
   });
 
+  it("accepts every limit's ends and nothing past them", () => {
+    const shown = { ...base(), temporary_allows: { self_service: true, ips: false, max_duration: "1h" }, lookup_providers: [{ provider: "p", timing: "before_answer" }] } as unknown as ProfileValues;
+    const problems = (over: object) => Object.keys(validateProfile({ ...shown, ...over }, ctx));
+    const allows = (max_duration: string) => ({ temporary_allows: { ...shown.temporary_allows, max_duration } });
+    const reply = (ttl: number) => ({ block_response: { ...shown.block_response, ttl } });
+    for (const good of [
+      { before_answer_budget_ms: 1 },
+      { before_answer_budget_ms: 10_000 },
+      reply(0),
+      reply(86_400),
+      allows("0s"),
+      allows("60s"),
+      allows("72h"),
+      { ttl: { min: 0, max: 604_800 } },
+      { ttl: { min: 604_800, max: 604_800 } },
+      { name: "n".repeat(128) },
+      { trial_bundles: Array.from({ length: 64 }, (_, i) => `b${i}`) },
+    ]) {
+      expect(problems(good), JSON.stringify(good)).toEqual([]);
+    }
+    for (const [over, field] of [
+      [{ before_answer_budget_ms: 0 }, "before_answer_budget_ms"],
+      [{ before_answer_budget_ms: 10_001 }, "before_answer_budget_ms"],
+      [{ before_answer_budget_ms: 1.5 }, "before_answer_budget_ms"],
+      [reply(-1), "block_response.ttl"],
+      [reply(86_401), "block_response.ttl"],
+      [allows("59s"), "temporary_allows.max_duration"],
+      [allows("72h1s"), "temporary_allows.max_duration"],
+      [{ ttl: { min: 0, max: 604_801 } }, "ttl.max"],
+      [{ ttl: { min: 11, max: 10 } }, "ttl.max"],
+      [{ name: "n".repeat(129) }, "name"],
+      [{ name: "  " }, "name"],
+      [{ upstream_group: "" }, "upstream_group"],
+      [{ lookup_providers: [{ provider: "", timing: "before_answer" }] }, "lookup_providers"],
+      [{ trial_bundles: Array.from({ length: 65 }, (_, i) => `b${i}`) }, "trial_bundles"],
+    ] as const) {
+      expect(problems(over), JSON.stringify(over)).toEqual([field]);
+    }
+  });
+
   it("says why the form shows no control for a field, by the choice that would show it", () => {
     const v = base();
     expect(hiddenWhy("before_answer_budget_ms", v)).toBe("not shown while no lookup provider is asked before answering");
