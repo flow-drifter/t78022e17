@@ -361,6 +361,22 @@ pub async fn on_write(
     .unwrap();
 }
 
+/// Checks that a queue whose writes fail, counted by `tries`, makes one try per
+/// [`FAILED_WAIT`](picket_core::queues::FAILED_WAIT) of the manual clock `time`, and goes on trying.
+pub async fn one_try_per_wait(time: &picket_core::clock::ManualTime, tries: &std::sync::atomic::AtomicUsize) {
+    let tries = || tries.load(std::sync::atomic::Ordering::SeqCst);
+    let mut waits = 0;
+    while waits < 3 || tries() < 3 {
+        wait::poll("the first try", || async { tries() > 0 }).await;
+        // The clock stands still: a queue that its own release wakes would try many times by now.
+        let more = wait::poll_within(Duration::from_millis(300), || async { tries() > waits + 1 }).await;
+        assert!(!more, "{} tries within {waits} waits", tries());
+        assert!(waits < 200, "no further try: {}", tries());
+        time.advance(picket_core::queues::FAILED_WAIT);
+        waits += 1;
+    }
+}
+
 /// Holds core.db's writer with a task of its own (once this returns, it holds it) until `go` is
 /// sent, 30 s at most: what is queued behind it waits. Queued when first polled.
 pub async fn hold_writer(
