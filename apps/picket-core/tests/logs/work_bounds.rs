@@ -361,7 +361,7 @@ fn the_trial_retry_never_scans_the_waiting_rows() {
                 picket_core::logs::trial::READY_SQL
             ))
             .unwrap();
-        st.query_map(rusqlite::params![512, "[\"2026-01-01T00\"]"], |r| {
+        st.query_map(rusqlite::params![512, "[\"2026-01-01T00\"]", "[]"], |r| {
             r.get::<_, String>(3)
         })
         .unwrap()
