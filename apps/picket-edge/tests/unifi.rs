@@ -5113,9 +5113,20 @@ mod nat_rules {
         );
         assert_eq!(allow_policies(&f), policies);
 
-        // Without the order, nothing shows the policy is above a `Block All`.
-        f.with(|s| s.fail = [("/policies/ordering".into(), 403)].into());
+        // Without the order, nothing shows the policy is above a `Block All`. The key is refused for
+        // every pair of zones alike, so only the first is asked about.
+        f.with(|s| {
+            s.fail = [("/policies/ordering".into(), 403)].into();
+            s.requests.clear();
+        });
         let out = reconcile(&c, "default", &out.tracked, &redirects, &AlwaysGate).await;
+        let asked = f.with(|s| {
+            s.requests
+                .iter()
+                .filter(|(_, p)| p.contains("/policies/ordering"))
+                .count()
+        });
+        assert_eq!(asked, 1);
         let blocked = out.redirects_blocked.unwrap();
         assert_eq!(blocked[0].networks, ["Kids"], "{blocked:?}");
         assert!(blocked[0].why.contains("forbidden"), "{blocked:?}");
