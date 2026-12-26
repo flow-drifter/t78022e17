@@ -356,6 +356,83 @@ async fn wait_saved(source: &Running) {
     );
 }
 
+/// The new version starts from the filters on disk, so the edge hands over only with every file of
+/// theirs there: each one missing, or a folder in its place, holds the update off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_waits_for_every_stored_filter_file() {
+    use picket_bundle::head::{Head, RICH};
+    use picket_edge::release::{pending_path, update_command};
+
+    fn files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                files(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let d = dirs();
+    let core = MockCore::start().await;
+    let source = serving(&d, &core, &up, false).await;
+    let edge = &source.edge;
+    wait_saved(&source).await;
+    // Places the filters now: the edge's first round of its own would put back what goes missing
+    // below.
+    edge.bundles.follow_locations(edge).await;
+    let mut stored = Vec::new();
+    for bundle in ["a", "b"] {
+        files(&edge.layout.bundles_dir().join(bundle), &mut stored);
+    }
+    // Not needed: one of two copies of `rich.json`, which bundles may share, and the overrides, which
+    // only make a later change of the bundle cheaper.
+    let heads: Vec<Head> = stored
+        .iter()
+        .filter_map(|f| Head::from_bytes(&fs::read(f).unwrap()).ok())
+        .collect();
+    assert_eq!(heads.len(), 2);
+    let needed = |f: &Path| {
+        let name = f.file_name().unwrap();
+        let copies = stored.iter().filter(|x| x.file_name() == Some(name)).count();
+        !heads.iter().any(|h| {
+            h.overrides.as_ref().is_some_and(|o| name == o.blob.as_str())
+                || (copies > 1 && h.segment(RICH).is_some_and(|id| name == id))
+        })
+    };
+    let stored: Vec<_> = stored.iter().filter(|f| needed(f)).collect();
+    assert!(stored.len() >= 4, "{stored:?}");
+    let aside = d.data.with_file_name("aside");
+    for file in stored {
+        for folder in [false, true] {
+            fs::rename(file, &aside).unwrap();
+            if folder {
+                fs::create_dir(file).unwrap();
+            }
+            let error = update_command(edge, true)
+                .await
+                .expect_err(&file.display().to_string());
+            assert!(
+                format!("{error:#}").contains("missing"),
+                "{}: {error:#}",
+                file.display()
+            );
+            assert!(!d.data.join("complete").exists());
+            if folder {
+                fs::remove_dir(file).unwrap();
+            }
+            fs::rename(&aside, file).unwrap();
+            // As the updater does once it has lost the stream.
+            fs::remove_file(pending_path(edge)).unwrap();
+        }
+    }
+    assert_eq!(update_command(edge, true).await.unwrap()["handed_off"], true);
+    source.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stale_restart_selection_defers_handoff_until_repaired() {
     use picket_edge::release::update_command;

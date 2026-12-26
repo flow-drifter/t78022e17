@@ -3427,6 +3427,17 @@ mod tests {
             "no opt-out",
             reply(RecordType::A, &[matching(ZONE, &apex), covering(gap, false)]),
         );
+        // The end of a range is a name with an NSEC3 of its own, which the reply left out.
+        no(
+            "the range ends at the next name",
+            reply(
+                RecordType::A,
+                &[
+                    matching(ZONE, &apex),
+                    nsec3(&near(&hash(gap), false), hash(gap), true, &[], ZONE, ZONE),
+                ],
+            ),
+        );
         no(
             "the next name isn't covered",
             reply(RecordType::A, &[matching(ZONE, &apex), covering(NAME, true)]),
@@ -3452,6 +3463,15 @@ mod tests {
                     &[matching(ZONE, &apex), matching(gap, types), covering(NAME, true)],
                 ),
             );
+        }
+        // The zone's last range goes on at its first owner.
+        for (owner, next) in [
+            (near(&hash(gap), false), vec![0; 20]),
+            (vec![0xff; 20], near(&hash(gap), true)),
+        ] {
+            let last = nsec3(&owner, next, true, &[], ZONE, ZONE);
+            let (q, m) = reply(RecordType::A, &[matching(ZONE, &apex), last]);
+            assert!(opt_out_gap(&q, &m));
         }
         // An ancestor that exists and isn't one: the range must cover the name below that.
         let (q, m) = reply(RecordType::A, &[matching(gap, &[]), covering(NAME, true)]);

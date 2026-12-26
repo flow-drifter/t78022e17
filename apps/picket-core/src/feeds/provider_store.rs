@@ -551,3 +551,41 @@ pub(crate) fn enabled_source_gen(c: &Connection, provider: &str) -> Result<Optio
     .optional()
     .context("read the provider's source generation")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A module's own secret never shows in a log or a check record, once it was stored or read.
+    #[test]
+    fn a_providers_own_secrets_are_masked() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(TABLES).unwrap();
+        let masked = |name: &str, value: &str| {
+            picket_lookup::secrets::redact_resolved(&format!("got {value} back"))
+                == format!("got ${{secret:provider:{name}}} back")
+        };
+        put_secret(
+            &c,
+            None,
+            "p",
+            "stored",
+            "provider-store-value-1",
+            Expect::Any,
+            Timestamp::UNIX_EPOCH,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(masked("stored", "provider-store-value-1"));
+        // Read after a restart: stored by another process.
+        let sealed = secrets::seal_provider(None, "p", "read", "provider-store-value-2").unwrap();
+        c.execute(
+            "INSERT INTO provider_secrets SELECT provider_id, 'read', ?1, version, updated_at FROM provider_secrets",
+            [sealed],
+        )
+        .unwrap();
+        assert!(!masked("read", "provider-store-value-2"));
+        assert!(secret(&c, None, "p", "read").unwrap().is_some());
+        assert!(masked("read", "provider-store-value-2"));
+    }
+}

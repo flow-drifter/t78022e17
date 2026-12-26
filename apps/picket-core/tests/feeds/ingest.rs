@@ -4460,6 +4460,65 @@ async fn github_presets_complete_or_say_why_not() {
     assert_eq!(preset_pending(&c, "oisd-big").await["state"], "bundle_missing");
 }
 
+/// Signatures that Picket keeps for the sensor alone, with no entry of their own for the other gates
+/// to count, are held or refused by their own number.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signature_list_that_changes_or_shrinks_too_much_is_not_applied() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let signatures = |sids: std::ops::Range<u32>| -> String {
+        sids.map(|sid| {
+            format!("alert tcp $EXTERNAL_NET any -> $HOME_NET 22 (msg:\"scan {sid}\"; sid:{sid}; rev:1;)\n")
+        })
+        .collect()
+    };
+    *body.lock().unwrap() = signatures(1..301);
+    create_feed(
+        &c,
+        json!({
+            "id": "ids",
+            "name": "IDS",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/ids.rules")},
+            "format": "suricata"
+        }),
+    )
+    .await;
+    wait_until("the first run", || async {
+        runs(&c, "ids").await >= 1 && !c.state.feeds.is_busy("ids")
+    })
+    .await;
+    assert_eq!(newest_run(&c, "ids").await["status"], "accepted");
+    let kept = async || {
+        c.state
+            .db
+            .read(|db| {
+                Ok::<i64, anyhow::Error>(db.query_row(
+                    "SELECT count(*) FROM feed_suricata_signatures WHERE feed_id = 'ids'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(kept().await, 300);
+    // 300 signatures: at most 150 changes, and less than 99 % gone.
+    for (list, status, gate, left) in [
+        (0..0, "rejected", "entries", 300),
+        (1000..1300, "held", "change_ratio", 300),
+        (1..4, "rejected", "drop", 300),
+        (1..152, "accepted", "", 151),
+    ] {
+        *body.lock().unwrap() = format!("# Signatures\n{}", signatures(list.clone()));
+        check_now(&c, "ids").await;
+        let run = newest_run(&c, "ids").await;
+        assert_eq!(run["status"], status, "{list:?}: {run}");
+        assert_eq!(run["gate"].as_str().unwrap_or_default(), gate, "{run}");
+        assert_eq!(kept().await, left, "{list:?}");
+    }
+}
+
 /// Streaming `Collapse -> Join` must never bypass `min_entries`/`max_entries` before joining:
 /// empty comment-only downloads, duplicate-collapsed lists below `min_entries`, and downloads
 /// exceeding `max_entries` reject before reading the head or mutating `params_json.replay_from`,

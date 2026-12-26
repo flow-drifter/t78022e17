@@ -1112,6 +1112,58 @@ fn fmt_swap(v: &Value) -> String {
 mod tests {
     use super::*;
 
+    /// What `cleanup-unifi` and `remove-ap-guards` remove, a running edge would put back.
+    #[tokio::test]
+    async fn the_cleanups_are_refused_while_the_edge_runs() {
+        // A short path: the admin socket's has a limit.
+        let dir = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
+        let config = dir.path().join("edge.json");
+        std::fs::write(&config, br#"{"ap_guard": {"enabled": false}}"#).unwrap();
+        let common = Common {
+            config: Some(config),
+            data_dir: Some(dir.path().join("data")),
+            runtime_dir: dir.path().join("run"),
+        };
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        std::fs::create_dir_all(&common.runtime_dir).unwrap();
+        assert!(
+            refuse_while_running(&common, "remove-ap-guards --yes")
+                .await
+                .is_ok()
+        );
+        let tuning = crate::service::Tuning {
+            interfaces: Some(crate::dns::interfaces::Interfaces::simulated(Default::default())),
+            neighbours: Some(crate::neighbours::Neighbours::new()),
+            clock: Some(crate::clock::Clock::fixed(true)),
+            service: Some(false),
+            ..Default::default()
+        };
+        let edge = crate::service::start(common.options(), tuning, |_| {})
+            .await
+            .unwrap();
+        for refused in [
+            refuse_while_running(&common, "remove-ap-guards --yes").await,
+            remove_ap_guards(&common, true).await,
+            cleanup_unifi(
+                &common,
+                crate::controller::cleanup::CleanupOptions {
+                    yes: true,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .await,
+        ] {
+            assert!(refused.unwrap_err().to_string().contains("still running"));
+        }
+        edge.shutdown().await;
+        assert!(
+            refuse_while_running(&common, "remove-ap-guards --yes")
+                .await
+                .is_ok()
+        );
+    }
+
     #[test]
     fn parses_every_subcommand_with_common_flags() {
         let c = Cli::parse_from([
