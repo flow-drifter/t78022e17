@@ -331,6 +331,92 @@ async fn an_edge_over_budget_never_gets_a_deleted_bundles_head_for_the_next_one(
     assert_eq!(now.id, before.id, "the edge's whole configuration stays");
 }
 
+/// Lookup verdict sets alone can pass an edge's overlay budget. The configuration waits then, also
+/// when it names no bundle, and the alert and the edge's page say that it is the verdict sets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verdict_sets_over_the_overlay_budget_hold_a_config_without_bundles() {
+    let c = core().await;
+    let e = common::edge::FakeEdge::registered(&c, "e1").await;
+    common::settled(&c).await;
+    for (id, def) in c.state.config.model().await.unwrap().profiles.clone() {
+        let mut body = serde_json::to_value(&def).unwrap();
+        body["block"] = json!([]);
+        body["allow"] = json!([]);
+        put_entity(&c, "profiles", &id, body).await;
+    }
+    put_entity(
+        &c,
+        "lookup-providers",
+        "lp",
+        json!({"id": "lp", "name": "lp", "module": "http_json", "recheck": {"enabled": false},
+               "scope": {"exclude_bundles": []},
+               "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}}}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "profiles",
+        "with-lookup",
+        json!({"id": "with-lookup", "name": "With lookup", "lookup_providers": [{"provider": "lp", "timing": "before_answer"}]}),
+    )
+    .await;
+    let sql = |sql: &'static str| {
+        c.state.db.write(move |db| {
+            db.execute_batch(sql)?;
+            Ok::<_, anyhow::Error>(())
+        })
+    };
+    let sets = async || {
+        let count = |db: &rusqlite::Connection| {
+            let sql = "SELECT count(*) FROM verdict_set_state WHERE provider_id = 'lp'";
+            Ok::<_, anyhow::Error>(db.query_row(sql, [], |r| r.get::<_, i64>(0))?)
+        };
+        c.state.db.read(count).await.unwrap() == 1
+    };
+    wait("the verdict set", sets).await;
+    // The rebuilt sets that core asks for stay as large.
+    sql("CREATE TRIGGER stays_large AFTER UPDATE ON verdict_set_state WHEN NEW.overlay_bytes < 1073741824
+         BEGIN UPDATE verdict_set_state SET overlay_bytes = 1073741824 WHERE provider_id = NEW.provider_id; END;
+         UPDATE verdict_set_state SET overlay_bytes = 1073741824;")
+    .await
+    .unwrap();
+    let key = format!("bundle_over_budget:{}:verdict:overlays", e.id);
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let view = served_view(&c, &e.id).await;
+    assert_eq!(view["held"]["reason"], "over_budget", "{view}");
+    let message = view["held"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("verdict sets") && message.contains("overlay budget"),
+        "{message}"
+    );
+    assert_eq!(view["kept_bundles"], json!([]));
+    let alert = c.state.alerts.get_by_key(&key).await.unwrap().expect("an alert");
+    assert!(
+        alert.title.contains("verdict sets") && alert.bundle.is_none(),
+        "{}",
+        alert.title
+    );
+    assert_eq!(alert.details["overlay_bytes"], 1 << 30);
+    // The overlays fit, and now the sets' directories alone pass the bundle budget.
+    sql("DROP TRIGGER stays_large;
+         CREATE TRIGGER stays_large AFTER UPDATE ON verdict_set_state WHEN NEW.index_bytes < 1073741824
+         BEGIN UPDATE verdict_set_state SET index_bytes = 1073741824 WHERE provider_id = NEW.provider_id; END;
+         UPDATE verdict_set_state SET overlay_bytes = 0, index_bytes = 1073741824;")
+    .await
+    .unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let directories = format!("bundle_over_budget:{}:verdict:directories", e.id);
+    assert_eq!(alert_state(&c, &directories).await.as_deref(), Some("open"));
+    assert_eq!(alert_state(&c, &key).await.as_deref(), Some("resolved"));
+    sql("DROP TRIGGER stays_large; UPDATE verdict_set_state SET index_bytes = 0;")
+        .await
+        .unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    assert_eq!(alert_state(&c, &directories).await.as_deref(), Some("resolved"));
+    // The edge reports no lookup module, which is the next thing to wait for.
+    assert_eq!(served_view(&c, &e.id).await["held"]["reason"], "missing_module");
+}
+
 /// #177: the publisher's decision changes together with the object it explains. A render that
 /// ends a budget hold decides before it can publish; while its publication waits for the
 /// database writer, the view still pairs the held object with the hold, and once it commits, the

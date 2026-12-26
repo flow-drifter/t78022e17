@@ -60,6 +60,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::sync::Notify;
 
+use crate::compiler::budget::Hold;
 use crate::config::sources::Read;
 use crate::edges::render::{
     EdgeRunning, EdgeState, RenderError, Rendered, Targets, keep, manifest_bytes, render,
@@ -452,23 +453,28 @@ impl Decision {
         } else {
             ""
         };
-        let message = match (r.verdict_directory_hold, r.hold.as_deref()) {
+        let serving = if has_current {
+            "Core keeps serving the current configuration, and other changes wait."
+        } else {
+            "The first configuration is waiting."
+        };
+        let message = match (r.verdict_directory_hold, r.hold.as_ref()) {
             (Some(bytes), _) => Some(format!(
                 "The verdict sets this edge's lookup providers need take {} MiB of memory, more than its whole bundle budget of {} MiB. {} Raise memory.bundle_budget_mib to at least {} MiB.{still}",
                 bytes.div_ceil(MIB),
                 r.budget / MIB,
-                if has_current {
-                    "Core keeps serving the current configuration, and other changes wait."
-                } else {
-                    "The first configuration is waiting."
-                },
+                serving,
                 bytes.div_ceil(MIB)
             )),
-            (None, Some(b)) if has_current => Some(format!(
+            (None, Some(Hold::VerdictSets)) => Some(format!(
+                "The overlays of the verdict sets this edge's lookup providers need take {} of {} available bytes, more than its whole overlay budget. {serving} Core rebuilds the sets without overlays; if this stays, raise memory.overlay_budget_mib.{still}",
+                r.overlay, r.overlay_budget
+            )),
+            (None, Some(Hold::Bundle(b))) if has_current => Some(format!(
                 "Bundle {b} doesn't fit the edge's memory budgets. Core keeps serving the current configuration while other changes to it wait. The bundles need {} of {} available bytes and the overlays need {} of {}.{still}",
                 r.total, r.budget, r.overlay, r.overlay_budget
             )),
-            (None, Some(b)) => Some(format!(
+            (None, Some(Hold::Bundle(b))) => Some(format!(
                 "Bundle {b} doesn't fit the edge's memory budgets. The first configuration is waiting. The bundles need {} of {} available bytes and the overlays need {} of {}.",
                 r.total, r.budget, r.overlay, r.overlay_budget
             )),
@@ -2293,7 +2299,7 @@ pub fn end_pins(tx: &Transaction<'_>, edge: &str, have: &Have, now: &str) -> rus
 }
 
 /// Raises `bundle_over_budget` for each bundle an edge stays behind on, that holds its config or
-/// that a new edge runs without, and resolves the edge's others (bundles.md §2 Budget; core.md
+/// that a new edge runs without, and for verdict sets that alone don't fit, and resolves the edge's others (bundles.md §2 Budget; core.md
 /// §9): an alert stays open while the edge can't take the bundle's current head.
 async fn over_budget_alerts(
     state: &SharedState,
@@ -2304,7 +2310,7 @@ async fn over_budget_alerts(
     }
     if budgets
         .iter()
-        .all(|(_, r)| r.kept.is_empty() && r.verdict_directory_hold.is_none())
+        .all(|(_, r)| r.kept.is_empty() && r.verdict_directory_hold.is_none() && r.hold.is_none())
     {
         // Nothing over budget: write only when an over-budget alert of these edges is open (or
         // resolved by hand: it fits now, so it settles).
@@ -2351,9 +2357,27 @@ async fn over_budget_alerts(
                     alerts.raise_or_refresh_in(&tx, &spec, &mut ch)?;
                     // Bundle fallbacks have not been evaluated while the directories alone
                     // exceed the limit. Leave their existing alerts until the next evaluation.
+                    if r.overlay <= r.overlay_budget {
+                        let fits = serde_json::json!({"fits": true});
+                        alerts.resolve_in(&tx, &format!("{prefix}verdict:overlays"), Some(&fits), &mut ch)?;
+                    }
                     continue;
                 }
                 let mut keep: BTreeSet<String> = BTreeSet::new();
+                if r.hold == Some(Hold::VerdictSets) {
+                    let key = format!("{prefix}verdict:overlays");
+                    keep.insert(key.clone());
+                    let spec = crate::alerts::RaiseSpec::new(
+                        "bundle_over_budget",
+                        crate::alerts::Severity::Warning,
+                        key,
+                        format!("The overlays of the verdict sets edge {edge}'s lookup providers need don't fit its overlay budget. Its configuration changes are waiting."),
+                        serde_json::json!({"edge": edge, "overlay_bytes": r.overlay,
+                            "overlay_budget_bytes": r.overlay_budget, "changes_waiting": true}),
+                    )
+                    .edge(edge.clone());
+                    alerts.raise_or_refresh_in(&tx, &spec, &mut ch)?;
+                }
                 for (bundle, kept, wanted) in &r.kept {
                     let key = format!("{prefix}{bundle}");
                     keep.insert(key.clone());
