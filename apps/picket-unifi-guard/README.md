@@ -497,6 +497,10 @@ check timer, and `unifi-core.service` are not restarted automatically during `in
    systemctl start picket-unifi-guard-check.timer picket-unifi-guard-watch.service
    ```
 
+   If UniFi refuses a rule, `provision-unifi` stops there. The allow rules come first, so that the block never
+   stands without one of them: an `extra_allow` may be the tunnel you are connected through. Earlier rules stay
+   in force, and `check` fails until a run finishes.
+
 4. Verify active chains, routes, and run the non-Picket outbound leak self-test:
 
    ```sh

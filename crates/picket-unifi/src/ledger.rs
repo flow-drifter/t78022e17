@@ -339,6 +339,10 @@ pub struct StateLedger {
     /// whose create reply was lost. UniFi may load such a rule into the kernel at any time.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub untracked_snat_targets: BTreeSet<Ipv4Addr>,
+    /// Guard only: a provisioning run started to replace the NAT rules and hasn't finished. Some may be
+    /// missing, such as an allow rule that UniFi refused.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub nat_rules_unfinished: bool,
     /// Preserved unknown top-level fields for forward/backward rollback compatibility.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -359,6 +363,7 @@ impl StateLedger {
             host_files: Vec::new(),
             backstop_snat_targets: BTreeSet::new(),
             untracked_snat_targets: BTreeSet::new(),
+            nat_rules_unfinished: false,
             extra: BTreeMap::new(),
         }
     }
@@ -371,6 +376,7 @@ impl StateLedger {
             && self.host_files.is_empty()
             && self.backstop_snat_targets.is_empty()
             && self.untracked_snat_targets.is_empty()
+            && !self.nat_rules_unfinished
             && self.extra.is_empty()
     }
 
