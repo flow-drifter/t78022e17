@@ -373,7 +373,7 @@ pub fn exclusion_issues(
     }
     let running = crate::compiler::retention::reported_heads(c)?;
     let mut st = c.prepare(
-        "SELECT v.head_id, EXISTS (SELECT 1 FROM bundle_builds b
+        "SELECT v.head_id, EXISTS (SELECT 1 FROM bundle_heads b
              WHERE b.bundle_id = v.bundle_id AND b.head_id = v.head_id)
          FROM bundle_versions v WHERE v.bundle_id = ?1 AND v.left_out > 0",
     )?;

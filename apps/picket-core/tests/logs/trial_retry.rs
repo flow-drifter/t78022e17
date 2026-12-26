@@ -193,6 +193,92 @@ async fn a_trial_retry_isolates_a_record_whose_check_keeps_failing() {
     );
 }
 
+/// Leaves `bundle`'s build row as a deleted bundle's whose id was used again: the row is of another
+/// incarnation until the new bundle's first build. A second call gives it back.
+async fn swap_incarnation(s: &Setup, bundle: &'static str) {
+    let swap = move |c: &mut rusqlite::Connection| {
+        let n = c.execute(
+            "UPDATE bundle_builds SET incarnation = ~incarnation WHERE bundle_id = ?1",
+            [bundle],
+        )?;
+        assert_eq!(n, 1);
+        Ok::<_, anyhow::Error>(())
+    };
+    s.c.state.db.write(swap).await.unwrap();
+}
+
+/// A trial whose bundle took a deleted one's id waits for its own first head: neither a new record
+/// nor one that waits already is checked against the deleted bundle's rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trial_never_takes_the_head_of_a_deleted_bundle_with_its_id() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = trial_new_setup(&time).await;
+    give_trial_new_a_head(&s).await;
+    swap_incarnation(&s, "trial-new").await;
+    s.post(vec![s.q(
+        "b-inc",
+        1,
+        time.now(),
+        "new.example",
+        "allow",
+        Value::Null,
+    )])
+    .await;
+    s.drain().await;
+    let waiting = async || s.scalar_core::<i64>("SELECT count(*) FROM trial_pending").await;
+    assert_eq!(waiting().await, 1, "it waits");
+    let retry = async || picket_core::logs::trial::retry_pending(&s.c.state).await.unwrap();
+    assert_eq!(retry().await, 0);
+    assert_eq!(waiting().await, 1, "it still waits");
+    swap_incarnation(&s, "trial-new").await;
+    assert_eq!(retry().await, 1, "checked once the head is the bundle's");
+    assert_eq!(waiting().await, 0);
+}
+
+/// An active trial's coverage goes by the head it runs, not by the version with the latest time: core's
+/// clock may have stepped back since. Without a head of its own it waits for its first build, whatever
+/// versions are kept. An ended trial goes by the versions kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trials_coverage_goes_by_the_head_it_runs() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    common::bundles::settle(&s.c, "trial-b").await;
+    let write = |c: &mut rusqlite::Connection| {
+        c.execute(
+            "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash,
+                published_at, stats_json, definition_json, compiler)
+             SELECT bundle_id, 'hot-only', heads_json, feed_runs_json, definition_hash,
+                '2999-01-01T00:00:00.000000Z', '{\"cold_keys\": 0}', definition_json, compiler
+             FROM bundle_versions WHERE bundle_id = 'trial-b' LIMIT 1",
+            [],
+        )?;
+        c.execute(
+            "UPDATE bundle_versions SET stats_json = json_set(stats_json, '$.cold_keys', 5)
+              WHERE bundle_id = 'trial-b' AND head_id <> 'hot-only'",
+            [],
+        )?;
+        Ok::<_, anyhow::Error>(())
+    };
+    s.c.state.db.write(write).await.unwrap();
+    let now = time.now();
+    let coverage = async || {
+        let from = now - jiff::SignedDuration::from_hours(1);
+        let to = now + jiff::SignedDuration::from_hours(1);
+        let read = move |c: &rusqlite::Connection| {
+            let rows = picket_core::logs::trial::coverage_rows(c, "p1", "trial-b", from, to)?;
+            Ok::<_, anyhow::Error>((rows.has_build, rows.has_cold_keys))
+        };
+        s.c.state.db.read(read).await.unwrap()
+    };
+    assert_eq!(coverage().await, (true, true), "its head has cold keys");
+    swap_incarnation(&s, "trial-b").await;
+    assert_eq!(coverage().await, (false, false), "no build of its own yet");
+    time.advance(std::time::Duration::from_secs(1));
+    let ended = serde_json::json!({"id": "p1", "name": "p1", "block": ["b1"]});
+    common::bundles::put_entity(&s.c, "profiles", "p1", ended).await;
+    assert_eq!(coverage().await, (true, false), "ended: the newest version kept");
+}
+
 /// The trial view's pending counts (records the analysis hasn't reached, and records waiting for
 /// the bundle's first build) take the selected gateway, as its matches do: another gateway's
 /// backlog never changes this gateway's `records_pending` or `coverage.state`. Without a gateway

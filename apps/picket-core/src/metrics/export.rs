@@ -112,7 +112,7 @@ pub async fn bundle_rows(state: &AppState) -> anyhow::Result<Vec<BundleRow>> {
         .db
         .read(|c| {
             let mut st = c.prepare_cached(&format!(
-                "SELECT v.bundle_id, v.published_at, v.stats_json FROM bundle_builds b
+                "SELECT v.bundle_id, v.published_at, v.stats_json FROM bundle_heads b
                  JOIN bundle_versions v ON v.bundle_id = b.bundle_id AND v.head_id = b.head_id
                  ORDER BY v.bundle_id LIMIT {MAX_BUNDLES}"
             ))?;

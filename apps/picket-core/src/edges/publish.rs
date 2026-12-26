@@ -2129,7 +2129,7 @@ impl SharedInputs {
 }
 
 /// The bundle heads core names before per-edge budgets: each bundle's current head (the version
-/// its last build published, `bundle_builds.head_id`). Per edge, [`crate::compiler::budget`] keeps
+/// its last build published). Per edge, [`crate::compiler::budget`] keeps
 /// an edge on its head where a newer one would pass its `bundle_budget_mib`.
 pub fn current_bundle_heads(c: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
     crate::compiler::store::current_heads(c)

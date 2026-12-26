@@ -265,9 +265,12 @@ pub struct Schema {
 /// Version 113: columns nothing read are gone (`feed_state.learner_json`, `feed_changes.t_lo`, `prefix`,
 /// `prefix_bits`, `base_seq` and `seq` of `bundle_shards`, `base_seq` and `seq` of `bundle_ip_shards`,
 /// `edge_guard_releases.binary_size`, `lanca_roots.cert_pem` and `zones_json`).
+/// Version 114: what a feed's stopped run or accept still owes (`feed_state.run_owed`, `accept_run` and
+/// `accept_starts`).
+/// Version 115: each bundle's current head is read from the view `bundle_heads`.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 114,
+    version: 115,
     sql: CORE_SQL,
 };
 
@@ -2238,6 +2241,14 @@ CREATE TABLE bundle_builds (
     reranks_put_off INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
+-- The head each bundle publishes, as it is defined now. A deleted bundle's build row can outlive it
+-- until it is retired; it isn't that of a bundle created since with the same id, which has no head
+-- before its own first build. Read a current head here, not from bundle_builds.
+CREATE VIEW bundle_heads AS
+SELECT r.bundle_id, r.head_id FROM bundle_builds r
+JOIN bundles b ON b.id = r.bundle_id AND b.incarnation = r.incarnation
+WHERE r.head_id IS NOT NULL;
+
 -- The blobs each bundle version names (its head, every base and its files, every delta and segment,
 -- the side index): a blob is collected once no retained version names it. Versions share most of
 -- their blobs, so a row is an unbroken stretch of the bundle's versions, by number: `first` and
@@ -3146,8 +3157,8 @@ mod tests {
     fn tables(c: &Connection) -> Vec<(String, bool)> {
         let mut st = c
             .prepare(
-                "SELECT name, strict FROM pragma_table_list WHERE schema = 'main' AND name NOT LIKE 'sqlite_%' \
-                 ORDER BY name",
+                "SELECT name, strict FROM pragma_table_list WHERE schema = 'main' AND type = 'table' \
+                 AND name NOT LIKE 'sqlite_%' ORDER BY name",
             )
             .unwrap();
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))

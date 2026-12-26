@@ -180,12 +180,9 @@ pub fn live_build_row(c: &Connection, bundle: &str) -> rusqlite::Result<Option<B
 
 /// The head of the version `bundle` publishes, as defined now ([`live_build_row`]).
 pub fn published_head(c: &Connection, bundle: &str) -> rusqlite::Result<Option<String>> {
-    c.prepare_cached(
-        "SELECT r.head_id FROM bundle_builds r JOIN bundles b ON b.id = r.bundle_id AND b.incarnation = r.incarnation
-         WHERE r.bundle_id = ?1 AND r.head_id IS NOT NULL",
-    )?
-    .query_row([bundle], |r| r.get(0))
-    .optional()
+    c.prepare_cached("SELECT head_id FROM bundle_heads WHERE bundle_id = ?1")?
+        .query_row([bundle], |r| r.get(0))
+        .optional()
 }
 
 /// Every bundle's build row.
@@ -590,13 +587,12 @@ pub fn kept_heads(c: &Connection, bundle: &str, limit: usize) -> rusqlite::Resul
         .collect()
 }
 
-/// Every bundle's current head (`bundle_builds.head_id`): what core names for each bundle before
+/// Every bundle's current head ([`published_head`]): what core names for each bundle before
 /// per-edge budgets (bundles.md §7).
 pub fn current_heads(c: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
     let mut st = c.prepare(
-        "SELECT b.bundle_id, b.head_id FROM bundle_builds b
-         JOIN bundle_versions v ON v.bundle_id = b.bundle_id AND v.head_id = b.head_id
-         WHERE b.head_id IS NOT NULL",
+        "SELECT h.bundle_id, h.head_id FROM bundle_heads h
+         JOIN bundle_versions v ON v.bundle_id = h.bundle_id AND v.head_id = h.head_id",
     )?;
     st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
 }

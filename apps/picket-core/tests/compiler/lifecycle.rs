@@ -1058,6 +1058,20 @@ async fn a_build_row_of_another_incarnation_counts_as_none() {
         (Some("never"), Some(0)),
         "{st}"
     );
+    // What edges are told to run, and what every other reader takes as the bundle's head.
+    let heads = async || {
+        let read = |db: &rusqlite::Connection| {
+            let all = picket_core::compiler::store::current_heads(db)?;
+            let one = picket_core::compiler::store::published_head(db, "b")?;
+            Ok::<_, anyhow::Error>((all.get("b").cloned(), one))
+        };
+        c.state.db.read(read).await.unwrap()
+    };
+    assert_eq!(
+        heads().await,
+        (None, None),
+        "the head was the other incarnation's"
+    );
     picket_core::compiler::derive_pending(&cx, "test").await.unwrap();
     assert!(matches!(
         next_build(&c, &mut events, "b").await,
@@ -1070,6 +1084,9 @@ async fn a_build_row_of_another_incarnation_counts_as_none() {
         (Some("ok"), Some(1)),
         "{st}"
     );
+    let built = build_row(&c, "b").await.unwrap().1;
+    assert!(built.is_some());
+    assert_eq!(heads().await, (built.clone(), built), "its own first head");
 }
 
 /// #148: a build of a bundle that publishes no edge version leaves no shard rows of the edge
