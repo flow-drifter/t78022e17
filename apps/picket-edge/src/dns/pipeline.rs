@@ -1639,7 +1639,12 @@ impl<'a> Ctx<'a> {
         let br = &self.profile.cfg.block_response;
         let out = self.write_reply(to, 768, |b| reply::write_block(b, to, br, ede));
         log.rec.decision = Decision::Block;
-        if reply::block_has_records(br, self.q.qtype) && log.rec.answers.is_empty() {
+        // A record that names the upstream's answer holds that answer's addresses, or none: core
+        // looks for them in it.
+        if log.rec.answer_id.is_none()
+            && reply::block_has_records(br, self.q.qtype)
+            && log.rec.answers.is_empty()
+        {
             let ip = match (br.kind, self.q.qtype) {
                 (BlockResponseType::CustomIp, rtype::A) => br.ipv4.map(IpAddr::V4),
                 (BlockResponseType::CustomIp, _) => br.ipv6.map(IpAddr::V6),
