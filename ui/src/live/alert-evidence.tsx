@@ -8,7 +8,6 @@ import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import { useBundleStatuses, useFeedStatuses } from "@/api/queries/lists";
-import { useProfileLookupScopes } from "@/api/queries/lookups";
 import { refreshPagedLists, usePagedList } from "@/api/queries/paged";
 import { useKnownDevices } from "@/api/queries/unifi";
 import type {
@@ -27,7 +26,6 @@ import type {
   KnownDevice,
   LookupProviderDef,
   ProfileDef,
-  ProfileLookupScopes,
   UpstreamGroupDef,
   WireExample,
 } from "@/api/types";
@@ -53,8 +51,7 @@ import { DecodedDnsMessage } from "./dns-message";
 import { asRecord, decisionTone, protocolLabel } from "./helpers";
 import {
   asResponseStage,
-  evaluateAnswerValueCurrentFeeds,
-  evaluateProfileCurrentFeeds,
+  checkProfileName,
   prerequisiteError,
   ProfileBundleStepList,
   profileCheckEventAffectsScope,
@@ -65,13 +62,11 @@ import {
   projectScopedFeedRevisions,
   projectScopedFeeds,
   responseCheckSkipReason,
-  shouldRunResponseChecks,
   stageQtype,
   stageValueType,
   validateStageValue,
   useAsyncCheckRunner,
-  type AnswerCheckResult,
-  type ProfileCurrentCheckResult,
+  type ProfileCheckResult,
   type ResponseStage,
 } from "./profile-check";
 import { resolveVerifiedDeviceTarget } from "./unifi-identity";
@@ -102,19 +97,16 @@ interface CopyCheckSpec {
   refusal: string | null;
   client: string | null;
   sourceAddr: string | null;
-  tags: string | null;
   answerTarget: AnswerTarget | null;
 }
 
-interface EvidenceCheckOutcome {
+interface EvidenceCheckOutcome extends ProfileCheckResult {
   profileSnapshot: string;
   bundlesSnapshot: string | null;
   feedsSnapshot: string | null;
   bundleStatusesSnapshot: string | null;
   feedStatusesSnapshot: string | null;
   liveChangeSeq: number;
-  query: ProfileCurrentCheckResult;
-  answer: AnswerCheckResult | null;
   answerSkippedReason: string | null;
 }
 
@@ -150,9 +142,6 @@ interface LiveCheckCatalog {
   providersLoaded: boolean;
   providersPending: boolean;
   providersError: unknown;
-  lookupScopes: ProfileLookupScopes | undefined;
-  lookupScopesPending: boolean;
-  lookupScopesError: unknown;
   retryPrereqs: () => void;
   retryMetadata: () => void;
 }
@@ -298,7 +287,6 @@ function resolveCopyCheckSpec(alert: Alert, item: EvidenceRecord): CopyCheckSpec
     refusal: item.refusal?.trim() || null,
     client: item.device?.trim() || null,
     sourceAddr: item.source_addr.trim() || null,
-    tags: item.ctag?.trim() || null,
     answerTarget: resolveAnswerTarget(alert, item),
   };
 }
@@ -348,15 +336,12 @@ function getCheckAvailability(spec: CopyCheckSpec, catalog: LiveCheckCatalog): C
     zonesError: catalog.zonesError,
     providersPending: catalog.providersPending,
     providersError: catalog.providersError,
-    lookupScopesPending: catalog.lookupScopesPending,
-    lookupScopesError: catalog.lookupScopesError,
   });
   if (prereq) {
     return {
       available: false,
       reason: prereq,
-      retry:
-        catalog.zonesError || catalog.providersError || catalog.lookupScopesError ? catalog.retryPrereqs : undefined,
+      retry: catalog.zonesError || catalog.providersError ? catalog.retryPrereqs : undefined,
     };
   }
   return { available: true, qname: spec.normalizedQname, profile };
@@ -387,48 +372,25 @@ async function runEvidenceCopyCheck(params: {
     liveChangeSeq: number;
   };
   signal: AbortSignal;
-  isCurrent: () => boolean;
-}): Promise<EvidenceCheckOutcome | null> {
-  const { spec, qname, profile, catalog, snapshots, signal, isCurrent } = params;
-  const sharedCtx = { client: spec.client, source_addr: spec.sourceAddr, tags: spec.tags };
-  const query = await evaluateProfileCurrentFeeds({
+}): Promise<EvidenceCheckOutcome> {
+  const { spec, qname, profile, catalog, snapshots, signal } = params;
+  const target = spec.answerTarget;
+  const result = await checkProfileName({
+    profile: profile.id ?? "",
     name: qname,
-    profile,
-    zones: catalog.zones,
-    groups: catalog.groups,
-    bundles: catalog.bundles,
-    feeds: catalog.feeds,
-    providers: catalog.providers,
-    lookupScopes: catalog.lookupScopes,
+    qtype: spec.qtype,
+    client: spec.client,
+    source_addr: spec.sourceAddr,
+    answers: target ? [{ value: target.value, value_type: stageValueType(target.stage), qtype: target.qtype }] : [],
+    names: catalog,
     signal,
-    isCurrent,
-    ctx: { ...sharedCtx, qtype: spec.qtype },
   });
-  if (!query || !isCurrent()) return null;
-  if (!spec.answerTarget) {
-    return { ...snapshots, query, answer: null, answerSkippedReason: null };
-  }
-  if (!shouldRunResponseChecks(profile, query.preview.decision)) {
-    return {
-      ...snapshots,
-      query,
-      answer: null,
-      answerSkippedReason: responseCheckSkipReason(profile, query.preview.decision.kind),
-    };
-  }
-  const answer = await evaluateAnswerValueCurrentFeeds({
-    target: spec.answerTarget.value,
-    qtype: spec.answerTarget.qtype,
-    valueType: stageValueType(spec.answerTarget.stage),
-    profile,
-    bundles: catalog.bundles,
-    feeds: catalog.feeds,
-    signal,
-    isCurrent,
-    ctx: sharedCtx,
-  });
-  if (!answer || !isCurrent()) return null;
-  return { ...snapshots, query, answer, answerSkippedReason: null };
+  const skipped = target && !result.check.checks_answer;
+  return {
+    ...snapshots,
+    ...result,
+    answerSkippedReason: skipped ? responseCheckSkipReason(profile, result.check.decision.kind) : null,
+  };
 }
 
 function EvidenceCheckOutcomeView({
@@ -444,22 +406,22 @@ function EvidenceCheckOutcomeView({
   feeds: readonly FeedDef[];
   flagged: ReadonlySet<string>;
 }>) {
+  const [answer] = outcome.answers;
   return (
     <>
       <output className="check-result">
-        <State tone={outcome.query.formatted.tone}>{outcome.query.formatted.label}</State>{" "}
-        {outcome.query.formatted.reason}
-        {outcome.query.formatted.notes.map((note) => (
+        <State tone={outcome.formatted.tone}>{outcome.formatted.label}</State>{" "}
+        {outcome.formatted.reason}
+        {outcome.formatted.notes.map((note) => (
           <p key={note}>{note}</p>
         ))}
       </output>
       <ProfileBundleStepList
-        steps={outcome.query.preview.steps}
-        explainErrors={outcome.query.explainErrors}
+        check={outcome.check}
         bundles={bundles}
         feeds={feeds}
         emptyMessage={
-          outcome.query.preview.decision.kind === "none"
+          outcome.check.decision.kind === "none"
             ? "No allow, block, or trial bundles are assigned to this profile."
             : undefined
         }
@@ -470,22 +432,21 @@ function EvidenceCheckOutcomeView({
           {outcome.answerSkippedReason}
         </p>
       )}
-      {answerTarget && outcome.answer && (
+      {answerTarget && answer && (
         <>
           <h4>
             Response check · {answerStageNoun(answerTarget.stage)} {displayText(answerTarget.value, flagged)} (
-            {escapeControl(outcome.answer.qtype)})
+            {escapeControl(answer.check.qtype)})
           </h4>
           <output className="check-result">
-            <State tone={outcome.answer.formatted.tone}>{outcome.answer.formatted.label}</State>{" "}
-            {outcome.answer.formatted.reason}
-            {outcome.answer.formatted.notes.map((note) => (
+            <State tone={answer.formatted.tone}>{answer.formatted.label}</State>{" "}
+            {answer.formatted.reason}
+            {answer.formatted.notes.map((note) => (
               <p key={note}>{note}</p>
             ))}
           </output>
           <ProfileBundleStepList
-            steps={outcome.answer.steps}
-            explainErrors={outcome.answer.explainErrors}
+            check={answer.check}
             bundles={bundles}
             feeds={feeds}
           />
@@ -522,8 +483,8 @@ function AvailableCurrentFeedCheck({
   const runner = useAsyncCheckRunner<EvidenceCheckOutcome>();
 
   const scope = useMemo(
-    () => profileCheckScope(profile, catalog.zones, catalog.bundles, catalog.providers, catalog.lookupScopes),
-    [profile, catalog.zones, catalog.bundles, catalog.providers, catalog.lookupScopes],
+    () => profileCheckScope(profile, catalog.zones, catalog.bundles, catalog.providers),
+    [profile, catalog.zones, catalog.bundles, catalog.providers],
   );
 
   useUiEvent((ev) => {
@@ -540,13 +501,10 @@ function AvailableCurrentFeedCheck({
         qtype: spec.qtype,
         client: spec.client,
         sourceAddr: spec.sourceAddr,
-        tags: spec.tags,
         answer: spec.answerTarget,
-        profile: profileCheckSnapshot(profile, catalog.zones, catalog.groups, catalog.providers, {
-          lookupScopes: catalog.lookupScopes,
-        }),
+        profile: profileCheckSnapshot(profile, catalog.zones, catalog.groups, catalog.providers),
       }),
-    [spec, qname, profile, catalog.zones, catalog.groups, catalog.providers, catalog.lookupScopes],
+    [spec, qname, profile, catalog.zones, catalog.groups, catalog.providers],
   );
 
   // Track each optional metadata source once loaded, so initial load/recovery does not
@@ -590,8 +548,8 @@ function AvailableCurrentFeedCheck({
   function executeCheck() {
     setOpen(true);
     const snapshots = { profileSnapshot: currentProfileSnapshot, ...settled, liveChangeSeq };
-    void runner.run((signal, isCurrent) =>
-      runEvidenceCopyCheck({ spec, qname, profile, catalog, snapshots, signal, isCurrent }),
+    void runner.run((signal) =>
+      runEvidenceCopyCheck({ spec, qname, profile, catalog, snapshots, signal }),
     );
   }
 
@@ -1600,14 +1558,12 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
     ? profilesQuery.data?.find((p) => p.id === activeProfileId)
     : undefined;
   const needsZones = Boolean(activeProfile?.forward_zones?.length);
-  const needsLookupScopes = Boolean(activeProfile?.lookup_providers?.length);
-  const needsProviders = needsLookupScopes || hasCopyLookups;
+  const needsProviders = Boolean(activeProfile?.lookup_providers?.length) || hasCopyLookups;
   const hasProfile = Boolean(activeProfile);
 
   const zonesQuery = useEntities("forward-zones", { enabled: needsZones });
   const groupsQuery = useEntities("upstream-groups", { enabled: needsZones });
   const providersQuery = useEntities("lookup-providers", { enabled: needsProviders });
-  const lookupScopesQuery = useProfileLookupScopes(activeProfileId ?? undefined, needsLookupScopes);
   const bundleStatusesQuery = useBundleStatuses({ enabled: hasProfile });
   const feedStatusesQuery = useFeedStatuses(undefined, { enabled: hasProfile });
 
@@ -1617,7 +1573,6 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
   const refetchZones = zonesQuery.refetch;
   const refetchGroups = groupsQuery.refetch;
   const refetchProviders = providersQuery.refetch;
-  const refetchLookupScopes = lookupScopesQuery.refetch;
   const refetchBundleStatuses = bundleStatusesQuery.refetch;
   const refetchFeedStatuses = feedStatusesQuery.refetch;
 
@@ -1654,14 +1609,10 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
       providersLoaded: needsProviders && providersQuery.data !== undefined,
       providersPending: needsProviders && providersQuery.isPending,
       providersError: needsProviders ? providersQuery.error : null,
-      lookupScopes: needsLookupScopes ? lookupScopesQuery.data : undefined,
-      lookupScopesPending: needsLookupScopes && lookupScopesQuery.isPending,
-      lookupScopesError: needsLookupScopes ? lookupScopesQuery.error : null,
       retryPrereqs: () => {
         if (zonesQuery.error) void refetchZones();
         if (groupsQuery.error) void refetchGroups();
         if (providersQuery.error) void refetchProviders();
-        if (lookupScopesQuery.error) void refetchLookupScopes();
       },
       retryMetadata: () => {
         if (bundlesQuery.error) void refetchBundles();
@@ -1708,11 +1659,6 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
       providersQuery.error,
       needsProviders,
       refetchProviders,
-      lookupScopesQuery.data,
-      lookupScopesQuery.isPending,
-      lookupScopesQuery.error,
-      needsLookupScopes,
-      refetchLookupScopes,
     ],
   );
 }

@@ -2594,10 +2594,6 @@ function ProfileOverviewPanel({
         providers={providers}
         providersPending={providersPending}
         providersError={providersError}
-        lookupScopes={lookupScopesCtx.data}
-        lookupScopesPending={lookupScopesCtx.isPending}
-        lookupScopesError={lookupScopesCtx.error}
-        onRetryLookupScopes={lookupScopesCtx.onRetry}
       />
       <ProfileForwardZonesSection
         zoneIds={profile.forward_zones ?? []}

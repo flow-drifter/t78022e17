@@ -431,7 +431,7 @@ pub fn eligible(r: &Rec) -> bool {
 /// Whether a trial bundle's outcome for a value at `stage` would block it. A host-IP mapping on the
 /// query name rewrites the answer; on a response value the edge's response check blocks on it, as
 /// on a hosts block line, while a `$dnsrewrite` there is ignored.
-fn blocks(outcome: &Outcome, stage: Stage) -> bool {
+pub(crate) fn blocks(outcome: &Outcome, stage: Stage) -> bool {
     match outcome {
         Outcome::Block | Outcome::HostMapping(_) => true,
         Outcome::Rewrite(_) => stage == Stage::Query,

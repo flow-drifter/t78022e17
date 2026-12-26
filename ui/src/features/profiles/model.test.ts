@@ -9,7 +9,6 @@ import {
   nextColour,
   bodyOf,
   copyOf,
-  effectiveScope,
   enforceTrial,
   fieldOf,
   hiddenWhy,
@@ -291,12 +290,6 @@ describe("trial and block list", () => {
     // Asked after answering, the lookup runs on core: its scope does not need the bundle on an edge.
     const later = base({ lookup_providers: [{ provider: "q9", timing: "after_answer", exclude_bundles: ["scoped"] }] });
     expect(trialChoices(later, bundles, providers).find((c) => c.bundle.id === "scoped")?.blocked).toBeNull();
-  });
-
-  it("joins a provider's scope with the attachment's as the edge applies them", () => {
-    const provider = { id: "q9", scope: { include_bundles: ["a"], exclude_bundles: ["x"], qtypes: ["A", "AAAA"] } } as unknown as LookupProviderDef;
-    expect(effectiveScope({ provider: "q9", timing: "before_answer", include_bundles: ["b"], exclude_bundles: ["y"] }, provider)).toEqual({ skips: ["x", "y"], onlyIn: [["a"], ["b"]], qtypes: ["A", "AAAA"] });
-    expect(effectiveScope({ provider: "q9", timing: "before_answer", include_bundles: [], exclude_bundles: [] }, undefined)).toBeNull();
   });
 });
 

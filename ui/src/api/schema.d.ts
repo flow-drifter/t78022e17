@@ -706,6 +706,25 @@ export type AllowView = {
     target: string;
 };
 
+export type AnswerCheck = {
+    decision: CheckDecision;
+    qtype: string;
+    steps: Array<CheckStep>;
+    value: string;
+};
+
+export type AnswerValue = {
+    /**
+     * The record type the edge checks the value with.
+     */
+    qtype: string;
+    value: string;
+    /**
+     * A CNAME or service target can be spelled like an address.
+     */
+    value_type: ExplainValueType;
+};
+
 /**
  * The upstream answer a record references, as evidence.
  */
@@ -1224,6 +1243,30 @@ export type BuildQueued = {
  * Whether the rules Explain evaluated match the bundle's currently built version.
  */
 export type BuiltMatch = 'same' | 'differs' | 'not_built';
+
+/**
+ * A bundle's answer for one value from its feeds as they stand now.
+ */
+export type BundleAnswer = {
+    /**
+     * Whether the bundle's built version, which edges get, holds this content.
+     */
+    built: BuiltMatch;
+    /**
+     * The matching rules, at most 128 and the deciding ones.
+     */
+    matches: Array<ExplainMatch>;
+    /**
+     * Matching rules left out of `matches`.
+     */
+    more_matches: number;
+    outcome: MatcherOutcome;
+    /**
+     * Several rewrites match and it isn't known which answers, so the outcome, and a decision by it,
+     * can be wrong.
+     */
+    rewrite_order_unknown: boolean;
+};
 
 export type BundleDef = {
     /**
@@ -1759,6 +1802,54 @@ export type CheckBucket = {
     t: number;
 };
 
+export type CheckDecision = {
+    addresses: Array<string>;
+    kind: 'local';
+    rcode: string;
+} | {
+    group: string;
+    kind: 'forward';
+    zone: string;
+} | {
+    bundle: string;
+    kind: 'allow';
+} | {
+    bundle: string;
+    kind: 'block';
+} | {
+    bundle: string;
+    kind: 'replace';
+    records: boolean;
+} | {
+    exception?: string | null;
+    kind: 'none';
+    rewrite?: string | null;
+} | {
+    bundle: string;
+    kind: 'unknown';
+};
+
+export type CheckNameBody = {
+    /**
+     * Names and addresses in an answer, each checked as the edge checks it after the name.
+     */
+    answers?: Array<AnswerValue>;
+    /**
+     * The client's MAC (`$client`). An edge names a client by nothing else, so other text counts as none.
+     */
+    client?: string | null;
+    name: string;
+    /**
+     * The query type (default A). OPT and meta types 128–254 are refused: the edge answers NOTIMP.
+     */
+    qtype?: string;
+    /**
+     * The client's address, for `$client` rules: without it, and without `client`, a rule limited to
+     * clients counts as for a client it doesn't name.
+     */
+    source_addr?: string | null;
+};
+
 /**
  * What "Check now" did.
  */
@@ -1772,6 +1863,21 @@ export type CheckNow = {
      * or `scheduled` (`min_interval`, or a rate-limit pause of the provider's scope).
      */
     result: string;
+};
+
+export type CheckStep = {
+    /**
+     * The bundle, forward zone or lookup provider; the name itself for `special_name`.
+     */
+    id: string;
+    reason?: StepReason | null;
+    result: StepResult;
+    /**
+     * What the bundle's rules make of the value, whether or not the step was reached. Null when no
+     * rules were read.
+     */
+    rules?: BundleAnswer | null;
+    step: StepKind;
 };
 
 /**
@@ -6996,6 +7102,32 @@ export type MostOf = {
     profiles: Array<TopItem>;
 };
 
+export type NameCheck = {
+    /**
+     * The checks of the request's `answers`, in their order; empty unless `checks_answer`.
+     */
+    answers: Array<AnswerCheck>;
+    /**
+     * After this decision the edge checks the names and addresses in the answer too.
+     */
+    checks_answer: boolean;
+    decision: CheckDecision;
+    /**
+     * The edge's own names and Core's are answered before this decision: the name could be one.
+     */
+    edge_names_first: boolean;
+    name: string;
+    qtype: string;
+    /**
+     * The feeds as they stand now, in the edge's order. An edge runs the bundle versions it applied.
+     */
+    steps: Array<CheckStep>;
+    /**
+     * Bundles of the profile or its lookups' scopes that couldn't be checked for the name.
+     */
+    unread: Array<string>;
+};
+
 /**
  * The reader of connection names on the gateway (`docs/decisions/0330-names-seen-by-a-sensor.md`).
  * `names` and `dropped` count since the edge started or the reader was switched on.
@@ -11154,6 +11286,12 @@ export type StatusView = {
      */
     edges: Array<EdgeStatus>;
 };
+
+export type StepKind = 'special_name' | 'forward_zone' | 'allow_bundle' | 'block_bundle' | 'trial_bundle' | 'lookup';
+
+export type StepReason = 'missing' | 'too_many_patterns' | 'unreadable' | 'out_of_scope' | 'scope_unknown' | 'query_type';
+
+export type StepResult = 'decides' | 'passes' | 'exception' | 'would_block' | 'asked' | 'skipped' | 'unknown';
 
 /**
  * What one store holds now (A-1 `GET coverage`).
@@ -19202,6 +19340,60 @@ export type PutProfilesResponses = {
 
 export type PutProfilesResponse = PutProfilesResponses[keyof PutProfilesResponses];
 
+export type CheckProfileNameData = {
+    body: CheckNameBody;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/profiles/{id}/check-name';
+};
+
+export type CheckProfileNameErrors = {
+    /**
+     * Invalid name, query type or answer value
+     */
+    400: Error;
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * No such profile
+     */
+    404: Error;
+    /**
+     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type CheckProfileNameError = CheckProfileNameErrors[keyof CheckProfileNameErrors];
+
+export type CheckProfileNameResponses = {
+    /**
+     * Success
+     */
+    200: NameCheck;
+};
+
+export type CheckProfileNameResponse = CheckProfileNameResponses[keyof CheckProfileNameResponses];
+
 export type GetProfileLookupScopesData = {
     body?: never;
     path: {
@@ -22536,6 +22728,8 @@ export interface components {
     AllowGrantPage: AllowGrantPage;
     AllowState: AllowState;
     AllowView: AllowView;
+    AnswerCheck: AnswerCheck;
+    AnswerValue: AnswerValue;
     AnswerView: AnswerView;
     ApGuardDeployState: ApGuardDeployState;
     ApGuardResult: ApGuardResult;
@@ -22571,6 +22765,7 @@ export interface components {
     BudgetFit: BudgetFit;
     BuildQueued: BuildQueued;
     BuiltMatch: BuiltMatch;
+    BundleAnswer: BundleAnswer;
     BundleDef: BundleDef;
     BundleDefPage: BundleDefPage;
     BundleDetail: BundleDetail;
@@ -22592,7 +22787,10 @@ export interface components {
     CertificateSummary: CertificateSummary;
     Chart: Chart;
     CheckBucket: CheckBucket;
+    CheckDecision: CheckDecision;
+    CheckNameBody: CheckNameBody;
     CheckNow: CheckNow;
+    CheckStep: CheckStep;
     CheckView: CheckView;
     CheckViewPage: CheckViewPage;
     ClientView: ClientView;
@@ -22837,6 +23035,7 @@ export interface components {
     ModuleInfo: ModuleInfo;
     ModuleInfoList: ModuleInfoList;
     MostOf: MostOf;
+    NameCheck: NameCheck;
     NameReaderStatus: NameReaderStatus;
     NameReaderView: NameReaderView;
     NamedState: NamedState;
@@ -23047,6 +23246,9 @@ export interface components {
     StateSpan: StateSpan;
     StatusSummary: StatusSummary;
     StatusView: StatusView;
+    StepKind: StepKind;
+    StepReason: StepReason;
+    StepResult: StepResult;
     StoreCoverage: StoreCoverage;
     Summary: Summary;
     TempAllowEvent: TempAllowEvent;
@@ -23273,6 +23475,7 @@ export interface operations {
   deleteProfiles: { method: "DELETE"; data: DeleteProfilesData; response: DeleteProfilesResponse };
   getProfiles: { method: "GET"; data: GetProfilesData; response: GetProfilesResponse };
   putProfiles: { method: "PUT"; data: PutProfilesData; response: PutProfilesResponse };
+  checkProfileName: { method: "POST"; data: CheckProfileNameData; response: CheckProfileNameResponse };
   getProfileLookupScopes: { method: "GET"; data: GetProfileLookupScopesData; response: GetProfileLookupScopesResponse };
   getProfileReach: { method: "GET"; data: GetProfileReachData; response: GetProfileReachResponse };
   getProfileResolved: { method: "GET"; data: GetProfileResolvedData; response: GetProfileResolvedResponse };

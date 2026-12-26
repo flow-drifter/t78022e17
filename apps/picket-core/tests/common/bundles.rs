@@ -48,6 +48,13 @@ pub async fn put_entity(c: &Core, kind: &str, id: &str, body: Value) {
     assert!(st.is_success(), "{kind}/{id}: {st} {}", r.text().await.unwrap());
 }
 
+/// "Check a name" for a profile.
+pub async fn check_name(c: &Core, profile: &str, body: Value) -> (StatusCode, Value) {
+    let r = ui(c, Method::POST, &format!("/profiles/{profile}/check-name"));
+    let r = r.json(&body).send().await.unwrap();
+    (r.status(), r.json().await.unwrap())
+}
+
 /// A manual feed in adblock format.
 pub async fn manual_feed(c: &Core, id: &str, extra: Value) {
     let mut body = json!({"id": id, "name": id, "format": "adblock"});

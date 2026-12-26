@@ -5,11 +5,14 @@ import type {
   FeedDef,
   ForwardZoneDef,
   LookupProviderDef,
+  NameCheck,
   ProfileDef,
   UpstreamGroupDef,
 } from "@/api/types";
+import { qk } from "@/api/queries/keys";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
+import { bundleStep, checkRoute, checksAsked, lookupStep, nameCheck, undecided } from "@/test/name-check";
 import { LiveApp } from "./app";
 
 function renderLive(path: string) {
@@ -418,68 +421,52 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
       { method: "GET", path: "/feeds", body: { items: feeds, next_cursor: null } },
       { method: "GET", path: "/lookup-providers", body: { items: providers, next_cursor: null } },
       { method: "GET", path: "/unifi/profile-usage", body: [] },
-      {
-        method: "GET",
-        path: "/bundles/a-safe/explain",
-        body: (c: Call) => {
-          const name = c.query.get("name");
-          if (name === "allowed.example") {
-            return {
-              outcome: "allow",
-              built: "same",
-              feed_runs: {},
-              matches: [{ role: "decisive", feed: "f-allow", rule: "allowed.example" }],
-            };
+      checkRoute("kids", (asked) => {
+        const allows = asked.name === "allowed.example";
+        const allow = bundleStep("allow", "a-safe", allows ? "decides" : "passes", allows ? { outcome: "allow", rule: ["f-allow", "allowed.example"] } : {});
+        const answer = (decision: NameCheck["decision"], block: ReturnType<typeof bundleStep>, more: Partial<NameCheck> = {}) =>
+          nameCheck(asked, {
+            decision,
+            ...more,
+            steps: [allow, block, lookupStep("q9", decision.kind === "none" ? "asked" : "skipped"), lookupStep("scoped-lp", decision.kind === "none" ? "unknown" : "skipped")],
+          });
+        switch (asked.name) {
+          case "printer.lab.internal":
+            return nameCheck(asked, { decision: { kind: "forward", zone: "lab-zone", group: "g-local" } });
+          case "nas.local":
+            return nameCheck(asked, { decision: { kind: "local", rcode: "NXDOMAIN", addresses: [] } });
+          case "app.localhost":
+            return nameCheck(asked, { decision: { kind: "local", rcode: "NOERROR", addresses: ["127.0.0.1"] }, edge_names_first: false });
+          case "allowed.example":
+            return answer({ kind: "allow", bundle: "a-safe" }, bundleStep("block", "b-common", "skipped"), { checks_answer: true });
+          case "blocked.example":
+            return answer(
+              { kind: "block", bundle: "b-common" },
+              bundleStep("block", "b-common", "decides", { outcome: "block", built: "differs", rule: ["f-block", "||blocked.example^"] }),
+            );
+          case "rewrite.example":
+          case "refuse.example": {
+            const records = asked.name === "rewrite.example";
+            return answer(
+              { kind: "replace", bundle: "b-common", records },
+              bundleStep("block", "b-common", "decides", {
+                outcome: { rewrite: records ? { cname: "safe.example" } : { rcode: 3 } },
+                rewrite_order_unknown: !records,
+                rule: ["f-block", `||${asked.name}^$dnsrewrite`],
+              }),
+            );
           }
-          return { outcome: "none", built: "same", feed_runs: {}, matches: [] };
-        },
-      },
-      {
-        method: "GET",
-        path: "/bundles/b-common/explain",
-        refuses: true,
-        body: (c: Call) => {
-          const name = c.query.get("name");
-          if (name === "blocked.example") {
-            return {
-              outcome: "block",
-              built: "differs",
-              feed_runs: {},
-              matches: [{ role: "decisive", feed: "f-block", rule: "||blocked.example^" }],
-            };
+          case "boom.example":
+          case "partial.example": {
+            const reason = asked.name === "boom.example" ? "unreadable" : "too_many_patterns";
+            return answer({ kind: "unknown", bundle: "b-common" }, bundleStep("block", "b-common", "unknown", { reason }));
           }
-          if (name === "rewrite.example") {
-            return {
-              outcome: { rewrite: { cname: "safe.example" } },
-              built: "same",
-              feed_runs: {},
-              matches: [{ role: "decisive", feed: "f-block", rule: "||rewrite.example^$dnsrewrite=safe.example" }],
-            };
-          }
-          if (name === "refuse.example") {
-            return {
-              outcome: { rewrite: { rcode: 3 } },
-              built: "same",
-              feed_runs: {},
-              matches: [{ role: "decisive", feed: "f-block", rule: "||refuse.example^$dnsrewrite=NXDOMAIN" }],
-              rewrite_order_unknown: true,
-            };
-          }
-          if (name === "partial.example") {
-            return { outcome: "none", built: "same", feed_runs: {}, matches: [], partial: true };
-          }
-          if (name === "boom.example") {
-            return reply(500, { error: { code: "internal", message: "explain failed" } });
-          }
-          return { outcome: "none", built: "same", feed_runs: {}, matches: [] };
-        },
-      },
-      {
-        method: "GET",
-        path: "/bundles/s-err/explain",
-        refuses: true,
-        body: () => reply(500, { error: { code: "internal", message: "scope bundle failed" } }),
-      },
+          case "down.example":
+            return reply(500, { error: { code: "internal", message: "check failed" } });
+          default:
+            return answer(undecided, bundleStep("block", "b-common", "passes"));
+        }
+      }),
     ]);
 
     renderLive("/profiles/kids");
@@ -487,25 +474,31 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     const domainInput = await within(inspector).findByLabelText("Domain name");
     const checkBtn = within(inspector).getByRole("button", { name: "Check" });
 
-    // Malformed domain & IP literal are rejected without calling Explain.
+    // Malformed domain & IP literal are rejected without asking Core.
     for (const bad of ["www..example.net", "192.0.2.1", "http://ads.example.net"]) {
       fireEvent.change(domainInput, { target: { value: bad } });
       fireEvent.click(checkBtn);
       expect(await within(inspector).findByText(/Enter a valid domain name/i)).toBeInTheDocument();
     }
-    expect(api.calls.some((c) => c.path.endsWith("/explain"))).toBe(false);
+    expect(checksAsked(api.calls)).toEqual([]);
 
-    // Forward zone routes matching name to expected group without calling Explain.
+    // Forward zone routes matching name to expected group.
     fireEvent.change(domainInput, { target: { value: "printer.lab.internal" } });
     fireEvent.click(checkBtn);
     expect(await within(inspector).findByText("Forwarded")).toBeInTheDocument();
     expect(within(inspector).getByText(/Matches forward zone lab\.internal and routes to Local Router\./)).toBeInTheDocument();
-    expect(api.calls.some((c) => c.path.endsWith("/explain"))).toBe(false);
+    expect(within(inspector).getByText(/The edge answers its own name/)).toBeInTheDocument();
+    expect(checksAsked(api.calls)).toEqual([{ name: "printer.lab.internal", qtype: "A", answers: [] }]);
 
     // Local special name.
     fireEvent.change(domainInput, { target: { value: "nas.local" } });
     fireEvent.click(checkBtn);
     expect(await within(inspector).findByText("Local answer")).toBeInTheDocument();
+    expect(within(inspector).getByText(/The edge answers nas\.local locally with “no such name” \(NXDOMAIN\)\./)).toBeInTheDocument();
+    fireEvent.change(domainInput, { target: { value: "app.localhost" } });
+    fireEvent.click(checkBtn);
+    expect(await within(inspector).findByText(/locally with 127\.0\.0\.1\./)).toBeInTheDocument();
+    expect(within(inspector).queryByText(/The edge answers its own name/)).not.toBeInTheDocument();
 
     // Allow bundle wins before block bundle, and surfaces response_checks: "all" caveat.
     fireEvent.change(domainInput, { target: { value: "allowed.example" } });
@@ -531,26 +524,31 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     expect(await within(inspector).findByText("Refused")).toBeInTheDocument();
     expect(within(inspector).getByText(/Several rewrite rules match/)).toBeInTheDocument();
 
-    // No rule matched: mentions before-answer lookup asked, unknown lookup scope warning, and private reverse caveat.
-    fireEvent.change(domainInput, { target: { value: "1.2.0.192.in-addr.arpa" } });
+    // No rule matched: mentions before-answer lookup asked, and unknown lookup scope warning.
+    fireEvent.change(domainInput, { target: { value: "plain.example" } });
     fireEvent.click(checkBtn);
     expect(await within(inspector).findByText("Allowed")).toBeInTheDocument();
     expect(within(inspector).getByText(/No blocking rule matched in this profile's saved lists\./)).toBeInTheDocument();
     expect(within(inspector).getByText(/Before-answer lookup provider Quad9 Threat will also be asked/i)).toBeInTheDocument();
     expect(within(inspector).getByText(/Scope bundles for before-answer lookup provider Scoped Lookup could not be checked/i)).toBeInTheDocument();
-    expect(within(inspector).getByText(/reverse name of a private-range address/i)).toBeInTheDocument();
 
-    // Explain 500 -> Unknown (never guesses Allowed).
+    // A bundle that Core can't read -> Unknown (never guesses Allowed).
     fireEvent.change(domainInput, { target: { value: "boom.example" } });
     fireEvent.click(checkBtn);
     expect(await within(inspector).findByText("Unknown")).toBeInTheDocument();
-    expect(within(inspector).getByText(/Could not check Common blocks/i)).toBeInTheDocument();
+    expect(within(inspector).getByText(/Could not check Common blocks: Core could not read its rules\./)).toBeInTheDocument();
 
     // A bundle whose patterns Core didn't read -> Unknown too.
     fireEvent.change(domainInput, { target: { value: "partial.example" } });
     fireEvent.click(checkBtn);
     expect(await within(inspector).findByText(/Common blocks: This bundle has too many wildcard/)).toBeInTheDocument();
     expect(within(inspector).getByText("Unknown")).toBeInTheDocument();
+
+    // A check that fails says so, and shows no result.
+    fireEvent.change(domainInput, { target: { value: "down.example" } });
+    fireEvent.click(checkBtn);
+    expect(await within(inspector).findByText(/check failed/)).toBeInTheDocument();
+    expect(within(inspector).queryByText("Unknown")).not.toBeInTheDocument();
 
     // Unsaved draft change in Settings does not alter saved-profile Check a name.
     fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
@@ -1287,7 +1285,15 @@ describe("effective profile lookup scopes (#1188)", () => {
           return { id: "work", entity: body, warnings: [] };
         },
       },
-      { method: "GET", path: "/lookup-providers", pure: true, body: { items: providers, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        pure: true,
+        body: () => {
+          const scope = { ...providers[0]!.scope, exclude_bundles: providerExtraExclude ? ["b-prov-exc", "b-new-exc"] : ["b-prov-exc"] };
+          return { items: [{ ...providers[0]!, scope }], next_cursor: null };
+        },
+      },
       { method: "GET", path: "/bundles", pure: true, body: { items: bundles, next_cursor: null } },
       { method: "GET", path: "/feeds", pure: true, body: { items: [], next_cursor: null } },
       { method: "GET", path: "/forward-zones", pure: true, body: { items: [], next_cursor: null } },
@@ -1368,39 +1374,23 @@ describe("effective profile lookup scopes (#1188)", () => {
           ],
         },
       },
-      {
-        method: "GET",
-        path: /^\/bundles\/[^/]+\/explain$/,
-        pure: true,
-        body: (c: Call) => {
-          const bid = c.path.split("/")[2] ?? "";
-          const name = c.query.get("name") ?? "";
-          // test.example is in both include lists, not in b-prov-exc/b-prof-exc, but IS in b-new-exc!
-          const hit =
-            name === "test.example" &&
-            (bid === "b-prov-inc" || bid === "b-prof-inc" || bid === "b-new-exc");
-          return {
-            bundle: bid,
-            name,
-            qtype: "A",
-            outcome: hit ? { block: { reason: "matched" } } : "none",
-            built: "matches",
-            matches: hit ? [{ feed: "f1", rule: name, role: "decisive", kind: "domain" }] : [],
-          };
-        },
-      },
+      checkRoute("work", (asked) =>
+        nameCheck(asked, {
+          steps: [lookupStep("prov-shared", providerExtraExclude ? "skipped" : "asked", providerExtraExclude ? "out_of_scope" : null), lookupStep("prov-missing", "skipped", "missing")],
+        }),
+      ),
     ]);
 
     const { qc } = renderLive("/profiles/work");
     const inspector = await screen.findByRole("complementary", { name: "Details" });
     const overviewPanel = await within(inspector).findByRole("tabpanel", { name: "Overview" });
 
-    // 1. Failed /lookup-scopes read shows warning with Retry in Overview and blocks Check a name with Retry.
+    // 1. Failed /lookup-scopes read shows warning with Retry in Overview. Core judges the scope of a check itself.
     expect(await within(overviewPanel).findByText("Could not load effective lookup scopes")).toBeInTheDocument();
     const domainInput = within(overviewPanel).getByLabelText("Domain name");
     fireEvent.change(domainInput, { target: { value: "test.example" } });
     fireEvent.click(within(overviewPanel).getByRole("button", { name: "Check" }));
-    expect(await within(overviewPanel).findByText(/Could not load effective lookup scopes: scope resolver busy/i)).toBeInTheDocument();
+    expect(await within(overviewPanel).findByText(/Before-answer lookup provider Shared Intel will also be asked/i)).toBeInTheDocument();
 
     // 2. Retry succeeds: Overview displays Core's combined include/exclude, source attribution, shared-profile link, and missing provider warning.
     scopesFail = false;
@@ -1421,6 +1411,7 @@ describe("effective profile lookup scopes (#1188)", () => {
     // 4. Updating the shared provider's scope on Core invalidates the stale check result and excludes test.example.
     providerExtraExclude = true;
     await act(async () => {
+      await qc.invalidateQueries({ queryKey: qk.config("lookup-providers") });
       await qc.invalidateQueries({ queryKey: ["profiles", "work", "lookup-scopes"] });
     });
     expect(await within(overviewPanel).findByText(/Extra Provider Skip \(provider\)/i)).toBeInTheDocument();

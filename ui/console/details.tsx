@@ -15,14 +15,8 @@ import { Action, PanelAction, ActionHint, Manage, HeldActions, QuickActions } fr
 import { AlertInspector } from "./alerts";
 import { StandaloneGateway } from "./edges";
 import { useRef, useState, useLayoutEffect } from "react";
-import {
-  answersWithRecords,
-  bundlesToExplain,
-  outcomeName,
-  previewFromLists,
-  validateDomainInput,
-  type PreviewInput,
-} from "../src/features/check/preview";
+import { answersWithRecords, outcomeName, validateDomainInput } from "../src/features/check/preview";
+import { checkName as askCheck, type DemoCheck } from "./check-name";
 import { ArrowUpRight, FlaskConical, ListFilter, Earth, RefreshCw, Search } from "lucide-react";
 import { QueryActions, QueryTimeline } from "./query";
 import {
@@ -93,32 +87,21 @@ function checkBadgeTone(label: string) {
   return "gray";
 }
 
-function formatCheckDecision(
-  result: ReturnType<typeof previewFromLists>,
-  explanations: PreviewInput["explanations"],
-  data: DetailProps["data"],
-): [string, string] {
-  const { decision, steps } = result;
+function formatCheckDecision({ decision, hit, trial }: DemoCheck, data: DetailProps["data"]): [string, string] {
   const bundle = (id: string) => data.bundles.find((b) => b.id === id)?.name ?? id;
   switch (decision.kind) {
     case "local":
-      return ["Local answer", decision.answer];
+      return ["Local answer", decision.addresses.join(", ") || "“no such name” (NXDOMAIN)"];
     case "forward":
-      return ["Forwarded", "Matches the " + (steps.find((s) => s.step === "forward_zone")?.note ?? "forwarding") + " zone."];
+      return ["Forwarded", "Matches the " + String(data.zones.find((z) => z.id === decision.zone)?.values.zone ?? "forwarding") + " zone."];
     case "unknown":
       return ["Unknown", "Couldn’t check " + bundle(decision.bundle) + "."];
-    case "none": {
+    case "none":
       if (decision.exception) return ["Allowed", "An exception in " + bundle(decision.exception) + " applies."];
-      const trial = steps.find((s) => s.result === "would_block");
-      return [
-        "Allowed",
-        trial ? bundle(trial.id) + " only monitors matches." : "No blocking rule matched in this profile’s lists.",
-      ];
-    }
+      return ["Allowed", trial ? bundle(trial) + " only monitors matches." : "No blocking rule matched in this profile’s lists."];
     case "replace":
     case "allow":
     case "block": {
-      const hit = explanations[decision.bundle]?.matches.find((m) => m.role === "decisive");
       const feed = data.feeds.find((f) => f.id === hit?.feed);
       const reason = "Matched " + (feed ? feed.name + " in " : "") + bundle(decision.bundle) + ".";
       if (decision.kind === "replace") return [decision.records ? "Rewritten" : "Refused", reason];
@@ -130,25 +113,16 @@ function formatCheckDecision(
 function checkName({ demo, data }: DetailProps, profile: Profile, input: string): [string, string] {
   const name = validateDomainInput(input);
   if (!name) return ["Invalid name", INVALID_DOMAIN_MESSAGE];
-  const explanations: PreviewInput["explanations"] = Object.create(null) as PreviewInput["explanations"];
-  for (const id of bundlesToExplain(profile)) {
-    if (data.bundles.some((b) => b.id === id)) explanations[id] = demo.explain(id, { qname: name, qtype: "A" });
-  }
-  const result = previewFromLists({
-    name,
-    profile,
-    explanations,
-    qtype: "A",
-    forwardZones: data.zones.map(({ id, values }) => ({ id, zone: String(values.zone), group: String(values.group) })),
-  });
-  return formatCheckDecision(result, explanations, data);
+  const zones = data.zones.map(({ id, values }) => ({ id, zone: String(values.zone), group: String(values.group) }));
+  const explain = (id: string) => (data.bundles.some((b) => b.id === id) ? demo.explain(id, { qname: name, qtype: "A" }) : undefined);
+  return formatCheckDecision(askCheck(name, profile, zones, explain), data);
 }
 
 function ProfileCheck({ p, ctx }: Readonly<{ p: Profile; ctx: DetailProps }>) {
   return (
     <Section title="Check a name">
       <DomainCheck run={(name) => checkName(ctx, p, name)}
-        pending={ctx.data.bundles.some((b) => b.behind && bundlesToExplain(p).includes(b.id))} />
+        pending={ctx.data.bundles.some((b) => b.behind && [p.allow, p.block, p.trial_bundles].some((ids) => ids?.includes(b.id)))} />
     </Section>
   );
 }

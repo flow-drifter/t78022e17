@@ -1055,10 +1055,10 @@ async fn build_now(
     ))
 }
 
-struct ExplainTarget {
+pub(crate) struct ExplainTarget {
     spec: Spec,
     runs: spec::Runs,
-    built: BuiltMatch,
+    pub built: BuiltMatch,
     represents: Represents,
     /// The built version that holds the content, if one does.
     version: Option<String>,
@@ -1073,15 +1073,7 @@ fn load_explain_target(
     entries: &crate::entries::Entries,
     now: jiff::Timestamp,
 ) -> anyhow::Result<Result<ExplainTarget, crate::logs::replay::Unavailable>> {
-    let live = super::store::incarnation(c, bundle)?;
-    let build_row = super::store::build_row(c, bundle)?.filter(|r| live == Some(r.incarnation));
-    let has_built = build_row.as_ref().is_some_and(|r| {
-        if current.has_edge_bundle() {
-            r.head_id.is_some()
-        } else {
-            r.built_at.is_some()
-        }
-    });
+    let (build_row, has_built) = build_of(c, &current)?;
     match head {
         Some(h) => match crate::logs::replay::load_version(c, entries, bundle, h)? {
             Err(u) => Ok(Err(u)),
@@ -1116,39 +1108,189 @@ fn load_explain_target(
             }
         },
         None => {
-            let crate::entries::Snapshot {
-                runs,
-                changed_runs,
-                pin,
-            } = spec::snapshot(entries, &current);
-            let built = if !has_built {
-                BuiltMatch::NotBuilt
-            } else {
-                let (eff, _) = super::tier::effective_in(c, &current, now)?;
-                let fresh = build_row.as_ref().is_some_and(|r| {
-                    r.definition_hash == eff.def_hash && spec::feeds_up_to_date(&r.feed_runs, &changed_runs)
-                });
-                if fresh {
-                    BuiltMatch::Same
-                } else {
-                    BuiltMatch::Differs
-                }
-            };
-            Ok(Ok(ExplainTarget {
-                version: build_row
-                    .and_then(|r| r.head_id)
-                    .filter(|_| built == BuiltMatch::Same),
-                spec: current,
-                runs,
-                built,
-                represents: Represents {
-                    kind: "current_feeds".into(),
-                    head: None,
-                    built_at: None,
-                },
-                _pin: Some(pin),
-            }))
+            let snapshot = spec::snapshot(entries, &current);
+            Ok(Ok(ExplainTarget::current(c, current, &snapshot, now)?))
         }
+    }
+}
+
+/// The bundle's build row, and whether it has a build.
+fn build_of(c: &rusqlite::Connection, spec: &Spec) -> anyhow::Result<(Option<super::store::BuildRow>, bool)> {
+    let live = super::store::incarnation(c, &spec.id)?;
+    let row = super::store::build_row(c, &spec.id)?.filter(|r| live == Some(r.incarnation));
+    let has_built = row.as_ref().is_some_and(|r| {
+        if spec.has_edge_bundle() {
+            r.head_id.is_some()
+        } else {
+            r.built_at.is_some()
+        }
+    });
+    Ok((row, has_built))
+}
+
+impl ExplainTarget {
+    /// The bundle's feeds as `snapshot`, which holds its members at least, has them.
+    pub(crate) fn current(
+        c: &rusqlite::Connection,
+        spec: Spec,
+        snapshot: &crate::entries::Snapshot,
+        now: jiff::Timestamp,
+    ) -> anyhow::Result<ExplainTarget> {
+        let of_members = |runs: &spec::Runs| -> spec::Runs {
+            let member = |feed: &str| spec.members.iter().any(|m| m.feed == feed);
+            let runs = runs.iter().filter(|(feed, _)| member(feed));
+            runs.map(|(feed, run)| (feed.clone(), *run)).collect()
+        };
+        let (build_row, has_built) = build_of(c, &spec)?;
+        let built = if !has_built {
+            BuiltMatch::NotBuilt
+        } else {
+            let (eff, _) = super::tier::effective_in(c, &spec, now)?;
+            let fresh = build_row.as_ref().is_some_and(|r| {
+                r.definition_hash == eff.def_hash
+                    && spec::feeds_up_to_date(&r.feed_runs, &of_members(&snapshot.changed_runs))
+            });
+            if fresh {
+                BuiltMatch::Same
+            } else {
+                BuiltMatch::Differs
+            }
+        };
+        Ok(ExplainTarget {
+            version: build_row
+                .and_then(|r| r.head_id)
+                .filter(|_| built == BuiltMatch::Same),
+            runs: of_members(&snapshot.runs),
+            spec,
+            built,
+            represents: Represents {
+                kind: "current_feeds".into(),
+                head: None,
+                built_at: None,
+            },
+            _pin: Some(snapshot.pin.clone()),
+        })
+    }
+}
+
+/// The rules of a bundle that can meet some values, and the reference matcher over them.
+pub(crate) struct ExplainRules<'a> {
+    c: &'a rusqlite::Connection,
+    entries: &'a Entries,
+    target: &'a ExplainTarget,
+    view: View<'a>,
+    rows: Vec<Row>,
+    local: Option<LocalByFeed>,
+    matcher: picket_rules::BundleMatcher,
+    /// The bundle has more than [`EXPLAIN_MAX_PATTERNS`] pattern rules, and none was read.
+    pub partial: bool,
+    /// Whether the version's rewrite orders could be read, once they were needed.
+    ordered: Option<bool>,
+}
+
+impl<'a> ExplainRules<'a> {
+    pub(crate) fn read(
+        c: &'a rusqlite::Connection,
+        entries: &'a Entries,
+        target: &'a ExplainTarget,
+        values: &[Value],
+    ) -> anyhow::Result<ExplainRules<'a>> {
+        let ExplainTarget { spec, runs, .. } = target;
+        let view = View::new(entries, spec, runs);
+        let mut bad = 0u64;
+        let mut rows: Vec<Row> = Vec::new();
+        // Keys at each suffix of a name, whole wire labels, or of an address's text labels, beside
+        // its IP rules, as the edge and replay match it.
+        let keys: BTreeSet<String> = values.iter().flat_map(crate::logs::replay::value_keys).collect();
+        for key in &keys {
+            rows.extend(view.key_rules(c, key, &mut bad)?);
+        }
+        // Kept once each as they are read: a range can hold many of the values.
+        let once = |rows: &mut Vec<Row>| {
+            rows.sort_by(|a, b| a.order.cmp(&b.order));
+            rows.dedup_by(|a, b| a.order == b.order);
+        };
+        for value in values {
+            if let Value::Ip(ip) = value {
+                rows.extend(crate::logs::replay::ip_rules_covering(
+                    c, entries, spec, runs, *ip, &mut bad,
+                )?);
+                once(&mut rows);
+            }
+        }
+        let patterns = view.patterns_and_exceptions(c, EXPLAIN_MAX_PATTERNS, &mut bad)?;
+        let partial = patterns.is_err();
+        rows.extend(patterns.unwrap_or_default());
+        once(&mut rows);
+        let local = view.local_exceptions(c, &mut bad)?.map(|(l, _)| l);
+        let cuts = local
+            .as_ref()
+            .map(|l| super::source::cuts(l, &rows))
+            .unwrap_or_default();
+        let left_out =
+            super::compile::LeftOutRules::of(&view, c, local.as_ref())?.left_out(spec.purpose, &rows);
+        let matcher = super::source::reference_matcher(spec.purpose, &rows)
+            .with_cuts(cuts)
+            .with_rules_left_out(left_out)
+            .with_regex_budget(spec.pattern_budget)
+            .with_public_suffix_list(crate::psl::rules_list());
+        Ok(ExplainRules {
+            c,
+            entries,
+            target,
+            view,
+            rows,
+            local,
+            matcher,
+            partial,
+            ordered: None,
+        })
+    }
+
+    /// What `ask` finds in the matcher, and true when it turns on an order of rewrites that isn't
+    /// known.
+    pub(crate) fn decide(
+        &mut self,
+        ask: impl Fn(&picket_rules::BundleMatcher) -> picket_rules::MatchResult,
+    ) -> anyhow::Result<(picket_rules::MatchResult, bool)> {
+        let r = ask(&self.matcher);
+        let applied = r
+            .matches
+            .iter()
+            .filter(|m| m.role != Role::Overridden(OverriddenBy::Badfilter));
+        if self.ordered == Some(true) || !self.matcher.rewrite_order_matters(applied.map(|m| m.rule)) {
+            return Ok((r, false));
+        }
+        if self.ordered.is_none() {
+            let (c, entries, spec) = (self.c, self.entries, &self.target.spec);
+            let load = |h| crate::logs::replay::load_version(c, entries, &spec.id, h);
+            let version = self.target.version.as_deref().map(load).transpose()?;
+            let version = version.and_then(Result::ok);
+            let cut = self.local.as_ref().and_then(|l| l.rich_cut.as_ref());
+            let orders = stored_orders(c, entries, &self.view, version.as_ref(), cut, &self.rows)?;
+            self.ordered = Some(orders.is_some());
+            if let Some(orders) = orders {
+                let none = super::source::reference_matcher(spec.purpose, &[]);
+                self.matcher = std::mem::replace(&mut self.matcher, none).with_rewrite_orders(&orders);
+                return Ok((ask(&self.matcher), false));
+            }
+        }
+        Ok((r, true))
+    }
+
+    /// A match of [`Self::decide`] with its line; `None` when its rule isn't one of these.
+    pub(crate) fn shown(&self, m: &picket_rules::matcher::RuleMatch) -> anyhow::Result<Option<ExplainMatch>> {
+        let Some(row) = self.rows.get(m.rule) else {
+            return Ok(None);
+        };
+        let (rule, line) = self.view.raw_of(self.c, row)?.unwrap_or_default();
+        Ok(Some(ExplainMatch {
+            feed: row.feed.clone(),
+            rule,
+            line,
+            role: serde_json::to_value(m.role).unwrap_or_default(),
+            level: m.level.map(|l| format!("{l:?}")),
+        }))
     }
 }
 
@@ -1352,22 +1494,10 @@ async fn explain(
     let out =
         s.db.read(move |c| {
             // The version `head=` names, or the feeds as they stand now (pinned while read).
-            let ExplainTarget {
-                spec,
-                runs,
-                built,
-                represents,
-                version,
-                _pin,
-            } = match load_explain_target(c, &bundle, head.as_deref(), current, &entries, now)? {
+            let target = match load_explain_target(c, &bundle, head.as_deref(), current, &entries, now)? {
                 Ok(t) => t,
                 Err(u) => return Ok::<_, anyhow::Error>(Err(u)),
             };
-            let view = View::new(&entries, &spec, &runs);
-            let mut bad = 0u64;
-            let mut rows: Vec<Row> = Vec::new();
-            // Keys at each suffix of the name, whole wire labels (rules.md §3), or of an address's
-            // text labels, beside its IP rules (rules.md §6), as the edge and replay match it.
             let value = match ip {
                 Some(ip) => Value::Ip(ip),
                 None => Value::Name(
@@ -1378,31 +1508,7 @@ async fn explain(
                         .collect(),
                 ),
             };
-            for key in crate::logs::replay::value_keys(&value) {
-                rows.extend(view.key_rules(c, &key, &mut bad)?);
-            }
-            if let Some(ip) = ip {
-                rows.extend(crate::logs::replay::ip_rules_covering(
-                    c, &entries, &spec, &runs, ip, &mut bad,
-                )?);
-            }
-            let patterns = view.patterns_and_exceptions(c, EXPLAIN_MAX_PATTERNS, &mut bad)?;
-            let partial = patterns.is_err();
-            rows.extend(patterns.unwrap_or_default());
-            rows.sort_by(|a, b| a.order.cmp(&b.order));
-            rows.dedup_by(|a, b| a.order == b.order);
-            let local = view.local_exceptions(c, &mut bad)?.map(|(l, _)| l);
-            let cuts = local
-                .as_ref()
-                .map(|l| super::source::cuts(l, &rows))
-                .unwrap_or_default();
-            let left_out =
-                super::compile::LeftOutRules::of(&view, c, local.as_ref())?.left_out(spec.purpose, &rows);
-            let mut matcher = super::source::reference_matcher(spec.purpose, &rows)
-                .with_cuts(cuts)
-                .with_rules_left_out(left_out)
-                .with_regex_budget(spec.pattern_budget)
-                .with_public_suffix_list(crate::psl::rules_list());
+            let mut rules = ExplainRules::read(c, &entries, &target, &[value])?;
             let tags: Vec<String> = q
                 .tags
                 .as_deref()
@@ -1425,44 +1531,22 @@ async fn explain(
                 Some(ip) => matcher.match_ip(ip, &ctx),
                 None => matcher.match_dotted(&name, &ctx),
             };
-            let mut r = decide(&matcher);
-            let applied = r
-                .matches
-                .iter()
-                .filter(|m| m.role != Role::Overridden(OverriddenBy::Badfilter));
-            let mut rewrite_order_unknown = false;
-            if matcher.rewrite_order_matters(applied.map(|m| m.rule)) {
-                let load = |h| crate::logs::replay::load_version(c, &entries, &bundle, h);
-                let version = version.as_deref().map(load).transpose()?.and_then(Result::ok);
-                let cut = local.as_ref().and_then(|l| l.rich_cut.as_ref());
-                match stored_orders(c, &entries, &view, version.as_ref(), cut, &rows)? {
-                    Some(orders) => {
-                        matcher = matcher.with_rewrite_orders(&orders);
-                        r = decide(&matcher);
-                    }
-                    None => rewrite_order_unknown = true,
-                }
-            }
-            let block_cancelled_in = match (&local, ip) {
-                (Some(local), None) => cancelled_blocks(&name, &block, &rows, local, &ctx),
+            let (r, rewrite_order_unknown) = rules.decide(decide)?;
+            let ExplainRules {
+                view, rows, local, ..
+            } = &rules;
+            let block_cancelled_in = match (local, ip) {
+                (Some(local), None) => cancelled_blocks(&name, &block, rows, local, &ctx),
                 _ => vec![],
             };
-            let allow_cancelled_by = cancel_allow(&view, c, &block, &rows, decide)?;
-            let allow_leaves_answer = leaves_answer(spec.purpose, &block, checked_answer.as_deref(), &ctx);
-            let mut matches = Vec::new();
-            for m in &r.matches {
-                let Some(row) = rows.get(m.rule) else { continue };
-                let (raw, line) = view.raw_of(c, row)?.unwrap_or_default();
-                matches.push(ExplainMatch {
-                    feed: row.feed.clone(),
-                    rule: raw,
-                    line,
-                    role: serde_json::to_value(m.role).unwrap_or_default(),
-                    level: m.level.map(|l| format!("{l:?}")),
-                });
-            }
+            let purpose = target.spec.purpose;
+            let allow_cancelled_by = cancel_allow(view, c, &block, rows, decide)?;
+            let allow_leaves_answer = leaves_answer(purpose, &block, checked_answer.as_deref(), &ctx);
+            let shown = r.matches.iter().filter_map(|m| rules.shown(m).transpose());
+            let matches = shown.collect::<anyhow::Result<_>>()?;
+            let partial = rules.partial;
             Ok::<_, anyhow::Error>(Ok(Explanation {
-                bundle: spec.id.clone(),
+                bundle: target.spec.id.clone(),
                 name: name.clone(),
                 outcome: serde_json::to_value(&r.outcome).unwrap_or_default(),
                 step: r.step.map(|s| format!("{s:?}").to_ascii_lowercase()),
@@ -1472,9 +1556,9 @@ async fn explain(
                 block_cancelled_in,
                 allow_cancelled_by,
                 allow_leaves_answer,
-                feed_runs: runs.clone(),
-                built,
-                represents,
+                feed_runs: target.runs.clone(),
+                built: target.built,
+                represents: target.represents.clone(),
             }))
         })
         .await?;

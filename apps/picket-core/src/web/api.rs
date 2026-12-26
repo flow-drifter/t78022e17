@@ -2548,6 +2548,19 @@ pub fn routes() -> Routes {
             super::preview::preview,
         )
         .route(
+            Op::post(
+                "/profiles/{id}/check-name",
+                "checkProfileName",
+                "What the profile's lists, forward zones and lookups do with a name, and with the names and addresses of an answer, by the feeds as they stand now; no edge is asked",
+                "profiles",
+            )
+            .body::<super::check_name::CheckNameBody>()
+            .ok::<super::check_name::NameCheck>()
+            .err("400", "Invalid name, query type or answer value")
+            .err("404", "No such profile"),
+            super::check_name::check_name,
+        )
+        .route(
             Op::get("/alerts/{id}", "getAlert", "An alert with its history", "alerts")
                 .int_param("id")
                 .ok::<AlertDetail>(),

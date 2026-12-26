@@ -128,8 +128,8 @@ export type Waiting = S["Waiting"];
 export type WatchedCondition = S["WatchedCondition"];
 export type SafetyFinding = S["SafetyFinding"];
 export type SafetyCheck = S["SafetyCheck"];
-export type BuiltMatch = S["BuiltMatch"];
 export type Explanation = S["Explanation"];
+export type NameCheck = S["NameCheck"];
 export type RequestMade = S["RequestMade"];
 export type DryRun = S["DryRun"];
 // Wave 5 (core 826b4d6): the query log, attribution, trials, evidence, lookups, DNSSEC, the
