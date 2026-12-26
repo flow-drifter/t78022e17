@@ -178,8 +178,7 @@ pub struct RuleSpec {
     pub matches_nothing: bool,
     /// A hosts line whose name isn't a key name (an IPv6 address such as `0.0.0.0 2001:db8::1`, or
     /// a token with other bytes): AdGuard's host rule matches that exact text, so the rule is the
-    /// pattern `|name|` over the text form. It is still a host rule: never a `$badfilter` target,
-    /// and it ranks after network rules (rules.md §3, §4).
+    /// pattern `|name|` over the text form. It is still a host rule: never a `$badfilter` target.
     #[serde(default, skip_serializing_if = "is_false")]
     pub host_rule: bool,
     /// Negated request types (`$~image`), sorted. They don't change a DNS decision but are part of
@@ -256,7 +255,8 @@ impl RuleSpec {
 
     /// Number of AdGuard "specifiers" (urlfilter `calcRuleSpecs`, restricted to what DNS rules can
     /// carry, and without `$important`, which all rules of a level have or none): used only to rank
-    /// rules within a level for attribution.
+    /// rules within a level for attribution. [`RuleSpec::not_types`] don't count: the edge doesn't
+    /// have them, and must rank alike.
     pub fn specifier_count(&self) -> u32 {
         let bools = [
             self.dnstype.is_some(),
@@ -264,11 +264,7 @@ impl RuleSpec {
             self.client.is_some(),
             self.has_denyallow(),
         ];
-        let n = bools
-            .iter()
-            .filter(|b| **b)
-            .count()
-            .saturating_add(self.not_types.len());
+        let n = bools.iter().filter(|b| **b).count();
         u32::try_from(n).unwrap_or(u32::MAX)
     }
 }

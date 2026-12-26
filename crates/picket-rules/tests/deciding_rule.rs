@@ -104,9 +104,33 @@ fn the_deciding_rule_and_the_others() {
             "a.example",
             &[Decisive, AlsoMatched],
         ),
+        // A pattern goes before a name, and of two patterns the first decides: the compiled bundle
+        // doesn't tell a hosts line's pattern, or a line's browser options.
         (
-            &["0.0.0.0 2001:db8::1", "|2001:db8::1|"],
+            &["a.example", "||a*.example^"],
+            "a.example",
+            &[AlsoMatched, Decisive],
+        ),
+        (
+            &["0.0.0.0 2001:db8::1", "|2001:db8::1*|"],
             "2001:db8::1",
+            &[Decisive, AlsoMatched],
+        ),
+        (
+            &["||a*.example^", "||a.e*^$~image"],
+            "a.example",
+            &[Decisive, AlsoMatched],
+        ),
+        // Conditions come first.
+        (
+            &["||a*.example^", "||a.example^$dnstype=A"],
+            "a.example",
+            &[AlsoMatched, Decisive],
+        ),
+        // Of two names the longer one decides, from a hosts line too.
+        (
+            &["||example^", "0.0.0.0 a.example"],
+            "a.example",
             &[AlsoMatched, Decisive],
         ),
         // An exception overrides blocks, not other exceptions.

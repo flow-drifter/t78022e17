@@ -2541,7 +2541,9 @@ fn edge_decides(
 /// through the published heads with picket-bundle's matcher, its reason (decision, key text,
 /// kind, cold) is logged as the edge logs it, and replay's self-check is `ok`: a wildcard
 /// pattern, a regex, `$dnsrewrite`, a hosts mapping answered with addresses and one blocked,
-/// a step-2 allow, and at step 5 an address and an address range.
+/// a step-2 allow, and at step 5 an address and an address range. Where two rules of the bundle
+/// match, both sides name the same one, whichever is listed first: two patterns, a pattern and a
+/// name (in the hot or the cold part), and a pattern and an address range.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_self_check_agrees_with_the_edges_matcher() {
     use picket_rules::matcher::Outcome;
@@ -2550,9 +2552,21 @@ async fn the_self_check_agrees_with_the_edges_matcher() {
     save(
         &s.c,
         "f-diff",
-        "||ad*.example^\n/^track[0-9]+\\.example$/\n||rw.example^$dnsrewrite=NOERROR;A;192.0.2.9\n||192.0.2.77^\n",
+        "||ad*.example^\n/^track[0-9]+\\.example$/\n||rw.example^$dnsrewrite=NOERROR;A;192.0.2.9\n||192.0.2.77^\n\
+         ||tie1.*.example.com^\n||tie1.*.deep.example.com^\n\
+         ||tie2.*.deep.example.com^\n||tie2.*.example.com^\n\
+         ||host1.*.example.com^\n||host2.*.example.com^\n||host3.*.example.com^\n||198.51.*.21^\n",
     )
     .await;
+    // Names listed before the patterns, after them, and in the cold part.
+    for (feed, names) in [
+        ("f-before", "host1.deep.example.com\n198.51.101.0/24\n"),
+        ("f-after", "host2.deep.example.com\n"),
+        ("f-cold", "host3.deep.example.com\n"),
+    ] {
+        manual_feed(&s.c, feed, json!({"category": "security", "format": "plain"})).await;
+        save(&s.c, feed, names).await;
+    }
     manual_feed(
         &s.c,
         "f-hosts",
@@ -2574,7 +2588,8 @@ async fn the_self_check_agrees_with_the_edges_matcher() {
         "bundles",
         "b-diff",
         json!({"id": "b-diff", "name": "b-diff",
-               "feeds": [{"feed": "f-diff"}, {"feed": "f-hosts"}, {"feed": "f-plain"}]}),
+               "feeds": [{"feed": "f-before"}, {"feed": "f-diff"}, {"feed": "f-hosts"}, {"feed": "f-plain"},
+                         {"feed": "f-after"}, {"feed": "f-cold", "tier": "cold"}]}),
     )
     .await;
     put_entity(
@@ -2621,6 +2636,62 @@ async fn the_self_check_agrees_with_the_edges_matcher() {
             "b-diff",
             &diff,
             "address range",
+        ),
+        (
+            "tie1.a.deep.example.com",
+            1,
+            None,
+            "b-diff",
+            &diff,
+            "two patterns",
+        ),
+        (
+            "tie2.a.deep.example.com",
+            1,
+            None,
+            "b-diff",
+            &diff,
+            "two patterns, the other way",
+        ),
+        (
+            "host1.deep.example.com",
+            1,
+            None,
+            "b-diff",
+            &diff,
+            "a name, then a pattern",
+        ),
+        (
+            "host2.deep.example.com",
+            1,
+            None,
+            "b-diff",
+            &diff,
+            "a pattern, then a name",
+        ),
+        (
+            "host3.deep.example.com",
+            1,
+            None,
+            "b-diff",
+            &diff,
+            "a pattern and a cold name",
+        ),
+        (
+            "cdn.example",
+            1,
+            Some("198.51.101.21"),
+            "b-diff",
+            &diff,
+            "a range, then a pattern",
+        ),
+        (
+            "cdn.example",
+            1,
+            Some("198.51.100.21"),
+            "b-diff",
+            &diff,
+            "a pattern, then a range",
         ),
     ];
     let mut lines = Vec::new();

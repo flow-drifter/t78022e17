@@ -122,7 +122,8 @@ The checks run in order. The first one that fails gives a `mismatch` and its rea
 4. **`key`:** the responsible rule. It passes when the logged key equals replay's decisive key. It
    also passes when the logged key is a proper suffix of it and a rule holds the logged key,
    applies to subdomains and matched at the same winning level. That is the parent the compile
-   kept. A pattern compares the pattern source; an address compares the address.
+   kept. A pattern compares the pattern source; an address compares the address. Where several rules
+   match, both sides choose by the order in `crates/picket-rules/PARITY.md` ("Which rule is named").
 5. **`cold`:** the key's tier against `reason.cold`. A cold read must come from a cold key, and a
    hot decision from a hot key. For a name this is the logged key; for an address it is replay's
    decisive key.
@@ -169,7 +170,8 @@ A record without a logged key is `unverified` (`no_key`).
 - Test: `the_self_check_agrees_with_the_edges_matcher` is differential. It compiles real bundles,
   asks picket-bundle's matcher (the edge's) for the reason (`key_text`, `kind`, `cold`), logs it,
   and requires `ok` for each case: a pattern key, a regex, a `$dnsrewrite`, a hosts mapping for A
-  and AAAA, a step-2 allow, an address and an address range.
+  and AAAA, a step-2 allow, an address and an address range. Two patterns, a pattern and a name (hot
+  or cold), and a pattern and an address range that match together are covered in both list orders.
 - Follow-up (another stream): the edge's pipeline (`dns/pipeline.rs` `host_mapping`) and
   picket-wire's `write_host_mapping` make the same choice with their own code. They should call
   `host_mapping_rewrites`. This stream does not edit picket-edge or picket-wire. Done in 0090:
