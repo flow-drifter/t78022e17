@@ -1962,6 +1962,49 @@ async fn more_untracked_groups_than_alerts_close_none_that_still_holds() {
     );
 }
 
+/// Alerts about groups that are no profile's leave room for a change of Picket's own that fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_change_is_reported_beside_many_untracked_groups() {
+    let time = picket_core::clock::ManualTime::new();
+    let (c, e1, _e2) = setup_at(json!({}), &time).await;
+    time.advance(Duration::from_secs(1));
+    let mut r = read("r1", time.now(), true, "Emma");
+    let groups = r["site"]["groups"].as_array_mut().unwrap();
+    groups.extend(
+        (0..25).map(
+            |i| json!({"id": format!("g-{i:02}"), "name": format!("Picket:Default:x{i}"), "members": []}),
+        ),
+    );
+    let (st, v) = post_read(&c, &e1, &r).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    let open = async || {
+        check(&c).await;
+        let (_, v) = get(&c, "/alerts?kind=unifi_profile_object&state=open&limit=100").await;
+        let details = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["details"].clone());
+        details.partition::<Vec<Value>, _>(|d| d["reason"] == "untracked")
+    };
+    let (untracked, failed) = open().await;
+    assert_eq!((untracked.len(), failed.len()), (20, 0));
+
+    let (id, op) = asked(&c, &e1).await.remove(0);
+    let (mut ws, _) = e1.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", time.now(), 1000, 0);
+    hb["applied"] = json!({"controller_writes": {id: {"state": "failed", "at": 1, "error": {"code": "http_500", "detail": "no"}}}});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    until("the failure", || async {
+        !asked(&c, &e1).await.iter().any(|(_, o)| *o == op)
+    })
+    .await;
+    let (still, failed) = open().await;
+    assert_eq!(still, untracked, "those open stay, and no more open");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["name"], op["create_group"]["name"]);
+}
+
 const GONE: &str = "aa:00:00:00:00:09";
 const OPEN: &str = "&state=open";
 

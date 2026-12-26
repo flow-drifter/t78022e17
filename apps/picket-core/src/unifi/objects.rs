@@ -32,11 +32,19 @@ use crate::state::AppState;
 /// Most writes of the plan waiting for an edge at once: the rest of
 /// [`MAX_CONTROLLER_WRITES`](picket_api::unifi::MAX_CONTROLLER_WRITES) is an operator's.
 const MAX_WAITING: usize = 16;
-/// Most `unifi_profile_object` alerts raised per edge: further problems wait until one of them ends.
+/// Most `unifi_profile_object` alerts raised per edge about untracked objects, and as many again about
+/// failed changes: further problems of the same sort wait until one of them ends.
 pub(super) const MAX_ALERTS: usize = 20;
 
 /// The kind of alert this module raises.
 pub const ALERT: &str = "unifi_profile_object";
+
+/// A problem that calls for an alert.
+pub struct Problem {
+    /// A change by Picket that failed; else an untracked object.
+    pub failed_change: bool,
+    pub alert: RaiseSpec,
+}
 
 /// The site's objects of each kind.
 pub fn lists(inv: &SiteInventory) -> [(GroupKind, &[Group]); 2] {
@@ -181,17 +189,18 @@ fn problems(
     model: &Model,
     deletions: &[Deletion],
     failed: &[(&WriteOp, &store::WriteRow)],
-) -> Vec<RaiseSpec> {
+) -> Vec<Problem> {
     let edge_name = model.edges.get(edge).map_or(edge, |e| e.name.as_str());
-    let alert = |key: String, title: String, details: serde_json::Value| {
-        RaiseSpec::new(
+    let problem = |failed_change: bool, key: String, title: String, details: serde_json::Value| Problem {
+        failed_change,
+        alert: RaiseSpec::new(
             ALERT,
             Severity::Warning,
             format!("{ALERT}:{edge}:{key}"),
             title,
             details,
         )
-        .edge(edge)
+        .edge(edge),
     };
     let mut out = Vec::new();
     for (kind, list) in lists(inv) {
@@ -202,7 +211,7 @@ fn problems(
             if !claims(&g.name) || owned(g, model).is_some() || going {
                 continue;
             }
-            out.push(alert(
+            out.push(problem(false,
                 g.id.clone(),
                 format!("Edge {edge_name}: UniFi {} {:?} matches no profile", word(kind), g.name),
                 serde_json::json!({"edge": edge, "kind": kind, "id": g.id, "name": g.name, "reason": "untracked"}),
@@ -216,7 +225,8 @@ fn problems(
             WriteOp::DeleteGroup { kind, name, .. } => ("delete", kind, name),
             _ => continue,
         };
-        out.push(alert(
+        out.push(problem(
+            true,
             format!("{what}:{}:{name}", word(*kind)),
             format!(
                 "Edge {edge_name}: Picket couldn't {what} the UniFi {} {name:?}",
@@ -230,7 +240,7 @@ fn problems(
 
 /// One round for every edge with a snapshot: asks for the writes its plan lacks, and gives every
 /// problem that calls for an alert.
-pub async fn reconcile(state: &AppState, model: &Model, inputs: &Inputs) -> CoreResult<Vec<RaiseSpec>> {
+pub async fn reconcile(state: &AppState, model: &Model, inputs: &Inputs) -> CoreResult<Vec<Problem>> {
     let now = inputs.now;
     let mut alerts = Vec::new();
     for (edge, snap) in &inputs.snapshots {
