@@ -332,7 +332,7 @@ pub fn check_query(msg: &[u8]) -> Result<Query, QueryError> {
                 Ok(Item::Record(_)) => {}
                 // A record outside its type's format, RFC 9460's for SVCB/HTTPS included, is a
                 // body the edge can't decode (edge.md §4 "Parsing").
-                Err(ItemError::Decode | ItemError::BadSvcb) => {
+                Err(ItemError::Decode | ItemError::BadRdata | ItemError::BadSvcb) => {
                     return Err(QueryError::FormErr(ctx, FormErr::Undecodable));
                 }
                 Err(ItemError::MalformedOpt) => {

@@ -619,7 +619,7 @@ pub(crate) mod tests {
     #[test]
     fn domain_refuses_empty_txt_as_the_edge_does() {
         let empty = txt_answer(16, &[]);
-        assert_eq!(served(&empty), Err(picket_wire::answer::Invalid::Undecodable));
+        assert_eq!(served(&empty), Err(picket_wire::answer::Invalid::BadRdata));
         assert_eq!(compare(&Logged::default(), &decode(&empty)), vec![Kind::Rejected]);
 
         let text = served(&txt_answer(16, b"\x02hi")).unwrap();

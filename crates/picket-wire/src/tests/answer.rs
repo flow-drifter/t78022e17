@@ -139,16 +139,13 @@ fn hickory_decode_failures() {
     // A record of 5 bytes.
     let mut m = Msg::response(ID, "example.com", rtype::A, 0);
     m.rr(1, &ptr(12), rtype::A, 300, &[1, 2, 3, 4, 5]);
-    assert_eq!(
-        check(&m, "example.com", rtype::A).unwrap_err(),
-        Invalid::Undecodable
-    );
+    assert_eq!(check(&m, "example.com", rtype::A).unwrap_err(), Invalid::BadRdata);
     // A TXT string longer than the data.
     let mut m = Msg::response(ID, "example.com", rtype::TXT, 0);
     m.rr(1, &ptr(12), rtype::TXT, 300, &[5, b'x']);
     assert_eq!(
         check(&m, "example.com", rtype::TXT).unwrap_err(),
-        Invalid::Undecodable
+        Invalid::BadRdata
     );
     // A forward pointer.
     let mut m = Msg::response(ID, "example.com", rtype::A, 0);
@@ -980,23 +977,19 @@ fn svcb_forbidden_params() {
         (
             "duplicate key",
             vec![(4, a("192.0.2.1")), (4, a("192.0.2.2"))],
-            Invalid::Undecodable,
+            Invalid::BadRdata,
         ),
         (
             "unordered keys",
             vec![(4, a("192.0.2.1")), (1, b"\x02h2".to_vec())],
-            Invalid::Undecodable,
+            Invalid::BadRdata,
         ),
         (
             "ipv4hint of 5 bytes",
             vec![(4, vec![192, 0, 2, 1, 9])],
-            Invalid::Undecodable,
+            Invalid::BadRdata,
         ),
-        (
-            "ipv6hint of 15 bytes",
-            vec![(6, vec![0; 15])],
-            Invalid::Undecodable,
-        ),
+        ("ipv6hint of 15 bytes", vec![(6, vec![0; 15])], Invalid::BadRdata),
         ("alpn with an empty id", vec![(1, vec![0])], Invalid::BadSvcb),
         (
             "alpn with an empty id after h2",
@@ -1009,7 +1002,7 @@ fn svcb_forbidden_params() {
         (
             "no-default-alpn with a value",
             vec![(2, vec![1])],
-            Invalid::Undecodable,
+            Invalid::BadRdata,
         ),
         (
             "mandatory lists a missing key",
@@ -1074,7 +1067,7 @@ fn svcb_forbidden_params() {
             } else {
                 assert_eq!(
                     alias.unwrap_err(),
-                    Invalid::Undecodable,
+                    Invalid::BadRdata,
                     "AliasMode {what} at {place:?}"
                 );
             }
@@ -1176,6 +1169,9 @@ fn kept_records_that_cannot_be_kept() {
     );
     // One domain's data, which any client can ask for: not a sign the upstream is broken.
     assert!(Invalid::OpaqueCompressible.leaves_upstream_unjudged());
+    for data in [Invalid::BadRdata, Invalid::EmptyRdata, Invalid::DnameTarget] {
+        assert!(data.leaves_upstream_unjudged(), "{data:?}");
+    }
     assert!(!Invalid::Undecodable.leaves_upstream_unjudged());
     // ... but dropped, it does no harm.
     let mut m = Msg::response(ID, "x.example", rtype::A, 0);
@@ -1196,23 +1192,14 @@ fn kept_records_that_cannot_be_kept() {
     // Empty data for A: hickory's A decoder refuses it, in any section.
     let mut m = Msg::response(ID, "x.example", rtype::A, 0);
     m.rr(1, &ptr(12), rtype::A, 60, &[]);
-    assert_eq!(
-        check(&m, "x.example", rtype::A).unwrap_err(),
-        Invalid::Undecodable
-    );
+    assert_eq!(check(&m, "x.example", rtype::A).unwrap_err(), Invalid::BadRdata);
     let mut m = Msg::response(ID, "x.example", rtype::A, 0);
     m.rr(3, &n("glue.example"), rtype::DS, 60, &[]);
-    assert_eq!(
-        check(&m, "x.example", rtype::A).unwrap_err(),
-        Invalid::Undecodable
-    );
+    assert_eq!(check(&m, "x.example", rtype::A).unwrap_err(), Invalid::BadRdata);
     // Empty TXT (RFC 1035: one or more strings).
     let mut m = Msg::response(ID, "x.example", rtype::TXT, 0);
     m.rr(1, &ptr(12), rtype::TXT, 60, &[]);
-    assert_eq!(
-        check(&m, "x.example", rtype::TXT).unwrap_err(),
-        Invalid::Undecodable
-    );
+    assert_eq!(check(&m, "x.example", rtype::TXT).unwrap_err(), Invalid::BadRdata);
     // An empty DNAME kept for a DNAME question.
     let mut m = Msg::response(ID, "x.example", rtype::DNAME, 0);
     m.rr(1, &ptr(12), rtype::DNAME, 60, &[]);
@@ -1267,7 +1254,7 @@ fn nsec_bitmaps_checked() {
     m.rr(2, &n("x.example.com"), rtype::NSEC3, 60, &bad3);
     assert_eq!(
         check(&m, "nope.example.com", rtype::A).unwrap_err(),
-        Invalid::Undecodable
+        Invalid::BadRdata
     );
 }
 
@@ -1351,8 +1338,9 @@ fn counter_names_cover_every_reason() {
             Invalid::EmptyRdata => 17,
             Invalid::OpaqueCompressible => 18,
             Invalid::BadSvcb => 19,
-            Invalid::Encode => 20,
-            Invalid::RrsetTooLarge => 21,
+            Invalid::BadRdata => 20,
+            Invalid::Encode => 21,
+            Invalid::RrsetTooLarge => 22,
         }
     }
     for (i, r) in Invalid::ALL.iter().enumerate() {
@@ -1780,10 +1768,10 @@ fn nsec3_with_unknown_hash_algorithm_or_flags_passes_through() {
     m.rr(1, &ptr(12), rtype::NSEC3PARAM, 300, &[2, 0, 0, 10, 9, 0xAB, 0xCD]);
     assert_eq!(
         check(&m, "example.com", rtype::NSEC3PARAM).unwrap_err(),
-        Invalid::Undecodable,
+        Invalid::BadRdata,
         "salt length past the data"
     );
-    // An NSEC3 whose format is wrong stays undecodable, whatever its algorithm.
+    // An NSEC3 whose format is wrong stays refused, whatever its algorithm.
     let mut data = nsec3(&[rtype::A]);
     data[0] = 2;
     data[4] = 200; // salt length past the data
@@ -1791,7 +1779,7 @@ fn nsec3_with_unknown_hash_algorithm_or_flags_passes_through() {
     m.rr(2, &n("x.example.com"), rtype::NSEC3, 300, &data);
     assert_eq!(
         check(&m, "nope.example.com", rtype::A).unwrap_err(),
-        Invalid::Undecodable
+        Invalid::BadRdata
     );
 }
 
