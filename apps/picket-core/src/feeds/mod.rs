@@ -543,7 +543,8 @@ fn recompute_due_in(i: &mut Inner, provider: &str, now: Timestamp) {
     p.due = Some(next_due);
 }
 
-/// The clock was set back since a provider's last check: that check and the times counted from it
+/// The clock was set back. Waits counted on it before end as late as they can from now, a rate limit's
+/// by itself ([`Inner::pauses`]). Where a provider's last check came before that: that check and the times counted from it
 /// move back to now with the clock, or no check would run, nor "Check now", until the clock is there
 /// again.
 fn follow_clock_back(i: &mut Inner, now: Timestamp) {
@@ -579,6 +580,27 @@ fn follow_clock_back(i: &mut Inner, now: Timestamp) {
                 back(&mut f.floor);
             }
         }
+        recompute_due_in(i, &id, now);
+    }
+    // What is still too late wasn't counted from that check. No place in the start's spread, and no
+    // wait before a retry, is longer than these.
+    let spread_end = picket_api::time::saturating_add(now, jiff::SignedDuration::from_secs(START_SPREAD_S));
+    let retry_end = picket_api::time::saturating_add(now, jiff::SignedDuration::from_hours(1));
+    let mut late = Vec::new();
+    for (id, p) in &mut i.providers {
+        let mut capped = false;
+        for (t, end) in [
+            (&mut p.start_spread, spread_end),
+            (&mut p.retry_at, retry_end),
+            (&mut p.route_retry_at, retry_end),
+        ] {
+            capped |= t.take_if(|t| *t > end).map(|_| *t = Some(end)).is_some();
+        }
+        if capped {
+            late.push(id.clone());
+        }
+    }
+    for id in late {
         recompute_due_in(i, &id, now);
     }
 }
@@ -4609,6 +4631,47 @@ mod lifecycle_tests {
         rt(&f, |p| p.last_check = Some(time.now()));
         f.complete(P, time.now());
         assert!(tick(&f, now + secs(3600)).is_empty());
+    }
+
+    /// A clock that was ahead at the start and is corrected before the spread is over: an overdue
+    /// provider, last checked while the clock was right, isn't checked years later.
+    #[test]
+    fn waits_set_by_a_clock_that_was_ahead_end_soon_after_it_is_corrected() {
+        let now: Timestamp = "2026-11-21T10:00:00Z".parse().unwrap();
+        let ahead: Timestamp = "2028-11-21T10:00:00Z".parse().unwrap();
+        for (spread, minutes) in [(true, 1), (false, 60)] {
+            let mut f = feeds_with(0);
+            let time = crate::clock::ManualTime::starting_at(now);
+            f.clock = Arc::new(crate::clock::Clock::with_time(Some(time)));
+            rt(&f, |p| {
+                p.last_check = Some(now - secs(2 * 86_400));
+                let at = Some(ahead + secs(30));
+                if spread {
+                    p.start_spread = at;
+                } else {
+                    p.retry_at = at;
+                }
+                p.due = at;
+            });
+            assert!(tick(&f, now).is_empty());
+            assert_eq!(
+                tick(&f, now + secs(minutes * 60)),
+                vec![Cause::Trigger],
+                "{spread}"
+            );
+        }
+        // A retry counted from a check of that clock keeps its distance from it.
+        let mut f = feeds_with(0);
+        let time = crate::clock::ManualTime::starting_at(now);
+        f.clock = Arc::new(crate::clock::Clock::with_time(Some(time)));
+        rt(&f, |p| {
+            p.last_check = Some(ahead);
+            p.retry_at = Some(ahead + secs(300));
+            p.cause = Some(Cause::Sqs);
+        });
+        assert!(tick(&f, now).is_empty());
+        assert!(tick(&f, now + secs(299)).is_empty());
+        assert_eq!(tick(&f, now + secs(300)), vec![Cause::Sqs]);
     }
 
     #[test]
