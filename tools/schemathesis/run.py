@@ -55,7 +55,8 @@ def isolate() -> None:
     """Runs this program again with loopback as its only network.
 
     An empty /run hides the host's Unix sockets, such as a DNS resolver's, which a network
-    namespace doesn't. The instance is kept there too: Core's many writes needn't wait for a disk."""
+    namespace doesn't. The instance is kept there too: Core's many writes needn't wait for a disk.
+    The edge gives the files it makes as root to picket. Only id 0 exists here, so picket has it."""
     if os.environ.get(ISOLATED):
         if [name for _, name in socket.if_nameindex()] != ["lo"]:
             sys.exit("run.py: this network namespace has more than loopback")
@@ -65,6 +66,10 @@ ip link set lo up
 mount -t tmpfs tmpfs /run
 printf '127.0.0.1 localhost picket.home.arpa\\n' > /run/hosts
 mount --bind /run/hosts /etc/hosts
+for db in passwd group; do
+    { cat /etc/$db; echo picket:x:0:0::/:/bin/false; } > /run/$db
+    mount --bind /run/$db /etc/$db
+done
 exec "$@"
 """
     os.environ[ISOLATED] = "1"
@@ -117,7 +122,7 @@ def start_servers(work: Path) -> str:
 
 
 def output(*command: object) -> str:
-    return subprocess.run([str(c) for c in command], check=True, capture_output=True, text=True).stdout
+    return subprocess.run([str(c) for c in command], check=True, stdout=subprocess.PIPE, text=True).stdout
 
 
 def start(log: Path, *command: object, **env: str) -> subprocess.Popen[bytes]:
