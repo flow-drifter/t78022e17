@@ -149,6 +149,15 @@ fn open_with(key: Option<&SecretsKey>, name: &str, aad: Vec<u8>, stored: &[u8]) 
 mod tests {
     use super::*;
 
+    /// A key that can't be read isn't a missing one: Core must not go on as if it had none.
+    #[test]
+    fn only_a_missing_key_file_is_no_key() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(SecretsKey::load(d.path()).unwrap().is_none());
+        std::fs::create_dir(key_path(d.path())).unwrap();
+        assert!(SecretsKey::load(d.path()).is_err());
+    }
+
     #[test]
     fn roundtrip_encrypted_and_plain() {
         let d = tempfile::tempdir().unwrap();
