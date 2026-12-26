@@ -252,25 +252,6 @@ pub fn local_lan_ips(all: &[IpAddr]) -> Vec<IpAddr> {
     all.iter().copied().filter(is_lan_ip).collect()
 }
 
-/// A MAC in the canonical lowercase `aa:bb:cc:dd:ee:ff` form, if `s` is one (accepts `-` too).
-pub fn normalize_mac(s: &str) -> Option<String> {
-    let parts: Vec<&str> = s.trim().split([':', '-']).collect();
-    if parts.len() != 6 {
-        return None;
-    }
-    let mut out = String::with_capacity(17);
-    for (i, p) in parts.iter().enumerate() {
-        if p.len() != 2 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        if i > 0 {
-            out.push(':');
-        }
-        out.push_str(&p.to_ascii_lowercase());
-    }
-    Some(out)
-}
-
 /// The `host` part of a `Host` header or URI authority, without port or IPv6 brackets,
 /// lowercased, without a trailing dot.
 pub fn host_without_port(authority: &str) -> Option<String> {
@@ -354,13 +335,6 @@ mod tests {
         assert!(host_without_port("").is_none());
         assert!(host_without_port("::1").is_none());
         assert!(host_without_port("[::1]x").is_none());
-    }
-
-    #[test]
-    fn macs() {
-        assert_eq!(normalize_mac("AA-BB-CC-DD-EE-01").unwrap(), "aa:bb:cc:dd:ee:01");
-        assert!(normalize_mac("aa:bb:cc:dd:ee").is_none());
-        assert!(normalize_mac("aa:bb:cc:dd:ee:zz").is_none());
     }
 
     #[test]

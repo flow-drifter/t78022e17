@@ -68,6 +68,11 @@ pub enum NoticeReason {
     /// requests. The browser blocker applies it with its own semantics, so it is kept; only DNS
     /// rules are dropped for this (rules.md §2).
     BroadBrowser,
+    /// A `$client` value that is neither an address, a range nor a MAC, or is an IPv4-mapped address
+    /// (`$client='Kids iPad'`): no client matches it, so with `~` it leaves nobody out.
+    ClientNeverMatches,
+    /// A `$ctag` value that is no profile's tag (`$ctag=device_phone`): the same.
+    TagNeverMatches,
 }
 
 /// Why a line can't be read (a parse error, feeds.md §5).

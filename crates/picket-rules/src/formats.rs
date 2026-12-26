@@ -23,13 +23,13 @@ pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 /// and what core's feed ingest adds to them. Core then reads each feed's accepted file again. A
 /// change of what a bundle makes of stored rules bumps the compiler version instead. A new Public
 /// Suffix List is such a change too: it decides which bare names cover their subdomains.
-pub const PARSER_VERSION: i64 = 17;
+pub const PARSER_VERSION: i64 = 18;
 /// How many parse errors a run keeps as samples.
 pub const MAX_ERROR_SAMPLES: usize = 20;
 /// How many parse warnings of each reason a run keeps as samples ([`ParseStats::warning_samples`]).
 pub const MAX_WARNING_SAMPLES: u64 = 5;
-/// The notices kept as samples per run ([`ParseStats::notice_samples`]).
-pub const MAX_NOTICE_SAMPLES: usize = 5;
+/// How many notices of each reason a run keeps as samples ([`ParseStats::notice_samples`]).
+pub const MAX_NOTICE_SAMPLES: u64 = 5;
 /// The longest `! Expires:` interval a list may ask for (30 days); longer values are clamped.
 pub const MAX_EXPIRES_SECS: u64 = 30 * 86_400;
 
@@ -206,10 +206,11 @@ pub struct ParseStats {
     /// rules too or not.
     #[serde(default)]
     pub all_rules: AllRules,
-    /// Rules kept that are worth a look, per reason (`BroadBrowser`): counted, never dropped.
+    /// Rules kept that are worth a look, per reason (`BroadBrowser`, `ClientNeverMatches`, …): counted,
+    /// never dropped.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub notices: std::collections::BTreeMap<String, u64>,
-    /// The first [`MAX_NOTICE_SAMPLES`] of those rules.
+    /// The first [`MAX_NOTICE_SAMPLES`] of those rules for each reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notice_samples: Vec<ErrorSample>,
     /// An `adblock` list's `! Expires:` header in seconds (at most [`MAX_EXPIRES_SECS`]): on cron
@@ -333,11 +334,11 @@ impl ParseStats {
     /// ([`crate::Entry::notice`]).
     pub fn notice(&mut self, line_no: u64, reason: NoticeReason, text: &str) {
         let reason = format!("{reason:?}");
-        if self.notice_samples.len() < MAX_NOTICE_SAMPLES {
-            self.notice_samples.push(sample(line_no, reason.clone(), text));
-        }
-        let n = self.notices.entry(reason).or_insert(0);
+        let n = self.notices.entry(reason.clone()).or_insert(0);
         *n = n.saturating_add(1);
+        if *n <= MAX_NOTICE_SAMPLES {
+            self.notice_samples.push(sample(line_no, reason, text));
+        }
     }
 }
 
@@ -978,7 +979,7 @@ mod tests {
         let list = crate::psl::BUNDLED_TEXT
             .lines()
             .find_map(|l| l.strip_prefix("// VERSION: "));
-        assert_eq!((PARSER_VERSION, list), (17, Some("2026-11-19_08-30-20_UTC")));
+        assert_eq!((PARSER_VERSION, list), (18, Some("2026-11-19_08-30-20_UTC")));
     }
 
     fn downloaded() -> ReadOptions {
@@ -2103,7 +2104,7 @@ mod tests {
         assert_eq!(s.warnings.browser, 0);
         assert_eq!(s.warning_reasons.get("TooWide"), Some(&1), "the DNS `*`");
         assert_eq!(s.notices.get("BroadBrowser"), Some(&13));
-        assert_eq!(s.notice_samples.len(), MAX_NOTICE_SAMPLES);
+        assert_eq!(s.notice_samples.len() as u64, MAX_NOTICE_SAMPLES);
         assert_eq!(
             (
                 s.notice_samples[0].line_no,

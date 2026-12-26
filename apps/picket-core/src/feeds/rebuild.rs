@@ -749,19 +749,23 @@ impl RebuildJob {
                 reg.staging(),
                 self.state.data_dir.clone(),
                 Some(replay.blob.clone()),
-                replay.parse.apply_to(&run.params),
-                // What a replayed listing, import, or earlier download gives back was seen
-                // when that run read it.
-                jiff::Timestamp::from_microsecond(match replay.listing {
-                    true => run
-                        .listed_before
-                        .iter()
-                        .flatten()
-                        .map(|r| r.at)
-                        .max()
-                        .unwrap_or(run.run.at),
-                    false => replay.parse_at,
-                })?,
+                ingest::Reading {
+                    params: replay.parse.apply_to(&run.params),
+                    // Its notices are not kept.
+                    tags: Vec::new(),
+                    // What a replayed listing, import, or earlier download gives back was seen
+                    // when that run read it.
+                    run_time: jiff::Timestamp::from_microsecond(match replay.listing {
+                        true => run
+                            .listed_before
+                            .iter()
+                            .flatten()
+                            .map(|r| r.at)
+                            .max()
+                            .unwrap_or(run.run.at),
+                        false => replay.parse_at,
+                    })?,
+                },
                 None,
             );
             run.replaying = Some(replay);

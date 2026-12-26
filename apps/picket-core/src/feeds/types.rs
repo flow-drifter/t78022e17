@@ -317,10 +317,12 @@ pub struct ParseSummary {
     #[serde(skip_serializing_if = "AllRules::is_empty")]
     pub all_rules: AllRules,
     /// Rules kept that are worth a look, by reason (`BroadBrowser`: a browser rule with no
-    /// restriction whose pattern matches most requests). They are entries like any other.
+    /// restriction whose pattern matches most requests; `ClientNeverMatches`, `TagNeverMatches`: a
+    /// `$client` value that is no address, range or MAC, a `$ctag` value no profile had). They are
+    /// entries like any other.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub notices: BTreeMap<String, u64>,
-    /// The first few of those rules: line, reason, text (cut).
+    /// The first few of those rules for each reason: line, reason, text (cut).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notice_samples: Vec<ErrorSample>,
     /// An `adblock` list's `! Expires:` in seconds.

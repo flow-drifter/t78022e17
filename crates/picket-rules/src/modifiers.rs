@@ -84,7 +84,7 @@ impl DnsTypeCond {
 /// One side of `$client`: client names and address ranges (urlfilter `clients`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ClientSet {
-    /// Names, sorted.
+    /// Names, sorted; a MAC in the edge's spelling (lower case, colons).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
     /// Ranges as masked CIDR text (`192.168.1.0/24`, `::1/128`), sorted as urlfilter sorts them
@@ -123,8 +123,9 @@ impl ClientSet {
                 }
             }
             None => {
-                if !self.names.contains(&client) {
-                    self.names.push(client);
+                let name = mac_text(&client).unwrap_or(client);
+                if !self.names.contains(&name) {
+                    self.names.push(name);
                 }
             }
         }
@@ -144,6 +145,12 @@ impl ClientSet {
         self.nets.iter().any(|n| !n.starts_with(V4_MAPPED_PREFIX))
     }
 
+    /// True with a value that no client has: neither a MAC nor an address one can be seen with.
+    fn names_no_client(&self) -> bool {
+        self.names.iter().any(|n| mac_text(n).is_none_or(|mac| mac != *n))
+            || self.nets.iter().any(|n| n.starts_with(V4_MAPPED_PREFIX))
+    }
+
     fn matches(&self, ctx: &QueryCtx<'_>) -> bool {
         if self.names_match(ctx) {
             return true;
@@ -156,6 +163,29 @@ impl ClientSet {
             None => false,
         }
     }
+}
+
+/// A MAC in any usual spelling (`AA:BB:…`, `aa-bb-…`, `aabb.ccdd.eeff`, `aabbccddeeff`) as the edge
+/// names a client: lower case with colons.
+fn mac_text(text: &str) -> Option<String> {
+    let grouped = |separator: char, count: usize, len: usize| {
+        text.split(separator).count() == count && text.split(separator).all(|g| g.len() == len)
+    };
+    if !(grouped(':', 6, 2) || grouped('-', 6, 2) || grouped('.', 3, 4) || text.len() == 12) {
+        return None;
+    }
+    let digits: String = text
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-' | '.'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if digits.len() != 12 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let pairs = (0..12_usize)
+        .step_by(2)
+        .filter_map(|i| digits.get(i..i.saturating_add(2)));
+    Some(pairs.collect::<Vec<_>>().join(":"))
 }
 
 /// True when `net` (a CIDR entry as stored in [`ClientSet::nets`]) is matchable and contains
@@ -243,6 +273,12 @@ impl ClientCond {
         c.permitted.finish();
         c.restricted.finish();
         Some(c)
+    }
+
+    /// True with a value, permitted or restricted, that no client can match: a client is known only by
+    /// its address and its MAC, never by a name.
+    pub fn names_no_client(&self) -> bool {
+        self.permitted.names_no_client() || self.restricted.names_no_client()
     }
 
     /// The one client the condition permits, where it names just one and restricts none.
@@ -514,6 +550,51 @@ mod tests {
         let a = ClientCond::parse("b|a|10.0.0.0/8|1.2.3.4").unwrap();
         let b = ClientCond::parse("1.2.3.4|a|10.1.0.0/8|b").unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_mac_in_any_spelling_is_the_edges() {
+        let mac = "aa:bb:cc:0d:ee:ff";
+        let names = [mac];
+        let ctx = QueryCtx {
+            client_names: &names,
+            ..QueryCtx::default()
+        };
+        for text in [
+            "aa:bb:cc:0d:ee:ff",
+            "AA:BB:CC:0D:EE:FF",
+            "Aa-Bb-Cc-0d-Ee-Ff",
+            "AABBCC0DEEFF",
+            "aabb.cc0d.eeff",
+            "'AA:BB:CC:0D:EE:FF'",
+        ] {
+            let c = ClientCond::parse(text).unwrap();
+            assert_eq!(c.permitted.names, [mac], "{text}");
+            assert!(c.matches(&ctx), "{text}");
+            assert!(
+                !ClientCond::parse(&format!("~{text}")).unwrap().matches(&ctx),
+                "{text}"
+            );
+            assert!(!c.names_no_client(), "{text}");
+        }
+        for text in [
+            "Kids iPad",
+            "aa:bb:cc:0d:ee",
+            "aa:bb:cc:0d:ee:f",
+            "aabbcc0deef",
+            "aabb-cc0d-eeff",
+            "a:abbcc:0d:ee:ff",
+            "aa:bb-cc:0d-ee:ff",
+            "::ffff:192.0.2.1",
+            "192.0.2.300",
+        ] {
+            for text in [text.to_string(), format!("~{text}"), format!("192.0.2.1|{text}")] {
+                assert!(ClientCond::parse(&text).unwrap().names_no_client(), "{text}");
+            }
+        }
+        for text in ["192.0.2.1", "192.0.2.0/24|~2001:db8::1"] {
+            assert!(!ClientCond::parse(text).unwrap().names_no_client(), "{text}");
+        }
     }
 
     #[test]

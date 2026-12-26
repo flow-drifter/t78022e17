@@ -1732,6 +1732,40 @@ async fn rule_policy_client_rules_and_browser_changes() {
     );
 }
 
+/// The edge knows a client by its address and MAC, and gives it its profile's tag. A rule for another
+/// value is kept, and the run says that it never matches.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_rule_that_no_client_can_match_is_reported() {
+    let c = core_with(None, None).await;
+    let profile = json!({"id": "kids-room", "name": "Kids"});
+    common::bundles::put_entity(&c, "profiles", "kids-room", profile).await;
+    let text = "||mac.example^$client=AA-BB-CC-DD-EE-FF\n||address.example^$client=192.0.2.0/24\n\
+                ||tag.example^$ctag=picket_kids_room\n||name.example^$client='Kids iPad'\n\
+                ||all-but.example^$client=~'Kids iPad'\n||phone.example^$ctag=device_phone\n\
+                ||typo.example^$ctag=picket_kid\n||both.example^$client=pc,ctag=~user_admin\n";
+    create_feed(
+        &c,
+        json!({"id": "who", "name": "Who", "provider": "manual", "format": "adblock"}),
+    )
+    .await;
+    assert_eq!(put_file(&c, "who", text, None).await.status(), StatusCode::OK);
+    wait_until("the run", || async {
+        runs(&c, "who").await == 1 && !c.state.feeds.is_busy("who")
+    })
+    .await;
+    assert_eq!(open_keys(&c, "who").len(), 8, "none is dropped");
+    let parse = &newest_run(&c, "who").await["parse"];
+    assert_eq!(parse["notices"]["ClientNeverMatches"], 3, "{parse}");
+    assert_eq!(parse["notices"]["TagNeverMatches"], 3, "{parse}");
+    let samples = parse["notice_samples"].as_array().unwrap();
+    let lines = |reason: &str| -> Vec<u64> {
+        let of = samples.iter().filter(|s| s["reason"] == reason);
+        of.map(|s| s["line_no"].as_u64().unwrap()).collect()
+    };
+    assert_eq!(lines("ClientNeverMatches"), [4, 5, 8], "{parse}");
+    assert_eq!(lines("TagNeverMatches"), [6, 7, 8], "{parse}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn appends_to_hosts_and_adblock_manual_feeds() {
     let c = core_with(None, None).await;

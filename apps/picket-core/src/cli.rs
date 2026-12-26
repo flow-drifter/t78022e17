@@ -318,6 +318,11 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
                     if let Some(reason) = crate::psl::rule_notice(&entry.rule) {
                         notices.notice(entry.line_no, reason, &entry.raw);
                     }
+                    // Without an instance, a tag in the form of a profile's may be one.
+                    let is_tag = |t: &str| t.starts_with(&picket_api::unifi::profile_ctag(""));
+                    for reason in crate::feeds::ingest::client_notices(&entry.rule, is_tag) {
+                        notices.notice(entry.line_no, reason, &entry.raw);
+                    }
                 },
             )
             .map_err(|e| ExitError::failed(format!("{}: {e}", file.display())))?;
@@ -325,9 +330,6 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
             stats.notices.extend(notices.notices);
             stats.notice_samples.extend(notices.notice_samples);
             stats.notice_samples.sort_by_key(|sample| sample.line_no);
-            stats
-                .notice_samples
-                .truncate(picket_rules::formats::MAX_NOTICE_SAMPLES);
             let mut summary = serde_json::json!(&stats);
             if stats.notices.contains_key("UndelegatedTld") {
                 summary["root_snapshot"] = crate::psl::root_version().into();
