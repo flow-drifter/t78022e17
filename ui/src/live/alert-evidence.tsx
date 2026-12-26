@@ -355,7 +355,8 @@ function getCheckAvailability(spec: CopyCheckSpec, catalog: LiveCheckCatalog): C
     return {
       available: false,
       reason: prereq,
-      retry: catalog.zonesError || catalog.providersError ? catalog.retryPrereqs : undefined,
+      retry:
+        catalog.zonesError || catalog.providersError || catalog.lookupScopesError ? catalog.retryPrereqs : undefined,
     };
   }
   return { available: true, qname: spec.normalizedQname, profile };
