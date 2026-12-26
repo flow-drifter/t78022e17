@@ -256,6 +256,19 @@ mod tests {
                 .validate_http_destination(&"https://192.0.2.10/x".parse().unwrap())
                 .is_err()
         );
+        let v6 = HttpRoute::connect_proxy("[2001:db8::1]:8443".parse().unwrap(), true, None, None).unwrap();
+        for (url, ok) in [
+            ("https://[2001:db8::1]/x", false),
+            ("https://[2001:db8::2]/x", true),
+        ] {
+            assert_eq!(
+                v6.validate_http_destination(&url.parse().unwrap()).is_ok(),
+                ok,
+                "{url}"
+            );
+        }
+        let (ip, v6) = (by_ip.https_proxy().unwrap().0, v6.https_proxy().unwrap().0);
+        assert!(same_name(&ip, &ip) && !same_name(&ip, &v6) && !same_name(&ip, &name));
         // A plain HTTP proxy and SOCKS5 have no TLS hop and take no store.
         let plain = HttpRoute::connect_proxy(addr, false, None, None).unwrap();
         assert!(plain.https_proxy().is_none());

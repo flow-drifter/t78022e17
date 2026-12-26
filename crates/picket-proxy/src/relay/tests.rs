@@ -387,3 +387,33 @@ fn a_key_reads_with_or_without_its_line_breaks_and_is_never_shown() {
         .is_err()
     );
 }
+
+/// Core rebuilds a route's connections when its definition changes, so every part counts.
+#[test]
+fn relays_compare_by_all_they_were_built_from() {
+    let (relay, client, other) = (
+        identity(&["relay.test"]),
+        identity(&["client.test"]),
+        identity(&["other.test"]),
+    );
+    let new = |address: &str, name: Option<&str>, root: &Identity, client: &Identity| {
+        MtlsTunnel::new(
+            address.parse().unwrap(),
+            name,
+            roots(&root.der),
+            &client.cert_pem,
+            &client.key_pem,
+        )
+        .unwrap()
+    };
+    let a = new("192.0.2.1:853", Some("relay.test"), &relay, &client);
+    assert_eq!(a, new("192.0.2.1:853", Some("relay.test"), &relay, &client));
+    for b in [
+        new("192.0.2.2:853", Some("relay.test"), &relay, &client),
+        new("192.0.2.1:853", None, &relay, &client),
+        new("192.0.2.1:853", Some("relay.test"), &other, &client),
+        new("192.0.2.1:853", Some("relay.test"), &relay, &other),
+    ] {
+        assert_ne!(a, b);
+    }
+}
