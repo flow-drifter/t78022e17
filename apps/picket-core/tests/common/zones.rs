@@ -731,20 +731,69 @@ impl World {
 
     /// The only NSEC3 record, with its signature, of a zone `apex` whose one name with records is its apex.
     pub fn nsec3_of_apex(&self, apex: &Name, iterations: u16, types: &[RecordType]) -> Vec<Record> {
-        let z = self.zones.iter().find(|z| z.apex == *apex).unwrap();
         let hash = Nsec3HashAlgorithm::SHA1.hash(&[], apex, iterations).unwrap();
-        let data = NSEC3::try_new(
-            Nsec3HashAlgorithm::SHA1,
-            false,
-            iterations,
-            vec![],
-            hash.as_ref().to_vec(),
-            types.iter().copied(),
-        )
-        .unwrap();
-        let label = data.next_hashed_owner_name_base32().unwrap().to_string();
+        self.nsec3(apex, (hash.as_ref(), hash.as_ref()), false, iterations, types)
+    }
+
+    /// A signed DS for `owner` from the zone above it.
+    pub fn signed_ds(&self, owner: &Name) -> Vec<Record> {
+        let z = self.zone_for(owner, RecordType::DS);
+        let ds = DS::new(1, Algorithm::from_u8(200), DigestType::SHA256, vec![0; 32]);
+        let record = rec(owner, RData::DNSSEC(DNSSECRData::DS(ds)));
+        let sig = Self::sign(z, owner, std::slice::from_ref(&record)).unwrap();
+        vec![record, sig]
+    }
+
+    /// An opt-out NSEC3, with its signature, of the zone `apex` for `name` and `types`, or without types one
+    /// whose range covers `name` alone.
+    pub fn nsec3_at(&self, apex: &Name, name: &Name, types: Option<&[RecordType]>) -> Vec<Record> {
+        let hash = Nsec3HashAlgorithm::SHA1.hash(&[], name, 0).unwrap();
+        let by = |n: u8| {
+            let mut h = hash.as_ref().to_vec();
+            // Its first bytes stay, so the range never wraps.
+            for b in h.iter_mut().rev() {
+                let (to, over) = if n == 1 {
+                    b.overflowing_add(1)
+                } else {
+                    b.overflowing_sub(1)
+                };
+                *b = to;
+                if !over {
+                    break;
+                }
+            }
+            h
+        };
+        match types {
+            Some(types) => self.nsec3(apex, (hash.as_ref(), &by(1)), true, 0, types),
+            None => self.nsec3(apex, (&by(0), &by(1)), true, 0, &[]),
+        }
+    }
+
+    fn nsec3(
+        &self,
+        apex: &Name,
+        (from, to): (&[u8], &[u8]),
+        opt_out: bool,
+        iterations: u16,
+        types: &[RecordType],
+    ) -> Vec<Record> {
+        let z = self.zones.iter().find(|z| z.apex == *apex).unwrap();
+        let data = |next: &[u8]| {
+            let types = types.iter().copied();
+            NSEC3::try_new(
+                Nsec3HashAlgorithm::SHA1,
+                opt_out,
+                iterations,
+                vec![],
+                next.to_vec(),
+                types,
+            )
+            .unwrap()
+        };
+        let label = data(from).next_hashed_owner_name_base32().unwrap().to_string();
         let owner = apex.prepend_label(label.as_str()).unwrap();
-        let record = rec(&owner, RData::DNSSEC(DNSSECRData::NSEC3(data)));
+        let record = rec(&owner, RData::DNSSEC(DNSSECRData::NSEC3(data(to))));
         let sig = Self::sign(z, &owner, std::slice::from_ref(&record)).unwrap();
         vec![record, sig]
     }
