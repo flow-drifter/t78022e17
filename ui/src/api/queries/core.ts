@@ -287,6 +287,8 @@ export function useSaveSettings() {
       void qc.invalidateQueries({ queryKey: qk.alertKinds });
       invalidateAlerts(qc);
       void qc.invalidateQueries({ queryKey: qk.dnssecQueue });
+      // The retention settings bound what the time picker offers.
+      void qc.invalidateQueries({ queryKey: qk.coverage });
       // Global safety_checks settings change reference bundle findings and bundle safety checks.
       void qc.invalidateQueries({ queryKey: qk.safety_findings_by_reference });
       void qc.invalidateQueries({ queryKey: ["bundles"] });
