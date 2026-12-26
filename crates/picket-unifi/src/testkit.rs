@@ -623,7 +623,12 @@ impl Site {
                         return Some("Invalid address group");
                     }
                 }
-                Some("ADDRESS_AND_PORT") if f.get("address").is_some_and(|a| a == "") => {
+                // One address goes without a prefix; every other subnet is taken.
+                Some("ADDRESS_AND_PORT")
+                    if f["address"]
+                        .as_str()
+                        .is_some_and(|a| a.is_empty() || a.ends_with("/32")) =>
+                {
                     return Some("Invalid IP Address, Subnet or Range");
                 }
                 _ => {}
