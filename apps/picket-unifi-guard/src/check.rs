@@ -1682,6 +1682,23 @@ fn check_and_repair_backstop_snat(
     }
 }
 
+/// Reports a provisioning run that stopped before the backstop's NAT rules were complete. The kernel's
+/// coverage doesn't show it: an earlier run's rules may cover every gateway IP while a new allow rule
+/// is missing. Says nothing while another command holds the controller lock, as that may be the run.
+fn report_unfinished_provisioning(state_path: &Path, rule_failures: &mut Vec<String>) -> Result<()> {
+    let Some(_lock) = try_acquire_controller_lock(state_path)? else {
+        return Ok(());
+    };
+    if load_ledger(state_path)?.nat_rules_unfinished {
+        rule_failures.push(
+            "the last provisioning run stopped before all of the Layer 2 SNAT backstop's NAT rules were made, so \
+             allowed traffic may be blocked (run 'provision-unifi' and see its error)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(crate) struct ManagedFileCheckState {
     pub(crate) rule_failures: Vec<String>,
@@ -2099,6 +2116,14 @@ pub fn run_check(
     drop(firewall);
     if !cfg.basic {
         check_and_repair_backstop_snat(cfg, repair, config_path, state_path, &mut chains);
+    }
+    if cfg.backstop.enabled
+        && !cfg.basic
+        && let Err(err) = report_unfinished_provisioning(state_path, &mut chains.rule_failures)
+    {
+        chains
+            .rule_failures
+            .push(format!("cannot tell whether provisioning finished: {err:#}"));
     }
     // Only now: they don't keep the backstop from being repaired.
     chains.rule_failures.extend(rules_left);
@@ -3410,6 +3435,27 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
         record_backstop_refresh(&filled, "198.51.100.10", &mut chains);
         assert!(chains.repaired);
         assert_eq!(chains.repaired_issues, ["chain drift"]);
+    }
+
+    #[test]
+    fn an_unfinished_provisioning_run_fails_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("unifi-state.json");
+        let failures = || {
+            let mut failures = Vec::new();
+            report_unfinished_provisioning(&state_path, &mut failures).unwrap();
+            failures
+        };
+        assert!(failures().is_empty());
+        crate::state::update_ledger(&state_path, |ledger| {
+            ledger.nat_rules_unfinished = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(failures()[0].contains("run 'provision-unifi'"));
+        // Another command provisions right now.
+        let _lock = acquire_controller_lock(&state_path).unwrap();
+        assert!(failures().is_empty());
     }
 
     #[test]

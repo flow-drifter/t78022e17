@@ -1969,6 +1969,8 @@ fn reconcile_nat_backstop(
         return Ok(());
     }
 
+    ledger.nat_rules_unfinished = true;
+    save_unifi_ledger(state_path, ledger)?;
     let mut new_active = keep_non_nat;
     for rule in &desired_create {
         let tracked = write_nat_rule(site, client, rule, kept.get(&rule.logical_key).copied())?;
@@ -2303,6 +2305,10 @@ pub fn provision_unifi(
     }
 
     reconcile_nat_backstop(cfg, client, opts, &selected, &mut ledger, state_path)?;
+    if ledger.nat_rules_unfinished && !opts.dry_run {
+        ledger.nat_rules_unfinished = false;
+        save_unifi_ledger(state_path, &ledger)?;
+    }
 
     match scan_untracked_unifi_resources(cfg, client, &ledger) {
         Ok(untracked) => warn_untracked_unifi_resources(&untracked),
@@ -2505,6 +2511,7 @@ pub fn unprovision_unifi(
         save_unifi_ledger(state_path, &ledger)?;
     }
     println!("Deleted {deleted_nat} tracked UniFi SNAT rules.");
+    ledger.nat_rules_unfinished = false;
 
     // What is left belongs to WANs that no longer use an SLA of the guard's.
     if !ledger.resources.iter().any(|r| r.kind == ResourceKind::WanSla) {
@@ -4679,6 +4686,35 @@ mod tests {
             }
             self.0.request(method, path, body)
         }
+    }
+
+    /// A run that stops at a refused rule leaves a note for the check, until a later run has all rules in
+    /// place, also by finding them there, or takes them away.
+    #[test]
+    fn an_unfinished_run_is_noted_until_the_rules_are_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("unifi-state.json");
+        let (mut fake, ips) = backstop_fixture();
+        let plain = parse_config_str("{}").unwrap();
+        let extra = r#"{"unifi":{"extra_allow":[{"kernel":true,"proto":"esp","dst":"203.0.113.1"}]}}"#;
+        let extra = parse_config_str(extra).unwrap();
+        let noted = || load_ledger(&state_path).unwrap().nat_rules_unfinished;
+        let run = |client: &mut dyn UnifiTransport, cfg: &GuardConfig| {
+            provision_unifi(cfg, client, ready_opts(), &ips, Some(&state_path))
+        };
+        run(&mut RefuseNatCreate(&mut fake), &plain).unwrap_err();
+        assert!(noted(), "the first run");
+        run(&mut fake, &plain).unwrap();
+        assert!(!noted());
+
+        run(&mut RefuseNatCreate(&mut fake), &extra).unwrap_err();
+        assert!(noted(), "a rule is missing beside the earlier ones");
+        run(&mut fake, &plain).unwrap();
+        assert!(!noted(), "the earlier ones are what the config asks for again");
+
+        run(&mut RefuseNatCreate(&mut fake), &extra).unwrap_err();
+        unprovision_unifi(&extra, &mut fake, false, Some(&state_path)).unwrap();
+        assert!(!noted());
     }
 
     #[test]
