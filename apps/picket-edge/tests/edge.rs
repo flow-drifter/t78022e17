@@ -4,6 +4,7 @@
 
 use crate::support;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -868,6 +869,63 @@ async fn secrets_rotate_apart_from_the_config_and_survive_restarts_and_a_lost_ke
     r.shutdown().await;
 }
 
+fn stored_envelopes(edge: &Edge) -> Vec<String> {
+    let state = edge.state.get();
+    state.secrets.iter().map(|s| s.id.clone()).collect()
+}
+
+/// An older envelope kept for one value gives back that one alone after a restart, also when the newer
+/// envelope that replaced its other value can't be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_envelope_gives_back_only_what_it_was_kept_for() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let doc = |secrets: Option<&str>, stuck: bool| {
+        let proxy = |name: &str| {
+            json!({"protocol": "http", "address": "127.0.0.1:9", "username": "edge",
+                   "password": format!("${{secret:{name}}}")})
+        };
+        let mut extra = json!({
+            "profiles": {"default": {"upstream_group": "g"}},
+            "upstreams": {"up": {"protocol": "udp", "ip": "127.0.0.1", "port": 9}},
+            "upstream_groups": {"g": {"upstreams": ["up"], "strategy": "failover"}},
+            "proxies": {"a": proxy("replaced"), "b": proxy("kept")},
+        });
+        if let Some(s) = secrets {
+            extra["secrets"] = json!({"id": s});
+        }
+        if stuck {
+            extra["bundles"] = json!({"block-common": "a".repeat(64)});
+        }
+        config_doc(if stuck { 16 } else { 8 }, None, extra)
+    };
+    core.set_config(&doc(None, false));
+    let r = start(&d, tuning(&d), |_| {}).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(wait_until(T, || core.edge_secrets_key().is_some()).await);
+    let key = core.edge_secrets_key().unwrap();
+    let env1 = core.seal_secrets(&key, &[("replaced", "r1", "old"), ("kept", "r1", "one")]);
+    core.changed(&core.set_config(&doc(Some(&env1), false)));
+    assert!(wait_until(T, || stored_envelopes(&edge) == [env1.as_str()]).await);
+    // Core names another config, which can't go live yet, with a new value of one of them.
+    let env2 = core.seal_secrets(&key, &[("replaced", "r2", "new")]);
+    core.changed(&core.set_config(&doc(Some(&env2), true)));
+    assert!(wait_until(T, || stored_envelopes(&edge) == [env2.as_str(), env1.as_str()]).await);
+    let values = |edge: &Edge| BTreeMap::clone(&edge.secrets.held().values);
+    let all = [("replaced", "new"), ("kept", "one")].map(|(n, v)| (n.to_owned(), v.to_owned()));
+    assert_eq!(values(&edge), BTreeMap::from(all));
+    r.shutdown().await;
+
+    write_edge_json(&d.config, None, json!({}));
+    std::fs::remove_file(d.data.join(format!("secrets/{env2}.json"))).unwrap();
+    let r = start(&d, tuning(&d), |_| {}).await;
+    assert!(wait_until(T, || !r.edge.secrets.held().values.is_empty()).await);
+    let left = BTreeMap::from([("kept".to_owned(), "one".to_owned())]);
+    assert_eq!(values(&r.edge), left);
+    r.shutdown().await;
+}
+
 /// #122: a manifest that names no envelope ends `secrets_unavailable` and the record of the
 /// stored envelope, whatever the edge holds then: here nothing, because the key it was sealed to
 /// is lost. The condition resolves, and the next start opens nothing.
@@ -887,7 +945,7 @@ async fn a_manifest_without_secrets_ends_their_condition_and_record() {
     // Installation publishes the in-memory envelope before the state write completes.
     assert!(
         wait_until(T, || edge.secrets.have() == [env.as_str()]
-            && edge.state.get().secrets == [env.as_str()])
+            && stored_envelopes(&edge) == [env.as_str()])
         .await
     );
     r.shutdown().await;
@@ -2445,7 +2503,7 @@ async fn a_waiting_config_leaves_the_running_one_its_secrets() {
     assert_eq!(edge.secrets.have(), [env2.as_str()]);
     assert_eq!(edge.secrets.held().values["other"], "value");
     assert!(ask(&edge).await);
-    assert_eq!(edge.state.get().secrets, [env2.clone(), env1.clone()]);
+    assert_eq!(stored_envelopes(&edge), [env2.clone(), env1.clone()]);
     r.shutdown().await;
 
     // Core is gone: the stored config starts with the value it needs.
@@ -2464,7 +2522,7 @@ async fn a_waiting_config_leaves_the_running_one_its_secrets() {
     let edge = Arc::clone(&r.edge);
     assert!(
         wait_until(T, || edge.active().config_hash != running
-            && edge.state.get().secrets == [env2.clone()])
+            && stored_envelopes(&edge) == [env2.clone()])
         .await
     );
     assert!(!edge.secrets.held().values.contains_key("relay_pw"));

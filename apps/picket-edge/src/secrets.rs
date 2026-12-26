@@ -49,6 +49,15 @@ pub mod reason {
     pub const FETCH: &str = "fetch";
 }
 
+/// A stored envelope with values in use.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StoredEnvelope {
+    pub id: String,
+    /// The names an older envelope is kept for: a newer one replaced or dropped its other values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<BTreeSet<String>>,
+}
+
 /// The values in use, and the envelopes they came from. The values never show in `Debug`.
 #[derive(Clone, Default)]
 pub struct Held {
@@ -61,10 +70,27 @@ pub struct Held {
 }
 
 impl Held {
-    /// Every envelope with values in use, newest first.
-    pub fn envelopes(&self) -> Vec<String> {
-        let kept = self.kept.iter().map(|(id, _)| id);
-        self.envelope.iter().chain(kept).cloned().collect()
+    /// Every envelope with values in use, newest first, as `state.json` keeps them.
+    pub fn stored(&self) -> Vec<StoredEnvelope> {
+        let newest = self.envelope.iter().map(|id| (id, None));
+        let kept = self.kept.iter().map(|(id, names)| (id, Some(names)));
+        let envelope = |(id, names): (&String, Option<&BTreeSet<String>>)| StoredEnvelope {
+            id: id.clone(),
+            names: names.cloned(),
+        };
+        newest.chain(kept).map(envelope).collect()
+    }
+
+    /// A stored envelope as it was in use: one kept for `names` has no other value, and isn't core's
+    /// current one (`None`: it is).
+    pub fn as_stored(mut self, names: Option<&BTreeSet<String>>) -> Self {
+        if let Some(names) = names {
+            self.revisions.retain(|n, _| names.contains(n));
+            Arc::make_mut(&mut self.values).retain(|n, _| names.contains(n));
+            let left = self.values.keys().cloned().collect();
+            self.kept = self.envelope.take().map(|id| (id, left)).into_iter().collect();
+        }
+        self
     }
 
     /// Without the values of older envelopes.
@@ -304,6 +330,10 @@ mod tests {
         }
     }
 
+    fn ids(held: &Held) -> Vec<String> {
+        held.stored().into_iter().map(|s| s.id).collect()
+    }
+
     #[test]
     fn opens_only_its_own_envelopes_and_never_shows_values() {
         let (logs, _rx) = crate::logs::LogProducer::new("b".into(), Default::default());
@@ -347,25 +377,25 @@ mod tests {
         let first = held("e1", &[("a", "a1"), ("b", "b1")]);
         // A waiting config that shares `a` (rotated), and names `c`.
         let second = held("e2", &[("a", "a2"), ("c", "c2")]).keeping(&first, Some(&names));
-        assert_eq!(second.envelopes(), ["e2", "e1"]);
+        assert_eq!(ids(&second), ["e2", "e1"]);
         assert_eq!((&*second.values["a"], &*second.values["b"]), ("a2", "b1"));
         assert_eq!(second.revisions["b"], "rev-b1");
         // Another one names neither: `a` stays rotated, and `c`, which nothing runs, goes.
         let third = held("e3", &[("d", "d3")]).keeping(&second, Some(&names));
-        assert_eq!(third.envelopes(), ["e3", "e2", "e1"]);
+        assert_eq!(ids(&third), ["e3", "e2", "e1"]);
         assert_eq!((&*third.values["a"], &*third.values["b"]), ("a2", "b1"));
         assert!(!third.values.contains_key("c"));
         // One that names both again leaves nothing to keep.
         let both = held("e4", &[("a", "a4"), ("b", "b4")]);
-        assert_eq!(both.clone().keeping(&third, Some(&names)).envelopes(), ["e4"]);
+        assert_eq!(ids(&both.clone().keeping(&third, Some(&names))), ["e4"]);
         // While it can't be told which config runs, every value stays.
-        assert_eq!(both.keeping(&third, None).envelopes(), ["e4", "e3"]);
+        assert_eq!(ids(&both.keeping(&third, None)), ["e4", "e3"]);
         let alone = third.alone();
-        assert_eq!(alone.envelopes(), ["e3"]);
+        assert_eq!(ids(&alone), ["e3"]);
         assert_eq!(*alone.values, BTreeMap::from([("d".to_owned(), "d3".to_owned())]));
         // No secret named at all: the running config's stay.
         let none = Held::default().keeping(&third, Some(&names));
-        assert_eq!(none.envelopes(), ["e2", "e1"]);
+        assert_eq!(ids(&none), ["e2", "e1"]);
     }
 
     #[test]
@@ -409,5 +439,31 @@ mod tests {
         );
         assert_eq!(s2.reason().as_deref(), Some(reason::KEY_UNREADABLE));
         assert!(s2.report().is_none(), "no key is reported while it can't be read");
+    }
+
+    /// An envelope kept for one value comes back with that one alone, and isn't reported as core's.
+    #[test]
+    fn a_kept_envelope_comes_back_as_kept() {
+        let map = |of: &[&str]| -> BTreeMap<String, String> {
+            of.iter()
+                .map(|n| ((*n).to_owned(), format!("{n}-value")))
+                .collect()
+        };
+        let opened = Held {
+            envelope: Some("e1".into()),
+            revisions: map(&["a", "b"]),
+            values: Arc::new(map(&["a", "b"])),
+            kept: Vec::new(),
+        };
+        let names = BTreeSet::from(["a".to_owned()]);
+        let back = opened.clone().as_stored(Some(&names));
+        assert_eq!(back.envelope, None);
+        assert_eq!((&*back.values, &back.revisions), (&map(&["a"]), &map(&["a"])));
+        let stored = StoredEnvelope {
+            id: "e1".into(),
+            names: Some(names),
+        };
+        assert_eq!(back.stored(), [stored]);
+        assert_eq!(opened.as_stored(None).envelope.as_deref(), Some("e1"));
     }
 }
