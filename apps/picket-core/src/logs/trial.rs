@@ -497,7 +497,8 @@ fn shown_key(row: &crate::compiler::source::Row) -> String {
 }
 
 /// The observation window of `bundle`'s trial in the profile: the one that runs, else the last one that
-/// ended. `None` without any, or when it isn't known where it began or ended.
+/// ended. The history read may not reach back to when that one began: it then covers all before its
+/// end. `None` without any.
 fn trial_window(
     c: &rusqlite::Connection,
     profile_id: &str,
@@ -511,9 +512,7 @@ fn trial_window(
     }
     let (since, until) = ended_trial_window(c, profile_id, bundle)?;
     let at = |s: Option<String>| s.and_then(|s| s.parse::<jiff::Timestamp>().ok());
-    Ok(at(since)
-        .zip(at(until))
-        .map(|(since, until)| (since, Some(until))))
+    Ok(at(until).map(|until| (at(since).unwrap_or(jiff::Timestamp::MIN), Some(until))))
 }
 
 /// From when, and until when if it ended.
@@ -1070,7 +1069,9 @@ async fn retry_hour(
                         continue;
                     }
                     Some(Err(e)) => Err(e),
-                    Some(Ok((r, stored))) => {
+                    Some(Ok((mut r, stored))) => {
+                        // It waits for the bundle's own head: a match of the edge's was a deleted one's.
+                        r.trials.clear();
                         let one = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             #[cfg(feature = "testkit")]
                             if an.poisoned_in("trial", &r.qname) {
