@@ -460,7 +460,8 @@ fn recompute_due_in(i: &mut Inner, provider: &str, now: Timestamp) {
                 .is_some_and(|d| d.enabled && d.provider.as_deref() == Some(provider))
         })
         .collect();
-    let mut asks: Vec<Timestamp> = mine.iter().filter_map(|f| f.ask).collect();
+    let own_asks: Vec<(Timestamp, Option<Timestamp>)> =
+        mine.iter().filter_map(|f| Some((f.ask?, f.floor))).collect();
     let no_feed = mine.is_empty();
     // Under cron, a feed before its list's `! Expires:` floor waits for it (feeds.md §5): the
     // trigger's next time is the earliest at which some feed may be checked.
@@ -476,6 +477,13 @@ fn recompute_due_in(i: &mut Inner, provider: &str, now: Timestamp) {
         p.due = None;
         return;
     }
+    // So does a feed's own ask: a check before its floor leaves the feed out, and the ask would make
+    // the provider due again at once.
+    let cron = matches!(def.trigger, Trigger::Cron { .. });
+    let mut asks: Vec<Timestamp> = own_asks
+        .into_iter()
+        .map(|(ask, floor)| floor.filter(|_| cron).map_or(ask, |f| f.max(ask)))
+        .collect();
     if no_feed {
         asks.extend(p.ask);
     }
@@ -1050,6 +1058,35 @@ impl Feeds {
             .flatten();
         if let Some(p) = provider {
             self.recompute_due(&p);
+        }
+    }
+
+    /// The run of the feed's last check failed, or the full heavy lane refused it: its source is
+    /// asked again after the backoff, which grows with each check in a row whose run isn't stored.
+    async fn run_lost(&self, state: &SharedState, feed: &str) {
+        let provider = self.def(feed).and_then(|d| self.provider_def(&d.provider?));
+        let Some(trigger) = provider.map(|p| p.trigger) else {
+            return;
+        };
+        let (f, now) = (feed.to_string(), self.clock.now());
+        let read = state
+            .db
+            .read(move |c| Ok::<_, anyhow::Error>(store::load_state(c, &f)?.owed_ask(&trigger, now)));
+        let stored = match read.await {
+            Ok(None) => return,
+            Ok(Some(ask)) => {
+                // In memory first: a full disk may be why the run failed.
+                self.set_ask(feed, Some(ask));
+                let f = feed.to_string();
+                let set = state
+                    .db
+                    .write(move |c| Ok::<_, anyhow::Error>(store::set_ask(c, &f, Some(ask))?));
+                set.await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = stored {
+            tracing::warn!(feed = %feed, error = %format!("{e:#}"), "cannot store when a feed's lost run is tried again");
         }
     }
 
@@ -1816,7 +1853,7 @@ impl Feeds {
                 // run starts again with the next start).
                 return false;
             }
-            tracing::warn!(feed = %feed, "the heavy lane is full; the feed's run waits for its next check");
+            tracing::warn!(feed = %feed, "the heavy lane is full; the feed's run is tried again later");
             if reread {
                 self.reingest_later(state, feed, REREAD_RETRY);
             }
@@ -2967,6 +3004,9 @@ impl Feeds {
                                 learner: learner.as_ref(),
                                 cost_factor: schedule::cost_factor(bytes),
                             });
+                            // A run that wasn't stored keeps its retry, as a failed check does.
+                            let owed = st.owed_ask(&trigger, now).filter(|_| st.failures == 0);
+                            let ask = owed.or(ask);
                             store::set_ask(&tx, f, ask)?;
                             asks.push((f.clone(), ask));
                         }
@@ -3361,6 +3401,8 @@ pub struct JobGuard {
     feed: String,
     run: Option<i64>,
     done: bool,
+    /// The job carries what a check found: if it isn't stored, the source is asked again.
+    from_check: bool,
 }
 
 impl JobGuard {
@@ -3370,6 +3412,7 @@ impl JobGuard {
             feed: feed.to_string(),
             run: None,
             done: false,
+            from_check: false,
         }
     }
 
@@ -3403,6 +3446,7 @@ impl Drop for JobGuard {
         }
         let feed = std::mem::take(&mut self.feed);
         let forget = if self.done { None } else { self.run };
+        let lost = self.from_check && !self.done;
         // Without a runtime the process is shutting down: the next start forgets an open run.
         if let Ok(h) = tokio::runtime::Handle::try_current() {
             h.spawn(async move {
@@ -3411,6 +3455,9 @@ impl Drop for JobGuard {
                 {
                     tracing::warn!(feed = %feed, run, error = %format!("{e:#}"),
                         "cannot forget a feed run that did not finish; the next start does");
+                }
+                if lost {
+                    state.feeds.run_lost(&state, &feed).await;
                 }
                 state.feeds.release(&state, &feed);
             });

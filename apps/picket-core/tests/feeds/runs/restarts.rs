@@ -209,3 +209,214 @@ async fn a_feed_enabled_again_is_checked_before_the_next_cron_time() {
     let _ = picket_core::feeds::check_turn(&c.state);
     wait_until("the check", || async { checks(&c, "f").await > before }).await;
 }
+
+/// How long the source is left alone after each run in a row that isn't stored.
+const BACKOFF_MIN: [i64; 8] = [1, 2, 4, 8, 16, 32, 60, 60];
+
+/// Waits for the `n`th check of "f", whose run isn't stored, and for the feed to be free again.
+async fn lost_run(c: &Core, n: i64) {
+    wait_until("the lost run", || async {
+        checks(c, "f").await == n && !c.state.feeds.is_checking("f") && !c.state.feeds.is_busy("f")
+    })
+    .await;
+}
+
+/// "f" is due `minutes` from now: nothing is fetched until then, and one check starts at that time.
+fn fetched_again_after(c: &Core, srv: &TestServer, time: &ManualTime, minutes: i64) {
+    let fetched = srv.seen().len();
+    let due = time.now() + SignedDuration::from_mins(minutes);
+    assert_eq!(c.state.feeds.next_due("f"), Some(due));
+    time.advance(Duration::from_secs(minutes.unsigned_abs() * 60 - 1));
+    let _ = picket_core::feeds::check_turn(&c.state);
+    assert!(!c.state.feeds.is_checking("f"));
+    assert_eq!(srv.seen().len(), fetched);
+    time.advance(Duration::from_secs(1));
+    let _ = picket_core::feeds::check_turn(&c.state);
+}
+
+/// [`daily`], with no `min_interval` above the first backoff.
+fn daily_soon(id: &str) -> Value {
+    let mut def = daily(id);
+    def["schedule"]["min_interval"] = json!("1m");
+    def
+}
+
+const REFUSE_RUNS: &str = "CREATE TRIGGER refuse_run BEFORE INSERT ON feed_runs
+     BEGIN SELECT RAISE(ABORT, 'refused'); END";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_whose_run_fails_is_fetched_again_after_the_backoff() {
+    let (srv, body) = list_server().await;
+    *body.lock().unwrap() = names("a", 3);
+    let time = at("2026-11-21T10:00:00Z");
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    exec(&c, REFUSE_RUNS).await;
+    create_feed(&c, daily_soon("f")).await;
+    for (n, minutes) in (1..).zip(BACKOFF_MIN) {
+        lost_run(&c, n).await;
+        fetched_again_after(&c, &srv, &time, minutes);
+    }
+    let n = i64::try_from(BACKOFF_MIN.len()).unwrap() + 1;
+    lost_run(&c, n).await;
+    assert_eq!(runs(&c, "f").await, 0);
+    exec(&c, "DROP TRIGGER refuse_run").await;
+    fetched_again_after(&c, &srv, &time, 60);
+    first_run(&c, "f").await;
+    wait_until("the provider to be free", || async {
+        !c.state.feeds.is_checking("f")
+    })
+    .await;
+    assert_eq!(open_keys(&c, "f").len(), 3);
+    assert_eq!(
+        c.state.feeds.next_due("f"),
+        Some("2026-11-22T03:00:00Z".parse().unwrap())
+    );
+
+    // A later file: the backoff starts again, and fetching that file again is no further change.
+    exec(&c, REFUSE_RUNS).await;
+    *body.lock().unwrap() = names("b", 3);
+    let wait = c.state.feeds.next_due("f").unwrap().duration_since(time.now());
+    fetched_again_after(&c, &srv, &time, wait.as_mins());
+    for (n, minutes) in (n + 2..n + 5).zip(BACKOFF_MIN) {
+        lost_run(&c, n).await;
+        fetched_again_after(&c, &srv, &time, minutes);
+    }
+    lost_run(&c, n + 5).await;
+    let changes = "SELECT count(*) FROM feed_changes WHERE feed_id = ?1";
+    assert_eq!(q_i64(&c, changes, "f").await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_run_keeps_its_retry_through_a_trigger_edit_and_a_restart() {
+    let (srv, body) = list_server().await;
+    *body.lock().unwrap() = names("a", 3);
+    let time = at("2026-11-21T10:00:00Z");
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    exec(&c, REFUSE_RUNS).await;
+    create_feed(&c, daily_soon("f")).await;
+    for (n, minutes) in (1..5).zip(BACKOFF_MIN) {
+        lost_run(&c, n).await;
+        fetched_again_after(&c, &srv, &time, minutes);
+    }
+    lost_run(&c, 5).await;
+    let due = Some(time.now() + SignedDuration::from_mins(16));
+    assert_eq!(c.state.feeds.next_due("f"), due);
+    let mut provider = get_json(&c, "/feed-providers/f").await;
+    provider["trigger"]["cron"] = json!("0 4 * * *");
+    let seen = c.state.config.subscribe();
+    let r = ui(&c, Method::PUT, "/feed-providers/f")
+        .json(&provider)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    wait_until("the edit", || async {
+        c.state.feeds.config_seen().get() >= *seen.borrow()
+    })
+    .await;
+    assert_eq!(c.state.feeds.next_due("f"), due);
+    // A start takes up only the first few by itself; the later ones keep their time.
+    let c = restarted(c, &srv, &time).await;
+    assert_eq!(c.state.feeds.next_due("f"), due);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_the_full_lane_refuses_is_fetched_again_after_the_backoff() {
+    use picket_core::scheduler::{HeavyLane, Submitted};
+    let (srv, body) = list_server().await;
+    *body.lock().unwrap() = names("a", 3);
+    let time = at("2026-11-21T10:00:00Z");
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    let lane = &c.state.scheduler.heavy;
+    let room = tokio_util::sync::CancellationToken::new();
+    let wait = room.clone();
+    lane.submit_fn("test", "block", Priority::P0, move || async move {
+        wait.cancelled().await;
+        Ok(())
+    });
+    wait_until("the blocking job", || async {
+        lane.stats().running.as_deref() == Some("test:block")
+    })
+    .await;
+    for n in 0..HeavyLane::CAP {
+        if lane.submit_fn("fill", &format!("t{n}"), Priority::P3, || async { Ok(()) }) == Submitted::Dropped {
+            break;
+        }
+    }
+    create_feed(&c, daily_soon("f")).await;
+    for (n, minutes) in (1..4).zip(BACKOFF_MIN) {
+        lost_run(&c, n).await;
+        fetched_again_after(&c, &srv, &time, minutes);
+    }
+    lost_run(&c, 4).await;
+    assert_eq!(runs(&c, "f").await, 0);
+    room.cancel();
+    wait_until("the queue to drain", || async { lane.depth() == 0 }).await;
+    fetched_again_after(&c, &srv, &time, 8);
+    first_run(&c, "f").await;
+    assert_eq!(open_keys(&c, "f").len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_run_is_not_fetched_before_its_list_expires() {
+    let (srv, body) = list_server().await;
+    *body.lock().unwrap() = format!("! Expires: 3 days\n{}", names("a", 3));
+    let time = at("2026-11-21T10:00:00Z");
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    let mut def = daily_soon("f");
+    def["format"] = json!("adblock");
+    def["format_options"] = json!({});
+    create_feed(&c, def).await;
+    first_run(&c, "f").await;
+    time.advance(Duration::from_secs(3600));
+    exec(&c, REFUSE_RUNS).await;
+    *body.lock().unwrap() = names("b", 3);
+    let _ = check_request(&c, "f").await;
+    lost_run(&c, 2).await;
+    // Only "Check now" may ask earlier.
+    let floor: Timestamp = "2026-11-24T10:00:00Z".parse().unwrap();
+    let next = c.state.feeds.next_due("f").unwrap();
+    assert!(next >= floor, "{next}");
+}
+
+/// A trigger edit while a run waits sets its retry. Once the run is stored, a list that may not be
+/// fetched before it expires doesn't make its provider due until then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_of_a_run_stored_after_all_waits_for_its_list_to_expire() {
+    let (srv, body) = list_server().await;
+    *body.lock().unwrap() = format!("! Expires: 3 days\n{}", names("a", 3));
+    let time = at("2026-11-21T10:00:00Z");
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    let lane = &c.state.scheduler.heavy;
+    let room = tokio_util::sync::CancellationToken::new();
+    let wait = room.clone();
+    lane.submit_fn("test", "block", Priority::P0, move || async move {
+        wait.cancelled().await;
+        Ok(())
+    });
+    let mut def = daily_soon("f");
+    def["format"] = json!("adblock");
+    def["format_options"] = json!({});
+    create_feed(&c, def).await;
+    wait_until("the check to end with its run waiting", || async {
+        checks(&c, "f").await == 1 && !c.state.feeds.is_checking("f")
+    })
+    .await;
+    let mut provider = get_json(&c, "/feed-providers/f").await;
+    provider["trigger"]["cron"] = json!("0 4 * * *");
+    let r = ui(&c, Method::PUT, "/feed-providers/f")
+        .json(&provider)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    let retry = Some(time.now() + SignedDuration::from_mins(1));
+    wait_until("the edit", || async { c.state.feeds.next_due("f") == retry }).await;
+    room.cancel();
+    first_run(&c, "f").await;
+    let floor: Timestamp = "2026-11-24T10:00:00Z".parse().unwrap();
+    wait_until("the list's end", || async {
+        c.state.feeds.next_due("f").is_some_and(|t| t >= floor)
+    })
+    .await;
+}
