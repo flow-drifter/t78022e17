@@ -1,0 +1,8 @@
+// Knip finds files, exports and types nothing uses (`npm run unused`).
+{
+  // scripts/build.mjs bundles the entry files. The two scripts are named in no package.json command
+  // that Knip can follow.
+  "entry": ["src/pages/{block,popup,options}.entry.ts", "scripts/{lint-firefox,make-icons}.mjs"],
+  "project": ["{scripts,src,test}/**/*.{ts,mjs}"],
+  "ignoreExportsUsedInFile": true
+}

@@ -8,7 +8,10 @@ export type FeedFormat = NonNullable<FeedDef["format"]>;
 
 /** Every format, in the order they are offered. */
 export const FEED_FORMATS = ["adblock", "hosts", "plain", "suricata", "misp-warninglist"] as const satisfies readonly FeedFormat[];
-/** A format core adds is missing above: this stops compiling until it is listed. */
+/**
+ * A format core adds is missing above: this stops compiling until it is listed.
+ * @public Checked when compiling, so nothing uses it.
+ */
 export const EVERY_FEED_FORMAT_LISTED: FeedFormat extends (typeof FEED_FORMATS)[number] ? true : never = true;
 
 type Module = Pick<ModuleInfo, "id" | "formats" | "default_feed">;

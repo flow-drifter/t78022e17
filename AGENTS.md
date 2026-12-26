@@ -121,7 +121,7 @@ finding yourself; don't wait for a human. Verify it against the code first, then
     ```
 
     Then run `cargo check --manifest-path fuzz/<ws>/Cargo.toml --bins` for each workspace it lists.
-  - UI (in `ui/`): `npm run build`, `npm run lint`, `npm test`.
+  - UI (in `ui/`): `npm run build`, `npm run lint`, `npm run unused`, `npm test`.
   - API changes: run `ui/scripts/update-openapi.sh` and commit `openapi.json` and `schema.d.ts`.
 - State in the pull request which commit the checks ran on. Do not mark a pull request ready
   when its head has not been built and tested.

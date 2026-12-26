@@ -3,13 +3,19 @@
 # `tag` is the release's tag. Renovate updates it with the checksum (.github/renovate.json5).
 set -eu
 
-tool=${1:?usage: install-ci-tool.sh cargo-machete|cargo-deny|cargo-zigbuild|cargo-nextest|cargo-llvm-cov|cargo-auditable|typos|zizmor|shellcheck|actionlint|hadolint|osv-scanner|ruff|uv}
+tool=${1:?usage: install-ci-tool.sh cargo-machete|cargo-hawk|cargo-deny|cargo-zigbuild|cargo-nextest|cargo-llvm-cov|cargo-auditable|typos|zizmor|shellcheck|actionlint|hadolint|osv-scanner|ruff|uv}
 platform="$(uname -s)-$(uname -m)"
 case "$tool:$platform" in
     cargo-machete:Linux-x86_64)
         tag=v0.10.1
         checksum=785d381985140ffa172246d82089adeb7f2eb9c774d961c48f77a4494023afb5
         url="https://github.com/bnjbvr/cargo-machete/releases/download/$tag/cargo-machete-$tag-x86_64-unknown-linux-musl.tar.gz"
+        ;;
+    cargo-hawk:Linux-x86_64)
+        tag=0.1.18
+        checksum=84e2b65a8571d0aaa84fe1fea154abdbf88effff64e59a890abfb1d554ad78a1
+        url="https://github.com/astral-sh/hawk/releases/download/$tag/cargo-hawk-x86_64-unknown-linux-gnu.tar.gz"
+        # Works only with the Rust version it was built for: HAWK_RUST_VERSION in ci-versions.env.
         ;;
     cargo-deny:Linux-x86_64)
         tag=0.22.3
@@ -96,7 +102,7 @@ case "$tool:$platform" in
         checksum=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
         url="https://github.com/astral-sh/uv/releases/download/$tag/uv-x86_64-unknown-linux-gnu.tar.gz"
         ;;
-    cargo-machete:* | cargo-deny:* | cargo-zigbuild:* | cargo-nextest:* | cargo-llvm-cov:* | cargo-auditable:* | typos:* | zizmor:* | shellcheck:* | actionlint:* | hadolint:* | osv-scanner:* | ruff:* | uv:*)
+    cargo-machete:* | cargo-hawk:* | cargo-deny:* | cargo-zigbuild:* | cargo-nextest:* | cargo-llvm-cov:* | cargo-auditable:* | typos:* | zizmor:* | shellcheck:* | actionlint:* | hadolint:* | osv-scanner:* | ruff:* | uv:*)
         echo "no pinned $tool binary for $platform" >&2
         exit 1
         ;;
@@ -129,6 +135,10 @@ if [ ! -x "$root/bin/$tool" ]; then
     binary=$(find "$tmp" -type f -name "$tool" -print -quit)
     [ -n "$binary" ] || { echo "archive has no $tool binary" >&2; exit 1; }
     mkdir -p "$root/bin"
+    if [ "$tool" = cargo-hawk ]; then
+        # It runs cargo-hawk-driver and cargo-hawk-rustdoc from its own directory.
+        install -m 755 "$binary"-* "$root/bin/"
+    fi
     install -m 755 "$binary" "$root/bin/$tool"
 fi
 case "$tool" in

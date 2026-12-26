@@ -19,6 +19,7 @@ npm run demo          # Local offline demo (never proxies to Core)
 npm run build         # Type-check and build live ui/dist for Core
 npm run build:console # Self-contained offline target/console/Picket.html in the repository root
 npm run lint
+npm run unused        # Files, exports and types nothing uses (knip.jsonc)
 npm test -- --maxWorkers=8
 # To check coverage as in CI, run this instead of the preceding command.
 npm test -- --coverage --maxWorkers=8 && node scripts/check-coverage.mjs

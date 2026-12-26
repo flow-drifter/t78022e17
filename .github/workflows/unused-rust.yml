@@ -1,0 +1,86 @@
+name: Unused Rust code
+# Weekly: public Rust items that nothing in the workspace uses, by hawk (hawk.toml). It needs a build
+# of its own, so it isn't a check of every pull request; one that changes what it runs does run it.
+# A failure of a scheduled run opens an issue, or comments on the open one.
+on:
+  schedule:
+    - cron: '11 6 * * 3'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - hawk.toml
+      - .github/workflows/unused-rust.yml
+      # They pin hawk and the Rust version it works with.
+      - scripts/install-ci-tool.sh
+      - scripts/ci-versions.env
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unused-rust-${{ github.event.pull_request.number || github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
+
+jobs:
+  hawk:
+    name: hawk
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-26.04
+    # More than its steps' limits together: a job that times out counts as cancelled, not as failed,
+    # and then no issue is opened.
+    timeout-minutes: 105
+    steps:
+      - timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install hawk (pinned prebuilt) and the Rust version it works with
+        timeout-minutes: 10
+        run: |
+          . scripts/ci-versions.env
+          echo "HAWK_RUST_VERSION=$HAWK_RUST_VERSION" >> "$GITHUB_ENV"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install "$HAWK_RUST_VERSION" --profile minimal --no-self-update
+          scripts/install-ci-tool.sh cargo-hawk
+
+      - name: Unused public items
+        timeout-minutes: 80
+        run: |
+          set -o pipefail
+          # Modules outside this repository use the provider SDK's public API.
+          cargo "+$HAWK_RUST_VERSION" hawk check --only dead-public --exclude-crate picket_provider_sdk \
+            -D warnings --color never | tee "$RUNNER_TEMP/hawk.txt" || status=$?
+          { echo '```text'; tail -c 60000 "$RUNNER_TEMP/hawk.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "${status:-0}"
+
+  report:
+    name: Report a scheduled failure
+    needs: hawk
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Unused Rust code: the weekly check failed"
+          body="hawk found public items that nothing uses, or could not finish: $RUN_URL. Remove each item, or give the reason to keep it in \`hawk.toml\`."
+          number=$(gh issue list --state open --author "app/github-actions" \
+            --search "\"$title\" in:title" --json number,title \
+            --jq "map(select(.title == \"$title\")) | first | .number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
