@@ -718,6 +718,13 @@ impl BuildJob {
         if let Some(error) = self.cx.compiler.take_injected_failure(&self.bundle) {
             anyhow::bail!(error);
         }
+        // Read before the definition and again after it: the same both times, the definition is its.
+        let b = self.bundle.clone();
+        let read_first = self
+            .cx
+            .db
+            .read(move |c| Ok::<_, anyhow::Error>(store::incarnation(c, &b)?));
+        let read_first = read_first.await?;
         let model = self.cx.config.model().await?;
         let Some(def) = model.bundles.get(&self.bundle).cloned() else {
             // Deleted: its rows go (versions age out with retention).
@@ -809,6 +816,15 @@ impl BuildJob {
             super::retire(&self.cx, &self.bundle, None).await?;
             return Ok(None);
         };
+        if read_first != Some(incarnation) {
+            // Deleted and created again meanwhile: the definition read may be the deleted one's.
+            if start_fresh {
+                self.fresh = Some(request);
+            } else {
+                self.asked = request;
+            }
+            return Ok(Some(Phase::Setup));
+        }
         self.incarnation = Some(incarnation);
         let seed = bundle_hash_seed(&self.bundle);
         let ok_row = row.as_ref().filter(|r| r.status == "ok" || r.head_id.is_some());
