@@ -2386,7 +2386,8 @@ async fn a_routed_group_restarts_offline_and_follows_a_credential_rotation() {
     let m1 = core.set_config(&routed(Some(&env1)));
     core.changed(&m1);
     let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || edge.secrets.have() == [env1.as_str()]).await);
+    // In use before it is stored: a restart needs it stored.
+    assert!(wait_until(T, || stored_envelopes(&edge) == [env1.as_str()]).await);
     assert!(
         wait_until(T, || edge.dns.pool.group("g").is_some()).await,
         "the routed group runs"
@@ -2707,7 +2708,8 @@ async fn a_proxied_lookup_provider_restarts_offline_and_follows_a_credential_rot
     let m1 = core.set_config(&proxied(Some(&env1)));
     core.changed(&m1);
     let edge = Arc::clone(&r.edge);
-    assert!(wait_until(T, || edge.secrets.have() == [env1.as_str()]).await);
+    // In use before it is stored: a restart needs it stored.
+    assert!(wait_until(T, || stored_envelopes(&edge) == [env1.as_str()]).await);
     assert!(
         wait_until(T, || edge.dns.lookups.get("api").is_some()).await,
         "the provider runs"
