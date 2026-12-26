@@ -354,7 +354,12 @@ const RULES: &[Rule] = &[
     // also keeps its last connected row before the window, the place a departure there left
     // (a context in the window shows it). Otherwise those rows go too, the last
     // one only once it is the MAC's only row, so a run that stops between chunks decides the
-    // same. Alerts keep their own copy of a context.
+    // same. The last snapshot of a switch port before the window also stays, for the port's label,
+    // while a history row without one needs it: a row on the port before the window, or in it with
+    // no snapshot of the port in between, whose MAC may still be shown (its site is still
+    // collected, or it has rows in the window). The check for that last snapshot names its index:
+    // the planner may prefer the one on `at`, and read every row before the window each time.
+    // Alerts keep their own copy of a context.
     Rule {
         table: "unifi_topology",
         phase: "Expire UniFi topology history",
@@ -384,14 +389,22 @@ const RULES: &[Rule] = &[
               AND (kind = 'disconnected' OR NOT EXISTS (SELECT 1 FROM unifi_topology_spans s
                   WHERE s.generation = unifi_topology.generation AND s.site_id = unifi_topology.site_id AND s.to_at >= ?1))))
           AND NOT (source = 'snapshot' AND switch_mac IS NOT NULL AND port IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM unifi_topology p INDEXED BY unifi_topology_port
+              WHERE p.generation = unifi_topology.generation
+              AND p.site_id = unifi_topology.site_id AND p.switch_mac = unifi_topology.switch_mac
+              AND p.port = unifi_topology.port AND p.source = 'snapshot' AND p.at < ?1
+              AND (p.at_ms, p.id) > (unifi_topology.at_ms, unifi_topology.id))
             AND EXISTS (SELECT 1 FROM unifi_topology l WHERE l.generation = unifi_topology.generation
               AND l.site_id = unifi_topology.site_id AND l.switch_mac = unifi_topology.switch_mac
               AND l.port = unifi_topology.port AND l.source != 'snapshot' AND l.port_name IS NULL
-              AND l.at_ms >= unifi_topology.at_ms
-              AND NOT EXISTS (SELECT 1 FROM unifi_topology p WHERE p.generation = unifi_topology.generation
+              AND (l.at < ?1 OR NOT EXISTS (SELECT 1 FROM unifi_topology p WHERE p.generation = unifi_topology.generation
                 AND p.site_id = unifi_topology.site_id AND p.switch_mac = unifi_topology.switch_mac
                 AND p.port = unifi_topology.port AND p.source = 'snapshot' AND p.at_ms <= l.at_ms
-                AND (p.at_ms > unifi_topology.at_ms OR (p.at_ms = unifi_topology.at_ms AND p.id > unifi_topology.id)))))",
+                AND (p.at_ms, p.id) > (unifi_topology.at_ms, unifi_topology.id)))
+              AND (EXISTS (SELECT 1 FROM unifi_topology_spans s WHERE s.generation = unifi_topology.generation
+                  AND s.site_id = unifi_topology.site_id AND s.to_at >= ?1)
+                OR EXISTS (SELECT 1 FROM unifi_topology w WHERE w.generation = unifi_topology.generation
+                  AND w.site_id = unifi_topology.site_id AND w.mac = l.mac AND w.at >= ?1))))",
         window: unifi_window,
     },
     // Memberships likewise: each MAC's last row before the window while the reads still list
@@ -1170,6 +1183,19 @@ mod tests {
         c
     }
 
+    /// The name and port label a query of [`MAC`] at hour `h` shows.
+    fn shown(c: &rusqlite::Connection, h: i64) -> (Option<String>, Option<String>) {
+        let query = Facts::of(&crate::logs::record::Rec {
+            edge: "e1".into(),
+            ts: hour(h),
+            mac: Some(MAC.into()),
+            assignment: Some("a1".into()),
+            ..Default::default()
+        });
+        let ctx = context_at(c, &query, "").unwrap();
+        (ctx.name, ctx.port_name)
+    }
+
     fn topology_rows(c: &rusqlite::Connection) -> i64 {
         c.query_row("SELECT count(*) FROM unifi_topology", [], |r| r.get(0))
             .unwrap()
@@ -1216,8 +1242,8 @@ mod tests {
                 None,
             ),
             (
-                // The first row outlives the third: the other device's row needs its port label
-                // while that device is seen in the window.
+                // The first row stays for the label of the other device's port, so the third,
+                // which cleared the name, has to stay too.
                 "a cleared name",
                 vec![
                     snapshot(1, MAC, Some("old"), port(7, Some("Desk"))),
@@ -1230,33 +1256,94 @@ mod tests {
                 None,
                 None,
             ),
+            (
+                "a later label",
+                vec![
+                    snapshot(1, OTHER, None, port(7, Some("Desk"))),
+                    joined(2, MAC, port(7, None)),
+                    snapshot(3, OTHER, None, port(7, Some("Lab"))),
+                    left(4, OTHER, snap),
+                ],
+                None,
+                Some("Lab"),
+            ),
+            (
+                "a cleared label",
+                vec![
+                    snapshot(1, OTHER, None, port(7, Some("Desk"))),
+                    joined(2, MAC, port(7, None)),
+                    snapshot(3, OTHER, None, port(7, None)),
+                    left(4, OTHER, snap),
+                ],
+                None,
+                None,
+            ),
         ];
         for (chunk, (case, events, name, label)) in
             [1, 500].into_iter().flat_map(|n| cases.clone().map(|c| (n, c)))
         {
             let in_window = snapshot(20, MAC, Some("renamed"), port(7, Some("New")));
             let c = topology_of(events.into_iter().chain([in_window]));
-            let shown = |at: i64| {
-                let query = Facts::of(&crate::logs::record::Rec {
-                    edge: "e1".into(),
-                    ts: hour(at),
-                    mac: Some(MAC.into()),
-                    assignment: Some("a1".into()),
-                    ..Default::default()
-                });
-                let ctx = context_at(&c, &query, "").unwrap();
-                (ctx.name, ctx.port_name)
-            };
             let want = (name.map(str::to_owned), label.map(str::to_owned));
             let later = (Some("renamed".to_owned()), Some("New".to_owned()));
-            assert_eq!(shown(15), want, "{case}, before pruning");
+            assert_eq!(shown(&c, 15), want, "{case}, before pruning");
             for _ in 0..2 {
                 run_rules_in(&c, "unifi_topology", &hour(10), chunk);
-                assert_eq!(shown(15), want, "{case}, after pruning by {chunk}");
-                assert_eq!(shown(25), later, "{case}, after pruning by {chunk}");
+                assert_eq!(shown(&c, 15), want, "{case}, after pruning by {chunk}");
+                assert_eq!(shown(&c, 25), later, "{case}, after pruning by {chunk}");
             }
             // Nothing in the window any more, and the site no longer read: every row goes.
             run_rules_in(&c, "unifi_topology", &hour(40), chunk);
+            assert_eq!(topology_rows(&c), 0, "{case}");
+        }
+    }
+
+    /// The label also stays for a device that is still connected but has no row in the window, while
+    /// its site is read.
+    #[test]
+    fn topology_pruning_keeps_the_label_of_a_device_that_stays_connected() {
+        let c = topology_of([
+            snapshot(1, OTHER, None, port(7, Some("Desk"))),
+            left(2, OTHER, TopologySource::Snapshot),
+            joined(3, MAC, port(7, None)),
+        ]);
+        c.execute(
+            "INSERT INTO unifi_topology_spans(generation, site_id, kind, from_ms, to_ms, to_at)
+             VALUES ('g1', 's1', 'snapshot', ?1, ?2, ?3)",
+            rusqlite::params![T0, T0 + 20 * HOUR_MS, hour(20)],
+        )
+        .unwrap();
+        run_rules(&c, "unifi_topology", &hour(10));
+        assert_eq!(shown(&c, 15), (None, Some("Desk".into())));
+        run_rules(&c, "unifi_topology", &hour(40));
+        assert_eq!(topology_rows(&c), 0);
+    }
+
+    /// Rows that only keep each other go once their site is no longer read: a snapshot stays for the
+    /// label a history row shows, and the last row of a MAC goes only as its only one.
+    #[test]
+    fn topology_rows_that_need_only_each_other_expire() {
+        for (case, events) in [
+            (
+                "a device on the port it had before",
+                vec![
+                    snapshot(1, MAC, None, port(7, Some("Desk"))),
+                    left(2, MAC, TopologySource::Snapshot),
+                    joined(3, MAC, port(7, None)),
+                ],
+            ),
+            (
+                "two devices that swapped ports",
+                vec![
+                    snapshot(1, OTHER, None, port(8, Some("Lab"))),
+                    joined(2, OTHER, port(7, None)),
+                    snapshot(3, MAC, None, port(7, Some("Desk"))),
+                    joined(4, MAC, port(8, None)),
+                ],
+            ),
+        ] {
+            let c = topology_of(events);
+            run_rules(&c, "unifi_topology", &hour(10));
             assert_eq!(topology_rows(&c), 0, "{case}");
         }
     }

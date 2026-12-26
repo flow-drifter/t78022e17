@@ -9,9 +9,11 @@
 //!   snapshot the edge couldn't diff (`snapshot_macs`) marks as departed each connected MAC the
 //!   read didn't list ([`departed`]).
 //! - **Retention** (`crate::retention`): rows older than the query-log window go, except each
-//!   MAC's last one before it (its state at the window's start) and last snapshot, while the
-//!   MAC is still in use: it has rows in the window, or it is connected and the site's topology
-//!   is still collected. Nothing else outlives the window but the contexts alerts keep.
+//!   MAC's last one before it (its state at the window's start), its last snapshot, its last
+//!   connected one and the last place it was connected at, while the MAC is still in use: it has
+//!   rows in the window, or it is connected and the site's topology is still collected. A switch
+//!   port's last snapshot before the window stays while a history row needs its label, and with
+//!   it its MAC's last row. Nothing else outlives the window but the contexts alerts keep.
 //! - **Generations**: a batch is stored only under the controller generation in force when it
 //!   arrives (checked in the storing transaction), and rows, spans and gaps keep it. Every join
 //!   stays within one generation, so a new controller reusing site and MAC ids never joins
@@ -33,7 +35,7 @@
 //!   what the device was a member of at the record's time (the latest read at or before it,
 //!   never a later one), and none when no read before it listed the device.
 //! - **Port labels**: a snapshot's uplink names its switch port's label; a history row, which
-//!   carries none, takes the label the latest snapshot at or before it gave that port.
+//!   carries none, takes the label the latest snapshot at or before the record's time gave that port.
 //! - **Alerts** ([`capture_in`]): a record-raised alert keeps the context of its earliest record
 //!   (`alert_device_context`), so it outlives the history. While its location
 //!   isn't `observed`, a later batch may still fill it from evidence at or before its time, for
