@@ -4341,10 +4341,8 @@ enum CanonicalRr {
     Other(u16, Vec<u8>),
 }
 
+/// As [`WireName::log_text`] writes the name, the root as an empty text.
 fn hickory_name_canonical(name: &hickory_proto::rr::Name) -> String {
-    if name.is_root() {
-        return ".".into();
-    }
     let text = name.to_ascii();
     WireName::from_text(&text)
         .map(|w| w.log_text())
@@ -4679,6 +4677,37 @@ fn rewrite_matches_record(r: &Rec, qtype: u16, rw: &ReplayedRewrite) -> RewriteM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "No such service" and "no mail": the target of the rewrite and of the answer is the root name.
+    #[test]
+    fn a_rewrite_to_the_root_name_matches_its_answer() {
+        use hickory_proto::rr::rdata::{MX, SRV};
+        use hickory_proto::rr::{Name, Record};
+        let root = || ".".to_owned();
+        let srv = RewriteValue::Srv {
+            priority: 1,
+            weight: 2,
+            port: 5060,
+            target: root(),
+        };
+        let mx = RewriteValue::Mx {
+            preference: 0,
+            exchange: root(),
+        };
+        for (qtype, value, data) in [
+            (rtype::SRV, srv, RData::SRV(SRV::new(1, 2, 5060, Name::root()))),
+            (rtype::MX, mx, RData::MX(MX::new(0, Name::root()))),
+        ] {
+            let mut msg = Message::response(1, hickory_proto::op::OpCode::Query);
+            msg.answers.push(Record::from_rdata(
+                Name::from_ascii("a.example.").unwrap(),
+                10,
+                data,
+            ));
+            let (_, answer, _) = wire_answer_rrs(&msg.to_vec().unwrap()).unwrap();
+            assert_eq!(expected_rewrite_rrs(&[(qtype, value)], qtype), Some(answer));
+        }
+    }
 
     #[test]
     fn partition_cache_bounds_open_connections_with_lru_eviction() {
