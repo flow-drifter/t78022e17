@@ -17,11 +17,14 @@
 //!   isn't in the config, or that fails, fails the request: nothing connects directly. Pooled
 //!   connections through a proxy since edited, or opened with credentials since rotated, aren't
 //!   reused.
+//! - **An HTTP/2 connection on which a request got no whole answer** isn't used for the next one: it
+//!   may be dead (a WAN change), and its keep-alive finds that out only after 20 to 40 s
+//!   ([`Pending`]).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -88,7 +91,14 @@ impl Dest {
 
 enum Sender {
     H1(http1::SendRequest<Full<Bytes>>),
-    H2(http2::SendRequest<Full<Bytes>>),
+    H2(H2),
+}
+
+/// An HTTP/2 connection, shared by its requests, and what tells it from another one.
+#[derive(Clone)]
+struct H2 {
+    sender: http2::SendRequest<Full<Bytes>>,
+    id: Arc<()>,
 }
 
 /// What a connection was opened through: the route and its connector (`None`: direct).
@@ -104,7 +114,7 @@ fn same_tag(a: &Tag, b: &Tag) -> bool {
 
 #[derive(Default)]
 struct Pool {
-    h2: HashMap<Origin, http2::SendRequest<Full<Bytes>>>,
+    h2: HashMap<Origin, H2>,
     h1: HashMap<Origin, Vec<http1::SendRequest<Full<Bytes>>>>,
     /// What every connection it holds was opened through.
     tag: Tag,
@@ -127,7 +137,32 @@ pub struct EdgeHttpClient {
     /// builds one. Per client, so providers share no TLS sessions; dropped with the client.
     tls: OnceLock<Option<Arc<ClientConfig>>>,
     tls_builds: AtomicU32,
-    pool: tokio::sync::Mutex<Pool>,
+    pool: Mutex<Pool>,
+}
+
+/// A request sent on a pooled HTTP/2 connection. Dropped before it is `answered` (it timed out, failed,
+/// or its caller gave up first), it takes that connection out of the pool. Requests still
+/// open on it go on, and one that is answered puts it back.
+struct Pending<'a> {
+    client: &'a EdgeHttpClient,
+    origin: &'a Origin,
+    id: Arc<()>,
+    answered: bool,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        let mut p = self.client.pool();
+        if p.h2
+            .get(self.origin)
+            .is_some_and(|c| Arc::ptr_eq(&c.id, &self.id))
+        {
+            p.h2.remove(self.origin);
+        }
+    }
 }
 
 impl EdgeHttpClient {
@@ -153,7 +188,7 @@ impl EdgeHttpClient {
             extra_roots,
             tls: OnceLock::new(),
             tls_builds: AtomicU32::new(0),
-            pool: tokio::sync::Mutex::new(Pool::default()),
+            pool: Mutex::new(Pool::default()),
         }
     }
 
@@ -209,8 +244,12 @@ impl EdgeHttpClient {
         }
     }
 
-    async fn pooled(&self, o: &Origin) -> Option<(Sender, Tag)> {
-        let mut p = self.pool.lock().await;
+    fn pool(&self) -> MutexGuard<'_, Pool> {
+        self.pool.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn pooled(&self, o: &Origin) -> Option<(Sender, Tag)> {
+        let mut p = self.pool();
         // Connections through a proxy since edited, or with credentials since rotated, go.
         if !self.usable(&p.tag) {
             p.h2.clear();
@@ -218,7 +257,7 @@ impl EdgeHttpClient {
             p.tag = None;
         }
         if let Some(s) = p.h2.get(o) {
-            if !s.is_closed() {
+            if !s.sender.is_closed() {
                 return Some((Sender::H2(s.clone()), p.tag.clone()));
             }
             p.h2.remove(o);
@@ -236,11 +275,11 @@ impl EdgeHttpClient {
 
     /// Back to the pool, unless it was opened through a route or credentials since replaced:
     /// such a connection is dropped, never handed to the next request.
-    async fn give_back(&self, o: &Origin, s: Sender, tag: Tag) {
+    fn give_back(&self, o: &Origin, s: Sender, tag: Tag) {
         if !self.usable(&tag) {
             return;
         }
-        let mut p = self.pool.lock().await;
+        let mut p = self.pool();
         if !same_tag(&p.tag, &tag) {
             p.h2.clear();
             p.h1.clear();
@@ -248,7 +287,7 @@ impl EdgeHttpClient {
         }
         match s {
             Sender::H2(s) => {
-                if !s.is_closed() {
+                if !s.sender.is_closed() {
                     p.h2.insert(o.clone(), s);
                 }
             }
@@ -427,7 +466,10 @@ where
         )]
         let _ = conn.await;
     });
-    Ok(Sender::H2(s))
+    Ok(Sender::H2(H2 {
+        sender: s,
+        id: Arc::default(),
+    }))
 }
 
 #[async_trait]
@@ -483,13 +525,24 @@ impl HttpClient for EdgeHttpClient {
             b.body(Full::new(body.clone()))
                 .map_err(|e| HttpError::Refused(crate::diag::cap(e)))
         };
-        let (mut sender, mut tag) = match self.pooled(&origin).await {
+        let (mut sender, mut tag) = match self.pooled(&origin) {
             Some(s) => s,
             None => self.connect(&origin, &dest, deadline).await?,
         };
+        let mut pending = match &sender {
+            Sender::H1(_) => None,
+            Sender::H2(s) => Some(Pending {
+                client: self,
+                origin: &origin,
+                id: Arc::clone(&s.id),
+                answered: false,
+            }),
+        };
         let first = match &mut sender {
             Sender::H1(s) => tokio::time::timeout_at(deadline.into(), s.send_request(build(false)?)).await,
-            Sender::H2(s) => tokio::time::timeout_at(deadline.into(), s.send_request(build(true)?)).await,
+            Sender::H2(s) => {
+                tokio::time::timeout_at(deadline.into(), s.sender.send_request(build(true)?)).await
+            }
         };
         let resp = match first {
             Err(_) => return Err(HttpError::Timeout),
@@ -502,7 +555,7 @@ impl HttpClient for EdgeHttpClient {
                         tokio::time::timeout_at(deadline.into(), s.send_request(build(false)?)).await
                     }
                     Sender::H2(s) => {
-                        tokio::time::timeout_at(deadline.into(), s.send_request(build(true)?)).await
+                        tokio::time::timeout_at(deadline.into(), s.sender.send_request(build(true)?)).await
                     }
                 };
                 match again {
@@ -528,7 +581,10 @@ impl HttpClient for EdgeHttpClient {
                 HttpError::Transport(crate::diag::cap(e))
             }
         })?;
-        self.give_back(&origin, sender, tag).await;
+        if let Some(p) = &mut pending {
+            p.answered = true;
+        }
+        self.give_back(&origin, sender, tag);
         Ok(HttpResponse {
             status,
             headers,
@@ -901,5 +957,84 @@ mod tests {
         assert!(fresh.send(request(&by_ip)).await.is_err(), "proxy offline");
         assert!(fresh.send(request(&url)).await.is_err(), "proxy offline");
         assert_eq!(accepts.load(SeqCst), before, "nothing connected directly");
+    }
+
+    /// Issue #2518: a pooled HTTP/2 connection that stopped answering, as after a WAN change, isn't used
+    /// again once a request on it got no answer: neither when the client's own timeout ran out nor when
+    /// the caller dropped the request first, as the lookup client's deadline does.
+    #[tokio::test]
+    async fn a_connection_without_an_answer_is_replaced() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+            .unwrap()
+            .self_signed(&kp)
+            .unwrap();
+        let key = rustls_pki_types::PrivateKeyDer::try_from(kp.serialize_der()).unwrap();
+        let mut sc = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .unwrap();
+        sc.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(sc));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        // Connections up to this one no longer answer; each answers with its number.
+        let silent = Arc::new(AtomicUsize::new(0));
+        let silent2 = Arc::clone(&silent);
+        let server = tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok((c, _)) = l.accept().await {
+                n += 1;
+                let tls = acceptor.accept(c).await.unwrap();
+                let silent = Arc::clone(&silent2);
+                let svc = hyper::service::service_fn(move |_req: hyper::Request<hyper::body::Incoming>| {
+                    let dead = n <= silent.load(SeqCst);
+                    async move {
+                        if dead {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(Bytes::from(
+                            n.to_string(),
+                        ))))
+                    }
+                });
+                tokio::spawn(
+                    hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tls), svc),
+                );
+            }
+        });
+        let c = EdgeHttpClient::with_trust_store(
+            Arc::new(UpstreamNames::detached()),
+            Some(cert.pem().into()),
+            false,
+            None,
+        );
+        let url = format!("https://127.0.0.1:{port}/v1/x");
+        let by = async |c: &EdgeHttpClient| c.send(request(&url)).await.map(|r| r.body);
+        assert_eq!(by(&c).await.unwrap(), b"1");
+        assert_eq!(by(&c).await.unwrap(), b"1", "the connection is reused");
+        let short = HttpRequest {
+            timeout: Duration::from_millis(200),
+            ..request(&url)
+        };
+        silent.store(1, SeqCst);
+        assert_eq!(c.send(short).await.unwrap_err(), HttpError::Timeout);
+        assert_eq!(by(&c).await.unwrap(), b"2", "a new connection after the timeout");
+        silent.store(2, SeqCst);
+        tokio::time::timeout(Duration::from_millis(200), c.send(request(&url)))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            by(&c).await.unwrap(),
+            b"3",
+            "a new connection after the caller gave up"
+        );
+        server.abort();
     }
 }

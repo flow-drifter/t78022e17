@@ -279,11 +279,36 @@ pub struct CoreHttp {
     /// new client (`ProviderSpec::trust_store`).
     trust_store: Option<String>,
     mozilla_roots: bool,
-    built: Mutex<(u64, Result<Built, String>)>,
+    /// The options' version it was built from; `None` for a client to replace ([`Pending`]).
+    built: Mutex<(Option<u64>, BuiltClient)>,
 }
 
+/// A request on a provider's client. Dropped before it `ended` (it timed out, or the lookup's own
+/// deadline passed first), it gives the provider a new client, and so a new connection: an HTTP/2 one
+/// that died without a word (a WAN change) would otherwise take every request until TCP gives up on it.
+/// Requests still open on the old client go on.
+struct Pending<'a> {
+    http: &'a CoreHttp,
+    built: Arc<Built>,
+    ended: bool,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        let mut g = self.http.built.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(&g.1, Ok(b) if Arc::ptr_eq(b, &self.built)) {
+            g.0 = None;
+        }
+    }
+}
+
+/// A provider's client, or why it can't be built.
+type BuiltClient = Result<Arc<Built>, String>;
+
 /// A provider's HTTP client, the proxy it goes through, and who hears whether it was reached.
-#[derive(Clone)]
 struct Built {
     client: Transport,
     proxy: Option<crate::modules::download::client::HttpRoute>,
@@ -313,14 +338,16 @@ impl CoreHttp {
     ) -> Self {
         let (v, opts) = live.for_provider(provider);
         let built = opts.and_then(|o| {
-            Built::of(&with_roots(&o, &trust_store, mozilla_roots)).map_err(|e| format!("{e:#}"))
+            Built::of(&with_roots(&o, &trust_store, mozilla_roots))
+                .map(Arc::new)
+                .map_err(|e| format!("{e:#}"))
         });
         Self {
             live: Some(live),
             provider: provider.to_owned(),
             trust_store,
             mozilla_roots,
-            built: Mutex::new((v, built)),
+            built: Mutex::new((Some(v), built)),
         }
     }
 
@@ -331,20 +358,22 @@ impl CoreHttp {
             provider: String::new(),
             trust_store: opts.trust_store.clone(),
             mozilla_roots: opts.mozilla_roots,
-            built: Mutex::new((0, Ok(Built::of(opts)?))),
+            built: Mutex::new((Some(0), Ok(Arc::new(Built::of(opts)?)))),
         })
     }
 
-    /// The client for the current options (rebuilt first when they changed).
-    fn client(&self) -> Result<Built, HttpError> {
+    /// The client for the current options (rebuilt first when they changed, or when a request on it
+    /// got no answer).
+    fn client(&self) -> Result<Arc<Built>, HttpError> {
         let mut g = self.built.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(live) = &self.live {
             let (v, opts) = live.for_provider(&self.provider);
-            if v != g.0 {
+            if g.0 != Some(v) {
                 *g = (
-                    v,
+                    Some(v),
                     opts.and_then(|o| {
                         Built::of(&with_roots(&o, &self.trust_store, self.mozilla_roots))
+                            .map(Arc::new)
                             .map_err(|e| format!("{e:#}"))
                     }),
                 );
@@ -420,11 +449,10 @@ fn build_http(opts: &HttpOptions) -> anyhow::Result<Transport> {
 }
 
 impl CoreHttp {
-    async fn exchange(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+    async fn exchange(built: &Built, req: HttpRequest) -> Result<HttpResponse, HttpError> {
         if req.url.scheme() != "https" {
             return Err(HttpError::Refused("lookup providers are HTTPS only".into()));
         }
-        let built = self.client()?;
         if let Some(route) = &built.proxy {
             route
                 .validate_http_destination(&req.url)
@@ -505,10 +533,15 @@ impl CoreHttp {
 #[async_trait::async_trait]
 impl HttpClient for CoreHttp {
     async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let t = req.timeout;
-        tokio::time::timeout(t, self.exchange(req))
-            .await
-            .map_err(|_| HttpError::Timeout)?
+        let built = self.client()?;
+        let mut pending = Pending {
+            http: self,
+            built: Arc::clone(&built),
+            ended: false,
+        };
+        let r = tokio::time::timeout(req.timeout, Self::exchange(&built, req)).await;
+        pending.ended = r.is_ok();
+        r.map_err(|_| HttpError::Timeout)?
     }
 }
 
@@ -856,9 +889,13 @@ impl DnsServerClient for CoreDns {
                 UpstreamProtocol::Doh => self.doh(server, query).await,
             }
         };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| DnsClientError::Timeout)?
+        tokio::time::timeout(timeout, fut).await.map_err(|_| {
+            // Its connection may be dead: the next query to the server opens a new one.
+            if let Ok(mut m) = self.doh.lock() {
+                m.remove(server);
+            }
+            DnsClientError::Timeout
+        })?
     }
 }
 
@@ -1183,5 +1220,93 @@ mod tests {
         )]
         let _ = h.send(req()).await;
         assert!(wb.await.unwrap(), "the new options' address");
+    }
+
+    /// Issue #2518: an HTTP/2 connection that stopped answering, as after a WAN change, isn't used again
+    /// once a request on it got no answer: neither when the client's own timeout ran out nor when the
+    /// caller dropped the request first, as the lookup client's deadline does. The same for a DoH server.
+    #[tokio::test]
+    async fn a_connection_without_an_answer_is_replaced() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (root, acceptor) = picket_provider_sdk::testkit::tls_server(&["lookup.example"]);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        // Connections up to this one no longer answer; each answers with its number.
+        let silent = Arc::new(AtomicUsize::new(0));
+        let silent2 = Arc::clone(&silent);
+        let server = tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok((c, _)) = l.accept().await {
+                n += 1;
+                let tls = acceptor.accept(c).await.unwrap();
+                let silent = Arc::clone(&silent2);
+                let svc = hyper::service::service_fn(move |_req: http::Request<hyper::body::Incoming>| {
+                    let dead = n <= silent.load(SeqCst);
+                    async move {
+                        if dead {
+                            std::future::pending::<()>().await;
+                        }
+                        let body = http_body_util::Full::new(bytes::Bytes::from(n.to_string()));
+                        Ok::<_, std::convert::Infallible>(http::Response::new(body))
+                    }
+                });
+                tokio::spawn(
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(hyper_util::rt::TokioIo::new(tls), svc),
+                );
+            }
+        });
+        let (long, short) = (Duration::from_secs(5), Duration::from_millis(200));
+        let opts = HttpOptions {
+            resolve: vec![("lookup.example".into(), addr)],
+            extra_roots: vec![root],
+            ..HttpOptions::default()
+        };
+        let h = CoreHttp::following(Arc::new(LiveOptions::new(opts.clone())), "p", None, false);
+        let get = async |timeout| {
+            h.send(HttpRequest {
+                method: http::Method::GET,
+                url: url::Url::parse(&format!("https://lookup.example:{}/", addr.port())).unwrap(),
+                headers: http::HeaderMap::new(),
+                body: None,
+                timeout,
+                max_body: 1024,
+            })
+            .await
+            .map(|r| r.body)
+        };
+        assert_eq!(get(long).await.unwrap(), b"1");
+        assert_eq!(get(long).await.unwrap(), b"1", "the connection is reused");
+        silent.store(1, SeqCst);
+        assert_eq!(get(short).await, Err(HttpError::Timeout));
+        assert_eq!(
+            get(long).await.unwrap(),
+            b"2",
+            "a new connection after the timeout"
+        );
+        silent.store(2, SeqCst);
+        tokio::time::timeout(short, get(long)).await.unwrap_err();
+        assert_eq!(
+            get(long).await.unwrap(),
+            b"3",
+            "a new connection after the caller gave up"
+        );
+
+        let dns = CoreDns::new(&opts);
+        let doh = DnsServer {
+            transport: UpstreamProtocol::Doh,
+            ip: addr.ip(),
+            port: addr.port(),
+            tls_host: Some("lookup.example".into()),
+            trust_store: None,
+            mozilla_roots: false,
+            path: None,
+            proxy: None,
+        };
+        assert_eq!(dns.query(&doh, b"q", long).await.unwrap(), b"4");
+        silent.store(4, SeqCst);
+        assert_eq!(dns.query(&doh, b"q", short).await, Err(DnsClientError::Timeout));
+        assert_eq!(dns.query(&doh, b"q", long).await.unwrap(), b"5");
+        server.abort();
     }
 }
