@@ -1051,18 +1051,22 @@ pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
                     alerts.raise_or_refresh_in(&tx, &spec, &mut ch)?;
                 }
             }
-            // Open alerts come first, so new ones only take the room they leave. A problem without
-            // room is wanted all the same: what is known of it doesn't end.
+            // Open alerts come first, so new ones only take the room they leave. Failed changes have
+            // room of their own, as untracked objects may stay for good. A problem without room is
+            // wanted all the same: what is known of it doesn't end.
             let is_open: BTreeSet<&str> = open.iter().filter(|(_, o)| *o).map(|(k, _)| k.as_str()).collect();
             let (held, new): (Vec<_>, Vec<_>) = object_alerts
                 .iter()
-                .partition(|s| is_open.contains(s.dedupe_key.as_str()));
-            let mut per_edge: BTreeMap<Option<&str>, usize> = BTreeMap::new();
-            for spec in held.into_iter().chain(new) {
+                .partition(|p| is_open.contains(p.alert.dedupe_key.as_str()));
+            let mut raised: BTreeMap<(Option<&str>, bool), usize> = BTreeMap::new();
+            for p in held.into_iter().chain(new) {
+                let spec = &p.alert;
                 if !want.insert(spec.dedupe_key.clone()) {
                     continue;
                 }
-                let n = per_edge.entry(spec.edge_id.as_deref()).or_default();
+                let n = raised
+                    .entry((spec.edge_id.as_deref(), p.failed_change))
+                    .or_default();
                 if *n < objects::MAX_ALERTS || is_open.contains(spec.dedupe_key.as_str()) {
                     *n += 1;
                     alerts.raise_or_refresh_in(&tx, spec, &mut ch)?;
