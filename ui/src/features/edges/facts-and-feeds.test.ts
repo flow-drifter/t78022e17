@@ -303,6 +303,7 @@ describe("edge facts and release wording", () => {
       expect(summary(status(over)), JSON.stringify(over)).toEqual([label, active, warnings]);
     }
     expect(summary(status(), { edgeOnline: false })).toEqual(["Offline (last active)", false, ["Gateway offline"]]);
+    expect(summary(status(stale), { edgeOnline: false }).slice(0, 2)).toEqual(["Offline (last active)", false]);
     expect(summary(status(), { device: device({ adoption: "pending" }) })).toEqual(["Pending adoption", false, ["Pending adoption"]]);
     expect(summary(status(), { device: device({ adoption: null }) })).toEqual(["Adoption unverified", false, ["Adoption unverified"]]);
     // Without the gateway's status nothing says that the assignment is active.

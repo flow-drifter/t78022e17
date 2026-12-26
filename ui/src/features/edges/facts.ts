@@ -742,11 +742,11 @@ function resolveEdgeProtectionStatus(opts: Readonly<{
   if (edgeUnifi.state === "pending" || appliedMismatch) {
     return { statusLabel: "Pending activation", statusTone: "amber", isActiveOnGateway: false };
   }
-  if (edgeUnifi.site.freshness === "stale") {
-    return { statusLabel: "Stale", statusTone: "amber", isActiveOnGateway: true };
-  }
   if (edgeOnline === false) {
     return { statusLabel: "Offline (last active)", statusTone: "gray", isActiveOnGateway: false };
+  }
+  if (edgeUnifi.site.freshness === "stale") {
+    return { statusLabel: "Stale", statusTone: "amber", isActiveOnGateway: true };
   }
   return { statusLabel: "Active on gateway", statusTone: "green", isActiveOnGateway: true };
 }
