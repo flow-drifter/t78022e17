@@ -5378,6 +5378,89 @@ async fn doh_posts_over_the_device_limits_are_refused_without_reading_the_body()
     env.shutdown().await;
 }
 
+/// Issue #2505: a DoH query whose client gives up before the answer is there is logged, like one
+/// over DoT, with its reply cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abandoned_doh_query_is_logged() {
+    use base64::Engine as _;
+    let up = FakeUpstream::plain(|_m: &Msg, _q: &[u8]| Act::Drop).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["logging"]["query_waterfall"] = true.into();
+    cfg["listeners"] = json!([
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
+        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
+    ]);
+    let (env, c) = start_tls(cfg, "lan-doh", |_| {}).await;
+    let get = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Q::new("get.example", 1).bytes());
+    let get = http::Request::builder()
+        .uri(format!("https://dns.home.arpa/dns-query?dns={get}"))
+        .body(whole(b""))
+        .unwrap();
+    let post = doh_post(None, whole(&Q::new("post.example", 1).bytes()));
+    for (name, req) in [("get.example", get), ("post.example", post)] {
+        let mut s = doh_conn(env.addr("lan-doh"), &c).await;
+        let p = tokio::spawn(s.send_request(req));
+        assert!(
+            wait_until(T, || up.seen.lock().unwrap().iter().any(|q| q.msg.qname == name)).await,
+            "{name} reached the upstream"
+        );
+        p.abort();
+        drop(s);
+        let rec = env.q_record(name).await;
+        assert_eq!(rec["decision"], "servfail", "{rec}");
+        assert_eq!(env.delivery(&rec).await["outcome"], "cancelled");
+    }
+    env.shutdown().await;
+}
+
+/// Issue #2505: an abandoned DoH query holds its device's in-flight slot until it ends, so a
+/// client can't pass the limit by giving up on its queries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abandoned_doh_query_keeps_its_slot() {
+    let up = FakeUpstream::plain(|_m: &Msg, _q: &[u8]| Act::Drop).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
+        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
+    ]);
+    cfg["limits"] = json!({"client_qps": 100000, "client_inflight": 1});
+    // The first query stays in flight for the whole test.
+    let (env, c) = start_tls(cfg, "lan-doh", |t| {
+        t.dns.attempt_timeout = Duration::from_secs(300);
+        t.dns.resolve_budget = Duration::from_secs(300);
+    })
+    .await;
+    let edge = Arc::clone(env.edge());
+    let _no_self_test = hold_off_self_tests(&edge).await;
+    let mut s = doh_conn(env.addr("lan-doh"), &c).await;
+    let post = |name: &str| doh_post(None, whole(&Q::new(name, 1).bytes()));
+    let p = tokio::spawn(s.send_request(post("first.example")));
+    assert!(
+        wait_until(T, || up
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|q| q.msg.qname == "first.example"))
+        .await
+    );
+    p.abort();
+    drop(s);
+    let key = picket_edge::dns::listeners::share::source_key(&edge, "127.0.0.1:1".parse().unwrap());
+    let shares = Arc::clone(&edge.dns.listeners.shares);
+    assert!(
+        wait_until(T, || shares.connections(&key) == 0).await,
+        "the abandoned connection is closed"
+    );
+    let mut s = doh_conn(env.addr("lan-doh"), &c).await;
+    let r = tokio::time::timeout(T, s.send_request(post("second.example")))
+        .await
+        .expect("refused at once: the slot is still held")
+        .unwrap();
+    assert_eq!(r.status(), 429);
+    env.shutdown().await;
+}
+
 /// ER5 (edge.md §4 EDE table, §7 step 3; core.md §6): an upstream answer carrying EDE 3 reaches a
 /// client without DO as a stale answer: EDE 3 `cause=stale`, every TTL `stale_ttl` (what core
 /// rebuilds for `upstream.stale`), logged with `upstream.stale` and the cause.
