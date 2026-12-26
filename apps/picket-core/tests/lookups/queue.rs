@@ -346,6 +346,9 @@ async fn a_lookup_without_a_route_goes_on_when_the_routes_change() {
     })
     .await;
     assert_eq!(q::<i64>(&s.c, "SELECT attempts FROM lookup_queue").await, 0);
+    // Asked again meanwhile, it still waits for the route.
+    s.post(vec![s.query("a.example")]).await;
+    assert_eq!(q::<i64>(&s.c, "SELECT waiting_route FROM lookup_queue").await, 1);
     routed.store(true, SeqCst);
     s.c.state.routes.invalidate();
     // (Up to 9 s.)

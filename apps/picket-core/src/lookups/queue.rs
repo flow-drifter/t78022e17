@@ -355,7 +355,7 @@ pub(super) fn read_row(
     .optional()
 }
 
-/// Writes a row back: deleted when nothing is left, else with its schedule.
+/// Writes a row back that waits for no route: deleted when nothing is left, else with its schedule.
 fn write_row(
     tx: &Transaction<'_>,
     provider: &str,
@@ -364,9 +364,10 @@ fn write_row(
     ctx: &ItemCtx,
     now: &str,
 ) -> rusqlite::Result<()> {
-    write_row_route(tx, provider, name, attempts, ctx, now, false)
+    write_row_route(tx, provider, name, attempts, ctx, now, Some(false))
 }
 
+/// [`write_row`], for one that waits for a route or not (`None`: as it did).
 fn write_row_route(
     tx: &Transaction<'_>,
     provider: &str,
@@ -374,7 +375,7 @@ fn write_row_route(
     attempts: i64,
     ctx: &ItemCtx,
     now: &str,
-    waiting_route: bool,
+    waiting_route: Option<bool>,
 ) -> rusqlite::Result<()> {
     let Some((next_at, class, reason)) = ctx.schedule() else {
         tx.execute(
@@ -386,10 +387,10 @@ fn write_row_route(
     let json = serde_json::to_string(ctx).unwrap_or_else(|_| "{}".into());
     tx.execute(
         "INSERT INTO lookup_queue(provider_id, name, reason, first_seen, attempts, next_at, context_json, class, trace_key, waiting_route)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, coalesce(?10, 0))
          ON CONFLICT(provider_id, name) DO UPDATE SET reason = excluded.reason, attempts = excluded.attempts,
              next_at = excluded.next_at, context_json = excluded.context_json, class = excluded.class,
-             trace_key = excluded.trace_key, waiting_route = excluded.waiting_route",
+             trace_key = excluded.trace_key, waiting_route = coalesce(?10, waiting_route)",
         params![
             provider,
             name,
@@ -465,7 +466,7 @@ pub(crate) async fn wake_route_blocked(state: &SharedState) -> anyhow::Result<us
                     .unwrap_or_default();
                 ctx.trace_key = trace_key;
                 ctx.retry_at = None;
-                write_row_route(&tx, &provider, &name, attempts, &ctx, &now, false)?;
+                write_row_route(&tx, &provider, &name, attempts, &ctx, &now, Some(false))?;
             }
             tx.commit()?;
             Ok::<_, anyhow::Error>(count)
@@ -618,7 +619,8 @@ pub(super) fn admit_with_observation(
                 .clone(),
         );
     }
-    write_row(tx, p.id, name, attempts, &ctx, &crate::util::ts(&now))?;
+    // It keeps its `retry_at`, and so what it waits for.
+    write_row_route(tx, p.id, name, attempts, &ctx, &crate::util::ts(&now), None)?;
     admission.result = if unchanged {
         Admitted::Unchanged
     } else if had {
@@ -1269,7 +1271,7 @@ fn apply_in(
         Some(super::waterfall::Covered { work, after, through })
     });
     let gone = ctx.is_empty();
-    write_row_route(tx, p, n, attempts, &ctx, now, o.waiting_route)?;
+    write_row_route(tx, p, n, attempts, &ctx, now, Some(o.waiting_route))?;
     let dropped = match completion {
         Completion::Dropped(reason) if need.is_some() || !cleared.is_empty() => {
             Some(reason.metric("lookup", clock.now(), 1.0))
