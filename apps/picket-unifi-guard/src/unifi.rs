@@ -1584,6 +1584,49 @@ pub fn refresh_untracked_snat_targets(
     })
 }
 
+/// The tracked NAT rules that an administrator renamed, by id, with the name each has now.
+fn renamed_nat_rules(
+    cfg: &GuardConfig,
+    nat_list: &[Value],
+    ledger: &StateLedger,
+) -> BTreeMap<String, String> {
+    let text = |rule: &Value, key: &str| {
+        let text = rule.get(key).and_then(Value::as_str);
+        text.filter(|s| !s.is_empty()).map(ToString::to_string)
+    };
+    nat_list
+        .iter()
+        .filter_map(|rule| Some((text(rule, "_id")?, text(rule, "description")?)))
+        .filter(|(id, live_name)| {
+            ledger
+                .find_resource_by_id(ResourceKind::NatRule, id)
+                .is_some_and(|res| !is_guard_owned_name(live_name, res.name.as_deref(), cfg))
+        })
+        .collect()
+}
+
+/// Stops tracking `renamed` ([`renamed_nat_rules`]). Not before the guard's own rules are complete: the
+/// check takes the WANs to cover from the tracked ones, also after a run that failed half-way.
+fn release_nat_rules(
+    renamed: &BTreeMap<String, String>,
+    dry_run: bool,
+    ledger: &mut StateLedger,
+    state_path: Option<&Path>,
+) -> Result<()> {
+    let mark = if dry_run { "[dry-run] " } else { "" };
+    for (id, live_name) in renamed {
+        eprintln!(
+            "{mark}WARNING: skipping tracked NAT rule {id} because it was renamed externally to {live_name:?}"
+        );
+        let _ = ledger.remove_resource(ResourceKind::NatRule, id);
+    }
+    // A dry run only forgets them for the rest of its plan.
+    if !renamed.is_empty() && !dry_run {
+        save_unifi_ledger(state_path, ledger)?;
+    }
+    Ok(())
+}
+
 fn reconcile_nat_backstop(
     cfg: &GuardConfig,
     client: &mut dyn UnifiTransport,
@@ -1596,11 +1639,12 @@ fn reconcile_nat_backstop(
     let nat_endpoint = nat_path(site, None);
     let nat_resp = client.request("GET", &nat_endpoint, None)?;
     let nat_list = expect_json_array(&nat_resp, &nat_endpoint)?;
+    let renamed = renamed_nat_rules(cfg, nat_list, ledger);
 
     let tracked_nat_ids: BTreeSet<String> = ledger
         .resources
         .iter()
-        .filter(|r| r.kind == ResourceKind::NatRule)
+        .filter(|r| r.kind == ResourceKind::NatRule && !renamed.contains_key(&r.unifi_id))
         .map(|r| r.unifi_id.clone())
         .collect();
 
@@ -1637,6 +1681,7 @@ fn reconcile_nat_backstop(
     release_renamed_groups(cfg, &existing_groups, opts.dry_run, ledger, state_path)?;
 
     if !cfg.backstop.enabled {
+        release_nat_rules(&renamed, opts.dry_run, ledger, state_path)?;
         let keep_slas: Vec<TrackedResource> = ledger
             .resources
             .iter()
@@ -1706,6 +1751,7 @@ fn reconcile_nat_backstop(
             "UniFi SNAT backstop already up to date ({} rules).",
             managed.len()
         );
+        release_nat_rules(&renamed, opts.dry_run, ledger, state_path)?;
         let mut keep = keep_non_nat;
         keep.extend(
             ledger
@@ -1741,6 +1787,7 @@ fn reconcile_nat_backstop(
         for r in &desired_create {
             println!("  {}", r.body);
         }
+        release_nat_rules(&renamed, opts.dry_run, ledger, state_path)?;
         let obsolete = ledger.obsolete_resources(&keep_non_nat);
         delete_obsolete_nat_and_groups(site, &obsolete, nat_list, true, ledger, state_path, client)?;
         return Ok(());
@@ -1776,6 +1823,7 @@ fn reconcile_nat_backstop(
         new_active.push(tracked);
     }
 
+    release_nat_rules(&renamed, opts.dry_run, ledger, state_path)?;
     // Dependency-safe deletion order: obsolete NAT rules are deleted before obsolete firewall groups.
     let obsolete = ledger.obsolete_resources(&new_active);
     let old_nat_count = obsolete
@@ -4252,6 +4300,68 @@ mod tests {
             unprovision_unifi(&cfg, &mut fake, false, Some(&state_path)).unwrap();
             assert_eq!(fake.firewall_groups, [mine]);
             assert!(fake.nat_rules().is_empty());
+        }
+    }
+
+    /// Refuses every new NAT rule.
+    struct RefuseNatCreate<'a>(&'a mut FakeUnifi);
+
+    impl UnifiTransport for RefuseNatCreate<'_> {
+        fn request(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+            if method == "POST" && path.contains("/nat") {
+                bail!("refused");
+            }
+            self.0.request(method, path, body)
+        }
+    }
+
+    #[test]
+    fn a_renamed_nat_rule_is_left_to_the_administrator() {
+        let target = Ipv4Addr::new(192, 0, 2, 1);
+        let block = "PicketGuard:Block GW";
+        for (rename, enabled) in [("PicketGuard:Allow NTP", true), (block, true), (block, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let state_path = dir.path().join("unifi-state.json");
+            let (mut fake, ips) = backstop_fixture();
+            let mut cfg = cfg_with_target(target);
+            provision_unifi(&cfg, &mut fake, ready_opts(), &ips, Some(&state_path)).unwrap();
+            let count = fake.nat_rules().len();
+            let mut rules = fake.nat.as_mut().unwrap().iter_mut();
+            let rule = rules
+                .find(|r| r["description"].as_str().unwrap().starts_with(rename))
+                .unwrap();
+            rule["description"] = json!("Mine");
+            let mine = rule.clone();
+
+            cfg.backstop.enabled = enabled;
+            let dry_run = ProvisionOptions {
+                dry_run: true,
+                ..ready_opts()
+            };
+            let before = std::fs::read(&state_path).unwrap();
+            provision_unifi(&cfg, &mut fake, dry_run, &ips, Some(&state_path)).unwrap();
+            assert_eq!(std::fs::read(&state_path).unwrap(), before);
+
+            // A run that fails before the guard has its own again still counts the WAN to cover.
+            if enabled {
+                let mut failing = RefuseNatCreate(&mut fake);
+                provision_unifi(&cfg, &mut failing, ready_opts(), &ips, Some(&state_path)).unwrap_err();
+                assert_eq!(backstop_wan_count(&load_ledger(&state_path).unwrap()), 1);
+                assert!(fake.nat_rules().contains(&mine));
+            }
+
+            // Twice: a second run has nothing to change.
+            for _ in 0..2 {
+                fake.0.requests.clear();
+                provision_unifi(&cfg, &mut fake, ready_opts(), &ips, Some(&state_path)).unwrap();
+                assert_eq!(untracked_rules(&fake, &state_path), std::slice::from_ref(&mine));
+                assert_eq!(fake.nat_rules().len(), if enabled { count + 1 } else { 1 });
+                // It still sends traffic to the blackhole address, so it keeps the exemption.
+                let ledger = load_ledger(&state_path).unwrap();
+                let held = ledger.untracked_snat_targets.contains(&target);
+                assert_eq!(held, mine["type"] == "SNAT" && rename == block);
+            }
+            assert!(fake.0.requests.iter().all(|(method, _)| method == "GET"));
         }
     }
 }
