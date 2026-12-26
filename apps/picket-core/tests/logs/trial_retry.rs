@@ -318,11 +318,18 @@ async fn a_deleted_bundles_match_is_not_a_result_of_the_next_ones_trial() {
     s.post(vec![matched(1, "trial.example"), matched(2, "other.example")])
         .await;
     s.drain().await;
-    let found: String = s.part(
-        at,
-        "SELECT coalesce(group_concat(seq || ' ' || head_id), '') FROM would_blocks WHERE boot = 'b-held'",
-    );
-    assert_eq!(found, format!("2 {new}"));
+    let found = || {
+        let sql = "SELECT coalesce(group_concat(seq || ' ' || head_id), '') FROM would_blocks WHERE boot = 'b-held'";
+        s.part::<String>(at, sql)
+    };
+    assert_eq!(found(), format!("2 {new}"));
+    // Nor once that trial has ended, for a record that arrives late.
+    time.advance(std::time::Duration::from_secs(1));
+    let ended = json!({"id": "p1", "name": "p1", "block": ["b1"]});
+    common::bundles::put_entity(&s.c, "profiles", "p1", ended).await;
+    s.post(vec![matched(3, "trial.example")]).await;
+    s.drain().await;
+    assert_eq!(found(), format!("2 {new}"));
 }
 
 /// A head that can't be read (here: another compiler version built it) checks nothing: the records wait
