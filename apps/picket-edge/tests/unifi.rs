@@ -2461,6 +2461,106 @@ async fn a_change_that_cant_be_saved_leaves_no_assignment_to_restart_with() {
     }
 }
 
+/// #2567: while `state.json` can't be written, the edge goes on under the assignment and the lease that
+/// core sends now, and stores them once it can. A restart meanwhile never applies an assignment that
+/// core replaced, nor a lease that core made shorter. If the replaced one's file can't be deleted
+/// either, nothing is applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assignment_that_cant_be_saved_is_applied_and_saved_later() {
+    use picket_edge::assignment::Assignments;
+    use std::os::unix::fs::PermissionsExt as _;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    core.set_config(&doc(json!({})));
+    let r = start(&d, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    let fp = edge.identity.fp_path();
+    // Each its own assignment, told apart by its profile.
+    let ids: Vec<String> = ["p0", "p1", "p2", "p3"]
+        .iter()
+        .map(|profile| {
+            let a = picket_api::unifi::Assignment {
+                site: (*profile).into(),
+                generation: "g1".into(),
+                ..Default::default()
+            };
+            let bytes = serde_json::to_vec(&a).unwrap();
+            let id = picket_api::ids::object_id(&bytes);
+            core.with(|s| s.objects.insert(format!("assignments/{fp}/{id}.json"), bytes));
+            id
+        })
+        .collect();
+    let now = jiff::Timestamp::now().as_second();
+    let offer = |id: &str, ends: i64, observed: i64, name: &str| {
+        let m = core.set_config(&doc(json!({
+            "unifi": {"controller": {"generation": "g1"}}, "edge": {"id": "e-01", "name": name},
+            "assignment": {"id": id, "observed_at": now + observed, "expires_at": now + ends},
+        })));
+        core.changed(&m);
+    };
+    let applied = |id: &str, ends: i64| {
+        let held = edge.assignment.held().map(|h| h.lease.clone());
+        held.is_some_and(|l| l.id == id && l.expires_at == now + ends)
+    };
+    let after_restart = || {
+        let layout = picket_edge::paths::DataLayout::new(&d.data);
+        let state = picket_edge::state::StateStore::load(&layout.state_json()).unwrap();
+        let held = Assignments::load(&layout, &state.get()).held();
+        held.map(|h| (h.lease.id.clone(), h.lease.expires_at - now))
+    };
+    let mode = |dir: &str, m: u32| {
+        std::fs::set_permissions(d.data.join(dir), std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    offer(&ids[0], 3600, -50, "one");
+    assert!(wait_until(T, || applied(&ids[0], 3600)).await);
+    assert!(wait_until(T, || after_restart() == Some((ids[0].clone(), 3600))).await);
+
+    mode("", 0o500);
+    // Renewed: a restart has the same assignment under the earlier end.
+    offer(&ids[0], 5000, -40, "one");
+    assert!(wait_until(T, || applied(&ids[0], 5000)).await);
+    assert_eq!(after_restart(), Some((ids[0].clone(), 3600)));
+    // Shorter than what is stored.
+    offer(&ids[0], 1000, -30, "one");
+    assert!(wait_until(T, || applied(&ids[0], 1000)).await);
+    assert!(wait_until(T, || after_restart().is_none()).await);
+    // Replaced under the same config, then with another one.
+    offer(&ids[1], 3600, -20, "one");
+    assert!(wait_until(T, || applied(&ids[1], 3600)).await);
+    assert_eq!(after_restart(), None);
+    offer(&ids[2], 3600, -10, "two");
+    assert!(wait_until(T, || applied(&ids[2], 3600)).await);
+    assert_eq!(after_restart(), None);
+    mode("", 0o700);
+    core.changed(&core.set_config(&doc(json!({
+        "unifi": {"controller": {"generation": "g1"}}, "edge": {"id": "e-01", "name": "two"},
+        "flush": {"dns": "1111111111111111"},
+        "assignment": {"id": ids[2], "observed_at": now - 10, "expires_at": now + 3600},
+    }))));
+    assert!(wait_until(T, || after_restart() == Some((ids[2].clone(), 3600))).await);
+
+    // Neither the write nor the deletion works.
+    mode("assignments", 0o500);
+    mode("", 0o500);
+    // A shorter lease: a restart would have the longer one.
+    offer(&ids[2], 1000, -10, "two");
+    assert!(wait_until(T, || edge.assignment.held().is_none()).await);
+    mode("", 0o700);
+    mode("assignments", 0o700);
+    edge.fetch_now.notify_one();
+    assert!(wait_until(T, || applied(&ids[2], 1000)).await);
+    assert!(wait_until(T, || after_restart() == Some((ids[2].clone(), 1000))).await);
+    // Another assignment.
+    mode("assignments", 0o500);
+    mode("", 0o500);
+    offer(&ids[3], 3600, -5, "two");
+    assert!(wait_until(T, || edge.assignment.held().is_none()).await);
+    mode("", 0o700);
+    mode("assignments", 0o700);
+    r.shutdown().await;
+}
+
 /// A release-only reply supersedes the last manifest: the controller grant it carried goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_release_only_reply_withdraws_the_grant() {

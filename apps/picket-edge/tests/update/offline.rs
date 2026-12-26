@@ -1238,12 +1238,19 @@ async fn handoff_refuses_after_failed_assignment_save_until_repaired() {
     assert!(
         wait_until(T, || {
             core.with(|s| s.object_gets.get(&key).copied().unwrap_or(0) >= 1)
-                && source.edge.assignment.held().is_none()
-                && source.edge.state.get().unifi_assignment.is_none()
+                && source.edge.assignment.held().is_some_and(|h| h.lease.id == a2_id)
         })
         .await,
-        "failed assignment save must leave no usable lease"
+        "the new one is held"
     );
+    // Its lease may be stored, without the assignment: a restart applies nothing.
+    let after_restart = || {
+        let layout = picket_edge::paths::DataLayout::new(&d.data);
+        let state = picket_edge::state::StateStore::load(&layout.state_json()).unwrap();
+        let held = picket_edge::assignment::Assignments::load(&layout, &state.get()).held();
+        held.map(|h| h.lease.id.clone())
+    };
+    assert_eq!(after_restart(), None);
 
     let err = update_command(&source.edge, true).await.unwrap_err();
     assert!(
@@ -1251,28 +1258,13 @@ async fn handoff_refuses_after_failed_assignment_save_until_repaired() {
         "expected assignment refusal after failed save, got {err:#}"
     );
     assert!(!d.data.join("complete").exists());
-    assert!(
-        source.edge.assignment.held().is_none() && source.edge.state.get().unifi_assignment.is_none(),
-        "failed save must never restore superseded lease"
-    );
+    assert_eq!(after_restart(), None, "the superseded lease never comes back");
 
     // Restore directory write permission; next round persists A2 and handoff succeeds.
     drop(guard);
     fs::remove_file(pending_path(&source.edge)).unwrap();
     source.edge.fetch_now.notify_one();
-    assert!(
-        wait_until(T, || {
-            source
-                .edge
-                .state
-                .get()
-                .unifi_assignment
-                .as_ref()
-                .is_some_and(|l| l.id == a2_id)
-                && source.edge.assignment.held().is_some_and(|h| h.lease.id == a2_id)
-        })
-        .await
-    );
+    assert!(wait_until(T, || after_restart().as_ref() == Some(&a2_id)).await);
     let reply = update_command(&source.edge, true).await.unwrap();
     assert_eq!(reply["handed_off"], true);
     let policy: [u8; 40] = fs::read(d.data.join("complete")).unwrap().try_into().unwrap();
