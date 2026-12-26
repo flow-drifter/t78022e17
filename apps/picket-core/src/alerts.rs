@@ -913,6 +913,19 @@ impl Alerts {
             .is_some())
     }
 
+    /// The severity of the alert with `dedupe_key`, if it is open.
+    pub fn open_severity_in(
+        tx: &rusqlite::Transaction<'_>,
+        dedupe_key: &str,
+    ) -> rusqlite::Result<Option<Severity>> {
+        tx.query_row(
+            "SELECT severity FROM alerts WHERE dedupe_key = ?1 AND state = 'open'",
+            [dedupe_key],
+            |r| p(r.get(0)?),
+        )
+        .optional()
+    }
+
     /// Whether the alert with `dedupe_key` is open (`Some(true)`) or resolved by hand
     /// (`Some(false)`), read in `tx`; `None` when it is neither. A cleared cause settles both:
     /// one resolved by hand stays reopenable until [`Alerts::resolve_in`] notes that its cause is

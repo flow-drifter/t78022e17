@@ -1662,6 +1662,54 @@ async fn parts_replay_against_their_own_heads() {
     assert!(d["attribution"]["matches"].as_array().unwrap().is_empty());
 }
 
+/// Blocks of one device under one domain share an alert. While it is open, a later block for a
+/// lesser reason doesn't take away its warning; once resolved, the next block sets it afresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_privacy_block_keeps_an_open_security_warning() {
+    let s = Setup::new(None).await;
+    for (id, category) in [("q-sec", "security"), ("q-priv", "privacy")] {
+        let body = json!({"id": id, "name": id, "module": "http_json", "category": category,
+            "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+            "recheck": {"enabled": false}});
+        put_entity(&s.c, "lookup-providers", id, body).await;
+    }
+    let profile = json!({"id": "p-both", "name": "p-both",
+        "lookup_providers": [{"provider": "q-sec", "timing": "before_answer"}, {"provider": "q-priv", "timing": "before_answer"}],
+        "traffic_alerts": {"lookup_providers": ["q-sec", "q-priv"]}});
+    put_entity(&s.c, "profiles", "p-both", profile).await;
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30); // flaky-ok: only within the log retention
+    let block = async |seq: u64, provider: &str| {
+        let reason = json!({"step": 4, "kind": "lookup", "stage": "query", "provider": provider});
+        let mut r = s.q("b-sev", seq, now, "bad.example", "block", reason);
+        r["profile"] = json!("p-both");
+        r["lookups"] = json!([{"provider": provider, "verdict": "block", "cached": false, "obtained_at": ts(now),
+            "gen": "0000000000000000", "ms": 12, "timed_out": false, "retry": false}]);
+        s.post(vec![r]).await;
+        assert_eq!(s.drain().await, 1);
+        let key = picket_core::alerts::category_blocked_key("tablet", "bad.example");
+        s.alert(&key).await.expect("category_blocked")
+    };
+    assert_eq!(block(1, "q-priv").await["severity"], "info");
+    assert_eq!(block(2, "q-sec").await["severity"], "warning");
+    let a = block(3, "q-priv").await;
+    assert_eq!(
+        (&a["severity"], &a["count"]),
+        (&json!("warning"), &json!(3)),
+        "{a}"
+    );
+    s.c.state
+        .alerts
+        .resolve_id(a["id"].as_i64().unwrap())
+        .await
+        .unwrap();
+    let a = block(4, "q-priv").await;
+    assert_eq!(
+        (&a["severity"], &a["state"]),
+        (&json!("info"), &json!("open")),
+        "{a}"
+    );
+}
+
 /// `category_blocked` for a block by a sync lookup (core.md §9 "Block alerts per profile";
 /// build-and-test.md §5 "Block alerts", each `traffic_alerts.lookup_providers` setting): unset alerts on every
 /// `security` provider, a list on the providers it names (a non-security one raises `info`), `[]`
