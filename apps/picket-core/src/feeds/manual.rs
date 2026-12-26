@@ -417,7 +417,7 @@ pub(crate) fn stage_text(
     max: u64,
 ) -> Result<StagedFile, SaveError> {
     let mut w = stage_sync_in(staging, feed, max).map_err(anyhow::Error::from)?;
-    body::copy_text(reader, &mut |b| w.write(b).map_err(BodyError::from)).map_err(|e| body_err(e, max))?;
+    body::copy_text(reader, &mut |b| w.write(b).map_err(BodyError::write)).map_err(|e| body_err(e, max))?;
     let file = w.finish().map_err(anyhow::Error::from)?;
     let mut head = Vec::with_capacity(4096);
     std::fs::File::open(file.path())
@@ -448,6 +448,7 @@ pub(crate) fn body_err(e: BodyError, max: u64) -> SaveError {
             SaveError::TooLarge(OverDownloadLimit(max))
         }
         BodyError::Io(e) => SaveError::Syntax(format!("cannot read the body: {e}")),
+        BodyError::Write(e) => SaveError::Other(anyhow::Error::new(e).context("cannot store the body")),
     }
 }
 
@@ -1124,7 +1125,7 @@ fn copy_and_scan_existing(
         }
         last = buf.get(k - 1).copied();
         out.write(&buf[..k])
-            .map_err(|e| body_err(BodyError::from(e), max))?;
+            .map_err(|e| body_err(BodyError::write(e), max))?;
         if scan {
             for &b in &buf[..k] {
                 scanner.push(b);
@@ -1190,8 +1191,8 @@ fn stage_deduped_batch(
                 max_candidate_len = max_candidate_len.max(len);
             }
         }
-        lines.write(l).map_err(BodyError::from)?;
-        lines.write(b"\n").map_err(BodyError::from)
+        lines.write(l).map_err(BodyError::write)?;
+        lines.write(b"\n").map_err(BodyError::write)
     })
     .map_err(|e| body_err(e, max))?;
     if let Some(e) = rule_err {
@@ -1219,7 +1220,7 @@ fn copy_file_bytes(
             return Ok(());
         }
         out.write(&buf[..k])
-            .map_err(|e| body_err(BodyError::from(e), max))?;
+            .map_err(|e| body_err(BodyError::write(e), max))?;
     }
 }
 
@@ -1248,10 +1249,10 @@ fn copy_filtered_lines(
             continue;
         }
         if wrote_added == 0 && cur_last.is_some_and(|b| b != b'\n') {
-            out.write(b"\n").map_err(|e| body_err(BodyError::from(e), max))?;
+            out.write(b"\n").map_err(|e| body_err(BodyError::write(e), max))?;
         }
         out.write(&line_buf)
-            .map_err(|e| body_err(BodyError::from(e), max))?;
+            .map_err(|e| body_err(BodyError::write(e), max))?;
         wrote_added += 1;
     }
 }
@@ -1305,7 +1306,7 @@ fn stage_append_file(p: AppendStageParams) -> Result<Option<StagedFile>, SaveErr
     if existing_hits.is_empty() {
         if cur_last.is_some_and(|b| b != b'\n') {
             out.write(b"\n")
-                .map_err(|e| body_err(BodyError::from(e), p.max))?;
+                .map_err(|e| body_err(BodyError::write(e), p.max))?;
         }
         copy_file_bytes(&mut added, &mut out, p.max)?;
         return Ok(Some(out.finish().map_err(anyhow::Error::from)?));
@@ -1637,8 +1638,24 @@ pub(crate) async fn store_and_check(
 
 #[cfg(test)]
 mod publish_tests {
-    use super::{Base, Needs, SaveError, still_current};
+    use super::{Base, BodyError, Needs, SaveError, body, body_err, still_current};
     use crate::config::model::FeedFormat;
+
+    /// A write that fails is core's fault, not the body's; one past the cap is still the size.
+    #[test]
+    fn a_failed_write_of_a_body_is_not_a_malformed_body() {
+        let store = |kind: std::io::ErrorKind| {
+            body::copy_text(&b"a.example\n"[..], &mut |_| Err(BodyError::write(kind.into())))
+                .map_err(|e| body_err(e, 10))
+                .unwrap_err()
+        };
+        let full = store(std::io::ErrorKind::StorageFull);
+        assert!(matches!(full, SaveError::Other(_)), "{full:?}");
+        let over = store(std::io::ErrorKind::FileTooLarge);
+        assert!(matches!(over, SaveError::TooLarge(_)), "{over:?}");
+        let unread = body_err(std::io::Error::from(std::io::ErrorKind::InvalidData).into(), 10);
+        assert!(matches!(unread, SaveError::Syntax(_)), "{unread:?}");
+    }
 
     #[test]
     fn cancelled_import_keeps_its_upload_until_compression_finishes() {

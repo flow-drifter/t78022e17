@@ -296,7 +296,7 @@ fn without_rules(
             continue;
         }
         out.write(&line)
-            .map_err(|e| manual::body_err(BodyError::from(e), max))?;
+            .map_err(|e| manual::body_err(BodyError::write(e), max))?;
     }
     Ok((out.finish().map_err(anyhow::Error::from)?, left_out))
 }
@@ -990,7 +990,7 @@ fn from_export(
         first_date: true,
         started: false,
     });
-    let werr = |e: std::io::Error| manual::body_err(BodyError::from(e), max);
+    let werr = |e: std::io::Error| manual::body_err(BodyError::write(e), max);
     let body = body::parse_export(
         reader,
         MAX_LINE,
@@ -1004,7 +1004,7 @@ fn from_export(
             m.declared = f.as_object().cloned();
             Ok(())
         },
-        &mut |e: ExportEntry<'_>| st.borrow_mut().entry(e).map_err(BodyError::from),
+        &mut |e: ExportEntry<'_>| st.borrow_mut().entry(e).map_err(BodyError::write),
     )
     .map_err(|e| manual::body_err(e, max))?;
     let mut m = st.into_inner();
@@ -1113,7 +1113,7 @@ fn copy(path: &std::path::Path, out: &mut SyncStageWriter, max: u64) -> Result<(
             return Ok(());
         }
         out.write(&buf[..n])
-            .map_err(|e| manual::body_err(BodyError::from(e), max))?;
+            .map_err(|e| manual::body_err(BodyError::write(e), max))?;
     }
 }
 
@@ -1149,7 +1149,7 @@ fn merge_files(
     max: u64,
 ) -> Result<crate::modules::download::StagedFile, SaveError> {
     let mut out = stage_sync_in(staging, feed, max).map_err(anyhow::Error::from)?;
-    let werr = |e: std::io::Error| manual::body_err(BodyError::from(e), max);
+    let werr = |e: std::io::Error| manual::body_err(BodyError::write(e), max);
     if format == FeedFormat::MispWarninglist {
         merge_misp(current, imported, staging, feed, max, &mut out)?;
         return Ok(out.finish().map_err(anyhow::Error::from)?);
@@ -1225,6 +1225,17 @@ impl Drop for Scratch {
     }
 }
 
+/// A failed read of a MISP list into the scratch database: a file that isn't the JSON it should be, or
+/// else the database's failure.
+fn misp_err(e: std::io::Error, max: u64) -> SaveError {
+    let e = if e.kind() == std::io::ErrorKind::InvalidData {
+        BodyError::from(e)
+    } else {
+        BodyError::write(e)
+    };
+    manual::body_err(e, max)
+}
+
 /// Joins two MISP lists (feeds.md §4): their `list` values in order, duplicates collapsing, and
 /// their `picket_first_seen` maps, the earlier date winning (a date that parses over one that
 /// doesn't). Streamed through a scratch SQLite file whose page cache is bounded, so a list near
@@ -1237,7 +1248,7 @@ fn merge_misp(
     max: u64,
     out: &mut SyncStageWriter,
 ) -> Result<(), SaveError> {
-    let werr = |e: std::io::Error| manual::body_err(BodyError::from(e), max);
+    let werr = |e: std::io::Error| manual::body_err(BodyError::write(e), max);
     let path = staging.join(format!(
         "merge-{}-{}.sqlite",
         feed.chars()
@@ -1282,7 +1293,7 @@ fn merge_misp(
                         Ok(())
                     })
                 })
-                .map_err(|e| manual::body_err(BodyError::from(e), max))?;
+                .map_err(|e| misp_err(e, max))?;
             // The merged list keeps the current file's type, so the import must have it too: the
             // current file may be a newer save than the run the import was accepted against.
             if has_current
@@ -1325,7 +1336,7 @@ fn merge_misp(
                         Ok(())
                     })
                 })
-                .map_err(|e| manual::body_err(BodyError::from(e), max))?;
+                .map_err(|e| misp_err(e, max))?;
         }
         tx.commit().map_err(anyhow::Error::from)?;
     }
