@@ -7,7 +7,7 @@
 //! readiness; and then writes its result, rolling back on failure. `pending.json` is deleted only
 //! when the run ends, and kept if its result can't be written.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -138,6 +138,8 @@ struct Run<'a> {
     unrecorded: Cell<bool>,
     /// Keep the path trigger until both required services are back, even across a reboot.
     restore_pending: Cell<bool>,
+    /// The release whose interruption recovery couldn't count: this run doesn't try it again.
+    uncounted: RefCell<Option<String>>,
 }
 
 #[derive(Default, serde::Serialize, Deserialize)]
@@ -183,6 +185,7 @@ pub fn run(env: &Env) -> Result<RunEnd> {
         sd: Systemd { sys: env.sys },
         unrecorded: Cell::new(false),
         restore_pending: Cell::new(false),
+        uncounted: RefCell::new(None),
     };
     let end = run.locked()?;
     // A candidate restarting during the trial still needs the handoff.
@@ -325,12 +328,8 @@ impl Run<'_> {
             );
         }
 
-        // Recovery couldn't record the block.
-        if self.interrupted_too_often(&version) {
-            return fail(
-                stage::INTERRUPTED,
-                format!("{MAX_INTERRUPTED} attempts to install {version} were cut off after the switch"),
-            );
+        if let Some((failed_stage, why)) = self.held_by_interruptions(&version) {
+            return fail(failed_stage, why);
         }
         // The same request may try again: nothing is known against the release.
         if let Some(why) = &self.settings.unread {
@@ -811,9 +810,15 @@ impl Run<'_> {
             }
         ));
         // Counted before the link goes back: afterwards nothing shows the switch took place.
-        if recorded.is_none() && self.is_current(&m.version) == Some(true) {
-            self.count_interruption(m);
-        }
+        let switched = match recorded {
+            None => self.is_current(&m.version),
+            Some(_) => Some(false),
+        };
+        let mut counted = match switched {
+            Some(true) => self.count_interruption(m),
+            Some(false) => true,
+            None => false,
+        };
         if let Err(e) = self.roll_back(snap, same_boot) {
             // Report the interrupted run once under its saved ID. A waiting
             // request may belong to a different transfer and must survive.
@@ -833,7 +838,14 @@ impl Run<'_> {
             self.settle_interruptions(r);
             return self.finish_recorded(snap, r.outcome);
         }
-        if self.interrupted_too_often(&m.version) {
+        if !counted && switched == Some(true) {
+            counted = self.count_interruption(m);
+        }
+        if !counted {
+            *self.uncounted.borrow_mut() = Some(m.version.clone());
+        }
+        // While that can't be read, the previous release is back and no new attempt starts.
+        if matches!(self.interrupted_too_often(&m.version), Ok(true)) {
             // Under the interrupted run's ID, so a crash from here on finds that run finished.
             let r = self.write_result(
                 &m.result_id,
@@ -867,26 +879,49 @@ impl Run<'_> {
         Ok(None)
     }
 
-    fn read_interrupted(&self) -> Interrupted {
-        match self.bin.read_bounded(INTERRUPTED_FILE, 4096, false) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(ReadError::Missing) => Interrupted::default(),
-            Err(e) => {
-                log(&format!("can't read {INTERRUPTED_FILE}: {e}"));
-                Interrupted::default()
+    /// None if the file is missing or damaged; a failed read is an error, as the count may still be there.
+    fn read_interrupted(&self) -> Result<Interrupted> {
+        self.sd.retry(&format!("read {INTERRUPTED_FILE}"), || {
+            match self.bin.read_bounded(INTERRUPTED_FILE, 4096, false) {
+                Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
+                Err(ReadError::Io(e)) => Err(e.into()),
+                Err(_) => Ok(Interrupted::default()),
             }
+        })
+    }
+
+    /// The stage and reason that `version` must not be tried now, for the attempts that were cut off.
+    fn held_by_interruptions(&self, version: &str) -> Option<(&'static str, String)> {
+        if self.uncounted.borrow().as_deref() == Some(version) {
+            return Some((stage::STAGE, "can't count the interrupted attempt".into()));
+        }
+        match self.interrupted_too_often(version) {
+            Ok(false) => None,
+            // Recovery couldn't record the block.
+            Ok(true) => Some((
+                stage::INTERRUPTED,
+                format!("{MAX_INTERRUPTED} attempts to install {version} were cut off after the switch"),
+            )),
+            // Another attempt might be one too many.
+            Err(e) => Some((stage::STAGE, format!("can't read {INTERRUPTED_FILE}: {e}"))),
         }
     }
 
-    fn interrupted_too_often(&self, version: &str) -> bool {
-        let i = self.read_interrupted();
-        i.version == version && i.runs.len() >= MAX_INTERRUPTED
+    fn interrupted_too_often(&self, version: &str) -> Result<bool> {
+        let i = self.read_interrupted()?;
+        Ok(i.version == version && i.runs.len() >= MAX_INTERRUPTED)
     }
 
-    /// Records that the run of `m` was cut off after the switch. A failed write is logged only:
-    /// restoring the previous release matters more than the count.
-    fn count_interruption(&self, m: &Manifest) {
-        let mut i = self.read_interrupted();
+    /// Records that the run of `m` was cut off after the switch, and returns whether that is recorded. A
+    /// failed read or write is no error: restoring the previous release matters more than the count.
+    fn count_interruption(&self, m: &Manifest) -> bool {
+        let mut i = match self.read_interrupted() {
+            Ok(i) => i,
+            Err(e) => {
+                log(&format!("can't count the interrupted update: {e}"));
+                return false;
+            }
+        };
         if i.version != m.version {
             i = Interrupted {
                 version: m.version.clone(),
@@ -894,7 +929,7 @@ impl Run<'_> {
             };
         }
         if i.runs.contains(&m.result_id) {
-            return;
+            return true;
         }
         i.runs.push(m.result_id.clone());
         let written = self.sd.retry(&format!("write {INTERRUPTED_FILE}"), || {
@@ -903,18 +938,20 @@ impl Run<'_> {
                 .write_atomic(self.sys, INTERRUPTED_FILE, &bytes, 0o600, (0, 0))
                 .map_err(Into::into)
         });
-        if let Err(e) = written {
+        if let Err(e) = &written {
             log(&format!("can't count the interrupted update: {e}"));
         }
+        written.is_ok()
     }
 
     /// Forgets interruptions once `r` settles them: that release installed or is blocked, or
     /// another release was tried. A retryable failure of the same release keeps them.
     fn settle_interruptions(&self, r: &UpdateResult) {
-        let same = r.version.is_empty() || r.version == self.read_interrupted().version;
+        let another =
+            || !r.version.is_empty() && self.read_interrupted().is_ok_and(|i| i.version != r.version);
         if (r.outcome == Outcome::Ok
-            || !same
-            || api::blocks_reinstall(r.outcome, r.stage.as_deref(), &r.version))
+            || api::blocks_reinstall(r.outcome, r.stage.as_deref(), &r.version)
+            || another())
             && let Err(e) = self.bin.remove(INTERRUPTED_FILE)
         {
             log(&format!("can't remove {INTERRUPTED_FILE}: {e}"));

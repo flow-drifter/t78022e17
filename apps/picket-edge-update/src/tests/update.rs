@@ -1567,6 +1567,88 @@ mod interrupted {
         }
     }
 
+    /// The path of the interruptions, made unreadable.
+    fn hide_interruptions(w: &World) -> std::path::PathBuf {
+        let path = w.real("/data/picket/bin/.update-interrupted.json");
+        set_mode(&path, 0o000);
+        path
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn interruptions_are_read_again_after_a_failed_read() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        cut_off_after_the_switch(&w);
+        cut_off_after_the_switch(&w);
+        let path = hide_interruptions(&w);
+        w.sys.on_checkpoint("sleep", move |_| set_mode(&path, 0o600));
+        failed(&w, stage::INTERRUPTED);
+        assert_eq!(w.current().as_deref(), Some("1.4.0"));
+    }
+
+    /// Runs `f` at the `n`th sleep from now.
+    fn at_sleep(sys: &crate::testing::FakeSystem, n: u32, f: impl FnOnce() + 'static) {
+        sys.on_checkpoint("sleep", move |sys| match n {
+            0 | 1 => f(),
+            _ => at_sleep(sys, n - 1, f),
+        });
+    }
+
+    /// The interruption that recovery couldn't count before it went back is counted afterwards.
+    #[test]
+    fn an_interruption_is_counted_once_the_others_can_be_read_again() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        cut_off_after_the_switch(&w);
+        cut_off_after_the_switch(&w);
+        let path = hide_interruptions(&w);
+        // After the three retries of the first count.
+        at_sleep(&w.sys, 4, move || set_mode(&path, 0o600));
+        failed(&w, stage::INTERRUPTED);
+        assert_eq!(w.current().as_deref(), Some("1.4.0"));
+    }
+
+    /// Whether the switch took place can't be told, so it may be one interruption too many.
+    #[test]
+    fn no_attempt_follows_an_interruption_while_current_cannot_be_read() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        cut_off_after_the_switch(&w);
+        cut_off_after_the_switch(&w);
+        hide_current(&w.sys.root);
+        failed(&w, stage::STAGE);
+        assert_eq!(w.current().as_deref(), Some("1.4.0"));
+    }
+
+    /// They stay as they are. The previous release comes back, and none is tried without them.
+    #[test]
+    fn interruptions_that_cannot_be_read_stay_and_start_no_attempt() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        cut_off_after_the_switch(&w);
+        let path = w.real("/data/picket/bin/.update-interrupted.json");
+        let count = r#"{"version": "1.5.0", "runs": ["a", "b"]}"#;
+        std::fs::write(&path, count).unwrap();
+        hide_interruptions(&w);
+        let r = failed(&w, stage::STAGE);
+        assert_eq!(r.request_id.as_deref(), Some("req"));
+        assert_eq!(w.current().as_deref(), Some("1.4.0"));
+        assert!(!w.snapshot_exists());
+
+        set_mode(&path, 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), count);
+        w.pending("1.5.0", Some("req"), false);
+        failed(&w, stage::INTERRUPTED);
+    }
+
     #[test]
     fn a_block_that_cannot_be_written_is_recorded_without_another_rollback() {
         let w = installed();
