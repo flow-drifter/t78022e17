@@ -493,6 +493,27 @@ async fn a_start_that_cannot_write_keeps_an_owed_accept() {
     applied(&c).await;
 }
 
+/// Queues a job that keeps the heavy lane, once it is its turn, until the token is cancelled.
+fn block(c: &Core, name: &str) -> tokio_util::sync::CancellationToken {
+    let gate = tokio_util::sync::CancellationToken::new();
+    let wait = gate.clone();
+    let lane = &c.state.scheduler.heavy;
+    lane.submit_fn("test", name, Priority::P1, move || async move {
+        wait.cancelled().await;
+        Ok(())
+    });
+    gate
+}
+
+/// Waits until the job `name` of [`block`] keeps the lane.
+async fn blocked(c: &Core, name: &str) {
+    let job = format!("test:{name}");
+    wait_until("the blocking job", || async {
+        c.state.scheduler.heavy.stats().running.as_deref() == Some(job.as_str())
+    })
+    .await;
+}
+
 /// The end of an accept whose update was replaced leaves the accept of the newer update alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_superseded_accept_does_not_end_the_next_ones() {
@@ -500,24 +521,8 @@ async fn a_superseded_accept_does_not_end_the_next_ones() {
     let time = at("2026-11-21T10:00:00Z");
     let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
     let old = held_update(&c, &body).await;
-    let gates = [(); 2].map(|()| tokio_util::sync::CancellationToken::new());
-    let block = |n: usize| {
-        let gate = gates[n].clone();
-        let lane = &c.state.scheduler.heavy;
-        lane.submit_fn("test", &format!("block{n}"), Priority::P1, move || async move {
-            gate.cancelled().await;
-            Ok(())
-        });
-    };
-    let blocked = async |n: usize| {
-        let job = format!("test:block{n}");
-        wait_until("the blocking job", || async {
-            c.state.scheduler.heavy.stats().running.as_deref() == Some(job.as_str())
-        })
-        .await;
-    };
-    block(0);
-    blocked(0).await;
+    let first = block(&c, "first");
+    blocked(&c, "first").await;
     // A newer download waits for the lane, the accept of the old one for the feed.
     *body.lock().unwrap() = names("c", 50);
     time.advance(Duration::from_secs(3600));
@@ -527,9 +532,9 @@ async fn a_superseded_accept_does_not_end_the_next_ones() {
     })
     .await;
     assert_eq!(accept(&c, &old).await, "queued");
-    block(1);
-    gates[0].cancel();
-    blocked(1).await;
+    let second = block(&c, "second");
+    first.cancel();
+    blocked(&c, "second").await;
     wait_until("the old accept's run to wait", || async {
         c.state.feeds.accept_pending("f").is_some_and(|a| a.running)
     })
@@ -538,7 +543,7 @@ async fn a_superseded_accept_does_not_end_the_next_ones() {
     assert_eq!(new["status"], "held");
     assert_ne!(new["id"], old["id"]);
     accept(&c, &new).await;
-    gates[1].cancel();
+    second.cancel();
     wait_until("the new accept", || async {
         newest_run(&c, "f").await["status"] == "accepted" && !c.state.feeds.is_busy("f")
     })
@@ -704,4 +709,28 @@ async fn a_clock_not_synchronised_yet_keeps_the_start_of_a_hold() {
     c.state.clock.pin(true);
     checked().await;
     assert!(checks::held_since(&c, "f").await < since);
+}
+
+/// An accept whose run meets a damaged store no longer runs while the store is rebuilt.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accept_that_meets_a_damaged_store_waits_for_the_rebuild() {
+    let (srv, body) = list_server().await;
+    let time = at("2026-11-21T10:00:00Z");
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    let held = held_update(&c, &body).await;
+    let view = picket_core::feeds::testkit::view(&c.state, "f").unwrap();
+    common::feeds::damage_file(view.segs[0].path());
+    drop(view);
+    let first = block(&c, "first");
+    blocked(&c, "first").await;
+    assert_eq!(accept(&c, &held).await, "running");
+    let second = block(&c, "second");
+    first.cancel();
+    blocked(&c, "second").await;
+    wait_until("the accept's end", || async {
+        c.state.feeds.accept_pending("f").is_none_or(|a| !a.running)
+    })
+    .await;
+    assert!(c.state.feeds.is_busy("f"), "the rebuild waits for the lane");
+    second.cancel();
 }
