@@ -2527,6 +2527,8 @@ impl IngestJob {
                     None => true,
                 };
                 let mut ch = AlertChanges::default();
+                // The `! Expires:` of a file that isn't applied holds no check back.
+                let mut floor: Option<Option<Timestamp>> = None;
                 let reported_id = match source {
                     Some(old) if !moves => old,
                     _ => run_id,
@@ -2681,8 +2683,16 @@ impl IngestJob {
                 if let Some(last) = new_last.as_ref().filter(|_| source_ok) {
                     store::set_last(tx, &feed, Some(last))?;
                 }
+                if source_ok && applied && judged_waiting {
+                    // Its `! Expires:` counts now, from the download.
+                    let at = store::load_state(tx, &feed)?.last_download_at;
+                    store::set_expires(tx, &feed, expires)?;
+                    floor = Some(super::schedule::expires_floor(at, expires));
+                }
                 if let Some(at) = downloaded_dt.filter(|_| source_ok) {
+                    let expires = expires.filter(|_| applied);
                     store::set_download(tx, &feed, at, expires)?;
+                    floor = Some(super::schedule::expires_floor(Some(at), expires));
                 }
                 let now_ts = clock.now_ts();
                 let summary_day = now_ts.get(..10).unwrap_or(&now_ts);
@@ -2817,17 +2827,17 @@ impl IngestJob {
                         reg.install(row.view(segs));
                     });
                 }
-                Ok(crate::store::publish::Decision::Publish((ch, bundles, source_ok, sig_changed)))
+                Ok(crate::store::publish::Decision::Publish((ch, bundles, floor, sig_changed)))
                 })?;
-                let (ch, bundles, source_ok, sig_changed) = published.value;
+                let (ch, bundles, floor, sig_changed) = published.value;
                 alerts.committed(&ch);
                 // On the writer, right after the commit: the UI's `feed_run` notes follow commit
                 // order (`web::events` module docs).
                 coalesced.feed_run(event);
-                Ok::<_, anyhow::Error>((ch, bundles, source_ok, sig_changed))
+                Ok::<_, anyhow::Error>((ch, bundles, floor, sig_changed))
             })
             .await;
-        let (ch, bundles, source_ok, sig_changed) = match written {
+        let (ch, bundles, floor, sig_changed) = match written {
             Ok(w) => w,
             Err(e) => match e.downcast::<StaleAtPublication>() {
                 Ok(StaleAtPublication(why)) => {
@@ -2880,10 +2890,8 @@ impl IngestJob {
         if let Some(v) = state.entries.registry().view(dir).filter(|_| applied) {
             super::maintain::after_publish(&state, &v);
         }
-        if source_ok && downloaded_dt.is_some() && !work_is_import {
-            state
-                .feeds
-                .set_floor(&self.feed, super::schedule::expires_floor(downloaded_dt, expires));
+        if let Some(floor) = floor {
+            state.feeds.set_floor(&self.feed, floor);
         }
         state.alerts.announce(ch);
         if entries_changed || sig_changed {
