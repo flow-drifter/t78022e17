@@ -5356,6 +5356,10 @@ impl FwClient {
         // now. An answer or the allow's replay opens it again for the device it belongs to.
         // Matched IP allows are seeded with `dns_exp = 0` (conservative closure when the allow
         // ends; the next qualifying DNS query restores it).
+        if k.src.is_some() && self.allows.unknown() {
+            // Any device's allow may have opened it. It goes the same way.
+            return;
+        }
         if let Some(allow_owners) = allowed.get(&k.unscoped()) {
             if let Some(owner) = match_seeded_allow_owner(allow_owners, mac, has_link_info) {
                 sh.upsert(k, 0, Some(exp), owner, now);
@@ -11170,14 +11174,11 @@ mod tests {
         let c_hook = Arc::clone(&c);
         let shorter = make("a-keep", dst_keep, 60);
         c.set_before_replay_lock_for_test(move || {
-            c_hook
-                .allows
-                .end(
-                    &["a-revoke".into()],
-                    picket_api::logs::AllowAction::Revoked,
-                    "test",
-                )
-                .unwrap();
+            c_hook.allows.end(
+                &["a-revoke".into()],
+                picket_api::logs::AllowAction::Revoked,
+                "test",
+            );
             c_hook.allows.upsert(shorter).unwrap();
         });
         assert!(c.replay());
@@ -13756,6 +13757,42 @@ mod tests {
         assert!(c.live_exp(&k_a).is_none(), "A's br0 entry revoked");
         assert!(c.holds_allow(&dev_b, &k_b), "B's br10 entry preserved");
         assert!(c.live_exp(&k_b).is_some());
+    }
+
+    /// #2518: a start that can't tell which allows there were takes no device's entry for an answer's.
+    #[tokio::test]
+    async fn seed_with_unknown_allows_opens_no_entry() {
+        let f = fake(Duration::ZERO);
+        let k = pkey("192.168.1.50", "100.100.100.100");
+        f.st().dump.insert(sets::PICKET4.into(), vec![k.entry(300)]);
+        let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("allows.json");
+        std::fs::write(&file, b"{broken").unwrap();
+        let c = FwClient::new(
+            FwTuning {
+                socket: f.path.clone(),
+                ..FwTuning::default()
+            },
+            Neighbours::new(),
+            Interfaces::new(),
+            Conditions::new(logs.clone()),
+            logs.clone(),
+            Clock::fixed(true),
+            AllowsStore::load(&file, logs),
+        );
+        let mac = [0x02, 0, 0, 0, 0, 1];
+        c.neighbours.replace(&[(k.src.unwrap(), mac)]);
+        let _ctl = tokio::spawn(Arc::clone(&c).run_control());
+        let _fast = tokio::spawn(Arc::clone(&c).run_fast());
+        ready(&c).await;
+        assert!(c.live_exp(&k).is_none());
+        assert!(c.shadow().grants_of(&mac, c.now_s()).is_empty());
+        let deleted = || f.st().deleted.iter().any(|e| e.src == k.src);
+        assert!(
+            until(Duration::from_secs(3), deleted).await,
+            "the kernel's goes too"
+        );
     }
 
     #[tokio::test]

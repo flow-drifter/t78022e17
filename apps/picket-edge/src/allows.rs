@@ -4,12 +4,14 @@
 //! change as an `allow` record (`security` class). The rules (limits, governing profiles,
 //! firewall entries) are [`crate::bypass`]'s.
 //!
-//! The re-checks' changes (edge.md §12: revocations, shortenings, an IP allow expanded to a
-//! device's new address) and an IP allow losing an address that moved to another device
-//! (edge-firewall.md §1) take effect even when the file can't be written
-//! ([`AllowsStore::commit_held`]): the memory then stays authoritative (the query path, the
-//! firewall and later revocations follow it) and the write is retried in the background, 1 s
-//! doubling to 1 min, until the file holds it ([`AllowsStore::spawn_flush`]).
+//! What ends an allow, the re-checks' changes (shortenings, an IP allow expanded to a device's new
+//! address) and an IP allow losing an address that moved to another device take effect even when
+//! the file can't be written ([`AllowsStore::end`], [`AllowsStore::commit_held`]): the memory then
+//! stays authoritative (the query path, the firewall and later revocations follow it) and the write
+//! is retried in the background, 1 s doubling to 1 min, until the file holds it
+//! ([`AllowsStore::spawn_flush`]). Until then the file is moved aside, so that a restart brings back
+//! nothing that ended; one that can't be moved either is [`AllowsStore::stale`]. A start without the
+//! file, but with one moved aside, doesn't know what allows there were ([`AllowsStore::unknown`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -113,6 +115,11 @@ pub struct StoredAllow {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Where an `allows.json` goes that must not be read again.
+fn aside(path: &Path) -> PathBuf {
+    path.with_extension("json.bad")
+}
+
 /// The live store.
 pub struct AllowsStore {
     path: PathBuf,
@@ -121,6 +128,10 @@ pub struct AllowsStore {
     logs: LogProducer,
     /// The file lags the memory (a held commit's write failed); changed under `write`.
     dirty: AtomicBool,
+    /// The file that lags could not be moved aside either: a restart would read it.
+    stale: AtomicBool,
+    /// See [`Self::unknown`].
+    unknown: bool,
     /// A [`Self::spawn_flush`] task runs.
     flushing: AtomicBool,
 }
@@ -130,9 +141,11 @@ impl AllowsStore {
     /// acknowledged, edge.md §12), with a journal line for the unreadable case. One that doesn't
     /// parse is moved aside to `allows.json.bad` for inspection rather than overwritten.
     pub fn load(path: &Path, logs: LogProducer) -> Arc<Self> {
+        let mut unknown = false;
         let file = match fsutil::read_bounded(path, MAX_FILE) {
             Ok(b) => serde_json::from_slice::<AllowsFile>(&b).unwrap_or_else(|e| {
-                let aside = path.with_extension("json.bad");
+                unknown = true;
+                let aside = aside(path);
                 tracing::warn!(
                     "{} isn't valid, moving it to {} and starting with no allows: {}",
                     path.display(),
@@ -144,8 +157,12 @@ impl AllowsStore {
                 }
                 AllowsFile::default()
             }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => AllowsFile::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                unknown = std::fs::symlink_metadata(aside(path)).is_ok();
+                AllowsFile::default()
+            }
             Err(e) => {
+                unknown = true;
                 tracing::warn!(
                     "can't read {}, starting with no allows: {}",
                     path.display(),
@@ -160,6 +177,8 @@ impl AllowsStore {
             write: Mutex::new(()),
             logs,
             dirty: AtomicBool::new(false),
+            stale: AtomicBool::new(false),
+            unknown,
             flushing: AtomicBool::new(false),
         })
     }
@@ -187,6 +206,7 @@ impl AllowsStore {
         fsutil::atomic_write(&self.path, &bytes, WriteOpts::mode(0o600))
             .map_err(|e| anyhow!("writing {}: {}", self.path.display(), crate::diag::cap(e)))?;
         self.dirty.store(false, Ordering::Release);
+        self.stale.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -196,19 +216,28 @@ impl AllowsStore {
         Ok(())
     }
 
+    /// [`Self::write_file`] for what the memory holds either way. When it fails the old file is
+    /// moved aside: it may hold more access than there is now.
+    fn write_held(&self, f: &AllowsFile) -> Result<()> {
+        self.write_file(f).inspect_err(|_| {
+            let gone = match std::fs::rename(&self.path, aside(&self.path)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => self.path.parent().map_or(Ok(()), fsutil::fsync_dir),
+            };
+            self.stale.store(gone.is_err(), Ordering::Release);
+            self.dirty.store(true, Ordering::Release);
+        })
+    }
+
     /// Publishes a held update under `write`, retaining it in memory if the file lags.
     fn save_held(&self, f: AllowsFile) -> bool {
-        let landed = match self.write_file(&f) {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!(
-                    "{}; the change holds in memory and the write is retried",
-                    crate::diag::cap_chain(&e)
-                );
-                self.dirty.store(true, Ordering::Release);
-                false
-            }
-        };
+        let landed = self.write_held(&f).inspect_err(|e| {
+            tracing::warn!(
+                "{}; the change holds in memory and the write is retried",
+                crate::diag::cap_chain(e)
+            );
+        });
+        let landed = landed.is_ok();
         self.current.store(Arc::new(f));
         landed
     }
@@ -345,13 +374,24 @@ impl AllowsStore {
         self.dirty.load(Ordering::Acquire)
     }
 
+    /// Whether the start couldn't tell which allows there were: the file was unreadable or moved
+    /// aside. An entry the firewall still has may then be any device's allow.
+    pub fn unknown(&self) -> bool {
+        self.unknown
+    }
+
+    /// Whether a restart would bring back what has ended.
+    pub fn stale(&self) -> bool {
+        self.stale.load(Ordering::Acquire)
+    }
+
     /// Writes the memory to the file if the file lags it.
     pub fn flush(&self) -> Result<()> {
         let _g = self.write.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.dirty() {
             return Ok(());
         }
-        self.write_file(&self.current.load())
+        self.write_held(&self.current.load())
     }
 
     /// Retries [`Self::flush`] in the background until the file holds the memory: after 1 s,
@@ -408,8 +448,9 @@ impl AllowsStore {
 
     /// Ends the listed allows the store holds, logging each as an `allow` record with `action`
     /// and `via`; unknown ids are ignored. Returns the ended allows (their firewall entries are
-    /// the caller's to remove).
-    pub fn end(&self, ids: &[String], action: AllowAction, via: &str) -> Result<Vec<StoredAllow>> {
+    /// the caller's to remove). They end whether or not the file can be written: the caller has a
+    /// file that lags written again ([`Self::spawn_flush`]).
+    pub fn end(&self, ids: &[String], action: AllowAction, via: &str) -> Vec<StoredAllow> {
         self.end_where(|a| ids.contains(&a.allow_id), action, via)
     }
 
@@ -420,29 +461,29 @@ impl AllowsStore {
         pick: impl Fn(&StoredAllow) -> bool,
         action: AllowAction,
         via: &str,
-    ) -> Result<Vec<StoredAllow>> {
+    ) -> Vec<StoredAllow> {
         let _g = self.write.lock().unwrap_or_else(PoisonError::into_inner);
         let cur = self.current.load();
         let (ended, kept): (Vec<StoredAllow>, Vec<StoredAllow>) =
             cur.allows.iter().cloned().partition(|a| pick(a));
         if ended.is_empty() {
-            return Ok(vec![]);
+            return ended;
         }
-        self.save(AllowsFile {
+        self.save_held(AllowsFile {
             version: 1,
             allows: kept,
             extra: cur.extra.clone(),
-        })?;
+        });
         for a in &ended {
             self.log(a, action, via);
         }
-        Ok(ended)
+        ended
     }
 
     /// Ends the allows whose expiry has passed (`action: expired`, `via: expiry`). Callers run it
     /// only once the wall clock is synchronised (README §2 Clocks). The expiry is checked in the
     /// same locked step that ends the allow, so one extended meanwhile is kept (#134).
-    pub fn expire(&self, now: Timestamp) -> Result<Vec<StoredAllow>> {
+    pub fn expire(&self, now: Timestamp) -> Vec<StoredAllow> {
         self.end_where(|a| a.expires_at <= now, AllowAction::Expired, "expiry")
     }
 
@@ -503,11 +544,9 @@ pub(crate) mod tests {
         s.upsert(allow("a-20", AllowKind::Dns, -1)).unwrap();
         let s2 = AllowsStore::load(&p, logs.clone());
         assert_eq!(s2.list().len(), 2);
-        let ended = s2
-            .end(&["a-19".into(), "a-unknown".into()], AllowAction::Revoked, "core")
-            .unwrap();
+        let ended = s2.end(&["a-19".into(), "a-unknown".into()], AllowAction::Revoked, "core");
         assert_eq!(ended.len(), 1);
-        let expired = s2.expire(Timestamp::now()).unwrap();
+        let expired = s2.expire(Timestamp::now());
         assert_eq!(expired[0].allow_id, "a-20");
         assert!(AllowsStore::load(&p, logs).list().is_empty());
         let recs: Vec<serde_json::Value> = std::iter::from_fn(|| rx.rx.try_recv().ok())
@@ -562,7 +601,6 @@ pub(crate) mod tests {
         assert_eq!(recs.len(), 1, "{recs:?}");
         assert_eq!(recs[0]["allow_id"], "a-2");
         assert_eq!(recs[0]["action"], "changed");
-        std::fs::remove_dir_all(&p).unwrap();
         s.flush().unwrap();
         let reloaded = AllowsStore::load(&p, LogProducer::new("b".into(), Arc::default()).0).list();
         let addrs =
@@ -572,6 +610,42 @@ pub(crate) mod tests {
             addrs(&list),
             "the retried write lands the memory"
         );
+    }
+
+    /// #2518: a revoked allow ends though the file can't be written, and a restart doesn't bring it
+    /// back: the file is moved aside, or the store says that it is stale.
+    #[test]
+    fn a_revoked_allow_ends_though_the_file_cannot_be_written() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("allows.json");
+        let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
+        let s = AllowsStore::load(&p, logs.clone());
+        // Too large to write: only the file as it was stays possible.
+        let mut huge = allow("a-huge", AllowKind::Dns, 3600);
+        let pad = "x".repeat(usize::try_from(MAX_FILE).unwrap());
+        huge.extra.insert("pad".into(), serde_json::json!(pad));
+        s.upsert(allow("a-1", AllowKind::Ip, 3600)).unwrap();
+        let mut full = AllowsFile::clone(&s.snapshot());
+        full.allows.push(huge);
+        s.current.store(Arc::new(full));
+        assert_eq!(s.end(&["a-1".into()], AllowAction::Revoked, "core").len(), 1);
+        assert_eq!(s.list().len(), 1, "ended in memory at once");
+        assert!(s.dirty() && !s.stale());
+        for _ in 0..2 {
+            let restarted = AllowsStore::load(&p, logs.clone());
+            assert!(restarted.list().is_empty() && restarted.unknown());
+        }
+        // Nor can the file be moved.
+        let bad = p.with_extension("json.bad");
+        std::fs::remove_file(&bad).unwrap();
+        std::fs::create_dir_all(bad.join("x")).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        s.flush().unwrap_err();
+        assert!(s.stale());
+        std::fs::remove_dir(&p).unwrap();
+        s.end(&["a-huge".into()], AllowAction::Revoked, "core");
+        assert!(!s.dirty() && !s.stale(), "written once it can be");
+        assert!(!AllowsStore::load(&p, logs).unknown());
     }
 
     /// An allow extended while expiry runs is judged as extended: expiry never ends an allow
@@ -594,7 +668,7 @@ pub(crate) mod tests {
                 }
             });
             while !writer.is_finished() {
-                for a in s.expire(now).unwrap() {
+                for a in s.expire(now) {
                     assert!(a.expires_at <= now, "ended an allow extended to {}", a.expires_at);
                 }
             }
@@ -630,7 +704,7 @@ pub(crate) mod tests {
             AllowsStore::load(&p, logs).list()[0].expires_at.as_microsecond(),
             latest.expires_at.as_microsecond()
         );
-        s.end(&["a-1".into()], AllowAction::Revoked, "core").unwrap();
+        s.end(&["a-1".into()], AllowAction::Revoked, "core");
         s.remove_address_held(&selected, "192.168.1.141");
         assert!(s.list().is_empty(), "a move must not revive a revoked allow");
     }
@@ -664,7 +738,7 @@ pub(crate) mod tests {
         let s = AllowsStore::load(&p, logs);
         s.upsert(allow("a-2", AllowKind::Ip, 3600)).unwrap();
         s.upsert(allow("a-1", AllowKind::Dns, 7200)).unwrap();
-        s.end(&["a-2".into()], AllowAction::Revoked, "cli").unwrap();
+        s.end(&["a-2".into()], AllowAction::Revoked, "cli");
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
         assert_eq!(v["top_future"], true);
         assert_eq!(v["allows"][0]["future"]["x"], 1);
