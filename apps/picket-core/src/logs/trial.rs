@@ -157,13 +157,15 @@ pub fn coverage_rows(
         observing_since = since;
         observing_until = until;
     }
-    let latest_stats: Option<Option<String>> = c
-        .query_row(
-            "SELECT stats_json FROM bundle_versions WHERE bundle_id = ?1 ORDER BY published_at DESC LIMIT 1",
-            [bundle],
-            |r| r.get(0),
-        )
-        .optional()?;
+    // An active trial runs the bundle's current head, if it has one. An ended one goes by the newest
+    // version kept: the bundle may be gone.
+    let stats_of = if observing_since.is_some() && observing_until.is_none() {
+        "SELECT v.stats_json FROM bundle_heads h
+         JOIN bundle_versions v ON v.bundle_id = h.bundle_id AND v.head_id = h.head_id WHERE h.bundle_id = ?1"
+    } else {
+        "SELECT stats_json FROM bundle_versions WHERE bundle_id = ?1 ORDER BY published_at DESC LIMIT 1"
+    };
+    let latest_stats: Option<Option<String>> = c.query_row(stats_of, [bundle], |r| r.get(0)).optional()?;
     let has_build = latest_stats.is_some();
     let has_cold_keys = latest_stats
         .flatten()
@@ -420,16 +422,6 @@ pub fn eligible(r: &Rec) -> bool {
     }
 }
 
-/// The bundle's current head (`bundle_builds.head_id`).
-pub fn current_head(c: &rusqlite::Connection, bundle: &str) -> rusqlite::Result<Option<String>> {
-    c.query_row(
-        "SELECT head_id FROM bundle_builds WHERE bundle_id = ?1 AND head_id IS NOT NULL",
-        [bundle],
-        |r| r.get::<_, String>(0),
-    )
-    .optional()
-}
-
 /// Whether a trial bundle's outcome for a value at `stage` would block it. A host-IP mapping on the
 /// query name rewrites the answer; on a response value the edge's response check blocks on it, as
 /// on a hosts block line, while a `$dnsrewrite` there is ignored.
@@ -628,7 +620,7 @@ pub fn check_bundles(
             }
             (em.head.clone(), at)
         } else {
-            match current_head(env.c, bundle)? {
+            match crate::compiler::store::published_head(env.c, bundle)? {
                 Some(head) => {
                     let at = BundleAt::resolve(
                         env.caches,
@@ -782,8 +774,8 @@ pub fn pend_in(
 /// round where no waiting bundle has a head reads no waiting row), leaving out the hours that back
 /// off after failing as a whole (`?2`, a JSON array of hour keys), so they never take a round's
 /// rows from the other hours (README §2: a bad item never stalls the receiver).
-pub const READY_SQL: &str = "SELECT DISTINCT p.hour, p.rowid_ FROM bundle_builds b CROSS JOIN trial_pending p
-     ON p.bundle = b.bundle_id WHERE b.head_id IS NOT NULL AND p.hour NOT IN (SELECT value FROM json_each(?2))
+pub const READY_SQL: &str = "SELECT DISTINCT p.hour, p.rowid_ FROM bundle_heads b CROSS JOIN trial_pending p
+     ON p.bundle = b.bundle_id WHERE p.hour NOT IN (SELECT value FROM json_each(?2))
      LIMIT ?1";
 
 /// Checks the records waiting for trial bundles that have a head now (see the module docs),
