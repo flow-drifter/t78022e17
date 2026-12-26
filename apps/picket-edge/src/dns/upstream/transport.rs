@@ -167,11 +167,6 @@ pub struct Endpoint {
 }
 
 impl Transport {
-    /// Builds the transport for `ep` (no connection is made yet).
-    pub fn new(ep: &Endpoint) -> Result<Arc<Transport>> {
-        Self::routed(ep, None)
-    }
-
     /// Builds the transport for `ep`, dialed through `route` when one is given (#66). Only DoT
     /// and DoH are routed: a proxy could read and change plain answers.
     pub fn routed(ep: &Endpoint, route: Option<Arc<Route>>) -> Result<Arc<Transport>> {

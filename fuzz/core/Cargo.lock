@@ -2195,8 +2195,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tokio",
- "tokio-util",
  "url",
 ]
 
@@ -2234,7 +2232,6 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "futures-util",
- "jiff",
  "picket-api",
  "picket-provider-sdk",
  "quick_cache",
@@ -2261,7 +2258,6 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]

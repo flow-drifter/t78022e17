@@ -43,7 +43,9 @@
 //! batches and [`TURN_RETRO_STEPS`] retro steps before it looks at the clock and shutdown again.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(feature = "testkit")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -150,8 +152,6 @@ pub struct Analysis {
     /// Hours whose partitions may be damaged ([`set_aside_damaged`]).
     suspects: Mutex<BTreeSet<Timestamp>>,
     wake: tokio::sync::Notify,
-    /// Records awaiting analysis, as last counted (`queue_depth{queue=attribution}`).
-    backlog: AtomicU64,
     /// Turns of the analysis loop since start (tests: an idle core waits, README §2 Bounded).
     #[cfg(feature = "testkit")]
     turns: AtomicU64,
@@ -219,7 +219,6 @@ impl Default for Analysis {
             pending: Mutex::new(BTreeSet::new()),
             suspects: Mutex::new(BTreeSet::new()),
             wake: tokio::sync::Notify::new(),
-            backlog: AtomicU64::new(0),
             #[cfg(feature = "testkit")]
             turns: AtomicU64::new(0),
             #[cfg(feature = "testkit")]
@@ -336,10 +335,6 @@ impl Analysis {
         } else {
             self.claims.activity()
         })
-    }
-
-    pub fn backlog(&self) -> u64 {
-        self.backlog.load(Ordering::Relaxed)
     }
 
     /// Stops (or resumes) the background loop's batches (tests drive [`drain`] themselves).
@@ -981,13 +976,7 @@ async fn sample_backlog(state: &AppState) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     match result {
-        Ok(counts) => {
-            state.analysis.backlog.store(
-                counts[0].ready + counts[0].in_flight + counts[0].delayed,
-                Ordering::Relaxed,
-            );
-            *published = counts;
-        }
+        Ok(counts) => *published = counts,
         Err(error) => {
             tracing::warn!(%error, "scan counts unavailable");
             for counts in published.iter_mut() {

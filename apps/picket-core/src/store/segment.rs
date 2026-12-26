@@ -270,11 +270,6 @@ impl SegWriter {
         Ok(w)
     }
 
-    /// Records added so far.
-    pub fn records(&self) -> u64 {
-        self.meta.records
-    }
-
     fn emit(&mut self, b: &[u8]) -> Result<()> {
         if let Some(out) = self.out.as_mut() {
             out.write_all(b)?;
@@ -1256,17 +1251,6 @@ impl Segment {
     /// The runs the file's records name.
     pub fn runs(&self) -> &[RunRef] {
         &self.runs
-    }
-
-    /// Bytes this open segment holds in memory for its block and id indexes.
-    pub fn index_bytes(&self) -> usize {
-        let blocks: usize = self
-            .index
-            .iter()
-            .flatten()
-            .map(|b| size_of::<BlockRef>() + b.first.len())
-            .sum();
-        blocks + self.chunks.len() * size_of::<ChunkRef>()
     }
 
     /// The key filter, loaded and checked on first use and kept until [`Self::drop_filter`];

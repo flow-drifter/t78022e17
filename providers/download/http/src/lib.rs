@@ -173,20 +173,6 @@ pub fn content_range_total(v: &str) -> Option<u64> {
     total.parse().ok()
 }
 
-/// The first `n` bytes of a staged file.
-pub async fn read_head(f: &StagedFile, n: u64) -> Vec<u8> {
-    use tokio::io::AsyncReadExt;
-    let mut out = Vec::new();
-    if let Ok(file) = tokio::fs::File::open(f.path()).await {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "best-effort bounded read; empty/partial result is handled"
-        )]
-        let _ = file.take(n).read_to_end(&mut out).await;
-    }
-    out
-}
-
 fn compile_regex(re: Option<&str>) -> Result<Option<regex::Regex>, String> {
     match re {
         None => Ok(None),

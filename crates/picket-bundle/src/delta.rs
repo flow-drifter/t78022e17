@@ -196,9 +196,6 @@ impl KeyOps {
     pub fn len(&self) -> usize {
         self.ops.len()
     }
-    pub fn is_empty(&self) -> bool {
-        self.ops.is_empty()
-    }
 
     pub fn iter(&self) -> impl Iterator<Item = KeyOp<&[u8]>> {
         self.ops.iter().filter_map(|op| {

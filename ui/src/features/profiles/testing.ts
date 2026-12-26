@@ -2,12 +2,11 @@
 // is not about profiles (the wait, a page of a list, the entity store, the pattern controls) is
 // in test/helpers.ts, for every area.
 import fixtures from "@/test/fixtures/core.json";
-import w5 from "@/test/fixtures/w5.json";
 import { entityStore, page, type Rec } from "@/test/helpers";
 import { profileIntentView, profileView } from "@/test/local-core";
 import { mockApi, mutations, type Call, type Route } from "@/test/mock-api";
 
-export { T, card, impact, optionsOf, page, tab, type Rec } from "@/test/helpers";
+export { T, type Rec } from "@/test/helpers";
 
 const fx = fixtures as unknown as Record<string, Rec & { items: Rec[] }>;
 
@@ -17,18 +16,6 @@ export const DEFAULT: Rec = profileItems[0] ?? {};
 export const VALIDATOR: Rec = profileItems[1] ?? {};
 export const KIDS: Rec = { ...DEFAULT, id: "kids", name: "Kids", dns_name: "kids", block: ["block-common"], trial_bundles: ["block-new"], allow: ["allow-common"], query_log: "all" };
 export const BUNDLES: Rec[] = [...bundleItems, { ...bundleItems[1], id: "block-new", name: "New list" }, { ...bundleItems[1], id: "block-extra", name: "Extra" }];
-/** The lookup provider core's captures hold: security, its scope skips two bundles. */
-export const Q9 = (w5 as unknown as Record<string, Rec>)["/lookup-providers/q9"];
-export const BUNDLE_STATUS = fixtures["/bundle-status"] as unknown as Rec[];
-
-/** A journal row for a change to a profile, as core writes it. */
-export const profileChange = (id: number, at: string, profile: string, changes: Rec): Rec => ({ id, at, entity: "profile", entity_id: profile, source_ip: "127.0.0.1", diff: { op: "update", source: "ui", changes } });
-
-/** One line of the trial metric with the given counts. */
-export const trialMetric = (profile: string, bundle: string, counts: number[], edge: string | null = null) => ({
-  step_s: 3600,
-  series: [{ name: "trial_would_block", labels: { profile, bundle }, edge, points: counts.map((n, i) => [1795500000 + i * 3600, n]) }],
-});
 
 /** A core that keeps a profile list: reads, replaces, creates and deletes. `elsewhere` changes a profile behind the page's back. */
 export function core(initial: Rec[] = [DEFAULT, VALIDATOR, KIDS], extra: Route[] = []) {

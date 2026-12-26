@@ -1283,17 +1283,6 @@ pub enum AllowState {
     Expired,
 }
 
-impl AllowState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Revoked => "revoked",
-            Self::Ended => "ended",
-            Self::Expired => "expired",
-        }
-    }
-}
-
 /// An allow's state and the time it ended (`ended_at`, or its expiry when `expired`), from its
 /// `temp_allows` row as of `now` (timestamps in core's fixed format, so they compare as text).
 /// A pending revoke (requested, not acknowledged) keeps an allow `active` past its reported

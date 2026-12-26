@@ -697,7 +697,7 @@ pub fn serve_with(
     })
 }
 
-/// The addresses core's HTTP ports listen on in this run ([`start`]).
+/// The addresses core's HTTP ports listen on in this run ([`bind_services`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Services {
     pub admin: SocketAddr,
@@ -800,13 +800,6 @@ pub fn bind_services(state: &SharedState, any_port: bool) -> Result<BoundService
         metrics,
         tls,
     })
-}
-
-/// Starts core's HTTP ports ([module docs](self)) and records them in the state
-/// ([`crate::state::AppState::services`]). With `any_port`, each binds port 0 instead (tests).
-/// Called inside the runtime (it spawns the servers).
-pub fn start(state: SharedState, any_port: bool) -> Result<Services> {
-    Ok(bind_services(&state, any_port)?.serve(state))
 }
 
 /// The base URLs of the service ports this run listens on, for the UI to link downloads and the

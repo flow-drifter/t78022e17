@@ -561,10 +561,6 @@ impl<'a> RichRuleRef<'a> {
         read_header(self.bytes).1
     }
 
-    pub fn has_denyallow(self) -> bool {
-        self.present() & (BIT_DENYALLOW | BIT_ENTITIES) != 0
-    }
-
     pub fn has_dnsrewrite(self) -> bool {
         self.present() & BIT_DNSREWRITE != 0
     }

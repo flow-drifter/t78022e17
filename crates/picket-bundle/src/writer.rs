@@ -23,7 +23,6 @@ use crate::ips::{self, IpShardId, IpsError, Run};
 use crate::page::{self, PageWriteError};
 use crate::patterns::{self, BuiltPatterns, PatternInput};
 use crate::rich::RichBuilder;
-use crate::shard_dir::ShardDir;
 use crate::value::Value;
 use crate::{FORMAT, bytes::object_id};
 
@@ -109,11 +108,6 @@ impl ShardBase {
             self.files.iter().map(|(n, b)| (n.as_str(), b.size())),
         )
     }
-}
-
-/// The shard of a key in a directory (core's `bundle_keys.shard`).
-pub fn shard_of(dir: &ShardDir, hash_seed: u64, key: &[u8]) -> u32 {
-    dir.shard_of(KeyHash::of(hash_seed, key))
 }
 
 /// Collects a hot shard's sorted keys into its base.

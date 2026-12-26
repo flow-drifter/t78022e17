@@ -193,11 +193,6 @@ impl UpstreamNames {
             .unwrap_or_else(picket_proxy::RouteSelector::system)
     }
 
-    /// The A and AAAA addresses of `host` (A first).
-    pub async fn lookup(&self, host: &str) -> Result<Vec<IpAddr>, ResolveError> {
-        self.lookup_in(host, None).await
-    }
-
     /// The A and AAAA addresses of `host` (A first), through `group` when given (a provider's
     /// `dns_group`), else through the edge's default.
     pub async fn lookup_in(&self, host: &str, group: Option<&str>) -> Result<Vec<IpAddr>, ResolveError> {
@@ -330,10 +325,6 @@ pub struct Lookups {
 }
 
 impl Lookups {
-    pub fn new(resolver: Weak<Resolver>, logs: LogProducer) -> Arc<Self> {
-        Self::with_registry(resolver, logs, Arc::new(crate::modules::builtin_lookups()), None)
-    }
-
     /// With another module registry (tests use scripted modules) and extra HTTPS roots.
     pub fn with_registry(
         resolver: Weak<Resolver>,

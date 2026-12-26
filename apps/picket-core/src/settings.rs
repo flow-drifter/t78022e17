@@ -1295,11 +1295,6 @@ pub fn parse_firmware_version(s: &str) -> Option<Vec<u64>> {
         .collect::<Option<Vec<_>>>()
 }
 
-/// Shortcut: the settings as a JSON value.
-pub fn to_value(s: &Settings) -> Value {
-    serde_json::to_value(s).unwrap_or(Value::Null)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

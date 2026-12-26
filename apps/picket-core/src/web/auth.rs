@@ -305,12 +305,6 @@ pub struct Verified {
     hash: String,
 }
 
-impl Verified {
-    pub fn identity(&self) -> &Identity {
-        &self.identity
-    }
-}
-
 /// argon2 verifications running at once: each needs ~19 MiB and tens of ms.
 pub const ARGON2_SLOTS: usize = 2;
 /// Password checks (waiting for a slot or running) per IP; beyond it `429` (README §2, Bounded:

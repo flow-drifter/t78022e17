@@ -457,15 +457,6 @@ impl Prepared {
             gone,
         })
     }
-
-    /// The bytes the commit wrote (its new files).
-    pub fn written(&self) -> u64 {
-        self.placed
-            .iter()
-            .filter_map(|p| self.view.files().find(|f| f.path() == p.path()))
-            .map(|f| f.meta().bytes)
-            .sum()
-    }
 }
 
 /// A retired key set's swap ([`Keys::retire`]).

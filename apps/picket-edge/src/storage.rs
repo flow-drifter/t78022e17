@@ -430,13 +430,6 @@ fn floor(total: u64) -> u64 {
     GIB.max(total / 100)
 }
 
-/// `f_bavail × f_frsize` for `path` (heartbeat `disk.*.free`).
-pub fn free_bytes(path: &Path) -> Option<u64> {
-    rustix::fs::statvfs(path)
-        .ok()
-        .map(|s| s.f_bavail.saturating_mul(s.f_frsize))
-}
-
 /// The file system holding `path` (heartbeat `disk.*`, A-15): free (`f_bavail`), size
 /// (`f_blocks`), reserved (`f_bfree − f_bavail`) and its [`floor`], all null when `statvfs` fails.
 fn fs_use(path: &Path) -> DiskUse {
@@ -1034,10 +1027,6 @@ impl Storage {
                 recount = tokio::task::spawn_blocking(move || me.recount());
             }
         }
-    }
-
-    pub fn clock(&self) -> &Arc<Clock> {
-        &self.clock
     }
 }
 

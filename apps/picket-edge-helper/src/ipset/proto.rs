@@ -185,14 +185,6 @@ impl SetType {
             SetType::HashNet => "hash:net",
         }
     }
-    pub fn from_name(s: &str) -> Option<Self> {
-        match s {
-            "hash:net,net" => Some(SetType::HashNetNet),
-            "hash:ip" => Some(SetType::HashIp),
-            "hash:net" => Some(SetType::HashNet),
-            _ => None,
-        }
-    }
 }
 
 /// One element of a set: `ip[/cidr][,ip2[/cidr2]]`.
@@ -374,10 +366,6 @@ impl<'a> Attr<'a> {
     pub fn be32(&self) -> Option<u32> {
         let b: [u8; 4] = self.value.get(..4)?.try_into().ok()?;
         Some(u32::from_be_bytes(b))
-    }
-    pub fn be16(&self) -> Option<u16> {
-        let b: [u8; 2] = self.value.get(..2)?.try_into().ok()?;
-        Some(u16::from_be_bytes(b))
     }
     /// A NUL-terminated or plain string, at most `IPSET_MAXNAMELEN` bytes; `None` if not UTF-8.
     pub fn string(&self) -> Option<String> {

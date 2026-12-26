@@ -101,12 +101,6 @@ impl TestRelay {
         self.route_as(&self.client_pem, &self.client_key_pem)
     }
 
-    /// The relay reached with a client certificate it doesn't take.
-    pub fn stranger_route(&self) -> MtlsTunnel {
-        let (cert, key) = Self::stranger();
-        self.route_as(&cert, &key)
-    }
-
     /// A client certificate and key (PEM) no relay takes.
     pub fn stranger() -> (String, String) {
         let (cert, key) = self_signed(&["stranger.client"]);

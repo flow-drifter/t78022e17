@@ -139,10 +139,6 @@ impl CoreClient {
         })
     }
 
-    pub fn url(&self) -> &CoreUrl {
-        &self.url
-    }
-
     async fn connect_tls(&self) -> Result<TlsStream<TcpStream>, ClientError> {
         match tls::connect(self.url.addr, Arc::clone(&self.tls), self.timeouts.connect).await {
             Ok(s) => Ok(s),

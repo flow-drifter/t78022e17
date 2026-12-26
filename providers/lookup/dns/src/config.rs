@@ -6,9 +6,7 @@ use std::fmt;
 use std::net::IpAddr;
 
 use ipnet::IpNet;
-use picket_provider_sdk::upstream::{
-    DOH_PATH_RULE, MAX_DOH_PATH, UpstreamProtocol, is_doh_path, is_unspecified,
-};
+use picket_provider_sdk::upstream::{DOH_PATH_RULE, UpstreamProtocol, is_doh_path, is_unspecified};
 use picket_wire::name::WireName;
 use picket_wire::types::{rcode, rtype};
 use schemars::JsonSchema;
@@ -31,8 +29,6 @@ pub const MAX_EDE_TEXT: usize = 256;
 pub const MAX_RULE_REASON: usize = 256;
 /// The largest `trust_store` (PEM text).
 pub const MAX_TRUST_STORE: usize = 64 * 1024;
-/// The longest DoH path.
-pub const MAX_PATH: usize = MAX_DOH_PATH;
 /// The DoH path when none is set.
 pub const DEFAULT_DOH_PATH: &str = "/dns-query";
 

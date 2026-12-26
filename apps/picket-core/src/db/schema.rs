@@ -262,9 +262,12 @@ pub struct Schema {
 /// Version 111: the address a controller was last proven at (`unifi_controllers.proven_url`), and its
 /// console's gateway (`unifi_sites.gateway_mac`).
 /// Version 112: an edge release has Suricata too (`edge_releases.suricata_blob`).
+/// Version 113: columns nothing read are gone (`feed_state.learner_json`, `feed_changes.t_lo`, `prefix`,
+/// `prefix_bits`, `base_seq` and `seq` of `bundle_shards`, `base_seq` and `seq` of `bundle_ip_shards`,
+/// `edge_guard_releases.binary_size`, `lanca_roots.cert_pem` and `zones_json`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 112,
+    version: 113,
     sql: CORE_SQL,
 };
 
@@ -1056,7 +1059,6 @@ CREATE TABLE feed_segments (
 CREATE TABLE feed_state (
     feed_id TEXT PRIMARY KEY,
     last_json TEXT,
-    learner_json TEXT,
     next_check_at TEXT,
     -- last_check_at: the last check of any outcome (min_interval floor); last_ok_at: the last
     -- successful check (the start of an interval change, feed-scheduling.md §3); failures /
@@ -1183,7 +1185,6 @@ CREATE TABLE feed_changes (
     check_id INTEGER,
     t_change TEXT,
     exact INTEGER,
-    t_lo TEXT,
     t_seen TEXT NOT NULL,
     origin TEXT
 ) STRICT;
@@ -1239,11 +1240,7 @@ CREATE TABLE bundle_shards (
     bundle_id TEXT NOT NULL,
     part TEXT NOT NULL,
     shard INTEGER NOT NULL,
-    prefix INTEGER,
-    prefix_bits INTEGER,
     base_blake3 TEXT,
-    base_seq INTEGER,
-    seq INTEGER,
     overlay_bytes INTEGER,
     created_at TEXT,
     -- Per-shard bookkeeping: keys, those in the base, the base's in-memory and on-disk bytes on the edge, its set
@@ -1278,8 +1275,6 @@ CREATE TABLE bundle_ip_shards (
     bundle_id TEXT NOT NULL,
     ip_shard TEXT NOT NULL,
     base_blake3 TEXT,
-    base_seq INTEGER,
-    seq INTEGER,
     overlay_bytes INTEGER,
     created_at TEXT,
     runs INTEGER NOT NULL DEFAULT 0,
@@ -1548,7 +1543,6 @@ CREATE TABLE edge_guard_releases (
     arch TEXT NOT NULL,
     blob TEXT NOT NULL,
     binary_blob TEXT NOT NULL,
-    binary_size INTEGER NOT NULL,
     minisig TEXT NOT NULL,
     added_at TEXT NOT NULL,
     unoffered_at TEXT,
@@ -2479,8 +2473,6 @@ CREATE INDEX crosscheck_queue_unstamped ON crosscheck_queue(qname, qtype, "check
 -- names it; every other staged root is discarded.
 CREATE TABLE lanca_roots (
     fingerprint TEXT PRIMARY KEY,
-    cert_pem TEXT NOT NULL,
-    zones_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 ) STRICT;
 

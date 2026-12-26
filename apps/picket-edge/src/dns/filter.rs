@@ -261,10 +261,6 @@ impl AllowIndex {
         }
         Self { by_device, clock }
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.by_device.is_empty()
-    }
 }
 
 impl TempAllows for AllowIndex {

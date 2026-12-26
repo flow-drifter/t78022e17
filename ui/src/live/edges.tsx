@@ -4465,5 +4465,3 @@ export function LiveUnifiInspector({
     />
   );
 }
-
-export { ShieldAlert, Trash2 } from "lucide-react";

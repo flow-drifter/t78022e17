@@ -242,11 +242,6 @@ impl KvWriter {
         Ok(w)
     }
 
-    /// Records added so far.
-    pub fn records(&self) -> u64 {
-        self.records
-    }
-
     fn emit(&mut self, b: &[u8]) -> Result<()> {
         if let Some(out) = self.out.as_mut() {
             out.write_all(b)?;
@@ -482,10 +477,6 @@ pub struct Block {
 impl Block {
     pub fn len(&self) -> usize {
         self.ents.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.ents.is_empty()
     }
 
     fn slice(&self, (at, len): (u32, u32)) -> &[u8] {

@@ -369,11 +369,6 @@ pub fn rotate_secrets_key(layout: &DataLayout) -> Result<SecretsKeys> {
     })
 }
 
-/// True when the identity files exist (for `key` without side effects in status output).
-pub fn exists(layout: &DataLayout) -> bool {
-    layout.identity_dir().join(KEY_FILE).try_exists().unwrap_or(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

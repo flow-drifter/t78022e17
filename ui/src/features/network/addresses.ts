@@ -3,7 +3,7 @@
 // an address and a port as two fields.
 
 import { isIpv4Address as isIpv4, isIpv6Address as isIpv6 } from "../../lib/ip";
-export { isIpAddress, isIpv4Address, isIpv6Address } from "../../lib/ip";
+export { isIpv4Address, isIpv6Address } from "../../lib/ip";
 
 /**
  * An IP address as core compares it (Rust's `to_canonical`): IPv6 in its shortest form, an

@@ -5767,7 +5767,6 @@ impl BundleManager {
                 scratch: 0,
                 margin: 0,
                 frees: 0,
-                peak: 0,
             });
         let a = self
             .step_allowance(edge, cfg, bundle, &rich_step)

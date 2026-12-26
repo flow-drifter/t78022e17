@@ -113,11 +113,6 @@ impl Clock {
         }
     }
 
-    /// The manual time source this clock reads, if any.
-    pub fn manual(&self) -> Option<&ManualTime> {
-        self.manual.as_ref()
-    }
-
     pub fn synced(&self) -> bool {
         self.synced.load(Relaxed)
     }

@@ -45,7 +45,6 @@ use picket_rules::badfilter::cancels;
 use picket_rules::compile::KeyValue;
 use picket_rules::exclusion::is_local_exception;
 use picket_rules::matcher::{PatternRegex, RegexProvider, is_pattern, pattern_copies};
-use picket_rules::name::OwnedName;
 use picket_rules::order::MatchOrder;
 use picket_rules::rule::{PatternForm, PatternSpec};
 use picket_rules::{BundleMatcher, MatchResult, QueryCtx, Rule, RuleType};
@@ -166,10 +165,6 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Lru<K, V> {
 
     pub fn len(&self) -> usize {
         self.map.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
     }
 
     /// The summed weight of the entries held.
@@ -799,10 +794,6 @@ impl PatternBudget {
     /// Regexes kept now.
     pub fn len(&self) -> usize {
         self.cache.lock().map(|c| c.len()).unwrap_or(0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// Regexes built so far (a rebuild after an eviction counts again).
@@ -1904,11 +1895,6 @@ impl BundleAt {
         Self::ok(&self.head).map(|v| v.head_id.as_str())
     }
 
-    /// The feed runs of the head (for display).
-    pub fn feed_runs(&self) -> Option<&Runs> {
-        Self::ok(&self.head).map(|v| &v.runs)
-    }
-
     /// The member spec of the head.
     pub fn spec(&self) -> Option<&Spec> {
         Self::ok(&self.head).map(|v| &v.spec)
@@ -2522,11 +2508,6 @@ pub fn raw_of(c: &Connection, caches: &ReplayCaches, row: &Row) -> Result<(Strin
 /// The record's `versions` block, parsed.
 pub fn parse_versions(json: &str) -> Option<Versions> {
     serde_json::from_str(json).ok()
-}
-
-/// A wire name's labels.
-pub fn owned(labels: &[Vec<u8>]) -> OwnedName {
-    OwnedName::from_labels(labels.to_vec())
 }
 
 #[cfg(test)]

@@ -411,14 +411,6 @@ impl ChainCache {
             g.order.clear();
         }
     }
-
-    pub fn len(&self) -> usize {
-        self.inner.lock().map(|g| g.map.len()).unwrap_or(0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 /// How long a chain answer may be cached: the smallest TTL of its records (an SOA's for a

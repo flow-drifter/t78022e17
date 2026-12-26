@@ -103,7 +103,7 @@ import { sortAriaValue, SortIcon } from "./sorting";
 import { unifiClientRowId } from "./unifi-identity";
 import { mapWriteError } from "./write-feedback";
 
-export { decodeNetworkKey, encodeNetworkKey } from "./network-model";
+export { encodeNetworkKey } from "./network-model";
 
 const PREVIEW_DISPLAY_LIMIT = 10;
 const RELATED_CLIENTS_LIMIT = 10;

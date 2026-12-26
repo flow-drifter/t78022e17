@@ -695,10 +695,6 @@ pub struct Placed {
 }
 
 impl Placed {
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     /// A committed row names the file: it stays.
     pub fn keep(mut self) {
         self.kept = true;

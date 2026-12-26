@@ -81,6 +81,3 @@ pub mod web;
 
 pub use error::{CoreError, ExitError};
 pub use state::AppState;
-
-/// This binary's release version: the version core offers edges (core.md §5).
-pub const VERSION: &str = picket_api::VERSION;

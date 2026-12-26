@@ -191,11 +191,6 @@ fn parse_setting<T: serde::de::DeserializeOwned>(name: &str) -> Result<T, String
     serde_json::from_value(serde_json::Value::String(name.into())).map_err(|e| e.to_string())
 }
 
-/// Runs a command; `Ok` exits 0.
-pub fn dispatch(cli: Cli) -> Result<(), ExitError> {
-    dispatch_with_modules(cli, Default::default())
-}
-
 fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Result<(), ExitError> {
     match cli.cmd {
         Cmd::Init {

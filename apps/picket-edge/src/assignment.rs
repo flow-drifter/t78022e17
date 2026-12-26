@@ -1109,12 +1109,6 @@ fn check_active(edge: &Edge, active: &ActiveState) -> bool {
     matches!(state, Some(Ok(_)))
 }
 
-/// Holds or clears `unifi_assignment` for the state now; true while the assignment grants.
-pub fn check(edge: &Edge) -> bool {
-    let active = edge.active();
-    check_active(edge, &active)
-}
-
 /// `have.assignment`: the assignment lease `active` applies now. Only one that grants under
 /// `active`'s config, and only once that config serves every profile it names: an assignment that
 /// waits for its config isn't applied yet.

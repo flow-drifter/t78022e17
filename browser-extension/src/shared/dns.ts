@@ -13,7 +13,6 @@ export const CLASS_IN = 1;
 export const OPTION_EDE = 15;
 /** EDE info-code 15, *Blocked*. */
 export const EDE_BLOCKED = 15;
-export const RCODE_NOERROR = 0;
 export const RCODE_NXDOMAIN = 3;
 /** The UDP payload size the probe advertises (any size works: the probe goes over DoH). */
 export const EDNS_UDP_SIZE = 1232;

@@ -23,7 +23,7 @@
 //! - **Status** ([`status`]): per network and family, what the helper proved on its last pass
 //!   (never a remembered result), and the listener a redirect must reach. A missing helper, an
 //!   unresolved interface and a failed read are reported as such, never as protection.
-//! - **Targets** ([`step`]): a listener is a redirect's target only once it answers there: the
+//! - **Targets** ([`run`]): a listener is a redirect's target only once it answers there: the
 //!   internal test query over UDP and a TCP connection, at the network's gateway address and
 //!   the listener's port ([`crate::dns::pipeline::probe_listener`]). Core moves a managed
 //!   redirect to a new listener only once the edge reports it, so a redirect never points at a
@@ -619,14 +619,6 @@ async fn sync_handover(edge: &Edge, newly_probed: Option<&BTreeSet<SocketAddr>>)
 /// Looks the active config's networks up again ([`crate::firewall::FwClient::refresh_ingress`]).
 pub(crate) fn refresh_ingress(edge: &Edge) {
     edge.fw.refresh_ingress(&edge.assignment);
-}
-
-/// One pass of [`run`]; wakes a heartbeat when the proven targets changed.
-pub async fn step(edge: &Arc<Edge>) {
-    if step_inner(edge).await {
-        // Redirects follow the target core knows.
-        edge.heartbeat_now.notify_one();
-    }
 }
 
 /// One pass of [`run`]; returns whether the proven targets changed.

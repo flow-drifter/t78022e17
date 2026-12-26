@@ -467,10 +467,6 @@ impl StateStore {
     pub fn reset_starts(&self) -> Result<()> {
         self.update(|s| s.starts = 0)
     }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
 }
 
 #[cfg(test)]

@@ -187,18 +187,6 @@ impl FeedView {
             Seen::Every => self.listed[type_index(rec.rule_type)].unwrap_or(rec.first_run),
         }
     }
-
-    /// Open entries of every type.
-    pub fn open_total(&self) -> u64 {
-        self.open.iter().fold(0u64, |a, b| a.saturating_add(*b))
-    }
-
-    /// Bytes of the store's files.
-    pub fn bytes(&self) -> u64 {
-        self.segs
-            .iter()
-            .fold(0u64, |a, s| a.saturating_add(s.meta().bytes))
-    }
 }
 
 #[derive(Default)]
@@ -263,10 +251,6 @@ impl Registry {
 
     pub fn fs(&self) -> &FsRef {
         &self.fs
-    }
-
-    pub fn gate(&self) -> &Arc<Gate> {
-        &self.gate
     }
 
     /// Where files being written, sort runs and spools go.

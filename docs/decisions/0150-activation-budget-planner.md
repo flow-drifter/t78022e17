@@ -102,8 +102,8 @@ replacement, a 16 MiB budget). The refusal came after the bundles had already be
   about 366 times for verdicts. The bundle readers admit it against what the allowance has left,
   and verdict deltas against the delta cap. Core's `scratch` hint counts the same figure.
 - A front-coded body shorter than three bytes a row is refused before anything is reserved.
-- The entry points that take a delta's bytes without its listing (`apply_delta` on the hot, cold,
-  IP and verdict parts, and `ColdShard::apply_upserts`) are test-only.
+- The entry points that take a delta's bytes without its listing (`apply_delta` on the hot, cold
+  and verdict parts, and `ColdShard::apply_upserts`) are test-only.
 - Chains are made local on disk and read one delta at a time. An edge that keeps no files (the
   memory-only window) holds a chain's deltas in memory and applies them in runs, each closing once
   its deltas list `CHAIN_RUN` decompressed bytes: their bytes are charged from the fetch on, and each run's new overlay replaces the charge of the overlay the run

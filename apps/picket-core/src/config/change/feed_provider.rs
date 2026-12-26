@@ -300,7 +300,7 @@ fn new_model_epoch(
 ) -> Result<()> {
     tx.execute(
         "UPDATE feed_state SET epoch_at = ?2, seen_blake3 = NULL, stale_ref_json = NULL,
-            warm_started_at = NULL, warm_span_at = NULL, learner_json = NULL, next_ask_at = NULL,
+            warm_started_at = NULL, warm_span_at = NULL, next_ask_at = NULL,
             expires_s = NULL
          WHERE feed_id = ?1",
         params![feed, crate::util::ts(&now)],
