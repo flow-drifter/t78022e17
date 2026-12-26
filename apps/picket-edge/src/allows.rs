@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use serde::{Deserialize, Serialize};
 
 use picket_api::logs::{AllowAction, AllowKind, AllowRecord, LogRecord};
@@ -132,6 +132,8 @@ pub struct AllowsStore {
     stale: AtomicBool,
     /// See [`Self::unknown`].
     unknown: bool,
+    /// See [`Self::at_start`].
+    at_start: ArcSwapOption<AllowsFile>,
     /// A [`Self::spawn_flush`] task runs.
     flushing: AtomicBool,
 }
@@ -171,9 +173,11 @@ impl AllowsStore {
                 AllowsFile::default()
             }
         };
+        let file = Arc::new(file);
         Arc::new(Self {
             path: path.to_path_buf(),
-            current: ArcSwap::from_pointee(file),
+            at_start: ArcSwapOption::new(Some(Arc::clone(&file))),
+            current: ArcSwap::new(file),
             write: Mutex::new(()),
             logs,
             dirty: AtomicBool::new(false),
@@ -378,6 +382,22 @@ impl AllowsStore {
     /// aside. An entry the firewall still has may then be any device's allow.
     pub fn unknown(&self) -> bool {
         self.unknown
+    }
+
+    /// The allows as they were loaded, until the firewall is seeded: what it holds may be theirs,
+    /// although they ended or lost the address since.
+    pub fn at_start(&self) -> Option<Arc<AllowsFile>> {
+        self.at_start.load_full()
+    }
+
+    /// The firewall is seeded. If the start didn't know the allows, the next one does: the file is
+    /// written again.
+    pub fn seeded(self: &Arc<Self>) {
+        self.at_start.store(None);
+        if self.unknown {
+            self.dirty.store(true, Ordering::Release);
+            self.spawn_flush();
+        }
     }
 
     /// Whether a restart would bring back what has ended.

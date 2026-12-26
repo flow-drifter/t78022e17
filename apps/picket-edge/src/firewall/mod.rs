@@ -5308,19 +5308,29 @@ impl FwClient {
             all.push((s, self.dump_set(c, s).await?));
         }
         let now = self.now_s();
-        let allowed = self.seeded_ip_allows();
-        let nb = self.neighbours.snapshot();
         let mut sh = self.shadow();
+        // Under the lock: an allow that ends, or an address that moves, after this closes its entry.
+        let nb = self.neighbours.snapshot();
+        let allowed = self.seeded_ip_allows();
         for (_, entries) in all {
             for (k, t) in entries {
                 self.seed_entry(&mut sh, &nb, &allowed, k, t, now, cap);
             }
         }
+        drop(sh);
+        self.allows.seeded();
         Ok(())
     }
 
+    /// The devices whose stored IP allows list each key: none for one that only an allow of the start
+    /// listed, which ended or lost the address since.
     fn seeded_ip_allows(&self) -> HashMap<FwKey, Vec<u64>> {
         let mut allowed: HashMap<FwKey, Vec<u64>> = HashMap::new();
+        for a in self.allows.at_start().iter().flat_map(|f| &f.allows) {
+            if a.kind == picket_api::logs::AllowKind::Ip {
+                allowed.extend(crate::bypass::allow_keys(a).into_iter().map(|k| (k, Vec::new())));
+            }
+        }
         for a in self
             .allows
             .snapshot()
@@ -13812,6 +13822,65 @@ mod tests {
         assert!(c.live_exp(&k_b).is_some());
     }
 
+    /// #2544, #2518: before the firewall is seeded, an allow is revoked, and an address of another one
+    /// turns up at another device. The seed takes neither entry for an answer's.
+    #[tokio::test]
+    async fn allows_that_change_before_the_seed_open_no_entry() {
+        let f = fake(Duration::ZERO);
+        let (revoked, moved, answer) = (
+            pkey("192.168.1.50", "100.100.100.100"),
+            pkey("192.168.1.51", "100.100.100.101"),
+            pkey("192.168.1.50", "100.100.100.102"),
+        );
+        let dump = [revoked, moved, answer].iter().map(|k| k.entry(300)).collect();
+        f.st().dump.insert(sets::PICKET4.into(), dump);
+        let (a, b) = ([0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2]);
+        let device = crate::neighbours::format_mac(&a);
+        let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("allows.json");
+        let before = AllowsStore::load(&file, logs.clone());
+        for (id, k) in [("a-revoked", &revoked), ("a-moved", &moved)] {
+            let mut allow = crate::allows::tests::allow(id, picket_api::logs::AllowKind::Ip, 1800);
+            allow.device.clone_from(&device);
+            allow.target = k.dst.to_string();
+            allow.addresses = vec![k.src.unwrap().to_string()];
+            before.upsert(allow).unwrap();
+        }
+        let c = FwClient::new(
+            FwTuning {
+                socket: f.path.clone(),
+                ..FwTuning::default()
+            },
+            Neighbours::new(),
+            Interfaces::new(),
+            Conditions::new(logs.clone()),
+            logs.clone(),
+            Clock::fixed(true),
+            AllowsStore::load(&file, logs),
+        );
+        c.set_needed(true);
+        c.neighbours
+            .replace(&[(revoked.src.unwrap(), a), (moved.src.unwrap(), b)]);
+        c.neighbour_event(NeighbourEvent::Gained {
+            mac: b,
+            ip: moved.src.unwrap(),
+        });
+        let action = picket_api::logs::AllowAction::Revoked;
+        assert_eq!(c.allows.end(&["a-revoked".into()], action, "core").len(), 1);
+        c.revoke_allow(&device, &[revoked.unscoped()]);
+        assert!(c.allows.list()[0].addresses.is_empty(), "the address moved");
+        let _ctl = tokio::spawn(Arc::clone(&c).run_control());
+        let _fast = tokio::spawn(Arc::clone(&c).run_fast());
+        ready(&c).await;
+        assert!(c.live_exp(&revoked).is_none() && c.live_exp(&moved).is_none());
+        assert!(c.live_exp(&answer).is_some());
+        assert!(c.shadow().grants_of(&b, c.now_s()).is_empty());
+        assert_eq!(c.shadow().grants_of(&a, c.now_s()).len(), 1, "the answer's alone");
+        let gone = |k: &FwKey| f.st().deleted.iter().any(|e| e.dst == k.dst);
+        assert!(until(Duration::from_secs(3), || gone(&revoked) && gone(&moved)).await);
+    }
+
     /// #2518: a start that can't tell which allows there were takes no device's entry for an answer's.
     #[tokio::test]
     async fn seed_with_unknown_allows_opens_no_entry() {
@@ -13846,6 +13915,8 @@ mod tests {
             until(Duration::from_secs(3), deleted).await,
             "the kernel's goes too"
         );
+        let known = || file.exists();
+        assert!(until(Duration::from_secs(5), known).await, "the next start knows");
     }
 
     #[tokio::test]
