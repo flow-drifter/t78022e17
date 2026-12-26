@@ -1064,6 +1064,7 @@ impl Convergence {
             }
         }
         self.ensure_persisted().await;
+        crate::assignment::end_again(&self.edge).await;
         if self.latest.is_none()
             && let Some(lease) = &self.offered
         {
