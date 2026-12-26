@@ -1199,7 +1199,9 @@ async fn finish_feeds(
                 .await
                 .unwrap_or_default();
             let cap = (state.settings().feeds.max_per_provider as usize).min(50);
-            let retry_before = picket_api::time::saturating_sub(now_done, PROBE_RETRY_COOLDOWN);
+            // After this check's own probe is stored, which is dated later than `now_done`.
+            let probe_now = state.clock.now();
+            let retry_before = picket_api::time::saturating_sub(probe_now, PROBE_RETRY_COOLDOWN);
             let mut fresh_probe = Vec::new();
             let mut retry_probe = Vec::new();
             for s in sel {
@@ -1222,13 +1224,14 @@ async fn finish_feeds(
                         if matches!(
                             prev.outcome.as_str(),
                             "error" | "empty" | "unrecognized" | "unsupported"
-                        ) && prev
-                            .probed_at
-                            .as_deref()
-                            .and_then(crate::util::parse_ts)
-                            .is_none_or(|t| t <= retry_before) =>
+                        ) =>
                     {
-                        retry_probe.push((prev.probed_at.clone(), s.file));
+                        // One dated later than now, by a clock that was ahead, says nothing.
+                        let probed_at = prev.probed_at.as_deref().and_then(crate::util::parse_ts);
+                        let probed_at = probed_at.filter(|t| *t <= probe_now);
+                        if probed_at.is_none_or(|t| t <= retry_before) {
+                            retry_probe.push((probed_at, s.file));
+                        }
                     }
                     Some(_) => {}
                 }
