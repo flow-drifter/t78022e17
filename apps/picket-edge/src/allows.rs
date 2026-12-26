@@ -144,7 +144,7 @@ impl AllowsStore {
     /// parse is moved aside to `allows.json.bad` for inspection rather than overwritten.
     pub fn load(path: &Path, logs: LogProducer) -> Arc<Self> {
         let mut unknown = false;
-        let file = match fsutil::read_bounded(path, MAX_FILE) {
+        let file = match fsutil::read_again(|| fsutil::read_bounded(path, MAX_FILE)) {
             Ok(b) => serde_json::from_slice::<AllowsFile>(&b).unwrap_or_else(|e| {
                 unknown = true;
                 let aside = aside(path);
