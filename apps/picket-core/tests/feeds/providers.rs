@@ -3731,6 +3731,19 @@ async fn provider_activity_buckets_checks_updates_and_states() {
         (at(300_200), 5, true, None),
         (at(300_500), 6, true, None),
     ];
+    // Its feeds' runs, by what became of them. A list read again from its stored file is no update.
+    let runs: Vec<(String, &str, &str)> = vec![
+        (at(499), "held", "download"),
+        (at(500), "held", "download"),
+        (at(60_499), "accepted", "download"),
+        (at(60_500), "rejected", "download"),
+        (at(60_501), "rejected", "download"),
+        (at(120_500), "accepted", "download"),
+        (at(120_501), "accepted", "download"),
+        (at(120_502), "accepted", "replay"),
+        (at(300_499), "entries_expired", "expire"),
+        (at(300_500), "held", "download"),
+    ];
     c.state
         .db
         .write(move |db| {
@@ -3738,6 +3751,13 @@ async fn provider_activity_buckets_checks_updates_and_states() {
                 db.execute(
                     "INSERT INTO feed_provider_checks(provider_id, t, cause, duration_ms, ok, error) VALUES ('hz', ?1, 'schedule', ?2, ?3, ?4)",
                     rusqlite::params![t, ms, ok, error],
+                )?;
+            }
+            for (t, status, kind) in runs {
+                db.execute(
+                    r#"INSERT INTO feed_runs(feed_id, downloaded_at, status, kind, added_json, removed_json)
+                       VALUES ('hz-a', ?1, ?2, ?3, '{"dns": 5, "ip": 2}', '{"dns": 3}')"#,
+                    rusqlite::params![t, status, kind],
                 )?;
             }
             Ok::<_, anyhow::Error>(())
@@ -3775,6 +3795,36 @@ async fn provider_activity_buckets_checks_updates_and_states() {
             (0, 0, None),
             (0, 0, None),
             (1, 0, Some(5))
+        ],
+        "{a}"
+    );
+    let of = |name: &str, fields: &[&str]| -> Vec<Vec<u64>> {
+        let rows = a[name].as_array().unwrap();
+        let row = |b: &Value| fields.iter().map(|f| b[f].as_u64().unwrap()).collect();
+        rows.iter().map(row).collect()
+    };
+    let start = u64::try_from(base.as_second()).unwrap();
+    let starts: Vec<Vec<u64>> = (0..5).map(|k| vec![start + 60 * k]).collect();
+    assert_eq!(of("checks", &["t"]), starts, "{a}");
+    assert_eq!(of("updates", &["t"]), starts, "{a}");
+    let medians: Vec<Option<u64>> = a["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["ms_p50"].as_u64())
+        .collect();
+    assert_eq!(medians, [Some(2), Some(4), None, None, Some(5)], "{a}");
+    assert_eq!(
+        of(
+            "updates",
+            &["accepted", "held", "rejected", "expired", "added", "removed"]
+        ),
+        [
+            [1, 1, 0, 0, 7, 3],
+            [0, 0, 2, 0, 0, 0],
+            [2, 0, 0, 0, 14, 6],
+            [0; 6],
+            [0, 0, 0, 1, 0, 0]
         ],
         "{a}"
     );

@@ -2599,6 +2599,99 @@ fn unexpected_nat_gap(
 mod tests {
     use super::*;
 
+    /// Right before a redirect or a firewall policy is written, the edge looks at what it holds
+    /// itself: a grant, a controller or a redirect that is gone since core confirmed them ends it.
+    #[tokio::test]
+    async fn a_write_is_called_off_once_the_edge_holds_no_grant_for_it() {
+        // A short path: the admin socket's has a limit.
+        let dir = tempfile::tempdir_in(picket_api::socket_test_base()).unwrap();
+        let config = dir.path().join("edge.json");
+        std::fs::write(&config, br#"{"ap_guard": {"enabled": false}}"#).unwrap();
+        for d in ["data", "run"] {
+            std::fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
+        let running = crate::service::start(
+            crate::service::Options {
+                config: Some(config),
+                data_dir: Some(dir.path().join("data")),
+                runtime_dir: dir.path().join("run"),
+            },
+            crate::service::Tuning {
+                interfaces: Some(crate::dns::interfaces::Interfaces::simulated(Default::default())),
+                neighbours: Some(crate::neighbours::Neighbours::new()),
+                clock: Some(crate::clock::Clock::fixed(true)),
+                service: Some(false),
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let edge = &running.edge;
+        let built = ControllerConfig {
+            generation: "gen1".into(),
+            url: "https://192.0.2.10".into(),
+            ..Default::default()
+        };
+        let publish = |controller: &ControllerConfig| {
+            let mut policy = picket_api::edge_config::EdgeConfig::default();
+            policy.unifi.controller = Some(controller.clone());
+            edge.publish_active(Arc::new(crate::edge::ActiveState {
+                config: Some(Arc::new(crate::desired::Desired::from_policy(policy))),
+                ..(*edge.active()).clone()
+            }));
+        };
+        let intent = NatIntent {
+            key: "k4".into(),
+            generation: "gen1".into(),
+            edge: "e1".into(),
+            network: "n1".into(),
+            network_name: None,
+            family: picket_api::unifi_nat::Family::Ipv4,
+            target: Some("192.0.2.1:53".parse().unwrap()),
+        };
+        let asked = ControllerRequests {
+            authority: Some(ControllerAuthority {
+                generation: "gen1".into(),
+                url: built.url.clone(),
+            }),
+            nat: vec![intent],
+            ..Default::default()
+        };
+        let redirect = StateStore(Arc::clone(edge), built.clone(), &asked);
+        let policy = DnsFirewallGate(Arc::clone(edge), built.clone(), &asked.nat);
+        let open = || {
+            let codes = [
+                nat::Store::still_open(&redirect),
+                dns_firewall::Gate::still_open(&policy),
+            ]
+            .map(|r| r.err().map(|e| e.code));
+            assert_eq!(codes[0], codes[1]);
+            assert!(codes[0].as_deref().is_none_or(|c| c == code::NOT_GRANTED));
+            codes[0].is_none()
+        };
+        publish(&built);
+        edge.controller.set_requests(asked.clone());
+        assert!(open());
+
+        edge.controller.set_requests(ControllerRequests {
+            nat: vec![],
+            ..asked.clone()
+        });
+        assert!(!open(), "the redirect is no longer wanted");
+        edge.controller.set_requests(asked.clone());
+        publish(&ControllerConfig {
+            generation: "gen2".into(),
+            ..built.clone()
+        });
+        assert!(!open(), "another controller is in force");
+        publish(&built);
+        assert!(open());
+        edge.controller.withdraw();
+        assert!(!open(), "the grant is withdrawn");
+        running.shutdown().await;
+    }
+
     fn tracked(kind: ResourceKind, id: &str, extra: &[(&str, &str)]) -> TrackedResource {
         TrackedResource {
             logical_key: format!("key:{id}"),
