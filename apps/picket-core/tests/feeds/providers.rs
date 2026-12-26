@@ -2619,6 +2619,38 @@ async fn the_per_provider_cap_is_not_the_feed_limit() {
     assert_eq!(alert_state(&c, "feed_limit_reached:hz").await, None);
 }
 
+/// A provider that selects more files than it may have feeds: ignoring one, or removing a feed, adds
+/// none and is taken. Adding one more isn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_over_its_cap_takes_edits_that_add_no_feed() {
+    let (srv, repo) = github::fake().await;
+    {
+        let mut r = repo.lock().unwrap();
+        let files = ["1.txt", "2.txt", "3.txt", "4.txt", "x.lst"];
+        r.set(1, &files.map(|f| (f, "||a.example^\n")));
+        r.commits = vec![commit("2026-01-01T00:00:00Z", false)];
+    }
+    let c = core_with(Some(&srv), Some(json!({"feeds": {"max_per_provider": 1}}))).await;
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({"id": "hz", "name": "HZ", "module": "github", "config": {"owner": "o", "repo": "r"},
+               "files": [{"match": "*.txt", "feed": {"format": "adblock"}}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_until("the one feed", || async { feed_ids(&c) == ["hz-1"] }).await;
+    settle(&c, "hz").await;
+    let apply = async |body: Value| post(&c, "/feed-providers/hz/files/apply", body).await;
+    let (st, v) = apply(json!({"add": [{"file": "x.lst", "feed": {"format": "adblock"}}]})).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(v.to_string().contains("provider_cap"), "{v}");
+    let (st, v) = apply(json!({"ignore": ["4.txt"]})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = apply(json!({"remove": ["hz-1"]})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+
 /// #194: a file added again without settings takes its module's defaults
 /// (`alphamountain_threat_1000`'s `plain`, `http`'s `adblock`), and settings given without a
 /// format keep the module's; a format the module doesn't write is refused, not replaced. The
