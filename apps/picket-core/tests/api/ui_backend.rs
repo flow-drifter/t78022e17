@@ -1317,6 +1317,11 @@ async fn an_allow_is_asked_for_from_a_logged_block() {
     }
     let (st, _) = grant(id_of("ads.example"), 30).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    // By a clock that may be ahead, it would last too long.
+    s.c.state.clock.pin(false);
+    let (st, v) = grant(id_of("ads.example"), 600).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    s.c.state.clock.pin(true);
     let (st, v) = grant(id_of("ads.example"), 600).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["created"], true);
