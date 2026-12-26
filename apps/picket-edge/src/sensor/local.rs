@@ -134,6 +134,11 @@ impl Local {
         self.with(|s| s.reader = Some(NOT_RUNNING.into()));
     }
 
+    /// A name isn't judged, as too many came at once.
+    pub(super) fn skipped(&self) {
+        self.with(|s| s.dropped += 1);
+    }
+
     fn alive(&self, c: Counters) {
         self.with(|s| (s.reader, s.counters) = (None, c));
     }
@@ -163,7 +168,7 @@ impl Sensor {
             s.invalid += u64::from(seen.is_none());
         });
         if let Some(Err(TrySendError::Full(_))) = seen.map(|o| self.queue.try_send(o)) {
-            self.local.with(|s| s.dropped += 1);
+            self.local.skipped();
         }
     }
 }
@@ -359,6 +364,22 @@ async fn take(sensor: &Sensor, stream: UnixStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A burst of names waits to be judged.
+    #[test]
+    fn a_burst_of_names_waits() {
+        let sensor = Sensor::new(super::super::HOLD);
+        for port in 1..=10_000 {
+            sensor.offer(Connection {
+                client: "192.0.2.5".parse().unwrap(),
+                server: "203.0.113.7".parse().unwrap(),
+                port,
+                kind: picket_api::sensor::Kind::Tls,
+                name: "www.example.com".into(),
+            });
+        }
+        assert_eq!(sensor.local.with(|s| (s.names, s.dropped)), (10_000, 0));
+    }
 
     #[test]
     fn one_that_keeps_stopping_isnt_working() {

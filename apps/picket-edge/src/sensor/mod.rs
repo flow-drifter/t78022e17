@@ -47,8 +47,9 @@ use crate::neighbours::{Mac, format_mac};
 use recent::{Now, Recent, Waiting};
 use table::{Noted, Table};
 
-/// Names waiting to be judged.
-pub const QUEUE: usize = 1024;
+/// Names waiting to be judged: 82 seconds' worth if each is judged fast, well within [`MAX_AGE`]. The
+/// queue takes memory only for the names in it.
+pub const QUEUE: usize = 16 * 1024;
 /// A body must arrive within this.
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How old an observation may be when it is judged; no more than [`HOLD`].
@@ -282,6 +283,10 @@ impl Sensor {
         }
         let age = Timestamp::now().duration_since(seen.time);
         if age > MAX_AGE || age < -MAX_AHEAD {
+            // One of the gateway's own has its time from here: it waited too long.
+            if seen.source == Source::Gateway && age > MAX_AGE {
+                self.local.skipped();
+            }
             return self.count(|s| s.late += 1);
         }
         let mut state = self.state.lock().await;
