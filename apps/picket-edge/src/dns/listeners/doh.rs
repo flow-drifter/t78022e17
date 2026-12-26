@@ -414,27 +414,38 @@ async fn handle(
         }
     };
     let sp = spec.load_full();
-    let mut delivery = pipeline::Delivery::default();
-    let out = pipeline::serve_observed(
-        edge,
-        Inbound {
-            msg: &msg,
-            client: peer,
-            ingress: crate::dns::assigned::peer_ingress(&peer),
-            local: Some(local),
-            listener: &sp.id,
-            udp_payload: edge.dns.tuning.listener_limits.udp_payload,
-            proto: Proto::Doh,
-            named_profile: named.as_deref(),
-            extension,
-            internal: false,
-            admitted,
-        },
-        Vec::new(),
-        Some(&mut delivery),
-    )
-    .await;
-    drop(slot);
+    let task_edge = Arc::clone(edge);
+    // hyper drops this future when the client gives up on the request. The query runs on in a task
+    // of its own, as over DoT, so it is still logged, and holds its device's slot until it ends.
+    let query = tokio::spawn(async move {
+        let _slot = slot;
+        let edge = &task_edge;
+        let mut delivery = pipeline::Delivery::default();
+        let out = pipeline::serve_observed(
+            edge,
+            Inbound {
+                msg: &msg,
+                client: peer,
+                ingress: crate::dns::assigned::peer_ingress(&peer),
+                local: Some(local),
+                listener: &sp.id,
+                udp_payload: edge.dns.tuning.listener_limits.udp_payload,
+                proto: Proto::Doh,
+                named_profile: named.as_deref(),
+                extension,
+                internal: false,
+                admitted,
+            },
+            Vec::new(),
+            Some(&mut delivery),
+        )
+        .await;
+        (out, delivery)
+    });
+    // `Err`: the runtime is shutting down (a panic in the pipeline is caught in it).
+    let Ok((out, delivery)) = query.await else {
+        return status(StatusCode::INTERNAL_SERVER_ERROR, "");
+    };
     if out.named_refused {
         let mut response = status(StatusCode::FORBIDDEN, REFUSED_BODY);
         response.body_mut().delivery = delivery;
