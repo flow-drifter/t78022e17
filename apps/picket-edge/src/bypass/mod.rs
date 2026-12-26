@@ -440,13 +440,16 @@ fn too_short(earliest: Timestamp, max_end: Timestamp, ttl: u32, now: Timestamp, 
     let message = if max_end < earliest {
         let max = secs_ceil(max_end, now);
         format!(
-            "browsers may use this block's cached answer (block TTL {ttl} s) for {} s more, past              the longest allow this device's profiles permit ({max} s): ask again in {} s, or              have the profile's temporary_allows.max_duration raised or block_response.ttl lowered",
+            "browsers may use this block's cached answer (block TTL {ttl} s) for {} s more, past \
+             the longest allow this device's profiles permit ({max} s): ask again in {} s, or \
+             have the profile's temporary_allows.max_duration raised or block_response.ttl lowered",
             need.saturating_sub(RELOAD_BEFORE_EXPIRY_S_U),
             need.saturating_sub(max)
         )
     } else {
         format!(
-            "the allow would end before browsers stop using this block's cached answer (block              TTL {ttl} s): ask for at least {need} s"
+            "the allow would end before browsers stop using this block's cached answer (block \
+             TTL {ttl} s): ask for at least {need} s"
         )
     };
     Refusal::new(StatusCode::FORBIDDEN, "too_short", message, Some(index))
