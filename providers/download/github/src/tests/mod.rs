@@ -1100,3 +1100,14 @@ async fn a_running_check_sends_nothing_during_a_pause() {
     );
     assert_eq!(seen.seen().len(), 1, "only ls-refs went out");
 }
+
+/// The owner and the repository become parts of the URLs asked for.
+#[test]
+fn owners_and_repositories_are_single_url_parts() {
+    for ok in ["a", "Some-Org_1.x", &"r".repeat(100)] {
+        assert_eq!(check_name("repo", ok), Ok(()), "{ok}");
+    }
+    for bad in ["", ".", "..", "a/b", "a b", "a?b", "ä", &"r".repeat(101)] {
+        assert!(check_name("repo", bad).is_err(), "{bad:?}");
+    }
+}
