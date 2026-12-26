@@ -70,7 +70,7 @@ async fn progress_of_hours_past_the_window_goes() {
                 [old],
             )?;
             c.execute(
-                "INSERT INTO trial_pending(hour, rowid_, bundle) VALUES (?1, 1, 'x')",
+                "INSERT INTO trial_pending(hour, rowid_, bundle, incarnation) VALUES (?1, 1, 'x', 0)",
                 [old],
             )?;
             c.execute("INSERT INTO retro_progress(hour, seen) VALUES (?1, 3)", [old])?;

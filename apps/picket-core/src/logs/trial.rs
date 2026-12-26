@@ -26,7 +26,9 @@
 //!   the record waiting for that bundle (`trial_pending` in core.db, one row per record and
 //!   bundle, at most [`MAX_PENDING`], counted once per batch): [`retry_pending`] checks it once
 //!   the bundle has a head (found through the rows' `bundle` index from the bundles that have
-//!   one, so waiting rows cost nothing while no head comes), until its hour leaves the window;
+//!   one, so waiting rows cost nothing while no head comes), until its hour leaves the window. A row is
+//!   dropped unchecked when the bundle is a later one with the same id, or its trial wasn't running at
+//!   the record's time;
 //!   `trial_check` is set once every bundle of the record is checked. A head that can't be read any
 //!   more (a rebuild of a feed's store ended its runs, or another compiler version built it) counts
 //!   as none until the next build. A failing hour or record
@@ -392,7 +394,8 @@ pub struct TrialOutcome {
     pub would_blocks: Vec<WouldBlock>,
     /// Trial bundles with no built head yet, or one that can't be read: the record waits for their
     /// next build.
-    pub pending: Vec<String>,
+    /// Each with its incarnation.
+    pub pending: Vec<(String, i64)>,
 }
 
 impl TrialOutcome {
@@ -493,27 +496,31 @@ fn shown_key(row: &crate::compiler::source::Row) -> String {
     }
 }
 
-fn edge_trial_in_window(
+/// The observation window of `bundle`'s trial in the profile: the one that runs, else the last one that
+/// ended. `None` without any, or when it isn't known where it began or ended.
+fn trial_window(
     c: &rusqlite::Connection,
     profile_id: &str,
     profile: Option<&crate::config::model::ProfileDef>,
     bundle: &str,
-    rec_ts: jiff::Timestamp,
     started: &BTreeMap<String, jiff::Timestamp>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<TrialWindow>> {
     if let Some(start) = started.get(bundle) {
-        return Ok(profile.is_some_and(|p| p.trial_bundles.iter().any(|b| b == bundle)) && rec_ts >= *start);
+        let runs = profile.is_some_and(|p| p.trial_bundles.iter().any(|b| b == bundle));
+        return Ok(runs.then_some((*start, None)));
     }
     let (since, until) = ended_trial_window(c, profile_id, bundle)?;
-    let after_start = since
-        .as_deref()
-        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
-        .is_some_and(|s| rec_ts >= s);
-    let before_stop = until
-        .as_deref()
-        .and_then(|u| u.parse::<jiff::Timestamp>().ok())
-        .is_some_and(|u| rec_ts < u);
-    Ok(after_start && before_stop)
+    let at = |s: Option<String>| s.and_then(|s| s.parse::<jiff::Timestamp>().ok());
+    Ok(at(since)
+        .zip(at(until))
+        .map(|(since, until)| (since, Some(until))))
+}
+
+/// From when, and until when if it ended.
+type TrialWindow = (jiff::Timestamp, Option<jiff::Timestamp>);
+
+fn within(window: Option<TrialWindow>, at: jiff::Timestamp) -> bool {
+    window.is_some_and(|(since, until)| at >= since && until.is_none_or(|u| at < u))
 }
 
 fn collect_trial_bundles_for_record(env: &Env<'_>, r: &Rec) -> anyhow::Result<Vec<String>> {
@@ -531,7 +538,10 @@ fn collect_trial_bundles_for_record(env: &Env<'_>, r: &Rec) -> anyhow::Result<Ve
     };
     for tm in r.trials.iter().take(MAX_TRIAL_BUNDLES) {
         if !bundles.contains(&tm.bundle)
-            && edge_trial_in_window(env.c, profile_id, profile, &tm.bundle, rec_ts, &started)?
+            && within(
+                trial_window(env.c, profile_id, profile, &tm.bundle, &started)?,
+                rec_ts,
+            )
         {
             bundles.push(tm.bundle.clone());
         }
@@ -652,13 +662,13 @@ pub fn check_bundles(
                         &picket_api::logs::BundleVersion::Plain(head.clone()),
                     )?;
                     if at.unavailable().is_some() {
-                        out.pending.push(bundle.clone());
+                        wait(env.c, bundle, &mut out)?;
                         continue;
                     }
                     (head, at)
                 }
                 None => {
-                    out.pending.push(bundle.clone());
+                    wait(env.c, bundle, &mut out)?;
                     continue;
                 }
             }
@@ -762,6 +772,13 @@ pub fn check_bundles(
     Ok(out)
 }
 
+/// Has the record wait for `bundle`'s next head, unless the bundle is deleted.
+fn wait(c: &rusqlite::Connection, bundle: &str, out: &mut TrialOutcome) -> rusqlite::Result<()> {
+    let incarnation = crate::compiler::store::incarnation(c, bundle)?;
+    out.pending.extend(incarnation.map(|i| (bundle.to_owned(), i)));
+    Ok(())
+}
+
 /// The waiting rows the analysis transaction `tx` may still add ([`MAX_PENDING`] less those
 /// there): counted once per batch, then kept by [`pend_in`].
 pub fn pending_room(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<i64> {
@@ -776,17 +793,19 @@ pub fn pend_in(
     tx: &rusqlite::Transaction<'_>,
     hour_key: &str,
     rowid: i64,
-    bundles: &[String],
+    bundles: &[(String, i64)],
     room: &mut i64,
 ) -> rusqlite::Result<bool> {
     let need = i64::try_from(bundles.len()).unwrap_or(i64::MAX);
     if need > *room {
         return Ok(false);
     }
-    for b in bundles {
+    for (b, incarnation) in bundles {
         *room -= tx
-            .prepare_cached("INSERT OR IGNORE INTO trial_pending(hour, rowid_, bundle) VALUES (?1, ?2, ?3)")?
-            .execute(params![hour_key, rowid, b])?
+            .prepare_cached(
+                "INSERT OR IGNORE INTO trial_pending(hour, rowid_, bundle, incarnation) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![hour_key, rowid, b, incarnation])?
             .try_into()
             .unwrap_or(i64::MAX);
     }
@@ -853,7 +872,7 @@ pub async fn retry_pending(state: &SharedState) -> anyhow::Result<usize> {
     let waiting = serde_json::to_string(&waiting)?;
     let caches = an.clone();
     // (hour, rowid) → the bundles it waits for.
-    let rows: BTreeMap<(String, i64), Vec<String>> = state
+    let rows: BTreeMap<(String, i64), Awaited> = state
         .db
         .read(move |c| {
             let unread = serde_json::to_string(&unreadable(c, &caches.caches)?)?;
@@ -863,12 +882,13 @@ pub async fn retry_pending(state: &SharedState) -> anyhow::Result<usize> {
                     Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut each =
-                c.prepare_cached("SELECT bundle FROM trial_pending WHERE hour = ?1 AND rowid_ = ?2")?;
+            let mut each = c.prepare_cached(
+                "SELECT bundle, incarnation FROM trial_pending WHERE hour = ?1 AND rowid_ = ?2",
+            )?;
             let mut out = BTreeMap::new();
             for (h, id) in ready {
                 let b = each
-                    .query_map(params![h, id], |r| r.get::<_, String>(0))?
+                    .query_map(params![h, id], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 out.insert((h, id), b);
             }
@@ -878,7 +898,7 @@ pub async fn retry_pending(state: &SharedState) -> anyhow::Result<usize> {
     if rows.is_empty() {
         return Ok(0);
     }
-    let mut by_hour: BTreeMap<String, Vec<(i64, Vec<String>)>> = BTreeMap::new();
+    let mut by_hour: BTreeMap<String, Vec<Waiting>> = BTreeMap::new();
     for ((h, rowid), b) in rows {
         by_hour.entry(h).or_default().push((rowid, b));
     }
@@ -920,6 +940,46 @@ enum Fate {
     GivenUp,
 }
 
+/// The bundles a record waits for, with their incarnations.
+type Awaited = Vec<(String, i64)>;
+/// A waiting record: its rowid, and what it waits for.
+type Waiting = (i64, Awaited);
+
+/// Those of the bundles `r` waits for that it may be checked against: the one it waits for, not a
+/// later one with its id, for a trial that was running at the record's time. `windows` holds what
+/// was read so far, by profile and bundle.
+fn still_waited_for(
+    env: &Env<'_>,
+    r: &Rec,
+    bundles: &[(String, i64)],
+    windows: &mut BTreeMap<(String, String), Option<TrialWindow>>,
+) -> anyhow::Result<Vec<String>> {
+    let (Some(profile_id), Ok(at)) = (r.profile.as_deref(), r.ts.parse::<jiff::Timestamp>()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (bundle, incarnation) in bundles {
+        if crate::compiler::store::incarnation(env.c, bundle)? != Some(*incarnation) {
+            continue;
+        }
+        let key = (profile_id.to_owned(), bundle.clone());
+        let window = match windows.get(&key) {
+            Some(w) => *w,
+            None => {
+                let started = active_trial_starts(env.c, profile_id)?;
+                let profile = env.model.profiles.get(profile_id);
+                let w = trial_window(env.c, profile_id, profile, bundle, &started)?;
+                windows.insert(key, w);
+                w
+            }
+        };
+        if within(window, at) {
+            out.push(bundle.clone());
+        }
+    }
+    Ok(out)
+}
+
 /// One hour's waiting records (`list`: rowid and the bundles it waits for) in a round of
 /// [`retry_pending`]; returns the records checked. An error is the hour's as a whole.
 async fn retry_hour(
@@ -927,10 +987,10 @@ async fn retry_hour(
     model: &std::sync::Arc<crate::config::model::Model>,
     hour: jiff::Timestamp,
     hk: String,
-    list: Vec<(i64, Vec<String>)>,
+    list: Vec<Waiting>,
 ) -> anyhow::Result<usize> {
     let store = state.logs.writer().store().clone();
-    let wanted: Vec<(i64, Vec<String>)> = list.clone();
+    let wanted = list.clone();
     // Each waiting record with the would-blocks stored for its waiting bundles; a record whose
     // load fails holds up only itself. None: the partition is gone.
     type Loaded = BTreeMap<i64, Result<(Rec, Vec<WouldBlock>), String>>;
@@ -949,7 +1009,7 @@ async fn retry_hour(
                 };
                 let stored: Vec<WouldBlock> = stored_would_blocks(&p, &r.edge, &r.boot, r.seq)?
                     .into_iter()
-                    .filter(|wb| bundles.contains(&wb.bundle))
+                    .filter(|wb| bundles.iter().any(|(b, _)| *b == wb.bundle))
                     .collect();
                 Ok(Some((r, stored)))
             })();
@@ -969,14 +1029,14 @@ async fn retry_hour(
     let mut loaded = loaded.unwrap_or_default();
     // Check each waiting record against its bundles, each on its own; those still without a
     // head wait on.
-    type Work = (i64, Option<Result<(Rec, Vec<WouldBlock>), String>>, Vec<String>);
+    type Work = (i64, Option<Result<(Rec, Vec<WouldBlock>), String>>, Awaited);
     let work: Vec<Work> = list
         .into_iter()
         .map(|(id, b)| (id, loaded.remove(&id), b))
         .collect();
     let an = state.analysis.clone();
     let model2 = model.clone();
-    let checked: Vec<(i64, Vec<String>, Fate)> = state
+    let checked: Vec<(i64, Awaited, Fate)> = state
         .db
         .read(move |c| {
             let env = Env {
@@ -984,6 +1044,7 @@ async fn retry_hour(
                 caches: &an.caches,
                 model: &model2,
             };
+            let mut windows = BTreeMap::new();
             let mut out = Vec::with_capacity(work.len());
             for (id, x, bundles) in work {
                 let res: Result<(Rec, TrialOutcome), String> = match x {
@@ -998,6 +1059,8 @@ async fn retry_hour(
                             if an.poisoned_in("trial", &r.qname) {
                                 anyhow::bail!("a poisoned record (test)");
                             }
+                            // The rows of the others go with this check, which says nothing of them.
+                            let bundles = still_waited_for(&env, &r, &bundles, &mut windows)?;
                             check_bundles(&env, &r, &bundles, &stored)
                         }));
                         match one {
@@ -1081,14 +1144,14 @@ async fn retry_hour(
                 match fate {
                     Fate::Retry => {}
                     Fate::Gone => {
-                        for b in bundles {
+                        for (b, _) in bundles {
                             del.execute(params![hk, id, b])?;
                         }
                     }
                     Fate::GivenUp => {
                         // Counted once: a repeat finds the rows gone.
                         let mut gone = 0;
-                        for b in bundles {
+                        for (b, _) in bundles {
                             gone += del.execute(params![hk, id, b])?;
                         }
                         if gone > 0 {
@@ -1098,7 +1161,7 @@ async fn retry_hour(
                     Fate::Checked(x) => {
                         let (r, o) = &**x;
                         let ms = r.time().map(|t| t.as_millisecond()).unwrap_or(0);
-                        for b in bundles.iter().filter(|b| !o.pending.contains(b)) {
+                        for (b, _) in bundles.iter().filter(|b| !o.pending.contains(b)) {
                             // The row as read: a repeat that finds it gone counts nothing.
                             if del.execute(params![hk, id, b])? == 0 {
                                 continue;

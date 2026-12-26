@@ -2152,6 +2152,8 @@ CREATE TABLE trial_pending (
     hour TEXT NOT NULL,
     rowid_ INTEGER NOT NULL,
     bundle TEXT NOT NULL,
+    -- Whose head it waits for (bundles.incarnation): a later bundle with the id checks nothing.
+    incarnation INTEGER NOT NULL,
     PRIMARY KEY (hour, rowid_, bundle)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX trial_pending_bundle ON trial_pending(bundle, hour, rowid_);
