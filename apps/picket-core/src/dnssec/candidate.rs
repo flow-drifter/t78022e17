@@ -242,13 +242,22 @@ pub enum Class {
     Servfail,
 }
 
+/// True for a SERVFAIL the edge's firewall put in the place of the upstream's answer (`fw.servfail`):
+/// the edge's own reply, which says nothing about the upstream the record names.
+fn firewall_servfail(r: &Rec) -> bool {
+    r.fw_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str::<picket_api::logs::FwInfo>(j).ok())
+        .is_some_and(|f| f.servfail.is_some())
+}
+
 /// Classifies `r` (core.md §8 "Candidates" and "Coverage": the first class that fits).
 pub fn classify(r: &Rec, parts: &ConfigParts, enabled: bool) -> Class {
     let decision = r.decision.as_str();
     if decision != "allow" && decision != "servfail" {
         return Class::NotAnswer;
     }
-    let Some(up) = upstream_of(r) else {
+    let Some(up) = upstream_of(r).filter(|_| !firewall_servfail(r)) else {
         return Class::Unchecked("edge");
     };
     if parts.in_forward_zone(r.profile.as_deref(), &r.qname) {
@@ -401,6 +410,11 @@ mod tests {
         assert_eq!(classify(&r, &p, true), Class::Fallback);
         let r = rec("servfail", Some(r#"{"group":"cloudflare"}"#));
         assert_eq!(classify(&r, &p, true), Class::Servfail);
+        let mut r = r;
+        r.fw_json = Some(r#"{"added":1}"#.into());
+        assert_eq!(classify(&r, &p, true), Class::Servfail);
+        r.fw_json = Some(r#"{"added":0,"servfail":"ack_timeout"}"#.into());
+        assert_eq!(classify(&r, &p, true), Class::Unchecked("edge"));
     }
 
     #[test]
