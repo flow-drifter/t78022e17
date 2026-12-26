@@ -226,6 +226,15 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect(metricCalls.every((c) => c.query.has("from") && c.query.has("to"))).toBe(true);
   });
 
+  it("counts the active devices by the total of a read of one", async () => {
+    const api = mockApi([
+      { method: "GET", path: "/devices", body: { items: [], total: 1234, complete: true, next_cursor: "more" } },
+    ]);
+    renderLive("/");
+    expect(await screen.findByText("1,234")).toBeInTheDocument();
+    expect(api.calls.filter((c) => c.path === "/devices").map((c) => c.query.get("limit"))).toEqual(["1"]);
+  });
+
   it("wires live System status: Core resources, container limit, catalogue thresholds (including absent), delivery, queues, historical ranges, pagination, and WS job invalidation", async () => {
     const histFrom = "2026-11-22T00:00:00.000Z";
     const histTo = "2026-11-22T02:00:00.000Z";
