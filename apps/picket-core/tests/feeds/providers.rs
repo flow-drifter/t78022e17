@@ -4127,6 +4127,108 @@ async fn adding_a_file_named_like_a_pattern_keeps_the_exclude_pattern() {
     }
 }
 
+/// A list that would do nothing in DNS says so before and after it is added: one in a format Picket
+/// doesn't read is refused by its name, and one without a DNS rule that isn't for browsers is pointed out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_would_do_nothing_says_why() {
+    let (srv, repo) = github::fake().await;
+    repo.lock().unwrap().set(
+        1,
+        &[
+            ("dnsmasq.conf", "local=/ads.example/\nlocal=/ads.test/\n"),
+            ("zones.txt", "zone=/ads.example/\nzone=/ads.test/\n"),
+            ("browser.txt", "##.ad\nexample.org###banner\n"),
+        ],
+    );
+    let c = core_with(Some(&srv), None).await;
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({"id": "gh", "name": "GH", "module": "github", "config": {"owner": "o", "repo": "r"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    check_provider(&c, "gh").await;
+    settle(&c, "gh").await;
+
+    let files = ["dnsmasq.conf", "zones.txt", "browser.txt"];
+    let (st, probes) = post(&c, "/feed-providers/gh/files/probe", json!({"files": files})).await;
+    assert_eq!(st, StatusCode::OK, "{probes}");
+    let probe = |file: &str| {
+        let all = probes.as_array().unwrap();
+        all.iter().find(|p| p["file"] == file).cloned().unwrap()
+    };
+    let dnsmasq = probe("dnsmasq.conf");
+    assert_eq!(
+        (&dnsmasq["outcome"], &dnsmasq["candidates"]),
+        (&json!("unsupported"), &json!([]))
+    );
+    assert!(
+        dnsmasq["error"].as_str().unwrap().contains("dnsmasq"),
+        "{dnsmasq}"
+    );
+    let listing = get_json(&c, "/feed-providers/gh/listing").await;
+    let stored = c.state.db.read(|c| {
+        let sql = "SELECT failed_since IS NULL AND NOT over_limit FROM feed_provider_file_formats WHERE file = 'dnsmasq.conf'";
+        Ok::<_, anyhow::Error>(c.query_row(sql, [], |r| r.get::<_, bool>(0))?)
+    });
+    assert!(stored.await.unwrap(), "it was read: no failure to alert about");
+    let row = listing["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["file"] == "dnsmasq.conf");
+    assert_eq!(row.unwrap()["detect_error"], dnsmasq["error"], "{listing}");
+    let parse = |file: &str| probe(file)["previews"][0]["parse"].clone();
+    assert_eq!(parse("zones.txt")["nothing_for_dns"], true);
+    assert!(parse("browser.txt")["nothing_for_dns"].is_null());
+
+    // Added all the same, each in a block bundle.
+    let add = files.map(|f| json!({"file": f, "format": "adblock", "bundles": ["block-common"]}));
+    let (st, v) = post(&c, "/feed-providers/gh/files/apply", json!({"add": add})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let ids: std::collections::HashMap<String, String> = get_json(&c, "/feeds?limit=500").await["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["provider"] == "gh")
+        .map(|f| {
+            (
+                f["file"].as_str().unwrap().into(),
+                f["id"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    for id in ids.values() {
+        common::feeds::check_now(&c, id).await;
+    }
+    let run = newest_run(&c, &ids["dnsmasq.conf"]).await;
+    assert_eq!(
+        (&run["status"], &run["gate"]),
+        (&json!("rejected"), &json!("format_mismatch")),
+        "{run}"
+    );
+    assert!(run["error"].as_str().unwrap().contains("dnsmasq"), "{run}");
+    let status = |file: &str| {
+        let path = format!("/feeds/{}/status", ids[file]);
+        let c = &c;
+        async move { get_json(c, &path).await }
+    };
+    assert_eq!(status("zones.txt").await["nothing_for_dns"], true);
+    assert_eq!(status("browser.txt").await["nothing_for_dns"], false);
+
+    // A bundle that takes only its browser rules wants nothing else of it.
+    let (_, mut bundle) = common::bundles::get(&c, "/bundles/block-common").await;
+    for member in bundle["feeds"].as_array_mut().unwrap() {
+        if member["feed"] == json!(ids["zones.txt"]) {
+            member["rule_types"] = json!(["browser"]);
+        }
+    }
+    bundle.as_object_mut().unwrap().remove("revision");
+    common::bundles::put_entity(&c, "bundles", "block-common", bundle).await;
+    assert_eq!(status("zones.txt").await["nothing_for_dns"], false);
+}
+
 /// A list that has its rules in other files names them, before it is added and on the feed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_list_names_the_files_it_includes() {

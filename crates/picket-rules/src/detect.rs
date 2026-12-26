@@ -28,6 +28,29 @@ pub enum DetectOutcome {
     Ambiguous,
     /// Input does not match any supported feed format (e.g. HTML error page or binary data).
     Unrecognized,
+    /// A list in a format Picket knows and doesn't read.
+    Unsupported(Unsupported),
+}
+
+/// A list format that is refused by its name. Adblock reads its lines as parts of addresses, so the
+/// list would be taken and block nothing in DNS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unsupported {
+    Dnsmasq,
+    Rpz,
+}
+
+impl Unsupported {
+    /// What the file is, for a message.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Unsupported::Dnsmasq => {
+                "a dnsmasq configuration (local=/, server=/ or address=/ lines), which Picket doesn't read"
+            }
+            Unsupported::Rpz => "a DNS response policy zone (RPZ), which Picket doesn't read",
+        }
+    }
 }
 
 /// Content-based detection result with candidate formats.
@@ -51,13 +74,17 @@ impl Detection {
 
     /// Narrows a content-based detection result to formats supported by the source module.
     ///
-    /// Empty and unrecognized files stay unchanged. The detected format stays when it is `allowed`;
-    /// else, as for an ambiguous file, a single allowed candidate is the format and none leaves the
-    /// file unrecognized.
+    /// Empty, unrecognized and unsupported files stay unchanged. The detected format stays when it is
+    /// `allowed`; else, as for an ambiguous file, a single allowed candidate is the format and none
+    /// leaves the file unrecognized.
     pub fn constrain(mut self, allowed: &[Format]) -> Self {
         self.candidates.retain(|fmt| allowed.contains(fmt));
         self.outcome = match (self.outcome, self.candidates.as_slice()) {
-            (outcome @ (DetectOutcome::Empty | DetectOutcome::Unrecognized), _) => outcome,
+            (
+                outcome
+                @ (DetectOutcome::Empty | DetectOutcome::Unrecognized | DetectOutcome::Unsupported(_)),
+                _,
+            ) => outcome,
             (_, []) => DetectOutcome::Unrecognized,
             (_, [only]) => DetectOutcome::Detected(*only),
             (DetectOutcome::Detected(fmt), _) if allowed.contains(&fmt) => DetectOutcome::Detected(fmt),
@@ -278,6 +305,46 @@ fn is_comment_or_blank(line: &str) -> bool {
         || slash_comment(t).is_some()
 }
 
+/// A domain's line of a dnsmasq configuration (`local=/ads.example/`, `address=/ads.example/0.0.0.0`).
+fn is_dnsmasq_line(line: &str) -> bool {
+    ["local=/", "server=/", "address=/"]
+        .iter()
+        .any(|key| line.strip_prefix(key).is_some_and(|rest| rest.contains('/')))
+}
+
+/// A line of a DNS zone file: a directive (`$TTL 60`), or a record as response policy zones have them,
+/// with or without its name, TTL and class (`ads.example 60 IN CNAME .`).
+fn is_zone_line(line: &str) -> bool {
+    let text = line.split(';').next().unwrap_or("");
+    let is = |token: &str, name: &str| token.eq_ignore_ascii_case(name);
+    let mut tokens = text.split_whitespace();
+    let is_directive = tokens.next().is_some_and(|t| is(t, "$TTL") || is(t, "$ORIGIN"));
+    if is_directive {
+        return tokens.next().is_some();
+    }
+    let is_record = |tokens: std::str::SplitWhitespace<'_>| {
+        let is_ttl =
+            |t: &str| t.starts_with(|c: char| c.is_ascii_digit()) && t.chars().all(char::is_alphanumeric);
+        let mut rest = tokens.skip_while(|t| is(t, "IN") || is_ttl(t));
+        let (Some(kind), Some(data), more) = (rest.next(), rest.next(), rest.next()) else {
+            return false;
+        };
+        match kind.to_ascii_uppercase().as_str() {
+            "SOA" => more.is_some(),
+            "CNAME" => more.is_none() && data.ends_with('.'),
+            "NS" => more.is_none() && data.contains('.'),
+            "A" => more.is_none() && data.parse::<std::net::Ipv4Addr>().is_ok(),
+            "AAAA" => more.is_none() && data.parse::<std::net::Ipv6Addr>().is_ok(),
+            _ => false,
+        }
+    };
+    let whole = text.split_whitespace();
+    let mut unnamed = whole.clone();
+    unnamed.next();
+    // `0.0.0.0 ns ads.example` blocks two names.
+    (is_record(whole) || is_record(unnamed)) && !is_hosts_mapping_line(line)
+}
+
 #[derive(Default)]
 struct LineStats {
     adblock_header: bool,
@@ -302,6 +369,11 @@ struct LineStats {
     adblock_distinct: usize,
     /// Addresses and ranges by themselves, among `plain_ok`.
     addresses: usize,
+    /// The [`is_dnsmasq_line`]s among `rule_lines`.
+    dnsmasq: usize,
+    /// The [`is_zone_line`]s among them, with every line of an SOA record in parentheses.
+    zone: usize,
+    in_soa: bool,
     /// The format a header names.
     declared: Option<Format>,
 }
@@ -375,6 +447,14 @@ impl LineStats {
         }
         let add = |n: &mut usize| *n = n.saturating_add(1);
         add(&mut self.rule_lines);
+        if is_dnsmasq_line(line) {
+            add(&mut self.dnsmasq);
+        }
+        if self.in_soa || is_zone_line(line) {
+            add(&mut self.zone);
+            let text = line.split(';').next().unwrap_or("");
+            self.in_soa = (self.in_soa || text.contains('(')) && !text.contains(')');
+        }
         if line.starts_with('<') {
             add(&mut self.markup);
         } else if !self.list {
@@ -442,6 +522,14 @@ impl LineStats {
         // Not text, or no text to judge by: never `Empty`, which passes as any format.
         if self.unreadable > self.readable || (self.unreadable > 0 && self.rule_lines == 0) {
             return unrecognized();
+        }
+        for (lines, format) in [
+            (self.dnsmasq, Unsupported::Dnsmasq),
+            (self.zone, Unsupported::Rpz),
+        ] {
+            if lines > self.rule_lines / 2 {
+                return of_outcome(DetectOutcome::Unsupported(format));
+            }
         }
         if self.is_page() {
             return unrecognized();
@@ -582,9 +670,16 @@ where
     Ok((whole, LineStats::default()))
 }
 
-/// Why a later file is not in the `expected` format. A list whose lines are still in it stays
-/// what it was chosen as, whatever else some of them could be: the parse-error gate judges those.
-fn compatibility_of(expected: Format, det: &Detection, stats: &LineStats) -> Result<(), String> {
+/// Why a later file is not in the `expected` format, or without one, why no format reads it. A list
+/// whose lines are still in it stays what it was chosen as, whatever else some of them could be: the
+/// parse-error gate judges those.
+fn compatibility_of(expected: Option<Format>, det: &Detection, stats: &LineStats) -> Result<(), String> {
+    if let DetectOutcome::Unsupported(found) = det.outcome {
+        return Err(format!("downloaded content is {}", found.describe()));
+    }
+    let Some(expected) = expected else {
+        return Ok(());
+    };
     match det.outcome {
         DetectOutcome::Empty => Ok(()),
         DetectOutcome::Detected(got) if got == expected => Ok(()),
@@ -601,7 +696,7 @@ fn compatibility_of(expected: Format, det: &Detection, stats: &LineStats) -> Res
             "downloaded content is ambiguous and does not match confirmed format {}",
             expected.as_str()
         )),
-        DetectOutcome::Unrecognized => Err(format!(
+        DetectOutcome::Unrecognized | DetectOutcome::Unsupported(_) => Err(format!(
             "downloaded content is not a valid {} list",
             expected.as_str()
         )),
@@ -615,11 +710,12 @@ fn compatibility_of(expected: Format, det: &Detection, stats: &LineStats) -> Res
 /// clearly belong to another format (or are HTML/binary/unrecognized) return `Err(reason)` so
 /// ingestion rejects them without replacing active data.
 pub fn check_compatible(expected: Format, bytes: &[u8]) -> Result<(), String> {
-    check_compatible_reader(expected, || Ok(bytes)).unwrap_or_else(|e| Err(e.to_string()))
+    check_compatible_reader(Some(expected), || Ok(bytes)).unwrap_or_else(|e| Err(e.to_string()))
 }
 
-/// [`check_compatible`] on a stream that can be opened again.
-pub fn check_compatible_reader<R, O>(expected: Format, open: O) -> io::Result<Result<(), String>>
+/// [`check_compatible`] on a stream that can be opened again. Without an `expected` format, only a file
+/// in an [`Unsupported`] one is refused.
+pub fn check_compatible_reader<R, O>(expected: Option<Format>, open: O) -> io::Result<Result<(), String>>
 where
     R: BufRead,
     O: FnMut() -> io::Result<R>,
@@ -724,6 +820,74 @@ mod tests {
         ] {
             let got = detect_format(&late(line)).detected_format();
             assert_eq!(got, Some(Format::Adblock), "{line}");
+        }
+    }
+
+    /// Adblock reads their lines as parts of addresses, which block nothing in DNS.
+    #[test]
+    fn a_dnsmasq_list_and_an_rpz_zone_are_refused_by_name() {
+        let soa = "$TTL 60\n@ IN SOA localhost. root.localhost. (\n  2026122601 ; serial\n  3600\n  600\n  86400\n  60 )\n  NS localhost.\n";
+        for (text, name) in [
+            ("local=/ads.example.com/\n".to_string(), "dnsmasq"),
+            ("server=/ads.example.com/\nserver=/ads.test/#\n".into(), "dnsmasq"),
+            (
+                "# ads\naddress=/ads.example.com/0.0.0.0 # note\naddress=/a.test/b.test/::\n".into(),
+                "dnsmasq",
+            ),
+            (
+                "no-resolv\nlocal=/ads.example.com/\nlocal=/ads.test/\n".into(),
+                "dnsmasq",
+            ),
+            ("$TTL 60\nads.example.com CNAME .\n".into(), "RPZ"),
+            (format!("{soa}ads.example.com CNAME .\n"), "RPZ"),
+            (
+                format!("{soa}*.ads.example.com 300 IN CNAME *.\n24.0.2.0.192.rpz-ip cname rpz-drop.\n"),
+                "RPZ",
+            ),
+            (
+                "ads.example.com CNAME .\n*.ads.example.com CNAME .\n".into(),
+                "RPZ",
+            ),
+            (
+                format!("{soa}ads.example.com A 0.0.0.0\nads.example.com IN AAAA ::\n"),
+                "RPZ",
+            ),
+        ] {
+            let got = detect_format(text.as_bytes());
+            let DetectOutcome::Unsupported(found) = got.outcome else {
+                panic!("{text}: {got:?}");
+            };
+            assert!(found.describe().contains(name), "{text}: {found:?}");
+            assert!(got.candidates.is_empty(), "{text}");
+            let all = [Format::Adblock, Format::Hosts, Format::Plain];
+            assert_eq!(got.clone().constrain(&all), got, "{text}");
+            for format in all {
+                let why = check_compatible(format, text.as_bytes()).unwrap_err();
+                assert!(why.contains(name), "{text}: {why}");
+            }
+        }
+    }
+
+    /// Lists that work today, though some of their lines look like those of the formats refused.
+    #[test]
+    fn lists_with_a_few_dnsmasq_or_zone_lines_stay_what_they_are() {
+        for (text, want) in [
+            ("||ads.example^\n||ads.test^\nserver=/ads/\n", Format::Adblock),
+            ("address=/banner/*$image\n||ads.example^\n", Format::Adblock),
+            ("&server=/ads/\n?local=/ads/\n", Format::Adblock),
+            ("0.0.0.0 a ns.example\n0.0.0.0 ns mx.example\n", Format::Hosts),
+            ("ads.example # CNAME .\nads.test ; A 0.0.0.0\n", Format::Plain),
+            ("ads.example\nads.test\nads.example CNAME .\n", Format::Plain),
+        ] {
+            let got = detect_format(text.as_bytes());
+            assert!(
+                !matches!(got.outcome, DetectOutcome::Unsupported(_)),
+                "{text}: {got:?}"
+            );
+            assert!(
+                check_compatible(want, text.as_bytes()).is_ok() || got.detected_format().is_none(),
+                "{text}"
+            );
         }
     }
 
@@ -938,12 +1102,14 @@ mod tests {
         let det = detect_format_reader(|| Ok(Cursor::new(bytes.as_slice()))).unwrap();
         assert_eq!(det.outcome, DetectOutcome::Detected(Format::MispWarninglist));
         assert!(
-            check_compatible_reader(Format::MispWarninglist, || Ok(Cursor::new(bytes.as_slice())))
-                .unwrap()
-                .is_ok()
+            check_compatible_reader(Some(Format::MispWarninglist), || Ok(Cursor::new(
+                bytes.as_slice()
+            )))
+            .unwrap()
+            .is_ok()
         );
         assert!(
-            check_compatible_reader(Format::Hosts, || Ok(Cursor::new(bytes.as_slice())))
+            check_compatible_reader(Some(Format::Hosts), || Ok(Cursor::new(bytes.as_slice())))
                 .unwrap()
                 .is_err()
         );

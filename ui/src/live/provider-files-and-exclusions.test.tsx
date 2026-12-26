@@ -272,6 +272,46 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     });
   });
 
+  it("says before a list is added what of it would do nothing", async () => {
+    const provider: FeedProviderDef = {
+      id: "gh", name: "GitHub Lists", module: "github", enabled: true,
+      config: { owner: "o", repo: "r" }, files: [], exclude: [],
+    };
+    const preview = (parse: ProviderFile["previews"][number]["parse"]) => ({
+      detect_outcome: "detected",
+      detected_format: "adblock",
+      previews: [{ format: "adblock" as const, format_options: {}, parse }],
+    });
+    const files = [
+      makeFile({ file: "parts.txt", ...preview({ rule_lines: 5, includes: { files: 9, names: ["part-1.txt", "part-2.txt"] } }) }),
+      makeFile({ file: "zones.txt", ...preview({ rule_lines: 5, nothing_for_dns: true }) }),
+      makeFile({ file: "dnsmasq.conf", detect_outcome: "unsupported", detect_error: "it is a dnsmasq configuration" }),
+    ];
+    mockApi([
+      { path: "/download-modules", body: [{ id: "github", lists_files: true, formats: ["adblock"] }] },
+      { path: "/feed-providers", body: { items: [provider] } },
+      { path: "/feed-provider-status", body: { items: [] } },
+      { path: "/feed-providers/gh/status", body: makeProviderStatus({ provider: "gh", name: "GitHub Lists", feeds: [] }) },
+      {
+        path: "/feed-providers/gh/listing",
+        body: { items: files, prefixes: [], next_cursor: null, listing: { files: 3, whole: true }, source_version: "1" },
+      },
+      { path: "/feeds", body: { items: [] } },
+      { path: "/bundles", body: { items: [] } },
+    ]);
+    window.history.replaceState(null, "", "/providers/gh/files");
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+    for (const f of files) fireEvent.click(await screen.findByRole("checkbox", { name: `Select ${f.file}` }));
+    expect(screen.getByText("Not supported: it is a dnsmasq configuration")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /3 selected/ }));
+    const parts = screen.getByRole("region", { name: "Preview of parts.txt" });
+    expect(parts).toHaveTextContent("Their rules are missing: part-1.txt, part-2.txt…");
+    expect(parts).not.toHaveTextContent("blocks nothing in DNS");
+    const zones = screen.getByRole("region", { name: "Preview of zones.txt" });
+    expect(zones).toHaveTextContent("This list blocks nothing in DNS");
+    expect(zones).not.toHaveTextContent("includes files");
+  });
+
   it("distinguishes excluded files, removes effective exclusions, blocks ignoring active feeds, requires confirmation to remove feeds, and guards templated/multiple globs (#1280)", async () => {
     let provider: FeedProviderDef = {
       id: "ex",

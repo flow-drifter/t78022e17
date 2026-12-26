@@ -53,6 +53,7 @@ function baseFeedStatus(overrides: Partial<FeedStatus> & { feed: string; name: s
     hits_24h: { decisive: 10, also_matched: 2 },
     totals: { dns: 100, ip: 0, browser: 0 },
     original_signatures: 0,
+    nothing_for_dns: false,
     includes: { files: 0, names: [] },
     active_by_kind: { ...emptyMatchKinds(), dns_exact: 100 },
     applicable: {},
@@ -741,6 +742,28 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     fireEvent.click(screen.getByRole("switch", { name: "Block invalid xn-- names as written" }));
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(putOptions()[1]).toEqual({ literal_punycode: true }));
+  });
+
+  it("warns on the feed that its list does nothing in DNS and lacks the files it includes", async () => {
+    const feed: FeedDef = { id: "parts", name: "Parts", format: "adblock", category: "privacy", provider: "gh-lists", file: "parts.txt", enabled: true };
+    let gaps: Partial<FeedStatus> = { nothing_for_dns: true, includes: { files: 2, names: ["part-1.txt", "part-2.txt"] } };
+    const status = () => baseFeedStatus({ feed: "parts", name: "Parts", ...gaps });
+    mockApi([
+      { method: "GET", path: "/feeds", body: { items: [feed], next_cursor: null } },
+      { method: "GET", path: "/feeds/parts/status", pure: true, body: status },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+    ]);
+    const first = renderLive("/feeds/parts");
+    expect(await screen.findByText("This list blocks nothing in DNS")).toBeInTheDocument();
+    expect(screen.getByText(/^Their rules are missing: part-1\.txt, part-2\.txt\. /)).toBeInTheDocument();
+    first.unmount();
+
+    gaps = { nothing_for_dns: false, includes: { files: 0, names: [] } };
+    renderLive("/feeds/parts");
+    expect(await screen.findByText("Details")).toBeInTheDocument();
+    expect(screen.queryByText("This list blocks nothing in DNS")).not.toBeInTheDocument();
+    expect(screen.queryByText(/files that Picket doesn't fetch/)).not.toBeInTheDocument();
   });
 
   it("displays successful, held, rejected, and expired run details with samples and retains daily summaries when runs expire", async () => {

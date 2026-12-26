@@ -43,7 +43,7 @@ use super::store::{self, RunRow};
 use super::types::TypeCounts;
 use super::{Cause, Triggered, manual, presets};
 use crate::config::Actor;
-use crate::config::model::{BundlePurpose, FeedDef, FeedProviderDef};
+use crate::config::model::{BundlePurpose, FeedDef, FeedProviderDef, Mode};
 use crate::modules::download::archive::ArchiveRefusal;
 use crate::state::SharedState;
 use crate::web::api::{Page, PageQuery, RangedPage, decode_cursor, encode_cursor};
@@ -136,6 +136,9 @@ pub struct FeedStatus {
     /// waits for; null when it accounts for all of them.
     pub parser: Option<super::replay::ParserStatus>,
     pub latest_run: Option<RunRow>,
+    /// A block bundle takes the DNS and IP rules of this downloaded list, but none of its lines gives one,
+    /// and it doesn't look like a list for browsers.
+    pub nothing_for_dns: bool,
     /// The files its list includes (`!#include`), which are not fetched: the feed lacks their rules.
     pub includes: super::types::Includes,
     /// The learned pattern in words.
@@ -183,6 +186,8 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
     let week = crate::util::ts(&(now - jiff::SignedDuration::from_hours(24 * 7)));
     let f = id.clone();
     let manual = def.is_manual();
+    let drops = |mode: Mode| mode == Mode::Drop;
+    let wants_dns = !manual && !(drops(def.modes.dns.mode) && drops(def.modes.ip.mode));
     let (st, last_error, latest, change, counts, delays, file, inexact, active_store, orig_sigs, parsed) = s
         .db
         .read(move |c| {
@@ -201,7 +206,8 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
                 )
                 .ok();
             let change = store::latest_change(c, &f)?;
-            let parsed = store::file_parse(c, &f)?.unwrap_or_default();
+            let mut parsed = store::file_parse(c, &f)?.unwrap_or_default();
+            parsed.nothing_for_dns &= wants_dns && store::blocks_in_dns(c, &f)?;
             let active_store = if store::purge_pending(c, &f)? {
                 None
             } else {
@@ -300,6 +306,7 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
         pending_update: super::pending::current(s, &id).await?,
         parser: super::replay::status(s, def).await?,
         latest_run: latest,
+        nothing_for_dns: parsed.nothing_for_dns,
         includes: parsed.includes,
         pattern: learner
             .as_ref()
@@ -765,7 +772,7 @@ fn entry_expire_after(def: &FeedDef, rule_type: &str) -> Option<std::time::Durat
         "suricata" => &def.modes.suricata,
         _ => return None,
     };
-    (spec.mode == crate::config::model::Mode::Aggregate)
+    (spec.mode == Mode::Aggregate)
         .then_some(spec.expire_after.map(|d| d.as_duration()))
         .flatten()
 }
@@ -2391,8 +2398,11 @@ pub struct ProviderFile {
     pub no_feed: Option<String>,
     /// Format detected from file content, when probed.
     pub detected_format: Option<String>,
-    /// Probe outcome (`detected`, `empty`, `ambiguous`, `unrecognized`), when probed.
+    /// Probe outcome (`detected`, `empty`, `ambiguous`, `unrecognized`, `unsupported`, `error`), when
+    /// probed.
     pub detect_outcome: Option<String>,
+    /// Why the probe failed, or for an `unsupported` file, what it is.
+    pub detect_error: Option<String>,
     /// Candidate formats when ambiguous (e.g. `["plain", "adblock"]`).
     pub detect_candidates: Vec<String>,
     /// Confirmed format persisted for this file, if any.
@@ -2461,7 +2471,7 @@ const _: () = assert!(MAX_LISTING_Q == 256 && MAX_LISTING_PREFIX == 4096);
 /// A row of a listing page: a common prefix or a file.
 enum FileRow {
     Prefix(FilePrefix),
-    File(ProviderFile),
+    File(Box<ProviderFile>),
 }
 
 fn file_row(
@@ -2474,7 +2484,7 @@ fn file_row(
     let excluded_by = view.excluded_by(path);
     let excluded = !excluded_by.is_empty();
     let fmt = formats.get(path);
-    FileRow::File(ProviderFile {
+    FileRow::File(Box::new(ProviderFile {
         file: path.to_string(),
         selected,
         excluded,
@@ -2483,11 +2493,12 @@ fn file_row(
         feed,
         detected_format: fmt.and_then(|f| f.detected_format.clone()),
         detect_outcome: fmt.map(|f| f.outcome.clone()),
+        detect_error: fmt.and_then(|f| f.error.clone()),
         detect_candidates: fmt.map(|f| f.candidates.clone()).unwrap_or_default(),
         confirmed_format: fmt.and_then(|f| f.confirmed_format.clone()),
         // Read for the page's files alone.
         previews: Vec::new(),
-    })
+    }))
 }
 
 /// A provider's listing (core.md §12 Feed providers page: every file it lists, or declares, with
@@ -2583,7 +2594,7 @@ async fn provider_listing(
     for row in page.items {
         match row {
             FileRow::Prefix(x) => prefixes.push(x),
-            FileRow::File(f) => items.push(f),
+            FileRow::File(f) => items.push(*f),
         }
     }
     let (p, module) = (p.clone(), model.modules.downloads.get(&p.module));

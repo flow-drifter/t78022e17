@@ -90,6 +90,7 @@ import {
   FeedParserNote,
   FeedPendingUpdateBanner,
   IncludedFilesNote,
+  NothingForDnsNote,
 } from "./feed-history";
 import { applicableModesForFeed, type FeedModeKey, FeedSettingsTab, MODE_LABELS } from "./feed-settings";
 import { FeedUsesSummary } from "./feed-uses";
@@ -1423,6 +1424,7 @@ function FeedOverviewTab({
         />
       )}
       {status?.parser && <FeedParserNote parser={status.parser} onInspectRun={onInspectRun} />}
+      {status?.nothing_for_dns && <NothingForDnsNote />}
       <IncludedFilesNote includes={status?.includes} />
 
       <QuickActions>

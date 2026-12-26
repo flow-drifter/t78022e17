@@ -1156,8 +1156,8 @@ async fn finish_feeds(
         .as_ref()
         .is_none_or(|new_state| module.as_ref().is_none_or(|m| m.retain_listing(new_state)));
     let singleton = module.as_ref().and_then(|m| m.fixed_file_for(&pdef.config));
-    // Auto-probe newly matched files (or retry-due error/empty/unrecognized files) for entries
-    // that omit `format`, using either the fresh listing or the cached stored listing so
+    // Auto-probe newly matched files (or retry-due ones without a format) for entries that omit
+    // `format`, using either the fresh listing or the cached stored listing so
     // unchanged repositories and >50-file batches never stall discovery.
     let mut probed_detected = false;
     if let (Some(m), Some(f)) = (&module, &fetched) {
@@ -1218,12 +1218,14 @@ async fn finish_feeds(
                         probed_detected = true;
                     }
                     Some(prev)
-                        if matches!(prev.outcome.as_str(), "error" | "empty" | "unrecognized")
-                            && prev
-                                .probed_at
-                                .as_deref()
-                                .and_then(crate::util::parse_ts)
-                                .is_none_or(|t| t <= retry_before) =>
+                        if matches!(
+                            prev.outcome.as_str(),
+                            "error" | "empty" | "unrecognized" | "unsupported"
+                        ) && prev
+                            .probed_at
+                            .as_deref()
+                            .and_then(crate::util::parse_ts)
+                            .is_none_or(|t| t <= retry_before) =>
                     {
                         retry_probe.push((prev.probed_at.clone(), s.file));
                     }
@@ -1764,7 +1766,8 @@ fn files_failing_spec(
                     .is_some_and(|(last, first)| {
                         Duration::try_from(last - first).unwrap_or_default() >= delay
                     });
-                f.error.is_some() && f.confirmed_format.is_none() && (f.over_limit || kept_failing)
+                // An unsupported file was read, and its error says what it is.
+                f.outcome == "error" && f.confirmed_format.is_none() && (f.over_limit || kept_failing)
             })
             .map(|(f, file)| (file, f))
             .collect();
@@ -1856,7 +1859,8 @@ async fn added_feed(
 #[derive(Clone, Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
 pub struct FileFormatProbe {
     pub file: String,
-    /// `detected`, `empty`, `ambiguous`, `unrecognized`, or `error`.
+    /// `detected`, `empty`, `ambiguous`, `unrecognized`, `unsupported` (a format Picket knows and doesn't
+    /// read, which `error` names), or `error`.
     pub outcome: String,
     pub detected_format: Option<String>,
     pub candidates: Vec<String>,
@@ -1904,9 +1908,9 @@ struct ProbeFailed {
     over_limit: bool,
 }
 
-/// Cooldown before auto-probing retries a file whose previous probe returned `error`, `empty`, or
-/// `unrecognized`, preventing full-file redownload loops while still recovering from transient
-/// failures or placeholder files.
+/// Cooldown before auto-probing retries a file whose previous probe returned `error`, `empty`,
+/// `unrecognized` or `unsupported`, preventing full-file redownload loops while still recovering from
+/// transient failures or placeholder files.
 const PROBE_RETRY_COOLDOWN: jiff::SignedDuration = jiff::SignedDuration::from_secs(3600);
 
 /// Probes up to `files` on `pdef` by downloading a sample through its download module inside the
@@ -2213,13 +2217,16 @@ async fn classify_outcome(
                 Ok((det, previews))
             })
             .await??;
-            let (outcome, detected_format) = match det.outcome {
+            let (outcome, detected_format, error) = match det.outcome {
                 picket_rules::detect::DetectOutcome::Detected(fmt) => {
-                    ("detected", Some(fmt.as_str().to_string()))
+                    ("detected", Some(fmt.as_str().to_string()), None)
                 }
-                picket_rules::detect::DetectOutcome::Empty => ("empty", None),
-                picket_rules::detect::DetectOutcome::Ambiguous => ("ambiguous", None),
-                picket_rules::detect::DetectOutcome::Unrecognized => ("unrecognized", None),
+                picket_rules::detect::DetectOutcome::Empty => ("empty", None, None),
+                picket_rules::detect::DetectOutcome::Ambiguous => ("ambiguous", None, None),
+                picket_rules::detect::DetectOutcome::Unrecognized => ("unrecognized", None, None),
+                picket_rules::detect::DetectOutcome::Unsupported(found) => {
+                    ("unsupported", None, Some(format!("it is {}", found.describe())))
+                }
             };
             Ok(FileFormatProbe {
                 file: file.to_owned(),
@@ -2228,7 +2235,7 @@ async fn classify_outcome(
                 candidates: det.candidates.iter().map(|f| f.as_str().to_string()).collect(),
                 addresses_only: det.addresses_only,
                 previews,
-                error: None,
+                error,
                 over_limit: false,
             })
         }
