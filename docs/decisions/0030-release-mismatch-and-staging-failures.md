@@ -153,6 +153,11 @@ running.
   switch took place.
 - A successful update, an install by hand, a result that blocks the release and a result for
   another release clear the count. A retryable failure keeps it.
+- While the count can't be read, the updater leaves the file alone and still restores the previous
+  release, but starts no attempt: the request fails at `stage` and can be retried. The same goes for a
+  release whose latest interruption can't be counted, before or after the previous release is back. That
+  interruption isn't counted later. A count that stays unreadable holds every offered release; installing
+  another version by hand clears it.
 - The edge reports the release it blocks. Core shows it on the edge's page and in the
   `edge_update_failed` alert. As with every blocked release, another offered release ends the block,
   and an operator can install the blocked one on the device with `picket-edge-update install`.
