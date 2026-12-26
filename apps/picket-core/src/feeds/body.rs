@@ -46,6 +46,19 @@ pub enum BodyError {
     TooLarge,
     #[error("cannot read the body: {0}")]
     Io(io::Error),
+    /// Core can't store what it read (500): its disk is full, say.
+    #[error("cannot store the body: {0}")]
+    Write(io::Error),
+}
+
+impl BodyError {
+    /// A failed write of what was read: past a size cap, or core's own fault.
+    pub fn write(e: io::Error) -> Self {
+        match BodyError::from(e) {
+            BodyError::Io(e) => BodyError::Write(e),
+            e => e,
+        }
+    }
 }
 
 impl From<io::Error> for BodyError {
