@@ -1672,7 +1672,8 @@ async fn parts_replay_against_their_own_heads() {
 }
 
 /// Blocks of one device under one domain share an alert. While it is open, a later block for a
-/// lesser reason doesn't take away its warning; once resolved, the next block sets it afresh.
+/// lesser reason takes away neither its warning nor what explains it, but counts and is in the
+/// history; once resolved, the next block sets it afresh.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_later_privacy_block_keeps_an_open_security_warning() {
     let s = Setup::new(None).await;
@@ -1699,8 +1700,21 @@ async fn a_later_privacy_block_keeps_an_open_security_warning() {
         s.alert(&key).await.expect("category_blocked")
     };
     assert_eq!(block(1, "q-priv").await["severity"], "info");
-    assert_eq!(block(2, "q-sec").await["severity"], "warning");
+    let warned = block(2, "q-sec").await;
+    assert_eq!(warned["severity"], "warning");
+    assert_eq!(warned["details"]["providers"][0]["provider"], "q-sec");
     let a = block(3, "q-priv").await;
+    assert_eq!(
+        (&a["title"], &a["details"]),
+        (&warned["title"], &warned["details"]),
+        "the warning still says what caused it"
+    );
+    let (_, history, _) = s.c.state.alerts.get(a["id"].as_i64().unwrap()).await.unwrap();
+    let by: Vec<Value> = history
+        .iter()
+        .map(|h| h.detail.as_ref().unwrap()["providers"][0]["provider"].clone())
+        .collect();
+    assert_eq!(by, ["q-priv", "q-sec", "q-priv"]);
     assert_eq!(
         (&a["severity"], &a["count"]),
         (&json!("warning"), &json!(3)),
@@ -1717,6 +1731,7 @@ async fn a_later_privacy_block_keeps_an_open_security_warning() {
         (&json!("info"), &json!("open")),
         "{a}"
     );
+    assert_eq!(a["details"]["providers"][0]["provider"], "q-priv", "{a}");
 }
 
 /// `category_blocked` for a block by a sync lookup (core.md §9 "Block alerts per profile";

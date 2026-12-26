@@ -2024,10 +2024,11 @@ fn lookup_blocked_in(
 /// Raises `category_blocked` for record `r`: keyed on (device, registrable domain), the device
 /// being [`evidence::group_of`] the record (an edge's stable key on its edge),
 /// warning when a `security` feed or provider blocked it, or an earlier block of the open alert,
-/// else info; `by` names the source in the title and `source` lists them in the details, with the record's time (`answered_at`) and
-/// UniFi evidence for the original query link. The evidence rule copies that device's records
-/// under the domain; the alert's `edge` is the record's, and it keeps the record's device context
-/// at its time.
+/// else info. While a security block's warning is open, a lesser block counts and joins the history,
+/// but the title and details stay those that explain the warning. `by` names the source in the title
+/// and `source` lists them in the details, with the record's time (`answered_at`) and UniFi evidence
+/// for the original query link. The evidence rule copies that device's records under the domain; the
+/// alert's `edge` is the record's, and it keeps the record's device context at its time.
 #[expect(
     clippy::too_many_arguments,
     reason = "one record's alert, raised in the caller's transaction"
@@ -2064,10 +2065,10 @@ fn raise_category_blocked_in(
     } else {
         Severity::Info
     };
-    let open = crate::alerts::Alerts::open_severity_in(tx, &key)?;
+    let open = alerts_mod::open_by_dedupe_keys(tx, std::slice::from_ref(&key))?.pop();
     let spec = RaiseSpec::new(
         "category_blocked",
-        open.map_or(severity, |open| severity.max(open)),
+        open.as_ref().map_or(severity, |open| severity.max(open.severity)),
         key,
         format!(
             "{} was blocked from {} by {by} its profile alerts on",
@@ -2084,7 +2085,11 @@ fn raise_category_blocked_in(
         ..Default::default()
     };
     let now = alerts.now_ts();
-    raise_record_security(alerts, tx, &spec, rule, r, &now, ch, new)
+    raise_record_security(alerts, tx, &spec, rule, r, &now, ch, new)?;
+    if let Some(open) = open.filter(|open| open.severity > severity) {
+        alerts.update_summary_in(tx, &spec.dedupe_key, &open.title, &open.details, ch)?;
+    }
+    Ok(())
 }
 
 /// `wire_mismatch` (core.md §6): keyed on the edge and the release that logged the record (the
