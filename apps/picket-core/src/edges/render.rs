@@ -2276,6 +2276,8 @@ mod tests {
     /// in the held config rather than keeping the old console.
     #[test]
     fn a_held_config_takes_the_rotated_controller_key() {
+        use picket_api::unifi::ControllerConfig;
+
         let (m, mut s) = (model(), state());
         let value = |revision: &str| Read::Value {
             value: "controller-key".into(),
@@ -2322,6 +2324,35 @@ mod tests {
             ("https://192.0.2.2", "g2", "r2")
         );
         assert_eq!(secrets["unifi"], "r2");
+
+        // One reached with another key, or trusted another way, takes over whole: the held one's key
+        // never goes to its address, nor does the held one's trust vouch for it.
+        s.secrets.insert("unifi2".into(), value("r9"));
+        for change in [
+            &(|c: &mut ControllerConfig| {
+                c.api_key = format!("{}unifi2}}", picket_lookup::secrets::SECRET_PREFIX);
+            }) as &dyn Fn(&mut ControllerConfig),
+            &|c| c.trust_store = Some("own".into()),
+            &|c| c.mozilla_roots = !c.mozilla_roots,
+            &|c| c.pin_sha256 = Some("ab".repeat(32)),
+        ] {
+            let mut now = ControllerConfig {
+                url: "https://192.0.2.3".into(),
+                ..controller.clone()
+            };
+            change(&mut now);
+            s.unifi_controller = Some(now.clone());
+            let out = keep(&m, "e-01", old.config.clone(), Targets::default(), &s).unwrap();
+            let mut sent = out.config.unifi.controller.unwrap();
+            let revision = if now.api_key == controller.api_key {
+                "r2"
+            } else {
+                "r9"
+            };
+            assert_eq!(sent.api_key_revision, revision);
+            sent.api_key_revision.clear();
+            assert_eq!(sent, now);
+        }
 
         // Replacing the controller when its secret is unavailable removes the old controller
         // instead of keeping the replaced console or sending the old key to the new one.

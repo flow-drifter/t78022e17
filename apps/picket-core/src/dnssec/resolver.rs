@@ -215,3 +215,20 @@ impl ChainResolver for GroupResolver {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reply_carries_the_querys_id_and_the_response_bit() {
+        let query = chain_query(&"example.com.".parse().unwrap(), RecordType::DS).unwrap();
+        assert!(!replies_to(&query, &query), "a query is no reply");
+        let mut reply = query.clone();
+        reply[2] |= 0x80;
+        assert!(replies_to(&reply, &query));
+        assert!(!replies_to(&reply[..11], &query));
+        reply[1] ^= 1;
+        assert!(!replies_to(&reply, &query), "another query's");
+    }
+}
