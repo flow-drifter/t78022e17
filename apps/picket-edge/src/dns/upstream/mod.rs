@@ -764,6 +764,7 @@ impl UpstreamPool {
     }
 
     /// True when every upstream of the group is unhealthy or confirmed unroutable (or it has none).
+    #[cfg(feature = "testkit")]
     pub fn group_down(&self, id: &str) -> bool {
         match self.group(id) {
             Some(g) => self.all_down(&g),

@@ -1715,6 +1715,7 @@ pub async fn queue_depth(state: &AppState) -> anyhow::Result<i64> {
 }
 
 /// Results by outcome (tests).
+#[cfg(feature = "testkit")]
 pub async fn results_by_outcome(state: &AppState) -> anyhow::Result<BTreeMap<String, i64>> {
     state
         .db

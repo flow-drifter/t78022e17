@@ -2328,6 +2328,7 @@ impl Feeds {
 
     /// When a pending import of the feed whose run failed or couldn't be queued runs again
     /// (tests).
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn import_retry_at(&self, feed: &str) -> Option<Timestamp> {
         self.with(|i| i.feeds.get(feed).and_then(|f| f.import_retry))
@@ -2567,6 +2568,7 @@ impl Feeds {
 
     /// Rebuilds every feed's learner from the stored history now, as core does at start and
     /// daily (tests).
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub async fn rebuild_learners_now(&self, state: &SharedState) {
         self.rebuild_learners(state).await;
