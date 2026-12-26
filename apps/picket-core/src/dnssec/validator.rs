@@ -54,8 +54,10 @@
 //! - **A signed zone without a DS** (issue #2503) is Insecure, also when its DNSKEY query gets no
 //!   record, which hickory 0.26.4 judges Bogus: a Bogus response is judged once more without the
 //!   signatures that didn't verify ([`unverified_removed`]), and an Insecure result is taken.
-//! - Trust anchors: hickory's built-in root KSKs (tests inject their own); its work limits
-//!   (KeyTrap, NSEC3 iterations) stay at their defaults.
+//! - **NSEC3 iterations**: up to [`MAX_NSEC3_ITERATIONS`] a proof is judged by what it proves; past them it
+//!   is Bogus.
+//! - Trust anchors: hickory's built-in root KSKs (tests inject their own); its other work limits
+//!   (KeyTrap) stay at their defaults.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -102,6 +104,9 @@ pub const MAX_CHAIN_EVIDENCE: usize = 16;
 pub const MEMO_ANSWERS: usize = 4096;
 /// Requests one validation may make (hickory bounds its depth; this bounds the breadth).
 pub const MAX_REQUESTS_PER_VALIDATION: u32 = 64;
+/// The most NSEC3 iterations a proof may have (RFC 9276 §3.2 lets a validator choose): hickory's hard limit.
+/// Below it a proof counts for what it proves.
+const MAX_NSEC3_ITERATIONS: u16 = 500;
 /// How often a DNSKEY or DS query answered with nothing is sent again. With a third of the replies empty,
 /// under 1 % of the checks still end with one.
 const EMPTY_RETRIES: usize = 4;
@@ -1316,8 +1321,6 @@ fn base32hex(hash: &[u8]) -> Vec<u8> {
 /// hickory verified count, all of one zone, and any doubt leaves the answer Bogus.
 fn opt_out_gap(q: &Query, m: &Message) -> bool {
     use hickory_net::proto::dnssec::rdata::NSEC3;
-    /// hickory's soft limit: past it the answer is Insecure or refused already.
-    const MAX_ITERATIONS: u16 = 100;
     if m.metadata.response_code != ResponseCode::NoError
         || !m.answers.is_empty()
         || q.query_type() == RecordType::DS
@@ -1352,7 +1355,7 @@ fn opt_out_gap(q: &Query, m: &Message) -> bool {
             && n.salt() == params.salt()
             && n.iterations() == params.iterations()
     };
-    if params.iterations() > MAX_ITERATIONS
+    if params.iterations() > MAX_NSEC3_ITERATIONS
         || !nsec3s.iter().all(sound)
         || m.authorities
             .iter()
@@ -2271,7 +2274,9 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
     // a proof by its query, not by the time it was judged against, so a chain proof judged as of
     // now must never stand in for a part judged as of the response's time.
     let fresh = || {
-        DnssecDnsHandle::with_trust_anchor(adapter.clone(), shared.anchors.clone()).validation_cache_size(64)
+        DnssecDnsHandle::with_trust_anchor(adapter.clone(), shared.anchors.clone())
+            .nsec3_iteration_limits(Some(MAX_NSEC3_ITERATIONS), Some(MAX_NSEC3_ITERATIONS))
+            .validation_cache_size(64)
     };
     let captured: Arc<Mutex<Vec<String>>> = Arc::default();
     let opts = DnsRequestOptions::default();
@@ -3063,7 +3068,7 @@ mod tests {
     /// every condition met. With any one of them missing the answer stays Bogus.
     #[test]
     fn an_opt_out_gap_needs_every_condition() {
-        const ITERATIONS: u16 = 0;
+        const ITERATIONS: u16 = 150;
         use hickory_net::proto::dnssec::Nsec3HashAlgorithm;
         use hickory_net::proto::dnssec::rdata::NSEC3;
         const ZONE: &str = "v4.zone.test.";

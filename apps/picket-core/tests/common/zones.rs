@@ -17,8 +17,10 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use hickory_proto::dnssec::crypto::Ed25519SigningKey;
-use hickory_proto::dnssec::rdata::{DNSKEY, DNSSECRData, DS, NSEC, RRSIG, SigInput};
-use hickory_proto::dnssec::{Algorithm, DigestType, PublicKey, PublicKeyBuf, SigningKey, TBS, TrustAnchors};
+use hickory_proto::dnssec::rdata::{DNSKEY, DNSSECRData, DS, NSEC, NSEC3, RRSIG, SigInput};
+use hickory_proto::dnssec::{
+    Algorithm, DigestType, Nsec3HashAlgorithm, PublicKey, PublicKeyBuf, SigningKey, TBS, TrustAnchors,
+};
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::{A, CNAME, MX, NS, NULL, SOA};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, SerialNumber};
@@ -725,6 +727,26 @@ impl World {
         }
         m.metadata.response_code = t.metadata.response_code;
         m
+    }
+
+    /// The only NSEC3 record, with its signature, of a zone `apex` whose one name with records is its apex.
+    pub fn nsec3_of_apex(&self, apex: &Name, iterations: u16, types: &[RecordType]) -> Vec<Record> {
+        let z = self.zones.iter().find(|z| z.apex == *apex).unwrap();
+        let hash = Nsec3HashAlgorithm::SHA1.hash(&[], apex, iterations).unwrap();
+        let data = NSEC3::try_new(
+            Nsec3HashAlgorithm::SHA1,
+            false,
+            iterations,
+            vec![],
+            hash.as_ref().to_vec(),
+            types.iter().copied(),
+        )
+        .unwrap();
+        let label = data.next_hashed_owner_name_base32().unwrap().to_string();
+        let owner = apex.prepend_label(label.as_str()).unwrap();
+        let record = rec(&owner, RData::DNSSEC(DNSSECRData::NSEC3(data)));
+        let sig = Self::sign(z, &owner, std::slice::from_ref(&record)).unwrap();
+        vec![record, sig]
     }
 
     /// The wildcard that synthesises `qname` (RFC 4592 §3.3.1): `*.` the closest encloser,

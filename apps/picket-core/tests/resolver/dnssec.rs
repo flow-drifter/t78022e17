@@ -2029,6 +2029,50 @@ async fn an_nxdomain_needs_its_zones_soa() {
     assert_eq!(s.outcome("gone3.test").await, "bogus", "a reply core fetched");
 }
 
+/// A denial by NSEC3 is judged by what it proves, also with more iterations than are recommended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_nsec3_denial_with_many_iterations_has_to_prove_it() {
+    let w = World::standard();
+    let types = [
+        RecordType::SOA,
+        RecordType::NS,
+        RecordType::DNSKEY,
+        RecordType::MX,
+        RecordType::RRSIG,
+    ];
+    let cases = [
+        ("NXDOMAIN", "gone.test.", RecordType::A, 150, "secure"),
+        ("NODATA", "test.", RecordType::A, 150, "secure"),
+        ("NODATA of a type it lists", "test.", RecordType::MX, 150, "bogus"),
+        ("few iterations", "test.", RecordType::MX, 5, "bogus"),
+        ("too many iterations", "gone.test.", RecordType::A, 501, "bogus"),
+    ];
+    for (what, qname, qtype, iterations, want) in cases {
+        let mut m = w.answer_message(&name(qname), qtype);
+        m.authorities.retain(|r| r.name == name("test."));
+        m.authorities.retain(|r| {
+            r.record_type() == RecordType::SOA
+                || matches!(&r.data, RData::DNSSEC(hickory_proto::dnssec::rdata::DNSSECRData::RRSIG(g))
+                    if g.input().type_covered == RecordType::SOA)
+        });
+        m.authorities
+            .extend(w.nsec3_of_apex(&name("test."), iterations, &types));
+        let s = Setup::new(None).await;
+        s.c.state.dnssec.set_trust_anchors(w.anchors());
+        s.c.state.dnssec.set_resolver(Arc::new(ZoneResolver(w.clone())));
+        let qname = qname.trim_end_matches('.');
+        s.post(s.logged(
+            qname,
+            &qtype.to_string(),
+            m.to_vec().unwrap(),
+            s.c.state.clock.now(),
+        ))
+        .await;
+        s.run().await;
+        assert_eq!(s.outcome(qname).await, want, "{what}");
+    }
+}
+
 /// Issue #2590: real replies for unsigned names that raised a false alert, under the real root keys: zones
 /// that answer NS with nothing at all, and an empty name in an NSEC3 opt-out range.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
