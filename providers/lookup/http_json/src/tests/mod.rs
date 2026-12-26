@@ -361,3 +361,11 @@ fn http_json_optional_self_test() {
     let e = serde_json::from_value::<Config>(unknown).unwrap_err().to_string();
     assert!(e.contains("unknown field `every`"), "{e}");
 }
+
+#[test]
+fn a_quoted_name_is_cut_between_characters() {
+    assert_eq!(super::cut("abc", 3), "abc");
+    assert_eq!(super::cut("abc", 2), "ab");
+    assert_eq!(super::cut("aäb", 2), "a");
+    assert_eq!(super::cut("ä", 1), "");
+}

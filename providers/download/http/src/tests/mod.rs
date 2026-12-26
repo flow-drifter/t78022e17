@@ -970,3 +970,13 @@ async fn cancellation_during_either_probe_leaves_the_method_open() {
         assert_eq!(srv.seen().len(), 2);
     }
 }
+
+#[test]
+fn a_date_line_regex_is_bounded() {
+    assert!(compile_regex(Some(&"a".repeat(MAX_REGEX))).unwrap().is_some());
+    assert!(compile_regex(Some(&"a".repeat(MAX_REGEX + 1))).is_err());
+    // Short, but large once compiled.
+    assert!(compile_regex(Some(r"\w{20}")).is_err());
+    assert!(compile_regex(Some(r"Updated: (\d{4}-\d{2}-\d{2})")).is_ok());
+    assert!(compile_regex(Some("(")).is_err());
+}
