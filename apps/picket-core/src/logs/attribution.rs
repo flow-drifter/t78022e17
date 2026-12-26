@@ -974,7 +974,20 @@ fn key_agrees(logged: Option<&str>, v: &Value, cands: &Candidates, res: &MatchRe
             return false;
         };
         match (m.how, v) {
-            (MatchHow::Pattern, _) => row.rule.key == logged,
+            (MatchHow::Pattern, _) if row.rule.key == logged => true,
+            // The edge blocks a listed address without a look at the patterns, also where one with
+            // `$important` or a condition ranks above it.
+            (MatchHow::Pattern, Value::Ip(ip)) => {
+                ip.is_ipv4()
+                    && logged_ip == Some(picket_rules::ip::canonical_ip(*ip))
+                    && m.level.is_some_and(|l| !l.is_allow())
+                    && res.matches.iter().any(|m| {
+                        matches!(m.role, Role::Decisive | Role::AlsoMatched)
+                            && m.how == MatchHow::IpRange
+                            && m.level == Some(picket_rules::flags::Level::Block)
+                    })
+            }
+            (MatchHow::Pattern, Value::Name(_)) => false,
             // An address hit logs the address, whatever rule decided (but a pattern).
             (_, Value::Ip(ip)) => logged_ip == Some(picket_rules::ip::canonical_ip(*ip)),
             (MatchHow::Key { .. }, Value::Name(_)) => {
