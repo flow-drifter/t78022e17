@@ -66,6 +66,10 @@ describe("UniFi write classification and validation", () => {
       kind: "queued",
       inFlight: true,
     });
+    const unsaved = makeWrite({ id: "w1", op, waits_for: "state_not_saved" });
+    const waiting = classifyUnifiWrite(unsaved, [unsaved], { edgeUnifi: activeEdge });
+    expect(waiting.kind).toBe("queued");
+    expect(waiting.detail).toContain("can't store its state");
 
     const accepted = makeWrite({ id: "w1", op, state: "accepted" });
     expect(classifyUnifiWrite(accepted, [accepted], { edgeUnifi: activeEdge })).toMatchObject({

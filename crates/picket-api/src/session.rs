@@ -978,6 +978,9 @@ pub mod condition_kind {
     /// The reader of connection names is switched on but hasn't worked steadily for two minutes. Detail
     /// `{"reason": …}` ([`super::NameReaderStatus::reason`]).
     pub const NAME_READER_DOWN: &str = "name_reader_down";
+    /// The edge can't write `state.json`: requested changes to UniFi and new redirect rules wait, and
+    /// a restart starts with what it stored last. Detail `{"reason": …}`: `no_room`, `read_only` or `write_failed`.
+    pub const STATE_NOT_SAVED: &str = "state_not_saved";
     pub const UPSTREAM_DOWN: &str = "upstream_down";
     pub const REDIRECT_MISSING: &str = "redirect_missing";
     pub const HELPER_UNREACHABLE: &str = "helper_unreachable";

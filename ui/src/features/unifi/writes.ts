@@ -403,7 +403,10 @@ export function classifyUnifiWrite(
       kind: "queued",
       label: "Queued for gateway",
       tone: "amber",
-      detail: "Queued for the gateway to send to the UniFi controller.",
+      detail:
+        write.waits_for === "state_not_saved"
+          ? "The gateway can't store its state, so this change waits until it can. Its alert says what to do. The request expires after 15 minutes."
+          : "Queued for the gateway to send to the UniFi controller.",
       inFlight: true,
       confirmedOnController: false,
     };
