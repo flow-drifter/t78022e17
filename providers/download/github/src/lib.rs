@@ -225,6 +225,17 @@ pub struct UrlFile {
     pub notice: Option<String>,
 }
 
+/// The branch and path at the end of a raw or blob URL: `<branch>/<path>` or
+/// `refs/heads/<branch>/<path>`.
+fn branch_and_path(rest: &[String]) -> Option<(String, String)> {
+    let (branch, path) = match rest {
+        [refs, heads, branch, path @ ..] if refs == "refs" && heads == "heads" => (branch, path),
+        [branch, path @ ..] => (branch, path),
+        [] => return None,
+    };
+    (!path.is_empty()).then(|| (branch.clone(), path.join("/")))
+}
+
 /// Maps a URL to a repository file (adding a feed by URL, providers.md §3).
 pub fn parse_url(url: &str) -> Result<UrlFile, String> {
     let u = Url::parse(url).map_err(|_| "the URL isn't a URL".to_string())?;
@@ -249,13 +260,7 @@ pub fn parse_url(url: &str) -> Result<UrlFile, String> {
             let [owner, repo, rest @ ..] = segs.as_slice() else {
                 return Err(bad());
             };
-            let (branch, path) = match rest {
-                [refs, heads, b, p @ ..] if refs == "refs" && heads == "heads" && !p.is_empty() => {
-                    (b.clone(), p.join("/"))
-                }
-                [b, p @ ..] if !p.is_empty() => (b.clone(), p.join("/")),
-                _ => return Err(bad()),
-            };
+            let (branch, path) = branch_and_path(rest).ok_or_else(bad)?;
             if fixed(&branch) {
                 return Err("a raw URL at a fixed commit never changes; use the branch's URL".into());
             }
@@ -269,20 +274,21 @@ pub fn parse_url(url: &str) -> Result<UrlFile, String> {
         }
         Some("github.com" | "www.github.com") => {
             let bad = || "a github.com URL is /<owner>/<repo>/blob/<branch>/<path>".to_string();
-            let [owner, repo, mode, branch, path @ ..] = segs.as_slice() else {
+            let [owner, repo, mode, rest @ ..] = segs.as_slice() else {
                 return Err(bad());
             };
-            if !(mode == "blob" || mode == "raw") || path.is_empty() {
+            if !(mode == "blob" || mode == "raw") {
                 return Err(bad());
             }
-            if fixed(branch) {
+            let (branch, path) = branch_and_path(rest).ok_or_else(bad)?;
+            if fixed(&branch) {
                 return Err("a URL at a fixed commit never changes; use the branch's URL".into());
             }
             UrlFile {
                 owner: owner.clone(),
                 repo: repo.clone(),
-                branch: Some(branch.clone()),
-                path: path.join("/"),
+                branch: Some(branch),
+                path,
                 notice: None,
             }
         }
