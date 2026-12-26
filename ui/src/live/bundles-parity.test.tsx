@@ -324,7 +324,7 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     expect(await screen.findByLabelText("Adblock Dropped Browser: dns")).toBeInTheDocument();
     expect(screen.queryByLabelText("Adblock Dropped Browser: ip")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Adblock Dropped Browser: browser")).not.toBeInTheDocument();
-    expect(screen.getByText(/This feed is disabled/i)).toBeInTheDocument();
+    expect(screen.getByText("The feed is off, but the entries it has stay in effect.")).toBeInTheDocument();
     expect(screen.getByText(/No effective rules from this feed will enter this bundle/i)).toBeInTheDocument();
 
     // Cancel reverts a draft Name edit cleanly without sending PUT.

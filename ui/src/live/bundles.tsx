@@ -822,7 +822,7 @@ function BundleMemberRow({
         </span>
       </label>
       {member && isDisabled && (
-        <small className="muted">This feed is disabled; its entries are omitted until re-enabled.</small>
+        <small className="muted">The feed is off, but the entries it has stay in effect.</small>
       )}
       {member && purpose !== "ids" && availableTypes.length > 0 && (
         <div className="chips">
