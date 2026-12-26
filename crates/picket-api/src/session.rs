@@ -817,6 +817,10 @@ pub struct UpstreamMetrics {
     pub skipped_reason: Option<String>,
 }
 
+/// Most lookup providers one heartbeat reports (`metrics.lookups`); core cuts a longer list. The
+/// edge reports its active providers first, then the totals of dropped ones while there is room.
+pub const MAX_LOOKUP_PROVIDERS: usize = 64;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LookupMetrics {

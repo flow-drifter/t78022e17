@@ -26,7 +26,7 @@ pub const MAX_CONDITIONS: usize = picket_api::session::MAX_CONDITIONS;
 pub const MAX_FLUSH_LOOKUPS: usize = 256;
 /// Upstreams an edge reports, a member of a routed group as `<upstream>@<group>` (#66).
 pub const MAX_UPSTREAMS: usize = picket_api::edge_limits::UPSTREAMS + picket_api::edge_limits::ROUTED_MEMBERS;
-pub const MAX_LOOKUP_PROVIDERS: usize = 64;
+pub const MAX_LOOKUP_PROVIDERS: usize = picket_api::session::MAX_LOOKUP_PROVIDERS;
 pub const MAX_COLD_BUNDLES: usize = 256;
 pub const MAX_REASONS: usize = 32;
 /// Timed firewall sets one heartbeat may report (`fw.sets`).
