@@ -35,6 +35,15 @@ Picket doesn't check that an upstream validates (there is no setting for it and 
 - **A validating upstream's refusal isn't routed around.** Its SERVFAIL for a bogus name is a
   well-formed answer: the client gets it, and the query doesn't move to another upstream
   (test `a_validating_upstreams_servfail_is_not_routed_around`).
+- **SERVFAIL and REFUSED are answers** (#2531). A group, `fastest` or `failover`, asks no other
+  member after either, and neither counts against the upstream's health: a group normally holds one
+  operator's addresses, and another of them would give the same answer. A group of several operators
+  therefore doesn't fall over to the next when the first refuses everything; that is accepted.
+  - REFUSED is often about the name. Cloudflare documents it for a domain whose own nameservers
+    refuse, and its filtering resolvers give it for blocked names of other types than A and AAAA.
+    Counted as a failure, a few broken domains could take every upstream out (as in #2501).
+  - SERVFAIL may be a failed DNSSEC check, and its extended error code doesn't reliably tell a broken
+    name from a broken resolver.
 - **CD is the client's.** A client that sets CD validates for itself (RFC 6840 §5.9): its CD goes
   upstream with the query, and the upstream returns data it may judge bogus. That answer is
   cached and coalesced apart (the cache and coalescing keys carry CD and the upstream DO), so it
