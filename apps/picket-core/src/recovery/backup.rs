@@ -599,6 +599,22 @@ pub fn hash_file(p: &Path) -> Result<(u64, String)> {
 mod tests {
     use super::*;
 
+    /// A backup holds one LAN CA: the files' root must be the one the database holds.
+    #[test]
+    fn no_backup_is_taken_with_two_lan_cas() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("core.db");
+        let mut c = rusqlite::Connection::open(&db).unwrap();
+        crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+        let add = "INSERT INTO lanca_roots(fingerprint, created_at) VALUES (?1, '2026-01-01T00:00:00Z')";
+        assert!(same_lanca_root(&db, "a").is_ok(), "none before the first start");
+        c.execute(add, ["a"]).unwrap();
+        assert!(same_lanca_root(&db, "a").is_ok());
+        assert!(same_lanca_root(&db, "b").is_err());
+        c.execute(add, ["b"]).unwrap();
+        assert!(same_lanca_root(&db, "a").is_err(), "a rotation isn't finished");
+    }
+
     /// Each form of a blob counts, with the listed files always there: an instance at the
     /// bound is refused before anything is linked.
     #[test]

@@ -858,6 +858,17 @@ impl crate::compiler::publication::Publication for CorePublication {
 mod tests {
     use super::*;
 
+    /// Under 2 GiB, or under a tenth of a large disk.
+    #[test]
+    fn low_space_is_a_size_or_a_share() {
+        const GIB: u64 = 1 << 30;
+        for (total, level) in [(5 * GIB, 2 * GIB), (20 * GIB, 2 * GIB), (500 * GIB, 50 * GIB)] {
+            assert_eq!(disk_low_level(total), level);
+            assert!(disk_low(level - 1, total), "{total}");
+            assert!(!disk_low(level, total), "{total}");
+        }
+    }
+
     #[tokio::test]
     async fn a_stalled_writer_keeps_the_upgrade_unconfirmed_for_rollback() {
         let dir = tempfile::tempdir().unwrap();

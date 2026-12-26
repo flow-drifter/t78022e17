@@ -103,3 +103,49 @@ pub(super) fn new_gen(tx: &Transaction<'_>, id: &str) -> Result<()> {
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A queue saved with another URL delivers nothing it received at its old one; one saved with
+    /// another name keeps what waits.
+    #[test]
+    fn a_retargeted_queues_messages_are_dropped() {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+        for (provider, queue) in [("p1", "q1"), ("p2", "q1"), ("p3", "q2")] {
+            c.execute(
+                "INSERT INTO feed_provider_sqs_messages(provider_id, seq, queue_id, message_id, body, received_at, byte_len)
+                 VALUES (?1, 1, ?2, 'm', '{}', '2026-01-01T00:00:00Z', 2)",
+                [provider, queue],
+            )
+            .unwrap();
+        }
+        let model = |name: &str, queue: &str| {
+            let q: SqsQueueDef = serde_json::from_value(serde_json::json!({
+                "id": "q1", "name": name,
+                "queue_url": format!("https://sqs.eu-west-1.amazonaws.com/123456789012/{queue}"),
+                "access_key_id": "id", "secret_access_key": "${secret:key}",
+            }))
+            .unwrap();
+            let mut m = Model::default();
+            m.sqs_queues.insert("q1".into(), q);
+            m
+        };
+        let old = model("Lists", "lists");
+        let mut left_after = |new: &Model| -> Vec<String> {
+            let tx = c.transaction().unwrap();
+            let now = jiff::Timestamp::UNIX_EPOCH;
+            SqsQueue::persist(&tx, now, &old, new, "q1", &mut Vec::new()).unwrap();
+            tx.prepare("SELECT provider_id FROM feed_provider_sqs_messages ORDER BY provider_id")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(left_after(&model("Renamed", "lists")), ["p1", "p2", "p3"]);
+        assert_eq!(left_after(&model("Lists", "other")), ["p3"]);
+    }
+}

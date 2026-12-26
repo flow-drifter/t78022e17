@@ -326,6 +326,37 @@ mod tests {
         );
     }
 
+    /// The same limits for Suricata signatures, which are counted apart.
+    #[test]
+    fn signatures_have_the_same_limits() {
+        let s = UpdateGates::default(); // changes: 50 %, 100 at least; drop: 99 %, from 100 on
+        for (added, removed, prev, held) in [
+            (3_500, 1_500, 10_000, false),
+            (3_500, 1_501, 10_000, true),
+            (60, 40, 100, false),
+            (60, 41, 100, true),
+        ] {
+            let gate = suricata_change_gate(&s, added, removed, prev);
+            assert_eq!(gate.is_some(), held, "+{added} -{removed} of {prev}");
+        }
+        for (added, removed, prev, refused) in [
+            (0, 989, 1_000, false),
+            (0, 990, 1_000, true),
+            (1, 990, 1_000, false),
+            (0, 99, 99, false),
+            (0, 100, 100, true),
+            (0, 0, 0, false),
+        ] {
+            let gate = suricata_drop_gate(&s, added, removed, prev);
+            assert_eq!(gate.is_some(), refused, "+{added} -{removed} of {prev}");
+        }
+        let off = UpdateGates {
+            reject_drop_ratio: None,
+            ..UpdateGates::default()
+        };
+        assert_eq!(suricata_drop_gate(&off, 0, 1_000, 1_000), None);
+    }
+
     /// A list of redirects alone, which feeds drop unless told to keep them, says so.
     #[test]
     fn a_run_with_too_few_entries_names_the_policy_that_dropped_them() {

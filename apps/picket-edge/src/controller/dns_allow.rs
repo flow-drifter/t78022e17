@@ -283,3 +283,147 @@ pub fn blocked_above(
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Which traffic an administrator's policy above Picket's drops: the first policy that matches
+    /// a network, port and protocol decides, and one that matches only some of it counts for that
+    /// alone.
+    #[test]
+    fn an_administrators_policy_blocks_what_it_matches() {
+        let z = ZoneRedirects {
+            zone: FirewallZone {
+                name: "Dmz".into(),
+                ..FirewallZone::default()
+            },
+            ids: BTreeSet::new(),
+            networks: BTreeMap::from([("n1".into(), "Lab".into()), ("n2".into(), "Guests".into())]),
+            ports: BTreeSet::from([5353, 5454]),
+        };
+        let policy = |change: Value| -> FirewallPolicy {
+            let mut p = json!({
+                "id": "admin", "name": "Ours", "enabled": true, "action": {"type": "BLOCK"},
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+            });
+            for (k, v) in change.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            serde_json::from_value(p).unwrap()
+        };
+        let order = ["admin".to_owned(), "picket".to_owned()];
+        let blocks = |change: Value| {
+            let p = policy(change);
+            blocked_above(&z, &order, &BTreeMap::from([("admin", &p)]), Some("picket"))
+                .into_iter()
+                .map(|b| {
+                    assert_eq!(b.zone.as_deref(), Some("Dmz"));
+                    assert!(b.why.contains("Ours"), "{}", b.why);
+                    (b.networks.join(","), b.ports.into_iter().collect::<Vec<_>>())
+                })
+                .next()
+        };
+        let all = Some(("Lab,Guests".to_owned(), vec![5353, 5454]));
+        let scope =
+            |filter: Value| json!({"ipProtocolScope": {"ipVersion": "IPV4", "protocolFilter": filter}});
+        let source = |filter: Value| json!({"source": {"trafficFilter": filter}});
+        let destination = |filter: Value| json!({"destination": {"trafficFilter": filter}});
+        let named = |name: &str, opposite: bool| {
+            scope(json!({"type": "NAMED_PROTOCOL", "protocol": {"name": name}, "matchOpposite": opposite}))
+        };
+        for blocking in [
+            json!({}),
+            json!({"action": {"type": "REJECT"}}),
+            json!({"connectionStateFilter": []}),
+            json!({"connectionStateFilter": ["ESTABLISHED", "NEW"]}),
+            json!({"schedule": {"mode": "ALWAYS"}}),
+            scope(json!({"type": "PRESET", "preset": {"name": "TCP_UDP"}})),
+            named("UDP", false),
+            named("ICMP", true),
+        ] {
+            assert_eq!(blocks(blocking.clone()), all, "{blocking}");
+        }
+        for harmless in [
+            json!({"enabled": false}),
+            json!({"action": {"type": "ALLOW"}}),
+            json!({"ipProtocolScope": {"ipVersion": "IPV6"}}),
+            json!({"connectionStateFilter": ["ESTABLISHED"]}),
+            json!({"schedule": {"mode": "EVERY_DAY"}}),
+            scope(json!({"type": "PRESET", "preset": {"name": "ICMP"}})),
+            named("ICMP", false),
+            source(json!({"type": "IP_ADDRESS"})),
+            source(json!({"type": "NETWORK", "networkFilter": {"networkIds": ["n1"]}, "portFilter": {}})),
+            source(
+                json!({"type": "NETWORK", "networkFilter": {"networkIds": ["n1"]}, "macAddressFilter": {}}),
+            ),
+            destination(json!({"type": "IP_ADDRESS"})),
+            destination(json!({"type": "PORT", "portFilter": {"items": [{"value": 53}]}})),
+        ] {
+            assert_eq!(blocks(harmless.clone()), None, "{harmless}");
+        }
+        for (part, networks, ports) in [
+            (
+                source(json!({"type": "NETWORK", "networkFilter": {"networkIds": ["n1"]}})),
+                "Lab",
+                vec![5353, 5454],
+            ),
+            (
+                source(
+                    json!({"type": "NETWORK", "networkFilter": {"networkIds": ["n1"], "matchOpposite": true}}),
+                ),
+                "Guests",
+                vec![5353, 5454],
+            ),
+            (
+                destination(
+                    json!({"type": "PORT", "portFilter": {"items": [{"start": 5400, "stop": 5454}]}}),
+                ),
+                "Lab,Guests",
+                vec![5454],
+            ),
+            (
+                destination(
+                    json!({"type": "PORT", "portFilter": {"items": [{"value": 5454}], "matchOpposite": true}}),
+                ),
+                "Lab,Guests",
+                vec![5353],
+            ),
+        ] {
+            assert_eq!(blocks(part.clone()), Some((networks.to_owned(), ports)), "{part}");
+        }
+        // An allow above a block lets through what it matches, and only that.
+        let allow = |filter: Value| {
+            policy(json!({
+                "action": {"type": "ALLOW"},
+                "ipProtocolScope": {"ipVersion": "IPV4", "protocolFilter": filter},
+                "source": {"trafficFilter": {"type": "NETWORK", "networkFilter": {"networkIds": ["n1"]}}},
+            }))
+        };
+        let lab = allow(Value::Null);
+        let lab_udp = allow(json!({"type": "NAMED_PROTOCOL", "protocol": {"name": "UDP"}}));
+        let all_networks = policy(json!({"action": {"type": "ALLOW"}}));
+        let block = policy(json!({}));
+        for (first, networks) in [
+            (&lab, vec!["Guests"]),
+            (&lab_udp, vec!["Lab", "Guests"]), // the Lab's TCP is still dropped
+            (&all_networks, vec![]),
+        ] {
+            let order = ["first".to_owned(), "admin".to_owned(), "picket".to_owned()];
+            let policies = BTreeMap::from([("first", first), ("admin", &block)]);
+            let out = blocked_above(&z, &order, &policies, Some("picket"));
+            let blocked: Vec<_> = out.iter().flat_map(|b| &b.networks).collect();
+            assert_eq!(blocked, networks);
+        }
+        // Picket's own policy comes first: what is below it doesn't matter.
+        let p = policy(json!({}));
+        let below = ["picket".to_owned(), "admin".to_owned()];
+        let policies = BTreeMap::from([("admin", &p)]);
+        assert!(blocked_above(&z, &below, &policies, Some("picket")).is_empty());
+        // Without a policy of Picket's, what no policy allows is dropped too.
+        let out = blocked_above(&z, &below, &BTreeMap::from([("admin", &lab)]), None);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].networks, ["Guests"]);
+    }
+}

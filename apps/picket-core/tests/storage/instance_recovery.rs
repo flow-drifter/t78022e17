@@ -1018,6 +1018,18 @@ async fn invalid_backups_are_refused_and_change_nothing() {
         repack(&d, &m, |_| {}),
         "doesn't open with its secrets.key",
     ));
+    // A database that holds another LAN CA than the files.
+    let (d, m) = fresh("lan-ca");
+    let n = rusqlite::Connection::open(d.join("data/core.db"))
+        .unwrap()
+        .execute("UPDATE lanca_roots SET fingerprint = 'another'", [])
+        .unwrap();
+    assert_eq!(n, 1, "the instance has a LAN CA");
+    cases.push((
+        "LAN CA",
+        repack(&d, &m, |_| {}),
+        "LAN CA files aren't the root its database holds",
+    ));
     // An administrator secret copied under the same name isn't a provider secret.
     let (d, m) = fresh("provider-secret");
     rusqlite::Connection::open(d.join("data/core.db"))
