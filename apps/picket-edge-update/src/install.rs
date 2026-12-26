@@ -241,7 +241,17 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
 /// keeps the alert for a failed update open until a later result is good. An older release settles
 /// nothing, as the one that failed still isn't installed.
 fn settle_failed_update(bin: &Dir, sys: &dyn System, rep: &mut InstallReport) {
-    let results = result::read_all(bin);
+    let results = match result::read_all(bin) {
+        Ok(results) => results,
+        Err(e) => {
+            rep.warnings.push(format!(
+                "can't read {}/{}: {e}; a failed update stays reported until install is run again",
+                LAYOUT.bin_dir,
+                result::NAME
+            ));
+            return;
+        }
+    };
     let Some(last) = results.last() else { return };
     // A failure that names no release blocks none.
     let settles = last.version.is_empty()
