@@ -632,6 +632,66 @@ mod tests {
         assert_eq!(probe.calls.load(Ordering::Relaxed), 2);
     }
 
+    #[test]
+    fn a_result_without_an_answer_is_not_kept() {
+        let probe = ScriptedProbe::new(|_| RouteStatus::Unknown);
+        let routes = RouteSelector::with_probe(probe.clone() as Arc<dyn RouteProbe>);
+        let dst: IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(routes.check(dst), RouteStatus::Unknown);
+        assert_eq!(routes.check(dst), RouteStatus::Unknown);
+        assert_eq!(probe.calls.load(Ordering::Relaxed), 2);
+    }
+
+    /// Only routes the kernel says lead nowhere are skipped; anything else is tried.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_kernels_route_answers_are_told_apart() {
+        use RouteSkipReason as Skip;
+        use netlink_packet_core::{ErrorMessage, NetlinkPayload};
+        use netlink_packet_route::{
+            RouteNetlinkMessage,
+            route::{RouteMessage, RouteType},
+        };
+        let (v4, v6): (IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap());
+        for (kind, want) in [
+            (RouteType::Unicast, RouteStatus::Routable),
+            (RouteType::Local, RouteStatus::Routable),
+            (
+                RouteType::Unreachable,
+                RouteStatus::Unreachable(Skip::DestinationUnreachable),
+            ),
+            (
+                RouteType::Prohibit,
+                RouteStatus::Unreachable(Skip::RouteProhibited),
+            ),
+            (
+                RouteType::BlackHole,
+                RouteStatus::Unreachable(Skip::RouteBlackholed),
+            ),
+            (RouteType::Throw, RouteStatus::Unknown),
+        ] {
+            let mut route = RouteMessage::default();
+            route.header.kind = kind;
+            let reply = NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route));
+            assert_eq!(classify_route_reply(v4, reply), want, "{kind:?}");
+        }
+        for (errno, ip, want) in [
+            (101, v4, RouteStatus::Unreachable(Skip::NoIpv4Route)),
+            (101, v6, RouteStatus::Unreachable(Skip::NoIpv6Route)),
+            (97, v6, RouteStatus::Unreachable(Skip::NoIpv6Route)),
+            (113, v4, RouteStatus::Unreachable(Skip::DestinationUnreachable)),
+            (1, v4, RouteStatus::Unknown),
+        ] {
+            let mut error = ErrorMessage::default();
+            error.code = std::num::NonZeroI32::new(-errno);
+            assert_eq!(
+                classify_route_reply(ip, NetlinkPayload::Error(error)),
+                want,
+                "{errno}"
+            );
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn system_probe_finds_loopback_route() {

@@ -261,6 +261,50 @@ mod tests {
         );
     }
 
+    /// The HTTP client sends the greeting, the credentials and the request from one 262-byte
+    /// buffer: 253 of them for the credentials and the destination.
+    #[cfg(feature = "http-client")]
+    #[test]
+    fn a_handshake_that_just_fits_is_taken() {
+        let fits = |credentials: Option<(usize, usize)>, url: &str| {
+            Socks5::new(
+                "127.0.0.1:1080".parse().unwrap(),
+                credentials.map(|(u, p)| ("u".repeat(u), "p".repeat(p))),
+            )
+            .unwrap()
+            .validate_http_destination(&url.parse().unwrap())
+            .is_ok()
+        };
+        // 3 for the credentials' framing, 1 for a name's length.
+        for (sum, url) in [
+            (253 - 3 - 4, "https://192.0.2.1"),
+            (253 - 3 - 16, "https://[2001:db8::1]"),
+            (253 - 3 - 1 - 12, "https://example.test"),
+        ] {
+            assert!(fits(Some((100, sum - 100)), url), "{url}");
+            assert!(!fits(Some((100, sum - 99)), url), "{url}");
+        }
+        assert!(fits(None, "https://example.test"));
+    }
+
+    /// A destination the proxy's rules refuse isn't a proxy that failed.
+    #[test]
+    fn reply_codes_say_who_refused() {
+        assert!(socks_reply(0, 853).is_ok());
+        for code in 1..=9 {
+            let e = socks_reply(code, 853).unwrap_err();
+            let (refused, unknown) = (
+                matches!(e, ProxyError::DestinationRefused { .. }),
+                matches!(e, ProxyError::Protocol(_)),
+            );
+            assert_eq!(
+                (refused, unknown),
+                (matches!(code, 2 | 7 | 8), code == 9),
+                "{code}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn stream_authenticates_full_length_credentials_and_requires_the_selected_method() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
