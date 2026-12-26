@@ -278,6 +278,54 @@ impl AllowsStore {
         f.bound()
     }
 
+    /// Whether a restart may find a file: also if that can't be told.
+    fn may_be_read_again(&self) -> bool {
+        match std::fs::metadata(&self.path) {
+            Ok(m) => m.is_file(),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
+    /// Notes that `pairs` are about to open for `device`, unless its allows list them: if it stops before
+    /// one does, or that allow ends meanwhile, the next start still knows that no DNS answer opened
+    /// them. After an error nothing may open. With `hold` a failed write is none while a restart
+    /// would find no file, and so trust no entry; the note is then written later.
+    pub fn note_opening(&self, device: &str, pairs: &[Pair], hold: bool) -> Result<()> {
+        let _g = self.write.lock().unwrap_or_else(PoisonError::into_inner);
+        let cur = self.current.load();
+        let listed: HashSet<Closing> = opened(&cur.allows).filter(|c| *c.device == *device).collect();
+        let device: Arc<str> = device.into();
+        let opening = pairs.iter().map(|&(src, dst)| Closing {
+            device: Arc::clone(&device),
+            src,
+            dst,
+        });
+        let opening: HashSet<Closing> = opening.filter(|c| !listed.contains(c)).collect();
+        if opening.is_empty() {
+            return Ok(());
+        }
+        // Also where one was noted before: a reconcile under way may have found it gone.
+        let mut f = AllowsFile::clone(&cur);
+        let noted = f.closing.len();
+        f.closing.retain(|c| !opening.contains(c));
+        let known = noted - f.closing.len() == opening.len() && !self.dirty();
+        f.closing.extend(opening);
+        f.version = 1;
+        let f = f.bound();
+        if known {
+            self.current.store(Arc::new(f));
+        } else if !hold {
+            self.write_file(&f)?;
+            self.current.store(Arc::new(f));
+        } else if !self.hold(f) && self.stale() && self.may_be_read_again() {
+            return Err(anyhow!(
+                "{} can be neither written nor moved: no further address gets the allow",
+                self.path.display()
+            ));
+        }
+        Ok(())
+    }
+
     fn save(&self, f: AllowsFile) -> Result<()> {
         let f = self.closing(f);
         self.write_file(&f)?;
@@ -300,7 +348,10 @@ impl AllowsStore {
 
     /// Publishes a held update under `write`, retaining it in memory if the file lags.
     fn save_held(&self, f: AllowsFile) -> bool {
-        let f = self.closing(f);
+        self.hold(self.closing(f))
+    }
+
+    fn hold(&self, f: AllowsFile) -> bool {
         let landed = self.write_held(&f).inspect_err(|e| {
             tracing::warn!(
                 "{}; the change holds in memory and the write is retried",
@@ -659,6 +710,11 @@ pub(crate) mod tests {
         }));
     }
 
+    /// Keeps `store` from writing until the guard goes.
+    pub fn block(store: &AllowsStore) -> std::sync::MutexGuard<'_, ()> {
+        store.write.lock().unwrap()
+    }
+
     #[test]
     fn persists_ends_and_logs() {
         let d = tempfile::tempdir().unwrap();
@@ -800,6 +856,32 @@ pub(crate) mod tests {
         );
     }
 
+    /// Where a restart would read the file without the note, nothing may open, however often it is asked.
+    #[test]
+    fn nothing_opens_while_a_restart_would_not_know_of_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("allows.json");
+        let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
+        let s = AllowsStore::load(&p, logs.clone());
+        let a = allow("a-1", AllowKind::Ip, 3600);
+        s.upsert(a.clone()).unwrap();
+        let mode = |m| std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(m)).unwrap();
+        let pair: Pair = (
+            "192.168.1.141".parse().unwrap(),
+            "100.100.100.100".parse().unwrap(),
+        );
+        mode(0o500);
+        for hold in [false, true, true, false] {
+            s.note_opening(&a.device, &[pair], hold).unwrap_err();
+        }
+        mode(0o700);
+        s.note_opening(&a.device, &[pair], true).unwrap();
+        let closing = AllowsStore::load(&p, logs).snapshot().closing.clone();
+        assert_eq!(closing.len(), 1);
+        assert_eq!((closing[0].src, closing[0].dst), pair);
+    }
+
     /// What an allow opened is remembered until the firewall is seen without it, or an allow of the same
     /// device lists it again.
     #[test]
@@ -837,6 +919,12 @@ pub(crate) mod tests {
         s.settle(&s.snapshot(), &HashSet::from([pair("192.168.1.140")]))
             .unwrap();
         assert_eq!(closing(), [is("192.168.1.140")], "still there");
+        // About to open again, after the firewall was read without it.
+        let read = s.snapshot();
+        s.note_opening(&a.device, &[pair("192.168.1.140")], false)
+            .unwrap();
+        s.settle(&read, &HashSet::new()).unwrap();
+        assert_eq!(closing(), [is("192.168.1.140")]);
         s.upsert(a.clone()).unwrap();
         assert!(closing().is_empty(), "an allow lists it");
     }

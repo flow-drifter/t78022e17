@@ -895,6 +895,30 @@ fn retime_to(edge: &Edge, device: &str, keys: &[FwKey], end: Timestamp, now: Tim
     }
 }
 
+/// [`crate::allows::AllowsStore::note_opening`] off the async worker threads.
+async fn note_opening(
+    edge: &Edge,
+    device: &str,
+    pairs: Vec<(IpAddr, IpAddr)>,
+    hold: bool,
+) -> Result<(), String> {
+    let (allows, device) = (Arc::clone(&edge.allows), device.to_owned());
+    let noted = tokio::task::spawn_blocking(move || allows.note_opening(&device, &pairs, hold)).await;
+    if hold && edge.allows.dirty() {
+        edge.allows.spawn_flush();
+    }
+    noted
+        .map_err(crate::diag::cap)?
+        .map_err(|e| crate::diag::cap_chain(&e))
+}
+
+/// The refusal of a change that `allows.json` didn't take.
+fn unstored(e: String) -> Refusal {
+    let full = e.contains("allow store full") || e.contains("persistence limit");
+    let code = if full { "limit" } else { "storage" };
+    Refusal::new(StatusCode::SERVICE_UNAVAILABLE, code, e, None)
+}
+
 /// Stored allows follow the device. The firewall finds the actual interfaces
 /// when revoking or re-timing their keys, and verifies placement on replay.
 pub fn allow_keys(a: &StoredAllow) -> Vec<FwKey> {
@@ -1893,14 +1917,24 @@ impl Bypass {
         plans: &mut [Plan],
         plan_entries: &[Option<usize>],
     ) -> Result<Vec<BatchGrant>, Refusal> {
+        let needs_grant = |plan: &Plan| match plan {
+            Plan::Create(a) => a.kind == AllowKind::Ip,
+            Plan::Retime { old, new } => new.kind == AllowKind::Ip && new.expires_at >= old.expires_at,
+            Plan::Revoke(_) => false,
+        };
+        let opening: Vec<(IpAddr, IpAddr)> = plans
+            .iter()
+            .filter(|p| needs_grant(p))
+            .flat_map(|p| match p {
+                Plan::Create(a) | Plan::Retime { new: a, .. } => allow_keys(a),
+                Plan::Revoke(_) => Vec::new(),
+            })
+            .filter_map(|k| Some((k.src?, k.dst)))
+            .collect();
+        note_opening(edge, text, opening, false).await.map_err(unstored)?;
         let mut granted: Vec<BatchGrant> = Vec::new();
         for idx in 0..plans.len() {
-            let needs_grant = match &plans[idx] {
-                Plan::Create(a) => a.kind == AllowKind::Ip,
-                Plan::Retime { old, new } => new.kind == AllowKind::Ip && new.expires_at >= old.expires_at,
-                Plan::Revoke(_) => false,
-            };
-            if !needs_grant {
+            if !needs_grant(&plans[idx]) {
                 continue;
             }
             let entry = plan_entries[idx];
@@ -2197,13 +2231,9 @@ impl Bypass {
             .map_err(crate::diag::cap)
             .and_then(|r| r.map_err(|e| crate::diag::cap_chain(&e)));
         if let Err(e) = r {
+            // What the note above says of them stays until the firewall is seen without them.
             undo_grants(edge, &granted);
-            let code = if e.contains("allow store full") || e.contains("persistence limit") {
-                "limit"
-            } else {
-                "storage"
-            };
-            return Err(Refusal::new(StatusCode::SERVICE_UNAVAILABLE, code, e, None));
+            return Err(unstored(e));
         }
         drop_moved_after_write(edge, upserts.iter_mut().map(|(a, _)| a));
         drop_moved_after_write(edge, shortened.iter_mut());
@@ -3110,6 +3140,26 @@ impl Bypass {
         if added.is_empty() || secs_left(n.expires_at, self.now()).is_none() {
             return None;
         }
+        let helper_epoch = edge.fw.helper_ready_epoch();
+        if edge.fw.needed() && !edge.fw.helper_grant_ready() {
+            let deferred = vec![SourceGrantOutcome::DeferredHelper(helper_epoch)];
+            return Some(Self::collect_source_outcomes(&n.allow_id, deferred));
+        }
+        // Before any opens: this may run without `ops`, and the allow may end before it lists them.
+        if edge.fw.needed() {
+            let opening = added.iter().map(|x| (x.to_canonical(), ip.to_canonical()));
+            if let Err(e) = note_opening(edge, &n.device, opening.collect(), true).await {
+                tracing::warn!("allow {}: {e}", n.allow_id);
+                let deferred = vec![SourceGrantOutcome::DeferredTimeout(helper_epoch)];
+                return Some(Self::collect_source_outcomes(&n.allow_id, deferred));
+            }
+        }
+        // It may have ended or been shortened during that.
+        let stored = edge.allows.snapshot();
+        let stored = stored.allows.iter().find(|a| a.allow_id == n.allow_id)?;
+        let mut n = n.clone();
+        n.expires_at = n.expires_at.min(stored.expires_at);
+        let n = &n;
         let results = futures_util::future::join_all(
             added
                 .iter()
@@ -9104,6 +9154,7 @@ pub(crate) mod tests {
             .expect("the retry's Ensure")
             .unwrap();
         assert!(slow.is_ensure() && slow.key() == v4_pair_key(src_new, dst_a));
+        assert_eq!(closing_after_restart(&edge), [(src_new, dst_a)]);
 
         // The slow ack is still outstanding: device B revokes its allow.
         let revoked = tokio::time::timeout(
@@ -9130,6 +9181,7 @@ pub(crate) mod tests {
         assert!(del.is_delete() && del.key() == v4_pair_key(src_b, dst_b));
         del.ack_ok();
         assert!(!edge.fw.holds_allow(dev_b, &v4_pair_key(src_b, dst_b)));
+        assert_eq!(closing_after_restart(&edge), [(src_new, dst_a), (src_b, dst_b)]);
 
         slow.ack_ok();
         tokio::time::timeout(Duration::from_secs(2), retry)
@@ -9144,6 +9196,172 @@ pub(crate) mod tests {
             .unwrap();
         assert!(a.addresses.contains(&src_new.to_string()));
         assert!(edge.fw.holds_allow(dev_a, &v4_pair_key(src_new, dst_a)));
+        assert_eq!(
+            closing_after_restart(&edge),
+            [(src_b, dst_b)],
+            "the allow lists it"
+        );
+    }
+
+    /// What `allows.json` says must still be closed.
+    fn closing_after_restart(edge: &Edge) -> Vec<(IpAddr, IpAddr)> {
+        let logs = crate::logs::LogProducer::new("b".into(), Arc::default()).0;
+        let stored = crate::allows::AllowsStore::load(&edge.layout.allows_json(), logs).snapshot();
+        stored.closing.iter().map(|c| (c.src, c.dst)).collect()
+    }
+
+    /// An allow that ends while the entry of its new address is on its way: a start before the delete
+    /// lands takes that entry for no DNS answer's.
+    #[tokio::test]
+    async fn an_entry_opened_for_an_allow_that_ended_meanwhile_is_remembered() {
+        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:78").unwrap();
+        let dev = "aa:bb:cc:dd:ee:78";
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        let src_new: IpAddr = "192.168.1.20".parse().unwrap();
+        let dst: IpAddr = "93.184.216.183".parse().unwrap();
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge_with_fw_tuning(
+            &cfg,
+            crate::firewall::FwTuning {
+                allow_ack: Duration::from_secs(30),
+                ..crate::firewall::FwTuning::default()
+            },
+        );
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        edge.neighbours.replace_on(&on_br0(&[(src, mac), (src_new, mac)]));
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        edge.allows
+            .upsert(test_ip_allow("a-1", dev, src, dst, now, 1800))
+            .unwrap();
+        // Nothing can open yet, so nothing is noted.
+        bypass.retry_timed_out_expansions(&edge).await;
+        assert!(closing_after_restart(&edge).is_empty());
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
+            .expect("manual backend available");
+        seed_initial_grants(&edge, &mut backend, dev, src, &[(dst, 1800)]).await;
+        let (b, e) = (Arc::clone(&bypass), Arc::clone(&edge));
+        let retry = tokio::spawn(async move { b.retry_timed_out_expansions(&e).await });
+        let wait = Duration::from_secs(5);
+        let ensure = tokio::time::timeout(wait, backend.recv()).await.unwrap().unwrap();
+        assert!(ensure.is_ensure() && ensure.key() == v4_pair_key(src_new, dst));
+        assert_eq!(
+            bypass.revoke(&edge, &["a-1".into()], "core").await.unwrap().len(),
+            1
+        );
+        ensure.ack_ok();
+        tokio::time::timeout(wait, retry).await.unwrap().unwrap();
+        assert!(!edge.fw.holds_allow(dev, &v4_pair_key(src_new, dst)));
+        // No delete reached the helper yet.
+        let mut left = closing_after_restart(&edge);
+        left.sort();
+        assert_eq!(left, [(src, dst), (src_new, dst)]);
+    }
+
+    /// An allow that ends while its new address is being noted opens nothing there.
+    #[tokio::test]
+    async fn an_allow_that_ends_while_its_new_address_is_noted_opens_nothing() {
+        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:7a").unwrap();
+        let dev = "aa:bb:cc:dd:ee:7a";
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        let src_new: IpAddr = "192.168.1.20".parse().unwrap();
+        let dst: IpAddr = "93.184.216.185".parse().unwrap();
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
+            .expect("manual backend available");
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        edge.neighbours.replace_on(&on_br0(&[(src, mac), (src_new, mac)]));
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        edge.allows
+            .upsert(test_ip_allow("a-1", dev, src, dst, now, 1800))
+            .unwrap();
+        seed_initial_grants(&edge, &mut backend, dev, src, &[(dst, 1800)]).await;
+        let mut retry = std::pin::pin!(bypass.retry_timed_out_expansions(&edge));
+        {
+            let _blocked = crate::allows::tests::block(&edge.allows);
+            // Up to the wait for the note.
+            assert!(futures_util::FutureExt::now_or_never(retry.as_mut()).is_none());
+            assert!(backend.try_recv().is_err());
+            crate::allows::tests::hold(&edge.allows, vec![]);
+        }
+        tokio::time::timeout(Duration::from_secs(5), retry).await.unwrap();
+        assert!(backend.try_recv().is_err(), "nothing went to the helper");
+        assert_eq!(closing_after_restart(&edge), [(src_new, dst)]);
+    }
+
+    /// The same for a new allow that the firewall took and the file didn't, and a note that can't be
+    /// written opens nothing.
+    #[tokio::test]
+    async fn a_new_allows_entry_is_noted_before_it_opens() {
+        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:79").unwrap();
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        let dst: IpAddr = "93.184.216.184".parse().unwrap();
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, rt) = build_offline_test_edge_with_fw_tuning(
+            &cfg,
+            crate::firewall::FwTuning {
+                allow_ack: Duration::from_secs(30),
+                ..crate::firewall::FwTuning::default()
+            },
+        );
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
+            .expect("manual backend available");
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        edge.neighbours.replace_on(&on_br0(&[(src, mac)]));
+        let change = || {
+            let (b, e, rt) = (Arc::clone(&bypass), Arc::clone(&edge), Arc::clone(&rt));
+            tokio::spawn(async move {
+                let end = unix(Timestamp::now()) + 600;
+                let entry = serde_json::json!({"ip": dst.to_string(), "expires_at": end});
+                let entries = vec![serde_json::from_value(entry).unwrap()];
+                let key = DeviceKey::Mac(mac);
+                b.change(&e, &rt, &key, (src, None), entries, false, "extension")
+                    .await
+            })
+        };
+        let wait = Duration::from_secs(5);
+        let path = edge.layout.allows_json();
+        let asked = change();
+        let ensure = tokio::time::timeout(wait, backend.recv()).await.unwrap().unwrap();
+        assert_eq!(closing_after_restart(&edge), [(src, dst)]);
+        // From now on the file takes no writes, not even root's.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("x")).unwrap();
+        ensure.ack_ok();
+        let refused = tokio::time::timeout(wait, asked)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refused.code, "storage");
+        assert_eq!(edge.allows.snapshot().closing.len(), 1);
+        let delete = tokio::time::timeout(wait, backend.recv()).await.unwrap().unwrap();
+        assert!(delete.is_delete());
+        delete.ack_ok();
+
+        // Another destination: nothing goes to the helper without the note.
+        edge.allows
+            .settle(&edge.allows.snapshot(), &std::collections::HashSet::new())
+            .unwrap_err();
+        std::fs::remove_dir_all(&path).unwrap();
+        edge.allows
+            .settle(&edge.allows.snapshot(), &std::collections::HashSet::new())
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(path.join("x")).unwrap();
+        let refused = tokio::time::timeout(wait, change())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refused.code, "storage");
+        assert!(backend.try_recv().is_err());
     }
 
     /// A change that extends the allow while a timeout retry awaits its slow ack keeps its
