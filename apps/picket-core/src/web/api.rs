@@ -609,6 +609,11 @@ struct SecretPutQuery {
     /// When set, refuse with `409 secret_changed` unless a local secret exists with this revision.
     #[serde(default)]
     revision: Option<String>,
+    /// With `revision` and a new `display_name`: the display name the client read, left out when
+    /// there was none. Refuse with `409 secret_changed` when the secret has another one now: a
+    /// rename doesn't change the revision.
+    #[serde(default)]
+    base_display_name: Option<String>,
 }
 
 async fn put_secret(
@@ -618,6 +623,11 @@ async fn put_secret(
     ApiQuery(q): ApiQuery<SecretPutQuery>,
     ApiJson(body): ApiJson<SecretValue>,
 ) -> ApiResult<Json<SecretMeta>> {
+    let display_name = q.base_display_name;
+    let base = q.revision.map(|revision| store::SecretBase {
+        revision,
+        display_name,
+    });
     let meta = s
         .config
         .update_secret(
@@ -625,7 +635,7 @@ async fn put_secret(
             body.value,
             body.display_name,
             q.create_only,
-            q.revision,
+            base,
             actor(peer),
         )
         .await?;

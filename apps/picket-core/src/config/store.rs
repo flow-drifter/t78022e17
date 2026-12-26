@@ -1199,6 +1199,15 @@ pub fn apply_settings_from(
     Ok(new)
 }
 
+/// A local secret as the client read it, which a write names to be refused once it has changed.
+#[derive(Clone, Debug, Default)]
+pub struct SecretBase {
+    pub revision: String,
+    /// `None` when it had no display name. Compared only when the write sets the display name: one
+    /// that only sets the value keeps it.
+    pub display_name: Option<String>,
+}
+
 /// Payload and concurrency preconditions checked inside the [`update_secret`] transaction.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SecretUpdate<'a> {
@@ -1206,8 +1215,8 @@ pub struct SecretUpdate<'a> {
     pub display_name: Option<Option<&'a str>>,
     /// Refuse with `409 secret_exists` if a local secret with this key already exists.
     pub create_only: bool,
-    /// Refuse with `409 secret_changed` unless a local secret exists with this exact revision.
-    pub expected_revision: Option<&'a str>,
+    /// Refuse with `409 secret_changed` unless a local secret exists as this names it.
+    pub base: Option<&'a SecretBase>,
 }
 
 /// Creates or updates a local secret's value and/or display name.
@@ -1230,14 +1239,14 @@ pub fn update_secret(
         value,
         display_name,
         create_only,
-        expected_revision,
+        base,
     } = update;
     if !validate::is_slug(name) {
         return Err(invalid(format!(
             "{name:?} is not a valid secret name (1–64 of a-z, 0-9, - and _)"
         )));
     }
-    if create_only && expected_revision.is_some() {
+    if create_only && base.is_some() {
         return Err(invalid("create_only and revision cannot both be set"));
     }
     if value.is_none() && display_name.is_none() {
@@ -1270,9 +1279,11 @@ pub fn update_secret(
             format!("secret {name:?} already exists; choose a different key or edit the existing secret"),
         ));
     }
-    if let Some(expected) = expected_revision {
-        let actual = existing.as_ref().map(|(_, rev)| rev.as_str());
-        if actual != Some(expected) {
+    if let Some(base) = base {
+        let same = existing.as_ref().is_some_and(|(label, revision)| {
+            *revision == base.revision && (display_name.is_none() || *label == base.display_name)
+        });
+        if !same {
             return Err(CoreError::ConflictCode(
                 "secret_changed",
                 format!("secret {name:?} changed since it was read; reload it and make the change again"),

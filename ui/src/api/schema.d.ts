@@ -7367,6 +7367,11 @@ export type Operation = {
      */
     archive_bytes: number;
     /**
+     * It ended, and the time its files are kept for hasn't begun: that waits until core's clock is
+     * synchronised.
+     */
+    awaiting_clock?: boolean;
+    /**
      * The backup, once its manifest was read.
      */
     backup?: BackupInfo | null;
@@ -20172,6 +20177,12 @@ export type PutSecretData = {
         name: string;
     };
     query?: {
+        /**
+         * With `revision` and a new `display_name`: the display name the client read, left out when
+         * there was none. Refuse with `409 secret_changed` when the secret has another one now: a
+         * rename doesn't change the revision.
+         */
+        base_display_name?: string;
         /**
          * When true, refuse with `409 secret_exists` if a local secret with this key already exists.
          */
