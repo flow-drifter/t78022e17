@@ -802,6 +802,113 @@ async fn start_on(
     }
 }
 
+/// When no build or feed run was interrupted, opening the state, refreshing the definitions and the
+/// clean-ups at the start write nothing, so they need no space on a full disk. SQLite writes a page for a `DELETE` without a
+/// condition even when the table is empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_with_nothing_to_clear_writes_nothing_to_core_db() {
+    let (d, _, _, _) = init_dir();
+    let open = || {
+        let opts = picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            clock_synced: Some(true),
+            disk_watch: false,
+            ..Default::default()
+        };
+        picket_core::run::open_headless(d.path(), tokio_util::sync::CancellationToken::new(), opts)
+    };
+    let refresh = |core: &picket_core::state::AppState| {
+        let (db, modules) = (core.db.clone(), core.config.modules.clone());
+        async move {
+            db.write(move |c| {
+                let tx = c.transaction()?;
+                picket_core::config::store::refresh_effective(&tx, &modules)?;
+                picket_core::config::store::refresh_feeds_effective(
+                    &tx,
+                    jiff::Timestamp::UNIX_EPOCH,
+                    &modules,
+                )?;
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        }
+    };
+    // The first start records the LAN CA's root and the definitions' intents. Its WAL goes as it
+    // closes.
+    let first = open().await.unwrap();
+    refresh(&first).await;
+    drop(first);
+    let core = open().await.unwrap();
+    let wal = || fs::metadata(d.path().join("core.db-wal")).unwrap().len();
+    assert_eq!(wal(), 0, "opening the state wrote to core.db");
+    refresh(&core).await;
+    assert_eq!(wal(), 0, "refreshing the definitions wrote to core.db");
+    picket_core::compiler::clear_interrupted(&core.db).await.unwrap();
+    assert_eq!(wal(), 0, "clearing no build's work wrote to core.db");
+    assert_eq!(
+        picket_core::feeds::store::forget_open_runs(&core.db)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(wal(), 0, "forgetting no feed run wrote to core.db");
+    // The WAL shows a write.
+    core.db
+        .write(|c| Ok::<_, anyhow::Error>(c.execute_batch(INTERRUPTED)?))
+        .await
+        .unwrap();
+    assert!(wal() > 0);
+}
+
+/// What an interrupted build and an interrupted feed run leave in core.db.
+const INTERRUPTED: &str = "
+    INSERT INTO bundle_build_blobs(bundle_id, blake3) VALUES ('interrupted', 'ab');
+    INSERT INTO feed_run_ids(id, feed_id, at) VALUES (1000, 'interrupted', '2026-12-01T00:00:00Z');
+    INSERT INTO feed_runs_open(run_id, feed_id, started_at) VALUES (1000, 'interrupted', '2026-12-01T00:00:00Z');";
+
+/// A start clears what an interrupted build and an interrupted feed run left. When it can't, as on
+/// a full disk, it leaves the rows, which nothing uses, and goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_clears_interrupted_work_and_goes_on_when_it_cannot() {
+    // Only the interrupted work's rows: the builds and feed runs of this start clear their own.
+    const REFUSE: &str = "
+        CREATE TRIGGER refuse_build BEFORE DELETE ON bundle_build_blobs WHEN OLD.bundle_id = 'interrupted'
+            BEGIN SELECT RAISE(ABORT, 'refused'); END;
+        CREATE TRIGGER refuse_run BEFORE DELETE ON feed_runs_open WHEN OLD.run_id = 1000
+            BEGIN SELECT RAISE(ABORT, 'refused'); END;";
+    for (refused, left) in [(false, vec![0, 0, 0]), (true, vec![1, 1, 1])] {
+        let (d, _, _, _) = init_dir();
+        let c = rusqlite::Connection::open(d.path().join("core.db")).unwrap();
+        c.execute_batch(INTERRUPTED).unwrap();
+        if refused {
+            c.execute_batch(REFUSE).unwrap();
+        }
+        drop(c);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let state = start_on(d.path(), &stop)
+            .await
+            .unwrap_or_else(|e| panic!("refused: {refused}: {}", e.message));
+        let rows: Vec<i64> = state
+            .db
+            .read(|c| {
+                [
+                    "SELECT count(*) FROM bundle_build_blobs WHERE bundle_id = 'interrupted'",
+                    "SELECT count(*) FROM feed_run_ids WHERE id = 1000",
+                    "SELECT count(*) FROM feed_runs_open WHERE run_id = 1000",
+                ]
+                .into_iter()
+                .map(|sql| Ok::<_, anyhow::Error>(c.query_row(sql, [], |r| r.get(0))?))
+                .collect()
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows, left, "refused: {refused}");
+        stop.cancel();
+    }
+}
+
 /// Issue 82: a core cancelled while its heavy lane holds a running job and a queued one that
 /// holds the core's state releases that state, and with it the data directory's lock, once its
 /// tasks end: a new core starts on the same directory in the same process.

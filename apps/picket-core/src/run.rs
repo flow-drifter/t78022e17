@@ -532,10 +532,11 @@ async fn start_opened(
     crate::web::events::forward_jobs(&state);
     crate::web::events::forward_coalesced(&state);
     // Before the worker runs any build: the edges' first render asks for compactions, long before the
-    // compiler starts.
-    crate::compiler::clear_interrupted(&state.db)
-        .await
-        .map_err(|e| failed(format!("cannot clear the work of interrupted builds: {e:#}")))?;
+    // compiler starts. Rows left there only keep blobs from retention: a bundle's next build clears
+    // its own before it starts.
+    if let Err(e) = crate::compiler::clear_interrupted(&state.db).await {
+        tracing::warn!(error = %format!("{e:#}"), "cannot clear the work of interrupted builds; the next start tries again");
+    }
     state.scheduler.start(shutdown.clone());
     headless.worker_started();
     state.clock.clone().spawn(shutdown.clone());
