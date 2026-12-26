@@ -29,6 +29,27 @@ describe('parseRequest', () => {
     expect(parseRequest({ type: 'getState', extra: 1 })).toEqual({ type: 'getState' });
   });
 
+  it('refuses an allow that lacks a part or has one of another type', () => {
+    const dns = { kind: 'dns', blockId: 'k3j9q2', name: 'ads.example.com', subdomains: false };
+    const parse = (entry: unknown) => parseRequest({ type: 'createAllows', durationS: 900, entries: [entry] });
+    expect(parse(dns)).not.toBeNull();
+    for (const change of [
+      { kind: 'other' },
+      { blockId: undefined },
+      { blockId: '' },
+      { blockId: 7 },
+      { name: undefined },
+      { name: 'n'.repeat(256) },
+      { subdomains: undefined },
+      { subdomains: 'yes' },
+    ]) {
+      expect(parse({ ...dns, ...change }), JSON.stringify(change)).toBeNull();
+    }
+    for (const entry of [null, 'dns', [dns], { kind: 'ip' }, { kind: 'ip', ip: 7 }]) {
+      expect(parse(entry)).toBeNull();
+    }
+  });
+
   it('refuses anything else, and requests past the limits', () => {
     const entry = { kind: 'ip', ip: '1.2.3.4' };
     const bad: unknown[] = [
