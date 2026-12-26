@@ -2712,7 +2712,7 @@ impl IngestJob {
                 }
                 if source_ok && applied && judged_waiting {
                     // Its `! Expires:` counts now, from the download.
-                    let at = store::load_state(tx, &feed)?.last_download_at.filter(|t| *t <= now);
+                    let at = store::load_state(tx, &feed)?.at(now).last_download_at;
                     store::set_expires(tx, &feed, expires)?;
                     floor = Some(super::schedule::expires_floor(at, expires));
                 }

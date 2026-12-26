@@ -211,7 +211,7 @@ pub(crate) struct FeedBefore {
 }
 
 pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str, now: Timestamp) -> Result<FeedBefore> {
-    let st = store::load_state(c, f)?;
+    let st = store::load_state(c, f)?.at(now);
     let newest_download = store::newest_download(c, f)?;
     let newest_blob = store::newest_with_blob(c, f)?.and_then(|r| r.blob);
     let since = crate::util::ts(&(now - jiff::SignedDuration::from_hours(24 * 7)));
@@ -504,11 +504,18 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             .db
             .write(move |c| {
                 let tx = c.transaction()?;
-                let pstate = store::load_provider_state(&tx, &p)?;
+                store::correct_provider_times(&tx, &p, now)?;
+                let pstate = store::load_provider_state(&tx, &p)?.at(now);
                 let stored = store::stored_provider(&tx, &p)?;
                 let mut befores = HashMap::new();
                 for f in &fids {
-                    befores.insert(f.clone(), load_feed_before(&tx, f, now)?);
+                    let mut before = load_feed_before(&tx, f, now)?;
+                    if before.st.held_since.is_some_and(|t| t > now) {
+                        // Dated by a clock that was ahead: `confirm_after` counts from now.
+                        before.st.held_since = Some(now);
+                        store::set_held_since(&tx, f, Some(now))?;
+                    }
+                    befores.insert(f.clone(), before);
                 }
                 let sqs_delivery =
                     if receives_sqs_messages && cause == Cause::Sqs && pstate.last_ok_at.is_some() {

@@ -632,3 +632,46 @@ async fn accept_with_a_full_lane(discarded: bool) {
     time.advance(Duration::from_secs(60));
     applied(&c).await;
 }
+
+/// An edit of the trigger reads the stored times of a check that a clock dated ahead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trigger_edit_after_the_clock_is_corrected_schedules_from_now() {
+    let (srv, body) = list_server().await;
+    *body.lock().unwrap() = names("a", 3);
+    let right: Timestamp = "2026-11-21T10:00:00Z".parse().unwrap();
+    let time = at("2028-11-21T10:00:00Z");
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    create_feed(&c, daily("f")).await;
+    first_run(&c, "f").await;
+    wait_until("the provider to be free", || async {
+        !c.state.feeds.is_checking("f")
+    })
+    .await;
+    time.step_wall(right.duration_since(time.now()));
+    let _ = picket_core::feeds::check_turn(&c.state);
+    let mut provider = get_json(&c, "/feed-providers/f").await;
+    provider["trigger"] = json!({"kind": "dynamic"});
+    let seen = c.state.config.subscribe();
+    let r = ui(&c, Method::PUT, "/feed-providers/f")
+        .json(&provider)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    wait_until("the edit", || async {
+        c.state.feeds.config_seen().get() >= *seen.borrow()
+    })
+    .await;
+    let latest = right + SignedDuration::from_hours(48);
+    let next = c.state.feeds.next_due("f").unwrap();
+    assert!(next < latest, "{next}");
+    // What the edit stored counts from times that are right, so the next start keeps it.
+    for table in ["feed_state", "feed_provider_state"] {
+        let ahead = format!("SELECT count(*) FROM {table} WHERE last_check_at > '2027' AND ?1 = 'f'");
+        assert_eq!(q_i64(&c, &ahead, "f").await, 0, "{table}");
+    }
+    let ask = c.state.feeds.ask("f");
+    assert!(ask.is_some_and(|t| t > right), "{ask:?}");
+    let c = restarted(c, &srv, &time).await;
+    assert_eq!(c.state.feeds.ask("f"), ask);
+}
