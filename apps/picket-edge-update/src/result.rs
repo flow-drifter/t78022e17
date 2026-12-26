@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{UpdateResult, blocks_reinstall};
-use crate::fsx::Dir;
+use crate::fsx::{Dir, ReadError};
 use crate::system::System;
 
 pub const NAME: &str = "update-result.json";
@@ -29,13 +29,16 @@ pub struct ResultFile {
     pub previous: Vec<UpdateResult>,
 }
 
-/// Every readable result in `bin/update-result.json`, in chronological order (oldest first).
-pub fn read_all(bin: &Dir) -> Vec<UpdateResult> {
-    let Ok(bytes) = bin.read_bounded(NAME, MAX, false) else {
-        return Vec::new();
+/// Every readable result in `bin/update-result.json`, in chronological order (oldest first). None if
+/// the file is missing or damaged; a failed read is an error, as the results may still be there.
+pub fn read_all(bin: &Dir) -> std::io::Result<Vec<UpdateResult>> {
+    let bytes = match bin.read_bounded(NAME, MAX, false) {
+        Ok(bytes) => bytes,
+        Err(ReadError::Io(e)) => return Err(e),
+        Err(_) => return Ok(Vec::new()),
     };
     let Some(file) = parse_file(&bytes) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -44,7 +47,7 @@ pub fn read_all(bin: &Dir) -> Vec<UpdateResult> {
             out.push(r);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Parses the latest result from a result file. Public for the fuzz target.

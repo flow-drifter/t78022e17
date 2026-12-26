@@ -202,7 +202,10 @@ pub fn run(env: &Env) -> Result<RunEnd> {
 impl Run<'_> {
     fn locked(&self) -> Result<RunEnd> {
         self.delete_leftovers();
-        let existing = result::read_all(&self.bin);
+        // Without them, a finished update would be rolled back or a request run again.
+        let existing = self.sd.retry(&format!("read {}", result::NAME), || {
+            result::read_all(&self.bin).map_err(Into::into)
+        })?;
 
         // Interrupted update: recover from bin/.units-prev/ first.
         match snapshot::read(&self.bin) {
@@ -1073,8 +1076,8 @@ impl Run<'_> {
             version,
             at: api::format_rfc3339_micros(self.sys.now()),
         };
-        let file = result::append(result::read_all(&self.bin), r.clone());
         let written = self.sd.retry(&format!("write {}", result::NAME), || {
+            let file = result::append(result::read_all(&self.bin)?, r.clone());
             result::write_file(&self.bin, self.sys, &file, self.gid).map_err(Into::into)
         });
         match written {

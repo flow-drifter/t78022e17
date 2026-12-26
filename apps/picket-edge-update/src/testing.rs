@@ -1042,7 +1042,7 @@ impl World {
         let Ok(bin) = crate::fsx::Dir::open(&self.root, self.layout.bin_dir) else {
             return Vec::new();
         };
-        crate::result::read_all(&bin)
+        crate::result::read_all(&bin).unwrap()
     }
 
     pub fn current(&self) -> Option<String> {

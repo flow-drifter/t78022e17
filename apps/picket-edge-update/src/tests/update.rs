@@ -1610,6 +1610,39 @@ mod interrupted {
         assert_eq!(w.results(), [r]);
     }
 
+    /// A failed read of the results isn't a missing file: nothing runs or is overwritten without them.
+    #[test]
+    fn results_that_cannot_be_read_end_the_run_and_stay() {
+        let w = installed();
+        w.release("1.5.0", None);
+        w.pending("1.5.0", Some("req"), false);
+        let done = result(w.update());
+        w.pending("1.5.0", Some("req"), false);
+        let path = w.real("/data/picket/bin/update-result.json");
+        let mode = |mode| {
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap()
+        };
+
+        mode(0o000);
+        let run = crate::update::run(&crate::update::Env {
+            root: &w.root,
+            sys: &w.sys,
+            data_dir: None,
+        });
+        let e = run.err().unwrap();
+        assert!(e.to_string().contains("denied"), "{e}");
+        let rep = w.install("1.5.0", false).unwrap();
+        assert!(
+            rep.warnings.iter().any(|x| x.contains("can't read")),
+            "{:?}",
+            rep.warnings
+        );
+
+        mode(0o640);
+        assert_eq!(w.results(), [done]);
+        assert!(matches!(w.update(), RunEnd::Duplicate));
+    }
+
     /// Only a finished install settles it. If that can't be recorded, the install stands and the
     /// operator is told; running it again records it.
     #[test]
