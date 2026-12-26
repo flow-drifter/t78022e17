@@ -39,6 +39,7 @@ import {
 import { CREATE_ID, fmt, type Go, type LinkProps } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
+import { edgeName } from "./alerts";
 import { useLiveSession } from "./provider";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 
@@ -306,6 +307,7 @@ function attentionGroupTitle(group: AlertGroup, flagged: ReadonlySet<string>): s
 function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
   const attentionQuery = useAttention();
   const alertKindsQuery = useAlertKinds();
+  const edges = useEdges().data;
   const attention = attentionQuery.data;
 
   const groups = useMemo(() => attention?.alerts ?? [], [attention?.alerts]);
@@ -413,7 +415,7 @@ function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
                 <a key={w.key} className="attention" {...target}>
                   <AlertIcon severity="info" state="open" />
                   <span>
-                    {w.edge ? `${title} · ${escapeControl(w.edge)}` : title}
+                    {w.edge ? `${title} · ${edgeName(edges, w.edge)}` : title}
                     <small>
                       Alerts at {timestamp(w.alert_at, undefined, { inline: true })}
                     </small>
