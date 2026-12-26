@@ -40,6 +40,13 @@ as a safeguard until dedicated VPN DNS redirection is implemented. Because all m
 `loggingEnabled: true`, blocked attempts are recorded in UniFi Flows (client IP and port, not the
 queried domain name).
 
+The edge puts back any change that may narrow one of its policies or redirects. That includes fields
+Picket doesn't know, unless they are `null`, `false` or empty: any in a policy outside its action, and
+those in the filters of a redirect. Until then the rule doesn't count as protection. If UniFi keeps the field through the
+write, the edge raises `unifi_nat:dns_firewall_failed`, which names the policy and the field, or
+`unifi_nat:unverified` for a redirect, and doesn't write again until the rule changes or the edge
+restarts.
+
 An edge also sets the destination access of each UniFi network, by the network's controller id:
 `destination` is `off` (default), `monitor` or `enforce`. Monitor counts misses without opening
 destinations; Enforce opens destinations only above a verified UniFi block. Picket itself blocks no

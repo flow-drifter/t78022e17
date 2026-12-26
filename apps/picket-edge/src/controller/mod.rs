@@ -411,6 +411,9 @@ pub struct Worker {
     nat_unread_since: BTreeMap<String, String>,
     /// Creates without an id that no rule answers to yet ([`nat::Context::absent`]).
     nat_absent: BTreeMap<String, i64>,
+    /// NAT rules and policies that kept a field through Picket's write.
+    nat_stuck: nat::Stuck,
+    dns_fw_stuck: dns_firewall::Stuck,
     /// Write results not yet in `state.json` (a save failed): saved before any other write.
     unsaved: BTreeMap<String, WriteResult>,
     /// Started markers of writes that didn't run, left in `state.json` by a failed save: removed
@@ -481,6 +484,8 @@ impl Worker {
             nat_gaps: BTreeMap::new(),
             nat_unread_since: BTreeMap::new(),
             nat_absent: BTreeMap::new(),
+            nat_stuck: BTreeMap::new(),
+            dns_fw_stuck: BTreeMap::new(),
             unsaved: BTreeMap::new(),
             unstarted: BTreeSet::new(),
             interrupted_recovered: false,
@@ -880,6 +885,7 @@ impl Worker {
             now: jiff::Timestamp::now().as_second(),
             boot: crate::assignment::Now::read().boot,
             absent: std::mem::take(&mut self.nat_absent),
+            stuck: self.nat_stuck.clone(),
         };
         let store = StateStore(Arc::clone(&self.edge), cfg.clone(), req);
         // Without a target a rule stays where it is: where UniFi's firewall lets it through.
@@ -898,6 +904,9 @@ impl Worker {
         }
         let mut out = nat::reconcile(&client, &ctx, &intents, &req.nat_rules, &st.unifi_nat, &store).await;
         self.nat_absent.clone_from(&out.absent);
+        if out.read_ok {
+            self.nat_stuck = std::mem::take(&mut out.stuck);
+        }
         // Re-read persisted repairs after the async reconcile so any AckNatRepairs delivered while
         // talking to the controller are not overwritten.
         let fresh_repairs = self.edge.state.get().unifi_nat_repairs.clone();
@@ -1012,7 +1021,17 @@ impl Worker {
             .await;
         let gate = DnsFirewallGate(Arc::clone(&self.edge), cfg.clone());
         let out = match &existing {
-            Some(existing) => dns_firewall::reconcile(&client, &site.name, existing, &redirects, &gate).await,
+            Some(existing) => {
+                dns_firewall::reconcile(
+                    &client,
+                    &site.name,
+                    existing,
+                    &redirects,
+                    &self.dns_fw_stuck,
+                    &gate,
+                )
+                .await
+            }
             // Without its records, Picket would make a second copy of a policy an administrator
             // took over.
             None => dns_firewall::Outcome {
@@ -1038,6 +1057,7 @@ impl Worker {
             .fw
             .set_unifi_dot_managed(out.read_ok && out.external_dot_armed);
         if out.read_ok {
+            self.dns_fw_stuck = out.stuck;
             if !self.edge.state.is_trial() {
                 self.sync_ledger(
                     &cfg,
