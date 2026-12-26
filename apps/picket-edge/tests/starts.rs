@@ -620,6 +620,38 @@ async fn a_damaged_stored_config_closes_the_edge_until_core_sends_one() {
     r.shutdown().await;
 }
 
+/// #2579: a `state.json` that can't be read ends the start and stays as it is. Such an end is no crash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_state_that_cannot_be_read_ends_the_start_and_counts_as_no_crash() {
+    use std::os::unix::fs::PermissionsExt;
+    let (up, core, d) = (upstream().await, MockCore::start().await, dirs());
+    let b = build_bundle("b", &["||blocked.example^"], None);
+    let cfg = config(&up, Some(&publish(&core, &b.head, &b.blobs)), false);
+    store(&core, &d, std::slice::from_ref(&cfg)).await;
+    crashed(&d, 2);
+    let before = state(&d);
+    let file = d.data.join("state.json");
+    let mode = |m: u32| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(m)).unwrap();
+    for _ in 0..3 {
+        mode(0o000);
+        let r = service::start(d.options(), simulated_tuning(&d.data), |_| {}).await;
+        assert!(r.is_err());
+        let note = ExitNote {
+            result: "exit-code".into(),
+            code: "exited".into(),
+            status: "1".into(),
+            ..Default::default()
+        };
+        note_exit(&DataLayout::new(&d.data), &note).unwrap();
+        mode(0o600);
+        assert_eq!(*state(&d), *before);
+    }
+    let r = start(&d).await;
+    assert!(!r.edge.closed);
+    answers(&r).await;
+    r.shutdown().await;
+}
+
 /// A closed edge leaves the firewall as its last config left it: it doesn't even connect to the
 /// helper. With the same config, an ordinary start does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

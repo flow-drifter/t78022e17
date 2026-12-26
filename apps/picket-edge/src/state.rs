@@ -287,13 +287,30 @@ pub struct FirmwareCheck {
     pub at: Timestamp,
 }
 
-/// Whether a `state.json` that failed to load is corrupt rather than unreadable for now: it
-/// reads (so its content was at fault), or it is over the size limit. A permissions or I/O error
-/// is no reason to start over.
-fn corrupt(path: &Path) -> bool {
+/// Why a `state.json` didn't load.
+enum LoadError {
+    /// It was read and doesn't parse, or is over the size limit.
+    Damaged(anyhow::Error),
+    /// It couldn't be read, which says nothing about it: a permissions or I/O error is no reason to
+    /// start over.
+    Unread(anyhow::Error),
+}
+
+fn read_state(path: &Path) -> std::result::Result<State, LoadError> {
     match fsutil::read_bounded(path, MAX_STATE) {
-        Ok(_) => true,
-        Err(e) => e.kind() == std::io::ErrorKind::InvalidData,
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| {
+            LoadError::Damaged(anyhow!("{} isn't valid: {}", path.display(), crate::diag::cap(e)))
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+        Err(e) => {
+            let too_large = e.kind() == std::io::ErrorKind::InvalidData;
+            let e = anyhow!("can't read {}: {}", path.display(), crate::diag::cap(e));
+            Err(if too_large {
+                LoadError::Damaged(e)
+            } else {
+                LoadError::Unread(e)
+            })
+        }
     }
 }
 
@@ -317,24 +334,22 @@ impl StateStore {
     /// Loads `state.json` (a missing file is an empty state; an unreadable or invalid one is an
     /// error, since silently starting over would repeat applied requests).
     pub fn load(path: &Path) -> Result<Self> {
-        let state = match fsutil::read_bounded(path, MAX_STATE) {
-            Ok(b) => serde_json::from_slice(&b)
-                .map_err(|e| anyhow!("{} isn't valid: {}", path.display(), crate::diag::cap(e)))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
-            Err(e) => return Err(anyhow!("can't read {}: {}", path.display(), crate::diag::cap(e))),
-        };
-        Ok(Self::with(path, state))
+        match read_state(path) {
+            Ok(state) => Ok(Self::with(path, state)),
+            Err(LoadError::Damaged(e) | LoadError::Unread(e)) => Err(e),
+        }
     }
 
     /// Loads `state.json` for the service: a file that can't be parsed (it can't be torn, writes
     /// are atomic, but a disk can corrupt it) is moved aside to `state.json.bad` and the edge
     /// starts empty, as at a first install, rather than never starting. Requests may then apply
     /// once more (harmless: caches are empty after a restart), and the edge serves only once
-    /// core sends its config again.
+    /// core sends its config again. One that can't be read stays, and is an error: the service ends
+    /// and systemd starts it again.
     pub fn load_or_reset(path: &Path) -> Result<Self> {
-        match Self::load(path) {
-            Ok(s) => Ok(s),
-            Err(e) if corrupt(path) => {
+        match read_state(path) {
+            Ok(state) => Ok(Self::with(path, state)),
+            Err(LoadError::Damaged(e)) => {
                 let aside = path.with_extension("json.bad");
                 tracing::error!(
                     "{}; moving it to {} and starting empty",
@@ -345,7 +360,7 @@ impl StateStore {
                     .map_err(|re| anyhow!("can't move {} aside: {}", path.display(), crate::diag::cap(re)))?;
                 Ok(Self::with(path, State::default()))
             }
-            Err(e) => Err(e),
+            Err(LoadError::Unread(e)) => Err(e),
         }
     }
 
@@ -609,6 +624,11 @@ mod tests {
         std::fs::write(&p, vec![b' '; MAX_STATE as usize + 1]).unwrap();
         let s = StateStore::load_or_reset(&p).unwrap();
         assert_eq!(s.get().starts, 0);
+        // One that can't be read stays where it is.
+        std::fs::remove_file(p.with_extension("json.bad")).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        assert!(StateStore::load_or_reset(&p).is_err());
+        assert!(p.is_dir() && !p.with_extension("json.bad").exists());
     }
 
     #[test]

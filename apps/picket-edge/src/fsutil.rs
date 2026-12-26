@@ -188,6 +188,22 @@ pub fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
         .map_err(|e| annotate(e, path))
 }
 
+/// Runs `read` again, twice at most and after a moment, if it fails for another reason than that the
+/// file is missing or too large. For a file that is taken for missing when it can't be read: one failed
+/// read, from the disk or for want of memory, says nothing about it.
+pub fn read_again<T>(read: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    for wait_ms in [50, 200] {
+        match read() {
+            Err(e) if !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => {
+                tracing::warn!("{}; trying again", crate::diag::cap(e));
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+            }
+            r => return r,
+        }
+    }
+    read()
+}
+
 /// Reads a file by path without following a symlink in its last component, bounded.
 pub fn read_nofollow_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     read_fd_bounded(open_nofollow(path)?, max)
@@ -415,6 +431,25 @@ pub fn annotate(e: io::Error, path: &Path) -> io::Error {
 pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// #2579: one failed read isn't a missing file; a missing or too large one isn't read again.
+    #[test]
+    fn a_failed_read_is_tried_again() {
+        use std::cell::RefCell;
+        let run = |results: Vec<io::Result<u8>>| {
+            let left = RefCell::new(results.into_iter());
+            let r = read_again(|| left.borrow_mut().next().unwrap());
+            (r.map_err(|e| e.kind()), left.into_inner().count())
+        };
+        let fails = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(run(vec![fails(), Ok(7)]), (Ok(7), 0));
+        assert_eq!(run(vec![fails(), fails(), Ok(7)]), (Ok(7), 0));
+        let denied = Err(io::ErrorKind::PermissionDenied);
+        assert_eq!(run(vec![fails(), fails(), fails(), Ok(7)]), (denied, 1));
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::InvalidData] {
+            assert_eq!(run(vec![Err(kind.into()), Ok(7)]), (Err(kind), 1));
+        }
+    }
 
     #[test]
     fn accounted_write_charges_a_replacement_even_when_directory_sync_fails() {

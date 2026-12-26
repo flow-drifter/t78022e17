@@ -271,8 +271,8 @@ pub fn load(layout: &DataLayout, id: &str) -> Option<Vec<u8>> {
     if !picket_api::ids::is_object_id(id) {
         return None;
     }
-    let b = fsutil::read_nofollow_bounded(&dir(layout).join(format!("{id}.json")), envelope::MAX_ENVELOPE)
-        .ok()?;
+    let path = dir(layout).join(format!("{id}.json"));
+    let b = fsutil::read_again(|| fsutil::read_nofollow_bounded(&path, envelope::MAX_ENVELOPE)).ok()?;
     (picket_api::ids::object_id(&b) == id).then_some(b)
 }
 
