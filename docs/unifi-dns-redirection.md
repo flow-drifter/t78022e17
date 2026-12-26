@@ -442,6 +442,11 @@ they go on bypassing the filter after the edge is back:
   its controller with it, and leaves its rules for a person to remove in UniFi and dismiss: remove the
   edge from its gateway first ([edge-uninstall.md](edge-uninstall.md)), or run `picket-edge
   cleanup-unifi` there.
+- **A redirect changed or removed in UniFi.** The network's clients have no DNS until the edge puts it
+  back. The firewall helper notices within seconds, and the edge then reads UniFi at once, not only at
+  the next refresh, and restores the rule as after any read. It does so when a network's redirect goes
+  missing, at most about once a minute. While one stays missing, because of another program's rule for
+  example, the usual refresh applies again.
 - **A new `core.db`.** The new Core doesn't know the redirect rules that an edge made for the old one. On a
   network with a profile each is a conflict that names the rule. Remove it in UniFi, IPv4 and IPv6 alike.
   Until then the old IPv4 rule keeps redirecting. **Once it is gone, clients of the network have no DNS

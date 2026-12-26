@@ -9,7 +9,8 @@
 //!   by default), on core's `controller_refresh` request, on a webhook hint ([`webhook`]), and
 //!   shortly after the neighbour table shows a MAC the last read didn't know, or an IPv4 address
 //!   for a known MAC that the last read didn't give it (a move, or an address reused); an IPv6
-//!   address the read didn't give a known MAC asks at most once a minute ([`hints::V6_EVERY`]);
+//!   address the read didn't give a known MAC asks at most once a minute ([`hints::PACED_EVERY`]),
+//!   as does a redirect of Picket's that the helper no longer finds;
 //!   a DNS refusal a newer read may lift first after a minute, then backing off to `refresh_s`
 //!   while the same sources stay refused ([`hints::Refusals`]). Hints are coalesced:
 //!   a read starts no sooner than [`Timing::coalesce`] after the hint and [`Timing::min_gap`]
@@ -358,7 +359,10 @@ pub struct Worker {
     /// And its IPv6 addresses.
     known_v6: HashMap<String, BTreeSet<std::net::Ipv6Addr>>,
     /// Pacing of reads triggered by new IPv6 addresses.
-    v6: hints::V6,
+    v6: hints::Paced,
+    /// The redirects the helper doesn't find, and the reads they ask for.
+    redirects_missing: hints::MissingRedirects,
+    redirect_reads: hints::Paced,
     /// Pacing of DNS refusals.
     refusals: hints::Refusals,
     /// MACs the neighbour table showed that the last read didn't know.
@@ -454,7 +458,9 @@ impl Worker {
             known_macs: HashSet::new(),
             known_v4: HashMap::new(),
             known_v6: HashMap::new(),
-            v6: hints::V6::default(),
+            v6: hints::Paced::default(),
+            redirects_missing: hints::MissingRedirects::default(),
+            redirect_reads: hints::Paced::default(),
             refusals: hints::Refusals::default(),
             pending_macs: BTreeSet::new(),
             retried_macs: HashSet::new(),
@@ -613,19 +619,41 @@ impl Worker {
         }
     }
 
-    /// A read for a new IPv6 address: as [`Self::soon`], but at most every [`hints::V6_EVERY`].
+    /// A read for a new IPv6 address: as [`Self::soon`], but at most every [`hints::PACED_EVERY`].
     fn soon_v6(&mut self) {
-        let now = Instant::now();
-        let earliest = (now + self.t.coalesce).max(self.last_read.map_or(now, |l| l + self.t.min_gap));
-        let at = self.v6.schedule(earliest);
-        self.next_read = Some(self.next_read.map_or(at, |n| n.min(at)));
+        let at = self.v6.schedule(self.earliest_read());
+        self.read_by(at);
     }
 
     /// A read soon, coalesced with others.
     fn soon(&mut self) {
+        self.read_by(self.earliest_read());
+    }
+
+    fn earliest_read(&self) -> Instant {
         let now = Instant::now();
-        let at = (now + self.t.coalesce).max(self.last_read.map_or(now, |l| l + self.t.min_gap));
+        (now + self.t.coalesce).max(self.last_read.map_or(now, |l| l + self.t.min_gap))
+    }
+
+    fn read_by(&mut self, at: Instant) {
         self.next_read = Some(self.next_read.map_or(at, |n| n.min(at)));
+    }
+
+    /// A read soon, at most every [`hints::PACED_EVERY`], when the helper no longer finds a redirect
+    /// that Picket has a rule for in UniFi: someone may have changed it there, and the network's
+    /// clients have no DNS until it is put back.
+    fn check_redirects(&mut self, req: &ControllerRequests) {
+        let Some((cfg, _)) = &self.built else {
+            return;
+        };
+        let missing = crate::network_dns::missing_redirects(&self.edge);
+        let st = self.edge.state.get();
+        let has_rule =
+            |n: &str| live_rules(req, &st).any(|r| r.network == n && r.generation == cfg.generation);
+        if self.redirects_missing.note(missing, has_rule) {
+            let at = self.redirect_reads.schedule(self.earliest_read());
+            self.read_by(at);
+        }
     }
 
     /// The controller config the active config gives this edge. The outer `None`: no config runs,
@@ -643,6 +671,7 @@ impl Worker {
             self.client = None;
             self.next_read = None;
             self.v6.clear_pending();
+            self.redirect_reads.clear_pending();
             self.last = None;
             return Ok(());
         };
@@ -720,6 +749,7 @@ impl Worker {
             // Nothing can read: a deadline left in the past would wake the worker without end.
             self.next_read = None;
             self.v6.clear_pending();
+            self.redirect_reads.clear_pending();
             self.edge.fw.set_unifi_dot_managed(false);
             self.set_condition(Some(&e));
             return;
@@ -785,6 +815,7 @@ impl Worker {
             self.soon();
         }
         let req = self.edge.controller.requests();
+        self.check_redirects(&req);
         let applied = self.edge.state.get().applied.clone();
         if let Some(r) = req.refresh.as_ref()
             && applied.controller_refresh.as_ref() != Some(r)
@@ -2009,6 +2040,7 @@ impl Worker {
         let read_start = Instant::now();
         self.last_read = Some(read_start);
         self.v6.on_read(read_start);
+        self.redirect_reads.on_read(read_start);
         self.refusals.on_read(read_start);
         let read_id = picket_api::ids::new_id64();
         let started_boot = crate::assignment::Now::read().boot;

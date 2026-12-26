@@ -1,39 +1,40 @@
 //! Pacing of the reads that hints ask for (#729). A new IPv6 address for a known client asks for
-//! a read at most every [`V6_EVERY`]: temporary addresses come and go. The DNS path's refusals
+//! a read at most every [`PACED_EVERY`]: temporary addresses come and go. So does a redirect that the
+//! helper no longer finds, which may flap ([`MissingRedirects`]). The DNS path's refusals
 //! that a newer read may lift (an unknown network, an adoption pending or unreported) ask first
 //! after [`REFUSAL_EVERY`], then back off to the periodic refresh while the same sources stay
 //! refused ([`Refusals`]); the query path only notes which source and reason
 //! ([`super::Controller::note_unresolved`]).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
-/// Least time between reads that only new IPv6 addresses ask for.
-pub const V6_EVERY: Duration = Duration::from_secs(60);
+/// Least time between reads that only new IPv6 addresses, or only missing redirects, ask for.
+pub const PACED_EVERY: Duration = Duration::from_secs(60);
 /// Least time between reads that DNS refusals ask for.
 pub const REFUSAL_EVERY: Duration = Duration::from_secs(60);
 
-/// Pacing of reads triggered by new IPv6 addresses.
+/// Pacing of reads triggered by one kind of hint: new IPv6 addresses, or missing redirects.
 ///
-/// Multiple temporary addresses arriving before a read runs share one pending deadline, and the
-/// cooldown (`V6_EVERY`) is measured from when that read actually runs rather than when it was
-/// scheduled, so a delayed worker never runs two IPv6-hint reads back-to-back.
+/// Multiple hints arriving before a read runs share one pending deadline, and the
+/// cooldown ([`PACED_EVERY`]) is measured from when that read actually runs rather than when it was
+/// scheduled, so a delayed worker never runs two reads for them back-to-back.
 #[derive(Debug, Default)]
-pub(super) struct V6 {
+pub(super) struct Paced {
     pending: Option<Instant>,
     last_read: Option<Instant>,
 }
 
-impl V6 {
+impl Paced {
     pub(super) fn schedule(&mut self, earliest: Instant) -> Instant {
         if let Some(at) = self.pending {
             return at;
         }
         let at = self
             .last_read
-            .map_or(earliest, |last| earliest.max(last + V6_EVERY));
+            .map_or(earliest, |last| earliest.max(last + PACED_EVERY));
         self.pending = Some(at);
         at
     }
@@ -46,6 +47,21 @@ impl V6 {
 
     pub(super) fn clear_pending(&mut self) {
         self.pending = None;
+    }
+}
+
+/// The redirected networks whose redirect the helper doesn't find.
+#[derive(Debug, Default)]
+pub(super) struct MissingRedirects(BTreeSet<String>);
+
+impl MissingRedirects {
+    /// Takes the networks missing now. Whether one has joined them for which Picket has a rule in
+    /// UniFi (`has_rule`): then the rule may have been changed there. One that stays missing says
+    /// nothing new, as another program's rule can hide the redirect for good.
+    pub(super) fn note(&mut self, now: BTreeSet<String>, has_rule: impl Fn(&str) -> bool) -> bool {
+        let new = now.iter().any(|n| !self.0.contains(n) && has_rule(n));
+        self.0 = now;
+        new
     }
 }
 
@@ -166,7 +182,7 @@ mod tests {
     fn ipv6_address_bursts_share_one_deadline_and_pace_from_actual_read() {
         let t = Instant::now();
         let c = Duration::from_secs(2);
-        let mut v6 = V6::default();
+        let mut v6 = Paced::default();
         let first = v6.schedule(t + c);
         assert_eq!(first, t + c);
         assert_eq!(v6.schedule(t + c), first, "a pending read is shared");
@@ -177,12 +193,25 @@ mod tests {
             first,
             "an overdue pending read is still shared"
         );
-        // The delayed worker finally reads 55 s later; the next IPv6 hint waits a full V6_EVERY
+        // The delayed worker finally reads 55 s later; the next IPv6 hint waits a full PACED_EVERY
         // from the actual read time, not from the original scheduled deadline.
         let read_at = t + Duration::from_secs(55);
         v6.on_read(read_at);
         let next = v6.schedule(t + Duration::from_secs(65));
-        assert_eq!(next, read_at + V6_EVERY);
+        assert_eq!(next, read_at + PACED_EVERY);
+    }
+
+    #[test]
+    fn a_missing_redirect_is_news_once() {
+        let mut m = MissingRedirects::default();
+        let mut note = |now: &[&str]| m.note(now.iter().map(ToString::to_string).collect(), |n| n != "new");
+        assert!(note(&["lan"]));
+        assert!(!note(&["lan"]), "it stays");
+        assert!(note(&["iot", "lan"]), "another joins");
+        assert!(!note(&["iot"]), "one is back");
+        assert!(note(&["iot", "lan"]), "and gone again");
+        assert!(!note(&["iot", "lan", "new"]), "its rule isn't made yet");
+        assert!(!note(&[]));
     }
 
     const REFRESH: Duration = Duration::from_secs(300);
