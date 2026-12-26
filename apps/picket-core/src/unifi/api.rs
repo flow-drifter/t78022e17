@@ -2267,6 +2267,7 @@ async fn put_network_policy(
         editable: false,
         off_only: false,
         reason: Some(missing_reason.into()),
+        enforce_warning: None,
     })))
 }
 

@@ -594,6 +594,65 @@ fn ids_default_allow_and_the_hotspot_zone() {
     );
 }
 
+/// A guest zone's internet chain: UniFi's jump to its portal follows the administrator's policies.
+/// Enforce holds back there and says why in words of its own, whatever the block is: advice to add
+/// or change one would only cut the guests off. Monitor accepts nothing and works.
+#[test]
+fn ids_the_guest_portal_holds_enforce_back() {
+    let rules = fx("id-tags/filter-guest-portal.rules");
+    let reject = "-j REJECT --reject-with icmp-port-unreachable\n-A UBIOS_HOTSPOT_WAN_USER -j";
+    assert!(rules.contains(reject));
+    let silent = rules.replace(reject, "-j DROP\n-A UBIOS_HOTSPOT_WAN_USER -j");
+    let none: String = rules
+        .lines()
+        .filter(|l| !l.contains("6731c0de00000000000000fd"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let block = "00fd -j REJECT";
+    let new_only = "00fd -m conntrack --ctstate NEW -j REJECT";
+    assert!(rules.contains(block));
+    let partial = rules.replace(block, new_only);
+    for (block, text) in [
+        ("Reject", rules),
+        ("Block", silent),
+        ("partial", partial),
+        ("none", none),
+    ] {
+        let mut g = ids("filter-guest-portal.rules");
+        for f in [Family::V4, Family::V6] {
+            g.b.set_table(f, TableName::Filter, &text);
+        }
+        let r = g.apply(&req(&[("br20", FwMode::Enforce)]));
+        assert_eq!(r.conditions.fw_networks.len(), 2);
+        for n in &r.conditions.fw_networks {
+            assert_eq!(n.state, "unavailable", "{block}");
+            assert_eq!(
+                n.reason.as_deref(),
+                Some("UniFi's guest portal decides after its firewall policies, so Enforce can't work here"),
+                "{block}"
+            );
+        }
+        assert_eq!(
+            r.conditions.fw_layout_unknown,
+            vec!["br20".to_string()],
+            "{block}"
+        );
+        assert!(r.conditions.fw_catch_all.is_empty(), "{block}: {r:?}");
+        let hotspot = |g: &Env| g.chain(Family::V4, "UBIOS_HOTSPOT_WAN_USER");
+        assert!(!hotspot(&g).iter().any(|x| x.contains("PICKET-FWD")), "{block}");
+
+        // A block for some connection states has no place for Monitor on any network.
+        let r = g.apply(&req(&[("br20", FwMode::Monitor)]));
+        let placed = hotspot(&g).iter().any(|x| x.contains("PICKET-MON"));
+        assert_eq!(placed, block != "partial", "{block}");
+        assert_eq!(
+            r.conditions.fw_layout_unknown.is_empty(),
+            placed,
+            "{block}: {r:?}"
+        );
+    }
+}
+
 #[test]
 fn ids_block_all_drop() {
     let mut g = ids("filter-block-all-drop.rules");

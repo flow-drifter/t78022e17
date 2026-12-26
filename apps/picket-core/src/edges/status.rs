@@ -519,6 +519,12 @@ fn reported_links(c: &Condition, field: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether the helper holds Enforce back for UniFi's guest portal, in either family.
+fn holds_enforce_for_the_portal(c: &Condition) -> bool {
+    let families = c.detail.as_ref().and_then(Value::as_object);
+    families.is_some_and(|f| f.values().any(|r| r == picket_api::helper::GUEST_PORTAL))
+}
+
 /// Recovery steps for the administrator.
 fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Option<String> {
     let dns_port = dns.port;
@@ -577,6 +583,7 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
                  NAT rules, so a long chain of earlier rules can also stop it verifying the redirect."
             ))
         }
+        "fw_layout_unknown" if holds_enforce_for_the_portal(c) => Some(crate::unifi::nat::GUEST_ENFORCE.into()),
         "fw_layout_unknown" => Some(
             "DNS goes on answering, but Picket may not be able to let this network's clients through a Block All \
              policy, so they can't open new connections there. If the reason in the title is about a rule, look in \
@@ -3690,6 +3697,32 @@ mod tests {
         let steps = condition_steps(&c, &dns(5335)).unwrap();
         assert!(steps.contains("DNS goes on answering"), "{steps}");
         assert!(steps.contains("change, move or remove"), "{steps}");
+    }
+
+    /// UniFi's own jump to the guest portal can't be moved or removed, so the step says what helps.
+    #[test]
+    fn enforce_on_a_guest_network_says_what_to_do() {
+        let c = |reason: &str| Condition {
+            kind: "fw_layout_unknown".into(),
+            key: Some("br20".into()),
+            since: Timestamp::UNIX_EPOCH,
+            detail: Some(json!({ "ipv4": reason })),
+        };
+        let portal =
+            c("UniFi's guest portal decides after its firewall policies, so Enforce can't work here");
+        assert!(condition_title(&portal, "gw").contains("UniFi's guest portal decides"));
+        let steps = condition_steps(&portal, &dns(5335)).unwrap();
+        for part in [
+            "Hotspot",
+            "Use Monitor or Off",
+            "another zone",
+            "no internet access",
+        ] {
+            assert!(steps.contains(part), "{part}: {steps}");
+        }
+        assert!(!steps.contains("change, move or remove"), "{steps}");
+        let other = condition_steps(&c("a jump to X below the block in Y"), &dns(5335)).unwrap();
+        assert!(other.contains("change, move or remove"), "{other}");
     }
 
     fn dns(port: u16) -> crate::settings::EdgeDnsSettings {

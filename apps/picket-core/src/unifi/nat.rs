@@ -806,6 +806,8 @@ pub struct PolicyRow {
     pub off_only: bool,
     /// Why it isn't editable, or why its DNS can't be redirected, when so.
     pub reason: Option<String>,
+    /// Why `enforce` can't work on it, and what to do, when so.
+    pub enforce_warning: Option<String>,
 }
 
 /// What [`rows`] reads besides the model and the inputs.
@@ -955,6 +957,12 @@ fn fit(
     }
 }
 
+/// What to know about Enforce on a guest network. The edge's helper holds it back there
+/// ([`picket_api::helper::GUEST_PORTAL`]).
+pub const GUEST_ENFORCE: &str = "Enforce can't work on a guest network in UniFi's Hotspot zone: UniFi checks a guest's \
+     sign-in only after its firewall policies, and Picket would let traffic through before that check. Use Monitor or Off, or move \
+     the network to another zone in UniFi. Guests have no internet access while a block covers the network.";
+
 /// The rows of `GET unifi/network-policies` (one edge's with `edge`).
 pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str>) -> Vec<PolicyRow> {
     // Results of the intents in force only.
@@ -1085,6 +1093,9 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
                 editable: f.editable,
                 off_only: f.off_only,
                 reason: f.reason,
+                enforce_warning: n
+                    .filter(|n| n.purpose == "guest")
+                    .map(|_| GUEST_ENFORCE.to_owned()),
             });
         }
     }
@@ -1131,6 +1142,7 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
             reason: Some(
                 "outstanding cleanup: no edge redirects this network now; its edge removes the rules it can prove Picket's, and the rest need removing in UniFi and dismissing".into(),
             ),
+            enforce_warning: None,
         });
     }
     out
@@ -1741,6 +1753,24 @@ mod tests {
         assert!(note_targets(&tx, "a", &report(Some("192.168.1.1:53"), "g2"), "t6").unwrap());
         assert!(note_targets(&tx, "a", &[], "t7").unwrap(), "the network is gone");
         assert!(load_targets(&tx).unwrap().is_empty());
+    }
+
+    /// Enforce can't work on a guest network, and its row says so before anyone chooses it.
+    #[test]
+    fn a_guest_networks_row_warns_of_enforce() {
+        let mut i = inputs(vec![controller("a")]);
+        let snapshot = i.snapshots.get_mut("a").unwrap();
+        let mut inventory = (*snapshot.inventory).clone();
+        inventory.networks[1].purpose = "guest".into();
+        snapshot.inventory = Arc::new(inventory);
+        let rows = rows(&i, &model(), &Reports::default(), Some("a"));
+        let warning = |network: &str| {
+            let row = rows.iter().find(|r| r.network == network).unwrap();
+            assert!(row.editable, "Monitor and Off work");
+            serde_json::to_value(row).unwrap()["enforce_warning"].clone()
+        };
+        assert!(warning("n2").as_str().unwrap().contains("Use Monitor or Off"));
+        assert!(warning("n1").is_null());
     }
 
     #[test]

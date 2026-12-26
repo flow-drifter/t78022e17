@@ -7957,6 +7957,10 @@ export type PolicyRow = {
      */
     editable: boolean;
     /**
+     * Why `enforce` can't work on it, and what to do, when so.
+     */
+    enforce_warning?: string | null;
+    /**
      * The edge's controller generation in force (a `PUT` must name it); none without a
      * controller.
      */

@@ -16925,6 +16925,13 @@
             "description": "Whether `PUT unifi/network-policies` takes a change of it.",
             "type": "boolean"
           },
+          "enforce_warning": {
+            "description": "Why `enforce` can't work on it, and what to do, when so.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "generation": {
             "description": "The edge's controller generation in force (a `PUT` must name it); none without a\ncontroller.",
             "type": [

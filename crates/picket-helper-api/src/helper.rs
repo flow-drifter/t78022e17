@@ -409,6 +409,11 @@ pub struct Conditions {
     pub dns_coverage: Vec<DnsCoverage>,
 }
 
+/// [`FwNetwork::reason`] on a guest network: UniFi's own jump to its portal, which checks a guest's
+/// sign-in, follows its firewall policies. An accept above the block would skip that check.
+pub const GUEST_PORTAL: &str =
+    "UniFi's guest portal decides after its firewall policies, so Enforce can't work here";
+
 /// One network's destination enforcement in one family.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

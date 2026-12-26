@@ -829,6 +829,14 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       return view;
     }
 
+    it("shows core's warning about Enforce next to the choice, whatever is chosen", async () => {
+      const { core } = policyCore({ enforce_warning: "Enforce can't work here. Use Monitor or Off." });
+      core.stored = monitored;
+      renderLive("/networks/e1%3Alan/settings");
+      const choice = await screen.findByRole("combobox", { name: "Destination firewall" });
+      expect(within(choice.closest(".field") as HTMLElement).getByText(/Enforce can't work here/)).toBeInTheDocument();
+    });
+
     it("refuses an outdated draft, keeps it, and saves only its edits over the newer policy", async () => {
       const { core, puts } = policyCore();
       await editScopeThenSaveOver(core);
