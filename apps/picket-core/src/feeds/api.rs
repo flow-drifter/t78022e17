@@ -1259,7 +1259,18 @@ pub(crate) fn save_error(e: manual::SaveError) -> ApiError {
         e @ E::Busy(_) => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy", e.to_string()),
         E::Other(err) => {
             tracing::error!(error = %format!("{err:#}"), "manual feed write failed");
-            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error")
+            // Writing the spool or the staged file: what went wrong is the host's to put right.
+            let write = err.chain().find_map(|e| {
+                let spool = e.downcast_ref::<crate::modules::download::client::HttpError>();
+                spool
+                    .map(ToString::to_string)
+                    .or_else(|| Some(e.downcast_ref::<std::io::Error>()?.to_string()))
+            });
+            let (code, message) = match write {
+                Some(why) => ("write_failed", format!("the file can't be stored on core: {why}")),
+                None => ("internal", "internal error".into()),
+            };
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, code, message)
         }
     }
 }

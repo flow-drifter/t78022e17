@@ -4137,3 +4137,23 @@ async fn a_merge_ends_a_condition_the_feeds_file_left_open() {
     assert!(raws.iter().any(|r| r == "other.example##.ad"), "{raws:?}");
     assert!(!raws.iter().any(|r| r == "own.example##.ad"), "{raws:?}");
 }
+
+/// A file core can't store is refused with what went wrong.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_that_cannot_be_written_says_why() {
+    let c = core_with(None).await;
+    create_feed(&c, json!({"id": "own", "name": "Own", "format": "plain"})).await;
+    let staging = c.state.data_dir.join("staging");
+    std::fs::remove_dir_all(&staging).unwrap();
+    std::fs::write(&staging, "").unwrap();
+    let r = ui(&c, Method::PUT, "/feeds/own/file")
+        .header("content-type", "text/plain")
+        .body("a.example\n")
+        .send()
+        .await
+        .unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "write_failed", "{v}");
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("can't be stored"), "{message}");
+}
