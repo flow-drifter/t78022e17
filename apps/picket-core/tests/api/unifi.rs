@@ -1825,6 +1825,16 @@ async fn an_untracked_group_and_a_failed_change_are_reported() {
             &json!("untracked")
         )
     );
+    // Renamed to another name of no profile: the same alert names it as it is now.
+    post_read(&c, &e1, &with("r1b", "Picket:Default:Kidz")).await;
+    check(&c).await;
+    let renamed = open().await;
+    assert_eq!(renamed.len(), 1, "{renamed:?}");
+    assert_eq!(renamed[0]["details"]["name"], "Picket:Default:Kidz");
+    assert_eq!(
+        (&renamed[0]["id"], &renamed[0]["count"]),
+        (&alerts[0]["id"], &json!(1))
+    );
     let (_, clients) = get(&c, &format!("/unifi/clients?edge={}", e1.id)).await;
     assert_eq!(clients[1]["profiles"], json!([]), "{clients}");
     assert!(
