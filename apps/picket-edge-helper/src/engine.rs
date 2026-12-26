@@ -2703,6 +2703,38 @@ fn handle_timeout<B: Backend>(engine: &mut Engine<B>, watcher: &mut Option<LockW
     }
 }
 
+/// What goes ahead of the next command: the newest waiting `apply`, then what is due, once. So neither
+/// commands that keep coming nor refused applies hold a due pass off, and after it the queue has its
+/// turn. Returns whether an `apply` was waiting.
+fn before_next_cmd<B: Backend>(
+    engine: &mut Engine<B>,
+    watcher: &mut Option<LockWatch>,
+    sched: &mut Schedule,
+) -> bool {
+    let bits = engine.shared.take_wake();
+    if bits != 0 {
+        sched.apply_wake(bits, Instant::now());
+    }
+    // When the queue was full its wake was dropped, and the commands still queued bring the engine
+    // back here.
+    let apply = engine.shared.take_apply();
+    let applied = apply.is_some();
+    if let Some(p) = apply {
+        let response = run_command_pass(engine, watcher, sched, |e| e.apply_desired(*p.desired));
+        for w in p.waiters {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort channel send; receiver may have dropped"
+            )]
+            let _ = w.send(response.clone());
+        }
+    }
+    if sched.next_deadline() <= Instant::now() {
+        handle_timeout(engine, watcher, sched);
+    }
+    applied
+}
+
 /// The engine thread without a lock watcher (2 s table re-asserts). Runs until `Shutdown` or
 /// until every sender is gone; writes the snapshot on the way out.
 pub fn run<B: Backend>(engine: Engine<B>, rx: Receiver<Cmd>) {
@@ -2730,30 +2762,10 @@ pub fn run_with_watcher<B: Backend>(
         engine.last_pass_restored(),
     );
     loop {
-        let bits = engine.shared.take_wake();
-        if bits != 0 {
-            sched.apply_wake(bits, Instant::now());
-        }
-        // The newest socket apply, ahead of the next command: when the queue was full its wake
-        // was dropped, and the commands still queued bring the engine back here.
-        let applied = if let Some(p) = engine.shared.take_apply() {
-            let response = run_command_pass(&mut engine, &mut watcher, &mut sched, |e| {
-                e.apply_desired(*p.desired)
-            });
-            for w in p.waiters {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort channel send; receiver may have dropped"
-                )]
-                let _ = w.send(response.clone());
-            }
-            true
-        } else {
-            false
-        };
+        let applied = before_next_cmd(&mut engine, &mut watcher, &mut sched);
         match recv_next_cmd(rx, &engine.shared, &mut sched, applied) {
-            Ok(Cmd::ApplyPending) | Ok(Cmd::Trigger) => {}
-            Err(RecvTimeoutError::Timeout) if applied => {}
+            // A deadline that passed meanwhile is met before the next command.
+            Ok(Cmd::ApplyPending) | Ok(Cmd::Trigger) | Err(RecvTimeoutError::Timeout) => {}
             Ok(Cmd::Disable(tx)) => {
                 let resp = run_command_pass(&mut engine, &mut watcher, &mut sched, |e| (e.disable(), true));
                 #[expect(
@@ -2796,7 +2808,6 @@ pub fn run_with_watcher<B: Backend>(
                 let _ = tx.send(());
                 return;
             }
-            Err(RecvTimeoutError::Timeout) => handle_timeout(&mut engine, &mut watcher, &mut sched),
             Err(RecvTimeoutError::Disconnected) => {
                 engine.shutdown();
                 return;
@@ -3018,5 +3029,74 @@ mod tests {
         s.on_table_pass_done(start, start + Duration::from_millis(10), false, true, true, false);
         assert_eq!(s.state_due, None);
         assert_eq!(s.state_follow_up, Some(at + STATE_DEBOUNCE + STATE_FOLLOW_UP));
+    }
+
+    /// A started engine with nothing left to do, and its schedule.
+    fn started() -> (
+        Arc<crate::fake::FakeBackend>,
+        Engine<crate::fake::FakeBackend>,
+        Schedule,
+    ) {
+        let b = Arc::new(crate::fake::FakeBackend::new());
+        let mut e = Engine::new(b.clone(), Shared::new());
+        e.startup().unwrap();
+        let sched = Schedule::new(Instant::now(), false, e.settled(), false);
+        (b, e, sched)
+    }
+
+    /// How many passes read the tables so far.
+    fn reads(b: &crate::fake::FakeBackend) -> usize {
+        b.st().saves.len()
+    }
+
+    #[test]
+    fn a_due_pass_goes_before_the_next_command_and_only_once() {
+        let (b, mut e, mut sched) = started();
+        let (tx, rx) = sync_channel(CMD_QUEUE);
+        for _ in 0..3 {
+            tx.try_send(Cmd::Copies(oneshot::channel().0)).unwrap();
+        }
+        let before = reads(&b);
+        sched.next_table = Instant::now();
+        assert!(!before_next_cmd(&mut e, &mut None, &mut sched));
+        assert!(reads(&b) > before, "the due pass");
+        assert!(
+            sched.next_deadline() >= sched.last_table_end + MIN_GAP,
+            "the queue's turn"
+        );
+        // No command was taken for it, and the first is there without a wait.
+        let shared = e.shared.clone();
+        for _ in 0..3 {
+            let cmd = recv_next_cmd(&rx, &shared, &mut sched, true);
+            assert!(matches!(cmd, Ok(Cmd::Copies(_))));
+        }
+    }
+
+    #[test]
+    fn a_refused_apply_does_not_hold_a_due_pass_off() {
+        let (b, mut e, mut sched) = started();
+        let one = [("br0".to_owned(), FwMode::Enforce)];
+        // The set of an earlier run can't be cleared: refused before anything changes.
+        let set = sets::pair_set(true, &IfName::new("br0").unwrap());
+        b.put_set(&set, SetType::HashNetNet, SetFamily::Inet, &[]);
+        let rule = format!(
+            "*filter
+:OTHER - [0:0]
+-A OTHER -m set --match-set {set} src,dst -j ACCEPT
+COMMIT
+"
+        );
+        b.set_table(Family::V4, TableName::Filter, &rule);
+        let desired = Desired {
+            interfaces: one.to_vec(),
+            ..Desired::default()
+        };
+        let (tx, mut answer) = oneshot::channel();
+        assert!(e.shared.put_apply(Box::new(desired), tx));
+        let before = reads(&b);
+        sched.next_table = Instant::now();
+        assert!(before_next_cmd(&mut e, &mut None, &mut sched));
+        assert!(!answer.try_recv().unwrap().ok);
+        assert!(reads(&b) > before, "the due pass");
     }
 }
