@@ -47,8 +47,14 @@ also where `destination` isn't `enforce`.
   few minutes after a hardware failure.
 - *A lookup provider without its verdict set* is asked about every type of query, not only those in its
   scope: nothing else on the edge knows the names in the set.
-- *A bundle whose names a provider must not see* (`exclude_bundles`) keeps every name from it while it
-  can't be loaded.
+- *A bundle in a lookup's scope* that can't tell whether it holds a name keeps the name from the
+  provider, which could else see one that the scope keeps back. That is every name while the bundle can't
+  be loaded, and those that need a page that can't be read. For `exclude_bundles` the lookup counts as out
+  of scope. For `include_bundles`, unless another bundle of the list holds the name, a lookup with
+  `fail_mode: closed` makes the name unchecked, whatever its type; with `fail_mode: open` the name is
+  answered without the lookup (#2475, #2478). The bundle is reported as `cold_unchecked` in every case.
+  Core refuses scopes with cold-capable bundles, so a cold part is met only while the edge still runs a
+  version from before the bundle was made hot.
 - *In the logs*, a listed name that was refused is `refused_listed` in core's own check, not a missed
   block.
 
