@@ -750,10 +750,11 @@ fn use_secrets(edge: &Edge, held: crate::secrets::Held) {
 /// config with the values it had (decision record 0131). If the newest one can't open (a lost key),
 /// `secrets_unavailable` is held.
 pub async fn secrets_from_disk(edge: &Edge) {
-    let ids = edge.state.get().secrets.clone();
+    let stored = edge.state.get().secrets.clone();
     let mut opened = Vec::new();
     let mut unopened = false;
-    for (i, id) in ids.iter().enumerate() {
+    for (i, envelope) in stored.iter().enumerate() {
+        let id = &envelope.id;
         let layout = edge.layout.clone();
         let id2 = id.clone();
         let bytes = tokio::task::spawn_blocking(move || crate::secrets::load(&layout, &id2))
@@ -761,7 +762,7 @@ pub async fn secrets_from_disk(edge: &Edge) {
             .ok()
             .flatten();
         let held = match bytes.map(|b| edge.secrets.open(id, &b, None)) {
-            Some(Ok(held)) => Some(held),
+            Some(Ok(held)) => Some(held.as_stored(envelope.names.as_ref())),
             Some(Err(e)) => {
                 tracing::warn!(
                     "the stored secrets envelope {} can't be opened: {}",
@@ -1281,7 +1282,7 @@ impl Convergence {
         let held = s.held();
         if held.envelope.as_deref() == Some(wanted.id.as_str()) {
             // Also when `state.json` couldn't be written.
-            if !held.kept.is_empty() || edge.state.get().secrets != held.envelopes() {
+            if !held.kept.is_empty() || edge.state.get().secrets != held.stored() {
                 self.take_secrets(f, held.alone()).await;
             }
             s.set_in_progress(None);
@@ -1359,7 +1360,7 @@ impl Convergence {
     /// not go live for long.
     async fn take_secrets(&self, f: &Fetched, new: crate::secrets::Held) {
         let edge = &self.edge;
-        if edge.secrets.held().envelopes().is_empty() {
+        if edge.secrets.held().stored().is_empty() {
             // Not opened yet: the stored config couldn't be started.
             secrets_from_disk(edge).await;
         }
@@ -1369,13 +1370,13 @@ impl Convergence {
             Some((_, names)) => new.keeping(&old, Some(&names)),
             None => new.keeping(&old, None),
         };
-        let envelopes = held.envelopes();
+        let stored = held.stored();
         use_secrets(edge, held);
-        if edge.state.get().secrets == envelopes {
+        if edge.state.get().secrets == stored {
             return;
         }
-        let ids = envelopes.clone();
-        if let Err(e) = edge.state.update_async(move |st| st.secrets = ids).await {
+        let envelopes: Vec<String> = stored.iter().map(|s| s.id.clone()).collect();
+        if let Err(e) = edge.state.update_async(move |st| st.secrets = stored).await {
             tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
             return;
         }

@@ -42,7 +42,7 @@ pub struct State {
     pub configs: Vec<StoredConfig>,
     /// `secrets/<id>.json` envelopes with values in use, newest first: core's, and older ones
     /// whose values only the running config names (decision record 0131).
-    pub secrets: Vec<String>,
+    pub secrets: Vec<crate::secrets::StoredEnvelope>,
     /// The running version once a listener binds or an update trial is ready.
     pub ready_version: Option<String>,
     /// Starts since the last core session (api.md §3 `starts`).

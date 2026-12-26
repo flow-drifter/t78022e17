@@ -41,7 +41,7 @@ use crate::fsutil;
 use crate::identity;
 use crate::logs::LogProducer;
 use crate::paths::DataLayout;
-use crate::secrets::{self, EdgeSecrets};
+use crate::secrets::{self, EdgeSecrets, StoredEnvelope};
 use crate::state::StateStore;
 
 use super::client::{ControllerClient, MAX_SMALL, code, decode, error, parse_hex32};
@@ -111,7 +111,7 @@ pub struct ClientOverrides {
 }
 
 /// The stored edge config and its secrets envelopes; `None` if the edge never stored one.
-fn load_stored_edge_config(layout: &DataLayout) -> Result<Option<(EdgeConfig, Vec<String>)>> {
+fn load_stored_edge_config(layout: &DataLayout) -> Result<Option<(EdgeConfig, Vec<StoredEnvelope>)>> {
     let store = StateStore::load(&layout.state_json())?;
     let st = store.get();
     let Some(cfg_entry) = st.configs.first() else {
@@ -155,7 +155,7 @@ pub fn load_stored_known_profiles(layout: &DataLayout) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
-fn load_stored_controller_config(layout: &DataLayout) -> Option<(ControllerConfig, Vec<String>)> {
+fn load_stored_controller_config(layout: &DataLayout) -> Option<(ControllerConfig, Vec<StoredEnvelope>)> {
     let (parsed, secrets) = load_stored_edge_config(layout).ok().flatten()?;
     let ctrl = parsed.unifi.controller?;
     Some((ctrl, secrets))
@@ -164,20 +164,21 @@ fn load_stored_controller_config(layout: &DataLayout) -> Option<(ControllerConfi
 fn resolve_stored_api_key(
     layout: &DataLayout,
     cfg: &ControllerConfig,
-    secret_envelopes: &[String],
+    secret_envelopes: &[StoredEnvelope],
 ) -> Result<String> {
     let name = secret_name(&cfg.api_key)
         .ok_or_else(|| anyhow!("stored controller config has an invalid secret reference"))?;
     let keys = identity::read_secrets_keys(layout);
     let (logs, _rx) = LogProducer::new("cleanup".into(), Default::default());
     let edge_secrets = EdgeSecrets::new(keys, !secret_envelopes.is_empty(), Conditions::new(logs));
-    for env_id in secret_envelopes {
-        let Some(bytes) = secrets::load(layout, env_id) else {
+    for envelope in secret_envelopes {
+        let Some(bytes) = secrets::load(layout, &envelope.id) else {
             continue;
         };
-        let Ok(held) = edge_secrets.open(env_id, &bytes, None) else {
+        let Ok(held) = edge_secrets.open(&envelope.id, &bytes, None) else {
             continue;
         };
+        let held = held.as_stored(envelope.names.as_ref());
         if !cfg.api_key_revision.is_empty() && held.revisions.get(name) != Some(&cfg.api_key_revision) {
             continue;
         }
