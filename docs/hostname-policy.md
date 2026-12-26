@@ -271,7 +271,10 @@ The edge selects these local answers and forwards before it evaluates feed rules
 hosts entries and DNS rewrites. Define private records on the DNS server for the zone.
 Configured zones for `.local`, `home.arpa` and locally protected private reverse names also keep failures private.
 The same routing applies when following CNAME rewrite targets. A CNAME or ANY question returns
-the alias directly. Ordinary forward zones retain their configured fallback.
+the alias directly. Ordinary forward zones retain their configured fallback,
+which sends a name to the profile's upstream group only while every upstream of the zone's group is
+down. An upstream counts as down after three failures in a row without an answer in between, until it
+answers again. A query that fails before that gets SERVFAIL.
 
 An undelegated final label in a feed produces an advisory from the bundled IANA root list.
 For example, `printer.lan` remains usable. Public suffix boundaries, including private suffixes

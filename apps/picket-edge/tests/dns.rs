@@ -1366,6 +1366,45 @@ async fn special_names_forward_zones_and_any() {
     env.shutdown().await;
 }
 
+/// Issue #2528: a forward zone's `default` fallback is for a group that is down. A server that answers
+/// other names but not this one keeps the name to itself: the public upstream never hears of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_zone_falls_back_only_while_its_group_is_down() {
+    let local = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
+        if m.qname.starts_with("dropped") {
+            return Act::Drop;
+        }
+        Act::Answer(Ans::records(vec![a(&m.qname, "192.168.1.50", 60)]))
+    })
+    .await;
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = base_config(
+        json!({
+            "g": {"upstreams": ["up1"], "strategy": "failover", "optimistic": true},
+            "local": {"upstreams": ["dnsmasq"], "strategy": "failover", "optimistic": false},
+        }),
+        json!({"up1": plain_upstream(&up, "udp"), "dnsmasq": plain_upstream(&local, "udp")}),
+    );
+    cfg["profiles"]["default"]["forward_zones"] = json!(["lan"]);
+    cfg["forward_zones"] = json!({"lan": {"zone": "corp.example", "group": "local", "fallback": "default"}});
+    let env = start(cfg, |_| {}).await;
+    let addr = env.dns();
+    let private = vec!["192.168.1.50".parse::<std::net::IpAddr>().unwrap()];
+    assert_eq!(udp_q(addr, &Q::new("a.corp.example", 1)).await.ips(), private);
+    assert_eq!(udp_q(addr, &Q::new("dropped.corp.example", 1)).await.rcode, 2);
+    assert_eq!(udp_q(addr, &Q::new("b.corp.example", 1)).await.ips(), private);
+    assert_eq!(up.count(), 0, "{:?}", up.seen());
+    // The server stops answering at all: once its breaker is open, the zone's names go to the
+    // profile's group.
+    local.set(|_m: &Msg, _q: &[u8]| Act::Drop);
+    for i in 0..picket_edge::dns::upstream::BREAKER_FAILURES {
+        udp_q(addr, &Q::new(&format!("down{i}.corp.example"), 1)).await;
+    }
+    let m = udp_q(addr, &Q::new("c.corp.example", 1)).await;
+    assert_eq!(m.ips(), ["93.184.216.34".parse::<std::net::IpAddr>().unwrap()]);
+    env.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dnssec_do_handling_per_group_kind() {
     // A signed answer: the A RRset with its RRSIG.

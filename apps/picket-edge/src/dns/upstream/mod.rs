@@ -771,7 +771,8 @@ impl UpstreamPool {
         }
     }
 
-    fn all_down(&self, g: &Group) -> bool {
+    /// Every upstream of `g` is unhealthy or confirmed unroutable.
+    pub(super) fn all_down(&self, g: &Group) -> bool {
         g.upstreams
             .iter()
             .all(|u| !u.healthy() || self.route_status(u).is_confirmed_unreachable())
