@@ -243,9 +243,9 @@
   {
     "id": "private-ipv6",
     "title": "Private IPv6 (DNS rebinding)",
-    "description": "Blocks public names that answer with loopback, unique-local or link-local IPv6 addresses. Names in a profile's forward zones aren't filtered, so local names still resolve.",
+    "description": "Blocks public names that answer with unspecified (::), loopback, unique-local or link-local IPv6 addresses. Names in a profile's forward zones aren't filtered, so local names still resolve.",
     "bundle": "block-common",
-    "file": "::1/128\nfc00::/7\nfe80::/10\n",
+    "file": "::/128\n::1/128\nfc00::/7\nfe80::/10\n",
     "feed": {
       "id": "private-ipv6",
       "name": "Private IPv6",

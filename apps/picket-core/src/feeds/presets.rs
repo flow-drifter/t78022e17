@@ -1494,14 +1494,10 @@ mod tests {
                 .unwrap()
                 .contains("100.64.0.0/10")
         );
-        assert!(
-            get("private-ipv6")
-                .unwrap()
-                .file
-                .as_deref()
-                .unwrap()
-                .contains("fc00::/7")
-        );
+        let private_ipv6 = get("private-ipv6").unwrap().file.as_deref().unwrap();
+        for net in ["::/128", "::1/128", "fc00::/7", "fe80::/10"] {
+            assert!(private_ipv6.lines().any(|l| l == net), "{net}");
+        }
     }
 
     use super::super::discovery::tests::{config_revision, hold_writer, wait_pending};
