@@ -75,7 +75,8 @@ impl Budgets {
 pub enum Hold {
     /// Its bundles don't fit: the first that the alert names.
     Bundle(String),
-    /// It needs no bundle, and the verdict sets' overlays alone pass its overlay budget.
+    /// The verdict sets' overlays ([`Resolved::sets_overlay`]) alone pass its overlay budget. Which
+    /// bundles fit isn't evaluated then.
     VerdictSets,
 }
 
@@ -98,6 +99,8 @@ pub struct Resolved {
     /// The overlays the named heads (and the fixed share) take, and the overlay budget.
     pub overlay: u64,
     pub overlay_budget: u64,
+    /// The fixed share of `overlay`: the verdict sets'.
+    pub sets_overlay: u64,
     /// Parts of the current heads to rebuild as bases so the heads the edge should run fit its
     /// overlay budget (bundle → part ids, `super::assemble::part_id`), largest overlay first.
     pub compact: BTreeMap<String, BTreeSet<String>>,
@@ -125,6 +128,7 @@ pub fn resolve(
     let mut out = Resolved {
         budget: budgets.bundle,
         overlay_budget: budgets.overlay,
+        sets_overlay: fit.overlay(&Heads::new()),
         verdict_directory_hold: (budgets.verdict_directories > budgets.bundle)
             .then_some(budgets.verdict_directories),
         ..Resolved::default()
@@ -137,9 +141,14 @@ pub fn resolve(
     if out.verdict_directory_hold.is_some() || fit.fits(&heads) {
         return fit.finish(out, heads);
     }
+    // Neither an older head nor leaving bundles out can help, and the edge would refuse the config.
+    if out.sets_overlay > budgets.overlay {
+        out.hold = Some(Hold::VerdictSets);
+        return fit.finish(out, heads);
+    }
     match named {
         Some(n) => keep_named(&fit, current, n, heads, out),
-        None => leave_out(&fit, current, heads, out),
+        None => leave_out(&fit, heads, out),
     }
 }
 
@@ -303,17 +312,10 @@ fn blame(fit: &Fit<'_>, current: &Heads, n: &Heads, heads: &Heads, out: &mut Res
         }
         out.hold.get_or_insert(Hold::Bundle(b));
     }
-    out.hold.get_or_insert(Hold::VerdictSets);
 }
 
-/// No config yet: leave out the bundles that add most, until it fits. When the verdict sets' share
-/// alone passes the overlay budget, leaving bundles out can't help: the first config is held
-/// ([`blame`]), as the edge would refuse it.
-fn leave_out(fit: &Fit<'_>, current: &Heads, mut heads: Heads, mut out: Resolved) -> Resolved {
-    if fit.overlay_over(&Heads::new()) {
-        blame(fit, current, &Heads::new(), &heads, &mut out);
-        return fit.finish(out, heads);
-    }
+/// No config yet: leave out the bundles that add most, until it fits.
+fn leave_out(fit: &Fit<'_>, mut heads: Heads, mut out: Resolved) -> Resolved {
     while !fit.fits(&heads) {
         let worst = heads
             .iter()
@@ -626,32 +628,22 @@ mod tests {
             "one rebase is enough: {:?}",
             r.rebase_sets
         );
-        // The same for an edge without a config: its first one waits, with every bundle, as leaving
-        // them out can't help.
-        let r = resolve(
-            &budgets(&[("q9", 3), ("q2", 3)]),
-            &needed,
-            &current,
-            None,
-            &sizes0,
-            &BTreeMap::new(),
-        );
-        assert_eq!(r.hold, Some(Hold::Bundle("a".into())));
-        assert_eq!(r.heads, current);
-        assert_eq!(r.kept, [("a".into(), String::new(), "a1".into())]);
-        assert_eq!(r.rebase_sets.len(), 1);
-        // The same for one that needs no bundle, with a config or without.
-        for named in [None, Some(&named), Some(&BTreeMap::new())] {
-            let r = resolve(
-                &budgets(&[("q9", 3), ("q2", 3)]),
-                &BTreeSet::new(),
-                &current,
-                named,
-                &sizes0,
-                &BTreeMap::new(),
-            );
-            assert_eq!(r.hold, Some(Hold::VerdictSets));
-            assert!(r.kept.is_empty() && r.heads.is_empty());
+        // They are what holds, for an edge with a config or without, whichever bundles it needs: none of
+        // them is named, as leaving one out or keeping its old head can't help.
+        for needed in [&needed, &BTreeSet::new()] {
+            for named in [None, Some(&named), Some(&BTreeMap::new())] {
+                let r = resolve(
+                    &budgets(&[("q9", 3), ("q2", 3)]),
+                    needed,
+                    &current,
+                    named,
+                    &sizes0,
+                    &BTreeMap::new(),
+                );
+                assert_eq!((r.hold, r.sets_overlay), (Some(Hold::VerdictSets), 6 * MIB));
+                assert!(r.kept.is_empty());
+                assert_eq!(r.rebase_sets.len(), 1);
+            }
         }
         // Sets that fit without the bundle's overlay: it gets a config without the bundle.
         let r = resolve(
