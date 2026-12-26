@@ -2511,7 +2511,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 let failures = || {
                     trace
                         .lock()
-                        .map(|t| (t.failed.clone(), t.unreachable))
+                        .map(|t| (t.failed.clone(), t.unreachable, t.cut_unknown))
                         .unwrap_or_default()
                 };
                 let before = failures();
@@ -2521,7 +2521,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                     return again;
                 }
                 if let Ok(mut t) = trace.lock() {
-                    (t.failed, t.unreachable) = before;
+                    (t.failed, t.unreachable, t.cut_unknown) = before;
                 }
                 first
             };
