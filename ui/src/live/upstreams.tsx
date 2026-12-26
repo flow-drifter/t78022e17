@@ -2295,6 +2295,7 @@ function GroupEditorFields({
       <InheritedField
         inline
         label="Selection strategy"
+        help="Another member is asked when one doesn't answer, but not when it answers REFUSED or SERVFAIL: that is often about the name."
         source={sourceLabel}
         reset={draft.strategy !== undefined ? () => onChange({ strategy: undefined }) : undefined}
       >
