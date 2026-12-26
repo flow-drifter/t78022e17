@@ -934,6 +934,40 @@ async fn a_staging_failure_does_not_block_the_release() {
     }
 }
 
+/// While the updater's result can't be read, it isn't known whether the offered release is blocked:
+/// nothing is installed, and the operator's request isn't answered, which would use it up. It goes on
+/// by itself once the file can be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_install_request_waits_while_the_last_result_cannot_be_read() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (rel, sig) = release("9.9.9");
+    serve(&core, "9.9.9", &rel, &sig);
+    let result = d.data.join("update-result.json");
+    std::fs::create_dir_all(&result).unwrap();
+    let id = core.set_config(&config(
+        json!({"auto_update": true, "version": "9.9.9", "blake3": rel.blake3,
+        "install_now": {"id": REQ, "version": "9.9.9", "blake3": rel.blake3}}),
+    ));
+    let mut t = tuning(&d);
+    t.update_result = Some(result.clone());
+    let r = start_t(&d, &core, &rel.pk, t).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(wait_until(T, || crate::support::live(&edge, id.as_str())).await);
+    let v = picket_edge::release::update_command(&edge, true).await.unwrap();
+    assert_eq!(v["installable"], false, "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("can't be read"), "{v}");
+    assert_eq!(edge.state.get().applied.install_now, None, "not answered");
+    assert!(pending(&d).is_none());
+    assert_eq!(gets(&core, &manifest_key("9.9.9")), 0);
+
+    std::fs::remove_dir(&result).unwrap();
+    edge.fetch_now.notify_one();
+    assert!(wait_until(T, || edge.state.get().applied.install_now.as_deref() == Some(REQ)).await);
+    assert_eq!(pending(&d).unwrap()["request_id"], REQ);
+    r.shutdown().await;
+}
+
 /// #810: When core's offer carries both `auto_update: true` and a waiting `install_now` request,
 /// `pending.json` disappearing between `hand_off` and the auto-update check must not let an
 /// automatic update claim the slot without the request's ID.
@@ -1599,11 +1633,14 @@ async fn unimported_verify_failure_blocks_local_reinstall_before_event_delivery(
         panic!("expected stage failure");
     };
     assert_eq!(stage_res.stage.as_deref(), Some("stage"));
-    assert!(!picket_edge::update::blocks_version(
-        &picket_edge::state::State::default(),
-        Some(&up_b.result_path()),
-        "9.9.10"
-    ));
+    assert!(
+        !picket_edge::update::blocks_version(
+            &picket_edge::state::State::default(),
+            Some(&up_b.result_path()),
+            "9.9.10"
+        )
+        .unwrap()
+    );
 
     r.shutdown().await;
 }
@@ -1827,11 +1864,7 @@ async fn imported_blocking_failure_is_not_reimported_after_many_later_stage_fail
         Some("stage-39")
     );
     assert_eq!(state.rollback_from, None);
-    assert!(!picket_edge::update::blocks_version(
-        &state,
-        Some(&result_path),
-        "9.9.1"
-    ));
+    assert!(!picket_edge::update::blocks_version(&state, Some(&result_path), "9.9.1").unwrap());
     let evs = update_failed_events(&core);
     assert_eq!(evs.len(), 41);
     assert_eq!(
