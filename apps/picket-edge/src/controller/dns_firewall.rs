@@ -1511,7 +1511,7 @@ impl<'a> ReconcileCtx<'a> {
         let env: FirewallPolicyOrderingEnvelope = match decode(&path, &reply) {
             Ok(v) => v,
             Err(e) => {
-                self.record_local_error(e);
+                self.record_error(e);
                 return false;
             }
         };
@@ -1582,7 +1582,7 @@ impl<'a> ReconcileCtx<'a> {
         let after: FirewallPolicyOrderingEnvelope = match decode(&path, &verify_reply) {
             Ok(v) => v,
             Err(e) => {
-                self.record_local_error(e);
+                self.record_error(e);
                 return false;
             }
         };
