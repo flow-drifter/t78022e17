@@ -1146,6 +1146,95 @@ fn a_nat_rule_that_moves_ipv6_dns_past_the_reject_is_reported() {
     assert!(g.e.pass(Mode::Reassert).conditions.redirect_missing.is_empty());
 }
 
+/// Connections that such a NAT rule moved are flushed once it is gone, also if the table couldn't be read
+/// in between, and once only. So are those of a network that no longer gets the reject.
+#[test]
+fn ipv6_dns_connections_are_flushed_once_no_nat_rule_moves_them() {
+    let nat6 = |rules: &str| {
+        format!(
+            "-P PREROUTING ACCEPT\n-N UBIOS_PREROUTING_USER_HOOK\n\
+             -A PREROUTING -j UBIOS_PREROUTING_USER_HOOK\n{rules}"
+        )
+    };
+    let rule = |i: &str| {
+        format!("-A UBIOS_PREROUTING_USER_HOOK -i {i} -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353\n")
+    };
+    let flushed = |g: &Env| -> Vec<String> {
+        let all = std::mem::take(&mut g.b.st().conntrack_flushes);
+        let v6 = all.into_iter().filter(|(f, _)| *f == Family::V6);
+        v6.flat_map(|(_, nets)| nets).map(|n| n.to_string()).collect()
+    };
+    let unreadable = vec![(Family::V6, TableName::Nat)];
+    let mut g = unifi("filter-block-all-reject.rules");
+    g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
+    let mut r = lan();
+    r.redirect = vec![redirect()];
+    g.apply(&r);
+    g.b.st().conntrack_flushes.clear();
+
+    for unread_between in [false, true] {
+        g.b.set_table(Family::V6, TableName::Nat, &nat6(&rule("br10")));
+        for _ in 0..2 {
+            g.e.pass(Mode::Reassert);
+            assert!(flushed(&g).is_empty(), "still moved");
+        }
+        g.b.set_table(Family::V6, TableName::Nat, &nat6(""));
+        if unread_between {
+            g.b.st().save_fail = unreadable.clone();
+            g.e.pass(Mode::Reassert);
+            assert!(flushed(&g).is_empty(), "can't be told");
+            g.b.st().save_fail.clear();
+        }
+        g.e.pass(Mode::Reassert);
+        assert_eq!(flushed(&g), ["2001:db8:10::/64"], "unread: {unread_between}");
+        g.e.pass(Mode::Reassert);
+        assert!(flushed(&g).is_empty(), "once");
+        assert!(g.e.settled());
+    }
+
+    // One that fails is reported, and tried again.
+    g.b.set_table(Family::V6, TableName::Nat, &nat6(&rule("br10")));
+    g.e.pass(Mode::Reassert);
+    g.b.set_table(Family::V6, TableName::Nat, &nat6(""));
+    for fails in [true, false] {
+        g.b.st().conntrack_fail = fails;
+        let c = g.e.pass(Mode::Reassert).conditions;
+        let waits = c.dns_coverage.iter().filter(|d| d.conntrack_pending);
+        let waits: Vec<_> = waits.map(|d| (d.interface.as_str(), d.family.as_str())).collect();
+        assert_eq!(waits == [("br10", "ipv6")], fails, "{waits:?}");
+    }
+    flushed(&g);
+
+    // A network without IPv6 leaves nothing pending.
+    g.b.set_table(Family::V6, TableName::Nat, &nat6(&rule("br10")));
+    g.e.pass(Mode::Reassert);
+    let addrs = g.b.st().addrs.clone();
+    g.b.st().addrs.retain(|a| a.addr.is_ipv4());
+    g.b.set_table(Family::V6, TableName::Nat, &nat6(""));
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(
+        flushed(&g).is_empty() && rep.pending.is_empty(),
+        "{:?}",
+        rep.pending
+    );
+    g.b.st().addrs = addrs;
+
+    // The network leaves the check, alone and with every other one.
+    for left in [vec!["br0".to_owned()], vec![]] {
+        r.redirect = vec![redirect()];
+        g.apply(&r);
+        g.b.set_table(Family::V6, TableName::Nat, &nat6(&rule("br10")));
+        g.e.pass(Mode::Reassert);
+        flushed(&g);
+        r.redirect[0].interfaces.clone_from(&left);
+        if left.is_empty() {
+            r.redirect.clear();
+        }
+        g.apply(&r);
+        assert_eq!(flushed(&g), ["2001:db8:10::/64"], "left: {left:?}");
+    }
+}
+
 /// Removes the first rule of `chain` in the IPv6 filter table that contains `part`.
 fn remove_v6_rule(g: &Env, chain: &str, part: &str) {
     let mut t = g.b.table(Family::V6, TableName::Filter);

@@ -256,6 +256,8 @@ pub struct Engine<B: Backend> {
     /// Why IPv6 DNS reject interfaces' queries may get past the reject by a NAT rule, from the last
     /// ip6 nat table read, or why that can't be told.
     dns6_moved: Result<BTreeMap<String, String>, String>,
+    /// The interfaces of the last [`Self::dns6_moved`] that could be told.
+    dns6_moved_last: BTreeSet<String>,
     /// The gateway's addresses and when they were read.
     addrs: Option<(Duration, Vec<IfAddr>)>,
     /// Per family, whether its last readable nat table, and its last readable filter table,
@@ -331,6 +333,7 @@ impl<B: Backend> Engine<B> {
             v6_unrouted: BTreeSet::new(),
             dns6_reached: Ok(BTreeMap::new()),
             dns6_moved: Ok(BTreeMap::new()),
+            dns6_moved_last: BTreeSet::new(),
             addrs: None,
             dnsfilter_nat: BTreeMap::new(),
             dnsfilter_filter: BTreeMap::new(),
@@ -982,15 +985,16 @@ impl<B: Backend> Engine<B> {
         if addresses_read {
             self.check_removed_redirects(&nat.tables, &marks, now);
         }
+        self.dns6_moved = match nat.failed.remove(&Family::V6) {
+            Some(e) => Err(e),
+            None => Ok(self.moved_dns6(&nat.tables, now)),
+        };
+        self.flush_returned_dns6(now);
         if checks.is_empty() {
             self.redirect_cov = None;
             self.flush_pending_conntrack(now, pending);
             return nat.restored;
         }
-        self.dns6_moved = match nat.failed.remove(&Family::V6) {
-            Some(e) => Err(e),
-            None => Ok(self.moved_dns6(&nat.tables, now)),
-        };
         // A positive result can retire a working listener. Never use the
         // filter cache to prove a wildcard DNAT target is still local.
         let cov = if addresses_read {
@@ -1484,6 +1488,19 @@ impl<B: Backend> Engine<B> {
             .collect()
     }
 
+    /// A client's connection from before keeps the port that a NAT rule gave it, also once the rule is
+    /// gone, and gets past the reject. So it is flushed when an interface has no such rule any more. A
+    /// table that couldn't be read in between says nothing. A network without IPv6 has none to flush.
+    fn flush_returned_dns6(&mut self, now: Duration) {
+        let Ok(moved) = &self.dns6_moved else { return };
+        let moved: BTreeSet<String> = moved.keys().cloned().collect();
+        let before = std::mem::replace(&mut self.dns6_moved_last, moved);
+        let returned: Vec<String> = before.difference(&self.dns6_moved_last).cloned().collect();
+        for iface in returned {
+            self.queue_conntrack_flush((Family::V6, iface), now, false);
+        }
+    }
+
     fn read_addrs(&mut self, now: Duration, pending: &mut Vec<String>) -> bool {
         match self.b.addresses() {
             Ok(a) => {
@@ -1651,10 +1668,7 @@ impl<B: Backend> Engine<B> {
                         Ok(None) => ("missing", None),
                         Err(e) => ("missing", Some(e.clone())),
                     };
-                    let flush = self
-                        .pending_conntrack_flushes
-                        .get(&(f, iface.clone()))
-                        .filter(|_| f == Family::V4);
+                    let flush = self.pending_conntrack_flushes.get(&(f, iface.clone()));
                     let conntrack_pending = flush.is_some();
                     let redirected = matches!(coverage, "redirect" | AFTER_SIGN_IN);
                     let stuck = flush.and_then(|e| e.stuck).filter(|_| redirected).map(|s| {
