@@ -587,6 +587,12 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
     const ccToggle = screen.getByRole("switch", { name: "Cross-check unsigned answers" });
     fireEvent.click(ccToggle);
     await chooseOption("Independent upstream group", "Quad9");
+    // Which answers are unsigned comes from the audit: without it the negative check can't run.
+    const audit = screen.getByRole("switch", { name: "Enable DNSSEC audit" });
+    fireEvent.click(audit);
+    expect(screen.getByText("Unavailable: the DNSSEC audit is off")).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "Check negative answers" })).not.toBeInTheDocument();
+    fireEvent.click(audit);
     fireEvent.click(screen.getByRole("switch", { name: "Check negative answers" }));
     fireEvent.click(screen.getByRole("switch", { name: "Check sinkhole answers" }));
     fireEvent.change(screen.getByLabelText("Cross-check repeat interval"), { target: { value: "2h30m" } });

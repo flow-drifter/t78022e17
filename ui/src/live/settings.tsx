@@ -998,16 +998,20 @@ function CrosscheckOptionFields({
         <InheritedField
           inline
           label="Check negative answers"
-          help="Cross-check unsigned NXDOMAIN and NODATA replies with the independent group."
+          help="Cross-check unsigned NXDOMAIN and NODATA replies with the independent group. The DNSSEC audit finds out which replies are unsigned, so it must be on."
           baseline="Enabled"
           reset={ctx.resetAction("crosscheck.negative")}
         >
-          <Toggle
-            label="Check negative answers"
-            value={Boolean(ctx.effectiveValue("crosscheck.negative"))}
-            edited={ctx.isDirty("crosscheck.negative")}
-            onChange={(v) => ctx.updateField("crosscheck.negative", v)}
-          />
+          {ctx.effectiveValue("dnssec.audit.enabled") ? (
+            <Toggle
+              label="Check negative answers"
+              value={Boolean(ctx.effectiveValue("crosscheck.negative"))}
+              edited={ctx.isDirty("crosscheck.negative")}
+              onChange={(v) => ctx.updateField("crosscheck.negative", v)}
+            />
+          ) : (
+            <State tone="amber">Unavailable: the DNSSEC audit is off</State>
+          )}
         </InheritedField>
       )}
       {ctx.showField("crosscheck.sinkhole") && (
