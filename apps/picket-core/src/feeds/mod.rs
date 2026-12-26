@@ -3465,6 +3465,20 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
         .db
         .read(|c| Ok::<_, anyhow::Error>(store::load_provider_states(c)?))
         .await?;
+    let accepts = state
+        .db
+        .write(|c| {
+            let tx = c.transaction()?;
+            let accepts = store::take_accepts(&tx)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(accepts)
+        })
+        .await?;
+    let owed: Vec<String> = states
+        .iter()
+        .filter(|(_, st)| st.owes_run())
+        .map(|(id, _)| id.clone())
+        .collect();
     let now = state.clock.now();
     state.feeds.restore_pauses(pauses, now);
     // Subscribed before the first reload reads the model: a change committed meanwhile is seen
@@ -3484,7 +3498,7 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
             // `next_ask_at`) must still trigger `Cause::Edit` on the initial reload.
             f.restored = st.last_check_at.is_some();
             f.ask = st.next_ask_at;
-            f.floor = schedule::expires_floor(st.last_download_at, st.expires_s);
+            f.floor = schedule::expires_floor(st.last_download_at, st.expires_s).filter(|_| !st.owes_run());
         }
         for (n, (id, st)) in pstates.into_iter().enumerate() {
             restore_provider(i, n, id, &st, now);
@@ -3528,6 +3542,14 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
                 "cannot recover pending trigger-edit schedule on startup; retrying"
             );
         }
+    }
+    for feed in owed {
+        if let Some(provider) = state.feeds.def(&feed).and_then(|d| d.provider) {
+            state.feeds.want_now(&provider, Cause::Trigger);
+        }
+    }
+    for (feed, run, blob) in accepts {
+        state.feeds.start_accept(state, &feed, run, blob);
     }
     resume_imports(state).await;
     rebuild::spawn_watch(state);
