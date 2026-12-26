@@ -2825,6 +2825,27 @@ async fn a_backup_with_a_damaged_file_fails_and_names_it() {
     }
 }
 
+/// A blob lost from a running core fails the backup before its response begins: the answer names
+/// the file and what to do.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_without_a_lost_blob_says_which_file_it_is() {
+    let srv = server().await;
+    let (c, _edge) = populated(&srv).await;
+    let b3 = q_text(&c, "SELECT blob FROM manual_files WHERE feed_id = 'm1'")
+        .await
+        .unwrap();
+    let dir = c.dir.path().join("blobs").join(&b3[..2]);
+    for form in [b3.clone(), format!("{b3}.gz")] {
+        recovery::remove_any(&dir.join(form)).unwrap();
+    }
+    let r = ui(&c, Method::GET, "/instance/backup").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let e: Value = r.json().await.unwrap();
+    let text = e.to_string();
+    assert!(text.contains("backup_failed") && text.contains(&b3), "{e}");
+    assert!(text.contains("manual feed m1"), "{e}");
+}
+
 /// #2022: a damaged file ends the download of a running core's backup as a broken one. It doesn't
 /// block the next: a live feed's store is rebuilt, and a deleted feed's, which nothing rebuilds,
 /// is left out.
