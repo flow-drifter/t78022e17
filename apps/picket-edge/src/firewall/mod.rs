@@ -12704,12 +12704,14 @@ mod tests {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
         ready(&c).await;
+        // The control task takes the shadow lock for each of these. Blocked on it while this test
+        // holds the locks, it can leave no worker to run the timers the test waits on.
         assert!(
             until(Duration::from_secs(5), || {
-                c.reconcile_asked.load(Relaxed) >= 2 && !c.reconcile_due()
+                c.state.load().rules_ok && c.reconcile_asked.load(Relaxed) >= 2 && !c.reconcile_due()
             })
             .await,
-            "initial reconciles finished before barrier setup"
+            "the first apply and reconciles finished before barrier setup"
         );
 
         let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x49];
