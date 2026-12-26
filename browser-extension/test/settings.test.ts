@@ -41,6 +41,15 @@ describe('parseCoreUrl', () => {
   });
 });
 
+describe('credentials in a URL', () => {
+  it('are refused, a user name or a password alone too', () => {
+    for (const who of ['user', ':password', 'user:password']) {
+      expect(parseEdgeUrl(`https://${who}@dns.home.arpa`).ok, who).toBe(false);
+      expect(parseCoreUrl(`https://${who}@picket.home.arpa`).ok, who).toBe(false);
+    }
+  });
+});
+
 describe('coreExtensionPage', () => {
   it("opens Browser integration on the configured Core origin", () => {
     expect(coreExtensionPage('https://core.home.arpa:8443/')).toBe('https://core.home.arpa:8443/browser');
