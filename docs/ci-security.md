@@ -66,7 +66,8 @@ elevated access only where needed (unselected jobs skip before allocating a runn
   (`issues: write` only), `rustsec-advisories.yml` `advisories`
   (`contents: read`, `issues: write`), `fuzz.yml` `report` (`contents: read`, `actions: read`,
   `issues: write`), `packages.yml` `report` (`issues: write` only), `activation-gates.yml`
-  `report` (`issues: write` only), and `live-parity.yml` `report` (`issues: write` only).
+  `report` (`issues: write` only), `live-parity.yml` `report` (`issues: write` only), and
+  `unused-rust.yml` `report` (`issues: write` only).
 - `contents: write` and `pull-requests: write`: only `renovate.yml` `update`, which opens pull
   requests for pinned versions (see [Renovate](#renovate)). It parses `scripts/renovate-image.env`
   as data (validating the image reference and digest without sourcing it as shell) and runs
@@ -86,7 +87,7 @@ elevated access only where needed (unselected jobs skip before allocating a runn
   and runs no code from the repository.
 - `contents: read` only: all remaining jobs (`ci.yml` `changes` and `schemathesis`, `packages.yml` `assemble` and
   `edge-arm64`, `fuzz.yml` `workspaces` and `shard`, `activation-gates.yml` `gates`,
-  `live-parity.yml` `parity`, `sonar-sarif.yml` `test`, and `coverage.yml`'s other jobs).
+  `live-parity.yml` `parity`, `unused-rust.yml` `hawk`, `sonar-sarif.yml` `test`, and `coverage.yml`'s other jobs).
 
 That last fail-fast step runs on a PR when a `CI`-required job fails and cancels the rest of the run
 so the other jobs free their runners (the account runs at most 20 jobs at once). The `CI` job still
@@ -101,7 +102,7 @@ contributor's workflows run (**Settings → Actions → General**): don't approv
 its workflow changes. GitHub gives a fork PR a read-only token and no secrets either way.
 
 Actions are pinned to commit SHAs, checkout does not retain Git credentials, and Dependabot
-maintains those pins. Tool binaries (`cargo-machete`, `cargo-deny`, `cargo-zigbuild`,
+maintains those pins. Tool binaries (`cargo-machete`, `cargo-hawk`, `cargo-deny`, `cargo-zigbuild`,
 `cargo-nextest`, `cargo-llvm-cov`, `cargo-auditable`, `typos`, `zizmor`, `shellcheck`,
 `actionlint`, `hadolint`, `osv-scanner`, `ruff`, and `uv`) are downloaded at pinned versions and checked
 against pinned SHA-256 sums (`scripts/install-ci-tool.sh`). `scripts/ci-versions.env` pins Zig,
@@ -111,6 +112,28 @@ licenses and sources on all secondary Rust workspaces (`fuzz/*`, `tools/workload
 `fixtures/provider-workspace`), and `scripts/check-updater-deps.sh` enforces the privileged binary
 policies for `picket-edge-update` (default and `package-ci`), `picket-edge-helper` and
 `picket-unifi-guard`.
+
+## Unused code
+
+`rustc` takes every `pub` item of a library as used, and TypeScript and ESLint take every `export` as
+used, so two more checks look across files and crates.
+
+- **Console and browser extension:** `npm run unused` runs Knip in the `UI (lint-build)` and `Browser
+  extension` jobs. It fails on a file, export or type nothing uses. An export used only in its own file
+  passes. Each project's `knip.jsonc` lists what CI or a person starts by path. Give an export that has
+  to stay the JSDoc tag `@public`, with the reason.
+- **Rust:** `.github/workflows/unused-rust.yml` runs [hawk](https://github.com/astral-sh/hawk) weekly,
+  from the programs Picket ships (`hawk.toml`), and opens an issue for public items nothing uses. It
+  builds the workspace twice, with default and with all features, which takes about 20 minutes. It
+  doesn't see the workspaces of their own in `fuzz/` and `fixtures/provider-workspace`: search them
+  before you remove an item. `hawk.toml` lists what stays, and why.
+
+Neither reports code that only tests use.
+
+hawk works only with the exact Rust version it was built for, which can differ from
+`rust-toolchain.toml`: `HAWK_RUST_VERSION` in `scripts/ci-versions.env`. Update both pins together.
+To run it, install that toolchain and hawk (`scripts/install-ci-tool.sh cargo-hawk`), then run the
+command in the workflow.
 
 ## SonarQube Cloud SARIF sync
 

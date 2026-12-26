@@ -1,0 +1,98 @@
+# hawk finds public Rust items that no shipped program, test or other target of this workspace
+# uses (.github/workflows/unused-rust.yml, docs/ci-security.md). `rustc` can't: it takes every
+# `pub` item of a library as used.
+
+# Items kept though nothing in the workspace uses them. `expect` reports an entry that is no longer
+# needed.
+override = [
+  # Of the kernel's ipset attributes and errors.
+  { lint = "hawk::dead_public", level = "expect", crate = "picket_edge_helper", item = "ipset::proto::IPSET_ATTR_LINENO", reason = "part of the kernel's numbers" },
+  { lint = "hawk::dead_public", level = "expect", crate = "picket_edge_helper", item = "ipset::proto::IPSET_ERR_PRIVATE", reason = "part of the kernel's numbers" },
+  { lint = "hawk::dead_public", level = "expect", crate = "picket_edge_helper", item = "ipset::proto::IPSET_ERR_FIND_TYPE", reason = "part of the kernel's numbers" },
+  { lint = "hawk::dead_public", level = "expect", crate = "picket_edge_helper", item = "ipset::proto::IPSET_ERR_MAX_SETS", reason = "part of the kernel's numbers" },
+  { lint = "hawk::dead_public", level = "expect", crate = "picket_edge_helper", item = "ipset::proto::IPSET_ERR_BUSY", reason = "part of the kernel's numbers" },
+  { lint = "hawk::dead_public", level = "expect", crate = "picket_edge_helper", item = "ipset::proto::IPSET_ERR_EXIST_SETNAME2", reason = "part of the kernel's numbers" },
+  { lint = "hawk::dead_public", level = "expect", crate = "picket_edge_helper", item = "ipset::proto::IPSET_ERR_EXIST", reason = "part of the kernel's numbers" },
+  { lint = "hawk::dead_public", level = "expect", crate = "picket_edge_helper", item = "ipset::proto::IPSET_ERR_INVALID_NETMASK", reason = "part of the kernel's numbers" },
+  { lint = "hawk::dead_public", level = "expect", crate = "picket_edge_helper", item = "ipset::proto::IPSET_ERR_HASH_ELEM", reason = "part of the kernel's numbers" },
+  # Fuzz targets are workspaces of their own (`fuzz/`).
+  { lint = "hawk::dead_public", level = "expect", crate = "picket_bundle", item = "overrides::OverridesPart::runs", reason = "fuzz/bundle uses it" },
+  { lint = "hawk::dead_public", level = "expect", crate = "picket_bundle", item = "overrides::V4Run", reason = "OverridesPart::runs returns it" },
+  { lint = "hawk::dead_public", level = "expect", crate = "picket_bundle", item = "overrides::V6Run", reason = "OverridesPart::runs returns it" },
+  { lint = "hawk::dead_public", level = "expect", crate = "picket_edge", item = "dns::upstream::UpstreamPool::group_ids", reason = "fuzz/edge uses it" },
+  { lint = "hawk::dead_public", level = "expect", crate = "picket_edge", item = "logs::spool::read_segment_bytes", reason = "fuzz/edge uses it" },
+]
+
+[[production]]
+package = "picket-core"
+bin = "picket-core"
+reason = "shipped"
+
+[[production]]
+package = "picket-edge"
+bin = "picket-edge"
+reason = "shipped"
+
+[[production]]
+package = "picket-edge-helper"
+bin = "picket-edge-helper"
+reason = "shipped"
+
+[[production]]
+package = "picket-edge-update"
+bin = "picket-edge-update"
+reason = "shipped"
+
+[[production]]
+package = "picket-provider-run"
+bin = "picket-provider-run"
+reason = "shipped"
+
+[[production]]
+package = "picket-unifi-guard"
+bin = "picket-unifi-guard"
+reason = "shipped"
+
+# Some code is compiled only with a feature, some only without it.
+[[feature-profile]]
+name = "default"
+
+[[feature-profile]]
+name = "all"
+all-features = true
+
+# Tables of a protocol's numbers, kept whole.
+[[exclude]]
+crate = "picket_wire"
+module = "types::rtype"
+reason = "DNS record types"
+
+[[exclude]]
+crate = "picket_wire"
+module = "types::class"
+reason = "DNS classes"
+
+[[exclude]]
+crate = "picket_wire"
+module = "types::rcode"
+reason = "DNS response codes"
+
+[[exclude]]
+crate = "picket_wire"
+module = "types::edns_code"
+reason = "EDNS option codes"
+
+[[exclude]]
+crate = "picket_wire"
+module = "types::ede_code"
+reason = "Extended DNS Error codes"
+
+[[exclude]]
+crate = "picket_rules"
+module = "rrtype::types"
+reason = "DNS record types"
+
+[[exclude]]
+crate = "picket_rules"
+module = "rrtype::rcodes"
+reason = "DNS response codes"

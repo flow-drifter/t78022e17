@@ -13,6 +13,7 @@
     "typecheck": "node node_modules/typescript-native/bin/tsc -p tsconfig.json --noEmit && node node_modules/typescript-native/bin/tsc -p test/tsconfig.json --noEmit && node node_modules/typescript-native/bin/tsc -p tsconfig.node.json --noEmit",
     "lint": "npm run typecheck && eslint --max-warnings 0 . && npm run lint:firefox",
     "lint:firefox": "node scripts/lint-firefox.mjs",
+    "unused": "../scripts/check-unused-js.sh",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:fuzz": "PICKET_FUZZ_RUNS=${PICKET_FUZZ_RUNS:-100000} PICKET_FUZZ_SEED=${PICKET_FUZZ_SEED:-random} vitest run test/dns-fuzz.test.ts",

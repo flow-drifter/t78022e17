@@ -227,6 +227,8 @@ jobs:
             ui:
               - 'ui/**'
               - scripts/npm-ci.sh
+              - scripts/check-unused-js.sh
+              - 'tools/dependency-health/package*.json'
               # layout.test.mjs imports the extension URL helpers and reads Core's CSP.
               - browser-extension/src/shared/settings.ts
               - apps/picket-core/src/web/protect.rs
@@ -257,6 +259,8 @@ jobs:
             browser_extension:
               - 'browser-extension/**'
               - scripts/npm-ci.sh
+              - scripts/check-unused-js.sh
+              - 'tools/dependency-health/package*.json'
               - scripts/apt-install.sh
               - scripts/ci-versions.env
               - .node-version
@@ -1438,6 +1442,7 @@ jobs:
           }
           node --test scripts/build-guards.test.mjs
           npm run lint
+          npm run unused
           npm run build
 
       - name: UI unit tests (shard 1/2)
@@ -1581,6 +1586,7 @@ jobs:
           ../scripts/npm-ci.sh
           npm run build
           npm run lint
+          npm run unused
           ../scripts/ci-repeat.sh junit-browser-extension-unit npm test -- \
             --reporter=default --reporter=junit '--outputFile.junit={junit}'
           npm run package
