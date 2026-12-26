@@ -1469,6 +1469,46 @@ mod tests {
         }
     }
 
+    /// Issue #2535: a query whose first packet is lost is sent again within its attempt, which counts as
+    /// one query and no failure. A dead server gets three packets and one failure.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_udp_packet_is_sent_again() {
+        for (lost, answered, ms) in [(1, true, 500), (2, true, 1_000), (usize::MAX, false, 2_000)] {
+            let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = s.local_addr().unwrap().port();
+            let got = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+            let seen = Arc::clone(&got);
+            tokio::spawn(async move {
+                let mut b = [0u8; 512];
+                loop {
+                    let (n, from) = s.recv_from(&mut b).await.unwrap();
+                    let packets = {
+                        let mut g = seen.lock().unwrap();
+                        g.push(b[..n].to_vec());
+                        g.len()
+                    };
+                    if packets > lost {
+                        // NODATA: the header and the question alone.
+                        let mut a = b[..12 + transport::question_len(&b[..n])].to_vec();
+                        a[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0]);
+                        s.send_to(&a, from).await.unwrap();
+                    }
+                }
+            });
+            let (pool, u) = pool_for(port, 0);
+            let began = tokio::time::Instant::now();
+            let r = pool.resolve(&request(&pool)).await;
+            assert_eq!(r.is_ok(), answered, "{lost} lost: {:?}", r.err());
+            let took = began.elapsed().as_millis();
+            assert!((ms..ms + 50).contains(&took), "{lost} lost: {took} ms");
+            let got = got.lock().unwrap();
+            assert_eq!(got.len(), if answered { lost + 1 } else { 3 });
+            assert!(got.iter().all(|p| *p == got[0]), "the same id and question");
+            assert_eq!(u.counters.queries.load(Relaxed), 1);
+            assert_eq!(u.breaker.lock().failures, u32::from(!answered));
+        }
+    }
+
     /// #153 §3.6: a resolution carries its snapshot's group. A replaced group resolves with its
     /// own upstreams, under its own answer limit, whatever the pool holds now; a new
     /// `max_rrset_records` is a new generation.

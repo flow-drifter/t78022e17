@@ -2654,7 +2654,7 @@ async fn coalescing_hedging_and_failover() {
             "f": {"upstreams": ["dead", "fast2"], "strategy": "failover", "optimistic": true},
         }),
         json!({
-            "slow": plain_upstream(&slow, "udp"),
+            "slow": plain_upstream(&slow, "tcp"),
             "fast": plain_upstream(&fast, "udp"),
             "fast2": plain_upstream(&fast, "tcp"),
             "dead": {"protocol": "tcp", "ip": "127.0.0.1", "port": closed_port},
@@ -2866,7 +2866,7 @@ async fn coalescing_keys_on_cd_and_upstream_do() {
             "g": {"upstreams": ["plain"], "strategy": "failover", "optimistic": true},
             "e": {"upstreams": ["enc"], "strategy": "failover", "optimistic": true},
         }),
-        json!({"plain": plain_upstream(&plain, "udp"), "enc": tls_upstream(&dot_up, "dot")}),
+        json!({"plain": plain_upstream(&plain, "tcp"), "enc": tls_upstream(&dot_up, "dot")}),
     );
     cfg["profiles"]["enc"] = json!({"upstream_group": "e"});
     let env = start(cfg.clone(), |_| {}).await;
@@ -3898,7 +3898,8 @@ async fn a_flush_isnt_undone_by_a_lookup_in_flight() {
         }
     })
     .await;
-    let cfg = one_upstream(&up, "udp");
+    // Over TCP: a slow UDP answer has its query sent again.
+    let cfg = one_upstream(&up, "tcp");
     let env = start(cfg.clone(), |t| {
         t.dns.attempt_timeout = Duration::from_secs(6);
         t.dns.resolve_budget = Duration::from_secs(10);
@@ -4268,7 +4269,8 @@ async fn a_failed_optimistic_refresh_doesnt_pin_the_stale_answer() {
         Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.5", 1)]))
     })
     .await;
-    let env = start(one_upstream(&up, "udp"), |_| {}).await;
+    // Over TCP: a UDP query without an answer is sent again.
+    let env = start(one_upstream(&up, "tcp"), |_| {}).await;
     let addr = env.dns();
     udp_q(addr, &Q::new("latch.example", 1)).await;
     tokio::time::sleep(Duration::from_millis(1300)).await;
@@ -5691,7 +5693,8 @@ async fn an_answer_that_passes_stale_max_while_the_upstream_is_asked_is_not_serv
     use picket_edge::dns::cache::{Entry, KeyRef};
     use std::time::{Instant, SystemTime};
     let up = FakeUpstream::plain(|_m: &Msg, _q: &[u8]| Act::Drop).await;
-    let mut cfg = one_upstream(&up, "udp");
+    // Over TCP: a UDP query without an answer is sent again.
+    let mut cfg = one_upstream(&up, "tcp");
     cfg["upstream_groups"]["g"]["optimistic"] = false.into();
     cfg["cache"] = json!({"stale_max_s": 1});
     // Longer than the 1 s the expired answer has left.
