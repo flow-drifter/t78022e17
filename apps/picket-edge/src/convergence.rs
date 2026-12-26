@@ -29,7 +29,7 @@
 //!   `applied.grants` says what became of it (`made` or a refusal code) for as long as the
 //!   manifest carries it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -715,42 +715,81 @@ impl Default for Timings {
     }
 }
 
-/// Opens the stored envelope `state.json` names first, at start, so a start without core runs
-/// its lookup providers with the values they had (decision record 0131). One that can't open
-/// (a lost key) leaves `secrets_unavailable` held.
-pub async fn secrets_from_disk(edge: &Edge) {
-    let Some(id) = edge.state.get().secrets.first().cloned() else {
-        return;
-    };
+/// The config the edge runs and would run after a restart (before one runs, the stored one): its id,
+/// and the secrets it names. `None` when that can't be told, or when the two differ.
+async fn running_secrets(edge: &Edge) -> Option<(Option<String>, BTreeSet<String>)> {
+    if edge.bundles.has_pending_revert() {
+        return None;
+    }
+    let (active, state) = (edge.active(), edge.state.get());
+    let stored = state.configs.first().map(|c| c.hash.clone());
+    if let (Some(hash), Some(c)) = (&active.config_hash, &active.config) {
+        let same = stored.is_none_or(|s| s == *hash);
+        return same.then(|| (Some(hash.clone()), c.policy.secret_names()));
+    }
+    // Reading it is what may have crashed the starts before (decision record 0340).
+    if edge.closed {
+        return None;
+    }
     let layout = edge.layout.clone();
-    let id2 = id.clone();
-    let bytes = tokio::task::spawn_blocking(move || crate::secrets::load(&layout, &id2))
-        .await
-        .ok()
-        .flatten();
-    let Some(bytes) = bytes else {
-        tracing::warn!(
-            "the stored secrets envelope {} is gone",
-            picket_api::ids::short_id(&id)
-        );
-        return;
-    };
-    match edge.secrets.open(&id, &bytes, None) {
-        Ok(held) => {
-            edge.dns.lookups.set_secrets(Arc::clone(&held.values));
-            edge.dns.pool.routes.set_secrets(Arc::clone(&held.values));
-            edge.secrets.install(held);
-        }
-        Err(e) => {
-            tracing::warn!(
-                "the stored secrets envelope {} can't be opened: {}",
-                picket_api::ids::short_id(&id),
-                crate::diag::cap_chain(&e)
-            );
-            if edge.secrets.reason().is_none() {
-                edge.secrets.unavailable(crate::secrets::reason::UNOPENED);
+    let stored = tokio::task::spawn_blocking(move || load_stored(&layout, &state)).await;
+    Some(match stored.ok()?.ok()? {
+        Some((sc, c)) => (Some(sc.hash), c.policy.secret_names()),
+        None => (None, BTreeSet::new()),
+    })
+}
+
+/// Hands `held`'s values to what uses them.
+fn use_secrets(edge: &Edge, held: crate::secrets::Held) {
+    edge.dns.lookups.set_secrets(Arc::clone(&held.values));
+    edge.dns.pool.routes.set_secrets(Arc::clone(&held.values));
+    edge.secrets.install(held);
+}
+
+/// Opens the stored envelopes `state.json` names, at start, so a start without core runs its
+/// config with the values it had (decision record 0131). If the newest one can't open (a lost key),
+/// `secrets_unavailable` is held.
+pub async fn secrets_from_disk(edge: &Edge) {
+    let ids = edge.state.get().secrets.clone();
+    let mut opened = Vec::new();
+    let mut unopened = false;
+    for (i, id) in ids.iter().enumerate() {
+        let layout = edge.layout.clone();
+        let id2 = id.clone();
+        let bytes = tokio::task::spawn_blocking(move || crate::secrets::load(&layout, &id2))
+            .await
+            .ok()
+            .flatten();
+        let held = match bytes.map(|b| edge.secrets.open(id, &b, None)) {
+            Some(Ok(held)) => Some(held),
+            Some(Err(e)) => {
+                tracing::warn!(
+                    "the stored secrets envelope {} can't be opened: {}",
+                    picket_api::ids::short_id(id),
+                    crate::diag::cap_chain(&e)
+                );
+                unopened |= i == 0;
+                None
             }
-        }
+            None => {
+                tracing::warn!(
+                    "the stored secrets envelope {} is gone",
+                    picket_api::ids::short_id(id)
+                );
+                None
+            }
+        };
+        opened.push(held);
+    }
+    if opened.iter().any(Option::is_some) {
+        let names = running_secrets(edge).await.map(|(_, names)| names);
+        // From the oldest on, so that each name keeps its newest value.
+        let held = opened.into_iter().rev().map(Option::unwrap_or_default);
+        let held = held.reduce(|older, newer| newer.keeping(&older, names.as_ref()));
+        use_secrets(edge, held.unwrap_or_default());
+    }
+    if unopened && edge.secrets.reason().is_none() {
+        edge.secrets.unavailable(crate::secrets::reason::UNOPENED);
     }
 }
 
@@ -1057,6 +1096,10 @@ impl Convergence {
         let assign_before = self.edge.assignment.held();
         let config_before = self.edge.active().config_version.clone();
         let staged_assignment_failed = self.converge_config(&f).await;
+        // The values only the replaced config named go with it.
+        if !self.edge.secrets.held().kept.is_empty() {
+            self.apply_secrets(&f).await;
+        }
         // After the activation attempt: the assignment is checked against the config that runs
         // now, whatever became of the one at hand. Skip an immediate duplicate fetch in the same
         // round if pre-staging already failed; the next round retries it.
@@ -1217,27 +1260,20 @@ impl Convergence {
             }
         };
         let Some(wanted) = wanted else {
-            // The config needs no secret (or core can't seal for this edge yet): none in use,
-            // and none unavailable, whatever is held now. An envelope that failed to open, or one
-            // a restart would open again from `state.json`, no longer matters, so the condition
-            // ends and the next start doesn't reopen it.
-            if s.held().envelope.is_some() {
-                edge.dns.lookups.set_secrets(Arc::new(BTreeMap::new()));
-                edge.dns.pool.routes.set_secrets(Arc::new(BTreeMap::new()));
-            }
-            s.clear();
-            if !edge.state.get().secrets.is_empty() {
-                if let Err(e) = edge.state.update_async(|st| st.secrets.clear()).await {
-                    tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-                }
-                let layout = edge.layout.clone();
-                #[expect(clippy::let_underscore_must_use, reason = "best-effort background task")]
-                let _ = tokio::task::spawn_blocking(move || crate::secrets::prune(&layout, &[])).await;
-            }
+            // The config needs no secret (or core can't seal for this edge yet): none in use but
+            // those the config still running needs, and none unavailable, whatever is held now. An
+            // envelope that failed to open, or one a restart would open again from `state.json`, no
+            // longer matters, so the condition ends and the next start doesn't reopen it.
+            self.take_secrets(f, crate::secrets::Held::default()).await;
             s.set_in_progress(None);
             return;
         };
-        if s.held().envelope.as_deref() == Some(wanted.id.as_str()) {
+        let held = s.held();
+        if held.envelope.as_deref() == Some(wanted.id.as_str()) {
+            // Also when `state.json` couldn't be written.
+            if !held.kept.is_empty() || edge.state.get().secrets != held.envelopes() {
+                self.take_secrets(f, held.alone()).await;
+            }
             s.set_in_progress(None);
             return;
         }
@@ -1293,30 +1329,9 @@ impl Convergence {
                 {
                     tracing::warn!("storing the secrets envelope: {}", crate::diag::cap_chain(&e));
                 }
-                edge.dns.lookups.set_secrets(Arc::clone(&held.values));
-                edge.dns.pool.routes.set_secrets(Arc::clone(&held.values));
-                s.install(held);
+                self.take_secrets(f, held).await;
                 s.set_in_progress(None);
                 tracing::info!("secrets {} in use", picket_api::ids::short_id(&wanted.id));
-                let id = wanted.id.clone();
-                let kept = edge
-                    .state
-                    .update_async(move |st| {
-                        st.secrets.retain(|x| *x != id);
-                        st.secrets.insert(0, id);
-                        st.secrets.truncate(crate::secrets::KEEP_ENVELOPES);
-                    })
-                    .await;
-                match kept {
-                    Ok(()) => {
-                        let keep = edge.state.get().secrets.clone();
-                        let layout = edge.layout.clone();
-                        #[expect(clippy::let_underscore_must_use, reason = "best-effort background task")]
-                        let _ =
-                            tokio::task::spawn_blocking(move || crate::secrets::prune(&layout, &keep)).await;
-                    }
-                    Err(e) => tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e)),
-                }
             }
             Err(e) => {
                 tracing::warn!(
@@ -1327,6 +1342,36 @@ impl Convergence {
                 fail(reason::UNOPENED);
             }
         }
+    }
+
+    /// Puts `new`, what `f` names, in use and on record. While another config than `f`'s runs, the
+    /// values that only it names stay: core seals what the new config names, and that one may
+    /// not go live for long.
+    async fn take_secrets(&self, f: &Fetched, new: crate::secrets::Held) {
+        let edge = &self.edge;
+        if edge.secrets.held().envelopes().is_empty() {
+            // Not opened yet: the stored config couldn't be started.
+            secrets_from_disk(edge).await;
+        }
+        let old = edge.secrets.held();
+        let held = match running_secrets(edge).await {
+            Some((running, _)) if running.as_deref() == Some(f.hash.as_str()) => new,
+            Some((_, names)) => new.keeping(&old, Some(&names)),
+            None => new.keeping(&old, None),
+        };
+        let envelopes = held.envelopes();
+        use_secrets(edge, held);
+        if edge.state.get().secrets == envelopes {
+            return;
+        }
+        let ids = envelopes.clone();
+        if let Err(e) = edge.state.update_async(move |st| st.secrets = ids).await {
+            tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+            return;
+        }
+        let layout = edge.layout.clone();
+        #[expect(clippy::let_underscore_must_use, reason = "best-effort background task")]
+        let _ = tokio::task::spawn_blocking(move || crate::secrets::prune(&layout, &envelopes)).await;
     }
 
     fn set_error(&self, e: Option<String>) {

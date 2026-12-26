@@ -942,28 +942,9 @@ fn preserved_key_revision(c: &picket_api::unifi::ControllerConfig, state: &EdgeS
         .then(|| prev.api_key_revision.clone())
 }
 
-/// Every secret name `cfg` references (lookup providers, proxies, and UniFi controller).
-fn secret_names(cfg: &EdgeConfig) -> BTreeSet<String> {
-    cfg.lookup_providers
-        .values()
-        .flat_map(|p| crate::config::model::secret_refs_in(&p.config))
-        .chain(
-            cfg.proxies
-                .values()
-                .flat_map(|p| p.secret_refs().map(str::to_owned).collect::<Vec<_>>()),
-        )
-        .chain(
-            cfg.unifi
-                .controller
-                .as_ref()
-                .and_then(crate::unifi::controller_secret),
-        )
-        .collect()
-}
-
 /// Whether `cfg` references any secret (lookup providers, proxies, or UniFi controller).
 pub(super) fn config_has_secrets(cfg: &EdgeConfig) -> bool {
-    !secret_names(cfg).is_empty()
+    !cfg.secret_names().is_empty()
 }
 
 /// The revision of the secret holding `c`'s API key, when its value can be read now.
@@ -1104,7 +1085,7 @@ fn finish(
     let mut unavailable_secrets = Vec::new();
     let mut secrets = BTreeMap::new();
     // The proxies' credentials go in the same envelope as the providers' (#66).
-    for n in secret_names(&cfg) {
+    for n in cfg.secret_names() {
         match state.secrets.get(&n) {
             Some(Read::Value { revision, .. }) => {
                 secrets.insert(n, revision.clone());
