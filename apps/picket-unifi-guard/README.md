@@ -564,6 +564,9 @@ systemctl stop picket-unifi-guard-check.timer picket-unifi-guard-check.service p
 /data/picket-unifi-guard/picket-unifi-guard uninstall
 ```
 
+`unprovision-unifi` gives a WAN back its earlier SLA, and with `--restore-ntp` UniFi its earlier NTP setting, only
+while the guard's own is still set. Whatever an administrator chose since stays.
+
 If a unit cannot be stopped or disabled, `uninstall` reports it, keeps that unit's file and ledger
 entry, and still removes the other units and the integration files. The iptables chains stay as long
 as the guard service does. The guard service also stays while the check timer or service may still

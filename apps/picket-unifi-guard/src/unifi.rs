@@ -815,14 +815,14 @@ fn ensure_managed_wan_sla(
     Ok(id)
 }
 
+/// Gives each of `wans` the SLA `sla_id`. `other_slas`: those in UniFi that aren't the guard's.
 fn attach_wan_sla_to_wans(
     site: &str,
     client: &mut dyn UnifiTransport,
     wans: &[WNetwork],
     sla_id: &str,
-    dry_run: bool,
-    ledger: &mut StateLedger,
-    state_path: Option<&Path>,
+    other_slas: &BTreeSet<&str>,
+    ctx: &mut WanSlaLedger<'_>,
 ) -> Result<()> {
     for wan in wans {
         let wan_id = wan.id.as_str();
@@ -831,17 +831,17 @@ fn attach_wan_sla_to_wans(
             continue;
         }
         let name = wan.name.as_str();
-        if dry_run {
+        if ctx.dry_run {
             println!("[dry-run] PUT networkconf/{wan_id} wan_sla={sla_id} (prior wan_sla={prev_sla:?})");
             continue;
         }
         println!("Prior WAN '{name}' ({wan_id}) wan_sla: {prev_sla:?}");
-        if !ledger.prior.wan_slas.contains_key(wan_id) {
-            ledger
-                .prior
-                .wan_slas
-                .insert(wan_id.to_string(), prev_sla.to_string());
-            save_unifi_ledger(state_path, ledger)?;
+        // One the guard didn't set is the administrator's latest choice, whatever was there before. One
+        // that UniFi no longer has may have been the guard's.
+        let prior = &mut ctx.ledger.prior.wan_slas;
+        if prev_sla.is_empty() || other_slas.contains(prev_sla) || !prior.contains_key(wan_id) {
+            prior.insert(wan_id.to_string(), prev_sla.to_string());
+            save_unifi_ledger(ctx.state_path, ctx.ledger)?;
         }
         let body = json!({ "wan_sla": sla_id });
         let _ = client.request("PUT", &networks_path(site, Some(wan_id)), Some(&body))?;
@@ -1075,9 +1075,15 @@ fn reconcile_wan_sla(
         .find_map(|t| slas.iter().find(|s| s.id == t.unifi_id));
 
     if let Some(desired) = plan_wan_sla(cfg) {
+        let is_tracked = |id: &str| ctx.ledger.find_resource_by_id(ResourceKind::WanSla, id).is_some();
+        let other_slas: BTreeSet<&str> = live_sla_ids
+            .iter()
+            .copied()
+            .filter(|id| !is_tracked(id))
+            .collect();
         let sla_id = ensure_managed_wan_sla(cfg, client, existing_sla, &desired, dry_run)?;
         record_managed_wan_sla(site, &sla_id, &desired.name, &live_sla_ids, &mut ctx)?;
-        attach_wan_sla_to_wans(site, client, wans, &sla_id, dry_run, ctx.ledger, state_path)?;
+        attach_wan_sla_to_wans(site, client, wans, &sla_id, &other_slas, &mut ctx)?;
 
         // Clean up any other superseded tracked WAN SLAs using fresh networkconfs so WANs just
         // switched to `sla_id` are never reverted back to their prior SLA.
@@ -1121,6 +1127,16 @@ fn reconcile_wan_sla(
     Ok(())
 }
 
+fn read_ntp(site: &str, client: &mut dyn UnifiTransport) -> Result<Option<NtpSetting>> {
+    let settings: Vec<Value> = list(client, &settings_path(site, None))?;
+    settings
+        .into_iter()
+        .find(|s| s.get("key").and_then(Value::as_str) == Some("ntp"))
+        .map(serde_json::from_value::<NtpSetting>)
+        .transpose()
+        .context("unexpected shape of the UniFi ntp setting")
+}
+
 fn reconcile_ntp(
     cfg: &GuardConfig,
     client: &mut dyn UnifiTransport,
@@ -1132,13 +1148,7 @@ fn reconcile_ntp(
         return Ok(());
     }
     let site = &cfg.backstop.site;
-    let settings: Vec<Value> = list(client, &settings_path(site, None))?;
-    let current = settings
-        .into_iter()
-        .find(|s| s.get("key").and_then(Value::as_str) == Some("ntp"))
-        .map(serde_json::from_value::<NtpSetting>)
-        .transpose()
-        .context("unexpected shape of the UniFi ntp setting")?;
+    let current = read_ntp(site, client)?;
     let servers: Vec<String> = cfg.unifi.ntp_servers.iter().map(ToString::to_string).collect();
     let server = |i: usize| servers.get(i).cloned().unwrap_or_default();
     let desired = NtpSetting {
@@ -1159,13 +1169,25 @@ fn reconcile_ntp(
     }
     if let Some(snapshot) = current {
         println!("Prior UniFi NTP setting: {}", json!(snapshot));
-        if ledger.prior.ntp.is_none() {
-            ledger.prior.ntp = Some(snapshot);
-            save_unifi_ledger(state_path, ledger)?;
+        let prior = &mut ledger.prior;
+        // One the guard didn't write is the administrator's latest choice, whatever was there before.
+        if prior.ntp.is_none() || !prior.ntp_written.contains(&snapshot) {
+            prior.ntp = Some(snapshot);
+            prior.ntp_written.clear();
         }
+        // Before the write, whose reply may be lost.
+        if !prior.ntp_written.contains(&desired) {
+            prior.ntp_written.push(desired.clone());
+        }
+        save_unifi_ledger(state_path, ledger)?;
     }
     let _ = client.request("PUT", &settings_path(site, Some("ntp")), Some(&desired_ntp))?;
     println!("Configured manual UniFi NTP servers: {servers:?}.");
+    // An earlier one of the guard's would now be the administrator's choice.
+    if ledger.prior.ntp_written.len() > 1 {
+        ledger.prior.ntp_written = vec![desired];
+        save_unifi_ledger(state_path, ledger)?;
+    }
     Ok(())
 }
 
@@ -2359,10 +2381,17 @@ pub fn unprovision_unifi(
     }
 
     if restore_ntp {
-        if let Some(prior) = ledger.prior.ntp.take() {
+        if let Some(prior) = &ledger.prior.ntp {
             let body = json!(prior);
-            let _ = client.request("PUT", &settings_path(site, Some("ntp")), Some(&body))?;
-            println!("Restored UniFi NTP setting: {body}.");
+            let guards = read_ntp(site, client)?.is_some_and(|now| ledger.prior.ntp_written.contains(&now));
+            if guards {
+                let _ = client.request("PUT", &settings_path(site, Some("ntp")), Some(&body))?;
+                println!("Restored UniFi NTP setting: {body}.");
+            } else {
+                println!("The UniFi NTP setting was changed since the guard set it; leaving it unchanged.");
+            }
+            ledger.prior.ntp = None;
+            ledger.prior.ntp_written.clear();
         } else {
             println!("No saved prior UniFi NTP setting to restore; leaving UniFi NTP unchanged.");
         }
@@ -4222,6 +4251,124 @@ mod tests {
                 assert_eq!(client.0.sites[0].networks[0]["wan_sla"], renamed);
             }
         }
+    }
+
+    /// A controller whose one WAN has the administrator's SLA `sla-a`, and an NTP server.
+    fn settings_fixture() -> FakeUnifi {
+        let mut fake = FakeUnifi::new(
+            vec![json!({
+                "_id": "wan1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": "sla-a"
+            })],
+            vec![],
+        );
+        for id in ["sla-a", "sla-b"] {
+            fake.wan_slas.push(json!({"_id": id, "name": id}));
+        }
+        choose_ntp(&mut fake, "203.0.113.1");
+        fake
+    }
+
+    /// An administrator chooses the NTP server `server` in UniFi.
+    fn choose_ntp(fake: &mut FakeUnifi, server: &str) {
+        let ntp = fake.settings.iter_mut().find(|s| s["key"] == "ntp").unwrap();
+        ntp["setting_preference"] = json!("manual");
+        ntp["ntp_server_1"] = json!(server);
+        for other in ["ntp_server_2", "ntp_server_3", "ntp_server_4"] {
+            ntp[other] = json!("");
+        }
+    }
+
+    #[test]
+    fn unprovisioning_leaves_an_ntp_setting_the_administrator_chose() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("unifi-state.json");
+        let cfg = parse_config_str("{}").unwrap();
+        let ips = ["198.51.100.10".parse().unwrap()];
+        let mut fake = settings_fixture();
+        provision_unifi(&cfg, &mut fake, ready_opts(), &ips, Some(&state_path)).unwrap();
+        choose_ntp(&mut fake, "203.0.113.2");
+        unprovision_unifi(&cfg, &mut fake, true, Some(&state_path)).unwrap();
+        assert_eq!(fake.ntp()["ntp_server_1"], "203.0.113.2");
+        assert!(load_ledger(&state_path).unwrap().prior.is_empty());
+    }
+
+    /// Other servers in the guard's config are the guard's own change, whether or not UniFi took it.
+    #[test]
+    fn an_ntp_change_of_the_guards_own_keeps_the_setting_to_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("unifi-state.json");
+        let ips = ["198.51.100.10".parse().unwrap()];
+        let mut fake = settings_fixture();
+        for (server, refused) in [("192.0.2.1", false), ("192.0.2.2", true), ("192.0.2.3", false)] {
+            let cfg = parse_config_str(&format!(r#"{{"unifi": {{"ntp_servers": ["{server}"]}}}}"#)).unwrap();
+            if refused {
+                fake.0.fail.insert("/rest/setting/ntp".into(), 500);
+            }
+            let done = provision_unifi(&cfg, &mut fake, ready_opts(), &ips, Some(&state_path));
+            assert_eq!(done.is_err(), refused, "{done:?}");
+            fake.0.fail.clear();
+        }
+        let cfg = parse_config_str("{}").unwrap();
+        unprovision_unifi(&cfg, &mut fake, true, Some(&state_path)).unwrap();
+        assert_eq!(fake.ntp()["ntp_server_1"], "203.0.113.1");
+    }
+
+    /// An NTP server that the guard used before its config changed is the administrator's own once they
+    /// choose it.
+    #[test]
+    fn a_server_the_guard_no_longer_uses_is_the_administrators_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("unifi-state.json");
+        let ips = ["198.51.100.10".parse().unwrap()];
+        let mut fake = settings_fixture();
+        for server in ["192.0.2.1", "192.0.2.2"] {
+            let cfg = parse_config_str(&format!(r#"{{"unifi": {{"ntp_servers": ["{server}"]}}}}"#)).unwrap();
+            provision_unifi(&cfg, &mut fake, ready_opts(), &ips, Some(&state_path)).unwrap();
+        }
+        choose_ntp(&mut fake, "192.0.2.1");
+        let cfg = parse_config_str("{}").unwrap();
+        unprovision_unifi(&cfg, &mut fake, true, Some(&state_path)).unwrap();
+        assert_eq!(fake.ntp()["ntp_server_1"], "192.0.2.1");
+    }
+
+    /// The guard's SLA was deleted in UniFi and the WAN still names it: that is no choice of the
+    /// administrator's, also after a run that made the new SLA and failed to attach it.
+    #[test]
+    fn a_deleted_sla_of_the_guards_keeps_the_one_to_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("unifi-state.json");
+        let cfg = parse_config_str("{}").unwrap();
+        let ips = ["198.51.100.10".parse().unwrap()];
+        let mut fake = settings_fixture();
+        provision_unifi(&cfg, &mut fake, ready_opts(), &ips, Some(&state_path)).unwrap();
+        let guards = fake.networks[0]["wan_sla"].clone();
+        fake.wan_slas.retain(|sla| sla["_id"] != guards);
+        fake.0.fail.insert("/networkconf/wan1".into(), 500);
+        provision_unifi(&cfg, &mut fake, ready_opts(), &ips, Some(&state_path)).unwrap_err();
+        fake.0.fail.clear();
+        provision_unifi(&cfg, &mut fake, ready_opts(), &ips, Some(&state_path)).unwrap();
+        assert_ne!(fake.networks[0]["wan_sla"], guards);
+        unprovision_unifi(&cfg, &mut fake, false, Some(&state_path)).unwrap();
+        assert_eq!(fake.networks[0]["wan_sla"], "sla-a");
+    }
+
+    /// `provision-unifi` replaces what an administrator chose since the last run: that is what
+    /// `unprovision-unifi` restores, not what was there before the first run.
+    #[test]
+    fn provisioning_again_records_what_the_administrator_chose_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("unifi-state.json");
+        let cfg = parse_config_str("{}").unwrap();
+        let ips = ["198.51.100.10".parse().unwrap()];
+        let mut fake = settings_fixture();
+        provision_unifi(&cfg, &mut fake, ready_opts(), &ips, Some(&state_path)).unwrap();
+        choose_ntp(&mut fake, "203.0.113.2");
+        fake.networks[0]["wan_sla"] = json!("sla-b");
+        provision_unifi(&cfg, &mut fake, ready_opts(), &ips, Some(&state_path)).unwrap();
+        assert_ne!(fake.networks[0]["wan_sla"], "sla-b");
+        unprovision_unifi(&cfg, &mut fake, true, Some(&state_path)).unwrap();
+        assert_eq!(fake.ntp()["ntp_server_1"], "203.0.113.2");
+        assert_eq!(fake.networks[0]["wan_sla"], "sla-b");
     }
 
     #[test]
