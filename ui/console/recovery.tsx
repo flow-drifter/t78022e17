@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ArchiveArrowUp, Download, FingerprintPattern, Router, Globe, MonitorSmartphone, Terminal } from "lucide-react";
 import { CopyValue } from "./copy";
 import { derFingerprint } from "../src/lib/pem";
-import { offlineRecoveryCommand } from "../src/lib/recovery";
+import { offlineRecoveryCommand, startCoreCommand } from "../src/lib/recovery";
 import { GatewayLabel, Note, SettingsGroup } from "./shared";
 import type { DetailProps } from "./inventory";
 import type { Data } from "./model";
@@ -272,10 +272,12 @@ export function Backup({ data }: Readonly<{ data: Data }>) {
         </p>
         <pre>{command}</pre>
         <p>
-          Core starts only if <code>recover</code> accepts the archive. If the archive is refused, leave Core stopped,
+          <code>recover</code> warns if this host doesn't have a listener address or TLS file that the backup names:
+          then run <code>picket-core reset-listeners</code> before starting Core. If the archive is refused, leave Core stopped,
           check the error output, and fix the archive or release mismatch before retrying — or start the existing
           instance explicitly if you decide not to restore.
         </p>
+        <pre>{startCoreCommand(container)}</pre>
         <p>
           Check the service logs after startup; if the first start fails before confirming, Core exits 1 and the next
           compatible start automatically rolls back to the previous instance. Recovery replaces the instance identity

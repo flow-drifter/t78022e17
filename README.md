@@ -61,7 +61,9 @@ docker run --rm -v <dir>:/var/lib/picket-core picket-core:<version> \
     init --data-dir /var/lib/picket-core --web-addresses 192.168.1.50
 ```
 
-On an existing instance, set it under Administration → HTTPS and DNS. Forward the host port to core's
+On an existing instance, set it under Administration → HTTPS and DNS. If the console can't be reached,
+stop core and run `picket-core reset-listeners --web-addresses 192.168.1.50`, which also resets the
+listeners (see "Isolating Core services"). Forward the host port to core's
 `web.port` (8443 by default); the external port may differ. Entries are exact IPv4 or IPv6
 literals: no names, brackets, ports or CIDR prefixes, and no unspecified, multicast or broadcast
 addresses. `::ffff:192.168.1.50` and `192.168.1.50` are the same entry. Unknown DNS names stay
@@ -126,8 +128,15 @@ addresses. Stop Core and run `picket-core reset-listeners --data-dir /path/to/da
 It restores managed TLS, disables metrics and plain HTTP downloads, and
 binds administration, downloads and the edge API on all addresses. The
 edge API keeps its port. If it already uses 8443 or 8444, the conflicting
-service moves to 8445. Check the printed ports before restarting Core.
+service moves to 8445. It also clears `web.names` and `web.addresses`: pass
+`--web-addresses` if clients reach Core at another machine's address. Check
+the printed ports before restarting Core.
 Sign in locally and restore any narrower bind addresses.
+
+`picket-core recover` warns when the backup names a listener address or a TLS
+file that this host doesn't have. Core can't start with that backup. Run
+`reset-listeners` after `recover` and before starting Core: it then resets the
+listeners in the accepted backup.
 
 Downloads and metrics require no administration session. Keep metrics disabled
 unless a collector needs them. Verify the LAN CA fingerprint over a trusted

@@ -127,18 +127,21 @@ describe("BrowserIntegration, Backup, LanCA, and SystemStatus components", () =>
       expect(screen.getByText("secrets.key")).toBeInTheDocument();
       expect(screen.getByText("age")).toBeInTheDocument();
       expect(screen.getByText(/automatically rolls back to the previous instance/i)).toBeInTheDocument();
-      const systemdCmd = document.querySelector("pre")?.textContent ?? "";
+      const commands = () => [...document.querySelectorAll("pre")].map((pre) => pre.textContent);
+      const [systemdCmd, systemdStart] = commands();
       expect(systemdCmd).toMatch(/sudo systemctl stop picket-core && \\/);
-      expect(systemdCmd).toMatch(/picket-core recover .* && \\\nsudo systemctl start picket-core/);
+      expect(systemdCmd).toMatch(/picket-core recover .*backup\.tar\.zst$/);
+      expect(systemdStart).toBe("sudo systemctl start picket-core");
       expect(screen.getByText(/If the archive is refused, leave Core stopped/i)).toBeInTheDocument();
 
       const docker = screen.getByRole("button", { name: "Docker" });
       expect(docker).toHaveAttribute("aria-pressed", "false");
       fireEvent.click(docker);
       expect(docker).toHaveAttribute("aria-pressed", "true");
-      const dockerCmd = document.querySelector("pre")?.textContent ?? "";
+      const [dockerCmd, dockerStart] = commands();
       expect(dockerCmd).toMatch(/docker stop picket-core && \\/);
-      expect(dockerCmd).toMatch(/recover .* && \\\ndocker start picket-core/);
+      expect(dockerCmd).toMatch(/recover .*backup\.tar\.zst$/);
+      expect(dockerStart).toBe("docker start picket-core");
 
       fireEvent.click(screen.getByRole("button", { name: "Download sample" }));
       expect(screen.getByRole("status")).toHaveTextContent(/Sample download requested/);

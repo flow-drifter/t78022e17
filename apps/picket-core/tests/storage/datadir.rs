@@ -407,38 +407,40 @@ fn reset_listeners_keeps_the_edge_port() {
     }
 }
 
-/// An accepted recovery replaces core.db at the next start, so a reset made before it would be
-/// lost: `reset-listeners` refuses and changes nothing.
+/// The console's names and addresses go back to their defaults, or to the addresses given; names
+/// whose default these settings don't allow stay.
 #[test]
-fn reset_listeners_waits_for_an_accepted_recovery() {
-    use picket_core::recovery;
+fn reset_listeners_resets_what_the_console_answers_to() {
     let (d, _, _, _) = init_dir();
     let db = d.path().join("core.db");
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .execute_batch(
-            r#"INSERT OR REPLACE INTO settings(key, value_json) VALUES ('web.bind', '"192.0.2.1"')"#,
-        )
-        .unwrap();
-    let before = picket_core::settings::load(&rusqlite::Connection::open(&db).unwrap()).unwrap();
-    let id = recovery::new_id();
-    let accepted = recovery::State {
-        current: Some(recovery::Operation::new(
-            id.clone(),
-            "cli",
-            recovery::Phase::Accepted,
-            1,
-        )),
-        ..Default::default()
+    let dir = d.path().display().to_string();
+    let load = || picket_core::settings::load(&rusqlite::Connection::open(&db).unwrap()).unwrap();
+    let locked_out = |edge_name: &str| {
+        common::set_settings(
+            d.path(),
+            serde_json::json!({
+                "web": {"names": ["old.home.arpa"], "addresses": ["192.0.2.1"]},
+                "edge_dns": {"name": edge_name},
+            }),
+        );
     };
-    recovery::write_state(d.path(), &accepted).unwrap();
-    let o = run_bin(&["reset-listeners", "--data-dir", &d.path().display().to_string()]);
-    assert_eq!(o.status.code(), Some(78), "{}", stdout(&o));
-    let err = stderr(&o);
-    assert!(err.contains(&id) && err.contains("Start core"), "{err}");
-    let after = picket_core::settings::load(&rusqlite::Connection::open(&db).unwrap()).unwrap();
-    assert_eq!(after, before);
-    assert_eq!(recovery::read_state(d.path()).unwrap(), accepted);
+    locked_out("dns.home.arpa");
+    let o = run_bin(&["reset-listeners", "--data-dir", &dir]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).contains("picket.home.arpa"), "{}", stdout(&o));
+    assert!(load().web.names.is_empty() && load().web.addresses.is_empty());
+
+    locked_out("picket.home.arpa");
+    let o = run_bin(&[
+        "reset-listeners",
+        "--data-dir",
+        &dir,
+        "--web-addresses",
+        "192.0.2.7",
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(load().web.names, ["old.home.arpa"]);
+    assert_eq!(load().web.addresses, ["192.0.2.7"]);
 }
 
 #[test]

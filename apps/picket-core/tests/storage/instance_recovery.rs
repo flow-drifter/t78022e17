@@ -1345,6 +1345,54 @@ async fn a_recovered_instance_that_fails_to_start_is_rolled_back() {
     assert!(recovery::failed_dir(b.dir.path(), &id).join("core.db").exists());
 }
 
+/// A backup of a host that is gone names listener addresses and TLS files the new host doesn't
+/// have: `recover` names them at once and changes none, and `reset-listeners` resets them in the
+/// accepted backup, not in the instance it replaces.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_of_another_host_starts_after_its_listeners_are_reset() {
+    let (old, _, _, _) = common::init_dir();
+    let file_tls = json!({"bind": "192.0.2.1", "tls": "file",
+                          "cert_file": "/nonexistent/web.crt", "key_file": "/nonexistent/web.key"});
+    common::set_settings(
+        old.path(),
+        json!({"web": file_tls, "downloads": {"bind": "192.0.2.2"}, "metrics": {"bind": "192.0.2.3"}}),
+    );
+    let files = tempfile::tempdir().unwrap();
+    let file = files.path().join("b.tar.zst");
+    let run = |args: &[&str]| {
+        let out = common::run_bin(args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    run(&["backup", "--data-dir", old.path().to_str().unwrap(), "--output", file.to_str().unwrap()]);
+
+    let (dir, init, _, _) = common::init_dir();
+    common::set_settings(dir.path(), json!({"web": {"port": 9443}}));
+    let data = dir.path().to_str().unwrap().to_owned();
+    let (_, warned) = run(&["recover", "--data-dir", &data, "--archive", file.to_str().unwrap()]);
+    for want in ["web.bind is 192.0.2.1", "downloads.bind is 192.0.2.2", "/nonexistent/web.crt", "reset-listeners"] {
+        assert!(warned.contains(want), "{want}: {warned}");
+    }
+    assert!(!warned.contains("metrics.bind"), "metrics are off: {warned}");
+    let settings = |dir: &Path| {
+        picket_core::settings::load(&rusqlite::Connection::open(dir.join("core.db")).unwrap()).unwrap()
+    };
+    let id = recovery::read_state(dir.path()).unwrap().current.unwrap().id;
+    let candidate = recovery::candidate_dir(dir.path(), &id).join("data");
+    assert_eq!(settings(&candidate).web.bind, Some("192.0.2.1".parse().unwrap()));
+
+    let (reset, _) = run(&["reset-listeners", "--data-dir", &data]);
+    assert!(reset.contains(&id), "{reset}");
+    assert_eq!(settings(dir.path()).web.port, 9443, "the live instance stays as it is");
+    let core = common::start_core_in(dir, init, Default::default()).await;
+    let done = recovery::read_state(core.dir.path()).unwrap();
+    assert_eq!(done.recent[0].phase, recovery::Phase::Completed);
+    assert_eq!(core.state.settings().web.bind, None);
+}
+
 /// Real binary end-to-end: `picket-core run` serves an online backup, stops and releases the
 /// data-directory lock, `picket-core recover` accepts the archive on the same directory, and the
 /// next `picket-core run` installs and confirms it.

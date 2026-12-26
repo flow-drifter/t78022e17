@@ -955,8 +955,8 @@ function buildAccessWarnings({
           )}
           <p>
             Browser list and LAN CA download URLs using Core's hostname will also change. Note that{" "}
-            <code>picket-core reset-listeners</code> resets listener ports and TLS only; it does not reset{" "}
-            <code>web.names</code> (reconnect by IP address or edit settings offline if locked out by hostname).
+            <code>picket-core reset-listeners</code> also resets <code>web.names</code> and{" "}
+            <code>web.addresses</code>. If you are locked out by hostname, first try to connect by IP address.
           </p>
         </Note>
       )}
@@ -964,7 +964,9 @@ function buildAccessWarnings({
         <Note title="Advertised address changes take effect immediately">
           <p>
             Core updates its Host allowlist and gateway DNS answers immediately on save without restarting. Listener
-            binds are configured separately below.
+            binds are configured separately below. If Core refuses the address you use with “unknown Host”, stop Core
+            and run <code>picket-core reset-listeners --web-addresses &lt;address&gt;</code>. It also resets the
+            listeners.
           </p>
         </Note>
       )}

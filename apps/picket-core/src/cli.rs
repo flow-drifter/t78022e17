@@ -7,7 +7,7 @@
 //! picket-core identity [--data-dir DIR]
 //! picket-core probe URL --expect-identity SHA256:…
 //! picket-core passwd [--data-dir DIR] [--generate]
-//! picket-core reset-listeners [--data-dir DIR]
+//! picket-core reset-listeners [--data-dir DIR] [--web-addresses A,…]
 //! picket-core edges add [--data-dir DIR] --name N --key SHA256:…
 //! picket-core backup [--data-dir DIR] --output FILE
 //! picket-core recover [--data-dir DIR] --archive FILE
@@ -103,10 +103,16 @@ pub enum Cmd {
     /// Put every HTTP port's setting back to its default, offline (recovery): the administration
     /// port then listens on 8443 on every address with the LAN CA's certificate. The edge port
     /// is left as it is, as the edges know it, but listens on every address again; an HTTP port
-    /// whose default it holds takes the next free port instead. Prints the ports it set.
+    /// whose default it holds takes the next free port instead. The names and addresses the
+    /// console answers to (`web.names`, `web.addresses`) go back to their defaults too. Prints
+    /// what it set. While an accepted backup waits to be installed, its settings are reset.
     ResetListeners {
         #[command(flatten)]
         dir: DataDir,
+        /// The IP literals clients reach core at that aren't its own, comma-separated: in a
+        /// container, the host's (default none).
+        #[arg(long, value_delimiter = ',')]
+        web_addresses: Option<Vec<String>>,
     },
     /// Write a backup of the instance, offline (core stopped): a .tar.zst file holding key
     /// material, to keep as private as the data directory (decision record 0240).
@@ -279,7 +285,7 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
             }
         }
         Cmd::Passwd { dir, generate } => passwd(&dir.data_dir, generate),
-        Cmd::ResetListeners { dir } => reset_listeners(&dir.data_dir),
+        Cmd::ResetListeners { dir, web_addresses } => reset_listeners(&dir.data_dir, web_addresses),
         Cmd::Backup { dir, output } => backup(&dir.data_dir, &output),
         Cmd::Recover { dir, archive } => recover(&dir.data_dir, &archive, &modules),
         Cmd::RetryUpgrade { dir } => retry_upgrade(&dir.data_dir),
@@ -543,14 +549,17 @@ fn passwd(data_dir: &Path, generate: bool) -> Result<(), ExitError> {
     Ok(())
 }
 
-/// The settings `reset-listeners` puts back to their defaults: every HTTP port's, and the edge
-/// port's bind address. `edge_api.port` stays (edges are set up with it).
+/// The settings `reset-listeners` puts back to their defaults: every HTTP port's, the edge port's
+/// bind address, and what the console's `Host` allowlist takes. `edge_api.port` stays (edges are
+/// set up with it).
 pub const LISTENER_KEYS: &[&str] = &[
     "web.port",
     "web.bind",
     "web.tls",
     "web.cert_file",
     "web.key_file",
+    "web.names",
+    "web.addresses",
     "downloads.port",
     "downloads.bind",
     "downloads.http_port",
@@ -586,22 +595,26 @@ fn recovery_ports(edge: u16) -> (u16, u16) {
 
 /// `reset-listeners`: the stored rows of [`LISTENER_KEYS`] removed, so the next start listens as
 /// a fresh instance does but on the edge port it had ([`recovery_ports`]), and the change
-/// journalled as the CLI's. Refused while a recovery waits to be installed: the next start would
-/// replace core.db, reset included.
-fn reset_listeners(data_dir: &Path) -> Result<(), ExitError> {
+/// journalled as the CLI's. While an accepted recovery waits to be installed, the edit goes to its
+/// core.db: the next start replaces the live one with it.
+fn reset_listeners(data_dir: &Path, web_addresses: Option<Vec<String>>) -> Result<(), ExitError> {
     let (_lock, journal) = lock_offline(data_dir)?;
-    refuse_while_accepted(&journal, "resetting the listeners")?;
-    // core.db only, with the data directory as the last workspace, as for `passwd`.
-    crate::db::schema::check_core_using(data_dir, &[data_dir.to_path_buf()])?;
-    let opts = crate::db::DbOptions::core(data_dir);
+    let accepted = journal
+        .current
+        .as_ref()
+        .filter(|op| op.phase == crate::recovery::Phase::Accepted);
+    let dir = accepted.map_or_else(
+        || data_dir.to_path_buf(),
+        |op| crate::recovery::candidate_dir(data_dir, &op.id).join(crate::recovery::archive::DATA),
+    );
+    // core.db only, with its directory as the last workspace, as for `passwd`.
+    crate::db::schema::check_core_using(&dir, std::slice::from_ref(&dir))?;
+    let opts = crate::db::DbOptions::core(&dir);
     let mut conn =
         crate::db::open_connection(&opts, 2048).map_err(|e| ExitError::new(1, format!("{e:#}")))?;
     let s = crate::config::store::with_tx(&mut conn, |tx| {
-        let edge = crate::settings::load(tx)
-            .map_err(crate::error::CoreError::Other)?
-            .edge_api
-            .port;
-        let (web, downloads) = recovery_ports(edge);
+        let current = crate::settings::load(tx).map_err(crate::error::CoreError::Other)?;
+        let (web, downloads) = recovery_ports(current.edge_api.port);
         let defaults = crate::settings::Settings::default();
         let mut patch: serde_json::Map<String, serde_json::Value> = LISTENER_KEYS
             .iter()
@@ -613,6 +626,19 @@ fn reset_listeners(data_dir: &Path) -> Result<(), ExitError> {
         if downloads != defaults.downloads.port {
             patch.insert("downloads.port".into(), downloads.into());
         }
+        if let Some(addresses) = &web_addresses {
+            patch.insert("web.addresses".into(), serde_json::json!(addresses));
+        }
+        // Core's default name can be one these settings don't allow (the edges' name covers it, or
+        // it is too long): the names set are then the only valid ones, and stay.
+        let mut unnamed = current;
+        unnamed.web.names.clear();
+        if crate::settings::validate(&unnamed)
+            .iter()
+            .any(|(k, _)| matches!(k.as_str(), "edge_dns.name" | "lanca.zones"))
+        {
+            patch.remove("web.names");
+        }
         crate::config::store::apply_settings(
             tx,
             crate::clock::host_now(),
@@ -623,10 +649,18 @@ fn reset_listeners(data_dir: &Path) -> Result<(), ExitError> {
     })
     .map_err(|e| ExitError::new(1, format!("cannot reset the listeners: {e}")))?;
     println!(
-        "The listeners are reset: administration on port {}, downloads on port {}, \
+        "The listeners{} are reset: administration on port {}, downloads on port {}, \
          both on every address with the LAN CA's certificate; metrics off; the edge API on port {} \
-         (kept) on every address. Start core to apply.",
-        s.web.port, s.downloads.port, s.edge_api.port
+         (kept) on every address. The console answers to {} and to this host's own addresses. \
+         Start core to apply.",
+        accepted.map_or_else(String::new, |op| format!(
+            " of the accepted backup (recovery {})",
+            op.id
+        )),
+        s.web.port,
+        s.downloads.port,
+        s.edge_api.port,
+        [s.web_names(), s.web.addresses.clone()].concat().join(", ")
     );
     Ok(())
 }
@@ -739,8 +773,15 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
         }
     };
     let r = crate::recovery::candidate::validate(archive, &out, &Default::default(), modules, &mut room);
+    let mut missing = Vec::new();
     let (mut op, accepted) = match r {
         Ok(m) => {
+            let db = out.join(crate::recovery::archive::DATA).join("core.db");
+            let settings = rusqlite::Connection::open(&db)
+                .map_err(anyhow::Error::from)
+                .and_then(|c| crate::settings::load(&c))
+                .map_err(fail)?;
+            missing = crate::web::missing_here(&settings);
             let mut op = crate::recovery::Operation::new(id, "cli", crate::recovery::Phase::Accepted, size);
             op.backup = Some(crate::recovery::BackupInfo::from_manifest(&m));
             op.accepted_at = Some(op.updated_at.clone());
@@ -776,6 +817,15 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
                 |b| crate::recovery::archive::diagnostic_id(&b.created_at)
             ),
         );
+        if !missing.is_empty() {
+            eprintln!(
+                "warning: core can't start here with the backup's listener settings: {}. Before you \
+                 start core, run `picket-core reset-listeners --data-dir {}`: it resets the \
+                 backup's listeners, so that they listen on every address.",
+                missing.join("; "),
+                data_dir.display()
+            );
+        }
         Ok(())
     } else {
         Err(ExitError::failed(format!(
@@ -894,7 +944,7 @@ mod tests {
                     "load_refs must refuse corrupt {key}: got {err}"
                 );
             }
-            reset_listeners(dir.path()).unwrap();
+            reset_listeners(dir.path(), None).unwrap();
             let conn = crate::db::open_connection(&opts, 2048).unwrap();
             crate::config::shared::load_refs(&conn)
                 .unwrap_or_else(|e| panic!("reset-listeners should recover {key}: {e}"));

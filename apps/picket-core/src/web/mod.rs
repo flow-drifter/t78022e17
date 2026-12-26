@@ -268,6 +268,33 @@ fn read_cert_files(
     certified_key(&chain, &key, provider)
 }
 
+/// What the listeners of `s` need that isn't here: a bind address this host doesn't have, a
+/// certificate file that can't be used. Core doesn't start without them.
+pub(crate) fn missing_here(s: &crate::settings::Settings) -> Vec<String> {
+    let binds = [
+        ("web.bind", s.web.bind),
+        ("edge_api.bind", s.edge_api.bind),
+        ("downloads.bind", s.downloads.bind),
+        ("metrics.bind", s.metrics.bind.filter(|_| s.metrics.enabled)),
+    ];
+    let mut out: Vec<String> = binds
+        .into_iter()
+        .filter_map(|(key, ip)| {
+            let e = std::net::TcpListener::bind((ip?, 0)).err()?;
+            Some(format!("{key} is {}, which can't be bound ({e})", ip?))
+        })
+        .collect();
+    if s.web.tls == WebTls::File
+        && let (Some(cert), Some(key)) = (&s.web.cert_file, &s.web.key_file)
+        && let Err(e) = read_cert_files(cert, key, &crate::identity::crypto_provider())
+    {
+        out.push(format!(
+            "web.tls is file, and its certificate can't be used ({e:#})"
+        ));
+    }
+    out
+}
+
 /// The names the managed web certificate covers: core's, sorted.
 pub fn web_cert_names(state: &AppState) -> Vec<String> {
     let mut names = state.settings().web_names();
