@@ -514,7 +514,9 @@ fn run(state_dir: &Path, socket: &Path, edge_user: &str, socket_group: Option<&s
             edge_uid,
             ..ServerConfig::default()
         };
-        let srv = Server::new(b.clone(), shared.clone(), etx.clone(), fast.clone(), cfg);
+        // Its own sockets: a dump lists whole sets, and the engine never waits for one.
+        let listing = Arc::new(RealBackend::new(state_dir.to_path_buf()));
+        let srv = Server::new(listing, shared.clone(), etx.clone(), fast.clone(), cfg);
         let serving = tokio::spawn(srv.serve(listener, stop_rx.clone()));
         tokio::spawn(server::watchdog(
             fast.clone(),
