@@ -578,7 +578,8 @@ function ActiveDevicesAndProfilesCard({
 }>) {
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const keepPrevious = Boolean(range.hours);
-  const seenQuery = useSeenDevices({ ...rangeParams, limit: 1000 }, { keepPrevious });
+  // Only the total is shown, not the devices.
+  const seenQuery = useSeenDevices({ ...rangeParams, limit: 1 }, { keepPrevious });
   const unifiClientsQuery = useUnifiClients();
   const profilesQuery = useEntities("profiles");
   const totalsQuery = useLogTotals({ ...rangeParams, most: true }, { keepPrevious });
