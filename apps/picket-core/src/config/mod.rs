@@ -767,7 +767,7 @@ impl ConfigStore {
         value: Option<String>,
         display_name: Option<Option<String>>,
         create_only: bool,
-        expected_revision: Option<String>,
+        base: Option<store::SecretBase>,
         actor: Actor,
     ) -> CoreResult<model::SecretMeta> {
         self.writable_here(&name).await?;
@@ -787,7 +787,7 @@ impl ConfigStore {
                         value: value.as_deref(),
                         display_name: dn,
                         create_only,
-                        expected_revision: expected_revision.as_deref(),
+                        base: base.as_ref(),
                     },
                     &actor,
                 )?;

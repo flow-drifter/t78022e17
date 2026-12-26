@@ -423,7 +423,7 @@ export function useReferences(kind: RefEntityKind, id: string | undefined, enabl
   });
 }
 
-/** Core's `409` code for `PUT secrets/{name}?revision=...` when the secret rotated or was deleted. */
+/** Core's `409` code for `PUT secrets/{name}?revision=...` when the secret rotated, was renamed or was deleted. */
 export const SECRET_CHANGED = "secret_changed";
 
 /** A secret write refused because the secret changed or was deleted since it was read. */
@@ -441,12 +441,14 @@ export function useSaveSecret() {
       name,
       createOnly,
       revision,
+      baseDisplayName,
       ...body
-    }: { name: string; createOnly?: boolean; revision?: string } & SecretValue) =>
+    }: { name: string; createOnly?: boolean; revision?: string; baseDisplayName?: string | null } & SecretValue) =>
       serialised(`secret/${name}`, async () => {
         const query: Record<string, string | boolean> = {};
         if (createOnly) query.create_only = true;
         if (revision !== undefined) query.revision = revision;
+        if (revision !== undefined && baseDisplayName) query.base_display_name = baseDisplayName;
         try {
           return await request<SecretMeta>("PUT", `/secrets/${encodeURIComponent(name)}`, {
             body,

@@ -783,6 +783,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     const putCalls = api.calls.filter((c) => c.method === "PUT" && c.path === "/secrets/shared_tok");
     expect(putCalls).toHaveLength(1);
     expect(putCalls[0]?.query.get("revision")).toBe("rev-original-0001");
+    expect(putCalls[0]?.query.get("base_display_name")).toBe("Initial Label");
 
     // Inspect external read-only secret: shows source-defined name and refuses edits/deletes.
     fireEvent.click(await screen.findByText("Vault UniFi Key"));

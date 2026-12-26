@@ -74,9 +74,9 @@ function secretSourceBadge(secret: SecretView, verbose = false): { tone: string;
   return { tone: "red", label: verbose ? "Missing secret" : "Missing" };
 }
 
-function secretWritePrecondition(isMissing: boolean, overwrite: boolean, revision: string | null | undefined) {
+function secretWritePrecondition(isMissing: boolean, overwrite: boolean, base: SecretView) {
   if (isMissing) return { createOnly: true };
-  if (!overwrite && revision) return { revision };
+  if (!overwrite && base.revision) return { revision: base.revision, baseDisplayName: base.display_name };
   return {};
 }
 
@@ -446,7 +446,7 @@ function SecretSettingsTab({
       await saveSecret.mutateAsync({
         name: secret.name,
         ...body,
-        ...secretWritePrecondition(isMissingPlaceholder, overwrite, baseSecret.revision),
+        ...secretWritePrecondition(isMissingPlaceholder, overwrite, baseSecret),
       });
       resetForm();
       notify(secretSaveNotice(isMissingPlaceholder, valueChanged));

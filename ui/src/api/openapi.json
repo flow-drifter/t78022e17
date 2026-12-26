@@ -15756,6 +15756,11 @@
             "minimum": 0,
             "type": "integer"
           },
+          "awaiting_clock": {
+            "default": false,
+            "description": "It ended, and the time its files are kept for hasn't begun: that waits until core's clock is\nsynchronised.",
+            "type": "boolean"
+          },
           "backup": {
             "anyOf": [
               {
@@ -39742,6 +39747,15 @@
             "in": "path",
             "name": "name",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "With `revision` and a new `display_name`: the display name the client read, left out when\nthere was none. Refuse with `409 secret_changed` when the secret has another one now: a\nrename doesn't change the revision.",
+            "in": "query",
+            "name": "base_display_name",
+            "required": false,
             "schema": {
               "type": "string"
             }

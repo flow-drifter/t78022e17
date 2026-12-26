@@ -574,6 +574,23 @@ async fn secret_display_names_preserve_references_and_external_names_stay_source
         .to_string();
     assert_ne!(rev3, rev2);
 
+    // Two people rename it from the same read: the second is refused, though the revision stays.
+    for (path, st) in [
+        (format!("/secrets/shared_cred?revision={rev3}"), StatusCode::OK),
+        (
+            format!("/secrets/shared_cred?revision={rev3}"),
+            StatusCode::CONFLICT,
+        ),
+        (
+            format!("/secrets/shared_cred?revision={rev3}&base_display_name=First"),
+            StatusCode::OK,
+        ),
+    ] {
+        let name = if path.contains("base_") { "Second" } else { "First" };
+        let (got, body) = send(&c, Method::PUT, &path, json!({"display_name": name})).await;
+        assert_eq!(got, st, "{path}: {body}");
+    }
+
     // Deleting a non-referenced secret and sending its prior revision refuses to recreate it.
     let (st, temp) = send(
         &c,
