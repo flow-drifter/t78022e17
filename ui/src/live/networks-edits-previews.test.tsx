@@ -463,6 +463,52 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     expect(screen.queryByRole("button", { name: "Save policy" })).not.toBeInTheDocument();
   });
 
+  it("names the networks whose gateway-wide scope still opens access when entries are off (#2575)", async () => {
+    const row = (network: string, name: string, policy: Record<string, unknown>, more: Record<string, unknown> = {}) => ({
+      edge: "e1",
+      network,
+      name,
+      generation: "g1",
+      policy: { network, destination: "enforce", add_entries: true, granularity: "global", ...policy },
+      redirect: true,
+      nat: [],
+      editable: true,
+      off_only: false,
+      ...more,
+    });
+    const lan = row("lan", "Home LAN", { granularity: "per_device" });
+    const uncounted = [
+      row("off", "No firewall", { destination: "off" }),
+      row("closed", "Entries off", { add_entries: false }),
+      row("own", "Per device", { granularity: "per_device" }),
+      row("held", "Suspended", {}, { suspended: "not confirmed" }),
+      row("far", "Other gateway", {}, { edge: "e2" }),
+    ];
+    let policies = [lan, ...uncounted];
+    mockApi(baseNetworkRoutes({ policies: () => policies }));
+    const turnEntriesOff = async () => {
+      fireEvent.click(await screen.findByRole("switch", { name: "Admit entries from DNS answers" }));
+    };
+
+    const first = renderLive("/networks/e1%3Alan/settings");
+    await turnEntriesOff();
+    expect(
+      screen.getByText("DNS answers will not open destination firewall access for devices on this network."),
+    ).toBeInTheDocument();
+    first.unmount();
+
+    // A Monitor network's answers fill the gateway-wide entries too.
+    policies = [lan, ...uncounted, row("iot", "IoT", {}), row("lab", "Lab", { destination: "monitor" })];
+    renderLive("/networks/e1%3Alan/settings");
+    await turnEntriesOff();
+    expect(
+      screen.getByText(
+        "Answers given on this network will not open destination firewall access. Answers given on IoT and Lab still " +
+          "open it for devices on this network, because the scope there is “Everyone on the gateway”.",
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("explains DNS loss impact before removing a network default profile and supports Cancel (#1168)", async () => {
     let bindings = [
       makeBinding({ id: "b1", profile: "home" }),
