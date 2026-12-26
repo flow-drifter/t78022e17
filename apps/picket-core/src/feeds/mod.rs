@@ -1091,16 +1091,20 @@ impl Feeds {
         let (f, now) = (feed.to_string(), self.clock.now());
         let read = state
             .db
-            .read(move |c| Ok::<_, anyhow::Error>(store::load_state(c, &f)?.owed_ask(&trigger, now)));
+            .read(move |c| Ok::<_, anyhow::Error>(store::load_state(c, &f)?.at(now).owed_ask(&trigger, now)));
         let stored = match read.await {
             Ok(None) => return,
             Ok(Some(ask)) => {
                 // In memory first: a full disk may be why the run failed.
                 self.set_ask(feed, Some(ask));
                 let f = feed.to_string();
-                let set = state
-                    .db
-                    .write(move |c| Ok::<_, anyhow::Error>(store::set_ask(c, &f, Some(ask))?));
+                let set = state.db.write(move |c| {
+                    let tx = c.transaction()?;
+                    store::correct_times(&tx, &f, now)?;
+                    store::set_ask(&tx, &f, Some(ask))?;
+                    tx.commit()?;
+                    Ok::<_, anyhow::Error>(())
+                });
                 set.await
             }
             Err(e) => Err(e),
@@ -2712,7 +2716,12 @@ impl Feeds {
                 }
                 match p.def.replace(def.clone()) {
                     None if std::mem::take(&mut p.restored) => {
-                        // Its stored state after a start: its due time stands.
+                        // Its stored state after a start: its due time stands, unless a clock dated
+                        // it ahead.
+                        if p.trigger_next.is_none() && p.last_check.is_some() {
+                            p.trigger_next =
+                                schedule::trigger_next(&def.trigger, self.clock.now(), p.last_check);
+                        }
                     }
                     None => {
                         // A new provider (one created again with a deleted one's id too): its
@@ -3015,6 +3024,7 @@ impl Feeds {
                         state_check
                             .feeds
                             .with(|i| {
+                                follow_clock_back(i, state_check.clock.now());
                                 let pr = i.providers.get(&p)?;
                                 pr.def.as_ref()?;
                                 let retry = pr
@@ -3066,10 +3076,11 @@ impl Feeds {
                             let rows = stmt.query_map([&p], |r| r.get::<_, String>(0))?;
                             rows.collect::<rusqlite::Result<Vec<_>>>()?
                         };
+                        store::correct_provider_times(&tx, &p, now)?;
                         let trigger_next = schedule::trigger_next(&trigger, now, last_check);
                         let mut asks = Vec::with_capacity(fids.len());
                         for f in &fids {
-                            let st = store::load_state(&tx, f)?;
+                            let st = store::load_state(&tx, f)?.at(now);
                             let bytes: Option<f64> = tx.query_row(
                                 "SELECT avg(bytes) FROM feed_checks WHERE feed_id = ?1 AND ok = 1 AND changed = 0 AND t >= ?2 AND method <> 'bootstrap'",
                                 rusqlite::params![f, since],
@@ -3089,6 +3100,7 @@ impl Feeds {
                             // A run that wasn't stored keeps its retry, as a failed check does.
                             let owed = st.owed_ask(&trigger, now).filter(|_| st.failures == 0);
                             let ask = owed.or(ask);
+                            store::correct_times(&tx, f, now)?;
                             store::set_ask(&tx, f, ask)?;
                             asks.push((f.clone(), ask));
                         }
@@ -3671,7 +3683,8 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
         .await?;
     let owed: Vec<String> = states
         .iter()
-        .filter(|(_, st)| st.owes_run())
+        // One that has failed since keeps its error backoff.
+        .filter(|(_, st)| st.owes_run() && st.failures == 0)
         .map(|(id, _)| id.clone())
         .collect();
     let now = state.clock.now();
@@ -3687,18 +3700,17 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
         .collect();
     state.feeds.with(|i| {
         for (id, st) in states {
+            let st = st.at(now);
             let f = i.feeds.entry(id).or_default();
             // Only mark feeds that already completed a check as restored; newly selected feeds
             // that have never been checked (even if a dynamic trigger edit already wrote
             // `next_ask_at`) must still trigger `Cause::Edit` on the initial reload.
             f.restored = st.last_check_at.is_some();
             f.ask = st.next_ask_at;
-            // None from a download dated by a clock that was ahead.
-            f.floor = schedule::expires_floor(st.last_download_at.filter(|t| *t <= now), st.expires_s)
-                .filter(|_| !st.owes_run());
+            f.floor = schedule::expires_floor(st.last_download_at, st.expires_s).filter(|_| !st.owes_run());
         }
         for (n, (id, st)) in pstates.into_iter().enumerate() {
-            restore_provider(i, n, id, &st, now);
+            restore_provider(i, n, id, &st.at(now), now);
         }
     });
     // The steps below need the definitions, and nothing serves until this start returns: a

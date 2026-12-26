@@ -46,7 +46,28 @@ pub struct FeedState {
 /// runs out of memory) must not do so for ever.
 const MAX_OWED_STARTS: u32 = 3;
 
+/// How far `last_check` is ahead of `now`: the clock was set back since.
+fn ahead(last_check: Option<Timestamp>, now: Timestamp) -> Option<jiff::SignedDuration> {
+    last_check
+        .map(|t| t.duration_since(now))
+        .filter(jiff::SignedDuration::is_positive)
+}
+
 impl FeedState {
+    /// The state for a schedule reckoned at `now`. Times that a clock dated ahead move back with it, as
+    /// the running schedule does ([`super::follow_clock_back`]). A download dated later than now says
+    /// nothing about when the next one may come.
+    pub fn at(mut self, now: Timestamp) -> Self {
+        if let Some(by) = ahead(self.last_check_at, now) {
+            let back = |t: Timestamp| picket_api::time::saturating_sub(t, by);
+            self.next_ask_at = self.next_ask_at.map(back);
+        }
+        self.last_check_at = self.last_check_at.map(|t| t.min(now));
+        self.last_ok_at = self.last_ok_at.map(|t| t.min(now));
+        self.last_download_at = self.last_download_at.filter(|t| *t <= now);
+        self
+    }
+
     /// The last check found something, and core stopped before its run was stored: the feed is
     /// checked again at the start.
     pub fn owes_run(&self) -> bool {
@@ -430,6 +451,20 @@ pub struct ProviderState {
     pub sqs_overflow_seq: i64,
     pub sqs_failures: u32,
     pub sqs_retry_at: Option<Timestamp>,
+}
+
+impl ProviderState {
+    /// As [`FeedState::at`]. The trigger's next time counted from a check dated ahead is unknown.
+    pub fn at(mut self, now: Timestamp) -> Self {
+        if let Some(by) = ahead(self.last_check_at, now) {
+            let back = |t: Timestamp| picket_api::time::saturating_sub(t, by);
+            self.next_check_at = None;
+            self.sqs_retry_at = self.sqs_retry_at.map(back);
+        }
+        self.last_check_at = self.last_check_at.map(|t| t.min(now));
+        self.last_ok_at = self.last_ok_at.map(|t| t.min(now));
+        self
+    }
 }
 
 /// A stored listing (`feed_provider_state.listing_json`) without any empty or blank path: no file
@@ -1023,6 +1058,44 @@ pub fn owed_accepts(c: &Connection) -> rusqlite::Result<Vec<(String, i64, String
     )?;
     st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect()
+}
+
+/// Stores the feed's times as [`FeedState::at`] reads them, where a clock dated its last check ahead: a
+/// time stored after this counts from now, and must not be moved back once more.
+pub fn correct_times(c: &Connection, feed: &str, now: Timestamp) -> rusqlite::Result<()> {
+    let st = load_state(c, feed)?;
+    if ahead(st.last_check_at, now).is_none() {
+        return Ok(());
+    }
+    let st = st.at(now);
+    c.execute(
+        "UPDATE feed_state SET last_check_at = ?2, next_ask_at = ?3 WHERE feed_id = ?1",
+        params![
+            feed,
+            st.last_check_at.as_ref().map(ts),
+            st.next_ask_at.as_ref().map(ts)
+        ],
+    )?;
+    Ok(())
+}
+
+/// [`correct_times`] for a provider.
+pub fn correct_provider_times(c: &Connection, provider: &str, now: Timestamp) -> rusqlite::Result<()> {
+    let st = load_provider_state(c, provider)?;
+    if ahead(st.last_check_at, now).is_none() {
+        return Ok(());
+    }
+    let st = st.at(now);
+    c.execute(
+        "UPDATE feed_provider_state SET last_check_at = ?2, next_check_at = NULL, sqs_retry_at = ?3
+         WHERE provider_id = ?1",
+        params![
+            provider,
+            st.last_check_at.as_ref().map(ts),
+            st.sqs_retry_at.as_ref().map(ts)
+        ],
+    )?;
+    Ok(())
 }
 
 pub fn set_held_since(c: &Connection, feed: &str, at: Option<Timestamp>) -> rusqlite::Result<()> {
