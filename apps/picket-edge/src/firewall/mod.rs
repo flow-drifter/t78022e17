@@ -5351,16 +5351,16 @@ impl FwClient {
         // An entry a stored IP allow lists is attributed to that allow when ownership on the
         // entry's own interface matches the allow's device, or when a single allow owner matches
         // the address pair and no neighbour/link evidence contradicts it. Where ownership is
-        // ambiguous or contradicted, allow ownership is withheld and the entry is never promoted
-        // to a DNS grant for another device. Matched IP allows are seeded with `dns_exp = 0`
-        // (conservative closure when the allow ends; the next qualifying DNS query restores it).
+        // ambiguous or contradicted, the entry isn't seeded and the reconcile right after deletes
+        // it: kept as an answer's, it would become a DNS grant of whichever device has the address
+        // now. An answer or the allow's replay opens it again for the device it belongs to.
+        // Matched IP allows are seeded with `dns_exp = 0` (conservative closure when the allow
+        // ends; the next qualifying DNS query restores it).
         if let Some(allow_owners) = allowed.get(&k.unscoped()) {
             if let Some(owner) = match_seeded_allow_owner(allow_owners, mac, has_link_info) {
                 sh.upsert(k, 0, Some(exp), owner, now);
                 sh.mark_seeded(&k);
-                return;
             }
-            seed_unowned_dns(sh, k, exp, now);
             return;
         }
         if let Some(m) = mac {
@@ -13716,9 +13716,8 @@ mod tests {
         c.config_active(&cfg, &crate::testkit::assignments(a));
         assert!(until(Duration::from_secs(3), || c.seeded.load(Relaxed)).await);
 
-        // Each network's entry is owned by the device on THAT link; ambiguous multi-owner source
-        // without link evidence and contradicted-device entries withhold allow ownership, and a
-        // contradicted IP allow is never promoted to a DNS grant for the other device.
+        // Each network's entry is owned by the device on THAT link. An entry of an ambiguous source
+        // (two owners, no link evidence), and one whose address another device has now, go.
         assert!(c.holds_allow(&dev_a, &k_a), "A owns br0 entry");
         assert!(c.holds_allow(&dev_b, &k_b), "B owns br10 entry");
         assert!(!c.holds_allow(&dev_a, &k_b), "A does not own br10 entry");
@@ -13732,6 +13731,22 @@ mod tests {
             "contradicted allow entry must withhold allow ownership"
         );
         assert!(
+            until(Duration::from_secs(3), || {
+                let deleted = &f.st().deleted;
+                [&k_unest, &k_contradicted]
+                    .iter()
+                    .all(|k| deleted.iter().any(|e| e.src == k.src))
+            })
+            .await,
+            "the kernel's entries go"
+        );
+        // #2518: device B's next sight of the address must not make A's allow its own.
+        c.neighbour_event(NeighbourEvent::Gained {
+            mac: mac_b,
+            ip: other_ip,
+        });
+        assert!(c.live_exp(&k_contradicted).is_none());
+        assert!(
             c.shadow().grants_of(&mac_b, c.now_s()).is_empty(),
             "device A's stored IP allow must not be promoted into a DNS grant for device B"
         );
@@ -13741,14 +13756,6 @@ mod tests {
         assert!(c.live_exp(&k_a).is_none(), "A's br0 entry revoked");
         assert!(c.holds_allow(&dev_b, &k_b), "B's br10 entry preserved");
         assert!(c.live_exp(&k_b).is_some());
-        assert!(
-            c.live_exp(&k_unest).is_some(),
-            "unestablished ambiguous entry preserved"
-        );
-        assert!(
-            c.live_exp(&k_contradicted).is_some(),
-            "contradicted entry preserved"
-        );
     }
 
     #[tokio::test]
