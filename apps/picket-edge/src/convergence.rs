@@ -739,11 +739,22 @@ async fn running_secrets(edge: &Edge) -> Option<(Option<String>, BTreeSet<String
     })
 }
 
-/// Hands `held`'s values to what uses them.
-fn use_secrets(edge: &Edge, held: crate::secrets::Held) {
+/// Hands `held`'s values to what uses them, unless they are from the disk and core's are in use. Returns
+/// whether it did.
+fn use_secrets(edge: &Edge, held: crate::secrets::Held, from_core: bool) -> bool {
+    let mut cores = edge
+        .secrets
+        .from_core
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *cores && !from_core {
+        return false;
+    }
+    *cores = from_core;
     edge.dns.lookups.set_secrets(Arc::clone(&held.values));
     edge.dns.pool.routes.set_secrets(Arc::clone(&held.values));
     edge.secrets.install(held);
+    true
 }
 
 /// Opens the stored envelopes `state.json` names, at start, so a start without core runs its
@@ -787,7 +798,9 @@ pub async fn secrets_from_disk(edge: &Edge) {
         // From the oldest on, so that each name keeps its newest value.
         let held = opened.into_iter().rev().map(Option::unwrap_or_default);
         let held = held.reduce(|older, newer| newer.keeping(&older, names.as_ref()));
-        use_secrets(edge, held.unwrap_or_default());
+        if !use_secrets(edge, held.unwrap_or_default(), false) {
+            return;
+        }
     }
     if unopened && edge.secrets.reason().is_none() {
         edge.secrets.unavailable(crate::secrets::reason::UNOPENED);
@@ -902,6 +915,9 @@ pub struct Convergence {
     held_revocations: Option<Arc<Requests>>,
     /// The active config's exact bytes until both its file and state entry are durable.
     pending_write: Option<(String, Arc<Vec<u8>>)>,
+    /// The disk lags the secrets in use: `state.json`, or the envelopes here, which came and aren't
+    /// stored yet, by id.
+    unstored_secrets: Option<BTreeMap<String, Vec<u8>>>,
     /// The files only the config stored before needed are still to go.
     clean_up: bool,
     /// The object whose contents fully run.
@@ -955,6 +971,7 @@ impl Convergence {
             offered: None,
             held_revocations: None,
             pending_write: None,
+            unstored_secrets: None,
             clean_up: false,
             converged: None,
             failed: None,
@@ -1066,6 +1083,7 @@ impl Convergence {
         }
         self.ensure_persisted().await;
         crate::assignment::end_again(&self.edge).await;
+        self.store_secrets().await;
         if self.latest.is_none()
             && let Some(lease) = &self.offered
         {
@@ -1281,7 +1299,6 @@ impl Convergence {
         };
         let held = s.held();
         if held.envelope.as_deref() == Some(wanted.id.as_str()) {
-            // Also when `state.json` couldn't be written.
             if !held.kept.is_empty() || edge.state.get().secrets != held.stored() {
                 self.take_secrets(f, held.alone()).await;
             }
@@ -1333,13 +1350,8 @@ impl Convergence {
         let edge_id = edge.session.load().edge_id.clone();
         match s.open(&wanted.id, &bytes, edge_id.as_deref()) {
             Ok(held) => {
-                let layout = edge.layout.clone();
-                let (id2, b2) = (wanted.id.clone(), bytes);
-                if let Ok(Err(e)) =
-                    tokio::task::spawn_blocking(move || crate::secrets::store(&layout, &id2, &b2)).await
-                {
-                    tracing::warn!("storing the secrets envelope: {}", crate::diag::cap_chain(&e));
-                }
+                let unstored = self.unstored_secrets.get_or_insert_default();
+                unstored.insert(wanted.id.clone(), bytes);
                 self.take_secrets(f, held).await;
                 s.set_in_progress(None);
                 tracing::info!("secrets {} in use", picket_api::ids::short_id(&wanted.id));
@@ -1358,8 +1370,9 @@ impl Convergence {
     /// Puts `new`, what `f` names, in use and on record. While another config than `f`'s runs, the
     /// values that only it names stay: core seals what the new config names, and that one may
     /// not go live for long.
-    async fn take_secrets(&self, f: &Fetched, new: crate::secrets::Held) {
-        let edge = &self.edge;
+    async fn take_secrets(&mut self, f: &Fetched, new: crate::secrets::Held) {
+        let edge = Arc::clone(&self.edge);
+        let edge = &*edge;
         if edge.secrets.held().stored().is_empty() {
             // Not opened yet: the stored config couldn't be started.
             secrets_from_disk(edge).await;
@@ -1370,19 +1383,43 @@ impl Convergence {
             Some((_, names)) => new.keeping(&old, Some(&names)),
             None => new.keeping(&old, None),
         };
-        let stored = held.stored();
-        use_secrets(edge, held);
-        if edge.state.get().secrets == stored {
+        use_secrets(edge, held, true);
+        self.unstored_secrets.get_or_insert_default();
+        self.store_secrets().await;
+    }
+
+    /// Stores the secrets in use if the disk lags them: the envelopes first, then what `state.json` says
+    /// of them, and only then the ones before go. If a step fails, a restart has the secrets as they were
+    /// before, and the next round tries again.
+    async fn store_secrets(&mut self) {
+        let Some(unstored) = &mut self.unstored_secrets else {
+            return;
+        };
+        let edge = &self.edge;
+        let stored = edge.secrets.held().stored();
+        let ids: Vec<String> = stored.iter().map(|s| s.id.clone()).collect();
+        unstored.retain(|id, _| ids.contains(id));
+        let (layout, envelopes) = (edge.layout.clone(), unstored.clone());
+        let written = tokio::task::spawn_blocking(move || {
+            envelopes
+                .iter()
+                .try_for_each(|(id, bytes)| crate::secrets::store(&layout, id, bytes))
+        });
+        let written = written.await.map_err(anyhow::Error::from).flatten();
+        if let Err(e) = written {
+            tracing::warn!("storing the secrets envelope: {}", crate::diag::cap_chain(&e));
             return;
         }
-        let envelopes: Vec<String> = stored.iter().map(|s| s.id.clone()).collect();
-        if let Err(e) = edge.state.update_async(move |st| st.secrets = stored).await {
+        if edge.state.get().secrets != stored
+            && let Err(e) = edge.state.update_async(move |st| st.secrets = stored).await
+        {
             tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
             return;
         }
         let layout = edge.layout.clone();
         #[expect(clippy::let_underscore_must_use, reason = "best-effort background task")]
-        let _ = tokio::task::spawn_blocking(move || crate::secrets::prune(&layout, &envelopes)).await;
+        let _ = tokio::task::spawn_blocking(move || crate::secrets::prune(&layout, &ids)).await;
+        self.unstored_secrets = None;
     }
 
     fn set_error(&self, e: Option<String>) {

@@ -792,7 +792,8 @@ async fn secrets_rotate_apart_from_the_config_and_survive_restarts_and_a_lost_ke
         configs_before,
         "no config written for it"
     );
-    // No value in what the edge writes: the stored envelope is sealed, 0600.
+    // No value in what the edge writes: the stored envelope is sealed, 0600. It is in use first.
+    assert!(wait_until(T, || stored_envelopes(&edge) == [env2.as_str()]).await);
     let stored = d.data.join(format!("secrets/{env2}.json"));
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(
@@ -872,6 +873,54 @@ async fn secrets_rotate_apart_from_the_config_and_survive_restarts_and_a_lost_ke
 fn stored_envelopes(edge: &Edge) -> Vec<String> {
     let state = edge.state.get();
     state.secrets.iter().map(|s| s.id.clone()).collect()
+}
+
+/// Secrets rotated while neither the envelope nor `state.json` can be stored: the ones before stay for a
+/// restart until both are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secrets_that_cannot_be_stored_leave_the_ones_before_for_a_restart() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    core.set_config(&config_doc(8, None, json!({})));
+    let r = start(&d, tuning(&d), |_| {}).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(wait_until(T, || core.edge_secrets_key().is_some()).await);
+    let key = core.edge_secrets_key().unwrap();
+    let name = |env: &str, flush: Option<&str>| {
+        core.changed(&core.set_config(&config_doc(8, flush, json!({"secrets": {"id": env}}))));
+    };
+    let env1 = core.seal_secrets(&key, &[("tok", "r1", "first-value")]);
+    name(&env1, None);
+    assert!(wait_until(T, || stored_envelopes(&edge) == [env1.as_str()]).await);
+    let stored = |id: &str| d.data.join(format!("secrets/{id}.json")).exists();
+    let on_disk = || {
+        let state = picket_edge::state::StateStore::load(&edge.layout.state_json()).unwrap();
+        let ids: Vec<String> = state.get().secrets.iter().map(|s| s.id.clone()).collect();
+        ids
+    };
+    let mode = |dir: &str, m: u32| {
+        std::fs::set_permissions(d.data.join(dir), std::fs::Permissions::from_mode(m)).unwrap();
+    };
+
+    mode("secrets", 0o500);
+    let env2 = core.seal_secrets(&key, &[("tok", "r2", "second-value")]);
+    name(&env2, Some("1111111111111111"));
+    // Requests are applied after the manifest's secrets.
+    let flushed = |id: &str| edge.state.get().applied.flush_dns.as_deref() == Some(id);
+    assert!(wait_until(T, || flushed("1111111111111111")).await);
+    assert_eq!(edge.secrets.held().values["tok"], "second-value", "in use");
+    // As each try to start the stored config does, while none runs.
+    picket_edge::convergence::secrets_from_disk(&edge).await;
+    assert_eq!(edge.secrets.held().values["tok"], "second-value", "still");
+    assert!(on_disk() == [env1.as_str()] && stored(&env1));
+
+    mode("secrets", 0o700);
+    edge.fetch_now.notify_one();
+    assert!(wait_until(T, || on_disk() == [env2.as_str()] && !stored(&env1)).await);
+    assert!(stored(&env2));
+    r.shutdown().await;
 }
 
 /// An older envelope kept for one value gives back that one alone after a restart, also when the newer
