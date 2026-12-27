@@ -1574,7 +1574,8 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
       </h2>
       <p>
         Configure Core's HTTPS certificate, console hostnames, advertised IP addresses and shared encrypted DNS
-        hostname. Edge listener ports remain at their defaults.
+        hostname. The gateways' DNS ports have no field here: change them with <code>edge_dns.port</code>,{" "}
+        <code>edge_dns.dot_port</code> and <code>edge_dns.doh_port</code> in Core's settings API.
       </p>
       <AccessRestartBanners
         immediateHostUrl={pendingRestart.immediateHostUrl}

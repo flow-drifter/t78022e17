@@ -10239,7 +10239,7 @@
         ]
       },
       "IdentityInfo": {
-        "description": "Core's identity and LAN CA (Settings → Identity).",
+        "description": "Core's identity and LAN CA.",
         "properties": {
           "boot_id": {
             "description": "Stable for one Core process, even when a clock correction changes the start time estimate.",
@@ -16795,7 +16795,7 @@
         "type": "object"
       },
       "PendingEdge": {
-        "description": "An unknown key that tried to connect (shown under UniFi Devices → Add edge).",
+        "description": "An unknown key that tried to connect (shown under UniFi Devices → New gateway).",
         "properties": {
           "addr": {
             "type": [
