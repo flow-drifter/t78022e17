@@ -1485,6 +1485,37 @@ async fn tofu_setup_pins_only_a_verified_key() {
     assert!(picket_edge::cli::tofu_fingerprint(&url, &id).await.is_err());
 }
 
+/// Core at another address: with the pinned key it is the same Core and nothing is asked. Any other key
+/// is asked about, and changes nothing without a yes.
+#[tokio::test]
+async fn setup_asks_only_about_a_key_that_is_not_the_pinned_one() {
+    let (core, other) = (MockCore::start().await, MockCore::start().await);
+    let d = dirs();
+    let common = picket_edge::cli::Common {
+        config: Some(d.config.clone()),
+        data_dir: Some(d.data.clone()),
+        runtime_dir: d.run.clone(),
+    };
+    std::fs::create_dir_all(d.config.parent().unwrap()).unwrap();
+    let moved = json!({"core_url": "https://192.0.2.20:7443", "core_key": core.id.fingerprint});
+    std::fs::write(&d.config, moved.to_string()).unwrap();
+    let setup = async |core: &MockCore, mut answer: &[u8]| {
+        picket_edge::cli::setup(&common, Some(core.url()), None, None, false, None, &mut answer).await
+    };
+    let read =
+        || -> serde_json::Value { serde_json::from_slice(&std::fs::read(&d.config).unwrap()).unwrap() };
+    let pinned = |core: &MockCore| json!({"core_url": core.url(), "core_key": core.id.fingerprint});
+
+    setup(&core, b"").await.unwrap();
+    assert_eq!(read(), pinned(&core));
+
+    let e = setup(&other, b"").await.unwrap_err();
+    assert!(e.to_string().contains("not trusted"), "{e}");
+    assert_eq!(read(), pinned(&core));
+    setup(&other, b"y\n").await.unwrap();
+    assert_eq!(read(), pinned(&other));
+}
+
 /// `setup --ssd-dir` on its own changes only `ssd_dir`, without contacting core or making this
 /// edge's identity; with core's address and key it goes in with them.
 #[tokio::test]
