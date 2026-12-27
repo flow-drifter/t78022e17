@@ -1306,6 +1306,34 @@ async fn a_store_that_cannot_be_folded_does_not_stop_the_others() {
     assert_eq!(files(FEED), 1, "tried again");
 }
 
+/// A store whose fold failed waits behind those that didn't fail, also once it may be tried again: with
+/// several such stores there is always one that may.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_failed_waits_behind_the_others() {
+    const SMALL: &str = "small";
+    let time = ManualTime::new();
+    let s = fresh(Some(time.clone())).await;
+    create_feed(
+        &s.c,
+        json!({"id": SMALL, "name": "Small", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    let files = |feed: &str| testkit::view(&s.c.state, feed).unwrap().segs.len();
+    let halved = async |feed: &str, n: usize| {
+        save(&s.c, feed, &names("a", 0..n)).await;
+        let half = format!("{}{}", names("a", 0..n / 2), names("b", 0..n / 2));
+        save(&s.c, feed, &half).await;
+    };
+    halved(FEED, 20_000).await;
+    halved(SMALL, 300).await;
+    s.mem.set_quota(Some(s.mem.used_bytes() + 60_000));
+    retention_pass(&s.c).await.unwrap();
+    assert_eq!((files(FEED), files(SMALL)), (2, 2), "the large one failed");
+    time.step_wall(jiff::SignedDuration::from_hours(7));
+    retention_pass(&s.c).await.unwrap();
+    assert_eq!((files(FEED), files(SMALL)), (2, 1), "the small one had its turn");
+}
+
 /// The directory of the feed's live store, as the rows hold it.
 fn store_dir(c: &Core) -> i64 {
     i64::try_from(c.state.entries.registry().live(FEED).unwrap().dir).unwrap()
