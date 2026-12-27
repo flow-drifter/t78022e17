@@ -497,6 +497,11 @@ impl StateLedger {
             .unwrap_or("unifi-state.json");
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort: this process uses a name once, so a file there is of an earlier one with the same id"
+        )]
+        let _ = fs::remove_file(&tmp);
 
         let write_result = (|| -> io::Result<()> {
             let mut opts = OpenOptions::new();
@@ -1706,6 +1711,23 @@ mod tests {
         assert_ne!(after.ino(), before.ino(), "replaced");
         assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_atomic_is_not_stopped_by_a_file_an_earlier_process_with_the_same_id_left() {
+        let dir = tmp_dir("same-id");
+        let path = dir.join("state.json");
+        // Other tests of this process may take some of the next names first.
+        let next = TMP_SEQ.load(Ordering::Relaxed);
+        for seq in next..next + 1000 {
+            let name = format!(".state.json.tmp.{}.{seq}", std::process::id());
+            fs::write(dir.join(name), "cut").unwrap();
+        }
+        let mut ledger = StateLedger::new(ManagedOwner::Edge);
+        ledger.controller_url = Some("https://192.0.2.1".into());
+        ledger.save_atomic(&path, 0o640).unwrap();
+        assert_eq!(StateLedger::load(&path, ManagedOwner::Edge).unwrap(), ledger);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
