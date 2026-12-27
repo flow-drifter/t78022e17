@@ -21,6 +21,7 @@ use crate::goregex::GoRegexError;
 use crate::ip::IpRange;
 use crate::name::RuleName;
 use crate::rule::{Entry, Kind, Rule, RuleSpec, RuleType};
+use crate::wildcard::MAX_PATTERN_LEN;
 
 /// The warninglist types Picket reads (feeds.md §7).
 pub const KNOWN_TYPES: &[&str] = &["hostname", "string", "substring", "regex", "cidr"];
@@ -256,7 +257,7 @@ pub fn map_item_with(list_type: &str, v: &str, strict: bool) -> Item {
                     spec: RuleSpec::default(),
                 }
             };
-            Item::Rule(rule)
+            within_length(rule)
         }
         "regex" => regex_item(v),
         "cidr" => match IpRange::parse(v) {
@@ -275,9 +276,13 @@ fn regex_item(v: &str) -> Item {
         Ok(body) => body,
         Err(item) => return *item,
     };
+    // Before the regex is translated, which its length has to bound. A rule's text has the slashes.
+    if body.len().saturating_add(2) > MAX_PATTERN_LEN {
+        return too_long(body.len().saturating_add(2));
+    }
     let key = crate::suricata::regex_pattern(body);
     match crate::adguard::pattern_rust_regex(&key) {
-        Ok(_) => Item::Rule(Rule {
+        Ok(_) => within_length(Rule {
             rule_type: RuleType::Dns,
             kind: Kind::Regex,
             key,
@@ -288,6 +293,21 @@ fn regex_item(v: &str) -> Item {
             Item::Error(ErrorReason::Syntax)
         }
         Err(_) => UNSUPPORTED,
+    }
+}
+
+/// The item of a pattern or regex rule, unless its text is too long.
+fn within_length(rule: Rule) -> Item {
+    if rule.key.len() > MAX_PATTERN_LEN {
+        return too_long(rule.key.len());
+    }
+    Item::Rule(rule)
+}
+
+fn too_long(len: usize) -> Item {
+    Item::Warning {
+        rule_type: Some(RuleType::Dns),
+        reason: WarnReason::PatternTooLong { len },
     }
 }
 
@@ -707,6 +727,34 @@ mod tests {
         for miss in ["antimalware.example", "adsxtrack.example", "ads.example"] {
             assert_eq!(out(miss), Outcome::None, "{miss}");
         }
+    }
+
+    /// The rule's text counts, which holds more than the value: a text with a star becomes a regex that
+    /// escapes it, and a regex can get a start of its own.
+    #[test]
+    fn a_pattern_has_a_longest_length() {
+        let a = |n: usize| "a".repeat(n);
+        for (list_type, most) in [
+            ("substring", a(MAX_PATTERN_LEN - 2)),
+            ("substring", format!("*{}", a(MAX_PATTERN_LEN - 4))),
+            ("regex", a(MAX_PATTERN_LEN - 2)),
+            ("regex", format!(r"\b{}", a(MAX_PATTERN_LEN - 8))),
+        ] {
+            let Item::Rule(rule) = map_item_with(list_type, &most, false) else {
+                panic!("{list_type} {:.9}", most);
+            };
+            assert_eq!(rule.key.len(), MAX_PATTERN_LEN, "{list_type} {:.9}", most);
+            assert_eq!(
+                map_item_with(list_type, &format!("{most}a"), false),
+                too_long(MAX_PATTERN_LEN + 1)
+            );
+        }
+        assert_eq!(map_item_with("regex", &a(60_000), false), too_long(60_002));
+        // It isn't looked at, so it is no broken regex.
+        assert_eq!(
+            map_item_with("regex", &format!("{}[", a(MAX_PATTERN_LEN - 2)), false),
+            too_long(MAX_PATTERN_LEN + 1)
+        );
     }
 
     /// MISP gives each value to PHP's `preg_match`, so real lists write `/regex/flags`.

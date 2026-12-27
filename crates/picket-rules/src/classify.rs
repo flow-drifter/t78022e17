@@ -15,6 +15,7 @@ use crate::name::{MAX_NAME_LEN, NameError, RuleName, is_adguard_host_name};
 use crate::reading;
 use crate::rewrite::parse_dnsrewrite_with;
 use crate::rule::{Kind, Rule, RuleSpec, RuleType, SourceOption};
+use crate::wildcard::MAX_PATTERN_LEN;
 
 /// Why a rule was dropped on purpose (a parse warning, feeds.md §5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -51,9 +52,31 @@ pub enum WarnReason {
     InvalidPunycode,
     /// A name of the computer a hosts file is on (`127.0.0.1 localhost`), in a downloaded list.
     LocalName,
+    /// A DNS pattern or regex longer than [`MAX_PATTERN_LEN`]: `len` bytes.
+    PatternTooLong { len: usize },
     /// Text that is no rule for DNS nor for browsers: a sentence, several names on a line, other
     /// scripts, or text only a browser could meet with an option only DNS has (`&ad=$dnstype=A`).
     Unusable,
+}
+
+impl WarnReason {
+    /// Its name, by which a run counts it.
+    pub fn name(self) -> String {
+        match self {
+            WarnReason::PatternTooLong { .. } => "PatternTooLong".into(),
+            reason => format!("{reason:?}"),
+        }
+    }
+
+    /// What the name doesn't say about the rule.
+    pub fn detail(self) -> Option<String> {
+        match self {
+            WarnReason::PatternTooLong { len } => {
+                Some(format!("pattern of {len} bytes, at most {MAX_PATTERN_LEN}"))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Something worth knowing about a rule that is kept (it doesn't drop the rule).
@@ -1120,8 +1143,15 @@ fn classify_network_inner(
     };
     let key_text = read_text.as_deref().unwrap_or(&pattern);
     let written = read_text.is_some().then(|| pattern_key(&pattern));
-    let in_browsers = !rewrites && !for_names && !in_conditional && !opts.restricted;
-    let in_browsers = in_browsers && matches!(form, Form::Pattern { ip: false }) && is_open_text(key_text);
+    let for_browsers = !rewrites && !for_names && !in_conditional && !opts.restricted;
+    let in_browsers = for_browsers && may_match_urls(&form, key_text);
+    if is_too_long(&form, key_text) {
+        *more = in_browsers.then(browser_item);
+        return Item::Warning {
+            rule_type: Some(RuleType::Dns),
+            reason: WarnReason::PatternTooLong { len: key_text.len() },
+        };
+    }
     let (rule_type, kind, key, flags, spec_pattern, extension) = match form {
         Form::BadName => return Item::Error(ErrorReason::BadName),
         Form::Browser => return browser_item(),
@@ -1226,6 +1256,21 @@ fn classify_network_inner(
         *more = Some(browser_item());
     }
     Item::Rule(rule)
+}
+
+/// True for a pattern or regex that is longer than one may be.
+fn is_too_long(form: &Form, text: &str) -> bool {
+    matches!(form, Form::Pattern { .. } | Form::Regex) && text.len() > MAX_PATTERN_LEN
+}
+
+/// True for a DNS pattern that may be meant for URLs too: open text, and a regex that is too long to work
+/// out whether it can match a name.
+fn may_match_urls(form: &Form, text: &str) -> bool {
+    match form {
+        Form::Pattern { ip } => !ip && is_open_text(text),
+        Form::Regex => is_too_long(form, text),
+        _ => false,
+    }
 }
 
 /// How a DNS pattern is read by what it can match.
@@ -2444,5 +2489,79 @@ mod tests {
         ] {
             assert_ne!(kind(line).1, Kind::Name, "{line}");
         }
+    }
+
+    /// The limit counts the pattern as it is kept, with a regex's slashes and without the options.
+    #[test]
+    fn a_dns_pattern_has_a_longest_length() {
+        let items = |line: &str| match classify_adblock_line(line, false) {
+            Line::Items(items) => items,
+            Line::Skipped => panic!("{line}"),
+        };
+        let too_long = |len: usize| Item::Warning {
+            rule_type: Some(RuleType::Dns),
+            reason: WarnReason::PatternTooLong { len },
+        };
+        let regex = |len: usize| format!("/^{}$/", "a".repeat(len - 4));
+        let text = |len: usize| format!("||a*{}^", "b".repeat(len - 5));
+        let options = format!("$denyallow={}", vec!["ok.example"; 500].join("|"));
+        for (prefix, options) in [("", ""), ("@@", ""), ("", "$badfilter"), ("", options.as_str())] {
+            for of in [&regex as &dyn Fn(usize) -> String, &text] {
+                let line = |len| format!("{prefix}{}{options}", of(len));
+                assert!(
+                    matches!(items(&line(MAX_PATTERN_LEN))[..], [Item::Rule(_)]),
+                    "{prefix}{options}"
+                );
+                assert_eq!(
+                    items(&line(MAX_PATTERN_LEN + 1))[0],
+                    too_long(MAX_PATTERN_LEN + 1),
+                    "{prefix}{options}"
+                );
+            }
+        }
+        // A regex for URLs is read without its scheme, which takes a translation of the whole.
+        let url = |len: usize| format!("/^https:\\/\\/{}$/", "a".repeat(len - 14));
+        assert!(
+            matches!(items(&url(MAX_PATTERN_LEN))[..], [Item::Rule(ref r)] if r.key == regex(MAX_PATTERN_LEN - 10))
+        );
+        assert_eq!(items(&url(MAX_PATTERN_LEN + 1))[0], too_long(MAX_PATTERN_LEN + 1));
+        // What is for browsers stays, whatever its length.
+        let long = "a".repeat(MAX_PATTERN_LEN + 1);
+        for line in [
+            format!("||ads.example^*?x={long}"),
+            format!("&ad={long}^"),
+            format!("/{long}/$script"),
+            format!("||a.example/{long}"),
+            format!("example.com##{long}"),
+        ] {
+            assert!(
+                matches!(items(&line)[..], [Item::Rule(ref r)] if r.rule_type == RuleType::Browser),
+                "{:.40}",
+                line
+            );
+        }
+        // Where DNS and browsers may both be meant, browsers keep it.
+        for line in [
+            format!("-{long}-"),
+            format!("/^https:\\/\\/a\\.example\\/{long}/"),
+        ] {
+            let both = items(&line);
+            assert_eq!(both[0], too_long(line.len()));
+            assert!(matches!(both[1..], [Item::Rule(ref r)] if r.rule_type == RuleType::Browser));
+        }
+    }
+
+    /// The report of a feed says which rule it was, how long and how long it may be.
+    #[test]
+    fn a_long_pattern_is_named_in_the_samples() {
+        use crate::formats::{ParseConfig, parse_lines};
+        let list = format!("||a.example^\n/{}/\n", "ab".repeat(2_500));
+        let cfg = ParseConfig::new(Format::Adblock, DomainsAs::Exact, jiff::Timestamp::UNIX_EPOCH);
+        let stats = parse_lines(list.as_bytes(), &cfg, |_| {}).unwrap();
+        assert_eq!(stats.warning_reasons["PatternTooLong"], 1);
+        let sample = &stats.warning_samples[0];
+        assert_eq!((sample.line_no, sample.reason.as_str()), (2, "PatternTooLong"));
+        let start = "pattern of 5002 bytes, at most 4096: /abab";
+        assert!(sample.text.starts_with(start), "{}", sample.text);
     }
 }

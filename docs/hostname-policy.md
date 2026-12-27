@@ -109,6 +109,12 @@ of the name must be escaped, or the regex would match other names too. Other reg
 an Adblock list (`/^ad[0-9]+\./`). Without them they are no rule: an Adblock list counts them as
 `BareRegex` warnings, a Plain one as unreadable lines.
 
+**The longest pattern** has 4,096 bytes, in every format: text with stars or a regex for DNS, with a
+regex's slashes and without the rule's options. A longer one is skipped, and each run counts it as
+`PatternTooLong`, with the line and the length of the first few. The longest in 114 public lists has 81 bytes. Split
+a longer list of alternatives into several rules. Rules for browsers and lists of names in options, as in
+`$denyallow`, are not limited so.
+
 **An address with further columns** in a Plain list is that address: one followed by a number, such as
 how often it was seen (`192.0.2.1 10`), or the first and last address of a block and its prefix length
 (`192.0.2.0 192.0.2.255 24`), which is the block. Any other second column is an unreadable line.

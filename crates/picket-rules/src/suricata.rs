@@ -40,6 +40,7 @@ use std::net::IpAddr;
 use crate::classify::{self, ErrorReason, Item, Line, WarnReason};
 use crate::formats::{DomainsAs, ReadOptions, ip_indicator, plain_token};
 use crate::ip::IpRange;
+use crate::wildcard::MAX_PATTERN_LEN;
 
 /// The actions that make a rule a block.
 const BLOCK_ACTIONS: &[&str] = &["alert", "drop", "reject", "rejectsrc", "rejectdst", "rejectboth"];
@@ -426,7 +427,10 @@ fn name_rules(rule: &Options, strict: bool) -> Line {
         }
         // The contents are prefilters of a pcre that matches the whole name to its end.
         ([body], [_, ..])
-            if negations == 0 && ends_anchored(body) && rule.on_name() && implies(body, &positives, rule) =>
+            if negations == 0
+                && ends_anchored(body)
+                && rule.on_name()
+                && (is_too_long(body) || implies(body, &positives, rule)) =>
         {
             regex_items(body, strict)
         }
@@ -457,7 +461,9 @@ impl Options {
 /// matches no more than the rule. Containment in the regex's text isn't enough:
 /// `content:"bad"; pcre:"/^(bad|good)\.example$/"` also matches `good.example`.
 fn implies(body: &str, contents: &[&Matcher], rule: &Options) -> bool {
-    if rule.dotprefix {
+    // One that Go refuses gives no rule. With `(?u)`, which only Rust knows, its classes would be read
+    // with all their runes.
+    if rule.dotprefix || crate::goregex::translate(body).is_err() {
         return false;
     }
     let Ok(hir) = regex_syntax::ParserBuilder::new()
@@ -733,6 +739,10 @@ fn exact(name: &str, domains_as: DomainsAs, strict: bool) -> Line {
 /// A `/regex/` DNS rule, read as AdGuard reads an `adblock` line; a regex Go's syntax refuses (it
 /// would match nothing), or one that isn't a DNS rule, isn't converted.
 fn regex_items(re: &str, strict: bool) -> Line {
+    if is_too_long(re) {
+        let len = re.len().saturating_add(2);
+        return warning(WarnReason::PatternTooLong { len });
+    }
     let text = regex_pattern(re);
     match classify::name_regex(&text, strict) {
         Item::Rule(r)
@@ -742,6 +752,11 @@ fn regex_items(re: &str, strict: bool) -> Line {
         }
         _ => unconverted(),
     }
+}
+
+/// True for a regex that no rule holds, with the slashes a rule's text has. Asked before it is read.
+fn is_too_long(re: &str) -> bool {
+    re.len().saturating_add(2) > MAX_PATTERN_LEN
 }
 
 /// The `/re/` pattern for a regex from a format other than `adblock` (a `pcre`, a MISP `regex`).
@@ -1380,6 +1395,13 @@ mod tests {
         ] {
             warned(opts, WarnReason::Unconverted);
         }
+        // More text than a DNS regex may have.
+        let long = "a".repeat(MAX_PATTERN_LEN);
+        let too_long = |more: usize| WarnReason::PatternTooLong {
+            len: MAX_PATTERN_LEN + more,
+        };
+        warned(&format!(r#"dns.query; content:"{long}";"#), too_long(2));
+        warned(&format!(r#"dns.query; pcre:"/^{long}$/";"#), too_long(4));
         // A certificate's `.name` is for the names below, as its `*.name`.
         assert_eq!(
             name(&rule(

@@ -6,11 +6,11 @@ use std::sync::OnceLock;
 use crate::adguard::{self, MatchTarget};
 use crate::analysis::{self, Budget, NFA_SIZE_LIMIT};
 use crate::psl;
+use crate::wildcard::MAX_PATTERN_LEN;
 
-/// The longest text a rule is decided by, and the work that may take ([`Budget`]). A list is read whole
-/// before any limit on its rules applies, so one line can't take long; past them a rule keeps the
-/// reading of its form.
-const LONGEST_DECIDED: usize = 4096;
+/// The work that deciding a rule may take ([`Budget`]). A list is read whole before any limit on the
+/// number of its rules applies, so one line can't take long; past it, or past [`MAX_PATTERN_LEN`], a rule
+/// keeps the reading of its form.
 const DECIDING_WORK: u64 = 100_000;
 /// The largest automaton built to read a rule, besides what its own text takes. Building one isn't
 /// charged to the work, and `a{1000}` asks for a large one in a few bytes. The largest in 114 public
@@ -30,7 +30,7 @@ const TEXTS: [&[u8]; 3] = [
 /// and no IPv6 text, such as `&ad=` and `||example.com^*?ad`. One that can't be decided can match, and
 /// so can a regex that Go refuses, which is left as it is.
 pub(crate) fn can_match_dns(pattern: &str) -> bool {
-    if adguard::matches_all(pattern) || pattern.len() > LONGEST_DECIDED || !may_need_proof(pattern) {
+    if adguard::matches_all(pattern) || !may_need_proof(pattern) {
         return true;
     }
     let mut texts: Vec<&[u8]> = TEXTS.to_vec();
@@ -38,7 +38,7 @@ pub(crate) fn can_match_dns(pattern: &str) -> bool {
     if texts.is_empty() {
         return false;
     }
-    is_bounded_name(pattern) || is_proven_to_match(pattern, &texts)
+    pattern.len() > MAX_PATTERN_LEN || is_bounded_name(pattern) || is_proven_to_match(pattern, &texts)
 }
 
 /// `||name^|` and `|name^|` with a name of ordinary labels, which match that name.
@@ -104,6 +104,9 @@ pub(crate) fn is_no_rule(pattern: &str) -> bool {
 /// `/^https?:\/\/host/` as `/^host/`, when what is left names particular hosts. Names have no scheme,
 /// so the regex as written matches none.
 pub(crate) fn without_scheme(pattern: &str) -> Option<String> {
+    if pattern.len() > MAX_PATTERN_LEN {
+        return None;
+    }
     let body = pattern.strip_prefix("/^http")?.strip_suffix('/')?;
     let body = body
         .strip_prefix("s?")
@@ -291,7 +294,7 @@ mod tests {
     /// A large but ordinary list of names in one regex isn't too large, nor are classes beyond ASCII.
     #[test]
     fn long_and_unicode_regexes_are_decided() {
-        let names: Vec<String> = (0..2500).map(|i| format!("ads{i}x\\.example")).collect();
+        let names: Vec<String> = (0..230).map(|i| format!("ads{i}x\\.example")).collect();
         let regex = format!("^({})$/", names.join("|"));
         assert_eq!(
             without_scheme(&format!("/^https?:\\/\\/{}", &regex[1..])),

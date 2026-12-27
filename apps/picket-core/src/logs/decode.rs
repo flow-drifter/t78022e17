@@ -270,8 +270,8 @@ fn ack_point(line: &[u8]) -> Option<picket_api::logs::AckPoint> {
 
 /// A log-text name: up to 255 wire bytes, each escaped as `\DDD` at worst.
 pub const MAX_NAME: usize = 1100;
-/// The key of a rule that decided: a name, or a pattern's whole text, which is as long as the line
-/// of a list it was read from.
+/// The key of a rule that decided: a name, or a pattern's whole text, which is shorter than the longest
+/// line of a list.
 const MAX_RULE_KEY: usize = picket_rules::formats::DEFAULT_MAX_LINE_LEN;
 const MAX_ID: usize = 128;
 const MAX_SHORT: usize = 64;
@@ -989,8 +989,8 @@ mod tests {
         assert_eq!(decode_record(line.as_bytes(), &c), Err(DropReason::Invalid));
     }
 
-    /// A regex rule may be as long as a list's line, and the edge logs its whole text: the queries
-    /// it decides, or would block in a trial, are kept.
+    /// The edge logs the whole text of a regex rule: the queries it decides, or would block in a trial,
+    /// are kept.
     #[test]
     fn a_rule_as_long_as_a_line_is_a_valid_key() {
         let c = ctx();

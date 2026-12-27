@@ -23,8 +23,10 @@ use crate::adguard::{URL_PREFIX, is_regex_pattern, matches_all};
 /// The longest text a rule can need: `http://` and a name of 253 bytes, each written `\DDD`. A rule that
 /// needs more matches nothing and is dropped, as a regex too large to build.
 const MAX_NEEDED: usize = 7 + 4 * 253;
-/// The longest rule matched: one with more stars and separators than any use has is dropped too.
-pub const MAX_TEXT_PATTERN: usize = 4096;
+/// The longest text of a DNS pattern or regex, with a regex's slashes and without the rule's options.
+/// A longer one is skipped where a list is read ([`crate::classify::WarnReason::PatternTooLong`]): what a
+/// few such lines cost grows faster than their length. The longest in 114 public lists has 81 bytes.
+pub const MAX_PATTERN_LEN: usize = 4096;
 /// What a rule is charged beyond its strings: its record, and its places in the lists of the index.
 const RECORD_COST: usize = 256;
 /// What a byte of its shortcut is charged, for the index over them (up to a state each, while it is
@@ -85,7 +87,7 @@ impl TextPattern {
         let open = text.iter().rev().take_while(|b| matches!(b, b'^' | b'*')).count();
         let needed = text.iter().take(text.len().saturating_sub(open));
         let min_len = needed.filter(|&&b| b != b'*').count();
-        let too_long = pattern.len() > MAX_TEXT_PATTERN || min_len > MAX_NEEDED;
+        let too_long = pattern.len() > MAX_PATTERN_LEN || min_len > MAX_NEEDED;
         let min_len = u32::try_from(min_len).ok().filter(|_| !too_long);
         Some(TextPattern {
             text: text.into_boxed_slice(),
