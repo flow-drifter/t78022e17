@@ -64,7 +64,8 @@ pub enum Cmd {
         common: Common,
     },
     /// Pin core's key; prints this edge's key. Without --core-key or --yes it shows the key core
-    /// presents and asks y/N: compare it first with `picket-core identity` on core's host.
+    /// presents and asks y/N: compare it first with `picket-core identity` on core's host. It doesn't
+    /// ask when that key is the pinned one: only core's address changes then.
     Setup {
         #[command(flatten)]
         common: Common,
@@ -822,6 +823,7 @@ pub async fn setup(
             )
         })?,
     };
+    let mut same_core = false;
     let pin = match core_key {
         Some(k) => {
             if picket_api::ids::parse_fingerprint(k.trim()).is_none() {
@@ -832,17 +834,19 @@ pub async fn setup(
         None => {
             let fp = tofu_fingerprint(&url, &id).await?;
             println!("Core at {} presents key {fp}", url.text);
-            if local.core_key.as_deref() == Some(fp.as_str()) {
-                println!("This key is already pinned.");
+            // Only the Core that has the key can present it.
+            same_core = local.core_key.as_deref() == Some(fp.as_str());
+            if same_core {
+                println!("This key is already pinned: it is the same Core.");
             } else if local.core_key.is_some() {
                 println!(
                     "WARNING: edge.json pins another key ({}).",
                     local.core_key.as_deref().unwrap_or("")
                 );
             }
-            if yes {
+            if yes && !same_core {
                 println!("Trusted without comparing it (--yes).");
-            } else {
+            } else if !same_core {
                 println!(
                     "Compare it with `picket-core identity` on core's host, or core's UI under \
                      Settings → Identity over verified HTTPS: anyone answering at this address \
@@ -858,10 +862,14 @@ pub async fn setup(
     local_config::write_setup(&config_path, Some((&url, &pin)), ssd.as_ref())?;
     println!("Pinned core key {pin} in {}", config_path.display());
     println!("This edge's key: {}", id.fingerprint);
-    println!(
-        "Register it in the core UI (UniFi Devices → New gateway), or approve it under Pending keys there once the \
-         fingerprint listed there matches this one (its claimed name proves nothing)."
-    );
+    if same_core {
+        println!("If this edge is still registered in Core, there is nothing to approve.");
+    } else {
+        println!(
+            "Register it in the core UI (UniFi Devices → New gateway), or approve it under Pending keys there once \
+             the fingerprint listed there matches this one (its claimed name proves nothing)."
+        );
+    }
     if admin::edge_answers(&common.socket()) {
         // edge.json is read at start.
         println!("picket-edge is running: restart it to use the new pin.");
