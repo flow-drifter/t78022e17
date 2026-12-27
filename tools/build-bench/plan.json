@@ -1,42 +1,39 @@
 {
- "note": "wave 2, x86-64 again: its measurements alone, from the builds of the run before",
+ "note": "round 3: is jemalloc's gain over glibc its two arenas? and a threshold that costs less CPU",
  "reuse": [
   52080245697,
   52098264737
  ],
  "shards": 5,
- "holdout": [
-  "pgo",
-  "lru",
-  "lru+pgo",
-  "lru+pgo+zlibrs",
-  "zlibrs",
-  "jemalloc"
- ],
+ "holdout": [],
  "x86_64": {
   "builds": [],
   "pairs": [
    "base/base",
-   "lru/base",
-   "lru+zlibrs/base",
-   "lru+jemalloc@purge/base",
-   "lru@mmap/base",
-   "lru+pgo/base",
-   "lru+pgo@mmap/base",
-   "base/base",
-   "lru+pgo+zlibrs/base",
-   "lru+pgo+zlibrs@mmap/base",
-   "lru+pgo+zlibrs+jemalloc@purge/base",
-   "pgo+zlibrs/base",
-   "base/pgo",
-   "base/pgo+bolt",
-   "lru+pgo+zlibrs@mmap/pgo",
-   "base/base~50",
-   "lru+pgo+zlibrs@mmap/pgo~50"
+   "lru+pgo+zlibrs/pgo",
+   "lru+pgo+zlibrs@arena4/pgo",
+   "lru+pgo+zlibrs@arena8/pgo",
+   "lru+pgo+zlibrs@tcache/pgo",
+   "lru+pgo+zlibrs@arena4,mmap1m/pgo",
+   "lru+pgo+zlibrs/pgo",
+   "lru+pgo+zlibrs@mmap1m/pgo",
+   "lru+pgo+zlibrs@mmap4m/pgo",
+   "lru+pgo+zlibrs+jemalloc@purge/pgo"
   ]
  },
  "aarch64": {
   "builds": [],
-  "pairs": []
+  "pairs": [
+   "base/base",
+   "lru+pgo+zlibrs/pgo",
+   "lru+pgo+zlibrs@arena4/pgo",
+   "lru+pgo+zlibrs@arena8/pgo",
+   "lru+pgo+zlibrs@tcache/pgo",
+   "lru+pgo+zlibrs@arena4,mmap1m/pgo",
+   "lru+pgo+zlibrs/pgo",
+   "lru+pgo+zlibrs@mmap1m/pgo",
+   "lru+pgo+zlibrs@mmap4m/pgo",
+   "lru+pgo+zlibrs+jemalloc@purge/pgo"
+  ]
  }
 }

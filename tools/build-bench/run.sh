@@ -19,6 +19,11 @@ wrap() { # program, binary name, name[@ENV], the unit's environment, destination
 			mmap) echo 'export MALLOC_MMAP_THRESHOLD_=262144' ;;
 			trim) echo 'export MALLOC_TRIM_THRESHOLD_=131072' ;;
 			arena1) echo 'export MALLOC_ARENA_MAX=1' ;;
+			arena4) echo 'export MALLOC_ARENA_MAX=4' ;;
+			arena8) echo 'export MALLOC_ARENA_MAX=8' ;;
+			mmap1m) echo 'export MALLOC_MMAP_THRESHOLD_=1048576' ;;
+			mmap4m) echo 'export MALLOC_MMAP_THRESHOLD_=4194304' ;;
+			tcache) echo 'export GLIBC_TUNABLES=glibc.malloc.tcache_count=64' ;;
 			thp) echo 'export GLIBC_TUNABLES=glibc.malloc.hugetlb=1' ;;
 			w2) echo 'export TOKIO_WORKER_THREADS=2' ;;
 			purge) echo 'export _RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2' ;;
