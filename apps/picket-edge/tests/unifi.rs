@@ -5987,6 +5987,89 @@ mod nat_rules {
         assert_eq!(left[0]["source"]["zoneId"], "zone-hotspot");
     }
 
+    /// Two replies are bad at once: the zone isn't listed while the networks can't be read, or the policy
+    /// comes back without its networks while the zones name none. Nobody else has them, so the policy stays.
+    #[tokio::test]
+    async fn a_policy_outlasts_two_bad_replies_at_once() {
+        for lost_source in [false, true] {
+            let f = with_zone_firewall().await;
+            f.with(|s| s.sites[0].move_to_zone("s1n2", "zone-hotspot"));
+            let c = client(&f.config());
+            let redirects = kids_redirected("192.168.20.1:5335", &[]);
+            let out = reconcile(&c, "default", &[], &redirects, &AlwaysGate).await;
+            let policy = allow_policies(&f);
+            f.with(|s| {
+                let zones = s.sites[0].firewall_zones.as_mut().unwrap();
+                if lost_source {
+                    for z in zones {
+                        z["networkIds"] = json!([]);
+                    }
+                } else {
+                    zones.retain(|z| z["id"] != "zone-hotspot");
+                    s.fail.insert("/networkconf".into(), 500);
+                }
+            });
+            if lost_source {
+                edit_policy(&f, "PicketEdge:DNS-Allow4:Hotspot", |p| {
+                    p["source"].as_object_mut().unwrap().remove("trafficFilter");
+                });
+            }
+            reconcile(&c, "default", &out.tracked, &redirects, &AlwaysGate).await;
+            assert_eq!(allow_policies(&f), policy, "{lost_source}");
+        }
+    }
+
+    /// UniFi takes the policy for a network's new zone, but won't take the network off the old one: the
+    /// new zone is its place, also once the zones name no networks.
+    #[tokio::test]
+    async fn a_network_that_its_old_policy_still_names_stays_in_its_new_zone() {
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let both = Redirects::new(
+            "g1",
+            &[
+                managed("k4", "192.168.20.1:5335"),
+                intent("m4", "s1n1", Family::Ipv4, Some("192.168.1.1:5335")),
+            ],
+            std::iter::empty(),
+            std::iter::empty(),
+        );
+        f.with(|s| {
+            s.sites[0].move_to_zone("s1n1", "zone-dmz");
+            s.sites[0].move_to_zone("s1n2", "zone-dmz");
+        });
+        let out = reconcile(&c, "default", &[], &both, &AlwaysGate).await;
+        let old = allow_policies(&f)[0]["id"].as_str().unwrap().to_owned();
+        f.with(|s| {
+            s.sites[0].move_to_zone("s1n2", "zone-hotspot");
+            s.fail.insert(format!("/firewall/policies/{old}"), 400);
+        });
+        let out = reconcile(&c, "default", &out.tracked, &both, &AlwaysGate).await;
+        f.with(|s| {
+            s.fail.clear();
+            for z in s.sites[0].firewall_zones.iter_mut().flatten() {
+                z["networkIds"] = json!([]);
+            }
+        });
+        reconcile(&c, "default", &out.tracked, &both, &AlwaysGate).await;
+        let mut places: Vec<(String, Value)> = allow_policies(&f)
+            .iter()
+            .map(|p| {
+                let source = &p["source"];
+                let networks = source["trafficFilter"]["networkFilter"]["networkIds"].clone();
+                (source["zoneId"].as_str().unwrap().to_owned(), networks)
+            })
+            .collect();
+        places.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            places,
+            [
+                ("zone-dmz".to_owned(), json!(["ext-s1n1"])),
+                ("zone-hotspot".to_owned(), json!(["ext-s1n2"]))
+            ]
+        );
+    }
+
     /// The most redirected networks an edge takes, in one zone.
     #[tokio::test]
     async fn every_redirected_network_of_a_zone_is_in_its_policy() {
