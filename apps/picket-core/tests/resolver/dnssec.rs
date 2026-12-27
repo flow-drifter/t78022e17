@@ -7723,6 +7723,177 @@ async fn two_provider_swap_pauses_crosscheck_preserves_queue_and_resumes() {
     );
 }
 
+/// Queues a negative check of each of `negative` and a sinkhole check of `sunk.example.com`. The
+/// resolver disagrees with every upstream.
+async fn queue_both_checks(s: &Setup, f: &FakeResolver, negative: &[&str]) {
+    wait_lookup_exclude(s).await;
+    for n in negative.iter().chain(&["sunk.example.com"]) {
+        let answer = (0, vec![Ipv4Addr::new(93, 184, 216, 34)], None, None);
+        f.answers.lock().unwrap().insert((*n).into(), answer);
+    }
+    for n in negative {
+        let wire = s.world.answer(&name(&format!("{n}.")), RecordType::A);
+        s.post(s.logged(n, "A", wire, s.c.state.clock.now())).await;
+    }
+    let up = json!({"upstream": serde_json::from_str::<Value>(UPSTREAM).unwrap()});
+    let sunk = s.q(
+        "sunk.example.com",
+        "A",
+        "NOERROR",
+        "allow",
+        None,
+        &["0.0.0.0"],
+        up,
+    );
+    s.post(vec![sunk]).await;
+    s.run().await;
+    assert_eq!(
+        queued_checks(s, "negative").await,
+        i64::try_from(negative.len()).unwrap()
+    );
+    assert_eq!(queued_checks(s, "sinkhole").await, 1);
+}
+
+async fn queued_checks(s: &Setup, check: &str) -> i64 {
+    s.sql(&format!(
+        "SELECT count(*) FROM crosscheck_queue WHERE \"check\" = '{check}'"
+    ))
+    .await
+}
+
+/// The kinds of the `upstream_disagrees` alerts.
+async fn disagreements(s: &Setup) -> String {
+    s.sql("SELECT coalesce(group_concat(details_json ->> 'check'), '') FROM alerts WHERE kind = 'upstream_disagrees'")
+        .await
+}
+
+async fn put_settings(s: &Setup, v: &Value) {
+    let r = ui(&s.c, Method::PUT, "/settings").json(v).send().await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+}
+
+/// A check that is switched off sends nothing any more: what is queued for it is dropped, whether or
+/// not the clock is synchronised, and the other check goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switching_a_crosscheck_off_drops_what_is_queued_for_it() {
+    for (off, left) in [
+        (json!({"crosscheck": {"negative": false}}), "sinkhole"),
+        (json!({"dnssec": {"audit": {"enabled": false}}}), "sinkhole"),
+        (json!({"crosscheck": {"sinkhole": false}}), "negative"),
+        (json!({"crosscheck": {"enabled": false}}), ""),
+    ] {
+        let time = picket_core::clock::ManualTime::new();
+        let (s, f) = crosscheck_setup_at(true, Some(&time)).await;
+        queue_both_checks(&s, &f, &["blocked.unsigned.test"]).await;
+        put_settings(&s, &off).await;
+        s.c.state.clock.pin(false);
+        picket_core::dnssec::crosscheck::turn(&s.c.state).await.unwrap();
+        for check in ["negative", "sinkhole"] {
+            let kept = i64::from(check == left);
+            assert_eq!(queued_checks(&s, check).await, kept, "{off}: {check}");
+            // One that was dropped is new again once the check is switched on.
+            let seen = format!("SELECT count(*) FROM crosscheck_seen WHERE \"check\" = '{check}'");
+            assert_eq!(s.sql::<i64>(&seen).await, kept, "{off}: {check}");
+            let dropped = [("check", check), ("result", "dropped")];
+            let want = f64::from(u8::from(check != left));
+            assert!(
+                (s.metric("crosscheck", &dropped).await - want).abs() < 0.1,
+                "{off}: {check}"
+            );
+        }
+        assert!(f.asked.lock().unwrap().is_empty(), "{off}: not synchronised");
+        s.c.state.clock.pin(true);
+        picket_core::dnssec::crosscheck::drain(&s.c.state).await.unwrap();
+        let asked = f.asked.lock().unwrap().clone();
+        let want: &[&str] = match left {
+            "negative" => &["blocked.unsigned.test"],
+            "sinkhole" => &["sunk.example.com"],
+            _ => &[],
+        };
+        assert_eq!(asked, want, "{off}");
+        assert_eq!(disagreements(&s).await, left, "{off}");
+    }
+}
+
+/// More items of a check that is off than one turn drops don't hold up the other check's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backlog_of_a_crosscheck_that_is_off_holds_up_nothing() {
+    let time = picket_core::clock::ManualTime::new();
+    let (s, f) = crosscheck_setup_at(true, Some(&time)).await;
+    queue_both_checks(&s, &f, &["blocked.unsigned.test"]).await;
+    // Each due before the sinkhole check.
+    let more = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1499)
+                INSERT INTO crosscheck_queue(qname, qtype, \"check\", first_seen, next_at)
+                SELECT 'n' || i || '.unsigned.test', 'A', 'negative', first_seen, '2000-01-01T00:00:00.000Z'
+                FROM n, crosscheck_queue WHERE \"check\" = 'negative'";
+    let more = move |db: &mut rusqlite::Connection| Ok::<_, anyhow::Error>(db.execute(more, [])?);
+    assert_eq!(s.c.state.db.write(more).await.unwrap(), 1499);
+    put_settings(&s, &json!({"crosscheck": {"negative": false}})).await;
+    for left in [500, 0] {
+        picket_core::dnssec::crosscheck::turn(&s.c.state).await.unwrap();
+        assert_eq!(queued_checks(&s, "negative").await, left);
+        assert_eq!(f.asked.lock().unwrap().as_slice(), ["sunk.example.com"]);
+    }
+    let dropped = [("queue", "crosscheck"), ("reason", "no_longer_applies")];
+    assert!((s.metric("queue_dropped", &dropped).await - 1500.0).abs() < 0.1);
+    assert_eq!(disagreements(&s).await, "sinkhole");
+}
+
+/// A resolver that says when it was asked, and answers (or fails) once it may.
+struct SlowResolver {
+    answers: Arc<FakeResolver>,
+    fails: bool,
+    asked: tokio::sync::Notify,
+    go: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl DnsServerClient for SlowResolver {
+    async fn query(&self, s: &DnsServer, query: &[u8], t: Duration) -> Result<Vec<u8>, DnsClientError> {
+        let answer = self.answers.query(s, query, t).await;
+        self.asked.notify_one();
+        self.go.notified().await;
+        if self.fails {
+            return Err(DnsClientError::Transport("no answer".into()));
+        }
+        answer
+    }
+}
+
+/// Switched off during a turn: the answer still awaited raises no alert, its failure earns no retry,
+/// and the turn's next item isn't asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crosscheck_switched_off_during_its_turn_ends_there() {
+    for fails in [false, true] {
+        let time = picket_core::clock::ManualTime::new();
+        let (s, f) = crosscheck_setup_at(true, Some(&time)).await;
+        queue_both_checks(&s, &f, &["blocked.unsigned.test", "gone.unsigned.test"]).await;
+        let slow = Arc::new(SlowResolver {
+            answers: f.clone(),
+            fails,
+            asked: Default::default(),
+            go: Default::default(),
+        });
+        s.c.state.dnssec.group.set_client(slow.clone());
+        put_settings(&s, &json!({"crosscheck": {"sinkhole": false}})).await;
+        let state = s.c.state.clone();
+        let turn = tokio::spawn(async move { picket_core::dnssec::crosscheck::turn(&state).await });
+        let asked = tokio::time::timeout(Duration::from_secs(60), slow.asked.notified()).await;
+        asked.expect("the first item is asked");
+        put_settings(&s, &json!({"crosscheck": {"negative": false}})).await;
+        slow.go.notify_one();
+        let ended = tokio::time::timeout(Duration::from_secs(60), turn).await;
+        ended.expect("the turn asks nothing more").unwrap().unwrap();
+        assert_eq!(f.asked.lock().unwrap().len(), 1);
+        assert_eq!(disagreements(&s).await, "");
+        let tried = "SELECT coalesce(max(attempts), 0) FROM crosscheck_queue";
+        assert_eq!(s.sql::<i64>(tried).await, 0);
+        picket_core::dnssec::crosscheck::turn(&s.c.state).await.unwrap();
+        assert_eq!(queued_checks(&s, "negative").await, 0);
+        assert_eq!(f.asked.lock().unwrap().len(), 1);
+    }
+}
+
 /// Issue #1524: a Bogus proof beside a request that failed after a member was reached is
 /// retried, and once its retries run out it is stored Indeterminate: counted as Indeterminate,
 /// no `dnssec_bogus`, its detail naming the failed request without a Bogus EDE. hickory proves a
