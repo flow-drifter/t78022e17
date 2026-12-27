@@ -111,6 +111,10 @@ if [[ $bolt = 1 ]]; then
 	else core=$root/peer/picket-core edge=$work/train/$bin; fi
 	"$root/peer/picket-workload" run --core-bin "$core" --edge-bin "$edge" --profile standard --repeat 1 --seed 7 \
 		--label bolt --out "$work/train-bolt"
+	# GNU strip moves sections of a file BOLT has rewritten out of their segments; it crashes at start.
+	strip=$(rustc --print sysroot)/lib/rustlib/$host-unknown-linux-gnu/bin/llvm-strip
+	[[ -x $strip ]] || strip=$(find /usr/lib -path "*/bin/llvm-strip" | sort | tail -1)
+	"$strip" --version | head -2
 	"$(dirname "$b")/merge-fdata" "$work"/bolt.fdata* > "$work/bolt.merged"
 	"$b" "$work/pre-bolt" -o "$built" -data="$work/bolt.merged" -reorder-blocks=ext-tsp -reorder-functions=cdsort \
 		-split-functions -split-all-cold -split-eh -dyno-stats -icf=1 2>&1 | tee "$out/bolt.txt"
