@@ -8,12 +8,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ipnet::IpNet;
 use picket_helper_api::helper::{IfName, sets};
+use rustix::fs::OFlags;
+use rustix::io::Errno;
 
 use crate::ipset::client::NetlinkIpset;
 use crate::ipset::{CreateSpec, Elem, IpsetError, Member, SetHeader, SetMember};
@@ -297,28 +299,22 @@ impl Backend for RealBackend {
     }
 
     fn read_file(&self, name: &str, max: u64) -> io::Result<Option<Vec<u8>>> {
-        match File::open(self.path(name)) {
-            Ok(f) => {
-                let mut v = Vec::new();
-                f.take(max + 1).read_to_end(&mut v)?;
-                if v.len() as u64 > max {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("{name} is too large"),
-                    ));
-                }
-                Ok(Some(v))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+        let Some(f) = open_state_file(&self.path(name))? else {
+            return Ok(None);
+        };
+        let mut v = Vec::new();
+        f.take(max + 1).read_to_end(&mut v)?;
+        if v.len() as u64 > max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{name} is too large"),
+            ));
         }
+        Ok(Some(v))
     }
     fn open_file(&self, name: &str) -> io::Result<Option<Box<dyn Read + Send>>> {
-        match File::open(self.path(name)) {
-            Ok(f) => Ok(Some(Box::new(io::BufReader::with_capacity(64 * 1024, f)))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
+        Ok(open_state_file(&self.path(name))?
+            .map(|f| Box::new(io::BufReader::with_capacity(64 * 1024, f)) as Box<dyn Read + Send>))
     }
     fn write_file(
         &self,
@@ -354,6 +350,28 @@ impl Backend for RealBackend {
     }
 }
 
+/// Opens the state file at `path`, if there is one. Uninstalling runs this as root in a directory
+/// the helper's account owns, so it follows no link, waits on no FIFO and takes only a regular file.
+/// Anything else is as damaged as a file with the wrong contents.
+fn open_state_file(path: &Path) -> io::Result<Option<File>> {
+    let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "not a regular file");
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let f = match OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits().cast_signed())
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(Errno::LOOP.raw_os_error()) => return Err(not_regular()),
+        Err(e) => return Err(e),
+    };
+    if !f.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(Some(f))
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -378,6 +396,28 @@ mod tests {
             b.read_file("file", 1).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    /// Uninstalling reads the state as root from a directory the helper's account owns.
+    #[test]
+    fn a_state_file_must_be_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = RealBackend::new(dir.path().to_path_buf());
+        fs::write(dir.path().join("elsewhere"), b"{}").unwrap();
+        std::os::unix::fs::symlink("elsewhere", dir.path().join("link")).unwrap();
+        // std can't make a FIFO.
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.path().join("fifo"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        for name in ["link", "fifo"] {
+            let read = b.read_file(name, 100).unwrap_err();
+            let opened = b.open_file(name).err().unwrap();
+            for e in [read, opened] {
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{name}: {e}");
+            }
+        }
     }
 
     #[test]
