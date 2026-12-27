@@ -3783,19 +3783,14 @@ mod tests {
         let r = rules(&refs);
         let feeds: Vec<usize> = (0..r.len()).map(|i| usize::from(i >= 1_024)).collect();
         let limits = ScanLimits {
-            work: u64::MAX,
+            // A third more than it takes (4.6 billion).
+            work: 6_000_000_000,
             kept_bytes: 4 * 1024 * 1024,
             ..ScanLimits::default()
         };
-        let t = std::time::Instant::now();
         let c = cross_feed_cancellations_within(&r, &feeds, limits);
         assert!(!c.capped);
         assert!(c.cancellers.is_empty(), "{:?}", c.cancellers);
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(30),
-            "{:?}",
-            t.elapsed()
-        );
     }
 
     #[test]
