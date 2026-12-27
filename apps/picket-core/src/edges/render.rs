@@ -24,7 +24,7 @@ use picket_api::EdgeConfig;
 use picket_api::edge_config::{
     CoreNames, CoreUi, CoreUiScheme, DNS_LISTENER, DOH_LISTENER, DOT_LISTENER, EdgeInfo, FwGranularity,
     InstallNow, Listener, ListenerProto, LookupProviderConfig, LookupTiming, Manifest, MemoryConfig, OnFull,
-    ReleaseOffer, RevokedAllows, Upstream, UpstreamGroup,
+    Profile, ReleaseOffer, RevokedAllows, Upstream, UpstreamGroup,
 };
 use picket_api::unifi_nat::AppliedNetwork;
 use serde::{Deserialize, Serialize};
@@ -993,6 +993,22 @@ fn sensor_config(state: &EdgeState) -> Option<picket_api::edge_config::SensorCon
     Some(picket_api::edge_config::SensorConfig { token_blake3 })
 }
 
+/// Whether an edge with only `profiles` can serve all of `network` under the assignment `state` sends:
+/// it has the profile the network gets there, and every one a group or tag gives a client or device.
+/// An older assignment sent meanwhile may give the network none.
+fn served(profiles: &BTreeMap<String, Profile>, state: &EdgeState, network: &str) -> bool {
+    let has = |p: &String| p == picket_api::unifi::NONE_PROFILE || profiles.contains_key(p);
+    let sent = state.requests.assignment.as_ref().map(|l| &l.id);
+    let Some(issued) = state.unifi_issued.as_ref().filter(|i| Some(&i.lease.id) == sent) else {
+        return false;
+    };
+    let a = &issued.assignment;
+    let own = a.networks.iter().find(|n| n.id == network);
+    own.and_then(|n| n.profile.as_ref()).is_some_and(has)
+        && a.clients.iter().flat_map(|c| &c.profiles).all(has)
+        && a.devices.iter().flat_map(|d| &d.profiles).all(has)
+}
+
 /// The held network `held` with the stricter of each setting: its own, or that of `now`, the same
 /// network in force with the same destination access.
 fn stricter(held: &AppliedNetwork, now: &AppliedNetwork, redirect: bool) -> AppliedNetwork {
@@ -1020,10 +1036,11 @@ fn stricter(held: &AppliedNetwork, now: &AppliedNetwork, redirect: bool) -> Appl
 
 /// Takes back what `cfg` (a held one) does to a network and the edge's networks in force don't: a
 /// hold can retain old bundles, but never authority over a withdrawn, changed or unconfirmed
-/// network, even when another controller uses the same ids. Nothing is added before its config
-/// goes out: the edge may lack the profile a new redirect is for. What limits a network's entries
-/// gets stricter at once and looser only with that config. Only a sensor's token and the switch of
-/// the gateway's own reader follow the edge's state whole: they need nothing of the held-back config.
+/// network, even when another controller uses the same ids. No network is added before its config
+/// goes out, and a redirect only if the edge has the profiles the network's clients get: without them
+/// their DNS would stop. What limits a network's entries gets stricter at once and looser only with that config.
+/// Only a sensor's token and the switch of the gateway's own reader follow the edge's state whole:
+/// they need nothing of the held-back config.
 pub(super) fn withdraw_networks(cfg: &mut EdgeConfig, state: &EdgeState) -> bool {
     let same_controller =
         cfg.unifi.generation() == state.unifi_controller.as_ref().map(|c| c.generation.as_str());
@@ -1039,7 +1056,8 @@ pub(super) fn withdraw_networks(cfg: &mut EdgeConfig, state: &EdgeState) -> bool
     for n in &mut cfg.unifi.networks {
         let now = state.unifi_networks.iter().find(|x| x.network == n.network);
         let now = now.filter(|_| same_controller);
-        let redirect = n.redirect && now.is_some_and(|x| x.redirect);
+        let redirect =
+            now.is_some_and(|x| x.redirect) && (n.redirect || served(&cfg.profiles, state, &n.network));
         *n = match now.filter(|x| x.destination == n.destination) {
             Some(now) => stricter(n, now, redirect),
             None => AppliedNetwork {
@@ -2360,7 +2378,7 @@ mod tests {
                 "{held:?}, {now:?}"
             );
             assert_eq!(first.config_id == old.config_id, held == want);
-            // What a hold took away, a later one doesn't give back.
+            // What a hold took away, a later one doesn't give back (but a redirect: `served`).
             s.unifi_networks = vec![held.clone()];
             let second = keep(&m, "e-01", first.config, Targets::default(), &s).unwrap();
             assert_eq!(second.config.unifi.networks, std::slice::from_ref(want));

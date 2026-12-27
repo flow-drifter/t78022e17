@@ -1163,6 +1163,101 @@ async fn a_restricted_network_stays_restricted_while_a_config_is_held() {
     assert_eq!((why(), networks().await), (None, json!([open])));
 }
 
+/// A network's DNS profile taken off and set again while Core holds the edge's config back: it is
+/// redirected again, if the edge can serve it. Otherwise its clients would lose DNS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_profile_set_again_during_a_hold_redirects_its_network_again() {
+    use common::bundles::{build, manual_feed, resize_bundle, save};
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_800_000_000).unwrap());
+    let (c, edge, _) = setup_at(json!({"refresh_s": 60, "max_age_s": 86400}), &time).await;
+    let publisher = &c.state.edges.publisher;
+    let observed = time.now() - jiff::SignedDuration::from_secs(850);
+    post_read(&c, &edge, &read("r1", observed, true, "Emma")).await;
+    let network = |object: &str, profile: &str| json!({"object": object, "profile": profile});
+    let mut lan = bind(&c, &edge, network("lan", "home")).await;
+    let iot = bind(&c, &edge, network("iot", "kids")).await;
+    let remove = async |binding: &Value| {
+        let gone = json!({"delete": [binding["id"]]});
+        let (_, preview) = send_ui(&c, Method::POST, "/unifi/preview", Some(gone.clone())).await;
+        let (st, v) = save_with(&c, preview["edges"][0]["token"].as_str().unwrap(), gone).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    };
+    // The LAN's redirect, and its profile in the assignment the edge is sent.
+    let lan_now = async || {
+        publisher.render(&c.state, None).await.unwrap();
+        let config = edge.config(None).await.2;
+        let networks = config["unifi"]["networks"].as_array().unwrap();
+        let redirect = networks.iter().find(|n| n["network"] == "lan").unwrap()["redirect"].clone();
+        let lease = lease_now(&edge).await;
+        let sent = assignment(&edge, lease["id"].as_str().unwrap()).await;
+        let of = |id: &str| {
+            sent["networks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["id"] == id)
+                .cloned()
+        };
+        let profile = of("lan").map_or(Value::Null, |n| n["profile"].clone());
+        (redirect, profile)
+    };
+    let (on, off) = (json!(true), json!(false));
+    assert_eq!(lan_now().await, (on.clone(), json!("home")));
+
+    manual_feed(&c, "large", json!({})).await;
+    save(&c, "large", "||late.example^\n").await;
+    let bundle = json!({"id": "large", "name": "large", "feeds": [{"feed": "large"}]});
+    put_entity(&c, "bundles", "large", bundle).await;
+    let head = build(&c, "large").await.unwrap();
+    resize_bundle(&c, &head, 1 << 40).await;
+    let late = json!({"id": "late", "name": "late", "block": ["large"]});
+    put_entity(&c, "profiles", "late", late).await;
+    assert_eq!(lan_now().await, (on.clone(), json!("home")));
+    assert!(publisher.served(&edge.id).1.held.is_some());
+
+    remove(&lan).await;
+    assert_eq!(lan_now().await, (off.clone(), Value::Null));
+    lan = bind(&c, &edge, network("lan", "home")).await;
+    assert_eq!(lan_now().await, (on.clone(), json!("home")), "set again");
+
+    // The held config lacks this one.
+    remove(&lan).await;
+    assert_eq!(lan_now().await, (off.clone(), Value::Null));
+    lan = bind(&c, &edge, network("lan", "late")).await;
+    assert_eq!(lan_now().await, (off.clone(), Value::Null));
+
+    // It has the LAN's, but the assignment waits for another network's.
+    remove(&lan).await;
+    assert_eq!(lan_now().await, (off.clone(), Value::Null));
+    let mut moved = network("iot", "late");
+    moved["id"] = iot["id"].clone();
+    bind(&c, &edge, moved).await;
+    lan = bind(&c, &edge, network("lan", "home")).await;
+    assert_eq!(lan_now().await, (off.clone(), Value::Null));
+
+    // The current one goes out near the end of the older one's lease.
+    connect(&c, &edge, json!({"refresh_s": 60, "max_age_s": 900})).await;
+    assert_eq!(lan_now().await, (on.clone(), json!("home")));
+    for (profile, redirect) in [("late", &off), ("none", &on)] {
+        remove(&lan).await;
+        assert_eq!(lan_now().await, (off.clone(), Value::Null));
+        lan = bind(&c, &edge, network("lan", profile)).await;
+        assert_eq!(lan_now().await, (redirect.clone(), json!(profile)));
+    }
+    // A client gets the profile the edge lacks by a group.
+    remove(&lan).await;
+    assert_eq!(lan_now().await, (off.clone(), Value::Null));
+    let mut grouped = read("r2", time.now(), true, "Emma");
+    grouped["site"]["groups"][0]["name"] = json!("Picket:Default:late");
+    post_read(&c, &edge, &grouped).await;
+    bind(&c, &edge, network("lan", "home")).await;
+    assert_eq!(lan_now().await, (off, json!("home")));
+
+    resize_bundle(&c, &head, 1).await;
+    assert_eq!(lan_now().await, (on, json!("home")), "the hold's end");
+    assert!(publisher.served(&edge.id).1.held.is_none());
+}
+
 /// While core holds an edge's config, an assignment naming a profile that config lacks waits: the
 /// previous one stays, unrenewed, and the status says why. Near the end of its lease the current
 /// one goes out, so the edge's other networks keep their DNS.
