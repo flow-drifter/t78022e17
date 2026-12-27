@@ -506,6 +506,12 @@ pub(crate) fn clean(v: &str, domain: bool) -> Option<String> {
     (!unfit).then_some(v)
 }
 
+/// A time in seconds since the epoch, as MISP stamps events and attributes. None is before 1970.
+pub fn stamp(seconds: i64) -> Option<Timestamp> {
+    let t = Timestamp::from_second(seconds).ok()?;
+    (t >= Timestamp::UNIX_EPOCH).then_some(t)
+}
+
 /// Reads an event (`{"Event": …}`, as `/events/view/<uuid>` answers) and writes the values of
 /// the attributes `filter` keeps as a `plain` list, each under a `picket-first-seen` line with
 /// its date (the attribute's `first_seen`, else its `timestamp`, which MISP shows beside it, else
@@ -529,7 +535,7 @@ pub fn convert<R: Read>(
         )));
     }
     let ev_ts = ev.timestamp.int();
-    let ev_seen = ev_ts.and_then(|s| Timestamp::from_second(s).ok());
+    let ev_seen = ev_ts.and_then(stamp);
     let mut counts = Counts {
         attributes: read as u64,
         deleted: ev.attributes.deleted + ev.objects.deleted,
@@ -559,7 +565,8 @@ pub fn convert<R: Read>(
         counts.kept = counts.kept.saturating_add(1);
         let own = a
             .first_seen
-            .or_else(|| a.timestamp.and_then(|s| Timestamp::from_second(s).ok()));
+            .filter(|t| *t >= Timestamp::UNIX_EPOCH)
+            .or_else(|| a.timestamp.and_then(stamp));
         let seen = own.or(ev_seen);
         for (v, domain) in cleaned {
             let subdomains = domain.then(|| format!("*.{v}"));

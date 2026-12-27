@@ -38,7 +38,6 @@ pub mod event;
 
 use std::collections::BTreeMap;
 
-use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -309,9 +308,7 @@ impl Module {
                 method: "full",
             });
         }
-        let changed = Timestamp::from_second(timestamp)
-            .map(|t| picket_provider_sdk::time::clamp_to_now(t, ctx.now))
-            .ok();
+        let changed = event::stamp(timestamp).map(|t| picket_provider_sdk::time::clamp_to_now(t, ctx.now));
         Ok(CheckOutcome::Changed {
             updated_at: changed.unwrap_or(ctx.now),
             version: state.sha256,

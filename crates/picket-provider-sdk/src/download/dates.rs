@@ -41,8 +41,13 @@ fn utc_strptime(fmt: &str, s: &str) -> Option<Timestamp> {
 
 /// A free-form date as list headers write them: RFC 3339, RFC 2822, `YYYY-MM-DD[ HH:MM[:SS]]`
 /// with an optional `UTC`/`GMT`/`Z`, `DD Mon YYYY HH:MM[:SS] [UTC]`, or a bare date. UTC when no
-/// zone is given.
+/// zone is given. A time before 1970 is no list's date: a year below 0 has no stored form that can
+/// be read back.
 pub fn parse_loose_date(s: &str) -> Option<Timestamp> {
+    any_loose_date(s).filter(|t| *t >= Timestamp::UNIX_EPOCH)
+}
+
+fn any_loose_date(s: &str) -> Option<Timestamp> {
     let s = s
         .trim()
         .trim_matches(|c: char| c == '(' || c == ')' || c == '"' || c == '\'');
@@ -278,6 +283,26 @@ mod tests {
         let huge = retry_after("99999999999999999999999", now).unwrap();
         assert_eq!(huge, Timestamp::MAX, "saturates, never wraps");
         assert_eq!(bound_cooldown(huge, now), Some(utc(2026, 1, 8, 0, 0, 0)));
+    }
+
+    /// A year below 0 is stored with a sign, which no reader of stored times takes.
+    #[test]
+    fn a_list_isnt_dated_before_1970() {
+        assert_eq!(parse_loose_date("1970-01-01"), Some(Timestamp::UNIX_EPOCH));
+        for early in [
+            "1969-12-31 23:59:59",
+            "-0001-11-13T10:22:01",
+            "Sat, 01 Jan 0000 00:00:00 +1400",
+        ] {
+            assert_eq!(parse_loose_date(early), None, "{early}");
+        }
+        assert_eq!(
+            find_date_line(
+                b"! Last modified: -0001-11-13T10:22:01\n! Updated: 2026-11-20\n",
+                None
+            ),
+            Some(utc(2026, 11, 20, 0, 0, 0))
+        );
     }
 
     fn f1(t: Option<crate::time::Timestamp>) -> Option<String> {
