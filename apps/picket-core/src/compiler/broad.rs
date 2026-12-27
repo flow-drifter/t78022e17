@@ -295,7 +295,7 @@ pub async fn review_bundle(
 
 /// The broad blocks manual feed `id` would gain by the staged text at `file`, as the feed is
 /// defined now and in the rule types the block bundles listing it take. `None`: none, or no block
-/// bundle lists it.
+/// bundle lists it. A disabled feed's too: nothing asks when it is enabled.
 pub(crate) async fn review_feed(
     state: &AppState,
     id: &str,
@@ -311,7 +311,7 @@ pub(crate) async fn review_feed(
             types.extend(spec.compiled_types(m));
         }
     }
-    let Some(def) = model.feeds.get(id).filter(|d| d.enabled && !types.is_empty()) else {
+    let Some(def) = model.feeds.get(id).filter(|_| !types.is_empty()) else {
         return Ok(None);
     };
     let spec = Spec {

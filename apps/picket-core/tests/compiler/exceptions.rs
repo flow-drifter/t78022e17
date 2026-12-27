@@ -1017,6 +1017,56 @@ async fn a_broad_block_its_feed_exempts_is_reviewed_when_that_ends() {
     assert_eq!(found, [("||com^".to_string(), None)]);
 }
 
+/// A file saved to a disabled manual feed is read once the feed is enabled, and nothing asks then: its
+/// broad blocks are reviewed at the save. The same file still saves without a review.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_broad_block_saved_to_a_disabled_feed_is_reviewed() {
+    let c = crate::common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    manual_feed(&c, "mf", json!({})).await;
+    bundle(&c, "mb", &[("mf", "hot")]).await;
+    save(&c, "mf", "||ads.example^\n").await;
+    manual_feed(&c, "mf", json!({"enabled": false})).await;
+    let file = async || get(&c, "/feeds/mf/file").await.1;
+    let put = async |query: &str, text: &str| {
+        let version = file().await["version"].as_str().unwrap().to_string();
+        let path = format!("/feeds/mf/file?base_version={version}{query}");
+        let r = ui(&c, reqwest::Method::PUT, &path)
+            .header("content-type", "text/plain")
+            .body(text.to_string())
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap())
+    };
+    let review = "&review_broad=true";
+    // Cancelled in the same file: nothing to ask.
+    let (st, v) = put(review, "||ads.example^\n||com^\n@@||com^\n").await;
+    assert_eq!(st, 200, "{v}");
+
+    let text = "||ads.example^\n||com^\n";
+    let stored = file().await;
+    let (st, v) = put(review, text).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (409, &json!("broad_blocks_review")),
+        "{v}"
+    );
+    let details = &v["error"]["details"];
+    assert_eq!(details["total"], 1, "{v}");
+    assert_eq!(details["rules"][0]["rule"], "||com^", "{v}");
+    assert_eq!(details["rules"][0]["line"], 2, "{v}");
+    assert_eq!(file().await, stored, "nothing is stored");
+
+    let (st, v) = put("", text).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(blocked(&c, "mb", &["x.com"]).await, [false], "not read yet");
+    let before = runs(&c, "mf").await;
+    manual_feed(&c, "mf", json!({"enabled": true})).await;
+    save_ran(&c, "mf", before).await;
+    assert_eq!(blocked(&c, "mb", &["x.com"]).await, [true]);
+    assert_eq!(broad(&c, "mb").await, ["||com^"]);
+}
+
 /// The same alerts for a downloaded list, and the review of a bundle that gains one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_downloaded_broad_block_alerts_only_while_no_exception_cancels_it() {
