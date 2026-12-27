@@ -88,6 +88,13 @@ impl Clock {
         }
     }
 
+    /// [`Clock::now`] to date a request with that waits. It notes a step of the clock before it, so that
+    /// the next one is noticed too, however soon the clock is put right ([`Clock::last_step`]).
+    pub fn now_noted(&self) -> Timestamp {
+        self.last_step();
+        self.now()
+    }
+
     /// [`Clock::now`] in the storage form ([`crate::util::ts`]).
     pub fn now_ts(&self) -> String {
         crate::util::ts(&self.now())
@@ -131,8 +138,10 @@ impl Clock {
         }
     }
 
-    /// When the wall clock last stepped, or was first looked at, and the time since.
-    fn last_step(&self) -> (Timestamp, Duration) {
+    /// When the wall clock last stepped, on the clock as it is since, or when it was first looked at, and the
+    /// time since. What is dated ahead of now ([`latest`]) was stored before that: what lasts for some time
+    /// from its date is over that time after this.
+    pub fn last_step(&self) -> (Timestamp, Duration) {
         let (wall, mono) = self.sample();
         let mut step = self
             .step

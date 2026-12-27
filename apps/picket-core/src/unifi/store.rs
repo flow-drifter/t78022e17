@@ -1178,13 +1178,14 @@ pub fn expire_unwanted_writes(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
 
 /// The writes `edge` is asked to make now. The edge asks again right before it makes each.
 /// Withheld while a multi-site refusal holds; filtered by [`still_wanted`] before applying
-/// [`picket_api::unifi::MAX_CONTROLLER_WRITES`] so obsolete rows cannot crowd newer writes out.
+/// [`picket_api::unifi::MAX_CONTROLLER_WRITES`] so obsolete rows cannot crowd newer writes out. In the
+/// order they were stored, not by their dates: the clock may have stepped in between.
 pub fn listed_writes(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::Result<Vec<ControllerWrite>> {
     if multi_site_refused(c, edge)? {
         return Ok(Vec::new());
     }
     let mut st = c.prepare(&format!(
-        "SELECT {WRITE_COLUMNS} FROM unifi_writes w WHERE w.edge_id = ?1 AND {} ORDER BY w.requested_at, w.write_id",
+        "SELECT {WRITE_COLUMNS} FROM unifi_writes w WHERE w.edge_id = ?1 AND {} ORDER BY w.rowid",
         listed_sql("?2")
     ))?;
     let rows = st.query_map(params![edge, ttl_cutoff(now)], write_row)?;
@@ -1205,6 +1206,22 @@ pub fn listed_writes(c: &Connection, edge: &str, now: Timestamp) -> rusqlite::Re
         }
     }
     Ok(out)
+}
+
+/// Expires the writes that still wait though they are dated ahead of `now`: once the clock has been right
+/// (since `last_step`, [`crate::clock::Clock::last_step`]) for as long as a write waits, theirs is over.
+pub fn expire_writes_dated_ahead(
+    tx: &Transaction<'_>,
+    now: Timestamp,
+    last_step: Timestamp,
+) -> rusqlite::Result<usize> {
+    if (now - last_step).as_secs() < WRITE_TTL_S {
+        return Ok(0);
+    }
+    tx.execute(
+        "UPDATE unifi_writes SET state = 'expired' WHERE state = 'requested' AND requested_at > ?1",
+        [crate::util::ts(&crate::clock::latest(now))],
+    )
 }
 
 /// How many deliverable writes are waiting for `edge` now (excluding requests made obsolete by

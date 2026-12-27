@@ -1838,6 +1838,45 @@ async fn refused_temporary_allow_grants_raise_correlated_alerts_without_duplicat
     assert_eq!(grant_of(g3.clone()).await["alert_id"], json!(alert3_id));
 }
 
+/// An allow asked for in a moment in which core's clock ran ahead still waits for its edge once the clock is
+/// right, though nothing had looked at the clock in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_allow_asked_for_with_the_clock_ahead_waits_once_it_is_right() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = common::logs::Setup::new_at(None, &time).await;
+    let c = &s.c;
+    c.state.clock.last_step();
+    time.advance(std::time::Duration::from_secs(1200));
+    common::unifi::assign(c, &s.edge, "p1", &[]).await;
+    let at = time.now() - jiff::SignedDuration::from_secs(1);
+    let mut b = s.block("b1", 1, at, "ads.example", "ads.example");
+    b["mac"] = json!(common::unifi::CLIENT);
+    b["device"] = json!(common::unifi::CLIENT);
+    b["network"] = json!("lan");
+    b["reason"]["block_id"] = json!("blk1");
+    s.post(vec![b]).await;
+    let (_, logs) = get(c, "/logs?profile=p1&limit=10").await;
+    let record = logs["items"][0]["id"].as_str().expect("the block's record");
+    let profile = json!({"id": "p1", "name": "p1", "block": ["b1"], "trial_bundles": ["trial-b"],
+        "ttl": {"min": 30, "max": 120}, "temporary_allows": {"self_service": true, "max_duration": "1h"}});
+    common::bundles::put_entity(c, "profiles", "p1", profile).await;
+    let step = jiff::SignedDuration::from_mins(2);
+    time.step_wall(step);
+    let r = ui(c, Method::POST, &format!("/edges/{}/allows", s.edge.id))
+        .json(&json!({"record": record, "duration_s": 600}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    time.step_wall(-step);
+    for (after, state) in [(0, "requested"), (599, "requested"), (122, "expired")] {
+        time.advance(std::time::Duration::from_secs(after));
+        picket_core::edges::status::watch_once(&c.state).await.unwrap();
+        let (_, list) = get(c, "/allow-grants").await;
+        assert_eq!(list["items"][0]["state"], state, "{after}: {list}");
+    }
+}
+
 /// A-26: a grant revoked while its edge is offline stays revoked once the revoke's
 /// temporary-allow row goes with retention (72 h after the edge acknowledged the revoke list,
 /// while the grant runs for days more): the grant stores the revoke, so the edge's object never
@@ -2796,6 +2835,31 @@ async fn temporary_allow_grants_enforce_governing_profiles_policy_rechecks_and_s
         clamped["expires_at"].as_str().unwrap() < initial_exp.as_str(),
         "tightened max_duration must clamp pending grant expires_at: before={initial_exp} after={clamped}"
     );
+
+    // One asked for while core's clock ran ahead keeps its duration, up to the new longest.
+    let ahead = |db: &mut rusqlite::Connection| {
+        let sql = "UPDATE edge_grants SET requested_at = '2099-01-01T00:00:00.000000Z',
+                       expires_at = '2099-01-01T00:12:00.000000Z' WHERE state = 'requested'";
+        Ok::<_, anyhow::Error>(db.execute(sql, [])?)
+    };
+    assert_eq!(c.state.db.write(ahead).await.unwrap(), 1);
+    for (longest, ends) in [
+        ("13m", "2099-01-01T00:12:00.000000Z"),
+        ("10m", "2099-01-01T00:10:00.000000Z"),
+    ] {
+        common::bundles::put_entity(
+            c,
+            "profiles",
+            "p2",
+            json!({
+                "id": "p2", "name": "p2", "block": ["b1"],
+                "ttl": {"min": 30, "max": 120},
+                "temporary_allows": {"self_service": true, "ips": false, "max_duration": longest}
+            }),
+        )
+        .await;
+        assert_eq!(grant_row(&g1).await["expires_at"], ends);
+    }
 
     // Policy recheck 2: changing LAN's UniFi binding to `strict` (self_service: false) immediately
     // refuses the pending grant and links an exact temporary_allow_refused alert.
