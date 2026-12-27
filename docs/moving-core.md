@@ -14,7 +14,7 @@ Run the `picket-edge` commands as root on the gateway, for example over SSH.
 ## The same Core at a new address
 
 1. If Core moves to another machine, move its data first. In the old Core's console, open
-   **Settings → Backup and recovery**, download a backup, and copy the commands to restore it. Then stop the
+   **Manage → Backup and recovery**, download a backup, and copy the commands to restore it. Then stop the
    old Core for good, as two Cores with the same key must not run at the same time, and restore the
    backup on the new machine.
 

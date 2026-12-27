@@ -1390,7 +1390,7 @@ fn backup_file_schema(c: &mut super::openapi::Components) -> serde_json::Value {
     })
 }
 
-/// Core's identity and LAN CA (Settings → Identity).
+/// Core's identity and LAN CA.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct IdentityInfo {
     /// Core's key fingerprint `SHA256:…`, which edges pin.

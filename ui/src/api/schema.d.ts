@@ -5172,7 +5172,7 @@ export type Hop = {
 export type Identity = 'unknown' | 'inferred' | 'observed';
 
 /**
- * Core's identity and LAN CA (Settings → Identity).
+ * Core's identity and LAN CA.
  */
 export type IdentityInfo = {
     /**
@@ -7860,7 +7860,7 @@ export type Pending = {
 };
 
 /**
- * An unknown key that tried to connect (shown under UniFi Devices → Add edge).
+ * An unknown key that tried to connect (shown under UniFi Devices → New gateway).
  */
 export type PendingEdge = {
     addr?: string | null;

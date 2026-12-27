@@ -847,9 +847,9 @@ pub async fn setup(
                 println!("Trusted without comparing it (--yes).");
             } else if !same_core {
                 println!(
-                    "Compare it with `picket-core identity` on core's host, or core's UI under \
-                     Settings → Identity over verified HTTPS: anyone answering at this address \
-                     could show a key here."
+                    "Compare it with `picket-core identity` on core's host, or with \"Core fingerprint\" in core's \
+                     UI over verified HTTPS, under Administration → Instance identity: anyone answering at \
+                     this address could show a key here."
                 );
                 if !confirm("Trust this key? [y/N] ", input)? {
                     bail!("not trusted; edge.json unchanged");

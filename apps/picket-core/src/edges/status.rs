@@ -615,18 +615,20 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
             ))
         }
         "listener_failed" => {
-            let (who, port) = match c.key.as_deref() {
-                Some(DOT_LISTENER) => ("Devices that use DNS over TLS", dns.dot_port),
+            let (who, port, setting) = match c.key.as_deref() {
+                Some(DOT_LISTENER) => ("Devices that use DNS over TLS", dns.dot_port, "dot_port"),
                 Some(DOH_LISTENER) => (
                     "Browsers that use DNS over HTTPS, and the browser extension,",
                     dns.doh_port,
+                    "doh_port",
                 ),
-                _ => ("Networks with a DNS profile", dns_port),
+                _ => ("Networks with a DNS profile", dns_port, "port"),
             };
             Some(format!(
                 "{who} get no answers from this edge. If another process on the gateway holds port {port} \
-                 (ss -ltnup shows it), stop it or set another port for the edges' DNS under Settings → Access. \
-                 The edge keeps trying to open the port."
+                 (ss -ltnup shows it), stop it. The edge keeps trying to open the port. Or set another port, which \
+                 then applies to all edges: change `edge_dns.{setting}` through core's settings API. The console has \
+                 no field for it."
             ))
         }
         "redirect_missing" => {
@@ -3901,9 +3903,14 @@ mod tests {
             "Edge gw: it doesn't answer plain DNS: bind udp [::]:5335: Address already in use"
         );
         assert!(condition_title(&c("doh"), "gw").contains("doesn't answer DNS over HTTPS"));
-        for (key, port) in [("dns", 5400), ("dot", 853), ("doh", 9853)] {
+        for (key, port, setting) in [
+            ("dns", 5400, "`edge_dns.port`"),
+            ("dot", 853, "`edge_dns.dot_port`"),
+            ("doh", 9853, "`edge_dns.doh_port`"),
+        ] {
             let steps = condition_steps(&c(key), &dns(5400)).unwrap();
             assert!(steps.contains(&format!("holds port {port}")), "{steps}");
+            assert!(steps.contains(setting), "{steps}");
         }
     }
 

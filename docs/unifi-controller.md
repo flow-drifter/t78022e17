@@ -144,7 +144,8 @@ each one against the new console's snapshot, even when its object IDs match
 the old ones. Picket's groups and tags need no confirmation: those on the new
 console apply by their names, and Picket creates the missing ones. In **Networks**, check the edge, object ID and previous name. Preview the assignment and save it to confirm. For networks,
 confirm the ordinary profile before reviewing each additional named profile.
-Remove obsolete assignments in **Inactive assignments**. Changing only
+Remove obsolete assignments in **Inactive network assignments**, on the
+network's Settings tab. Changing only
 the refresh period or the maximum age keeps the generation. See the
 [capability checks](benchmarks/unifi-network-api.md) for version and permission
 limits.
@@ -216,7 +217,7 @@ the controller as unreachable. With its default one-minute delay,
 `edge_unifi_controller` then counts from no earlier than two minutes after
 Core first hears from the restarted edge, so it is raised three minutes after
 the restart if the controller still doesn't answer. A failure that begins later
-waits only the minute. A delay set in **Settings**
+waits only the minute. A delay set through Core's settings API
 (`alerts.delays.edge_unifi_controller`) always counts from when the failure
 began, including after a restart.
 
@@ -301,7 +302,7 @@ the edge's controller needs the preview's `token` too.
 
 A query preview with a source address alone cannot prove
 which interface or device sent a request. It then reports
-**Source identity unverified**. Use a retained query to see what the
+**Unverified identity**. Use a retained query to see what the
 edge actually decided.
 
 Replay uses the MAC and profile from the query. Renaming a client or
@@ -337,7 +338,7 @@ Delayed feed and provider matches are grouped by device and serving edge.
 Each alert counts and retains only its own matches. Provider answers without
 a retained query stay separate and anonymous.
 
-Start with the alert’s **Device at the first matching query** panel. Use the
+Start with the alert’s **Device context at first alert**. Use the
 individual query details to investigate a later match. Check the edge, time,
 source, profile and assignment revision before looking up the device in the
 current inventory. The profile describes the decision at the edge. Membership IDs describe what the controller last reported at or before

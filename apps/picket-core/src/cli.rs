@@ -130,7 +130,7 @@ pub enum Cmd {
     Recover {
         #[command(flatten)]
         dir: DataDir,
-        /// The backup file (`picket-core backup`, or Settings → Backup and recovery in the UI).
+        /// The backup file (`picket-core backup`, or Manage → Backup and recovery in the UI).
         #[arg(long)]
         archive: PathBuf,
     },
