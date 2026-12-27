@@ -33,7 +33,7 @@ use picket_rules::exclusion::next_left;
 use picket_rules::ip::IpRange;
 
 use super::BuildCx;
-use super::build::{Ctx, MAX_IP_RULES, Mode};
+use super::build::{Ctx, MAX_IN_ONE_NET, MAX_IP_RULES, MAX_IPV6_RULES, Mode};
 use super::compile::CompileCounts;
 use super::keyset::{BuildKeys, KeySet, on_files};
 use super::source::{OrderKey, Row, View};
@@ -255,9 +255,67 @@ impl Default for IpLoad {
 pub struct LoadAt {
     feed: usize,
     cursor: Option<crate::entries::Cursor>,
-    rows: usize,
+    /// The rules read, those of them for IPv6, and those for IPv4 that start or end in each network of one first
+    /// octet.
+    all: Count,
+    v6: Count,
+    in_net: BTreeMap<u8, Count>,
     /// Takes the rules; none before the first page.
     sorter: Option<Sorter>,
+}
+
+/// How many IP rules there are of a kind, and the most that one feed has of them.
+#[derive(Default)]
+struct Count {
+    all: usize,
+    /// The feed read last, and how many it has.
+    last: (usize, usize),
+    most: (usize, usize),
+}
+
+impl Count {
+    fn add(&mut self, feed: usize) {
+        self.all += 1;
+        let own = if self.last.0 == feed { self.last.1 + 1 } else { 1 };
+        self.last = (feed, own);
+        if own > self.most.1 {
+            self.most = self.last;
+        }
+    }
+}
+
+impl LoadAt {
+    fn count(&mut self, ip: IpRange) {
+        self.all.add(self.feed);
+        if !ip.v4 {
+            return self.v6.add(self.feed);
+        }
+        // Between its ends a range adds no more than one run to a network.
+        let [first, last] = [ip.first, ip.last].map(|a| a.to_be_bytes()[12]);
+        self.in_net.entry(first).or_default().add(self.feed);
+        if last != first {
+            self.in_net.entry(last).or_default().add(self.feed);
+        }
+    }
+
+    /// What the bundle has too much of, and the feed with the most of it so far with its number.
+    fn past_limit(&self) -> Option<(String, (usize, usize))> {
+        if self.v6.all > MAX_IPV6_RULES {
+            let what = format!("more than {MAX_IPV6_RULES} IP address rules for IPv6");
+            return Some((what, self.v6.most));
+        }
+        if let Some((net, n)) = self.in_net.iter().find(|(_, n)| n.all > MAX_IN_ONE_NET) {
+            let what = format!("more than {MAX_IN_ONE_NET} IP address rules in {net}.0.0.0/8");
+            return Some((what, n.most));
+        }
+        let past = self.all.all > MAX_IP_RULES;
+        past.then(|| {
+            (
+                format!("more than {MAX_IP_RULES} IP address rules"),
+                self.all.most,
+            )
+        })
+    }
 }
 
 /// Stages one page of the bundle's IP rules (see the module docs); `true` when all are in order and
@@ -313,32 +371,36 @@ fn load_page(
         Some(s) => s,
         None => keys.sorter("rules", by_stage_key)?,
     };
-    let feed = view
+    let feeds = view
         .feeds()
         .filter(|(f, _)| {
             view.spec
                 .member(f)
                 .is_some_and(|m| view.spec.compiled_types(m).contains(&picket_rules::RuleType::Ip))
         })
-        .nth(at.feed);
+        .map(|(f, _)| f);
+    let feeds: Vec<&str> = feeds.collect();
     let mut bad = 0u64;
-    let Some((feed, _)) = feed else {
+    let Some(feed) = feeds.get(at.feed) else {
         return Ok((at, Some(sorter), bad));
     };
     let (rows, next) = view.ip_page(c, feed, at.cursor.as_ref(), limit, &mut bad)?;
+    for r in &rows {
+        if let Some(ip) = r.rule.ip_range() {
+            at.count(ip);
+            sorter.push(&stage_rec(ip, r))?;
+        }
+    }
+    if let Some((past, (most, n))) = at.past_limit() {
+        let feed = feeds.get(most).unwrap_or(feed);
+        return Err(anyhow!(
+            "{past}; the build is refused. Feed {feed} has {n} of them"
+        ));
+    }
     if next.is_none() {
         at.feed += 1;
     }
     at.cursor = next;
-    at.rows += rows.len();
-    if at.rows > MAX_IP_RULES {
-        return Err(anyhow!("more than {MAX_IP_RULES} IP rules; the build is refused"));
-    }
-    for r in &rows {
-        if let Some(ip) = r.rule.ip_range() {
-            sorter.push(&stage_rec(ip, r))?;
-        }
-    }
     at.sorter = Some(sorter);
     Ok((at, None, bad))
 }
@@ -678,6 +740,46 @@ mod tests {
     use picket_bundle::runs::fold_runs;
     use picket_rules::Rule;
     use picket_rules::ip::IpRange;
+
+    #[test]
+    fn a_bundle_has_a_size() {
+        let of = |feeds: &[usize]| {
+            let mut n = Count::default();
+            for (feed, rules) in feeds.iter().enumerate() {
+                (0..*rules).for_each(|_| n.add(feed));
+            }
+            n
+        };
+        let mut at = LoadAt {
+            all: of(&[4_000_000, 5_000_000, 1_000_000]),
+            v6: of(&[0, 1_000_000, 1_000_000]),
+            in_net: [(9, of(&[7])), (10, of(&[0, 900_000, 1_100_000]))].into(),
+            ..Default::default()
+        };
+        assert_eq!(at.past_limit(), None);
+        at.all.add(2);
+        let past = |at: &LoadAt| at.past_limit().unwrap();
+        assert_eq!(
+            past(&at),
+            ("more than 10000000 IP address rules".into(), (1, 5_000_000))
+        );
+        at.in_net.get_mut(&10).unwrap().add(3);
+        let says = "more than 2000000 IP address rules in 10.0.0.0/8".into();
+        assert_eq!(past(&at), (says, (2, 1_100_000)));
+        at.v6.add(2);
+        let says = "more than 2000000 IP address rules for IPv6".into();
+        assert_eq!(past(&at), (says, (2, 1_000_001)));
+
+        let mut counted = LoadAt::default();
+        for ip in ["10.1.2.3", "10.0.0.0/8", "10.0.0.0/7", "2001:db8::1"] {
+            counted.count(IpRange::parse(ip).unwrap());
+        }
+        let nets: Vec<_> = counted.in_net.iter().map(|(net, n)| (*net, n.all)).collect();
+        assert_eq!(
+            (counted.all.all, counted.v6.all, nets),
+            (4, 1, vec![(10, 3), (11, 1)])
+        );
+    }
 
     fn rng(seed: u64) -> impl FnMut() -> u64 {
         let mut x = seed | 1;

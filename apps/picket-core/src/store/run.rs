@@ -1154,6 +1154,10 @@ pub struct Load {
     pub at_one_key: (u64, String),
     /// Rules for IP addresses and ranges.
     pub addresses: u64,
+    /// Those for IPv6.
+    pub addresses_v6: u64,
+    /// The most of those for IPv4 that start in one network of a first octet, and the octet.
+    pub in_one_net: (u64, u8),
     /// Bytes of the rules that a build reads all at once, with their options: patterns, regular
     /// expressions and the `$badfilter` rules for names and patterns
     /// ([`crate::entries::Special::Patterns`]).
@@ -1344,6 +1348,8 @@ pub struct Join {
     alike: HashMap<Option<Box<[u8]>>, Alike>,
     /// The most copies of `$badfilter` conditions at one key.
     most_copies: u64,
+    /// The first octet of the last IPv4 address, and how many have it so far: they come in order.
+    at_net: (u8, u64),
 }
 
 /// Patterns of one group.
@@ -1450,6 +1456,7 @@ impl Join {
             at_key: AtKey::default(),
             alike: HashMap::new(),
             most_copies: 0,
+            at_net: (0, 0),
             plan,
             view,
         })
@@ -1492,7 +1499,9 @@ impl Join {
     fn loads(&mut self, rec: &Rec) {
         // Nearly every rule is a plain one: a name without conditions, which allows nothing.
         let plain = self.sect == Sect::Plain.index();
-        self.ch.load.addresses += u64::from(rec.addr.is_some());
+        if let Some((first, _)) = rec.addr {
+            self.address(first);
+        }
         if rec.kind.is_pattern() || (rec.kind == Kind::Badfilter && rec.addr.is_none()) {
             self.ch.load.pattern_bytes += (rec.key.len() + rec.value_json.len()) as u64;
         }
@@ -1529,6 +1538,24 @@ impl Join {
             && self.ch.load.pattern_bytes <= MAX_PATTERN_BYTES;
         if within && (conditions.is_some() || answers) {
             self.lookup_work(rec);
+        }
+    }
+
+    /// Counts a rule for the addresses from `first` on.
+    fn address(&mut self, first: [u8; 16]) {
+        let load = &mut self.ch.load;
+        load.addresses += 1;
+        let Some(first) = std::net::Ipv6Addr::from(first).to_ipv4_mapped() else {
+            load.addresses_v6 += 1;
+            return;
+        };
+        let [net, ..] = first.octets();
+        self.at_net = match self.at_net {
+            (last, n) if last == net => (net, n + 1),
+            _ => (net, 1),
+        };
+        if self.at_net.1 > load.in_one_net.0 {
+            load.in_one_net = (self.at_net.1, net);
         }
     }
 
@@ -2348,6 +2375,7 @@ mod tests {
                 }
             }
             let mut keys: BTreeMap<(usize, &str), u64> = BTreeMap::new();
+            let mut nets: BTreeMap<&str, u64> = BTreeMap::new();
             let mut work = Vec::new();
             for r in self.rows.iter().filter(|r| r.open()) {
                 let t = r.rule_type();
@@ -2358,6 +2386,11 @@ mod tests {
                     let ip = rule_type == RuleType::Ip;
                     let sect = Sect::of(rule_type, kind, r.ident.3, &r.ident.4, ip);
                     ch.load.addresses += u64::from(ip);
+                    if ip && let Some((net, _)) = r.ident.2.split_once('.') {
+                        let n = nets.entry(net).or_default();
+                        *n += 1;
+                        ch.load.in_one_net.0 = ch.load.in_one_net.0.max(*n);
+                    }
                     // `$dnstype=A|AAAA` lists three bytes.
                     ch.load.condition_bytes += match record::condition_bytes(&r.ident.4) {
                         None => 0,
@@ -2761,6 +2794,7 @@ mod tests {
         assert_eq!(got.listed, want.listed, "listed, {note}");
         assert_eq!(got.dropped_min, want.dropped_min, "dropped, {note}");
         assert_eq!(got.load.addresses, want.load.addresses, "addresses, {note}");
+        assert_eq!(got.load.in_one_net.0, want.load.in_one_net.0, "one net, {note}");
         assert_eq!(
             got.load.condition_bytes, want.load.condition_bytes,
             "conditions, {note}"

@@ -14,7 +14,8 @@ once), and in the Emerging Threats Open rules as one feed:
 | | Most in one list | Limit |
 |---|---:|---:|
 | Rules at one name, address or pattern | 5 | 1,000 |
-| IP address rules (addresses and ranges) | 629 | 2,000,000 |
+| IP address rules (addresses and ranges) | 629 | 5,000,000 |
+| Those for IPv6, and those for IPv4 in one network like 10.0.0.0/8 | | 1,000,000 each |
 | Bytes of patterns and regular expressions with their options | 31,669 | 8,388,608 |
 | Rules for patterns, `$badfilter` rules included, of exceptions only those with `$dnsrewrite` | 1,420 | 100,000 |
 | Bytes of what conditions list (`$denyallow`, `$client`, `$ctag`, `$dnstype`), at least 8 for each rule | 0 | 8,388,608 |
@@ -48,9 +49,8 @@ Peak of the whole process, with the test server that holds the file.
 | Update | Result | File | Peak | Time |
 |---|---|---:|---:|---:|
 | Emerging Threats Open | applied | 46 MiB | 244 MiB | 3 s |
-| 1,900,000 IP addresses | applied | | 192 MiB | 9 s |
-| 2,000,000 IP addresses | applied | | 202 MiB | 8 s |
-| 2,000,001 IP addresses | refused | | 203 MiB | 8 s |
+| 2,000,000 IP addresses | applied | 27 MiB | 228 MiB | 14 s |
+| 5,000,000 IP addresses | applied | 68 MiB | 309 MiB | 35 s |
 | 500,000 signatures of 200 bytes, compared with as many of a held update | held | 99 MiB | 884 MiB | 5 s |
 | The same with signatures of 500 bytes, near the download limit | held | 242 MiB | 1,595 MiB | 8 s |
 
@@ -94,6 +94,42 @@ since a name's single rule is held without one:
 | 2 with the same names | 1,157 and 962 MiB | 1,146 and 949 MiB | 157 s, 157 s | 152 s, 152 s |
 
 The bundle holds the first 57,344 of these rewrites, and a warning tells how many of which feeds are left out.
+
+## Many IP addresses
+
+A bundle takes 10,000,000 IP address rules of all its feeds, counted as they list them: of those at most 2,000,000
+for IPv6, and as many for IPv4 in one network like 10.0.0.0/8. Past that its build is refused, and the message names a
+feed that has the most.
+
+**Why so many.** Of 12 public address lists the two largest have 3.04 million addresses each, at most 98,000 of them in
+one such network. The 12 together have 7.3 million lines.
+
+Different single addresses, spread over all of IPv4 or in one part of IPv6. One run each, while a build still held the
+runs of all networks at once:
+
+| Addresses | Feeds | Build | Peak | On the edge |
+|---|---:|---:|---:|---:|
+| 3,100,000 IPv4 | 1 | 17 s | 556 MiB | 7 MB |
+| 10,000,000 IPv4 | 2 | 59 s | 907 MiB | 21 MB |
+| 20,000,000 IPv4, now refused | 4 | 124 s | 1,493 MiB | 41 MB |
+| 2,000,000 IPv6 | 1 | 12 s | 782 MiB | 96 MB |
+| 5,000,000 IPv6, now refused | 1 | 29 s | 1,544 MiB | 240 MB |
+
+These are plain blocks. An IPv4 address with an exception or another value takes 16 bytes on the edge instead of about 2.
+
+With 5,000,000 names in the same bundle, and at the most that one network can have. The peak has up to 0.3 GiB of the
+test's server in it, and in the last row more:
+
+| Build | All networks at once | One at a time | Time |
+|---|---:|---:|---:|
+| 10,000,000 addresses and 5,000,000 names | 990 and 1,097 MiB | 794 and 826 MiB | 106 s |
+| The same while another bundle with 5,000,000 addresses and 2,000,000 names is to be built | 1,092 and 1,129 MiB | 794 and 812 MiB | 150 s |
+| After an update that changes a tenth of 5,000,000 addresses, everywhere | | 835 MiB | 71 s |
+| 2,000,000 rules in one network that make 4,000,000 ranges, after an update that changes all | | 1,669 MiB | 210 s |
+
+The last row is why one network and IPv6 have a limit of their own: a build compares all ranges of one with those of
+the version before. The check of an allow or reference bundle against the block bundles stops at 2,000,000 addresses and
+says that it was skipped.
 
 ## Method
 
