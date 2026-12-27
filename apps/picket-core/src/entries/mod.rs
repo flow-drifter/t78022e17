@@ -416,6 +416,8 @@ pub struct Snapshot {
 pub struct Entries {
     reg: Arc<Registry>,
     report_damage: bool,
+    /// Kept here, where all who read a bundle's rules find it.
+    pub(crate) rich_cuts: Arc<crate::compiler::rich_cut::Known>,
 }
 
 impl Default for Entries {
@@ -434,15 +436,26 @@ impl Entries {
         Entries {
             reg,
             report_damage: true,
+            rich_cuts: Arc::default(),
         }
     }
 
     /// A diagnostic handle whose read failures never mark active feeds for rebuild.
     pub(crate) fn diagnostic(&self) -> Entries {
         Entries {
-            reg: self.reg.clone(),
             report_damage: false,
+            ..self.clone()
         }
+    }
+
+    /// Which content `feed` has at `run`: its store, and the run that made it so. `None` without a store, or once the
+    /// feed is deleted. What a store has at a run never changes.
+    pub fn content_of(&self, feed: &str, run: i64) -> Result<Option<(u64, i64)>> {
+        let view = seg::resolve_view(&self.reg, feed, run)?;
+        Ok(view.map(|v| {
+            let changed = i64::try_from(v.last_changed_run).unwrap_or(i64::MAX);
+            (v.dir, run.min(changed))
+        }))
     }
 
     /// The views of the feed stores.

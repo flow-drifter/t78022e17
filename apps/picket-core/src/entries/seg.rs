@@ -396,7 +396,7 @@ fn resolve_view_with_marks(reg: &Registry, feed: &str, run: i64) -> Result<Optio
     Ok(Some((v, marks)))
 }
 
-fn resolve_view(reg: &Registry, feed: &str, run: i64) -> Result<Option<Arc<FeedView>>> {
+pub(super) fn resolve_view(reg: &Registry, feed: &str, run: i64) -> Result<Option<Arc<FeedView>>> {
     Ok(resolve_view_with_marks(reg, feed, run)?.map(|(v, _)| v))
 }
 

@@ -8,6 +8,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use picket_bundle::compile::{
     MAX_EXCLUSIONS_AT, conditions, exclusions_at, rich_forms, set_name, takes_part,
@@ -22,9 +23,73 @@ use rusqlite::Connection;
 
 use super::source::{LocalByFeed, OrderKey, Row, View, badfilter_effects};
 use crate::entries::{self, EntrySource, KeyFilter, Special};
+use crate::logs::replay::Lru;
 
 /// Blocks one page of [`Scan::blocks`] reads.
 const PAGE: usize = 4096;
+
+/// So many different rules with conditions make few enough combinations that a bundle holds them all.
+const FEW: usize = 15;
+
+/// What was found, by the content of the feeds it was found in ([`View::content`]). Whoever looks for the same at the
+/// same time waits for the one before.
+pub struct Answers<T>(Mutex<Lru<String, Arc<Mutex<Option<T>>>>>);
+
+impl<T: Clone> Answers<T> {
+    /// What was found in `view`'s feeds as they are, else what `search` finds now. What a feed has at a run stays the
+    /// same while others follow, and once the run can't be read any more the search fails. One that fails or
+    /// finds nothing (`None`) leaves nothing behind.
+    pub fn or_search<E: From<entries::Error>>(
+        &self,
+        view: &View<'_>,
+        search: impl FnOnce() -> Result<Option<T>, E>,
+    ) -> Result<Option<T>, E> {
+        let content = view.content()?;
+        let place = {
+            let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            all.get(&content).unwrap_or_else(|| {
+                let new = Arc::default();
+                all.insert(content.clone(), Arc::clone(&new), content.len());
+                new
+            })
+        };
+        let mut found = place.lock().unwrap_or_else(PoisonError::into_inner);
+        if found.is_none() {
+            *found = search()?;
+        }
+        Ok(found.clone())
+    }
+}
+
+/// What bundles leave out of their rules with conditions. To find it every such rule is read, and the build and each
+/// question about a name need it.
+///
+/// Whoever waits here for another's search has its database reader already, and a search needs no other, so none
+/// waits for a reader that those behind it hold.
+pub struct Known {
+    /// [`find`], and how many entries couldn't be read.
+    cuts: Answers<(Option<OrderKey>, u64)>,
+    /// The entities of [`super::compile::LeftOutRules`].
+    pub entities: Answers<Option<Arc<BTreeSet<String>>>>,
+    /// One search that can take much memory runs at a time.
+    pub large: Mutex<()>,
+}
+
+impl std::fmt::Debug for Known {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Known").finish_non_exhaustive()
+    }
+}
+
+impl Default for Known {
+    fn default() -> Self {
+        Known {
+            cuts: Answers(Mutex::new(Lru::new(256, 4 << 20))),
+            entities: Answers(Mutex::new(Lru::new(256, 4 << 20))),
+            large: Mutex::default(),
+        }
+    }
+}
 
 /// The first rule of `view`'s bundle that `rich.json` has no room for; `None` when it holds them all,
 /// or the bundle has none. `local`: the feeds' own exceptions, when they keep them to themselves.
@@ -37,12 +102,30 @@ pub fn find(
     if !view.spec.has_edge_bundle() {
         return Ok(None);
     }
-    let scan = Scan::new(view, c, local, bad)?;
+    let known = &view.entries().rich_cuts;
+    let found = known.cuts.or_search(view, || {
+        let mut unread = 0;
+        if few_fit(&Scan::new(view, c, local, &mut unread)?, &mut unread)? {
+            return Ok::<_, entries::Error>(Some((None, unread)));
+        }
+        let _one = known.large.lock().unwrap_or_else(PoisonError::into_inner);
+        unread = 0;
+        let scan = Scan::new(view, c, local, &mut unread)?;
+        let cut = search(&scan, local, &mut unread)?;
+        Ok(Some((cut, unread)))
+    })?;
+    let (cut, unread) = found.unwrap_or_default();
+    *bad = bad.saturating_add(unread);
+    Ok(cut)
+}
+
+fn search(scan: &Scan<'_, '_>, local: &LocalByFeed, bad: &mut u64) -> entries::Result<Option<OrderKey>> {
     let FirstScan {
         mut admission,
         mixed,
         mut alone,
-    } = first_scan(&scan, bad)?;
+        ..
+    } = first_scan(scan, bad, true)?;
     // Any other block shares its exclusions with those below the same exception. Which come first
     // matters only when they may not all fit.
     let below = || {
@@ -142,6 +225,32 @@ pub fn find(
     Ok(admission.cut())
 }
 
+/// True when the bundle has few different rules with conditions, and all fit in every combination: a bundle can
+/// have them at millions of names, which take much memory to note.
+fn few_fit(scan: &Scan<'_, '_>, bad: &mut u64) -> entries::Result<bool> {
+    let found = first_scan(scan, bad, false)?;
+    let stopped = scan.stopped.get();
+    let FirstScan {
+        admission,
+        counted: (mixed, alone),
+        different,
+        ..
+    } = found;
+    if stopped {
+        return Ok(false);
+    }
+    let local = scan.local;
+    let each = local.feeds().count().saturating_mul(MAX_EXCLUSIONS_AT);
+    let below = local
+        .feeds()
+        .flat_map(|(_, e)| e.carried_below().map(|(_, rule)| rule));
+    let more = MoreSets::of_any(different)
+        .and(MoreSets::of(mixed, different.saturating_add(each)))
+        .and(MoreSets::of(alone, each))
+        .and(sets_below(local));
+    Ok(admission.has_room_for(below, more))
+}
+
 /// What the scans that every bundle needs find.
 struct FirstScan {
     admission: RichAdmission<OrderKey>,
@@ -149,24 +258,43 @@ struct FirstScan {
     mixed: BTreeSet<String>,
     /// The names of the blocks with exclusions alone.
     alone: BTreeSet<String>,
+    /// Without names noted: how many rules are at names of either kind, at least as many as the names.
+    counted: (usize, usize),
+    /// Without names noted: how many different rules have conditions.
+    different: usize,
 }
 
-/// Offers the rules with conditions, and the blocks at the names of exceptions and above them.
-fn first_scan(scan: &Scan<'_, '_>, bad: &mut u64) -> entries::Result<FirstScan> {
+/// Offers the rules with conditions, and the blocks at the names of exceptions and above them. `note`: notes the
+/// names too; else it stops once there are more than [`FEW`] different ones.
+fn first_scan(scan: &Scan<'_, '_>, bad: &mut u64, note: bool) -> entries::Result<FirstScan> {
     let mut admission = RichAdmission::default();
     let near = Near::of(scan.local);
     let mut mixed: BTreeSet<String> = BTreeSet::new();
     let mut alone: BTreeSet<String> = BTreeSet::new();
+    let mut different: HashSet<RichRule> = HashSet::new();
+    let mut counted = (0usize, 0usize);
     let mut take = |admission: &mut RichAdmission<OrderKey>, row: &Row, by_address: bool, rule: &RichRule| {
         admission.offer(&row.order, by_address, rule);
-        let Some(name) = set_name(&row.rule) else { return };
-        if !is_conditional(rule) {
-            alone.insert(name);
+        if !note && is_conditional(rule) && !different.contains(rule) {
+            different.insert(rule.clone());
+        }
+        if !note && (admission.is_cut() || different.len() > FEW) {
+            scan.stopped.set(true);
             return;
         }
-        admission.note(&name, by_address, rule);
-        if !by_address && near.may_carry(&name) {
-            mixed.insert(name);
+        let Some(name) = set_name(&row.rule) else { return };
+        let conditional = is_conditional(rule);
+        if note && conditional {
+            admission.note(&name, by_address, rule);
+        }
+        let (names, count) = match conditional {
+            true if by_address || !near.may_carry(&name) => return,
+            true => (&mut mixed, &mut counted.0),
+            false => (&mut alone, &mut counted.1),
+        };
+        *count = count.saturating_add(1);
+        if note {
+            names.insert(name);
         }
     };
     let mut rewrites = 0u32;
@@ -199,6 +327,8 @@ fn first_scan(scan: &Scan<'_, '_>, bad: &mut u64) -> entries::Result<FirstScan> 
         admission,
         mixed,
         alone,
+        counted,
+        different: different.len(),
     })
 }
 
@@ -317,6 +447,8 @@ struct Scan<'s, 'v> {
     /// The conditions copied from `$badfilter` rules. A bundle past the cap has no build, so what is
     /// found after that doesn't count.
     copies: Cell<SuppressorCopies>,
+    /// Whoever reads needs no more.
+    stopped: Cell<bool>,
 }
 
 impl<'s, 'v> Scan<'s, 'v> {
@@ -344,6 +476,7 @@ impl<'s, 'v> Scan<'s, 'v> {
             local,
             cancelled,
             copies: Cell::default(),
+            stopped: Cell::default(),
         })
     }
 
@@ -377,10 +510,13 @@ impl<'s, 'v> Scan<'s, 'v> {
                 {
                     self.found(&row, &BadfilterEffect::Kept, f);
                 }
-                ControlFlow::Continue(())
+                match self.stopped.get() {
+                    true => ControlFlow::Break(()),
+                    false => ControlFlow::Continue(()),
+                }
             })?;
         }
-        for key in &self.cancelled {
+        for key in self.cancelled.iter().take_while(|_| !self.stopped.get()) {
             let mut rows = self.view.stored_at(self.c, key, None, bad)?;
             // A rule keeps the conditions of several `$badfilter` rules in bundle order.
             rows.sort_by(|a, b| a.order.cmp(&b.order));
@@ -402,7 +538,7 @@ impl<'s, 'v> Scan<'s, 'v> {
     /// The other blocks at the names of their feed's exceptions and above them.
     fn near_exceptions(&self, near: &Near<'_>, bad: &mut u64, f: &mut OnFound<'_>) -> entries::Result<()> {
         let src = self.view.entries().open(self.c);
-        for key in &near.at {
+        for key in near.at.iter().take_while(|_| !self.stopped.get()) {
             for row in &self.view.key_rules_from(&src, key, bad)? {
                 self.plain(row, f);
             }
@@ -480,5 +616,127 @@ impl<'s, 'v> Scan<'s, 'v> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use picket_rules::classify::{Item, Line, classify_adblock_line};
+
+    use super::*;
+    use crate::compiler::spec::{Member, Runs, Spec};
+    use crate::config::model::{BundlePurpose, Tier};
+    use crate::feeds::testkit;
+    use crate::store::record::{Rec, RunRef};
+
+    fn rule(id: u64, line: &str, first: u64) -> Rec {
+        let Line::Items(items) = classify_adblock_line(line, false) else {
+            panic!("{line}");
+        };
+        let [Item::Rule(rule)] = &items[..] else {
+            panic!("{line}: {items:?}");
+        };
+        testkit::rule(id, rule, line, RunRef { id: first, at: 0 })
+    }
+
+    /// The rules with conditions of the bundle's feeds.
+    fn read(view: &View<'_>, c: &Connection) -> entries::Result<Option<Vec<String>>> {
+        let mut out = Vec::new();
+        for feed in view.feeds() {
+            view.entries()
+                .open(c)
+                .special(feed, Special::Conditions, &mut |e| {
+                    out.push(e.key);
+                    ControlFlow::Continue(())
+                })?;
+        }
+        Ok(Some(out))
+    }
+
+    /// A feed can get further runs, be rebuilt or be removed while a bundle's rules are searched. What is kept is
+    /// always what the feed had at the run asked for.
+    #[test]
+    fn a_feed_may_change_during_a_search() {
+        let c = crate::store::control::tests::db();
+        let entries = testkit::memory(&c).unwrap();
+        let reg = entries.registry();
+        let (old, new) = ("||old.example^$dnstype=A", "||new.example^$dnstype=A");
+        testkit::seed(&c, reg, "f", Some(3), vec![rule(1, old, 3)]).unwrap();
+        // Run 5 changed nothing.
+        let mut unchanged = (*reg.live("f").unwrap()).clone();
+        unchanged.head_run = 5;
+        reg.install(unchanged);
+        let spec = Spec {
+            id: "b".into(),
+            purpose: BundlePurpose::Block,
+            members: vec![Member {
+                feed: "f".into(),
+                position: 0,
+                types: vec![RuleType::Dns],
+                tier: Tier::Auto,
+                downloaded: true,
+            }],
+            max_shard_keys: 1000,
+            hot_max_mib: None,
+            pattern_budget: 1 << 20,
+            def_hash: String::new(),
+        };
+        let at = |run: i64| Runs::from([("f".to_string(), run)]);
+        let (five, seven) = (at(5), at(7));
+        let answers = Answers(Mutex::new(Lru::new(8, 1 << 20)));
+        let kept = |content: &String| {
+            let place = answers.0.lock().unwrap().get(content);
+            place.and_then(|place| place.lock().unwrap().clone())
+        };
+
+        // Run 7 replaces the rule, after half of the search.
+        let view = View::new(&entries, &spec, &five);
+        let asked = view.content().unwrap();
+        let of_five = Some(vec!["example.old".to_string()]);
+        let found = answers.or_search(&view, || {
+            assert_eq!(read(&view, &c)?, of_five);
+            let mut closed = rule(1, old, 3);
+            closed.removed = Some(RunRef { id: 7, at: 0 });
+            testkit::seed(&c, reg, "f", Some(7), vec![closed, rule(2, new, 7)]).unwrap();
+            read(&view, &c)
+        });
+        assert_eq!(found.unwrap(), of_five);
+        assert_eq!(kept(&asked), of_five, "for those who wait");
+
+        // The new run is looked at anew.
+        let view = View::new(&entries, &spec, &seven);
+        let of_seven = Some(vec!["example.new".to_string()]);
+        assert_eq!(answers.or_search(&view, || read(&view, &c)).unwrap(), of_seven);
+        let again = answers.or_search(&view, || -> entries::Result<_> { panic!("it is known") });
+        assert_eq!(again.unwrap(), of_seven);
+
+        // Once runs below 9 can't be read any more, a search in one fails and leaves nothing.
+        let other = Spec {
+            purpose: BundlePurpose::LookupScope,
+            ..spec.clone()
+        };
+        let view = View::new(&entries, &other, &seven);
+        let asked = view.content().unwrap();
+        let failed = answers.or_search(&view, || {
+            assert_eq!(read(&view, &c)?, of_seven);
+            let mut rebuilt = (*reg.live("f").unwrap()).clone();
+            (rebuilt.head_run, rebuilt.last_changed_run, rebuilt.floor_run) = (9, 9, 9);
+            reg.install(rebuilt);
+            read(&view, &c)
+        });
+        assert!(matches!(failed, Err(entries::Error::Unavailable { run: 7, .. })));
+        assert_eq!(kept(&asked), None);
+
+        // A store that is gone for good reads as empty. Nobody finds that later: its number is never used again.
+        let nine = at(9);
+        let view = View::new(&entries, &spec, &nine);
+        let asked = view.content().unwrap();
+        let dir = reg.live("f").unwrap().dir;
+        let found = answers.or_search(&view, || {
+            reg.remove(dir);
+            read(&view, &c)
+        });
+        assert_eq!(found.unwrap(), Some(Vec::new()));
+        assert_ne!(view.content().unwrap(), asked);
     }
 }
