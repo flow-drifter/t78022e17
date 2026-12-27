@@ -5510,6 +5510,83 @@ mod nat_rules {
         assert_eq!(out.error, None);
     }
 
+    /// One reply gives a policy without its description or name. The edge leaves it alone meanwhile, as an
+    /// administrator may have taken it over, and it is Picket's again with the next good reply.
+    #[tokio::test]
+    async fn a_policy_without_its_marks_once_is_not_given_up() {
+        for field in ["description", "name"] {
+            let f = with_zone_firewall().await;
+            let c = client(&f.config());
+            let none = Redirects::default();
+            let out = reconcile(&c, "default", &[], &none, &AlwaysGate).await;
+            let good = firewall_policies(&f);
+            f.with(|s| {
+                for p in &mut s.sites[0].firewall_policies {
+                    p.as_object_mut().unwrap().remove(field);
+                }
+            });
+            let bad = firewall_policies(&f);
+            let writes = f.writes_seen().len();
+            let out = reconcile(&c, "default", &out.tracked, &none, &AlwaysGate).await;
+            assert_eq!(firewall_policies(&f), bad, "{field}");
+            assert_eq!(f.writes_seen().len(), writes, "{field}");
+            assert!(!out.external_dot_armed && !out.gateway_dns_armed, "{field}");
+
+            f.with(|s| s.sites[0].firewall_policies.clone_from(&good));
+            edit_policy(&f, "PicketEdge:DNS-GW:Internal", |p| p["enabled"] = false.into());
+            let stored = serde_json::to_vec(&out.tracked).unwrap();
+            let tracked: Vec<TrackedResource> = serde_json::from_slice(&stored).unwrap();
+            let out = reconcile(&c, "default", &tracked, &none, &AlwaysGate).await;
+            assert_eq!(firewall_policies(&f), good, "{field}");
+            assert!(out.external_dot_armed && out.gateway_dns_armed, "{field}");
+            assert!(out.tracked.iter().all(|t| !t.released), "{field}");
+        }
+    }
+
+    /// Lets every write through, and with the first one UniFi's list is complete again.
+    struct CompleteAgain<'a>(&'a Fixture, &'static str, Value);
+
+    #[async_trait::async_trait]
+    impl picket_edge::controller::dns_firewall::Gate for CompleteAgain<'_> {
+        async fn may_write(&self) -> Result<(), ControllerError> {
+            edit_policy(self.0, self.1, |p| p["description"] = self.2.clone());
+            Ok(())
+        }
+
+        fn still_open(&self) -> Result<(), ControllerError> {
+            Ok(())
+        }
+    }
+
+    /// The first read of a pass leaves out a zone and the description of one of its policies, a later one
+    /// doesn't. What the pass wants comes from the first, so that policy isn't deleted as unwanted.
+    #[tokio::test]
+    async fn a_policy_complete_again_within_a_pass_is_not_swept_away() {
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let none = Redirects::default();
+        let out = reconcile(&c, "default", &[], &none, &AlwaysGate).await;
+        let policies = firewall_policies(&f);
+        f.with(|s| {
+            let zones = s.sites[0].firewall_zones.as_mut().unwrap();
+            zones.retain(|z| z["id"] != "zone-dmz");
+        });
+        let name = "PicketEdge:DNS-GW:Dmz";
+        let mut description = Value::Null;
+        edit_policy(&f, name, |p| description = p["description"].take());
+        for drifted in ["PicketEdge:DNS-GW:Internal", "PicketEdge:DNS-Ext:Internal"] {
+            edit_policy(&f, drifted, |p| p["enabled"] = false.into());
+        }
+        let gate = CompleteAgain(&f, name, description);
+        let out = reconcile(&c, "default", &out.tracked, &none, &gate).await;
+        assert_eq!(out.error, None);
+        assert_eq!(firewall_policies(&f), policies);
+
+        let out = reconcile(&c, "default", &out.tracked, &none, &AlwaysGate).await;
+        assert!(out.external_dot_armed && out.gateway_dns_armed);
+        assert!(out.tracked.iter().all(|t| !t.released));
+    }
+
     fn edit_policy(f: &Fixture, name: &str, change: impl FnOnce(&mut Value)) {
         f.with(|s| {
             let mut policies = s.sites[0].firewall_policies.iter_mut();

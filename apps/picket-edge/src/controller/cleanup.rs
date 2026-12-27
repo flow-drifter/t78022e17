@@ -349,16 +349,16 @@ fn plan_firewall_cleanup(
     {
         match live_policies.iter().find(|p| p.id == tracked.unifi_id) {
             None => report.tracked_firewall_already_gone.push(tracked),
-            Some(live) if tracked.released => {
-                report.tracked_firewall_released.push(named(tracked, &live.name));
-            }
             Some(live) => {
+                // What UniFi shows now decides: one incomplete reply may have set `released`.
                 let owned = tracked.marker.as_deref().map_or_else(
                     || ManagedOwner::Edge.matches_name(&live.name),
                     |m| dns_firewall::is_owned_live(live, m),
                 );
                 if owned {
                     report.tracked_firewall_to_delete.push(tracked);
+                } else if tracked.released {
+                    report.tracked_firewall_released.push(named(tracked, &live.name));
                 } else {
                     report
                         .tracked_firewall_skipped_modified
@@ -1612,6 +1612,61 @@ mod tests {
             remaining_ids,
             vec!["fp_tracked_edited", "fp_released_prefixed", "fp_guard"]
         );
+    }
+
+    /// The last reply before the uninstall lacked a policy's marks. It has them, so it is deleted; one
+    /// that an administrator took over stays.
+    #[tokio::test]
+    async fn cleanup_unifi_deletes_a_policy_that_has_its_marks_again() {
+        for (description, left) in [("PicketEdge:DNSFW[gw:zone-internal]", 0), ("ours now", 1)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state_path = tmp.path().join("unifi-state.json");
+            let mut site = Site {
+                id: "site1".into(),
+                name: "default".into(),
+                role: "admin".into(),
+                ..Site::default()
+            };
+            site.enable_zone_firewall();
+            site.firewall_policies = vec![json!({
+                "id": "fp1",
+                "enabled": true,
+                "name": "PicketEdge:DNS-GW:Internal",
+                "description": description,
+                "action": {"type": "REJECT"},
+                "source": {"zoneId": "zone-internal"},
+                "destination": {"zoneId": "zone-gateway"},
+                "metadata": {"origin": "USER_DEFINED"}
+            })];
+            let server = Server::start(vec![site], Duration::ZERO).await;
+            let client = ControllerClient::with_trust(&server.url(), KEY, Trust::Loopback).unwrap();
+            let mut ledger = StateLedger::new(ManagedOwner::Edge);
+            ledger.controller_url = Some(server.url());
+            ledger.site = Some("default".into());
+            ledger.record_resource(TrackedResource {
+                logical_key: "dns_fw:gateway_dns:zone-internal".into(),
+                kind: ResourceKind::FirewallPolicy,
+                unifi_id: "fp1".into(),
+                name: Some("PicketEdge:DNS-GW:Internal".into()),
+                site: Some("default".into()),
+                marker: Some("gw:zone-internal".into()),
+                released: true,
+                networks: BTreeMap::new(),
+                extra: BTreeMap::new(),
+            });
+            ledger.save_atomic(&state_path, 0o640).unwrap();
+            let opts = CleanupOptions {
+                yes: true,
+                include_untracked: true,
+                include_profile_objects: false,
+            };
+            let report = run_cleanup(&client, &state_path, &BTreeSet::new(), opts)
+                .await
+                .unwrap();
+            assert!(!report.firewall_endpoint_unavailable);
+            assert_eq!(report.tracked_firewall_released.len(), left);
+            assert_eq!(server.with(|st| st.sites[0].firewall_policies.len()), left);
+        }
     }
 
     #[tokio::test]

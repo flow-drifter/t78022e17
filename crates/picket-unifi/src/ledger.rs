@@ -206,7 +206,8 @@ pub struct TrackedResource {
     /// isn't on the controller and proves nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker: Option<String>,
-    /// Whether ownership of this resource was explicitly released to the administrator.
+    /// Whether this resource is the administrator's. For a firewall policy, whether it lacked its marks when
+    /// last read; the marks it has now decide.
     ///
     /// Released resources stay in the ledger while live so Pass 2 orphan detection and explicit
     /// cleanup never classify them as untracked or delete them, even if their name still carries a

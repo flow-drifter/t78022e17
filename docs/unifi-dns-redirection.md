@@ -127,7 +127,7 @@ In each zone that holds a redirected network the edge therefore keeps one more p
   block of the port has to come before the first such `Block All`: below it, it has no effect.
 - **Changes:** it follows a network to another zone at the next controller read, and goes once the
   last redirect of the zone is gone, after its network lost its profile. An edited policy is put back; one whose
-  `PicketEdge:` prefix or marker was removed is the administrator's from then on.
+  `PicketEdge:` prefix or marker was removed is the administrator's for as long as it is missing.
 - **Incomplete lists:** UniFi sometimes answers without some networks, their ids or the zones' lists of
   networks. The edge records in `unifi-state.json` which networks its policy names, so it still finds
   their zone. If the zone is missing, or names no network at all, the policy stays for the networks that
@@ -485,7 +485,7 @@ they go on bypassing the filter after the edge is back:
   (never auto-deleted). So does a NAT rule tracked there that Core doesn't know, after a new `core.db`
   say, unless it was released. Editing a managed policy to remove its `PicketEdge:` prefix or description
   marker (`PicketEdge:DNSFW[<kind>:<zone_id>]`) hands ownership to the administrator (`released: true`)
-  so Picket stops modifying or recreating it while it remains in UniFi, also after the console's
+  so Picket stops modifying or recreating it for as long as either is missing, also after the console's
   address changes in Core. `picket-edge-update uninstall`
   ([edge-uninstall.md](edge-uninstall.md)) runs the cleanup itself. To disconnect a stopped edge without uninstalling it, run
   `/data/picket/bin/current/picket-edge cleanup-unifi` (read-only preview by default) and

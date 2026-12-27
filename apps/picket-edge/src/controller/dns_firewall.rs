@@ -167,6 +167,8 @@ fn redirect_zone(entry: &TrackedResource) -> Option<&str> {
         .strip_prefix(&PolicyKind::RedirectDns.logical_key(""))
 }
 
+/// Whether `live` still has the marks that make it Picket's. Asked anew in every pass: an administrator takes
+/// a policy over by removing one, but a single reply may also lack them.
 fn entry_is_owned(entry: &TrackedResource, live: &FirewallPolicy) -> bool {
     entry.marker.as_deref().map_or_else(
         || ManagedOwner::Edge.matches_name(&live.name),
@@ -1018,9 +1020,8 @@ async fn refresh_live_ownership(
     for entry in tracked.iter_mut() {
         if let Some(live) = live_by_id.get(&entry.unifi_id) {
             entry.name = Some(live.name.clone());
-            if !entry.released && !entry_is_owned(entry, live) {
-                entry.released = true;
-            }
+            // Only the next pass takes one back: what this one wants comes from its first read.
+            entry.released |= !entry_is_owned(entry, live);
         }
     }
     Ok(())
@@ -1893,9 +1894,7 @@ pub async fn reconcile(
             return false;
         };
         entry.name = Some(live.name.clone());
-        if !entry.released && !entry_is_owned(entry, live) {
-            entry.released = true;
-        }
+        entry.released = !entry_is_owned(entry, live);
         true
     });
     let own = tracked
