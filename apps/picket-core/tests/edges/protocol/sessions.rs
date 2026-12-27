@@ -994,3 +994,55 @@ async fn the_heartbeat_interval_runs_from_arrival_not_from_a_late_commit() {
     let stored: Value = serde_json::from_str(&stored.unwrap()).unwrap();
     assert_eq!(stored["up_ms"], 3000, "the second heartbeat was stored");
 }
+
+/// A heartbeat that comes before the storage interval is over is stored only for what an administrator
+/// waits to see, such as another state of the Guard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_guard_is_stored_before_the_interval_ends() {
+    let c = common::start_core(plain()).await;
+    let hub = &c.state.edges.hub;
+    hub.set_heartbeat_interval(std::time::Duration::from_secs(3600));
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    // The time of the last heartbeat stored after each of these.
+    let mut stored_at = vec![];
+    for (up_ms, installed) in [
+        (1000, None),
+        (2000, None),
+        (3000, Some(true)),
+        (4000, Some(true)),
+        (5000, None),
+    ] {
+        let mut hb = heartbeat("b1", "2026-11-13T10:00:00Z".parse().unwrap(), up_ms, 0);
+        if let Some(installed) = installed {
+            hb["guard"] = json!({"installed": installed});
+        }
+        send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+        let taken = || async { hub.live(&a.id).heartbeat.is_some_and(|h| h.up_ms == up_ms) };
+        assert!(eventually(taken).await);
+        let sql = "SELECT heartbeat_json FROM edge_status WHERE edge_id = ?1";
+        let stored: Option<String> = q1(&c, sql, vec![a.id.clone()]).await;
+        let stored: Value = serde_json::from_str(&stored.unwrap()).unwrap();
+        stored_at.push(stored["up_ms"].as_u64().unwrap());
+    }
+    assert_eq!(stored_at, [1000, 1000, 3000, 3000, 5000]);
+}
+
+/// The edge keeps a repair of its redirect until core has taken it: core says so for each verified one that
+/// a hello brings, and for no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hello_with_verified_repairs_is_answered() {
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let repair =
+        |at: &str, verified: bool| json!({"repaired": {"detected_at": at, "fully_verified": verified}});
+    let mut h = hello("b1");
+    h["applied"] = json!({"controller_nat": {
+        "k1": repair("2026-11-13T10:00:00Z", true),
+        "k2": repair("2026-11-13T10:00:01Z", false),
+        "k3": {},
+    }});
+    let (mut ws, _) = a.session(h).await;
+    let ack = recv_type(&mut ws, "ack_nat_repairs").await.expect("an answer");
+    assert_eq!(ack, json!([{"key": "k1", "detected_at": "2026-11-13T10:00:00Z"}]));
+}
