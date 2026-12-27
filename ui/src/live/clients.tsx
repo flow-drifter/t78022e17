@@ -373,6 +373,8 @@ function ClientsTableEmptyNotice({
 function ClientsListFooter({
   summary,
   activePager,
+  heldAt,
+  onShowNewest,
 }: Readonly<{
   summary: string;
   activePager: {
@@ -381,10 +383,21 @@ function ClientsListFooter({
     loadingMore: boolean;
     onLoadMore: () => void;
   };
+  /** Set while the list is held at an earlier window: its end. */
+  heldAt?: string;
+  onShowNewest: () => void;
 }>) {
   return (
     <footer className="live-pager">
-      <output>{summary}</output>
+      <output>
+        {summary}
+        {heldAt && <> · DNS activity up to {timestamp(heldAt)}</>}
+      </output>
+      {heldAt && (
+        <button type="button" className="action secondary" onClick={onShowNewest}>
+          Show newest devices
+        </button>
+      )}
       {activePager.hasNextPage && (
         <button
           type="button"
@@ -595,7 +608,12 @@ export function LiveClientsPage({
 }>) {
   const [sort, setSort] = useState<ClientSortState>({ column: "name", desc: false });
   const [filters, setFilters] = useState<ClientFilterState>(DEFAULT_CLIENT_FILTERS);
-  const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
+  // The list follows a preset range as it advances until "Load more devices" is used, as `useRecentQueries` does:
+  // every new window starts again at its first page.
+  const [held, setHeld] = useState<{ hours: number; span: ReturnType<typeof metricsRangeParams> } | null>(null);
+  const holding = held !== null && held.hours === range.hours;
+  if (held && !holding) setHeld(null);
+  const rangeParams = useMemo(() => (holding ? held.span : metricsRangeParams(range)), [holding, held, range]);
   const trimmed = search.trim();
   const needle = trimmed.toLowerCase();
 
@@ -608,11 +626,14 @@ export function LiveClientsPage({
     { ...rangeParams, per_edge: true, clients_only: true },
     { limit: 1000, keepPrevious: Boolean(range.hours) },
   );
-  const searchOffPage = Boolean(trimmed) && seenQuery.hasNextPage;
+  // From the pages shown: a query itself knows of no next page while it shows the earlier window's.
+  const moreSeen = Boolean(seenQuery.data?.pages.at(-1)?.next_cursor);
+  const searchOffPage = Boolean(trimmed) && moreSeen;
   const seenSearchQuery = useSeenDevicesPages(
     { ...rangeParams, per_edge: true, clients_only: true, q: trimmed },
     { limit: 1000, enabled: searchOffPage, keepPrevious: Boolean(range.hours) },
   );
+  const moreFound = searchOffPage && Boolean(seenSearchQuery.data?.pages.at(-1)?.next_cursor);
   const edgesQuery = useEdges();
   const networksQuery = useUnifiNetworks();
   const profilesQuery = useEntities("profiles");
@@ -680,7 +701,7 @@ export function LiveClientsPage({
   const anyInventoryPending = clientsQuery.isPending || seenQuery.isPending;
   const searchingOffPage = searchOffPage && seenSearchQuery.isPending;
   const isFiltered = Boolean(trimmed) || hasActiveClientFilters(filters);
-  const hasNextObservedPage = searchOffPage ? seenSearchQuery.hasNextPage : seenQuery.hasNextPage;
+  const hasNextObservedPage = searchOffPage ? moreFound : moreSeen;
   const unifiDevicesLoaded = unifiDevicesQuery.data !== undefined;
   const loadedPages = [...(seenQuery.data?.pages ?? []), ...(searchOffPage ? (seenSearchQuery.data?.pages ?? []) : [])];
   const scanComplete = loadedPages.every((p) => p.complete);
@@ -710,6 +731,12 @@ export function LiveClientsPage({
     setSort((prev) =>
       prev.column === column ? { column, desc: !prev.desc } : { column, desc: column === "queries" || column === "allows" },
     );
+  }
+
+  const pagedQuery = moreFound ? seenSearchQuery : seenQuery;
+  function holdWindow() {
+    // A custom range doesn't advance.
+    if (range.hours) setHeld({ hours: range.hours, span: rangeParams });
   }
 
   return (
@@ -742,7 +769,10 @@ export function LiveClientsPage({
             else void query.refetch();
           }
         }}
-        onRangeChange={onRangeChange}
+        onRangeChange={(next) => {
+          setHeld(null);
+          onRangeChange(next);
+        }}
         allowsError={allowsQuery.error}
         allowsHasData={allowsQuery.data !== undefined}
         allowsFetching={allowsQuery.isFetching}
@@ -802,21 +832,17 @@ export function LiveClientsPage({
       </div>
       <ClientsListFooter
         summary={formatClientsFooter(visibleContexts.length, rows.length, activeCount, activeBound, range, totalComplete)}
-        activePager={
-          searchOffPage && seenSearchQuery.hasNextPage
-            ? {
-                hasNextPage: seenSearchQuery.hasNextPage,
-                loading: seenSearchQuery.isFetching,
-                loadingMore: seenSearchQuery.isFetchingNextPage,
-                onLoadMore: () => void seenSearchQuery.fetchNextPage(),
-              }
-            : {
-                hasNextPage: seenQuery.hasNextPage,
-                loading: seenQuery.isFetching,
-                loadingMore: seenQuery.isFetchingNextPage,
-                onLoadMore: () => void seenQuery.fetchNextPage(),
-              }
-        }
+        activePager={{
+          hasNextPage: moreFound || moreSeen,
+          loading: pagedQuery.isFetching,
+          loadingMore: pagedQuery.isFetchingNextPage,
+          onLoadMore: () => {
+            holdWindow();
+            void pagedQuery.fetchNextPage();
+          },
+        }}
+        heldAt={holding ? held.span.to : undefined}
+        onShowNewest={() => setHeld(null)}
       />
     </>
   );
