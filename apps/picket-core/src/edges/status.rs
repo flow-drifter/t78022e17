@@ -4444,6 +4444,33 @@ mod tests {
         assert_eq!(step("e3", "b1", 19, 880), FwAckLateEffect::Resolve);
     }
 
+    /// Delays count for the last five minutes only, also while the edge reports without a break: few of them
+    /// never add up to an alert, and one that is over is resolved.
+    #[test]
+    fn old_fw_ack_delays_are_forgotten_while_an_edge_goes_on_reporting() {
+        let tracker = FwAckLateTracker::default();
+        let t0 = tokio::time::Instant::now();
+        let step = |edge: &str, count: u64, secs: u64| {
+            let (next, fx) = tracker.stage(edge, "b1", count, t0 + Duration::from_secs(secs));
+            tracker.commit(edge, next);
+            fx
+        };
+        // Two more every three minutes: never three reports within the window.
+        for s in (0..3_600).step_by(60) {
+            assert_eq!(step("rare", 2 * (s / 180), s), FwAckLateEffect::None, "t={s}");
+        }
+
+        for (count, s) in [(0, 0), (2, 30), (4, 60)] {
+            assert_eq!(step("over", count, s), FwAckLateEffect::None);
+        }
+        assert!(matches!(step("over", 6, 90), FwAckLateEffect::Active { .. }));
+        // The healthy run begins at 120 s.
+        for s in (120..420).step_by(30) {
+            assert_eq!(step("over", 6, s), FwAckLateEffect::None, "t={s}");
+        }
+        assert_eq!(step("over", 6, 420), FwAckLateEffect::Resolve);
+    }
+
     #[test]
     fn fw_ack_late_tracker_resets_baseline_on_boot_change_regression_and_gap() {
         let tracker = FwAckLateTracker::default();
