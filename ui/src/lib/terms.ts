@@ -37,6 +37,7 @@ export const QUEUE_DROP: Terms = {
   full: { label: "Queue full" }, too_old: { label: "Too old" },
   attempts: { label: "Out of retries" }, no_longer_applies: { label: "No longer applies" },
   daily_limit: { label: "Daily limit reached" },
+  rechecks: { label: "No room for later checks" },
 };
 
 export const QUEUE_STATE = {

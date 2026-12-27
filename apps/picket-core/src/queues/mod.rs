@@ -118,6 +118,8 @@ pub enum DropReason {
     NoLongerApplies,
     /// A daily allowance was used up (a lookup provider's re-checks over `max_per_day`).
     DailyLimit,
+    /// Re-checks may take half of the lookup queue, and it is at least half full.
+    Rechecks,
 }
 
 impl DropReason {
@@ -128,6 +130,7 @@ impl DropReason {
             Self::Attempts => "attempts",
             Self::NoLongerApplies => "no_longer_applies",
             Self::DailyLimit => "daily_limit",
+            Self::Rechecks => "rechecks",
         }
     }
 

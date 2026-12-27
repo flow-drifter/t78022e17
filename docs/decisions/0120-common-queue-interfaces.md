@@ -98,8 +98,9 @@ The wire values in `queues::WaitingReason` are `rate_limited`, `circuit_open`,
 `disabled` and `not_configured`. The UI maintains their labels in `terms.ts`.
 Ready and running queues have no waiting reason. The metrics store owns
 `queue_dropped{queue,reason}` and its retention. Its reasons are `full`, `too_old`,
-`attempts`, `no_longer_applies` and `daily_limit` (a lookup re-check over the provider's
-`max_per_day`). A gate, a deferred retry and supersession leave this
+`attempts`, `no_longer_applies`, `daily_limit` (a lookup re-check over the provider's
+`max_per_day`) and `rechecks` (a new lookup re-check once the provider's part or the whole queue is half full; the rest
+is for first lookups). A gate, a deferred retry and supersession leave this
 series unchanged. The lane totals count refused submissions separately from durable items.
 
 Drive an item turn through `dnssec::turn`, `dnssec::crosscheck::turn`,

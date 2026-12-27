@@ -103,7 +103,7 @@ impl QueryLinks {
     pub(super) fn push(&mut self, provider: &str, generation: String, admission: Admission) {
         let immediate = match admission.result {
             Admitted::Settled => admission.cached.map(cached),
-            Admitted::Full => Some("queue_full"),
+            Admitted::Full | Admitted::RechecksFull => Some("queue_full"),
             _ => None,
         };
         self.providers.push(ProviderLink {
