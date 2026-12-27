@@ -147,6 +147,7 @@ build and test dependencies. Review the final live bundle under #1006.
   - `docker.io/library/rust:1.100.1-slim-trixie@sha256:bdf548...` (`packaging/docker/provider-run/Dockerfile`) — **pinned (done)**, synced with `rust-toolchain.toml`.
   - `docker.io/library/python:3.15-slim@sha256:0f67aa...` (`packaging/docker/provider-run/compose.proxy-test.yml`) — **pinned (done)**, updated by Dependabot (`docker-compose`).
   - `mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ec...` (`scripts/ci-versions.env`) and `renovate/renovate:45.50.1@sha256:80fc80...` (`scripts/renovate-image.env`) — **keep**, updated by Renovate.
+  - `semgrep/semgrep:1.190.0@sha256:7addb2...` (`scripts/semgrep-image.env`) — **keep**, updated by Renovate. The image and not the Python package: the package pins versions of `mcp` and `wcmatch` with known advisories, which the lockfile checks would report.
 
 ## 5. Material Transitive Findings, Alternatives, and Evidence Gaps
 
