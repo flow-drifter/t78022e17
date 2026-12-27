@@ -1340,7 +1340,7 @@ async fn finish_feeds(
                                 Some(crate::config::EntityKind::Feed),
                                 &modules,
                             )?;
-                            Some(super::select::apply_in(tx, clock.now(), &mut model, &p, None)?)
+                            super::select::apply_stored(tx, clock.now(), &mut model, &p)?
                         }
                         None => None,
                     }

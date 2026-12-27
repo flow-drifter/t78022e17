@@ -1875,6 +1875,10 @@ async fn a_file_past_the_cap_does_not_hide_an_unfinished_listing() {
     check().await;
     assert_eq!(detected().await, 2);
     assert_eq!(c.state.feeds.provider_feeds("w").len(), 1);
+    // Nor does a further check change the configuration.
+    let generation = *c.state.config.subscribe().borrow();
+    check().await;
+    assert_eq!(*c.state.config.subscribe().borrow(), generation);
     {
         let mut r = repo.lock().unwrap();
         r.set(2, FILES);
@@ -1889,8 +1893,12 @@ async fn a_file_past_the_cap_does_not_hide_an_unfinished_listing() {
         .count();
     assert!(walked >= 50, "the walk ran out of its budget: {walked} requests");
     assert_eq!(alert_state(&c, KEY).await.as_deref(), Some("open"));
-    // The stored listing's selection is applied again by the next check: no listing finished.
+    // The stored listing's selection is applied again, for the feed there is room for now: no listing
+    // finished.
+    let (st, v) = put(&c, "/settings", json!({"feeds": {"max_per_provider": 2}})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
     check().await;
+    assert_eq!(c.state.feeds.provider_feeds("w").len(), 2);
     assert_eq!(alert_state(&c, KEY).await.as_deref(), Some("open"));
     {
         let mut r = repo.lock().unwrap();
