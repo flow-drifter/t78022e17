@@ -883,7 +883,7 @@ fn a_missing_edge_json_is_not_created_and_named_in_a_warning() {
     assert!(!w.exists("/data/picket/etc/edge.json"));
     assert_eq!(rep.warnings.len(), 1, "{:?}", rep.warnings);
     assert!(
-        rep.warnings[0].contains("picket-edge setup"),
+        rep.warnings[0].contains("run `/data/picket/bin/current/picket-edge setup`"),
         "{:?}",
         rep.warnings
     );

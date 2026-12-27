@@ -104,7 +104,7 @@ describe("gateway release guidance (#1225)", () => {
       "e1",
     );
     expect(upgrade.nextText).toContain("CLI or Core API");
-    expect(upgrade.guidanceDetail).toContain("picket-edge update");
+    expect(upgrade.guidanceDetail).toContain("`/data/picket/bin/current/picket-edge update`");
     expect(upgrade.guidanceDetail).not.toContain("--install");
     expect(upgrade.guidanceDetail).not.toContain("Install update");
 

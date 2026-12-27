@@ -793,7 +793,8 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
               {pending.length > 0 && (
                 <>
                   <p>
-                    Verify each key fingerprint against <code>picket-edge key</code> on the gateway before approving.
+                    Verify each key fingerprint against <code>/data/picket/bin/current/picket-edge key</code> on the gateway
+                    before approving.
                   </p>
                   {pending.map((item) => (
                     <PendingKeyRow
@@ -823,8 +824,8 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
 
           <Section title="Register by fingerprint">
             <p>
-              Check the fingerprint against <code>picket-edge key</code> on the gateway. Untouched settings inherit
-              Picket defaults.
+              Check the fingerprint against <code>/data/picket/bin/current/picket-edge key</code> on the gateway. Untouched
+              settings inherit Picket defaults.
             </p>
             <InlineEdit
               dirty={Boolean(name || key || ackWaitOverride !== null)}

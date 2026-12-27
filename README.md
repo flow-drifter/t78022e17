@@ -209,20 +209,21 @@ which key answered there, not whose it is. Compare it with one read over a conso
 you already trust:
 
 - **Core's key**, as the edge pins it: `picket-core identity` on core's host prints it offline;
-  `picket-core init` printed it too. Interactive `picket-edge setup --core https://<core IP>:7443` shows the
-  key that answered at that address and asks before pinning it: accept it only if it matches. It
-  doesn't ask when that key is the pinned one, as after Core's address changed.
-- **Unattended provisioning**: `picket-edge setup --core <url> --core-key SHA256:…` pins the
-  fingerprint you pass without connecting first. The edge then refuses any core that presents
-  another key.
+  `picket-core init` printed it too. On the gateway, interactive
+  `/data/picket/bin/current/picket-edge setup --core https://<core IP>:7443` shows the key that answered
+  at that address and asks before pinning it: accept it only if it matches. It doesn't ask when that key
+  is the pinned one, as after Core's address changed.
+- **Unattended provisioning**:
+  `/data/picket/bin/current/picket-edge setup --core <url> --core-key SHA256:…` pins the fingerprint you
+  pass without connecting first. The edge then refuses any core that presents another key.
 - **`setup --yes`** pins whatever key answers at `--core` without asking. That trusts the network
   path at that moment: anyone who can answer at that address becomes the edge's core. Use it only
   on a path you already trust, and prefer `--core-key`.
 - **`setup --ssd-dir`** sets the edge's SSD directory, or turns the SSD off. On UniFi the edge finds
   the gateway's drive without it ([docs/edge-storage.md](docs/edge-storage.md)).
-- **The edge's key**, as core pins it: `picket-edge key` on the edge (its own console or SSH
-  session) prints it, and `setup` prints it at the end. Register it through `POST /api/ui/v1/edges`. A waiting entry's name and address
-  are what the connecting device claims, so approve by fingerprint, never by name.
+- **The edge's key**, as core pins it: `/data/picket/bin/current/picket-edge key` on the edge (its own
+  console or SSH session) prints it, and `setup` prints it at the end. Register it through
+  `POST /api/ui/v1/edges`. A waiting entry's name and address are what the connecting device claims, so approve by fingerprint, never by name.
 
 [Moving Core, or linking an edge to another Core](docs/moving-core.md) says what to do when Core gets
 another address or machine, and how to change to another Core. Linking a gateway to another Core stops
@@ -243,8 +244,8 @@ replaced but never read back.
   address its provider or proxy has at the time, so under the old name the old service can receive
   the new key, or the new service the old one. When a lookup provider or proxy moves to another
   address with a secret, Core saves that and says so in a warning.
-- **The edge's key.** `picket-edge secrets-key rotate` makes a new key, and is also the way out of
-  an unreadable one. If the key is lost, the edge makes a new one, and core seals the secrets to
+- **The edge's key.** `/data/picket/bin/current/picket-edge secrets-key rotate`, run as root on the gateway,
+  makes a new key, and is also the way out of an unreadable one. If the key is lost, the edge makes a new one, and core seals the secrets to
   it as soon as the edge reports it.
 
 The sealing protects values in copies: exported or stored configs, backups of an edge without its

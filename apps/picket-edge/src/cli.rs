@@ -85,7 +85,8 @@ pub enum Cmd {
         yes: bool,
         /// Where the edge keeps its bulky data: a folder on the SSD, `none` for no SSD, or `auto`
         /// for the SSD that `picket-edge-update install` finds on UniFi. On its own it changes
-        /// only this. Run `picket-edge-update install` afterwards.
+        /// only this. Run `/data/picket/bin/current/picket-edge-update install` afterwards (before the
+        /// first install: `./picket-edge-update install` in the unpacked release).
         #[arg(long, value_name = "PATH|none|auto")]
         ssd_dir: Option<String>,
     },
@@ -880,8 +881,9 @@ pub async fn setup(
 }
 
 /// How a changed `ssd_dir` takes effect. `install` restarts the edge only if its unit changed.
-const SSD_DIR_NEXT: &str = "Run `picket-edge-update install` as root to prepare the SSD directory \
-     and update the units. If it doesn't say it restarted picket-edge.service, run \
+const SSD_DIR_NEXT: &str = "Run `/data/picket/bin/current/picket-edge-update install` as root to prepare the \
+     SSD directory and update the units (before the first install: `./picket-edge-update install` in the \
+     unpacked release). If it doesn't say it restarted picket-edge.service, run \
      `systemctl restart picket-edge.service`.";
 
 fn confirm(prompt: &str, input: &mut dyn BufRead) -> Result<bool> {

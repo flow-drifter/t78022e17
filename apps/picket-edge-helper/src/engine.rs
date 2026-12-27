@@ -1654,7 +1654,9 @@ impl<B: Backend> Engine<B> {
                         _ if self.dns_bypass => (
                             "missing",
                             Some(
-                                "the local DNS bypass is on (picket-edge-helper dns-bypass off)".to_string(),
+                                "the local DNS bypass is on. To end it, run /data/picket/bin/current/picket-edge-helper \
+                                 dns-bypass off as root"
+                                    .to_string(),
                             ),
                         ),
                         Ok(Some(AFTER_SIGN_IN)) => (

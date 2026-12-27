@@ -58,7 +58,7 @@ continue under conntrack (`RELATED,ESTABLISHED` rules in UniFi's zone
 chains and `PICKET-FWD`) until they close or their tracked states are
 cleared.
 
-1. Run `picket-edge-helper disable` on the edge. This affects every network.
+1. On the gateway, run `/data/picket/bin/current/picket-edge-helper disable` as root. This affects every network.
    Confirm the helper reports disabled, there are no pending removals and
    the jumps have been removed in both families. Leave the UniFi blocks in
    place. If the command lists `persist` as pending, it couldn't store the change,
@@ -66,7 +66,7 @@ cleared.
    cause, such as a full disk. The helper tries again by itself. Reboot or update
    only once `persist` is no longer listed.
 2. Make the firewall change in UniFi. Check both address families.
-3. Run `picket-edge-helper enable`. Check for pending repairs, then check
+3. Run `/data/picket/bin/current/picket-edge-helper enable`. Check for pending repairs, then check
    `fw_networks` for each expected block, state and guard count. Investigate
    any unavailable family before relying on enforcement.
 

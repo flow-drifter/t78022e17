@@ -424,13 +424,13 @@ they go on bypassing the filter after the edge is back:
   and DNS on that network fails closed. A helper that is unavailable makes coverage
   `unavailable`, never a proof.
 - **Planned stop.** The edge logs `unifi_redirect_stop` naming the redirected networks.
-- **Local recovery.** On the gateway, `picket-edge-helper dns-bypass on` installs
+- **Local recovery.** On the gateway, `/data/picket/bin/current/picket-edge-helper dns-bypass on`, run as root, installs
   `PICKET-DNSBYPASS` at the top of `*nat PREROUTING`, per non-WAN client ingress interface in
   `*filter INPUT`, and at the top of each non-WAN zone→External chain (`UBIOS_<ZONE>_WAN_USER`)
   in IPv4 and IPv6, while suspending `PICKET-DNS6`. Port-53 traffic from local zones skips NAT
   redirects and UniFi's managed `:53` block policies without exposing WAN ingress or breaking
   inter-VLAN isolation, and needs neither core nor the controller. Run
-  `picket-edge-helper dns-bypass off` once the edge is back. The setting survives restarts, and
+  `/data/picket/bin/current/picket-edge-helper dns-bypass off` once the edge is back. The setting survives restarts, and
   neither redirect nor IPv6 reject coverage is reported in place while it is on.
   While the egress guard (`apps/picket-unifi-guard`) enforces Layer 1 or has Layer 2
   provisioned, the bypass does not restore DNS through the gateway: queries to the gateway reach UniFi's own resolver, but the guard blocks
@@ -450,8 +450,8 @@ they go on bypassing the filter after the edge is back:
   and wait until its `cleanup_pending` is gone:** UniFi refuses to delete a network that a NAT rule
   names (`NETWORK_IS_USED_IN_NAT_RULES`), and the redirect names it. Deleting the edge in Core deletes
   its controller with it, and leaves its rules for a person to remove in UniFi and dismiss: remove the
-  edge from its gateway first ([edge-uninstall.md](edge-uninstall.md)), or run `picket-edge
-  cleanup-unifi` there.
+  edge from its gateway first ([edge-uninstall.md](edge-uninstall.md)), or run
+  `/data/picket/bin/current/picket-edge cleanup-unifi` there.
 - **A redirect changed or removed in UniFi.** The network's clients have no DNS until the edge puts it
   back. The firewall helper notices within seconds, and the edge then reads UniFi at once, not only at
   the next refresh, and restores the rule as after any read. It does so when a network's redirect goes
@@ -473,8 +473,9 @@ they go on bypassing the filter after the edge is back:
   marker (`PicketEdge:DNSFW[<kind>:<zone_id>]`) hands ownership to the administrator (`released: true`)
   so Picket stops modifying or recreating it while it remains in UniFi, also after the console's
   address changes in Core. `picket-edge-update uninstall`
-  ([edge-uninstall.md](edge-uninstall.md)) runs the cleanup itself. To disconnect a stopped edge without uninstalling it, run `picket-edge cleanup-unifi` (read-only preview by default) and
-  then `picket-edge cleanup-unifi --yes` to delete tracked firewall policies and NAT rules from
+  ([edge-uninstall.md](edge-uninstall.md)) runs the cleanup itself. To disconnect a stopped edge without uninstalling it, run
+  `/data/picket/bin/current/picket-edge cleanup-unifi` (read-only preview by default) and
+  then `/data/picket/bin/current/picket-edge cleanup-unifi --yes` to delete tracked firewall policies and NAT rules from
   `<data_dir>/unifi-state.json` that are still Picket's (firewall policies are removed before NAT
   rules): a policy with its prefix and marker, a NAT rule with its prefix, network, family and
   target. Released resources and those that fail these checks are skipped;

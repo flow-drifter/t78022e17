@@ -156,7 +156,7 @@ function describeReleaseNextSteps(
       unsupportedRelease: false,
       guidanceTitle: "Manual upgrade via CLI or Core API",
       guidanceDetail:
-        "Automatic updates are off for this gateway. Run `picket-edge update` on the gateway, send an update request through the Core API, or enable Automatic updates in Settings.",
+        "Automatic updates are off for this gateway. Run `/data/picket/bin/current/picket-edge update` as root on the gateway, send an update request through the Core API, or turn on “Install Picket edge updates automatically” on the gateway’s Settings tab.",
     };
   }
   if (rel.next === "updates_disabled") {
