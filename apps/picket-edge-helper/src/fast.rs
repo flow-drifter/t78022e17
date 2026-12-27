@@ -41,12 +41,32 @@ const MAX_PAIRS: u64 = 2 * sets::MAXELEM as u64;
 /// 128), so MAXELEM of them 59 MB over any number of sets, and 79 MB with a third more expired ones.
 /// The kernel keeps nearly empty buckets, so this follows the sum of the sets' highest fills ever, at about
 /// 112 bytes an entry, and only making the sets anew frees it. There is room for nine networks that
-/// each once held MAXELEM.
+/// each once held MAXELEM. A limit only where [`memory_is_counted`], or
+/// where the kernel doesn't count the entries.
 const MAX_PAIR_BYTES: u64 = 256 << 20;
 /// Adds to a family after which its sets are looked at again: the kernel walks them for that.
 const LOOK_AFTER: usize = 32_768;
 /// How often they are looked at while over the limit, or while one can't be read.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
+
+/// Whether the kernel's figure for a set's memory can be a limit. Before "netfilter: ipset: Fix "INFO: rcu
+/// detected stall in hash_xxx" reports" (5.6, and 5.4.24 and 5.5.8) the memory of a bucket whose entries
+/// had all expired was never taken off it, so it reached the limit after weeks of normal use. Since then
+/// at most 64 bytes of such a bucket stay on it, seldom enough for decades. A release that says nothing
+/// usable counts as an old one.
+fn memory_is_counted(release: &str) -> bool {
+    let end = release.find(|c: char| !c.is_ascii_digit() && c != '.');
+    let mut parts = release[..end.unwrap_or(release.len())]
+        .split('.')
+        .map(|p| p.parse::<u32>().ok());
+    let mut next = || parts.next().flatten();
+    match (next(), next(), next()) {
+        (Some(5), Some(4), Some(patch)) => patch >= 24,
+        (Some(5), Some(5), Some(patch)) => patch >= 8,
+        (Some(major), Some(minor), _) => (major, minor) >= (5, 6),
+        _ => false,
+    }
+}
 
 pub enum Job {
     Ensure(Vec<SetEntry>, oneshot::Sender<EnsureResponse>),
@@ -133,6 +153,8 @@ struct Worker<B: Backend> {
     last_trigger: Option<Instant>,
     /// IPv4's and IPv6's.
     pairs: [PairSets; 2],
+    /// Whether their memory is a limit too ([`memory_is_counted`]).
+    by_memory: bool,
 }
 
 /// Where [`Worker::pairs`] has the family of a per-device `op`; `None` for a global one.
@@ -157,9 +179,12 @@ impl<B: Backend> Worker<B> {
         p.on.extend(crate::server::protected(&self.shared.snapshot().interfaces));
         let set = [sets::PICKET4, sets::PICKET6][family];
         let (mut entries, mut bytes, mut unread) = (0u64, 0u64, false);
+        let mut by_memory = self.by_memory;
         for i in p.on.clone() {
             match self.b.ipset_fill(&kernel_set(set, Some(&i))) {
                 Ok(Some(h)) => {
+                    // Kernels before 4.10 leave the count out, and add up the memory afresh each time.
+                    by_memory |= h.elements.is_none();
                     entries += u64::from(h.elements.unwrap_or(0));
                     bytes += u64::from(h.memsize.unwrap_or(0));
                 }
@@ -175,7 +200,7 @@ impl<B: Backend> Worker<B> {
                 }
             }
         }
-        let full = entries > MAX_PAIRS || bytes > MAX_PAIR_BYTES;
+        let full = entries > MAX_PAIRS || (by_memory && bytes > MAX_PAIR_BYTES);
         if full && !p.full {
             tracing::warn!(
                 family = ["ipv4", "ipv6"][family],
@@ -183,6 +208,7 @@ impl<B: Backend> Worker<B> {
                 max_entries = MAX_PAIRS,
                 bytes,
                 max_bytes = MAX_PAIR_BYTES,
+                by_memory,
                 "the firewall sets of all networks together are over their limit: nothing more is added. \
                  Turning the protection of a network off and on makes its set anew, as does a reboot"
             );
@@ -286,6 +312,13 @@ pub fn spawn<B: Backend>(
     engine: SyncSender<Cmd>,
 ) -> std::io::Result<FastHandle> {
     let (tx, rx) = sync_channel::<Job>(QUEUE);
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let by_memory = memory_is_counted(&kernel);
+    tracing::info!(
+        kernel = kernel.trim(),
+        by_memory,
+        "the limit of the firewall sets is their entries, and their memory where the kernel counts it right"
+    );
     let mut w = Worker {
         b,
         shared,
@@ -293,6 +326,7 @@ pub fn spawn<B: Backend>(
         last_full: HashMap::new(),
         last_trigger: None,
         pairs: Default::default(),
+        by_memory,
     };
     std::thread::Builder::new().name("fast".into()).spawn(move || {
         for job in rx {
@@ -429,6 +463,7 @@ mod tests {
             last_full: HashMap::new(),
             last_trigger: None,
             pairs: Default::default(),
+            by_memory: true,
         };
         (b, w)
     }
@@ -437,7 +472,9 @@ mod tests {
     fn hold(b: &FakeBackend, v4: bool, fill: Option<(u32, Option<u32>)>) {
         for i in ["br0", "br1", "br2"] {
             let set = sets::pair_set(v4, &IfName::new(i).unwrap());
-            b.st().fill_override.insert(set, fill);
+            b.st()
+                .fill_override
+                .insert(set, fill.map(|(entries, bytes)| [Some(entries), bytes]));
         }
     }
 
@@ -482,6 +519,84 @@ mod tests {
             assert!(b.st().fill_reads.is_empty());
             b.advance(LOOK_EVERY);
             assert!(w.run_ops(&mixed[..1], true).ok);
+        }
+    }
+
+    #[test]
+    fn memory_is_no_limit_where_the_kernel_miscounts_it() {
+        let (b, mut w) = worker();
+        w.by_memory = false;
+        let one = [entry("picket4", Some("10.0.0.1"), "1.1.1.1", 60)];
+        hold(&b, true, Some((1, Some(u32::MAX))));
+        assert!(w.run_ops(&one, true).ok);
+        hold(
+            &b,
+            true,
+            Some((u32::try_from(MAX_PAIRS / 3 + 1).unwrap(), Some(0))),
+        );
+        w.pairs[0].looked = None;
+        assert_eq!(failed(&w.run_ops(&one, true)), [(0, "set_full")]);
+    }
+
+    #[test]
+    fn memory_is_the_limit_where_the_kernel_does_not_count_the_entries() {
+        let (b, mut w) = worker();
+        w.by_memory = false;
+        let one = [entry("picket4", Some("10.0.0.1"), "1.1.1.1", 60)];
+        let bytes = u32::try_from(MAX_PAIR_BYTES).unwrap();
+        b.st()
+            .fill_override
+            .insert("picket4-br0".into(), Some([None, Some(bytes)]));
+        assert!(w.run_ops(&one, true).ok);
+        b.st()
+            .fill_override
+            .insert("picket4-br1".into(), Some([None, Some(1)]));
+        w.pairs[0].looked = None;
+        assert_eq!(failed(&w.run_ops(&one, true)), [(0, "set_full")]);
+    }
+
+    #[test]
+    fn the_kernels_that_count_a_sets_memory_right() {
+        for right in [
+            "5.4.24",
+            "5.4.213-ui-qcom\n",
+            "5.5.8",
+            "5.6.0",
+            "5.6",
+            "5.10.0",
+            "5.15.170+",
+            "6.8.0-45-generic",
+            "7.0.0-44-generic",
+            "10.1",
+        ] {
+            assert!(memory_is_counted(right), "{right}");
+        }
+        for wrong in [
+            "3.10.0",
+            "4.19.152-ui-alpine",
+            "4.19.325",
+            "5.0.0",
+            "5.3.18",
+            "5.4",
+            "5.4-24",
+            "5.4.0-150-generic",
+            "5.4.23",
+            "5.4.23-24",
+            "5.5.7",
+            "",
+            "\n",
+            "5",
+            "6",
+            "v5.10.1",
+            "-5.10",
+            "nonsense",
+            "..",
+            "5.x.30",
+            "99999999999.1.1",
+            "5.4-vendor.24",
+            "5garbage.6",
+        ] {
+            assert!(!memory_is_counted(wrong), "{wrong}");
         }
     }
 

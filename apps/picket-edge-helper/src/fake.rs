@@ -305,7 +305,7 @@ pub struct FakeState {
     /// `ipset_header` and `ipset_list_sets`).
     pub list_header_override: BTreeMap<String, SetHeader>,
     /// What the fast path reads of a set's fill instead: entries and bytes, or `None` for a failed read.
-    pub fill_override: BTreeMap<String, Option<(u32, Option<u32>)>>,
+    pub fill_override: BTreeMap<String, Option<[Option<u32>; 2]>>,
     /// Every set whose fill the fast path read, in order.
     pub fill_reads: Vec<String>,
     /// Sets whose control-path adds and deletes fail with a netlink timeout.
@@ -773,9 +773,9 @@ impl Backend for FakeBackend {
         };
         let mut h = self.ipset_header(name)?;
         if let Some(forced) = forced {
-            let (elements, memsize) = forced.ok_or(IpsetError::Timeout)?;
+            let [elements, memsize] = forced.ok_or(IpsetError::Timeout)?;
             if let Some(h) = h.as_mut() {
-                h.elements = Some(elements);
+                h.elements = elements;
                 h.memsize = memsize;
             }
         }
