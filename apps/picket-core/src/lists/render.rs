@@ -55,13 +55,29 @@ pub struct ListWarning {
     pub detail: Vec<String>,
 }
 
+/// The warnings a list gives, each an alert of its own. The rest are only counted: a feed can cancel
+/// any number of rules, and a kind of alert has a limit that others need too.
+pub const MAX_WARNINGS: usize = 100;
+
+/// Adds a warning to a list's `warnings`, or counts it in `more` past [`MAX_WARNINGS`].
+fn warn(warnings: &mut Vec<ListWarning>, more: &mut u64, w: impl FnOnce() -> ListWarning) {
+    if warnings.len() < MAX_WARNINGS {
+        warnings.push(w());
+    } else {
+        *more += 1;
+    }
+}
+
 /// What a bundle list holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BundleList {
     pub lines: Vec<String>,
     /// `$redirect` rules an allow bundle dropped.
     pub dropped: u64,
+    /// The first [`MAX_WARNINGS`].
     pub warnings: Vec<ListWarning>,
+    /// Warnings past those.
+    pub more_warnings: u64,
 }
 
 /// Rules a cancellation group keys on: exactly cancelling rules share it.
@@ -290,18 +306,20 @@ impl BundleListBuild {
                     done += 1 + hit.len();
                     if !hit.is_empty() {
                         let src = &self.sources[*si];
-                        self.out.warnings.push(ListWarning {
-                            kind: "between_feeds",
-                            rule: src.text.clone(),
-                            bundle: src.bundle.clone(),
-                            feed: src.feed.clone(),
-                            detail: hit
-                                .iter()
-                                .map(|j| {
-                                    let s = &self.sources[self.kept[*j].1];
-                                    format!("{} ({})", s.text, s.feed)
-                                })
-                                .collect(),
+                        warn(&mut self.out.warnings, &mut self.out.more_warnings, || {
+                            ListWarning {
+                                kind: "between_feeds",
+                                rule: src.text.clone(),
+                                bundle: src.bundle.clone(),
+                                feed: src.feed.clone(),
+                                detail: hit
+                                    .iter()
+                                    .map(|j| {
+                                        let s = &self.sources[self.kept[*j].1];
+                                        format!("{} ({})", s.text, s.feed)
+                                    })
+                                    .collect(),
+                            }
                         });
                     }
                     self.at += 1;
@@ -348,7 +366,10 @@ pub struct ProfileLists {
     pub dropped: u64,
     /// Rules the pruned list leaves out as DNS-blocked.
     pub dns_blocked: u64,
+    /// The first [`MAX_WARNINGS`].
     pub warnings: Vec<ListWarning>,
+    /// Warnings past those.
+    pub more_warnings: u64,
     /// The names the rules refer to (hosts, `$domain=` entries, cosmetic domains), for tracking
     /// DNS changes (bundles.md §8 Builds).
     pub names: BTreeSet<String>,
@@ -574,18 +595,20 @@ impl ProfileListBuild {
                     done += 1 + hit.len();
                     if !hit.is_empty() {
                         let src = &self.block_src[*si];
-                        self.out.warnings.push(ListWarning {
-                            kind: "between_bundles",
-                            rule: src.text.clone(),
-                            bundle: src.bundle.clone(),
-                            feed: src.feed.clone(),
-                            detail: hit
-                                .iter()
-                                .map(|k| {
-                                    let s = &self.block_src[self.blocks[*k].1];
-                                    format!("{} ({})", s.text, s.bundle)
-                                })
-                                .collect(),
+                        warn(&mut self.out.warnings, &mut self.out.more_warnings, || {
+                            ListWarning {
+                                kind: "between_bundles",
+                                rule: src.text.clone(),
+                                bundle: src.bundle.clone(),
+                                feed: src.feed.clone(),
+                                detail: hit
+                                    .iter()
+                                    .map(|k| {
+                                        let s = &self.block_src[self.blocks[*k].1];
+                                        format!("{} ({})", s.text, s.bundle)
+                                    })
+                                    .collect(),
+                            }
                         });
                     }
                     self.at += 1;
@@ -602,17 +625,19 @@ impl ProfileListBuild {
                         let by: Vec<Option<String>> = names.iter().map(|n| dns.name_blocked(n)).collect();
                         if by.iter().all(Option::is_some) {
                             let src = &self.allow_src[*si];
-                            self.out.warnings.push(ListWarning {
-                                kind: "allow_defeated",
-                                rule: src.text.clone(),
-                                bundle: src.bundle.clone(),
-                                feed: src.feed.clone(),
-                                detail: by
-                                    .into_iter()
-                                    .flatten()
-                                    .collect::<BTreeSet<_>>()
-                                    .into_iter()
-                                    .collect(),
+                            warn(&mut self.out.warnings, &mut self.out.more_warnings, || {
+                                ListWarning {
+                                    kind: "allow_defeated",
+                                    rule: src.text.clone(),
+                                    bundle: src.bundle.clone(),
+                                    feed: src.feed.clone(),
+                                    detail: by
+                                        .into_iter()
+                                        .flatten()
+                                        .collect::<BTreeSet<_>>()
+                                        .into_iter()
+                                        .collect(),
+                                }
                             });
                         }
                     }
@@ -713,12 +738,19 @@ pub fn header(title: &str, at: jiff::Timestamp) -> String {
     )
 }
 
+/// True when a rule's text would be more than one line of a list. A feed's line can hold U+2028 or
+/// U+2029, which end a line for a browser's regular expressions: a blocker could read what
+/// follows as a directive of its own.
+pub fn breaks_line(rule: &str) -> bool {
+    rule.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+}
+
 /// The whole list text.
 pub fn text(title: &str, at: jiff::Timestamp, lines: &[String]) -> String {
     let mut s = header(title, at);
     for l in lines {
-        // A rule text never holds a line break (feed lines are lines); guard anyway.
-        if l.contains(['\n', '\r']) {
+        // Such rules aren't read into a list; guard anyway.
+        if breaks_line(l) {
             continue;
         }
         s.push_str(l);
@@ -804,6 +836,36 @@ mod tests {
             &[src("b", "f1", "||x.example/a"), src("b", "f1", "@@||x.example/a")],
         );
         assert!(out.warnings.is_empty());
+    }
+
+    #[test]
+    fn warnings_past_the_limit_are_counted() {
+        let rules = |f: &str, n: usize| -> Vec<Source> {
+            (0..n)
+                .map(|i| {
+                    src(
+                        "b",
+                        f,
+                        &format!("{}||n{i}.example/x.js", if f == "f2" { "@@" } else { "" }),
+                    )
+                })
+                .collect()
+        };
+        for (n, more) in [(MAX_WARNINGS, 0), (MAX_WARNINGS + 200, 200)] {
+            let out = bundle_list(false, &[rules("f1", n), rules("f2", n)].concat());
+            assert_eq!((out.warnings.len(), out.more_warnings), (MAX_WARNINGS, more));
+            assert_eq!(out.lines.len(), 2 * n);
+        }
+    }
+
+    /// A browser's regular expressions take U+2028 and U+2029 as the end of a line.
+    #[test]
+    fn a_line_with_a_line_break_isnt_written() {
+        let line = |c: char| format!("a.example##.ad{c}!#if false");
+        let lines = ['\n', '\r', '\u{2028}', '\u{2029}'].map(line);
+        let lines = [&lines[..], &["b.example##.ad".to_string()]].concat();
+        let t = text("T", jiff::Timestamp::UNIX_EPOCH, &lines);
+        assert!(t.ends_with("hours\nb.example##.ad\n"), "{t}");
     }
 
     struct Fake {
@@ -1004,7 +1066,7 @@ mod tests {
         let mut seen = HashSet::new();
         let kept: Vec<&Source> = sources.iter().filter(|s| seen.insert(s.text.clone())).collect();
         let rules: Vec<BrowserRule> = kept.iter().map(|s| parse_browser(&s.text)).collect();
-        let warnings = cancellations_naive(&rules, |i, j| kept[i].feed != kept[j].feed)
+        let mut warnings: Vec<ListWarning> = cancellations_naive(&rules, |i, j| kept[i].feed != kept[j].feed)
             .into_iter()
             .map(|(i, hit)| ListWarning {
                 kind: "between_feeds",
@@ -1018,10 +1080,13 @@ mod tests {
                     .collect(),
             })
             .collect();
+        let more_warnings = warnings.len().saturating_sub(MAX_WARNINGS) as u64;
+        warnings.truncate(MAX_WARNINGS);
         BundleList {
             lines: kept.iter().map(|s| s.text.clone()).collect(),
             dropped: 0,
             warnings,
+            more_warnings,
         }
     }
 
@@ -1157,7 +1222,11 @@ mod tests {
             assert_eq!(p.full, full, "round {round}");
             assert_eq!(p.cancelled, cancelled, "round {round}");
             assert!(cancelled > 0, "round {round}");
-            assert_eq!(p.warnings, warnings, "round {round}");
+            let (first, more) = warnings.split_at(warnings.len().min(MAX_WARNINGS));
+            assert_eq!(
+                (p.warnings.as_slice(), p.more_warnings),
+                (first, more.len() as u64)
+            );
         }
     }
 
