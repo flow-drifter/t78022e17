@@ -15,15 +15,14 @@
 //!   wall-clock time, so a run waits for a synchronised clock (README §2 Clocks).
 //! - **Raise and resolve:** for each bundle with a cold part (`BundleDef::cold_capable`), a share
 //!   past [`SHARE_LIMIT`] is the alert's condition, keyed `bundle_cold_share:<bundle>`. It raises
-//!   once it has held for the kind's threshold (core.md §9 Thresholds: `alerts.delays`,
-//!   none by default, so at the first check past the limit), through the condition path the
-//!   other operational kinds use ([`crate::alerts::Alerts::condition_in`]); while the alert is
-//!   open, each run replaces its details (no new raise). It resolves once the share has stayed at
-//!   or below the limit (no blocks counting as 0 %) for the same threshold, as
-//!   `upstream_invalid_spike` resolves "after 5 min below its threshold" (§9; the spec gives
-//!   `bundle_cold_share` no rule of its own), so a share hovering at the limit with a threshold
-//!   set doesn't raise and resolve every hour. Since when each has held is kept in
-//!   `cold_share_state` (README §2 Restarts), measured by the job's synchronised wall clock.
+//!   once it has held for the kind's threshold (`alerts.delays`, none by default, so at the first
+//!   check past the limit), through the condition path the other operational kinds use
+//!   ([`crate::alerts::Alerts::condition_in`]); while the alert is open, each run brings its title
+//!   and details up to date (no new raise). It resolves once the share has stayed at or below the
+//!   limit (no blocks counting as 0 %) for the same threshold, as `upstream_invalid_spike` does, so
+//!   a share hovering at the limit with a threshold set doesn't raise and resolve every hour. Since
+//!   when each has held is kept in `cold_share_state`, so that it survives a restart, measured by
+//!   the job's synchronised wall clock.
 //!   A bundle deleted or left without a cold part resolves at once.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -256,24 +255,19 @@ impl ColdShareJob {
                     let t = tally.get(b).unwrap_or(&empty);
                     let key = format!("bundle_cold_share:{b}");
                     let share = if t.blocks > 0 { t.cold as f64 / t.blocks as f64 } else { 0.0 };
-                    let d = details(b, t);
+                    let title = format!(
+                        "Bundle {b}: {:.1} % of its blocks in the last 24 h came from its cold part",
+                        share * 100.0
+                    );
+                    let spec =
+                        RaiseSpec::new("bundle_cold_share", Severity::Warning, key, title, details(b, t))
+                            .bundle(b.clone());
                     let (above_since, below_since) = held.get(b).cloned().unwrap_or_default();
                     let state = if share > SHARE_LIMIT {
                         let since = since_of(&above_since);
                         if unsettled.get(b) == Some(&true) {
-                            alerts.update_details_in(&tx, &key, &d, &[], &mut ch)?;
+                            alerts.refresh_open_in(&tx, &spec, &mut ch)?;
                         } else {
-                            let spec = RaiseSpec::new(
-                                "bundle_cold_share",
-                                Severity::Warning,
-                                key,
-                                format!(
-                                    "Bundle {b}: {:.1} % of its blocks in the last 24 h came from its cold part",
-                                    share * 100.0
-                                ),
-                                d,
-                            )
-                            .bundle(b.clone());
                             alerts.condition_in(&tx, &spec, Some(since), threshold, now, &mut ch)?;
                         }
                         (Some(since), None)
@@ -282,10 +276,10 @@ impl ColdShareJob {
                         let settles =
                             std::time::Duration::try_from(now - since).unwrap_or_default() >= threshold;
                         if settles {
-                            alerts.resolve_in(&tx, &key, Some(&d), &mut ch)?;
+                            alerts.resolve_in(&tx, &spec.dedupe_key, Some(&spec.details), &mut ch)?;
                         } else if open {
                             // One resolved by hand keeps what it said until it settles.
-                            alerts.update_details_in(&tx, &key, &d, &[], &mut ch)?;
+                            alerts.refresh_open_in(&tx, &spec, &mut ch)?;
                         }
                         (None, (!settles).then_some(since))
                     } else {

@@ -756,7 +756,15 @@ async fn bundle_cold_share_follows_the_last_24_hours_of_blocks() {
             .count,
         1
     );
-    // 300 more hot blocks: 3 of 400 is 0.75 %, so it resolves.
+    // 50 more hot blocks: the open alert's title and details both say 2 %, still without a new raise.
+    seq = blocks(c, hour_ago, seq, "b-tiered", 50, 0, 0, "f-cold");
+    check_cold_share(c).await;
+    let a = c.state.alerts.get_by_key("bundle_cold_share:b-tiered").await;
+    let a = a.unwrap().unwrap();
+    assert_eq!((a.state, a.count), (picket_core::alerts::AlertState::Open, 1));
+    assert!(a.title.contains(" 2.0 %"), "{}: {}", a.title, a.details);
+    assert!((a.details["share"].as_f64().unwrap() - 0.02).abs() < 1e-9);
+    // 300 more: 3 of 450 is 0.67 %, so it resolves.
     blocks(
         c,
         now - jiff::SignedDuration::from_mins(5),
@@ -841,18 +849,43 @@ async fn bundle_cold_share_waits_for_its_threshold_both_ways() {
     assert_eq!(backdate("above_since").await, 1);
     check_cold_share(c).await;
     assert_eq!(state().await, Some((picket_core::alerts::AlertState::Open, 1)));
-    // Back below 1 % (3 of 400): open until it has stayed there 12 h.
-    blocks(
+    // Back below 1 % (3 of 600): open until it has stayed there 12 h, with the share as it is now.
+    let seq = blocks(
         c,
         now - jiff::SignedDuration::from_mins(5),
         seq,
         "b-tiered",
-        300,
+        500,
         0,
         0,
         "f-cold",
     );
     check_cold_share(c).await;
+    assert_eq!(state().await, Some((picket_core::alerts::AlertState::Open, 1)));
+    let alert = async || {
+        let a = c.state.alerts.get_by_key("bundle_cold_share:b-tiered").await;
+        a.unwrap().unwrap()
+    };
+    let a = alert().await;
+    assert!(a.title.contains(" 0.5 %"), "{}: {}", a.title, a.details);
+    // Resolved by hand, it keeps what it said until it settles.
+    c.state.alerts.resolve_id(a.id).await.unwrap();
+    blocks(
+        c,
+        now - jiff::SignedDuration::from_mins(5),
+        seq,
+        "b-tiered",
+        400,
+        0,
+        0,
+        "f-cold",
+    );
+    check_cold_share(c).await;
+    let kept = alert().await;
+    assert_eq!(kept.state, picket_core::alerts::AlertState::Resolved);
+    assert_eq!((kept.title, kept.details, kept.count), (a.title, a.details, 1));
+    // Open again, it resolves by itself once the share has stayed there.
+    c.state.alerts.reopen_id(a.id).await.unwrap();
     assert_eq!(state().await, Some((picket_core::alerts::AlertState::Open, 1)));
     assert_eq!(backdate("below_since").await, 1);
     check_cold_share(c).await;
