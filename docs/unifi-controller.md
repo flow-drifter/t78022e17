@@ -180,7 +180,9 @@ If a read fails, is truncated, or loses a previously available group, tag or
 adoption capability, Picket retains the last complete snapshot until its
 original deadline. Check the last successful read and the expiry shown in
 **Networks**. Core refuses future-dated reads and withholds snapshots that
-appear to come from the future after a clock correction.
+appear to come from the future after a clock correction. It also refuses connection
+history dated more than a minute ahead of its own clock. The edge keeps its place and
+reads that history again.
 
 The edge checks both its synchronised wall clock and elapsed time since
 boot, including time suspended. A service restart in the same boot keeps
