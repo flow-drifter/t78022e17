@@ -697,11 +697,17 @@ fn raise_conflict(edge: &Edge, c: &Compiled, held: &Held, r: Refusal, m: &Mac) {
     edge.conditions.set(
         UNIFI_ASSIGNMENT_CONFLICT,
         Some(key.as_str()),
-        Some(serde_json::json!({
-            "assignment": held.lease.id,
-            "profiles": profiles.unwrap_or_default(),
-        })),
+        Some(conflict_detail(&held.lease.id, &profiles.unwrap_or_default())),
     );
+}
+
+/// Most profiles a conflict names. Every heartbeat carries the conflicts of hundreds of devices, and
+/// core takes only so much of one.
+const MAX_CONFLICT_PROFILES: usize = 16;
+
+fn conflict_detail(assignment: &str, profiles: &[String]) -> serde_json::Value {
+    let named = &profiles[..profiles.len().min(MAX_CONFLICT_PROFILES)];
+    serde_json::json!({"assignment": assignment, "profiles": named, "profile_count": profiles.len()})
 }
 
 /// `group:<mac>` or `tag:<mac>`, on the stack.

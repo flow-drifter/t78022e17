@@ -191,7 +191,10 @@ async fn session(
                         .await
                         .map_err(|_| anyhow::anyhow!("write timed out"))??;
                 }
-                Some(Ok(Message::Close(_))) | None => anyhow::bail!("closed before welcome"),
+                Some(Ok(Message::Close(Some(f)))) => {
+                    anyhow::bail!("closed before welcome: {}", crate::diag::cap(&f.reason))
+                }
+                Some(Ok(Message::Close(None))) | None => anyhow::bail!("closed before welcome"),
                 Some(Err(e)) => anyhow::bail!("before welcome: {}", crate::diag::cap(e)),
                 Some(Ok(_)) => {}
             }

@@ -107,3 +107,102 @@ fn glob_matching_reuses_rows_across_segments() {
     let path = vec!["d"; 1024].join("/");
     assert!(!within_bytes(96 * 1024, || glob::matches(&pattern, &path)));
 }
+
+/// The most memory held at once while `read` parses `json` to what is kept of it.
+fn peak<T>(what: &str, json: &str, limit_mib: u64, read: impl FnOnce(&str) -> T) -> T {
+    let mut result = None;
+    let bytes = allocation_counter::measure(|| result = Some(read(json))).bytes_max;
+    eprintln!(
+        "{what}: {} KiB of JSON, {} MiB at most",
+        json.len() >> 10,
+        bytes >> 20
+    );
+    assert!(
+        bytes <= limit_mib << 20,
+        "{what}: {bytes} bytes, limit {limit_mib} MiB"
+    );
+    #[expect(clippy::expect_used, reason = "a missing result fails this test")]
+    result.expect("measure calls the operation once")
+}
+
+fn many(value: &str, n: usize) -> String {
+    vec![value; n].join(",")
+}
+
+/// `n` objects, each in the one before it, ten to a chain: what takes the most memory for its text.
+fn chains(n: usize) -> String {
+    let chain = format!("{}0{}", r#"{"":"#.repeat(10), "}".repeat(10));
+    many(&chain, n / 10)
+}
+
+/// What an edge sends costs core a bounded amount of memory, whatever it is: the worst messages core
+/// still takes, by the size of what one JSON value or object becomes.
+#[test]
+fn the_costliest_messages_core_takes_are_bounded() {
+    use picket_api::session::{MAX_MESSAGE, MESSAGE_SHAPE};
+    use picket_api::unifi::{INVENTORY_SHAPE, Inventory, TOPOLOGY_SHAPE, Topology};
+
+    // Session: small objects of any key, and versions that name previous ones.
+    let heartbeat = |data: &str| format!(r#"{{"type":"heartbeat","data":{{"boot":"b1",{data}}}}}"#);
+    let maps = chains(MESSAGE_SHAPE.objects - 20);
+    let zeros = many("0", MESSAGE_SHAPE.values - 2 * MESSAGE_SHAPE.objects);
+    let detail =
+        format!(r#""conditions":[{{"kind":"x","since":"2026-11-13T10:22:01Z","detail":[{maps},{zeros}]}}]"#);
+    let nested = |levels: usize, inner: &str| {
+        let previous = r#"{"previous":"#.repeat(levels);
+        format!(
+            r#""versions":{{"bundles":{{"b":{previous}{{{inner}}}{}}}}}"#,
+            "}".repeat(levels)
+        )
+    };
+    let transition = many("\"\"", MESSAGE_SHAPE.values - 100);
+    let shards: Vec<String> = (0..MAX_MESSAGE / 12).map(|i| format!(r#""{i:x}":"""#)).collect();
+    for (what, data) in [
+        ("condition detail", detail),
+        (
+            "nested transition",
+            nested(10, &format!(r#""transition":[{transition}]"#)),
+        ),
+        (
+            "nested shards",
+            nested(10, &format!(r#""shards":{{{}}}"#, shards.join(","))),
+        ),
+    ] {
+        let message = heartbeat(&data);
+        assert!(message.len() <= MAX_MESSAGE, "{what}");
+        peak(what, &message, 112, picket_core::edges::messages::decode).unwrap();
+    }
+
+    // A log batch: small objects in as many records as take them.
+    let now: jiff::Timestamp = "2026-11-13T12:00:00Z".parse().unwrap();
+    let ctx = Context {
+        now,
+        oldest: now - jiff::SignedDuration::from_hours(1),
+    };
+    let event = |fields: String| {
+        format!(r#"{{"t":"event","ts":"2026-11-13T11:22:01Z","boot":"b","seq":1,"kind":"x","a":[{fields}]}}"#)
+    };
+    // As many objects as are taken, and strings in the place of the rest. An event holds 16 KiB.
+    let mut lines = vec![event(chains(3_000)); LIMITS.shape.objects / 3_010];
+    let left = LIMITS.shape.values - 2 * LIMITS.shape.objects;
+    lines.extend(vec![event(many("\"\"", 5_000)); left / 5_010]);
+    let batch = lines.join("\n");
+    let read = peak("log batch", &batch, 160, |b| {
+        decode_lines(b.as_bytes(), &ctx, &LIMITS)
+    })
+    .unwrap();
+    assert!(read.dropped.is_empty());
+
+    // UniFi: as many objects as are taken, and strings in the place of the rest.
+    let objects = many("{}", INVENTORY_SHAPE.objects - 10);
+    let strings = many("\"a\"", INVENTORY_SHAPE.values - INVENTORY_SHAPE.objects);
+    let inventory = format!(r#"{{"site":{{"clients":[{objects}],"tags":[{{"members":[{strings}]}}]}}}}"#);
+    picket_api::unifi::inventory_fits(inventory.as_bytes()).unwrap();
+    peak("inventory", &inventory, 128, |j| {
+        serde_json::from_str::<Inventory>(j)
+    })
+    .unwrap();
+    let strings = many("\"a\"", TOPOLOGY_SHAPE.values - INVENTORY_SHAPE.objects);
+    let topology = format!(r#"{{"events":[{objects}],"snapshot_macs":[{strings}]}}"#);
+    peak("topology", &topology, 64, |j| serde_json::from_str::<Topology>(j)).unwrap();
+}
