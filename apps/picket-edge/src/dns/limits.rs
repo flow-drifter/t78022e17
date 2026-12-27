@@ -96,8 +96,24 @@ fn burst(qps: u32) -> f64 {
     f64::from(qps.saturating_mul(BURST_SECONDS).max(MIN_BURST))
 }
 
+/// The most queries of all devices together that may wait for upstreams, over all sockets and protocols. One
+/// takes some 9 KB while it waits, and each of its attempts some 7 KB more.
+pub const MAX_WAITING: u32 = 4096;
+
+/// More than this many count as this many: a device that may have thousands gets most of the places when it is
+/// alone, and refreshes stop when only these are left.
+const MANY: u32 = 1024;
+
+/// Whether a query of a device with `inflight` may be one more of `most` that wait. When few places are left, it
+/// may have no more in flight than those: the devices with the most are refused first.
+pub fn has_room(inflight: u32, waiting: u32, most: u32) -> bool {
+    inflight.min(MANY) <= most.saturating_sub(waiting)
+}
+
 pub struct DeviceLimiter {
     shards: Vec<Mutex<Shard>>,
+    /// The queries of all devices that wait for upstreams.
+    waiting: AtomicU32,
     /// The log records of refused queries, of all sources together.
     refusals: Mutex<Bucket>,
     hasher: std::collections::hash_map::RandomState,
@@ -107,6 +123,15 @@ pub struct DeviceLimiter {
 pub struct Slot(Arc<AtomicU32>);
 
 impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+/// A query that waits for upstreams; no longer when dropped.
+pub struct Waits<'a>(&'a AtomicU32);
+
+impl Drop for Waits<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Relaxed);
     }
@@ -126,6 +151,7 @@ impl Default for DeviceLimiter {
                     })
                 })
                 .collect(),
+            waiting: AtomicU32::default(),
             refusals: Mutex::new(Bucket::full(f64::from(MIN_BURST), now)),
             hasher: Default::default(),
         }
@@ -169,6 +195,14 @@ impl DeviceLimiter {
             None => g.devices.entry(key.clone()).or_insert(Bucket::full(burst, now)),
         };
         b.take(qps, burst, inflight, now)
+    }
+
+    /// Lets a query of a device with `inflight` wait for upstreams, unless too many do.
+    pub fn wait(&self, inflight: u32) -> Option<Waits<'_>> {
+        has_room(inflight, self.waiting.load(Relaxed), MAX_WAITING).then(|| {
+            self.waiting.fetch_add(1, Relaxed);
+            Waits(&self.waiting)
+        })
     }
 
     /// How many queries `key` has in flight, now and later.
@@ -338,5 +372,28 @@ mod tests {
         assert_eq!(l.admit(k(1), 100, 64, t0).err(), Some(Over::Inflight));
         drop(slots);
         assert!(l.admit(k(1), 100, 64, t0).is_ok());
+    }
+
+    /// Past the limit of all devices together, the ones with the most queries are refused first.
+    #[test]
+    fn the_last_places_go_to_devices_with_few_queries() {
+        let l = DeviceLimiter::new();
+        let t0 = Instant::now();
+        let mut held = vec![];
+        for i in 0..64 {
+            for _ in 0..64 {
+                let slot = l.admit(k(i), 100, 64, t0).unwrap();
+                held.extend(l.wait(l.inflight(&k(i)).load(Relaxed)).map(|w| (w, slot)));
+            }
+        }
+        let waiting = u32::try_from(held.len()).unwrap();
+        assert!((MAX_WAITING - 64..MAX_WAITING).contains(&waiting), "{waiting}");
+        assert!(l.wait(64).is_none());
+        // Another device still gets one, and nobody when all are taken.
+        assert!(l.wait(1).is_some());
+        assert!(!has_room(1, MAX_WAITING, MAX_WAITING));
+        drop(held);
+        assert!(l.wait(64).is_some());
+        assert_eq!(l.waiting.load(Relaxed), 0);
     }
 }
