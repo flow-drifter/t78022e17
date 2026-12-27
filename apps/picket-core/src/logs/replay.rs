@@ -93,17 +93,24 @@ pub const MAX_CANDIDATES: usize = 20_000;
 /// A small LRU with weights: inserting past `cap` (entries) or `max_weight` evicts the least
 /// recently used entries.
 pub struct Lru<K, V> {
-    map: HashMap<K, (V, u64, usize)>,
+    map: HashMap<Arc<K>, (V, u64, usize)>,
+    /// Each entry's key by its last use: the oldest comes first, found without a look at the others.
+    order: BTreeMap<u64, Arc<K>>,
     tick: u64,
     cap: usize,
     max_weight: usize,
     weight: usize,
 }
 
-impl<K: std::hash::Hash + Eq + Clone, V: Clone> Lru<K, V> {
+/// What an [`Lru`] entry takes beyond what its key and value hold on the heap: its places in the map and in
+/// the order, and its key's own allocation.
+const LRU_ENTRY_OVERHEAD: usize = 128;
+
+impl<K: std::hash::Hash + Eq, V: Clone> Lru<K, V> {
     pub fn new(cap: usize, max_weight: usize) -> Self {
         Self {
             map: HashMap::new(),
+            order: BTreeMap::new(),
             tick: 0,
             cap: cap.max(1),
             max_weight,
@@ -112,38 +119,38 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Lru<K, V> {
     }
 
     pub fn get(&mut self, k: &K) -> Option<V> {
-        self.tick = self.tick.wrapping_add(1);
-        let t = self.tick;
-        self.map.get_mut(k).map(|e| {
-            e.1 = t;
-            e.0.clone()
-        })
+        let e = self.map.get_mut(k)?;
+        self.tick += 1;
+        if let Some(key) = self.order.remove(&e.1) {
+            self.order.insert(self.tick, key);
+        }
+        e.1 = self.tick;
+        Some(e.0.clone())
     }
 
     /// Inserts `v` under `k`, evicting the least recently used entries until the cache is within
     /// both bounds. An entry heavier than `max_weight` on its own is refused (and an older value
-    /// under `k` dropped): it never fits, and keeping it would hold the cache above its bound
-    /// (README §2 Bounded). Returns whether `v` is kept.
+    /// under `k` dropped): it never fits, and keeping it would hold the cache above its bound.
+    /// Returns whether `v` is kept.
     pub fn insert(&mut self, k: K, v: V, weight: usize) -> bool {
-        self.tick = self.tick.wrapping_add(1);
-        if weight > self.max_weight {
-            if let Some(old) = self.map.remove(&k) {
+        let k = match self.map.remove_entry(&k) {
+            Some((key, old)) => {
+                self.order.remove(&old.1);
                 self.weight = self.weight.saturating_sub(old.2);
+                key
             }
+            None => Arc::new(k),
+        };
+        if weight > self.max_weight {
             return false;
         }
-        if let Some(old) = self.map.insert(k.clone(), (v, self.tick, weight)) {
-            self.weight = self.weight.saturating_sub(old.2);
-        }
+        self.tick += 1;
+        self.order.insert(self.tick, k.clone());
+        self.map.insert(k, (v, self.tick, weight));
         self.weight = self.weight.saturating_add(weight);
+        // The new entry comes last, and fits on its own.
         while self.map.len() > self.cap || self.weight > self.max_weight {
-            let Some(oldest) = self
-                .map
-                .iter()
-                .filter(|(key, _)| **key != k)
-                .min_by_key(|(_, e)| e.1)
-                .map(|(key, _)| key.clone())
-            else {
+            let Some((_, oldest)) = self.order.pop_first() else {
                 break;
             };
             if let Some(e) = self.map.remove(&oldest) {
@@ -161,7 +168,7 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Lru<K, V> {
 
     /// The entries with their last use (larger is more recent), in no order.
     pub fn entries(&self) -> impl Iterator<Item = (&K, &V, u64)> {
-        self.map.iter().map(|(k, e)| (k, &e.0, e.1))
+        self.map.iter().map(|(k, e)| (&**k, &e.0, e.1))
     }
 
     pub fn len(&self) -> usize {
@@ -175,6 +182,7 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Lru<K, V> {
 
     pub fn clear(&mut self) {
         self.map.clear();
+        self.order.clear();
         self.weight = 0;
     }
 }
@@ -630,8 +638,6 @@ fn pattern_spec_bytes(p: &PatternSpec) -> usize {
         .saturating_add(p.shortcut.as_ref().map_or(0, String::len))
 }
 
-/// Bytes one cached regex entry takes beyond the regex itself (its key and the map entry).
-const REGEX_ENTRY_OVERHEAD: usize = 96;
 /// The share of the pattern budget (1/n) that holds the regexes' search caches grown past their
 /// fresh size, as picket-rules' reference matcher splits its own budget: the rest holds the
 /// regexes with fresh caches.
@@ -701,7 +707,7 @@ impl PatternBudget {
             .as_ref()
             .map_or(0, |r| r.resident_cost())
             .saturating_add(source.len())
-            .saturating_add(REGEX_ENTRY_OVERHEAD);
+            .saturating_add(LRU_ENTRY_OVERHEAD);
         if let Ok(mut c) = self.cache.lock() {
             c.insert(source.to_string(), built.clone(), cost);
         }
@@ -1199,7 +1205,11 @@ impl ReplayCaches {
         }
         let c = self.budget.resident_cost(source);
         if let Ok(mut m) = self.costs.lock() {
-            m.insert(source.to_string(), c, source.len().saturating_add(64));
+            m.insert(
+                source.to_string(),
+                c,
+                source.len().saturating_add(LRU_ENTRY_OVERHEAD),
+            );
         }
         c
     }
@@ -2543,6 +2553,62 @@ mod tests {
         assert_eq!(w.get(&2), Some(2));
     }
 
+    /// Random operations against a plain list, the least recently used entry first.
+    #[test]
+    fn lru_does_as_a_plain_list_does() {
+        use rand::{RngExt as _, SeedableRng as _};
+        for seed in 0..200 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let (cap, max) = (rng.random_range(1..8_usize), rng.random_range(5..40_usize));
+            let mut lru: Lru<u8, u32> = Lru::new(cap, max);
+            let mut list: Vec<(u8, u32, usize)> = Vec::new();
+            for v in 0..400 {
+                let k = rng.random_range(0..12_u8);
+                let at = list.iter().position(|e| e.0 == k);
+                match rng.random_range(0..100) {
+                    0 => {
+                        lru.clear();
+                        list.clear();
+                    }
+                    1..40 => {
+                        let e = at.map(|i| list.remove(i));
+                        list.extend(e);
+                        assert_eq!(lru.get(&k), e.map(|e| e.1), "seed {seed}");
+                    }
+                    _ => {
+                        // Now and then one that is too heavy, or that takes the place of several.
+                        let weight = rng.random_range(0..=max + 2);
+                        if let Some(i) = at {
+                            list.remove(i);
+                        }
+                        if weight <= max {
+                            list.push((k, v, weight));
+                        }
+                        while list.len() > cap || list.iter().map(|e| e.2).sum::<usize>() > max {
+                            list.remove(0);
+                        }
+                        assert_eq!(lru.insert(k, v, weight), weight <= max, "seed {seed}");
+                    }
+                }
+                let mut held: Vec<_> = lru.entries().map(|(k, v, used)| (used, *k, *v)).collect();
+                held.sort_unstable();
+                let held: Vec<_> = held.into_iter().map(|(_, k, v)| (k, v)).collect();
+                let want: Vec<_> = list.iter().map(|e| (e.0, e.1)).collect();
+                assert_eq!(held, want, "seed {seed}");
+                assert_eq!(
+                    lru.weight(),
+                    list.iter().map(|e| e.2).sum::<usize>(),
+                    "seed {seed}"
+                );
+                assert_eq!(
+                    (lru.len(), lru.order.len()),
+                    (list.len(), list.len()),
+                    "seed {seed}"
+                );
+            }
+        }
+    }
+
     fn rule(line: &str) -> Rule {
         match picket_rules::classify::classify_adblock_line(line, false) {
             picket_rules::classify::Line::Items(v) => v
@@ -2605,7 +2671,7 @@ mod tests {
                 .unwrap()
         };
         let src = spec(0).regex().unwrap().into_owned();
-        let per = PatternRegex::build(&src).unwrap().resident_cost() + src.len() + REGEX_ENTRY_OVERHEAD;
+        let per = PatternRegex::build(&src).unwrap().resident_cost() + src.len() + LRU_ENTRY_OVERHEAD;
         assert!(per < picket_rules::matcher::PATTERN_CACHE_GROWTH, "{per}");
         // Room for three regexes (three quarters of the budget): a fourth evicts the least
         // recently used.
