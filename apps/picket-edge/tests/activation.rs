@@ -4069,7 +4069,7 @@ async fn the_running_configs_bundles_stay_loaded_when_the_activation_peak_doesnt
     let reason = f[0]["reason"].as_str().unwrap();
     assert!(
         reason.contains("keeps using a, s, x")
-            && reason.contains("raise memory.bundle_budget_mib to at least")
+            && reason.contains("under Memory, raise Bundles (MiB) to at least")
             && reason.contains("two configs"),
         "{reason}"
     );
@@ -4997,7 +4997,7 @@ async fn shards_swapped_at_once_count_the_shards_they_replace() {
     assert_eq!(f[0]["stage"], "budget", "{f:#?}");
     let reason = f[0]["reason"].as_str().unwrap();
     assert!(
-        reason.contains("would peak at") && reason.contains("raise memory.bundle_budget_mib to at least"),
+        reason.contains("would peak at") && reason.contains("under Memory, raise Bundles (MiB) to at least"),
         "{reason}"
     );
     let served = r.edge.active().bundles.get("b").cloned().unwrap();
