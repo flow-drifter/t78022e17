@@ -1016,16 +1016,20 @@ pub fn start_backfills(state: &SharedState) {
         // At start every alert is looked at: the limit may have been lowered before a restart.
         let mut checked = u32::MAX;
         let mut over: Vec<i64> = Vec::new();
+        // A round is one step for each of up to 256 alerts and goes on after the last one's, so that
+        // a new alert needn't wait until many older ones have everything.
+        let mut after = 0i64;
         loop {
             trim_round(&st, &mut checked, &mut over).await;
             let ids: Vec<i64> = match st
                 .db
-                .read(|c| {
+                .read(move |c| {
                     let mut s = c.prepare(
-                        "SELECT alert_id FROM alert_evidence_rules WHERE backfill_json IS NOT NULL ORDER BY alert_id LIMIT 256",
+                        "SELECT alert_id FROM alert_evidence_rules WHERE backfill_json IS NOT NULL
+                         ORDER BY alert_id <= ?1, alert_id LIMIT 256",
                     )?;
                     let v = s
-                        .query_map([], |r| r.get::<_, i64>(0))?
+                        .query_map([after], |r| r.get::<_, i64>(0))?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                     Ok::<_, anyhow::Error>(v)
                 })
@@ -1062,6 +1066,7 @@ pub fn start_backfills(state: &SharedState) {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     break;
                 };
+                after = id;
                 let failed = match job.await {
                     Ok(Ok(_)) => {
                         failures.remove(&id);
