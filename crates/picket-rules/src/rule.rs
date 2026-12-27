@@ -593,7 +593,8 @@ pub struct Folded {
 pub enum PatternForm {
     /// Text with stars, separators and anchors, matched as it is.
     Text(#[serde(skip)] TextPattern),
-    /// A regex rule: the equivalent Rust regex (`(?i)` included).
+    /// A regex rule: the equivalent Rust regex (`(?i)` included) for ASCII text, which every name and
+    /// address is matched as. Folding the case of a class of all Unicode takes milliseconds.
     Regex(String),
     /// It matches every text; urlfilter skips the regex.
     All,
@@ -614,7 +615,7 @@ impl PatternForm {
         if let Some(text) = TextPattern::new(source) {
             return PatternForm::Text(text);
         }
-        adguard::pattern_rust_regex(source).map_or(PatternForm::Nothing, PatternForm::Regex)
+        adguard::pattern_ascii_regex(source).map_or(PatternForm::Nothing, PatternForm::Regex)
     }
 }
 
@@ -641,7 +642,7 @@ impl PatternSpec {
     /// built when asked for. `None` for a pattern that matches everything or nothing.
     pub fn regex(&self) -> Option<Cow<'_, str>> {
         match &self.form {
-            PatternForm::Text(_) => adguard::pattern_rust_regex(&self.source).ok().map(Cow::Owned),
+            PatternForm::Text(_) => adguard::pattern_ascii_regex(&self.source).ok().map(Cow::Owned),
             PatternForm::Regex(regex) => Some(Cow::Borrowed(regex)),
             PatternForm::All | PatternForm::Nothing => None,
         }

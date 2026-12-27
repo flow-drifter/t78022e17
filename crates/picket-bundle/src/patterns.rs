@@ -1045,12 +1045,12 @@ mod tests {
         let inner = "[ab][^x]{20}c";
         let nested = |open: &str, close: &str, n| format!("{}{inner}{}", open.repeat(n), close.repeat(n));
         let optional = |n| format!("{}a{}{inner}", "(?:$b".repeat(n), "|$c)?".repeat(n));
-        let shared = |n| format!("{0}a|{0}b", ".".repeat(n));
+        let shared = |n| format!("{0}a|{0}b{inner}", ".".repeat(n));
         for (regex, higher) in [
             (nested("(?:a|b", ")", 499), nested("(?:a|b", ")", 500)),
             (nested("(?:a|", ")+", 498), nested("(?:a|", ")+", 499)),
             (nested("(?:a|b", ")*", 332), nested("(?:a|b", ")*", 333)),
-            (shared(999), shared(1_000)),
+            (shared(996), shared(997)),
             // The deepest found: the compiler takes the shared `$` out as a level of its own.
             (optional(332), optional(333)),
         ] {
