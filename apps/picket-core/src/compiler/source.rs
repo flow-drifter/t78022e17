@@ -140,6 +140,16 @@ impl<'a> View<'a> {
         self.pairs.iter().copied()
     }
 
+    /// What this view reads, as text: views with the same find the same rules in the same order.
+    pub fn content(&self) -> entries::Result<String> {
+        let mut out = format!("{:?}", self.spec.purpose);
+        for (feed, run) in self.feeds() {
+            let content = self.entries.content_of(feed, run)?;
+            out.push_str(&format!(" {content:?}:{:?}", self.members.get(feed)));
+        }
+        Ok(out)
+    }
+
     /// Opens a persistent `OrderedEntries` reader across this view's feeds.
     pub fn open_ordered(&self) -> entries::Result<crate::entries::seg::OrderedEntries> {
         self.entries.open_ordered(&self.pairs)

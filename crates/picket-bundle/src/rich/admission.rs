@@ -95,6 +95,12 @@ impl MoreSets {
         }
     }
 
+    /// The most sets that `n` different rules can make, whatever names they are at.
+    pub fn of_any(n: usize) -> MoreSets {
+        let sets = u32::try_from(n).ok().and_then(|n| 1usize.checked_shl(n));
+        MoreSets::of(sets.unwrap_or(usize::MAX), n)
+    }
+
     pub fn and(self, other: MoreSets) -> MoreSets {
         MoreSets {
             sets: self.sets.saturating_add(other.sets),
@@ -425,6 +431,31 @@ mod tests {
             a.offer(&i, false, &rule(i, names));
         }
         a.cut().expect("more than fits")
+    }
+
+    /// However rules are spread over names, they make no more sets than [`MoreSets::of_any`] says.
+    #[test]
+    fn of_any_covers_every_spread() {
+        for n in 0..5u32 {
+            let rules: Vec<RichRule> = (0..n).map(|i| rule(i, 0)).collect();
+            let mut a = RichAdmission::default();
+            // Each combination at a name of its own, for its name and for its address.
+            for set in 0..1u32 << n {
+                for by_address in [false, true] {
+                    for (i, r) in (0..n).zip(&rules).filter(|(i, _)| set >> i & 1 == 1) {
+                        a.offer(&i, by_address, r);
+                        a.note(&format!("n{set}"), by_address, r);
+                    }
+                }
+            }
+            let ((sets, elements), most) = (a.sets(), MoreSets::of_any(n as usize));
+            assert!(sets <= most.sets && elements <= most.elements, "{n}");
+        }
+        // Few enough make no more than fit.
+        let mut a = RichAdmission::default();
+        (0..15).for_each(|i| a.offer(&i, false, &rule(i, 0)));
+        assert!(a.has_room_for(std::iter::empty(), MoreSets::of_any(15)));
+        assert!(!a.has_room_for(std::iter::empty(), MoreSets::of_any(100)));
     }
 
     /// Whatever is admitted can be written, beside the largest entity table; and most of what can be

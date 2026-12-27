@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use picket_bundle::compile::{CompiledPattern, admit_once, class_of, conditions, takes_part};
 use picket_bundle::head::IpPatternClass;
@@ -511,7 +511,7 @@ pub fn entity_candidates_at<'k>(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LeftOutRules {
     /// The entities expanded, when the rules name more than fit; `None`: they all do.
-    entities: Option<BTreeSet<String>>,
+    entities: Option<Arc<BTreeSet<String>>>,
     /// [`super::rich_cut::find`].
     rich_cut: Option<OrderKey>,
 }
@@ -530,7 +530,7 @@ impl LeftOutRules {
     }
 
     /// [`LeftOutRules::of`], taking one from `work` per entry read for the entities; `None` when it
-    /// runs out.
+    /// runs out. What was found for the same content before is not read again.
     pub fn within(
         view: &View<'_>,
         c: &rusqlite::Connection,
@@ -544,8 +544,10 @@ impl LeftOutRules {
             }
             None => super::rich_cut::find(view, c, &LocalByFeed::default(), &mut 0)?,
         };
-        Ok(entities_within(view, c, rich_cut.as_ref(), work)?
-            .map(|entities| LeftOutRules { entities, rich_cut }))
+        // The cut follows from the same content.
+        let known = &view.entries().rich_cuts.entities;
+        let entities = known.or_search(view, || entities_within(view, c, rich_cut.as_ref(), work))?;
+        Ok(entities.map(|entities| LeftOutRules { entities, rich_cut }))
     }
 
     /// False when no rule is left out.
@@ -569,7 +571,7 @@ impl LeftOutRules {
                 .into_iter()
                 .filter(|(order, rich)| {
                     let no_room = self.rich_cut.as_ref().is_some_and(|cut| order >= cut);
-                    let lacks = |fit: &BTreeSet<String>| needed(rich).iter().any(|e| !fit.contains(*e));
+                    let lacks = |fit: &Arc<BTreeSet<String>>| needed(rich).iter().any(|e| !fit.contains(*e));
                     no_room || self.entities.as_ref().is_some_and(lacks)
                 })
                 .map(|(order, _)| order)
@@ -588,7 +590,7 @@ fn entities_within(
     c: &rusqlite::Connection,
     cut: Option<&OrderKey>,
     work: &mut usize,
-) -> anyhow::Result<Option<Option<BTreeSet<String>>>> {
+) -> anyhow::Result<Option<Option<Arc<BTreeSet<String>>>>> {
     let mut bad = 0u64;
     let mut past_work = false;
     let (mut named, mut keys) = (BTreeSet::new(), BTreeSet::new());
@@ -608,6 +610,8 @@ fn entities_within(
     if named.len() <= MAX_ENTITIES_PER_BUNDLE {
         return Ok(Some(None));
     }
+    let large = &view.entries().rich_cuts.large;
+    let _one = large.lock().unwrap_or_else(PoisonError::into_inner);
     let mut copies = SuppressorCopies::default();
     let mut candidates = match entity_candidates_at(view, c, &keys, &mut copies, work, &mut bad) {
         Ok(Some(v)) => v,
@@ -617,7 +621,7 @@ fn entities_within(
     };
     candidates.retain(|(order, _)| cut.is_none_or(|cut| order < cut));
     let (table, refused) = expand_entities(crate::psl::rules_list(), &mut candidates);
-    let fit = (!refused.is_empty()).then(|| table.prefixes().map(str::to_owned).collect());
+    let fit = (!refused.is_empty()).then(|| Arc::new(table.prefixes().map(str::to_owned).collect()));
     Ok(Some(fit))
 }
 

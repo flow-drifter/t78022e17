@@ -207,7 +207,7 @@ async fn a_list_past_the_limit_leaves_the_bundle_building() {
             "{name}: {replay}"
         );
     }
-    // It reads the whole bundle each time.
+    // Explain decides from the feeds' rules.
     for (name, blocks) in [
         (format!("ok.n{}.test", n - 1), false),
         (format!("ok.n{n}.test"), true),
@@ -335,6 +335,76 @@ async fn combinations_of_conditions_take_room() {
         .find(|a| a.dedupe_key.ends_with(":too_many_conditions"))
         .unwrap();
     assert_eq!(alert.details["count"], compiled.past_rich.len());
+}
+
+/// What a bundle leaves out is found once for its feeds as they are, for its build and for every question about a
+/// name. An update of a feed changes it at once, whoever asks first, and an earlier list brings back the earlier
+/// answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_left_out_follows_the_feeds() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    // A bundle expands eight entities. A `$badfilter` rule makes room for the ninth.
+    let entities: String = (0..9)
+        .map(|i| format!("||ent{i}.example^$denyallow=entity{i}.*\n"))
+        .collect();
+    let conditions = "||cond.example^$dnstype=A\n||some.example^\n||some.example^$badfilter,dnstype=AAAA\n";
+    let other = format!("||second.example^\n{conditions}{entities}");
+    let ninth = format!("{other}||ent0.example^$badfilter,denyallow=entity0.*\n||ent0.example^$badfilter\n");
+    // Without its rewrites the long list fits. A larger change would wait to be confirmed.
+    let long = long_list();
+    let short: String = long
+        .split_inclusive('\n')
+        .filter(|l| !l.contains("dnsrewrite="))
+        .collect();
+    set(&lists, &c, "big", &short).await;
+    set(&lists, &c, "other", &other).await;
+    bundle(&c, &["big", "other"]).await;
+    let names = ["second", "cond", "some", "ent0", "ent7", "ent8"].map(|n| format!("{n}.example"));
+    let explained = async || {
+        let mut out = Vec::new();
+        for name in &names {
+            let (st, v) = get(&c, &format!("/bundles/rb/explain?name={name}")).await;
+            assert_eq!(st, 200, "{v}");
+            out.push(v["outcome"] == "block");
+        }
+        out
+    };
+    for (big, other, blocked) in [
+        (&short, &other, [true, true, true, true, true, false]),
+        // `rich.json` is full before the second feed.
+        (&long, &other, [true, false, false, false, false, false]),
+        (&short, &ninth, [true, true, true, false, true, true]),
+        (&short, &other, [true, true, true, true, true, false]),
+    ] {
+        set(&lists, &c, "big", big).await;
+        set(&lists, &c, "other", other).await;
+        for feed in ["big", "other"] {
+            let (_, v) = get(&c, &format!("/feeds/{feed}/status")).await;
+            assert!(v["pending_update"].is_null(), "{feed}: {}", v["pending_update"]);
+        }
+        // More questions at once than there are database readers, beside the build.
+        let asked = futures_util::future::join_all((0..8).map(|_| explained()));
+        let (asked, head) = tokio::join!(asked, build(&c, "rb"));
+        for asked in asked {
+            assert_eq!(asked, blocked, "beside the build");
+        }
+        let head = head.unwrap();
+        let (b, pages, _) = load(&c, &head);
+        let edge = names
+            .each_ref()
+            .map(|name| decide(&b, &pages, &Q::name(name)) == "block");
+        assert_eq!(edge, blocked, "on an edge");
+        assert_eq!(explained().await, blocked, "after the build");
+    }
+
+    // So does a change of the bundle alone: without the names of the long list the rest fits.
+    set(&lists, &c, "big", &long).await;
+    assert_eq!(explained().await, [true, false, false, false, false, false]);
+    let feeds = json!([{"feed": "big", "rule_types": ["ip"]}, {"feed": "other"}]);
+    let def = json!({"id": "rb", "name": "rb", "feeds": feeds});
+    put_entity(&c, "bundles", "rb", def).await;
+    assert_eq!(explained().await, [true, true, true, true, true, false]);
 }
 
 /// A bundle holds 100,000 rules that name an entity. An exception that names one is none of them.
