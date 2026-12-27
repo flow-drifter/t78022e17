@@ -565,8 +565,10 @@ async fn request(core: &Arc<CoreClient>, s: &Arc<CertSlot>, dir: &Path) -> anyho
     if leaf_spki.as_deref() != Some(rcgen::PublicKeyData::subject_public_key_info(&kp).as_slice()) {
         anyhow::bail!("core's certificate is for another key");
     }
-    fsutil::create_dir_all_mode(dir, 0o700)?;
-    store_pair(dir, &s.listener, combined_pem(&key_pem, &chain_pem).as_bytes())?;
+    fsutil::blocking(|| {
+        fsutil::create_dir_all_mode(dir, 0o700)?;
+        store_pair(dir, &s.listener, combined_pem(&key_pem, &chain_pem).as_bytes())
+    })?;
     s.set(ck, describe(&chain));
     tracing::info!("listener {}: new certificate from core", s.listener);
     Ok(())

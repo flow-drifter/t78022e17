@@ -30,6 +30,7 @@ use tokio::time::Instant;
 use super::{ApDeployRecord, ApDeployStateFile, CertRecord, ReconcileCtx, SshAuth};
 use crate::conditions::Source;
 use crate::edge::Edge;
+use crate::fsutil::blocking;
 
 /// How long between two checks. Only a check made after that time counts, not an earlier one for
 /// a restart or another access point; and checks are counted, not time, since clocks jump.
@@ -294,7 +295,7 @@ fn record(ctx: &mut ReconcileCtx<'_>, mac: &str, found: Found, counts: bool) {
         tracing::info!(mac = %mac, "removed picket-unifi-guard from an AP that is no target any more");
         let mut next = ctx.deploy_state.clone();
         next.by_mac.remove(mac);
-        match next.save(ctx.state_path) {
+        match blocking(|| next.save(ctx.state_path)) {
             Ok(()) => *ctx.deploy_state = next,
             Err(e) => {
                 tracing::warn!(error = %crate::diag::cap_chain(&e), "saving former AP guard targets failed");
@@ -325,14 +326,14 @@ fn record(ctx: &mut ReconcileCtx<'_>, mac: &str, found: Found, counts: bool) {
             Found::Removed => {}
         }
     }
-    if let Err(e) = ctx.deploy_state.save(ctx.state_path) {
+    if let Err(e) = blocking(|| ctx.deploy_state.save(ctx.state_path)) {
         tracing::warn!(error = %crate::diag::cap_chain(&e), "saving former AP guard targets failed");
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{Harness, sample_target};
+    use super::super::tests::{Harness, on_both_runtimes, sample_target};
     use super::super::{host_key_alias, upsert_known_host_alias};
     use super::*;
 
@@ -444,8 +445,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_former_target_keeps_its_record_until_the_guard_is_off_it() {
+    #[test]
+    fn a_former_target_keeps_its_record_until_the_guard_is_off_it() {
+        on_both_runtimes(keeps_the_record);
+    }
+
+    async fn keeps_the_record() {
         let (mut h, target) = left_out().await;
         // Its certificate no longer works here, but is kept with the record and its host key, on disk.
         assert!(h.certs.lock().unwrap().by_mac.is_empty());
@@ -496,8 +501,12 @@ mod tests {
     }
 
     /// Else a restart would bring the record back without the host key that reaches its AP.
-    #[tokio::test]
-    async fn a_removal_that_cannot_be_saved_keeps_the_record_for_the_next_check() {
+    #[test]
+    fn a_removal_that_cannot_be_saved_keeps_the_record_for_the_next_check() {
+        on_both_runtimes(fails_to_save_a_removal);
+    }
+
+    async fn fails_to_save_a_removal() {
         let (mut h, target) = left_out().await;
         let changed = [device(|d| d.model = "U6-Pro".into())];
         // A directory in its place: the save's rename fails.
@@ -587,8 +596,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_target_again_gets_its_certificate_back_and_no_removal() {
+    #[test]
+    fn a_target_again_gets_its_certificate_back_and_no_removal() {
+        on_both_runtimes(is_a_target_again);
+    }
+
+    async fn is_a_target_again() {
         let (mut h, target) = left_out().await;
         let cert = h.saved().by_mac[&target.mac]
             .former
