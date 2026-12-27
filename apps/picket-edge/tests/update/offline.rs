@@ -530,8 +530,12 @@ async fn an_update_waits_for_a_stored_config_whose_verdict_set_loads() {
     source.shutdown().await;
     fs::remove_file(d.data.join("releases/pending.json")).unwrap();
 
-    // On restart the config fails to load that set: the edge runs none, not the one before it, and
-    // has no policy an update could keep.
+    // On restart the config fails to load that set, whose files core has lost: the edge runs none, not
+    // the one before it, and has no policy an update could keep.
+    let provider = d.data.join("verdicts/vp");
+    fs::create_dir_all(provider.join("heads")).unwrap();
+    fs::create_dir_all(provider.join("blobs")).unwrap();
+    fs::write(provider.join(format!("heads/{}.json", head.id)), head.bytes).unwrap();
     core.update_only(offer, Value::Null);
     let mut settings = tuning(&d);
     settings.bundles.start_retry = Duration::from_millis(50);
@@ -544,19 +548,11 @@ async fn an_update_waits_for_a_stored_config_whose_verdict_set_loads() {
     fs::remove_file(d.data.join("releases/pending.json")).unwrap();
 
     // With its files there, it comes up by itself, and an update keeps it.
-    let provider = closed.edge.layout.verdicts_dir().join("vp");
-    fs::create_dir_all(provider.join("heads")).unwrap();
-    fs::create_dir_all(provider.join("blobs")).unwrap();
+    // Each in one step: the edge is trying all the while, and deletes a file it finds half written.
     for (id, bytes) in blobs {
-        fs::write(provider.join("blobs").join(id), bytes).unwrap();
+        fs::write(provider.join("new"), bytes).unwrap();
+        fs::rename(provider.join("new"), provider.join("blobs").join(id)).unwrap();
     }
-    // In one step: the edge is trying all the while, and deletes a head it finds half written.
-    fs::write(provider.join("head"), head.bytes).unwrap();
-    fs::rename(
-        provider.join("head"),
-        provider.join(format!("heads/{}.json", head.id)),
-    )
-    .unwrap();
     assert!(wait_until(T, || closed.edge.active().config_hash.as_ref() == Some(&newer)).await);
     assert_eq!(
         update_command(&closed.edge, true).await.unwrap()["handed_off"],
