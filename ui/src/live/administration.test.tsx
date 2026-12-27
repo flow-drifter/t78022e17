@@ -5,6 +5,7 @@ import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { HOME_CA_PEM } from "../../demo/home-ca";
 import { LiveApp } from "./app";
+import { edgeDnsPortDefaults } from "./defaults";
 import { RESTART_SETTING_PATHS, settingRequiresRestart } from "./restart-guidance";
 
 const [ROOT_PEM] = [...HOME_CA_PEM.matchAll(/-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----/g)].map(
@@ -801,5 +802,152 @@ describe("Certificate restart guidance clears when the HTTPS mode is switched ba
     await apply(accessForm, puts);
     expect(puts.at(-1)).toEqual({ web: { tls: "file", cert_file: "/etc/picket/new-cert.pem", key_file: KEY } });
     expect(screen.getByText(TLS_BANNER)).toBeInTheDocument();
+  });
+});
+
+describe("Gateway DNS ports", () => {
+  function openPorts(refuse?: () => unknown, dns: Record<string, unknown> = {}, stored: string[] = []) {
+    let state = adminSettings({ stored });
+    Object.assign(state.settings.edge_dns, dns);
+    const puts: { body: unknown; base: string | null }[] = [];
+    mockApi([
+      { method: "GET", path: "/identity", pure: true, body: () => adminIdentity() },
+      { method: "GET", path: "/settings", pure: true, body: () => state },
+      {
+        method: "PUT",
+        path: "/settings",
+        refuses: true,
+        body: (c: Call) => {
+          puts.push({ body: c.body, base: c.query.get("base_version") });
+          const refused = refuse?.();
+          if (refused) return refused;
+          const { edge_dns } = c.body as { edge_dns: Record<string, number | null> };
+          const next = structuredClone(state);
+          next.version = `v${puts.length + 1}`;
+          for (const [key, port] of Object.entries(edge_dns)) {
+            const path = `edge_dns.${key}`;
+            next.stored = next.stored.filter((k) => k !== path);
+            if (port !== null) next.stored.push(path);
+            Object.assign(next.settings.edge_dns, { [key]: port ?? edgeDnsPortDefaults[key as keyof typeof edgeDnsPortDefaults] });
+          }
+          state = next;
+          return next;
+        },
+      },
+    ]);
+    renderLive("/admin");
+    return puts;
+  }
+  const field = (name: string) => screen.findByLabelText<HTMLInputElement>(name);
+  const apply = (input: HTMLElement) =>
+    fireEvent.click(within(input.closest("section")!).getByRole("button", { name: "Apply Changes" }));
+
+  it("has Core's defaults", () => {
+    const { port, dot_port, doh_port } = openapi.components.schemas.Settings.properties.edge_dns.default;
+    expect(edgeDnsPortDefaults).toEqual({ port, dot_port, doh_port });
+  });
+
+  it("saves only the changed port, says what it means for DNS, and goes back to the default", async () => {
+    const puts = openPorts();
+    const dns = await field("Gateway DNS port");
+    expect(dns).toHaveValue(5335);
+    expect(await field("Gateway DNS over TLS port")).toHaveValue(853);
+    expect(await field("Gateway DNS over HTTPS port")).toHaveValue(9853);
+    for (const port of [5335, 853, 9853]) expect(screen.getByText(`Default: ${port}`)).toBeInTheDocument();
+
+    fireEvent.change(dns, { target: { value: "5400" } });
+    expect(screen.getByText("DNS goes on during the change")).toBeInTheDocument();
+    expect(screen.queryByText("Update devices that use encrypted DNS")).not.toBeInTheDocument();
+    apply(dns);
+    expect(await screen.findByText(/gateways move to the new ports by themselves/)).toBeInTheDocument();
+    expect(puts).toEqual([{ body: { edge_dns: { port: 5400 } }, base: "v1" }]);
+    expect(await field("Gateway DNS port")).toHaveValue(5400);
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset Gateway DNS port to default" }));
+    apply(await field("Gateway DNS port"));
+    await waitFor(() => expect(puts).toHaveLength(2));
+    expect(puts[1]?.body).toEqual({ edge_dns: { port: null } });
+  });
+
+  it("warns about devices when an encrypted DNS port changes, and refuses what isn't a port", async () => {
+    const puts = openPorts();
+    const doh = await field("Gateway DNS over HTTPS port");
+    fireEvent.change(doh, { target: { value: "70000" } });
+    expect(screen.getByText("Update devices that use encrypted DNS")).toBeInTheDocument();
+    expect(screen.queryByText("DNS goes on during the change")).not.toBeInTheDocument();
+    apply(doh);
+    expect((await screen.findAllByText("Gateway DNS over HTTPS port must be between 1 and 65535.")).length).toBeGreaterThan(0);
+    expect(puts).toHaveLength(0);
+  });
+
+  it("warns that DNS stops when an encrypted port takes the one plain DNS uses now", async () => {
+    openPorts();
+    fireEvent.change(await field("Gateway DNS port"), { target: { value: "9853" } });
+    fireEvent.change(await field("Gateway DNS over HTTPS port"), { target: { value: "5335" } });
+    expect(screen.getByText("DNS stops during this change")).toBeInTheDocument();
+    expect(screen.queryByText("DNS goes on during the change")).not.toBeInTheDocument();
+    fireEvent.change(await field("Gateway DNS over HTTPS port"), { target: { value: "9443" } });
+    expect(screen.queryByText("DNS stops during this change")).not.toBeInTheDocument();
+    expect(screen.getByText("DNS goes on during the change")).toBeInTheDocument();
+  });
+
+  it("shows Core's answer at the port that clashes with another", async () => {
+    openPorts(() =>
+      reply(422, {
+        error: {
+          code: "invalid",
+          message: "invalid settings",
+          issues: [
+            {
+              severity: "error",
+              entity: "settings",
+              id: "edge_dns.dot_port",
+              field: null,
+              code: "bad_setting",
+              message: "the edges' DoT port must differ from the edges' DNS port",
+            },
+          ],
+        },
+      }),
+    );
+    const dot = await field("Gateway DNS over TLS port");
+    fireEvent.change(dot, { target: { value: "5335" } });
+    apply(dot);
+    const row = dot.closest("fieldset")!.parentElement!;
+    expect(await within(row).findByText(/must differ from the edges' DNS port/)).toBeInTheDocument();
+    expect(dot).toHaveValue(5335);
+  });
+
+  it("warns also when a reset takes the port plain DNS uses now, and not while encrypted DNS is off", async () => {
+    openPorts(undefined, { port: 9853, doh_port: 9443 }, ["edge_dns.port", "edge_dns.doh_port"]);
+    fireEvent.click(await screen.findByRole("button", { name: "Reset Gateway DNS port to default" }));
+    expect(screen.getByText("DNS goes on during the change")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reset Gateway DNS over HTTPS port to default" }));
+    expect(screen.getByText("DNS stops during this change")).toBeInTheDocument();
+  });
+
+  it("has nothing to say about encrypted DNS while it is off", async () => {
+    openPorts(undefined, { name: " " });
+    fireEvent.change(await field("Gateway DNS port"), { target: { value: "9853" } });
+    fireEvent.change(await field("Gateway DNS over HTTPS port"), { target: { value: "5335" } });
+    expect(screen.getByText("DNS goes on during the change")).toBeInTheDocument();
+    expect(screen.queryByText("DNS stops during this change")).not.toBeInTheDocument();
+    expect(screen.queryByText("Update devices that use encrypted DNS")).not.toBeInTheDocument();
+  });
+
+  it("keeps the edit when the settings changed elsewhere, and saves it over them only when asked", async () => {
+    let refuse = true;
+    const puts = openPorts(() =>
+      refuse ? reply(409, { error: { code: "settings_changed", message: "settings changed elsewhere" } }) : undefined,
+    );
+    const dns = await field("Gateway DNS port");
+    fireEvent.change(dns, { target: { value: "5400" } });
+    apply(dns);
+    const conflict = (await screen.findByText("Settings changed elsewhere")).closest<HTMLElement>("[role=alert]")!;
+    expect(within(conflict).getByText("DNS goes on during the change")).toBeInTheDocument();
+    refuse = false;
+    fireEvent.click(within(conflict).getByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(puts).toHaveLength(2));
+    expect(puts[1]).toEqual({ body: { edge_dns: { port: 5400 } }, base: null });
   });
 });

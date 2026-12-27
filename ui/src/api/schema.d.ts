@@ -3182,8 +3182,8 @@ export type EdgeDnsSettings = {
     name?: string;
     /**
      * The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi
-     * send port 53 there. DNS on the redirected networks stops until each edge's redirects name
-     * a changed port, usually a few seconds.
+     * send port 53 there. After a change an edge answers on the old port too, until its redirects
+     * name the new one, unless DNS over TLS or HTTPS takes the old one.
      */
     port?: number;
 };
@@ -10822,8 +10822,8 @@ export type SettingsPatch = {
         name?: string | null;
         /**
          * The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi
-         * send port 53 there. DNS on the redirected networks stops until each edge's redirects name
-         * a changed port, usually a few seconds.
+         * send port 53 there. After a change an edge answers on the old port too, until its redirects
+         * name the new one, unless DNS over TLS or HTTPS takes the old one.
          */
         port?: number | null;
     };
