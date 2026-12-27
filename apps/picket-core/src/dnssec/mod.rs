@@ -1609,9 +1609,10 @@ pub async fn unavailable_check(state: &SharedState) -> anyhow::Result<()> {
     }
     restamp(state).await?;
     let enabled = state.settings().dnssec.audit.enabled;
+    let clock = state.clock.clone();
     let (oldest, stuck, last) = state
         .db
-        .read(|c| {
+        .read(move |c| {
             let oldest: Option<String> = c.query_row(
                 "SELECT min(first_seen) FROM dnssec_queue WHERE stamped = 1",
                 [],
@@ -1631,8 +1632,8 @@ pub async fn unavailable_check(state: &SharedState) -> anyhow::Result<()> {
                 )
                 .optional()?;
             let last: Option<String> = c.query_row(
-                "SELECT max(at) FROM dnssec_results WHERE outcome IN ('secure', 'insecure', 'bogus')",
-                [],
+                "SELECT max(at) FROM dnssec_results WHERE outcome IN ('secure', 'insecure', 'bogus') AND at <= ?1",
+                [crate::util::ts(&crate::clock::latest(clock.now()))],
                 |r| r.get(0),
             )?;
             Ok::<_, anyhow::Error>((oldest, [unreachable, second], last))
