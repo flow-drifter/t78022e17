@@ -16,8 +16,9 @@
 //!   breaker per upstream. An answer refused for its size alone
 //!   (TC over a stream, a domain's records that don't fit 65,535 bytes; [`Invalid::Encode`], the
 //!   same once Picket has written them again; [`Invalid::TooManyRecords`], too many records in a
-//!   section; [`Invalid::RrsetTooLarge`], an RRset over `limits.max_rrset_records`) or for one
-//!   domain's data (a record whose data isn't in its type's format, a valid record the edge can't decode;
+//!   section; [`Invalid::RrsetTooLarge`], an RRset over `limits.max_rrset_records`;
+//!   [`Invalid::TooManyHints`], more address hints than are checked) or for one domain's data (a
+//!   record whose data isn't in its type's format, a valid record the edge can't decode;
 //!   [`Invalid::leaves_upstream_unjudged`]) fails the
 //!   attempt (counted as invalid, the query moving on) without judging the upstream: the breaker is
 //!   left as it was (no failure, so one large domain can't take a single-upstream group down; no
@@ -1805,7 +1806,8 @@ mod tests {
     }
 
     /// The answer of [`fake_stream_upstream`] to `q`, by the question's first label: `cut`, the
-    /// header and the question with TC set; `mx`, 200 MX records; anything else, one A record.
+    /// header and the question with TC set; `mx`, 200 MX records; `hints`, an HTTPS record with 257
+    /// `ipv4hint` addresses; anything else, one A record.
     fn odd_answer(q: &[u8]) -> Vec<u8> {
         let first = &q[13..13 + usize::from(q[12])];
         let mut a = q[..12 + transport::question_len(q)].to_vec();
@@ -1820,6 +1822,12 @@ mod tests {
                     r.extend_from_slice(&[0xC0, 0x0C]);
                     records.push(r);
                 }
+            }
+            b"hints" => {
+                // Priority 1, target ".", key 4.
+                let mut r = vec![0, 65, 0, 1, 0, 0, 0, 60, 4, 11, 0, 1, 0, 0, 4, 4, 4];
+                r.extend((0..257u16).flat_map(|i| [10, 0, i.to_be_bytes()[0], i.to_be_bytes()[1]]));
+                records.push(r);
             }
             _ => records.push(vec![0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, 1]),
         }
@@ -1854,16 +1862,22 @@ mod tests {
     }
 
     /// An answer whose records don't fit a message, as the upstream says (TC over a stream) or as
-    /// Picket finds when it writes them again, fails its query's attempt alone: the next member is
-    /// asked, and the upstream's health stays as it was. It counts neither as a failure nor as a
-    /// success, and a half-open breaker's probe slot goes back.
+    /// Picket finds when it writes them again, or that holds more address hints than are checked,
+    /// fails its query's attempt alone: the next member is asked, and the upstream's health stays as
+    /// it was. It counts neither as a failure nor as a success, and a half-open breaker's probe slot
+    /// goes back.
     #[tokio::test]
     async fn an_answer_that_does_not_fit_leaves_the_upstream_unjudged() {
         let (odd, good) = (fake_stream_upstream().await, fake_upstream(1, 1).await);
         let mx = long_mx_name();
-        for (name, qtype, reason) in [("cut.example", 1, "tc_stream"), (mx.as_str(), 15, "encode")] {
+        for (name, qtype, reason) in [
+            ("cut.example", 1, "tc_stream"),
+            (mx.as_str(), 15, "encode"),
+            ("hints.example", 65, "too_many_hints"),
+        ] {
             let (logs, _rx) = crate::logs::LogProducer::new("b".into(), Arc::default());
             let pool = UpstreamPool::new(Metrics::new(), Conditions::new(logs));
+            // Without a second member no hedge can answer in the upstream's place.
             let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
                 "edge": {"id": "e-01", "name": "test-edge"},
                 "listeners": [],
@@ -1871,34 +1885,44 @@ mod tests {
                     "u": {"protocol": "tcp", "ip": "127.0.0.1", "port": odd},
                     "v": {"protocol": "udp", "ip": "127.0.0.1", "port": good},
                 },
-                "upstream_groups": {"g": {"upstreams": ["u", "v"], "strategy": "failover"}},
+                "upstream_groups": {
+                    "alone": {"upstreams": ["u"], "strategy": "failover"},
+                    "both": {"upstreams": ["u", "v"], "strategy": "failover"},
+                },
             }))
             .unwrap();
             assert!(pool.configure(&cfg).is_empty());
             let u = Arc::clone(&pool.upstreams.load()[&("u".to_owned(), None)]);
-            let ask = async |name: &str, qtype: u16| {
+            let ask = async |group: &str, name: &str, qtype: u16| {
                 let r = ResolveRequest {
+                    group: pool.group(group).unwrap(),
                     qname: WireName::from_text(name).unwrap(),
                     qtype,
-                    ..request(&pool)
+                    qclass: 1,
+                    do_up: false,
+                    cd: false,
+                    exclude: None,
+                    reject_stale: false,
                 };
-                pool.resolve(&r).await.ok().unwrap().upstream.to_string()
+                let answer = pool.resolve(&r).await;
+                answer.map(|a| a.upstream.to_string()).map_err(|f| f.cause)
             };
             for _ in 0..BREAKER_FAILURES * 2 {
-                assert_eq!(ask(name, qtype).await, "v", "{reason}: the query moved on");
+                assert_eq!(ask("alone", name, qtype).await, Err(Cause::Invalid), "{reason}");
             }
             assert_eq!(
                 u.counters.invalid.get(reason).load(Relaxed),
                 u64::from(BREAKER_FAILURES * 2)
             );
             assert!(u.healthy(), "{reason}: no failure");
-            assert_eq!(ask("ok.example", 1).await, "u", "other names still go to it");
+            assert_eq!(ask("both", name, qtype).await, Ok("v".into()), "{reason}");
 
             // Earlier failures stand.
+            u.breaker.success();
             for _ in 0..BREAKER_FAILURES - 1 {
                 u.breaker.failure(Instant::now());
             }
-            ask(name, qtype).await;
+            assert_eq!(ask("alone", name, qtype).await, Err(Cause::Invalid));
             assert_eq!(u.breaker.lock().failures, BREAKER_FAILURES - 1, "{reason}");
 
             // Half-open: the refused probe gives its slot back, and a valid answer then closes it.
@@ -1906,13 +1930,13 @@ mod tests {
                 .checked_sub(BREAKER_OPEN_MAX + Duration::from_secs(1))
                 .unwrap();
             u.breaker.failure(past);
-            assert_eq!(ask(name, qtype).await, "v");
+            assert_eq!(ask("alone", name, qtype).await, Err(Cause::Invalid));
             assert!(!u.healthy(), "{reason}: not a success");
             assert!(
                 u.breaker.selectable(Instant::now(), BREAKER_OPEN_MAX),
                 "{reason}: the probe slot went back"
             );
-            assert_eq!(ask("ok.example", 1).await, "u");
+            assert_eq!(ask("alone", "ok.example", 1).await, Ok("u".into()));
             assert!(u.healthy());
         }
     }
