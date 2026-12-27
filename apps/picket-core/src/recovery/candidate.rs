@@ -176,7 +176,9 @@ fn validate_in(
         .into_iter()
         .filter(|i| {
             i.severity == crate::config::validate::Severity::Error
-                && (i.code.starts_with("unknown_") || i.code == "bad_config")
+                && (i.code.starts_with("unknown_")
+                    // Core names files after bundle and profile ids.
+                    || matches!(i.code.as_str(), "bad_config" | "bad_id" | "bad_profile_id"))
         })
         .take(10)
         .map(|i| {
@@ -362,6 +364,7 @@ fn index_rows(c: &Connection, index_path: &Path, entries: u64) -> Result<(), Ref
 /// Every file name a store row holds is a plain name, a damaged store's too: a rebuild or repair
 /// joins each to its store's directory and unlinks it, while the checks of [`index_rows`] that
 /// match names against the unpacked files skip a damaged store's (its files may be missing).
+/// So is every browser list's target: a start removes the lists of one that is gone.
 /// A damaged key set's lists name at most `entries` files in all, as many as an archive holds.
 fn plain_names(c: &Connection, entries: u64) -> Result<(), Refusal> {
     let mut st = c.prepare("SELECT dir, file FROM feed_segments")?;
@@ -385,6 +388,18 @@ fn plain_names(c: &Connection, entries: u64) -> Result<(), Refusal> {
             return Err(invalid(format!(
                 "the backup's key set {dir} names a file \"{}\", which isn't a plain file name",
                 diagnostic_id(&f.file)
+            )));
+        }
+    }
+    // Core's own backups leave this table empty.
+    let mut st = c.prepare("SELECT target FROM browser_lists")?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let target: String = r.get(0)?;
+        if !archive::plain_name(&target) {
+            return Err(invalid(format!(
+                "the backup names a browser list \"{}\", which isn't a plain file name",
+                diagnostic_id(&target)
             )));
         }
     }

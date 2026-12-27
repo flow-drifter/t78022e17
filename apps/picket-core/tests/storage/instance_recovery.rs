@@ -1154,6 +1154,34 @@ async fn invalid_backups_are_refused_and_change_nothing() {
         repack(&d, &m, |_| {}),
         "isn't a plain file name",
     ));
+    // The ids and list targets that name browser list files: a start writes `lists/<bundle>.txt` and
+    // `lists/profiles/<profile>.txt`, and removes the files of a target it no longer has.
+    for (what, sql, want) in [
+        (
+            "bundle id",
+            "INSERT INTO bundles(id, name, purpose, max_shard_keys) VALUES ('../../escape', 'x', 'block', 1)",
+            "is not a valid id",
+        ),
+        (
+            "profile id",
+            "INSERT INTO profiles SELECT '../../escape', 'x', 'escape', 0, body_json, intent_json FROM profiles LIMIT 1",
+            "is not a profile id",
+        ),
+        (
+            "browser list target",
+            "INSERT INTO browser_lists(path, kind, target, blake3, written_at, version)
+             VALUES ('lists/x.txt', 'all', '../../../escape', 'x', 'now', '1')",
+            "isn't a plain file name",
+        ),
+    ] {
+        let (d, m) = fresh(what);
+        let n = rusqlite::Connection::open(d.join("data/core.db"))
+            .unwrap()
+            .execute(sql, [])
+            .unwrap();
+        assert_eq!(n, 1, "{what}");
+        cases.push((what, repack(&d, &m, |_| {}), want));
+    }
     // A damaged database.
     let (d, m) = fresh("db");
     {
