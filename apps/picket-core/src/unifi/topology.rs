@@ -11,9 +11,10 @@
 //! - **Retention** (`crate::retention`): rows older than the query-log window go, except each
 //!   MAC's last one before it (its state at the window's start), its last snapshot, its last
 //!   connected one and the last place it was connected at, while the MAC is still in use: it has
-//!   rows in the window, or it is connected and the site's topology is still collected. A switch
-//!   port's last snapshot before the window stays while a history row needs its label, and with
-//!   it its MAC's last row. Nothing else outlives the window but the contexts alerts keep.
+//!   rows in the window, or it is connected, the site's complete reads list it and the site's
+//!   topology is still collected. A switch port's last snapshot before the window stays while a
+//!   history row needs its label, and with it its MAC's last row. Nothing else outlives the window but
+//!   the contexts alerts keep.
 //! - **Generations**: a batch is stored only under the controller generation in force when it
 //!   arrives (checked in the storing transaction), and rows, spans and gaps keep it. Every join
 //!   stays within one generation, so a new controller reusing site and MAC ids never joins
