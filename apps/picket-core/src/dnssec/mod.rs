@@ -568,7 +568,7 @@ fn admit_record(
         admit_validation(tx, cx, r, kind, &rec, ts_ms, acc)?;
     }
     if let Some(addrs) = sink {
-        admit_sinkhole(tx, cx, r, addrs, &rec, acc)?;
+        admit_crosscheck(tx, cx, r, crosscheck::Check::Sinkhole, addrs, &rec, acc)?;
     }
     Ok(())
 }
@@ -625,7 +625,7 @@ fn admit_validation(
                 && cx.cc_negative
                 && candidate::negative_candidate(&r.rcode, &r.qtype, candidate::nodata(r))
             {
-                admit_negative_record(tx, cx, r, rec, acc)?;
+                admit_crosscheck(tx, cx, r, crosscheck::Check::Negative, &[], rec, acc)?;
             }
             if o == Outcome::Bogus
                 && let Some(n) = join_bogus_in(
@@ -658,46 +658,13 @@ fn admit_validation(
     Ok(())
 }
 
-/// Queues the negative cross-check of a record that took a known Insecure result.
-fn admit_negative_record(
+/// Queues a record's cross-check: a negative answer (one that took a known Insecure result) or a
+/// sinkhole address.
+fn admit_crosscheck(
     tx: &rusqlite::Transaction<'_>,
     cx: &AdmitCtx,
     r: &Rec,
-    rec: &RecRef,
-    acc: &mut Admitting,
-) -> anyhow::Result<()> {
-    let res = crosscheck::admit_in(
-        tx,
-        &crosscheck::Flag {
-            check: crosscheck::Check::Negative,
-            qname: &r.qname,
-            qtype: &r.qtype,
-            rcode: &r.rcode,
-            addrs: vec![],
-            rec: rec.clone(),
-            carried: None,
-        },
-        &cx.now_s,
-        cx.cc_from.as_deref(),
-        &mut acc.cc_sizes,
-    )?;
-    if res == crosscheck::Admitted::Queued {
-        acc.queued = true;
-        acc.newly.crosscheck += 1;
-    }
-    if res == crosscheck::Admitted::Dropped {
-        acc.counts.push(crosscheck::count("negative", "dropped", cx.now));
-        acc.counts
-            .push(crate::queues::DropReason::Full.metric("crosscheck", cx.now, 1.0));
-    }
-    Ok(())
-}
-
-/// Queues a record's sinkhole cross-check.
-fn admit_sinkhole(
-    tx: &rusqlite::Transaction<'_>,
-    cx: &AdmitCtx,
-    r: &Rec,
+    check: crosscheck::Check,
     addrs: &[std::net::IpAddr],
     rec: &RecRef,
     acc: &mut Admitting,
@@ -705,7 +672,7 @@ fn admit_sinkhole(
     let res = crosscheck::admit_in(
         tx,
         &crosscheck::Flag {
-            check: crosscheck::Check::Sinkhole,
+            check,
             qname: &r.qname,
             qtype: &r.qtype,
             rcode: &r.rcode,
@@ -722,7 +689,8 @@ fn admit_sinkhole(
         acc.newly.crosscheck += 1;
     }
     if res == crosscheck::Admitted::Dropped {
-        acc.counts.push(crosscheck::count("sinkhole", "dropped", cx.now));
+        acc.counts
+            .push(crosscheck::count(check.as_str(), "dropped", cx.now));
         acc.counts
             .push(crate::queues::DropReason::Full.metric("crosscheck", cx.now, 1.0));
     }
