@@ -141,8 +141,9 @@ pub enum Mode {
     Reassert,
 }
 
-/// How long to keep watching a network whose redirect left `desired.redirect` so we flush
-/// port-53 conntrack as soon as UniFi removes its DNAT rule.
+/// How long a network whose redirect left `desired.redirect` keeps the short interval between passes, for
+/// a flush of port-53 conntrack as soon as UniFi removes its DNAT rule. It is watched after that too: a
+/// client that keeps using its socket renews the old mapping, however late the rule goes.
 const REMOVED_REDIRECT_WATCH: Duration = Duration::from_secs(300);
 /// How long a pending port-53 conntrack flush is tried on every pass, and waits for its
 /// interface to hold a client subnet (Linux's default `nf_conntrack_udp_timeout_stream`).
@@ -238,8 +239,8 @@ pub struct Engine<B: Backend> {
     /// `None` when missing), used to detect bind/unbind/port-move/portal transitions for conntrack flush.
     redirect_seen: BTreeMap<(Family, String), Option<SeenRedirect>>,
     /// Recently-unbound interfaces that were previously redirected to `port`, watched in `nat`
-    /// until UniFi removes the DNAT rule (or `REMOVED_REDIRECT_WATCH` elapses) so conntrack is
-    /// flushed after rule removal rather than before.
+    /// until UniFi removes the DNAT rule so conntrack is flushed after rule removal rather than
+    /// before. Not saved: a helper that restarts in between flushes nothing.
     removed_redirects: BTreeMap<(Family, String), (u16, Duration)>,
     /// Port-53 conntrack flushes waiting on gateway addresses, interface subnets, or a
     /// succeeding `conntrack -D` call. Only one whose interface has held no subnet for
@@ -1363,7 +1364,8 @@ impl<B: Backend> Engine<B> {
         marks: &BTreeMap<Family, Result<Marks, String>>,
         now: Duration,
     ) {
-        if self.removed_redirects.is_empty() {
+        // The local bypass takes the queries before UniFi's rule, which then looks gone.
+        if self.removed_redirects.is_empty() || self.dns_bypass || self.bypass_unsettled {
             return;
         }
         let Some((_, addrs)) = self.addrs.as_ref().filter(|(at, _)| *at == now) else {
@@ -1373,8 +1375,12 @@ impl<B: Backend> Engine<B> {
         let mut done = Vec::new();
         let mut flush = Vec::new();
         for ((f, iface), &(port, since)) in &self.removed_redirects {
-            if now.saturating_sub(since) >= REMOVED_REDIRECT_WATCH {
-                done.push((*f, iface.clone()));
+            // Without an address there is nothing to flush, and a rule for the one it had looks gone. A watch
+            // that isn't new ends then: the interface may have left, and another network get its name.
+            if !addrs.iter().any(|a| a.ifname == *iface) {
+                if now.saturating_sub(since) >= REMOVED_REDIRECT_WATCH {
+                    done.push((*f, iface.clone()));
+                }
                 continue;
             }
             let Some((_, table)) = tables.iter().find(|(tf, _)| tf == f) else {
@@ -2029,7 +2035,10 @@ impl<B: Backend> Engine<B> {
             && rep.pending.is_empty()
             && !self.persist_due
             && !self.bypass_unsettled
-            && self.removed_redirects.is_empty()
+            && self
+                .removed_redirects
+                .values()
+                .all(|(_, since)| now.saturating_sub(*since) >= REMOVED_REDIRECT_WATCH)
             // One tried only now and then doesn't keep the short interval.
             && self.pending_conntrack_flushes.values().all(|e| e.stuck.is_some());
         let cond = self.conditions();

@@ -15,6 +15,7 @@ use picket_edge_helper::iptables::exec::parse_ip_addr_json;
 use picket_edge_helper::iptables::{Family, TableName};
 use picket_helper_api::FwMode;
 use picket_helper_api::helper::{AFTER_SIGN_IN, ApplyRequest, Conditions, RedirectCheck};
+use std::time::Duration;
 
 const RULE: &str = "-A UBIOS_PREROUTING_JUMP -m mark --mark 0x80000000/0x80000000 -j UBIOS_REDIRECTOR\n";
 
@@ -271,6 +272,67 @@ fn a_removed_redirect_is_watched_past_an_unreadable_table() {
     g.b.set_table(Family::V4, TableName::Nat, "-P PREROUTING ACCEPT\n");
     g.e.pass(Mode::Reassert);
     assert_eq!(g.b.st().conntrack_flushes.len(), 1);
+}
+
+/// UniFi takes its rule away late (it was away or busy): the old port-53 connections are flushed
+/// then all the same, as a client that keeps its socket stays on the old mapping otherwise.
+#[test]
+fn a_removed_redirect_is_flushed_when_unifi_removes_its_rule_late() {
+    for (late, settled) in [(200, false), (300, true), (86_400, true)] {
+        let late = Duration::from_secs(late);
+        let mut g = gateway(RULE);
+        g.apply(&check(&["br0"], 5335));
+        g.b.st().conntrack_flushes.clear();
+        g.apply(&req(&[("br0", FwMode::Enforce)]));
+        g.b.advance(late);
+        g.e.pass(Mode::Reassert);
+        assert!(g.b.st().conntrack_flushes.is_empty(), "the rule is still there");
+        assert_eq!(g.e.settled(), settled, "after {late:?}");
+        g.b.set_table(Family::V4, TableName::Nat, "-P PREROUTING ACCEPT\n");
+        g.e.pass(Mode::Reassert);
+        g.e.pass(Mode::Reassert);
+        assert_eq!(g.b.st().conntrack_flushes.len(), 1, "rule gone after {late:?}");
+    }
+}
+
+/// A rule that only looks gone, as the bypass takes the queries before it or the network has no address for
+/// a moment, ends no watch. A network that is gone does.
+#[test]
+fn a_removed_redirect_is_watched_through_the_bypass_and_a_lost_address() {
+    let watched = || {
+        let mut g = gateway(RULE);
+        g.apply(&check(&["br0"], 5335));
+        g.b.st().conntrack_flushes.clear();
+        g.apply(&req(&[("br0", FwMode::Enforce)]));
+        g
+    };
+    let flushed_once_gone = |g: &mut Env| {
+        g.b.st().conntrack_flushes.clear();
+        g.b.set_table(Family::V4, TableName::Nat, "-P PREROUTING ACCEPT\n");
+        g.e.pass(Mode::Reassert);
+        let flushes = g.b.st().conntrack_flushes.len();
+        flushes == 1
+    };
+    let mut g = watched();
+    for on in [true, false] {
+        g.e.dns_bypass(on);
+        g.e.pass(Mode::Reassert);
+    }
+    assert!(flushed_once_gone(&mut g), "after the bypass");
+
+    for (secs, watched_still) in [(60, true), (300, false)] {
+        let mut g = watched();
+        let addrs = std::mem::take(&mut g.b.st().addrs);
+        g.b.advance(Duration::from_secs(secs));
+        g.e.pass(Mode::Reassert);
+        g.b.st().addrs = addrs;
+        g.e.pass(Mode::Reassert);
+        assert_eq!(
+            flushed_once_gone(&mut g),
+            watched_still,
+            "without an address for {secs} s"
+        );
+    }
 }
 
 /// The redirect stays known while a table can't be read: a network unbound in that time is still
