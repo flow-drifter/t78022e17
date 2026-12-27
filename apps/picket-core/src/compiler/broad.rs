@@ -12,6 +12,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
 use anyhow::Result;
@@ -25,17 +26,21 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::guard::{Breadth, Identity, breadth, exempted, public_suffix_names};
-use super::source::{LocalByFeed, MAX_LOCAL_EXCEPTIONS, Row, View, badfilter_effects};
+use super::source::{LocalByFeed, MAX_LOCAL_EXCEPTIONS, Row, View, badfilter_effects, standing_rows};
 use super::spec::{self, Member, Runs, Spec};
 use crate::config::model::{BundlePurpose, Mode, Tier};
 use crate::config::{EntityKind, Op, Proposed, SaveOpts};
 use crate::entries::Entries;
 use crate::entries::seg::OrderedEntries;
 use crate::feeds::types::IngestParams;
+use crate::logs::replay::row_bytes;
 use crate::state::AppState;
 
 /// Rules a review lists; its total counts them all.
 pub const REVIEW_RULES: usize = 50;
+/// Bytes of rules a review holds beside the exceptions, approximately: about 85,000 without conditions. A list made for it can have
+/// millions of broad blocks, or long conditions on each.
+const REVIEW_BYTES: usize = 64 << 20;
 /// IP rules one read of the scan takes.
 const IP_PAGE: usize = 20_000;
 
@@ -54,38 +59,17 @@ pub struct BroadBlock {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct BroadReview {
     pub total: usize,
+    /// There are more rules than a review holds: there may be more broad blocks, and some of these may be
+    /// cancelled.
+    pub more: bool,
     /// The first [`REVIEW_RULES`] of them.
     pub rules: Vec<BroadBlock>,
 }
 
-/// The keys one label below `parent` (every top-level key when empty) that a feed lists something
-/// at or below, skipping over what is below each.
-fn children(
-    src: &mut OrderedEntries,
-    dns: &[bool],
-    parent: &str,
-    out: &mut BTreeSet<String>,
-) -> crate::entries::Result<()> {
-    let (base, end) = if parent.is_empty() {
-        (String::new(), char::MAX.to_string())
-    } else {
-        // `/` follows `.` in byte order: the end of what is below `parent`.
-        (format!("{parent}."), format!("{parent}/"))
-    };
-    let mut after = base.clone();
-    while let Some(key) = src.keys_between_filtered(dns, None, &after, &end, 1)?.pop() {
-        let label = key.get(base.len()..).and_then(|r| r.split('.').next());
-        let child = format!("{base}{}", label.unwrap_or_default());
-        after = if key == child { key } else { format!("{child}/") };
-        out.insert(child);
-    }
-    Ok(())
-}
-
 /// The rules among `rows` that block broadly and that neither a `$badfilter` nor the exceptions
 /// `local` holds of their feed cancel whole.
-fn in_force(isolate_feeds: bool, local: Option<&LocalByFeed>, rows: Vec<Row>) -> Vec<Row> {
-    let effects = badfilter_effects(isolate_feeds, &rows);
+fn in_force(local: Option<&LocalByFeed>, rows: Vec<Row>) -> Vec<Row> {
+    let effects = badfilter_effects(true, &rows);
     rows.into_iter()
         .zip(effects)
         .filter(|(r, e)| {
@@ -111,70 +95,138 @@ fn matters(rule: &Rule) -> bool {
     Suppressor::of(rule).is_unconditional() && breadth(&target()).is_some()
 }
 
-/// The rules with a name that matter, read at the keys that can be broad alone (the top-level ones
-/// and the public suffixes), so a feed's size hardly counts.
-fn named(view: &View<'_>) -> Result<Vec<Row>> {
-    let mut bad = 0u64;
-    let mut rows: Vec<Row> = Vec::new();
+/// Calls `f` with the rules at each name that can be broad alone, until it breaks: the top-level
+/// ones and the public suffixes, so a feed's size hardly counts. Under a wildcard of the public suffix list
+/// (`*.ck`) every name is one, so a feed can have any number of them.
+fn named(view: &View<'_>, f: &mut dyn FnMut(Vec<Row>) -> Result<ControlFlow<()>>) -> Result<()> {
     let dns = view.dns_mask();
-    if dns.contains(&true) {
-        let mut src = view.open_ordered()?;
-        let (names, wildcards) = public_suffix_names();
-        let mut keys: BTreeSet<String> = names.iter().chain(wildcards).map(|n| reverse_dotted(n)).collect();
-        children(&mut src, &dns, "", &mut keys)?;
-        for parent in wildcards {
-            children(&mut src, &dns, &reverse_dotted(parent), &mut keys)?;
-        }
-        for key in &keys {
-            rows.extend(
-                view.key_rules_ordered(&mut src, key, &mut bad)?
-                    .into_iter()
-                    .filter(|r| matters(&r.rule)),
-            );
+    if !dns.contains(&true) {
+        return Ok(());
+    }
+    let mut src = view.open_ordered()?;
+    let mut at = |src: &mut OrderedEntries, key: &str| -> Result<ControlFlow<()>> {
+        f(view.key_rules_ordered(src, key, &mut 0)?)
+    };
+    let (names, wildcards) = public_suffix_names();
+    let listed: BTreeSet<String> = names.iter().chain(wildcards).map(|n| reverse_dotted(n)).collect();
+    for key in &listed {
+        if at(&mut src, key)?.is_break() {
+            return Ok(());
         }
     }
-    Ok(rows)
+    let parents: BTreeSet<String> = wildcards.iter().map(|n| reverse_dotted(n)).collect();
+    for parent in std::iter::once(String::new()).chain(parents) {
+        // Each key one label below `parent`, skipping over what is below it.
+        let (base, end) = if parent.is_empty() {
+            (String::new(), char::MAX.to_string())
+        } else {
+            // `/` follows `.` in byte order: the end of what is below `parent`.
+            (format!("{parent}."), format!("{parent}/"))
+        };
+        let mut after = base.clone();
+        while let Some(key) = src.keys_between_filtered(&dns, None, &after, &end, 1)?.pop() {
+            let label = key.get(base.len()..).and_then(|r| r.split('.').next());
+            let child = format!("{base}{}", label.unwrap_or_default());
+            // The feed's rules at `child` come before those below it.
+            if key == child && !listed.contains(&child) && at(&mut src, &child)?.is_break() {
+                return Ok(());
+            }
+            after = if key == child { key } else { format!("{child}/") };
+        }
+    }
+    Ok(())
 }
 
-/// The rules of `view` that matter to a review.
-fn candidates(c: &Connection, view: &View<'_>) -> Result<Vec<Row>> {
+/// What a review still holds of the rules that matter ([`REVIEW_BYTES`]).
+struct Room {
+    left: usize,
+    /// Some didn't fit.
+    full: bool,
+}
+
+impl Room {
+    fn new() -> Room {
+        Room {
+            left: REVIEW_BYTES,
+            full: false,
+        }
+    }
+
+    /// True when `row` fits, with its line's text `raw`.
+    fn holds(&mut self, row: &Row, raw: &str) -> bool {
+        let left = self.left.checked_sub(row_bytes(row).saturating_add(raw.len()));
+        self.full |= left.is_none();
+        self.left = left.unwrap_or(0);
+        left.is_some()
+    }
+}
+
+/// The rules of `view` that matter to a review, as many as there is `room` for.
+fn candidates(c: &Connection, view: &View<'_>, room: &mut Room) -> Result<Vec<Row>> {
     let mut bad = 0u64;
-    let mut rows = named(view)?;
+    let mut rows: Vec<Row> = Vec::new();
+    let mut take = |rows: &mut Vec<Row>, found: Vec<Row>| {
+        for r in found.into_iter().filter(|r| matters(&r.rule)) {
+            if !room.holds(&r, "") {
+                return ControlFlow::Break(());
+            }
+            rows.push(r);
+        }
+        ControlFlow::Continue(())
+    };
+    named(view, &mut |found| Ok(take(&mut rows, found)))?;
     // Past the cap no build takes them.
-    if let Ok(patterns) = view.patterns(c, view.pattern_cap(), &mut bad)? {
-        rows.extend(patterns.into_iter().filter(|r| matters(&r.rule)));
+    if let Ok(patterns) = view.patterns(c, view.pattern_cap(), &mut bad)?
+        && take(&mut rows, patterns).is_break()
+    {
+        return Ok(rows);
     }
     for (feed, _) in view.feeds() {
         let mut cursor = None;
         loop {
             let (page, next) = view.ip_page(c, feed, cursor.as_ref(), IP_PAGE, &mut bad)?;
-            rows.extend(page.into_iter().filter(|r| matters(&r.rule)));
+            if take(&mut rows, page).is_break() {
+                return Ok(rows);
+            }
             match next {
                 Some(n) => cursor = Some(n),
                 None => break,
             }
         }
     }
-    // An address rule is read at its key too.
-    rows.sort_by(|a, b| a.order.cmp(&b.order));
-    rows.dedup_by(|a, b| a.order == b.order);
     Ok(rows)
 }
 
-/// The broad blocks among `rows`, rules of `view`, in force there.
-fn broad_blocks(c: &Connection, view: &View<'_>, rows: Vec<Row>) -> Result<Vec<Row>> {
-    if !rows.iter().any(|r| breadth(&r.rule).is_some()) {
-        return Ok(Vec::new());
-    }
-    let local = view.local_exceptions(c, &mut 0)?.map(|(local, _)| local);
-    Ok(in_force(view.spec.isolates_feeds(), local.as_ref(), rows))
+/// The exceptions of `view`'s feeds, as its build applies them.
+fn exceptions_of(c: &Connection, view: &View<'_>) -> Result<Option<LocalByFeed>> {
+    Ok(view.local_exceptions(c, &mut 0)?.map(|(local, _)| local))
 }
 
-/// The blocks of `after` that `before` doesn't have.
-fn gained<'a>(before: &[Row], after: &'a [Row]) -> Vec<&'a Row> {
-    let before: HashSet<Identity> = before.iter().map(Identity::from_row).collect();
-    let new = |r: &&Row| !before.contains(&Identity::from_row(r));
-    after.iter().filter(new).collect()
+/// The broad blocks of `after` that aren't in force in `before`, whose feeds have the exceptions `local`.
+fn gained<'a>(
+    c: &Connection,
+    before: &View<'_>,
+    local: Option<&LocalByFeed>,
+    after: &'a [Row],
+) -> Result<Vec<&'a Row>> {
+    let place = |r: &'a Row| (r.feed.as_str(), r.order.key.as_str());
+    let mut rows: Vec<&Row> = after.iter().collect();
+    rows.sort_by_key(|r| place(r));
+    let mut out = Vec::new();
+    for at in rows.chunk_by(|a, b| place(a) == place(b)) {
+        let Some((feed, key)) = at.first().map(|r| place(r)) else {
+            continue;
+        };
+        let stored = before.stored_at(c, key, Some(feed), &mut 0)?;
+        let old: HashSet<Identity> = in_force(local, stored).iter().map(Identity::from_row).collect();
+        out.extend(
+            at.iter()
+                .copied()
+                .filter(|r| !old.contains(&Identity::from_row(r))),
+        );
+    }
+    out.sort_by(|a, b| a.order.cmp(&b.order));
+    Ok(out)
 }
 
 /// True when a change of `rule`, an exception or a `$badfilter` rule on one, may put a broad block
@@ -196,47 +248,51 @@ pub(super) fn may_lift(rule: &Rule) -> bool {
     })
 }
 
-/// The broad blocks with a name of member `m` in force at the runs `new` that weren't at `old`.
+/// Calls `f` with each broad block with a name of member `m` that its exceptions cancelled whole at the runs
+/// `old` and that is in force at `new`. One that the feed or a `$badfilter` rule brings back is a changed rule,
+/// which the build reads.
 pub(super) fn lifted(
     c: &Connection,
     entries: &Entries,
     spec: &Spec,
     m: &Member,
     (old, new): (&Runs, &Runs),
-) -> Result<Vec<Row>> {
+    f: &mut dyn FnMut(&Row),
+) -> Result<()> {
     let alone = Spec {
         members: vec![m.clone()],
         ..spec.clone()
     };
-    let at = |runs: &Runs| {
-        let view = View::new(entries, &alone, runs);
-        broad_blocks(c, &view, named(&view)?)
-    };
-    let after = at(new)?;
-    if after.is_empty() {
-        return Ok(after);
-    }
-    Ok(gained(&at(old)?, &after).into_iter().cloned().collect())
+    let (before, after) = (View::new(entries, &alone, old), View::new(entries, &alone, new));
+    let (was, now) = (exceptions_of(c, &before)?, exceptions_of(c, &after)?);
+    let mut old_rules = before.open_ordered()?;
+    named(&after, &mut |rows| {
+        let mut rows = in_force(now.as_ref(), rows);
+        rows.retain(|r| exempted(was.as_ref(), &r.feed, &r.rule));
+        if let Some(key) = rows.first().map(|r| &r.order.key) {
+            let stored = before.key_rules_ordered(&mut old_rules, key, &mut 0)?;
+            let cancelled: HashSet<Identity> = standing_rows(true, stored)
+                .iter()
+                .map(Identity::from_row)
+                .collect();
+            rows.retain(|r| cancelled.contains(&Identity::from_row(r)));
+        }
+        rows.iter().for_each(&mut *f);
+        Ok(ControlFlow::Continue(()))
+    })
 }
 
-/// The blocks of `after` that `before` doesn't have, `text` giving a rule's line.
+/// The review of `gained`, `text` giving a rule's line. `more`: [`BroadReview::more`].
 fn review(
-    before: &[Row],
-    after: &[Row],
+    gained: &[&Row],
+    more: bool,
     mut text: impl FnMut(&Row) -> Result<(String, Option<i64>)>,
 ) -> Result<Option<BroadReview>> {
-    let mut out = BroadReview {
-        total: 0,
-        rules: Vec::new(),
-    };
-    for row in gained(before, after) {
-        let Some(breadth) = breadth(&row.rule) else {
-            continue;
-        };
-        out.total += 1;
-        if out.rules.len() < REVIEW_RULES {
+    let mut rules = Vec::new();
+    for row in gained.iter().take(REVIEW_RULES) {
+        if let Some(breadth) = breadth(&row.rule) {
             let (rule, line) = text(row)?;
-            out.rules.push(BroadBlock {
+            rules.push(BroadBlock {
                 feed: row.feed.clone(),
                 rule,
                 line,
@@ -244,7 +300,8 @@ fn review(
             });
         }
     }
-    Ok((out.total > 0).then_some(out))
+    let total = gained.len();
+    Ok((total > 0 || more).then_some(BroadReview { total, more, rules }))
 }
 
 /// The broad blocks bundle `id` would gain by `body`, its proposed definition: those of the
@@ -284,10 +341,12 @@ pub async fn review_bundle(
         .read(move |c| {
             let snapshot = spec::snapshot(&entries, &new);
             let view = View::new(&entries, &new, &snapshot.runs);
-            let after = broad_blocks(c, &view, candidates(c, &view)?)?;
-            let view_before = View::new(&entries, &old, &snapshot.runs);
-            let before = broad_blocks(c, &view_before, candidates(c, &view_before)?)?;
-            review(&before, &after, |r| Ok(view.raw_of(c, r)?.unwrap_or_default()))
+            let mut room = Room::new();
+            let rows = candidates(c, &view, &mut room)?;
+            let after = in_force(exceptions_of(c, &view)?.as_ref(), rows);
+            let before = View::new(&entries, &old, &snapshot.runs);
+            let gained = gained(c, &before, exceptions_of(c, &before)?.as_ref(), &after)?;
+            review(&gained, room.full, |r| Ok(view.raw_of(c, r)?.unwrap_or_default()))
         })
         .await?;
     Ok(found)
@@ -336,9 +395,10 @@ pub(crate) async fn review_feed(
         .filter(|t| params.mode(*t) == Mode::Aggregate)
         .collect();
     let (feed, now, p) = (id.to_string(), state.clock.now(), params.clone());
-    let parsed = tokio::task::spawn_blocking(move || -> Result<ByIdentity> {
+    let (parsed, room) = tokio::task::spawn_blocking(move || -> Result<(ByIdentity, Room)> {
         // One per rule, at its first line, as the feed stores it.
         let mut out = ByIdentity::default();
+        let mut room = Room::new();
         let mut exceptions = 0usize;
         let open = || std::fs::File::open(&file).map(std::io::BufReader::new);
         crate::feeds::ingest::kept_rules(open, &p, now, |e| {
@@ -353,27 +413,30 @@ pub(crate) async fn review_feed(
                 row.order.line_no = line;
                 row.order.value_json = row.rule.value_json();
                 let raw = if exception { String::new() } else { e.raw };
-                if let Entry::Vacant(new) = out.entry(Identity::from_row(&row)) {
-                    new.insert((row, raw, Some(line)));
+                if let Entry::Vacant(new) = out.entry(Identity::from_row(&row))
+                    && (exception || room.holds(&row, &raw))
+                {
+                    new.insert((row, Some((raw, line))));
                     exceptions += usize::from(exception);
                 }
             }
         })?;
-        Ok(out)
+        Ok((out, room))
     })
     .await??;
-    if aggregates.is_empty() && !parsed.values().any(|(r, ..)| breadth(&r.rule).is_some()) {
+    if aggregates.is_empty() && !room.full && !parsed.values().any(|(r, ..)| breadth(&r.rule).is_some()) {
         return Ok(None);
     }
     let (entries, feed) = (state.entries.clone(), id.to_string());
     state
         .db
-        .read(move |c| review_rules(c, &entries, &spec, &feed, &params, &aggregates, parsed))
+        .read(move |c| review_rules(c, &entries, &spec, &feed, &params, &aggregates, parsed, room))
         .await
 }
 
 /// The review of a file of `feed`, the one member of `spec`, whose rules that matter are `parsed`;
-/// `aggregates`: the rule types whose earlier rules the feed keeps.
+/// `aggregates`: the rule types whose earlier rules the feed keeps. `room`: what is left beside `parsed`.
+#[expect(clippy::too_many_arguments, reason = "one file's feed, rules and reading")]
 fn review_rules(
     c: &Connection,
     entries: &Entries,
@@ -382,53 +445,50 @@ fn review_rules(
     params: &IngestParams,
     aggregates: &[RuleType],
     parsed: ByIdentity,
+    mut room: Room,
 ) -> Result<Option<BroadReview>> {
     let snapshot = spec::snapshot(entries, spec);
     let view = View::new(entries, spec, &snapshot.runs);
-    let mut stored = candidates(c, &view)?;
     let mut dns = spec.clone();
     for m in &mut dns.members {
         m.types.retain(|t| *t == RuleType::Dns);
     }
     let exceptions = View::new(entries, &dns, &snapshot.runs).exceptions(c, MAX_LOCAL_EXCEPTIONS, &mut 0)?;
-    let before = {
-        let local = exceptions.as_ref().ok().map(|e| local_of(feed, e));
-        in_force(true, local.as_ref(), stored.clone())
-    };
+    let applied = exceptions.as_ref().ok().map(|e| local_of(feed, e));
     // An aggregating rule type keeps the rules the file no longer has, unless the file
     // replaces everything.
     let (mut after, mut past) = (parsed, false);
     if !aggregates.is_empty() && !crate::feeds::ingest::replaces_all(c, feed, params)? {
         // With more exceptions than a feed applies, none does.
         past = exceptions.is_err() && aggregates.contains(&RuleType::Dns);
+        let mut stored = candidates(c, &view, &mut room)?;
         stored.extend(exceptions.unwrap_or_default());
         for row in stored {
             if aggregates.contains(&row.rule.rule_type)
                 && let Entry::Vacant(e) = after.entry(Identity::from_row(&row))
             {
-                let broad = breadth(&row.rule).is_some();
-                let text = if broad { view.raw_of(c, &row)? } else { None };
                 // Its line was in an older file.
-                e.insert((row, text.unwrap_or_default().0, None));
+                e.insert((row, None));
             }
         }
     }
-    let (exceptions, mut rows): (Vec<Row>, Vec<Row>) = after
+    let (exceptions, rows): (Vec<Row>, Vec<Row>) = after
         .values()
         .map(|(r, ..)| r.clone())
         .partition(|r| acts_on_exceptions(&r.rule));
-    rows.sort_by(|a, b| a.order.cmp(&b.order));
     let local = (!past).then(|| local_of(feed, &exceptions));
-    review(&before, &in_force(true, local.as_ref(), rows), |r| {
-        let text = after.get(&Identity::from_row(r));
-        Ok(text
-            .map(|(_, raw, line)| (raw.clone(), *line))
-            .unwrap_or_default())
+    let rows = in_force(local.as_ref(), rows);
+    let gained = gained(c, &view, applied.as_ref(), &rows)?;
+    review(&gained, room.full, |r| {
+        if let Some((_, Some((raw, line)))) = after.get(&Identity::from_row(r)) {
+            return Ok((raw.clone(), Some(*line)));
+        }
+        Ok((view.raw_of(c, r)?.unwrap_or_default().0, None))
     })
 }
 
-/// Rules by identity, each with its text and line.
-type ByIdentity = HashMap<Identity, (Row, String, Option<i64>)>;
+/// Rules by identity, each with its text and line in the file, when it is there.
+type ByIdentity = HashMap<Identity, (Row, Option<(String, i64)>)>;
 
 /// True for an exception that acts on its feed's own blocks of names, and a `$badfilter` rule on one:
 /// not for one address, which cancels no broad block. So a bundle that takes only one of the rule

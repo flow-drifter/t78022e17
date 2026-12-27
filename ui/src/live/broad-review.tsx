@@ -9,6 +9,8 @@ type Breadth = "broad" | "public_suffix" | "private_suffix";
 /** Core's `409 broad_blocks_review` details: the broad blocks a save would make effective. */
 interface BroadReview {
   total: number;
+  /** There were too many rules to compare them all. */
+  more: boolean;
   rules: { feed: string; rule: string; line: number | null; breadth: Breadth }[];
 }
 
@@ -41,18 +43,21 @@ export function useBroadReview() {
   };
 }
 
+function titleOf({ total, more }: BroadReview): string {
+  if (!more) return `This change makes ${fmt(total)} broad ${total === 1 ? "block" : "blocks"} effective`;
+  const count = total === 0 ? "" : `${fmt(total)} or more `;
+  return `This change may make ${count}broad blocks effective`;
+}
+
 export function BroadReviewNote({
   review,
   feedName = (id) => id,
 }: Readonly<{ review: BroadReview | null; feedName?: (id: string) => string }>) {
   if (!review) return null;
-  const more = review.total - review.rules.length;
+  const unlisted = review.total - review.rules.length;
   return (
     <div role="alert">
-      <Note
-        severity="warning"
-        title={`This change makes ${fmt(review.total)} broad ${review.total === 1 ? "block" : "blocks"} effective`}
-      >
+      <Note severity="warning" title={titleOf(review)}>
         <p>Many unrelated names can stop resolving. Save again to make the change anyway.</p>
         <ul>
           {review.rules.map((r) => (
@@ -62,7 +67,8 @@ export function BroadReviewNote({
             </li>
           ))}
         </ul>
-        {more > 0 && <p>And {fmt(more)} more.</p>}
+        {unlisted > 0 && <p>And {fmt(unlisted)} more.</p>}
+        {review.more && <p>There are too many rules to compare them all.</p>}
       </Note>
     </div>
   );
