@@ -1970,21 +1970,7 @@ impl<B: Backend> Engine<B> {
                 _ => return false,
             }
         }
-        let mut timed_status = Vec::new();
-        for d in SETS.iter().filter(|d| d.timed()) {
-            let fill = fills
-                .get(d.name)
-                .copied()
-                .or_else(|| per_interface(d).then_some(0));
-            if let Some(n) = fill {
-                self.alarm(d.name, n, d.maxelem as u64);
-                timed_status.push(SetStatus {
-                    name: d.name.into(),
-                    entries: n,
-                    max: d.maxelem as u64,
-                });
-            }
-        }
+        let timed_status = self.timed_fills(&fills);
         self.shared.update(|s| s.sets = timed_status);
         self.shared.beat(self.b.mono().as_secs());
         true
@@ -2060,7 +2046,6 @@ impl<B: Backend> Engine<B> {
         tables_ok: &mut bool,
     ) -> Vec<SetStatus> {
         let mut fills: HashMap<&'static str, u64> = HashMap::new();
-        let mut timed_status = Vec::new();
         // Sets: created when missing unless disabled; their fill either way (a per-device set's
         // fill is all its interfaces' together, the room the edge accounts for).
         for (d, ingress) in kernel_sets(pairs) {
@@ -2124,6 +2109,12 @@ impl<B: Backend> Engine<B> {
                 }
             }
         }
+        self.timed_fills(&fills)
+    }
+
+    /// The timed sets' fill summary from what was read of each, raising and clearing their alarms.
+    fn timed_fills(&mut self, fills: &HashMap<&'static str, u64>) -> Vec<SetStatus> {
+        let mut timed_status = Vec::new();
         for d in SETS.iter().filter(|d| d.timed()) {
             // Without a protected interface a per-device set has no kernel set and holds nothing.
             let fill = fills
