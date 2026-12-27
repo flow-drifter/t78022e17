@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ArchiveArrowUp, Download, FingerprintPattern, Router, Globe, MonitorSmartphone, Terminal } from "lucide-react";
 import { CopyValue } from "./copy";
 import { derFingerprint } from "../src/lib/pem";
-import { offlineCommand, offlineRecoveryCommand, resetListenersCommand, startCoreCommand } from "../src/lib/recovery";
+import { CREATE_CONTAINER, CREATE_DATA_DIR, offlineCommand, offlineRecoveryCommand, resetListenersCommand, startCoreCommand } from "../src/lib/recovery";
 import { GatewayLabel, Note, SettingsGroup } from "./shared";
 import type { DetailProps } from "./inventory";
 import type { Data } from "./model";
@@ -261,7 +261,9 @@ export function Backup({ data }: Readonly<{ data: Data }>) {
           Use a release with the same database version. On a fresh host,{" "}
           {container ? (
             <>
-              run <code>{offlineCommand(true, "init")}</code> first.
+              build the image first, as <code>packaging/docker/Dockerfile</code> in Picket&apos;s source code describes. Then
+              run <code>{CREATE_DATA_DIR}</code> and <code>{offlineCommand(true, "init")}</code>. <code>docker stop</code>{" "}
+              below then says that there is no such container; that is fine.
             </>
           ) : (
             "install the Debian package first."
@@ -275,7 +277,7 @@ export function Backup({ data }: Readonly<{ data: Data }>) {
           ))}
         </fieldset>
         <p>
-          Replace the example paths{container ? " and image version" : ""}. The service user must be able to read the archive.
+          Replace the example paths{container ? " with full paths, and the image version" : ""}. The service user must be able to read the archive.
         </p>
         <pre>{command}</pre>
         <p>
@@ -285,6 +287,12 @@ export function Backup({ data }: Readonly<{ data: Data }>) {
           instance explicitly if you decide not to restore.
         </p>
         <pre>{startCoreCommand(container)}</pre>
+        {container && (
+          <>
+            <p>On a fresh host there is no container to start yet. Create it instead:</p>
+            <pre>{CREATE_CONTAINER}</pre>
+          </>
+        )}
         <p>
           Check the service logs after startup; if the first start fails before confirming, Core exits 1 and the next
           compatible start automatically rolls back to the previous instance. Recovery replaces the instance identity

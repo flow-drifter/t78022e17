@@ -1,8 +1,6 @@
-/**
- * Offline backup and recovery commands for systemd and Docker installs.
- * Recovery chains stop, recover, and start with `&&` so Core starts only when `recover` accepts the archive;
- * a refused archive leaves Core stopped so the operator can inspect the error first.
- */
+// Offline backup and recovery commands for systemd and Docker installs. Starting Core is a command of its own:
+// a refused archive leaves Core stopped, so the operator can look at the error first.
+
 /**
  * A command on the data directory of the Debian package or of a container. Only Core's own user can read that
  * directory. `passwd` asks for the new password, so it needs the container's terminal.
@@ -19,9 +17,10 @@ export function offlineCommand(container: boolean, command: string, args = ""): 
 export const offlineBackupCommand = (container: boolean) =>
   offlineCommand(container, "backup", " --output /var/lib/picket-core/backup.tar.zst");
 
+/** On a fresh host there is no container to stop yet: the restore must go on after `docker stop` fails. */
 export function offlineRecoveryCommand(container: boolean): string {
   return container
-    ? String.raw`docker stop picket-core && \
+    ? `docker stop picket-core
 docker run --rm --network host -v <data-dir>:/var/lib/picket-core -v /path/to/backup.tar.zst:/backup.tar.zst:ro picket-core:<version> recover --data-dir /var/lib/picket-core --archive /backup.tar.zst`
     : String.raw`sudo systemctl stop picket-core && \
 sudo -u picket-core picket-core recover --data-dir /var/lib/picket-core --archive /path/to/backup.tar.zst`;
@@ -36,3 +35,12 @@ export function resetListenersCommand(container: boolean): string {
 export function startCoreCommand(container: boolean): string {
   return container ? "docker start picket-core" : "sudo systemctl start picket-core";
 }
+
+/** The data directory of a new container: Core's user in the image must own it. */
+export const CREATE_DATA_DIR = "sudo install -d -o 7443 -g 7443 -m 0750 <data-dir>";
+
+/** Creates and starts the container on a fresh host, as `packaging/docker/Dockerfile` describes it. */
+export const CREATE_CONTAINER = String.raw`docker run -d --name picket-core --network host -v <data-dir>:/var/lib/picket-core --read-only \
+  --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --memory 2g \
+  --log-driver local --log-opt max-size=50m --log-opt max-file=5 \
+  --restart on-failure:5 picket-core:<version>`;

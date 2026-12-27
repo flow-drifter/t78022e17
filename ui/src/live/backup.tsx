@@ -5,6 +5,8 @@ import { useInstanceRecovery } from "@/api/queries/core";
 import type { RecoveryOperation } from "@/api/types";
 import { formatBytes, formatNumber } from "@/lib/format";
 import {
+  CREATE_CONTAINER,
+  CREATE_DATA_DIR,
   offlineBackupCommand,
   offlineCommand,
   offlineRecoveryCommand,
@@ -557,8 +559,10 @@ function OfflineRecoverySection({
         database schema version. On a fresh host,{" "}
         {container ? (
           <>
-            initialize the data directory first (owned by container UID/GID 7443:7443 by default) with{" "}
-            <code>{offlineCommand(true, "init")}</code>.
+            build the image first, as <code>packaging/docker/Dockerfile</code> in Picket's source code describes. Then
+            create the data directory with <code>{CREATE_DATA_DIR}</code> and initialize it with{" "}
+            <code>{offlineCommand(true, "init")}</code>, with your own values as described below. In the commands below,{" "}
+            <code>docker stop</code> then says that there is no such container; that is fine.
           </>
         ) : (
           "install the Debian package first: it initializes the data directory."
@@ -579,8 +583,9 @@ function OfflineRecoverySection({
       <p>
         {container ? (
           <>
-            Replace <code>&lt;data-dir&gt;</code>, the archive path, and <code>&lt;version&gt;</code> with your host
-            paths and matching image tag. Ensure the mounted data directory and archive are readable by the container
+            In all commands, replace <code>&lt;data-dir&gt;</code> and the archive path with full paths on your host
+            (starting with <code>/</code>), and <code>&lt;version&gt;</code> with the matching image tag. Ensure the
+            mounted data directory and archive are readable by the container
             user (UID/GID <code>7443:7443</code> by default). Use the same <code>--network</code> and <code>-v</code>{" "}
             options as your Core container: <code>recover</code> checks listener addresses and TLS files as it sees them.
           </>
@@ -608,6 +613,15 @@ function OfflineRecoverySection({
         label="Copy start command"
         value={startCoreCommand(container)}
       />
+      {container && (
+        <>
+          <p>
+            On a fresh host there is no container to start yet. Create it instead. If Core needs more folders, such as one
+            with TLS files, add their <code>-v</code> options here too:
+          </p>
+          <CopyValue label="Copy create command" value={CREATE_CONTAINER} />
+        </>
+      )}
       <FactList
         rows={[
           {

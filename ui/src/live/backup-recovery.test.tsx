@@ -168,7 +168,8 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
 
     // Systemd mode defaults.
     expect(screen.getByRole("button", { name: "Systemd" })).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByText(/sudo systemctl stop picket-core && \\/)).toBeInTheDocument();
+    // With its line break, not `\n`: the command can also be selected and copied by hand.
+    expect(screen.getByText(/sudo systemctl stop picket-core && \\/).textContent).toMatch(/&& \\\nsudo -u picket-core /);
     expect(screen.getByText(/sudo -u picket-core picket-core recover/)).toBeInTheDocument();
     expect(screen.getByText(/journalctl -u picket-core/)).toBeInTheDocument();
 
@@ -209,7 +210,9 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
     // Docker mode switches command, container UID/GID, and docker logs.
     fireEvent.click(screen.getByRole("button", { name: "Docker" }));
     expect(screen.getByRole("button", { name: "Docker" })).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByText(/docker stop picket-core && \\/)).toBeInTheDocument();
+    // A fresh host has no container yet: the restore goes on when `docker stop` fails, and a container is created.
+    expect(screen.getByText(/^docker stop picket-core/).textContent).toMatch(/^docker stop picket-core\ndocker run .* recover /);
+    expect(screen.getByText(/^docker run -d --name picket-core /)).toBeInTheDocument();
     expect(screen.getByText(/^docker run .* init --data-dir \/var\/lib\/picket-core$/)).toBeInTheDocument();
     expect(screen.getByText("docker start picket-core")).toBeInTheDocument();
     expect(screen.getByText(/reset-listeners .*--web-addresses <host-address>/)).toBeInTheDocument();

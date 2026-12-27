@@ -139,7 +139,7 @@ describe("BrowserIntegration, Backup, LanCA, and SystemStatus components", () =>
       fireEvent.click(docker);
       expect(docker).toHaveAttribute("aria-pressed", "true");
       const [dockerCmd, dockerStart] = commands();
-      expect(dockerCmd).toMatch(/docker stop picket-core && \\/);
+      expect(dockerCmd).toMatch(/^docker stop picket-core\ndocker run /);
       expect(dockerCmd).toMatch(/recover .*backup\.tar\.zst$/);
       expect(dockerStart).toBe("docker start picket-core");
 
