@@ -165,7 +165,7 @@ export function describeError(e: ApiError): string {
         case 'clock':
           return "The edge's clock isn't synchronised yet; try again shortly.";
         case 'limit':
-          return 'The edge reached its temporary-allow capacity; end an existing allow or try again later.';
+          return `No more temporary allows: ${e.message}. End an existing one or try again later.`;
         default:
           return `The edge can't do this right now: ${e.message}`;
       }

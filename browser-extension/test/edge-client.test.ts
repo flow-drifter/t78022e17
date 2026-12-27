@@ -11,7 +11,7 @@ import {
   type FetchLike,
 } from '../src/background/edge-client';
 import { FakeArea } from './fake-browser';
-import type { AllowEntry } from '../src/shared/api';
+import { describeError, type AllowEntry } from '../src/shared/api';
 import { QTYPE_A } from '../src/shared/dns';
 import { dnsResponse, qname, qtype, queryOf, reply } from './dns-writer';
 
@@ -135,10 +135,9 @@ describe('errors', () => {
       kind: 'forbidden',
       code: 'too_short',
     });
-    expect(await failWith(json(body('limit', 'the edge reached its temporary-allow capacity'), 503))).toMatchObject({
-      kind: 'unavailable',
-      code: 'limit',
-    });
+    const full = await failWith(json(body('limit', 'a device can have 256 temporary allows at a time, and this one has 256'), 503));
+    expect(full).toMatchObject({ kind: 'unavailable', code: 'limit' });
+    expect(describeError(full)).toContain('a device can have 256 temporary allows');
     expect(await failWith(json(body('forbidden', 'origin refused'), 403))).toMatchObject({ kind: 'forbidden', message: 'origin refused' });
   });
 

@@ -365,7 +365,7 @@ async fn the_ring_answers_probes_and_dns_allows_follow_every_limit() {
         .await;
     assert_eq!(st, 409);
     assert_eq!(v["error"]["index"], 0);
-    // Multiple active allows and repeated re-times succeed without per-device quotas.
+    // Multiple active allows and repeated re-times succeed.
     let b2 = block_id(&udp_q(e.dns(), &Q::new("block2.example", 1)).await);
     let b3 = block_id(&udp_q(e.dns(), &Q::new("block3.example", 1)).await);
     let (st, _) = e
@@ -2620,17 +2620,17 @@ async fn no_set_allow_expansion_recovers_when_real_helper_apply_creates_set() {
     e.r.shutdown().await;
 }
 
-/// Cursor pagination (`GET ?limit=&cursor=` + `X-Picket-Next-Cursor`), removal of per-device
-/// active/rate quotas (busy device >50 allows), and 0s deny / 72h max bounds.
+/// Cursor pagination (`GET ?limit=&cursor=` + `X-Picket-Next-Cursor`) for a busy device, whose
+/// changes no quota counts by the hour, and 0s deny / 72h max bounds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn allows_api_paginates_with_cursor_and_has_no_per_device_quota() {
+async fn allows_api_paginates_with_cursor_for_a_busy_device() {
     let e = env(
         json!({"self_service": true, "max_duration": "72h", "ips": false}),
         None,
         None,
     )
     .await;
-    // Create 55 distinct DNS allows for one busy device (> old 50 active / 20 per hour quotas).
+    // Create 55 distinct DNS allows for one busy device.
     let mut created_ids = Vec::new();
     for i in 0..55 {
         let name = format!("sub{i}.blocked.example");
@@ -2697,5 +2697,130 @@ async fn allows_api_paginates_with_cursor_and_has_no_per_device_quota() {
         seen, created_ids,
         "cursor pagination must return every allow once"
     );
+    e.r.shutdown().await;
+}
+
+/// One device holds at most 256 allows it made itself. What core made for it counts too, but core
+/// may go above. At the cap it can still change, end and replace the ones it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_device_makes_at_most_256_allows() {
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": false}),
+        None,
+        None,
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    let patch = async |entries: Value| {
+        let (st, v) = e.ext("PATCH", Some(entries)).await;
+        (st, v["error"].clone())
+    };
+    let first = one_dns_allow(&e).await;
+    let template = edge.allows.list().remove(0);
+    let held = || {
+        let all = edge.allows.list();
+        all.iter().filter(|a| a.device == template.device).count()
+    };
+    let store = |device: &str, ids: std::ops::Range<usize>| {
+        let made: Vec<_> = ids
+            .map(|i| {
+                let mut a = template.clone();
+                (a.allow_id, a.target) = (format!("{device}-{i}"), format!("n{i}.example"));
+                a.device = device.to_owned();
+                (a, picket_api::logs::AllowAction::Created)
+            })
+            .collect();
+        edge.allows
+            .commit(&made, &[], picket_api::logs::AllowAction::Revoked, "core")
+            .unwrap();
+    };
+    store("02:00:00:00:00:99", 0..300);
+    store(&template.device, 0..254);
+    let new =
+        async |name: &str, s: i64| json!({"block_id": block_of(&e, name).await, "expires_at": now() + s});
+    let own = |i: usize, end: i64| json!({"allow_id": format!("{}-{i}", template.device), "expires_at": end});
+
+    assert_eq!(held(), 255);
+    let two = json!([
+        new("a.blocked.example", 600).await,
+        new("b.blocked.example", 600).await
+    ]);
+    let (st, err) = patch(two).await;
+    assert_eq!(
+        (st, &err["code"], &err["index"]),
+        (503, &json!("limit"), &json!(1)),
+        "{err}"
+    );
+    assert!(err["message"].as_str().unwrap().contains("256"), "{err}");
+    assert_eq!(held(), 255, "all or nothing");
+    assert_eq!(patch(json!([new("a.blocked.example", 600).await])).await.0, 200);
+    assert_eq!(held(), 256);
+
+    // Full, and then above it, as core may grant more.
+    for above in [0, 10] {
+        let grants: Vec<picket_api::edge_config::GrantedAllow> = (0..above)
+            .map(|i| {
+                serde_json::from_value(json!({"id": format!("g-{i:012}"), "source_addr": "127.0.0.1",
+                    "device": template.device_name, "target": format!("g{i}.example"), "subdomains": false,
+                    "profile": "default", "expires_at": now() + 1800}))
+                .unwrap()
+            })
+            .collect();
+        let made = edge.bypass.grant(&edge, &grants, None).await.unwrap();
+        assert!(
+            made.len() == above && made.iter().all(|(_, r)| r == "made"),
+            "{made:?}"
+        );
+        let full = held();
+        assert_eq!(full, 256 + above);
+        let (st, err) = patch(json!([new("b.blocked.example", 600).await])).await;
+        assert_eq!((st, &err["code"]), (503, &json!("limit")), "{err}");
+        for end in [now() + 1200, now() + 300] {
+            assert_eq!(
+                patch(json!([{"allow_id": first, "expires_at": end}])).await.0,
+                200
+            );
+        }
+        let name = format!("r{above}.blocked.example");
+        assert_eq!(
+            patch(json!([own(above, 0), new(&name, 600).await])).await.0,
+            200,
+            "replaced"
+        );
+        assert_eq!(held(), full);
+        assert_eq!(patch(json!([own(above + 1, 0)])).await.0, 200, "ended");
+        assert_eq!(held(), full - 1);
+        store(&template.device, 500 + above..501 + above);
+    }
+    let (st, _) = e
+        .ext(
+            "PUT",
+            Some(json!([{"allow_id": first, "expires_at": now() + 600}])),
+        )
+        .await;
+    assert_eq!((st, held()), (200, 1));
+    e.r.shutdown().await;
+}
+
+/// Listing the allows counts toward the device's limits, as every change and query does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn listing_allows_is_within_the_devices_limits() {
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": false}),
+        None,
+        None,
+    )
+    .await;
+    let mut slots = Vec::new();
+    while let Ok(Some(s)) = picket_edge::dns::pipeline::admit_early(&e.r.edge, "127.0.0.1:1".parse().unwrap())
+    {
+        slots.push(s);
+    }
+    let headers = [("x-picket-client", "extension")];
+    let (st, h, v) = e.api("GET", None, &headers).await;
+    assert_eq!((st, &v["error"]["code"]), (429, &json!("busy")), "{v}");
+    assert_eq!(h["retry-after"], "1");
+    drop(slots);
+    assert_eq!(e.api("GET", None, &headers).await.0, 200);
     e.r.shutdown().await;
 }
