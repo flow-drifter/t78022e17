@@ -26,6 +26,31 @@ use super::keyset::{Assembled, BuildKeys, CommitPlan};
 use super::store::{self, part_text};
 use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::store::publish::Decision;
+use crate::util::sat_i64;
+
+/// How many rules a build leaves out for its limits, and which, for a message.
+fn rules_left_out(ctx: &Ctx) -> (i64, String) {
+    let (mut count, mut which) = (0i64, Vec::new());
+    let mut add = |n: i64, what: String| {
+        if n > 0 {
+            count = count.saturating_add(n);
+            which.push(format!("{n} {what}"));
+        }
+    };
+    if let Some(p) = &ctx.patterns {
+        let first = p.left_out.sample.first().map_or("", String::as_str);
+        let whose = p.left_out.whose();
+        add(
+            sat_i64(p.left_out.count),
+            format!("with wildcards, regular expressions or parts of names{whose}, such as {first}"),
+        );
+    }
+    for (feed, n) in &ctx.wide.past_rich {
+        add(sat_i64(*n), format!("with conditions of feed {feed}"));
+    }
+    add(sat_i64(ctx.wide.refused.len()), "with $denyallow entities".into());
+    (count, which.join("; "))
+}
 
 /// How the commit's transaction ended.
 enum Ended {
@@ -96,6 +121,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     let prev_head = ctx.prev.as_ref().map(|p| p.head_id.clone());
     let findings = ctx.findings.clone();
     let (purpose, wide) = (ctx.spec.purpose, ctx.wide.clone());
+    let (rules_left_out, which_rules) = rules_left_out(&ctx);
     let ips = ctx.ips.clone().unwrap_or_default();
     let mut st = ctx.state.clone();
     let hits_read = ctx.hits_read;
@@ -436,11 +462,22 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                     named.join("; ")
                 ));
             }
+            if rules_left_out > 0 && crate::lookups::scope::excludes(tx, &b)? {
+                return Err(anyhow!(
+                    "the bundle is a lookup exclusion, and {rules_left_out} rule(s) of its feeds have no effect in it, so names they block could be sent to the lookup provider. Its previous version stays, and the changes of all its feeds wait until the feeds no longer have these rules, the feeds that have them leave the bundle, or it is no longer a lookup exclusion: {which_rules}"
+                ));
+            }
             // The same head built again carries the reading that built it last, and is this bundle's.
             tx.execute(
                 "UPDATE bundle_versions SET compiler = ?3, left_out = ?4, incarnation = ?5
                   WHERE bundle_id = ?1 AND head_id = ?2",
-                params![b, head_id2, super::spec::COMPILER_VERSION, left_out, incarnation],
+                params![
+                    b,
+                    head_id2,
+                    super::spec::COMPILER_VERSION,
+                    left_out.saturating_add(rules_left_out),
+                    incarnation
+                ],
             )?;
             alerts.resolve_in(
                 tx,

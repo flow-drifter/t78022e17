@@ -5741,7 +5741,19 @@ async fn patterns_two_feeds_share_count_once_for_the_limit() {
     let def = |id: &str, purpose: &str| json!({"id": id, "name": id, "purpose": purpose, "feeds": feeds});
     put_entity(&c, "bundles", "al", def("al", "allow")).await;
     put_entity(&c, "bundles", "sc", def("sc", "lookup_scope")).await;
-    put_entity(&c, "bundles", "un", def("un", "block")).await;
+    // Another feed loses more of its rules, but to another limit.
+    let separators: String = (0..5)
+        .map(|i| format!("{}\n", format!("^{i}01").repeat(9)))
+        .collect();
+    lists.set(&c, "ps", &separators).await;
+    let feeds = json!([{"feed": "pa"}, {"feed": "ps"}, {"feed": "pc"}]);
+    put_entity(
+        &c,
+        "bundles",
+        "un",
+        json!({"id": "un", "name": "un", "feeds": feeds}),
+    )
+    .await;
     let head = build(&c, "un").await.unwrap();
     let (b, pages, _) = load(&c, &head);
     assert_eq!(b.patterns().patterns.len(), 2 * half);
@@ -5763,12 +5775,19 @@ async fn patterns_two_feeds_share_count_once_for_the_limit() {
     assert_eq!(raised.severity, picket_core::alerts::Severity::Critical);
     assert_eq!(
         raised.title,
-        "3 of the 32770 pattern rules of feed pc have no effect in bundle un"
+        "3 of the 32770 pattern rules of feed pc have no effect in bundle un, and 5 of other feeds"
     );
-    assert_eq!(
-        raised.details["why"],
+    assert_eq!(raised.details["feed"], "pc");
+    let sample = raised.details["sample"].as_array().unwrap();
+    assert!(
+        sample.iter().all(|s| s.as_str().unwrap().contains(".n")),
+        "{sample:?}"
+    );
+    let why = raised.details["why"].as_str().unwrap();
+    assert!(why.starts_with("5 rule(s) with the sign ^"), "{why}");
+    assert!(why.ends_with(
         "3 rule(s) past the 65536 with wildcards, regular expressions or parts of names that a bundle can hold."
-    );
+    ), "{why}");
 
     // Replay leaves out the same.
     let matcher = reference(&c, "un").await;
@@ -5790,7 +5809,7 @@ async fn patterns_two_feeds_share_count_once_for_the_limit() {
         })
         .await
         .unwrap();
-    assert_eq!(got.len(), 3);
+    assert_eq!(got.len(), 8);
     assert_eq!(got, want);
     // Also once the feed has moved on.
     lists.set(&c, "pc", &list(half + 2)).await;

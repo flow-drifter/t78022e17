@@ -40,8 +40,9 @@ default budget of 224 MiB, of which 168 MiB admit patterns.
   (`docs/benchmarks/feed-update-limits.md`). What the rules of an allow bundle or a
   scope cost a lookup isn't limited.
 - A bundle holds 65,536 patterns in all, exceptions first and then in its order. What is past that has no effect, and
-  a critical alert says so. An allow bundle or a lookup scope with more isn't built, and keeps its last
-  version.
+  a critical alert says so, with the feed that lost most to it. An allow bundle or a lookup scope with more isn't
+  built, and keeps its last version. So does a block bundle that is a lookup exclusion, whichever limit leaves out
+  a rule.
 - Core reads at most 200,000 patterns for a bundle, and doesn't build it with more. The build of 198,000 from three
   feeds took the whole test process to 0.75 GiB, replay after it to 0.9 and explain to 1.1 (x86-64, development
   profile, one run).

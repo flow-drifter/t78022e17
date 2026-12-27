@@ -386,7 +386,7 @@ async fn a_bundle_that_leaves_exceptions_out_is_no_lookup_exclusion() {
     };
     let (st, v) = post(&provider).await;
     assert_eq!(st, 422, "{v}");
-    assert!(v.to_string().contains("scope_unsupported_exceptions"), "{v}");
+    assert!(v.to_string().contains("scope_bundle_incomplete"), "{v}");
     lists
         .set(&c, "lx", "||plain.example^\n||gone*.example^\n||192.0.2.7^\n")
         .await;
@@ -460,6 +460,97 @@ async fn a_bundle_that_leaves_exceptions_out_is_no_lookup_exclusion() {
     let (st, v) = post(&excludes).await;
     assert_eq!(st, 201, "{v}");
     wait("the next failure to say so", pauses).await;
+}
+
+/// A block bundle that leaves rules out lets names through that its feeds block: it can't become a lookup
+/// exclusion, and one that is an exclusion keeps its version when a list would make it so. The refusal
+/// names what is left out and the feed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bundle_that_leaves_blocks_out_is_no_lookup_exclusion() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let provider = |id: &str, bundle: &str| {
+        json!({
+            "id": id, "name": id, "module": "http_json", "recheck": {"enabled": false},
+            "scope": {"exclude_bundles": [bundle]},
+            "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+        })
+    };
+    let post = async |body: Value| {
+        let r = ui(&c, reqwest::Method::POST, "/lookup-providers")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap_or_default())
+    };
+    let most = picket_core::compiler::build::MAX_PATTERN_RULES;
+    let number: String = (0..=most).map(|i| format!("||ads*.n{i}.test^\n")).collect();
+    let separators = format!("||plain.example^\n{}\n", "^001".repeat(9));
+    let entities: String = (0..9)
+        .map(|i| format!("||ent{i}.example^$denyallow=entity{i}.*\n"))
+        .collect();
+    let regexes: String = (0..500).map(|i| format!("/^ad{i:05}[a-z]+\\./\n")).collect();
+
+    // Whatever limit leaves the rules out.
+    lists.set(&c, "budget", &regexes).await;
+    let small = json!({"id": "sb", "name": "sb", "pattern_budget_mib": 1, "feeds": [{"feed": "budget"}]});
+    put_entity(&c, "bundles", "sb", small).await;
+    build(&c, "sb").await.unwrap();
+    // The feed takes a list however much of it changes.
+    let gates = json!({"min_change_allowance": 200_000, "reject_drop_ratio": null});
+    let gates = json!({"update_gates": gates});
+    lists.set_as(&c, "lx", &number, gates).await;
+    bundle(&c, "xb", &[("lx", "hot")]).await;
+    build(&c, "xb").await.unwrap();
+    for bundle in ["sb", "xb"] {
+        let (st, v) = post(provider("lp", bundle)).await;
+        assert_eq!(st, 422, "{v}");
+        assert!(v.to_string().contains("scope_bundle_incomplete"), "{v}");
+    }
+
+    // Nothing is lost of what the feed cancels itself.
+    let cancelled = format!(
+        "{0}\n{0}$badfilter\n{1}\n@@{1}\n",
+        "^001".repeat(9),
+        "^002".repeat(9)
+    );
+    let list = format!("||plain.example^\n||gone*.example^\n{cancelled}");
+    lists.set(&c, "lx", &list).await;
+    let good = build(&c, "xb").await.unwrap();
+    let (st, v) = post(provider("lp", "xb")).await;
+    assert_eq!(st, 201, "{v}");
+    for (list, what) in [
+        (
+            &separators,
+            "1 with wildcards, regular expressions or parts of names, 1 of the 1 of feed lx",
+        ),
+        (&entities, "1 with $denyallow entities"),
+        (
+            &number,
+            "1 with wildcards, regular expressions or parts of names, 1 of the 65537 of feed lx",
+        ),
+    ] {
+        lists.set(&c, "lx", list).await;
+        let refused = async || {
+            c.state
+                .db
+                .read(|db| {
+                    let sql = "SELECT coalesce(error, '') FROM bundle_builds WHERE bundle_id = 'xb'";
+                    Ok::<_, anyhow::Error>(db.query_row(sql, [], |r| r.get::<_, String>(0))?)
+                })
+                .await
+                .unwrap()
+        };
+        wait(what, async || refused().await.contains(what)).await;
+        assert!(refused().await.contains("could be sent to the lookup provider"));
+        assert_eq!(
+            build_row(&c, "xb").await.unwrap().1.as_deref(),
+            Some(good.as_str())
+        );
+    }
+    let names = ["plain.example", "gone1.example", "ads1.n0.test"];
+    assert_eq!(in_scope_bundle(&c, "xb", &names, true).await, [true, true, false]);
 }
 
 /// None of the exceptions of a feed with more than 100,000 applies, those on its wildcards and

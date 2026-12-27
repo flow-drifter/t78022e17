@@ -386,9 +386,9 @@ pub fn excludes(c: &rusqlite::Connection, bundle: &str) -> anyhow::Result<bool> 
 }
 
 /// The errors of a change from `before` to `after` that excludes from lookups the names of a block
-/// bundle whose current version, or one an edge still runs, couldn't apply an exception
-/// (`docs/decisions/0310-feed-local-exceptions.md`): it blocks names its feeds don't, and those
-/// would go unchecked. Later versions are the build's to refuse.
+/// bundle whose current version, or one an edge still runs, couldn't apply an exception or a block
+/// (`docs/decisions/0310-feed-local-exceptions.md`): names its feeds don't block would go unchecked,
+/// or names they do would be sent to the provider. Later versions are the build's to refuse.
 pub fn exclusion_issues(
     c: &rusqlite::Connection,
     before: &Model,
@@ -424,9 +424,9 @@ pub fn exclusion_issues(
                 entity: entity.into(),
                 id: id.into(),
                 field: Some(field.into()),
-                code: "scope_unsupported_exceptions".into(),
+                code: "scope_bundle_incomplete".into(),
                 message: format!(
-                    "{bundle:?} has exceptions it can't fully apply, so it blocks names its feeds don't, and those would never be looked up; use a lookup scope bundle of the same feeds"
+                    "{bundle:?} leaves out rules or exceptions of its feeds, as its alerts say: names the rules block could be sent to the lookup provider, and names the exceptions allow would never be looked up. If only exceptions are left out, use a lookup scope bundle of the same feeds"
                 ),
             });
         }
