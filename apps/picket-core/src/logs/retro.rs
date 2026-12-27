@@ -54,8 +54,9 @@
 //!   raises `category_answered` (keyed on the feed, the record's device on its edge and the
 //!   registrable domain) for profiles whose
 //!   `traffic_alerts.feed_categories` include the feed's category: a step's matches are grouped
-//!   by alert key and each key is raised once with their count. A listed `0.0.0.0` or `::` in an answer
-//!   raises none: the upstream blocked the name, so the device reached nothing. A feed the profile only trials
+//!   by alert key and each key is raised once with their count. An answer that only
+//!   shows that the upstream blocked the name raises none ([`blocked_upstream`]), nor does a listed
+//!   `0.0.0.0` or `::`: the device reached nothing. A feed the profile only trials
 //!   never counts, nor does a record kept only for a trial (`trial_only`), nor one no block bundle
 //!   was asked about: a forward zone's or local name, or one a temporary allow or an allow bundle
 //!   let through ([`super::trial::eligible`]).
@@ -78,6 +79,7 @@ use picket_rules::ip::canonical_ip;
 use picket_rules::matcher::Role;
 use picket_rules::rule::PatternSpec;
 use picket_rules::{BundleMatcher, Kind, Rule, RuleType};
+use picket_wire::types::rtype;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -192,6 +194,22 @@ struct Group {
     ips: BTreeSet<String>,
 }
 
+/// Whether `r`'s answer led the device nowhere, as when its upstream blocks the name: `0.0.0.0` or `::`
+/// and no other address, or a refusal. An HTTPS or SVCB answer without an address or a target doesn't
+/// tell; the A and AAAA answers beside it do.
+fn blocked_upstream(r: &Rec) -> bool {
+    let v = r.answer_values();
+    if v.addrs.is_empty() && v.targets.is_empty() {
+        let service = matches!(r.qtype_num(), rtype::HTTPS | rtype::SVCB);
+        return r.rcode == "REFUSED" || (service && r.rcode == "NOERROR");
+    }
+    v.targets.is_empty() && v.addrs.iter().all(|(a, _)| unspecified(a))
+}
+
+fn unspecified(v: &Value) -> bool {
+    matches!(v, Value::Ip(ip) if picket_api::is_unspecified(*ip))
+}
+
 /// Whether `ip` in an answer tells which server it leads to, so that other answers with it are related.
 /// A loopback address doesn't, nor does the one a profile's blocked replies give (`reply`): the replies
 /// for unrelated names share it.
@@ -215,9 +233,18 @@ pub struct Tally {
 }
 
 impl Tally {
-    /// Counts one match of `entry` (added by `run`) at `value` of record `rec`, checked at
-    /// `stage`, and groups it under its `category_answered` key when the record's profile alerts
-    /// on the feed's category (current model).
+    /// Counts one match of an entry `run` added.
+    fn hit(&mut self, run: &SeenRun) {
+        self.hits += 1;
+        *self
+            .per_run
+            .entry((run.feed.clone(), run.at.as_millisecond()))
+            .or_insert(0) += 1;
+    }
+
+    /// Groups one match of `entry` (added by `run`) at `value` of record `rec`, checked at
+    /// `stage`, under its `category_answered` key when the record's profile alerts on the feed's
+    /// category (current model).
     fn add(
         &mut self,
         model: &Model,
@@ -227,15 +254,6 @@ impl Tally {
         stage: Stage,
         value: &Value,
     ) {
-        self.hits += 1;
-        *self
-            .per_run
-            .entry((run.feed.clone(), run.at.as_millisecond()))
-            .or_insert(0) += 1;
-        // An upstream that blocks a name answers with these: the device reached nothing.
-        if matches!(value, Value::Ip(ip) if picket_api::is_unspecified(*ip)) {
-            return;
-        }
         let Some(profile) = rec.profile.as_deref().and_then(|p| model.profiles.get(p)) else {
             return;
         };
@@ -930,10 +948,14 @@ impl<'a> StepMatch<'a> {
                 }
             }
         }
+        let blocked = !found.is_empty() && blocked_upstream(r);
         for (a, stage, v) in found {
             if let Some(run) = self.m.runs.get(&a.run) {
                 self.tallied = self.tallied.saturating_add(a.listed_bytes());
-                self.tally.add(self.env.model, run, &a, r, stage, &v);
+                self.tally.hit(run);
+                if !blocked && !unspecified(&v) {
+                    self.tally.add(self.env.model, run, &a, r, stage, &v);
+                }
             }
         }
         Ok(true)

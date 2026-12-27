@@ -483,6 +483,77 @@ async fn a_listed_address_that_is_no_server_brings_no_unrelated_evidence() {
     }
 }
 
+/// A name listed later raises no alert when the upstream had blocked it for the device: it answered A
+/// and AAAA with `0.0.0.0` and `::`, and other types with nothing or a refusal. One real address, in
+/// either family, is enough for the alert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listed_name_its_upstream_blocked_raises_no_alert() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    let then = time.now() - jiff::SignedDuration::from_mins(150);
+    let mut seq = 0;
+    let mut answer = |name: &str, qtype: &str, rcode: &str, answers: Value| {
+        seq += 1;
+        let mut r = s.q(
+            "b-up",
+            seq,
+            then,
+            &format!("{name}.example"),
+            "allow",
+            Value::Null,
+        );
+        r["qtype"] = json!(qtype);
+        r["rcode"] = json!(rcode);
+        r["answers"] = answers;
+        r
+    };
+    let mut alias = answer("alias", "A", "NOERROR", json!(["0.0.0.0"]));
+    alias["cname"] = json!(["blocked.example"]);
+    let lines = vec![
+        answer("blocked", "A", "NOERROR", json!(["0.0.0.0"])),
+        answer("blocked", "AAAA", "NOERROR", json!(["::"])),
+        answer("blocked", "HTTPS", "REFUSED", json!([])),
+        answer("blocked", "HTTPS", "NOERROR", json!([])),
+        answer("blocked", "TXT", "REFUSED", json!([])),
+        alias,
+        answer("reached", "A", "NOERROR", json!(["0.0.0.0"])),
+        answer("reached", "AAAA", "NOERROR", json!(["2001:db8::7"])),
+        answer("reached", "HTTPS", "NOERROR", json!([])),
+        answer("text", "TXT", "NOERROR", json!([])),
+        answer("missing", "HTTPS", "NXDOMAIN", json!([])),
+    ];
+    s.post(lines).await;
+    s.drain().await;
+    analysis::drain_retro(&s.c.state).await.unwrap();
+    save(
+        &s.c,
+        "f-sec",
+        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n\
+         ||blocked.example^\n||reached.example^\n||text.example^\n||missing.example^\n",
+    )
+    .await;
+    let hits = analysis::drain_retro(&s.c.state).await.unwrap();
+    assert_eq!(hits, 11, "each counts as a match");
+    for (name, count) in [
+        ("blocked", None),
+        ("reached", Some(1)),
+        ("text", Some(1)),
+        ("missing", Some(1)),
+    ] {
+        let key = picket_core::alerts::category_answered_key(
+            picket_core::alerts::AnsweredBy::Feed("f-sec"),
+            Some((&s.edge.id, "tablet")),
+            &format!("{name}.example"),
+        );
+        let alert = s.alert(&key).await;
+        assert_eq!(
+            alert.map(|a| a["count"].clone()),
+            count.map(|n| json!(n)),
+            "{name}"
+        );
+    }
+}
+
 /// Retro-match checks a name that is both a CNAME chain name and an HTTPS/SVCB target with each
 /// stage's record type, and counts an added entry once per value: a rule for any type matches such
 /// a name at both stages but counts once, two names under one rule count twice, and an address
