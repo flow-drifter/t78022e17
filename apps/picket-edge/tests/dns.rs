@@ -4722,6 +4722,74 @@ async fn a_wildcard_listener_answers_only_known_networks() {
     env.shutdown().await;
 }
 
+/// Queries from sources without a profile, whose addresses anybody in the home can forge, take no
+/// place among the devices: a device that shows up during a flood of them is answered. Their log
+/// records share one budget; past it a refusal is counted and the reply stays what it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_sources_leave_no_trace_on_the_devices_limits() {
+    use picket_api::logs::Proto;
+    use picket_edge::dns::pipeline::{self, Admitted, Inbound};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let env = start(one_upstream(&up, "udp"), |_| {}).await;
+    let edge = env.edge();
+    let ask = async |ip: IpAddr, proto, named_profile, admitted, name: &str| {
+        let msg = Q::new(name, 1).bytes();
+        let inb = Inbound {
+            msg: &msg,
+            client: SocketAddr::new(ip, 53_000),
+            ingress: None,
+            local: None,
+            listener: "lan-dns",
+            udp_payload: 1232,
+            proto,
+            named_profile,
+            extension: false,
+            internal: false,
+            admitted,
+        };
+        pipeline::serve(edge, inb).await
+    };
+    // More sources than the table and its overflow buckets take.
+    const SOURCES: u32 = 30_000;
+    let forged = |i: u32| IpAddr::V4(Ipv4Addr::from(0x0A00_0000 + i));
+    let before = edge.metrics.snapshot();
+    for i in 0..SOURCES {
+        let out = ask(forged(i), Proto::Udp, None, Admitted::Here, "flood.example").await;
+        assert_eq!(parse(&out.reply.unwrap()).rcode, 5);
+    }
+    assert!(
+        edge.dns.limiter.devices() <= 1,
+        "only the edge's own test query may have a place"
+    );
+    let after = edge.metrics.snapshot();
+    let logged = after.by_decision.refused - before.by_decision.refused;
+    let counted = after.rejected - before.rejected;
+    assert!(logged >= 300 && counted > 0, "{logged} logged, {counted} counted");
+    assert_eq!(logged + counted, u64::from(SOURCES));
+    assert_eq!(env.q_record("flood.example").await["decision"], "refused");
+
+    // A device nobody has seen yet.
+    let new = IpAddr::from([127, 0, 0, 77]);
+    let out = ask(new, Proto::Udp, None, Admitted::Here, "x.example").await;
+    assert_eq!(parse(&out.reply.unwrap()).rcode, 0);
+
+    // The refusals keep their form past the budget, and count on it, whoever holds the slot.
+    for admitted in [Admitted::Here, Admitted::Held] {
+        let before = edge.metrics.snapshot().rejected;
+        for i in 0..1000 {
+            let named = ask(forged(i), Proto::Doh, Some("nope"), admitted, "named.example").await;
+            assert!(named.named_refused && named.reply.is_none());
+            let dot = ask(forged(i), Proto::Dot, None, admitted, "dot.example").await;
+            assert!(dot.close && dot.reply.is_none());
+            let known = ask(new, Proto::Dot, Some("nope"), admitted, "known.example").await;
+            assert_eq!(parse(&known.reply.unwrap()).ede_codes(), [18]);
+        }
+        assert!(edge.metrics.snapshot().rejected > before, "{admitted:?}");
+    }
+    env.shutdown().await;
+}
+
 /// A DoT client without a profile gets no reply at all: Android's automatic Private DNS would take
 /// even a refusal as proof that the server works. One that names a profile is told why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

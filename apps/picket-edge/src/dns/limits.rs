@@ -11,6 +11,12 @@
 //! unlimited admission (README §2 "Bounded": each client gets a capped share). The overflow
 //! bucket is a policy choice (flagged for the owner): new devices that land in a saturated shard
 //! share one device's limits until idle devices age out.
+//!
+//! A query that the pipeline refuses whatever the limits say (its source gets no profile) takes no
+//! place in the table: its address is easily forged, and thousands of them would fill it. Only a DoH
+//! POST does, which is admitted before its body is read; its source has made a TLS connection. All
+//! refused queries' log records share one budget, `client_qps` with one device's burst
+//! ([`DeviceLimiter::log_refusal`]).
 
 use std::collections::HashMap;
 use std::hash::BuildHasher;
@@ -44,11 +50,16 @@ impl Bucket {
         }
     }
 
-    /// Refills at `qps` up to `burst`, then takes one token and one in-flight slot.
-    fn take(&mut self, qps: u32, burst: f64, inflight: u32, now: Instant) -> Result<(), Over> {
+    /// Refills at `qps` up to `burst`.
+    fn refill(&mut self, qps: u32, burst: f64, now: Instant) {
         let dt = now.saturating_duration_since(self.last).as_secs_f64();
         self.tokens = (self.tokens + dt * f64::from(qps)).min(burst);
         self.last = now;
+    }
+
+    /// Refills, then takes one token and one in-flight slot.
+    fn take(&mut self, qps: u32, burst: f64, inflight: u32, now: Instant) -> Result<(), Over> {
+        self.refill(qps, burst, now);
         if self.inflight >= inflight {
             return Err(Over::Inflight);
         }
@@ -84,8 +95,15 @@ pub enum Over {
     Inflight,
 }
 
+/// The burst that goes with `qps`.
+fn burst(qps: u32) -> f64 {
+    f64::from(qps.saturating_mul(BURST_SECONDS).max(MIN_BURST))
+}
+
 pub struct DeviceLimiter {
     shards: Vec<Mutex<Shard>>,
+    /// The log records of refused queries, of all sources together.
+    refusals: Mutex<Bucket>,
     hasher: std::collections::hash_map::RandomState,
 }
 
@@ -133,6 +151,7 @@ impl Default for DeviceLimiter {
                     })
                 })
                 .collect(),
+            refusals: Mutex::new(Bucket::full(f64::from(MIN_BURST), now)),
             hasher: Default::default(),
         }
     }
@@ -159,7 +178,7 @@ impl DeviceLimiter {
         inflight: u32,
         now: Instant,
     ) -> Result<Slot, Over> {
-        let burst = f64::from(qps.saturating_mul(BURST_SECONDS).max(MIN_BURST));
+        let burst = burst(qps);
         let i = self.index(&key);
         let mut g = self.shards[i].lock().unwrap_or_else(PoisonError::into_inner);
         if !g.devices.contains_key(&key) && g.devices.len() >= MAX_DEVICES_PER_SHARD {
@@ -188,6 +207,18 @@ impl DeviceLimiter {
             limiter: Arc::clone(self),
             key: Some(SlotKey::Device(key)),
         })
+    }
+
+    /// Whether one more refused query may be logged, all sources together: `qps` of them, with
+    /// the burst that goes with it.
+    pub fn log_refusal(&self, qps: u32, now: Instant) -> bool {
+        let mut b = self.refusals.lock().unwrap_or_else(PoisonError::into_inner);
+        b.refill(qps, burst(qps), now);
+        let logged = b.tokens >= 1.0;
+        if logged {
+            b.tokens -= 1.0;
+        }
+        logged
     }
 
     /// Sweeps of full shards so far (each at most once per [`SWEEP_EVERY`]).
@@ -235,6 +266,22 @@ mod tests {
         assert!(l.admit(k(1), 100, 10_000, t1).is_ok());
         // Other devices are independent.
         assert!(l.admit(k(2), 100, 10_000, t0).is_ok());
+    }
+
+    /// The log records of refused queries share one budget, which refills by itself, also under a
+    /// low `client_qps`, and takes nothing from the devices.
+    #[test]
+    fn refusals_share_one_log_budget() {
+        for (qps, burst) in [(100, 500), (1, 300)] {
+            let l = DeviceLimiter::new();
+            let t0 = Instant::now() + Duration::from_secs(600);
+            let logged = |t: Instant| (0..5000).filter(|_| l.log_refusal(qps, t)).count();
+            assert_eq!(logged(t0), burst, "{qps} a second");
+            assert_eq!(logged(t0), 0);
+            assert_eq!(logged(t0 + Duration::from_secs(2)), 2 * qps as usize);
+            assert_eq!(l.devices(), 0);
+            assert!(l.admit(k(1), qps, 64, t0).is_ok());
+        }
     }
 
     /// D10: a full table never admits new devices without limits: address churn shares each
