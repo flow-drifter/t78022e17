@@ -489,7 +489,7 @@ async fn a_replacement_install_survives_a_render_waiting_for_requests() {
 
     // Pause the old render at its request read. Only poll it again once the
     // replacement has requested the x86_64 release.
-    let readers = super::csr::hold_readers(&c).await;
+    let readers = common::hold_readers(&c).await;
     let inputs = publisher.edge_state(&c.state, &model.edges[&old.id], &shared);
     tokio::pin!(inputs);
     tokio::select! {

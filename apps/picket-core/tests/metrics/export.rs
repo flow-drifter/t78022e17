@@ -744,6 +744,30 @@ async fn deleted_providers_and_feeds_leave_the_export() {
     );
 }
 
+/// Each request holds a whole export: the port takes four connections of one address, and the next
+/// once one of them is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_metrics_port_takes_few_connections_of_one_address() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let c = common::start_core(exporting()).await;
+    let port = c.info.web.metrics.unwrap().port();
+    let answered = async || {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .ok();
+        let mut start = [0; 12];
+        s.read_exact(&mut start).await.ok().map(|_| (s, start))
+    };
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(answered().await.expect("within the share"));
+    }
+    assert!(answered().await.is_none(), "over the share");
+    held.pop();
+    common::wait::poll("the share comes back", || async { answered().await.is_some() }).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn metrics_is_off_by_default() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;

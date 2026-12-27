@@ -2114,32 +2114,6 @@ fn suspended_registrations_and_their_windows_stay_bounded_while_an_id_cant_be_re
     );
 }
 
-/// Holds every reader of core.db (once this returns) until the returned sender is dropped, 30 s at
-/// most: what reads it waits.
-pub(super) async fn hold_readers(c: &common::Core) -> tokio::sync::watch::Sender<()> {
-    let readers = picket_core::db::DbOptions::core(c.dir.path()).readers;
-    let (go, _) = tokio::sync::watch::channel(());
-    let held = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
-    for _ in 0..readers {
-        let (db, held, mut gone) = (c.state.db.clone(), held.clone(), go.subscribe());
-        tokio::spawn(async move {
-            db.read(move |_| {
-                held.add_permits(1);
-                let wait = tokio::time::timeout(Duration::from_secs(30), gone.changed());
-                tokio::runtime::Handle::current().block_on(wait).ok();
-                Ok::<_, anyhow::Error>(())
-            })
-            .await
-            .unwrap();
-        });
-    }
-    common::wait::poll("the readers are held", || async {
-        held.available_permits() == readers
-    })
-    .await;
-    go
-}
-
 /// Lets the held writer go, and waits until everything queued behind it so far has run.
 async fn let_writer_go(
     c: &common::Core,
@@ -2287,7 +2261,7 @@ async fn a_csrs_pin_check_stalled_on_core_db_is_asked_to_retry_without_waiting_f
     let (mut s, post) = (admitted_tls(&a).await, admitted_tls(&a).await);
     // The writer held as well: the registry's retry would have it vouch for the key again.
     let (go, held) = hold_writer(&c).await;
-    let readers = hold_readers(&c).await;
+    let readers = common::hold_readers(&c).await;
     csr.set_release_within(Duration::from_secs(3));
     let post = pinned_on(post, &body).await;
     hub.mark_registry_stale();
@@ -2323,7 +2297,7 @@ async fn the_release_deadline_counts_a_csrs_wait_at_its_pin_check() {
     let body = csr_body("dot").to_string().into_bytes();
     let mut s = admitted_tls(&a).await;
     let (go, held) = hold_writer(&c).await;
-    let readers = hold_readers(&c).await;
+    let readers = common::hold_readers(&c).await;
     hub.mark_registry_stale();
     let asked = tokio::time::Instant::now();
     let stalled = async {

@@ -581,7 +581,7 @@ pub struct ServeLimits {
     /// ever (`408` past it). Streamed uploads keep their own deadlines (`feeds::manual`,
     /// `recovery::api`).
     pub body_timeout: Duration,
-    /// Concurrent streams per HTTP/2 connection.
+    /// Concurrent streams per HTTP/2 connection. A page that asks for more waits its turn.
     pub h2_streams: u32,
     /// How long an HTTP/2 client may send nothing before it is asked for a sign of life (a PING).
     pub h2_ping_after: Duration,
@@ -597,7 +597,7 @@ impl Default for ServeLimits {
             handshake_timeout: TLS_HANDSHAKE_TIMEOUT,
             header_timeout: Duration::from_secs(30),
             body_timeout: BODY_TIMEOUT,
-            h2_streams: 128,
+            h2_streams: 32,
             h2_ping_after: H2_PING_AFTER,
             h2_ping_timeout: H2_PING_TIMEOUT,
         }
@@ -641,6 +641,31 @@ pub fn conn_builder(limits: &ServeLimits) -> hyper_util::server::conn::auto::Bui
         .keep_alive_interval(limits.h2_ping_after)
         .keep_alive_timeout(limits.h2_ping_timeout);
     b
+}
+
+/// How much of an HTTP/2 response core queues for its client before it takes no more from the body,
+/// whose last chunk can go over it (hyper's default is 400 KiB). A client on the network needs no sign-in for a list, and may have
+/// [`ServeLimits::h2_streams`] of them on each of its connections.
+const H2_SEND_BUFFER: usize = 32 * 1024;
+
+/// [`conn_builder`] for the web ports. The edge port keeps hyper's buffer: its clients are core's own
+/// edges, which fetch large files.
+fn web_conn_builder(limits: &ServeLimits) -> hyper_util::server::conn::auto::Builder<TokioExecutor> {
+    let mut b = conn_builder(limits);
+    b.http2().max_send_buf_size(H2_SEND_BUFFER);
+    b
+}
+
+/// The metrics port's limits: each request holds a whole export, and a scraper makes one at a time.
+/// An IPv6 network has the share of several addresses ([`crate::net::PerIp`]), so one device with a few
+/// of them still leaves places to others.
+fn metrics_limits() -> ServeLimits {
+    ServeLimits {
+        max_connections: 64,
+        per_ip: 4,
+        h2_streams: 1,
+        ..ServeLimits::default()
+    }
 }
 
 /// Serves `router` on `listener` (TLS when `tls` is set) until shutdown.
@@ -703,7 +728,7 @@ pub fn serve_with(
                         let router = router.clone();
                         async move { router.oneshot(req.map(axum::body::Body::new)).await }
                     });
-                let builder = conn_builder(&limits);
+                let builder = web_conn_builder(&limits);
                 let result = match acceptor {
                     Some(acc) => {
                         match tokio::time::timeout(limits.handshake_timeout, acc.accept(stream)).await {
@@ -769,7 +794,8 @@ impl BoundServices {
             serve(l, None, http_router(state.clone()), shutdown());
         }
         if let Some(l) = self.metrics {
-            serve(l, self.tls, metrics_router(state.clone()), shutdown());
+            let router = metrics_router(state.clone());
+            serve_with(l, self.tls, router, shutdown(), metrics_limits());
         }
         self.services
     }
@@ -1113,6 +1139,90 @@ mod tests {
             Ok(Err(_)) => {}
             Err(_) => panic!("the connection was still open after 5 s"),
         }
+        stop.cancel();
+    }
+
+    /// A client that allows an HTTP/2 response any size and reads nothing of it: core holds little of
+    /// the body for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_response_nobody_reads_holds_little() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const FRAME: usize = 4 * 1024;
+        let given = Arc::new(AtomicUsize::new(0));
+        let taken = given.clone();
+        let service = hyper::service::service_fn(move |_: hyper::Request<hyper::body::Incoming>| {
+            let taken = taken.clone();
+            let frames = futures_util::stream::repeat_with(move || {
+                taken.fetch_add(FRAME, Ordering::Relaxed);
+                Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(&[0; FRAME]))
+            });
+            async { Ok::<_, std::convert::Infallible>(Response::new(axum::body::Body::from_stream(frames))) }
+        });
+        let (mut client, server) = tokio::io::duplex(1024);
+        let builder = web_conn_builder(&ServeLimits::default());
+        tokio::spawn(async move {
+            let conn = builder.serve_connection_with_upgrades(TokioIo::new(server), service);
+            conn.await.ok();
+        });
+        client
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .unwrap();
+        for frame in [
+            // SETTINGS: the largest window a stream can have. WINDOW_UPDATE: as much for all of them.
+            &b"\0\0\x06\x04\0\0\0\0\0\0\x04\x7f\xff\xff\xff"[..],
+            &b"\0\0\x04\x08\0\0\0\0\0\x7f\xff\0\0"[..],
+            // HEADERS: GET, http, /.
+            &b"\0\0\x03\x01\x05\0\0\0\x01\x82\x86\x84"[..],
+        ] {
+            client.write_all(frame).await.unwrap();
+        }
+        // Paused time goes on only when nothing else can run: the server waits for its client.
+        // flaky-ok: paused time
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let given = given.load(Ordering::Relaxed);
+        assert!((1..=64 * 1024).contains(&given), "{given} bytes are held");
+    }
+
+    /// A page may ask for more at once than a connection's streams: the rest waits its turn, and none
+    /// fails.
+    #[tokio::test]
+    async fn requests_past_a_connections_streams_wait_their_turn() {
+        const STREAMS: usize = 32;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let stop = tokio_util::sync::CancellationToken::new();
+        // Every answer waits until as many requests run as streams are allowed.
+        let together = Arc::new(tokio::sync::Barrier::new(STREAMS));
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answer = move || {
+            let (together, running) = (together.clone(), running.clone());
+            async move {
+                use std::sync::atomic::Ordering;
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                together.wait().await;
+                running.fetch_sub(1, Ordering::SeqCst);
+                now.to_string()
+            }
+        };
+        let router = Router::new().route("/", get(answer));
+        let _h = serve_with(listener, None, router, stop.clone(), ServeLimits::default());
+        // It only fails if another test has set it.
+        drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
+        let ask = async || -> usize {
+            let r = client.get(&url).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            r.text().await.unwrap().parse().unwrap()
+        };
+        let all = futures_util::future::join_all((0..3 * STREAMS).map(|_| ask()));
+        let running = tokio::time::timeout(Duration::from_secs(30), all).await;
+        let most = running.expect("every request is answered").into_iter().max();
+        assert_eq!(most, Some(STREAMS));
         stop.cancel();
     }
 
