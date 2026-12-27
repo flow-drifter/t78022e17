@@ -31,8 +31,8 @@ fuzz_target!(|data: &[u8]| {
     let lines: Vec<&str> = s.lines().take(4096).collect();
     let src = |i: usize, l: &str| Source {
         bundle: if i % 3 == 0 { "a".into() } else { "b".into() },
-        feed: format!("f{}", i % 2),
-        text: l.to_string(),
+        feed: format!("f{}", i % 2).into(),
+        text: l.into(),
     };
     let sources: Vec<Source> = lines.iter().enumerate().map(|(i, l)| src(i, l)).collect();
     // The index finds exactly what the plain scan of each group finds.
@@ -54,7 +54,7 @@ fuzz_target!(|data: &[u8]| {
         let t = text("Picket x", jiff::Timestamp::now(), &out.lines);
         assert!(t.starts_with("! Title: Picket x\n"));
     }
-    let (allow, block): (Vec<Source>, Vec<Source>) = sources.into_iter().partition(|s| s.bundle == "a");
+    let (allow, block): (Vec<Source>, Vec<Source>) = sources.into_iter().partition(|s| &*s.bundle == "a");
     let blocked: Vec<String> = lines
         .iter()
         .filter_map(|l| {
