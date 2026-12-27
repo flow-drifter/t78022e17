@@ -43,6 +43,8 @@ async fn self_test_until(edge: &Arc<picket_edge::edge::Edge>, want: bool) -> boo
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn descriptor_exhaustion_fails_the_watchdog_test() {
     let core = MockCore::start().await;
+    let signer = support::CsrSigner::new(&["dns.home.arpa"], (2026, 11, 1));
+    core.with(|s| s.csr_signer = Some(signer));
     let tmp = tempfile::tempdir().unwrap();
     let (config, data, run) = (
         tmp.path().join("dev/edge.json"),
@@ -52,7 +54,10 @@ async fn descriptor_exhaustion_fails_the_watchdog_test() {
     write_edge_json(&config, Some(&core), json!({}));
     let id = core.set_config(&json!({
         "edge": {"id": "e-01", "name": "test-edge"},
-        "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
+        "listeners": [
+            {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
+            {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
+        ],
         "lan": "default",
         "profiles": {"default": {"upstream_group": "g"}},
         "upstreams": {"up1": {"protocol": "udp", "ip": "127.0.0.1", "port": 9}},
@@ -84,45 +89,55 @@ async fn descriptor_exhaustion_fails_the_watchdog_test() {
     let edge = Arc::clone(&r.edge);
     assert!(
         wait_until(T, || crate::support::live(&edge, id.as_str())
-            && !edge.dns.listeners.local_addrs("lan-dns").is_empty())
+            && ["lan-dns", "lan-doh"].iter().all(|l| !edge
+                .dns
+                .listeners
+                .local_addrs(l)
+                .is_empty()))
         .await
     );
     assert!(self_test_until(&edge, true).await);
-    let at = edge.dns.listeners.local_addrs("lan-dns")[0];
-    // A client socket made now: connecting it later takes no descriptor.
-    let client = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-    // No descriptor left for anything new, whatever holes the table has.
-    let saved = getrlimit(Resource::Nofile);
-    setrlimit(
-        Resource::Nofile,
-        Rlimit {
-            current: Some(0),
-            maximum: saved.maximum,
-        },
-    )
-    .unwrap();
-    let no_socket = picket_edge::dns::pipeline::self_test(&edge).await.is_err();
-    // The listener's accept now fails with EMFILE (the connection waits in the backlog).
-    let connected = client.connect(&at.into());
-    let mut stale = false;
-    let end = std::time::Instant::now() + Duration::from_secs(10);
-    while !stale && std::time::Instant::now() < end {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        stale = edge.dns.listeners.stale_listener(STALE).is_some();
+    for id in ["lan-dns", "lan-doh"] {
+        let at = edge.dns.listeners.local_addrs(id)[0];
+        // A client socket made now: connecting it later takes no descriptor.
+        let client = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        // No descriptor left for anything new, whatever holes the table has.
+        let saved = getrlimit(Resource::Nofile);
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(0),
+                maximum: saved.maximum,
+            },
+        )
+        .unwrap();
+        let no_socket = picket_edge::dns::pipeline::self_test(&edge).await.is_err();
+        // The listener's accept now fails with EMFILE (the connection waits in the backlog).
+        let connected = client.connect(&at.into());
+        let mut stale = false;
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !stale && std::time::Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stale = edge
+                .dns
+                .listeners
+                .stale_listener(STALE)
+                .is_some_and(|l| l.starts_with(id));
+        }
+        setrlimit(Resource::Nofile, saved).unwrap();
+        connected.unwrap();
+        assert!(
+            no_socket && stale,
+            "{id}: a test query with no socket failed: {no_socket}; the accept loop's mark went stale while \
+             every accept failed: {stale}"
+        );
+        // Descriptors again: the queued connection is accepted, the mark and the test recover.
+        assert!(
+            wait_until(T, || edge.dns.listeners.stale_listener(STALE).is_none()).await,
+            "the mark is stamped again"
+        );
+        assert!(self_test_until(&edge, true).await);
+        drop(client);
     }
-    setrlimit(Resource::Nofile, saved).unwrap();
-    connected.unwrap();
-    assert!(
-        no_socket && stale,
-        "a test query with no socket failed: {no_socket}; the accept loop's mark went stale while \
-         every accept failed: {stale}"
-    );
-    // Descriptors again: the queued connection is accepted, the mark and the test recover.
-    assert!(
-        wait_until(T, || edge.dns.listeners.stale_listener(STALE).is_none()).await,
-        "the mark is stamped again"
-    );
-    assert!(self_test_until(&edge, true).await);
-    drop(client);
     r.shutdown().await;
 }
