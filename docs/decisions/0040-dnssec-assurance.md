@@ -80,6 +80,9 @@ unsigned answer from a validating upstream is Insecure, never a failure; the cro
   the outcome is Bogus or Indeterminate though the answer validated when received; the alert
   carries the validator's proof error and the chain answers it used, so an operator can tell.
   Historical chain data is not kept anywhere.
+  An alert names a zone only when that zone holds the
+  failing record. What an unverified signature names is not enough for another zone, and mostly not for a public
+  suffix (com, github.io): the alert is then about the name.
   Records that came without their signature (#2632: upstreams sometimes leave one out) are asked for up to
   three times more, if nothing else is wrong with the answer. A signature that comes then has to fit the logged records and hold at that time; without
   one the answer is Bogus. That goes for a record at the name or at the end of a CNAME chain, not for a

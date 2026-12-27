@@ -652,6 +652,185 @@ async fn honest_answers_longer_than_their_preview_raise_no_alert() {
     assert_eq!(alerts, 0);
 }
 
+/// An alert names a zone that holds the failing record. What an unverified signature or SOA names is the
+/// answer's own word: neither another domain's nor a whole public suffix is blamed on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bogus_answer_is_not_blamed_on_a_zone_it_names_itself() {
+    use hickory_proto::dnssec::rdata::{DNSSECRData, RRSIG, SigInput};
+    use hickory_proto::rr::SerialNumber;
+    let s = Setup::new(None).await;
+    let t = now();
+    let mut w = Arc::into_inner(World::standard()).unwrap();
+    w.zones.push(Zone {
+        apex: name("com."),
+        key: Some(Key::generate()),
+        published: None,
+        ds_key: None,
+        window: (t - 86_400, t + 30 * 86_400),
+        data_window: None,
+        records: vec![],
+    });
+    let test = w.zones.iter_mut().find(|z| z.apex == name("test.")).unwrap();
+    let alias = RData::CNAME(CNAME(name("com.")));
+    test.records
+        .push(Record::from_rdata(name("to-com.test."), 300, alias));
+    let w = Arc::new(w);
+    s.c.state.dnssec.set_trust_anchors(w.anchors());
+    s.c.state.dnssec.set_resolver(Arc::new(ZoneResolver(w.clone())));
+    let signed_by = |qname: &str, signer: &str| {
+        let owner = name(qname);
+        let mut m = w.answer_message(&name("www.test."), RecordType::A);
+        m.queries = vec![Query::query(owner.clone(), RecordType::A)];
+        let input = SigInput {
+            type_covered: RecordType::A,
+            algorithm: hickory_proto::dnssec::Algorithm::ED25519,
+            num_labels: owner.num_labels(),
+            original_ttl: 300,
+            sig_expiration: SerialNumber::new(t + 86_400),
+            sig_inception: SerialNumber::new(t - 86_400),
+            key_tag: 1,
+            signer_name: name(signer),
+        };
+        let sig = RRSIG::from_sig(input, vec![0; 64]);
+        m.answers = vec![
+            Record::from_rdata(owner.clone(), 300, RData::A(A(Ipv4Addr::new(203, 0, 113, 9)))),
+            Record::from_rdata(owner, 300, RData::DNSSEC(DNSSECRData::RRSIG(sig))),
+        ];
+        m
+    };
+    let mut denied = w.answer_message(&name("www.test."), RecordType::MX);
+    denied.answers.clear();
+    denied.authorities.truncate(1);
+    denied.authorities[0].name = name("other.test.");
+    assert_eq!(denied.authorities[0].record_type(), RecordType::SOA);
+    // A denial below evil.com with an SOA of com, as if signed by it.
+    let mut above = signed_by("com.", "com.");
+    above.queries = vec![Query::query(name("gone.evil.com."), RecordType::A)];
+    above.metadata.response_code = ResponseCode::NXDomain;
+    let soa = Record::from_rdata(name("com."), 300, denied.authorities[0].data.clone());
+    let mut sig = above.answers.remove(1);
+    if let RData::DNSSEC(DNSSECRData::RRSIG(g)) = &sig.data {
+        let mut input = g.input().clone();
+        input.type_covered = RecordType::SOA;
+        sig.data = RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(input, vec![0; 64])));
+    }
+    above.answers.clear();
+    above.authorities = vec![soa, sig];
+    // An alias to com, as if signed by it.
+    let mut to_com = signed_by("x.evil.com.", "com.");
+    to_com.answers[0].data = RData::CNAME(CNAME(name("com.")));
+    if let RData::DNSSEC(DNSSECRData::RRSIG(g)) = &to_com.answers[1].data {
+        let mut input = g.input().clone();
+        input.type_covered = RecordType::CNAME;
+        to_com.answers[1].data = RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(input, vec![0; 64])));
+    }
+    to_com.authorities = w.answer_message(&name("com."), RecordType::A).authorities;
+    // A true alias to com, whose denial has an SOA as if signed by com.
+    let mut denied_com = w.answer_message(&name("to-com.test."), RecordType::A);
+    assert_eq!(denied_com.answers.len(), 2, "{denied_com}");
+    denied_com.authorities.clone_from(&above.authorities);
+    for (qname, qtype, m, zone) in [
+        (
+            "www.other.test",
+            "A",
+            signed_by("www.other.test.", "expired.test."),
+            None,
+        ),
+        ("www.evil.com", "A", signed_by("www.evil.com.", "com."), None),
+        ("evil.com", "A", signed_by("evil.com.", "."), None),
+        (
+            "mail.other.test",
+            "A",
+            signed_by("mail.other.test.", "other.test."),
+            Some("other.test"),
+        ),
+        ("www.test", "MX", denied, None),
+        ("gone.evil.com", "A", above, None),
+        ("x.evil.com", "A", to_com, None),
+        ("to-com.test", "A", denied_com, None),
+    ] {
+        let (a, id) = s.answer(&m.to_vec().unwrap());
+        let held = Some((id.as_str(), s.c.state.clock.now()));
+        s.post(vec![
+            a,
+            s.q(qname, qtype, "NOERROR", "allow", held, &[], json!({})),
+        ])
+        .await;
+        s.run().await;
+        let (outcome, detail) = s.result_of(&id).await;
+        let detail: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(outcome, "bogus", "{qname} {qtype}: {detail}");
+        // Without a zone the alert is keyed on the name.
+        assert_eq!(detail["zone"].as_str(), zone, "{qname} {qtype}: {detail}");
+    }
+    let named: String = s
+        .sql("SELECT group_concat(dedupe_key, ' ') FROM (SELECT dedupe_key FROM alerts WHERE kind = 'dnssec_bogus' ORDER BY 1)")
+        .await;
+    for foreign in ["expired.test", ":com", ":."] {
+        assert!(!named.split(' ').any(|k| k.ends_with(foreign)), "{named}");
+    }
+}
+
+/// A top-level domain whose signatures over its delegations break is named itself, also below a suffix that is no
+/// zone of its own (co.jp), and not each name below it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_broken_top_level_domain_is_one_alert() {
+    use hickory_proto::dnssec::rdata::{DNSSECRData, RRSIG};
+    let s = Setup::new(None).await;
+    let t = now();
+    let mut w = Arc::into_inner(World::standard()).unwrap();
+    for zone in ["jp.", "one.jp.", "two.co.jp.", "three.co.jp."] {
+        w.zones.push(Zone {
+            apex: name(zone),
+            key: Some(Key::generate()),
+            published: None,
+            ds_key: None,
+            window: (t - 86_400, t + 30 * 86_400),
+            data_window: None,
+            records: vec![Record::from_rdata(
+                name(&format!("www.{zone}")),
+                300,
+                RData::A(A(Ipv4Addr::new(192, 0, 2, 70))),
+            )],
+        });
+    }
+    let w = Arc::new(w);
+    s.c.state.dnssec.set_trust_anchors(w.anchors());
+    let delegation = w.answer_message(&name("one.jp."), RecordType::DS).answers;
+    let broken: Rewrite = Arc::new(move |n, t, m| {
+        let signed_by_jp = ["one.jp.", "two.co.jp.", "three.co.jp."]
+            .iter()
+            .any(|z| *n == name(z));
+        if t == RecordType::DS && signed_by_jp {
+            m.metadata.response_code = ResponseCode::NoError;
+            m.authorities.clear();
+            m.answers.clone_from(&delegation);
+            for r in &mut m.answers {
+                r.name = n.clone();
+                if let RData::DNSSEC(DNSSECRData::RRSIG(g)) = &r.data {
+                    let mut input = g.input().clone();
+                    input.num_labels = n.num_labels();
+                    r.data = RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(input, vec![0; 64])));
+                }
+            }
+        }
+    });
+    s.c.state
+        .dnssec
+        .set_resolver(Arc::new(Changed(ZoneResolver(w.clone()), broken)));
+    let names = ["www.one.jp", "www.two.co.jp", "www.three.co.jp"];
+    let lines = names.iter().flat_map(|n| {
+        let wire = w.answer(&name(&format!("{n}.")), RecordType::A);
+        s.logged(n, "A", wire, s.c.state.clock.now())
+    });
+    s.post(lines.collect()).await;
+    s.run().await;
+    let alerts: String = s
+        .sql("SELECT group_concat(dedupe_key || '=' || count, ' ') FROM alerts WHERE kind = 'dnssec_bogus'")
+        .await;
+    assert_eq!(alerts, "dnssec_bogus:jp=3");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upstream_servfail_is_a_candidate_never_retried() {
     let s = Setup::new(None).await;
@@ -4400,6 +4579,28 @@ fn below_no_ds() -> Arc<World> {
     });
     w.without_ds.insert(name("other.test."));
     Arc::new(w)
+}
+
+/// So is one in a zone there whose name has an underscore or a slash, as those of reverse zones may.
+#[tokio::test]
+async fn a_zone_with_an_unusual_name_below_one_without_a_ds_is_insecure() {
+    use picket_core::dnssec::validator::{Limits, Outcome};
+    for label in ["a_b", "0/25"] {
+        let mut w = Arc::into_inner(below_no_ds()).unwrap();
+        let below = |first: &str, n: &hickory_proto::rr::Name| n.prepend_label(first.as_bytes()).unwrap();
+        let kid = w
+            .zones
+            .iter_mut()
+            .find(|z| z.apex == name("kid.other.test."))
+            .unwrap();
+        kid.apex = below(label, &name("other.test."));
+        let www = below("www", &kid.apex);
+        kid.records[0].name = www.clone();
+        let w = Arc::new(w);
+        let unchanged: Rewrite = Arc::new(|_, _, _| {});
+        let v = checked(&w, &w.answer(&www, RecordType::A), Limits::default(), unchanged).await;
+        assert_eq!((v.outcome, &v.failed), (Some(Outcome::Insecure), &None), "{v:?}");
+    }
 }
 
 /// A signature that an upstream left out is asked for again, also behind an alias from a wildcard with an

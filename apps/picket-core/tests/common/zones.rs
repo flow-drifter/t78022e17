@@ -426,7 +426,7 @@ impl World {
         let ns_name = if z.apex.is_root() {
             name("ns.root.")
         } else {
-            name(&format!("ns.{}", z.apex))
+            z.apex.prepend_label("ns").unwrap()
         };
         let mut out = vec![
             rec(
@@ -454,7 +454,7 @@ impl World {
         }
         out.extend(z.records.iter().cloned());
         for c in self.children(z) {
-            out.push(rec(&c.apex, RData::NS(NS(name(&format!("ns.{}", c.apex))))));
+            out.push(rec(&c.apex, RData::NS(NS(c.apex.prepend_label("ns").unwrap()))));
             let key = c.ds_key.clone().or_else(|| c.key.clone());
             if let Some(k) = key.filter(|_| !self.without_ds.contains(&c.apex)) {
                 // The digest of the DNSKEY as published (its flags included).

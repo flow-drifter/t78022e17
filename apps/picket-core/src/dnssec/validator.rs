@@ -860,6 +860,8 @@ struct SigSeen {
     covered: RecordType,
     key_tag: u16,
     window: SigWindow,
+    /// From a reply about the chain, not from the answer itself.
+    chain: bool,
 }
 
 /// An RRSIG's validity window and the time it was checked against (Unix seconds).
@@ -1068,9 +1070,8 @@ fn delegation_claimed(m: &Message, name: &Name) -> bool {
 }
 
 impl Adapter {
-    /// Notes what a response carries. `logged`: the logged answer itself, checked as of `at`
-    /// (its receive time); else a record checked as of `at` = now.
-    fn note_message(&self, m: &Message, question: &Query, logged: bool, at: u64) {
+    /// Notes what a response carries, checked as of `at` (`of`: a logged answer's receive time, else now).
+    fn note_message(&self, m: &Message, question: &Query, of: Of, at: u64) {
         let Ok(mut t) = self.trace.lock() else { return };
         for r in m.answers.iter().chain(m.authorities.iter()) {
             match &r.data {
@@ -1078,7 +1079,7 @@ impl Adapter {
                     let i = sig.input();
                     let inc = u64::from(i.sig_inception.get());
                     let exp = u64::from(i.sig_expiration.get());
-                    let bounds = if logged {
+                    let bounds = if of == Of::Logged {
                         &mut t.bounds
                     } else {
                         &mut t.chain_bounds
@@ -1100,6 +1101,7 @@ impl Adapter {
                                 expiration: exp,
                                 at,
                             },
+                            chain: of == Of::Chain,
                         });
                     }
                 }
@@ -1183,7 +1185,7 @@ impl Adapter {
         {
             t.chain_checked = Some(t.chain_checked.map_or((at, at), |(f, l)| (f.min(at), l.max(at))));
         }
-        self.note_message(&resp, q, of == Of::Logged, at);
+        self.note_message(&resp, q, of, at);
         if original && let Ok(mut t) = self.trace.lock() {
             t.original = Some(resp.clone().into_message());
             t.rcode = Some(rcode_text(resp.metadata.response_code));
@@ -2599,10 +2601,27 @@ pub(super) fn zone_text(name: &str) -> String {
     }
 }
 
+/// [`zone_text`] of `zone` as logs write names, which the evidence rules and the public suffix list go by: an
+/// internationalised one in its ASCII form, where hickory's text is Unicode.
+fn zone_name(zone: &Name) -> String {
+    zone_text(&picket_api::names::encode_labels(zone.iter()))
+}
+
+/// The name `zone`, a [`zone_text`] of hickory's text, stands for, if that is `name` or above it. Such a text
+/// can't be parsed back for every name, one with a slash for instance.
+fn zone_above(name: &Name, zone: &str) -> Option<String> {
+    let above = std::iter::successors(Some(name.clone()), |n| (!n.is_root()).then(|| n.base_name()));
+    above
+        .map(|n| (zone_text(&n.to_string()), zone_name(&n)))
+        .find(|(text, _)| text == zone)
+        .map(|(_, n)| n)
+}
+
 /// hickory's proof error for a zone whose DS it didn't find Secure; its name follows.
 const DS_SHOULD_EXIST: &str = "ds record should exist: ";
 
-/// The zone named in a hickory proof error (`no dnskey was found: example.`, …).
+/// The zone named in a hickory proof error (`no dnskey was found: example.`, …), as [`zone_text`] of
+/// hickory's text of the name.
 fn zone_in_kind(kind: &str) -> Option<String> {
     for p in [
         "no dnskey was found: ",
@@ -3298,7 +3317,11 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         if covering.is_empty() {
             covering = seen
                 .iter()
-                .filter(|s| bogus.iter().any(|(_, bt)| *bt == s.covered))
+                .filter(|s| {
+                    bogus
+                        .iter()
+                        .any(|(owner, t)| *t == s.covered && *owner == s.owner)
+                })
                 .collect();
         }
         let windows: Vec<SigWindow> = if covering.is_empty() {
@@ -3309,30 +3332,44 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         if outcome == Some(Outcome::Bogus) {
             v.ede = Some(ede_for(kind.as_deref(), nsec_error, had_nsec, &windows));
         }
-        // The broken zone: named by a chain error, else the signer of what failed, else the
-        // zone of the negative answer's SOA (core.md §8: keyed on the name when it can't be told).
+        // The broken zone: named by a chain error, else the signer of what failed, else the owner of the
+        // negative answer's SOA. Nothing verified the last two, so whoever wrote the answer chose them. So
+        // the zone has to hold the name asked for or an alias's target. A public suffix or the root counts only
+        // when it was asked for itself, and for its keys and a DS right below it (or below a suffix in it, such as co.jp
+        // in jp) from a reply about the chain. Else none is told, and the verdict is about the name.
+        let targets = original.into_iter().flat_map(|m| &m.answers).filter_map(|r| {
+            alias_target(r, RecordType::CNAME).or_else(|| alias_target(r, RecordType::DNAME))
+        });
+        // A part of an alias chain has a question of its own.
+        let asked = original.into_iter().flat_map(|m| &m.queries).chain([&query]);
+        let names: Vec<Name> = asked.map(|q| q.name().to_lowercase()).chain(targets).collect();
+        let holds = |zone: &Name| names.iter().any(|n| zone.zone_of(n));
+        let wide = |zone: &Name| zone.is_root() || crate::psl::is_public_suffix(&zone_name(zone));
+        let itself = |zone: &Name| *zone == query.name().to_lowercase();
+        let signer = |s: &SigSeen| {
+            let above = s.owner.base_name();
+            let delegates = s.covered == RecordType::DS && (s.signer == above || wide(&above));
+            let own = s.chain && (s.covered == RecordType::DNSKEY || delegates);
+            let counts = s.signer.zone_of(&s.owner) && (!wide(&s.signer) || own || itself(&s.signer));
+            (counts && holds(&s.signer)).then(|| zone_name(&s.signer))
+        };
+        let soa = |r: &Record| {
+            let zone = r.name.to_lowercase();
+            let own = itself(&zone) || !wide(&zone);
+            (r.record_type() == RecordType::SOA && own && holds(&zone)).then(|| zone_name(&zone))
+        };
         v.zone = kind
             .as_deref()
             .and_then(zone_in_kind)
-            .or_else(|| covering.first().map(|s| zone_text(&s.signer.to_string())))
-            .or_else(|| {
-                original.and_then(|m| {
-                    m.authorities
-                        .iter()
-                        .find(|r| r.record_type() == RecordType::SOA)
-                        .map(|r| zone_text(&r.name.to_string()))
-                })
-            });
+            .and_then(|z| names.iter().find_map(|n| zone_above(n, &z)))
+            .or_else(|| covering.iter().find_map(|s| signer(s)))
+            .or_else(|| original.and_then(|m| m.authorities.iter().find_map(soa)));
         // hickory reports a zone whose DNSKEYs all lack the Zone Key bit as having no DNSKEY
         // (their signatures can't verify, so none counts): with keys fetched for that zone and
         // none a zone key, it is No Zone Key Bit Set (11) (RFC 8914 §4.12).
         if v.ede == Some(9)
             && let Some(z) = v.zone.as_deref()
-            && let Some(keys) = t
-                .dnskeys
-                .iter()
-                .find(|(n, _)| zone_text(&n.to_string()) == z)
-                .map(|(_, k)| k)
+            && let Some(keys) = t.dnskeys.iter().find(|(n, _)| zone_name(n) == z).map(|(_, k)| k)
             && !keys.is_empty()
             && keys.iter().all(|(_, zone)| !zone)
         {
@@ -3353,10 +3390,10 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 .collect();
             if same_tag.is_empty() {
                 v.ede = Some(9);
-                v.zone.get_or_insert_with(|| zone_text(&sig.signer.to_string()));
+                v.zone = v.zone.take().or_else(|| signer(sig));
             } else if same_tag.iter().all(|zone| !zone) {
                 v.ede = Some(11);
-                v.zone.get_or_insert_with(|| zone_text(&sig.signer.to_string()));
+                v.zone = v.zone.take().or_else(|| signer(sig));
             }
         }
     }
@@ -4412,6 +4449,16 @@ mod tests {
         );
         assert_eq!(zone_in_kind("rrsigs are not present for: a."), None);
         assert_eq!(zone_in_kind("no dnskey was found: .").as_deref(), Some("."));
+        assert_eq!(
+            zone_in_kind("ds record should exist: one.公司.cn.").as_deref(),
+            Some("one.公司.cn")
+        );
+        let name = parse_name(r"www.0\04725.one.xn--55qx5d.cn").unwrap();
+        for zone in [r"0\04725.one.xn--55qx5d.cn", "xn--55qx5d.cn", "."] {
+            let shown = parse_name(zone).unwrap().to_string();
+            assert_eq!(zone_above(&name, &zone_text(&shown)).as_deref(), Some(zone));
+        }
+        assert_eq!(zone_above(&name, "two.公司.cn"), None);
     }
 
     #[test]
