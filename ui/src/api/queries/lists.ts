@@ -11,6 +11,7 @@ import { ApiError } from "../errors";
 import { client, request, unwrap } from "../http";
 import { ordered, stampOrder } from "../order";
 import { fetchAllPages } from "../entities";
+import { noteOutcome } from "../save-warnings";
 import type { ExportSize } from "../schema";
 import type {
   ApplyFilesRequest,
@@ -451,12 +452,14 @@ export function useApplyProviderFiles() {
   return useMutation({
     mutationFn: ({ id, body }: { id: string; body: ApplyFilesRequest }) =>
       entityWrite("feed-providers", id, () =>
-        withSubdomainsReview((accept) =>
-          unwrap(
-            client.POST("/api/ui/v1/feed-providers/{id}/files/apply", {
-              params: { path: { id } },
-              body: { ...body, ...accept },
-            }),
+        noteOutcome("feed-providers", () =>
+          withSubdomainsReview((accept) =>
+            unwrap(
+              client.POST("/api/ui/v1/feed-providers/{id}/files/apply", {
+                params: { path: { id } },
+                body: { ...body, ...accept },
+              }),
+            ),
           ),
         ),
       ),

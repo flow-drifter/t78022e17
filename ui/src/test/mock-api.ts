@@ -63,6 +63,17 @@ export function reply(status: number, body: unknown): unknown {
 function isReply(v: unknown): v is { status: number; body: unknown } {
   return !!v && typeof v === "object" && Object.hasOwn(v, REPLY);
 }
+
+const KINDS = "profiles|proxies|sqs-queues|trust-stores|upstreams|upstream-groups|forward-zones|feed-providers|feeds|bundles|lookup-providers|edges";
+const ENTITY_WRITE = new RegExp(`^(POST /(${KINDS})|(PUT|DELETE) /(${KINDS})/[^/]+|POST /edges/pending/[^/]+/approve)$`);
+
+/** Core answers a write of a configuration entity with an `Outcome`: a mock that names no warnings answers that there are none. */
+function withWarnings(call: Call, answer: unknown): unknown {
+  if (!ENTITY_WRITE.test(`${call.method} ${call.path}`) || !answer || typeof answer !== "object") return answer;
+  const id = decodeURIComponent(call.path.split("/")[2] ?? "") || (call.body as { id?: string } | undefined)?.id;
+  return { id, warnings: [], ...answer };
+}
+
 const NO_ENDPOINT = { error: { code: "not_found", message: "no such UI API endpoint" } };
 
 /**
@@ -130,7 +141,7 @@ export function mockApi(routes: Route[] = []) {
       // A body function may answer later (a promise): a response held back while the test acts.
       const b = typeof r.body === "function" ? await (r.body as (c: Call) => unknown)(call) : r.body;
       const [status, raw] = isReply(b) ? [b.status, b.body ?? {}] : [r.status ?? 200, b ?? {}];
-      const answer = withRollout(path, raw);
+      const answer = status < 300 ? withWarnings(call, withRollout(path, raw)) : withRollout(path, raw);
       // An error core can't give on an endpoint whose refusals the UI tells apart, or not for this
       // request (test/contract.ts), and an answer the UI reads a new field of in another shape.
       if (url.pathname.startsWith(PREFIX)) violations.push(...refusalViolations(req.method, path, status, answer, refused), ...answerViolations(req.method, path, status, answer));

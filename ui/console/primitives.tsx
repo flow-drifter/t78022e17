@@ -468,6 +468,7 @@ function sameHistoryEntry(session: CompositionSession): boolean {
 }
 
 function isNativeComposing(event: ChangeEvent<HTMLInputElement>): boolean {
+  // eslint-disable-next-line no-restricted-syntax -- An input event has no key code, so `isComposingKey` can't judge it.
   return "isComposing" in event.nativeEvent && Boolean(event.nativeEvent.isComposing);
 }
 

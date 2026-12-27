@@ -27,7 +27,6 @@ import type {
   Explanation,
   FeedDef,
   FormatInfo,
-  Issue,
   ProfileDef,
 } from "@/api/types";
 import { PARTIAL_EXPLANATION, REWRITE_ORDER_UNKNOWN, validateBundleCheckInput } from "@/features/check/preview";
@@ -66,11 +65,8 @@ import {
   formatVersionStats,
   memberTier,
   mergeBundleEdits,
-  clearCreatedBundleWarnings,
-  peekCreatedBundleWarnings,
   purposeHasEdgeVersions,
   sameBundleFeeds,
-  storeCreatedBundleWarnings,
   type BundleTier,
 } from "./bundle-helpers";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
@@ -266,12 +262,6 @@ function memberRuleTypesSummary(
   return parts.join(" · ");
 }
 
-function warningCountSuffix(count: number): string {
-  if (count <= 0) return "";
-  const noun = count === 1 ? "warning" : "warnings";
-  return ` (${fmt(count)} ${noun})`;
-}
-
 function emptyVersionsText(purpose: BundlePurpose | undefined, hasEdgeVersions: boolean): string {
   if (hasEdgeVersions) return "No published builds recorded yet.";
   if (purpose === "reference") {
@@ -291,7 +281,7 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
     const trimmedName = name.trim();
     if (!trimmedName) throw new Error("Enter a bundle name.");
     try {
-      const outcome = await saveBundle.mutateAsync({
+      await saveBundle.mutateAsync({
         body: {
           id: generatedId,
           name: trimmedName,
@@ -299,9 +289,7 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
           feeds: [],
         },
       });
-      const warnings = outcome.warnings.filter((w) => w.severity === "warning");
-      storeCreatedBundleWarnings(generatedId, warnings);
-      notify(`Bundle ${trimmedName} created${warningCountSuffix(warnings.length)}`);
+      notify(`Bundle ${trimmedName} created`);
       go("bundles", generatedId);
     } catch (e) {
       throw new Error(mapWriteError(e).message, { cause: e });
@@ -859,41 +847,12 @@ function BundleMemberRow({
   );
 }
 
-function BundleWarningsNote({
-  warnings,
-  onDismiss,
-}: Readonly<{
-  warnings: readonly Issue[];
-  onDismiss: () => void;
-}>) {
-  if (warnings.length === 0) return null;
-  return (
-    <Note
-      severity="warning"
-      title={warnings.length === 1 ? "Saved with 1 warning" : `Saved with ${fmt(warnings.length)} warnings`}
-      action={
-        <button type="button" className="text-link" onClick={onDismiss}>
-          Dismiss
-        </button>
-      }
-    >
-      <ul>
-        {warnings.map((w, idx) => (
-          <li key={`${w.code}:${w.field ?? ""}:${idx}`}>{escapeControl(w.message)}</li>
-        ))}
-      </ul>
-    </Note>
-  );
-}
-
 function BundleSettingsPanel({
   bundle,
   feeds,
   formats,
   feedsError,
   onRetryFeeds,
-  warnings,
-  onWarnings,
   go,
 }: Readonly<{
   bundle: BundleDef & { id: string };
@@ -901,8 +860,6 @@ function BundleSettingsPanel({
   formats?: readonly FormatInfo[];
   feedsError: unknown;
   onRetryFeeds: () => void;
-  warnings: readonly Issue[];
-  onWarnings: (next: Issue[]) => void;
   go: Go;
 }>) {
   const qc = useQueryClient();
@@ -1048,16 +1005,14 @@ function BundleSettingsPanel({
     validateDraft();
     const { saveBase: effectiveBase, body, reviewed, review } = composeSave(reviewedConflict);
     try {
-      const outcome = await saveBundle.mutateAsync({
+      await saveBundle.mutateAsync({
         id: bundle.id,
         body,
         base: effectiveBase,
         flags: review ? undefined : { review_broad: true },
       });
       resetDraft();
-      const warnIssues = outcome.warnings.filter((w) => w.severity === "warning");
-      onWarnings(warnIssues);
-      notify(`Bundle saved${warningCountSuffix(warnIssues.length)}`);
+      notify("Bundle saved");
     } catch (e) {
       broad.take(e, reviewed);
       if (e instanceof StaleEntity || isIntentChangedError(e)) {
@@ -1139,7 +1094,6 @@ function BundleSettingsPanel({
 
   return (
     <>
-      <BundleWarningsNote warnings={warnings} onDismiss={() => onWarnings([])} />
       <InlineEdit
         dirty={dirty}
         submit={review ? "Save anyway" : undefined}
@@ -1323,10 +1277,10 @@ function PatternNotice({
   async function apply() {
     if (!budget) return;
     try {
-      const result = await save.mutateAsync({
+      await save.mutateAsync({
         id: bundle.id, base: bundle, body: { ...bundle, pattern_budget_mib: budget },
       });
-      notify(`Pattern budget saved${warningCountSuffix(result.warnings.length)}`);
+      notify("Pattern budget saved");
     } catch (error) {
       notify(mapWriteError(error).message);
     }
@@ -1358,8 +1312,6 @@ function BundleOverviewTab({
   formats,
   bundles,
   profiles,
-  warnings,
-  onDismissWarnings,
   go,
 }: Readonly<{
   bundle: BundleDef & { id: string };
@@ -1371,8 +1323,6 @@ function BundleOverviewTab({
   formats?: readonly FormatInfo[];
   bundles: readonly BundleDef[];
   profiles: readonly ProfileDef[];
-  warnings: readonly Issue[];
-  onDismissWarnings: () => void;
   go: Go;
 }>) {
   const isReference = bundle.purpose === "reference";
@@ -1411,7 +1361,6 @@ function BundleOverviewTab({
         <PatternNotice bundle={bundle} notice={effectiveStatus.pattern_notice} alertId={detail?.pattern_alert_id}
           building={effectiveStatus.building} go={go} />
       )}
-      <BundleWarningsNote warnings={warnings} onDismiss={onDismissWarnings} />
 
       {detailError != null && (
         <Note
@@ -1611,15 +1560,6 @@ export function LiveBundleInspector({
   const bundle = bundles.find((b): b is BundleDef & { id: string } => b.id === bundleId);
   const status = statusesQuery.data?.find((s) => s.bundle === bundleId);
   const detail = detailQuery.data;
-  const [warningsState, setWarningsState] = useState<{ bundleId: string; items: Issue[] } | null>(null);
-  const activeWarnings =
-    warningsState?.bundleId === bundleId ? warningsState.items : peekCreatedBundleWarnings(bundleId);
-
-  function setBundleWarnings(targetId: string, items: Issue[]) {
-    clearCreatedBundleWarnings(targetId);
-    setWarningsState({ bundleId: targetId, items });
-  }
-
   function renderContent() {
     if (bundlesQuery.isPending) return <div className="tab-body"><p data-settings-loading="true">Loading bundle…</p></div>;
     if (bundlesQuery.isError && !bundle) {
@@ -1660,8 +1600,6 @@ export function LiveBundleInspector({
             formats={formatsQuery.data}
             bundles={bundles}
             profiles={profilesQuery.data ?? []}
-            warnings={activeWarnings}
-            onDismissWarnings={() => setBundleWarnings(bundle.id, [])}
             go={go}
           />
         ),
@@ -1680,8 +1618,6 @@ export function LiveBundleInspector({
             formats={formatsQuery.data}
             feedsError={feedsQuery.error}
             onRetryFeeds={() => void feedsQuery.refetch()}
-            warnings={activeWarnings}
-            onWarnings={(items) => setBundleWarnings(bundle.id, items)}
             go={go}
           />
         ),

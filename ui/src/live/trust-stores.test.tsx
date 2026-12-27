@@ -392,14 +392,6 @@ describe("trust store save warnings and validation separation", () => {
                 code: "certificate_expiring",
                 message: `certificate 1 (${expiringCert.subject}) expires on ${expiringCert.not_after}: add its replacement before then`,
               },
-              {
-                severity: "warning",
-                entity: "trust_store",
-                id: "unrelated-store",
-                field: "pem",
-                code: "certificate_expired",
-                message: "unrelated store warning must not be shown",
-              },
             ],
           });
         },
@@ -465,51 +457,42 @@ describe("trust store save warnings and validation separation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create trust store" }));
     expect(await screen.findByText("Changes not saved")).toBeInTheDocument();
     expect(screen.getAllByText(/never paste a key here/i).length).toBeGreaterThanOrEqual(1);
-    expect(
-      screen.queryByText("Trust store created with certificate warnings", { selector: "strong" }),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/saved with a warning/)).not.toBeInTheDocument();
     expect(stores).toHaveLength(0);
 
     // 2. Create a trust store with an expiring certificate warning.
     fireEvent.change(screen.getByLabelText("Additional CA certificates (PEM)"), { target: { value: SAMPLE_CERT_PEM } });
     fireEvent.click(screen.getByRole("button", { name: "Create trust store" }));
 
-    const createTitle = await screen.findByText("Trust store created with certificate warnings", { selector: "strong" });
-    const createWarning = createTitle.closest('[role="status"]') as HTMLElement;
+    const createTitle = await screen.findByText('Trust store "Branch CA" saved with a warning');
+    const createWarning = createTitle.closest("[aria-live]") as HTMLElement;
     expect(createWarning).toBeTruthy();
     expect(within(createWarning).getByText(/CN=Expiring Branch CA/)).toBeInTheDocument();
-    expect(screen.queryByText(/unrelated store warning/i)).not.toBeInTheDocument();
     expect(screen.queryByText("Changes not saved")).not.toBeInTheDocument();
 
-    // Switching to Settings moves the single warning banner without duplicating it; Dismiss removes it.
+    // Switching to Settings keeps the one warning; Dismiss removes it.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
-    expect(
-      screen.getAllByText("Trust store created with certificate warnings", { selector: "strong" }),
-    ).toHaveLength(1);
+    expect(screen.getAllByText(/saved with a warning/)).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
-    expect(
-      screen.queryByText("Trust store created with certificate warnings", { selector: "strong" }),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/saved with a warning/)).not.toBeInTheDocument();
 
     // 2. Replace PEM with an expired certificate -> Core warning shown on replacement.
     fireEvent.change(screen.getByLabelText("Additional CA certificates (PEM)"), { target: { value: SAMPLE_CERT_PEM_2 } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
 
-    const saveTitle = await screen.findByText("Trust store saved with certificate warnings", { selector: "strong" });
-    const saveWarning = saveTitle.closest('[role="status"]') as HTMLElement;
+    const saveTitle = await screen.findByText('Trust store "Branch CA" saved with a warning');
+    const saveWarning = saveTitle.closest("[aria-live]") as HTMLElement;
     expect(saveWarning).toBeTruthy();
     expect(within(saveWarning).getByText(/CN=Expired Legacy CA/)).toBeInTheDocument();
     expect(screen.queryByText("Changes not saved")).not.toBeInTheDocument();
 
-    // 3. Server-side validation error clears prior save warning and renders an error alert distinct from warnings.
+    // 3. A save Core refuses changes nothing: its error shows, and the stored store's warning stays.
     fireEvent.change(screen.getByLabelText("Additional CA certificates (PEM)"), { target: { value: SAMPLE_CERT_PEM } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
 
     expect(await screen.findByText("Changes not saved")).toBeInTheDocument();
     expect(screen.getAllByText(/isn't an X\.509 certificate/i).length).toBeGreaterThanOrEqual(1);
-    expect(
-      screen.queryByText("Trust store saved with certificate warnings", { selector: "strong" }),
-    ).not.toBeInTheDocument();
+    expect(within(saveWarning).getByText(/CN=Expired Legacy CA/)).toBeInTheDocument();
 
     // 4. Subsequent clean replacement succeeds with no warnings.
     const file = new File([SAMPLE_CERT_PEM_2], "replacement.pem", { type: "application/x-pem-file" });
@@ -522,9 +505,7 @@ describe("trust store save warnings and validation separation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
 
     expect(await screen.findByText("Trust store saved")).toBeInTheDocument();
-    expect(
-      screen.queryByText("Trust store saved with certificate warnings", { selector: "strong" }),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/saved with a warning/)).not.toBeInTheDocument();
     expect(screen.queryByText("Changes not saved")).not.toBeInTheDocument();
   });
 });

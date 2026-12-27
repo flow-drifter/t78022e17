@@ -79,7 +79,7 @@ import { LiveIdsPage } from "./ids";
 import { LiveLookupInspector, LiveLookupsPage } from "./lookups";
 import { LiveNetworkInspector, LiveNetworksPage } from "./networks";
 import { LiveOverview } from "./overview";
-import { LiveProfileInspector, LiveProfilesPage, type ProfileSaveNotice } from "./profiles";
+import { LiveProfileInspector, LiveProfilesPage } from "./profiles";
 import { LiveProvider, useLiveSession } from "./provider";
 import { LiveProviderInspector, LiveProvidersPage } from "./providers";
 import { LiveProxiesPage, LiveProxyInspector } from "./proxies";
@@ -96,6 +96,7 @@ import { LiveQueueInspector, LiveQueuesPage } from "./queues";
 import { LiveBackupPage, LiveLanCaPage } from "./recovery";
 import { ReadErrorNote } from "./read-note";
 import { NotFoundPage } from "./resources";
+import { SaveWarnings } from "./save-warnings";
 import { LiveSecretInspector, LiveSecretsPage } from "./secrets";
 import { LiveSettingsPage } from "./settings";
 import {
@@ -365,8 +366,7 @@ function LiveFinder({
 }
 
 function LiveSessionBanners() {
-  const { datasetReplaced, incompleteSignOut, signOutFailure } = useLiveSession();
-  if (!datasetReplaced && !incompleteSignOut && !signOutFailure) return null;
+  const { datasetReplaced } = useLiveSession();
   return (
     <div className="session-banners">
       <IncompleteSignOutBanner />
@@ -383,6 +383,7 @@ function LiveSessionBanners() {
           </Note>
         </div>
       )}
+      <SaveWarnings />
     </div>
   );
 }
@@ -635,8 +636,6 @@ function LiveInspectorContent({
   dismiss,
   onAlertDeleted,
   guard,
-  profileSaveNotice,
-  onProfileSaveNotice,
 }: Readonly<{
   page: Page;
   id: string;
@@ -653,8 +652,6 @@ function LiveInspectorContent({
   dismiss: () => void;
   onAlertDeleted: () => void;
   guard: (action: () => void) => void;
-  profileSaveNotice?: ProfileSaveNotice;
-  onProfileSaveNotice: (profileId: string, notice: ProfileSaveNotice | null) => void;
 }>) {
   switch (page) {
     case "queries":
@@ -725,8 +722,6 @@ function LiveInspectorContent({
           go={go}
           dismiss={dismiss}
           guard={guard}
-          saveNotice={profileSaveNotice}
-          onSaveNotice={onProfileSaveNotice}
         />
       );
     case "bundles":
@@ -1885,19 +1880,6 @@ function LiveAuthenticatedShell({
     ? sessionView.user.charAt(0).toUpperCase() + sessionView.user.slice(1)
     : "Admin";
 
-  const [profileSaveNotices, setProfileSaveNotices] = useState<Record<string, ProfileSaveNotice>>({});
-  const handleProfileSaveNotice = useCallback((profileId: string, notice: ProfileSaveNotice | null) => {
-    setProfileSaveNotices((prev) => {
-      if (notice === null) {
-        if (!Object.hasOwn(prev, profileId)) return prev;
-        const next = { ...prev };
-        Reflect.deleteProperty(next, profileId);
-        return next;
-      }
-      return { ...prev, [profileId]: notice };
-    });
-  }, []);
-
   const inspector =
     inspecting && id ? (
       <aside className="inspector" tabIndex={-1} ref={panel} aria-label="Details">
@@ -1917,8 +1899,6 @@ function LiveAuthenticatedShell({
           dismiss={dismissInspector}
           onAlertDeleted={onAlertDeleted}
           guard={guard}
-          profileSaveNotice={page === "profiles" ? profileSaveNotices[id] : undefined}
-          onProfileSaveNotice={handleProfileSaveNotice}
         />
       </aside>
     ) : null;

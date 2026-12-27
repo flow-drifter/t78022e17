@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useState, type ChangeEvent, type ReactNode } from "react";
-import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useMemo, useState, type ChangeEvent } from "react";
 import { Plus, ShieldCheck, Upload, X } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useReferences } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
-import type { Alert, CertificateSummary, Issue, Outcome, TrustStoreDef } from "@/api/types";
+import type { Alert, CertificateSummary, TrustStoreDef } from "@/api/types";
 import { isSlug, slugFromName } from "@/lib/ids";
 import { merge3 } from "@/lib/merge";
 import { pemProblem } from "@/lib/pem";
@@ -50,51 +49,8 @@ export interface CertHealthBadge {
   tone: "red" | "amber" | "green" | "gray";
 }
 
-interface TrustStoreSaveNotice {
-  storeId: string;
-  action: "created" | "saved";
-  warnings: Issue[];
-}
-
-// Handoff for creation warnings across the CREATE_ID -> storeId inspector remount, scoped per QueryClient.
-const pendingCreateNotices = new WeakMap<QueryClient, TrustStoreSaveNotice>();
-
 export function appendPemText(current: string, imported: string): string {
   return current.trim() ? `${current.trimEnd()}\n${imported}` : imported;
-}
-
-export function trustStoreSaveWarnings(outcome: Outcome | undefined, storeId: string): Issue[] {
-  return (outcome?.warnings ?? []).filter(
-    (w) =>
-      w.severity === "warning" &&
-      w.message.trim().length > 0 &&
-      (!w.entity || w.entity === "trust_store") &&
-      (!w.id || w.id === storeId),
-  );
-}
-
-export function TrustStoreSaveWarningsNote({
-  title,
-  lead,
-  warnings,
-  action,
-}: Readonly<{
-  title: string;
-  lead?: string;
-  warnings: readonly Issue[];
-  action?: ReactNode;
-}>) {
-  if (warnings.length === 0) return null;
-  return (
-    <div role="status" aria-live="polite">
-      <Note severity="warning" title={title} action={action}>
-        {lead && <p>{lead}</p>}
-        {warnings.map((w, idx) => (
-          <p key={`${w.code}:${w.field ?? ""}:${idx}`}>{escapeControl(w.message)}</p>
-        ))}
-      </Note>
-    </div>
-  );
 }
 
 function trustStoreMatchesSearch(store: TrustStoreDef, needle: string): boolean {
@@ -310,11 +266,6 @@ function draftFromTrustStore(store?: TrustStoreDef): TrustStoreDraft {
   };
 }
 
-function trustStoreSavedToast(isNew: boolean, hasWarnings: boolean): string {
-  const action = isNew ? "created" : "saved";
-  return hasWarnings ? `Trust store ${action} with certificate warnings` : `Trust store ${action}`;
-}
-
 export function PemFileImportButton({
   onImport,
   onError,
@@ -368,7 +319,6 @@ function TrustStoreForm({
   unifiImpact,
   onRetryUsage,
   onReloadStores,
-  onSaveStart,
   onSaved,
   onCancel,
 }: Readonly<{
@@ -376,8 +326,7 @@ function TrustStoreForm({
   unifiImpact: UniFiControllerImpact;
   onRetryUsage?: () => void;
   onReloadStores?: () => Promise<{ isError: boolean; status: string; error: unknown; data: unknown }>;
-  onSaveStart?: () => void;
-  onSaved: (id: string, warnings: Issue[]) => void;
+  onSaved?: (id: string) => void;
   onCancel: () => void;
 }>) {
   const { notify } = useLiveSession();
@@ -434,7 +383,6 @@ function TrustStoreForm({
   }
 
   async function applySave(overwrite: boolean) {
-    onSaveStart?.();
     setSaveError("");
     setFieldErrors({});
     setStaleEntity(null);
@@ -446,17 +394,16 @@ function TrustStoreForm({
     }
     const mine = validated.body;
     try {
-      const outcome = await saveStore.mutateAsync({
+      await saveStore.mutateAsync({
         id: existing?.id,
         body: mine,
         base: baseStore,
         over: overwrite ? (current) => merge3(baseStore ?? current, mine, current) : undefined,
       });
-      const warnings = trustStoreSaveWarnings(outcome, validated.body.id);
       setEdits(null);
       setEditBase(undefined);
-      notify(trustStoreSavedToast(isNew, warnings.length > 0));
-      onSaved(validated.body.id, warnings);
+      notify(isNew ? "Trust store created" : "Trust store saved");
+      onSaved?.(validated.body.id);
     } catch (e) {
       const mapped = mapWriteError(e);
       if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
@@ -569,13 +516,6 @@ function TrustStoreForm({
   );
 }
 
-function trustStoreSaveWarningLead(action: "created" | "saved", count: number): string {
-  const noun = count === 1 ? "a certificate warning:" : "certificate warnings:";
-  return action === "created"
-    ? `The trust store was created, but Core reported ${noun}`
-    : `Your changes were saved, but Core reported ${noun}`;
-}
-
 export function LiveTrustStoreInspector({
   storeId,
   tab,
@@ -590,24 +530,11 @@ export function LiveTrustStoreInspector({
   dismiss: () => void;
 }>) {
   const { notify } = useLiveSession();
-  const qc = useQueryClient();
   const storesQuery = useEntities("trust-stores");
   const openAlertsQuery = useOpenAlerts();
   const refsQuery = useReferences("trust_store", storeId, storeId !== CREATE_ID);
   const deleteStore = useDeleteEntity("trust-stores");
   const [nowMs] = useState(() => Date.now());
-  const [saveNotice, setSaveNotice] = useState<TrustStoreSaveNotice | null>(() => {
-    if (storeId === CREATE_ID) return null;
-    const pending = pendingCreateNotices.get(qc);
-    return pending?.storeId === storeId ? pending : null;
-  });
-
-  useEffect(() => {
-    if (storeId !== CREATE_ID && pendingCreateNotices.get(qc)?.storeId === storeId) {
-      pendingCreateNotices.delete(qc);
-    }
-  }, [qc, storeId]);
-
   if (storeId === CREATE_ID) {
     return (
       <>
@@ -621,14 +548,7 @@ export function LiveTrustStoreInspector({
           <div className="tab-body">
             <TrustStoreForm
               unifiImpact={{ gateways: [], pending: false, error: null }}
-              onSaved={(id, warnings) => {
-                if (warnings.length > 0) {
-                  pendingCreateNotices.set(qc, { storeId: id, action: "created", warnings });
-                } else {
-                  pendingCreateNotices.delete(qc);
-                }
-                go("stores", id);
-              }}
+              onSaved={(id) => go("stores", id)}
               onCancel={dismiss}
             />
           </div>
@@ -650,10 +570,6 @@ export function LiveTrustStoreInspector({
 
   async function handleDelete() {
     await deleteStore.mutateAsync(storeId);
-    setSaveNotice(null);
-    if (pendingCreateNotices.get(qc)?.storeId === storeId) {
-      pendingCreateNotices.delete(qc);
-    }
     notify("Trust store deleted");
     go("stores");
   }
@@ -682,31 +598,12 @@ export function LiveTrustStoreInspector({
 
     const certs = store.certificates ?? [];
     const summaryBadge = storeSummaryBadge(store, matchingAlerts, nowMs);
-    const activeTab = tab === "Settings" ? "Settings" : "Overview";
-    const saveWarningsBanner = saveNotice ? (
-      <TrustStoreSaveWarningsNote
-        title={
-          saveNotice.action === "created"
-            ? "Trust store created with certificate warnings"
-            : "Trust store saved with certificate warnings"
-        }
-        lead={trustStoreSaveWarningLead(saveNotice.action, saveNotice.warnings.length)}
-        warnings={saveNotice.warnings}
-        action={
-          <button type="button" className="text-link" onClick={() => setSaveNotice(null)}>
-            Dismiss
-          </button>
-        }
-      />
-    ) : null;
     const overview = (
       <>
         <Identity icon={<ShieldCheck size={22} />} title={escapeControl(store.name || store.id)}>
           <State tone={summaryBadge.tone}>{summaryBadge.label}</State>
           <span> · {store.mozilla_roots !== false ? "Mozilla roots + custom" : "Custom roots only"}</span>
         </Identity>
-
-        {activeTab === "Overview" && saveWarningsBanner}
 
         <ResourceAlertsSection alerts={matchingAlerts} go={go} title="Certificate alerts" />
 
@@ -763,21 +660,14 @@ export function LiveTrustStoreInspector({
           {
             label: "Settings",
             content: (
-              <>
-                {activeTab === "Settings" && saveWarningsBanner}
-                <TrustStoreForm
-                  key={store.id}
-                  existing={store}
-                  unifiImpact={unifiImpact}
-                  onRetryUsage={() => void refsQuery.refetch()}
-                  onReloadStores={() => storesQuery.refetch()}
-                  onSaveStart={() => setSaveNotice(null)}
-                  onSaved={(id, warnings) =>
-                    setSaveNotice(warnings.length > 0 ? { storeId: id, action: "saved", warnings } : null)
-                  }
-                  onCancel={dismiss}
-                />
-              </>
+              <TrustStoreForm
+                key={store.id}
+                existing={store}
+                unifiImpact={unifiImpact}
+                onRetryUsage={() => void refsQuery.refetch()}
+                onReloadStores={() => storesQuery.refetch()}
+                onCancel={dismiss}
+              />
             ),
           },
         ]}

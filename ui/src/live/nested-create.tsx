@@ -5,18 +5,17 @@ import { X } from "lucide-react";
 import { useSaveSecret, useSecrets } from "@/api/queries/core";
 import { useSaveEntity } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
-import type { Issue, TrustStoreDef } from "@/api/types";
+import type { TrustStoreDef } from "@/api/types";
 import { isSlug, slugFromName } from "@/lib/ids";
 import { pemProblem } from "@/lib/pem";
 import { SECRET_NAME } from "@/lib/secret-refs";
-import { escapeControl } from "@/lib/text";
 import { Note, SavingFields, SettingLabel, Toggle, type Dependency } from "../../console/primitives";
 import { useScopedDiscardDialog } from "../../console/drafts";
 import { useShellOverlay } from "../../console/overlay-context";
 import { useLiveSession } from "./provider";
 import { ProxyForm } from "./proxies";
 import { QueueForm } from "./queues";
-import { PemFileImportButton, TrustStoreSaveWarningsNote, appendPemText, trustStoreSaveWarnings } from "./trust-stores";
+import { PemFileImportButton, appendPemText } from "./trust-stores";
 import { UpstreamGroupCreateForm } from "./upstreams";
 import { mapWriteError } from "./write-feedback";
 
@@ -141,12 +140,10 @@ function NestedSecretForm({
 
 function NestedTrustStoreForm({
   isActive,
-  onSelect,
   onCreated,
   onCancel,
 }: Readonly<{
   isActive: () => boolean;
-  onSelect: (id: string) => void;
   onCreated: (id: string) => void;
   onCancel: () => void;
 }>) {
@@ -160,7 +157,6 @@ function NestedTrustStoreForm({
   const [pem, setPem] = useState("");
   const [error, setError] = useState("");
   const dirty = name !== "" || id !== "" || !mozillaRoots || pem !== "";
-  const [createdNotice, setCreatedNotice] = useState<{ id: string; name: string; warnings: Issue[] } | null>(null);
 
   async function onSubmit(e: SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -190,15 +186,8 @@ function NestedTrustStoreForm({
         mozilla_roots: mozillaRoots,
         pem,
       };
-      const outcome = await saveStore.mutateAsync({ body });
+      await saveStore.mutateAsync({ body });
       if (!isActive()) return;
-      const warnings = trustStoreSaveWarnings(outcome, trimmedId);
-      if (warnings.length > 0) {
-        onSelect(trimmedId);
-        notify("Trust store created with certificate warnings");
-        setCreatedNotice({ id: trimmedId, name: trimmedName, warnings });
-        return;
-      }
       notify("Trust store created");
       onCreated(trimmedId);
     } catch (err) {
@@ -207,25 +196,6 @@ function NestedTrustStoreForm({
     } finally {
       submittingRef.current = false;
     }
-  }
-
-  if (createdNotice) {
-    return (
-      <div className="nested-create-form">
-        <TrustStoreSaveWarningsNote
-          title="Trust store created with certificate warnings"
-          lead={`"${escapeControl(createdNotice.name)}" was created and selected for this form. Core reported ${
-            createdNotice.warnings.length === 1 ? "a certificate warning" : "certificate warnings"
-          }:`}
-          warnings={createdNotice.warnings}
-        />
-        <div className="live-conflict-actions">
-          <button type="button" className="action primary" onClick={onCancel}>
-            Done
-          </button>
-        </div>
-      </div>
-    );
   }
 
   return (
@@ -386,11 +356,6 @@ function NestedCreateDialogContent({
     return activeRequestRef.current === request;
   }
 
-  function selectCreated(createdId: string) {
-    if (!isActive()) return;
-    request.select(createdId);
-  }
-
   function finish(createdId?: string) {
     if (!isActive()) return;
     activeRequestRef.current = null;
@@ -440,7 +405,6 @@ function NestedCreateDialogContent({
             {request.page === "stores" && (
               <NestedTrustStoreForm
                 isActive={isActive}
-                onSelect={selectCreated}
                 onCreated={(id) => finish(id)}
                 onCancel={() => finish()}
               />

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Plus, Route, X } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { useReferences } from "@/api/queries/core";
@@ -33,17 +33,12 @@ import {
   InspectorErrorState,
   LiveDeleteSection,
   LiveReferences,
-  SavedWarningsNote,
-  formatSavedNotice,
   liveCountText,
-  outcomeWarningMessages,
   shouldSelectLiveRow,
 } from "./references";
 import { mapWriteError, type WriteFeedback } from "./write-feedback";
 
 type ZoneFallback = NonNullable<ForwardZoneDef["fallback"]>;
-
-const pendingZoneWarnings = new Map<string, string[]>();
 
 function isZoneFallback(value: string): value is ZoneFallback {
   return value === "none" || value === "default";
@@ -287,7 +282,7 @@ function ForwardZoneForm({
   onCancel,
 }: Readonly<{
   existing?: ForwardZoneDef;
-  onSaved: (id: string, warnings: string[]) => void;
+  onSaved?: (id: string) => void;
   onCancel: () => void;
 }>) {
   const { notify } = useLiveSession();
@@ -304,7 +299,6 @@ function ForwardZoneForm({
   const [idEdited, setIdEdited] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
-  const [savedWarnings, setSavedWarnings] = useState<string[]>([]);
   const [staleEntity, setStaleEntity] = useState<StaleEntity<ForwardZoneDef> | null>(null);
   const [groupCreateReq, setGroupCreateReq] = useState<Dependency | null>(null);
 
@@ -369,7 +363,6 @@ function ForwardZoneForm({
 
   function patchDraft(patch: Partial<ForwardZoneDraft>) {
     setSaveError("");
-    setSavedWarnings([]);
     setStaleEntity(null);
     clearFieldError(Object.keys(patch));
     const next = { ...draft, ...patch };
@@ -386,7 +379,6 @@ function ForwardZoneForm({
 
   async function applySave(overwrite: boolean) {
     setSaveError("");
-    setSavedWarnings([]);
     setFieldErrors({});
     setStaleEntity(null);
 
@@ -413,19 +405,17 @@ function ForwardZoneForm({
     };
 
     try {
-      const outcome = await saveZone.mutateAsync({
+      await saveZone.mutateAsync({
         id: existing?.id,
         body,
         base: baseZone,
         over: overwrite ? (current) => merge3(baseZone ?? current, body, current) : undefined,
       });
-      const warnings = outcomeWarningMessages(outcome);
       setEdits(null);
       setEditBase(undefined);
       setFieldErrors({});
-      setSavedWarnings(warnings);
-      notify(formatSavedNotice(isNew ? "Forward zone created" : "Forward zone saved", warnings));
-      onSaved(trimmedId, warnings);
+      notify(isNew ? "Forward zone created" : "Forward zone saved");
+      onSaved?.(trimmedId);
     } catch (e) {
       const mapped = mapWriteError(e);
       const nextFields = mapZoneWriteFields(mapped);
@@ -443,14 +433,12 @@ function ForwardZoneForm({
     setEditBase(undefined);
     setFieldErrors({});
     setSaveError("");
-    setSavedWarnings([]);
     setStaleEntity(null);
     setGroupCreateReq(null);
   };
 
   return (
     <>
-      <SavedWarningsNote warnings={savedWarnings} onDismiss={() => setSavedWarnings([])} />
       <InlineEdit
         dirty={dirty}
         unsaved={isNew ? hasNewInput : dirty}
@@ -624,16 +612,6 @@ export function LiveForwardZoneInspector({
   const groupsQuery = useEntities("upstream-groups");
   const refsQuery = useReferences("forward_zone", zoneId, !isCreate);
   const deleteZone = useDeleteEntity("forward-zones");
-  const [createWarnings, setCreateWarnings] = useState<string[]>(() =>
-    isCreate ? [] : (pendingZoneWarnings.get(zoneId) ?? []),
-  );
-
-  useEffect(() => {
-    if (!isCreate) {
-      pendingZoneWarnings.delete(zoneId);
-    }
-  }, [isCreate, zoneId]);
-
   if (isCreate) {
     return (
       <>
@@ -646,14 +624,7 @@ export function LiveForwardZoneInspector({
         <div className="panel-body">
           <div className="tab-body">
             <ForwardZoneForm
-              onSaved={(id, warnings) => {
-                if (warnings.length > 0) {
-                  pendingZoneWarnings.set(id, warnings);
-                } else {
-                  pendingZoneWarnings.delete(id);
-                }
-                go("zones", id);
-              }}
+              onSaved={(id) => go("zones", id)}
               onCancel={dismiss}
             />
           </div>
@@ -714,8 +685,6 @@ export function LiveForwardZoneInspector({
           )}
         </Identity>
 
-        <SavedWarningsNote warnings={createWarnings} onDismiss={() => setCreateWarnings([])} />
-
         <Section title="Routing">
           <FactList
             rows={[
@@ -765,7 +734,6 @@ export function LiveForwardZoneInspector({
               <ForwardZoneForm
                 key={id}
                 existing={zone}
-                onSaved={() => setCreateWarnings([])}
                 onCancel={dismiss}
               />
             ),

@@ -70,7 +70,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
         body: (c: Call) => {
           const id = decodeURIComponent(c.path.slice("/forward-zones/".length));
           zones = zones.filter((z) => z.id !== id);
-          return reply(204, undefined);
+          return { id, entity: null, warnings: [] };
         },
       },
       { method: "GET", path: "/upstream-groups", pure: true, body: () => ({ items: groups, next_cursor: null }) },
@@ -695,7 +695,7 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(putCount).toBe(1));
     expect(zones[0]).toMatchObject({ id: "corp-lan", group: "g-saved", fallback: "default" });
-    expect(await screen.findByText("Saved with a warning")).toBeInTheDocument();
+    expect(await screen.findByText(/^Forward zone ".*" saved with a warning$/)).toBeInTheDocument();
     expect(screen.getAllByText(/Private names may fall back to the profile default group/i).length).toBeGreaterThan(0);
 
     // Retry loads groups (omitting g-saved -> shows missing), then allows explicit replacement.
@@ -727,13 +727,13 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
     await pickChoice("While the group is down", "Use the profile's upstream group");
     fireEvent.click(screen.getByRole("button", { name: "Create forward zone" }));
     await waitFor(() => expect(window.location.pathname).toBe("/zones/warn-internal"));
-    const inspector = document.querySelector(".inspector") as HTMLElement;
-    expect(await within(inspector).findByText("Saved with a warning")).toBeInTheDocument();
-    expect(
-      within(inspector).getByText("Created private zone falls back to default upstream when down."),
-    ).toBeInTheDocument();
-    fireEvent.click(within(inspector).getByRole("button", { name: "Dismiss" }));
-    expect(within(inspector).queryByText("Saved with a warning")).not.toBeInTheDocument();
+    expect(await screen.findByText('Forward zone "warn.internal" saved with a warning')).toBeInTheDocument();
+    expect(screen.getByText("Created private zone falls back to default upstream when down.")).toBeInTheDocument();
+    // The zone saved before keeps its own warning.
+    const created = screen.getByText('Forward zone "warn.internal" saved with a warning').closest(".note") as HTMLElement;
+    fireEvent.click(within(created).getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText('Forward zone "warn.internal" saved with a warning')).not.toBeInTheDocument();
+    expect(screen.getByText(/^Forward zone ".*" saved with a warning$/)).toBeInTheDocument();
   });
 
   it("enforces edge reachability on profile-assigned zones only, ignores late nested group creation after switching drafts, and shows Check a name local caveats", async () => {

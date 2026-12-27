@@ -38,6 +38,14 @@ const safetyBans = [
   },
 ];
 
+const compositionBan = [
+  {
+    selector: "MemberExpression[property.name='isComposing']",
+    message:
+      "Use isComposingKey (console/keyboard.ts): WebKit can send the Enter that ends a composition with isComposing false and key code 229.",
+  },
+];
+
 export default tseslint.config(
   { ignores: ["dist", "dist-demo", "node_modules", "src/api/schema.d.ts", "coverage"] },
   {
@@ -58,7 +66,7 @@ export default tseslint.config(
     plugins: { "react-hooks": reactHooks },
     rules: {
       ...reactHooks.configs.recommended.rules,
-      "no-restricted-syntax": ["error", ...htmlSinks, ...safetyBans],
+      "no-restricted-syntax": ["error", ...htmlSinks, ...safetyBans, ...compositionBan],
       "@typescript-eslint/no-unused-vars": [
         "error",
         { argsIgnorePattern: "^_", varsIgnorePattern: "^_", caughtErrorsIgnorePattern: "^_" },
@@ -106,7 +114,7 @@ export default tseslint.config(
     },
     plugins: { "react-hooks": reactHooks },
     rules: {
-      "no-restricted-syntax": ["error", ...htmlSinks, ...safetyBans],
+      "no-restricted-syntax": ["error", ...htmlSinks, ...safetyBans, ...compositionBan],
       "react-hooks/rules-of-hooks": "error",
       "react-hooks/exhaustive-deps": "error",
       "@typescript-eslint/no-confusing-void-expression": ["error", { ignoreArrowShorthand: true }],
