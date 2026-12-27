@@ -20,6 +20,7 @@ use picket_wire::{CacheValue, WireName};
 
 use super::cache::{CacheKey, DnsCache, Entry, KeyRef, RefreshGuard};
 use super::trace::Trace;
+use super::upstream::places::Asker;
 use super::upstream::{Cause, Failure, Group, ResolveRequest, UpstreamPool};
 use std::sync::PoisonError;
 
@@ -35,9 +36,10 @@ pub struct Fetched {
 
 pub type FetchResult = Result<Arc<Fetched>, Failure>;
 
-/// Work in flight: the cache key, the flush epoch the work started in and whether it fails fast. A query
-/// that fails fast never waits for one that doesn't.
-type FlightKey = (CacheKey, u64, bool);
+/// Work in flight: the cache key, the flush epoch the work started in, whether it fails fast and whether its
+/// turn comes late. A query that fails fast never waits for one that doesn't, nor a quiet device's for a
+/// refresh or for one of a device with many in flight.
+type FlightKey = (CacheKey, u64, bool, bool);
 
 /// The resolver.
 pub struct Resolver {
@@ -55,12 +57,7 @@ impl Resolver {
         })
     }
 
-    fn request(
-        key: &CacheKey,
-        group: Arc<Group>,
-        exclude: Option<Arc<str>>,
-        fail_fast: bool,
-    ) -> ResolveRequest {
+    fn request(key: &CacheKey, group: Arc<Group>, exclude: Option<Arc<str>>, asker: Asker) -> ResolveRequest {
         ResolveRequest {
             group,
             qname: name_of(key).unwrap_or_else(WireName::root),
@@ -70,7 +67,7 @@ impl Resolver {
             cd: key.cd,
             reject_stale: exclude.is_some(),
             exclude,
-            fail_fast,
+            asker,
         }
     }
 
@@ -82,10 +79,10 @@ impl Resolver {
         epoch: u64,
         group: Arc<Group>,
         exclude: Option<Arc<str>>,
-        fail_fast: bool,
+        asker: Asker,
         trace: Trace<'_>,
     ) -> FetchResult {
-        let req = Self::request(key, group, exclude, fail_fast);
+        let req = Self::request(key, group, exclude, asker);
         let r = self.pool.resolve_traced(&req, trace).await?;
         #[expect(
             clippy::disallowed_methods,
@@ -104,20 +101,22 @@ impl Resolver {
     /// joining identical work in flight since the last flush (the key names the group's
     /// generation).
     pub async fn fetch(self: &Arc<Self>, key: &KeyRef<'_>, group: &Arc<Group>) -> FetchResult {
-        self.fetch_traced(key, group, false, Trace::default()).await
+        self.fetch_traced(key, group, Asker::default(), Trace::default())
+            .await
     }
 
     pub(super) async fn fetch_traced(
         self: &Arc<Self>,
         key: &KeyRef<'_>,
         group: &Arc<Group>,
-        fail_fast: bool,
+        asker: Asker,
         trace: Trace<'_>,
     ) -> FetchResult {
         let span = trace.begin("resolution", Some(&group.id));
         let attempts = span.children();
         let mut detached = None;
-        let owned: FlightKey = (key.to_owned(), self.cache.epoch(), fail_fast);
+        let (fail_fast, late) = (asker.fail_fast, asker.is_late());
+        let owned: FlightKey = (key.to_owned(), self.cache.epoch(), fail_fast, late);
         enum Join {
             Wait(watch::Receiver<Option<FetchResult>>),
             Alone,
@@ -135,6 +134,7 @@ impl Resolver {
                 let me = Arc::clone(self);
                 let k = owned.clone();
                 let g = Arc::clone(group);
+                let asker = asker.clone();
                 detached = attempts.detached();
                 let capture = detached.clone();
                 tokio::spawn(async move {
@@ -152,7 +152,7 @@ impl Resolver {
                     }
                     let _done = Done(Arc::clone(&me), k.clone());
                     let r = me
-                        .run(&k.0, k.1, g, None, fail_fast, Trace::root(capture.as_deref()))
+                        .run(&k.0, k.1, g, None, asker, Trace::root(capture.as_deref()))
                         .await;
                     #[expect(
                         clippy::let_underscore_must_use,
@@ -165,7 +165,7 @@ impl Resolver {
         };
         let result = match join {
             Join::Alone => {
-                self.run(&owned.0, owned.1, Arc::clone(group), None, fail_fast, attempts)
+                self.run(&owned.0, owned.1, Arc::clone(group), None, asker, attempts)
                     .await
             }
             Join::Wait(mut rx) => {
@@ -187,6 +187,7 @@ impl Resolver {
         key: &KeyRef<'_>,
         group: &Arc<Group>,
         exclude: Arc<str>,
+        asker: Asker,
         trace: Trace<'_>,
     ) -> FetchResult {
         let span = trace.begin("resolution", Some(&group.id));
@@ -197,7 +198,7 @@ impl Resolver {
                 self.cache.epoch(),
                 Arc::clone(group),
                 Some(exclude),
-                false,
+                asker,
                 span.children(),
             )
             .await;
@@ -220,11 +221,12 @@ impl Resolver {
                 group: &key.group,
                 generation: key.generation,
             };
+            let asker = Asker::refresh();
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort background cache refresh"
             )]
-            let _ = me.fetch(&k, &group).await;
+            let _ = me.fetch_traced(&k, &group, asker, Trace::default()).await;
         });
     }
 }

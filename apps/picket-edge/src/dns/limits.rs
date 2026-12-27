@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,7 +39,8 @@ pub const SWEEP_EVERY: Duration = Duration::from_secs(1);
 struct Bucket {
     tokens: f64,
     last: Instant,
-    inflight: u32,
+    /// Shared with the queries that wait for an upstream ([`super::upstream::places`]).
+    inflight: Arc<AtomicU32>,
 }
 
 impl Bucket {
@@ -46,7 +48,7 @@ impl Bucket {
         Bucket {
             tokens: burst,
             last: now,
-            inflight: 0,
+            inflight: Arc::default(),
         }
     }
 
@@ -58,17 +60,17 @@ impl Bucket {
     }
 
     /// Refills, then takes one token and one in-flight slot.
-    fn take(&mut self, qps: u32, burst: f64, inflight: u32, now: Instant) -> Result<(), Over> {
+    fn take(&mut self, qps: u32, burst: f64, inflight: u32, now: Instant) -> Result<Slot, Over> {
         self.refill(qps, burst, now);
-        if self.inflight >= inflight {
+        if self.inflight.load(Relaxed) >= inflight {
             return Err(Over::Inflight);
         }
         if self.tokens < 1.0 {
             return Err(Over::Qps);
         }
         self.tokens -= 1.0;
-        self.inflight += 1;
-        Ok(())
+        self.inflight.fetch_add(1, Relaxed);
+        Ok(Slot(Arc::clone(&self.inflight)))
     }
 }
 
@@ -80,12 +82,6 @@ struct Shard {
     next_sweep: Option<Instant>,
     /// Sweeps of the full table so far.
     sweeps: u64,
-}
-
-/// Whose in-flight slot a [`Slot`] holds.
-enum SlotKey {
-    Device(DeviceKey),
-    Overflow(usize),
 }
 
 /// Why a query was refused.
@@ -108,32 +104,11 @@ pub struct DeviceLimiter {
 }
 
 /// Holds one in-flight slot; released on drop.
-pub struct Slot {
-    limiter: Arc<DeviceLimiter>,
-    key: Option<SlotKey>,
-}
+pub struct Slot(Arc<AtomicU32>);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        match self.key.take() {
-            Some(SlotKey::Device(k)) => {
-                let mut g = self
-                    .limiter
-                    .shard(&k)
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if let Some(b) = g.devices.get_mut(&k) {
-                    b.inflight = b.inflight.saturating_sub(1);
-                }
-            }
-            Some(SlotKey::Overflow(i)) => {
-                let mut g = self.limiter.shards[i]
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                g.overflow.inflight = g.overflow.inflight.saturating_sub(1);
-            }
-            None => {}
-        }
+        self.0.fetch_sub(1, Relaxed);
     }
 }
 
@@ -171,13 +146,7 @@ impl DeviceLimiter {
     }
 
     /// Admits one query from `key` under `qps` and `inflight`, or says which limit it is over.
-    pub fn admit(
-        self: &Arc<Self>,
-        key: DeviceKey,
-        qps: u32,
-        inflight: u32,
-        now: Instant,
-    ) -> Result<Slot, Over> {
+    pub fn admit(&self, key: DeviceKey, qps: u32, inflight: u32, now: Instant) -> Result<Slot, Over> {
         let burst = burst(qps);
         let i = self.index(&key);
         let mut g = self.shards[i].lock().unwrap_or_else(PoisonError::into_inner);
@@ -185,16 +154,13 @@ impl DeviceLimiter {
             if g.next_sweep.is_none_or(|t| now >= t) {
                 g.next_sweep = Some(now + SWEEP_EVERY);
                 g.sweeps += 1;
-                g.devices
-                    .retain(|_, b| b.inflight > 0 || now.saturating_duration_since(b.last) < IDLE_DROP);
+                g.devices.retain(|_, b| {
+                    b.inflight.load(Relaxed) > 0 || now.saturating_duration_since(b.last) < IDLE_DROP
+                });
             }
             if g.devices.len() >= MAX_DEVICES_PER_SHARD {
                 // Still full: the new device shares the shard's overflow bucket, never unlimited.
-                g.overflow.take(qps, burst, inflight, now)?;
-                return Ok(Slot {
-                    limiter: Arc::clone(self),
-                    key: Some(SlotKey::Overflow(i)),
-                });
+                return g.overflow.take(qps, burst, inflight, now);
             }
         }
         // Clones the key only for a device new to the table.
@@ -202,17 +168,13 @@ impl DeviceLimiter {
             Some(b) => b,
             None => g.devices.entry(key.clone()).or_insert(Bucket::full(burst, now)),
         };
-        b.take(qps, burst, inflight, now)?;
-        Ok(Slot {
-            limiter: Arc::clone(self),
-            key: Some(SlotKey::Device(key)),
-        })
+        b.take(qps, burst, inflight, now)
     }
 
-    /// Whether more than a quarter of the `inflight` queries that `key` may have are in flight.
-    pub fn is_busy(&self, key: &DeviceKey, inflight: u32) -> bool {
+    /// How many queries `key` has in flight, now and later.
+    pub fn inflight(&self, key: &DeviceKey) -> Arc<AtomicU32> {
         let g = self.shard(key).lock().unwrap_or_else(PoisonError::into_inner);
-        g.devices.get(key).unwrap_or(&g.overflow).inflight > inflight / 4
+        Arc::clone(&g.devices.get(key).unwrap_or(&g.overflow).inflight)
     }
 
     /// Whether one more refused query may be logged, all sources together: `qps` of them, with

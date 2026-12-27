@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 use tokio::net::UdpSocket;
-use tokio::sync::Semaphore;
 
 use picket_api::edge_config::UpstreamProtocol;
 
 use super::doh::DohTransport;
+use super::places::{Asker, Places};
 use super::route::Route;
 use super::stream::{StreamTransport, TlsTarget};
 
@@ -86,7 +86,7 @@ const UDP_RESEND: [Duration; 2] = [Duration::from_millis(500), Duration::from_mi
 pub struct UdpTransport {
     addr: SocketAddr,
     tcp: Arc<StreamTransport>,
-    sem: Semaphore,
+    places: Arc<Places>,
 }
 
 impl UdpTransport {
@@ -94,22 +94,26 @@ impl UdpTransport {
         Self {
             addr,
             tcp: Arc::new(StreamTransport::new(addr, None)),
-            sem: Semaphore::new(MAX_UDP_INFLIGHT),
+            places: Places::new(MAX_UDP_INFLIGHT),
         }
     }
 
     /// Sends `msg`; returns the raw answer and whether it came over the TCP retry (where TC
     /// fails the attempt, owner decision S6).
-    pub async fn query(&self, msg: &[u8], timeout: Duration) -> Result<(Vec<u8>, bool), TxError> {
+    pub async fn query(
+        &self,
+        msg: &[u8],
+        timeout: Duration,
+        asker: Asker,
+    ) -> Result<(Vec<u8>, bool), TxError> {
         if msg.len() < 12 {
             return Err(TxError::Transport("query size".into()));
         }
         // Tokio's clock, which a test can pause.
         let deadline = tokio::time::Instant::now() + timeout;
-        let _p = tokio::time::timeout_at(deadline, self.sem.acquire())
+        let _place = tokio::time::timeout_at(deadline, self.places.take(asker.clone()))
             .await
-            .map_err(|_| TxError::Timeout)?
-            .map_err(|_| TxError::Transport("closed".into()))?;
+            .map_err(|_| TxError::Timeout)?;
         let local: SocketAddr = match self.addr.ip() {
             IpAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
             IpAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
@@ -154,7 +158,7 @@ impl UdpTransport {
             if picket_wire::answer::is_truncated_response(a, id) || n >= UDP_RECV {
                 // RFC 7766 §5: retry over TCP.
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                return self.tcp.query(msg, left, None).await.map(|a| (a, true));
+                return self.tcp.query(msg, left, None, asker).await.map(|a| (a, true));
             }
             let mut out = a.to_vec();
             out[..2].copy_from_slice(&msg[..2]);
@@ -238,7 +242,9 @@ impl Transport {
         timeout: Duration,
         p99: Option<Duration>,
     ) -> Result<Vec<u8>, TxError> {
-        self.query_leg(msg, timeout, p99).await.map(|(a, _)| a)
+        self.query_leg(msg, timeout, p99, Asker::default())
+            .await
+            .map(|(a, _)| a)
     }
 
     /// [`Self::query`], also saying whether the answer came over a stream (TCP, DoT, DoH, or a
@@ -249,11 +255,14 @@ impl Transport {
         msg: &[u8],
         timeout: Duration,
         p99: Option<Duration>,
+        asker: Asker,
     ) -> Result<(Vec<u8>, bool), TxError> {
         match self {
-            Transport::Udp(t) => t.query(msg, timeout).await,
-            Transport::Tcp(t) | Transport::Dot(t) => t.query(msg, timeout, p99).await.map(|a| (a, true)),
-            Transport::Doh(t) => t.query(msg, timeout).await.map(|a| (a, true)),
+            Transport::Udp(t) => t.query(msg, timeout, asker).await,
+            Transport::Tcp(t) | Transport::Dot(t) => {
+                t.query(msg, timeout, p99, asker).await.map(|a| (a, true))
+            }
+            Transport::Doh(t) => t.query(msg, timeout, asker).await.map(|a| (a, true)),
         }
     }
 }
@@ -324,7 +333,10 @@ mod tests {
         };
         let ask = async {
             for _ in 0..16 {
-                let (reply, _) = udp.query(&msg[..n], Duration::from_secs(5)).await.unwrap();
+                let (reply, _) = udp
+                    .query(&msg[..n], Duration::from_secs(5), Asker::default())
+                    .await
+                    .unwrap();
                 assert_eq!(reply[3] & 0x0F, 0, "the reply with another ID was taken");
             }
         };

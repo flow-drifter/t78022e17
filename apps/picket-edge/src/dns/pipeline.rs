@@ -48,6 +48,7 @@ use super::filter::{self, BundleHit, LadderOut, Scope, Target, TempAllowHit, Ver
 use super::profiles::{Choice, Device, DeviceKey};
 use super::runtime::{DnsRuntime, NameRoute, ProfileRt, SyncAttachment};
 use super::trace::{Recorder, Trace};
+use super::upstream::places::Asker;
 use super::upstream::{Cause, Failure, HEDGE_MAX, upstream_do};
 use super::{BlockNote, FwAddr, FwRefusal, FwRequest};
 use crate::edge::{ActiveState, Edge};
@@ -1395,15 +1396,19 @@ impl<'a> Ctx<'a> {
             Lookup::Miss => {}
         }
         m.cache_misses.fetch_add(1, Relaxed);
+        let mut asker = Asker {
+            inflight: dns.limiter.inflight(self.dkey),
+            ..Asker::default()
+        };
         // A group the snapshot doesn't hold has no upstream to ask.
         let fetched = match &snap {
             Some(g) => {
                 // In an outage a wait would only delay the other answer, and a device's waiting queries
                 // mustn't take all its places, or all streams of its DoH connection, from those that the
                 // edge answers itself.
-                let fail_fast = (stale_candidate.is_some() && !client_do)
-                    || dns.limiter.is_busy(self.dkey, self.rt.limits.client_inflight);
-                let fetch = dns.resolver.fetch_traced(&key, g, fail_fast, self.trace);
+                asker.fail_fast = (stale_candidate.is_some() && !client_do)
+                    || asker.turn() > self.rt.limits.client_inflight / 4;
+                let fetch = dns.resolver.fetch_traced(&key, g, asker.clone(), self.trace);
                 let within = tokio::time::timeout(wait.unwrap_or(Duration::MAX), fetch);
                 within.await.unwrap_or(Err(Failure {
                     cause: Cause::Timeout,
@@ -1427,7 +1432,7 @@ impl<'a> Ctx<'a> {
                     };
                     return match dns
                         .resolver
-                        .fetch_fresh_traced(&key, g, Arc::clone(&f.entry.upstream), self.trace)
+                        .fetch_fresh_traced(&key, g, Arc::clone(&f.entry.upstream), asker, self.trace)
                         .await
                     {
                         Ok(f2) => Got::Answer {

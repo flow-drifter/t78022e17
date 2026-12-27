@@ -28,10 +28,14 @@ use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use tokio::net::TcpStream;
 
+use super::places::{Asker, Places};
 use super::route::{Opened, Route};
 use super::stream::{BACKOFF_MAX, BACKOFF_MIN, CONNECT_TIMEOUT, SUSPECT_IDLE, SUSPECT_MAX};
-use super::transport::{MAX_ANSWER, TxError};
+use super::transport::{MAX_ANSWER, MAX_UDP_INFLIGHT, TxError};
 use std::sync::PoisonError;
+
+/// Streams before a server says how many it allows: what RFC 9113 §6.5.2 recommends as the least.
+const MAX_STREAMS_AT_FIRST: usize = 100;
 
 pub const DNS_MESSAGE: &str = "application/dns-message";
 
@@ -76,6 +80,8 @@ pub struct DohTransport {
     /// One connect at a time.
     connect_lock: Arc<tokio::sync::Mutex<()>>,
     backoff: Mutex<Backoff>,
+    /// As many queries at once as the server allows streams on a connection.
+    places: Arc<Places>,
 }
 
 impl DohTransport {
@@ -129,6 +135,7 @@ impl DohTransport {
                 next_allowed: None,
                 delay: BACKOFF_MIN,
             }),
+            places: Places::new(MAX_STREAMS_AT_FIRST),
         })
     }
 
@@ -168,15 +175,25 @@ impl DohTransport {
                 .keep_alive_timeout(self.keep_alive.timeout)
                 .keep_alive_while_idle(false)
                 .max_concurrent_reset_streams(64)
+                // Until the server says how many it allows: as many as on the last connection.
+                .initial_max_send_streams(self.places.limit())
                 .handshake(TokioIo::new(tls))
                 .await
                 .map_err(|e| TxError::Connect(format!("HTTP/2: {}", crate::diag::cap(e))))?;
+            let places = Arc::clone(&self.places);
             tokio::spawn(async move {
+                tokio::pin!(conn);
+                let run = std::future::poll_fn(|cx| {
+                    let r = conn.as_mut().poll(cx);
+                    // The server's settings may have come, or changed.
+                    places.resize(conn.current_max_send_streams().clamp(1, MAX_UDP_INFLIGHT));
+                    r
+                });
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "connection driver errors are surfaced via request senders"
                 )]
-                let _ = conn.await;
+                let _ = run.await;
             });
             Ok::<_, TxError>((sender, opened))
         };
@@ -265,7 +282,12 @@ impl DohTransport {
         }
     }
 
-    pub async fn query(self: &Arc<Self>, msg: &[u8], timeout: Duration) -> Result<Vec<u8>, TxError> {
+    pub async fn query(
+        self: &Arc<Self>,
+        msg: &[u8],
+        timeout: Duration,
+        asker: Asker,
+    ) -> Result<Vec<u8>, TxError> {
         if msg.len() < 12 {
             return Err(TxError::Transport("query size".into()));
         }
@@ -274,6 +296,9 @@ impl DohTransport {
         q[..2].copy_from_slice(&[0, 0]);
         let body = Bytes::from(q);
         let mut failed = None;
+        let _place = tokio::time::timeout_at(deadline.into(), self.places.take(asker))
+            .await
+            .map_err(|_| TxError::Timeout)?;
         loop {
             let (generation, mut s) = self.sender(failed, deadline).await?;
             let req = Request::builder()
@@ -433,6 +458,11 @@ mod tests {
     /// A DoH server answering every query (an echo with QR set); connection `n` (from 0) answers
     /// only if `answers(n)`. Returns its address, its certificate and its accept count.
     async fn server(answers: fn(usize) -> bool) -> (SocketAddr, String, Arc<AtomicUsize>) {
+        server_with(answers, 200).await
+    }
+
+    /// [`server`] that allows `streams` at once on a connection.
+    async fn server_with(answers: fn(usize) -> bool, streams: u32) -> (SocketAddr, String, Arc<AtomicUsize>) {
         let (acceptor, pem) = tls_server();
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
@@ -467,6 +497,7 @@ mod tests {
                         reason = "test mock server/client I/O where peer may disconnect"
                     )]
                     let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .max_concurrent_streams(streams)
                         .serve_connection(TokioIo::new(tls), svc)
                         .await;
                 });
@@ -483,10 +514,10 @@ mod tests {
         let (addr, pem, accepts) = server(|n| n > 0).await;
         let t = Arc::new(DohTransport::new(addr, Some(NAME), "/dns-query", Some(&pem), false).unwrap());
         let q = query();
-        let first = t.query(&q, Duration::from_millis(500)).await;
+        let first = t.query(&q, Duration::from_millis(500), Asker::default()).await;
         assert_eq!(first, Err(TxError::Timeout));
         for i in 0..5 {
-            let a = t.query(&q, Duration::from_millis(500)).await;
+            let a = t.query(&q, Duration::from_millis(500), Asker::default()).await;
             assert!(a.is_ok(), "query {i} after the timeout: {a:?}");
             assert_eq!(a.unwrap()[..2], [0x12, 0x34]);
         }
@@ -495,6 +526,33 @@ mod tests {
             2,
             "one fresh connection replaced the wedged one"
         );
+    }
+
+    /// As many queries at once as the server allows, on the next connection from its start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_servers_streams_are_the_places() {
+        for streams in [3, 250] {
+            let (addr, pem, accepts) = server_with(|_| true, streams).await;
+            let t = Arc::new(DohTransport::new(addr, Some(NAME), "/dns-query", Some(&pem), false).unwrap());
+            let q = query();
+            let limit = usize::try_from(streams).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            // The settings count from the query after they came.
+            while t.places.limit() != limit {
+                assert!(Instant::now() < deadline, "{}", t.places.limit());
+                t.query(&q, Duration::from_secs(2), Asker::default())
+                    .await
+                    .unwrap();
+            }
+            t.drop_conn(1);
+            for _ in 0..3 {
+                t.query(&q, Duration::from_secs(2), Asker::default())
+                    .await
+                    .unwrap();
+                assert_eq!(t.places.limit(), limit);
+            }
+            assert_eq!(accepts.load(SeqCst), 2);
+        }
     }
 
     /// A TCP proxy to `to`. Bumping the returned epoch kills the path of every connection opened
@@ -553,11 +611,15 @@ mod tests {
             DohTransport::with_keep_alive(via, Some(NAME), "/dns-query", Some(&pem), false, ka).unwrap(),
         );
         let q = query();
-        assert!(t.query(&q, Duration::from_secs(2)).await.is_ok());
+        assert!(
+            t.query(&q, Duration::from_secs(2), Asker::default())
+                .await
+                .is_ok()
+        );
         epoch.fetch_add(1, SeqCst);
         tokio::time::sleep(Duration::from_millis(500)).await;
         let started = Instant::now();
-        let a = t.query(&q, Duration::from_secs(3)).await;
+        let a = t.query(&q, Duration::from_secs(3), Asker::default()).await;
         let took = started.elapsed();
         assert!(a.is_ok(), "retried on a fresh connection: {a:?}");
         assert!(
@@ -608,8 +670,12 @@ mod tests {
                 back.send_replace(true);
             }
             let (t, tx) = (Arc::clone(&t), tx.clone());
-            tokio::spawn(async move { t.query(&query(), TIMEOUT).await.map(|_| tx.send(())) });
+            tokio::spawn(async move {
+                t.query(&query(), TIMEOUT, Asker::default())
+                    .await
+                    .map(|_| tx.send(()))
+            });
         }
-        assert!(t.query(&query(), TIMEOUT).await.is_ok());
+        assert!(t.query(&query(), TIMEOUT, Asker::default()).await.is_ok());
     }
 }
