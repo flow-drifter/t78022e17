@@ -35,10 +35,10 @@
 //!   older expiry never lands after a newer one. One the full queue refuses is failed (its key
 //!   left unconfirmed, and marked so that no op still out vouches for it) only after the lock is
 //!   released, and a reconcile follows once the queue has drained: an older op's ack may have
-//!   confirmed the key meanwhile. So does a `delete` or a shortening `ensure` the helper fails:
-//!   the kernel may hold the entry for longer than the map. Such reconciles keep
-//!   `drop_reconcile_every` (30 s) apart: a reconcile's re-sends fill the queue themselves, and
-//!   a failure that persists fails them again.
+//!   confirmed the key meanwhile. So does a `delete`, or an `ensure` that shortens or
+//!   that no answer waits for, when the helper fails it: the kernel may not match the map. Such
+//!   reconciles keep `drop_reconcile_every` (30 s) apart: a reconcile's re-sends fill the queue
+//!   themselves, and a failure that persists fails them again.
 //! - **Every op completes in one place** (the fast task): an acked `ensure` from an answer goes
 //!   into the shadow map there, so an answer dropped while it waits (a DoH stream reset) still
 //!   leaves its key recorded and nothing stuck in flight. A key whose `ensure` failed (or whose
@@ -1186,9 +1186,9 @@ pub struct FwClient {
     /// Woken when `dropped` is set: a fast task waiting on the drained queue asks for the
     /// reconcile.
     dropped_now: Notify,
-    /// The helper failed a cleanup (a `delete`, or an `ensure` that shortens) since a reconcile
-    /// was last asked for on its account: the kernel may hold an entry for longer than the map.
-    cleanup_failed: AtomicBool,
+    /// The helper failed a `delete`, or an `ensure` that shortens or that no answer waits for,
+    /// since a reconcile was last asked for on its account: the kernel may not match the map.
+    compare_due: AtomicBool,
     seed_done: Notify,
     /// Woken when helper state affecting `Heartbeat::unifi_networks` changes (control connect,
     /// disconnect, policy apply, or helper `CONDITIONS` event).
@@ -1453,7 +1453,7 @@ impl FwClient {
             fast_up: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
             dropped_now: Notify::new(),
-            cleanup_failed: AtomicBool::new(false),
+            compare_due: AtomicBool::new(false),
             seed_done: Notify::new(),
             status_changed: Notify::new(),
             replay_due: AtomicBool::new(false),
@@ -2314,15 +2314,16 @@ impl FwClient {
         if op.kind == OpKind::Ensure && matches!(res, OpResult::Failed(x) if x == "set_full") {
             self.note_set_capacity_blocked(op.key.set, None);
         }
-        // A `delete` or a shortening `ensure` the helper failed: the kernel may still hold the
-        // entry for longer than the map says, so a reconcile compares the two once the queue has
-        // drained, as after a refused op (persistent failures wait `drop_reconcile_every` between
-        // passes). A missing set holds no entry, nor does a full one refusing the `ensure` (it
-        // adds the entry only when it's absent).
-        if (op.kind == OpKind::Delete || op.shortening)
+        // The helper failed a `delete` or an `ensure` that no answer will send again: the kernel
+        // may hold the entry for longer than the map says, or lack it, so a reconcile compares
+        // the two once the queue has drained, as after a refused op (persistent failures wait
+        // `drop_reconcile_every` between passes). A missing set holds no entry, nor does a full
+        // one refusing the `ensure` (it adds the entry only when it's absent), and neither would
+        // take it on another pass.
+        if (op.kind == OpKind::Delete || op.shortening || op.record.is_none())
             && matches!(res, OpResult::Failed(x) if x != error_code::NO_SET && x != "set_full")
         {
-            self.cleanup_failed.store(true, Relaxed);
+            self.compare_due.store(true, Relaxed);
         }
         let mut result = res.clone();
         let mut follow = Outbox::new(self);
@@ -2551,15 +2552,16 @@ impl FwClient {
             } else {
                 sh.unconfirm(&op.key);
             }
-            // A shortening that didn't land (failed, or lost with the connection) leaves the
-            // kernel's longer entry for the reconcile that follows, which skips keys changed
-            // since its dump began, in whole seconds: one at once would skip this key, so let it
-            // compare the key. A later change stamps the key again, and so does the ack of an
-            // `ensure` queued behind this one ([`Shadow::landed`]). An answer's `ensure` whose ack
-            // a correction would have followed is no different: the kernel may hold its longer
-            // expiry (the previous owner's, after a takeover), and no correction comes now.
+            // An `ensure` no answer waits for that didn't land (failed, or lost with the
+            // connection) leaves the kernel's entry, too long, too short or missing, for the
+            // reconcile that follows, which skips keys changed since its dump began, in whole
+            // seconds: one at once would skip this key, so let it compare the key. A later change
+            // stamps the key again, and so does the ack of an `ensure` queued behind this one
+            // ([`Shadow::landed`]). An answer's `ensure` whose ack a correction would have
+            // followed is no different: the kernel may hold its longer expiry (the previous
+            // owner's, after a takeover), and no correction comes now.
             let uncorrected = flight.as_ref().is_some_and(Flight::awaits_correction);
-            if (op.shortening || uncorrected) && *res != OpResult::Ok {
+            if (op.record.is_none() || op.shortening || uncorrected) && *res != OpResult::Ok {
                 sh.mark_seeded(&op.key);
             }
             let shorten_seq = sh.key_shorten_seq(&op.key);
@@ -6042,11 +6044,11 @@ impl FwClient {
                         // helper failed, is compared now, or once the last such reconcile is
                         // `drop_reconcile_every` old.
                         let due = drop_reconcile.map(|at| at + self.tuning.drop_reconcile_every);
-                        let wait = (self.dropped.load(Relaxed) || self.cleanup_failed.load(Relaxed))
+                        let wait = (self.dropped.load(Relaxed) || self.compare_due.load(Relaxed))
                             && due.is_some_and(|d| d > tokio::time::Instant::now());
                         if !wait {
                             let refused = self.dropped.swap(false, Relaxed);
-                            if self.cleanup_failed.swap(false, Relaxed) || refused {
+                            if self.compare_due.swap(false, Relaxed) || refused {
                                 drop_reconcile = Some(tokio::time::Instant::now());
                                 self.reconcile_soon();
                             }
