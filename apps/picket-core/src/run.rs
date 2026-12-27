@@ -778,7 +778,9 @@ pub async fn run_with_modules(
         modules,
         ..StartOptions::default()
     };
-    let (state, _info) = start_with(&data_dir, shutdown.clone(), opts).await?;
+    let (state, _info) = start_with(&data_dir, shutdown.clone(), opts)
+        .await
+        .map_err(|e| crate::write_fault::name_start_failure(&data_dir, e))?;
     // Chrome's current major version for the outbound `User-Agent`, at start and daily. Only a
     // serving core reads it: cores that tests start make no request to the internet.
     crate::chrome::spawn(state.clone());
