@@ -243,6 +243,15 @@ function formatConfigWaitingTitle(errors: number, warnings: number): string {
 
 function buildWaitingRows(waiting: Waiting, go: Go): WaitingRow[] {
   const rows: WaitingRow[] = [];
+  if (waiting.write_fault) {
+    rows.push({
+      key: "waiting:write-fault",
+      severity: "critical",
+      title: "Core can't write to its disk",
+      meta: waiting.write_fault,
+      link: go.link("health"),
+    });
+  }
   if (!waiting.clock_synced) {
     rows.push({
       key: "waiting:clock",

@@ -206,7 +206,7 @@ export function mockApi(routes: Route[] = []) {
       });
       return respond(200, {
         alerts,
-        waiting: { config_errors: 0, config_warnings: 0, edges_pending: 0, edges_pending_since: null, secrets_empty: 0, clock_synced: true },
+        waiting: { config_errors: 0, config_warnings: 0, edges_pending: 0, edges_pending_since: null, secrets_empty: 0, clock_synced: true, write_fault: null },
         watched: [],
         counts: { total: open.length, by_area, by_severity, by_kind },
         state: "ok",

@@ -65,6 +65,8 @@ pub struct Waiting {
     pub secrets_empty: u64,
     /// Core's wall clock is synchronised.
     pub clock_synced: bool,
+    /// Why core can't write to its data directory now, and what to do; null when it can.
+    pub write_fault: Option<String>,
 }
 
 /// A condition on its way to an alert.
@@ -284,6 +286,7 @@ pub async fn attention(State(s): State<SharedState>) -> ApiResult<Json<Attention
             edges_pending_since: pending.iter().map(|p| p.first_seen.clone()).min(),
             secrets_empty: secrets.values().filter(|m| !m.has_value).count() as u64,
             clock_synced: s.clock.synced(),
+            write_fault: s.write_fault.get().map(|f| f.message().into()),
         },
         watched: watched(&s, &open_keys, now).await?,
         counts,

@@ -1913,7 +1913,7 @@ pub async fn import(
                     // As an entity save's: each problem with its field (F2: the query's
                     // rule_policy and safety_check_against are validated as the feed's own fields).
                     crate::error::CoreError::Validation(v) => SaveError::Issues(v),
-                    e => SaveError::Other(anyhow::anyhow!("{e}")),
+                    e => SaveError::Other(e.into()),
                 })?;
             // Created without a file: one saved meanwhile refuses the import too.
             let base = manual::Base {

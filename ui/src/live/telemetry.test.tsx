@@ -1512,6 +1512,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
                 edges_pending_since: "2026-12-19T11:30:00Z",
                 secrets_empty: 1,
                 clock_synced: false,
+                write_fault: "Core can't save: the file system is read-only.",
               },
               watched: [
                 {
@@ -1624,6 +1625,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     const view1 = renderLive("/");
     expect(await screen.findByText("No open alerts")).toBeInTheDocument();
     expect(await screen.findByRole("link", { name: /Core clock is not synchronised/i })).toHaveAttribute("href", "/health");
+    expect(screen.getByRole("link", { name: /Core can't write to its disk.*read-only/i })).toHaveAttribute("href", "/health");
     expect(screen.getByRole("link", { name: /1 configuration error, 2 warnings/i })).toHaveAttribute("href", "/settings");
     expect(screen.getByRole("link", { name: /2 gateways awaiting enrollment/i })).toHaveAttribute("href", "/new/unifi");
     expect(screen.getByRole("link", { name: /1 secret has no value/i })).toHaveAttribute("href", "/secrets");

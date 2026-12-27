@@ -926,6 +926,7 @@ async fn write_text(state: &SharedState, feed: &str, text: &str, actor: Actor) -
     match super::manual::save(state, feed, None, false, body, None, actor).await {
         Ok(_) => Ok(()),
         Err(super::manual::SaveError::Conflict { .. }) => Ok(()), // saved meanwhile
+        Err(super::manual::SaveError::Other(e)) => Err(CoreError::Other(e)),
         Err(e) => Err(CoreError::Other(anyhow::anyhow!("{e}"))),
     }
 }

@@ -156,6 +156,8 @@ pub struct AppState {
     pub unifi: crate::unifi::Runtime,
     /// Sender-specific kernel route checker for Core's own outbound traffic.
     pub routes: Arc<picket_proxy::RouteSelector>,
+    /// Why core can't write to its data directory, while it can't.
+    pub write_fault: crate::write_fault::Current,
     pub shutdown: CancellationToken,
 }
 

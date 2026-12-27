@@ -74,6 +74,7 @@ export function attention(alerts: Alert[], items: <T>(path: string) => T[], now:
       edges_pending_since: pending.map((p) => p.first_seen).sort((a, b) => a.localeCompare(b))[0] ?? null,
       secrets_empty: items<{ has_value: boolean }>("/secrets").filter((x) => !x.has_value).length,
       clock_synced: true,
+      write_fault: null,
     },
     watched: watched(items<EdgeView>("/edges"), now),
     counts: countsOf(open),
