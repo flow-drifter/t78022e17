@@ -299,7 +299,7 @@ fn condition_title(c: &Condition, name: &str) -> String {
         },
         "unifi_nat" => match key {
             "conflict" => {
-                "an administrator's UniFi NAT rule handles a network's port-53 traffic; Picket writes nothing"
+                "another UniFi NAT rule already handles a network's port-53 traffic, so Picket adds none of its own. If the rule's name starts with PicketEdge:, it may be left over from an earlier Core. Check it, then remove it in UniFi"
                     .into()
             }
             "cleanup_pending" => {
@@ -309,7 +309,7 @@ fn condition_title(c: &Condition, name: &str) -> String {
             "missing" => "a UniFi DNS redirect rule a network needs isn't created yet".into(),
             "unsupported" => "this UniFi controller has no NAT rule endpoint Picket can read".into(),
             "untracked" => {
-                "untracked UniFi NAT rules carry the PicketEdge: prefix without being tracked in Picket; inspect and remove them in UniFi or run `picket-edge cleanup-unifi --include-untracked`"
+                "untracked UniFi NAT rules carry the PicketEdge: prefix without being tracked in Picket; inspect and remove them in UniFi. Or stop picket-edge.service, run `/data/picket/bin/current/picket-edge cleanup-unifi --include-untracked --yes` and start it again: that removes Picket's current rules too, so nothing is filtered until the edge has made them again"
                     .into()
             }
             "dns_firewall_failed" => {
@@ -325,7 +325,7 @@ fn condition_title(c: &Condition, name: &str) -> String {
             }
             "dns_firewall_redirect_blocked" => redirect_blocked_title(c.detail.as_ref()),
             "dns_firewall_untracked" => {
-                "untracked UniFi firewall policies carry the PicketEdge: prefix without being tracked in Picket; inspect and remove them in UniFi or run `picket-edge cleanup-unifi --include-untracked`"
+                "untracked UniFi firewall policies carry the PicketEdge: prefix without being tracked in Picket; inspect and remove them in UniFi. Or stop picket-edge.service, run `/data/picket/bin/current/picket-edge cleanup-unifi --include-untracked --yes` and start it again: that removes Picket's current rules too, so nothing is filtered until the edge has made them again"
                     .into()
             }
             _ => format!("a UniFi DNS redirect rule isn't confirmed ({key})"),
@@ -693,7 +693,7 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
         ),
         "unifi_nat" => Some(format!(
             "Check the gateway's UniFi controller write permissions and Policy Table NAT rules for port 53 \
-             (target port {dns_port}). Remove any conflicting administrator rule or dismiss released entries once checked."
+             (target port {dns_port}). Remove any conflicting rule or dismiss released entries once checked."
         )),
         _ => None,
     }
@@ -3966,7 +3966,10 @@ mod tests {
             "edge-1",
         );
         assert!(title.contains("PicketEdge:"), "{title}");
-        assert!(title.contains("cleanup-unifi --include-untracked"), "{title}");
+        assert!(
+            title.contains("cleanup-unifi --include-untracked --yes"),
+            "{title}"
+        );
 
         let title = condition_title(
             &Condition {
@@ -3990,7 +3993,11 @@ mod tests {
             ("dns_firewall_failed", "DNS/DoT/DoH"),
             ("dns_firewall_dpi_disabled", "DPI"),
             ("dns_firewall_unsupported", "zone-based firewall"),
-            ("dns_firewall_untracked", "cleanup-unifi --include-untracked"),
+            ("conflict", "another UniFi NAT rule"),
+            (
+                "dns_firewall_untracked",
+                "cleanup-unifi --include-untracked --yes",
+            ),
         ] {
             let t = condition_title(
                 &Condition {
