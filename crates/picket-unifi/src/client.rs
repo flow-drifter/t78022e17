@@ -32,6 +32,11 @@ const API_KEY_HEADER: &str = "x-api-key";
 /// Most bytes of a reply to a write, or of an error reply.
 pub const MAX_SMALL: u64 = 1 << 20;
 
+/// The least time for one address of a controller while there is any: a lost SYN is sent again after
+/// a second, and a slow console needs some of another for TLS. It counts only after a slow name
+/// lookup, as an equal share of the default ten seconds is 2.5 or more.
+const MIN_SHARE: Duration = Duration::from_secs(2);
+
 /// Time bounds of one call.
 #[derive(Clone, Copy, Debug)]
 pub struct Timeouts {
@@ -419,14 +424,16 @@ impl Client {
         deadline: tokio::time::Instant,
     ) -> Result<SendRequest<Full<Bytes>>, Error> {
         let mut last = Error::new(code::UNREACHABLE, "no address for the controller");
-        for a in addrs {
-            if tokio::time::Instant::now() >= deadline {
+        let count = addrs.len();
+        for (i, a) in addrs.into_iter().enumerate() {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 if last.code != code::TLS_UNTRUSTED {
                     last = Error::new(code::TIMEOUT, "connecting to the controller timed out");
                 }
                 break;
             }
-            match self.handshake_until(a, deadline).await {
+            match self.handshake_until(a, share_end(now, deadline, count - i)).await {
                 Ok(sender) => return Ok(sender),
                 Err(e) => {
                     if e.code == code::TLS_UNTRUSTED || last.code != code::TLS_UNTRUSTED {
@@ -638,6 +645,14 @@ impl Client {
     }
 }
 
+/// When to give up on the next of `left` addresses: each has an equal share of the time to
+/// `deadline`, so that one that never answers leaves the others theirs, but at least [`MIN_SHARE`].
+fn share_end(now: tokio::time::Instant, deadline: tokio::time::Instant, left: usize) -> tokio::time::Instant {
+    let left = u32::try_from(left).unwrap_or(u32::MAX).max(1);
+    let share = (deadline.saturating_duration_since(now) / left).max(MIN_SHARE);
+    deadline.min(now + share)
+}
+
 /// An HTTP/1.1 connection over `io`, driven until it closes.
 async fn http1<I>(io: I, deadline: tokio::time::Instant) -> Result<SendRequest<Full<Bytes>>, Error>
 where
@@ -834,6 +849,58 @@ mod tests {
             assert_eq!(e.code, code::TLS_UNTRUSTED, "{e}");
         }
         assert!(other.with(|s| s.requests.is_empty()));
+    }
+
+    /// An address that drops packets, or takes the connection and never answers, leaves the next one
+    /// its time, whose certificate is the error if it isn't trusted.
+    #[cfg(feature = "testkit")]
+    #[tokio::test]
+    async fn a_silent_address_leaves_the_next_to_try() {
+        use crate::testkit::Server;
+        let listen = || {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            socket
+        };
+        // Its connections wait in its queue.
+        let silent = listen().listen(16).unwrap();
+        // Its queue holds two connections; Linux drops the SYNs of others.
+        let drops = listen().listen(1).unwrap();
+        let mut queued = Vec::new();
+        for _ in 0..2 {
+            queued.push(TcpStream::connect(drops.local_addr().unwrap()).await.unwrap());
+        }
+        let closed = listen();
+        let [silent, drops, closed] =
+            [silent.local_addr(), drops.local_addr(), closed.local_addr()].map(Result::unwrap);
+        let other = Server::start(vec![], Duration::ZERO).await;
+        let ours = Server::start(vec![], Duration::ZERO).await;
+        let mut client = Client::new(&ours.url(), "k", Trust::Pin(ours.leaf_sha256), "test/1").unwrap();
+        client.timeouts.connect = Duration::from_secs(6);
+        let code = async |addrs| client.connect_any(addrs).await.err().map(|e| e.code);
+        let codes = tokio::join!(
+            code(vec![silent, ours.addr]),
+            code(vec![drops, ours.addr]),
+            code(vec![closed, silent, ours.addr]),
+            code(vec![silent, other.addr]),
+            code(vec![other.addr, silent]),
+        );
+        let untrusted = || Some(code::TLS_UNTRUSTED.to_owned());
+        assert_eq!(codes, (None, None, None, untrusted(), untrusted()));
+    }
+
+    #[test]
+    fn each_address_has_a_share_of_the_time_left() {
+        let start = tokio::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let share = |now, left| (share_end(at(now), at(10_000), left) - at(now)).as_millis();
+        assert_eq!(share(0, 1), 10_000, "a single one has it all");
+        assert_eq!((share(0, 2), share(5_000, 1)), (5_000, 5_000));
+        assert_eq!((share(0, 4), share(2_500, 3)), (2_500, 2_500));
+        assert_eq!(share(1, 3), 3_333, "one refused at once: the rest have its time");
+        // After a slow lookup: fewer addresses, each with enough time.
+        assert_eq!((share(4_000, 4), share(9_000, 2)), (2_000, 1_000));
+        assert_eq!(share(10_000, 1), 0);
     }
 
     #[test]
