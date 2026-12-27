@@ -1287,21 +1287,21 @@ pub struct RevokedAllows {
 pub const MAX_GRANTED_ALLOWS: usize = 64;
 
 /// A temporary allow core asks an edge to make (UI need A-26): a DNS allow lifting one logged
-/// block, for the device the block's source address belongs to.
+/// block, for the device that made the query.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct GrantedAllow {
     /// The grant's id (`g-` and 12 hex digits): the id of the allow the edge makes, so it is
     /// never made twice.
     pub id: String,
-    /// The blocked query's source address: the edge works out the device from it, as for a
-    /// bypass API request from that address.
+    /// The blocked query's source address. While the device isn't there, the edge makes no refusal by
+    /// its policy final: it may come back.
     pub source_addr: String,
     /// The ingress link index recorded on the blocked query, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<u32>,
-    /// The device the block's record named (its client name, else its MAC). The edge refuses
-    /// the grant (`unknown_device`) when the address names another device now; null: no check.
+    /// The MAC address of the device the allow is for. The edge refuses the grant (`unknown_device`)
+    /// without one, and waits while the device is away.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
     /// The blocked name (log text).

@@ -41,9 +41,9 @@ const DEFAULT_GRANT_DURATION_S = 900;
 const REFUSAL_REASONS: Record<string, string> = {
   limit: "The gateway reached its temporary-allow capacity limit.",
   max_active: "The gateway reached its active temporary-allow limit.",
-  bypass_off: "A governing profile no longer permits temporary allows.",
+  bypass_off: "The profile doesn't apply to the device now, or no longer permits temporary allows. The device may be on another network, or the gateway's UniFi data out of date. Ask again once the device is back.",
   profile_gone: "The block's profile no longer exists.",
-  unknown_device: "The request's address no longer belongs to the same device.",
+  unknown_device: "The request names no device by its MAC address.",
   invalid: "The temporary allow request was invalid.",
 };
 
@@ -216,7 +216,7 @@ export function describeGrantState(
       tone: "amber",
       detail: edgeOffline
         ? "Queued on Core while this gateway is offline. The gateway will evaluate it when it reconnects."
-        : "Waiting for gateway confirmation.",
+        : "Waiting for the gateway. If the device is away, the gateway will check the request again when it returns, unless it expires first.",
       canRevoke: true,
       effectiveExpiresAt,
     };

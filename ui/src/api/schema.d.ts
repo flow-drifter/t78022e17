@@ -649,8 +649,8 @@ export type AllowGrant = {
     /**
      * Refused: the edge's code, `limit` (the edge holds as many allows as it keeps),
      * `bypass_off` (a profile governing the device doesn't permit temporary allows now),
-     * `profile_gone` (the block's profile was deleted), `unknown_device` (the address
-     * belongs to another device now) or `invalid`.
+     * `profile_gone` (the block's profile was deleted), `unknown_device` (the request names no
+     * device by its MAC address) or `invalid`.
      */
     refusal?: string | null;
     /**
@@ -15131,7 +15131,7 @@ export type GrantAllowErrors = {
      */
     401: Error;
     /**
-     * The blocked query has no verified device MAC address, the device is no longer authorised for the profile, or a governing profile doesn't permit temporary allows (temporary_allows.self_service is false or max_duration is below 60 seconds).
+     * The blocked query has no verified device MAC address or is the gateway's own, the device is no longer authorised for the profile, or a governing profile doesn't permit temporary allows (temporary_allows.self_service is false or max_duration is below 60 seconds).
      */
     403: Error;
     /**

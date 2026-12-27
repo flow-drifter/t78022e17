@@ -5,7 +5,7 @@
 //!   refuses what the edge would refuse or revoke at its next re-check: a record that is not a
 //!   block with a `block_id` (409 `not_a_block`), a profile that is gone (409 `profile_gone`), a
 //!   gateway with no configured UniFi controller or no active unexpired UniFi assignment (503), a
-//!   query with no verified device MAC, an unauthorised device, or a governing profile that
+//!   query with no verified device MAC or of the gateway's own, an unauthorised device, or a governing profile that
 //!   doesn't permit temporary allows (403 `forbidden`: `temporary_allows.self_service` is `false`
 //!   or `max_duration` is below [`MIN_DURATION_S`]), or a duration over the governing
 //!   `temporary_allows.max_duration` (409 `too_long`); a duration under [`MIN_DURATION_S`] or
@@ -151,8 +151,8 @@ pub struct AllowGrant {
     pub allow_expires_at: Option<String>,
     /// Refused: the edge's code, `limit` (the edge holds as many allows as it keeps),
     /// `bypass_off` (a profile governing the device doesn't permit temporary allows now),
-    /// `profile_gone` (the block's profile was deleted), `unknown_device` (the address
-    /// belongs to another device now) or `invalid`.
+    /// `profile_gone` (the block's profile was deleted), `unknown_device` (the request names no
+    /// device by its MAC address) or `invalid`.
     pub refusal: Option<String>,
     /// When the edge reported it made or refused it (or when core refused it on a profile change).
     pub reported_at: Option<String>,
@@ -435,8 +435,8 @@ pub async fn create(
                 return Err(CoreError::ConflictCode(
                     "too_many_grants",
                     format!(
-                        "{MAX_WAITING} temporary allows already wait for this edge to make them; ask again once it \
-                         has reported them"
+                        "{MAX_WAITING} temporary allows already wait for this edge to make them; cancel one, or ask \
+                         again once it has reported them"
                     ),
                 ));
             }
@@ -532,9 +532,11 @@ pub fn listed(c: &rusqlite::Connection, edge: &str, now: &str) -> rusqlite::Resu
 fn refusal_reason(code: &str) -> &'static str {
     match code {
         "limit" => "The edge reached its temporary-allow capacity limit.",
-        "bypass_off" => "A governing profile no longer permits temporary allows.",
+        "bypass_off" => {
+            "The profile doesn't apply to the device now, or no longer permits temporary allows. The device may be on another network, or the gateway's UniFi data out of date. Ask again once the device is back."
+        }
         "profile_gone" => "The block's profile no longer exists.",
-        "unknown_device" => "The request's address no longer belongs to the same device.",
+        "unknown_device" => "The request names no device by its MAC address.",
         "invalid" => "The temporary allow request was invalid.",
         _ => "The edge refused the temporary allow request.",
     }
@@ -885,6 +887,11 @@ fn evaluate_grant_policy(
             "the blocked query has no verified device MAC address".into(),
         ));
     };
+    if issued.assignment.device(mac).is_some_and(|d| d.is_gateway) {
+        return Err(CoreError::Forbidden(
+            "the query is the gateway's own: a temporary allow is for a device behind it".into(),
+        ));
+    }
     let device = GrantDevice {
         mac,
         network: rec.network.as_deref(),

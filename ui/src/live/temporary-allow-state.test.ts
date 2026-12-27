@@ -42,6 +42,12 @@ describe("a temporary allow", () => {
     }
   });
 
+  it("says that it waits for a device that is away", () => {
+    const grant = { state: "requested", expires_at: LATER } as unknown as AllowGrant;
+    expect(describeGrantState(grant, false, NOW).detail).toContain("If the device is away, the gateway will check the request again when it returns");
+    expect(describeGrantState(grant, true, NOW).detail).toContain("while this gateway is offline");
+  });
+
   it("lasts as long as the profile lets it", () => {
     const policy = (over: object) => parseProfileTemporaryAllowPolicy({ self_service: true, ips: true, ...over });
     for (const [max, seconds, enabled] of [
