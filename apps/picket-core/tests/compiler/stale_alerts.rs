@@ -378,6 +378,33 @@ async fn narrowed_rule_types_resolve_a_broad_block() {
     assert_cleared(&c, &broad[0]).await;
 }
 
+/// A broad block with conditions that are too long for its alert's details keeps the details, and the
+/// alert ends when the rule leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_broad_block_with_long_conditions_ends() {
+    let c = core().await;
+    manual_feed(&c, "lf", json!({})).await;
+    let clients: Vec<String> = (0..9_000).map(|i| format!("c{i:04}")).collect();
+    let long = |last: &str| format!("||com^$client={}|{last}\n", clients.join("|"));
+    save(&c, "lf", &format!("{}||ads.example^\n", long("one"))).await;
+    let def = json!({"id": "lc1", "name": "lc1", "feeds": [{"feed": "lf"}]});
+    put_entity(&c, "bundles", "lc1", def).await;
+    build(&c, "lc1").await.unwrap();
+    let broad = open_keys(&c, "broad_block", "lc1").await;
+    assert_eq!(broad.len(), 1, "{broad:?}");
+    let details = alert_of(&c, &broad[0]).await.details;
+    assert_eq!(details["feed"], "lf", "{details}");
+    // Only the end of its conditions tells this rule from the one before.
+    save(&c, "lf", &format!("{}||ads.example^\n", long("two"))).await;
+    build(&c, "lc1").await.unwrap();
+    assert_cleared(&c, &broad[0]).await;
+    let now = open_keys(&c, "broad_block", "lc1").await;
+    assert_eq!(now.len(), 1, "{now:?}");
+    save(&c, "lf", "||ads.example^\n").await;
+    build(&c, "lc1").await.unwrap();
+    assert_cleared(&c, &now[0]).await;
+}
+
 /// A downloaded feed's broad block and broad exception in a block bundle raise `broad_block` and
 /// `broad_allow`; the exception's stays open through a build that doesn't read it again. Switched
 /// to an allow bundle, the broad block's `broad_block` resolves and both rules are broad allows.

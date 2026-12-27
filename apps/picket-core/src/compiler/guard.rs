@@ -60,6 +60,7 @@
 //! when its name is listed in the PSL (or under one of its wildcards).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
@@ -84,7 +85,7 @@ use super::spec::{Member, Runs, Spec, isolates_feeds};
 use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::config::model::BundlePurpose;
 use crate::entries::seg::OrderedEntries;
-use crate::entries::{EntrySource, HEAD, Ident};
+use crate::entries::{Entry, EntrySource, HEAD, Ident, Special};
 
 /// Findings kept per build (README §2 Bounded); past it they are counted.
 pub const MAX_FINDINGS: usize = 1000;
@@ -176,6 +177,67 @@ impl Identity {
         let s = serde_json::to_string(self).unwrap_or_default();
         picket_api::ids::object_id(s.as_bytes())[..16].to_string()
     }
+}
+
+/// The longest pattern an alert's details carry: escaped, it still fits beside the rest.
+const MAX_PLACE_KEY: usize = 16 * 1024;
+
+/// Where to find the rule of a per-rule alert, as its details carry it. The rule's conditions and a long pattern can
+/// take more bytes than the details may have. The alert's dedupe key tells the rule ([`rule_key`]).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Place {
+    feed: String,
+    /// `None`: a pattern longer than [`MAX_PLACE_KEY`].
+    key: Option<String>,
+}
+
+impl Place {
+    fn of(i: &Identity) -> Place {
+        Place {
+            feed: i.feed.clone(),
+            key: (i.key.len() <= MAX_PLACE_KEY).then(|| i.key.clone()),
+        }
+    }
+
+    /// The rule `is` tells, when the feed lists it at the run the build read it at. A read that fails is an
+    /// error, not a rule that left.
+    fn listed(
+        &self,
+        src: &impl EntrySource,
+        runs: &Runs,
+        is: impl Fn(&Identity) -> bool,
+    ) -> Result<Option<Identity>> {
+        let at = (self.feed.as_str(), read_at(runs, &self.feed));
+        let mut found = None;
+        let mut look = |e: Entry| {
+            if self.key.is_none() && e.key.len() <= MAX_PLACE_KEY {
+                return ControlFlow::Continue(());
+            }
+            let i = Identity::of(
+                &e.feed,
+                e.rule_type.as_str(),
+                e.kind.as_str(),
+                &e.key,
+                e.flags,
+                &e.value_json,
+            );
+            if is(&i) {
+                found = Some(i);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        };
+        match &self.key {
+            Some(key) => src.at_key(&[at], key, false, &mut |_, e| look(e))?,
+            None => src.special(at, Special::Patterns, &mut look)?,
+        }
+        Ok(found)
+    }
+}
+
+/// The dedupe key of the `kind` alert on rule `i` in `bundle`.
+fn rule_key(kind: &str, bundle: &str, i: &Identity) -> String {
+    format!("{kind}:{bundle}:{}", i.short())
 }
 
 /// One per-rule finding: raised at commit unless its alert is open, or was resolved by hand while the
@@ -601,7 +663,7 @@ pub fn check_entry(
         Finding {
             kind,
             severity,
-            dedupe_key: format!("{kind}:{}:{}", spec.id, identity.short()),
+            dedupe_key: rule_key(kind, &spec.id, &identity),
             title,
             identity: identity.clone(),
             detail,
@@ -2121,7 +2183,7 @@ pub fn apply(
             .unwrap_or_default();
         let raw = crate::util::sanitize_for_message(&raw, PREVIEW_RULE_BYTES);
         let mut detail = json!({
-            "bundle": bundle, "feed": f.identity.feed, "rule": raw, "line": line, "identity": f.identity,
+            "bundle": bundle, "feed": f.identity.feed, "rule": raw, "line": line, "identity": Place::of(&f.identity),
         });
         if let (Some(d), Some(extra)) = (detail.as_object_mut(), f.detail.as_object()) {
             for (k, v) in extra {
@@ -2183,15 +2245,18 @@ pub fn apply(
         let Ok(d) = serde_json::from_str::<Value>(&details) else {
             continue;
         };
-        let Some(ident) = d
+        let Some(place) = d
             .get("identity")
-            .and_then(|i| serde_json::from_value::<Identity>(i.clone()).ok())
+            .and_then(|i| serde_json::from_value::<Place>(i.clone()).ok())
         else {
             continue;
         };
-        let member = members.iter().find(|m| m.feed == ident.feed);
-        let present = member.is_some() && entry_present(&src, runs, &ident)?;
-        let Some(m) = member.filter(|_| present) else {
+        let member = members.iter().find(|m| m.feed == place.feed);
+        let listed = member
+            .map(|_| place.listed(&src, runs, |i| rule_key(&kind, bundle, i) == key))
+            .transpose()?
+            .flatten();
+        let (Some(m), Some(ident)) = (member, listed) else {
             alerts.resolve_in(tx, &key, Some(&json!({"rule_left_bundle": true})), ch)?;
             continue;
         };
