@@ -209,15 +209,17 @@ impl Invalid {
 
     /// True when the refusal says nothing about the upstream's health, so the edge fails the
     /// attempt without judging it: a size limit ([`Self::TooManyRecords`],
-    /// [`Self::RrsetTooLarge`]), or one domain's data that the upstream relays faithfully:
+    /// [`Self::RrsetTooLarge`]), an answer read without fault that Picket couldn't write again
+    /// ([`Self::Encode`]: hickory compresses only a message's first names, so a compact answer
+    /// can grow past 65,535 bytes), or one domain's data that the upstream relays faithfully:
     /// [`Self::BadSvcb`], an SVCB/HTTPS record whose parameters RFC 9460 forbids,
     /// [`Self::BadRdata`], [`Self::EmptyRdata`] or [`Self::DnameTarget`], a record whose length
     /// fits the message but whose data isn't in its type's format,
     /// [`Self::OpaqueCompressible`], a record of a type such as RP or AFSDB that a domain may
     /// publish but that the edge can't decode, or a chain of aliases the domain made too long
     /// ([`Self::CnameHops`]; resolvers follow more), circular ([`Self::CnameLoop`]) or
-    /// contradictory ([`Self::AmbiguousChain`]). All are reached only once the header and question
-    /// matched; counting them would let any client that asks for such a record open a
+    /// contradictory ([`Self::AmbiguousChain`]). All are reached only once the header matched, and
+    /// all but [`Self::TooManyRecords`] once the question did; counting them would let any client that asks for such a record open a
     /// resolver-wide breaker. Answers undecodable as a message, identity and protocol errors stay
     /// health signals. The match lists every reason, so a new one needs a decision.
     pub fn leaves_upstream_unjudged(&self) -> bool {
@@ -231,7 +233,8 @@ impl Invalid {
             | Self::OpaqueCompressible
             | Self::CnameHops
             | Self::CnameLoop
-            | Self::AmbiguousChain => true,
+            | Self::AmbiguousChain
+            | Self::Encode => true,
             Self::TooLarge
             | Self::ShortHeader
             | Self::NotResponse
@@ -243,8 +246,7 @@ impl Invalid {
             | Self::TrailingBytes
             | Self::OptNotAdditional
             | Self::DuplicateOpt
-            | Self::MalformedOpt
-            | Self::Encode => false,
+            | Self::MalformedOpt => false,
         }
     }
 }

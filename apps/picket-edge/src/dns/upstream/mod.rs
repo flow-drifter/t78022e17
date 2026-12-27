@@ -14,7 +14,8 @@
 //!   DO, edge.md §7 step 3), and doesn't count against health.
 //! - **Health** is passive (only timeouts, transport errors and malformed answers count) plus a
 //!   breaker per upstream. An answer refused for its size alone
-//!   ([`Invalid::TooManyRecords`], too many records in a section; [`Invalid::RrsetTooLarge`], an
+//!   ([`Invalid::Encode`], records that no longer fit 65,535 bytes once written again;
+//!   [`Invalid::TooManyRecords`], too many records in a section; [`Invalid::RrsetTooLarge`], an
 //!   RRset over `limits.max_rrset_records`) or for one domain's data (a record whose data isn't in its
 //!   type's format, a valid record the edge can't decode;
 //!   [`Invalid::leaves_upstream_unjudged`]) fails the
@@ -1109,7 +1110,7 @@ impl UpstreamPool {
             Err(inv) => {
                 u.counters.invalid.get(inv.reason()).fetch_add(1, Relaxed);
                 if inv.leaves_upstream_unjudged() {
-                    // Refused by a size limit (issue #16) or for one domain's data (not in its
+                    // Refused for its size (issue #16) or for one domain's data (not in its
                     // type's format, a type the edge can't decode, its alias chain), not shown
                     // broken: no health signal.
                     return Attempt::Unjudged(u, Cause::Invalid);
@@ -1793,6 +1794,125 @@ mod tests {
             u64::from(BREAKER_FAILURES)
         );
         assert!(!u.healthy(), "undecodable answers count against it");
+    }
+
+    /// A name whose MX records ([`odd_answer`]) can't be written again within 65,535 bytes: as long
+    /// as a name may be, so that each record costs its owner and its exchange in full once the
+    /// encoder stops compressing.
+    fn long_mx_name() -> String {
+        let l = "a".repeat(60);
+        format!("mx.{l}.{l}.{l}.{l}")
+    }
+
+    /// The answer of [`fake_stream_upstream`] to `q`, by the question's first label: `mx`,
+    /// 200 MX records; anything else, one A record.
+    fn odd_answer(q: &[u8]) -> Vec<u8> {
+        let first = &q[13..13 + usize::from(q[12])];
+        let mut a = q[..12 + transport::question_len(q)].to_vec();
+        a[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0]);
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        match first {
+            b"mx" => {
+                for i in 0..200u8 {
+                    let mut r = vec![0, 15, 0, 1, 0, 0, 0, 60, 0, 8, 0, 10, 3];
+                    r.extend_from_slice(format!("{i:03}").as_bytes());
+                    r.extend_from_slice(&[0xC0, 0x0C]);
+                    records.push(r);
+                }
+            }
+            _ => records.push(vec![0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, 1]),
+        }
+        a[7] = u8::try_from(records.len()).unwrap();
+        for r in records {
+            a.extend_from_slice(&[0xC0, 0x0C]);
+            a.extend_from_slice(&r);
+        }
+        a
+    }
+
+    /// A fake TCP upstream on loopback that answers with [`odd_answer`].
+    async fn fake_stream_upstream() -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    while let Ok(n) = c.read_u16().await {
+                        let mut q = vec![0u8; usize::from(n)];
+                        c.read_exact(&mut q).await.unwrap();
+                        let a = odd_answer(&q);
+                        let mut out = u16::try_from(a.len()).unwrap().to_be_bytes().to_vec();
+                        out.extend_from_slice(&a);
+                        c.write_all(&out).await.unwrap();
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// An answer whose records don't fit a message once Picket writes them again fails its query's attempt alone: the next member is
+    /// asked, and the upstream's health stays as it was. It counts neither as a failure nor as a
+    /// success, and a half-open breaker's probe slot goes back.
+    #[tokio::test]
+    async fn an_answer_that_does_not_fit_leaves_the_upstream_unjudged() {
+        let (odd, good) = (fake_stream_upstream().await, fake_upstream(1, 1).await);
+        let mx = long_mx_name();
+        for (name, qtype, reason) in [(mx.as_str(), 15, "encode")] {
+            let (logs, _rx) = crate::logs::LogProducer::new("b".into(), Arc::default());
+            let pool = UpstreamPool::new(Metrics::new(), Conditions::new(logs));
+            let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
+                "edge": {"id": "e-01", "name": "test-edge"},
+                "listeners": [],
+                "upstreams": {
+                    "u": {"protocol": "tcp", "ip": "127.0.0.1", "port": odd},
+                    "v": {"protocol": "udp", "ip": "127.0.0.1", "port": good},
+                },
+                "upstream_groups": {"g": {"upstreams": ["u", "v"], "strategy": "failover"}},
+            }))
+            .unwrap();
+            assert!(pool.configure(&cfg).is_empty());
+            let u = Arc::clone(&pool.upstreams.load()[&("u".to_owned(), None)]);
+            let ask = async |name: &str, qtype: u16| {
+                let r = ResolveRequest {
+                    qname: WireName::from_text(name).unwrap(),
+                    qtype,
+                    ..request(&pool)
+                };
+                pool.resolve(&r).await.ok().unwrap().upstream.to_string()
+            };
+            for _ in 0..BREAKER_FAILURES * 2 {
+                assert_eq!(ask(name, qtype).await, "v", "{reason}: the query moved on");
+            }
+            assert_eq!(
+                u.counters.invalid.get(reason).load(Relaxed),
+                u64::from(BREAKER_FAILURES * 2)
+            );
+            assert!(u.healthy(), "{reason}: no failure");
+            assert_eq!(ask("ok.example", 1).await, "u", "other names still go to it");
+
+            // Earlier failures stand.
+            for _ in 0..BREAKER_FAILURES - 1 {
+                u.breaker.failure(Instant::now());
+            }
+            ask(name, qtype).await;
+            assert_eq!(u.breaker.lock().failures, BREAKER_FAILURES - 1, "{reason}");
+
+            // Half-open: the refused probe gives its slot back, and a valid answer then closes it.
+            let past = Instant::now()
+                .checked_sub(BREAKER_OPEN_MAX + Duration::from_secs(1))
+                .unwrap();
+            u.breaker.failure(past);
+            assert_eq!(ask(name, qtype).await, "v");
+            assert!(!u.healthy(), "{reason}: not a success");
+            assert!(
+                u.breaker.selectable(Instant::now(), BREAKER_OPEN_MAX),
+                "{reason}: the probe slot went back"
+            );
+            assert_eq!(ask("ok.example", 1).await, "u");
+            assert!(u.healthy());
+        }
     }
 
     #[test]
