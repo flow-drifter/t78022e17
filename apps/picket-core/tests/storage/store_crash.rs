@@ -1203,10 +1203,16 @@ async fn the_key_scrub_retries_a_failed_read_and_marks_a_damaged_block() {
     let (bundle, _, first) =
         s.c.state
             .db
-            .read(move |c| picket_core::store::keys::scrub_next(c, due, &[]))
+            .read(move |c| picket_core::store::keys::scrub_next(c, due + WEEK, due, &[]))
             .await
             .unwrap()
             .unwrap();
+    // One read while the clock ran ahead is due too.
+    let ahead =
+        s.c.state
+            .db
+            .read(|c| picket_core::store::keys::scrub_next(c, -100, -100, &[]));
+    assert!(ahead.await.unwrap().is_some());
     assert_ne!(first.file, base_file);
     s.mem.count_only(&[Op::Read]);
     s.mem.fail_at(0, Fault::Error);
@@ -1321,17 +1327,17 @@ async fn checked_at(c: &Core) -> i64 {
         .unwrap()
 }
 
-/// The files of the other feeds a core starts with are not due a scrub while this test runs:
-/// the scrub reads the file checked longest ago, and the test fails reads of the feed's own.
+/// The files of the other feeds a core starts with are not due a scrub now: the scrub reads the file
+/// checked longest ago, and the test fails reads of the feed's own.
 async fn only_the_feeds_file_comes_due(c: &Core) {
     let dir = store_dir(c);
-    let never = c.state.clock.now().as_second() + 3650 * 86_400;
+    let now = c.state.clock.now().as_second();
     c.state
         .db
         .write(move |db| {
             db.execute(
                 "UPDATE feed_segments SET checked_at = ?2 WHERE dir <> ?1",
-                [dir, never],
+                [dir, now],
             )?;
             Ok::<_, anyhow::Error>(())
         })
@@ -1356,10 +1362,10 @@ async fn the_scrub_reads_a_file_again_after_a_failed_read_and_marks_one_the_devi
     pass().await;
     assert_eq!(testkit::view(&s.c.state, FEED).unwrap().segs.len(), 1);
     assert_eq!(checked_at(&s.c).await, now());
-    only_the_feeds_file_comes_due(&s.c).await;
 
     // A week later it is due, and its first read fails.
     time.step_wall(jiff::SignedDuration::from_hours(8 * 24));
+    only_the_feeds_file_comes_due(&s.c).await;
     s.mem.count_only(&[Op::Read]);
     s.mem.fail_at(0, Fault::Error);
     pass().await;
@@ -1377,6 +1383,7 @@ async fn the_scrub_reads_a_file_again_after_a_failed_read_and_marks_one_the_devi
 
     // Another week later the device cannot read it: the feed is rebuilt.
     time.step_wall(jiff::SignedDuration::from_hours(8 * 24));
+    only_the_feeds_file_comes_due(&s.c).await;
     let before = newest_run(&s.c).await.0;
     let keys = common::feeds::open_entry_keys(&s.c, FEED);
     s.mem.fail_at(0, Fault::Device);

@@ -372,9 +372,10 @@ pub fn set_damaged(c: &Connection, bundle: &str, why: Option<&str>) -> anyhow::R
 
 /// The key-set file the scrub reads next: of a set not damaged (by its row, or by `skip`, the
 /// sets marked in memory, whose row may not say so yet), not read whole since `before`
-/// (seconds), the one read longest ago.
+/// (seconds), or read at a time later than `now`, as the clock ran ahead then; the one read longest ago.
 pub fn scrub_next(
     c: &Connection,
+    now: i64,
     before: i64,
     skip: &[String],
 ) -> anyhow::Result<Option<(String, u64, FileRow)>> {
@@ -385,7 +386,9 @@ pub fn scrub_next(
         }
         for f in r.files {
             let at = f.checked_at.unwrap_or(0);
-            if at < before && best.as_ref().is_none_or(|b| b.2.checked_at.unwrap_or(0) > at) {
+            if (at < before || at > now.saturating_add(60))
+                && best.as_ref().is_none_or(|b| b.2.checked_at.unwrap_or(0) > at)
+            {
                 best = Some((r.bundle.clone(), r.dir, f));
             }
         }
