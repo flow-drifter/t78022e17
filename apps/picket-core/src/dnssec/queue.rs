@@ -364,8 +364,8 @@ pub fn admit_in(
                 let known: Option<(i64, String, String)> = tx
                     .query_row(
                         "SELECT id, outcome, at FROM dnssec_results WHERE answer_id IS NULL AND qname = ?1 AND qtype = ?2 AND at >= ?3
-                         ORDER BY at DESC LIMIT 1",
-                        params![a.qname, a.qtype, dedupe_from],
+                           AND at <= ?4 ORDER BY at DESC LIMIT 1",
+                        params![a.qname, a.qtype, dedupe_from, crate::clock::latest_ts(now)],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
@@ -425,13 +425,31 @@ pub fn admit_in(
     Ok(Admitted::Queued)
 }
 
-/// Stamps the items admitted while the wall clock wasn't synchronised with `now` (README §2
-/// Clocks: their age is measured from here, and they are due at once). Returns how many.
-pub fn restamp_in(tx: &Transaction<'_>, now: &str) -> rusqlite::Result<usize> {
+/// Stamps the items admitted while the wall clock wasn't synchronised, or dated ahead ([`AHEAD`]), with
+/// `now`: their age is measured from here, and they are due at once. Returns how many.
+pub fn restamp_in(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    wrong_after: jiff::Timestamp,
+) -> rusqlite::Result<usize> {
+    let [now, latest, last_try] = ahead_params(now, wrong_after);
     tx.execute(
-        "UPDATE dnssec_queue SET first_seen = ?1, next_at = ?1, stamped = 1 WHERE stamped = 0",
-        [now],
+        &format!(
+            "UPDATE dnssec_queue SET first_seen = ?1, next_at = ?1, stamped = 1 WHERE stamped = 0 OR {AHEAD}"
+        ),
+        [now, latest, last_try],
     )
+}
+
+/// SQL, of both queues: a clock that ran ahead dated the item or its next try, which would wait until
+/// then ([`ahead_params`]).
+pub const AHEAD: &str = "(first_seen > ?2 OR next_at > ?3)";
+
+/// `now`, and what [`AHEAD`] compares with ([`crate::clock::Clock::wrong_after`]). No try is put off for
+/// an hour.
+pub fn ahead_params(now: jiff::Timestamp, wrong_after: jiff::Timestamp) -> [String; 3] {
+    let last_try = picket_api::time::saturating_add(wrong_after, jiff::SignedDuration::from_hours(1));
+    [now, wrong_after, last_try].map(|t| crate::util::ts(&t))
 }
 
 /// Due items, earliest first.

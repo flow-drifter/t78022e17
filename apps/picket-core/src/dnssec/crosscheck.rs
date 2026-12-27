@@ -343,7 +343,7 @@ pub fn admit_in(
                 |r| r.get(0),
             )
             .optional()?;
-        if seen.is_some_and(|at| at.as_str() >= seen_from) {
+        if seen.is_some_and(|at| at.as_str() >= seen_from && at <= crate::clock::latest_ts(now)) {
             return Ok(Admitted::Seen);
         }
     }
@@ -381,18 +381,28 @@ pub fn admit_in(
     Ok(Admitted::Queued)
 }
 
-/// Stamps the items admitted while the wall clock wasn't synchronised with `now`, and records
-/// them as checked now for the dedupe window (README §2 Clocks). Returns how many.
-pub fn restamp_in(tx: &Transaction<'_>, now: &str) -> rusqlite::Result<usize> {
+/// Stamps the items admitted while the wall clock wasn't synchronised, or dated ahead
+/// ([`super::queue::AHEAD`]), with `now`, and records them as checked now for the dedupe window. Returns
+/// how many.
+pub fn restamp_in(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    wrong_after: jiff::Timestamp,
+) -> rusqlite::Result<usize> {
+    let due = format!("stamped = 0 OR {}", super::queue::AHEAD);
+    let [now, latest, last_try] = super::queue::ahead_params(now, wrong_after);
+    let params = params![now, latest, last_try];
     tx.execute(
-        "INSERT INTO crosscheck_seen(qname, qtype, \"check\", at)
-         SELECT qname, qtype, \"check\", ?1 FROM crosscheck_queue WHERE stamped = 0
-         ON CONFLICT(qname, qtype, \"check\") DO UPDATE SET at = excluded.at",
-        [now],
+        &format!(
+            "INSERT INTO crosscheck_seen(qname, qtype, \"check\", at)
+             SELECT qname, qtype, \"check\", ?1 FROM crosscheck_queue WHERE {due}
+             ON CONFLICT(qname, qtype, \"check\") DO UPDATE SET at = excluded.at"
+        ),
+        params,
     )?;
     tx.execute(
-        "UPDATE crosscheck_queue SET first_seen = ?1, next_at = ?1, stamped = 1 WHERE stamped = 0",
-        [now],
+        &format!("UPDATE crosscheck_queue SET first_seen = ?1, next_at = ?1, stamped = 1 WHERE {due}"),
+        params,
     )
 }
 
