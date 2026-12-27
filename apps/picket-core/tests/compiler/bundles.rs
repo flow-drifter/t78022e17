@@ -4191,6 +4191,77 @@ async fn public_suffix_warnings_are_grouped_per_bundle_and_feed() {
     .await;
 }
 
+/// The most characters of a rule a warning keeps, and room for the feed beside it.
+const RULE_SAMPLE: usize = 600;
+
+/// `$denyallow` names that make a rule about `bytes` long.
+fn long_denyallow(bytes: usize) -> String {
+    let names: Vec<String> = (0..bytes / 14).map(|i| format!("n{i:05}.example")).collect();
+    names.join("|")
+}
+
+/// The samples of a cancelling exception are cut: up to 100,000 of them stay in memory during a build,
+/// and a line can be 64 KiB long.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_samples_of_cancelled_rules_are_cut() {
+    let c = core().await;
+    manual_feed(&c, "la", json!({})).await;
+    manual_feed(&c, "lb", json!({})).await;
+    let feeds = json!([{"feed": "la"}, {"feed": "lb"}]);
+    put_entity(
+        &c,
+        "bundles",
+        "l1",
+        json!({"id": "l1", "name": "l1", "purpose": "lookup_scope", "feeds": feeds}),
+    )
+    .await;
+    let long = long_denyallow(50_000);
+    save(&c, "la", &format!("||x.example.org^$denyallow={long}\n")).await;
+    save(&c, "lb", "@@||x.example.org^\n").await;
+    build(&c, "l1").await.unwrap();
+    let (_, page) = get(&c, "/bundles/l1/cancellations?feed=lb").await;
+    let sample = page["items"][0]["sample"][0].as_str().unwrap();
+    assert!(
+        sample.starts_with("||x.example.org^$denyallow=n00000.example|"),
+        "{sample}"
+    );
+    assert!(sample.ends_with(" (la)"), "the feed stays: {}", sample.len());
+    assert!(sample.len() < RULE_SAMPLE, "{}", sample.len());
+}
+
+/// The alert on a long broad rule keeps which rule it is about, as the rule's text is cut. Without
+/// that the alert would stay open once the rule is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_alert_on_a_long_broad_rule_ends_with_the_rule() {
+    let c = core().await;
+    manual_feed(&c, "lr", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "lr1",
+        json!({"id": "lr1", "name": "lr1", "feeds": [{"feed": "lr"}]}),
+    )
+    .await;
+    let long = long_denyallow(35_000);
+    save(&c, "lr", &format!("||com^$denyallow={long}\n||ads.example^\n")).await;
+    build(&c, "lr1").await.unwrap();
+    let open = open_alerts(&c, "broad_block", "lr1").await;
+    assert_eq!(open.len(), 1);
+    let d = &open[0].details;
+    assert_eq!(
+        d["identity"]["feed"],
+        "lr",
+        "{:?}",
+        d.as_object().map(|o| o.keys().collect::<Vec<_>>())
+    );
+    let rule = d["rule"].as_str().unwrap();
+    assert!(rule.starts_with("||com^$denyallow=n00000.example|"), "{rule}");
+    assert!(rule.len() < RULE_SAMPLE, "{}", rule.len());
+    save(&c, "lr", "||ads.example^\n").await;
+    build(&c, "lr1").await.unwrap();
+    assert!(open_alerts(&c, "broad_block", "lr1").await.is_empty());
+}
+
 /// #1345: the rules of a feed that cancel rules of other feeds raise one warning per (bundle,
 /// feed) with the counts and a preview, most cancelled first, the full list behind it paginated;
 /// its summary follows the rules while open; a hand resolve holds until a cancelling rule it
