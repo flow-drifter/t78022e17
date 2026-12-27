@@ -167,6 +167,7 @@ serde_json = "1.0"
 # JSONPath (RFC 9535) for `json_match`; without regex filter functions.
 serde_json_path = { version = "0.7", default-features = false }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 
 # linux
 netlink-sys = "0.9"

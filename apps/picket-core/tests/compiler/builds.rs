@@ -1218,43 +1218,43 @@ fn oracle_names(prefix: &str, range: std::ops::Range<usize>) -> String {
 const ORACLE_HEADS: &[(&str, &str)] = &[
     (
         "block 1",
-        "72263d9a62dc17380a6c53404390fce4db9d83088eca654fce0bee6d5ca5fd44",
+        "00fbbfc28ebe875cce47c0b16df3c8029d3bfc2e460a6c8b2314d09402a8ab6c",
     ),
     (
         "allow 1",
-        "009301ff29ffb061c66c99deabc072ef265587269799f4072ee44f045b742c5a",
+        "b97f792dd8df7abad5c91648cd816e3d67d3fd782f89ac0bfe6889750f4339c9",
     ),
     (
         "block 2",
-        "55fa43d4138df8b3ac579864790000f3fe45fd34cf9fad511dcd0a10db284957",
+        "de5770806cb6cc66ea747e851ef7076c7c5b4e26b93a3e2b05115d212c7488c3",
     ),
     (
         "block 3",
-        "d27f1de3177e511fd85e645f648fad63722c248969b3d943416de31061f80abe",
+        "31dcfb01cf7f4cad8d155071aebc827a2fe2c12802d7e494c930815927c9b452",
     ),
     (
         "block 4",
-        "eeb0a294e2f6d46cd455b487ded78a058c5703086af5f5abc6f0b09ae40dfbe5",
+        "88cda873f4b82cb2fcd769c8cc217c310584546c7fbc608c43867b987774ec98",
     ),
     (
         "block 5",
-        "30f442a1a4ec183e15a2336563a4a520693bb560899ac828cdc3fd83e9a40aa7",
+        "aab3cf1eb43707bde2638d33ee5f29c5fe78d7677a07048ad02e0aef03e6c354",
     ),
     (
         "block 6",
-        "d08f36925970d5986d767d8c27f3a3dd6a286fcca06b2f413747f03501b247e0",
+        "6e46cee05e26268e8e6ddceb546ef5befa8152f580864851ae87d5e63f990062",
     ),
     (
         "block 7",
-        "f5cd15ec703af7454a7042c59c0ecb01ac240d8deaee9e0b66444f1aa60cd64f",
+        "f961c32128cd44cecca0cea9fbb99de1e857c0cd9473e062539087177f922274",
     ),
     (
         "block 8",
-        "472166425cdf53ce32c019964adf046183a323291166902eb333f23b34382d86",
+        "2518cdf007c79f5fa6cde1b33b0fa50f0f15b0b0ddcd1c8621a17e46d3753ee2",
     ),
     (
         "allow 8",
-        "88f5f34a2130c044c4c46d8f04fb99b46ab16ffc77d37ce7290c9820c047a119",
+        "84ecac18bf8a2c0dbff000f19a6181f0c7eb36a16e1720768e316303b62f7d95",
     ),
 ];
 
