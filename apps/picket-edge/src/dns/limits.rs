@@ -209,6 +209,12 @@ impl DeviceLimiter {
         })
     }
 
+    /// Whether more than a quarter of the `inflight` queries that `key` may have are in flight.
+    pub fn is_busy(&self, key: &DeviceKey, inflight: u32) -> bool {
+        let g = self.shard(key).lock().unwrap_or_else(PoisonError::into_inner);
+        g.devices.get(key).unwrap_or(&g.overflow).inflight > inflight / 4
+    }
+
     /// Whether one more refused query may be logged, all sources together: `qps` of them, with
     /// the burst that goes with it.
     pub fn log_refusal(&self, qps: u32, now: Instant) -> bool {

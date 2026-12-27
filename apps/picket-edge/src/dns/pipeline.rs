@@ -1236,13 +1236,13 @@ impl<'a> Ctx<'a> {
     /// that fails may be about that name alone, and sending it on would tell the profile's upstream a
     /// private name.
     async fn fetch_zone(&self, name: NameRef<'_>, zone: &super::zones::ZoneMatch, fallback: bool) -> Got {
-        let got = self.fetch_name(&zone.group, name, true).await;
+        let got = self.fetch_name(&zone.group, name, true, fallback).await;
         let down = || {
             let group = self.active.services.group(&zone.group);
             group.is_none_or(|g| self.edge.dns.resolver.pool.all_down(g))
         };
         if fallback && matches!(got, Got::Fail { .. }) && down() {
-            return self.fetch_name(&self.profile.group, name, false).await;
+            return self.fetch_name(&self.profile.group, name, false, false).await;
         }
         got
     }
@@ -1279,11 +1279,13 @@ impl<'a> Ctx<'a> {
     }
 
     async fn get_answer(&self, group: &Arc<str>, via_zone: bool) -> Got {
-        self.fetch_name(group, self.q.qname().as_name(), via_zone).await
+        self.fetch_name(group, self.q.qname().as_name(), via_zone, false)
+            .await
     }
 
-    /// Cache, then upstream (edge.md §8), with stale serving and the DO rules (§7 step 3).
-    async fn fetch_name(&self, group: &Arc<str>, name: NameRef<'_>, via_zone: bool) -> Got {
+    /// Cache, then upstream, with stale serving and the rules for a client that set DO. `fallback`: another
+    /// group answers when this one is down.
+    async fn fetch_name(&self, group: &Arc<str>, name: NameRef<'_>, via_zone: bool, fallback: bool) -> Got {
         let dns = &self.edge.dns;
         let m = &self.edge.metrics;
         let client_do = self.q.do_bit();
@@ -1345,7 +1347,15 @@ impl<'a> Ctx<'a> {
         m.cache_misses.fetch_add(1, Relaxed);
         // A group the snapshot doesn't hold has no upstream to ask.
         let fetched = match &snap {
-            Some(g) => dns.resolver.fetch_traced(&key, g, self.trace).await,
+            Some(g) => {
+                // In an outage a wait would only delay the other answer, and a device's waiting queries
+                // mustn't take all its places, or all streams of its DoH connection, from those that the
+                // edge answers itself.
+                let fail_fast = fallback
+                    || (stale_candidate.is_some() && !client_do)
+                    || dns.limiter.is_busy(self.dkey, self.rt.limits.client_inflight);
+                dns.resolver.fetch_traced(&key, g, fail_fast, self.trace).await
+            }
             None => {
                 self.trace.begin("resolution", Some(group)).end("down");
                 Err(Failure { cause: Cause::Down })
@@ -1788,7 +1798,7 @@ impl<'a> Ctx<'a> {
             NameRoute::Core(ips) => return self.local_cname(log, who, &tname, Some(ips), ttl).await,
             NameRoute::Local(ips) => return self.local_cname(log, who, &tname, ips, ttl).await,
             NameRoute::Zone(zone, fallback) => self.fetch_zone(target, zone, fallback).await,
-            NameRoute::Default => self.fetch_name(&self.profile.group, target, false).await,
+            NameRoute::Default => self.fetch_name(&self.profile.group, target, false, false).await,
         };
         match got {
             Got::Fail { cause, group } => self.resolution_failed(log, cause, &group),
