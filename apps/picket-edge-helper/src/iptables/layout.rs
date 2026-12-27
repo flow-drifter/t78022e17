@@ -643,6 +643,13 @@ pub fn non_wan_dns_bypass_targets(t: &Table) -> FilterBypassTargets {
     out
 }
 
+/// UniFi: the chain of the zone that `UBIOS_FORWARD_IN_USER` sends all of `iface`'s traffic to.
+pub fn zone_chain(t: &Table, iface: &str) -> Option<String> {
+    let rules = t.chain(UNIFI_FORWARD_IN)?.rules.iter().filter_map(Rule::spec);
+    let seen = rules.filter(|s| may_see(s.in_if.as_ref(), iface));
+    one_chain(t, seen.map(|s| (s, only_in_if(s)))).ok()
+}
+
 /// UniFi: the zone→External chain of `iface`. Fails closed: `UBIOS_FORWARD_IN_USER` must send
 /// all of the interface's traffic to one zone chain (a jump on `-i <if>` alone, and no jump
 /// for some of it to another), and that zone chain must send what leaves UniFi's networks to
