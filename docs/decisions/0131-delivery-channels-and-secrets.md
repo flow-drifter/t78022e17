@@ -84,6 +84,12 @@ provider was edited too. A new flush or a change to the revoke list alone change
 keeps only grants that are still pending and defers new grants until the hold clears.
 An edge that lost its local copy can fetch the policy again by id.
 
+While core serves the held policy, its networks' destination access only gets stricter. A tightening
+applies at once: entries from DNS answers switched off, requesting-device scope, SERVFAIL when the
+firewall set is full, waiting for the firewall before answering. A relaxation of these waits until
+the new policy can run, and so does a new network. A network whose destination access changed, that
+was removed, or whose controller was replaced opens no destination until then.
+
 When the previous policy cannot be served, or a first policy is held back, core can send
 a release-only response at the same authenticated URL. It contains
 `config: null`, `release` (null withdraws an offer), `requests.install_now` and any pending

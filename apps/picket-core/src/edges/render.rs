@@ -22,10 +22,11 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 use picket_api::EdgeConfig;
 use picket_api::edge_config::{
-    CoreNames, CoreUi, CoreUiScheme, DNS_LISTENER, DOH_LISTENER, DOT_LISTENER, EdgeInfo, InstallNow,
-    Listener, ListenerProto, LookupProviderConfig, LookupTiming, Manifest, MemoryConfig, ReleaseOffer,
-    RevokedAllows, Upstream, UpstreamGroup,
+    CoreNames, CoreUi, CoreUiScheme, DNS_LISTENER, DOH_LISTENER, DOT_LISTENER, EdgeInfo, FwGranularity,
+    InstallNow, Listener, ListenerProto, LookupProviderConfig, LookupTiming, Manifest, MemoryConfig, OnFull,
+    ReleaseOffer, RevokedAllows, Upstream, UpstreamGroup,
 };
+use picket_api::unifi_nat::AppliedNetwork;
 use serde::{Deserialize, Serialize};
 
 use crate::config::model::{EdgeDef, Model};
@@ -992,10 +993,36 @@ fn sensor_config(state: &EdgeState) -> Option<picket_api::edge_config::SensorCon
     Some(picket_api::edge_config::SensorConfig { token_blake3 })
 }
 
+/// The held network `held` with the stricter of each setting: its own, or that of `now`, the same
+/// network in force with the same destination access.
+fn stricter(held: &AppliedNetwork, now: &AppliedNetwork, redirect: bool) -> AppliedNetwork {
+    let both = [held, now];
+    let add_entries = both.iter().all(|n| n.add_entries);
+    AppliedNetwork {
+        network: held.network.clone(),
+        redirect,
+        destination: held.destination,
+        add_entries,
+        granularity: if both.iter().all(|n| n.granularity == FwGranularity::Global) {
+            FwGranularity::Global
+        } else {
+            FwGranularity::PerDevice
+        },
+        on_full: if both.iter().any(|n| n.on_full == OnFull::Servfail) {
+            OnFull::Servfail
+        } else {
+            OnFull::ReplyAnyway
+        },
+        // Without entries there is nothing to confirm.
+        confirm_before_answer: add_entries && both.iter().any(|n| n.confirm_before_answer),
+    }
+}
+
 /// Takes back what `cfg` (a held one) does to a network and the edge's networks in force don't: a
 /// hold can retain old bundles, but never authority over a withdrawn, changed or unconfirmed
 /// network, even when another controller uses the same ids. Nothing is added before its config
-/// goes out: the edge may lack the profile a new redirect is for. Only a sensor's token and the switch of
+/// goes out: the edge may lack the profile a new redirect is for. What limits a network's entries
+/// gets stricter at once and looser only with that config. Only a sensor's token and the switch of
 /// the gateway's own reader follow the edge's state whole: they need nothing of the held-back config.
 pub(super) fn withdraw_networks(cfg: &mut EdgeConfig, state: &EdgeState) -> bool {
     let same_controller =
@@ -1010,18 +1037,17 @@ pub(super) fn withdraw_networks(cfg: &mut EdgeConfig, state: &EdgeState) -> bool
     cfg.sensor = sensor_config(state);
     cfg.name_reader = state.name_reader;
     for n in &mut cfg.unifi.networks {
-        let mut keep = picket_api::unifi_nat::AppliedNetwork {
-            network: n.network.clone(),
-            ..Default::default()
-        };
         let now = state.unifi_networks.iter().find(|x| x.network == n.network);
-        if let Some(now) = now.filter(|_| same_controller) {
-            keep.redirect = n.redirect && now.redirect;
-            if now.destination == n.destination {
-                keep.destination = n.destination;
-            }
-        }
-        *n = keep;
+        let now = now.filter(|_| same_controller);
+        let redirect = n.redirect && now.is_some_and(|x| x.redirect);
+        *n = match now.filter(|x| x.destination == n.destination) {
+            Some(now) => stricter(n, now, redirect),
+            None => AppliedNetwork {
+                network: n.network.clone(),
+                redirect,
+                ..Default::default()
+            },
+        };
     }
     before
         != (
@@ -2269,6 +2295,83 @@ mod tests {
         s.unifi_controller.as_mut().unwrap().generation = "g1".into();
         s.unifi_networks.clear();
         assert_eq!(held(&s).config.unifi.networks, [none]);
+    }
+
+    /// While a config is held, what its network and the one in force both allow stays, a tightening
+    /// applies at once, and a relaxation waits, also in the holds after it.
+    #[test]
+    fn a_held_network_only_gets_tighter() {
+        use picket_api::edge_config::{FwGranularity::*, FwMode, OnFull::*};
+        use picket_api::unifi_nat::AppliedNetwork;
+        let (m, mut s) = (model(), state());
+        let strict = AppliedNetwork {
+            network: "lan".into(),
+            redirect: true,
+            destination: FwMode::Enforce,
+            add_entries: false,
+            granularity: PerDevice,
+            on_full: Servfail,
+            confirm_before_answer: false,
+        };
+        let confirming = AppliedNetwork {
+            add_entries: true,
+            confirm_before_answer: true,
+            ..strict.clone()
+        };
+        let open = AppliedNetwork {
+            add_entries: true,
+            granularity: Global,
+            on_full: ReplyAnyway,
+            ..strict.clone()
+        };
+        let tighter = AppliedNetwork {
+            granularity: PerDevice,
+            on_full: Servfail,
+            ..open.clone()
+        };
+        // Its DNS profile is gone; its destination access is a policy of its own.
+        let without_profile = AppliedNetwork {
+            redirect: false,
+            ..strict.clone()
+        };
+        for (held, now, want) in [
+            (&strict, &strict, &strict),
+            (&strict, &without_profile, &without_profile),
+            (&without_profile, &strict, &without_profile),
+            (&open, &open, &open),
+            (&confirming, &confirming, &confirming),
+            (&strict, &open, &strict),
+            (&open, &strict, &strict),
+            (&confirming, &open, &confirming),
+            (&open, &confirming, &confirming),
+            (&open, &tighter, &tighter),
+            (&tighter, &open, &tighter),
+            // Without entries there is nothing to confirm.
+            (&strict, &confirming, &strict),
+            (&confirming, &strict, &strict),
+        ] {
+            s.unifi_networks = vec![held.clone()];
+            let old = render(&m, "e-01", &s).unwrap();
+            s.unifi_networks = vec![now.clone()];
+            let first = keep(&m, "e-01", old.config.clone(), Targets::default(), &s).unwrap();
+            assert_eq!(
+                first.config.unifi.networks,
+                std::slice::from_ref(want),
+                "{held:?}, {now:?}"
+            );
+            assert_eq!(first.config_id == old.config_id, held == want);
+            // What a hold took away, a later one doesn't give back.
+            s.unifi_networks = vec![held.clone()];
+            let second = keep(&m, "e-01", first.config, Targets::default(), &s).unwrap();
+            assert_eq!(second.config.unifi.networks, std::slice::from_ref(want));
+            s.unifi_networks = vec![now.clone()];
+            let after = render(&m, "e-01", &s).unwrap();
+            assert_eq!(
+                after.config.unifi.networks,
+                std::slice::from_ref(now),
+                "the hold's end"
+            );
+        }
     }
 
     /// A controller key rotated while a config is held goes out with the held config even after
