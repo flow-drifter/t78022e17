@@ -501,6 +501,15 @@ fn run(state_dir: &Path, socket: &Path, edge_user: &str, socket_group: Option<&s
         .spawn(move || engine::run_with_watcher(engine, erx, lock_watcher))?;
     let fast = fast::spawn(b.clone(), shared.clone(), etx.clone()).context("cannot start fast worker")?;
 
+    // tokio turns a signal's delivery on before it registers the listener, and a thread that passes on one
+    // in between reaches nobody. So this is done before the runtime with other threads is there.
+    let (mut term, mut int) = {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()?;
+        let _in = rt.enter();
+        (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?)
+    };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(4)
@@ -527,8 +536,6 @@ fn run(state_dir: &Path, socket: &Path, edge_user: &str, socket_group: Option<&s
         #[expect(clippy::let_underscore_must_use, reason = "best-effort systemd notification")]
         let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
 
-        let mut term = signal(SignalKind::terminate())?;
-        let mut int = signal(SignalKind::interrupt())?;
         tokio::select! {
             _ = term.recv() => {}
             _ = int.recv() => {}

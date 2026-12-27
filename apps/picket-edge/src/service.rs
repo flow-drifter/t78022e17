@@ -23,6 +23,7 @@ use arc_swap::ArcSwap;
 use tokio::sync::{Notify, mpsc, watch};
 
 use picket_api::session::condition_kind;
+use picket_api::stop::Stop;
 use picket_edge_update::platform::LAYOUT;
 
 use crate::admin::{self, AdminRegistry};
@@ -906,19 +907,9 @@ impl Running {
     }
 
     /// Waits for SIGTERM/SIGINT (exit 0) or a critical task's failure (exit 1), then shuts down.
-    pub async fn wait(mut self) -> i32 {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("can't watch SIGTERM: {e}");
-                return 1;
-            }
-        };
-        let mut int = signal(SignalKind::interrupt()).ok();
+    async fn wait(mut self, stop: Stop) -> i32 {
         let code = tokio::select! {
-            _ = term.recv() => 0,
-            _ = async { match int.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending::<()>().await } } => 0,
+            () = stop.asked() => 0,
             f = self.fatal.recv() => {
                 if let Some(f) = f {
                     tracing::error!("critical task {} failed: {}; exiting", f.task, f.reason);
@@ -979,8 +970,15 @@ async fn allows_expiry(edge: Arc<Edge>) -> Result<()> {
 /// The `run` entry point.
 pub async fn run(opts: Options, tuning: Tuning) -> i32 {
     crate::diag_log::install_panic_hook();
+    let stop = match Stop::watch() {
+        Ok(stop) => stop,
+        Err(e) => {
+            eprintln!("picket-edge: can't watch SIGTERM: {e}");
+            return 1;
+        }
+    };
     let code = match start(opts, tuning, |_| {}).await {
-        Ok(r) => r.wait().await,
+        Ok(r) => r.wait(stop).await,
         Err(e) => {
             tracing::error!("can't start: {}", crate::diag::cap_chain(&e));
             // Also straight to the journal, unless that line went to the SSD (#248).

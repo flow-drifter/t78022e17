@@ -38,6 +38,8 @@ pub mod names;
 pub mod roots;
 pub mod sensor;
 pub mod session;
+#[cfg(feature = "stop")]
+pub mod stop;
 pub mod time;
 pub mod unifi;
 pub mod unifi_nat;

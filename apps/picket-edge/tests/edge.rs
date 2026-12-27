@@ -2134,15 +2134,41 @@ async fn the_binary_runs_a_development_edge_and_the_cli_reaches_it() {
             .args(flags)
             .env_remove("NOTIFY_SOCKET")
             .env_remove("WATCHDOG_USEC")
+            .env_remove("RUST_LOG")
             .env_remove("PICKET_EDGE_SERVICE");
         c
     };
+    // Stopped during its start, it ends at once.
+    let mut early = cmd(&["run"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let log = std::io::BufReader::new(early.stderr.take().unwrap());
+    let status = tokio::task::spawn_blocking(move || {
+        use std::io::BufRead as _;
+        use std::os::unix::process::ExitStatusExt as _;
+        let mut lines = log.lines();
+        lines.next().unwrap().unwrap();
+        let pid = rustix::process::Pid::from_child(&early);
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+        lines.map_while(Result::ok).for_each(drop);
+        let status = early.wait().unwrap();
+        // Before the edge watches for it, the signal ends it by itself.
+        (status.code() == Some(0) || status.signal() == Some(15), status)
+    });
+    let (clean, status) = status.await.unwrap();
+    assert!(clean, "{status:?}");
+    let sock = cwd.join("dev/run/edge.sock");
+    // It may have come as far as its socket.
+    if sock.exists() {
+        std::fs::remove_file(&sock).unwrap();
+    }
     let mut child = cmd(&["run"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let sock = cwd.join("dev/run/edge.sock");
     assert!(wait_until(T, || sock.exists()).await, "admin socket");
     let out = cmd(&["status", "--json"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

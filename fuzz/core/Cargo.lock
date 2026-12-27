@@ -1982,6 +1982,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "webpki-roots",
