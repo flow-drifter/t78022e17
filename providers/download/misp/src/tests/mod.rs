@@ -1,5 +1,6 @@
 //! `misp` against a local HTTPS server answering with recorded MISP JSON.
 
+use jiff::Timestamp;
 use serde_json::json;
 
 use super::*;
@@ -707,6 +708,44 @@ fn unfit_values_are_skipped() {
     assert_eq!((conv.counts.unreadable, conv.counts.kept), (3, 1));
     let values: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
     assert_eq!(values, ["kept.example"]);
+}
+
+/// A date before 1970 is none: a year below 0 has no stored form that can be read back.
+#[tokio::test]
+async fn an_event_isnt_dated_before_1970() {
+    let srv = TestServer::start(&[HOST], |s: &Seen| match s.path.as_str() {
+        "/events/index" => Reply::ok(INDEX),
+        _ => Reply::ok(EVENT_2.replace("1797674400", "-62170000000")),
+    })
+    .await;
+    let d = Staging::new();
+    let ctx = ctx(&srv, &d);
+    let (out, _) = check(&ctx, &cfg(), "Scanning infrastructure", None).await;
+    let Ok(CheckOutcome::Changed {
+        updated_at,
+        change_times,
+        ..
+    }) = out
+    else {
+        panic!("{out:?}")
+    };
+    assert_eq!((updated_at, change_times), (ctx.now, vec![]));
+
+    // An attribute with such a date has the event's, and none when that one is as old.
+    for (event_time, date) in [
+        (1_797_674_400, "2026-12-19T10:00:00Z"),
+        (-62_170_000_000_i64, "none"),
+    ] {
+        let doc = json!({"Event": {"timestamp": event_time, "Attribute": [
+            {"type": "hostname", "to_ids": 1, "timestamp": "-62170000000", "value": "a.example"},
+            {"type": "hostname", "to_ids": 1, "first_seen": "-0001-11-13T10:22:01", "value": "b.example"}
+        ]}});
+        let (_, text) = convert(&doc.to_string()).unwrap();
+        assert!(
+            text.ends_with(&format!("# picket-first-seen: {date}\na.example\nb.example\n")),
+            "{text}"
+        );
+    }
 }
 
 /// A `429` in the middle of a check stops its requests and pauses the server's providers. The

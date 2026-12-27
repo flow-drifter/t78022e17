@@ -295,13 +295,16 @@ pub fn etag_of(resp: &Resp) -> Option<String> {
     (!v.is_empty() && v.len() <= 256 && v.bytes().all(|b| (0x21..0x7f).contains(&b))).then(|| v.to_string())
 }
 
-/// `Last-Modified` as received (for `If-Modified-Since`) and as a time.
+/// `Last-Modified` as received (for `If-Modified-Since`) and as a time; none before 1970, as for a
+/// list's own date ([`dates::parse_loose_date`]).
 pub fn last_modified_of(resp: &Resp) -> Option<(String, Timestamp)> {
     let v = resp.header("last-modified")?.trim();
     if v.len() > 80 {
         return None;
     }
-    dates::parse_http_date(v).map(|t| (v.to_string(), t))
+    dates::parse_http_date(v)
+        .filter(|t| *t >= Timestamp::UNIX_EPOCH)
+        .map(|t| (v.to_string(), t))
 }
 
 /// A failed check for an unexpected status (providers.md §2: anything but 200, 206 or 304).
@@ -415,6 +418,28 @@ pub fn redirect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_last_modified_before_1970_is_none() {
+        let of = |date: &'static str| {
+            last_modified_of(&Resp {
+                status: StatusCode::OK,
+                headers: HeaderMap::from_iter([(
+                    HeaderName::from_static("last-modified"),
+                    HeaderValue::from_static(date),
+                )]),
+                url: "https://lists.example/a".parse().unwrap(),
+                redirects: 0,
+                body: Box::pin(futures_util::stream::empty()),
+            })
+        };
+        let epoch = "Thu, 01 Jan 1970 00:00:00 GMT";
+        assert_eq!(of(epoch), Some((epoch.into(), Timestamp::UNIX_EPOCH)));
+        for early in ["Wed, 31 Dec 1969 23:59:59 GMT", "Sat, 01 Jan 0000 00:00:00 +1400"] {
+            assert!(dates::parse_http_date(early).is_some(), "{early}");
+            assert_eq!(of(early), None, "{early}");
+        }
+    }
 
     /// URLs are stored and shown as they are; a password belongs in a header with a secret.
     #[test]
