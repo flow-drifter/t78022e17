@@ -88,6 +88,12 @@ const RICH_SORT_BYTES: usize = 2 << 20;
 /// Hard ceiling on resident Bloom filter bytes across spilled scratch runs per stage.
 const DEFAULT_SCRATCH_FILTER_BUDGET: u64 = 4 << 20;
 
+/// The range of `runs` to compact next, by [`pick_tiered_merge_range`].
+fn next_merge(runs: &[TempKv]) -> Option<(usize, usize)> {
+    let sizes: Vec<u64> = runs.iter().map(|r| r.meta.records).collect();
+    pick_tiered_merge_range(&sizes)
+}
+
 /// Picks a contiguous range `[start..end]` of runs to compact for O(log N) tiered write
 /// amplification while strictly preserving oldest-to-newest order across all runs.
 fn pick_tiered_merge_range(sizes: &[u64]) -> Option<(usize, usize)> {
@@ -450,11 +456,7 @@ impl ChangedKeys {
     }
 
     fn maybe_compact(&mut self, fs: &FsRef, staging: &Path) -> Result<()> {
-        loop {
-            let sizes: Vec<u64> = self.runs.iter().map(|r| r.meta.records).collect();
-            let Some((start, end)) = pick_tiered_merge_range(&sizes) else {
-                break;
-            };
+        while let Some((start, end)) = next_merge(&self.runs) {
             self.merge_range(fs, staging, start, end)?;
         }
         Ok(())
@@ -709,11 +711,7 @@ impl FreshStage {
     }
 
     fn maybe_compact(&mut self, fs: &FsRef, staging: &Path) -> Result<()> {
-        loop {
-            let sizes: Vec<u64> = self.runs.iter().map(|r| r.meta.records).collect();
-            let Some((start, end)) = pick_tiered_merge_range(&sizes) else {
-                break;
-            };
+        while let Some((start, end)) = next_merge(&self.runs) {
             self.merge_range(fs, staging, start, end)?;
         }
         Ok(())
@@ -1546,11 +1544,7 @@ impl OpStage {
     }
 
     fn maybe_compact(&mut self, fs: &FsRef, staging: &Path) -> Result<()> {
-        loop {
-            let sizes: Vec<u64> = self.runs.iter().map(|r| r.meta.records).collect();
-            let Some((start, end)) = pick_tiered_merge_range(&sizes) else {
-                break;
-            };
+        while let Some((start, end)) = next_merge(&self.runs) {
             self.merge_range(fs, staging, start, end)?;
         }
         Ok(())
