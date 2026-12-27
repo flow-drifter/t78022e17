@@ -969,9 +969,10 @@ async fn lookups_dated_ahead_run_once_the_clock_is_corrected() {
     s.c.state.db.write(put).await.unwrap();
     steady(&s.c, &time);
     common::logs::run_retention(&s.c).await;
-    wait_for("both lookups", 20, || async {
+    // The third's row stays, for its re-check: that one is left says nothing of its lookup.
+    wait_for("the three lookups", 20, || async {
         picket_core::lookups::queue::turn(&s.c.state).await.unwrap();
-        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 1
+        asked.lock().unwrap().len() >= 3 && q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 1
     })
     .await;
     let mut names: Vec<String> = asked.lock().unwrap().iter().map(|(_, n)| n.clone()).collect();
