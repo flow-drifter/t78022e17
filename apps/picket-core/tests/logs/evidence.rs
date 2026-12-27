@@ -108,6 +108,53 @@ async fn backfill(s: &Setup, id: i64) {
     evidence::run_backfill(&s.c.state, id).await.unwrap();
 }
 
+/// Each alert gets its turn: one raised after many others gets its records before the first of those has
+/// all of theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_alert_gets_its_turn_among_many_backfills() {
+    const ALERTS: i64 = 260;
+    let s = Setup::new(None).await;
+    s.c.state
+        .db
+        .write(move |c| {
+            // The steps as they are made. No partition has these hours, so a step only goes on to the next.
+            c.execute_batch(
+                "CREATE TABLE steps(n INTEGER PRIMARY KEY, alert INTEGER NOT NULL, done INTEGER NOT NULL);
+                 CREATE TRIGGER a_step AFTER UPDATE OF backfill_json ON alert_evidence_rules BEGIN
+                   INSERT INTO steps(alert, done) VALUES (new.alert_id, new.backfill_json IS NULL);
+                 END;",
+            )?;
+            let todo: Vec<_> = (0..3).map(|h| (format!("2020-01-01T{h:02}"), 0, 1)).collect();
+            let work = json!({"todo": todo}).to_string();
+            let rule = json!({"domain": "a.example"}).to_string();
+            for id in 1..=ALERTS {
+                c.execute(
+                    "INSERT INTO alert_evidence_rules(alert_id, rule_json, created_at, backfill_json)
+                     VALUES (?1, ?2, '2020-01-01T00:00:00Z', ?3)",
+                    rusqlite::params![id, rule, work],
+                )?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    evidence::start_backfills(&s.c.state);
+    let step = async |q: &'static str| -> i64 {
+        let one = move |c: &rusqlite::Connection| Ok::<_, anyhow::Error>(c.query_row(q, [], |r| r.get(0))?);
+        s.c.state.db.read(one).await.unwrap()
+    };
+    common::feeds::wait_until("the backfills", || async {
+        step("SELECT count(*) FROM steps WHERE done").await == ALERTS
+    })
+    .await;
+    let last = step("SELECT min(n) FROM steps WHERE alert = 260").await;
+    let first = step("SELECT min(n) FROM steps WHERE done").await;
+    assert!(
+        last < first,
+        "alert 260 at step {last}, the first done at {first}"
+    );
+}
+
 async fn evidence_of(s: &Setup, id: i64) -> Value {
     let (st, ev) = get(&s.c, &format!("/alerts/{id}/evidence")).await;
     assert_eq!(st, 200, "{ev}");
