@@ -656,6 +656,8 @@ pub mod gap {
     pub const IPS: &str = "ip_cap";
     /// The scan's work budget ran out.
     pub const WORK: &str = "work";
+    /// More `$badfilter` rules than the scan reads: it takes blocks they remove for blocks in force.
+    pub const BADFILTERS: &str = "badfilter_cap";
 
     /// The reason in words (the warning's title).
     pub fn describe(reason: &str) -> String {
@@ -668,6 +670,10 @@ pub mod gap {
             PATTERNS => "more patterns than the scan reads".into(),
             IPS => "more IP rules than the scan reads".into(),
             WORK => "the scan's work budget ran out".into(),
+            BADFILTERS => format!(
+                "more than {} $badfilter rules, so what they remove may be reported too",
+                super::MAX_CANCELLERS
+            ),
             other => other.into(),
         }
     }
@@ -711,6 +717,8 @@ pub struct CancelScan {
     covers_all: bool,
     /// What the scan couldn't check ([`gap`]).
     gaps: BTreeSet<&'static str>,
+    /// A step met blocks without the `$badfilter` rules ([`gap::BADFILTERS`]).
+    badfilters_unread: bool,
     /// Persistent ordered reader reused across chunk scans and `SweepAt::Changed` steps.
     ordered: Option<OrderedEntries>,
     /// Bundle patterns loaded once per scan (`None` = not loaded yet; `Some(None)` = over
@@ -964,6 +972,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
                     spec,
                     covers_all: !rest_cut && (!incremental || all_keys || !any_pattern),
                     gaps: BTreeSet::new(),
+                    badfilters_unread: false,
                     ordered: None,
                     patterns: None,
                     ip_rules: None,
@@ -1066,6 +1075,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
                 .await?;
             scan.ordered = ordered_back;
             scan.work_left = scan.work_left.saturating_sub(out.spent);
+            scan.badfilters_unread |= out.badfilters_unread;
             let retry_from = match &out.outcome {
                 SweepOutcome::Retry { fetched, .. } => *fetched,
                 SweepOutcome::Done { .. } => sweep.page,
@@ -1116,6 +1126,16 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
     // Done: the exception patterns' findings, and whether the scan was complete.
     let isolated = ctx.spec.isolates_feeds();
     let whole = isolated || scan.covers_all;
+    // Without them only what was found can be wrong. `cut` keeps the warning while later builds scan
+    // other feeds only.
+    for p in scan
+        .pending
+        .iter_mut()
+        .filter(|p| p.count > 0 && scan.badfilters_unread)
+    {
+        scan.gaps.insert(gap::BADFILTERS);
+        p.cut = true;
+    }
     for p in std::mem::take(&mut scan.pending) {
         let ident = Identity::from_row(&p.row);
         // Met only the changed keys: added rules can't lower what it was counted to cancel
@@ -1912,6 +1932,8 @@ enum SweepOutcome {
 struct SweepOut {
     outcome: SweepOutcome,
     spent: u64,
+    /// [`gap::BADFILTERS`].
+    badfilters_unread: bool,
 }
 
 /// One step of the key sweep: a page of keyed blocks against the exception patterns `pats`
@@ -1991,12 +2013,16 @@ fn sweep_step(
         }
     };
     let mut blocks = blocks;
+    let mut badfilters_unread = false;
     if view.spec.isolates_feeds() && !blocks.is_empty() {
         // A block its own feed cancels isn't left whole.
-        if let Ok(cancels) = view.badfilters(c, MAX_CANCELLERS, &mut bad)? {
-            blocks.extend(cancels);
-            blocks = super::source::standing_rows(true, blocks);
-            blocks.retain(is_keyed_block);
+        match view.badfilters(c, MAX_CANCELLERS, &mut bad)? {
+            Ok(cancels) => {
+                blocks.extend(cancels);
+                blocks = super::source::standing_rows(true, blocks);
+                blocks.retain(is_keyed_block);
+            }
+            Err(_) => badfilters_unread = true,
         }
     }
     let Met {
@@ -2007,11 +2033,13 @@ fn sweep_step(
         return Ok(SweepOut {
             outcome: SweepOutcome::Retry { hits, fetched },
             spent,
+            badfilters_unread,
         });
     }
     Ok(SweepOut {
         outcome: SweepOutcome::Done { hits, capped, next },
         spent,
+        badfilters_unread,
     })
 }
 

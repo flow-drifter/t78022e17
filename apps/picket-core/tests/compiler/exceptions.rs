@@ -1247,6 +1247,47 @@ async fn a_feeds_unchecked_exceptions_are_kept_in_mind() {
     assert_eq!(left_out(&c, "yb").await.len(), 1);
 }
 
+/// With more `$badfilter` rules than the scan reads it can't tell which blocks they remove, and says so
+/// until there are fewer, whichever other feed a build scans.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn too_many_badfilter_rules_leave_the_check_incomplete() {
+    use picket_core::compiler::guard::{MAX_CANCELLERS, incomplete_key};
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let reasons = async || {
+        let open = open_alerts(&c, "bundle_guardrail", "zb").await;
+        let cut = open.into_iter().find(|a| a.dedupe_key == incomplete_key("zb"));
+        cut.map(|a| a.details["reasons"].clone())
+    };
+    let kept: String = (0..300).map(|i| format!("||e{i}.test^$badfilter\n")).collect();
+    let own = "||gone.example^\n||gone.example^$badfilter\n@@/^gone\\.example$/\n";
+    let many: String = (300..=MAX_CANCELLERS)
+        .map(|i| format!("||e{i}.test^$badfilter\n"))
+        .collect();
+    lists.set(&c, "la", &format!("{own}{kept}{many}")).await;
+    lists.set(&c, "lb", "||more.example^\n").await;
+    bundle(&c, "zb", &[("la", "hot"), ("lb", "hot")]).await;
+    build(&c, "zb").await.unwrap();
+    assert_eq!(reasons().await, Some(json!(["badfilter_cap"])));
+    lists
+        .set(
+            &c,
+            "lb",
+            "||more.example^\n||cond.example^\n@@||cond.example^$dnstype=A\n",
+        )
+        .await;
+    build(&c, "zb").await.unwrap();
+    assert!(reasons().await.is_some(), "the first list is as it was");
+    lists.set(&c, "la", &format!("{own}{kept}")).await;
+    build(&c, "zb").await.unwrap();
+    assert_eq!(reasons().await, None);
+    assert_eq!(
+        left_out(&c, "zb").await.len(),
+        1,
+        "only the second list's exception"
+    );
+}
+
 /// Exceptions meet the block patterns over several steps, and count what they meet in each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exceptions_meet_every_page_of_block_patterns() {
