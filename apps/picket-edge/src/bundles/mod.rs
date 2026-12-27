@@ -466,6 +466,26 @@ struct AttemptCtx {
     failed_event_emitted: bool,
 }
 
+/// Emits the `activation_failed` event of attempt `ctx` as a whole, not of one of its steps.
+fn attempt_failed(edge: &Edge, t: &ActivationTarget, ctx: &AttemptCtx, stage: &str, reason: &str) {
+    edge.logs.event_with_seq(event_kind::ACTIVATION_FAILED, |seq| {
+        let mut f = fields(&[
+            ("config", short(&t.config_version).into()),
+            ("stage", stage.into()),
+            ("reason", crate::diag::cap(reason).into()),
+            ("attempt_id", ctx.id.clone().into()),
+            ("target_object", ctx.target_object.clone().into()),
+            ("seq_start", ctx.seq_start.into()),
+            ("seq_end", seq.into()),
+            ("published", ctx.published.into()),
+        ]);
+        if let Some(prev) = &ctx.previous_object {
+            f.insert("previous_object".into(), prev.clone().into());
+        }
+        f
+    });
+}
+
 /// Summary of the most recent non-disk activation attempt (#153 §4).
 #[derive(Clone, Debug)]
 pub struct AttemptSummary {
@@ -3100,22 +3120,7 @@ impl BundleManager {
                 && !ctx.failed_event_emitted
                 && let Activation::Retry { stage, reason, .. } | Activation::Failed { stage, reason, .. } = &a
             {
-                edge.logs.event_with_seq(event_kind::ACTIVATION_FAILED, |seq| {
-                    let mut f = fields(&[
-                        ("config", short(&t.config_version).into()),
-                        ("stage", stage.clone().into()),
-                        ("reason", crate::diag::cap(reason).into()),
-                        ("attempt_id", ctx.id.clone().into()),
-                        ("target_object", ctx.target_object.clone().into()),
-                        ("seq_start", ctx.seq_start.into()),
-                        ("seq_end", seq.into()),
-                        ("published", ctx.published.into()),
-                    ]);
-                    if let Some(prev) = &ctx.previous_object {
-                        f.insert("previous_object".into(), prev.clone().into());
-                    }
-                    f
-                });
+                attempt_failed(edge, t, &ctx, stage, reason);
             }
         }
         // A running verdict set the attempt detached (a degraded replacement) belongs to the
@@ -3968,22 +3973,7 @@ impl BundleManager {
                 })
             };
             if let Some(ctx) = emit_ctx {
-                edge.logs.event_with_seq(event_kind::ACTIVATION_FAILED, |seq| {
-                    let mut f = fields(&[
-                        ("config", short(&t.config_version).into()),
-                        ("stage", stage.clone().into()),
-                        ("reason", crate::diag::cap(reason).into()),
-                        ("attempt_id", ctx.id.clone().into()),
-                        ("target_object", ctx.target_object.clone().into()),
-                        ("seq_start", ctx.seq_start.into()),
-                        ("seq_end", seq.into()),
-                        ("published", ctx.published.into()),
-                    ]);
-                    if let Some(prev) = &ctx.previous_object {
-                        f.insert("previous_object".into(), prev.clone().into());
-                    }
-                    f
-                });
+                attempt_failed(edge, t, &ctx, stage, reason);
             }
         }
         #[cfg(feature = "testkit")]
