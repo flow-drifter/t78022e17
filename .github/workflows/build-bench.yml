@@ -94,7 +94,10 @@ jobs:
           cp base/core-base/picket-core base/edge-base/picket-test-edge base/picket-workload peer/
           chmod +x peer/*
       - if: contains(matrix.settings, 'bolt')
-        run: scripts/apt-install.sh bolt-18 llvm-18
+        timeout-minutes: 10
+        run: |
+          tools/build-bench/bolt-tools.sh "$RUNNER_TEMP/bolt"
+          echo "$RUNNER_TEMP/bolt" >> "$GITHUB_PATH"
       - env:
           PROGRAM: ${{ matrix.program }}
           SETTINGS: ${{ matrix.settings }}
