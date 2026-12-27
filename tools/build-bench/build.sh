@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Temporary: builds one program with one set of build settings, for the comparison in this branch.
 #   build.sh core|edge SETTING[+SETTING...] OUTDIR
-# Settings: base fat1 thin1 pgo bolt v2 v3 nolse a73 noovf sqlite zlibrs jemalloc mimalloc relr
+# Settings: base fat1 thin1 pgo bolt v2 v3 nolse a73 noovf sqlite memstatus crc zlibrs jemalloc mimalloc
+#   relr stmt64 readcache segcache wal4000
 set -euo pipefail
 prog=$1 spec=$2 out=$(mkdir -p "$3" && realpath "$3")
 root=$(git rev-parse --show-toplevel)
@@ -22,6 +23,14 @@ allocator() { # crate, path of its type
 	printf '\n#[global_allocator]\nstatic ALLOCATOR: %s = %s;\n' "$2" "$2" >> "$main"
 }
 
+sub() { # file, old text, new text: exactly one place
+	python3 -c 'import sys
+path, old, new = sys.argv[1:]
+text = open(path).read()
+assert text.count(old) == 1, (path, old, text.count(old))
+open(path, "w").write(text.replace(old, new))' "$@"
+}
+
 IFS=+ read -ra parts <<< "$spec"
 for s in "${parts[@]}"; do
 	case "$s" in
@@ -36,7 +45,14 @@ for s in "${parts[@]}"; do
 	a73) flags+=" -Ctarget-cpu=cortex-a73 -Ctarget-feature=-outline-atomics" ;;
 	noovf) cfg+=(--config 'profile.release.package."*".overflow-checks=false') ;;
 	sqlite) export LIBSQLITE3_FLAGS="-USQLITE_ENABLE_API_ARMOR -USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_LIKE_DOESNT_MATCH_BLOBS -DSQLITE_MAX_EXPR_DEPTH=0 -DSQLITE_USE_ALLOCA" ;;
-	zlibrs) sed -i 's/^\(flate2 = .*\)"rust_backend"/\1"zlib-rs"/' Cargo.toml; grep -q '^flate2.*zlib-rs' Cargo.toml ;;
+	memstatus) export LIBSQLITE3_FLAGS="-DSQLITE_DEFAULT_MEMSTATUS=0" ;;
+	crc) sub Cargo.toml '"rust_backend"' '"rust_backend", "runtime_detection"' ;;
+	zlibrs) sub Cargo.toml '"rust_backend"' '"zlib-rs", "runtime_detection"' ;;
+	stmt64) sub apps/picket-core/src/db/mod.rs 'conn.busy_timeout(opts.busy_timeout)?;' 'conn.busy_timeout(opts.busy_timeout)?; conn.set_prepared_statement_cache_capacity(64);' ;;
+	readcache) sub apps/picket-core/src/db/mod.rs 'reader_cache_kib: 4 * 1024' 'reader_cache_kib: 2 * 1024'
+		sub apps/picket-core/src/db/mod.rs 'reader_cache_kib: 8 * 1024' 'reader_cache_kib: 4 * 1024' ;;
+	segcache) sub apps/picket-core/src/store/segment.rs 'BLOCK_CACHE_BYTES: usize = 32 << 20' 'BLOCK_CACHE_BYTES: usize = 16 << 20' ;;
+	wal4000) sub apps/picket-core/src/logs/partition.rs 'PRAGMA synchronous = FULL; PRAGMA cache_size = -4096;' 'PRAGMA synchronous = FULL; PRAGMA cache_size = -4096; PRAGMA wal_autocheckpoint = 4000;' ;;
 	jemalloc) allocator tikv-jemallocator tikv_jemallocator::Jemalloc ;;
 	mimalloc) allocator mimalloc mimalloc::MiMalloc ;;
 	relr) flags+=" -Clink-arg=-Wl,-z,pack-relative-relocs" ;;
