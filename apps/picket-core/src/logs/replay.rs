@@ -53,6 +53,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::compiler::compile::{LeftOutRules, standing};
+use crate::compiler::guard::Identity;
 use crate::compiler::rewrite_order::RewriteOrders;
 use crate::compiler::source::{
     LocalByFeed, MAX_LOCAL_EXCEPTIONS, OrderKey, Row, View, badfilter_effects, cuts, matcher_by_feed,
@@ -60,7 +61,7 @@ use crate::compiler::source::{
 use crate::compiler::spec::{self, Member, Runs, Spec};
 use crate::compiler::tier::is_public_suffix;
 use crate::config::model::{BundlePurpose, Tier};
-use crate::entries::{Entries, EntrySource, HEAD, Special};
+use crate::entries::{Entries, EntrySource, HEAD, Snapshot, Special};
 use crate::logs::record::Rec;
 
 /// The memory every compiled pattern regex replay holds may take (core.md §6: "compiled lazily,
@@ -345,6 +346,24 @@ pub struct VersionInfo {
     /// rules' source context, never today's definition). A run that recorded none has no entry:
     /// its matches show no format.
     pub formats: BTreeMap<String, String>,
+}
+
+/// A bundle as a build would read it now, for [`ReplayCaches::leaves_out`].
+pub struct BundleNow {
+    spec: Spec,
+    now: Snapshot,
+    /// [`ReplayCaches::admission_cut`], once asked for. Kept here, as the cache may not hold those of many bundles.
+    cut: Option<CachedCut>,
+}
+
+impl BundleNow {
+    pub fn new(entries: &Entries, spec: Spec) -> BundleNow {
+        BundleNow {
+            now: spec::snapshot(entries, &spec),
+            spec,
+            cut: None,
+        }
+    }
 }
 
 /// The stored form of a version's definition (`bundle_versions.definition_json`).
@@ -1121,22 +1140,29 @@ impl ReplayCaches {
     /// their entities or conditions ([`LeftOutRules`]). `rows` holds, with a rule, the `$badfilter`
     /// rules on it.
     fn past_limits(&self, c: &Connection, v: &VersionInfo, rows: &[Row]) -> Result<HashSet<usize>> {
-        let k = (v.bundle.clone(), v.head_id.clone());
-        let known = self.limits.lock().ok().and_then(|mut m| m.get(&k));
-        let cut = match known {
-            Some(cut) => cut,
-            None => {
-                let cut = Arc::new({
-                    let local = self.local(c, v)?;
-                    LeftOutRules::of(&View::new(&self.entries, &v.spec, &v.runs), c, local.as_deref())?
-                });
-                if let Ok(mut m) = self.limits.lock() {
-                    m.insert(k, cut.clone(), 1);
-                }
-                cut
-            }
-        };
+        let cut = self.limits_of((v.bundle.clone(), v.head_id.clone()), || {
+            let local = self.local(c, v)?;
+            LeftOutRules::of(&View::new(&self.entries, &v.spec, &v.runs), c, local.as_deref())
+        })?;
         Ok(cut.left_out(v.spec.purpose, rows))
+    }
+
+    /// What `find` finds, remembered as `k`.
+    fn limits_of(
+        &self,
+        k: (String, String),
+        find: impl FnOnce() -> Result<LeftOutRules>,
+    ) -> Result<Arc<LeftOutRules>> {
+        if let Ok(mut m) = self.limits.lock()
+            && let Some(cut) = m.get(&k)
+        {
+            return Ok(cut);
+        }
+        let cut = Arc::new(find()?);
+        if let Ok(mut m) = self.limits.lock() {
+            m.insert(k, cut.clone(), 1);
+        }
+        Ok(cut)
     }
 
     /// Where version `v` could place `key` (reversed) with the rules `rows`, by the hottest tier of
@@ -1207,16 +1233,20 @@ impl ReplayCaches {
     /// compiled bundle does). Computed once per version, each source's cost
     /// remembered.
     pub fn admission_cut(&self, c: &Connection, v: &VersionInfo) -> Result<CachedCut> {
-        let k = (v.bundle.clone(), v.head_id.clone());
+        self.cut_of(c, (v.bundle.clone(), v.head_id.clone()), &v.spec, &v.runs)
+    }
+
+    /// [`Self::admission_cut`] of `spec`'s bundle with its feeds at `runs`, remembered as `k`.
+    fn cut_of(&self, c: &Connection, k: (String, String), spec: &Spec, runs: &Runs) -> Result<CachedCut> {
         if let Ok(mut m) = self.admissions.lock()
             && let Some(cut) = m.get(&k)
         {
             return Ok(cut);
         }
-        let purpose = spec::rules_action(v.spec.purpose);
-        let mut admission = picket_rules::admission::Admission::new(v.head.pattern_budget);
-        let view = View::new(&self.entries, &v.spec, &v.runs);
-        let isolates = v.spec.isolates_feeds();
+        let purpose = spec::rules_action(spec.purpose);
+        let mut admission = picket_rules::admission::Admission::new(spec.pattern_budget);
+        let view = View::new(&self.entries, spec, runs);
+        let isolates = spec.isolates_feeds();
         // Read as the build reads them: the cache holds no patterns of a feed with very many. No version was
         // built with more.
         let rows = view.patterns(c, view.pattern_cap(), &mut 0)?.unwrap_or_default();
@@ -1280,6 +1310,43 @@ impl ReplayCaches {
             m.insert(k, cut.clone(), bytes.saturating_add(1024));
         }
         Ok(cut)
+    }
+
+    /// True when a build of `bundle` leaves out `rule` of `feed`: a pattern as [`Self::admission_cut`] says, or
+    /// a rule with conditions as [`Self::past_limits`] does. False for one the feed no longer lists.
+    pub fn leaves_out(
+        &self,
+        c: &Connection,
+        bundle: &mut BundleNow,
+        feed: &str,
+        rule: &Identity,
+    ) -> Result<bool> {
+        let (spec, runs) = (&bundle.spec, &bundle.now.runs);
+        let view = View::new(&self.entries, spec, runs);
+        // With the `$badfilter` rules on it.
+        let rows = view.stored_at(c, &rule.key, Some(feed), &mut 0)?;
+        let Some(at) = rows.iter().position(|r| Identity::from_row(r) == *rule) else {
+            return Ok(false);
+        };
+        let Some(row) = rows.get(at) else { return Ok(false) };
+        let key = || {
+            let content = view.content()?;
+            Ok::<_, crate::entries::Error>((spec.id.clone(), format!("{} {content}", spec.pattern_budget)))
+        };
+        if row.rule.key_kind().is_pattern() {
+            let cut = match &bundle.cut {
+                Some(cut) => cut,
+                None => bundle.cut.insert(self.cut_of(c, key()?, spec, runs)?),
+            };
+            if cut.as_ref().is_some_and(|cut| cut.drops(row)) {
+                return Ok(true);
+            }
+        }
+        if !rows.iter().any(|r| r.rule.rich().is_some()) {
+            return Ok(false);
+        }
+        let limits = self.limits_of(key()?, || LeftOutRules::of(&view, c, None))?;
+        Ok(limits.left_out(spec.purpose, &rows).contains(&at))
     }
 
     /// True when pattern `p` matches the text form `text` (rules.md §3), its regex from the
