@@ -41,7 +41,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::layers::{self, Resolved};
+use super::layers::{self, Resolved, with_managed};
 use super::live::{Layer, View};
 use super::model::{
     FeedDef, FeedFormat, FeedProviderDef, FormatOptions, Modes, RulePolicy, Trigger, UpdateGates,
@@ -72,31 +72,6 @@ pub const FEED_MANAGED: &[&str] = &[
 /// The objects of a feed replaced whole: each rule type's mode and its `expire_after`.
 pub const FEED_LEAVES: &[&str] = &["modes.dns", "modes.ip", "modes.browser", "modes.suricata"];
 
-fn split(managed_keys: &[&str], body: &Value) -> (Map<String, Value>, Value) {
-    let mut managed = Map::new();
-    let mut stored = Map::new();
-    if let Some(o) = body.as_object() {
-        for (k, v) in o {
-            if managed_keys.contains(&k.as_str()) {
-                managed.insert(k.clone(), v.clone());
-            } else {
-                stored.insert(k.clone(), v.clone());
-            }
-        }
-    }
-    (managed, Value::Object(stored))
-}
-
-fn with_managed(v: &Value, managed: &Map<String, Value>) -> Value {
-    let mut v = v.clone();
-    if let Some(o) = v.as_object_mut() {
-        for (k, x) in managed {
-            o.insert(k.clone(), x.clone());
-        }
-    }
-    v
-}
-
 fn managed_of(v: Value, keys: &[&str]) -> Map<String, Value> {
     let mut out = Map::new();
     if let Some(o) = v.as_object() {
@@ -118,7 +93,7 @@ fn unknown_field(stored: &Value, known: &Value, leaves: &[(&str, &[&str])], pref
 
 /// A body's own fields and its overrides (everything else).
 pub fn split_provider(body: &Value) -> (Map<String, Value>, Value) {
-    split(PROVIDER_MANAGED, body)
+    layers::split(PROVIDER_MANAGED, body)
 }
 
 /// The defaults a download module's config schema states for its top-level fields; a `null`
@@ -526,7 +501,7 @@ pub fn provider_view(
 
 /// A body's own fields and its overrides (everything else).
 pub fn split_feed(body: &Value) -> (Map<String, Value>, Value) {
-    split(FEED_MANAGED, body)
+    layers::split(FEED_MANAGED, body)
 }
 
 /// A feed's format and whether it is manual, from its own fields.

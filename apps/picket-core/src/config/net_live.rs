@@ -21,7 +21,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::layers::{self, Resolved};
+use super::layers::{self, Resolved, with_managed};
 use super::live::{Layer, View};
 use super::model::{Model, UpstreamDef, UpstreamGroupDef};
 use super::presets;
@@ -158,16 +158,6 @@ fn unknown_field(stored: &Value, defaults: &Value) -> Option<String> {
         return None;
     };
     s.keys().find(|k| !d.contains_key(*k)).cloned()
-}
-
-fn with_managed(v: &Value, managed: &Map<String, Value>) -> Value {
-    let mut v = v.clone();
-    if let Some(o) = v.as_object_mut() {
-        for (k, x) in managed {
-            o.insert(k.clone(), x.clone());
-        }
-    }
-    v
 }
 
 fn layered(
