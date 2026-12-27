@@ -1082,6 +1082,65 @@ fn svcb_https_hints_and_targets() {
     assert_eq!(s.facts.addrs.len(), 1);
 }
 
+/// An answer's kept SVCB/HTTPS records may hold 256 address hints together, whatever the limit on
+/// the records of a set: over several records and both families, repeats included.
+#[test]
+fn address_hints_are_limited_per_answer() {
+    let v4 = |k: u16| (4u16, (0..k).flat_map(nth_a).collect::<Vec<u8>>());
+    let v6 = |k: u16| {
+        let ip = |i: u16| std::net::Ipv6Addr::from((0x2001_0db8 << 96) | u128::from(i)).octets();
+        (6u16, (0..k).flat_map(ip).collect::<Vec<u8>>())
+    };
+    let answer = |records: &[Vec<(u16, Vec<u8>)>]| {
+        let mut m = Msg::response(ID, "svc.example", rtype::HTTPS, 0);
+        for (i, params) in (1u16..).zip(records) {
+            m.rr(1, &ptr(12), rtype::HTTPS, 300, &svcb(i, ".", params));
+        }
+        m.rr(
+            1,
+            &ptr(12),
+            rtype::RRSIG,
+            300,
+            &rrsig(rtype::HTTPS, 2, 300, "svc.example"),
+        );
+        m
+    };
+    for (what, fits, over) in [
+        ("one record", vec![vec![v4(256)]], vec![vec![v4(257)]]),
+        (
+            "both families",
+            vec![vec![v4(128), v6(128)]],
+            vec![vec![v4(128), v6(129)]],
+        ),
+        (
+            "the same addresses in two records",
+            vec![vec![v4(128)], vec![v4(128)]],
+            vec![vec![v4(128)], vec![v4(129)]],
+        ),
+    ] {
+        // A limit of 2 on a set's records counts records, not their hints.
+        for max_rrset in [0, 2, 256] {
+            let s = check_limited(&answer(&fits), "svc.example", rtype::HTTPS, max_rrset).unwrap();
+            assert_eq!(s.facts.addrs.len(), 256, "{what}");
+            // Core and the cache read the encoded copy again: signature kept, the same facts.
+            let sent = sent_for(ID, "svc.example", rtype::HTTPS);
+            let again = check_answer(s.wire(), &sent.sent(), &AnswerLimits::default()).unwrap();
+            assert_eq!(again.facts, s.facts, "{what}");
+            assert_eq!(decode(s.wire()).answers.len(), fits.len() + 1, "{what}");
+            let refused = check_limited(&answer(&over), "svc.example", rtype::HTTPS, max_rrset).unwrap_err();
+            assert_eq!(refused, Invalid::TooManyHints, "{what}");
+            assert!(refused.leaves_upstream_unjudged());
+        }
+    }
+    // Records the scrub drops don't count, and A records keep their own limit.
+    let mut m = Msg::response(ID, "www.example", rtype::A, 0);
+    for i in 0..300 {
+        m.rr(1, &ptr(12), rtype::A, 60, &nth_a(i));
+    }
+    m.rr(1, &ptr(12), rtype::HTTPS, 60, &svcb(1, ".", &[v4(257)]));
+    assert_eq!(check(&m, "www.example", rtype::A).unwrap().facts.addrs.len(), 300);
+}
+
 /// SVCB/HTTPS parameters RFC 9460 forbids are never accepted as hints. Such a record is
 /// malformed (RFC 9460 §2.2) wherever it is: kept, off the chain, of a type the question didn't
 /// ask for, or in the authority or additional section, the answer is invalid for the same reason
@@ -1457,6 +1516,7 @@ fn counter_names_cover_every_reason() {
             Invalid::BadRdata => 20,
             Invalid::Encode => 21,
             Invalid::RrsetTooLarge => 22,
+            Invalid::TooManyHints => 23,
         }
     }
     for (i, r) in Invalid::ALL.iter().enumerate() {

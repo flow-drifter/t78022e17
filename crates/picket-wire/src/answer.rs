@@ -25,7 +25,8 @@
 //!    keeps the answer's RRSIGs. An ambiguous chain (two CNAME targets at one owner, a DNAME whose
 //!    synthesised CNAME conflicts with the CNAME present) is invalid. With
 //!    [`AnswerLimits::max_rrset`] set, a kept answer RRset over it makes the answer invalid
-//!    (`rrset_too_large`); records the scrub drops never count toward it.
+//!    (`rrset_too_large`); records the scrub drops never count toward it. So do more than
+//!    [`MAX_ADDR_HINTS`] addresses in the hints of the kept SVCB/HTTPS records.
 //! 3. **Encode.** hickory encodes the kept records, so compression pointers point only at names it
 //!    wrote, never at record data such as a TTL (edge.md §8). Each applied DNAME is followed by the
 //!    CNAME synthesised from it when the answer lacked that CNAME (RFC 6672 §3.1), in every copy.
@@ -43,7 +44,7 @@ use std::ops::Range;
 
 use hickory_proto::dnssec::rdata::DNSSECRData;
 use hickory_proto::op::{Header, MessageType, Metadata, OpCode, Query as HQuery, ResponseCode};
-use hickory_proto::rr::rdata::CNAME;
+use hickory_proto::rr::rdata::{CNAME, HTTPS};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinDecodable, BinDecoder, BinEncodable, BinEncoder, Restrict};
 use thiserror::Error;
@@ -64,6 +65,13 @@ pub const MAX_SECTION_RECORDS: u16 = 1024;
 /// The default [`AnswerLimits::max_rrset`] the edge applies to upstream answers: above BIND's 100
 /// (`max-records-per-type`), which real domains are known to pass.
 pub const DEFAULT_MAX_RRSET: u16 = 256;
+/// The most addresses the `ipv4hint` and `ipv6hint` parameters of an answer's kept SVCB and HTTPS
+/// records may hold together, repeats included. One record can carry 16,000, and the edge checks
+/// each against its rules and hands it to the firewall, on every cache hit too. Real answers stay
+/// far below: the most among the 6,400 most visited domains was 16 (December 2026). An answer over
+/// it is refused whole: a client must not get addresses that nobody checked, and leaving some out
+/// would break the record's signature.
+pub const MAX_ADDR_HINTS: usize = 256;
 /// Below this many decoded records, exact duplicates are found by a linear scan, which allocates
 /// nothing; from it on, by a hash index, so a large answer costs linear time rather than quadratic.
 const LINEAR_SCAN_MAX: usize = 32;
@@ -148,11 +156,13 @@ pub enum Invalid {
     Encode,
     #[error("a kept answer RRset over the record limit")]
     RrsetTooLarge,
+    #[error("more than 256 address hints in the SVCB/HTTPS records")]
+    TooManyHints,
 }
 
 impl Invalid {
     /// Every reason, so counters can be registered up front.
-    pub const ALL: [Invalid; 23] = [
+    pub const ALL: [Invalid; 24] = [
         Self::TooLarge,
         Self::ShortHeader,
         Self::NotResponse,
@@ -176,6 +186,7 @@ impl Invalid {
         Self::BadRdata,
         Self::Encode,
         Self::RrsetTooLarge,
+        Self::TooManyHints,
     ];
 
     /// A stable reason name for counters (`invalid` per reason and upstream, edge.md §7).
@@ -204,12 +215,13 @@ impl Invalid {
             Self::BadRdata => "bad_rdata",
             Self::Encode => "encode",
             Self::RrsetTooLarge => "rrset_too_large",
+            Self::TooManyHints => "too_many_hints",
         }
     }
 
     /// True when the refusal says nothing about the upstream's health, so the edge fails the
     /// attempt without judging it: a size limit ([`Self::TooManyRecords`],
-    /// [`Self::RrsetTooLarge`]), an answer read without fault that Picket couldn't write again
+    /// [`Self::RrsetTooLarge`], [`Self::TooManyHints`]), an answer read without fault that Picket couldn't write again
     /// ([`Self::Encode`]: hickory compresses only a message's first names, so a compact answer
     /// can grow past 65,535 bytes), or one domain's data that the upstream relays faithfully:
     /// [`Self::BadSvcb`], an SVCB/HTTPS record whose parameters RFC 9460 forbids,
@@ -226,6 +238,7 @@ impl Invalid {
         match self {
             Self::TooManyRecords
             | Self::RrsetTooLarge
+            | Self::TooManyHints
             | Self::BadSvcb
             | Self::BadRdata
             | Self::EmptyRdata
@@ -947,15 +960,21 @@ pub(crate) fn analyze(msg: &[u8], sent: &SentQuery<'_>, limits: &AnswerLimits) -
             .filter(|(_, k)| **k)
             .map(|(r, _)| r)
     };
-    let addr_count = kept_answer()
-        .map(|r| match &r.rec.data {
-            RData::A(_) | RData::AAAA(_) => 1,
-            RData::SVCB(s) => crate::svcb::hints(s).count(),
-            RData::HTTPS(h) => crate::svcb::hints(&h.0).count(),
-            _ => 0,
-        })
-        .fold(0usize, usize::saturating_add);
-    let mut addrs: Vec<AnswerAddr> = Vec::with_capacity(addr_count);
+    let mut addr_count = 0usize;
+    let mut hint_count = 0usize;
+    for r in kept_answer() {
+        match &r.rec.data {
+            RData::A(_) | RData::AAAA(_) => addr_count = addr_count.saturating_add(1),
+            RData::SVCB(s) | RData::HTTPS(HTTPS(s)) => {
+                hint_count = hint_count.saturating_add(crate::svcb::hints(s).count());
+            }
+            _ => {}
+        }
+    }
+    if hint_count > MAX_ADDR_HINTS {
+        return Err(Invalid::TooManyHints);
+    }
+    let mut addrs: Vec<AnswerAddr> = Vec::with_capacity(addr_count.saturating_add(hint_count));
     let mut targets: Vec<WireName> = Vec::new();
     for r in kept_answer() {
         let ttl = r.rec.ttl;
