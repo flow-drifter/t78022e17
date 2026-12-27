@@ -16953,3 +16953,137 @@ async fn gateway_uses_the_published_pattern_budget_without_raising_the_layer_lim
     assert!(!blocked(&r, "shop1.parent.example").await);
     r.shutdown().await;
 }
+
+/// A config that fits and that the planner admits goes live when a verdict directory grows in the
+/// same object as a bundle shrinks: the guard before a step doesn't count the larger directory
+/// beside the bundle that has yet to shrink.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_directory_that_grows_as_a_bundle_shrinks_is_not_refused() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let generation = "0123456789abcdef";
+    let set = |n: usize| {
+        let mut x = 1u64;
+        let mut hex = || {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            format!("{:016x}", x)
+        };
+        let fixed = ["c".repeat(63), "c".repeat(63), "c".repeat(63)].join(".");
+        let names: Vec<String> = (0..n)
+            .map(|_| format!("{fixed}.{}{}.example", hex(), hex()))
+            .collect();
+        let records: Vec<(&str, VerdictKind)> =
+            names.iter().map(|n| (n.as_str(), VerdictKind::Clean)).collect();
+        verdict_set("vp", generation, &records)
+    };
+    let (v1h, v1s) = set(8);
+    let (v2h, v2s) = set(60_000);
+    let (d1, d2) = (v1h.manifest.base_idx.size, v2h.manifest.base_idx.size);
+    let lines = |n: usize| -> Vec<String> {
+        let mut x: u64 = 99;
+        (0..n)
+            .map(|i| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                format!("||filler{i}-{:012x}.example^", x >> 16)
+            })
+            .collect()
+    };
+    let sharded = |name: &str, l: &[String]| {
+        build_sharded(
+            name,
+            &l.iter().map(String::as_str).collect::<Vec<_>>(),
+            None,
+            1 << 20,
+        )
+    };
+    // Bundle a changes a little; bundle z, after it in the config's order, loses its lists.
+    let a1 = sharded("a", &["||a1.example^".to_owned()]);
+    let a2 = sharded("a", &["||a1.example^".to_owned(), "||a2.example^".to_owned()]);
+    let z2 = sharded("z", &["||z.example^".to_owned()]);
+    let (am1, am2, zm2) = (
+        hinted_bytes(&a1.head),
+        hinted_bytes(&a2.head),
+        hinted_bytes(&z2.head),
+    );
+    let (_, ascratch, amargin) = picket_edge::bundles::plan::whole_cost(&a2.head, true);
+    let budget: u64 = 1 << 20;
+    // z beside the new a and the new directory is over the budget, though a's step itself fits.
+    let lo = budget - d2 - am2;
+    let hi = budget - (am1 + d1 + am2 + ascratch + amargin);
+    assert!(
+        lo + (32 << 10) < hi,
+        "room between {lo} and {hi}: directories {d1} and {d2}"
+    );
+    let target = lo + (hi - lo) / 2;
+    let mut n = 20_000usize;
+    let mut built = None;
+    for _ in 0..8 {
+        let b = sharded("z", &lines(n));
+        let m = hinted_bytes(&b.head);
+        if m > lo + (8 << 10) && m + (8 << 10) <= hi {
+            built = Some(b);
+            break;
+        }
+        n = usize::try_from(u64::try_from(n).unwrap() * target / m.max(1))
+            .unwrap()
+            .max(1);
+    }
+    let z1 = built.expect("a bundle between the two bounds");
+    let zm1 = hinted_bytes(&z1.head);
+    assert!(am2 + zm2 + d2 + d1 < budget / 2, "the target fits easily");
+    let cfg = |a: &str, z: &str, v: &str| {
+        let mut c = lookup_config(&up, json!({"vp": v}));
+        c["bundles"] = json!({"a": a, "z": z});
+        c["profiles"]["default"]["block"] = json!(["a", "z"]);
+        c["memory"] = json!({"bundle_budget_mib": 1, "overlay_budget_mib": 4});
+        c
+    };
+    let ids = [
+        publish(&core, &a1.head, &a1.blobs),
+        publish(&core, &z1.head, &z1.blobs),
+        publish_set(&core, &v1h, &v1s),
+    ];
+    let cfg1 = core.set_config(&cfg(&ids[0], &ids[1], &ids[2]));
+    let (_module, reg) = scripted();
+    let mut t = tuning(&d, true);
+    t.lookup_registry = Some(reg);
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    let refused = || {
+        let failed = events(&core, "activation_failed");
+        failed.into_iter().find(|e| e["stage"] == "budget")
+    };
+    assert_eq!(
+        refused(),
+        None,
+        "the first config: a {am1}, z {zm1}, directory {d1}"
+    );
+
+    let ids = [
+        publish(&core, &a2.head, &a2.blobs),
+        publish(&core, &z2.head, &z2.blobs),
+        publish_set(&core, &v2h, &v2s),
+    ];
+    let cfg2 = core.set_config(&cfg(&ids[0], &ids[1], &ids[2]));
+    core.changed(&cfg2);
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || crate::support::live(&edge, &cfg2) || refused().is_some()).await,
+        "neither live nor refused"
+    );
+    assert_eq!(
+        refused(),
+        None,
+        "a {am1} -> {am2}, z {zm1} -> {zm2}, directory {d1} -> {d2}, budget {budget}; plan {:#?}",
+        r.edge.bundles.executed()
+    );
+    assert!(crate::support::live(&edge, &cfg2));
+    assert!(blocked(&r, "a2.example").await && blocked(&r, "z.example").await);
+    r.shutdown().await;
+}

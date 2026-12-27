@@ -133,7 +133,8 @@ replacement, a 16 MiB budget). The refusal came after the bundles had already be
   once, instead of at its next round. A retry detaches it again if it still doesn't fit.
 - Core's publication check stays a steady-state check: core can't see what a lagging edge runs.
 - The same detaching resolves a set that shrinks while bundles change (S2 of the #234 review,
-  scenario B). The per-step checks count the target's directories, not the running ones.
+  scenario B). The per-step checks count the smaller of the running directory and the target's: a
+  larger one comes only after the bundles' steps, and is checked against their new sizes then.
 
 **A removed provider's directory is drained, not waited for.**
 - Before the swap it is the running config's, and it stays counted as running. Retrying for it

@@ -385,7 +385,7 @@ pub struct BundleManager {
     /// those whose page files go ([`Self::cold_readers`]).
     replaced_cold: Mutex<Vec<(tokio::time::Instant, Weak<Bundle>)>>,
     /// The verdict directories the attempt under way moves to, by provider (its plan): the
-    /// steady state the per-step checks count in place of the running directories.
+    /// steady state the per-step checks count, where smaller than the running directories.
     target_dirs: Mutex<HashMap<String, usize>>,
     /// Running verdict sets detached by a degraded replacement during the attempt under way: while
     /// non-empty, revert keeps `ActiveState.attempt_id` set and defers `activation_reverted` until
@@ -2725,9 +2725,11 @@ impl BundleManager {
                 .clone();
             for (p, s) in running.iter() {
                 if cfg.verdict_sets.contains_key(p) {
-                    // The directory the target moves to when its plan knows it: a set that
-                    // shrinks never holds the bundles back (S2 of the #234 review, scenario B).
-                    total = total.saturating_add(targets.get(p).copied().unwrap_or(s.set.index_bytes()));
+                    // The smaller of the running directory and the target's, when its plan knows it: one
+                    // that shrinks never holds the bundles back (S2 of the #234 review, scenario B), nor
+                    // does one that grows, which comes only after the bundles are at their new sizes.
+                    let runs = s.set.index_bytes();
+                    total = total.saturating_add(targets.get(p).map_or(runs, |t| runs.min(*t)));
                     ov = ov.saturating_add(target_set_overlays(cfg, p, s));
                 }
             }
@@ -3433,8 +3435,8 @@ impl BundleManager {
                 return Err(a);
             }
             self.evict_for(edge, t, &object).await;
-            // The steady state the per-step checks hold the target to: its directories, not the
-            // running ones they replace.
+            // The steady state the per-step checks hold the target to: its directories, where smaller
+            // than the running ones they replace.
             *self.target_dirs.lock().unwrap_or_else(PoisonError::into_inner) = cfg
                 .verdict_sets
                 .keys()
