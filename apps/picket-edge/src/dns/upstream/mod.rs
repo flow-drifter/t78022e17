@@ -119,6 +119,8 @@ pub enum Cause {
     Connect,
     /// Every upstream unhealthy.
     Down,
+    /// Too many queries wait already.
+    Busy,
 }
 
 impl Cause {
@@ -129,6 +131,7 @@ impl Cause {
             Cause::Stale => "stale",
             Cause::Connect => "connect",
             Cause::Down => "down",
+            Cause::Busy => "busy",
         }
     }
 }

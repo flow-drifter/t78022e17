@@ -19,13 +19,15 @@ use tokio::sync::watch;
 use picket_wire::{CacheValue, WireName};
 
 use super::cache::{CacheKey, DnsCache, Entry, KeyRef, RefreshGuard};
+use super::limits::has_room;
 use super::trace::Trace;
 use super::upstream::places::Asker;
 use super::upstream::{Cause, Failure, Group, ResolveRequest, UpstreamPool};
 use std::sync::PoisonError;
 
-/// Most distinct coalesced resolutions at once; past it, queries resolve on their own.
-pub const MAX_INFLIGHT: usize = 8192;
+/// Most distinct resolutions at once, among them refreshes and those that nobody waits for any more. When few
+/// places are left, a device may have no more queries in flight than those, and refreshes come another time.
+pub const MAX_INFLIGHT: u32 = 4096;
 
 /// A fresh upstream answer.
 #[derive(Debug)]
@@ -117,24 +119,23 @@ impl Resolver {
         let mut detached = None;
         let (fail_fast, late) = (asker.fail_fast, asker.is_late());
         let owned: FlightKey = (key.to_owned(), self.cache.epoch(), fail_fast, late);
-        enum Join {
-            Wait(watch::Receiver<Option<FetchResult>>),
-            Alone,
-        }
-        let join = {
+        let waiting = {
             let mut map = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(rx) = map.get(&owned) {
                 span.attr(|s| s.role = Some("shared_wait".into()));
-                Join::Wait(rx.clone())
-            } else if map.len() >= MAX_INFLIGHT {
-                Join::Alone
+                Some(rx.clone())
+            } else if !has_room(
+                asker.turn(),
+                map.len().try_into().unwrap_or(u32::MAX),
+                MAX_INFLIGHT,
+            ) {
+                None
             } else {
                 let (tx, rx) = watch::channel(None);
                 map.insert(owned.clone(), rx.clone());
                 let me = Arc::clone(self);
                 let k = owned.clone();
                 let g = Arc::clone(group);
-                let asker = asker.clone();
                 detached = attempts.detached();
                 let capture = detached.clone();
                 tokio::spawn(async move {
@@ -160,15 +161,12 @@ impl Resolver {
                     )]
                     let _ = tx.send(Some(r));
                 });
-                Join::Wait(rx)
+                Some(rx)
             }
         };
-        let result = match join {
-            Join::Alone => {
-                self.run(&owned.0, owned.1, Arc::clone(group), None, asker, attempts)
-                    .await
-            }
-            Join::Wait(mut rx) => {
+        let result = match waiting {
+            None => Err(Failure { cause: Cause::Busy }),
+            Some(mut rx) => {
                 let r = rx.wait_for(|v| v.is_some()).await.ok().and_then(|v| v.clone());
                 if let Some(capture) = detached {
                     attempts.append_attempts(&capture);

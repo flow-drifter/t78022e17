@@ -1400,8 +1400,13 @@ impl<'a> Ctx<'a> {
             inflight: dns.limiter.inflight(self.dkey),
             ..Asker::default()
         };
+        let waits = dns.limiter.wait(asker.turn());
         // A group the snapshot doesn't hold has no upstream to ask.
         let fetched = match &snap {
+            Some(_) if waits.is_none() => {
+                self.trace.begin("resolution", Some(group)).end("busy");
+                Err(Failure { cause: Cause::Busy })
+            }
             Some(g) => {
                 // In an outage a wait would only delay the other answer, and a device's waiting queries
                 // mustn't take all its places, or all streams of its DoH connection, from those that the

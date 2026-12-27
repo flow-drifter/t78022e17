@@ -317,7 +317,7 @@ pub struct UpstreamInfo {
     pub cached: bool,
     pub stale: bool,
     /// On a stale answer, the `cause` its EDE 3 carried (`optimistic` or the last upstream
-    /// failure: `timeout`, `invalid`, `stale`, `connect`, `down`), so core rebuilds the
+    /// failure: `timeout`, `invalid`, `stale`, `connect`, `down`, `busy`), so core rebuilds the
     /// EXTRA-TEXT `cause=<cause>` the client got. On a SERVFAIL because resolution failed, the
     /// failure's cause, as its EDE 23 carried it; `upstream` stays empty there. Left out on a
     /// fresh answer. Bounded: a token of at most [`MAX_CAUSE`] bytes of `a-z`, `0-9`, `_` and `-`
