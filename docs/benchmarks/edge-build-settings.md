@@ -60,6 +60,17 @@ with others. `opt-level` 2 and `s` cost 5–14% more CPU per query at full load,
 folding changed nothing, and mimalloc and jemalloc took 11–25 MiB more memory. The full tables are
 in #476.
 
+## Trained under QEMU
+
+A profile made on arm64 doesn't fit an arm64 edge built on x86_64: the symbol names also depend on the machine
+that builds. So that edge is trained under QEMU, on the machine that builds it. Against the same edge without a
+profile, on five of GitHub's arm64 runners (mean, lowest to highest, 1,000 queries a second, #2712):
+
+| arm64 edge | CPU per query | peak queries a second |
+|---|---:|---:|
+| trained on arm64 | -16% (-27 to -9) | +16% (+8 to +29) |
+| trained under QEMU on x86_64 | -18% (-28 to -9) | +18% (+7 to +30) |
+
 ## Build time
 
 Minutes for `picket-edge` alone from an empty target directory, on the same runners:

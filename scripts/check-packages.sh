@@ -38,8 +38,10 @@
 #                                (BUILD-INFO.tsv: release_key_kind test-run-only), never releases
 #   PICKET_PACKAGES_PGO          1: assemble and assemble-edge optimise picket-edge with a profile made
 #                                on the spot (docs/benchmarks/edge-build-settings.md): about ten
-#                                minutes more on CI's runners. Needs the toolchain's llvm-tools; not
-#                                with PICKET_CONSUMER_MANIFEST
+#                                minutes more on CI's runners, and as much again for an arm64 edge built
+#                                on x86_64, which runs under QEMU. Needs the toolchain's llvm-tools, and
+#                                qemu-user-static for the latter; not with PICKET_CONSUMER_MANIFEST. A
+#                                build with PICKET_REQUIRE_RELEASE_KEYS needs it
 #   PICKET_PACKAGES_FAST_E1      1: use the short readiness wait in package-CI binaries for E1
 #   PICKET_PACKAGES_EDGE_DNS     1: in edge-install, also enroll to a local core and check readiness
 #                                plus known allowed and blocked DNS answers
@@ -216,11 +218,11 @@ assemble() {
 		# never a release build. Refuse rather than replace a release key or a release job's
 		# requirement for one.
 		[ "$(release_key_kind)" = none ] || die "PICKET_PACKAGES_PAIR builds test binaries that trust only a key made for the run: unset PICKET_RELEASE_PUB and PICKET_RELEASE_PUB_FILE"
-		case "$(printf '%s' "${PICKET_REQUIRE_RELEASE_KEYS:-}" | tr -d ' \t\n' | tr '[:upper:]' '[:lower:]')" in
-		'' | 0 | false) ;;
-		*) die "PICKET_PACKAGES_PAIR builds test binaries, not a release: unset PICKET_REQUIRE_RELEASE_KEYS" ;;
-		esac
+		! release_build || die "PICKET_PACKAGES_PAIR builds test binaries, not a release: unset PICKET_REQUIRE_RELEASE_KEYS"
 		command -v minisign >/dev/null || die "PICKET_PACKAGES_PAIR needs minisign (apt-get install minisign)"
+	fi
+	if release_build && [ -z "${PICKET_CONSUMER_MANIFEST:-}" ] && [ "${PICKET_PACKAGES_PGO:-}" != 1 ]; then
+		die "a release needs the edge optimised with a profile: set PICKET_PACKAGES_PGO=1"
 	fi
 	rm -rf "$out"
 	mkdir -p "$out/deb" "$out/edge" "$out/edge-dbgsym" "$out/unifi-guard" "$out/unifi-guard-dbgsym" "$out/extension" "$out/ui"
@@ -264,8 +266,9 @@ assemble() {
 			check "edge updater built (release)" cargo_release_build -p picket-edge-update
 		fi
 	fi
-	if [ "$pair" = 1 ]; then set -- x86_64 aarch64; else set -- "$arch"; fi
-	check "Suricata built for the gateway's reader of names" build_suricata "$@"
+	if [ "$pair" = 1 ]; then edge_arches="x86_64 aarch64"; else edge_arches=$arch; fi
+	# shellcheck disable=SC2086 # the list of architectures
+	check "Suricata built for the gateway's reader of names" build_suricata $edge_arches
 	check "core .deb built" cargo deb -p picket-core --no-build --locked -o "$out/deb/"
 	edge_release "$v" "$out/edge"
 	install -D -m 0755 "$tdir/picket-test-edge" "$out/test/picket-test-edge"
@@ -303,7 +306,9 @@ assemble() {
 		else
 			printf 'release_key_kind\t%s\n' "$(release_key_kind)"
 		fi
-		printf 'edge_pgo\t%s\n' "$([ "${PICKET_PACKAGES_PGO:-}" = 1 ] && echo yes || echo no)"
+		for a in $edge_arches; do
+			printf 'edge_pgo_%s\t%s\n' "$a" "$(edge_pgo "$a" && echo yes || echo no)"
+		done
 		printf 'rustc\t%s\n' "$(rustc -V)"
 		printf 'cargo_deb\t%s\n' "$(cargo deb --version 2>/dev/null | head -n 1)"
 		printf 'node\t%s\n' "$(node -v)"
@@ -338,6 +343,13 @@ release_key_kind() {
 	fi
 }
 
+# Whether this is a release build: PICKET_REQUIRE_RELEASE_KEYS, read as the build reads it.
+release_build() {
+	case "$(printf '%s' "${PICKET_REQUIRE_RELEASE_KEYS:-}" | tr -d ' \t\n' | tr '[:upper:]' '[:lower:]')" in
+	'' | 0 | false) return 1 ;;
+	esac
+}
+
 # Embed `.dep-v0` dependency SBOM metadata in shipped release binaries when cargo-auditable is
 # installed (CI installs the pinned binary via scripts/install-ci-tool.sh cargo-auditable).
 cargo_release_build() {
@@ -351,7 +363,7 @@ cargo_release_build() {
 # picket-edge and picket-test-edge in target/release. Core must be built first:
 # PICKET_PACKAGES_PGO=1 runs the test edge beside it.
 build_edge() { # further cargo arguments
-	if [ "${PICKET_PACKAGES_PGO:-}" = 1 ]; then
+	if edge_pgo "$arch"; then
 		build_edge_pgo "$@"
 	else
 		cargo_release_build -p picket-edge "$@" && build_test_edge "$@"
@@ -363,14 +375,22 @@ build_test_edge() { # further cargo arguments
 	cargo build --release --locked -p picket-edge --features testkit --bin picket-test-edge "$@"
 }
 
+# Whether the edge for <arch> is optimised with a profile. Gateways are arm64, so that edge always is, on
+# either machine; an x86_64 edge built on arm64 isn't.
+edge_pgo() { # arch
+	[ "${PICKET_PACKAGES_PGO:-}" = 1 ] && { [ "$1" = "$host_arch" ] || [ "$1" = aarch64 ]; }
+}
+
 # The same, optimised with a profile: built with counters, run under tools/workload's load, then
 # built again with what the counters recorded. The profile is made afresh each time: functions are
 # matched by symbol name, and those change with any dependency's version or build setting. That is
-# why the final build has the `testkit` feature too: only picket-test-edge runs its code.
+# why the final build has the `testkit` feature too: only picket-test-edge runs its code. They also
+# depend on the machine that builds, so an edge for the other architecture needs a profile from here,
+# made under QEMU.
 build_edge_pgo() ( # further cargo arguments
 	triple=$arch-unknown-linux-gnu
-	profdata=$(rustc --print sysroot)/lib/rustlib/$triple/bin/llvm-profdata
-	[ -x "$profdata" ] || {
+	llvm=$(rustc --print sysroot)/lib/rustlib/$host_arch-unknown-linux-gnu/bin
+	[ -x "$llvm/llvm-profdata" ] || {
 		say "no llvm-profdata in the toolchain: run rustup component add llvm-tools"
 		return 1
 	}
@@ -381,15 +401,21 @@ build_edge_pgo() ( # further cargo arguments
 	pgo_bin=$pgo/$triple/release
 	(cd "$root/tools/workload" && CARGO_TARGET_DIR=$pgo/workload cargo build --release --locked) || return 1
 	pgo_cargo "$pgo" -Cprofile-generate "$@" || return 1
+	trained=$pgo_bin/picket-test-edge
+	if [ "$arch" != "$host_arch" ]; then
+		trained=$pgo/picket-test-edge
+		printf '#!/bin/sh\nexec qemu-%s-static -L /usr/%s-linux-gnu "%s" "$@"\n' \
+			"$arch" "$arch" "$pgo_bin/picket-test-edge" > "$trained" && chmod +x "$trained" || return 1
+	fi
 	for load in standard tls; do
 		LLVM_PROFILE_FILE=$pgo/raw/edge-%p.profraw "$pgo/workload/release/picket-workload" run \
-			--core-bin "$tdir/picket-core" --edge-bin "$pgo_bin/picket-test-edge" --profile "$load" --repeat 1 \
+			--core-bin "$CARGO_TARGET_DIR/release/picket-core" --edge-bin "$trained" --profile "$load" --repeat 1 \
 			--label train --out "$pgo/train-$load" >&2 || return 1
 	done
-	"$profdata" merge -o "$pgo/edge.profdata" "$pgo"/raw/*.profraw || return 1
+	"$llvm/llvm-profdata" merge -o "$pgo/edge.profdata" "$pgo"/raw/*.profraw || return 1
 	pgo_cargo "$pgo" "-Cprofile-use=$pgo/edge.profdata" "$@" || return 1
-	"$profdata" show --all-functions "$pgo/edge.profdata" > "$pgo/profile.txt" || return 1
-	nm "$pgo_bin/picket-edge" > "$pgo/symbols.txt" || return 1
+	"$llvm/llvm-profdata" show --all-functions "$pgo/edge.profdata" > "$pgo/profile.txt" || return 1
+	"$llvm/llvm-nm" "$pgo_bin/picket-edge" > "$pgo/symbols.txt" || return 1
 	profile_matches "$pgo/profile.txt" "$pgo/symbols.txt" || return 1
 	mv "$pgo_bin/picket-edge" "$pgo_bin/picket-test-edge" "$tdir/"
 )
@@ -777,6 +803,11 @@ cross_releases() (
 	strip_tool=$triple-strip
 	for bin in picket-edge picket-edge-helper picket-edge-update; do
 		if [ "$bin" = picket-edge-update ] || [ "$bin" = picket-edge-helper ]; then feature="package-ci"; else feature="picket-api/package-ci"; fi
+		if [ "$bin" = picket-edge ] && edge_pgo "$peer_arch"; then
+			mkdir -p "$peer_dir" || return 1
+			arch="$peer_arch" tdir="$peer_dir" build_edge_pgo --features "$feature" || return 1
+			continue
+		fi
 		cargo_release_build --target "$target" -p "$bin" --features "$feature" || return 1
 	done
 	check_edge_elf "$peer_dir" "$peer_arch" || return 1
@@ -2519,10 +2550,7 @@ assemble_edge() {
 	v=$(version)
 	check_safe_out_dir
 	[ "$(release_key_kind)" = none ] || die "assemble-edge builds test binaries that trust only a key made for the run: unset PICKET_RELEASE_PUB and PICKET_RELEASE_PUB_FILE"
-	case "$(printf '%s' "${PICKET_REQUIRE_RELEASE_KEYS:-}" | tr -d ' \t\n' | tr '[:upper:]' '[:lower:]')" in
-	'' | 0 | false) ;;
-	*) die "assemble-edge builds test binaries, not a release: unset PICKET_REQUIRE_RELEASE_KEYS" ;;
-	esac
+	! release_build || die "assemble-edge builds test binaries, not a release: unset PICKET_REQUIRE_RELEASE_KEYS"
 	command -v minisign >/dev/null || die "assemble-edge needs minisign (apt-get install minisign)"
 	rm -rf "$out"
 	mkdir -p "$out/deb" "$out/edge" "$out/edge-dbgsym" "$out/unifi-guard" "$out/unifi-guard-dbgsym" "$out/extension" "$out/ui"
@@ -2546,7 +2574,9 @@ assemble_edge() {
 	check "edge helper built ($arch, release)" cargo_release_build -p picket-edge-helper
 	check "edge updater built ($arch, release)" cargo_release_build -p picket-edge-update --features picket-edge-update/package-ci
 	check "edge binaries ($arch): ELF, glibc <= 2.41, NEEDED allowlist" check_edge_elf "$tdir" "$arch"
-	check "Suricata built for the gateway's reader of names" build_suricata x86_64 aarch64
+	edge_arches="x86_64 aarch64"
+	# shellcheck disable=SC2086 # the list of architectures
+	check "Suricata built for the gateway's reader of names" build_suricata $edge_arches
 	edge_release "$v" "$out/edge"
 	install -D -m 0755 "$tdir/picket-test-edge" "$out/test/picket-test-edge"
 	record "edge release tarball (picket-edge-$v-$arch.tar.gz)" pass
@@ -2571,7 +2601,9 @@ assemble_edge() {
 		printf 'arch\t%s\n' "$arch"
 		printf 'release_key_kind\ttest-run-only\n'
 		printf 'release_key\t%s\n' "$PICKET_RELEASE_PUB"
-		printf 'edge_pgo\t%s\n' "$([ "${PICKET_PACKAGES_PGO:-}" = 1 ] && echo yes || echo no)"
+		for a in $edge_arches; do
+			printf 'edge_pgo_%s\t%s\n' "$a" "$(edge_pgo "$a" && echo yes || echo no)"
+		done
 		printf 'rustc\t%s\n' "$(rustc -V)"
 		printf 'cargo_deb\t%s\n' "$(cargo deb --version 2>/dev/null | head -n 1)"
 		printf 'node\t%s\n' "$(node -v)"

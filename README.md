@@ -498,8 +498,10 @@ than replace a release key.
 
 Weekly runs and runs by hand set `PICKET_PACKAGES_PGO=1`: `picket-edge` is built, run under
 `tools/workload`'s load and built again, optimised with the profile that recorded
-([why](docs/benchmarks/edge-build-settings.md)). That takes each build job about ten minutes more,
-so a push to `main` does without it. `BUILD-INFO.tsv` says which it was (`edge_pgo`).
+([why](docs/benchmarks/edge-build-settings.md)). The arm64 edge in the x86_64 package, which gateways get as
+their update, runs under QEMU for that. All this takes the build jobs ten to thirty minutes more, so a push to
+`main` does without it. `BUILD-INFO.tsv` says which edges have a profile (`edge_pgo_x86_64`, `edge_pgo_aarch64`).
+A build with `PICKET_REQUIRE_RELEASE_KEYS` is refused without it.
 
 Every job after A checks the artifacts against A's manifest, and a failed root stage keeps its
 journals, unit status, file modes and the updater's result as an artifact. Locally,
