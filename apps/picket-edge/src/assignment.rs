@@ -823,6 +823,9 @@ async fn write_lease(
     paired: &Paired,
     config: Option<(&str, &Arc<Vec<u8>>)>,
 ) -> Result<()> {
+    if let Some(hash) = &paired.config {
+        crate::convergence::lists_stored(edge, hash)?;
+    }
     if let Some((hash, canonical)) = config {
         let (layout, hash, canonical) = (edge.layout.clone(), hash.to_owned(), Arc::clone(canonical));
         tokio::task::spawn_blocking(move || {

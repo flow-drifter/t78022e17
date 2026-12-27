@@ -22,6 +22,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use picket_api::files::MissingFile;
 use picket_api::logs::BundleVersion;
 
 use crate::fsutil::{self, WriteOpts};
@@ -120,21 +121,17 @@ impl Record {
     /// or parsed is reported and treated as empty (every file is verified anyway, and core names
     /// the heads again: edge.md §3).
     pub fn load(dir: &Path) -> Option<Record> {
-        let path = dir.join("active.json");
-        match fsutil::read_nofollow_bounded(&path, MAX_RECORD) {
-            Ok(b) => match Self::parse(&b) {
-                Ok(r) => Some(r),
-                Err(e) => {
-                    tracing::warn!("{} isn't valid ({e}); ignoring it", path.display());
-                    None
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                tracing::warn!("{}: {}", path.display(), crate::diag::cap(e));
-                None
-            }
-        }
+        Self::read(dir).unwrap_or_else(|e| {
+            tracing::warn!("ignoring {}/active.json: {}", dir.display(), crate::diag::cap(e));
+            None
+        })
+    }
+
+    /// [`Self::load`] with an error for a record that is there but can't be read or parsed.
+    pub fn read(dir: &Path) -> std::io::Result<Option<Record>> {
+        let bytes = fsutil::read_nofollow_bounded(&dir.join("active.json"), MAX_RECORD).missing_as_none()?;
+        let parsed = bytes.map(|b| Self::parse(&b)).transpose();
+        parsed.map_err(std::io::Error::other)
     }
 
     /// Parses and checks a record: ids must be BLAKE3 ids and names path-safe (the file sits on

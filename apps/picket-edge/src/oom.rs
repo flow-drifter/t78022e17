@@ -469,7 +469,7 @@ pub fn target_key(
 /// killed attempts on other targets. A mark that can't be written doesn't stop the attempt: a
 /// `data_dir` that takes no writes would otherwise keep the edge from ever converging, which is
 /// worse than losing this protection while it lasts.
-pub async fn begin(edge: &Edge, mark: AttemptMark) {
+pub async fn begin(edge: &Edge, mark: AttemptMark, wanted: Option<String>) {
     let stopping = std::sync::Arc::clone(&edge.stopping);
     let r = edge
         .state
@@ -481,6 +481,7 @@ pub async fn begin(edge: &Edge, mark: AttemptMark) {
                     s.killed = None;
                 }
                 s.attempt = Some(mark);
+                s.wanted = wanted;
             }
         })
         .await;

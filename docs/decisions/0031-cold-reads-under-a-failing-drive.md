@@ -179,8 +179,21 @@ is lost at a restart. A page file that was checked since the edge started, and i
 *A verdict set* that couldn't be checked against the entries in memory isn't attached, and
 counts as not loaded: the provider is asked until the follower has loaded and attached it.
 
-*Known limit:* a restart without core before the newest record is saved runs the lists before it. A permanent
-allow that was removed meanwhile then works again until core is reached.
+**The saved record only names files that are on disk (#2756).** While a list file is only in memory, because its
+write failed or there was no place for it, the record before stays. The clean-up leaves the files a start would run
+from it. A new configuration waits with it in `state.json`, and so does a UniFi assignment that is paired with it,
+as a start couldn't run one without the others. The follower tries at once after a change went live, then every
+minute, up to 16 minutes apart while writes fail. It saves the record when the last file is there. That includes the
+files for names on disk, which a start could do without. An edge that has saved no complete record since it started,
+as one without room for its lists, saves at once: there may be nothing older to run.
+
+*Known limits:* a restart without core before that runs the lists before. A permanent allow that was removed
+meanwhile then works again until core is reached. The start says so in the log: `state.json` has the configuration
+and lists that core named last (`wanted`). While a drive is away, `ssd_unavailable` and `bundles_off_ssd` report it.
+While a new configuration waits, no UniFi assignment is stored for it: each one that core names meanwhile, as after
+a change to a device or group, still ends the one before (decision 0340), and a renewal isn't stored either. A
+restart without core then refuses queries until core is reached: at once if the assignment changed, else once the
+stored lease has ended.
 
 Applying an update to a cold part only reads it, so that goes on with a drive that is full or read-only.
 Installing a file is locked by its path, so a repair that hangs on the SSD doesn't hold up the same file on
