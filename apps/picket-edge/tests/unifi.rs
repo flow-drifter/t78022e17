@@ -5543,13 +5543,15 @@ mod nat_rules {
         }
     }
 
-    /// Lets every write through, and with the first one UniFi's list is complete again.
-    struct CompleteAgain<'a>(&'a Fixture, &'static str, Value);
+    /// Lets every write through, and with the first one UniFi has these policies.
+    struct CompleteAgain<'a>(&'a Fixture, std::sync::Mutex<Option<Vec<Value>>>);
 
     #[async_trait::async_trait]
     impl picket_edge::controller::dns_firewall::Gate for CompleteAgain<'_> {
         async fn may_write(&self) -> Result<(), ControllerError> {
-            edit_policy(self.0, self.1, |p| p["description"] = self.2.clone());
+            if let Some(policies) = self.1.lock().unwrap().take() {
+                self.0.with(|s| s.sites[0].firewall_policies = policies);
+            }
             Ok(())
         }
 
@@ -5558,33 +5560,62 @@ mod nat_rules {
         }
     }
 
-    /// The first read of a pass leaves out a zone and the description of one of its policies, a later one
-    /// doesn't. What the pass wants comes from the first, so that policy isn't deleted as unwanted.
+    /// The first read of a pass leaves out a zone and part of its policies, a later one gives the policies
+    /// whole. What the pass wants comes from the first, so they aren't deleted as unwanted, and the edge
+    /// still knows the redirected network's place in the next pass.
     #[tokio::test]
     async fn a_policy_complete_again_within_a_pass_is_not_swept_away() {
-        let f = with_zone_firewall().await;
-        let c = client(&f.config());
-        let none = Redirects::default();
-        let out = reconcile(&c, "default", &[], &none, &AlwaysGate).await;
-        let policies = firewall_policies(&f);
-        f.with(|s| {
-            let zones = s.sites[0].firewall_zones.as_mut().unwrap();
-            zones.retain(|z| z["id"] != "zone-dmz");
-        });
-        let name = "PicketEdge:DNS-GW:Dmz";
-        let mut description = Value::Null;
-        edit_policy(&f, name, |p| description = p["description"].take());
-        for drifted in ["PicketEdge:DNS-GW:Internal", "PicketEdge:DNS-Ext:Internal"] {
-            edit_policy(&f, drifted, |p| p["enabled"] = false.into());
-        }
-        let gate = CompleteAgain(&f, name, description);
-        let out = reconcile(&c, "default", &out.tracked, &none, &gate).await;
-        assert_eq!(out.error, None);
-        assert_eq!(firewall_policies(&f), policies);
+        for missing in ["description", "zone"] {
+            let f = with_zone_firewall().await;
+            f.with(|s| s.sites[0].move_to_zone("s1n2", "zone-hotspot"));
+            let c = client(&f.config());
+            let kids = kids_redirected("192.168.20.1:5335", &[]);
+            let out = reconcile(&c, "default", &[], &kids, &AlwaysGate).await;
+            let policies = firewall_policies(&f);
+            f.with(|s| {
+                let s = &mut s.sites[0];
+                let zones = s.firewall_zones.as_mut().unwrap();
+                zones.retain(|z| z["id"] != "zone-hotspot");
+                for p in &mut s.firewall_policies {
+                    if p["source"]["zoneId"] == "zone-internal" {
+                        p["enabled"] = false.into();
+                    } else if p["source"]["zoneId"] == "zone-hotspot" {
+                        let part = if missing == "zone" { &mut p["source"] } else { p };
+                        let field = if missing == "zone" { "zoneId" } else { missing };
+                        part.as_object_mut().unwrap().remove(field);
+                    }
+                }
+            });
+            let gate = CompleteAgain(&f, Some(policies.clone()).into());
+            let out = reconcile(&c, "default", &out.tracked, &kids, &gate).await;
+            assert_eq!(out.error, None, "{missing}");
+            assert_eq!(firewall_policies(&f), policies, "{missing}");
 
-        let out = reconcile(&c, "default", &out.tracked, &none, &AlwaysGate).await;
-        assert!(out.external_dot_armed && out.gateway_dns_armed);
-        assert!(out.tracked.iter().all(|t| !t.released));
+            let out = reconcile(&c, "default", &out.tracked, &kids, &AlwaysGate).await;
+            assert_eq!(firewall_policies(&f), policies, "{missing}");
+            assert!(out.external_dot_armed && out.gateway_dns_armed, "{missing}");
+            assert!(out.tracked.iter().all(|t| !t.released), "{missing}");
+        }
+    }
+
+    /// UniFi answers the create without the policy's source zone. The edge still notes the networks it
+    /// named, so the policy stays when the next list hides their ids.
+    #[tokio::test]
+    async fn a_create_answered_without_its_zone_still_tells_the_networks() {
+        let f = with_zone_firewall().await;
+        f.with(|s| s.policy_replies_without_zone = true);
+        let c = client(&f.config());
+        let kids = kids_redirected("192.168.20.1:5335", &[]);
+        let out = reconcile(&c, "default", &[], &kids, &AlwaysGate).await;
+        let policies = allow_policies(&f);
+        assert_eq!(policies.len(), 1);
+        f.with(|s| {
+            for n in &mut s.sites[0].networks {
+                n.as_object_mut().unwrap().remove("external_id");
+            }
+        });
+        reconcile(&c, "default", &out.tracked, &kids, &AlwaysGate).await;
+        assert_eq!(allow_policies(&f), policies);
     }
 
     /// Two incomplete reads in a row: UniFi leaves out a zone twice, and at first its policies' zone too. The

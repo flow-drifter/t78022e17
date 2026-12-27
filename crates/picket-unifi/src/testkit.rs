@@ -179,6 +179,8 @@ pub struct State {
     /// Refuse firewall policy `POST`s targeting this source zone ID with HTTP 400 (for fault
     /// isolation tests).
     pub refuse_firewall_policy_zone: Option<String>,
+    /// Firewall policy writes are answered without the policy's source zone.
+    pub policy_replies_without_zone: bool,
 }
 
 /// An answer: the status, and the body unless it has none.
@@ -947,6 +949,13 @@ impl State {
         {
             return refused("zone rejected by test fault");
         }
+        let hide_zone = self.policy_replies_without_zone;
+        let without_zone = |(status, mut body): Answer| {
+            if hide_zone && let Some(source) = body.as_mut().and_then(|b| b["source"].as_object_mut()) {
+                source.remove("zoneId");
+            }
+            (status, body)
+        };
         let Some(site) = self
             .sites
             .iter_mut()
@@ -961,7 +970,7 @@ impl State {
             }
             ("GET", "firewall/policies") => Self::integration_page(&site.firewall_policies, query, cap),
             ("POST", "firewall/policies") => {
-                site.firewall_policy_write(method, None, &new_id, body, lose_create)
+                without_zone(site.firewall_policy_write(method, None, &new_id, body, lose_create))
             }
             ("GET" | "PUT", "firewall/policies/ordering") => {
                 site.firewall_policy_ordering_call(method, query, body)
@@ -971,7 +980,7 @@ impl State {
                 if id.is_empty() || id.contains('/') {
                     return status(404);
                 }
-                site.firewall_policy_write(method, Some(id), &new_id, body, false)
+                without_zone(site.firewall_policy_write(method, Some(id), &new_id, body, false))
             }
             _ => status(404),
         }
