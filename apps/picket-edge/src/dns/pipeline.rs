@@ -511,7 +511,12 @@ pub async fn serve_with(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>) -> Outbound
 
 /// Listener-owned observation. Dropping an unwritten response records cancellation.
 #[derive(Default)]
-pub(super) struct Delivery(Option<Box<PendingDelivery>>);
+pub(super) struct Delivery {
+    pending: Option<Box<PendingDelivery>>,
+    /// The query's in-flight slot, until the reply's turn to be written (over HTTP, until it is sent):
+    /// replies that wait for a client which doesn't read count for its device's limit.
+    slot: Option<super::limits::Slot>,
+}
 
 struct PendingDelivery {
     log: crate::logs::LogProducer,
@@ -521,14 +526,41 @@ struct PendingDelivery {
 }
 
 impl Delivery {
+    /// One that holds the slot of a query the listener admitted.
+    pub(super) fn holding(slot: Option<super::limits::Slot>) -> Self {
+        Self { pending: None, slot }
+    }
+
+    /// Gives a slot taken in the pipeline to the reply's delivery, or back where the reply waits for nobody
+    /// (over UDP, or without an observer): it is then held until the query ends.
+    fn hold(
+        delivery: Option<&mut Self>,
+        proto: Proto,
+        slot: Option<super::limits::Slot>,
+    ) -> Option<super::limits::Slot> {
+        match delivery {
+            Some(d) if proto != Proto::Udp && slot.is_some() => {
+                d.slot = slot;
+                None
+            }
+            _ => slot,
+        }
+    }
+
+    /// The slot, for a listener that hands the reply on to another writer.
+    pub(super) fn take_slot(&mut self) -> Option<super::limits::Slot> {
+        self.slot.take()
+    }
+
     pub(super) fn begin(&mut self) {
-        if let Some(p) = self.0.as_mut() {
+        self.slot = None;
+        if let Some(p) = self.pending.as_mut() {
             p.start_us = picket_api::duration::as_micros_u64(p.origin.elapsed());
         }
     }
 
     pub(super) fn finish(&mut self, outcome: picket_api::logs::DeliveryOutcome) {
-        if let Some(p) = self.0.take() {
+        if let Some(p) = self.pending.take() {
             p.log.reply_delivery(
                 p.query,
                 picket_api::logs::ReplyDelivery {
@@ -646,7 +678,12 @@ async fn origin_of(edge: &Edge, inb: &Inbound<'_>) -> crate::gateway::origin::Ve
 }
 
 /// Handles one query, writing its reply into `buf`.
-async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&mut Delivery>) -> Outbound {
+async fn handle(
+    edge: &Edge,
+    inb: Inbound<'_>,
+    buf: Vec<u8>,
+    mut delivery: Option<&mut Delivery>,
+) -> Outbound {
     let start = Instant::now();
     let tstart = tokio::time::Instant::now();
     let m = &edge.metrics;
@@ -724,7 +761,7 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
     let (device, dkey) = (&resolved.device, &resolved.key);
     // A query refused below takes no place among the devices: its source's address may be forged.
     let refused = !inb.internal && !matches!(resolved.choice, Choice::Profile(_));
-    let _slot = match inb.admitted {
+    let slot = match inb.admitted {
         Admitted::Here if refused => None,
         Admitted::Here => match dns.limiter.admit(
             dkey.clone(),
@@ -742,6 +779,7 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
         },
         Admitted::Held => None,
     };
+    let _slot = Delivery::hold(delivery.as_deref_mut(), inb.proto, slot);
     let (choice, selected) = (resolved.choice.clone(), resolved.selected);
     if inb.internal {
         // edge.md §16: past the listener, the limiter and the profile choice, the test query is
@@ -885,7 +923,7 @@ fn finish(
         let delivery = delivery.filter(|_| log.rec.us.trace.is_some());
         let query = edge.logs.emit_query_identified(log.rec, log.slot);
         if let (Some(d), Some(query)) = (delivery, query) {
-            d.0 = Some(Box::new(PendingDelivery {
+            d.pending = Some(Box::new(PendingDelivery {
                 log: edge.logs.clone(),
                 query,
                 origin: start,

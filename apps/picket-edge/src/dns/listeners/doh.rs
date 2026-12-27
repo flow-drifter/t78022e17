@@ -223,6 +223,19 @@ impl hyper::body::Body for ReplyBody {
     }
 }
 
+/// A reply with its query's in-flight slot. hyper takes a body before the client's window has room for
+/// it, so the slot goes with the bytes, when they are sent or given up.
+struct HeldReply {
+    reply: Vec<u8>,
+    _slot: Option<crate::dns::limits::Slot>,
+}
+
+impl AsRef<[u8]> for HeldReply {
+    fn as_ref(&self) -> &[u8] {
+        &self.reply
+    }
+}
+
 fn status(code: StatusCode, body: &'static str) -> Response<ReplyBody> {
     let mut r = Response::new(ReplyBody::new(Bytes::from_static(body.as_bytes())));
     *r.status_mut() = code;
@@ -350,11 +363,10 @@ async fn handle(
     let sp = spec.load_full();
     let task_edge = Arc::clone(edge);
     // hyper drops this future when the client gives up on the request. The query runs on in a task
-    // of its own, as over DoT, so it is still logged, and holds its device's slot until it ends.
+    // of its own, as over DoT, so it is still logged, and holds its device's slot until its reply is sent.
     let query = tokio::spawn(async move {
-        let _slot = slot;
         let edge = &task_edge;
-        let mut delivery = pipeline::Delivery::default();
+        let mut delivery = pipeline::Delivery::holding(slot);
         let out = pipeline::serve_observed(
             edge,
             Inbound {
@@ -377,7 +389,7 @@ async fn handle(
         (out, delivery)
     });
     // `Err`: the runtime is shutting down (a panic in the pipeline is caught in it).
-    let Ok((out, delivery)) = query.await else {
+    let Ok((out, mut delivery)) = query.await else {
         return status(StatusCode::INTERNAL_SERVER_ERROR, "");
     };
     if out.named_refused {
@@ -389,7 +401,10 @@ async fn handle(
         return status(StatusCode::BAD_REQUEST, "");
     };
     let cc = cache_control(&reply, extension);
-    let mut r = Response::new(ReplyBody::new(Bytes::from(reply)));
+    let mut r = Response::new(ReplyBody::new(Bytes::from_owner(HeldReply {
+        reply,
+        _slot: delivery.take_slot(),
+    })));
     let h = r.headers_mut();
     h.insert(
         header::CONTENT_TYPE,

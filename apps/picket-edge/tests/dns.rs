@@ -4255,6 +4255,138 @@ async fn flush_requests_empty_the_cache() {
     env.shutdown().await;
 }
 
+/// An upstream with 50 KB of text for each name below big.example.
+async fn big_upstream() -> FakeUpstream {
+    FakeUpstream::plain(|m: &Msg, q: &[u8]| {
+        if m.qname.ends_with(".big.example") {
+            let text = [&[200u8][..], &[b'x'; 200]].concat();
+            let rr = |i: u8| Rr {
+                owner: m.qname.clone(),
+                rtype: 16,
+                ttl: 300,
+                rdata: [&text[..], &[1, i]].concat(),
+            };
+            Act::Answer(Ans::records((0..250).map(rr).collect()))
+        } else {
+            ok_upstream()(m, q)
+        }
+    })
+    .await
+}
+
+/// A TCP connection to `addr` that takes little from the network by itself.
+async fn slow_reader(addr: std::net::SocketAddr) -> tokio::net::TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    socket.connect(addr).await.unwrap()
+}
+
+/// The question for text below big.example number `i`, as a stream takes it.
+fn big_question(i: usize) -> Vec<u8> {
+    let q = Q::new(&format!("n{i}.big.example"), 16).bytes();
+    [&(q.len() as u16).to_be_bytes()[..], &q].concat()
+}
+
+/// Whether the device is over its limit of queries in flight for a second. While large answers are on
+/// their way here, a refusal passes at once.
+async fn stays_refused(addr: std::net::SocketAddr) -> bool {
+    let since = std::time::Instant::now();
+    while udp_q(addr, &Q::new("small.example", 1)).await.rcode == 5 {
+        if since.elapsed() > Duration::from_secs(1) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Asks until the device isn't over its limit any more.
+async fn answered_again(addr: std::net::SocketAddr) {
+    let deadline = std::time::Instant::now() + T;
+    while udp_q(addr, &Q::new("small.example", 1)).await.rcode != 0 {
+        assert!(std::time::Instant::now() < deadline, "the device stays refused");
+    }
+}
+
+/// Replies that wait for a client which doesn't read them count for its device's queries in flight: they
+/// would fill the edge's memory, up to 64 KiB each. Once the client is gone, the device is answered again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unread_replies_count_for_the_devices_queries_in_flight() {
+    use tokio::io::AsyncWriteExt as _;
+    let up = big_upstream().await;
+    let mut cfg = one_upstream(&up, "tcp");
+    cfg["limits"] = json!({"client_qps": 100000, "client_inflight": 2});
+    let env = start(cfg, |_| {}).await;
+    let addr = env.dns();
+    // The edge's own test query would take one of the device's places.
+    let edge = Arc::clone(env.edge());
+    let _no_self_test = hold_off_self_tests(&edge).await;
+    let mut unread = slow_reader(addr).await;
+    // The system takes some megabytes before replies wait in the edge. While the device is answered, at
+    // most one of its two places is taken, so the next question reaches the upstream.
+    let mut sent = 0;
+    while !stays_refused(addr).await {
+        assert!(sent < 300, "{sent} replies wait unread");
+        unread.write_all(&big_question(sent)).await.unwrap();
+        sent += 1;
+        // And the small question, which is answered from the cache after the first time.
+        assert!(wait_until(T, || up.count() == sent + 1).await);
+    }
+    drop(unread);
+    answered_again(addr).await;
+    env.shutdown().await;
+}
+
+/// The same over HTTP/2, for a client that takes one byte of each reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unread_doh_replies_count_for_the_devices_queries_in_flight() {
+    let up = big_upstream().await;
+    let mut cfg = doh_config(json!({"up1": plain_upstream(&up, "tcp")}));
+    cfg["limits"] = json!({"client_qps": 100000, "client_inflight": 2});
+    let (env, c) = start_tls(cfg, "lan-doh", |_| {}).await;
+    // The edge's own test query would take one of the device's places.
+    let edge = Arc::clone(env.edge());
+    let _no_self_test = hold_off_self_tests(&edge).await;
+    let mut h2 = hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
+    h2.initial_stream_window_size(1);
+    let mut s = doh_conn_with(&h2, env.addr("lan-doh"), &c).await;
+    let mut unread = vec![];
+    for i in 0..2 {
+        let q = Q::new(&format!("n{i}.big.example"), 16).bytes();
+        let r = s.send_request(doh_post(None, whole(&q))).await.unwrap();
+        assert_eq!(r.status(), 200);
+        unread.push(r);
+    }
+    assert!(stays_refused(env.dns()).await);
+    drop((unread, s));
+    answered_again(env.dns()).await;
+    env.shutdown().await;
+}
+
+/// A client may send more queries at once over one connection than the 64 its device may have in flight, and read
+/// the answers as slowly as it likes: the edge reads on when there is room, and refuses none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_pipeline_is_answered_in_full() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    const QUERIES: usize = 200;
+    let up = big_upstream().await;
+    let mut cfg = one_upstream(&up, "tcp");
+    cfg["limits"] = json!({"client_qps": 100000, "client_inflight": 64});
+    let env = start(cfg, |_| {}).await;
+    // The edge's own test query would take one of the device's places.
+    let edge = Arc::clone(env.edge());
+    let _no_self_test = hold_off_self_tests(&edge).await;
+    let mut client = slow_reader(env.dns()).await;
+    let questions: Vec<u8> = (0..QUERIES).flat_map(big_question).collect();
+    client.write_all(&questions).await.unwrap();
+    for n in 0..QUERIES {
+        let len = tokio::time::timeout(T, client.read_u16()).await.unwrap().unwrap();
+        let mut reply = vec![0; usize::from(len)];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(parse(&reply).rcode, 0, "reply {n}");
+    }
+    env.shutdown().await;
+}
+
 /// Issue #174: a flush isn't undone by work already in flight. A query after the flush doesn't
 /// join the upstream query started before it, and that query's answer, arriving after the flush,
 /// isn't cached: later queries keep getting the answer fetched after the flush.
@@ -5407,6 +5539,16 @@ async fn a_client_that_never_reads_loses_its_connection() {
 type DohBody = http_body_util::combinators::BoxBody<bytes::Bytes, std::convert::Infallible>;
 
 async fn doh_conn(addr: std::net::SocketAddr, ca: &str) -> hyper::client::conn::http2::SendRequest<DohBody> {
+    let h2 = hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
+    doh_conn_with(&h2, addr, ca).await
+}
+
+/// [`doh_conn`] with the client's own settings.
+async fn doh_conn_with(
+    h2: &hyper::client::conn::http2::Builder<hyper_util::rt::TokioExecutor>,
+    addr: std::net::SocketAddr,
+    ca: &str,
+) -> hyper::client::conn::http2::SendRequest<DohBody> {
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let tls = tokio_rustls::TlsConnector::from(client_tls(ca, &[b"h2"]))
         .connect(
@@ -5415,10 +5557,7 @@ async fn doh_conn(addr: std::net::SocketAddr, ca: &str) -> hyper::client::conn::
         )
         .await
         .unwrap();
-    let (s, conn) = hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-        .handshake(hyper_util::rt::TokioIo::new(tls))
-        .await
-        .unwrap();
+    let (s, conn) = h2.handshake(hyper_util::rt::TokioIo::new(tls)).await.unwrap();
     tokio::spawn(conn);
     s
 }
