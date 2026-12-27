@@ -401,6 +401,14 @@ mod tests {
         assert_eq!(reason(&c, "a").as_deref(), Some("slow"));
     }
 
+    /// A query that waits as long as its reads take: only a hang uses this up.
+    fn patient(cold: &Cold) -> ColdBudget<'_> {
+        ColdBudget {
+            cold,
+            left_us: AtomicU64::new(60_000_000),
+        }
+    }
+
     /// Polls until no read is in flight.
     async fn drained(cold: &Cold) {
         for _ in 0..2000 {
@@ -415,8 +423,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_query_waits_on_cold_reads_for_its_budget_and_no_longer() {
         let (cold, _c) = cold(100, 1000);
-        let budget = ColdBudget::new(&cold);
+        // One that ends takes its own time of the budget, not the rest.
+        let budget = patient(&cold);
         assert_eq!(budget.read(|| 7).await, Ok(7));
+        assert_eq!(budget.read(|| 8).await, Ok(8));
+        let budget = ColdBudget::new(&cold);
         // A read that doesn't return in time: the query goes on.
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         assert_eq!(
@@ -444,7 +455,7 @@ mod tests {
         assert_eq!(started.load(Relaxed), 0);
         assert_eq!(cold.gate.in_flight(), 1);
         // Another query has its own budget; the abandoned read still holds its slot.
-        assert_eq!(ColdBudget::new(&cold).read(|| 2).await, Ok(2));
+        assert_eq!(patient(&cold).read(|| 2).await, Ok(2));
         assert_eq!(cold.gate.in_flight(), 1);
         drop(tx);
         drained(&cold).await;
@@ -491,6 +502,6 @@ mod tests {
         // The drive answers again: the slots come back and reads work.
         drop(tx);
         drained(&cold).await;
-        assert_eq!(ColdBudget::new(&cold).read(|| 3).await, Ok(3));
+        assert_eq!(patient(&cold).read(|| 3).await, Ok(3));
     }
 }
