@@ -216,7 +216,7 @@ pub fn psl_private_key(bundle: &str, feed: &str) -> String {
 /// Cancelling rules a grouped cross-feed cancellation warning previews (the full list: the API).
 pub const CANCEL_PREVIEW: usize = 5;
 
-/// Bytes of a previewed rule's text the warning keeps.
+/// Bytes of a rule's text that a warning or a scan's sample keeps: a line can be 64 KiB long.
 const PREVIEW_RULE_BYTES: usize = 512;
 /// The length a refused build's message gives each of [`left_out_sample`]'s rules: the message has
 /// 1,000 bytes for all of it.
@@ -1488,7 +1488,11 @@ fn render_sample(c: &rusqlite::Connection, view: &View<'_>, rows: &[&Row]) -> Re
                 .and_then(Option::as_ref)
                 .map(|x| x.0.as_str())
                 .unwrap_or("");
-            format!("{raw} ({})", r.feed)
+            format!(
+                "{} ({})",
+                crate::util::sanitize_for_message(raw, PREVIEW_RULE_BYTES),
+                r.feed
+            )
         })
         .collect())
 }
@@ -2091,6 +2095,7 @@ pub fn apply(
                 &f.identity.ident(),
             )?
             .unwrap_or_default();
+        let raw = crate::util::sanitize_for_message(&raw, PREVIEW_RULE_BYTES);
         let mut detail = json!({
             "bundle": bundle, "feed": f.identity.feed, "rule": raw, "line": line, "identity": f.identity,
         });
