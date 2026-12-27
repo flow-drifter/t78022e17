@@ -6,9 +6,9 @@ CodeQL runs as two jobs in `.github/workflows/codeql.yml`, `CodeQL (rust)` and `
 (javascript-typescript)`, with the `security-and-quality` queries
 (`.github/codeql/codeql-config.yml`). Both languages are scanned on pushes to `main`, weekly,
 and on manual runs that select application CodeQL. They don't run on PRs: across the
-first PR scans, none found anything the scan of `main` hadn't. The `fuzz/` workspaces are
-excluded: they are test harnesses, and loading their ten Cargo manifests took minutes of every
-Rust scan. A third job, `CodeQL (rust, fuzz workspaces)`, runs the same suite on pushes to
+first PR scans, none found anything the scan of `main` hadn't. The examples in `scripts/semgrep/`
+are excluded, as they hold mistakes on purpose, and so are the `fuzz/` workspaces: they are test
+harnesses, and loading their ten Cargo manifests took minutes of every Rust scan. A third job, `CodeQL (rust, fuzz workspaces)`, runs the same suite on pushes to
 `main`, weekly, and on manual runs that select fuzz CodeQL. It uses its own category
 (`/language:rust/fuzz`), reporting only alerts in `fuzz/` (`.github/codeql/codeql-fuzz-config.yml`)
 so the crates they call aren't reported twice. Results appear under **Security → Code scanning**.
