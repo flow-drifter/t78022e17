@@ -378,11 +378,13 @@ impl World {
             a.most = now + a.ttl + grace;
             let Some(out) = waits.now_or_never() else { continue };
             a.waits = None;
-            // An answer whose entry the helper refused leaves without it, and doesn't say so.
+            // An answer whose entry the helper refused leaves without it, and doesn't say so: the map
+            // then counts none for it, though an allow may hold the pair open meanwhile.
             let held = |exp: &u64| exp + SLACK >= a.at + a.ttl;
             let k = pkey_of(a.ip, a.dst);
             let given = !self.lossy
-                || self.kernel.get(&k).is_some_and(held) && self.c.live_exp(&k).as_ref().is_some_and(held);
+                || self.kernel.get(&k).is_some_and(held)
+                    && self.c.shadow().live(&k, now).is_some_and(|e| held(&e.dns_exp));
             if !out.servfail() && !out.late && given {
                 a.least = a.at + a.ttl;
             }
@@ -483,6 +485,8 @@ async fn any_order_of_changes_leaves_the_kernel_as_the_map() {
 #[tokio::test(start_paused = true)]
 async fn any_order_of_changes_and_lost_ops_is_put_right_by_reconciles() {
     all(1000..1400, true).await;
+    // The helper refuses an answer's entry while an allow holds the pair open, which then ends.
+    all(18348..18349, true).await;
 }
 
 async fn all(seeds: std::ops::Range<u64>, lossy: bool) {
