@@ -1145,13 +1145,14 @@ describe("nested dependency creation isolates child forms from parent forms", ()
       within(proxyDialog).getByText("Client certificate failed X.509 decode.", { selector: ".field-error" }),
     ).toBeInTheDocument();
 
-    // Fixing TLS server name clears its field error, and retry succeeds with warning surfaced in toast.
+    // Fixing TLS server name clears its field error, and retry succeeds with Core's warning shown.
     fireEvent.change(within(proxyDialog).getByLabelText("TLS server name"), { target: { value: "relay.corp.example" } });
     expect(within(proxyDialog).queryByText("TLS server name must be a valid DNS hostname.")).not.toBeInTheDocument();
     fireEvent.click(within(proxyDialog).getByRole("button", { name: "Create proxy" }));
 
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create proxy" })).not.toBeInTheDocument());
-    expect(await screen.findByText(/Proxy created with warning:.*has no local value/i)).toBeInTheDocument();
+    expect(await screen.findByText('Proxy "Relay Proxy" saved with a warning')).toBeInTheDocument();
+    expect(screen.getByText(/has no local value/i)).toBeInTheDocument();
     expect(screen.getByRole("combobox", { name: "Outbound proxy" })).toHaveTextContent("Relay Proxy");
     expect(proxies).toHaveLength(1);
     expect(proxies[0]).toMatchObject({
@@ -1351,7 +1352,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     expect(screen.queryByLabelText("gw-gone (missing)")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
 
-    expect(await screen.findByText("Proxy saved with warning")).toBeInTheDocument();
+    expect(await screen.findByText(/^Proxy ".*" saved with a warning$/)).toBeInTheDocument();
     expect(screen.getByText(/reachable_from names no edge "gw-gone"/i)).toBeInTheDocument();
     expect(lastPutBody).toMatchObject({
       id: "px-sel",
@@ -1360,7 +1361,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
 
     // Dismissing the warning banner clears it.
     fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
-    expect(screen.queryByText("Proxy saved with warning")).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Proxy ".*" saved with a warning$/)).not.toBeInTheDocument();
 
     // Standalone creation with warnings carries the persistent banner onto the created proxy inspector.
     fireEvent.click(screen.getByRole("link", { name: /New proxy/i }));
@@ -1368,7 +1369,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     fireEvent.change(screen.getByLabelText("IP address and port"), { target: { value: "192.0.2.41:443" } });
     fireEvent.click(screen.getByRole("button", { name: "Create proxy" }));
 
-    expect(await screen.findByText("Proxy saved with warning")).toBeInTheDocument();
+    expect(await screen.findByText(/^Proxy ".*" saved with a warning$/)).toBeInTheDocument();
     expect(screen.getByText(/Proxy secret "empty-pass" has no local value/i)).toBeInTheDocument();
   });
 
@@ -1682,17 +1683,12 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     );
     fireEvent.click(within(warnChild).getByRole("button", { name: "Create trust store" }));
 
-    // Warning confirmation stays visible (distinct from error alerts), new store is already selected, and parent was not written.
-    const statusBanner = await within(warnChild).findByRole("status");
-    expect(within(statusBanner).getByText("Trust store created with certificate warnings")).toBeInTheDocument();
-    expect(within(statusBanner).getByText(/CN=Expiring Imported CA/)).toBeInTheDocument();
-    expect(within(warnChild).queryByText("Could not create trust store")).not.toBeInTheDocument();
-    expect(within(warnChild).queryByRole("button", { name: "Create trust store" })).not.toBeInTheDocument();
+    // The dialog closes, Core's warning shows in the shell, and the parent was not written.
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument());
+    expect(screen.getByText('Trust store "Expiring Imported CA" saved with a warning')).toBeInTheDocument();
+    expect(screen.getByText(/CN=Expiring Imported CA/)).toBeInTheDocument();
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/trust-stores")).toHaveLength(1);
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/upstreams")).toHaveLength(0);
-
-    fireEvent.click(within(warnChild).getByRole("button", { name: "Done" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument());
 
     expect(within(parentDialog).getByRole("combobox", { name: "Trust store" })).toHaveTextContent("Expiring Imported CA");
     expect(within(parentDialog).getByLabelText<HTMLInputElement>("Name").value).toBe("Branch DoT");

@@ -98,12 +98,8 @@ import {
   InspectorErrorState,
   LiveDeleteSection,
   LiveReferences,
-  SavedWarningsNote,
-  outcomeWarningMessages,
 } from "./references";
 import { isResourceConflict, mapWriteError } from "./write-feedback";
-
-const pendingCreateWarnings = new Map<string, string[]>();
 
 function comparableLookupStored(raw: unknown): Record<string, unknown> {
   // Exclude volatile server-managed fields updated asynchronously by self-tests or cache flushes.
@@ -1005,8 +1001,6 @@ function LookupSettingsForm({
   provider,
   resolved,
   onReloadResolved,
-  savedWarnings,
-  onSavedWarnings,
   modules,
   modulesState,
   groups,
@@ -1023,8 +1017,6 @@ function LookupSettingsForm({
   provider: LookupProviderDef;
   resolved: ResolvedView;
   onReloadResolved: () => void;
-  savedWarnings: readonly string[];
-  onSavedWarnings: (warnings: string[]) => void;
   modules: LookupModuleInfo[];
   modulesState?: LookupChoiceQueryState;
   groups: UpstreamGroupDef[];
@@ -1109,7 +1101,7 @@ function LookupSettingsForm({
     const baseSnapshot = editBase?.stored ?? comparableLookupStored(resolved.stored);
     try {
       const body = buildLookupPayload(providerId, draft);
-      const outcome = await saveProvider.mutateAsync({
+      await saveProvider.mutateAsync({
         id: providerId,
         body,
         flags: draft.clearCachedOnSave ? { clear_cached_verdicts: true } : undefined,
@@ -1127,10 +1119,8 @@ function LookupSettingsForm({
             },
         over: overwrite ? (current) => overIntent(editBase?.body, body, current, LOOKUP_PROVIDER_LAYERS) : undefined,
       });
-      const warnings = outcomeWarningMessages(outcome);
-      onSavedWarnings(warnings);
       resetDraft();
-      notify(warnings.length > 0 ? "Lookup provider saved with warnings" : "Lookup provider saved");
+      notify("Lookup provider saved");
     } catch (e) {
       const mapped = mapWriteError(e);
       if (mapped.staleEntity) {
@@ -1167,7 +1157,6 @@ function LookupSettingsForm({
         )
       }
     >
-      <SavedWarningsNote warnings={savedWarnings} title="Saved with warnings" onDismiss={() => onSavedWarnings([])} />
       <div className="field">
         <label htmlFor="lookup-name">Name</label>
         <input
@@ -1331,12 +1320,8 @@ function NewLookupProviderDialog({
     }
     const createdId = generatedId;
     try {
-      const outcome = await saveProvider.mutateAsync({ body: buildLookupPayload(createdId, draft) });
-      const warnings = outcomeWarningMessages(outcome);
-      if (warnings.length > 0) {
-        pendingCreateWarnings.set(createdId, warnings);
-      }
-      notify(warnings.length > 0 ? "Lookup provider created with warnings" : "Lookup provider created");
+      await saveProvider.mutateAsync({ body: buildLookupPayload(createdId, draft) });
+      notify("Lookup provider created");
       resetForm();
       onOpenChange(false);
       onCreated(createdId);
@@ -1751,11 +1736,6 @@ export function LiveLookupInspector({
   const [flushError, setFlushError] = useState("");
   const [edgeFlushOps, setEdgeFlushOps] = useState<Record<string, EdgeFlushOp>>({});
   const [flushingEdges, setFlushingEdges] = useState<Set<string>>(() => new Set());
-  const [savedWarnings, setSavedWarnings] = useState<string[]>(() => {
-    const initial = pendingCreateWarnings.get(providerId) ?? [];
-    pendingCreateWarnings.delete(providerId);
-    return initial;
-  });
 
   const provider = providersQuery.data?.find((p) => p.id === providerId);
   const providerNames = useMemo(
@@ -1862,7 +1842,6 @@ export function LiveLookupInspector({
             </>
           )}
         </Identity>
-        <SavedWarningsNote warnings={savedWarnings} title="Saved with warnings" onDismiss={() => setSavedWarnings([])} />
         {statusQuery.error && (
           <Note
             severity="warning"
@@ -1946,8 +1925,6 @@ export function LiveLookupInspector({
             void resolvedQuery.refetch();
             void providersQuery.refetch();
           }}
-          savedWarnings={savedWarnings}
-          onSavedWarnings={setSavedWarnings}
           modules={modulesQuery.data ?? []}
           modulesState={toChoiceState(modulesQuery)}
           groups={groupsQuery.data ?? []}

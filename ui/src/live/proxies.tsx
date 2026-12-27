@@ -41,7 +41,6 @@ import {
   LiveDeleteSection,
   LiveReferences,
   ResourceAlertsSection,
-  SavedWarningsNote,
   alertDetailString,
   buildSecretOptions,
   buildStoreOptions,
@@ -510,15 +509,6 @@ function extractProxyWriteErrors(
   return { fields, bannerMessage: mapped.message };
 }
 
-function formatProxySaveNotice(warnings: readonly Issue[], isNew: boolean, isNested: boolean): string {
-  if (warnings.length === 0) return isNew ? "Proxy created" : "Proxy saved";
-  if (isNested) {
-    const summary = warnings.map((w) => escapeControl(w.message)).join(" ");
-    return `Proxy created with warning${warnings.length === 1 ? "" : "s"}: ${summary}`;
-  }
-  return isNew ? "Proxy created with warnings" : "Proxy saved with warnings";
-}
-
 function ProxyGatewayAccessFields({
   draft,
   initialEdgeMode,
@@ -746,7 +736,7 @@ export function ProxyForm({
   edgesRequired?: boolean;
   formClassName?: string;
   isActive?: () => boolean;
-  onSaved: (id: string, warnings: readonly Issue[]) => void;
+  onSaved?: (id: string) => void;
   onCancel: () => void;
 }>) {
   const { notify } = useLiveSession();
@@ -871,20 +861,19 @@ export function ProxyForm({
     const mine = validated.body;
     submittingRef.current = true;
     try {
-      const outcome = await saveProxy.mutateAsync({
+      await saveProxy.mutateAsync({
         id: existing?.id,
         body: mine,
         base: baseProxy,
         over: overwrite ? (current) => proxyOver(baseProxy ?? current, mine, current) : undefined,
       });
       if (!stillActive()) return;
-      const warnings: Issue[] = Array.isArray(outcome.warnings) ? outcome.warnings : [];
       setEditState(null);
       setFieldErrors({});
       setSaveError("");
       setStaleEntity(null);
-      notify(formatProxySaveNotice(warnings, isNew, Boolean(formClassName)));
-      onSaved(validated.body.id, warnings);
+      notify(isNew ? "Proxy created" : "Proxy saved");
+      onSaved?.(validated.body.id);
     } catch (e) {
       if (stillActive()) handleSaveError(e);
     } finally {
@@ -1178,7 +1167,6 @@ function ProxyReachabilityTestSection({ proxyId }: Readonly<{ proxyId: string }>
   );
 }
 
-const pendingProxyWarnings = new Map<string, readonly Issue[]>();
 
 export function LiveProxyInspector({
   proxyId,
@@ -1198,18 +1186,6 @@ export function LiveProxyInspector({
   const openAlertsQuery = useOpenAlerts();
   const refsQuery = useReferences("proxy", proxyId, proxyId !== CREATE_ID);
   const deleteProxy = useDeleteEntity("proxies");
-  const [savedWarnings, setSavedWarnings] = useState<{ proxyId: string; warnings: readonly Issue[] } | null>(() => {
-    if (proxyId === CREATE_ID) return null;
-    const carried = pendingProxyWarnings.get(proxyId);
-    return carried && carried.length > 0 ? { proxyId, warnings: carried } : null;
-  });
-
-  useEffect(() => {
-    if (proxyId !== CREATE_ID) {
-      pendingProxyWarnings.delete(proxyId);
-    }
-  }, [proxyId]);
-
   if (proxyId === CREATE_ID) {
     return (
       <>
@@ -1222,14 +1198,7 @@ export function LiveProxyInspector({
         <div className="panel-body">
           <div className="tab-body">
             <ProxyForm
-              onSaved={(id, warnings) => {
-                if (warnings.length > 0) {
-                  pendingProxyWarnings.set(id, warnings);
-                } else {
-                  pendingProxyWarnings.delete(id);
-                }
-                go("proxies", id);
-              }}
+              onSaved={(id) => go("proxies", id)}
               onCancel={dismiss}
             />
           </div>
@@ -1240,7 +1209,6 @@ export function LiveProxyInspector({
 
   const proxy = proxiesQuery.data?.find((p) => p.id === proxyId);
   const matchingAlerts = alertsForProxy(openAlertsQuery.data ?? [], proxyId);
-  const activeWarnings = savedWarnings?.proxyId === proxyId ? savedWarnings.warnings : [];
 
   async function handleDelete() {
     await deleteProxy.mutateAsync(proxyId);
@@ -1314,33 +1282,23 @@ export function LiveProxyInspector({
     );
 
     return (
-      <>
-        <SavedWarningsNote
-          warnings={activeWarnings.map((w) => w.message)}
-          title={activeWarnings.length === 1 ? "Proxy saved with warning" : "Proxy saved with warnings"}
-          onDismiss={() => setSavedWarnings(null)}
-        />
-        <Panels
-          tab={tab}
-          setTab={setTab}
-          items={[
-            { label: "Overview", content: overview },
-            {
-              label: "Settings",
-              content: (
-                <ProxyForm
-                  key={proxy.id}
-                  existing={proxy}
-                  onSaved={(id, warnings) =>
-                    setSavedWarnings(warnings.length > 0 ? { proxyId: id, warnings } : null)
-                  }
-                  onCancel={dismiss}
-                />
-              ),
-            },
-          ]}
-        />
-      </>
+      <Panels
+        tab={tab}
+        setTab={setTab}
+        items={[
+          { label: "Overview", content: overview },
+          {
+            label: "Settings",
+            content: (
+              <ProxyForm
+                key={proxy.id}
+                existing={proxy}
+                onCancel={dismiss}
+              />
+            ),
+          },
+        ]}
+      />
     );
   }
 

@@ -20,6 +20,7 @@ import {
 import { diagLogWords } from "@/features/edges/facts";
 import { formatBytes } from "@/lib/format";
 import { escapeControl, escapeControlKeepLines } from "@/lib/text";
+import { isComposingKey } from "../../console/keyboard";
 import { Choice, ListSearch, Note, State, Toggle, alertTone, type ChoiceOption } from "../../console/primitives";
 import {
   diagEdgeRouteId,
@@ -259,7 +260,7 @@ function DiagnosticsToolbar({
     sourceRef.kind === "core" ? "Search messages or modules…" : "Search gateway messages…";
 
   function handleSearchKeyDown(e: KeyboardEvent<HTMLInputElement>) {
-    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+    if (e.key === "Enter" && !isComposingKey(e.nativeEvent)) {
       e.preventDefault();
       onTermSubmit();
     }

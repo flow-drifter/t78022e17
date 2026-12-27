@@ -329,10 +329,10 @@ describe("profile routing dependencies, nested upstream group create, and warnin
     expect(screen.getByText(/open no firewall entry/i)).toBeInTheDocument();
     expect(screen.getByText(/at most 890 seconds/i)).toBeInTheDocument();
 
-    // Creating redirects to Overview and shows deduplicated Core Outcome.warnings in a non-error <output>.
+    // Creating redirects to Overview and shows deduplicated Core Outcome.warnings, not as an error.
     fireEvent.click(screen.getByRole("button", { name: "Create profile" }));
-    const warningNotice = await screen.findByText(/Profile created with 2 warnings/i);
-    expect(warningNotice.closest("output")).not.toBeNull();
+    const warningNotice = await screen.findByText('Profile "Blocktest" saved with 2 warnings');
+    expect(warningNotice.closest('[role="alert"]')).toBeNull();
     expect(screen.getAllByText(/Lookup timeout exceeds before_answer_budget_ms/i)).toHaveLength(1);
     expect(screen.getByText(/Two before-answer lookups share overlapping bundle restrictions/i)).toBeInTheDocument();
 
@@ -342,12 +342,12 @@ describe("profile routing dependencies, nested upstream group create, and warnin
     fireEvent.change(editName, { target: { value: "Blocktest 2" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Profile saved")).toBeInTheDocument();
-    expect(await screen.findByText(/Profile saved with 1 warning/i)).toBeInTheDocument();
+    expect(await screen.findByText('Profile "Blocktest 2" saved with a warning')).toBeInTheDocument();
     expect(screen.getByText(/Blocked reply TTL 1200s exceeds the 890s edge cap/i)).toBeInTheDocument();
 
     updateReturnsWarnings = false;
     fireEvent.change(screen.getByLabelText("Profile name"), { target: { value: "Blocktest Clean" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    await waitFor(() => expect(screen.queryByText(/Profile saved with 1 warning/i)).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByText(/saved with a warning/i)).not.toBeInTheDocument());
   });
 });

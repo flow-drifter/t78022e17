@@ -2668,10 +2668,6 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
     width: 100%;
     border: 0;
   }
-  .session-banners {
-    top: calc(var(--bar) + var(--nav-height) + 8px);
-  }
-
   .inspecting .workspace {
     visibility: hidden;
   }
@@ -4634,7 +4630,7 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
 }
 .session-banners {
   position: fixed;
-  top: calc(var(--bar) + 8px);
+  top: calc(var(--bar) + var(--nav-height, 0px) + 8px);
   left: var(--pad);
   right: var(--pad);
   max-width: 560px;
@@ -4652,6 +4648,15 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
 }
 .session-banners .note {
   margin: 0;
+}
+.session-banners .save-warnings {
+  display: grid;
+  gap: 8px;
+  max-height: 40vh;
+  overflow: auto;
+}
+.session-banners .save-warnings:empty {
+  box-shadow: none;
 }
 .live-banner-actions {
   display: flex;

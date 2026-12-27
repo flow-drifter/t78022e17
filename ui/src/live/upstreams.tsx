@@ -90,10 +90,7 @@ import {
   InspectorErrorState,
   LiveDeleteSection,
   LiveReferences,
-  SavedWarningsNote,
   buildStoreOptions,
-  formatSavedNotice,
-  outcomeWarningMessages,
 } from "./references";
 import { mapWriteError } from "./write-feedback";
 
@@ -939,14 +936,12 @@ function UpstreamFields({
 
 function useSaveNotices() {
   const [saveError, setSaveError] = useState("");
-  const [savedWarnings, setSavedWarnings] = useState<string[]>([]);
   const [staleEntity, setStaleEntity] = useState<StaleEntity | null>(null);
   function clearSaveNotices() {
     setSaveError("");
-    setSavedWarnings([]);
     setStaleEntity(null);
   }
-  return { saveError, setSaveError, savedWarnings, setSavedWarnings, staleEntity, setStaleEntity, clearSaveNotices };
+  return { saveError, setSaveError, staleEntity, setStaleEntity, clearSaveNotices };
 }
 
 function UpstreamSettingsForm({
@@ -983,8 +978,7 @@ function UpstreamSettingsForm({
   const [presetProblemOverride, setPresetProblemOverride] = useState<string | null | undefined>(undefined);
   const [previewError, setPreviewError] = useState("");
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-  const { saveError, setSaveError, savedWarnings, setSavedWarnings, staleEntity, setStaleEntity, clearSaveNotices } =
-    useSaveNotices();
+  const { saveError, setSaveError, staleEntity, setStaleEntity, clearSaveNotices } = useSaveNotices();
   const operators = useMemo(() => knownOperators(upstreams), [upstreams]);
   const draft = draftOverride ?? initialDraft;
   const preview = previewOverride ?? asRecord(resolved.effective);
@@ -1081,13 +1075,11 @@ function UpstreamSettingsForm({
     setPreviewError("");
     setFieldErrors({});
     setSaveError("");
-    setSavedWarnings([]);
     setStaleEntity(null);
   }
 
   async function applySave(overwrite: boolean) {
     setSaveError("");
-    setSavedWarnings([]);
     setFieldErrors({});
     setStaleEntity(null);
     if (!draft.name.trim()) {
@@ -1113,7 +1105,7 @@ function UpstreamSettingsForm({
     const body = buildUpstreamPayload(upstreamId, draft) as unknown as UpstreamDef;
     const base = editBase;
     try {
-      const outcome = await saveUpstream.mutateAsync({
+      await saveUpstream.mutateAsync({
         id: upstreamId,
         body,
         check:
@@ -1129,15 +1121,13 @@ function UpstreamSettingsForm({
             : undefined,
         over: overwrite ? (current) => overIntent(base?.body, body, current, UPSTREAM_LAYERS) : undefined,
       });
-      const warnings = outcomeWarningMessages(outcome);
       previewTask.cancel();
       setDraftOverride(null);
       setEditBase(null);
       setPreviewOverride(null);
       setPresetProblemOverride(undefined);
       setPreviewError("");
-      setSavedWarnings(warnings);
-      notify(formatSavedNotice("Upstream saved", warnings));
+      notify("Upstream saved");
     } catch (e) {
       const mapped = mapWriteError(e);
       if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
@@ -1151,70 +1141,67 @@ function UpstreamSettingsForm({
   }
 
   return (
-    <>
-      <SavedWarningsNote warnings={savedWarnings} onDismiss={() => setSavedWarnings([])} />
-      <InlineEdit
-        noValidate
-        dirty={dirty}
-        error={saveError}
-        cancel={resetForm}
-        saving={saveUpstream.isPending}
-        apply={() => applySave(false)}
-        footerNote={
-          staleEntity && (
-            <EntityConflictBanner
-              title="Upstream changed elsewhere"
-              message={staleEntity.message}
-              busy={saveUpstream.isPending}
-              onReload={() => {
-                resetForm();
-                onReload();
-              }}
-              onOverwrite={() => void applySave(true).catch((err: unknown) => setSaveError(errorMessage(err)))}
-            />
-          )
-        }
-      >
-        <div className="field">
-          <label htmlFor="upstream-name">Name</label>
-          <input
-            id="upstream-name"
-            aria-label="Name"
-            required
-            value={draft.name}
-            onChange={(e) => {
-              snapshotBaseIfClean();
-              clearSaveNotices();
-              setFieldErrors((prev) => clearErrorKeys(prev, ["name"]));
-              setDraftOverride({ ...draft, name: e.target.value });
+    <InlineEdit
+      noValidate
+      dirty={dirty}
+      error={saveError}
+      cancel={resetForm}
+      saving={saveUpstream.isPending}
+      apply={() => applySave(false)}
+      footerNote={
+        staleEntity && (
+          <EntityConflictBanner
+            title="Upstream changed elsewhere"
+            message={staleEntity.message}
+            busy={saveUpstream.isPending}
+            onReload={() => {
+              resetForm();
+              onReload();
             }}
+            onOverwrite={() => void applySave(true).catch((err: unknown) => setSaveError(errorMessage(err)))}
           />
-          {fieldErrors.name && (
-            <span className="field-error" role="alert">
-              {fieldErrors.name}
-            </span>
-          )}
-        </div>
-        <PresetParamControls
-          preset={draft.preset}
-          presets={presets}
-          presetProblem={presetProblem}
-          presetError={fieldErrors.preset}
-          previewError={previewError}
-          onRetryPreview={draft.preset ? () => refreshPreview(draft) : undefined}
-          onChange={handlePresetChange}
+        )
+      }
+    >
+      <div className="field">
+        <label htmlFor="upstream-name">Name</label>
+        <input
+          id="upstream-name"
+          aria-label="Name"
+          required
+          value={draft.name}
+          onChange={(e) => {
+            snapshotBaseIfClean();
+            clearSaveNotices();
+            setFieldErrors((prev) => clearErrorKeys(prev, ["name"]));
+            setDraftOverride({ ...draft, name: e.target.value });
+          }}
         />
-        <UpstreamFields
-          draft={draft}
-          effective={preview}
-          fieldErrors={fieldErrors}
-          operators={operators}
-          trustStores={trustStores}
-          onPatchOverrides={handlePatchOverrides}
-          onResetField={handleResetField}
-        />
-      </InlineEdit>
-    </>
+        {fieldErrors.name && (
+          <span className="field-error" role="alert">
+            {fieldErrors.name}
+          </span>
+        )}
+      </div>
+      <PresetParamControls
+        preset={draft.preset}
+        presets={presets}
+        presetProblem={presetProblem}
+        presetError={fieldErrors.preset}
+        previewError={previewError}
+        onRetryPreview={draft.preset ? () => refreshPreview(draft) : undefined}
+        onChange={handlePresetChange}
+      />
+      <UpstreamFields
+        draft={draft}
+        effective={preview}
+        fieldErrors={fieldErrors}
+        operators={operators}
+        trustStores={trustStores}
+        onPatchOverrides={handlePatchOverrides}
+        onResetField={handleResetField}
+      />
+    </InlineEdit>
   );
 }
 
@@ -1350,9 +1337,8 @@ function NewUpstreamDialog({
     }
     const body = buildUpstreamPayload(computedId, { name, preset, overrides }) as unknown as UpstreamDef;
     try {
-      const outcome = await saveUpstream.mutateAsync({ body });
-      const warnings = outcomeWarningMessages(outcome);
-      notify(formatSavedNotice("Upstream created", warnings));
+      await saveUpstream.mutateAsync({ body });
+      notify("Upstream created");
       resetForm();
       onOpenChange(false);
       onCreated(computedId);
@@ -2536,8 +2522,7 @@ function GroupSettingsForm({
   const [presetProblemOverride, setPresetProblemOverride] = useState<string | null | undefined>(undefined);
   const [previewError, setPreviewError] = useState("");
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-  const { saveError, setSaveError, savedWarnings, setSavedWarnings, staleEntity, setStaleEntity, clearSaveNotices } =
-    useSaveNotices();
+  const { saveError, setSaveError, staleEntity, setStaleEntity, clearSaveNotices } = useSaveNotices();
   const standaloneUpstreams = useMemo(() => upstreams.filter((u) => !u.owner), [upstreams]);
   const draft = draftOverride ?? initialDraft;
   const effective = effectiveOverride ?? asRecord(resolved.effective);
@@ -2615,7 +2600,6 @@ function GroupSettingsForm({
     setPreviewError("");
     setFieldErrors({});
     setSaveError("");
-    setSavedWarnings([]);
     setStaleEntity(null);
   }
 
@@ -2640,7 +2624,6 @@ function GroupSettingsForm({
 
   async function applySave(overwrite: boolean) {
     setSaveError("");
-    setSavedWarnings([]);
     setFieldErrors({});
     setStaleEntity(null);
     if (!draft.name.trim()) {
@@ -2695,7 +2678,7 @@ function GroupSettingsForm({
     const body = buildGroupPayload(groupId, finalDraft) as unknown as UpstreamGroupDef;
     const base = editBase;
     try {
-      const outcome = await saveGroup.mutateAsync({
+      await saveGroup.mutateAsync({
         id: groupId,
         body,
         check:
@@ -2711,15 +2694,13 @@ function GroupSettingsForm({
             : undefined,
         over: overwrite ? (current) => overIntent(base?.body, body, current, UPSTREAM_GROUP_LAYERS) : undefined,
       });
-      const warnings = outcomeWarningMessages(outcome);
       previewTask.cancel();
       setDraftOverride(null);
       setEditBase(null);
       setEffectiveOverride(null);
       setPresetProblemOverride(undefined);
       setPreviewError("");
-      setSavedWarnings(warnings);
-      notify(formatSavedNotice("Upstream group saved", warnings));
+      notify("Upstream group saved");
     } catch (e) {
       const mapped = mapWriteError(e);
       if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
@@ -2733,68 +2714,65 @@ function GroupSettingsForm({
   }
 
   return (
-    <>
-      <SavedWarningsNote warnings={savedWarnings} onDismiss={() => setSavedWarnings([])} />
-      <InlineEdit
-        noValidate
-        dirty={dirty}
-        error={saveError}
-        cancel={resetForm}
-        saving={saveGroup.isPending}
-        apply={() => applySave(false)}
-        footerNote={
-          staleEntity && (
-            <EntityConflictBanner
-              title="Upstream group changed elsewhere"
-              message={staleEntity.message}
-              busy={saveGroup.isPending}
-              onReload={() => {
-                resetForm();
-                onReload();
-              }}
-              onOverwrite={() => void applySave(true).catch((err: unknown) => setSaveError(errorMessage(err)))}
-            />
-          )
-        }
-      >
-        <div className="field">
-          <label htmlFor="group-name">Name</label>
-          <input
-            id="group-name"
-            aria-label="Name"
-            required
-            value={draft.name}
-            onChange={(e) => updateDraft({ name: e.target.value })}
+    <InlineEdit
+      noValidate
+      dirty={dirty}
+      error={saveError}
+      cancel={resetForm}
+      saving={saveGroup.isPending}
+      apply={() => applySave(false)}
+      footerNote={
+        staleEntity && (
+          <EntityConflictBanner
+            title="Upstream group changed elsewhere"
+            message={staleEntity.message}
+            busy={saveGroup.isPending}
+            onReload={() => {
+              resetForm();
+              onReload();
+            }}
+            onOverwrite={() => void applySave(true).catch((err: unknown) => setSaveError(errorMessage(err)))}
           />
-          {fieldErrors.name && (
-            <span className="field-error" role="alert">
-              {fieldErrors.name}
-            </span>
-          )}
-        </div>
-        <GroupEditorFields
-          draft={draft}
-          effective={effective}
-          presetMembers={presetMembers}
-          presets={presets}
-          standaloneUpstreams={standaloneUpstreams}
-          allUpstreams={upstreams}
-          proxies={proxies}
-          edges={edges}
-          proxiesError={proxiesError}
-          onRetryProxies={onRetryProxies}
-          presetProblem={presetProblem}
-          previewError={previewError}
-          onRetryPreview={draft.preset ? () => refreshPreview(draft) : undefined}
-          fieldErrors={fieldErrors}
-          encryptedRequired={encryptedRequired}
-          coreRequired={coreRequired}
-          edgesRequired={edgesRequired}
-          onChange={updateDraft}
-          onPresetChange={handlePresetChange}
+        )
+      }
+    >
+      <div className="field">
+        <label htmlFor="group-name">Name</label>
+        <input
+          id="group-name"
+          aria-label="Name"
+          required
+          value={draft.name}
+          onChange={(e) => updateDraft({ name: e.target.value })}
         />
-      </InlineEdit>
-    </>
+        {fieldErrors.name && (
+          <span className="field-error" role="alert">
+            {fieldErrors.name}
+          </span>
+        )}
+      </div>
+      <GroupEditorFields
+        draft={draft}
+        effective={effective}
+        presetMembers={presetMembers}
+        presets={presets}
+        standaloneUpstreams={standaloneUpstreams}
+        allUpstreams={upstreams}
+        proxies={proxies}
+        edges={edges}
+        proxiesError={proxiesError}
+        onRetryProxies={onRetryProxies}
+        presetProblem={presetProblem}
+        previewError={previewError}
+        onRetryPreview={draft.preset ? () => refreshPreview(draft) : undefined}
+        fieldErrors={fieldErrors}
+        encryptedRequired={encryptedRequired}
+        coreRequired={coreRequired}
+        edgesRequired={edgesRequired}
+        onChange={updateDraft}
+        onPresetChange={handlePresetChange}
+      />
+    </InlineEdit>
   );
 }
 
@@ -3031,10 +3009,9 @@ export function UpstreamGroupCreateForm({
       }
 
       const body = buildGroupPayload(computedId, finalDraft) as unknown as UpstreamGroupDef;
-      const outcome = await saveGroup.mutateAsync({ body });
+      await saveGroup.mutateAsync({ body });
       if (!stillActive()) return;
-      const warnings = outcomeWarningMessages(outcome);
-      notify(formatSavedNotice("Upstream group created", warnings));
+      notify("Upstream group created");
       onCreated(computedId);
     } catch (err) {
       if (!stillActive()) return;

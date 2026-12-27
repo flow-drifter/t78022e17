@@ -2,6 +2,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { client, request, unwrap } from "../http";
 import { fetchAllPages } from "../entities";
+import { noteOutcome } from "../save-warnings";
 import type { EdgeDef, EdgeView, GrantAnswer, GrantBody, PendingEdge } from "../types";
 import { composedWrite, serialised, type Composed } from "./entities";
 import { qk } from "./keys";
@@ -59,7 +60,7 @@ export function usePendingEdges(refetchInterval?: number, enabled = true) {
 export function useRegisterEdge() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (body: EdgeDef) => unwrap(client.POST("/api/ui/v1/edges", { body })),
+    mutationFn: (body: EdgeDef) => noteOutcome("edges", () => unwrap(client.POST("/api/ui/v1/edges", { body }))),
     onSettled: async () => {
       void qc.cancelQueries({ queryKey: ["unifi"] }, { silent: true });
       await qc.invalidateQueries({ queryKey: qk.edges });
@@ -74,7 +75,9 @@ export function useApprovePendingEdge() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ fp, name }: { fp: string; name: string }) =>
-      unwrap(client.POST("/api/ui/v1/edges/pending/{fp}/approve", { params: { path: { fp } }, body: { name } })),
+      noteOutcome("edges", () =>
+        unwrap(client.POST("/api/ui/v1/edges/pending/{fp}/approve", { params: { path: { fp } }, body: { name } })),
+      ),
     onSettled: async () => {
       void qc.cancelQueries({ queryKey: ["unifi"] }, { silent: true });
       await qc.invalidateQueries({ queryKey: qk.edges });
@@ -101,7 +104,9 @@ export function useDeleteEdge() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (id: string) =>
-      serialised(`edges/${id}`, () => unwrap(client.DELETE("/api/ui/v1/edges/{id}", { params: { path: { id } } }))),
+      serialised(`edges/${id}`, () =>
+        noteOutcome("edges", () => unwrap(client.DELETE("/api/ui/v1/edges/{id}", { params: { path: { id } } }))),
+      ),
     onSettled: () => {
       void qc.cancelQueries({ queryKey: ["unifi"] }, { silent: true });
       void qc.cancelQueries({ queryKey: ["references"] }, { silent: true });
@@ -165,7 +170,7 @@ export function useEdgeMutation<V>(fn: (v: V) => Promise<unknown>, opts: { remov
  */
 export function saveEdgeComposed(id: string, compose: () => Promise<Composed<EdgeDef>>): Promise<unknown> {
   return serialised(`edges/${id}`, () =>
-    composedWrite(compose, (c) => unwrap(client.PUT("/api/ui/v1/edges/{id}", { params: { path: { id }, query: c.revision ? { base_revision: c.revision } : {} }, body: c.body }))),
+    composedWrite(compose, (c) => noteOutcome("edges", () => unwrap(client.PUT("/api/ui/v1/edges/{id}", { params: { path: { id }, query: c.revision ? { base_revision: c.revision } : {} }, body: c.body })))),
   );
 }
 

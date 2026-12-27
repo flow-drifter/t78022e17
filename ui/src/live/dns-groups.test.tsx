@@ -1673,7 +1673,7 @@ describe("live #1333 upstreams and upstream groups parity", () => {
     expect(screen.queryByText("Invalid route")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(savedGroups).toHaveLength(1));
-    expect(await screen.findByText("Saved with a warning")).toBeInTheDocument();
+    expect(await screen.findByText(/^Upstream group ".*" saved with a warning$/)).toBeInTheDocument();
     expect(screen.getAllByText(/Core warning: HTTP proxy may refuse port 853\./i).length).toBeGreaterThan(0);
 
     // 4. mTLS tunnel shows fixed destination advisory warning and Save succeeds surfacing Core's warning.

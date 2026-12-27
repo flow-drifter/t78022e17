@@ -312,7 +312,7 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
           return {
             id: "scope-1",
             entity: serverBundle,
-            warnings: [{ severity: "warning", code: "scope_dns_only", message: "Lookup scopes evaluate DNS rules only." }],
+            warnings: [{ severity: "warning", entity: "bundle", id: "scope-1", code: "scope_dns_only", message: "Lookup scopes evaluate DNS rules only." }],
           };
         },
       },

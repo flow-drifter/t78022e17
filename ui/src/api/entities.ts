@@ -1,5 +1,6 @@
 // Generic CRUD for the configuration entities of core.md §2 (api.md §7: REST CRUD per entity).
 import { client, request, unwrap } from "./http";
+import { noteOutcome } from "./save-warnings";
 import { withSubdomainsReview } from "./subdomains-review";
 import type {
   BundleDef,
@@ -89,12 +90,12 @@ export async function getEntity<K extends EntityKind>(kind: K, id: string, signa
 }
 
 export async function createEntity<K extends EntityKind>(kind: K, body: EntityTypes[K]): Promise<Outcome> {
-  return withSubdomainsReview(async (query) => {
+  return noteOutcome(kind, () => withSubdomainsReview(async (query) => {
     const data: unknown = await unwrap(
       client.POST(`/api/ui/v1/${kind}` as "/api/ui/v1/profiles", { params: { query }, body }),
     );
     return data as Outcome;
-  });
+  }));
 }
 
 export interface SaveFlags {
@@ -113,18 +114,20 @@ export async function updateEntity<K extends EntityKind>(
   /** Throws when the entity is no longer what the body was edited from. Asked before every send: an operator can take long over a review. */
   check?: () => Promise<void>,
 ): Promise<Outcome> {
-  return withSubdomainsReview(async (accept) => {
+  return noteOutcome(kind, () => withSubdomainsReview(async (accept) => {
     await check?.();
     return request<Outcome>("PUT", `/${kind}/${encodeURIComponent(id)}`, {
       body,
       query: { ...flags, ...accept },
     });
-  });
+  }));
 }
 
 export async function deleteEntity(kind: EntityKind, id: string): Promise<Outcome> {
-  const data: unknown = await unwrap(
-    client.DELETE(`/api/ui/v1/${kind}/{id}` as "/api/ui/v1/profiles/{id}", { params: { path: { id } } }),
-  );
-  return data as Outcome;
+  return noteOutcome(kind, async () => {
+    const data: unknown = await unwrap(
+      client.DELETE(`/api/ui/v1/${kind}/{id}` as "/api/ui/v1/profiles/{id}", { params: { path: { id } } }),
+    );
+    return data as Outcome;
+  });
 }

@@ -575,6 +575,12 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     fireEvent.change(searchInput, { target: { value: "ti" } });
     fireEvent.change(searchInput, { target: { value: "timeout" } });
     expect(queriesSent).toEqual([]);
+    // An Enter that ends an IME composition submits nothing: WebKit sends it as key code 229.
+    for (const ime of [{ isComposing: true }, { isComposing: false, keyCode: 229 }]) {
+      fireEvent.keyDown(searchInput, { key: "Enter", ...ime });
+      expect(window.location.search).toBe("");
+    }
+    expect(queriesSent).toEqual([]);
     await act(async () => {
       vi.advanceTimersByTime(350);
     });

@@ -14,7 +14,6 @@ import type {
   ForwardZoneDef,
   Issue,
   LookupProviderDef,
-  Outcome,
   ProfileDef,
   ProfileUsage,
   ResolvedView,
@@ -847,65 +846,6 @@ function formatZoneOptionMeta(zone: ForwardZoneDef, groupName: string): string {
   return parts.join(" · ");
 }
 
-export interface ProfileSaveNotice {
-  action: "created" | "duplicated" | "saved";
-  warnings: Issue[];
-}
-
-function extractSaveWarnings(outcome: Partial<Outcome>): Issue[] {
-  const seen = new Set<string>();
-  const out: Issue[] = [];
-  for (const item of outcome.warnings ?? []) {
-    if (item.severity !== "warning") continue;
-    const message = item.message.trim();
-    if (!message) continue;
-    const key = message.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ ...item, message });
-  }
-  return out;
-}
-
-function saveNoticeTitle(action: ProfileSaveNotice["action"], count: number): string {
-  const plural = count === 1 ? "warning" : "warnings";
-  if (action === "created") return `Profile created with ${fmt(count)} ${plural}`;
-  if (action === "duplicated") return `Profile duplicated with ${fmt(count)} ${plural}`;
-  return `Profile saved with ${fmt(count)} ${plural}`;
-}
-
-function ProfileSaveWarningsNote({
-  notice,
-  onDismiss,
-}: Readonly<{
-  notice: ProfileSaveNotice;
-  onDismiss: () => void;
-}>) {
-  return (
-    <output className="field" aria-live="polite">
-      <Note
-        severity="warning"
-        title={saveNoticeTitle(notice.action, notice.warnings.length)}
-        action={
-          <button type="button" className="text-link" onClick={onDismiss}>
-            Dismiss
-          </button>
-        }
-      >
-        {notice.warnings.length === 1 ? (
-          <p>{escapeControl(notice.warnings[0]?.message ?? "")}</p>
-        ) : (
-          <ul className="plain-list">
-            {notice.warnings.map((w) => (
-              <li key={`${w.code}:${w.field ?? ""}:${w.message}`}>{escapeControl(w.message)}</li>
-            ))}
-          </ul>
-        )}
-      </Note>
-    </output>
-  );
-}
-
 function ProfileForwardZonesField({
   forwardZones,
   zones,
@@ -1262,7 +1202,6 @@ function ProfileEditorForm({
   lookupScopesCtx,
   encryptedDnsCtx,
   onDuplicate,
-  onSaveNotice,
   go,
   dismiss,
 }: Readonly<{
@@ -1283,7 +1222,6 @@ function ProfileEditorForm({
   lookupScopesCtx?: ProfileLookupScopesContext;
   encryptedDnsCtx?: ProfileEncryptedDnsContext;
   onDuplicate?: () => void;
-  onSaveNotice?: (profileId: string, notice: ProfileSaveNotice | null) => void;
   go: Go;
   dismiss: () => void;
 }>) {
@@ -1413,13 +1351,10 @@ function ProfileEditorForm({
     }, errorKeysForPolicy("temporary_allows"));
   }
 
-  function finishSave(finalId: string, action: ProfileSaveNotice["action"], outcome: Outcome, message: string) {
-    const warnings = extractSaveWarnings(outcome);
-    onSaveNotice?.(finalId, warnings.length > 0 ? { action, warnings } : null);
+  function finishSave(message: string) {
     setDraft(null);
     setConflict(null);
     notify(message);
-    if (action !== "saved") go("profiles", finalId);
   }
 
   async function savePreparedProfile(
@@ -1430,20 +1365,20 @@ function ProfileEditorForm({
     forceOverwrite: boolean,
   ) {
     if (isNew) {
-      const outcome = await saveProfile.mutateAsync({ body: mineBody });
-      const action: ProfileSaveNotice["action"] = duplicateFrom ? "duplicated" : "created";
-      finishSave(finalId, action, outcome, duplicateFrom ? "Profile duplicated" : "Profile created");
+      await saveProfile.mutateAsync({ body: mineBody });
+      finishSave(duplicateFrom ? "Profile duplicated" : "Profile created");
+      go("profiles", finalId);
       return;
     }
     if (!forceOverwrite && !baseRevision) {
       throw new Error("Profile revision is unavailable; reload before saving.");
     }
-    const outcome = await saveProfile.mutateAsync({
+    await saveProfile.mutateAsync({
       id: finalId,
       body: mineBody,
       compose: () => composeProfileUpdate(finalId, mineBody, baseRevision, baseStored, forceOverwrite),
     });
-    finishSave(finalId, "saved", outcome, "Profile saved");
+    finishSave("Profile saved");
   }
 
   async function submit(forceOverwrite = false) {
@@ -1829,7 +1764,6 @@ function ProfileEditorForm({
           encryptedDnsCtx={encryptedDnsCtx}
           deleteProfile={deleteProfile}
           onDeleted={() => {
-            onSaveNotice?.(initialValues.id, null);
             setDraft(null);
             go("profiles");
             notify("Profile deleted");
@@ -2122,7 +2056,6 @@ function ProfileSettingsTabContent({
   lookupScopesCtx,
   encryptedDnsCtx,
   onDuplicate,
-  onSaveNotice,
   go,
   dismiss,
 }: Readonly<{
@@ -2141,7 +2074,6 @@ function ProfileSettingsTabContent({
   lookupScopesCtx: ProfileLookupScopesContext;
   encryptedDnsCtx: ProfileEncryptedDnsContext;
   onDuplicate: () => void;
-  onSaveNotice?: (profileId: string, notice: ProfileSaveNotice | null) => void;
   go: Go;
   dismiss: () => void;
 }>) {
@@ -2187,7 +2119,6 @@ function ProfileSettingsTabContent({
         lookupScopesCtx={lookupScopesCtx}
         encryptedDnsCtx={encryptedDnsCtx}
         onDuplicate={onDuplicate}
-        onSaveNotice={onSaveNotice}
         go={go}
         dismiss={dismiss}
       />
@@ -2636,7 +2567,6 @@ function ProfileDraftPanel({
   zonesStatus,
   providers,
   providersStatus,
-  onSaveNotice,
   go,
   dismiss,
 }: Readonly<{
@@ -2650,7 +2580,6 @@ function ProfileDraftPanel({
   zonesStatus: ResourceReadState;
   providers: readonly LookupProviderDef[];
   providersStatus: ResourceReadState;
-  onSaveNotice?: (profileId: string, notice: ProfileSaveNotice | null) => void;
   go: Go;
   dismiss: () => void;
 }>) {
@@ -2681,7 +2610,6 @@ function ProfileDraftPanel({
             zonesStatus={zonesStatus}
             providers={providers}
             providersStatus={providersStatus}
-            onSaveNotice={onSaveNotice}
             go={go}
             dismiss={dismiss}
           />
@@ -2700,8 +2628,6 @@ export function LiveProfileInspector({
   go,
   dismiss,
   guard,
-  saveNotice,
-  onSaveNotice,
 }: Readonly<{
   profileId: string;
   tab: string;
@@ -2711,8 +2637,6 @@ export function LiveProfileInspector({
   go: Go;
   dismiss: () => void;
   guard?: (action: () => void) => void;
-  saveNotice?: ProfileSaveNotice;
-  onSaveNotice?: (profileId: string, notice: ProfileSaveNotice | null) => void;
 }>) {
   const isNew = profileId === CREATE_ID;
   const [duplicateFrom, setDuplicateFrom] = useState<DuplicateSeed | null>(null);
@@ -2806,7 +2730,6 @@ export function LiveProfileInspector({
         zonesStatus={zonesStatus}
         providers={providers}
         providersStatus={providersStatus}
-        onSaveNotice={onSaveNotice}
         go={go}
         dismiss={closeDraft}
       />
@@ -2925,7 +2848,6 @@ export function LiveProfileInspector({
           stored: resolvedQuery.data?.stored ?? profile,
         });
       }}
-      onSaveNotice={onSaveNotice}
       go={go}
       dismiss={dismiss}
     />
@@ -2940,12 +2862,6 @@ export function LiveProfileInspector({
         </button>
       </div>
       <div className="panel-body">
-        {saveNotice && saveNotice.warnings.length > 0 && (
-          <ProfileSaveWarningsNote
-            notice={saveNotice}
-            onDismiss={() => onSaveNotice?.(profileId, null)}
-          />
-        )}
         <Panels
           tab={tab}
           setTab={setTab}

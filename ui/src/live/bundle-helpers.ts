@@ -1,5 +1,5 @@
 import type { BundlePurpose, Tier } from "@/api/schema";
-import type { BundleDef, BundleDetail, BundleFeed, DryRun, Issue } from "@/api/types";
+import type { BundleDef, BundleDetail, BundleFeed, DryRun } from "@/api/types";
 import { answersWithRecords, outcomeName } from "@/features/check/preview";
 import { formatBytes, formatSeconds } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
@@ -340,26 +340,4 @@ export function formatStorageLine(metrics: BundleStorageMetrics): string {
   const otherMemBytes = (metrics.totalMemBytes ?? 0) - metrics.hotMemBytes;
   if (otherMemBytes > 0) parts.push(`${formatBytes(otherMemBytes)} other RAM`);
   return parts.join(" · ");
-}
-
-/**
- * Ephemeral in-memory carrier for Core `Outcome.warnings` returned on bundle creation so warnings
- * remain visible right after navigating from the Create panel to the newly created bundle inspector.
- */
-const createdWarnings = new Map<string, Issue[]>();
-
-export function storeCreatedBundleWarnings(bundleId: string, warnings: readonly Issue[]) {
-  if (warnings.length > 0) {
-    createdWarnings.set(bundleId, [...warnings]);
-  } else {
-    createdWarnings.delete(bundleId);
-  }
-}
-
-export function peekCreatedBundleWarnings(bundleId: string): Issue[] {
-  return createdWarnings.get(bundleId) ?? [];
-}
-
-export function clearCreatedBundleWarnings(bundleId: string) {
-  createdWarnings.delete(bundleId);
 }

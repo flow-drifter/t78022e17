@@ -3073,7 +3073,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     fireEvent.click(within(inspector).getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(putBodies).toHaveLength(1));
     expect(putBodies[0]).toMatchObject({ name: "Quad9 First Edit" });
-    expect(await within(inspector).findByText("Saved with warnings")).toBeInTheDocument();
+    expect(await screen.findByText(/^Lookup provider ".*" saved with a warning$/)).toBeInTheDocument();
     expect(within(inspector).queryByText("Lookup provider changed elsewhere")).not.toBeInTheDocument();
 
     // 4. A real concurrent edit to another field triggers conflict recovery without losing the draft.
@@ -3089,8 +3089,8 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     fireEvent.click(within(inspector).getByRole("button", { name: "Save mine over it" }));
     await waitFor(() => expect(putBodies).toHaveLength(2));
     expect(putBodies[1]).toMatchObject({ name: "Quad9 Local Edit", before_answer_timeout_ms: 400 });
-    expect(await within(inspector).findByText("Saved with warnings")).toBeInTheDocument();
-    expect(within(inspector).getByText(/exceeds before_answer_budget_ms on profile work/i)).toBeInTheDocument();
+    expect(await screen.findByText(/^Lookup provider ".*" saved with a warning$/)).toBeInTheDocument();
+    expect(screen.getByText(/exceeds before_answer_budget_ms on profile work/i)).toBeInTheDocument();
 
     // Confirm refsMode unused can be toggled without lint warning.
     refsMode = "unused";
