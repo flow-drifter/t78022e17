@@ -2797,21 +2797,29 @@ async fn too_many_suppressor_copies_refuse_the_build() {
     let m = reference(&c, "sb").await;
     assert_eq!(decide_ref(&m, &Q::name("c.example")), "block");
     assert_ne!(decide_ref(&m, &aaaa), "block");
-    // Far more pairs than the cap: (groups, targets and conditional `$badfilter` rules per group). One
-    // group holds as many rules as a feed may have at one name; each of the hundred stays below the
-    // cap on its own.
-    for (groups, n) in [(1, 500), (100, 100)] {
-        let mut feed = String::new();
+    // A feed can have a quarter of the cap, so it takes the pairs of five: (groups, targets and conditional
+    // `$badfilter` rules per group).
+    let feeds = ["s1", "s2", "s3", "s4", "s5"];
+    for feed in feeds {
+        manual_feed(&c, feed, json!({})).await;
+    }
+    for (groups, n) in [(1, 110), (10, 34)] {
+        let mut list = String::new();
         for g in 0..groups {
             for t in 0..n {
-                feed.push_str(&format!("||g{g}.example^$denyallow=t{t}.example\n"));
+                list.push_str(&format!("||g{g}.example^$denyallow=t{t}.example\n"));
             }
             for x in 0..n {
-                feed.push_str(&format!("||g{g}.example^$badfilter,denyallow=b{x}.example\n"));
+                list.push_str(&format!("||g{g}.example^$badfilter,denyallow=b{x}.example\n"));
             }
         }
-        save(&c, "sf", &feed).await;
+        for feed in feeds {
+            save(&c, feed, &list).await;
+        }
         let mut events = c.state.compiler.events();
+        let members: Vec<_> = ["sf"].iter().chain(&feeds).map(|f| json!({"feed": f})).collect();
+        let def = json!({"id": "sb", "name": "sb", "feeds": members});
+        put_entity(&c, "bundles", "sb", def).await;
         c.state.compiler.request(
             &picket_core::compiler::BuildCx::of(&c.state),
             "sb",

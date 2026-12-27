@@ -7,7 +7,8 @@
 //! too. The limits are about ten times what public lists hold (`docs/benchmarks/pattern-work.md`).
 //!
 //! They are only for rules that block ([`is_limited`]). Without an exception its block would stand, so an
-//! allowed name would be blocked.
+//! allowed name would be blocked. Those that cancel rewrites run in every bundle, so Core refuses the update
+//! of a feed with too many ([`feed_group`]).
 
 use std::collections::HashMap;
 use std::net::Ipv6Addr;
@@ -82,6 +83,17 @@ pub fn group(spec: &PatternSpec) -> Option<&[u8]> {
     (start.len() >= SHORTEST && !common).then_some(start)
 }
 
+/// The [`group`] by which a feed's patterns are counted; with those that nearly every name runs, one with more
+/// than [`MAX_SEPARATORS`].
+pub fn feed_group(spec: &PatternSpec) -> Option<&[u8]> {
+    group(spec).filter(|_| !has_many_separators(spec))
+}
+
+fn has_many_separators(spec: &PatternSpec) -> bool {
+    matches!(spec.form, PatternForm::Text(_))
+        && spec.source.bytes().filter(|b| *b == b'^').count() > MAX_SEPARATORS
+}
+
 impl Admission {
     /// For a bundle with this pattern budget.
     pub fn new(budget: usize) -> Admission {
@@ -119,8 +131,7 @@ impl Admission {
         if self.full && !matches!(spec.form, PatternForm::All) {
             return Decision::OverBudget;
         }
-        let separators = spec.source.bytes().filter(|b| *b == b'^').count();
-        if limited && matches!(spec.form, PatternForm::Text(_)) && separators > MAX_SEPARATORS {
+        if limited && has_many_separators(spec) {
             return Decision::PastLimit(WorkLimit::Separators);
         }
         let group = group(spec).map(Box::from);
@@ -298,6 +309,23 @@ mod tests {
         assert_eq!(past(&rules), [(n + MAX_ALIKE, WorkLimit::Alike)]);
         let separators = read(&format!("@@{}ads", "^001".repeat(MAX_SEPARATORS + 1)));
         assert_eq!(past(&[separators]), []);
+    }
+
+    #[test]
+    fn a_feeds_patterns_are_counted_with_those_that_run_together() {
+        let of = |line: &str| feed_group(&read(line).pattern_spec().unwrap()).map(<[u8]>::to_vec);
+        for line in [
+            "@@*$client=192.0.2.1",
+            "@@||a*b*c^",
+            "@@||www.*z^",
+            "@@/^[a-z]?x$/",
+            "@@^001^002^003^004^005^006^007^008^009",
+            "@@||a*b*c^$badfilter,dnsrewrite=NXDOMAIN;;",
+        ] {
+            assert_eq!(of(line), None, "{line}");
+        }
+        assert_eq!(of("@@||cdn7*.shop.example^"), Some(b".shop".to_vec()));
+        assert_eq!(of("@@||2001:db8::1*2^"), Some(b"2001:db8::1".to_vec()));
     }
 
     /// A rule for every name, of which a list can have any number with other conditions, runs for each. It has

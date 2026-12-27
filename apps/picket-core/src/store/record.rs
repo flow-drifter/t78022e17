@@ -343,10 +343,15 @@ pub mod feature {
 }
 
 impl Rec {
+    /// True for an exception, or a `$badfilter` rule for one.
+    pub fn allows(&self) -> bool {
+        self.flags & ALLOW_FLAGS != 0
+    }
+
     /// The [`feature`] bits of this record.
     pub fn features(&self) -> u8 {
         let mut f = 0;
-        if self.flags & ALLOW_FLAGS != 0 {
+        if self.allows() {
             f |= feature::ALLOW;
         }
         match self.kind {

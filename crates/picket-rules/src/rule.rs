@@ -253,6 +253,22 @@ impl RuleSpec {
         self.dnstype.is_some() || self.client.is_some() || self.ctag.is_some() || self.has_denyallow()
     }
 
+    /// How many names, record types, clients and tags its conditions list.
+    pub fn listed_values(&self) -> usize {
+        let types = self
+            .dnstype
+            .iter()
+            .flat_map(|c| [c.permitted.len(), c.restricted.len()]);
+        let clients = self.client.iter().flat_map(|c| [&c.permitted, &c.restricted]);
+        let clients = clients.flat_map(|set| [set.names.len(), set.nets.len()]);
+        let tags = self
+            .ctag
+            .iter()
+            .flat_map(|c| [c.permitted.len(), c.restricted.len()]);
+        let names = [self.denyallow.len(), self.denyallow_entities.len()];
+        types.chain(clients).chain(tags).chain(names).sum()
+    }
+
     /// Number of AdGuard "specifiers" (urlfilter `calcRuleSpecs`, restricted to what DNS rules can
     /// carry, and without `$important`, which all rules of a level have or none): used only to rank
     /// rules within a level for attribution. [`RuleSpec::not_types`] don't count: the edge doesn't
