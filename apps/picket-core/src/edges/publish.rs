@@ -2551,6 +2551,30 @@ fn unsupported_edge(es: &EdgeState, def: &crate::config::model::EdgeDef) -> Opti
 mod tests {
     use super::*;
 
+    fn no_inputs() -> SharedInputs {
+        SharedInputs {
+            revision: 0,
+            secrets: BTreeMap::new(),
+            keys: BTreeMap::new(),
+            own_heads: BTreeSet::new(),
+            bundle_heads: BTreeMap::new(),
+            head_sizes: BTreeMap::new(),
+            needed: BTreeSet::new(),
+            overlay_parts: BTreeMap::new(),
+            verdict_sets: BTreeMap::new(),
+            verdict_directories: 0,
+            verdict_overlays: BTreeMap::new(),
+            release: None,
+            guard_release: None,
+            lanca_root: String::new(),
+            chrome_major: 0,
+            web_listener: None,
+            core_ips: Vec::new(),
+            unifi: crate::unifi::Inputs::default(),
+            model: Arc::new(crate::config::Model::default()),
+        }
+    }
+
     fn rendered(secrets: &[(&str, &str)], unavailable: &[&str]) -> Rendered {
         Rendered {
             config: EdgeConfig::default(),
@@ -2766,6 +2790,48 @@ mod tests {
         ));
     }
 
+    /// Trial bundles share what the mandatory ones leave of either budget: one that no longer fits beside
+    /// those before it is left out, and a smaller one after it still gets in.
+    #[test]
+    fn trial_bundles_share_the_room_that_is_left() {
+        use crate::compiler::{budget::Resolved, store::HeadSize};
+        let bundle = |id: &str| {
+            let def = serde_json::json!({"id": id, "name": id});
+            (id.to_owned(), serde_json::from_value(def).unwrap())
+        };
+        let profile = serde_json::json!({"id": "p", "name": "p", "trial_bundles": ["a", "b", "c", "gone"]});
+        let model = crate::config::Model {
+            profiles: [("p".to_owned(), serde_json::from_value(profile).unwrap())].into(),
+            bundles: ["a", "b", "c", "gone"].map(bundle).into(),
+            ..Default::default()
+        };
+        // The room left is 100 in both budgets.
+        for overlay in [false, true] {
+            let size = |n: u64| HeadSize {
+                mem_bytes: if overlay { 1 } else { n },
+                overlay_bytes: if overlay { n } else { 0 },
+            };
+            let shared = SharedInputs {
+                bundle_heads: ["a", "b", "c"].map(|b| (b.into(), format!("head-{b}"))).into(),
+                head_sizes: [("head-a", 60), ("head-b", 60), ("head-c", 40)]
+                    .map(|(h, n)| (h.into(), size(n)))
+                    .into(),
+                ..no_inputs()
+            };
+            let resolved = Resolved {
+                total: 900,
+                budget: 1000,
+                overlay: 400,
+                overlay_budget: 500,
+                ..Resolved::default()
+            };
+            let mut heads = BTreeMap::from([("block".to_owned(), "head-block".to_owned())]);
+            let omitted = Publisher::admit_optional_trials(&model, &shared, &resolved, &mut heads);
+            assert_eq!(omitted, ["b"], "overlay {overlay}");
+            assert_eq!(heads.keys().collect::<Vec<_>>(), ["a", "block", "c"]);
+        }
+    }
+
     /// #748 items 3 & 9: When `EnvelopePlan::Keep` retains the existing envelope because another
     /// required secret is unavailable, `candidate` never publishes a new `api_key_revision` with
     /// an old envelope and never allows a replacement controller to receive its predecessor's key.
@@ -2779,25 +2845,8 @@ mod tests {
             ),
         };
         let mut shared = SharedInputs {
-            revision: 0,
-            secrets: BTreeMap::new(),
             keys: BTreeMap::from([("e1".into(), k)]),
-            own_heads: BTreeSet::new(),
-            bundle_heads: BTreeMap::new(),
-            head_sizes: BTreeMap::new(),
-            needed: BTreeSet::new(),
-            overlay_parts: BTreeMap::new(),
-            verdict_sets: BTreeMap::new(),
-            verdict_directories: 0,
-            verdict_overlays: BTreeMap::new(),
-            release: None,
-            guard_release: None,
-            lanca_root: String::new(),
-            chrome_major: 0,
-            web_listener: None,
-            core_ips: Vec::new(),
-            unifi: crate::unifi::Inputs::default(),
-            model: Arc::new(crate::config::Model::default()),
+            ..no_inputs()
         };
         shared.secrets.insert(
             "unifi_key".into(),
