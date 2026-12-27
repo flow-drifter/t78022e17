@@ -755,6 +755,33 @@ fn renames_name_what_the_site_lists_of_their_kind() {
     }
 }
 
+/// A write asked for while core's clock ran ahead isn't the latest one: the next is asked for as if there
+/// had been none.
+#[test]
+fn a_write_dated_ahead_is_not_the_latest() {
+    let mut c = rusqlite::Connection::open_in_memory().unwrap();
+    crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+    let now: jiff::Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    for (id, days) in [("before", 0), ("ahead", 30)] {
+        let w = picket_api::unifi::ControllerWrite {
+            id: id.into(),
+            generation: "g1".into(),
+            site: "default".into(),
+            op: WriteOp::CreateGroup {
+                kind: GroupKind::ClientGroup,
+                name: "Picket:Default:kids".into(),
+            },
+        };
+        let at = crate::util::ts(&(now + jiff::SignedDuration::from_hours(24 * days)));
+        super::store::insert_write(&c, &w, "e1", &at).unwrap();
+    }
+    let recent = super::store::recent_writes(&c, "e1", "g1", now).unwrap();
+    assert_eq!(
+        recent.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
+        ["before"]
+    );
+}
+
 #[test]
 fn reads_show_writes() {
     let mut inv = site();
