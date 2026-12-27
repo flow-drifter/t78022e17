@@ -35,7 +35,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
 use base64::Engine as _;
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
@@ -44,13 +43,11 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use picket_api::logs::Proto;
 
 use super::SharedSpec;
-use super::stream::{HANDSHAKE_TIMEOUT, admit_conn};
 use crate::dns::pipeline::{self, Admitted, Inbound};
 use crate::dns::upstream::doh::DNS_MESSAGE;
 use crate::edge::Edge;
@@ -107,72 +104,9 @@ impl Drop for InFlight {
     }
 }
 
-pub fn spawn(
-    edge: Arc<Edge>,
-    l: std::net::TcpListener,
-    spec: SharedSpec,
-    mut shutdown: watch::Receiver<bool>,
-    tls: Arc<rustls::ServerConfig>,
-    live: Arc<super::Live>,
-) -> Result<tokio::task::JoinHandle<()>> {
-    let l = TcpListener::from_std(l)?;
-    Ok(tokio::spawn(async move {
-        let count = Arc::new(AtomicUsize::new(0));
-        // The watchdog's liveness mark (edge.md §16): the first tick is at once. Not stamped
-        // while the last accept failed for want of descriptors or memory (the connection waits
-        // in the backlog and the next try repeats it), so lasting exhaustion fails the test.
-        let mut tick = live.interval();
-        let mut exhausted = false;
-        loop {
-            #[cfg(feature = "testkit")]
-            live.park_if_stalled().await;
-            let (tcp, peer) = tokio::select! {
-                _ = shutdown.changed() => return,
-                _ = tick.tick() => {
-                    if !exhausted {
-                        live.stamp();
-                    }
-                    continue;
-                }
-                r = l.accept() => match r {
-                    Ok(x) => {
-                        exhausted = false;
-                        x
-                    }
-                    Err(e) => {
-                        exhausted = super::out_of_resources(&e);
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                        continue;
-                    }
-                },
-            };
-            let Some(guards) = admit_conn(&edge, &count, &tcp, peer) else {
-                continue;
-            };
-            let edge = Arc::clone(&edge);
-            let cfg = Arc::clone(&tls);
-            let spec = Arc::clone(&spec);
-            let shutdown = shutdown.clone();
-            tokio::spawn(async move {
-                let _guards = guards;
-                let Ok(local) = tcp.local_addr() else {
-                    return;
-                };
-                let id = Arc::clone(&spec.load().id);
-                let transport = super::handshake::Transport::Doh;
-                let Some(tls) =
-                    super::handshake::accept(&edge, &cfg, tcp, peer, &id, transport, HANDSHAKE_TIMEOUT).await
-                else {
-                    return;
-                };
-                serve_conn(edge, tls, peer, local, spec, shutdown).await;
-            });
-        }
-    }))
-}
-
-/// Serves one connection. `local` is its own address.
-async fn serve_conn<S>(
+/// Serves one connection, its handshake done ([`super::stream::spawn_accept`]). `local` is its own
+/// address.
+pub(super) async fn serve_conn<S>(
     edge: Arc<Edge>,
     io: S,
     peer: SocketAddr,
