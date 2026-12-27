@@ -4277,6 +4277,30 @@ fn below_no_ds() -> Arc<World> {
     Arc::new(w)
 }
 
+/// A signature that an upstream left out is asked for again, also behind an alias from a wildcard with an
+/// NSEC3 proof.
+#[tokio::test]
+async fn a_signature_left_out_behind_a_wildcards_alias_is_asked_for() {
+    use picket_core::dnssec::validator::{Limits, Outcome};
+    let mut w = Arc::into_inner(World::standard()).unwrap();
+    let alias = Record::from_rdata(
+        name("*.ws.test."),
+        300,
+        RData::CNAME(CNAME(name("www.other.test."))),
+    );
+    let test = w.zones.iter_mut().find(|z| z.apex == name("test.")).unwrap();
+    test.records.push(alias);
+    let w = Arc::new(w);
+    let mut m = w.answer_message(&name("q.ws.test."), RecordType::A);
+    m.authorities = w.nsec3_at(&name("test."), &name("q.ws.test."), None);
+    m.answers
+        .retain(|r| r.record_type() != RecordType::RRSIG || r.name != name("www.other.test."));
+    assert_eq!(m.answers.len(), 3, "{m}");
+    let unchanged: Rewrite = Arc::new(|_, _, _| {});
+    let v = checked(&w, &m.to_vec().unwrap(), Limits::default(), unchanged).await;
+    assert_eq!((v.outcome, &v.failed), (Some(Outcome::Secure), &None), "{v:?}");
+}
+
 /// An answer below a zone without a DS is insecure, also an empty reply, and a DS signed by a zone whose keys
 /// don't come.
 #[tokio::test]
