@@ -1287,6 +1287,30 @@ fn reconcile_firewall_group(
                 .find(|g| g.id == t.unifi_id && g.group_type == group_type)
         });
 
+    // Records the group `id`, and forgets those of its key that the controller no longer has.
+    let record = |ledger: &mut StateLedger, id: &str| -> Result<()> {
+        let stale_ids: Vec<String> = ledger
+            .resources_for_key(logical_key, ResourceKind::FirewallGroup)
+            .into_iter()
+            .filter(|r| r.unifi_id != id && !live_ids.contains(r.unifi_id.as_str()))
+            .map(|r| r.unifi_id.clone())
+            .collect();
+        for stale in stale_ids {
+            let _ = ledger.remove_resource(ResourceKind::FirewallGroup, &stale);
+        }
+        ledger.record_resource(TrackedResource {
+            logical_key: logical_key.to_string(),
+            kind: ResourceKind::FirewallGroup,
+            unifi_id: id.to_string(),
+            name: Some(group_name.to_string()),
+            site: Some(site.to_string()),
+            marker: None,
+            released: false,
+            extra: BTreeMap::new(),
+        });
+        save_unifi_ledger(state_path, ledger)
+    };
+
     if let Some(cur) = tracked {
         let id = cur.id.clone();
         let in_sync = cur.name == group_name && same_members(&cur.group_members, desired_members);
@@ -1299,26 +1323,7 @@ fn reconcile_firewall_group(
             println!("Updated UniFi Firewall Group '{group_name}' ({id}) with {desired_members:?}.");
         }
         if !dry_run {
-            let stale_ids: Vec<String> = ledger
-                .resources_for_key(logical_key, ResourceKind::FirewallGroup)
-                .into_iter()
-                .filter(|r| r.unifi_id != id && !live_ids.contains(r.unifi_id.as_str()))
-                .map(|r| r.unifi_id.clone())
-                .collect();
-            for stale in stale_ids {
-                let _ = ledger.remove_resource(ResourceKind::FirewallGroup, &stale);
-            }
-            ledger.record_resource(TrackedResource {
-                logical_key: logical_key.to_string(),
-                kind: ResourceKind::FirewallGroup,
-                unifi_id: id.clone(),
-                name: Some(group_name.to_string()),
-                site: Some(site.to_string()),
-                marker: None,
-                released: false,
-                extra: BTreeMap::new(),
-            });
-            save_unifi_ledger(state_path, ledger)?;
+            record(ledger, &id)?;
         }
         return Ok((id, !in_sync));
     }
@@ -1345,26 +1350,7 @@ fn reconcile_firewall_group(
         .map(|g| g.id)
         .find(|id| !id.is_empty())
         .context("created firewallgroup missing _id")?;
-    let stale_ids: Vec<String> = ledger
-        .resources_for_key(logical_key, ResourceKind::FirewallGroup)
-        .into_iter()
-        .filter(|r| r.unifi_id != id && !live_ids.contains(r.unifi_id.as_str()))
-        .map(|r| r.unifi_id.clone())
-        .collect();
-    for stale in stale_ids {
-        let _ = ledger.remove_resource(ResourceKind::FirewallGroup, &stale);
-    }
-    ledger.record_resource(TrackedResource {
-        logical_key: logical_key.to_string(),
-        kind: ResourceKind::FirewallGroup,
-        unifi_id: id.clone(),
-        name: Some(group_name.to_string()),
-        site: Some(site.to_string()),
-        marker: None,
-        released: false,
-        extra: BTreeMap::new(),
-    });
-    save_unifi_ledger(state_path, ledger)?;
+    record(ledger, &id)?;
     println!("Created UniFi Firewall Group '{group_name}' ({id}) with {desired_members:?}.");
     Ok((id, true))
 }
@@ -4043,6 +4029,92 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("belongs to site"), "{err}");
+    }
+
+    /// A group that is made and one that is there already are recorded the same way: what the ledger
+    /// had of it goes, except a group the controller still has, and nothing is written in a dry run.
+    #[test]
+    fn a_firewall_group_is_recorded_and_its_stale_ids_forgotten() {
+        let resource = |id: &str, name: &str| TrackedResource {
+            logical_key: "key".to_string(),
+            kind: ResourceKind::FirewallGroup,
+            unifi_id: id.to_string(),
+            name: Some(name.to_string()),
+            site: Some("default".to_string()),
+            marker: None,
+            released: false,
+            extra: BTreeMap::new(),
+        };
+        let group = |id: &str, name: &str, kind: &str, members: &[&str]| json!({"_id": id, "name": name, "group_type": kind, "group_members": members});
+        let address = |members: &[&str]| group("live", "Group", ADDRESS_GROUP, members);
+        // Of another type, so it isn't the tracked group, but the controller has it.
+        let other = || group("other", "Ports", PORT_GROUP, &["53"]);
+        for (there, changed) in [
+            (vec![other()], true),
+            (vec![other(), address(&["192.0.2.1"])], false),
+            (vec![other(), address(&["192.0.2.9"])], true),
+        ] {
+            let exists = there.len() == 2;
+            for dry_run in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let state_path = dir.path().join("unifi-state.json");
+                let groups: Vec<FirewallGroup> = serde_json::from_value(json!(there)).unwrap();
+                let mut ledger = StateLedger::new(ManagedOwner::Guard);
+                for id in ["gone", "live", "other"] {
+                    if id != "live" || exists {
+                        ledger.record_resource(resource(id, "Old name"));
+                    }
+                }
+                // Gone as well, but not this group's.
+                let elsewhere = TrackedResource {
+                    logical_key: "another key".to_string(),
+                    ..resource("gone-too", "Old name")
+                };
+                ledger.record_resource(elsewhere.clone());
+                let before = ledger.clone();
+                let run = |ledger: &mut StateLedger, path: &Path| {
+                    let mut fake = FakeUnifi::new(vec![], vec![]);
+                    fake.firewall_groups = there.clone();
+                    reconcile_firewall_group(
+                        "default",
+                        "key",
+                        &groups,
+                        "Group",
+                        ADDRESS_GROUP,
+                        &["192.0.2.1".to_string()],
+                        dry_run,
+                        ledger,
+                        Some(path),
+                        &mut fake,
+                    )
+                };
+                let (id, did) = run(&mut ledger, &state_path).unwrap();
+                assert_eq!(did, changed);
+                if dry_run {
+                    assert_eq!(id, if exists { "live" } else { "<new-group:Group>" });
+                    assert_eq!(ledger, before);
+                    assert!(!state_path.try_exists().unwrap());
+                    continue;
+                }
+                assert_eq!(exists, id == "live");
+                let mut want = StateLedger::new(ManagedOwner::Guard);
+                want.record_resource(elsewhere);
+                want.record_resource(resource("other", "Old name"));
+                want.record_resource(resource(&id, "Group"));
+                want.sort_entries();
+                let saved = crate::state::load_ledger(&state_path).unwrap();
+                ledger.sort_entries();
+                assert_eq!(
+                    (&ledger.resources, &saved.resources),
+                    (&want.resources, &want.resources)
+                );
+
+                // A ledger that can't be saved ends it.
+                let under_a_file = state_path.join("unifi-state.json");
+                let err = run(&mut before.clone(), &under_a_file).unwrap_err();
+                assert!(!err.to_string().contains("untracked"), "{err:#}");
+            }
+        }
     }
 
     #[test]
