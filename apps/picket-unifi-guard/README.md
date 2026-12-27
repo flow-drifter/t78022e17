@@ -326,6 +326,8 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      override only explicitly with `--allow-untested-model`). When bundled with `picket-core`,
      `picket-core` and `picket-edge` automatically deploy and update AP guard on adopted tested
      AP models and leave untested models untouched.
+   - UniFi gives no real SSH fingerprint for a UniFi Express, so on the first contact the edge trusts
+     the access point it finds at its known address. Do the installation on a network you trust.
 
 ## Known Limitations
 
