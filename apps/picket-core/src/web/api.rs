@@ -1047,7 +1047,7 @@ async fn allow_grants(
                 &q,
                 limit,
                 after.as_deref(),
-                &clock.now_ts(),
+                &clock,
             )?)
         })
         .await?;
