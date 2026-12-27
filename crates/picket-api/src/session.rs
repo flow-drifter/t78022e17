@@ -1047,8 +1047,10 @@ pub mod condition_kind {
     /// the step that failed, such as `fetch`.
     pub const BUNDLES_OFF_SSD: &str = "bundles_off_ssd";
     /// The edge can't answer DNS (#729): key `missing` (no assignment
-    /// yet), `expired` (its lease ended) or `unverifiable` (the clock isn't synchronised, so the
-    /// lease can't be checked). Detail `{"assignment": id?, "expires_at": s?}`.
+    /// yet), `expired` (its lease ended), `clock_ahead` (it seems to have ended, but by the
+    /// time since boot its read is not that old: the clock is `ahead_s` ahead) or `unverifiable` (the clock isn't
+    /// synchronised, so the lease can't be checked). Detail
+    /// `{"assignment": id?, "expires_at": s?, "ahead_s": s?}`.
     pub const UNIFI_ASSIGNMENT: &str = "unifi_assignment";
     /// The edge's controller read or write failed (#729): key the error code
     /// (`unauthorized`, `tls_untrusted`, …); detail `{"detail": …}`.

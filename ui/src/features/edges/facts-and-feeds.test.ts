@@ -60,6 +60,8 @@ describe("edge facts and release wording", () => {
     // How severe a condition is comes from Core.
     expect(conds.map((c) => c.critical)).toEqual([false, false, false, true]);
     expect(conditionWords(conds[0]!).title).toContain("cf");
+    const [ahead] = conditionsOf([{ kind: "unifi_assignment", key: "clock_ahead", since: "2026-12-19T00:00:00Z" }]);
+    expect(conditionWords(ahead!).title).toBe("Gateway refuses UniFi-assigned DNS: the gateway's clock is ahead");
     expect(conditionWords(conds[0]!).effect).toContain("The edge says: timeout");
     expect(conds[1]!.detail).toContain("Its secrets key was lost.");
     expect(conds[1]!.detail).toContain("The edge made a new key.");

@@ -25,7 +25,8 @@
 //! - **Use:** only under the active config's controller generation, while that config is one it is paired with
 //!   and the clock is synchronised, no earlier than the read the lease rests on
 //!   ([`MAX_SKEW_S`] aside) and before the lease's `expires_at`. Time only moves forward for
-//!   a lease ([`Assignments::usable`]): the latest synchronised time a lease was judged at,
+//!   a lease ([`Assignments::usable`]), unless a read of this boot shows that it ran ahead
+//!   ([`Assignments::correct`]): the latest synchronised time a lease was judged at,
 //!   carried forward by the boot clock
 //!   (`CLOCK_BOOTTIME`, which counts suspend), bounds the time it is judged by, so a clock set
 //!   back or a wake from suspend with a wrong clock never stretches it. That bound is stored in
@@ -37,9 +38,9 @@
 //!   next boot takes that bound as its own without the allowance, once it has stored it so
 //!   ([`Assignments::load_on_start`]). A restart
 //!   never renews a lease: the stored one keeps its end, and a manifest's older lease for the
-//!   same assignment doesn't replace a newer one.
-//!   `unifi_assignment` says why DNS is refused: `missing`, `expired` or
-//!   `unverifiable`.
+//!   same assignment doesn't replace a newer one, except one dated ahead of the clock.
+//!   `unifi_assignment` says why DNS is refused: `missing`, `expired`, `clock_ahead`
+//!   or `unverifiable`.
 //! - **Applied:** `have.assignment` names the assignment only while it grants under the active
 //!   config and that config serves every profile it names: one that waits for its config, a
 //!   held config or a failed download is never reported as applied.
@@ -88,6 +89,8 @@ pub mod refusal {
     pub const MISSING: &str = "missing";
     pub const EXPIRED: &str = "expired";
     pub const UNVERIFIABLE: &str = "unverifiable";
+    /// [`EXPIRED`] only because the clock is ahead ([`super::clock_ahead`]): the condition's key.
+    pub const CLOCK_AHEAD: &str = "clock_ahead";
 }
 
 /// Maximum recent current-boot complete controller reads kept in memory to bound pre-NTP leases.
@@ -451,7 +454,7 @@ impl Assignments {
                 None => Err((refusal::UNVERIFIABLE, None)),
             };
         }
-        if now.wall.saturating_add(MAX_SKEW_S) < h.lease.observed_at {
+        if dated_ahead(&h.lease, now) {
             return Err((refusal::UNVERIFIABLE, None));
         }
         let judged = self.observe(now);
@@ -460,7 +463,8 @@ impl Assignments {
         if self.stopping.load(SeqCst) {
             return Err((refusal::UNVERIFIABLE, None));
         }
-        if judged >= h.lease.expires_at {
+        // By the boot clock too, where it shows the read's age: another lease may have corrected the time.
+        if judged >= h.lease.expires_at || h.boot_expires.is_some_and(|end| now.boot >= end) {
             return Err((refusal::EXPIRED, Some(h)));
         }
         self.note_granted();
@@ -496,7 +500,33 @@ impl Assignments {
         self.time(now)
     }
 
-    /// The time leases are judged by at `now`: the wall clock's, but never before the latest
+    /// Corrects the time leases are judged by when `held` shows that it is off: too far ahead after a
+    /// clock that was ahead for a while and was put right, or too low for a lease that was dated ahead then
+    /// and came later. `held` must come from a controller read of this boot: the boot clock, which nobody
+    /// sets, then says how old it is. The time is what that age and the wall clock both allow. So the
+    /// lease ends when its lifetime since the read is over, also after a restart, and one that has
+    /// ended stays so.
+    fn correct(&self, held: &Held, synced: bool, now: Now) {
+        let (lease, Some(boot_end)) = (&held.lease, held.boot_expires) else {
+            return;
+        };
+        if !synced || self.is_stopping() {
+            return;
+        }
+        let shown = lease.expires_at.saturating_sub(boot_end);
+        let right = now.wall.saturating_sub(now.boot).max(shown);
+        let base = self.base.load(SeqCst);
+        // A clock that steps ahead now shows nothing about the read: queries note that ([`Self::observe`]).
+        let off = base > right.saturating_add(MAX_SKEW_S) || base.saturating_add(MAX_SKEW_S) < shown;
+        if off && self.base.compare_exchange(base, right, SeqCst, SeqCst).is_ok() && base != i64::MIN {
+            tracing::info!(
+                "a read of the controller shows that the time UniFi assignments are judged by was {} s off; corrected",
+                base.abs_diff(right)
+            );
+        }
+    }
+
+    /// The time leases are judged by at `now`: the wall clock's, but not before the latest
     /// synchronised time a lease was judged at carried forward by the boot clock.
     pub fn time(&self, now: Now) -> i64 {
         now.wall.max(self.floor(now).unwrap_or(i64::MIN))
@@ -558,6 +588,31 @@ pub fn lease_ok(l: &AssignmentLease) -> bool {
     picket_api::ids::is_object_id(&l.id)
         && l.expires_at > l.observed_at
         && l.expires_at.saturating_sub(l.observed_at) <= i64::try_from(MAX_MAX_AGE_S).unwrap_or(i64::MAX)
+}
+
+/// Whether the read `l` rests on is dated after `now` (past the skew allowed): a clock was ahead then,
+/// or is behind now.
+fn dated_ahead(l: &AssignmentLease, now: Now) -> bool {
+    now.wall.saturating_add(MAX_SKEW_S) < l.observed_at
+}
+
+/// How far the synchronised clock seems to be ahead, to the hour (0 for less than half of one), when `h`
+/// counts as ended by it and the boot clock says that less time has passed since its read: the time is
+/// wrong then, not UniFi. `None` when nothing shows how old the read is, as after a restart.
+fn clock_ahead(h: &Held, now: Now) -> Option<i64> {
+    let right = h
+        .lease
+        .expires_at
+        .saturating_sub(h.boot_expires?.saturating_sub(now.boot));
+    let ahead = now.wall.saturating_sub(right);
+    (now.wall >= h.lease.expires_at && ahead > MAX_SKEW_S).then_some(ahead.saturating_add(1800) / 3600 * 3600)
+}
+
+/// Whether `offered` may not replace the lease `held` of the same assignment, as its read is older (a
+/// manifest replayed, or core's clock set back). One dated ahead of a synchronised clock doesn't count:
+/// it grants nothing, and would keep every right one out until that date.
+fn superseded(offered: &AssignmentLease, held: &AssignmentLease, synced: bool, now: Now) -> bool {
+    offered.observed_at < held.observed_at && !(synced && dated_ahead(held, now))
 }
 
 /// `assignments/` under the data directory.
@@ -760,15 +815,16 @@ async fn write_lease(
     }
     let (l, p) = (lease.clone(), paired.clone());
     let hash = config.map(|(hash, _)| hash.to_owned());
-    let floor = edge.assignment.floor_mark(Now::read());
+    let assignments = Arc::clone(&edge.assignment);
     edge.state
         .update_async(move |s| {
             if let Some(hash) = hash {
                 crate::convergence::push_config(s, &hash);
             }
+            let floor = assignments.floor_mark(Now::read());
+            keep_floor(s, floor, Some(&l));
             s.unifi_assignment = Some(l);
             s.unifi_assignment_paired = Some(p);
-            keep_floor(s, floor);
         })
         .await?;
     if let Some(b) = edge.assignment.to_store(&lease.id) {
@@ -823,9 +879,7 @@ pub async fn converge(
         && h.lease.id == lease.id
         && h.assignment.generation == generation
     {
-        // A lease older than the one held (a manifest replayed, or core's clock set back) never
-        // replaces it: the held one keeps its end.
-        if lease.observed_at < h.lease.observed_at {
+        if superseded(lease, &h.lease, edge.clock.synced(), Now::read()) {
             return Err(anyhow!("the manifest's lease is older than the one held"));
         }
         let paired = h.paired.offered(offer.config, active.as_deref());
@@ -922,13 +976,25 @@ fn started(store: &StateStore, boot_id: Option<&str>, boot: i64) -> Arc<State> {
 /// Whether the run loop stores `mark` for `held`, given what it stored last: as
 /// [`should_persist_floor`] says, and also when `mark` is ahead of the floor a restart in its boot
 /// would load from `stored`, as when the wall clock is first synchronised or stepped forward. (A
-/// boot whose id can't be read restarts with the allowance, so it needn't be stored for that.)
+/// boot whose id can't be read restarts with the allowance, so it needn't be stored for that.) And
+/// always when it was lowered below that ([`lowered`]).
 fn floor_to_store(held: Option<&Held>, stored: Option<&ClockFloor>, mark: &ClockFloor) -> bool {
     let base = |f: &ClockFloor| f.at.saturating_sub(f.boot_s);
     let behind = |s: &ClockFloor| s.boot_id != mark.boot_id || base(s) < base(mark);
     let ahead = mark.boot_id.is_some() && stored.is_none_or(behind);
     let at = stored.map_or(i64::MIN, |f| f.at);
-    should_persist_floor(held, at, mark.at) || (held.is_some() && ahead)
+    should_persist_floor(held, at, mark.at)
+        || (held.is_some() && ahead)
+        || stored.is_some_and(|s| lowered(s, mark))
+}
+
+/// Whether `mark` is below what a restart would load from `stored`: only [`Assignments::correct`] does
+/// that. Otherwise the floor just moves on.
+fn lowered(stored: &ClockFloor, mark: &ClockFloor) -> bool {
+    if stored.boot_id.is_some() && stored.boot_id == mark.boot_id {
+        return stored.at.saturating_sub(stored.boot_s) > mark.at.saturating_sub(mark.boot_s);
+    }
+    stored.at > mark.at
 }
 
 /// Stops granting leases ([`Assignments::stop_judging`]) and stores the floor as stopped
@@ -939,20 +1005,28 @@ pub async fn keep_floor_on_stop(edge: &Edge) {
     if edge.bundles.handed_off() {
         return;
     }
-    let Some(mut mark) = edge.assignment.floor_mark(Now::read()) else {
-        return;
-    };
-    mark.stopped = true;
-    if let Err(e) = edge.state.update_async(move |s| keep_floor(s, Some(mark))).await {
+    let assignments = Arc::clone(&edge.assignment);
+    let stored = edge.state.update_async(move |s| {
+        let mut mark = assignments.floor_mark(Now::read());
+        if let Some(m) = &mut mark {
+            m.stopped = true;
+        }
+        keep_floor(s, mark, assignments.held().as_ref().map(|h| &h.lease));
+    });
+    if let Err(e) = stored.await {
         tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
     }
 }
 
-/// Stores `floor` unless what is stored is later.
-fn keep_floor(s: &mut State, floor: Option<ClockFloor>) {
-    if let Some(f) = floor
-        && s.unifi_clock_floor.as_ref().is_none_or(|o| o.at <= f.at)
-    {
+/// Stores `floor`, read under the state's lock so that no earlier one follows a later. One that was
+/// [`lowered`] waits while another lease than `held`, which showed the right time, is stored: a restart
+/// would judge that one by it.
+fn keep_floor(s: &mut State, floor: Option<ClockFloor>, held: Option<&AssignmentLease>) {
+    let Some(f) = floor else {
+        return;
+    };
+    let other = s.unifi_assignment.as_ref().is_some_and(|l| Some(l) != held);
+    if !(other && s.unifi_clock_floor.as_ref().is_some_and(|o| lowered(o, &f))) {
         s.unifi_clock_floor = Some(f);
     }
 }
@@ -1149,7 +1223,12 @@ pub fn active_generation(edge: &Edge) -> Option<String> {
 
 /// Holds or clears `unifi_assignment` for `active`; true while the assignment grants.
 fn check_active(edge: &Edge, active: &ActiveState) -> bool {
-    let keys = [refusal::MISSING, refusal::EXPIRED, refusal::UNVERIFIABLE];
+    let keys = [
+        refusal::MISSING,
+        refusal::EXPIRED,
+        refusal::UNVERIFIABLE,
+        refusal::CLOCK_AHEAD,
+    ];
     let generation = active.config.as_ref().and_then(|c| c.policy.unifi.generation());
     let state = generation.map(|s| {
         edge.assignment.checked_in(
@@ -1160,7 +1239,12 @@ fn check_active(edge: &Edge, active: &ActiveState) -> bool {
             Now::read(),
         )
     });
-    let why = state.as_ref().and_then(|r| r.as_ref().err().map(|(w, _)| *w));
+    let refused = state.as_ref().and_then(|r| r.as_ref().err());
+    let ahead = refused
+        .and_then(|(_, h)| h.as_deref())
+        .filter(|_| edge.clock.synced())
+        .and_then(|h| clock_ahead(h, Now::read()));
+    let why = refused.map(|(w, _)| ahead.map_or(*w, |_| refusal::CLOCK_AHEAD));
     // Conflicts the assignment in use no longer has (or all, with none in use) clear.
     crate::dns::assigned::sweep_conflicts(
         edge,
@@ -1182,6 +1266,7 @@ fn check_active(edge: &Edge, active: &ActiveState) -> bool {
             Some(serde_json::json!({
                 "assignment": h.as_ref().map(|h| h.lease.id.clone()),
                 "expires_at": h.as_ref().map(|h| h.lease.expires_at),
+                "ahead_s": ahead,
             })),
         );
     }
@@ -1232,7 +1317,6 @@ fn should_persist_floor(held: Option<&Held>, stored: i64, floor: i64) -> bool {
 pub async fn run(edge: Arc<Edge>) -> Result<()> {
     let mut clock = edge.clock.subscribe();
     let mut seen: Option<(AssignmentLease, bool)> = None;
-    let mut stored = edge.state.get().unifi_clock_floor.clone();
     loop {
         // Taken before the check, which notes it again while a lease grants: what is judged to grant
         // after this is seen by the next look.
@@ -1240,7 +1324,11 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
         // Release the ActiveState snapshot before awaiting so replaced bundles can free promptly.
         let (grants, held) = {
             let active = edge.active();
-            (check_active(&edge, &active), edge.assignment.held_in(&active))
+            let held = edge.assignment.held_in(&active);
+            if let Some(h) = &held {
+                edge.assignment.correct(h, edge.clock.synced(), Now::read());
+            }
+            (check_active(&edge, &active), held)
         };
         let now_seen = held.as_ref().map(|h| (h.lease.clone(), grants));
         if seen != now_seen {
@@ -1251,13 +1339,17 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
         }
         seen = now_seen;
         let now = Now::read();
+        let stored = edge.state.get().unifi_clock_floor.clone();
         if let Some(mark) = edge.assignment.floor_mark(now)
             && floor_to_store(held.as_deref(), stored.as_ref(), &mark)
         {
-            let m = mark.clone();
-            match edge.state.update_async(move |s| keep_floor(s, Some(m))).await {
-                Ok(()) => stored = Some(mark),
-                Err(e) => tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e)),
+            let (assignments, held) = (Arc::clone(&edge.assignment), held.clone());
+            let stored = edge.state.update_async(move |s| {
+                let mark = assignments.floor_mark(Now::read());
+                keep_floor(s, mark, held.as_ref().map(|h| &h.lease));
+            });
+            if let Err(e) = stored.await {
+                tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
             }
         }
         // Wake when the lease ends, not up to a check later. By the time now: saving takes as long as
@@ -1485,18 +1577,24 @@ mod tests {
                     .is_ok()
             );
         }
-        // A stored mark isn't replaced by an earlier one.
-        let mut s = state.clone();
-        keep_floor(
-            &mut s,
-            Some(ClockFloor {
-                at: 999,
-                boot_id: None,
-                boot_s: 0,
-                stopped: false,
-            }),
-        );
-        assert_eq!(s.unifi_clock_floor.unwrap().at, 1000);
+        // One that was lowered isn't stored beside another lease than the one that showed the time.
+        let lease = |t: i64| held(&"a".repeat(64), "s1", t, t + 500).unwrap().lease;
+        let low = ClockFloor {
+            at: 500,
+            boot_id: Some("b1".into()),
+            boot_s: 100,
+            stopped: false,
+        };
+        let kept = |stored: Option<AssignmentLease>| {
+            let mut s = State {
+                unifi_assignment: stored,
+                ..state.clone()
+            };
+            keep_floor(&mut s, Some(low.clone()), Some(&lease(1)));
+            s.unifi_clock_floor.unwrap().at
+        };
+        assert_eq!(kept(Some(lease(2))), 1000);
+        assert_eq!((kept(Some(lease(1))), kept(None)), (500, 500));
     }
 
     /// The running config keeps granting when another is offered, even if pairing with it alone was
@@ -1736,6 +1834,7 @@ mod tests {
                 boot_s: 100,
                 stopped: false,
             }),
+            None,
         );
         let reloaded = Assignments::load_at(&layout, &st, Some("boot-1".into()), 110);
         assert_eq!(
@@ -1784,6 +1883,12 @@ mod tests {
         id: String,
         /// Real (Unix) time now, which a synchronised wall clock reads.
         real: i64,
+        /// How far the wall clock, synchronised all the same, is ahead of real time.
+        ahead: i64,
+        /// Core's clock is ahead as well, so it takes the edge's reads.
+        core_too: bool,
+        /// Complete controller reads so far.
+        reads: u32,
         /// The current boot's id (`None` when it can't be read) and the real time it began.
         boot: (Option<String>, i64),
         boots: u32,
@@ -1809,6 +1914,9 @@ mod tests {
                 store,
                 id,
                 real,
+                ahead: 0,
+                core_too: false,
+                reads: 0,
                 boot: (Some("boot-0".into()), real),
                 boots: 0,
                 max_age,
@@ -1817,7 +1925,7 @@ mod tests {
 
         fn now(&self) -> Now {
             Now {
-                wall: self.real,
+                wall: self.real + self.ahead,
                 boot: self.real - self.boot.1,
             }
         }
@@ -1847,7 +1955,10 @@ mod tests {
             a.stop_judging();
             let mut mark = a.floor_mark(self.now()).unwrap();
             mark.stopped = true;
-            self.store.update(|s| keep_floor(s, Some(mark))).unwrap();
+            let held = a.held().map(|h| h.lease.clone());
+            self.store
+                .update(|s| keep_floor(s, Some(mark), held.as_ref()))
+                .unwrap();
         }
 
         /// How far the time leases are judged by is ahead of real time.
@@ -1855,11 +1966,62 @@ mod tests {
             a.time(self.now()) - self.real
         }
 
+        /// A complete controller read now, and the lease core issues for it. Core dates the read of a
+        /// clock that isn't synchronised (`dated`).
+        fn issue(&mut self, a: &Assignments, dated: Option<i64>) -> AssignmentLease {
+            let now = self.now();
+            let observed = dated.unwrap_or(now.wall);
+            self.reads += 1;
+            let read_id = format!("read-{}", self.reads);
+            a.record_boot_read(&read_id, now.boot);
+            let mut lease = held(&self.id, "s1", observed, observed + self.max_age)
+                .unwrap()
+                .lease;
+            lease.read_id = Some(read_id);
+            lease
+        }
+
+        /// Takes and stores a lease as `converge` and `write_lease` do.
+        fn take(&self, a: &Assignments, lease: AssignmentLease, synced: bool) {
+            let now = self.now();
+            if a.held()
+                .is_some_and(|o| superseded(&lease, &o.lease, synced, now))
+            {
+                return;
+            }
+            let mut h = held(&self.id, "s1", 0, 1).unwrap();
+            h.boot_expires = a.boot_expires_for(&lease);
+            h.lease = lease.clone();
+            let paired = h.paired.clone();
+            self.store
+                .update(|s| {
+                    keep_floor(s, a.floor_mark(now), Some(&lease));
+                    s.unifi_assignment = Some(lease);
+                    s.unifi_assignment_paired = Some(paired);
+                })
+                .unwrap();
+            a.store(Some(h));
+        }
+
+        fn read_dated(&mut self, a: &Assignments, dated: Option<i64>) {
+            let lease = self.issue(a, dated);
+            self.take(a, lease, dated.is_none());
+        }
+
+        fn read(&mut self, a: &Assignments) {
+            self.read_dated(a, None);
+        }
+
+        /// Whether the held lease grants now.
+        fn grants(&self, a: &Assignments) -> bool {
+            a.usable(Some("s1"), Some(C1), true, self.now()).is_ok()
+        }
+
         /// Runs the edge for `run_s`, as `run` and `converge` do: a check every [`CHECK_EVERY`],
         /// the clock synchronised `sync_after` seconds in (never with `None`), and from
         /// `read_after` on a complete controller read every [`Self::REFRESH_S`] that takes a
         /// fresh lease and stores it with the floor. Returns each refusal of a held lease on the
-        /// synchronised clock.
+        /// synchronised clock. While only this clock is ahead, core takes no read.
         fn run(
             &mut self,
             a: &Assignments,
@@ -1868,26 +2030,17 @@ mod tests {
             read_after: i64,
         ) -> Vec<&'static str> {
             let start = self.real;
-            let mut stored = self.store.get().unifi_clock_floor.clone();
             let mut next_read = start + read_after;
             let mut refused = Vec::new();
             loop {
                 let now = self.now();
                 let synced = sync_after.is_some_and(|s| self.real - start >= s);
-                if synced && self.real >= next_read {
-                    let end = self.real + self.max_age;
-                    let h = held(&self.id, "s1", self.real, end).unwrap();
-                    let (lease, paired) = (h.lease.clone(), h.paired.clone());
-                    a.store(Some(h));
-                    let mark = a.floor_mark(now);
-                    self.store
-                        .update(|s| {
-                            s.unifi_assignment = Some(lease);
-                            s.unifi_assignment_paired = Some(paired);
-                            keep_floor(s, mark);
-                        })
-                        .unwrap();
+                if synced && self.real >= next_read && (self.ahead == 0 || self.core_too) {
+                    self.read(a);
                     next_read = self.real + Self::REFRESH_S;
+                }
+                if let Some(h) = a.held() {
+                    a.correct(&h, synced, now);
                 }
                 if synced
                     && a.held().is_some()
@@ -1895,12 +2048,14 @@ mod tests {
                 {
                     refused.push(why);
                 }
+                let stored = self.store.get().unifi_clock_floor.clone();
                 if let Some(mark) = a.floor_mark(now)
                     && floor_to_store(a.held().as_deref(), stored.as_ref(), &mark)
                 {
-                    let m = mark.clone();
-                    self.store.update(|s| keep_floor(s, Some(m))).unwrap();
-                    stored = Some(mark);
+                    let held = a.held().map(|h| h.lease.clone());
+                    self.store
+                        .update(|s| keep_floor(s, Some(mark), held.as_ref()))
+                        .unwrap();
                 }
                 if self.real - start >= run_s {
                     return refused;
@@ -1991,6 +2146,338 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A moment of a clock that is ahead, by less or more than a lease lasts and also with core's
+    /// clock ahead: DNS is back at the next look in the same run, and with the next read after a
+    /// restart, a reboot (its id known or not) and a clean stop, while the clock is ahead or after.
+    #[test]
+    fn a_clock_that_was_ahead_for_a_moment_leaves_nothing_behind() {
+        const DAY: i64 = 86_400;
+        #[derive(Clone, Copy, Debug)]
+        enum Then {
+            Goes,
+            Restarts,
+            Reboots(bool),
+        }
+        for ahead in [3 * 3600, 365 * DAY] {
+            for then in [
+                Then::Goes,
+                Then::Restarts,
+                Then::Reboots(true),
+                Then::Reboots(false),
+            ] {
+                for (clean, right_first, core_too) in [
+                    (false, true, false),
+                    (true, false, false),
+                    (false, false, true),
+                    (true, true, true),
+                ] {
+                    let case = format!("{ahead} {then:?} clean {clean} first {right_first} core {core_too}");
+                    let mut g = Gateway::new(DAY);
+                    let mut a = g.start();
+                    assert!(g.run(&a, 15, Some(0), 0).is_empty(), "{case}");
+                    (g.ahead, g.core_too) = (ahead, core_too);
+                    let refused = g.run(&a, 15, Some(0), 5);
+                    let over = ahead > DAY;
+                    assert_eq!(refused.contains(&refusal::EXPIRED), over, "{case}");
+                    if right_first {
+                        g.ahead = 0;
+                    }
+                    if clean && !matches!(then, Then::Goes) {
+                        g.stop(&a);
+                    }
+                    match then {
+                        Then::Goes => {}
+                        Then::Restarts => g.real += 2,
+                        Then::Reboots(known) => g.reboot(60, 45, known),
+                    }
+                    g.ahead = 0;
+                    if !matches!(then, Then::Goes) {
+                        a = g.start();
+                    } else if !core_too {
+                        g.run(&a, 0, Some(0), 5);
+                        assert!(g.grants(&a), "{case}: the lease from before the step still holds");
+                    }
+                    // The next read, then ordinary ones.
+                    g.run(&a, CHECK_EVERY_S, Some(0), 0);
+                    assert!(
+                        g.grants(&a) && g.lead(&a) <= MAX_SKEW_S,
+                        "{case}: lead {}",
+                        g.lead(&a)
+                    );
+                    let refused = g.run(&a, 150, Some(0), 5);
+                    assert!(refused.is_empty(), "{case}: {refused:?}");
+                    // The corrected floor is what the next start loads, after a stop too.
+                    g.real += 2;
+                    a = g.start();
+                    assert!(g.lead(&a) <= MAX_SKEW_S + ALLOWANCE, "{case}: {}", g.lead(&a));
+                    assert!(g.grants(&a), "{case}");
+                    g.stop(&a);
+                    g.reboot(60, 45, true);
+                    a = g.start();
+                    assert!(g.grants(&a) && g.lead(&a) <= MAX_SKEW_S + ALLOWANCE, "{case}");
+                }
+            }
+        }
+    }
+
+    /// The correction stretches nothing. The lease that shows it ends when its lifetime since the read is
+    /// over by the boot clock, whatever the wall clock does after, also after a restart. A lease that
+    /// ended while the clock was wrong stays ended, and one from before the boot corrects nothing.
+    #[test]
+    fn a_correction_stretches_no_lease() {
+        const LIFE: i64 = 3600;
+        let mut g = Gateway::new(LIFE);
+        let a = g.start();
+        g.run(&a, 0, Some(0), 0);
+        let end = g.real + LIFE;
+        for _ in 0..3 {
+            g.ahead = 5 * LIFE;
+            assert!(!g.grants(&a));
+            g.ahead = 0;
+            g.run(&a, 0, Some(0), LIFE);
+            assert!(g.grants(&a) && g.lead(&a) == 0);
+            // Set back wrongly right after: the time stays where the lease's age says.
+            g.ahead = -30;
+            g.run(&a, 0, Some(0), LIFE);
+            assert_eq!(g.lead(&a), 0);
+            g.real += 60;
+        }
+        let state = g.store.get();
+        for restart in [false, true] {
+            let b = if restart { g.start() } else { Arc::clone(&a) };
+            g.real = end - 1;
+            assert!(g.grants(&b), "restart {restart}");
+            g.real = end;
+            g.run(&b, 0, Some(0), LIFE);
+            assert!(!g.grants(&b), "restart {restart}");
+            g.real = end - 200;
+        }
+        assert!(!state.unifi_clock_floor.as_ref().unwrap().stopped);
+
+        // Put back too far, to a time after the read: the lease's age counts, not the wall clock.
+        let mut g = Gateway::new(LIFE);
+        let a = g.start();
+        g.run(&a, 0, Some(0), 0);
+        let end = g.real + LIFE;
+        g.real += 1000;
+        g.ahead = 5 * LIFE;
+        assert!(!g.grants(&a));
+        g.ahead = -900;
+        g.run(&a, 0, Some(0), LIFE);
+        assert!(g.grants(&a));
+        for b in [a, g.start()] {
+            assert_eq!(b.floor(g.now()), Some(g.real));
+            g.real = end;
+            assert!(!g.grants(&b));
+            g.real = end - LIFE + 1000;
+        }
+
+        // Its lifetime passed while the clock was ahead.
+        let mut g = Gateway::new(LIFE);
+        let a = g.start();
+        g.run(&a, 0, Some(0), 0);
+        g.ahead = 5 * LIFE;
+        assert!(!g.grants(&a));
+        g.real += LIFE;
+        // Back, and further back than the read allows for: neither helps.
+        for back in [0, -LIFE / 2, -LIFE] {
+            g.ahead = back;
+            g.run(&a, 0, Some(0), LIFE);
+            assert!(!g.grants(&a), "back {back}");
+        }
+
+        // After a restart nothing shows how old the stored lease is: today's rule, until a read.
+        let mut g = Gateway::new(LIFE);
+        let a = g.start();
+        g.run(&a, 0, Some(0), 0);
+        g.ahead = 5 * LIFE;
+        g.run(&a, 0, Some(0), LIFE);
+        g.ahead = 0;
+        let b = g.start();
+        g.run(&b, 60, Some(0), LIFE);
+        assert!(!g.grants(&b) && g.lead(&b) == 5 * LIFE);
+    }
+
+    /// A lease that core issued while both clocks were ahead arrives once they are right again, and after
+    /// the one held then corrected the time: it still ends with its lifetime since its read, also after
+    /// a restart.
+    #[test]
+    fn a_lease_that_arrives_after_the_correction_ends_in_time() {
+        const LIFE: i64 = 900;
+        for ahead in [300, 3000] {
+            for looked in [false, true] {
+                let mut g = Gateway::new(LIFE);
+                let a = g.start();
+                g.read(&a);
+                g.real += 100;
+                g.ahead = ahead;
+                g.grants(&a);
+                let late = g.issue(&a, None);
+                let end = g.real + LIFE;
+                g.ahead = 0;
+                g.run(&a, 0, Some(0), LIFE);
+                assert_eq!(g.lead(&a), 0, "corrected by the lease held");
+                g.take(&a, late, true);
+                if looked {
+                    g.run(&a, 0, Some(0), LIFE);
+                }
+                let mut runs = vec![Arc::clone(&a)];
+                if looked {
+                    runs.push(g.start());
+                }
+                for b in runs {
+                    for t in [end, end + ahead / 2, end + ahead - 1] {
+                        g.real = t;
+                        assert!(!g.grants(&b), "{ahead} looked {looked}, {} s late", t - end);
+                    }
+                    g.real = end - LIFE + 1;
+                }
+            }
+        }
+    }
+
+    /// The first lease a new edge gets is dated ahead, before any time is known: it ends in time too.
+    #[test]
+    fn a_first_lease_dated_ahead_ends_in_time() {
+        let mut g = Gateway::new(900);
+        let a = g.start();
+        g.read_dated(&a, Some(g.real + 3000));
+        let end = g.real + 900;
+        g.run(&a, 0, Some(0), 900);
+        for b in [a, g.start()] {
+            for t in [end, end + 2500, end + 2999] {
+                g.real = t;
+                assert!(!g.grants(&b), "{} s late", t - end);
+            }
+            g.real = end - 900;
+        }
+    }
+
+    /// A query that still holds the lease of a replaced config when the new one's corrects the time.
+    #[test]
+    fn a_replaced_lease_ends_by_its_own_read() {
+        let mut g = Gateway::new(900);
+        let a = g.start();
+        g.ahead = 300;
+        g.core_too = true;
+        g.read(&a);
+        let old = Slot::new(a.held());
+        let grants = |g: &Gateway| {
+            a.checked_in(Some(&old), Some("s1"), Some(C1), true, g.now())
+                .is_ok()
+        };
+        assert!(grants(&g));
+        g.ahead = 0;
+        g.real += 901;
+        assert!(!grants(&g));
+        g.read(&a);
+        g.run(&a, 0, Some(0), 900);
+        assert!(g.grants(&a) && g.lead(&a) == 0);
+        assert!(!grants(&g));
+    }
+
+    /// Lowering the time for one lease brings back no other: one from before the boot, held again,
+    /// still ends at its own end.
+    #[test]
+    fn a_correction_revives_no_other_lease() {
+        let mut g = Gateway::new(3600);
+        let a = g.start();
+        let old = held(&g.id, "s1", g.real - 3000, g.real + 600).unwrap();
+        g.ahead = 86_400;
+        g.run(&a, 0, Some(0), 9999);
+        a.store(held(&g.id, "s1", g.real, g.real + 1));
+        assert!(!g.grants(&a));
+        g.ahead = 0;
+        g.real += 700;
+        g.read(&a);
+        g.run(&a, 0, Some(0), 9999);
+        assert!(g.grants(&a) && g.lead(&a) == 0);
+        a.store(Some(old));
+        g.ahead = -200;
+        assert!(!g.grants(&a), "it ended 100 s ago, whatever the clock says");
+    }
+
+    /// A held lease dated ahead of a synchronised clock keeps no right one out; any other older one
+    /// is refused, also while the clock can't be trusted.
+    #[test]
+    fn only_a_lease_dated_ahead_gives_way_to_an_older_one() {
+        let lease = |t: i64| held(&"a".repeat(64), "s1", t, t + 1000).unwrap().lease;
+        let now = at(5000);
+        let future = lease(5000 + MAX_SKEW_S + 1);
+        assert!(!superseded(&lease(5000), &future, true, now));
+        assert!(superseded(&lease(5000), &future, false, now));
+        assert!(superseded(&lease(4999), &lease(5000), true, now));
+        assert!(superseded(&lease(5000), &lease(5000 + MAX_SKEW_S), true, now));
+        assert!(!superseded(&lease(5000), &lease(5000), true, now));
+    }
+
+    /// Only core's clock is wrong: it dates a read of the unsynchronised edge ahead. Once the edge's own
+    /// clock is synchronised, that lease grants nothing, but the first right one replaces it, also after
+    /// a restart that loaded it from the disk.
+    #[test]
+    fn a_lease_core_dated_ahead_gives_way_to_the_first_right_one() {
+        for ahead in [3600, 86_400, 365 * 86_400] {
+            for restart in [false, true] {
+                let mut g = Gateway::new(86_400);
+                let mut a = g.start();
+                g.read_dated(&a, Some(g.real + ahead));
+                let unsynced = a.usable(Some("s1"), Some(C1), false, g.now());
+                assert!(unsynced.is_ok(), "by the boot clock");
+                g.real += 60;
+                if restart {
+                    a = g.start();
+                }
+                assert!(!g.grants(&a), "{ahead}");
+                g.run(&a, CHECK_EVERY_S, Some(0), 0);
+                assert!(g.grants(&a) && g.lead(&a) == 0, "{ahead} restart {restart}");
+                let refused = g.run(&a, 600, Some(0), 5);
+                assert!(refused.is_empty(), "{ahead}: {refused:?}");
+            }
+        }
+    }
+
+    /// Only a lease of a read whose age the boot clock knows shows that the clock is ahead, and by how much.
+    #[test]
+    fn a_fresh_read_shows_how_far_the_clock_is_ahead() {
+        let mut h = held(&"a".repeat(64), "s1", 1000, 2000).unwrap();
+        let day = |boot: i64| Now {
+            wall: 1000 + 86_400 + boot,
+            boot,
+        };
+        assert_eq!(clock_ahead(&h, day(50)), None, "it may have ended");
+        h.boot_expires = Some(1000);
+        assert_eq!(clock_ahead(&h, day(0)), Some(86_400));
+        assert_eq!(clock_ahead(&h, day(999)), Some(86_400));
+        assert_eq!(
+            clock_ahead(&h, day(1000)),
+            Some(86_400),
+            "ended by now, and still ahead"
+        );
+        assert_eq!(clock_ahead(&h, at(2500)), None, "it just ended");
+        assert_eq!(clock_ahead(&h, at(500)), None);
+        // A step within the skew allowed, at the lease's very end.
+        assert_eq!(
+            clock_ahead(
+                &h,
+                Now {
+                    wall: 2010,
+                    boot: 990
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            clock_ahead(
+                &h,
+                Now {
+                    wall: 2100,
+                    boot: 990
+                }
+            ),
+            Some(0)
+        );
     }
 
     /// A start stores a clean stop's floor as its own boot's before anything is judged, and fails

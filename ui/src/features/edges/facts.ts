@@ -208,6 +208,7 @@ const UNIFI_ASSIGNMENT_KEYS: Record<string, string> = {
   missing: "no assignment issued yet",
   expired: "assignment lease expired",
   unverifiable: "clock unsynchronised; lease cannot be verified",
+  clock_ahead: "the gateway's clock is ahead",
 };
 
 const UNIFI_NAT_KEYS: Record<string, string> = {
