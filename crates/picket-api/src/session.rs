@@ -1052,7 +1052,8 @@ pub mod condition_kind {
     pub const SPOOL_OFF_SSD: &str = "spool_off_ssd";
     /// The edge keeps its bundle files on internal storage instead of the SSD, or should (#2337).
     /// Key `copy`: detail `{"state": "in_use"}` while it runs from the copy as its SSD is down, or
-    /// `{"state": "incomplete", "reason": …}` while a file a restart needs is missing there. Key
+    /// `{"state": "incomplete", "reason": …}` while a file a restart needs is missing there, or
+    /// `"ssd_incomplete"` while one is missing on an SSD that passes its checks. Key
     /// `update`, detail `{"reason": …}`: a new configuration waits because its files don't fit, and
     /// the running one goes on. Reasons: `no_room`, `write_limit` (the day's writes are spent), else
     /// the step that failed, such as `fetch`.

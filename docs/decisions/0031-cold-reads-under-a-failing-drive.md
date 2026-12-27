@@ -134,7 +134,8 @@ too. Rejected: keeping all bundle files there always.
   at most 2 GiB is written in 24 hours. The count starts again with the edge; files that are there are
   never written again. A configuration that doesn't fit waits as a whole, and one without the bundle
   gets through. An edge that runs nothing yet starts from memory instead.
-- *Reported* as `bundles_off_ssd`: key `copy` while the edge runs from the copy or it isn't complete,
+- *Reported* as `bundles_off_ssd`: key `copy` while the edge runs from the copy, or a file is missing there or on an
+  SSD that passes its checks,
   key `update` while a configuration waits. Core raises `edge_bundles_off_ssd` after 10 minutes.
 - Verdict sets stay on the SSD: without them a lookup asks the provider.
 
@@ -189,11 +190,11 @@ as one without room for its lists, saves at once: there may be nothing older to 
 
 *Known limits:* a restart without core before that runs the lists before. A permanent allow that was removed
 meanwhile then works again until core is reached. The start says so in the log: `state.json` has the configuration
-and lists that core named last (`wanted`). While a drive is away, `ssd_unavailable` and `bundles_off_ssd` report it.
-While a new configuration waits, no UniFi assignment is stored for it: each one that core names meanwhile, as after
-a change to a device or group, still ends the one before (decision 0340), and a renewal isn't stored either. A
-restart without core then refuses queries until core is reached: at once if the assignment changed, else once the
-stored lease has ended.
+and lists that core named last (`wanted`). While a drive is away, `ssd_unavailable` and `bundles_off_ssd` report it;
+if a file can't be written to a drive that works, `bundles_off_ssd` does. While a new configuration waits, no UniFi
+assignment is stored for it: each one that core names meanwhile, as after a change to a device or group, still ends
+the one before (decision 0340), and a renewal isn't stored either. A restart without core then refuses queries until
+core is reached: at once if the assignment changed, else once the stored lease has ended.
 
 Applying an update to a cold part only reads it, so that goes on with a drive that is full or read-only.
 Installing a file is locked by its path, so a repair that hangs on the SSD doesn't hold up the same file on

@@ -3683,6 +3683,8 @@ async fn a_failed_write_is_made_good(with_ssd: bool, only_the_record: bool) {
     r.edge.bundles.follow_locations(&r.edge).await;
     assert!(path.is_dir(), "still in the way");
     assert!(blocked(&r, "two.example").await, "served from memory");
+    let state = if with_ssd { "ssd_incomplete" } else { "incomplete" };
+    assert_eq!(off_ssd(&r, "copy")["state"], state);
 
     fault.end();
     assert!(
@@ -3693,6 +3695,7 @@ async fn a_failed_write_is_made_good(with_ssd: bool, only_the_record: bool) {
     // the activation couldn't tell were in use: the next round waits for that one to end.
     r.edge.bundles.follow_locations(&r.edge).await;
     assert!(blocked(&r, "two.example").await);
+    assert!(wait_until(T, || off_ssd(&r, "copy").is_null()).await);
     // The state names the config a restart runs.
     assert!(
         wait_until(T, || r
