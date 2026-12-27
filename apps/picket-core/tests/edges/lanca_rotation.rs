@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::edge::FakeEdge;
+use common::edge::{Dirs, FakeEdge, dirs, tuning};
 use futures_util::FutureExt as _;
 use hickory_net::proto::rr::RecordType;
 use jiff::Timestamp;
@@ -79,45 +79,9 @@ where
     common::wait::poll_within(Duration::from_secs(45), f).await
 }
 
-struct EdgeDirs {
-    _tmp: tempfile::TempDir,
-    config: PathBuf,
-    data: PathBuf,
-    run: PathBuf,
-    result: PathBuf,
-}
-
-fn edge_dirs() -> EdgeDirs {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().to_path_buf();
-    EdgeDirs {
-        config: root.join("dev/edge.json"),
-        data: root.join("dev/edge"),
-        run: root.join("dev/run"),
-        result: root.join("bin/update-result.json"),
-        _tmp: tmp,
-    }
-}
-
-fn edge_tuning(d: &EdgeDirs) -> Tuning {
-    let mut t = Tuning {
-        clock: Some(picket_edge::clock::Clock::fixed(true)),
-        update_result: Some(d.result.clone()),
-        service: Some(false),
-        firmware_file: d.data.join("no-such-version-file"),
-        import_every: Duration::from_millis(200),
-        ..Default::default()
-    };
-    picket_edge::testkit::simulate(&mut t);
-    t.session.heartbeat = Duration::from_millis(300);
-    t.session.backoff_min = Duration::from_millis(50);
-    t.session.backoff_max = Duration::from_millis(300);
-    t.convergence.retry_min = Duration::from_millis(50);
-    t.convergence.retry_max = Duration::from_millis(300);
-    t.shipper.tick = Duration::from_millis(50);
-    t.shipper.retry_min = Duration::from_millis(20);
-    t.shipper.retry_max = Duration::from_millis(100);
-    t.supervisor.min = Duration::from_millis(20);
+/// [`common::edge::tuning`], with quick listener binds and certificate checks.
+fn edge_tuning(d: &Dirs) -> Tuning {
+    let mut t = tuning(d);
     t.dns.rebind_every = Duration::from_millis(200);
     t.dns.certs_every = Duration::from_millis(200);
     t.dns.csr_backoff = (Duration::from_millis(50), Duration::from_millis(300));
@@ -126,7 +90,7 @@ fn edge_tuning(d: &EdgeDirs) -> Tuning {
 
 /// Starts the real edge against `c` (its data in `d`, so a restart keeps its key and
 /// certificates).
-async fn start_edge(c: &common::Core, d: &EdgeDirs) -> service::Running {
+async fn start_edge(c: &common::Core, d: &Dirs) -> service::Running {
     std::fs::create_dir_all(d.config.parent().unwrap()).unwrap();
     std::fs::write(
         &d.config,
@@ -153,7 +117,7 @@ async fn start_edge(c: &common::Core, d: &EdgeDirs) -> service::Running {
 
 /// The real edge, approved under `name`, whose DoH listener is on a free
 /// loopback port. Returns the edge and its id.
-async fn approved_edge(c: &common::Core, d: &EdgeDirs, name: &str) -> (service::Running, String) {
+async fn approved_edge(c: &common::Core, d: &Dirs, name: &str) -> (service::Running, String) {
     let r = start_edge(c, d).await;
     let fp = r.edge.identity.fingerprint.clone();
     assert!(
@@ -321,7 +285,7 @@ async fn restart_with(
 async fn a_rotation_reaches_the_real_edge_and_lan_clients_keep_reaching_it() {
     let c = common::start_core(None).await;
     c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
-    let d = edge_dirs();
+    let d = dirs();
     let (edge, id) = approved_edge(&c, &d, "ucg").await;
     let old = c.state.lanca.load().fingerprint();
     assert!(
@@ -475,7 +439,7 @@ async fn a_rotation_reaches_the_real_edge_and_lan_clients_keep_reaching_it() {
 async fn an_edge_offline_across_two_rotations_goes_straight_to_the_latest_root() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
-    let d = edge_dirs();
+    let d = dirs();
     let (edge, id) = approved_edge(&c, &d, "ucg").await;
     let first = c.state.lanca.load().fingerprint();
     assert!(eventually(|| async { edge_root(&edge).as_deref() == Some(first.as_str()) }).await);
@@ -955,7 +919,7 @@ async fn a_rotation_outlives_its_caller_and_installs_only_its_own_root() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_certificate_the_edge_never_installs_shows_and_alerts_without_blocking_rotations() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
-    let d = edge_dirs();
+    let d = dirs();
     let (edge, id) = approved_edge(&c, &d, "ucg").await;
     let old = c.state.lanca.load().fingerprint();
     assert!(eventually(|| async { edge_root(&edge).as_deref() == Some(old.as_str()) }).await);
@@ -1593,7 +1557,7 @@ async fn same_zone_rotation_replaces_root_and_renews_web_and_edge_certs() {
     let c = common::start_core(None).await; // managed web TLS
     c.state.clock.pin(true);
     c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
-    let d = edge_dirs();
+    let d = dirs();
     let (edge, _id) = approved_edge(&c, &d, "ucg-same-zone").await;
 
     let root1 = c.state.lanca.load().fingerprint();

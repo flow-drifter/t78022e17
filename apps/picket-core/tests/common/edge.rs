@@ -462,6 +462,50 @@ where
     super::wait::poll_within(Duration::from_secs(60), f).await
 }
 
+/// A real edge's config file and directories, in a temporary directory of its own.
+pub struct Dirs {
+    _tmp: tempfile::TempDir,
+    pub config: std::path::PathBuf,
+    pub data: std::path::PathBuf,
+    pub run: std::path::PathBuf,
+    pub result: std::path::PathBuf,
+}
+
+pub fn dirs() -> Dirs {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    Dirs {
+        config: root.join("dev/edge.json"),
+        data: root.join("dev/edge"),
+        run: root.join("dev/run"),
+        result: root.join("bin/update-result.json"),
+        _tmp: tmp,
+    }
+}
+
+/// Short waits and a fixed clock, for a real edge in `d`.
+pub fn tuning(d: &Dirs) -> picket_edge::service::Tuning {
+    let mut t = picket_edge::service::Tuning {
+        clock: Some(picket_edge::clock::Clock::fixed(true)),
+        update_result: Some(d.result.clone()),
+        service: Some(false),
+        firmware_file: d.data.join("no-such-version-file"),
+        import_every: Duration::from_millis(200),
+        ..Default::default()
+    };
+    picket_edge::testkit::simulate(&mut t);
+    t.session.heartbeat = Duration::from_millis(300);
+    t.session.backoff_min = Duration::from_millis(50);
+    t.session.backoff_max = Duration::from_millis(300);
+    t.convergence.retry_min = Duration::from_millis(50);
+    t.convergence.retry_max = Duration::from_millis(300);
+    t.shipper.tick = Duration::from_millis(50);
+    t.shipper.retry_min = Duration::from_millis(20);
+    t.shipper.retry_max = Duration::from_millis(100);
+    t.supervisor.min = Duration::from_millis(20);
+    t
+}
+
 /// Starts the real edge against `c`, with its config file and directories where given, and
 /// approves it. Returns it with its id.
 pub async fn start_real(

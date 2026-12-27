@@ -6,61 +6,18 @@
 
 use crate::common;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
-use common::edge::eventually;
+use common::edge::{Dirs, dirs, eventually, tuning};
 use jiff::Timestamp;
 use picket_api::logs::Decision;
 use picket_core::config::model::EntityKind;
 use picket_core::config::{Actor, Op};
-use picket_edge::service::{self, Options, Tuning};
+use picket_edge::service::{self, Options};
 use rusqlite::OptionalExtension;
 use serde_json::json;
-
-struct Dirs {
-    _tmp: tempfile::TempDir,
-    config: PathBuf,
-    data: PathBuf,
-    run: PathBuf,
-    result: PathBuf,
-}
-
-fn dirs() -> Dirs {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().to_path_buf();
-    Dirs {
-        config: root.join("dev/edge.json"),
-        data: root.join("dev/edge"),
-        run: root.join("dev/run"),
-        result: root.join("bin/update-result.json"),
-        _tmp: tmp,
-    }
-}
-
-fn tuning(d: &Dirs) -> Tuning {
-    let mut t = Tuning {
-        clock: Some(picket_edge::clock::Clock::fixed(true)),
-        update_result: Some(d.result.clone()),
-        service: Some(false),
-        firmware_file: d.data.join("no-such-version-file"),
-        import_every: Duration::from_millis(200),
-        ..Default::default()
-    };
-    picket_edge::testkit::simulate(&mut t);
-    t.session.heartbeat = Duration::from_millis(300);
-    t.session.backoff_min = Duration::from_millis(50);
-    t.session.backoff_max = Duration::from_millis(300);
-    t.convergence.retry_min = Duration::from_millis(50);
-    t.convergence.retry_max = Duration::from_millis(300);
-    t.shipper.tick = Duration::from_millis(50);
-    t.shipper.retry_min = Duration::from_millis(20);
-    t.shipper.retry_max = Duration::from_millis(100);
-    t.supervisor.min = Duration::from_millis(20);
-    t
-}
 
 fn sample_q(qname: &str) -> picket_api::logs::QueryRecord {
     let r: picket_api::logs::LogRecord = serde_json::from_value(json!({
