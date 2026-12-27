@@ -604,7 +604,7 @@ impl Default for UpstreamGroupDef {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ForwardZoneDef {
     pub id: String,
     /// The DNS zone, e.g. `localdomain` or `1.168.192.in-addr.arpa`.
@@ -1331,7 +1331,7 @@ pub struct BundleFeed {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BundleDef {
     pub id: String,
     pub name: String,

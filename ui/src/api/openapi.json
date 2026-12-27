@@ -390,6 +390,7 @@
         "type": "object"
       },
       "AddFile": {
+        "additionalProperties": false,
         "description": "**Add as feed**: a file to add to the provider's `files`, with the settings of its feed.",
         "properties": {
           "feed": {
@@ -1436,6 +1437,7 @@
         "type": "object"
       },
       "ApplyFileAdd": {
+        "additionalProperties": false,
         "description": "One file to add in `POST /feed-providers/{id}/files/apply`.",
         "properties": {
           "bundles": {
@@ -1472,6 +1474,7 @@
         "type": "object"
       },
       "ApplyFilesRequest": {
+        "additionalProperties": false,
         "description": "Atomic batch Files mutation request (`POST /feed-providers/{id}/files/apply`).",
         "properties": {
           "accept_subdomains": {
@@ -2532,6 +2535,7 @@
         "type": "object"
       },
       "BundleDef": {
+        "additionalProperties": false,
         "properties": {
           "description": {
             "default": "",
@@ -9407,6 +9411,7 @@
         "type": "object"
       },
       "FlushRequest": {
+        "additionalProperties": false,
         "description": "`POST edges/{id}/flush`: flush the DNS cache, or one lookup provider's RAM tier.",
         "properties": {
           "provider": {
@@ -9550,6 +9555,7 @@
         "type": "object"
       },
       "ForwardZoneDef": {
+        "additionalProperties": false,
         "properties": {
           "fallback": {
             "$ref": "#/components/schemas/ZoneFallback",
@@ -18229,6 +18235,7 @@
         ]
       },
       "ProbeFilesRequest": {
+        "additionalProperties": false,
         "description": "Request body for `POST /feed-providers/{id}/files/probe`.",
         "properties": {
           "files": {
@@ -21046,6 +21053,7 @@
             "$ref": "#/components/schemas/PlainAction"
           },
           {
+            "additionalProperties": false,
             "properties": {
               "add_to_bundle": {
                 "type": "string"
@@ -21060,6 +21068,7 @@
         "description": "What a review does: `\"keep\"`, `\"disable\"`, `\"delete\"` or `{\"add_to_bundle\": \"<bundle>\"}`."
       },
       "ReviewBody": {
+        "additionalProperties": false,
         "description": "`POST feed-providers/{id}/discoveries/review`.",
         "properties": {
           "accept_subdomains": {

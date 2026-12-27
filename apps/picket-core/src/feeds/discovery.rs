@@ -332,7 +332,7 @@ pub enum PlainAction {
 
 /// What a review does: `"keep"`, `"disable"`, `"delete"` or `{"add_to_bundle": "<bundle>"}`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum ReviewAction {
     Plain(PlainAction),
     AddToBundle { add_to_bundle: String },
@@ -340,6 +340,7 @@ pub enum ReviewAction {
 
 /// `POST feed-providers/{id}/discoveries/review`.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewBody {
     /// The provider's feeds, 1 to 256.
     pub feeds: Vec<String>,

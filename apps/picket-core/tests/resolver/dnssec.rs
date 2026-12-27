@@ -7596,7 +7596,7 @@ async fn two_provider_swap_pauses_crosscheck_preserves_queue_and_resumes() {
 
     // Overlap via a forward zone pauses again, and disabling crosscheck resolves the warning while preserving group.
     let r = ui(&s.c, Method::POST, "/forward-zones")
-        .json(&json!({"id": "fz-cf", "name": "FZ CF", "zone": "corp.example", "group": "cloudflare"}))
+        .json(&json!({"id": "fz-cf", "zone": "corp.example", "group": "cloudflare"}))
         .send()
         .await
         .unwrap();
@@ -7823,7 +7823,7 @@ async fn a_crosscheck_pause_resolved_by_hand_is_not_reopened_once_it_ends() {
 
     // A forward zone to the check group pauses them again: raised anew.
     let r = ui(&s.c, Method::POST, "/forward-zones")
-        .json(&json!({"id": "fz-cf", "name": "FZ CF", "zone": "corp.example", "group": "cloudflare"}))
+        .json(&json!({"id": "fz-cf", "zone": "corp.example", "group": "cloudflare"}))
         .send()
         .await
         .unwrap();
