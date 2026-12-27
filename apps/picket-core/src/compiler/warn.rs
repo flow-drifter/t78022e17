@@ -307,7 +307,7 @@ impl Matcher {
 /// Where a [`MatcherLoad`] stands.
 enum LoadStage {
     /// The cut at the cap on `$denyallow` entities, over every member.
-    Entities(Box<Spec>),
+    Entities,
     /// Counting the names, unless their number is known.
     Names(Box<(Names, Count)>),
     /// The patterns, in one step (at most [`View::pattern_cap`]).
@@ -327,7 +327,10 @@ pub struct MatcherLoad {
     id: String,
     kind: &'static str,
     entries: Entries,
+    /// The bundle with the members it checks.
     spec: Spec,
+    /// Every member: what a build leaves out depends on them all.
+    whole: Spec,
     runs: Runs,
     /// The runs that last changed the feeds, up to `runs`.
     changed_runs: Runs,
@@ -372,7 +375,8 @@ impl MatcherLoad {
             runs,
             changed_runs,
             pin,
-            stage: LoadStage::Entities(Box::new(spec.clone())),
+            whole: spec.clone(),
+            stage: LoadStage::Entities,
             left_out: LeftOutRules::default(),
             count: None,
             patterns: None,
@@ -418,10 +422,11 @@ impl MatcherLoad {
     /// `None` while there is more to read.
     pub fn step(&mut self, c: &Connection) -> Result<Option<std::result::Result<Matcher, TooLarge>>> {
         let view = View::new(&self.entries, &self.spec, &self.runs);
+        let whole = View::new(&self.entries, &self.whole, &self.runs);
         let mut bad = 0u64;
         match &mut self.stage {
-            LoadStage::Entities(whole) => {
-                self.left_out = LeftOutRules::of(&View::new(&self.entries, whole, &self.runs), c, None)?;
+            LoadStage::Entities => {
+                self.left_out = LeftOutRules::of(&whole, c, None)?;
                 self.stage = match self.count {
                     Some(_) => LoadStage::Patterns,
                     None => LoadStage::Names(Box::new((self.names()?, Count::default()))),
@@ -437,7 +442,7 @@ impl MatcherLoad {
                 Ok(None)
             }
             LoadStage::Patterns => {
-                let pats = match view.patterns(c, view.pattern_cap(), &mut bad)? {
+                let pats = match whole.patterns(c, whole.pattern_cap(), &mut bad)? {
                     Ok(p) => p,
                     Err(n) => {
                         tracing::warn!(bundle = %self.id, limit = n, "warn/allow bundle has too many patterns to check");
@@ -448,9 +453,15 @@ impl MatcherLoad {
                         })));
                     }
                 };
-                let left_out = self.left_out.left_out(self.spec.purpose, &pats);
+                // The others only take their place in the budget.
+                let mut left_out = self.left_out.left_out(self.spec.purpose, &pats);
+                let others = pats
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| self.spec.member(&r.feed).is_none());
+                left_out.extend(others.map(|(i, _)| i));
                 self.pattern_feeds = pats.iter().map(|r| r.feed.clone()).collect();
-                self.patterns = (!pats.is_empty()).then(|| {
+                self.patterns = (left_out.len() < pats.len()).then(|| {
                     BundleMatcher::new(
                         super::spec::rules_action(if self.kind == "allow" {
                             BundlePurpose::Allow

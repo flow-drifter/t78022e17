@@ -603,6 +603,51 @@ async fn the_warn_matcher_respects_rule_types() {
     assert_eq!(ip.as_deref(), Some("ipf"), "its IP rules still match");
 }
 
+/// The check of an allow bundle takes for allowed only what the bundle holds: a manual feed's pattern
+/// before it can leave a downloaded one no room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_allow_check_leaves_out_what_a_manual_feed_leaves_no_room_for() {
+    use picket_core::compiler::{spec::Spec, warn::Matcher};
+    use picket_rules::classify::{Item, Line};
+    use picket_rules::matcher::pattern_cost;
+    let c = core().await;
+    let lines = ["/^one[0-9]+\\.example$/", "/^two[0-9]+\\.example$/"];
+    for (feed, line) in ["man", "dl"].iter().zip(lines) {
+        manual_feed(&c, feed, json!({})).await;
+        save(&c, feed, &format!("{line}\n")).await;
+    }
+    let def =
+        json!({"id": "al", "name": "al", "purpose": "allow", "feeds": [{"feed": "man"}, {"feed": "dl"}]});
+    put_entity(&c, "bundles", "al", def).await;
+    let model = c.state.config.model().await.unwrap();
+    let entries = c.state.entries.clone();
+    c.state
+        .db
+        .read(move |db| {
+            let mut spec = Spec::of(&model.bundles["al"], &model);
+            // As if it were downloaded.
+            spec.members[1].downloaded = true;
+            let cost = |line: &str| match picket_rules::classify::classify_adblock_line(line, false) {
+                Line::Items(items) => match items.as_slice() {
+                    [Item::Rule(r)] => pattern_cost(&r.pattern_spec().unwrap()).unwrap(),
+                    other => panic!("{line}: {other:?}"),
+                },
+                Line::Skipped => panic!("{line}"),
+            };
+            let one = cost(lines[0]).max(cost(lines[1]));
+            for (budget, allowed) in [(one * 3, Some("dl")), (one * 3 / 2, None)] {
+                spec.pattern_budget = budget;
+                let m = Matcher::load(&entries, db, &spec)?;
+                let of = |key: &str| m.matches_key(key);
+                assert_eq!(of("example.two1")?.as_deref(), allowed, "{budget}");
+                assert_eq!(of("example.one1")?, None, "a manual feed's own isn't checked");
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+}
+
 /// Each name's flags and first feed.
 type HeldNames = std::collections::BTreeMap<String, (picket_rules::Flags, String)>;
 
