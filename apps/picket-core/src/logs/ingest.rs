@@ -1864,8 +1864,9 @@ fn repair_effects_in(tx: &Transaction<'_>, ctx: &OthersCtx, fx: &mut Effects) ->
     let now = ctx.clock.now();
     let hour_ago = crate::util::ts(&(now - jiff::SignedDuration::from_hours(1)));
     let n: i64 = tx.query_row(
-        "SELECT count(*) FROM edge_events WHERE edge_id = ?1 AND kind = 'rules_repaired' AND at >= ?2",
-        params![ctx.edge, hour_ago],
+        "SELECT count(*) FROM edge_events WHERE edge_id = ?1 AND kind = 'rules_repaired' AND at >= ?2
+           AND at <= ?3",
+        params![ctx.edge, hour_ago, crate::util::ts(&crate::clock::latest(now))],
         |r| r.get(0),
     )?;
     if n > crate::edges::status::FW_REPAIRS_PER_HOUR {
