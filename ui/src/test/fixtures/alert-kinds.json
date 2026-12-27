@@ -2592,7 +2592,7 @@
  {
   "kind": "alert_evidence_full",
   "title": "Alert evidence storage full",
-  "description": "Alert evidence uses 80 % of its storage limit. Critical once new evidence didn't fit and wasn't kept.",
+  "description": "Alert evidence uses 80 % of its storage limit. Critical once new evidence didn't fit and wasn't kept. The last 10 % is kept for the first 20 records of each alert.",
   "area": "health",
   "type": "operational",
   "delay": {

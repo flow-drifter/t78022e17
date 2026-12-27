@@ -498,6 +498,45 @@ async fn a_refused_copy_raises_the_critical_alert_until_there_is_room() {
     assert_eq!(check(&s).await.unwrap().0, "resolved");
 }
 
+/// One busy alert can't fill the storage for the others: a new alert still gets its first records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_alert_gets_its_first_records_in_a_full_storage() {
+    let s = Setup::new(Some(
+        json!({"alerts": {"evidence_per_alert": 100000, "evidence_total_mib": 1}}),
+    ))
+    .await;
+    let rule = |domain: &str| EvidenceRule {
+        domain: domain.into(),
+        ..Default::default()
+    };
+    let t0 = previous_hour(&s);
+    let busy = raise(&s, "category_blocked:tablet:fill.example", rule("fill.example"))
+        .await
+        .unwrap();
+    s.post((1..=300).map(|seq| large(&s, seq, t0)).collect()).await;
+    s.drain().await;
+    let had = copies(&s, busy).await;
+    assert!((21..300).contains(&had), "the storage is full: {had}");
+
+    let new = raise(&s, "category_blocked:tablet:new.example", rule("new.example"))
+        .await
+        .unwrap();
+    let lines = (301..=330).map(|seq| allowed(&s, seq, t0, "a.new.example", "tablet"));
+    s.post(lines.chain([large(&s, 331, t0)]).collect()).await;
+    s.drain().await;
+    assert_eq!(copies(&s, new).await, 20);
+    assert_eq!(
+        copies(&s, busy).await,
+        had,
+        "none of the kept room for an alert that has its own"
+    );
+    let ev = evidence_of(&s, new).await;
+    assert_eq!(ev["counts"]["name"]["a.new.example"], 30, "all are counted");
+    assert_budget_exact(&s).await;
+    let full = check(&s).await.unwrap();
+    assert_eq!((full.0.as_str(), full.1.as_str()), ("open", "critical"));
+}
+
 /// N10: a copy is the whole logged record: lookups (verdict, reason, detail), versions and EDNS
 /// survive in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
