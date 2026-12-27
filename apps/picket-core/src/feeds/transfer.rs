@@ -62,7 +62,7 @@ use crate::store::feed::{FeedView, Registry};
 use crate::store::record::{Rec, has_conditions};
 use crate::store::sort::{Spool, SpoolWriter, temp_name};
 use crate::web::download::BodyWriter;
-use picket_rules::formats::Gives;
+use picket_rules::formats::{DEFAULT_MAX_LINE_LEN, Gives, ReadLine, read_bounded_line};
 use picket_rules::{Rule, RuleType};
 
 /// A JSON export may be this many times the download size cap after decompression (api.md §7):
@@ -264,7 +264,8 @@ fn condition_drops_browser_rule(line: &str, read: picket_rules::formats::ReadOpt
 }
 
 /// `file`, an `adblock` file, without the lines that give a rule `unwanted` names, and how many
-/// those are. A line's browser rule goes with it: Adblock syntax can't keep that one alone.
+/// those are. A line's browser rule goes with it: Adblock syntax can't keep that one alone. A line
+/// too long for a feed to read gives none, and is copied in pieces.
 fn without_rules(
     file: &std::path::Path,
     read: picket_rules::formats::ReadOptions,
@@ -274,10 +275,20 @@ fn without_rules(
 ) -> Result<(crate::modules::download::StagedFile, u64), SaveError> {
     let mut r = std::io::BufReader::new(std::fs::File::open(file).map_err(anyhow::Error::from)?);
     let (mut line, mut left_out, mut if_depth) = (Vec::new(), 0u64, 0u32);
+    // In a line that is too long, after its first piece.
+    let mut in_long = false;
     loop {
         line.clear();
-        if r.read_until(b'\n', &mut line).map_err(anyhow::Error::from)? == 0 {
+        let mut piece = (&mut r).take(DEFAULT_MAX_LINE_LEN as u64 + 1);
+        if piece.read_until(b'\n', &mut line).map_err(anyhow::Error::from)? == 0 {
             break;
+        }
+        let ends = line.ends_with(b"\n");
+        if in_long || !ends && line.len() > DEFAULT_MAX_LINE_LEN {
+            in_long = !ends;
+            out.write(&line)
+                .map_err(|e| manual::body_err(BodyError::write(e), max))?;
+            continue;
         }
         // As the parser trims a line.
         let text = std::str::from_utf8(&line)
@@ -764,13 +775,24 @@ mod erased {
 }
 
 /// Reads a line-format file export's header (the comment lines at its top): the settings it
-/// names, if it is one.
-pub fn read_header<R: BufRead>(r: R) -> Option<Value> {
+/// names, if it is one. An error when a line of an export's header, which its first date line ends,
+/// is too long: the settings would be read in part.
+pub fn read_header<R: BufRead>(mut r: R) -> Result<Option<Value>, String> {
     let mut m = serde_json::Map::new();
     let mut is_export = false;
-    for line in r.lines().take(64) {
-        let Ok(line) = line else { break };
-        let t = line.trim();
+    let mut line = Vec::new();
+    for _ in 0..64 {
+        match read_bounded_line(&mut r, &mut line, DEFAULT_MAX_LINE_LEN) {
+            Ok(ReadLine::Line) => {}
+            Ok(ReadLine::TooLong) if is_export => {
+                return Err(format!(
+                    "a line of the export's header is longer than {DEFAULT_MAX_LINE_LEN} bytes"
+                ));
+            }
+            _ => break,
+        }
+        let Ok(t) = std::str::from_utf8(&line) else { break };
+        let t = t.trim();
         let Some(rest) = t.strip_prefix('!').or_else(|| t.strip_prefix('#')) else {
             break;
         };
@@ -796,7 +818,7 @@ pub fn read_header<R: BufRead>(r: R) -> Option<Value> {
             _ => {}
         }
     }
-    is_export.then_some(Value::Object(m))
+    Ok(is_export.then_some(Value::Object(m)))
 }
 
 /// The feed settings an import's query names (api.md §7). Into a new manual feed
@@ -1057,9 +1079,10 @@ fn from_file(
     let picket_feed = misp_picket_feed(file.path());
     let list_type = super::misp::open(file.path()).and_then(super::misp::list_type);
     let header = if picket_feed.is_none() && list_type.is_err() {
-        std::fs::File::open(file.path())
-            .ok()
-            .and_then(|f| read_header(std::io::BufReader::new(f)))
+        match std::fs::File::open(file.path()) {
+            Ok(f) => read_header(std::io::BufReader::new(f)).map_err(invalid)?,
+            Err(_) => None,
+        }
     } else {
         None
     };
@@ -1119,7 +1142,7 @@ fn copy(path: &std::path::Path, out: &mut SyncStageWriter, max: u64) -> Result<(
 
 /// How many `!#if`s the adblock list at `path` leaves without their `!#endif`.
 fn open_conditions(path: &std::path::Path) -> std::io::Result<u32> {
-    use picket_rules::formats::{DEFAULT_MAX_LINE_LEN, ReadLine, read_bounded_line, track_condition};
+    use picket_rules::formats::track_condition;
     let mut r = std::io::BufReader::new(std::fs::File::open(path)?);
     let (mut line, mut depth) = (Vec::new(), 0);
     loop {
@@ -2493,8 +2516,9 @@ mod tests {
             ..Default::default()
         };
         let h = header_lines("!", &s, "2026-11-23T04:00:00Z");
-        let back =
-            read_header(format!("{h}! picket-first-seen: 2021-01-01\na.example\n").as_bytes()).unwrap();
+        let back = read_header(format!("{h}! picket-first-seen: 2021-01-01\na.example\n").as_bytes())
+            .unwrap()
+            .unwrap();
         let b = settings_of(&back).unwrap();
         assert_eq!(b.name, "My feed");
         assert_eq!(b.format, FeedFormat::Plain);
@@ -2502,10 +2526,81 @@ mod tests {
         assert_eq!(b.category, Category::Security);
         assert!(b.mixed_format_settings);
         assert!(
-            read_header("a.example\n".as_bytes()).is_none(),
+            read_header("a.example\n".as_bytes()).unwrap().is_none(),
             "a plain list has no header"
         );
         assert_eq!(disposition("a b\"c.json"), "attachment; filename=\"abc.json\"");
+    }
+
+    /// A header line no export writes: the settings after it would be lost without a word.
+    #[test]
+    fn a_header_line_past_the_line_limit_is_refused() {
+        let header = |modes: usize| {
+            format!(
+                "! picket-feed-export: 1\n! feed: f\n! modes: {{\"x\": \"{}\"}}\n! category: security\n",
+                "a".repeat(modes)
+            )
+        };
+        let read = |text: &str| read_header(text.as_bytes());
+        assert_eq!(read(&header(1000)).unwrap().unwrap()["category"], "security");
+        let e = read(&header(DEFAULT_MAX_LINE_LEN)).unwrap_err();
+        assert!(e.contains("longer than 65536 bytes"), "{e}");
+        assert!(read(&header(DEFAULT_MAX_LINE_LEN).replace("! modes", "  ! modes")).is_err());
+        // The list below the header, and a list that isn't an export, may have such a line.
+        let long = "a".repeat(DEFAULT_MAX_LINE_LEN + 1);
+        let v = read(&format!(
+            "! picket-feed-export: 1\n! feed: f\n! picket-first-seen: none\n{long}\n"
+        ))
+        .unwrap();
+        assert_eq!(v, Some(json!({"id": "f"})));
+        assert_eq!(read(&format!("! {long}\n! picket-feed-export: 1\n")), Ok(None));
+    }
+
+    /// A line that no feed reads stays as it is, and so do the line ends.
+    #[test]
+    fn lines_past_the_line_limit_are_copied() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("list.txt");
+        let dns = |r: &Rule| r.rule_type == RuleType::Dns;
+        let without = |text: &str, max: u64| {
+            std::fs::write(&path, text).unwrap();
+            let out = stage_sync_in(d.path(), "f", max).unwrap();
+            let (file, n) = without_rules(&path, Default::default(), &dns, out, max)?;
+            Ok::<_, SaveError>((std::fs::read_to_string(file.path()).unwrap(), n))
+        };
+        // The longest line a feed reads gives its rule.
+        let rule = |len: usize| {
+            let option = "$denyallow=";
+            let mut line = format!("||a.example^{option}");
+            while line.len() + 10 < len {
+                line.push_str("b.example|");
+            }
+            line.push_str(&"c".repeat(len - line.len()));
+            line
+        };
+        let longest = rule(DEFAULT_MAX_LINE_LEN);
+        let huge = "0.0.0.0 b.example ".repeat(20_000);
+        for (long, end) in [
+            (&huge, "\n"),
+            (&huge, "\r\n"),
+            (&huge, ""),
+            (&rule(DEFAULT_MAX_LINE_LEN + 1), "\n"),
+        ] {
+            let text = format!("||one.example^\n##.ad\r\n{longest}\n{long}{end}");
+            let text = if end.is_empty() {
+                text
+            } else {
+                text + "||two.example^\n##.last"
+            };
+            let last = if end.is_empty() { "" } else { "##.last" };
+            let want = format!("##.ad\r\n{long}{end}{last}");
+            let removed = if end.is_empty() { 2 } else { 3 };
+            assert!(without(&text, want.len() as u64).unwrap() == (want.clone(), removed));
+            assert!(
+                without(&text, want.len() as u64 - 1).is_err(),
+                "past the size limit"
+            );
+        }
     }
 
     /// #136: an import's binding against its feed as a transaction reads it. A MISP list type
