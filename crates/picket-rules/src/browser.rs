@@ -3,6 +3,8 @@
 //! lists need (`||host` anchors, `$domain=`/`from=` names, `$redirect-rule` → `$redirect`,
 //! `$popup`/`$all`).
 
+use std::collections::HashSet;
+
 use crate::adguard::{is_regex_pattern, split_escaped};
 use crate::name::RuleName;
 use crate::rule::Kind;
@@ -331,12 +333,13 @@ impl CosmeticRule {
             return None;
         }
         let mut out = Vec::with_capacity(self.domains.len());
+        let mut seen = HashSet::new();
         for d in &self.domains {
             if d.negated || d.entity {
                 return None;
             }
             let name = String::from(RuleName::parse(&d.name).ok()?);
-            if !out.contains(&name) {
+            if seen.insert(name.clone()) {
                 out.push(name);
             }
         }
@@ -599,12 +602,13 @@ impl NetworkRule {
             return None;
         }
         let mut out = Vec::with_capacity(entries.len());
+        let mut seen = HashSet::new();
         for (name, negated) in entries {
             if negated || name.ends_with(".*") || name.starts_with('/') {
                 return None;
             }
             let name = String::from(RuleName::parse(&name).ok()?);
-            if !out.contains(&name) {
+            if seen.insert(name.clone()) {
                 out.push(name);
             }
         }
@@ -1226,6 +1230,15 @@ mod tests {
         assert_eq!(
             cos("B.example,a.example##.ad").plain_domains(),
             Some(vec!["a.example".into(), "b.example".into()])
+        );
+        // Each name once, at its first place.
+        assert_eq!(
+            cos("b.example,a.example.,a.example##.ad").plain_domains(),
+            Some(vec!["a.example".into(), "b.example".into()])
+        );
+        assert_eq!(
+            parse_network("||x.com^$domain=c.example|B.example|c.example|b.example").page_domains(),
+            Some(vec!["c.example".into(), "b.example".into()])
         );
         for r in [
             "##.ad",
