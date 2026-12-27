@@ -562,6 +562,10 @@ pub async fn ask(client: &dyn DnsServerClient, s: &DnsServer, qname: &str, qtype
     if ans.ede.iter().any(|c| matches!(c, 15..=17)) {
         return Asked::NoAnswer("a filtering answer".into(), Some(ans));
     }
+    // The members are asked over TLS, where nothing needs cutting: what is missing isn't "no data".
+    if wire.get(2).is_some_and(|flags| flags & 0x02 != 0) {
+        return Asked::NoAnswer("a truncated answer".into(), Some(ans));
+    }
     if facts.rcode != 0 && facts.rcode != 3 {
         let why = ans.rcode.clone();
         return Asked::NoAnswer(why, Some(ans));
@@ -1282,6 +1286,30 @@ async fn flush_counts(state: &SharedState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers each query with its question alone, and the truncation flag if it holds true.
+    struct Empty(bool);
+
+    #[async_trait::async_trait]
+    impl DnsServerClient for Empty {
+        async fn query(&self, _: &DnsServer, query: &[u8], _: Duration) -> Result<Vec<u8>, DnsClientError> {
+            let mut m = Message::from_vec(query).unwrap();
+            m.metadata.message_type = hickory_proto::op::MessageType::Response;
+            m.metadata.truncation = self.0;
+            m.edns = None;
+            Ok(m.to_vec().unwrap())
+        }
+    }
+
+    /// An empty answer agrees that a name has no data; a truncated one says nothing.
+    #[tokio::test]
+    async fn a_truncated_answer_is_none() {
+        let server = super::super::group::tests::member("a").server;
+        for (truncated, result) in [(false, "agree"), (true, "no_answer")] {
+            let asked = ask(&Empty(truncated), &server, "a.example", "A").await;
+            assert_eq!(judge(Check::Negative, &asked, &[]), result, "{asked:?}");
+        }
+    }
 
     /// #11, #72: what a check's answer teaches the shared client. A timeout, a transport error
     /// or REFUSED passes the member over (the next query goes to the next member); an answer
