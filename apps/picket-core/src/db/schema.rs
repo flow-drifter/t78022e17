@@ -655,7 +655,7 @@ pub fn check_core_using(data_dir: &Path, extra: &[std::path::PathBuf]) -> Result
     if !core
         .path
         .try_exists()
-        .map_err(|e| ExitError::config(format!("cannot check {}: {e}", core.path.display())))?
+        .map_err(|e| ExitError::failed(format!("cannot check {}: {e}", core.path.display())))?
     {
         return Err(ExitError::config(format!(
             "{} is missing in {}; restore it from a backup (the marker says an instance lives here)",

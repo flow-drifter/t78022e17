@@ -565,7 +565,15 @@ pub(crate) fn require_instance(dir: &Path) -> Result<Marker, ExitError> {
             dir.display()
         ))),
         Ok(None) => Err(missing()),
-        Err(e) => Err(ExitError::config(format!("{}: {e:#}", dir.display()))),
+        Err(e) => {
+            // A failed read says nothing about the marker.
+            let code = if e.is::<std::io::Error>() {
+                1
+            } else {
+                crate::error::EXIT_CONFIG
+            };
+            Err(ExitError::new(code, format!("{}: {e:#}", dir.display())))
+        }
     }
 }
 
@@ -628,6 +636,27 @@ mod tests {
         let c = rusqlite::Connection::open(d.path().join("core.db")).unwrap();
         let settings = crate::config::store::load_model(&c).unwrap().settings;
         assert_eq!(settings.edge_dns.name, "dns.corp.lan");
+    }
+
+    /// systemd leaves core stopped after exit 78, so that is for what a restart can't change: a read
+    /// that failed says nothing about the instance.
+    #[test]
+    fn a_failed_read_of_the_instance_lets_the_service_start_again() {
+        let code = |dir: &Path| require_marker(dir).unwrap_err().code;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("core");
+        assert_eq!(code(&dir), crate::error::EXIT_CONFIG, "no marker");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(MARKER), "{").unwrap();
+        assert_eq!(code(&dir), crate::error::EXIT_CONFIG, "malformed");
+        // A folder can't be read as a file, which is no word on whether there is a marker.
+        fs::remove_file(dir.join(MARKER)).unwrap();
+        fs::create_dir(dir.join(MARKER)).unwrap();
+        assert_eq!(code(&dir), 1);
+        // Below a file nothing can be looked up.
+        let file = d.path().join("file");
+        fs::write(&file, "x").unwrap();
+        assert_eq!(schema::check_core(&file).unwrap_err().code, 1);
     }
 
     #[test]

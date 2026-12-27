@@ -36,9 +36,8 @@ pub struct RunInfo {
     pub fingerprint: String,
 }
 
-/// A start failure a restart may fix: exit 1, so systemd restarts core. Exit 78 is only for no
-/// marker, and a missing database or one of another schema version (core.md §13; those come
-/// from `instance` and `db::schema`).
+/// A start failure a restart may fix: exit 1, so systemd restarts core. Exit 78 is only for what the
+/// files say ([`crate::error::EXIT_CONFIG`]).
 fn failed(msg: String) -> ExitError {
     ExitError::failed(msg)
 }
@@ -230,20 +229,30 @@ async fn open_after_recovery(
 
     let modules = opts.modules.clone();
     let now = clock.now();
-    db.read(move |c| {
-        let model = crate::config::store::load_selected(c, None, &modules)?;
-        for issue in crate::config::validate::model_issues(&model, now) {
-            if issue.severity == crate::config::validate::Severity::Error
-                && matches!(issue.entity.as_str(), "feed_provider" | "lookup_provider")
-                && matches!(issue.code.as_str(), "unknown_module" | "bad_config")
-            {
-                anyhow::bail!("{} {}: {}", issue.entity, issue.id, issue.message);
+    // SQLite reports a failed read as damage too ("malformed"), so any error of the read is retried.
+    let refused = db
+        .read(move |c| {
+            let model = crate::config::store::load_selected(c, None, &modules)?;
+            for issue in crate::config::validate::model_issues(&model, now) {
+                if issue.severity == crate::config::validate::Severity::Error
+                    && matches!(issue.entity.as_str(), "feed_provider" | "lookup_provider")
+                    && matches!(issue.code.as_str(), "unknown_module" | "bad_config")
+                {
+                    return Ok(Some(format!("{} {}: {}", issue.entity, issue.id, issue.message)));
+                }
             }
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-    .map_err(|e| ExitError::config(format!("provider configuration: {e}")))?;
+            Ok::<_, anyhow::Error>(None)
+        })
+        .await
+        .map_err(|e| {
+            failed(format!(
+                "cannot read the configuration from core.db: {e:#}. If every start says so, check the disk. \
+                 If core.db is damaged, stop core and restore a backup with `picket-core recover`"
+            ))
+        })?;
+    if let Some(why) = refused {
+        return Err(ExitError::config(format!("provider configuration: {why}")));
+    }
     // System objects at every start (core.md §2).
     let dd = data_dir.to_path_buf();
     let clock2 = clock.clone();

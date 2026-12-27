@@ -2,9 +2,11 @@
 
 use std::fmt;
 
-/// `EX_CONFIG`: `run` without the marker, a missing `core.db`, or a database of another schema
-/// version than the binary's (core.md §13, storage.md §5; never migrated). The units list
-/// it in `RestartPreventExitStatus=` so systemd leaves core stopped.
+/// `EX_CONFIG`: what core's files say makes a start impossible, and a restart can't change it: no
+/// marker, a missing `core.db`, a database of another schema version than the binary's (never
+/// migrated), a provider with an unknown module. The units list it in `RestartPreventExitStatus=` so
+/// systemd leaves core stopped. A read or write that failed says nothing of the kind: it is a 1
+/// ([`ExitError::failed`]).
 pub const EXIT_CONFIG: u8 = 78;
 
 /// `EX_TEMPFAIL`: another picket-core process holds the data directory's lock. Not 78: the
@@ -31,8 +33,8 @@ impl ExitError {
         Self::new(EXIT_CONFIG, message)
     }
 
-    /// Exit 1: a start failure a restart may fix (busy database, bind error, certificate
-    /// issuance); 78 is only for the cases core.md §13 names.
+    /// Exit 1: a start failure a restart may fix (a file that can't be read or written, a full disk, a
+    /// busy database, a bind error, certificate issuance).
     pub fn failed(message: impl Into<String>) -> Self {
         Self::new(1, message)
     }

@@ -802,6 +802,51 @@ async fn start_on(
     }
 }
 
+/// SQLite reports a failed read of `core.db` as damage, so a configuration that can't be read lets the
+/// service start again, and it starts once the read works. A provider core can't run doesn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_of_the_configuration_is_no_refusal() {
+    let (d, _, _, _) = init_dir();
+    let db = d.path().join("core.db");
+    let stop = tokio_util::sync::CancellationToken::new();
+    let (page, size): (i64, i64) = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT rootpage, page_size FROM sqlite_master, pragma_page_size WHERE name = 'feed_providers'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let whole = fs::read(&db).unwrap();
+    let mut unread = whole.clone();
+    let at = usize::try_from((page - 1) * size).unwrap();
+    unread[at..at + usize::try_from(size).unwrap()].fill(0);
+    fs::write(&db, unread).unwrap();
+    let e = start_on(d.path(), &stop).await.err().unwrap();
+    assert_eq!(e.code, 1, "{e}");
+    assert!(e.message.contains("malformed"), "{e}");
+    assert!(e.message.contains("picket-core recover"), "{e}");
+
+    fs::write(&db, whole).unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO feed_providers(id, name, enabled, module, config_json, trigger_json)
+             VALUES ('gone', 'Gone', 1, 'gone', '{}', '{}')",
+        )
+        .unwrap();
+    let e = start_on(d.path(), &stop).await.err().unwrap();
+    assert_eq!(e.code, picket_core::error::EXIT_CONFIG, "{e}");
+    assert!(e.message.contains("feed_provider gone"), "{e}");
+
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("DELETE FROM feed_providers WHERE id = 'gone'")
+        .unwrap();
+    start_on(d.path(), &stop).await.map(drop).unwrap();
+    stop.cancel();
+}
+
 /// When no build or feed run was interrupted, opening the state, refreshing the definitions and the
 /// clean-ups at the start write nothing, so they need no space on a full disk. SQLite writes a page for a `DELETE` without a
 /// condition even when the table is empty.
