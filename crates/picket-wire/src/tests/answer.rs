@@ -1644,6 +1644,28 @@ fn rrset_limit() {
     assert_eq!(s.removed.duplicate, 200);
 }
 
+/// An answer read without fault that Picket can't write again within 65,535 bytes: the encoder
+/// compresses only the first 120 names of a message, so 200 MX records of 4 KB, sent with
+/// pointers to one long name, grow past the limit. That is never a sign of a broken upstream.
+#[test]
+fn an_answer_that_cannot_be_written_again_leaves_the_upstream_unjudged() {
+    let l = "a".repeat(60);
+    let name = format!("mx.{l}.{l}.{l}.{l}");
+    let answer = |records: u8| {
+        let mut m = Msg::response(ID, &name, rtype::MX, 0);
+        for i in 0..records {
+            // Preference 10, a label of its own below the question's name.
+            let exchange = [&[0, 10, 3][..], format!("{i:03}").as_bytes(), &ptr(12)].concat();
+            m.rr(1, &ptr(12), rtype::MX, 60, &exchange);
+        }
+        m
+    };
+    assert!(check(&answer(100), &name, rtype::MX).is_ok());
+    let refused = check(&answer(200), &name, rtype::MX).unwrap_err();
+    assert_eq!(refused, Invalid::Encode);
+    assert!(refused.leaves_upstream_unjudged());
+}
+
 /// Records the scrub drops never count toward the RRset limit: an out-of-bailiwick set in the
 /// answer section, a large authority or additional section.
 #[test]
