@@ -878,6 +878,9 @@ function UpstreamFields({
           onChange={handleProtocolChange}
         />
       </InheritedField>
+      {UPSTREAM_PROTOCOL[protocol]?.help && (
+        <small className="field-description">{UPSTREAM_PROTOCOL[protocol].help}</small>
+      )}
       {fieldErrors.protocol && <span className="field-error" role="alert">{fieldErrors.protocol}</span>}
 
       <InheritedField

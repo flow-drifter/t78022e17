@@ -352,7 +352,7 @@ export const UPSTREAM_PROTOCOL: Terms = {
   dot: { label: "DNS over TLS (DoT)" },
   doh: { label: "DNS over HTTPS (DoH)" },
   udp: { label: "Plain DNS (UDP)" },
-  tcp: { label: "Plain DNS (TCP)" },
+  tcp: { label: "Plain DNS (TCP)", help: "All queries of an edge share one connection. If the server answers them strictly one after another, slow names hold up the others. Prefer UDP where the server offers it." },
 };
 
 export const GROUP_STRATEGY: Terms = {
