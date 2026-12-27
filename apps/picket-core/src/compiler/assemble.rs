@@ -49,7 +49,7 @@ use picket_bundle::head::{
 };
 use picket_bundle::ips::{IpShardId, Run};
 use picket_bundle::overrides::OverridesRef;
-use picket_bundle::patterns::PatternInput;
+use picket_bundle::patterns::{PatternAdmit, PatternInput};
 use picket_bundle::runs::diff_runs;
 use picket_bundle::shard_dir::{Histogram, ShardDir, ShardEntry, plan};
 use picket_bundle::writer::{
@@ -59,6 +59,7 @@ use picket_bundle::{FORMAT, Value};
 use picket_rules::admission::{Decision, WorkLimit, is_limited};
 use picket_rules::compile::Part;
 use picket_rules::exclusion::is_local_exception;
+use picket_rules::matcher::PatternPlaces;
 use picket_rules::rule::PatternForm;
 use serde_json::json;
 
@@ -262,8 +263,7 @@ impl CostedAdmission {
 /// when the cached one doesn't match ([`Admitting`]).
 pub struct PatternPass {
     rows: Vec<super::source::Row>,
-    /// The rows that repeat an earlier pattern.
-    copies: HashMap<usize, usize>,
+    places: PatternPlaces,
     digest: String,
     admission: Option<CostedAdmission>,
     admitting: Option<Admitting>,
@@ -299,10 +299,10 @@ impl Admitting {
         }
     }
 
-    /// Admits up to `n` more patterns of `rules`, but for those of `copies`
-    /// ([`picket_rules::matcher::pattern_copies`]); `true` when every rule is looked at.
-    pub fn step(&mut self, rules: &[picket_rules::Rule], copies: &HashMap<usize, usize>, n: usize) -> bool {
-        self.step_by(rules.len(), |i| &rules[i], copies, n)
+    /// Admits up to `n` more patterns of `rules`, but for those that repeat another
+    /// ([`picket_rules::matcher::pattern_places`]); `true` when every rule is looked at.
+    pub fn step(&mut self, rules: &[picket_rules::Rule], places: &PatternPlaces, n: usize) -> bool {
+        self.step_by(rules.len(), |i| &rules[i], places, n)
     }
 
     /// [`Self::step`] over `len` rules that `get` reads.
@@ -310,7 +310,7 @@ impl Admitting {
         &mut self,
         len: usize,
         get: impl Fn(usize) -> &'r picket_rules::Rule,
-        copies: &HashMap<usize, usize>,
+        places: &PatternPlaces,
         n: usize,
     ) -> bool {
         use picket_rules::matcher::is_pattern;
@@ -330,7 +330,7 @@ impl Admitting {
             if r.is_exception() == self.blocks {
                 continue;
             }
-            if copies.contains_key(&i) || !is_pattern(self.purpose, false, r) {
+            if places.copies.contains_key(&i) || !is_pattern(self.purpose, false, r) {
                 continue;
             }
             let Some(spec) = r.pattern_spec() else { continue };
@@ -348,14 +348,14 @@ impl Admitting {
             }
             costed += 1;
             let cost = || picket_rules::matcher::pattern_cost(&spec);
-            let limited = is_limited(self.purpose, r);
-            let mut decision = self.decisions.decide(&spec, limited, cost);
+            let (limited, held) = (is_limited(self.purpose, r), !places.removed.contains(&i));
+            let mut decision = self.decisions.decide(&spec, limited, held, cost);
             let mut needs = decision;
             if decision == Decision::OverBudget {
                 let unbounded = self
                     .unbounded
                     .get_or_insert_with(|| self.decisions.without_budget());
-                needs = unbounded.decide(&spec, limited, cost);
+                needs = unbounded.decide(&spec, limited, held, cost);
                 if needs == Decision::TooLarge {
                     decision = needs;
                 }
@@ -399,20 +399,20 @@ pub async fn patterns_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
     let Some(mut pass) = ctx.pattern_pass.take() else {
         let (spec, runs, purpose) = (ctx.spec.clone(), ctx.runs.clone(), ctx.wide.purpose.0);
         let entries = cx.entries.clone();
-        let (rows, copies, digest, bad) = cx
+        let (rows, places, digest, bad) = cx
             .db
             .read(move |c| {
                 let view = View::new(&entries, &spec, &runs);
                 let mut bad = 0u64;
                 let rows = view
-                    .patterns(c, MAX_PATTERN_RULES, &mut bad)?
+                    .patterns(c, view.pattern_cap(), &mut bad)?
                     .map_err(|n| anyhow!("more than {n} pattern rules; the build is refused"))?;
                 let isolates = spec.isolates_feeds();
                 let effects = super::source::badfilter_effects(isolates, &rows);
                 let rules = rows.iter().map(|r| &r.rule);
-                let copies = picket_rules::matcher::pattern_copies(purpose, isolates, rules, &effects);
+                let places = picket_rules::matcher::pattern_places(purpose, isolates, rules, &effects);
                 let digest = super::compile::admission_digest(purpose, isolates, &rows, budget);
-                Ok::<_, anyhow::Error>((rows, copies, digest, bad))
+                Ok::<_, anyhow::Error>((rows, places, digest, bad))
             })
             .await?;
         ctx.bad_rows += bad;
@@ -420,7 +420,7 @@ pub async fn patterns_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         let admitting = admission.is_none().then(|| Admitting::new(purpose, budget));
         ctx.pattern_pass = Some(PatternPass {
             rows,
-            copies,
+            places,
             digest,
             admission,
             admitting,
@@ -432,10 +432,10 @@ pub async fn patterns_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         if a.step_by(
             rows.len(),
             |i| &rows[i].rule,
-            &pass.copies,
+            &pass.places,
             cx.compiler.step_rows(ADMIT_PER_STEP),
         ) {
-            pass.admission = Some(CostedAdmission::of(a, &pass.copies));
+            pass.admission = Some(CostedAdmission::of(a, &pass.places.copies));
         } else {
             pass.admitting = Some(a);
         }
@@ -493,9 +493,12 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
                     &mut counts,
                     Some(cached.admission),
                 )?;
-                let inputs: Vec<PatternInput> = compiled
+                // There can be far more past a limit than the bundle holds.
+                let held = compiled
                     .patterns
                     .iter()
+                    .filter(|p| p.admit != PatternAdmit::PastLimit);
+                let inputs: Vec<PatternInput> = held
                     .map(|p| PatternInput {
                         rich_set: p.spec.rich.as_ref().map(|r| rich.set(std::slice::from_ref(r))),
                         spec: p.spec.clone(),
@@ -520,7 +523,6 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
                 Ok((
                     inputs,
                     classes,
-                    compiled.patterns.len(),
                     counts,
                     bad,
                     mappings,
@@ -545,7 +547,8 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
             .await?;
         ctx.findings.major_sites = found.unwrap_or_default();
     }
-    let (inputs, classes, count, counts, bad, mappings, over, (past, advice), large) = res?;
+    let (inputs, classes, counts, bad, mappings, over, (past, advice), large) = res?;
+    let count = inputs.len();
     ctx.counts.badfiltered += counts.badfiltered;
     ctx.counts.entity_refused += counts.entity_refused;
     ctx.counts.suppressors = counts.suppressors;
@@ -583,7 +586,7 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
     );
     f.condition(k, s);
     let notice = pattern_condition(f, &b, ctx.spec.pattern_budget, used, estimate, over);
-    let (k, s) = super::guard::aggregate(
+    let (k, mut s) = super::guard::aggregate(
         &b,
         "patterns_past_limits",
         past.count > 0,
@@ -592,6 +595,9 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
             "count": past.count, "sample": past.sample, "why": advice.why, "help": advice.help,
         })),
     );
+    if let Some(s) = s.as_mut().filter(|_| advice.critical) {
+        s.severity = crate::alerts::Severity::Critical;
+    }
     f.condition(k, s);
     let (k, s) = super::guard::aggregate(
         &b,
@@ -704,11 +710,13 @@ impl LeftOut {
 struct Advice {
     why: String,
     help: String,
+    /// The bundle is full, as with a pattern budget used up: any rule can be left out, exceptions too.
+    critical: bool,
 }
 
 impl Advice {
     fn of(admission: &picket_rules::matcher::PatternAdmission) -> Advice {
-        use picket_rules::admission::{MAX_ALIKE, MAX_SEPARATORS};
+        use picket_rules::admission::{MAX_ALIKE, MAX_PATTERNS, MAX_SEPARATORS};
         let mut counts: BTreeMap<WorkLimit, usize> = BTreeMap::new();
         for (_, limit) in &admission.past_limits {
             *counts.entry(*limit).or_default() += 1;
@@ -722,6 +730,7 @@ impl Advice {
                 "{n} rule(s) so general, like a*b*c^, that every lookup would have to try them. A bundle takes \
                  {MAX_ALIKE} of those."
             ),
+            WorkLimit::Count => format!("{n} rule(s) past the {MAX_PATTERNS} with wildcards, regular expressions or parts of names that a bundle can hold."),
             WorkLimit::Alike => format!(
                 "{n} rule(s) like many others: the longest part of their text starts with the same characters. A \
                  lookup of a name with these characters would have to try them all, so a bundle takes {MAX_ALIKE}."
@@ -743,6 +752,7 @@ impl Advice {
         Advice {
             why,
             help: help.join(" "),
+            critical: counts.contains_key(&WorkLimit::Count),
         }
     }
 }
@@ -2716,12 +2726,12 @@ mod tests {
         let mut pass = Admitting::new(picket_rules::BundlePurpose::Block, 1);
         pass.remaining_tail = 2;
         // As four different patterns.
-        let copies = HashMap::new();
-        assert!(!pass.step_by(4, |_| rule, &copies, 3));
+        let places = PatternPlaces::default();
+        assert!(!pass.step_by(4, |_| rule, &places, 3));
         assert_eq!(pass.estimated_bytes, Some(cost as u64 * 3));
-        assert!(pass.step_by(4, |_| rule, &copies, 1));
+        assert!(pass.step_by(4, |_| rule, &places, 1));
         assert!(pass.estimated_bytes.is_none());
-        let admission = pass.finish(&copies);
+        let admission = pass.finish(&places.copies);
         assert!(admission.resident.is_empty());
         assert_eq!(admission.over_budget, [0, 1, 2, 3]);
     }

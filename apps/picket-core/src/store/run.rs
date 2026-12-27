@@ -1158,6 +1158,9 @@ pub struct Load {
     /// expressions and the `$badfilter` rules for names and patterns
     /// ([`crate::entries::Special::Patterns`]).
     pub pattern_bytes: u64,
+    /// The rules for patterns that a build reads all at once, `$badfilter` rules included, but for the
+    /// exceptions that act through the blocks of their feed in a block bundle. Other bundles read those too.
+    pub patterns: u64,
     /// Bytes of the rules' conditions ([`record::condition_bytes`]): the names, clients and tags they
     /// list, at least [`MIN_CONDITION_BYTES`] for each rule.
     pub condition_bytes: u64,
@@ -1515,6 +1518,8 @@ impl Join {
         if let Some(bytes) = conditions {
             self.ch.load.condition_bytes += (bytes as u64).max(MIN_CONDITION_BYTES);
         }
+        let answers = rec.allows() && record::has_dnsrewrite(&rec.value_json);
+        self.ch.load.patterns += u64::from(rec.for_pattern() && (!rec.allows() || answers));
         if rec.kind != Kind::Badfilter {
             self.at_key.work.targets += 1;
             self.copied(self.at_key.work.suppressors);
@@ -1522,7 +1527,6 @@ impl Join {
         // With more text than this the update is refused, whatever the rest is.
         let within = self.ch.load.condition_bytes <= MAX_CONDITION_BYTES
             && self.ch.load.pattern_bytes <= MAX_PATTERN_BYTES;
-        let answers = rec.allows() && record::has_dnsrewrite(&rec.value_json);
         if within && (conditions.is_some() || answers) {
             self.lookup_work(rec);
         }
@@ -2364,6 +2368,9 @@ mod tests {
                     if kind.is_pattern() || (kind == Kind::Badfilter && !ip) {
                         ch.load.pattern_bytes += (r.ident.2.len() + r.ident.4.len()) as u64;
                     }
+                    let for_pattern = kind.is_pattern() || r.ident.4.contains("\"target\":\"pattern\"");
+                    let carried = r.ident.3 == 4 && !r.ident.4.contains("dnsrewrite");
+                    ch.load.patterns += u64::from(for_pattern && !carried);
                 }
                 if let Some(d) = r.dropped_at {
                     ch.dropped_min[t] = Some(ch.dropped_min[t].map_or(d, |m| m.min(d)));
@@ -2765,6 +2772,10 @@ mod tests {
         assert_eq!(
             got.load.pattern_bytes, want.load.pattern_bytes,
             "patterns, {note}"
+        );
+        assert_eq!(
+            got.load.patterns, want.load.patterns,
+            "rules for patterns, {note}"
         );
         let work = |l: &Load| {
             [

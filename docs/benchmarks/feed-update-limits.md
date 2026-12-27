@@ -16,6 +16,7 @@ once), and in the Emerging Threats Open rules as one feed:
 | Rules at one name, address or pattern | 5 | 1,000 |
 | IP address rules (addresses and ranges) | 629 | 2,000,000 |
 | Bytes of patterns and regular expressions with their options | 31,669 | 8,388,608 |
+| Rules for patterns, `$badfilter` rules included, of exceptions only those with `$dnsrewrite` | 1,420 | 100,000 |
 | Bytes of what conditions list (`$denyallow`, `$client`, `$ctag`, `$dnstype`), at least 8 for each rule | 0 | 8,388,608 |
 | Suricata signatures, with the disabled ones | 72,818 | 500,000 |
 | Names, record types, clients and tags in the conditions of rules for one name or address, or for patterns that run together | 1 | 10,000 |

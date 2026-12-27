@@ -4114,8 +4114,9 @@ export type Explanation = {
      */
     outcome: unknown;
     /**
-     * True when the bundle has more than 200,000 wildcard and regular expression rules: none of them
-     * was checked, so the outcome and the matches can be wrong.
+     * True when the bundle has more than 200,000 wildcard and regular expression rules, an allow
+     * bundle or a lookup scope more than 65,536: none of them was checked, so the outcome and the
+     * matches can be wrong.
      */
     partial: boolean;
     represents: Represents;

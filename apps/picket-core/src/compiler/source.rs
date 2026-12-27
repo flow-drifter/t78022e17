@@ -17,7 +17,7 @@ use std::ops::ControlFlow;
 use picket_rules::badfilter::{BadfilterEffect, resolve, resolve_by_feed};
 use picket_rules::exclusion::{LocalExceptions, Reach, is_local_exception};
 use picket_rules::flags::{Flags, Level};
-use picket_rules::matcher::pattern_copies;
+use picket_rules::matcher::pattern_places;
 use picket_rules::name::reverse_dotted;
 use picket_rules::rule::RichRule;
 use picket_rules::{BundleMatcher, Kind, Rule, RuleType};
@@ -438,6 +438,16 @@ impl<'a> View<'a> {
         Ok(Ok(out))
     }
 
+    /// The `cap` of a build for [`Self::patterns`]. Past [`super::build::MAX_PATTERN_RULES`] the build of an
+    /// allow bundle or a lookup scope is refused, since a name whose rule were left out would be blocked, or sent
+    /// to a lookup provider that mustn't have it. Other bundles leave out the rest ([`picket_rules::admission`]), of as many as are read.
+    pub fn pattern_cap(&self) -> usize {
+        match self.spec.purpose {
+            BundlePurpose::Allow | BundlePurpose::LookupScope => super::build::MAX_PATTERN_RULES,
+            _ => MAX_PATTERN_ROWS,
+        }
+    }
+
     /// Every pattern and regex rule that `patterns.bin` can hold, and the `$badfilter` rules targeting
     /// one. `Err(cap)` when there are more than `cap` or [`MAX_PATTERN_ROWS`]; `cap` counts what the bundle
     /// can hold ([`Self::are_within`]). A feed-local exception is none of them, as blocks carry it, nor is
@@ -467,8 +477,8 @@ impl<'a> View<'a> {
                     false => !matches!(effect, BadfilterEffect::Removed { .. }),
                 })
                 .unzip();
-            let copies = pattern_copies(self.spec.rules_action(), isolates, left.iter().copied(), &effects);
-            left.len().saturating_sub(copies.len()) <= cap
+            let places = pattern_places(self.spec.rules_action(), isolates, left.iter().copied(), &effects);
+            left.len().saturating_sub(places.copies.len()) <= cap
         }
     }
 
@@ -1032,7 +1042,7 @@ impl<const N: usize> From<[(String, LocalExceptions); N]> for LocalByFeed {
 
 /// The most pattern rules read for a bundle, the copies of those that several feeds list included: they are
 /// all held at once.
-pub const MAX_PATTERN_ROWS: usize = 4 * super::build::MAX_PATTERN_RULES;
+pub const MAX_PATTERN_ROWS: usize = 200_000;
 
 /// The most exceptions one feed's index holds. None of a feed with more apply: its blocks stay
 /// whole, and the build reports it.

@@ -42,9 +42,6 @@ use crate::web::api::{Page, PageQuery, decode_cursor, encode_cursor};
 use crate::web::error::{ApiError, ApiPath, ApiQuery, ApiResult};
 use crate::web::openapi::{self, Op, Routes};
 
-/// The most pattern rules an explanation reads; of a bundle with more it reads none.
-const EXPLAIN_MAX_PATTERNS: usize = 200_000;
-
 /// One bundle's detail.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct BundleDetail {
@@ -393,8 +390,9 @@ pub struct Explanation {
     pub outcome: serde_json::Value,
     pub step: Option<String>,
     pub matches: Vec<ExplainMatch>,
-    /// True when the bundle has more than 200,000 wildcard and regular expression rules: none of them
-    /// was checked, so the outcome and the matches can be wrong.
+    /// True when the bundle has more than 200,000 wildcard and regular expression rules, an allow
+    /// bundle or a lookup scope more than 65,536: none of them was checked, so the outcome and the
+    /// matches can be wrong.
     pub partial: bool,
     /// Block bundles: the feeds in which a new line `||block^` (the query's `block`, by default the
     /// name) would not block the name, since an exception or a `$badfilter` rule of the same feed
@@ -1184,7 +1182,7 @@ pub(crate) struct ExplainRules<'a> {
     rows: Vec<Row>,
     local: Option<LocalByFeed>,
     matcher: picket_rules::BundleMatcher,
-    /// The bundle has more than [`EXPLAIN_MAX_PATTERNS`] pattern rules, and none was read.
+    /// The bundle has more pattern rules than [`View::pattern_cap`], and none was read.
     pub partial: bool,
     /// Whether the version's rewrite orders could be read, once they were needed.
     ordered: Option<bool>,
@@ -1220,7 +1218,7 @@ impl<'a> ExplainRules<'a> {
                 once(&mut rows);
             }
         }
-        let patterns = view.patterns_and_exceptions(c, EXPLAIN_MAX_PATTERNS, &mut bad)?;
+        let patterns = view.patterns_and_exceptions(c, view.pattern_cap(), &mut bad)?;
         let partial = patterns.is_err();
         rows.extend(patterns.unwrap_or_default());
         once(&mut rows);

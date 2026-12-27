@@ -90,12 +90,10 @@ pub const LAZY_CACHE: usize = 256 * 1024;
 pub const DEFAULT_BUDGET: usize = picket_rules::matcher::REGEX_CACHE_BUDGET;
 /// Upper bound for a published bundle, independent of activation memory checks.
 pub const MAX_BUDGET: usize = 1024 << 20;
-/// Most entries in one file: 64 Ki, six times the count at which core warns (10k patterns). Those
-/// without a shortcut run on every query, and the compiler keeps far fewer of them
-/// ([`picket_rules::admission`]). Their costs bound the RAM. The
-/// writer refuses to write more (core then raises an alert for the bundle) rather than drop some
-/// the reference would run. Policy bound (owner to confirm).
-pub const MAX_ENTRIES: usize = 64 * 1024;
+/// Most entries in one file, as many as a bundle's admission keeps ([`picket_rules::admission`]): 64 Ki, six
+/// times the count at which core warns (10k patterns). Those without a shortcut run on every query, and the
+/// admission keeps far fewer of them. Their costs bound the RAM. The writer refuses to write more.
+pub const MAX_ENTRIES: usize = picket_rules::admission::MAX_PATTERNS;
 /// No rich set.
 pub const NO_RICH: u32 = u32::MAX;
 

@@ -141,7 +141,7 @@ fn candidates(c: &Connection, view: &View<'_>) -> Result<Vec<Row>> {
     let mut bad = 0u64;
     let mut rows = named(view)?;
     // Past the cap no build takes them.
-    if let Ok(patterns) = view.patterns(c, super::build::MAX_PATTERN_RULES, &mut bad)? {
+    if let Ok(patterns) = view.patterns(c, view.pattern_cap(), &mut bad)? {
         rows.extend(patterns.into_iter().filter(|r| matters(&r.rule)));
     }
     for (feed, _) in view.feeds() {

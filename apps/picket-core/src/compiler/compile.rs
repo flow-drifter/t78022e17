@@ -630,7 +630,7 @@ mod tests {
     use super::*;
     use picket_rules::badfilter::resolve;
     use picket_rules::classify::{Item, Line, classify_adblock_line};
-    use picket_rules::matcher::{pattern_admission, pattern_copies};
+    use picket_rules::matcher::{pattern_admission, pattern_places};
 
     fn rows(lines: &[&str]) -> Vec<Row> {
         let mut out = Vec::new();
@@ -747,9 +747,9 @@ mod tests {
         for (budget, per) in [(2 << 20, 3usize), (64 << 10, 7), (32 << 20, 1000), (4 << 10, 1)] {
             let want = pattern_admission(BundlePurpose::Block, &rules, budget);
             let mut a = super::super::assemble::Admitting::new(BundlePurpose::Block, budget);
-            let copies = pattern_copies(BundlePurpose::Block, false, &rules, &resolve(&rules));
-            while !a.step(&rules, &copies, per) {}
-            let got = a.finish(&copies);
+            let places = pattern_places(BundlePurpose::Block, false, &rules, &resolve(&rules));
+            while !a.step(&rules, &places, per) {}
+            let got = a.finish(&places.copies);
             assert_eq!(got.resident, want.resident, "budget {budget}");
             assert_eq!(got.copies, want.copies, "budget {budget}");
             assert_eq!(got.copies.is_empty(), budget < 2 << 20, "budget {budget}");

@@ -28,6 +28,9 @@ pub const MAX_ADDRESS_RULES: u64 = crate::compiler::build::MAX_IP_RULES as u64;
 /// The most bytes of patterns ([`Load::pattern_bytes`]). A build holds several copies, some of them
 /// many times as long as the text. 114 public lists together have 0.07 MiB.
 pub const MAX_PATTERN_BYTES: u64 = 8 << 20;
+/// The most rules for patterns ([`Load::patterns`]). A build reads those of all its feeds at once, and stops
+/// at 200,000. In 114 public lists the most is 1,420, in a Pi-hole user's 20,620.
+pub const MAX_PATTERNS: u64 = 100_000;
 /// The most bytes of conditions ([`Load::condition_bytes`]). A build holds every name, client and tag of
 /// a rule by itself, which takes many times the memory of its text.
 pub const MAX_CONDITION_BYTES: u64 = 8 << 20;
@@ -165,6 +168,12 @@ pub fn size_gate(load: &Load, signatures: u64) -> Option<String> {
             MAX_PATTERN_BYTES,
             "",
             "bytes of patterns and regular expressions with their options".into(),
+        ),
+        (
+            load.patterns,
+            MAX_PATTERNS,
+            "",
+            "rules with wildcards, regular expressions or parts of names".into(),
         ),
         (
             load.condition_bytes,
@@ -398,6 +407,7 @@ mod tests {
             addresses,
             pattern_bytes,
             condition_bytes,
+            patterns: MAX_PATTERNS,
             values_together: (MAX_VALUES_TOGETHER, String::new()),
             badfilter_copies: (MAX_BADFILTER_COPIES, String::new()),
             answers_for_most: (MAX_ALIKE_ANSWERS, String::new()),
@@ -440,6 +450,13 @@ mod tests {
             let reason = size_gate(&load, signatures).unwrap();
             assert!(reason.contains(says), "{reason}");
         }
+        let load = Load {
+            patterns: MAX_PATTERNS + 1,
+            ..full.clone()
+        };
+        let reason = size_gate(&load, 0).unwrap();
+        let says = "have 100,001 rules with wildcards, regular expressions or parts of names. A feed can have 100,000;";
+        assert!(reason.contains(says), "{reason}");
         let past = |field: fn(&mut Load) -> &mut (u64, String), says: &str| {
             let mut load = full.clone();
             let field = field(&mut load);

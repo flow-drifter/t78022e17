@@ -5,7 +5,7 @@
 
 use crate::common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use common::bundles::*;
 use common::{Core, start_core};
@@ -3238,27 +3238,28 @@ async fn explain_orders_an_addresss_rewrites_as_the_bundle_does() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn explain_says_when_it_left_the_patterns_out() {
     let c = core().await;
-    manual_feed(&c, "pf", json!({})).await;
-    let mut text = String::from("||keyed.example^\n");
-    for i in 0..200_001 {
-        text.push_str(&format!("||p{i}*.example.org^\n"));
+    // Three feeds have more together than a build takes.
+    let mut feeds = Vec::new();
+    for (feed, own) in [("pf", "||keyed.example^\n"), ("pg", ""), ("ph", "")] {
+        manual_feed(&c, feed, json!({})).await;
+        let patterns = (0..67_000).map(|i| format!("||p{i}*.{feed}.example.org^\n"));
+        save(&c, feed, &patterns.chain([own.to_string()]).collect::<String>()).await;
+        feeds.push(json!({"feed": feed}));
     }
-    save(&c, "pf", &text).await;
     put_entity(
         &c,
         "bundles",
         "pb",
-        json!({"id": "pb", "name": "pb", "purpose": "lookup_scope", "feeds": [{"feed": "pf"}]}),
+        json!({"id": "pb", "name": "pb", "purpose": "lookup_scope", "feeds": feeds}),
     )
     .await;
-    for (name, outcome) in [("keyed.example", "in_scope"), ("p7x.example.org", "none")] {
+    for (name, outcome) in [("keyed.example", "in_scope"), ("p7x.pf.example.org", "none")] {
         let (_, e) = get(&c, &format!("/bundles/pb/explain?name={name}")).await;
         assert_eq!(e["outcome"], outcome, "{e}");
         assert_eq!(e["partial"], true, "{e}");
     }
 
     // "Check a name" then knows nothing of the name, even one that a rule by name blocks.
-    let feeds = json!([{"feed": "pf"}]);
     put_entity(
         &c,
         "bundles",
@@ -5698,8 +5699,10 @@ async fn patterns_past_a_limit_on_a_lookups_work_are_left_out_everywhere() {
     assert!(!is_open(&alert_of(&c, key).await));
 }
 
-/// The limit on patterns counts one that two feeds list once, as the bundle holds it. More than the
-/// limit of different ones still refuse the build.
+/// The limit on patterns counts one that two feeds list once, as the bundle holds it. With more than the
+/// limit of different ones the last have no effect, and the feeds after them go on. An allow bundle and a
+/// lookup scope are refused instead, since a name whose rule were left out would be blocked, or sent to a
+/// provider.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn patterns_two_feeds_share_count_once_for_the_limit() {
     let lists = Lists::start().await;
@@ -5709,11 +5712,14 @@ async fn patterns_two_feeds_share_count_once_for_the_limit() {
         let own = (from..from + half + 1).map(|i| format!("||ads*.n{i}.test^\n"));
         own.collect()
     };
-    lists.set(&c, "pa", &list(0)).await;
+    // Its own rules remove some more. The last feed lists one of those too.
+    let gone: String = (0..5)
+        .map(|i| format!("||gone{i}*.test^\n||gone{i}*.test^$badfilter\n"))
+        .collect();
+    lists.set(&c, "pa", &format!("{gone}{}", list(0))).await;
     lists
         .set(&c, "pb", &format!("||second.example^\n{}", list(0)))
         .await;
-    lists.set(&c, "pc", &list(half + 1)).await;
     let feeds = json!([{"feed": "pa"}, {"feed": "pb"}]);
     put_entity(
         &c,
@@ -5722,27 +5728,90 @@ async fn patterns_two_feeds_share_count_once_for_the_limit() {
         json!({"id": "tw", "name": "tw", "feeds": feeds}),
     )
     .await;
-    let feeds = json!([{"feed": "pa"}, {"feed": "pc"}]);
-    put_entity(
-        &c,
-        "bundles",
-        "un",
-        json!({"id": "un", "name": "un", "feeds": feeds}),
-    )
-    .await;
     let head = build(&c, "tw").await.unwrap();
     let (b, pages, _) = load(&c, &head);
     assert_eq!(b.patterns().patterns.len(), half + 1);
     assert_eq!(decide(&b, &pages, &Q::name("ads1.n0.test")), "block");
     assert_eq!(decide(&b, &pages, &Q::name("second.example")), "block");
-    wait("the refused build's alert", || async {
-        !open_alerts(&c, "bundle_build_failed", "un").await.is_empty()
-    })
-    .await;
+
+    // One rule of the last feed is a name.
+    let list_pc = format!("||gone0*.test^\n{}||third.example^\n", list(half + 1));
+    lists.set(&c, "pc", &list_pc).await;
+    let feeds = json!([{"feed": "pa"}, {"feed": "pc"}]);
+    let def = |id: &str, purpose: &str| json!({"id": id, "name": id, "purpose": purpose, "feeds": feeds});
+    put_entity(&c, "bundles", "al", def("al", "allow")).await;
+    put_entity(&c, "bundles", "sc", def("sc", "lookup_scope")).await;
+    put_entity(&c, "bundles", "un", def("un", "block")).await;
+    let head = build(&c, "un").await.unwrap();
+    let (b, pages, _) = load(&c, &head);
+    assert_eq!(b.patterns().patterns.len(), 2 * half);
+    let last = 2 * half - 2;
+    for (name, blocked) in [
+        ("ads1.n0.test".to_string(), true),
+        ("gone0x.test".to_string(), true),
+        ("gone1x.test".to_string(), false),
+        (format!("ads1.n{last}.test"), true),
+        (format!("ads1.n{}.test", last + 1), false),
+        (format!("ads1.n{}.test", last + 3), false),
+        ("third.example".to_string(), true),
+    ] {
+        assert_eq!(decide(&b, &pages, &Q::name(&name)) == "block", blocked, "{name}");
+        let (_, v) = get(&c, &format!("/bundles/un/explain?name={name}")).await;
+        assert_eq!(v["outcome"] == "block", blocked, "{name}: {v}");
+    }
+    let raised = alert_of(&c, "bundle_guardrail:un:patterns_past_limits").await;
+    assert_eq!(raised.severity, picket_core::alerts::Severity::Critical);
     assert_eq!(
-        alert_of(&c, "bundle_build_failed:un").await.details["error"],
-        "more than 65536 pattern rules; the build is refused"
+        raised.title,
+        "3 of the 32770 pattern rules of feed pc have no effect in bundle un"
     );
+    assert_eq!(
+        raised.details["why"],
+        "3 rule(s) past the 65536 with wildcards, regular expressions or parts of names that a bundle can hold."
+    );
+
+    // Replay leaves out the same.
+    let matcher = reference(&c, "un").await;
+    let past = matcher.patterns_past_limits();
+    let want: BTreeSet<String> = past.iter().map(|&i| matcher.rules()[i].key.clone()).collect();
+    let (entries, at) = (c.state.entries.clone(), head.clone());
+    let got = c
+        .state
+        .db
+        .read(move |db| {
+            use picket_core::logs::replay;
+            let caches = replay::ReplayCaches::new(entries);
+            let v = replay::load_version(db, &caches.entries, "un", &at)?.unwrap();
+            let cut = caches.admission_cut(db, &v)?.unwrap();
+            let view = picket_core::compiler::source::View::new(&caches.entries, &v.spec, &v.runs);
+            let rows = view.patterns(db, view.pattern_cap(), &mut 0)?.unwrap();
+            let dropped = rows.iter().filter(|r| cut.drops(r));
+            Ok::<_, anyhow::Error>(dropped.map(|r| r.rule.key.clone()).collect::<BTreeSet<_>>())
+        })
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 3);
+    assert_eq!(got, want);
+    // Also once the feed has moved on.
+    lists.set(&c, "pc", &list(half + 2)).await;
+    let names = [0, 1, 3].map(|n| format!("ads1.n{}.test", last + n));
+    assert_eq!(
+        super::rich_limit::replayed_in(&c, "un", &head, names.to_vec()).await,
+        ["block", "none", "none"]
+    );
+
+    for refused in ["al", "sc"] {
+        wait("the refused build's alert", || async {
+            !open_alerts(&c, "bundle_build_failed", refused).await.is_empty()
+        })
+        .await;
+        assert_eq!(
+            alert_of(&c, &format!("bundle_build_failed:{refused}"))
+                .await
+                .details["error"],
+            "more than 65536 pattern rules; the build is refused"
+        );
+    }
 }
 
 /// The limit on patterns counts those the bundle holds: neither a `$badfilter` rule nor a pattern its own

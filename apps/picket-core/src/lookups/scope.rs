@@ -37,8 +37,6 @@ use crate::config::validate::{Issue, Severity};
 use crate::entries::{Entries, Pin};
 use crate::logs::replay;
 
-/// Pattern rules read per bundle at most (README §2 Bounded).
-const MAX_PATTERNS: usize = 200_000;
 /// Bundles whose patterns stay cached (allow bundles, scope bundles of providers and attachments).
 const CACHED: usize = 16;
 /// The bytes they may take together, compiled regexes included: two bundles that fill the default
@@ -157,7 +155,7 @@ pub fn in_forward_zone(model: &Model, profile: &ProfileDef, name: &str) -> bool 
 }
 
 /// True when `name` is in `bundle` (module docs). An unknown bundle holds nothing. A bundle with more
-/// than [`MAX_PATTERNS`] pattern rules, a block bundle before its first version, or one whose
+/// pattern rules than a build takes, a block bundle before its first version, or one whose
 /// published version can no longer be read (a rebuild of a feed's store ended its runs, or another
 /// compiler version built it) until its next build, can't be decided and answers `undecided`. So does a
 /// name for which the order of several `$dnsrewrite` rules decides, which isn't read here. Each
@@ -203,7 +201,7 @@ pub fn in_bundle(
     let cached = match cached {
         Some(p) => p,
         None => {
-            let p = match view.patterns_and_exceptions(c, MAX_PATTERNS, &mut bad)? {
+            let p = match view.patterns_and_exceptions(c, view.pattern_cap(), &mut bad)? {
                 Ok(rows) => {
                     let local = view.local_exceptions(c, &mut bad)?.map(|(l, _)| l);
                     let past = LeftOutRules::of(&view, c, local.as_ref())?;
@@ -542,7 +540,7 @@ mod tests {
                 cached("small", 10, 0),
                 cached("large", 10, 50),
                 cached("larger", 60, 10),
-                ("past".to_string(), Arc::new(Err(MAX_PATTERNS))),
+                ("past".to_string(), Arc::new(Err(1))),
             ])
         };
         for (keep, max, left) in [

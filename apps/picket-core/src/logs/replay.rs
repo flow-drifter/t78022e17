@@ -45,7 +45,7 @@ use picket_rules::admission::{Decision, is_limited};
 use picket_rules::badfilter::cancels;
 use picket_rules::compile::KeyValue;
 use picket_rules::exclusion::is_local_exception;
-use picket_rules::matcher::{PatternRegex, RegexProvider, is_pattern, pattern_copies};
+use picket_rules::matcher::{PatternRegex, RegexProvider, is_pattern, pattern_places};
 use picket_rules::order::MatchOrder;
 use picket_rules::rule::{PatternForm, PatternSpec};
 use picket_rules::{BundleMatcher, MatchResult, QueryCtx, Rule, RuleType};
@@ -556,25 +556,6 @@ fn admission_costed(purpose: picket_rules::BundlePurpose, rule: &Rule, p: &Patte
     is_pattern(purpose, false, rule) && p.takes_place()
 }
 
-/// The rows of each feed's patterns at its member's position, the `$badfilter` rules on them included,
-/// in bundle order, and the pattern of each row that is one.
-fn placed(runs: &[(u32, Arc<FeedPatterns>)]) -> (Vec<Row>, Vec<Option<&PatternSpec>>) {
-    let mut rows: Vec<(Row, Option<&PatternSpec>)> = runs
-        .iter()
-        .flat_map(|(position, fp)| {
-            let patterns = fp.rows.iter().map(|(row, p)| (row, Some(p)));
-            let badfilters = fp.badfilters.iter().map(|row| (row, None));
-            patterns.chain(badfilters).map(|(row, p)| {
-                let mut row = row.clone();
-                row.order.position = *position;
-                (row, p)
-            })
-        })
-        .collect();
-    rows.sort_by(|a, b| a.0.order.cmp(&b.0.order));
-    rows.into_iter().unzip()
-}
-
 /// The costed patterns a version's compile left out ([`ReplayCaches::admission_cut`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AdmissionCut {
@@ -582,7 +563,7 @@ pub struct AdmissionCut {
     /// pattern is left out too), and the pattern there (its member's position).
     at: Option<(bool, OrderKey)>,
     /// The patterns past the cut that are kept, those for every name and those that repeat one before it
-    /// ([`pattern_copies`]): each one's member position and entry id.
+    /// ([`pattern_places`]): each one's member position and entry id.
     kept: HashSet<(u32, i64)>,
     /// The patterns past a limit on what a lookup runs ([`picket_rules::admission`]), as in `kept`.
     past_limits: HashSet<(u32, i64)>,
@@ -1213,8 +1194,8 @@ impl ReplayCaches {
     /// so the edge never runs them. Replay
     /// matches one value's candidates, a part of the bundle whose own admission would keep more,
     /// so it applies the whole bundle's (bundles.md §2 Determinism: replay decides as the
-    /// compiled bundle does). Computed once per version from each feed run's cached patterns,
-    /// each source's cost remembered.
+    /// compiled bundle does). Computed once per version, each source's cost
+    /// remembered.
     pub fn admission_cut(&self, c: &Connection, v: &VersionInfo) -> Result<CachedCut> {
         let k = (v.bundle.clone(), v.head_id.clone());
         if let Ok(mut m) = self.admissions.lock()
@@ -1225,38 +1206,32 @@ impl ReplayCaches {
         let purpose = spec::rules_action(v.spec.purpose);
         let mut admission = picket_rules::admission::Admission::new(v.head.pattern_budget);
         let view = View::new(&self.entries, &v.spec, &v.runs);
-        let mut feeds: Vec<(&Member, i64)> = view
-            .feeds()
-            .filter_map(|(f, run)| v.spec.member(f).map(|m| (m, run)))
-            .collect();
-        feeds.sort_by_key(|(m, _)| m.position);
-        let mut runs = Vec::with_capacity(feeds.len());
-        for (m, run) in feeds {
-            runs.push((m.position, self.feed_patterns(c, &v.spec, m, run)?));
-        }
         let isolates = v.spec.isolates_feeds();
-        // The rows of every feed at its position, and the pattern of each that is one.
-        let (rows, specs) = placed(&runs);
+        // Read as the build reads them: the cache holds no patterns of a feed with very many. No version was
+        // built with more.
+        let rows = view.patterns(c, view.pattern_cap(), &mut 0)?.unwrap_or_default();
         let effects = badfilter_effects(isolates, &rows);
-        let copies = pattern_copies(purpose, isolates, rows.iter().map(|r| &r.rule), &effects);
-        let charged = |i: usize| {
-            let (row, p) = (rows.get(i)?, specs.get(i).copied().flatten()?);
-            (!(isolates && is_local_exception(&row.rule)) && admission_costed(purpose, &row.rule, p))
-                .then_some((row, p))
-        };
+        let places = pattern_places(purpose, isolates, rows.iter().map(|r| &r.rule), &effects);
         let id = |r: &Row| (r.order.position, r.entry_id);
         let mut cut = AdmissionCut::default();
         for exceptions in [true, false] {
-            for i in (0..rows.len()).filter(|i| !copies.contains_key(i)) {
-                let Some((row, p)) = charged(i) else { continue };
-                if row.rule.is_exception() != exceptions {
+            for i in (0..rows.len()).filter(|i| !places.copies.contains_key(i)) {
+                let Some(row) = rows.get(i).filter(|r| r.rule.is_exception() == exceptions) else {
                     continue;
-                }
+                };
+                let Some(p) = row
+                    .rule
+                    .pattern_spec()
+                    .filter(|p| admission_costed(purpose, &row.rule, p))
+                else {
+                    continue;
+                };
                 let cost = || match &p.form {
                     PatternForm::Regex(source) => self.cost_of(source),
-                    _ => picket_rules::matcher::pattern_cost(p),
+                    _ => picket_rules::matcher::pattern_cost(&p),
                 };
-                match admission.decide(p, is_limited(purpose, &row.rule), cost) {
+                let held = !places.removed.contains(&i);
+                match admission.decide(&p, is_limited(purpose, &row.rule), held, cost) {
                     // One for every name, which is never over the budget.
                     Decision::Kept(_) if cut.at.is_some() => {
                         cut.kept.insert(id(row));
@@ -1272,7 +1247,8 @@ impl ReplayCaches {
             }
         }
         // One that repeats another is decided as that one.
-        for (row, first) in copies
+        for (row, first) in places
+            .copies
             .iter()
             .filter_map(|(i, f)| Some((rows.get(*i)?, rows.get(*f)?)))
         {

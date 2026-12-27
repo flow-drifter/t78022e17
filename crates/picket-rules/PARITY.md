@@ -456,9 +456,10 @@ the reference's.
   the text in a regex and `\$` is a dollar sign: `domain=/^x\.com\$/` doesn't cancel `domain=/^x\.com$/`.
 - A DNS pattern or regex of more than 4,096 bytes is skipped with a warning (`PatternTooLong`), where
   urlfilter takes any length. What such a line can cost grows faster than its length.
-- A block bundle holds at most 1,000 blocking patterns that nearly every name runs, 1,000 whose text to search for starts
-  alike, and none with more than 8 separators; the rest is left out and reported (`src/admission.rs`,
-  `docs/benchmarks/pattern-work.md`). urlfilter runs them all.
+- A block bundle holds at most 1,000 blocking patterns that nearly every name runs, 1,000 whose text to search for
+  starts alike, and none with more than 8 separators. It holds 65,536 patterns together, exceptions first. The rest is
+  left out and reported (`src/admission.rs`, `docs/benchmarks/pattern-work.md`). An allow bundle and a lookup scope have
+  none of the first limits, and aren't built with more than 65,536 patterns. urlfilter runs them all.
 - A bare `^` pattern matches nothing, whatever its modifiers; `/*` (normalised to `^`) matches all.
 - Parity is with one list. Each feed of a block bundle is read as AdGuard reads that list alone, so
   an exception cancels no other feed's block. An exception the compiled bundle can't carry leaves its

@@ -746,7 +746,7 @@ pub struct CancelScan {
     /// Persistent ordered reader reused across chunk scans and `SweepAt::Changed` steps.
     ordered: Option<OrderedEntries>,
     /// Bundle patterns loaded once per scan (`None` = not loaded yet; `Some(None)` = over
-    /// `MAX_PATTERN_RULES` cap; `Some(Some(pats))` = loaded).
+    /// [`View::pattern_cap`]; `Some(Some(pats))` = loaded).
     patterns: Option<Option<Arc<Vec<Row>>>>,
     /// Bundle IP rules loaded once per scan when a canceller that meets them or an exception
     /// pattern is encountered (`None` = not loaded yet; `Some(None)` = over `MAX_RELATED` cap;
@@ -1563,7 +1563,7 @@ fn patterns_of(
     if let Some(p) = cached {
         return Ok(p.clone());
     }
-    let read = view.patterns(c, super::build::MAX_PATTERN_RULES, &mut 0)?;
+    let read = view.patterns(c, view.pattern_cap(), &mut 0)?;
     let blocks = read.ok().map(|mut rows| {
         rows.retain(|r| !r.rule.is_exception());
         if view.spec.isolates_feeds() {

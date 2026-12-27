@@ -10,6 +10,9 @@
 //! so an allowed name would be blocked. Without a rule of a lookup scope its name could be sent to a provider
 //! that mustn't have it. Those that cancel rewrites run in every bundle, so Core refuses the update
 //! of a feed with too many ([`feed_group`]).
+//!
+//! The number of patterns is limited too ([`MAX_PATTERNS`]), exceptions included. They take their places
+//! first.
 
 use std::collections::HashMap;
 use std::net::Ipv6Addr;
@@ -32,6 +35,10 @@ const COMMON: &[u8] = b"http://www.";
 /// each of its places.
 pub const MAX_SEPARATORS: usize = 8;
 
+/// The most patterns that a bundle holds. Core doesn't build an allow bundle or a lookup scope with more, since a
+/// name whose rule were left out would be blocked, or sent to a lookup provider that mustn't have it.
+pub const MAX_PATTERNS: usize = 64 * 1024;
+
 /// The limit, besides the budget, that leaves a pattern out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WorkLimit {
@@ -41,6 +48,8 @@ pub enum WorkLimit {
     Unfiltered,
     /// [`MAX_ALIKE`] whose shortcuts start alike.
     Alike,
+    /// [`MAX_PATTERNS`].
+    Count,
 }
 
 /// What [`Admission::decide`] says of a pattern.
@@ -60,14 +69,16 @@ pub enum Decision {
 pub struct Admission {
     limit: usize,
     used: usize,
+    /// How many patterns are kept.
+    kept: usize,
     /// A pattern didn't fit the budget: every later one is over it too.
     full: bool,
     /// The limited patterns kept, by their [`group`].
     alike: HashMap<Option<Box<[u8]>>, usize>,
 }
 
-/// True for a rule that the limits count and may leave out: neither an exception nor a rule of an allow
-/// bundle or a lookup scope.
+/// True for a rule that the limits on a lookup's work count and may leave out: neither an exception nor a rule
+/// of an allow bundle or a lookup scope.
 pub fn is_limited(purpose: BundlePurpose, rule: &Rule) -> bool {
     purpose == BundlePurpose::Block && !rule.is_exception()
 }
@@ -103,6 +114,7 @@ impl Admission {
         Admission {
             limit: pattern_admission_limit(budget),
             used: 0,
+            kept: 0,
             full: false,
             alike: HashMap::new(),
         }
@@ -124,11 +136,13 @@ impl Admission {
 
     /// Decides `spec`, one that takes a place ([`PatternSpec::takes_place`]). `cost` works out what it costs,
     /// `None` when it doesn't build; it isn't asked for a pattern that is left out anyway. One that matches
-    /// every name is never over the budget. `limited`: [`is_limited`].
+    /// every name is never over the budget. `limited`: [`is_limited`]. `held`: false for one that `$badfilter`
+    /// rules remove, which takes its place in the budget but isn't counted among those the bundle holds.
     pub fn decide(
         &mut self,
         spec: &PatternSpec,
         limited: bool,
+        held: bool,
         cost: impl FnOnce() -> Option<usize>,
     ) -> Decision {
         if self.full && !matches!(spec.form, PatternForm::All) {
@@ -145,6 +159,9 @@ impl Admission {
                 None => WorkLimit::Unfiltered,
             });
         }
+        if held && self.kept >= MAX_PATTERNS {
+            return Decision::PastLimit(WorkLimit::Count);
+        }
         let Some(cost) = cost() else {
             return Decision::TooLarge;
         };
@@ -153,6 +170,7 @@ impl Admission {
             return Decision::OverBudget;
         }
         self.used = self.used.saturating_add(cost);
+        self.kept = self.kept.saturating_add(usize::from(held));
         if limited {
             self.alike.insert(group, alike.saturating_add(1));
         }
@@ -241,6 +259,63 @@ mod tests {
             .map(|i| block(&format!("||2001:db8::{i:x}^")))
             .collect();
         assert_eq!(past(&addresses), []);
+    }
+
+    /// Exceptions take their places first. Only with more of them than a bundle holds is one left out.
+    #[test]
+    fn a_bundle_holds_a_number_of_patterns() {
+        let texts = |prefix: &str, n: usize| -> Vec<Rule> {
+            (0..n)
+                .map(|i| read(&format!("{prefix}||{i:05}ads*.example^")))
+                .collect()
+        };
+        let mut rules = texts("", MAX_PATTERNS);
+        assert_eq!(past(&rules), []);
+        // One that doesn't match anything takes no place, and one that repeats another has the other's.
+        rules.push(read("^$dnstype=A"));
+        rules.push(rules[7].clone());
+        assert_eq!(past(&rules), []);
+        rules.push(read("@@||ok*.example^"));
+        let last = (MAX_PATTERNS - 1, WorkLimit::Count);
+        assert_eq!(past(&rules), [last]);
+        rules.push(rules[MAX_PATTERNS - 1].clone());
+        assert_eq!(past(&rules), [last, (rules.len() - 1, WorkLimit::Count)]);
+
+        // One that a `$badfilter` rule removes isn't in the bundle, and neither is what repeats it.
+        let mut rules = texts("", MAX_PATTERNS + 1);
+        for i in [3, 900] {
+            rules.push(rules[i].clone());
+            rules.push(read(&format!("||{i:05}ads*.example^$badfilter")));
+        }
+        rules.push(read("||other-shop*.example^"));
+        assert_eq!(past(&rules), []);
+        rules.push(read("||third-shop*.example^"));
+        assert_eq!(past(&rules), [(rules.len() - 1, WorkLimit::Count)]);
+
+        let mut rules = vec![block("||shop*.example^")];
+        rules.extend(texts("@@", MAX_PATTERNS + 1));
+        assert_eq!(
+            past(&rules),
+            [(0, WorkLimit::Count), (MAX_PATTERNS + 1, WorkLimit::Count)]
+        );
+
+        // One for every name lifts nothing either when it is left out.
+        rules.truncate(MAX_PATTERNS + 1);
+        let outcome = |rules: &[Rule]| {
+            let matcher =
+                BundleMatcher::new(BundlePurpose::Block, rules.to_vec()).with_regex_budget(224 << 20);
+            let query = QueryCtx {
+                qtype: 1,
+                ..QueryCtx::default()
+            };
+            matcher.match_dotted("shop.test", &query).outcome
+        };
+        rules[0] = read("||shop.test^");
+        let every = read("@@*$dnstype=A");
+        rules.push(every.clone());
+        assert_eq!(outcome(&rules), Outcome::Block);
+        rules[1] = every;
+        assert_eq!(outcome(&rules), Outcome::Exception);
     }
 
     #[test]
@@ -375,29 +450,29 @@ mod tests {
         let mut admission = Admission::new(budget);
         for s in &specs[..MAX_ALIKE] {
             assert_eq!(
-                admission.decide(s, true, || Some(cost(s))),
+                admission.decide(s, true, true, || Some(cost(s))),
                 Decision::Kept(cost(s))
             );
         }
         let asked = || panic!("its cost isn't needed");
         assert_eq!(
-            admission.decide(&specs[MAX_ALIKE], true, asked),
+            admission.decide(&specs[MAX_ALIKE], true, true, asked),
             Decision::PastLimit(WorkLimit::Unfiltered)
         );
-        assert_eq!(admission.decide(&other, true, || None), Decision::TooLarge);
+        assert_eq!(admission.decide(&other, true, true, || None), Decision::TooLarge);
         assert_eq!(
-            admission.decide(&other, true, || Some(cost(&other))),
+            admission.decide(&other, true, true, || Some(cost(&other))),
             Decision::Kept(cost(&other))
         );
         assert!(!admission.is_full());
         let more = block("||banner*.example^").pattern_spec().unwrap();
         assert_eq!(
-            admission.decide(&more, true, || Some(cost(&more))),
+            admission.decide(&more, true, true, || Some(cost(&more))),
             Decision::OverBudget
         );
         assert!(admission.is_full());
         assert_eq!(
-            admission.decide(&specs[MAX_ALIKE], true, || None),
+            admission.decide(&specs[MAX_ALIKE], true, true, || None),
             Decision::OverBudget
         );
     }

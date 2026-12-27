@@ -245,6 +245,19 @@ async fn copied_badfilter_conditions_are_limited() {
     assert_eq!(outcome(&c, "own").await, is("accepted", ""));
 }
 
+/// A build reads the patterns of all its feeds at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_feeds_patterns_have_a_number() {
+    let c = core_with(None, None).await;
+    // Exceptions without an answer act through the blocks of their feed.
+    let excused: String = (0..500).map(|i| format!("@@||ok{i}*.example^\n")).collect();
+    let patterns = |n: usize| -> String { (0..n).map(|i| format!("||{i:06}*.example^\n")).collect() };
+    let cancels = "||000001*.example^$badfilter";
+    let says =
+        "100,001 rules with wildcards, regular expressions or parts of names. A feed can have 100,000;";
+    one_more_is_refused(&c, "p", patterns(100_000) + &excused, cancels, says).await;
+}
+
 /// Exceptions with `$dnsrewrite` for patterns that most names are compared with, or whose texts start alike.
 #[tokio::test(flavor = "multi_thread")]
 async fn exceptions_that_lookups_run_are_limited() {
