@@ -80,6 +80,13 @@ pub enum PolicyKind {
 }
 
 impl PolicyKind {
+    const ALL: [Self; 4] = [
+        Self::GatewayDns,
+        Self::ExternalDns,
+        Self::ExternalDpiDns,
+        Self::RedirectDns,
+    ];
+
     pub const fn tag(self) -> &'static str {
         match self {
             Self::GatewayDns => "gw",
@@ -1509,6 +1516,11 @@ impl<'a> ReconcileCtx<'a> {
             .tracked
             .iter()
             .filter(|t| !t.released && !keep_keys.contains(&t.logical_key))
+            // Without its zone nothing shows that the policy is obsolete.
+            .filter(|t| {
+                let live = self.live_by_id.get(&t.unifi_id);
+                live.is_none_or(|p| !p.source.zone_id.is_empty())
+            })
             .map(|t| t.unifi_id.clone())
             .collect();
         for id in obsolete_ids {
@@ -1770,24 +1782,49 @@ fn names_network(p: &FirewallPolicy, api_id: &str) -> bool {
         .is_none_or(|ids| ids.is_empty() || ids.iter().any(|i| i == api_id))
 }
 
-/// The zones that UniFi didn't list though a policy for redirected DNS is there, named as in the policy.
-fn hidden_zones(tracked: &[TrackedResource], listed: &[FirewallZone]) -> Vec<FirewallZone> {
-    let prefix = format!(
-        "{}{}:",
-        ManagedOwner::Edge.prefix(),
-        PolicyKind::RedirectDns.name_tag()
-    );
-    let own = tracked.iter().filter(|t| !t.released);
-    own.filter_map(|t| {
-        let id = redirect_zone(t)?;
-        let name = t.name.as_deref().and_then(|n| n.strip_prefix(&prefix));
-        (!listed.iter().any(|z| z.id == id)).then(|| FirewallZone {
-            id: id.to_owned(),
-            name: name.unwrap_or(id).to_owned(),
+/// The zones that UniFi didn't list though a policy made for them is still there: with a zone that is
+/// deleted its policies go too. Named as in the policy.
+fn hidden_zones(
+    tracked: &[TrackedResource],
+    live: &BTreeMap<String, FirewallPolicy>,
+    listed: &[FirewallZone],
+) -> Vec<FirewallZone> {
+    let mut out: Vec<FirewallZone> = Vec::new();
+    for p in live.values() {
+        let zone = p.source.zone_id.as_str();
+        // One that an administrator took over tells of its zone too, unless they gave it another.
+        let recorded =
+            |t: &TrackedResource| t.unifi_id == p.id && t.logical_key.ends_with(&format!(":{zone}"));
+        let ours = PolicyKind::ALL.iter().any(|k| is_owned_live(p, &k.marker(zone)));
+        if listed.iter().chain(&out).any(|z| z.id == zone) || !(ours || tracked.iter().any(recorded)) {
+            continue;
+        }
+        out.push(FirewallZone {
+            id: zone.to_owned(),
+            name: p.name.splitn(3, ':').nth(2).unwrap_or(zone).to_owned(),
             ..Default::default()
-        })
-    })
-    .collect()
+        });
+    }
+    out
+}
+
+/// In a zone that UniFi didn't list, only the policies that are there are kept up, under the names
+/// they have: whether it still takes a new one isn't known.
+fn only_existing(
+    desired: &mut Vec<DesiredPolicy>,
+    hidden: &BTreeSet<String>,
+    live: &BTreeMap<String, FirewallPolicy>,
+) {
+    desired.retain_mut(|d| {
+        if !hidden.contains(&d.src_zone_id) {
+            return true;
+        }
+        let own = live.values().find(|p| is_owned_live(p, &d.marker));
+        if let Some(p) = own {
+            d.request.name.clone_from(&p.name);
+        }
+        own.is_some()
+    });
 }
 
 /// The redirected networks by zone, those no zone names, and why the networks couldn't be read.
@@ -1825,7 +1862,7 @@ pub async fn reconcile(
         ..Default::default()
     };
 
-    let site = match load_reconcile_inputs(client, legacy_site_name, redirects).await {
+    let mut site = match load_reconcile_inputs(client, legacy_site_name, redirects).await {
         LoadResult::Ready(s) => s,
         LoadResult::Unsupported(msg) => {
             out.redirects_blocked = Some(redirects.all_blocked(&msg));
@@ -1840,17 +1877,6 @@ pub async fn reconcile(
     };
     out.dpi_disabled = site.dpi_disabled;
     out.read_ok = true;
-
-    // DPI lookup failures or missing app names never block deterministic port rules (A & B) and
-    // never delete/weaken existing Rule C policies for active zones.
-    let (dpi_app_ids, dpi_error) = if site.target_zones.is_empty() {
-        (None, None)
-    } else {
-        match resolve_dpi_dns_app_ids(client).await {
-            DpiLookup::Complete(ids) => (Some(ids), None),
-            DpiLookup::Incomplete(err) => (None, Some(err)),
-        }
-    };
 
     let mut tracked: Vec<TrackedResource> = existing_tracked
         .iter()
@@ -1878,17 +1904,32 @@ pub async fn reconcile(
         .filter_map(|t| Some((redirect_zone(t)?.to_owned(), t.networks.clone())))
         .collect();
 
-    // A zone missing from the list says as little of its networks as one that names none.
-    let mut zones = site.target_zones.clone();
-    zones.extend(hidden_zones(&tracked, &site.target_zones));
-    let (redirected, unplaced, networks_error) = place_redirects(redirects, site.networks, &zones, &own);
-    let desired = build_desired_policies(
+    // A zone missing from the list says as little as one that names no network.
+    let hidden = hidden_zones(&tracked, &live_by_id, &site.target_zones);
+    let hidden_ids: BTreeSet<String> = hidden.iter().map(|z| z.id.clone()).collect();
+    site.target_zones.extend(hidden);
+
+    // DPI lookup failures or missing app names never block deterministic port rules (A & B) and
+    // never delete/weaken existing Rule C policies for active zones.
+    let (dpi_app_ids, dpi_error) = if site.target_zones.is_empty() {
+        (None, None)
+    } else {
+        match resolve_dpi_dns_app_ids(client).await {
+            DpiLookup::Complete(ids) => (Some(ids), None),
+            DpiLookup::Incomplete(err) => (None, Some(err)),
+        }
+    };
+
+    let (redirected, unplaced, networks_error) =
+        place_redirects(redirects, site.networks, &site.target_zones, &own);
+    let mut desired = build_desired_policies(
         &site.target_zones,
         &site.gateway_id,
         &site.external_id,
         dpi_app_ids.as_deref(),
         &redirected,
     );
+    only_existing(&mut desired, &hidden_ids, &live_by_id);
 
     let mut ctx = ReconcileCtx {
         stuck,
@@ -1927,7 +1968,11 @@ pub async fn reconcile(
     }
     if networks_error.is_some() {
         // Which networks and zones still need one isn't known.
-        keep_keys.extend(zones.iter().map(|z| PolicyKind::RedirectDns.logical_key(&z.id)));
+        keep_keys.extend(
+            site.target_zones
+                .iter()
+                .map(|z| PolicyKind::RedirectDns.logical_key(&z.id)),
+        );
     }
     if !ctx.aborted {
         ctx.sweep_obsolete_policies(&keep_keys).await;

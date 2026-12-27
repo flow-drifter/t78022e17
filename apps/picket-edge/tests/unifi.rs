@@ -5793,13 +5793,10 @@ mod nat_rules {
             // As `unifi-state.json` keeps them.
             let stored = serde_json::to_vec(&out.tracked).unwrap();
             let tracked: Vec<TrackedResource> = serde_json::from_slice(&stored).unwrap();
-            let zones = f.with(|s| s.sites[0].firewall_zones.as_ref().unwrap().len());
             let writes = f.writes_seen().len();
             let out = reconcile(&c, "default", &tracked, &redirects, &AlwaysGate).await;
             assert_eq!(allow_policies(&f), policy, "{what}");
-            if zones == good.1.as_ref().unwrap().len() {
-                assert_eq!(f.writes_seen().len(), writes, "{what}");
-            }
+            assert_eq!(f.writes_seen().len(), writes, "{what}");
             let blocked = out.redirects_blocked.unwrap();
             assert_eq!(!blocked.is_empty(), reported, "{what}: {blocked:?}");
             assert!(
@@ -6070,6 +6067,146 @@ mod nat_rules {
         );
     }
 
+    /// UniFi's list leaves out a zone that is still there: its block policies stay, and nothing is
+    /// written. The edge makes no policy for a zone it doesn't see, so if one is missing the zone doesn't
+    /// count as protected until it is listed again.
+    #[tokio::test]
+    async fn a_zone_missing_from_the_list_keeps_its_block_policies() {
+        let f = with_zone_firewall().await;
+        f.with(|s| {
+            let zones = s.sites[0].firewall_zones.as_mut().unwrap();
+            zones.push(
+                json!({"id": "zone-long", "name": "Cameras, doorbells and other things",
+                "networkIds": [], "metadata": {"origin": "USER_DEFINED"}}),
+            );
+        });
+        let c = client(&f.config());
+        let none = Redirects::default();
+        let out = reconcile(&c, "default", &[], &none, &AlwaysGate).await;
+        assert!(out.external_dot_armed && out.gateway_dns_armed);
+        let policies = firewall_policies(&f);
+        assert_eq!(policies.len(), 15);
+        let zones = f.with(|s| s.sites[0].firewall_zones.clone());
+
+        f.with(|s| {
+            let zones = s.sites[0].firewall_zones.as_mut().unwrap();
+            zones.retain(|z| z["id"] != "zone-dmz" && z["id"] != "zone-long");
+        });
+        let writes = f.writes_seen().len();
+        let out = reconcile(&c, "default", &out.tracked, &none, &AlwaysGate).await;
+        assert_eq!(firewall_policies(&f), policies);
+        assert_eq!(f.writes_seen().len(), writes);
+        assert_eq!(out.error, None);
+        assert!(out.external_dot_armed && out.gateway_dns_armed);
+
+        f.with(|s| {
+            s.sites[0]
+                .firewall_policies
+                .retain(|p| p["name"] != "PicketEdge:DNS-GW:Dmz")
+        });
+        let out = reconcile(&c, "default", &out.tracked, &none, &AlwaysGate).await;
+        assert_eq!(f.writes_seen().len(), writes);
+        assert!(out.external_dot_armed && !out.gateway_dns_armed);
+
+        f.with(|s| s.sites[0].firewall_zones = zones);
+        let out = reconcile(&c, "default", &out.tracked, &none, &AlwaysGate).await;
+        assert_eq!(firewall_policies(&f).len(), 15);
+        assert!(out.external_dot_armed && out.gateway_dns_armed);
+    }
+
+    /// The zone isn't listed, and its policies come without their source zone: they stay.
+    #[tokio::test]
+    async fn policies_without_their_zone_are_not_swept_away() {
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let none = Redirects::default();
+        let out = reconcile(&c, "default", &[], &none, &AlwaysGate).await;
+        f.with(|s| {
+            s.sites[0]
+                .firewall_zones
+                .as_mut()
+                .unwrap()
+                .retain(|z| z["id"] != "zone-dmz")
+        });
+        for name in ["DNS-GW", "DNS-Ext", "DNS-App"] {
+            edit_policy(&f, &format!("PicketEdge:{name}:Dmz"), |p| {
+                p["source"].as_object_mut().unwrap().remove("zoneId");
+            });
+        }
+        let policies = firewall_policies(&f);
+        let writes = f.writes_seen().len();
+        reconcile(&c, "default", &out.tracked, &none, &AlwaysGate).await;
+        assert_eq!(firewall_policies(&f), policies);
+        assert_eq!(f.writes_seen().len(), writes);
+    }
+
+    /// A zone is deleted, but an administrator had given one of its policies another zone, with or without
+    /// taking it over. That policy doesn't bring the zone back.
+    #[tokio::test]
+    async fn a_policy_moved_to_another_zone_doesnt_keep_a_deleted_one() {
+        for taken_over in [true, false] {
+            let f = with_zone_firewall().await;
+            let c = client(&f.config());
+            let none = Redirects::default();
+            let out = reconcile(&c, "default", &[], &none, &AlwaysGate).await;
+            edit_policy(&f, "PicketEdge:DNS-GW:Dmz", |p| {
+                p["source"]["zoneId"] = "zone-internal".into();
+                if taken_over {
+                    p["name"] = "Ours now".into();
+                }
+            });
+            f.with(|s| {
+                let s = &mut s.sites[0];
+                s.firewall_zones
+                    .as_mut()
+                    .unwrap()
+                    .retain(|z| z["id"] != "zone-dmz");
+                s.firewall_policies
+                    .retain(|p| p["source"]["zoneId"] != "zone-dmz");
+            });
+            let mut out = reconcile(&c, "default", &out.tracked, &none, &AlwaysGate).await;
+            let writes = f.writes_seen().len();
+            out = reconcile(&c, "default", &out.tracked, &none, &AlwaysGate).await;
+            assert_eq!(f.writes_seen().len(), writes, "{taken_over}");
+            assert_eq!(out.error, None, "{taken_over}");
+            assert!(out.external_dot_armed && out.gateway_dns_armed, "{taken_over}");
+            let left = firewall_policies(&f)
+                .iter()
+                .filter(|p| p["name"] == "Ours now")
+                .count();
+            assert_eq!(left, usize::from(taken_over));
+        }
+    }
+
+    /// The edge restarted before it could record a policy, and UniFi doesn't list its zone: the policy tells
+    /// of the zone, where the others are missing. With no zone listed at all, a policy that was
+    /// switched off is still put right.
+    #[tokio::test]
+    async fn a_policy_tells_of_its_zone_without_a_record() {
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let none = Redirects::default();
+        let all = reconcile(&c, "default", &[], &none, &AlwaysGate).await;
+        f.with(|s| {
+            let zones = s.sites[0].firewall_zones.as_mut().unwrap();
+            zones.retain(|z| z["name"] == "Gateway" || z["name"] == "External");
+        });
+        edit_policy(&f, "PicketEdge:DNS-App:Internal", |p| p["enabled"] = false.into());
+        let out = reconcile(&c, "default", &all.tracked, &none, &AlwaysGate).await;
+        assert!(out.external_dot_armed && out.gateway_dns_armed);
+        assert!(firewall_policies(&f).iter().all(|p| p["enabled"] == true));
+
+        f.with(|s| {
+            let policies = &mut s.sites[0].firewall_policies;
+            policies.retain(|p| {
+                !p["name"].as_str().unwrap().ends_with(":Dmz") || p["name"] == "PicketEdge:DNS-GW:Dmz"
+            });
+        });
+        let out = reconcile(&c, "default", &[], &none, &AlwaysGate).await;
+        assert!(!out.external_dot_armed && out.gateway_dns_armed);
+        assert_eq!(out.tracked.len(), 10);
+    }
+
     /// The most redirected networks an edge takes, in one zone.
     #[tokio::test]
     async fn every_redirected_network_of_a_zone_is_in_its_policy() {
@@ -6323,13 +6460,22 @@ mod nat_rules {
                 .as_mut()
                 .unwrap()
                 .retain(|z| z["id"] != "zone-iot");
+            // UniFi deletes a zone's policies with it.
+            s.firewall_policies
+                .retain(|p| p["source"]["zoneId"] != "zone-iot");
         });
 
         let out3 = reconcile(&c, "default", &out2.tracked, &Default::default(), &AlwaysGate).await;
         assert!(out3.read_ok && out3.error.is_none(), "{out3:?}");
-        // IoT's 3 policies deleted -> 12 remain (including the 1 released policy).
+        // IoT's 3 policies are gone -> 12 remain (including the 1 released policy).
         assert_eq!(out3.tracked.len(), 12);
         assert!(out3.untracked.is_empty(), "{:?}", out3.untracked);
+        assert!(
+            !firewall_policies(&f)
+                .iter()
+                .any(|p| p["source"]["zoneId"] == "zone-iot"),
+            "none is made again for a zone that is gone"
+        );
         // Drift repaired via PUT.
         let gw_after = firewall_policies(&f)
             .into_iter()
