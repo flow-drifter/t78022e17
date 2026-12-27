@@ -1139,6 +1139,21 @@ pub struct Plan {
     pub wrong_after: i64,
 }
 
+/// What a feed's DNS and IP entries ask of a build, which holds them in memory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Load {
+    /// The most rules at one key of a section, and the line of one.
+    pub at_one_key: (u64, String),
+    /// Rules for IP addresses and ranges.
+    pub addresses: u64,
+    /// Bytes of the rules that a build reads all at once, with their options: patterns, regular
+    /// expressions and the `$badfilter` rules for names and patterns
+    /// ([`crate::entries::Special::Patterns`]).
+    pub pattern_bytes: u64,
+    /// Bytes of the rules' conditions ([`record::condition_bytes`]): the names, clients and tags they list.
+    pub condition_bytes: u64,
+}
+
 /// What a run changes, counted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Changes {
@@ -1160,6 +1175,7 @@ pub struct Changes {
     pub by_kind: MatchKindCounts,
     pub listed: PerType<Option<RunRef>>,
     pub dropped_min: PerType<Option<i64>>,
+    pub load: Load,
     /// Aggregate entries that stay though the run does not list them and the current parser does
     /// not make them of their line. They may still be what an earlier parser version made. The
     /// lines of the first few.
@@ -1291,6 +1307,17 @@ pub struct Join {
     samples: Vec<(usize, u64, String)>,
     /// Where the file has the rewrites whose places are wrong ([`place::moves`]).
     moves: HashMap<Key, i64>,
+    /// The entries that stayed at the last key: a section's come in the order of their keys.
+    at_key: AtKey,
+}
+
+/// The entries at one key, as far as the walk has come.
+#[derive(Default)]
+struct AtKey {
+    key: String,
+    n: u64,
+    /// They are the most of any key so far.
+    most: bool,
 }
 
 impl Join {
@@ -1363,6 +1390,7 @@ impl Join {
             new: Default::default(),
             samples: Vec::new(),
             moves,
+            at_key: AtKey::default(),
             plan,
             view,
         })
@@ -1389,12 +1417,39 @@ impl Join {
         }
     }
 
-    /// An entry that stays open: its dropped mark counts for the expiry sweep and match-kind counts.
+    /// An entry that stays open: its dropped mark counts for the expiry sweep, and it counts for the
+    /// match kinds and the feed's load.
     fn stays(&mut self, rec: &Rec) {
         self.ch.by_kind.add_rec(rec);
+        if rec.rule_type != RuleType::Browser {
+            self.loads(rec);
+        }
         if let Some(d) = rec.dropped {
             let min = &mut self.ch.dropped_min[type_index(rec.rule_type)];
             *min = Some(min.map_or(d.at, |m| m.min(d.at)));
+        }
+    }
+
+    fn loads(&mut self, rec: &Rec) {
+        self.ch.load.addresses += u64::from(rec.addr.is_some());
+        if rec.kind.is_pattern() || (rec.kind == Kind::Badfilter && rec.addr.is_none()) {
+            self.ch.load.pattern_bytes += (rec.key.len() + rec.value_json.len()) as u64;
+        }
+        // Nearly every rule is a plain one, which has no conditions.
+        if self.sect != Sect::Plain.index() {
+            self.ch.load.condition_bytes += record::condition_bytes(&rec.value_json) as u64;
+        }
+        if self.at_key.key != rec.key {
+            self.at_key.key.clone_from(&rec.key);
+            (self.at_key.n, self.at_key.most) = (0, false);
+        }
+        self.at_key.n += 1;
+        let (most, line) = &mut self.ch.load.at_one_key;
+        if self.at_key.n > *most {
+            *most = self.at_key.n;
+            if !std::mem::replace(&mut self.at_key.most, true) {
+                line.clone_from(&rec.raw);
+            }
         }
     }
 
@@ -1759,6 +1814,7 @@ impl Join {
                     (None, None) => {}
                 }
             }
+            self.at_key = AtKey::default();
             self.sect += 1;
         }
         // A staged entry left over is one whose section the walk has passed: out of order.
@@ -2156,13 +2212,28 @@ mod tests {
                     self.listed[t] = Some(run);
                 }
             }
+            let mut keys: BTreeMap<(usize, &str), u64> = BTreeMap::new();
             for r in self.rows.iter().filter(|r| r.open()) {
                 let t = r.rule_type();
                 ch.open[t] += 1;
+                let (rule_type, kind) = (type_of(r.ident.0).unwrap(), kind_of(r.ident.1).unwrap());
+                if rule_type != RuleType::Browser {
+                    let ip = rule_type == RuleType::Ip;
+                    let sect = Sect::of(rule_type, kind, r.ident.3, &r.ident.4, ip);
+                    ch.load.addresses += u64::from(ip);
+                    if r.ident.4.contains("denyallow") {
+                        ch.load.condition_bytes += "example.a".len() as u64;
+                    }
+                    *keys.entry((sect.index(), &r.ident.2)).or_default() += 1;
+                    if kind.is_pattern() || (kind == Kind::Badfilter && !ip) {
+                        ch.load.pattern_bytes += (r.ident.2.len() + r.ident.4.len()) as u64;
+                    }
+                }
                 if let Some(d) = r.dropped_at {
                     ch.dropped_min[t] = Some(ch.dropped_min[t].map_or(d, |m| m.min(d)));
                 }
             }
+            ch.load.at_one_key.0 = keys.into_values().max().unwrap_or(0);
             ch.listed = self.listed;
             ch
         }
@@ -2350,7 +2421,7 @@ mod tests {
     fn line(rng: &mut Rng, now: i64) -> Staged {
         let h = rng.below(24);
         let name = reverse_dotted(&format!("h{h}.example"));
-        let mut s = match rng.below(12) {
+        let mut s = match rng.below(15) {
             0 | 1 => entry(
                 RuleType::Ip,
                 Kind::IpRange,
@@ -2390,6 +2461,24 @@ mod tests {
                 &name,
                 0,
                 "{\"selector\":\".ad\"}",
+                now,
+            ),
+            11 => entry(
+                RuleType::Dns,
+                Kind::Name,
+                &name,
+                3,
+                "{\"denyallow\":[\"example.a\"]}",
+                now,
+            ),
+            8 => entry(RuleType::Dns, Kind::Regex, &format!("/h{h}/"), 3, "{}", now),
+            9 => entry(RuleType::Dns, Kind::Badfilter, &name, 3, "{}", now),
+            10 => entry(
+                RuleType::Ip,
+                Kind::Badfilter,
+                &format!("192.0.2.{h}"),
+                1,
+                "{}",
                 now,
             ),
             _ => entry(RuleType::Dns, Kind::Name, &name, 3, "{}", now),
@@ -2454,6 +2543,19 @@ mod tests {
         assert_eq!(got.open, want.open, "open, {note}");
         assert_eq!(got.listed, want.listed, "listed, {note}");
         assert_eq!(got.dropped_min, want.dropped_min, "dropped, {note}");
+        assert_eq!(got.load.addresses, want.load.addresses, "addresses, {note}");
+        assert_eq!(
+            got.load.condition_bytes, want.load.condition_bytes,
+            "conditions, {note}"
+        );
+        assert_eq!(
+            got.load.at_one_key.0, want.load.at_one_key.0,
+            "at one key, {note}"
+        );
+        assert_eq!(
+            got.load.pattern_bytes, want.load.pattern_bytes,
+            "patterns, {note}"
+        );
         if full {
             assert_eq!(got.vs_added, want.vs_added, "gate added, {note}");
             assert_eq!(got.vs_removed, want.vs_removed, "gate removed, {note}");

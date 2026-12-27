@@ -10125,7 +10125,7 @@ export type RunRow = {
     gate?: string | null;
     /**
      * What `gate` names: `gate` for an update gate (`parse_errors`, `entries`, `drop`,
-     * `change_ratio`), `outcome` for an end no gate judged (`superseded`, `discarded`,
+     * `too_large`, `change_ratio`), `outcome` for an end no gate judged (`superseded`, `discarded`,
      * `import_stale`, `import_dropped`); null without a gate.
      */
     gate_kind?: string | null;

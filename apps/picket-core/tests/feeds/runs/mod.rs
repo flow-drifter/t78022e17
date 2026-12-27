@@ -462,4 +462,5 @@ mod replays;
 mod rereads;
 mod restarts;
 mod retention;
+mod sizes;
 mod unfinished_runs;

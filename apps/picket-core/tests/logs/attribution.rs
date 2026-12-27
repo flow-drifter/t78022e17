@@ -1595,9 +1595,14 @@ async fn capped_replays_are_incomplete_and_skip_the_self_check() {
     let s = Setup::new(None).await;
     let n = picket_core::logs::replay::MAX_CANDIDATES + 1;
     let mut text = String::from("||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n");
+    // At the name and the names above it: a feed may have 1,000 rules at one.
+    let mut name = "capped.example".to_string();
     for i in 0..n {
+        if i > 0 && i % 1_000 == 0 {
+            name = format!("n.{name}");
+        }
         text.push_str(&format!(
-            "||capped.example^$client=10.{}.{}.{}\n",
+            "||{name}^$client=10.{}.{}.{}\n",
             i / 65536,
             (i / 256) % 256,
             i % 256
@@ -1610,7 +1615,7 @@ async fn capped_replays_are_incomplete_and_skip_the_self_check() {
         "b-p",
         1,
         now,
-        "capped.example",
+        &name,
         "block",
         json!({"step": 3, "bundle": "b1", "key": "capped.example", "kind": "rich", "stage": "query"}),
     );

@@ -8,11 +8,32 @@
 //! - **Drop** per type that the listing replaces, where the change-ratio gate applies: a net drop (removed −
 //!   added) of at least `reject_drop_ratio` × previous total, from `reject_drop_min_entries`
 //!   previous entries.
-//! - A parse-error, entry-count or drop failure **rejects** the run; a change-ratio failure
+//! - **Size**: what the feed would then hold stays within what core can hold in memory for one feed
+//!   ([`size_gate`]). The limits are fixed, and every run that adds entries is judged by them.
+//! - A parse-error, entry-count, drop or size failure **rejects** the run; a change-ratio failure
 //!   **holds** it. Manual feeds skip the entry-count, drop and change-ratio gates.
 
 use super::types::{ParseSummary, PolicyCounts, TypeCounts};
 use crate::config::model::UpdateGates;
+use crate::store::run::Load;
+
+/// The gate of [`size_gate`].
+pub const TOO_LARGE: &str = "too_large";
+/// The most rules at one name, address or pattern. A build reads those at a key together, and some of
+/// its steps compare them with each other. In 114 public lists the most is 5.
+pub const MAX_AT_ONE_KEY: u64 = 1_000;
+/// The most rules for IP addresses and ranges: a bundle can't be built with more. Host names, in hosts
+/// format too, have no such limit.
+pub const MAX_ADDRESS_RULES: u64 = crate::compiler::build::MAX_IP_RULES as u64;
+/// The most bytes of patterns ([`Load::pattern_bytes`]). A build holds several copies, some of them
+/// many times as long as the text. 114 public lists together have 0.07 MiB.
+pub const MAX_PATTERN_BYTES: u64 = 8 << 20;
+/// The most bytes of conditions ([`Load::condition_bytes`]). A build holds every name, client and tag of
+/// a rule by itself, which takes many times the memory of its text.
+pub const MAX_CONDITION_BYTES: u64 = 8 << 20;
+/// The most Suricata signatures, disabled ones included. A run holds them in memory. The Emerging
+/// Threats Open rules have about 70,000.
+pub const MAX_SIGNATURES: u64 = 500_000;
 
 /// A gate's verdict.
 #[derive(Clone, Debug, PartialEq)]
@@ -106,6 +127,62 @@ pub fn allowance(s: &UpdateGates, prev_total: u64) -> u64 {
         0
     };
     by_ratio.max(s.min_change_allowance)
+}
+
+/// The size gate: `None` when a feed with `load` and `signatures` or more Suricata signatures stays
+/// within what core can hold for one feed, else what it would have too much of.
+pub fn size_gate(load: &Load, signatures: u64) -> Option<String> {
+    let (at_one_key, line) = &load.at_one_key;
+    let line = crate::util::sanitize_for_message(line, 200);
+    [
+        (
+            *at_one_key,
+            MAX_AT_ONE_KEY,
+            "",
+            format!("rules for one name, address or pattern, such as \"{line}\""),
+        ),
+        (load.addresses, MAX_ADDRESS_RULES, "", "IP address rules (host names aren't limited in number)".into()),
+        (
+            load.pattern_bytes,
+            MAX_PATTERN_BYTES,
+            "",
+            "bytes of patterns and regular expressions with their options".into(),
+        ),
+        (
+            load.condition_bytes,
+            MAX_CONDITION_BYTES,
+            "",
+            "bytes of conditions ($denyallow, $client, $ctag, $dnstype)".into(),
+        ),
+        (
+            signatures,
+            MAX_SIGNATURES,
+            "at least ",
+            "Suricata signatures".into(),
+        ),
+    ]
+    .into_iter()
+    .find(|(n, max, ..)| n > max)
+    .map(|(n, max, at_least, of)| {
+        format!(
+            "With this update the feed would have {at_least}{} {of}. A feed can have {}; this limit is fixed.",
+            grouped(n),
+            grouped(max)
+        )
+    })
+}
+
+/// `n` with a comma every three digits.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
 }
 
 /// The change-ratio gate, per type: `None` when every type is within its limit, else which
@@ -256,6 +333,55 @@ mod tests {
         // Explicit null keeps min_entries disabled (e.g. saved feeds or intentional overrides).
         let explicit_null: UpdateGates = serde_json::from_str(r#"{"min_entries":null}"#).unwrap();
         assert_eq!(explicit_null.min_entries, None);
+    }
+
+    /// What core can hold of one feed: each limit itself passes, one more doesn't, and the reason has
+    /// the count and the limit.
+    #[test]
+    fn a_feed_has_a_size() {
+        let load = |at_one_key, addresses, pattern_bytes, condition_bytes| Load {
+            at_one_key: (at_one_key, "||x.example^".into()),
+            addresses,
+            pattern_bytes,
+            condition_bytes,
+        };
+        let full = load(
+            MAX_AT_ONE_KEY,
+            MAX_ADDRESS_RULES,
+            MAX_PATTERN_BYTES,
+            MAX_CONDITION_BYTES,
+        );
+        assert_eq!(size_gate(&full, MAX_SIGNATURES), None);
+        for (load, signatures, says) in [
+            (
+                load(1_001, 0, 0, 0),
+                0,
+                "1,001 rules for one name, address or pattern, such as \"||x.example^\". A feed can have 1,000;",
+            ),
+            (
+                load(1, 2_000_001, 0, 0),
+                0,
+                "2,000,001 IP address rules (host names aren't limited in number). A feed can have 2,000,000;",
+            ),
+            (
+                load(1, 0, 8_388_609, 0),
+                0,
+                "8,388,609 bytes of patterns and regular expressions with their options. A feed can have 8,388,608;",
+            ),
+            (
+                load(1, 0, 0, 8_388_609),
+                0,
+                "8,388,609 bytes of conditions ($denyallow, $client, $ctag, $dnstype). A feed can have 8,388,608;",
+            ),
+            (
+                load(1, 0, 0, 0),
+                500_001,
+                "at least 500,001 Suricata signatures. A feed can have 500,000;",
+            ),
+        ] {
+            let reason = size_gate(&load, signatures).unwrap();
+            assert!(reason.contains(says), "{reason}");
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! the admin's two actions on it.
 //!
 //! - **What waits** is the feed's newest download while it is held by the change-ratio gate, or
-//!   rejected by a gate (`parse_errors`, `entries`, `drop`) and not discarded. An outcome no gate
+//!   rejected by a gate (`parse_errors`, `entries`, `drop`, `too_large`) and not discarded. An outcome no gate
 //!   judged (`superseded`, `import_stale`, `import_dropped`, `discarded`) waits for nothing.
 //! - **When it is judged again:** a held update waits from `feed_state.held_since` (a newer
 //!   download that differs too much restarts that clock); from `held_since + confirm_after` a

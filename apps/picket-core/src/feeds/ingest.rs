@@ -740,8 +740,9 @@ fn parse_thread(
         && params.suricata_mode() != Mode::Drop
     {
         let max_line_len = cfg.max_line_len;
-        let parsed_sigs = open()
-            .and_then(|r| super::suricata_sigs::parse_from_reader_with_limit(r, max_line_len, run_time));
+        let parsed_sigs = open().and_then(|r| {
+            super::suricata_sigs::parse_from_reader(r, max_line_len, gates::MAX_SIGNATURES, run_time)
+        });
         file_failed()?;
         suricata_sigs = parsed_sigs.map_err(|e| ParseFailed::read(&e))?;
     }
@@ -1722,7 +1723,8 @@ impl IngestJob {
         Ok(Phase::Join(Box::new(join)))
     }
 
-    /// The join is done. A run decided already goes on to its delta. Else its counts against
+    /// The join is done. A run that would leave the feed with more than core can hold is rejected,
+    /// whatever it is, but for an expiry sweep, which only removes entries. One decided already goes on to its delta. Else its counts against
     /// the applied entries are judged: an extreme drop → rejected (never applied, whatever
     /// `confirm_after`); a confirmation → applied; within the limit → applied; else the run
     /// holds, unless a held run is waiting and this one is within *its* limit (the held blob is
@@ -1741,6 +1743,20 @@ impl IngestJob {
                 return Ok(Phase::Finalize);
             }
         }
+        if !matches!(self.work, Work::Expire)
+            && let Some(reason) = self.too_large(&mut run, &joined.changes).await?
+        {
+            run.vs_applied = Changes {
+                added: counts_of(joined.changes.vs_added),
+                removed: counts_of(joined.changes.vs_removed),
+            };
+            let gate = gates::TOO_LARGE;
+            self.decided(&mut run, Outcome::Rejected { gate, reason });
+            drop(joined);
+            run.staged = None;
+            self.run = Some(run);
+            return Ok(Phase::Finalize);
+        }
         let decided = run.outcome.is_some();
         if !decided {
             run.vs_applied = Changes {
@@ -1756,6 +1772,39 @@ impl IngestJob {
         };
         self.run = Some(run);
         next
+    }
+
+    /// Why the feed would be too large after the run ([`gates::size_gate`]), and what it keeps.
+    async fn too_large(&mut self, run: &mut Run, after: &StoreChanges) -> Result<Option<String>> {
+        let mut signatures = run.staged_sigs.len() as u64;
+        if signatures > 0 && run.params.suricata_mode() == Mode::Aggregate {
+            let (feed, sigs) = (self.feed.clone(), std::mem::take(&mut run.staged_sigs));
+            (signatures, run.staged_sigs) = self
+                .state
+                .db
+                .read(move |c| {
+                    let n = super::suricata_sigs::count_with(c, &feed, &sigs)?;
+                    Ok::<_, anyhow::Error>((n, sigs))
+                })
+                .await?;
+        }
+        let Some(why) = gates::size_gate(&after.load, signatures) else {
+            return Ok(None);
+        };
+        let feed = self.feed.clone();
+        let applied = self
+            .state
+            .db
+            .read(move |c| Ok::<_, anyhow::Error>(store::latest_applied_source(c, &feed)?))
+            .await?;
+        let version = applied
+            .and_then(|r| r.updated_at.or(r.downloaded_at))
+            .and_then(|at| crate::util::parse_ts(&at));
+        let keeps = match version {
+            Some(at) => format!("The version of {} stays in use.", at.strftime("%-d %B %Y")),
+            None => "Nothing of the update was applied.".into(),
+        };
+        Ok(Some(format!("{why} {keeps}")))
     }
 
     async fn after_count_applied(&mut self, run: &mut Run) -> Result<Phase> {
