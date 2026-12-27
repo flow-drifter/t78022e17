@@ -910,12 +910,9 @@ async fn finish(
                 reason = %why,
                 "feed provider check skipped: route unavailable"
             );
-            if cause == Cause::Sqs {
-                state.feeds.want_now(&pdef.id, Cause::Sqs);
-            }
             state
                 .feeds
-                .set_route_waiting(&pdef.id, now + jiff::SignedDuration::from_secs(30));
+                .set_route_waiting(&pdef.id, Some(cause), now + jiff::SignedDuration::from_secs(30));
             return Ok(());
         }
         Err(e) => {
@@ -978,12 +975,11 @@ async fn finish(
                     reason = %why,
                     "feed provider check skipped: route unavailable"
                 );
-                if cause == Cause::Sqs {
-                    state.feeds.want_now(&pdef.id, Cause::Sqs);
-                }
-                state
-                    .feeds
-                    .set_route_waiting(&pdef.id, now + jiff::SignedDuration::from_secs(30));
+                state.feeds.set_route_waiting(
+                    &pdef.id,
+                    Some(cause),
+                    now + jiff::SignedDuration::from_secs(30),
+                );
                 return Ok(());
             }
             let mut by_file: HashMap<String, Result<CheckOutcome, CheckError>> = HashMap::new();
@@ -1614,7 +1610,7 @@ async fn finish_feeds(
     } else if any_route_skipped {
         state
             .feeds
-            .set_route_waiting(&provider, now_done + jiff::SignedDuration::from_secs(30));
+            .set_route_waiting(&provider, None, now_done + jiff::SignedDuration::from_secs(30));
     }
     // Busy feeds left out: each makes the provider due at once when its run is stored, for the
     // nudge it kept or the cause of this check (feeds.md §3 step 1). A first check (a new

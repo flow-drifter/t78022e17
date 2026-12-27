@@ -543,6 +543,15 @@ fn recompute_due_in(i: &mut Inner, provider: &str, now: Timestamp) {
     p.due = Some(next_due);
 }
 
+/// Leaves the running check's cause to the provider's next one, if that check didn't wait for the trigger.
+fn keep_cause(p: &mut ProviderRt, cause: Cause) {
+    if p.forced || cause.now_wanted() {
+        p.cause = Some(Cause::merge(p.cause, cause));
+        p.force = true;
+        p.first |= cause == Cause::First;
+    }
+}
+
 /// The clock was set back. Waits counted on it before end as late as they can from now, a rate limit's
 /// by itself ([`Inner::pauses`]). Where a provider's last check came before that: that check and the times counted from it
 /// move back to now with the clock, or no check would run, nor "Check now", until the clock is there
@@ -1284,12 +1293,8 @@ impl Feeds {
     /// would start a "Check now" again at once.
     pub(crate) fn defer(&self, provider: &str, cause: Cause, at: Timestamp) {
         self.with(|i| {
-            if let Some(p) = i.providers.get_mut(provider)
-                && (p.forced || cause.now_wanted())
-            {
-                p.cause = Some(Cause::merge(p.cause, cause));
-                p.force = true;
-                p.first |= cause == Cause::First;
+            if let Some(p) = i.providers.get_mut(provider) {
+                keep_cause(p, cause);
             }
         });
         self.retry_at(provider, at);
@@ -1465,10 +1470,15 @@ impl Feeds {
     }
 
     /// Defers a provider check because Core currently has no route to reach it, so `recompute_due`
-    /// preserves the backoff window and route changes can wake it immediately.
-    pub(crate) fn set_route_waiting(&self, provider: &str, at: Timestamp) {
+    /// preserves the backoff window and route changes can wake it immediately. Where the check for `cause`
+    /// reached no file at all the next one is for the same ([`Feeds::defer`]); after one that skipped only some
+    /// (`None`) it is an ordinary one, or it would fetch the others again every time.
+    pub(crate) fn set_route_waiting(&self, provider: &str, cause: Option<Cause>, at: Timestamp) {
         self.with(|i| {
             if let Some(p) = i.providers.get_mut(provider) {
+                if let Some(cause) = cause {
+                    keep_cause(p, cause);
+                }
                 p.route_retry_at = Some(at);
                 p.due = Some(at);
             }
@@ -4073,7 +4083,7 @@ mod lifecycle_tests {
         let now = Timestamp::now();
         claimed(&f, now);
         rt(&f, |p| p.last_check = Some(now - secs(60)));
-        f.set_route_waiting(P, now + secs(30));
+        f.set_route_waiting(P, None, now + secs(30));
         f.complete(P, now);
         assert!(tick(&f, now + secs(1)).is_empty(), "it waits");
         f.wake_route_waiting(now + secs(1));
@@ -4424,7 +4434,7 @@ mod lifecycle_tests {
                 });
                 p.last_check = Some(last_check);
             });
-            f.set_route_waiting(id, retry);
+            f.set_route_waiting(id, None, retry);
             f.wake_route_waiting(t0);
             assert_eq!(f.next_due(id), Some(due), "{id}");
             f.recompute_due(id);
@@ -4633,6 +4643,35 @@ mod lifecycle_tests {
         rt(&f, |p| p.last_check = Some(time.now()));
         f.complete(P, time.now());
         assert!(tick(&f, now + secs(3600)).is_empty());
+    }
+
+    /// "Check now" of a provider without a route stays one until a check runs, at each retry and when the
+    /// routes change.
+    #[test]
+    fn a_check_now_without_a_route_stays_one() {
+        let time = crate::clock::ManualTime::new();
+        let mut f = feeds_with(0);
+        f.clock = Arc::new(crate::clock::Clock::with_time(Some(time.clone())));
+        let now = time.now();
+        rt(&f, |p| p.last_check = Some(now - secs(60)));
+        f.want_now(P, Cause::CheckNow);
+        for n in 0..3 {
+            let at = now + secs(n * 30);
+            assert_eq!(tick(&f, at), vec![Cause::CheckNow], "{n}");
+            f.set_route_waiting(P, Some(Cause::CheckNow), at + secs(30));
+            assert_eq!(f.complete(P, at), None);
+            assert!(tick(&f, at + secs(29)).is_empty(), "{n}: it waits");
+            time.advance(Duration::from_secs(30));
+        }
+        f.wake_route_waiting(now + secs(61));
+        assert_eq!(tick(&f, now + secs(61)), vec![Cause::CheckNow]);
+        f.set_route_waiting(P, None, now + secs(91));
+        f.complete(P, now + secs(61));
+        assert_eq!(
+            tick(&f, now + secs(91)),
+            vec![Cause::Trigger],
+            "some files were read"
+        );
     }
 
     /// A clock that was ahead at the start and is corrected before the spread is over: an overdue
