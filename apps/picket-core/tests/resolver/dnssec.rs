@@ -2009,6 +2009,17 @@ async fn a_logged_answer_gets_the_signature_it_came_without() {
 
     // Several sets, and the time a signature is judged at.
     let mut w = Arc::into_inner(World::standard()).unwrap();
+    let t = now();
+    w.without_ds.insert(name("island.test."));
+    w.zones.push(Zone {
+        apex: name("island.test."),
+        key: Some(Key::generate()),
+        published: None,
+        ds_key: None,
+        window: (t - 86_400, t + 30 * 86_400),
+        data_window: None,
+        records: vec![Record::from_rdata(name("www.island.test."), 300, a(8))],
+    });
     let mut add = |zone: &str, owner: &str, data: RData| {
         let z = w.zones.iter_mut().find(|z| z.apex == name(zone)).unwrap();
         z.records.push(Record::from_rdata(name(owner), 300, data));
@@ -2018,10 +2029,14 @@ async fn a_logged_answer_gets_the_signature_it_came_without() {
         "to-other.test.",
         RData::CNAME(CNAME(name("other.test."))),
     );
+    let to = RData::CNAME(CNAME(name("www.island.test.")));
+    add("test.", "to-island.test.", to);
     // Signed since half an hour ago.
     add("late.test.", "www.late.test.", a(7));
     let to = RData::CNAME(CNAME(name("www.late.test.")));
     add("late.test.", "to-www.late.test.", to);
+    let to = RData::CNAME(CNAME(name("www.unsigned.test.")));
+    add("test.", "to-plain.test.", to);
     let w = Arc::new(w);
     let strip = |m: &mut Message, of: &[RecordType]| {
         m.answers.retain(|r| {
@@ -2041,6 +2056,14 @@ async fn a_logged_answer_gets_the_signature_it_came_without() {
         .position(|r| r.record_type() == RecordType::DS)
         .unwrap();
     other_ds.answers[i].data = w.signed_ds(&name("other.test."))[0].data.clone();
+    let mut changed_alias = answer("to-plain.test", RecordType::A, &[RecordType::CNAME]);
+    for r in &mut changed_alias.answers {
+        if let RData::CNAME(to) = &mut r.data {
+            to.0 = name("mail.unsigned.test.");
+        } else {
+            r.name = name("mail.unsigned.test.");
+        }
+    }
     let (ago, both) = (
         jiff::SignedDuration::from_mins(60),
         [RecordType::CNAME, RecordType::A],
@@ -2082,6 +2105,27 @@ async fn a_logged_answer_gets_the_signature_it_came_without() {
             "secure",
         ),
         (
+            "an alias into an unsigned zone",
+            "to-plain.test",
+            answer("to-plain.test", RecordType::A, &both[..1]),
+            None,
+            "insecure",
+        ),
+        (
+            "a changed alias into an unsigned zone",
+            "to-plain.test",
+            changed_alias,
+            None,
+            "bogus",
+        ),
+        (
+            "an alias into a zone that signs but has no DS",
+            "to-island.test",
+            answer("to-island.test", RecordType::A, &both[..1]),
+            None,
+            "insecure",
+        ),
+        (
             "an alias whose own signature didn't hold then",
             "to-www.late.test",
             answer("to-www.late.test", RecordType::A, &both[1..]),
@@ -2107,6 +2151,25 @@ async fn a_logged_answer_gets_the_signature_it_came_without() {
         let (got, detail) = s.result_of(id).await;
         assert_eq!(got, *want, "{what}: {detail}");
     }
+}
+
+/// A denial has no set that could be missing its signature, so it isn't asked for again: here an NXDOMAIN
+/// that came without its zone's SOA.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_denial_without_its_soa_is_not_asked_for_again() {
+    use hickory_proto::dnssec::rdata::DNSSECRData;
+    let s = Setup::new(None).await;
+    let mut m = s.world.answer_message(&name("gone.test."), RecordType::A);
+    m.authorities.retain(|r| match &r.data {
+        RData::DNSSEC(DNSSECRData::RRSIG(g)) => g.input().type_covered != RecordType::SOA,
+        _ => r.record_type() != RecordType::SOA,
+    });
+    let asked = s.world.asked("gone.test.", "A");
+    s.post(s.logged("gone.test", "A", m.to_vec().unwrap(), s.c.state.clock.now()))
+        .await;
+    s.run().await;
+    assert_eq!(s.outcome("gone.test").await, "bogus");
+    assert_eq!(s.world.asked("gone.test.", "A"), asked);
 }
 
 /// Serves a world, but its first `empty` replies for one name and type are NOERROR with nothing in them.
@@ -3946,6 +4009,21 @@ async fn rate_waits_do_not_use_up_the_validation_timeout() {
         started.elapsed()
     );
     assert_eq!(v.failed, None, "{v:?}");
+    assert_eq!(v.outcome, Some(validator::Outcome::Secure), "{v:?}");
+
+    // Nor the time for asking once more, for an answer that came without its signature.
+    let shared = Shared {
+        cache: Arc::new(ChainCache::default()),
+        limiter: Arc::new(Limiter::new(1)),
+        ..shared
+    };
+    let q = validator::question(&name("www.test."), RecordType::A);
+    let wire = w.stripped(&name("www.test."), RecordType::A);
+    let logged = Subject::Logged {
+        query: q,
+        wire: &wire,
+    };
+    let v = validator::validate(&shared, logged, u64::from(now())).await;
     assert_eq!(v.outcome, Some(validator::Outcome::Secure), "{v:?}");
 }
 
