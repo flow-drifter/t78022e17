@@ -93,6 +93,7 @@ import { NEW_KEY, keyRefused } from "@/features/unifi/reasons";
 import { filterEdgeDeviceWrites } from "@/features/unifi/writes";
 import { wholeFailures } from "@/lib/guard-failures";
 import { deepEqual } from "@/lib/merge";
+import { NEW_GATEWAY_NOTE, NO_CONTROLLER_NOTE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt, deviceKind } from "../../console/art";
 import { CopyValue } from "../../console/copy";
@@ -753,6 +754,9 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
       <div className="panel-body">
         <div className="tab-body">
           <CoreEnrolmentSection title="Connect gateways to Core" go={go} />
+          <Note title="Before you add a gateway">
+            <p>{NEW_GATEWAY_NOTE}</p>
+          </Note>
           {showPendingSection && (
             <Section title="Pending keys">
               {expiredNotice && (
@@ -1286,6 +1290,9 @@ function ControllerSummaryUnavailable({
   return (
     <Section title="UniFi controller">
       <p>No UniFi controller configured. Configure one in Settings to sync networks and devices.</p>
+      <Note severity="warning">
+        <p>{NO_CONTROLLER_NOTE}</p>
+      </Note>
     </Section>
   );
 }

@@ -703,3 +703,11 @@ export const ARCHIVE_FORMATS = [
   { value: "gzip", label: "Gzip" },
   { value: "tar", label: "Tar or compressed tar" },
 ];
+
+/** Shown before a gateway is approved or registered, as nothing else says it before DNS stops. */
+export const NEW_GATEWAY_NOTE =
+  "A gateway you add takes its settings from this Core, in place of any it uses now. It refuses all DNS queries that reach it until you have set its UniFi controller and chosen profiles for its networks here.";
+
+/** On the page of a gateway without a UniFi controller. */
+export const NO_CONTROLLER_NOTE =
+  "Until a UniFi controller is set and its networks have profiles, this gateway refuses all DNS queries that reach it.";

@@ -1,6 +1,7 @@
 import { RelatedList } from "./table";
 import { EdgePerformance } from "./performance";
 import { CopyValue } from "./copy";
+import { NEW_GATEWAY_NOTE, NO_CONTROLLER_NOTE } from "../src/lib/terms";
 import { escapeControl } from "../src/lib/text";
 import { derFingerprint, pemProblem, rootCertificate } from "../src/lib/pem";
 import { relativeTime, timestamp } from "./time";
@@ -481,6 +482,9 @@ export function NewEdge({ ctx, cancel }: Readonly<{ ctx: DetailProps; cancel: ()
         </Section>
       </InlineEdit>
       <ConnectToCore data={ctx.data} />
+      <Note title="Before you add a gateway">
+        <p>{NEW_GATEWAY_NOTE}</p>
+      </Note>
       {request && (
         <div className="delete-row">
           <Action
@@ -939,6 +943,9 @@ export function StandaloneGateway({ edge, ctx }: Readonly<Props>) {
               <Identity icon={<DeviceArt device={{ name: edge.name, model: "Gateway" }} size={66} />} title="Gateway">
                 No UniFi controller
               </Identity>
+              <Note severity="warning">
+                <p>{NO_CONTROLLER_NOTE}</p>
+              </Note>
               <EdgeDetails edge={edge} ctx={ctx} />
             </>
           ),
