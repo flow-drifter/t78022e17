@@ -113,7 +113,9 @@ names such as `picket.home.arpa` stop working with DNS. Keep this guide open too
    the ID `kids`, and one in `Picket:Default:none` still gets no ordinary DNS. To start without them, add
    `--include-profile-objects` to both commands, which deletes them.
 3. Link the edge to the new Core. Compare the key it shows with the one in the new Core's console
-   (**UniFi Devices → New gateway**), or with what `picket-core identity` prints on Core's machine:
+   (**UniFi Devices → New gateway**), or with what this prints on Core's
+   machine: `sudo -u picket-core picket-core identity`
+   ([for a container](../README.md#commands-on-cores-host), see the README):
 
    ```sh
    /data/picket/bin/current/picket-edge setup --core https://<IP address of the new Core>:7443

@@ -5,7 +5,8 @@ import { useInstanceRecovery } from "@/api/queries/core";
 import type { RecoveryOperation } from "@/api/types";
 import { formatBytes, formatNumber } from "@/lib/format";
 import {
-  OFFLINE_BACKUP_COMMAND,
+  offlineBackupCommand,
+  offlineCommand,
   offlineRecoveryCommand,
   resetListenersCommand,
   startCoreCommand,
@@ -23,6 +24,7 @@ import {
   useBackupTransferShellLifecycle,
   type BackupTransferSnapshot,
 } from "./backup-transfer";
+import { OfflineCommand } from "./offline-command";
 import { useLiveSession } from "./provider";
 
 function isUpgradeOperation(op: RecoveryOperation): boolean {
@@ -107,8 +109,9 @@ function retentionNote(op: RecoveryOperation): ReactNode {
     if (upgrade) {
       return (
         <>
-          No failed copy is kept on disk. Fix the startup cause and run <code>picket-core retry-upgrade</code> to
-          allow this release to retry.
+          No failed copy is kept on disk. Fix the startup cause, install that release again and stop Core. Then
+          run <OfflineCommand command={(container) => offlineCommand(container, "retry-upgrade")} /> with that release&apos;s
+          version, and start Core.
         </>
       );
     }
@@ -398,8 +401,9 @@ function BackupDownloadSection({
             value: (
               <>
                 Browser downloads buffer the archive in memory/storage before handing it to your browser's downloads
-                manager. For large instances, stop Core and write the archive directly to disk with{" "}
-                <code>{OFFLINE_BACKUP_COMMAND}</code>.
+                manager. For large instances, stop Core and write the archive directly to its data directory with{" "}
+                <OfflineCommand command={offlineBackupCommand} />. Then start Core again, and move the
+                file out of that directory (this needs <code>sudo</code>): the next backup fails while it is there.
               </>
             ),
           },
@@ -550,9 +554,15 @@ function OfflineRecoverySection({
       </h2>
       <p>
         Restores run offline with Core stopped (there is no browser upload restore). Use a Core release with the same
-        database schema version. On a fresh host, initialize the data directory first with{" "}
-        <code>picket-core init</code>
-        {container ? " (owned by container UID/GID 7443:7443 by default)" : ""}.
+        database schema version. On a fresh host,{" "}
+        {container ? (
+          <>
+            initialize the data directory first (owned by container UID/GID 7443:7443 by default) with{" "}
+            <code>{offlineCommand(true, "init")}</code>.
+          </>
+        ) : (
+          "install the Debian package first: it initializes the data directory."
+        )}
       </p>
       <fieldset className="segments" aria-label="Installation">
         {(["Systemd", "Docker"] as const).map((name, i) => (
@@ -640,9 +650,9 @@ function OfflineRecoverySection({
             label: "Listener lockouts",
             value: (
               <>
-                If restored listener or TLS settings prevented startup, start Core once more so that it rolls back. Stop
-                it, run <code>recover</code> again, and run <code>picket-core reset-listeners</code> before the next
-                start. After a rollback without a new <code>recover</code>, it changes the previous instance. It also
+                If restored listener or TLS settings prevented startup, start Core once more so that it rolls back. Then
+                run the recovery commands above again, and the listener reset command before the next start. After a
+                rollback without a new <code>recover</code>, it changes the previous instance. It also
                 resets the names and addresses the console answers to. In a container, pass the host's address with{" "}
                 <code>--web-addresses</code>.
               </>

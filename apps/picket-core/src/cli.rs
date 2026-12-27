@@ -808,7 +808,7 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
     if accepted {
         println!(
             "Accepted the backup of instance {} taken {}. The next start of core installs it \
-             (systemctl start picket-core, or picket-core run) and keeps the state it replaces for 7 days.",
+             (`sudo systemctl start picket-core`, or start its container) and keeps the state it replaces for 7 days.",
             op.backup.as_ref().map_or_else(
                 || "?".to_string(),
                 |b| crate::recovery::archive::diagnostic_id(&b.instance_id)
@@ -821,10 +821,11 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
         if !missing.is_empty() {
             eprintln!(
                 "warning: core can't start here with the backup's listener settings: {}. Before you \
-                 start core, run `picket-core reset-listeners --data-dir {}`: it resets the \
+                 start core, run `picket-core reset-listeners --data-dir {}` {}: it resets the \
                  backup's listeners, so that they listen on every address.",
                 missing.join("; "),
-                data_dir.display()
+                data_dir.display(),
+                crate::instance::AS_CORES_USER
             );
         }
         Ok(())

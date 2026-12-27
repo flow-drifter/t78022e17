@@ -145,7 +145,16 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
 
     // Large-instance buffering and offline CLI option.
     expect(screen.getByText(/buffer the archive/i)).toBeInTheDocument();
-    expect(screen.getByText("picket-core backup --data-dir <data-dir> --output <file>")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "sudo -u picket-core picket-core backup --data-dir /var/lib/picket-core --output /var/lib/picket-core/backup.tar.zst",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "docker run --rm --network host -v <data-dir>:/var/lib/picket-core picket-core:<version> backup --data-dir /var/lib/picket-core --output /var/lib/picket-core/backup.tar.zst",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("gives accurate systemd and Docker offline recovery guidance with the listener reset between recover and start", async () => {
@@ -166,7 +175,7 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
     // Offline-only, schema version, and fresh host init.
     expect(screen.getByText(/no browser upload restore/i)).toBeInTheDocument();
     expect(screen.getByText(/same database schema version/i)).toBeInTheDocument();
-    expect(screen.getByText("picket-core init")).toBeInTheDocument();
+    expect(screen.getByText(/install the Debian package first/)).toBeInTheDocument();
 
     // Distinct phases: refused (exit 1 / 75 / 78), accepted awaiting start, failed first start (exit 1 + rollback).
     expect(screen.getByText("Archive refused")).toBeInTheDocument();
@@ -201,6 +210,7 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
     fireEvent.click(screen.getByRole("button", { name: "Docker" }));
     expect(screen.getByRole("button", { name: "Docker" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByText(/docker stop picket-core && \\/)).toBeInTheDocument();
+    expect(screen.getByText(/^docker run .* init --data-dir \/var\/lib\/picket-core$/)).toBeInTheDocument();
     expect(screen.getByText("docker start picket-core")).toBeInTheDocument();
     expect(screen.getByText(/reset-listeners .*--web-addresses <host-address>/)).toBeInTheDocument();
     expect(screen.getAllByText(/7443:7443/).length).toBeGreaterThanOrEqual(1);
@@ -366,7 +376,9 @@ describe("LiveBackupPage recovery history and refresh errors (#1197)", () => {
     // Rolled-back upgrade (no failed copy on disk; mentions retry-upgrade).
     expect(screen.getByText("Release upgrade to v0.3.0")).toBeInTheDocument();
     expect(screen.queryByText("recovery/failed/r-rb-upg")).not.toBeInTheDocument();
-    expect(screen.getByText("picket-core retry-upgrade")).toBeInTheDocument();
+    expect(
+      screen.getByText("sudo -u picket-core picket-core retry-upgrade --data-dir /var/lib/picket-core"),
+    ).toBeInTheDocument();
   });
 
   it("handles initial recovery read failure with Retry, and keeps cached history with stale warning + Retry on subsequent refresh failure", async () => {

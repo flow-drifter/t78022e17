@@ -356,10 +356,11 @@ fn check_using(opts: &DbOptions, s: &Schema, extra: &[std::path::PathBuf]) -> Re
         return Err(ExitError::config(format!(
             "{} has schema version {found}; this picket-core ({}) reads version {} only and never \
              migrates a database. Run the release that wrote it, or make a new data directory with \
-             `picket-core init`",
+             `picket-core init`, run {}",
             opts.path.display(),
             picket_api::release_version(),
-            s.version
+            s.version,
+            crate::instance::AS_CORES_USER
         )));
     }
     Ok(())

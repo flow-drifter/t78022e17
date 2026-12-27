@@ -547,6 +547,10 @@ pub fn lock_data_dir(dir: &Path) -> Result<DataDirLock, ExitError> {
     }
 }
 
+/// How to run a command that a message names: only core's user can read the data directory.
+pub(crate) const AS_CORES_USER: &str =
+    "as the user core runs as (with the Debian package: `sudo -u picket-core picket-core …`)";
+
 /// Reads the marker, if any.
 pub fn read_marker(dir: &Path) -> Result<Option<Marker>> {
     let marker = fs::read(dir.join(MARKER))
@@ -562,7 +566,7 @@ pub fn read_marker(dir: &Path) -> Result<Option<Marker>> {
 pub(crate) fn require_instance(dir: &Path) -> Result<Marker, ExitError> {
     let missing = || {
         ExitError::config(format!(
-            "{} holds no picket-core instance (no {MARKER}); run `picket-core init --data-dir {}` to create one, \
+            "{} holds no picket-core instance (no {MARKER}); run `picket-core init --data-dir {}` {AS_CORES_USER} to create one, \
              or check --data-dir and that the data disk is mounted. picket-core run never creates an instance.",
             dir.display(),
             dir.display()

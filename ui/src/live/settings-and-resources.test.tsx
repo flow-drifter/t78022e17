@@ -185,7 +185,8 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     // Changing web.port and downloads.port shows reconnect URL, subscription notice, and reset-listeners guidance.
     fireEvent.change(adminPortInput, { target: { value: "9443" } });
     fireEvent.change(dlPortInput, { target: { value: "9444" } });
-    expect(screen.getByText(/reset-listeners/i)).toBeInTheDocument();
+    expect(screen.getByText(/^sudo -u picket-core picket-core reset-listeners/)).toBeInTheDocument();
+    expect(screen.getByText(/^docker run .* reset-listeners/)).toBeInTheDocument();
     expect(screen.getByText(/Update subscriptions after restart/i)).toBeInTheDocument();
     expect(screen.getByText(/https:\/\/picket\.home\.arpa:9443/)).toBeInTheDocument();
 
@@ -194,7 +195,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     const conflictAlert = await screen.findByText("Settings changed elsewhere");
     const alertBox = conflictAlert.closest("[role=alert]") as HTMLElement;
-    expect(within(alertBox).getByText(/reset-listeners/i)).toBeInTheDocument();
+    expect(within(alertBox).getByText(/^sudo -u picket-core picket-core reset-listeners/)).toBeInTheDocument();
     expect(within(alertBox).getByText(/Update subscriptions after restart/i)).toBeInTheDocument();
 
     // Overwrite succeeds and keeps the post-save reconnect URL visible.
