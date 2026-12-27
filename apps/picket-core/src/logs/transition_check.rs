@@ -3823,9 +3823,11 @@ fn replay_endpoint(
                 .iter()
                 .find(|l| l.provider == att.provider && l.generation == pcfg.cache_generation);
             // An answer that isn't from a cache is a call's, also for a type outside the scope: the
-            // edge asks then when it can't read the verdict set.
+            // edge asks then when it can't read the verdict set. Without a loaded set it repeats what
+            // it was told from its cache too.
+            let set_not_loaded = not_loaded_sets.iter().any(|p| p == &att.provider);
             let calls_live = qtype != rtype::ANY
-                && (logged.is_some_and(|l| !l.cached)
+                && (logged.is_some_and(|l| !l.cached || set_not_loaded)
                     || pcfg
                         .settings
                         .scope
@@ -3836,7 +3838,6 @@ fn replay_endpoint(
             // Look up this endpoint's verdict-set head, if the manifest names one and the edge
             // did not report the set as not loaded (SSD-less edge, `unload_sets`, pending SSD
             // load, or headroom-detached set).
-            let set_not_loaded = not_loaded_sets.iter().any(|p| p == &att.provider);
             let set_rec = if set_not_loaded {
                 None
             } else if let Some(set_head) = rev.config.verdict_sets.get(&att.provider) {
