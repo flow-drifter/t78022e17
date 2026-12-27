@@ -5079,6 +5079,134 @@ fn whole(q: &[u8]) -> DohBody {
     http_body_util::Full::new(bytes::Bytes::from(q.to_vec())).boxed()
 }
 
+fn doh_config(upstreams: Value) -> Value {
+    let mut cfg = base_config(
+        json!({"g": {"upstreams": ["up1"], "strategy": "failover"}}),
+        upstreams,
+    );
+    cfg["listeners"] = json!([
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
+        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
+    ]);
+    cfg
+}
+
+/// The addresses `name` gets over the open DoH connection `s`.
+async fn doh_ips(
+    s: &mut hyper::client::conn::http2::SendRequest<DohBody>,
+    name: &str,
+) -> Vec<std::net::IpAddr> {
+    use http_body_util::BodyExt as _;
+    let r = s
+        .send_request(doh_post(None, whole(&Q::new(name, 1).bytes())))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    parse(&r.into_body().collect().await.unwrap().to_bytes()).ips()
+}
+
+/// A DoH listener holds at most `max_connections`, counted from `accept`: one in its TLS handshake
+/// takes a place, one too many is closed at once, and a closed one gives its place back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn doh_connections_are_limited_from_accept() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let cfg = doh_config(json!({"up1": plain_upstream(&up, "udp")}));
+    let (env, c) = start_tls(cfg, "lan-doh", |t| t.dns.listener_limits.max_connections = 2).await;
+    let shares = Arc::clone(&env.edge().dns.listeners.shares);
+    let me = loopback_source();
+    let at = env.addr("lan-doh");
+    let mut open = doh_conn(at, &c).await;
+    let handshaking = tokio::net::TcpStream::connect(at).await.unwrap();
+    assert!(wait_until(T, || shares.connections(&me) == 2).await);
+    let mut over = tokio::net::TcpStream::connect(at).await.unwrap();
+    assert!(closed_within(&mut over, Duration::from_secs(2)).await);
+    assert_eq!(doh_ips(&mut open, "a.example").await.len(), 1);
+    drop(handshaking);
+    assert!(wait_until(T, || shares.connections(&me) == 1).await);
+    let mut next = doh_conn(at, &c).await;
+    assert_eq!(doh_ips(&mut next, "b.example").await.len(), 1);
+    env.shutdown().await;
+}
+
+/// A DoH connection outlives a config change that keeps its listener, and its next query goes by
+/// the new config.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_doh_connection_follows_a_config_change() {
+    let old = FakeUpstream::plain(ok_upstream()).await;
+    let new = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
+        Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.7", 300)]))
+    })
+    .await;
+    let cfg = doh_config(json!({"up1": plain_upstream(&old, "udp")}));
+    let (env, c) = start_tls(cfg, "lan-doh", |t| {
+        t.dns.listener_limits.idle_timeout = Duration::from_secs(300);
+    })
+    .await;
+    let at = env.addr("lan-doh");
+    let mut s = doh_conn(at, &c).await;
+    let ip = |t: &str| vec![t.parse::<std::net::IpAddr>().unwrap()];
+    assert_eq!(doh_ips(&mut s, "a.example").await, ip("93.184.216.34"));
+    env.set_config(&doh_config(json!({"up1": plain_upstream(&new, "udp")})))
+        .await;
+    assert_eq!(doh_ips(&mut s, "b.example").await, ip("192.0.2.7"));
+    assert_eq!(env.addr("lan-doh"), at);
+    assert_eq!(
+        env.edge().dns.listeners.shares.connections(&loopback_source()),
+        1,
+        "still the same connection"
+    );
+    env.shutdown().await;
+}
+
+/// Removing a DoH listener stops its accepts and ends its open connections, once the query under
+/// way on one has its reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_doh_listener_answers_what_is_under_way() {
+    let up = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = up.local_addr().unwrap().port();
+    let mut cfg = doh_config(json!({"up1": {"protocol": "udp", "ip": "127.0.0.1", "port": port}}));
+    let (env, c) = start_tls(cfg.clone(), "lan-doh", |t| {
+        // Only the removal ends a connection.
+        t.dns.listener_limits.idle_timeout = Duration::from_secs(300);
+        t.dns.attempt_timeout = Duration::from_secs(300);
+        t.dns.resolve_budget = Duration::from_secs(300);
+    })
+    .await;
+    let shares = Arc::clone(&env.edge().dns.listeners.shares);
+    let me = loopback_source();
+    let at = env.addr("lan-doh");
+    let _idle = doh_conn(at, &c).await;
+    let mut busy = doh_conn(at, &c).await;
+    let reply = async { doh_ips(&mut busy, "slow.example").await };
+    let stop = async {
+        let mut buf = [0u8; 2048];
+        let (n, peer) = tokio::time::timeout(T, async {
+            loop {
+                let (n, peer) = up.recv_from(&mut buf).await.unwrap();
+                if parse(&buf[..n]).qname == "slow.example" {
+                    break (n, peer);
+                }
+            }
+        })
+        .await
+        .expect("the query reaches the upstream");
+        assert_eq!(shares.connections(&me), 2);
+        cfg["listeners"].as_array_mut().unwrap().pop();
+        env.set_config(&cfg).await;
+        assert!(
+            wait_until(T, || shares.connections(&me) == 1).await,
+            "the idle one ends"
+        );
+        assert!(wait_until(T, || std::net::TcpStream::connect(at).is_err()).await);
+        let ans = Ans::records(vec![a("slow.example", "192.0.2.7", 300)]);
+        up.send_to(&answer(&buf[..n], &ans), peer).await.unwrap();
+    };
+    let (ips, ()) = tokio::join!(reply, stop);
+    assert_eq!(ips, vec!["192.0.2.7".parse::<std::net::IpAddr>().unwrap()]);
+    assert!(wait_until(T, || shares.connections(&me) == 0).await);
+    env.shutdown().await;
+}
+
 /// D5 (README §2; edge.md §16, §17): a DoH POST body is read only after the device's limits
 /// admitted the query (a device over them gets 429 at once, ER4), and bodies being read are
 /// charged to the source's budget: one that doesn't fit is refused at once, so partial bodies
