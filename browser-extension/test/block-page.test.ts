@@ -72,7 +72,7 @@ describe('the block page', () => {
   it('shows names and EXTRA-TEXT values only as text', async () => {
     background({ getState: () => state() });
     await startBlockPage(
-      env({ ...DNS, name: '<img src=x onerror=alert(1)>.example', bundle: '<script>alert(1)</script>', head: 'a‮b' }),
+      env({ ...DNS, name: '<img src=x onerror=alert(1)>.example', bundle: '<script>alert(1)</script>', head: 'a\u202eb' }),
     );
     expect(document.querySelector('img[src=x]')).toBeNull();
     expect(document.querySelector('#details script')).toBeNull();

@@ -88,7 +88,7 @@ describe('printable', () => {
 
   it('escapes control and bidi characters and keeps the rest', () => {
     expect(printable('a\u0000b\nc\u007f')).toBe('a\\x00b\\x0ac\\x7f');
-    expect(printable('evil‮com')).toBe('evil\\u{202e}com');
+    expect(printable('evil\u202ecom')).toBe('evil\\u{202e}com');
     expect(printable('café <b>')).toBe('café <b>');
   });
 });
