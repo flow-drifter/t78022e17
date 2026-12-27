@@ -1455,16 +1455,15 @@ impl<'a> ReconcileCtx<'a> {
         }
     }
 
-    /// Notes which networks each policy for redirected DNS has, but none that UniFi refused to add. An
-    /// obsolete one, which may outlast this pass, places none.
-    fn record_networks(&mut self, obsolete: &[String]) {
-        for t in self.tracked.iter_mut().filter(|t| !t.released) {
-            if obsolete.contains(&t.unifi_id) {
-                t.networks.clear();
-                continue;
-            }
-            let wanted = self.redirected.iter().find(|z| z.key() == t.logical_key);
-            if let (Some(z), Some(live)) = (wanted, self.live_by_id.get(&t.unifi_id)) {
+    /// Notes which networks each policy for redirected DNS has, but none that UniFi refused to add. One that
+    /// has its place in a zone now is no longer noted for another.
+    fn record_networks(&mut self) {
+        for t in &mut self.tracked {
+            let (here, elsewhere): (Vec<_>, Vec<_>) =
+                self.redirected.iter().partition(|z| z.key() == t.logical_key);
+            t.networks
+                .retain(|id, _| !elsewhere.iter().any(|z| z.ids.contains_key(id)));
+            if let (Some(z), Some(live)) = (here.first(), self.live_by_id.get(&t.unifi_id)) {
                 t.networks.clone_from(&z.ids);
                 t.networks.retain(|_, api_id| names_network(live, api_id));
             }
@@ -1972,7 +1971,7 @@ pub async fn reconcile(
 
     ctx.reconcile_desired_policies(&desired).await;
     if networks_error.is_none() {
-        ctx.record_networks(&obsolete);
+        ctx.record_networks();
     }
 
     if dpi_app_ids.is_none() {
