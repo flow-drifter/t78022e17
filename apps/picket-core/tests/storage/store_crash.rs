@@ -309,16 +309,15 @@ async fn retention_pass(c: &Core) -> anyhow::Result<()> {
 }
 
 /// Steps the stores' maintenance (a merge, a fold, the removal of a deleted feed's store)
-/// until none is due; false when a step failed.
+/// until none is due; false when a step failed. Each call starts anew, so it doesn't wait to try a store
+/// again that failed in an earlier one.
 async fn maintained(c: &Core) -> bool {
+    use picket_core::feeds::maintain::{Stores, step_with};
+    let stores = Stores::new(c.state.entries.clone(), c.state.keys.clone(), Arc::default());
+    let cx = stores.cx(&c.state.db, &picket_core::retention::RetentionCx::of(&c.state));
     let mut steps = 0;
     loop {
-        match picket_core::feeds::maintain::step_with(
-            &picket_core::feeds::maintain::MaintainCx::of(&c.state),
-            100,
-        )
-        .await
-        {
+        match step_with(&cx, 100).await {
             Ok(true) => {}
             Ok(false) => return true,
             Err(_) => return false,
@@ -1247,7 +1246,7 @@ async fn the_key_scrub_retries_a_failed_read_and_marks_a_damaged_block() {
 }
 
 /// #149: a step of the stores' maintenance that fails does not fail the feeds' retention. The
-/// pass leaves the stores alone from there, and a later one does the fold.
+/// pass leaves the stores alone from there, and one after six hours does the fold.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_step_of_the_stores_does_not_fail_the_feeds_retention() {
     let time = ManualTime::new();
@@ -1264,10 +1263,41 @@ async fn a_failed_step_of_the_stores_does_not_fail_the_feeds_retention() {
     retention_pass(&s.c).await.unwrap();
     assert_eq!(seen(&s).await, before);
 
-    time.step_wall(jiff::SignedDuration::from_mins(11));
+    time.step_wall(jiff::SignedDuration::from_hours(6));
     retention_pass(&s.c).await.unwrap();
     assert_eq!(testkit::view(&s.c.state, FEED).unwrap().segs.len(), 1);
     assert_eq!(seen(&s).await.entries, before.entries);
+}
+
+/// A store whose fold fails each time doesn't hold up the others: here one too large for the space that is
+/// left. It is tried again after a few hours.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_cannot_be_folded_does_not_stop_the_others() {
+    const SMALL: &str = "small";
+    let time = ManualTime::new();
+    let s = fresh(Some(time.clone())).await;
+    create_feed(
+        &s.c,
+        json!({"id": SMALL, "name": "Small", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    for (feed, n) in [(FEED, 20_000), (SMALL, 300)] {
+        save(&s.c, feed, &names("a", 0..n)).await;
+        let half = format!("{}{}", names("a", 0..n / 2), names("b", 0..n / 2));
+        save(&s.c, feed, &half).await;
+    }
+    let files = |feed: &str| testkit::view(&s.c.state, feed).unwrap().segs.len();
+    assert_eq!((files(FEED), files(SMALL)), (2, 2), "both are due");
+    s.mem.set_quota(Some(s.mem.used_bytes() + 60_000));
+    retention_pass(&s.c).await.unwrap();
+    time.step_wall(jiff::SignedDuration::from_mins(61));
+    retention_pass(&s.c).await.unwrap();
+    assert_eq!((files(FEED), files(SMALL)), (2, 1), "the small one had its turn");
+
+    s.mem.set_quota(None);
+    time.step_wall(jiff::SignedDuration::from_hours(6));
+    retention_pass(&s.c).await.unwrap();
+    assert_eq!(files(FEED), 1, "tried again");
 }
 
 /// The directory of the feed's live store, as the rows hold it.

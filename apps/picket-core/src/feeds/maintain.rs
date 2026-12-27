@@ -26,8 +26,10 @@
 //! meanwhile keeps its delta after the new file. If another job replaced one of them, or a
 //! reader took a run below the fold's floor meanwhile, the result is dropped and the store is
 //! looked at again. Interrupted, the work leaves a file under `staging/` that the next start
-//! removes. One merge or fold is in progress at a time, whoever steps it.
+//! removes. One merge or fold is in progress at a time, whoever steps it. A store whose merge or
+//! fold failed is passed over for [`RETRY_AFTER_FAILURE`], so that the others have their turn.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -52,6 +54,9 @@ pub const SCRUB_EVERY: std::time::Duration = std::time::Duration::from_secs(7 * 
 /// How long the hourly pass leaves the stores alone after a step of their maintenance failed:
 /// shorter than the time between two passes, longer than one pass steps its other work.
 pub const REST_AFTER_FAILURE: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long a store whose merge or fold failed is passed over. One that fails each time, such as a store
+/// too large for the space that is left, would else be the first one due in every pass.
+pub const RETRY_AFTER_FAILURE: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 /// When the scrub comes back to a segment it could not read for a reason of the moment.
 pub const SCRUB_RETRY: std::time::Duration = std::time::Duration::from_secs(3600);
 
@@ -64,6 +69,9 @@ pub struct Maintain {
     /// Until when (seconds) the hourly pass leaves the stores alone after a step of theirs
     /// failed.
     rest_until: Mutex<i64>,
+    /// The stores whose merge or fold failed, each with the time (seconds) until which it is
+    /// passed over.
+    failed: Mutex<BTreeMap<u64, i64>>,
 }
 
 impl Maintain {
@@ -83,6 +91,31 @@ impl Maintain {
         {
             *s = None;
         }
+        if let Ok(mut f) = self.failed.lock() {
+            f.remove(&dir);
+        }
+    }
+
+    /// The merge or fold of store `dir` failed at `now` (seconds).
+    fn failed(&self, dir: u64, now: i64) {
+        if let Ok(mut f) = self.failed.lock() {
+            f.insert(
+                dir,
+                now.saturating_add(crate::util::sat_i64(RETRY_AFTER_FAILURE.as_secs())),
+            );
+        }
+    }
+
+    /// The stores passed over at `now` (seconds). One that failed while the clock was ahead isn't.
+    fn passed_over(&self, now: i64) -> BTreeMap<u64, i64> {
+        self.failed.lock().map_or_else(
+            |_| BTreeMap::new(),
+            |mut f| {
+                let most = crate::util::sat_i64(RETRY_AFTER_FAILURE.as_secs());
+                f.retain(|_, until| (1..=most).contains(&until.saturating_sub(now)));
+                f.clone()
+            },
+        )
     }
 
     fn put(&self, work: Box<Work>) {
@@ -225,6 +258,8 @@ async fn next(cx: &MaintainCx) -> Result<Option<Box<Work>>> {
     let window = cx.settings.retention.short_term.as_duration();
     let cut = crate::util::window_start(cx.clock.now(), window).as_microsecond();
     let reg2 = reg.clone();
+    let now = cx.clock.now().as_second();
+    let failed = cx.stores.slot.passed_over(now);
     // On the writer: the recorded runs are read, and a store removed, in order with the
     // commits that record runs and the publications that install views.
     let pick = cx
@@ -242,7 +277,7 @@ async fn next(cx: &MaintainCx) -> Result<Option<Box<Work>>> {
                     }
                     continue;
                 }
-                if pick.is_some() || reg.is_damaged(v.dir) {
+                if pick.is_some() || reg.is_damaged(v.dir) || failed.contains_key(&v.dir) {
                     continue;
                 }
                 let floor = floor_of(&v, &recorded, pinned, cut);
@@ -294,7 +329,10 @@ async fn next(cx: &MaintainCx) -> Result<Option<Box<Work>>> {
     let rewrite = tokio::task::spawn_blocking(move || Rewrite::start(&fs, segs, &path, &staging))
         .await
         .context("starting a feed store's merge or fold stopped")?
-        .map_err(|e| super::browse::failed(&reg, &view, e))?;
+        .map_err(|e| {
+            cx.stores.slot.failed(view.dir, now);
+            super::browse::failed(&reg, &view, e)
+        })?;
     Ok(Some(Box::new(Work {
         dir: view.dir,
         feed: view.feed_id.clone(),
@@ -624,7 +662,7 @@ pub async fn step_with(cx: &MaintainCx, entries: usize) -> Result<bool> {
             None => return Ok(false),
         },
     };
-    let floor = work.floor;
+    let (floor, dir) = (work.floor, work.dir);
     let (work, r) = tokio::task::spawn_blocking(move || {
         let mut work = work;
         let mut all = |_: &Rec| true;
@@ -637,10 +675,18 @@ pub async fn step_with(cx: &MaintainCx, entries: usize) -> Result<bool> {
     .context("a step of a feed store's merge or fold stopped")?;
     match r {
         Ok(None) => slot.put(work),
-        Ok(Some(meta)) => publish(cx, work, meta).await?,
+        Ok(Some(meta)) => {
+            if let Err(e) = publish(cx, work, meta).await {
+                slot.failed(dir, cx.clock.now().as_second());
+                return Err(e);
+            }
+        }
         // A damaged file: the store waits for its rebuild and is passed over from here on.
         Err(e) if e.is_damage() => damaged(cx, work.dir, &work.feed, &work.old, &e),
-        Err(e) => return Err(anyhow::Error::new(e).context(format!("the store of feed {}", work.feed))),
+        Err(e) => {
+            slot.failed(dir, cx.clock.now().as_second());
+            return Err(e).with_context(|| format!("the store of feed {}", work.feed));
+        }
     }
     Ok(true)
 }
