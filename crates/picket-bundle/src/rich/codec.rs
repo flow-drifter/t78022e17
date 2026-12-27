@@ -25,7 +25,7 @@ use picket_rules::modifiers::{
 use picket_rules::name::{RuleName, labels_within_str, text_within};
 use picket_rules::order::{GRAM, MatchOrder};
 use picket_rules::psl::PublicSuffixTrie;
-use picket_rules::rewrite::{DnsRewrite, RewriteValue};
+use picket_rules::rewrite::{Cancellable, DnsRewrite, RewriteValue};
 use picket_rules::rule::{RichRule, Suppressor};
 
 /// Slot sentinel for an entity reference whose prefix was not found in the segment's entity table.
@@ -734,31 +734,24 @@ pub struct DnsRewriteRef<'a> {
     cname: Option<&'a str>,
 }
 
-impl DnsRewriteRef<'_> {
+impl<'a> DnsRewriteRef<'a> {
     /// True for the empty `$dnsrewrite` (`NOERROR;;` / bare `$dnsrewrite`).
     pub fn is_empty(&self) -> bool {
         self.rcode == 0 && self.rrtype == 0 && self.kind == RW_NONE && self.cname.is_none()
     }
 
-    /// Zero-allocation equivalent of `picket_rules::rewrite::exception_cancels`.
-    pub fn cancels(&self, nr: &DnsRewriteRef<'_>, exc_important: bool, nr_important: bool) -> bool {
-        if !exc_important && nr_important {
-            return false;
+    /// The rewrite as [`picket_rules::rewrite::cancel_rewrites`] compares it.
+    pub fn cancellable(&self, exception: bool, important: bool) -> Cancellable<'a, (u8, &'a [u8])> {
+        Cancellable {
+            exception,
+            important,
+            is_empty: self.is_empty(),
+            cname: self.cname,
+            rcode: self.rcode,
+            rrtype: self.rrtype,
+            value: (self.kind, self.value_bytes),
+            comparable: matches!(self.kind, RW_NONE | RW_IPV4 | RW_IPV6 | RW_TEXT | RW_PTR),
         }
-        if let Some(ec) = self.cname {
-            return nr.cname == Some(ec);
-        }
-        if nr.rcode == self.rcode {
-            if self.rcode != picket_rules::rrtype::rcodes::NOERROR {
-                return true;
-            }
-            if nr.rrtype == self.rrtype {
-                return nr.kind == self.kind
-                    && matches!(self.kind, RW_NONE | RW_IPV4 | RW_IPV6 | RW_TEXT | RW_PTR)
-                    && nr.value_bytes == self.value_bytes;
-            }
-        }
-        false
     }
 }
 

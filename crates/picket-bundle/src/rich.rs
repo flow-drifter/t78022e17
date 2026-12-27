@@ -1560,8 +1560,10 @@ mod tests {
     }
 
     #[test]
-    fn dnsrewrite_ref_cancels_matches_owned_rewrite_exceptions() {
-        use picket_rules::rewrite::{RewriteCandidate, apply_rewrite_exceptions_by, parse_dnsrewrite};
+    fn borrowed_rewrites_are_cancelled_as_owned_ones() {
+        use picket_rules::rewrite::{
+            RewriteCandidate, apply_rewrite_exceptions_by, cancel_rewrites, parse_dnsrewrite,
+        };
 
         let samples = [
             ("", false, false),
@@ -1659,17 +1661,16 @@ mod tests {
                         exception: true,
                     },
                 ];
-                let (left, _) = apply_rewrite_exceptions_by(&cands);
-                let expected_cancelled = left.is_empty();
-                let got_cancelled = if exc_ref.is_empty() {
-                    exc_imp || !nr_imp
-                } else {
-                    exc_ref.cancels(&nr_ref, exc_imp, nr_imp)
-                };
+                let views = [
+                    nr_ref.cancellable(false, nr_imp),
+                    exc_ref.cancellable(true, exc_imp),
+                ];
                 assert_eq!(
-                    got_cancelled, expected_cancelled,
+                    cancel_rewrites(views.len(), |i| views.get(i).copied()),
+                    apply_rewrite_exceptions_by(&cands),
                     "mismatch for exc={:?} vs nr={:?}",
-                    samples[ei], samples[ni]
+                    samples[ei],
+                    samples[ni]
                 );
             }
         }
