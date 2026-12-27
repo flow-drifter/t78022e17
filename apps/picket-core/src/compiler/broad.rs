@@ -97,9 +97,18 @@ fn in_force(isolate_feeds: bool, local: Option<&LocalByFeed>, rows: Vec<Row>) ->
         .collect()
 }
 
-/// True for a broad block and a rule that may cancel one for every query.
+/// True for a broad block and a rule that may cancel one for every query. A `$badfilter` rule has
+/// the key and pattern of what it cancels, so one of a narrow rule never does: a list can have
+/// millions of those.
 fn matters(rule: &Rule) -> bool {
-    breadth(rule).is_some() || rule.is_badfilter() && Suppressor::of(rule).is_unconditional()
+    if !rule.is_badfilter() {
+        return breadth(rule).is_some();
+    }
+    let target = || Rule {
+        kind: rule.key_kind(),
+        ..rule.clone()
+    };
+    Suppressor::of(rule).is_unconditional() && breadth(&target()).is_some()
 }
 
 /// The rules with a name that matter, read at the keys that can be broad alone (the top-level ones
@@ -330,17 +339,24 @@ pub(crate) async fn review_feed(
     let parsed = tokio::task::spawn_blocking(move || -> Result<ByIdentity> {
         // One per rule, at its first line, as the feed stores it.
         let mut out = ByIdentity::default();
+        let mut exceptions = 0usize;
         let open = || std::fs::File::open(&file).map(std::io::BufReader::new);
         crate::feeds::ingest::kept_rules(open, &p, now, |e| {
             let exception = acts_on_exceptions(&e.rule);
+            // Past the limit none applies, however many more there are.
+            if exception && exceptions > MAX_LOCAL_EXCEPTIONS {
+                return;
+            }
             if types.contains(&e.rule.rule_type) && (exception || matters(&e.rule)) {
                 let line = i64::try_from(e.line_no).unwrap_or(i64::MAX);
                 let mut row = Row::alone(feed.clone(), e.rule, line);
                 row.order.line_no = line;
                 row.order.value_json = row.rule.value_json();
                 let raw = if exception { String::new() } else { e.raw };
-                out.entry(Identity::from_row(&row))
-                    .or_insert((row, raw, Some(line)));
+                if let Entry::Vacant(new) = out.entry(Identity::from_row(&row)) {
+                    new.insert((row, raw, Some(line)));
+                    exceptions += usize::from(exception);
+                }
             }
         })?;
         Ok(out)
@@ -431,4 +447,52 @@ fn local_of(feed: &str, exceptions: &[Row]) -> LocalByFeed {
     let rules: Vec<Rule> = exceptions.iter().map(|r| r.rule.clone()).collect();
     let effects = resolve(&rules);
     LocalByFeed::from([(feed.to_string(), LocalExceptions::of(rules.iter().zip(&effects)))])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use picket_rules::classify::{Item, Line};
+    use picket_rules::formats::{Format, ReadOptions, parse_line_with};
+
+    fn rule(line: &str) -> Rule {
+        let Line::Items(items) = parse_line_with(Format::Adblock, ReadOptions::default(), line, false) else {
+            panic!("{line}")
+        };
+        items
+            .into_iter()
+            .find_map(|i| match i {
+                Item::Rule(r) if r.rule_type != RuleType::Browser => Some(r),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{line}"))
+    }
+
+    /// Of a list's `$badfilter` rules a review holds those that can cancel a broad block.
+    #[test]
+    fn a_badfilter_rule_matters_as_what_it_cancels() {
+        for (line, broad) in [
+            ("||com^", true),
+            ("||co.uk^$important", true),
+            ("||github.io^", true),
+            ("||*^$dnstype=AAAA", true),
+            ("||*.*^", true),
+            ("||ads.example.com^", false),
+            ("||192.0.2.1^", false),
+            ("/ads[0-9]+\\./", false),
+        ] {
+            let block = rule(line);
+            assert_eq!(matters(&block), broad, "{line}");
+            let badfilter = if line.contains('$') {
+                format!("{line},badfilter").replace("dnstype=AAAA,", "")
+            } else {
+                format!("{line}$badfilter")
+            };
+            let badfilter = rule(&badfilter);
+            assert!(picket_rules::badfilter::cancels(&badfilter, &block), "{line}");
+            assert_eq!(matters(&badfilter), broad, "{line}");
+        }
+        // One with conditions leaves the block in force for other queries.
+        assert!(!matters(&rule("||com^$badfilter,dnstype=A")));
+    }
 }

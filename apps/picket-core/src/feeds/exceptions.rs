@@ -114,14 +114,15 @@ fn left_out_within<R: BufRead>(
     let mut seen = HashSet::new();
     picket_rules::formats::parse_feed(&open, &cfg, |e| {
         let r = &e.rule;
-        // Import keeps one of an exception's copies.
-        if !takes(r)
+        // Import keeps one of an exception's copies. Past the limit nothing more is kept.
+        if past
+            || !takes(r)
             || r.is_exception()
                 && !seen.insert((r.rule_type, r.kind, r.key.clone(), r.flags.bits(), r.value_json()))
         {
             return;
         }
-        past |= rules.len() >= MAX_CHECKED_RULES;
+        past = rules.len() >= MAX_CHECKED_RULES;
         if !past {
             lines.push((e.line_no, crate::util::sanitize_for_message(&e.raw, SHOWN)));
             rules.push(e.rule);
