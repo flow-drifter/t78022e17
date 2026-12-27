@@ -220,9 +220,13 @@ fn cut(s: &str) -> String {
     crate::util::sanitize_for_message(s, 256)
 }
 
+/// A certificate's date. From civil time: a root may run to 9999-12-31T23:59:59Z, as the LAN CA's do, past the
+/// latest instant a [`jiff::Timestamp`] holds.
 fn stamp(unix: i64) -> String {
-    jiff::Timestamp::from_second(unix)
-        .map(|t| t.to_string())
+    jiff::civil::date(1970, 1, 1)
+        .at(0, 0, 0, 0)
+        .checked_add(jiff::SignedDuration::from_secs(unix))
+        .map(|t| format!("{t}Z"))
         .unwrap_or_else(|_| unix.to_string())
 }
 
@@ -479,6 +483,15 @@ pub(crate) mod tests {
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let key = rcgen::KeyPair::generate().unwrap();
         params.self_signed(&key).unwrap().pem()
+    }
+
+    /// The end of a LAN CA root is shown as a date, not as a number the console can't read.
+    #[test]
+    fn a_root_without_an_end_has_a_date() {
+        let ca = crate::lanca::LanCa::generate(&["home.arpa".into()], "t").unwrap();
+        let shown = &summaries(&ca.cert_pem)[0];
+        assert_eq!(shown.not_before, "2026-01-01T00:00:00Z");
+        assert_eq!(shown.not_after, "9999-12-31T23:59:59Z");
     }
 
     #[test]

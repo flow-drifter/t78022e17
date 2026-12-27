@@ -1548,6 +1548,27 @@ async fn a_badly_dated_bootstrap_web_certificate_is_reissued_once_the_clock_is_s
     }
 }
 
+/// A root made while the clock was a year ahead, though synchronised, is valid as soon as the clock is right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_root_rotated_with_the_clock_ahead_is_valid_once_it_is_right() {
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(None, &time).await;
+    let year = jiff::SignedDuration::from_hours(365 * 24);
+    time.step_wall(year);
+    let before = c.state.lanca.load().fingerprint();
+    let (st, v) = rotate(
+        &c,
+        json!({"lanca": {"zones": ["example.net"]}, "web.names": ["core.example.net"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    time.step_wall(-year);
+    let root = c.state.lanca.load_full();
+    assert_ne!(root.fingerprint(), before);
+    let (_, cert) = x509_parser::parse_x509_certificate(&root.cert_der).unwrap();
+    assert!(cert.validity().not_before.timestamp() <= time.now().as_second());
+}
+
 /// Explicit same-zone LAN CA rotation (`POST /lanca/rotate`) replaces the root while keeping
 /// the current zones, re-issues Core's managed web certificate and the online edge's DoH
 /// certificate, refuses stale `rotate_from` / `base_version` / unsynchronised clocks, and

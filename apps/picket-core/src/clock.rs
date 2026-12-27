@@ -13,10 +13,10 @@
 //! pipelines.md §10: "the host must be NTP-synced").
 //!
 //! Two exceptions are created whatever the clock says, on every path that creates or recovers
-//! them (docs/clocks-and-lan-ca.md): the LAN CA's bootstrap root, whose dates are constants
-//! ([`crate::lanca::RootDates::Bootstrap`]), and the managed web certificate when no usable pair
-//! exists, re-issued once the clock is synchronised if a wrong clock dated it. Rotated roots and
-//! edge listener certificates are dated only on a synchronised clock.
+//! them (docs/clocks-and-lan-ca.md): the LAN CA's first root, whose dates are constants as
+//! every root's ([`crate::lanca::ROOT_NOT_BEFORE`]), and the managed web certificate when no usable pair
+//! exists, re-issued once the clock is synchronised if a wrong clock dated it. Roots are
+//! rotated and edge listener certificates dated only on a synchronised clock.
 //!
 //! **Controlled time (tests).** [`Clock`] is also where code reads the time it may need to
 //! control in a test: [`Clock::now`] (wall), [`Clock::instant`] (monotonic) and

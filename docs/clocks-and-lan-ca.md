@@ -8,8 +8,8 @@ the rules written here.
 
 Anything that writes a wall-clock time core can't take back waits until the clock is
 synchronised: systemd-timesyncd's flag, or `timedatectl`'s `NTPSynchronized`
-(`apps/picket-core/src/clock.rs`). That covers dating certificates (edges' CSRs, rotated
-LAN CA roots), the end of a new temporary allow, retention's wall-clock deletes (also of the
+(`apps/picket-core/src/clock.rs`). That covers dating certificates (edges' CSRs), a rotation
+of the LAN CA, whose new root signs them all, the end of a new temporary allow, retention's wall-clock deletes (also of the
 instances kept after a recovery or an upgrade, whose time starts only then), expiry sweeps and the
 other jobs that check
 `clock.synced()`. Until then they are refused or deferred and change nothing: a CSR gets `503`
@@ -79,16 +79,16 @@ only on the first start. With the UniFi reads above, they are the only exception
 
 ### The bootstrap root
 
-`init` creates the LAN CA's first root (`lanca/ca.{key,crt}`) with dates that don't come from
-the clock (`lanca::RootDates::Bootstrap`):
+`init` creates the LAN CA's first root (`lanca/ca.{key,crt}`). Its dates, as those of every root, don't
+come from the clock (`lanca::ROOT_NOT_BEFORE`):
 
 - `notBefore` is 2026-01-01T00:00:00Z, earlier than any release, so a client with a correct clock
   never sees the root as not yet valid;
 - `notAfter` is 9999-12-31T23:59:59Z, RFC 5280's value for "no well-defined expiration"
   (§4.1.2.5).
 
-A clock far ahead or far behind at `init` therefore leaves no trace in the root. Synchronising
-the clock later never regenerates or re-dates it: its key and fingerprint stay, since it may
+A clock far ahead or far behind at `init` or during a rotation therefore doesn't change the root's
+dates (a rotated root's name has the time of the rotation in it). Synchronising the clock later never regenerates or re-dates it: its key and fingerprint stay, since it may
 already be trusted by devices.
 
 Lifetime: the root never ends by date. It is replaced only by a rotation, today a change of
@@ -98,8 +98,6 @@ subject, a public key and name constraints), so what matters for interoperabilit
 root's dates are fixed and plausible, not that they bound its use. Leaf certificates, which every
 client does date-check, keep short lifetimes (397 days) and are dated by the clock that signs
 them.
-
-Rotated roots are dated by the synchronised clock: from a day before the rotation, for 20 years.
 
 ### The bootstrap web certificate
 
