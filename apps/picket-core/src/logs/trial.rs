@@ -874,6 +874,9 @@ fn unreadable(c: &rusqlite::Connection, caches: &replay::ReplayCaches) -> anyhow
 /// rows go, counted (`analysis_skipped{work="trial_pending"}`). Returns the records checked, or
 /// the first hour's failure once every hour of the round was tried.
 pub async fn retry_pending(state: &SharedState) -> anyhow::Result<usize> {
+    if super::room::rests(state).await? {
+        return Ok(0);
+    }
     let an = state.analysis.clone();
     let waiting: Vec<String> = an
         .trial_backoff

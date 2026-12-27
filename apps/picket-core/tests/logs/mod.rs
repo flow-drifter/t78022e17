@@ -14,6 +14,7 @@ mod overblock;
 mod progress;
 mod query_preview;
 mod retro_probes;
+mod room;
 mod tier_query;
 mod transition_check;
 mod trial_retry;

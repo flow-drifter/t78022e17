@@ -66,6 +66,9 @@ pub struct StartOptions {
     pub time: Option<crate::clock::ManualTime>,
     /// Runs the `core_disk_low` watch (tests turn it off: the host's free space isn't theirs).
     pub disk_watch: bool,
+    /// Where the free space that log intake and the disk watch go by is read (tests: a disk that fills
+    /// and empties).
+    pub disk_space: DiskSpace,
     /// The file system the feed stores are on and the directory they are under, in place of the
     /// operating system's and the data directory (tests: the fault-injecting file system of the
     /// crash matrix, which a start on a copy of the data directory finds under the same path).
@@ -87,6 +90,7 @@ impl Default for StartOptions {
             clock_synced: None,
             time: None,
             disk_watch: true,
+            disk_space,
             feed_stores: None,
             route_selector: None,
         }
@@ -401,6 +405,7 @@ async fn open_after_recovery(
             recovery: Arc::new(crate::recovery::Runtime::new(dataset, at)),
             unifi: crate::unifi::Runtime::default(),
             routes,
+            disk_space: opts.disk_space,
             write_fault: Default::default(),
             shutdown,
             metrics_db,
@@ -700,8 +705,8 @@ pub fn disk_low_level(total: u64) -> u64 {
     DISK_LOW_BYTES.max(total.saturating_mul(DISK_LOW_PERCENT) / 100)
 }
 
-/// `core_disk_low` (core.md §9): under 10 % or 2 GB free on the data directory's filesystem
-/// ([`disk_low`]), checked every minute; resolves when space is back.
+/// `core_disk_low`: under 10 % or 2 GB free on the filesystem of the data directory or on that of
+/// the logs ([`disk_low`]), checked every minute; resolves when space is back.
 fn spawn_disk_watch(state: SharedState) {
     tokio::spawn(async move {
         // When the space went low, on the monotonic clock (README §2 Clocks).
@@ -712,32 +717,60 @@ fn spawn_disk_watch(state: SharedState) {
                 _ = state.shutdown.cancelled() => return,
                 _ = t.tick() => {}
             }
-            let dir = state.data_dir.clone();
-            let Ok(Ok((free, total))) = tokio::task::spawn_blocking(move || disk_space(&dir)).await else {
+            let disks = match crate::logs::room::disks(&state).await {
+                Ok(disks) => disks,
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "cannot read the free disk space");
+                    continue;
+                }
+            };
+            let Some((low, spec)) = disk_alert(&disks) else {
                 continue;
             };
-            let low = disk_low(free, total);
             let now = state.clock.now();
             let mono = tokio::time::Instant::now();
             low_since = if low { low_since.or(Some(mono)) } else { None };
             let since = crate::clock::held_since(low_since, mono, now);
-            let spec = crate::alerts::RaiseSpec::new(
-                "core_disk_low",
-                crate::alerts::Severity::Warning,
-                "core_disk_low",
-                "Little free space for core's data directory",
-                serde_json::json!({"free_bytes": free, "total_bytes": total, "data_dir": state.data_dir.display().to_string()}),
-            );
             let threshold = state
                 .settings()
                 .alerts
                 .threshold(crate::alerts::delayed::CORE_DISK_LOW);
-            if let Err(e) = state.alerts.condition(spec, since, threshold, now).await {
+            if let Err(e) = state
+                .alerts
+                .condition_following(spec, since, threshold, now)
+                .await
+            {
                 tracing::warn!(error = %e, "core_disk_low check failed");
             }
         }
     });
 }
+
+/// Whether space is low, and the alert for the disk that needs it most: one that stops the logs,
+/// else one that is low.
+fn disk_alert(disks: &[crate::logs::room::Disk]) -> Option<(bool, crate::alerts::RaiseSpec)> {
+    let paused = disks.iter().find(|d| d.lacks(0));
+    let low = paused.or_else(|| disks.iter().find(|d| disk_low(d.free, d.total)));
+    let d = low.or(disks.first())?;
+    // Rounded, so that an open alert isn't written again every minute.
+    let free = d.free - d.free % (64 << 20);
+    let spec = crate::alerts::RaiseSpec::new(
+        "core_disk_low",
+        crate::alerts::Severity::Warning,
+        "core_disk_low",
+        if paused.is_some() {
+            "Core takes no new logs: too little free space"
+        } else {
+            "Little free space for core's data or logs"
+        },
+        serde_json::json!({"free_bytes": free, "total_bytes": d.total, "directory": d.dir.display().to_string(),
+            "logs_paused": paused.is_some(), "logs_pause_below_bytes": crate::logs::room::RESERVE}),
+    );
+    Some((low.is_some(), spec))
+}
+
+/// What reads [`disk_space`].
+pub type DiskSpace = fn(&Path) -> anyhow::Result<(u64, u64)>;
 
 /// (free, total) bytes on the filesystem holding `dir`.
 pub fn disk_space(dir: &Path) -> anyhow::Result<(u64, u64)> {
@@ -870,6 +903,32 @@ impl crate::compiler::publication::Publication for CorePublication {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The warning is for the disk of the logs too, and says of either when core takes no logs.
+    #[test]
+    fn the_disk_warning_names_the_disk_and_the_pause() {
+        use crate::logs::room::{Disk, RESERVE};
+        const LOW: u64 = DISK_LOW_BYTES - 1;
+        let alert = |data, logs| {
+            let disk = |dir: &str, free| Disk {
+                dir: dir.into(),
+                free,
+                total: 1 << 32,
+            };
+            let (low, spec) = disk_alert(&[disk("/data", data), disk("/data/logs", logs)]).unwrap();
+            let d = &spec.details;
+            let dir = d["directory"].as_str().unwrap().to_owned();
+            assert_eq!(spec.title.contains("no new logs"), d["logs_paused"] == true);
+            (low, dir, d["logs_paused"] == true)
+        };
+        let of = |low, dir: &str, paused| (low, dir.to_owned(), paused);
+        assert!(!alert(DISK_LOW_BYTES, DISK_LOW_BYTES).0);
+        assert_eq!(alert(LOW, DISK_LOW_BYTES), of(true, "/data", false));
+        assert_eq!(alert(DISK_LOW_BYTES, LOW), of(true, "/data/logs", false));
+        assert_eq!(alert(LOW, RESERVE), of(true, "/data", false));
+        assert_eq!(alert(LOW, RESERVE - 1), of(true, "/data/logs", true));
+        assert_eq!(alert(RESERVE - 1, LOW), of(true, "/data", true));
+    }
 
     /// Under 2 GiB, or under a tenth of a large disk.
     #[test]

@@ -10,6 +10,7 @@
 //! - [`analysis`]: the pass over new records after ingest (light lane, never delaying the ack):
 //!   [`attribution`] by [`replay`], [`trial`] checks, unchecked [`cold`] lookups, the [`wire`]
 //!   check; [`retro`]-match and hour closes; alert [`evidence`].
+//! - [`room`]: the free space below which core takes no logs and derives nothing more from them.
 //! - [`record`], [`query`], [`api`]: records as read back, the query-log reads and the UI routes.
 
 pub mod analysis;
@@ -28,6 +29,7 @@ pub mod query;
 pub mod record;
 pub mod replay;
 pub mod retro;
+pub mod room;
 pub mod transition_check;
 pub mod trial;
 pub mod wire;

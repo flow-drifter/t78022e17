@@ -607,6 +607,62 @@ async fn dns_goes_on_while_the_consoles_address_changes() {
     r.shutdown().await;
 }
 
+/// While core's disk has too little free space, a real edge spools its logs; once there is room, core
+/// gets each of them once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_edge_keeps_its_logs_while_cores_disk_is_nearly_full() {
+    let opts = picket_core::run::StartOptions {
+        release_dir: "/nonexistent/picket-core/edge".into(),
+        disk_space: common::test_disk,
+        ..Default::default()
+    };
+    let c = common::start_core_with(Some(json!({"web": {"tls": "off"}})), opts).await;
+    let d = dirs();
+    let (r, id) = approved(&c, &d).await;
+    common::set_free(c.dir.path(), 0);
+    let emit = |i: u32| {
+        let q = sample_q(&format!("n{i}.example"));
+        r.edge.logs.emit_query(q, picket_edge::logs::AnswerSlot::None);
+    };
+    let spooled = || r.edge.log_control.status.load().spool_bytes;
+    (0..20).for_each(emit);
+    assert!(eventually_long(|| async { spooled() > 0 }).await, "it spools");
+    (20..40).for_each(emit);
+    let store = picket_core::logs::LogStore::new(&c.state.data_dir);
+    assert!(store.list().unwrap().is_empty(), "core took none");
+
+    common::set_free(c.dir.path(), picket_core::logs::room::RESERVE);
+    let stored = || {
+        let mut names = Vec::new();
+        for (hour, _) in store.list().unwrap() {
+            // None while core is making it.
+            let Some(part) = store.open(&hour, false).unwrap() else {
+                continue;
+            };
+            let mut st = part
+                .conn
+                .prepare("SELECT qname FROM events WHERE edge_id = ?1 AND qname LIKE 'n%.example'")
+                .unwrap();
+            let rows = st.query_map([&id], |r| r.get::<_, String>(0)).unwrap();
+            names.extend(rows.map(Result::unwrap));
+        }
+        names.sort_unstable();
+        names
+    };
+    let mut want: Vec<String> = (0..40).map(|i| format!("n{i}.example")).collect();
+    want.sort_unstable();
+    assert!(
+        eventually_long(|| async { stored() == want }).await,
+        "{:?}",
+        stored()
+    );
+    assert!(
+        eventually_long(|| async { spooled() == 0 }).await,
+        "it is empty again"
+    );
+    r.shutdown().await;
+}
+
 /// [`eventually`] with room for builds and activations on a slow shared machine.
 async fn eventually_long<F, Fut>(f: F) -> bool
 where

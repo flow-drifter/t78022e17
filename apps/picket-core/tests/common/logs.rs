@@ -5,6 +5,7 @@
 
 use base64::Engine;
 use jiff::Timestamp;
+use picket_core::run::StartOptions;
 use serde_json::{Value, json};
 
 use crate::common::bundles::{build, manual_feed, put_entity, save, wait};
@@ -27,15 +28,23 @@ pub fn short(id: &str) -> String {
 
 impl Setup {
     pub async fn new(settings: Option<Value>) -> Setup {
-        Self::start(settings, None).await
+        Self::start(settings, Default::default()).await
     }
 
     /// [`Setup::new`] on the manual clock `time` ([`crate::common::start_core_at`]).
     pub async fn new_at(settings: Option<Value>, time: &picket_core::clock::ManualTime) -> Setup {
-        Self::start(settings, Some(time)).await
+        let time = Some(time.clone());
+        Self::start(
+            settings,
+            StartOptions {
+                time,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
-    async fn start(settings: Option<Value>, time: Option<&picket_core::clock::ManualTime>) -> Setup {
+    pub async fn start(settings: Option<Value>, opts: StartOptions) -> Setup {
         let mut patch = json!({"web": {"tls": "off"}});
         if let (Some(p), Some(extra)) = (
             patch.as_object_mut(),
@@ -43,10 +52,9 @@ impl Setup {
         ) {
             p.extend(extra.clone());
         }
-        let c = match time {
-            Some(t) => crate::common::start_core_at(Some(patch), t).await,
-            None => crate::common::start_core(Some(patch)).await,
-        };
+        let release_dir = "/nonexistent/picket-core/edge".into();
+        let opts = StartOptions { release_dir, ..opts };
+        let c = crate::common::start_core_with(Some(patch), opts).await;
         crate::common::wait::park_analysis(&c).await;
         manual_feed(&c, "f-sec", json!({"category": "security"})).await;
         manual_feed(&c, "f-priv", json!({"category": "privacy"})).await;

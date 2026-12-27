@@ -2559,7 +2559,7 @@
  {
   "kind": "core_disk_low",
   "title": "Core disk space low",
-  "description": "The disk holding core's data directory is low on free space.",
+  "description": "The disk holding core's data directory or its logs is low on free space. While less than 512 MiB is free, core takes no new logs and doesn't check those it has, so alerts from them wait too. Edges keep their logs, up to their own limits, and send them once there is space again. Blocking goes on. Free some space, enlarge the disk, or keep logs for a shorter time.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -2569,7 +2569,7 @@
    "overridden": false,
    "min_s": 0,
    "max_s": 604800,
-   "measures": "How long the free space of core's data directory must stay low, counted from when core first saw it low since it started, before the alert is raised.",
+   "measures": "How long the free space for core's data directory or its logs must stay low, counted from when core first saw it low since it started, before the alert is raised.",
    "reason": null
   },
   "boundary": {
