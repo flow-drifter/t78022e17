@@ -1509,7 +1509,7 @@ pub const KINDS: &[KindDef] = &[
             O,
             H,
             "Alert evidence storage full",
-            "Alert evidence uses 80 % of its storage limit. Critical once new evidence didn't fit and wasn't kept.",
+            "Alert evidence uses 80 % of its storage limit. Critical once new evidence didn't fit and wasn't kept. The last 10 % is kept for the first 20 records of each alert.",
             EVENT,
             Condition(
                 None,

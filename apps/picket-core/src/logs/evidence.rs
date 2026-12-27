@@ -33,7 +33,8 @@
 //! - The copies, answers, counts and `wire_mismatch` examples of all alerts share
 //!   `alerts.evidence_total_mib` ([`Capture`]): every insert is charged when it is made (a count
 //!   row at [`COUNT_ROW_BYTES`]), after a recount of what is stored ([`Capture::ensure_counted`]),
-//!   and every eviction or delete gives its bytes back. When it is full, new records aren't
+//!   and every eviction or delete gives its bytes back. The last tenth is for the first
+//!   [`FIRST_COPIES`] copies of each alert, so busy alerts leave room for new ones. What doesn't fit isn't
 //!   copied, counts go on (new clients and names into "other"), and `alert_evidence_full` is
 //!   raised ([`check_budget`]): a warning from 80 % on, critical once something didn't fit. It stays
 //!   critical until less than 80 % is used and what didn't fit would.
@@ -55,6 +56,14 @@ use crate::state::{AppState, SharedState};
 
 /// Distinct clients and names one alert counts before "other" (core.md §9).
 pub const MAX_DISTINCT: i64 = 1000;
+/// Copies of each alert that may use the last tenth of the budget.
+const FIRST_COPIES: i64 = 20;
+
+/// What of `total` is for any evidence: all but the last tenth.
+fn shared(total: u64) -> u64 {
+    total - total / 10
+}
+
 /// Bytes one count row is charged against the budget.
 pub const COUNT_ROW_BYTES: u64 = 64;
 /// Records one backfill step reads from a partition (rowids scanned when the rule needs each
@@ -397,7 +406,7 @@ impl Capture {
             return Ok(true);
         }
         let bytes = wire.len() as u64;
-        if !self.charge(bytes, total_bytes) {
+        if !self.charge(bytes, shared(total_bytes)) {
             return Ok(false);
         }
         let n = tx
@@ -495,6 +504,18 @@ impl Capture {
         if exists {
             return Ok(out);
         }
+        // An alert that keeps fewer has its first ones once it holds those.
+        let first = FIRST_COPIES.min(i64::from(per_alert));
+        let copies: i64 = tx
+            .prepare_cached(
+                "SELECT count(*) FROM (SELECT 1 FROM alert_evidence WHERE alert_id = ?1 LIMIT ?2)",
+            )?
+            .query_row(params![alert_id, first], |row| row.get(0))?;
+        let total_bytes = if copies < first {
+            total_bytes
+        } else {
+            shared(total_bytes)
+        };
         let before = self.used();
         out.counted = true;
         // Counts go on whatever the budget (core.md §9).
@@ -1271,7 +1292,7 @@ pub async fn check_budget(state: &AppState, alerts: &Alerts) -> anyhow::Result<u
             let used = an.capture.recount(c)?;
             // Charges are made on the writer too, so none is refused in between.
             let refused = an.capture.refused.load(Ordering::Relaxed);
-            let room = used < raised_at(total) && used.saturating_add(refused) <= total;
+            let room = used < raised_at(total) && used.saturating_add(refused) <= shared(total);
             if room {
                 an.capture.refused.store(0, Ordering::Relaxed);
             }
@@ -1295,7 +1316,7 @@ pub async fn check_budget(state: &AppState, alerts: &Alerts) -> anyhow::Result<u
             },
             key,
             if full {
-                "Alert evidence is full: new records aren't copied".to_string()
+                "Alert evidence is full: some new records aren't copied".to_string()
             } else {
                 "Alert evidence is over 80 % of alerts.evidence_total_mib".to_string()
             },
@@ -1385,6 +1406,15 @@ mod tests {
 
     #[test]
     fn snapshot_in_credits_evictions_for_subsequent_records_in_same_tx() {
+        // Room for the alert's two copies and one more, before the last tenth and only with it: that is
+        // for first copies, which an alert that keeps two has by then.
+        assert_eq!(kept_of_four(|need| (need * 10).div_ceil(9)), [1, 4]);
+        assert_eq!(kept_of_four(|need| need), [1, 2]);
+    }
+
+    /// Which of four records an alert that keeps two copies has, with the budget `budget` makes of the
+    /// room two count rows and three copies need.
+    fn kept_of_four(budget: impl Fn(u64) -> u64) -> Vec<i64> {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::db::schema::create(&mut conn, &crate::db::schema::CORE).unwrap();
         conn.execute(
@@ -1409,8 +1439,7 @@ mod tests {
             })
             .collect();
         let copy_len = record_json(&recs[0]).len() as u64;
-        // Budget for 2 count rows (client + name) plus exactly 3 equal-size record copies.
-        let budget = 2 * COUNT_ROW_BYTES + 3 * copy_len;
+        let budget = budget(2 * COUNT_ROW_BYTES + 3 * copy_len);
         let cap = Capture::default();
         let mut touched = Touched::default();
         let freed = {
@@ -1432,13 +1461,9 @@ mod tests {
                 .collect::<rusqlite::Result<_>>()
                 .unwrap()
         };
-        assert_eq!(
-            kept,
-            vec![1, 4],
-            "eviction of record 2 should credit record 4 within the same snapshot transaction"
-        );
         let used_before_recount = cap.used();
         let exact = cap.recount(&conn).unwrap();
         assert_eq!(used_before_recount, exact);
+        kept
     }
 }
