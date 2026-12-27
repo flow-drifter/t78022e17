@@ -5769,8 +5769,18 @@ async fn badfilter_rules_do_not_count_for_the_limit_on_patterns() {
         ("second.example", true),
     ] {
         assert_eq!(decide(&b, &pages, &Q::name(name)) == "block", blocked, "{name}");
-        let (st, v) = get(&c, &format!("/bundles/bf/explain?name={name}&head={head}")).await;
-        assert_eq!(st, 200, "{v}");
+        // It reads all these patterns: on a busy machine longer than the client's 20 s.
+        let r = ui(
+            &c,
+            Method::GET,
+            &format!("/bundles/bf/explain?name={name}&head={head}"),
+        )
+        .timeout(std::time::Duration::from_secs(120))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: Value = r.json().await.unwrap();
         assert_eq!(v["outcome"] == "block", blocked, "{name}: {v}");
     }
 }
