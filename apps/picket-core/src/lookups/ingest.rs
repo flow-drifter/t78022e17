@@ -142,7 +142,7 @@ impl QueryInfo {
                     q.rcode.eq_ignore_ascii_case("NOERROR"),
                     has_records,
                 ),
-            },
+            } && !super::answered::leads_nowhere(&q.qtype, &q.answers, !q.targets.is_empty()),
             client: Some(q.source_addr.clone()),
             asker: crate::logs::ingest::asker_of(q),
             lookups: q.lookups.clone(),
@@ -999,6 +999,13 @@ mod tests {
         );
         let nx = rec(serde_json::json!({"rcode": "NXDOMAIN"}));
         assert!(QueryInfo::of(&nx, false).allowed_late() && !QueryInfo::of(&nx, false).real_answer());
+        // An upstream that blocks the name gives these: the client got nothing.
+        for (qtype, answers) in [("A", vec!["0.0.0.0"]), ("AAAA", vec!["::"]), ("HTTPS", vec![])] {
+            let r = rec(serde_json::json!({"qtype": qtype, "answers": answers}));
+            assert!(!QueryInfo::of(&r, false).real_answer(), "{qtype}");
+        }
+        let both = rec(serde_json::json!({"answers": ["0.0.0.0", "192.0.2.1"]}));
+        assert!(QueryInfo::of(&both, false).real_answer());
         // Names no provider blocks: a forward zone's, a managed name the edge answered, a
         // private-range PTR.
         assert!(!QueryInfo::of(&fwd, false).real_answer());

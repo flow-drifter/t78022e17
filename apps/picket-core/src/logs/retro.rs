@@ -79,7 +79,6 @@ use picket_rules::ip::canonical_ip;
 use picket_rules::matcher::Role;
 use picket_rules::rule::PatternSpec;
 use picket_rules::{BundleMatcher, Kind, Rule, RuleType};
-use picket_wire::types::rtype;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -194,16 +193,18 @@ struct Group {
     ips: BTreeSet<String>,
 }
 
-/// Whether `r`'s answer led the device nowhere, as when its upstream blocks the name: `0.0.0.0` or `::`
-/// and no other address, or a refusal. An HTTPS or SVCB answer without an address or a target doesn't
-/// tell; the A and AAAA answers beside it do.
+/// Whether `r`'s answer led the device nowhere ([`picket_wire::log::leads_nowhere`]) or was a refusal, as
+/// when its upstream blocks the name.
 fn blocked_upstream(r: &Rec) -> bool {
     let v = r.answer_values();
-    if v.addrs.is_empty() && v.targets.is_empty() {
-        let service = matches!(r.qtype_num(), rtype::HTTPS | rtype::SVCB);
-        return r.rcode == "REFUSED" || (service && r.rcode == "NOERROR");
+    if v.addrs.is_empty() && v.targets.is_empty() && r.rcode != "NOERROR" {
+        return r.rcode == "REFUSED";
     }
-    v.targets.is_empty() && v.addrs.iter().all(|(a, _)| unspecified(a))
+    let addrs = v.addrs.iter().filter_map(|(a, _)| match a {
+        Value::Ip(ip) => Some(*ip),
+        Value::Name(_) => None,
+    });
+    picket_wire::log::leads_nowhere(r.qtype_num(), addrs, !v.targets.is_empty())
 }
 
 fn unspecified(v: &Value) -> bool {

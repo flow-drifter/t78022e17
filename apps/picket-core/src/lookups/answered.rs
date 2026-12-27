@@ -965,8 +965,18 @@ pub fn new_by_device<'a>(
         .collect())
 }
 
-/// The real answers of `name` in `profiles` since `since`, by the rule of
-/// [`picket_wire::log::checked_answer`], newest first by [`AnswerKey`] (the order the counted
+/// [`picket_wire::log::leads_nowhere`] for a logged answer.
+pub fn leads_nowhere(qtype: &str, answers: &[String], has_target: bool) -> bool {
+    let addrs = answers.iter().filter_map(|a| a.parse().ok());
+    picket_wire::log::leads_nowhere(
+        picket_wire::types::rtype_from_text(qtype).unwrap_or(0),
+        addrs,
+        has_target,
+    )
+}
+
+/// The real answers of `name` in `profiles` since `since`, by the rules of
+/// [`picket_wire::log::checked_answer`] and [`leads_nowhere`], newest first by [`AnswerKey`] (the order the counted
 /// answers are kept in, module docs; partitions hold the hours of their records' times), at most `limit` (read-only; a partition that can't be read is skipped).
 pub fn scan_answers(
     store: &crate::logs::LogStore,
@@ -1004,7 +1014,8 @@ pub fn scan_answers(
         let r = (|| -> anyhow::Result<Vec<AnswerRef>> {
             let mut st = c.prepare(
                 "SELECT edge_id, boot, seq, ts, profile, client_ip, device, qname,
-                        selected, mac, network, assignment, refusal, device_key
+                        selected, mac, network, assignment, refusal, device_key,
+                        coalesce(qtype, ''), coalesce(answers_json, '[]'), coalesce(targets_json, '[]') <> '[]'
                  FROM events
                  WHERE qname = ?1 AND ts >= ?2 AND profile IN (SELECT value FROM json_each(?3))
                    AND rcode = 'NOERROR' AND trial_only = 0
@@ -1012,10 +1023,14 @@ pub fn scan_answers(
                    AND (decision = 'allow' OR (decision = 'rewrite' AND (coalesce(answers_json, '[]') <> '[]'
                         OR coalesce(targets_json, '[]') <> '[]' OR coalesce(cname_json, '[]') <> '[]'
                         OR response IS NOT NULL)))
-                 ORDER BY ts DESC, edge_id DESC, boot DESC, seq DESC LIMIT ?4",
+                 ORDER BY ts DESC, edge_id DESC, boot DESC, seq DESC",
             )?;
-            st.query_map(params![name, since_s, profiles_json, limit], |r| {
-                Ok(AnswerRef {
+            st.query_map(params![name, since_s, profiles_json], |r| {
+                let answers: Vec<String> = serde_json::from_str(&r.get::<_, String>(15)?).unwrap_or_default();
+                if leads_nowhere(&r.get::<_, String>(14)?, &answers, r.get(16)?) {
+                    return Ok(None);
+                }
+                Ok(Some(AnswerRef {
                     edge: r.get(0)?,
                     boot: r.get(1)?,
                     seq: r.get(2)?,
@@ -1032,8 +1047,10 @@ pub fn scan_answers(
                         refusal: r.get(12)?,
                         device_key: r.get(13)?,
                     },
-                })
+                }))
             })?
+            .filter_map(Result::transpose)
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
             .collect::<rusqlite::Result<_>>()
             .map_err(Into::into)
         })();
@@ -1289,6 +1306,40 @@ mod tests {
             .unwrap();
         assert_eq!(n, 0);
         assert_eq!(bound_unrecorded_in(&tx).unwrap(), 0);
+    }
+
+    /// Answers of an upstream that blocks the name aren't found, nor do they take the place of a real
+    /// one before them.
+    #[test]
+    fn scan_answers_passes_over_answers_that_lead_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::logs::LogStore::new(dir.path());
+        let at = jiff::Timestamp::from_second(1_800_000_123).unwrap();
+        let hour = crate::logs::partition::hour_start(&at);
+        let part = store.open(&hour, true).unwrap().unwrap();
+        for (seq, (qtype, answers)) in (1..).zip([
+            ("AAAA", r#"["2001:db8::7"]"#),
+            ("A", r#"["0.0.0.0"]"#),
+            ("AAAA", r#"["::"]"#),
+            ("HTTPS", "[]"),
+        ]) {
+            part.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, profile, client_ip, qname, qtype, decision, rcode,
+                         answers_json)
+                     VALUES ('e1', 'b1', ?1, ?2, 'kids', '192.0.2.10', 'bad.example', ?3, 'allow', 'NOERROR', ?4)",
+                    params![
+                        seq,
+                        crate::util::ts(&(at + jiff::SignedDuration::from_secs(seq))),
+                        qtype,
+                        answers
+                    ],
+                )
+                .unwrap();
+        }
+        drop(part);
+        let found = scan_answers(&store, "bad.example", &["kids".to_string()], at, 1).unwrap();
+        assert_eq!(found.iter().map(|a| a.seq).collect::<Vec<_>>(), [1]);
     }
 
     #[test]

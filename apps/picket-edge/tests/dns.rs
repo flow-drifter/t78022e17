@@ -5437,6 +5437,54 @@ async fn checks_go_for_unlogged_queries_core_still_checks() {
     env.shutdown().await;
 }
 
+/// An answer of only `0.0.0.0` or `::`, as an upstream gives for a name it blocks, isn't sent as one to
+/// check, nor an HTTPS answer without an address or a target; the name still goes for core's lookups.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checks_leave_out_answers_that_lead_nowhere() {
+    let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
+        let records = match (m.qtype, m.qname.starts_with("null")) {
+            (1, true) => vec![a(&m.qname, "0.0.0.0", 300)],
+            (28, true) => vec![aaaa(&m.qname, "::", 300)],
+            (1, false) => vec![a(&m.qname, "0.0.0.0", 300), a(&m.qname, "93.184.216.34", 300)],
+            _ => vec![],
+        };
+        Act::Answer(Ans::records(records))
+    })
+    .await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["profiles"]["default"]["query_log"] = "blocked_and_problems".into();
+    cfg["checks"] = json!({"default": {"allowed_late": ["A"], "answers": true}});
+    let env = start(cfg, |_| {}).await;
+    let addr = env.dns();
+    for (name, qtype) in [
+        ("null.example", 1),
+        ("null.example", 28),
+        ("null.example", 65),
+        ("real.example", 1),
+    ] {
+        assert_eq!(udp_q(addr, &Q::new(name, qtype)).await.rcode, 0);
+    }
+    let checks = || -> Vec<(Value, Value, Value, Value)> {
+        let of = |r: &Value| {
+            (
+                r["qname"].clone(),
+                r["qtype"].clone(),
+                r["late"].clone(),
+                r["answer"].clone(),
+            )
+        };
+        env.core
+            .with(|s| s.logs.iter().filter(|l| l["t"] == "check").map(of).collect())
+    };
+    assert!(wait_until(T, || checks().iter().any(|r| r.0 == "real.example")).await);
+    let want = [
+        (json!("null.example"), json!("A"), json!(true), Value::Null),
+        (json!("real.example"), json!("A"), json!(true), json!(true)),
+    ];
+    assert_eq!(checks(), want);
+    env.shutdown().await;
+}
+
 /// #32 (decision record 0043): during an activation attempt every query goes to core for its
 /// transition replay, whatever the profile's `query_log` keeps. A record the log wouldn't keep goes
 /// as a `transition` record (a kind of its own, so a core from before it drops it), carrying what

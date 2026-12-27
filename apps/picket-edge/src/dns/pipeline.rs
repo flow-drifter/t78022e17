@@ -1476,6 +1476,9 @@ impl<'a> Ctx<'a> {
                 log.rec.decision = Decision::Allow;
                 // Whether the log keeps the record depends on it.
                 log.rcode = out.as_ref().map(|(v, _)| reply_rcode(v));
+                let ips = facts.addrs.iter().map(|a| a.ip);
+                log.checks.answers = log.checks.answers
+                    && !picket_wire::log::leads_nowhere(self.q.qtype, ips, !facts.targets.is_empty());
                 let refused = if self.wants_firewall() {
                     let addrs = served_addrs(
                         out.as_ref(),
