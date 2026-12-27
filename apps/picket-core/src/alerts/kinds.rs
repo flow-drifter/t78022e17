@@ -858,7 +858,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "UniFi DNS redirect or firewall policy needs attention",
-        "An edge's UniFi DNS redirection or managed DNS/DoT/DoH block firewall policy work didn't reach its goal: an administrator's NAT rule handles the same traffic (Picket writes nothing), a rule couldn't be removed yet, a write or ordering check failed, UniFi DPI is disabled, zone-based firewall policies are unavailable, or untracked PicketEdge: resources were found. The key says which; the detail names the intents or error.",
+        "An edge's UniFi DNS redirection or managed DNS/DoT/DoH block firewall policy work didn't reach its goal: another NAT rule handles the same traffic (Picket writes nothing), a rule couldn't be removed yet, a write or ordering check failed, UniFi DPI is disabled, zone-based firewall policies are unavailable, or untracked PicketEdge: resources were found. The key says which; the detail names the intents or error.",
         Waits(delayed::EDGE_UNIFI_NAT),
         edge("unifi_nat"),
         NotRaised,
