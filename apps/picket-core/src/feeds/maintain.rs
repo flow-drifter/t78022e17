@@ -572,7 +572,10 @@ async fn scrub_key_step(cx: &MaintainCx) -> Result<bool> {
             // A set marked damaged waits for its full build; its row says so once the mark is
             // written, and the scrub does not stop at it meanwhile.
             let skip: Vec<String> = reg.damaged().into_iter().map(|(b, _)| b).collect();
-            let Some((bundle, _, row)) = cx.db.read(move |c| keys::scrub_next(c, before, &skip)).await?
+            let Some((bundle, _, row)) = cx
+                .db
+                .read(move |c| keys::scrub_next(c, now, before, &skip))
+                .await?
             else {
                 return Ok(false);
             };
