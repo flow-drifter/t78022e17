@@ -55,7 +55,7 @@ use jiff::Timestamp;
 use picket_api::edge_config::{DNS_LISTENER, DOH_LISTENER, DOT_LISTENER};
 use picket_api::logs::{BundleVersion, Versions, event_kind};
 use picket_api::session::{
-    ApGuardResult, Condition, ExternalHealthEntry, Heartbeat, Hello, MAX_CONDITIONS, UpdateOutcome,
+    ApGuardResult, Condition, ExternalHealthEntry, Have, Heartbeat, Hello, MAX_CONDITIONS, UpdateOutcome,
     condition_kind,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -245,6 +245,28 @@ fn bundles_off_ssd_title(key: &str, detail: Option<&Value>) -> String {
     }
 }
 
+/// What an edge's failed controller request means.
+fn controller_title(c: &Condition, key: &str) -> String {
+    let because = |what: &str| {
+        let why = controller_detail(c).map(|d| format!(" ({d})"));
+        format!("{what}{}", why.unwrap_or_default())
+    };
+    match key {
+        "no_secret" | "unauthorized" | "forbidden" => {
+            format!("its UniFi controller refuses the API key, or there is none ({key}): set a new key")
+        }
+        "truncated" => because("Picket can't read its whole UniFi site"),
+        "core_refused" => because("core refuses its reads of the UniFi controller"),
+        _ => format!("its UniFi controller request failed ({key})"),
+    }
+}
+
+/// What the edge says of a failed controller request.
+fn controller_detail(c: &Condition) -> Option<String> {
+    let detail = c.detail.as_ref()?["detail"].as_str()?;
+    Some(crate::util::sanitize_for_message(detail, 160)).filter(|d| !d.is_empty())
+}
+
 /// The key of `ap_guard_deploy_failed` when the edge can't take the guards' reports at all, instead of
 /// an access point's MAC address.
 const AP_GUARD_RECEIVER: &str = "receiver";
@@ -293,12 +315,7 @@ fn condition_title(c: &Condition, name: &str) -> String {
             }
             _ => "it has no UniFi assignment yet; it refuses DNS".into(),
         },
-        "unifi_controller" => match key {
-            "no_secret" | "unauthorized" | "forbidden" => {
-                format!("its UniFi controller refuses the API key, or there is none ({key}): set a new key")
-            }
-            _ => format!("its UniFi controller request failed ({key})"),
-        },
+        "unifi_controller" => controller_title(c, key),
         "unifi_assignment_conflict" => match key.split_once(':') {
             Some(("tag", mac)) => format!("UniFi device {mac}'s tags map to several profiles; it is refused"),
             Some((_, mac)) => format!(
@@ -567,6 +584,14 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
              If it crashes with every configuration, update the edge to another release."
                 .into(),
         ),
+        "unifi_controller" if c.key.as_deref() == Some("truncated") => {
+            controller_detail(c).filter(|d| d.starts_with("clients: ")).map(|_| {
+                "Picket never uses a part of UniFi's client list. In UniFi, remove offline clients that are no longer \
+                 used until fewer are left than the limit. The edge reads the list again by itself. If that is \
+                 before its UniFi assignment ends, DNS isn't interrupted."
+                    .into()
+            })
+        }
         "update_result_unread" => Some(
             "On the gateway, look at bin/update-result.json in Picket's install directory \
              (/data/picket/bin/update-result.json on a UniFi gateway); picket-edge's log says why it can't be read. \
@@ -778,14 +803,21 @@ struct ConditionContext {
     settings: Arc<crate::settings::Snapshot>,
     /// Core's unsynchronised clock keeps it from taking the edge's controller reads.
     core_clock: bool,
+    /// When the assignment the edge applies ends. An edge reports none that has ended.
+    lease_ends: Option<Timestamp>,
 }
 
-fn condition_context(state: &AppState, edge: &str) -> ConditionContext {
+/// `have`: the edge's latest.
+fn condition_context(state: &AppState, edge: &str, have: &Have) -> ConditionContext {
     ConditionContext {
         edge: edge.to_string(),
         name: state.edges.hub.name_of(edge).unwrap_or_else(|| edge.to_string()),
         settings: state.settings(),
         core_clock: !state.clock.synced() && state.unifi.clock_refused(edge),
+        lease_ends: have
+            .assignment
+            .as_ref()
+            .and_then(|l| Timestamp::from_second(l.expires_at).ok()),
     }
 }
 
@@ -810,6 +842,19 @@ impl ConditionContext {
                 );
                 details["steps"] = Value::String(CORE_CLOCK_STEPS.into());
             }
+            if c.kind == condition_kind::UNIFI_CONTROLLER {
+                // Without a usable assignment the edge holds that condition too, and refuses DNS.
+                if let Some(why) = list.iter().find(|c| c.kind == condition_kind::UNIFI_ASSIGNMENT) {
+                    // With a clock that is wrong, DNS comes back when the clock is right again.
+                    title.push_str(match why.key.as_deref() {
+                        Some("expired" | "missing") => "; it refuses DNS until a complete read",
+                        _ => "; it refuses DNS",
+                    });
+                } else if let Some(ends) = self.lease_ends {
+                    let at = ends.strftime("%d %b %Y %H:%M UTC");
+                    title.push_str(&format!("; without a complete read it refuses DNS from {at}"));
+                }
+            }
             let spec = RaiseSpec::new(
                 kind,
                 severity,
@@ -832,8 +877,13 @@ impl ConditionContext {
 }
 
 /// The alerts of a condition snapshot, built before the writer transaction.
-pub fn condition_alerts(state: &AppState, edge: &str, list: &[Condition]) -> Vec<ConditionAlert> {
-    condition_context(state, edge).alerts(list)
+pub fn condition_alerts(
+    state: &AppState,
+    edge: &str,
+    list: &[Condition],
+    have: &Have,
+) -> Vec<ConditionAlert> {
+    condition_context(state, edge, have).alerts(list)
 }
 
 /// Whether `kind`'s delay counts from no earlier than [`start_allowance_end`]:
@@ -1645,7 +1695,7 @@ pub async fn on_hello(
                 || p.arch != info.arch
                 || p.lookup_modules != info.lookup_modules
         });
-    let specs = condition_alerts(state, &edge.id, &hello.conditions);
+    let specs = condition_alerts(state, &edge.id, &hello.conditions, &hello.have);
     let hub = state.edges.hub.clone();
     let alerts = state.alerts.clone();
     let coalesced = state.events.coalesced().clone();
@@ -2042,7 +2092,7 @@ pub async fn on_heartbeat(
         .clone()
         .or_else(|| prev.interfaces_unsaved.then(|| prev.interfaces.clone()).flatten());
     let (hub2, lost) = (hub.clone(), interfaces.clone());
-    let specs = condition_alerts(state, &edge.id, &hb.conditions);
+    let specs = condition_alerts(state, &edge.id, &hb.conditions, &hb.have);
     let spike = spike_decision(state, &edge.id, prev.heartbeat.as_deref(), &hb);
     let alerts = state.alerts.clone();
     let coalesced = state.events.coalesced().clone();
@@ -3208,7 +3258,7 @@ async fn offline_tick(
 /// writer against the stored snapshot: a condition a heartbeat cleared and resolved first is
 /// never raised again here.
 async fn condition_tick(state: &AppState, edge: &str, live: &[Condition]) -> CoreResult<()> {
-    let ctx = condition_context(state, edge);
+    let ctx = condition_context(state, edge, &state.edges.hub.live(edge).have);
     let alerts = state.alerts.clone();
     let clock = state.clock.clone();
     let live: Vec<(String, Option<String>)> = live.iter().map(|c| (c.kind.clone(), c.key.clone())).collect();
@@ -4172,6 +4222,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A controller the edge can't read ends DNS once its assignment does, so the alert says when, and then
+    /// that it has; for a site too large it says how large, and what to do.
+    #[test]
+    fn a_failed_controller_read_says_when_dns_ends() {
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
+        let condition = |kind: &str, key: &str, detail: &str| Condition {
+            kind: kind.into(),
+            key: Some(key.into()),
+            since: now,
+            detail: Some(json!({"detail": detail})),
+        };
+        let alert = |list: &[Condition], lease_ends: Option<i64>| {
+            let ctx = ConditionContext {
+                edge: "e1".into(),
+                name: "Home".into(),
+                settings: Default::default(),
+                core_clock: false,
+                lease_ends: lease_ends.map(|s| now + jiff::SignedDuration::from_secs(s)),
+            };
+            let spec = ctx.alerts(list).remove(0).spec;
+            (spec.title, spec.details["steps"].as_str().map(str::to_owned))
+        };
+        let large = condition(
+            condition_kind::UNIFI_CONTROLLER,
+            "truncated",
+            "clients: 8292 entries, over 8192",
+        );
+        let (title, steps) = alert(std::slice::from_ref(&large), Some(3600));
+        assert_eq!(
+            title,
+            "Edge Home: Picket can't read its whole UniFi site (clients: 8292 entries, over 8192); \
+             without a complete read it refuses DNS from 15 Jan 2027 09:00 UTC"
+        );
+        assert!(steps.unwrap().contains("remove offline clients"));
+        // Once the assignment has ended, and where there never was one, the edge reports no lease.
+        for (key, says) in [
+            ("expired", "it refuses DNS until a complete read"),
+            ("missing", "it refuses DNS until a complete read"),
+            ("clock_ahead", "it refuses DNS"),
+            ("unverifiable", "it refuses DNS"),
+        ] {
+            let ended = condition(condition_kind::UNIFI_ASSIGNMENT, key, "");
+            let (title, _) = alert(&[large.clone(), ended], None);
+            assert!(title.ends_with(&format!("over 8192); {says}")), "{key}: {title}");
+        }
+        let ahead = "this gateway's clock is ahead of core's";
+        let refused = condition(condition_kind::UNIFI_CONTROLLER, "core_refused", ahead);
+        let (title, steps) = alert(&[refused], None);
+        assert_eq!(
+            title,
+            format!("Edge Home: core refuses its reads of the UniFi controller ({ahead})")
+        );
+        assert_eq!(steps, None);
     }
 
     /// An open alert follows its cause: the administrator completes a block, or takes it away.

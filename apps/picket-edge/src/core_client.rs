@@ -89,6 +89,9 @@ pub enum ClientError {
     NotFound,
     #[error("HTTP {0}")]
     Status(u16),
+    /// 400, 413 or 422 to an upload, with the code core gives: it would refuse the same again.
+    #[error("core refused it (HTTP {status}, {code})")]
+    Rejected { status: u16, code: String },
     /// 503 `clock_unsynced`: core can't date what the edge sent.
     #[error("core's clock isn't synchronised, so it can't date what this edge sends (HTTP 503)")]
     CoreClock,
@@ -526,17 +529,17 @@ impl CoreClient {
         if body.is_ok() {
             self.give_back(sender);
         }
-        match status {
-            StatusCode::OK => body,
-            StatusCode::SERVICE_UNAVAILABLE if body.is_ok_and(|b| is_clock_refusal(&b)) => {
-                Err(ClientError::CoreClock)
-            }
-            s => Err(status_error(s)),
+        let code = || body.as_deref().map(error_code).unwrap_or_default();
+        match status.as_u16() {
+            200 => body,
+            503 if code() == picket_api::unifi::CLOCK_UNSYNCED => Err(ClientError::CoreClock),
+            status @ (400 | 413 | 422) => Err(ClientError::Rejected { status, code: code() }),
+            _ => Err(status_error(status)),
         }
     }
 
     /// `POST /v1/unifi/inventory`: the edge's read of its controller, gzip JSON (#729). `Ok`
-    /// with core's acknowledgement once it answers 200; [`ClientError::Status`] 400/413 means
+    /// with core's acknowledgement once it answers 200; [`ClientError::Rejected`] means
     /// core can't take this read.
     pub async fn post_unifi_inventory(
         &self,
@@ -637,10 +640,10 @@ fn content_length<B>(r: &hyper::Response<B>) -> Option<u64> {
         .and_then(|s| s.parse().ok())
 }
 
-/// Whether the error reply `body` carries the code of a core that can't date an upload.
-fn is_clock_refusal(body: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .is_ok_and(|v| v["error"]["code"] == picket_api::unifi::CLOCK_UNSYNCED)
+/// The code in core's error reply `body`; empty without one.
+fn error_code(body: &[u8]) -> String {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    crate::diag::truncate(v["error"]["code"].as_str().unwrap_or(""), 64)
 }
 
 fn status_error(s: StatusCode) -> ClientError {
