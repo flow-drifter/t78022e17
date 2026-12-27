@@ -241,6 +241,7 @@ pub(super) fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), Con
             },
             connected: is_online(d.state),
             is_gateway: is_gateway(&d.kind)
+                && d.adopted != Some(false)
                 && d.is_access_point != Some(true)
                 && d.device_mode_override.as_deref() != Some("mesh"),
             architecture: clean_opt(d.architecture.as_deref()),
@@ -1234,6 +1235,8 @@ mod tests {
         assert_eq!(s.devices[0].adoption, Adoption::Adopted);
         assert!(s.devices[0].is_gateway && s.devices[0].connected);
         assert_eq!(s.devices[1].adoption, Adoption::Pending);
+        // One that waits for adoption is not the site's gateway.
+        assert!(!s.devices[1].is_gateway);
         let (_, reported) = assemble(SiteLists {
             site: site(),
             devices: vec![d("aa:00:00:00:00:01", None)],
