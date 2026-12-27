@@ -1105,11 +1105,8 @@ async fn read_scan_counts(state: &AppState) -> anyhow::Result<[crate::queues::re
 /// answer.
 fn wire_check(r: &Rec) -> Option<(String, Option<wire::Outcome>)> {
     r.answer_id.as_ref()?;
-    // Only the preview is known: skipped (core.md §6).
-    if r.truncated || r.answer_missing {
-        return Some(("skipped".into(), None));
-    }
-    let Some(w) = r.answer_wire.as_ref() else {
+    // Only the preview is known.
+    let Some(w) = r.answer_wire.as_ref().filter(|_| !r.answer_missing) else {
         return Some(("skipped".into(), None));
     };
     let deciding = r.reason.as_ref().and_then(|reason| {

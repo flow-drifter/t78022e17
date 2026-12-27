@@ -118,7 +118,7 @@ pub struct Comparison {
     pub cause: Cause,
     pub result: Finding,
     /// Why it is `inconclusive`: `not_reproduced` (the self-check isn't `ok`), `evidence` (the
-    /// answer is missing, truncated or not held as wire data), `temporary_allow` (a temporary
+    /// answer is missing or not held whole as wire data), `temporary_allow` (a temporary
     /// allow decided one of the answer's values, and the record doesn't say which), `versions`
     /// (one of the record's bundles had parts from two versions) or `budget` (the answer has more values the
     /// feed's rules concern than one comparison rebuilds matchers for).

@@ -3470,7 +3470,7 @@ fn check_record(
     target_rev: Option<&PublishedRevision>,
     r: &Rec,
 ) -> Result<QueryVerdict> {
-    if r.truncated || r.answer_missing || r.temp_allowed {
+    if r.incomplete() || r.temp_allowed {
         return Ok(QueryVerdict::Indeterminate);
     }
     let Some(decision) = r.decision() else {

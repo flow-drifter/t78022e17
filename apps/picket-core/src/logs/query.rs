@@ -104,7 +104,7 @@ pub struct LogRecord {
     pub trial_check: Option<String>,
     /// Core's check of unchecked cold lookups: `ok`, `missed`, `refused_listed` or `unavailable`.
     pub cold_check: Option<String>,
-    /// Only the preview is known (`truncated` or `answer_missing`).
+    /// Only the preview is known: core doesn't hold the answer whole.
     pub incomplete: bool,
     /// True when the edge captured this query solely because it matched an active trial while the
     /// profile's `query_log` did not keep ordinary allowed queries.
@@ -1091,7 +1091,7 @@ pub struct Reply {
     /// preview is known).
     pub source: String,
     /// Only the preview is known (a reply the edge made whose `response` was left out for size,
-    /// or a `truncated`/`answer_missing` record).
+    /// or a record whose answer core doesn't hold whole).
     pub incomplete: bool,
     /// The reply's wire, base64.
     pub wire: Option<String>,

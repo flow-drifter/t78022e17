@@ -18,7 +18,7 @@ describe("a logged block compared with the deciding feed's own exceptions", () =
     expect(comparisonOutcome({ result: "pass" })).toBe("Nothing else blocks the recorded answer.");
     expect(comparisonOutcome({ result: "candidate" })).toMatch(/before it was resolved/);
     expect(comparisonOutcome({ result: "inconclusive", reason: "evidence" })).toBe(
-      "It can't be told: the answer is missing, truncated or was not kept whole.",
+      "It can't be told: the answer is missing or was not kept whole.",
     );
     expect(comparisonOutcome({ result: "inconclusive", reason: "something new" })).toBe(
       "It can't be told: the evidence is incomplete.",

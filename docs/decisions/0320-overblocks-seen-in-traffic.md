@@ -52,7 +52,7 @@ read at the time. Whether the feed exempted the query name is read the same way.
 
 - a decision replay didn't reproduce: the self-check isn't `ok`, which includes a replay cut by a
   cap, or the logged block isn't the first decision the sequence meets;
-- an answer that is missing, truncated or not held as wire data;
+- an answer that is missing or not held whole as wire data;
 - a temporary allow of one of the answer's values, since the record doesn't say which;
 - a record made between two versions of one of its bundles, allow bundles included. Replay reads the
   feeds' rules and not the keys the edge held. It can then name a rule that a parent made redundant

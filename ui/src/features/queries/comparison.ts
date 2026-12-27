@@ -7,7 +7,7 @@ export type Comparison = NonNullable<LogDetail["attribution"]>["comparisons"][nu
 
 const INCONCLUSIVE: Record<string, string> = {
   not_reproduced: "replay did not reproduce the logged decision",
-  evidence: "the answer is missing, truncated or was not kept whole",
+  evidence: "the answer is missing or was not kept whole",
   temporary_allow: "a temporary allow decided part of the answer",
   versions: "the gateway was between two versions of a bundle",
   budget: "the answer has too many values that this feed's rules concern",

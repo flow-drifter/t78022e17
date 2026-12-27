@@ -228,7 +228,8 @@ async fn attribution_roles_self_check_and_block_alerts() {
 
 /// The wire check (core.md §6): agreeing answers, each mismatch kind counted, alerted under the
 /// release of the boot that logged them (`unknown` without a hello), kept as examples with their
-/// wire; truncated and answer_missing records skipped; the ack never waits for the check.
+/// wire; a cut preview is checked against its whole answer, and an answer_missing record skipped; the ack
+/// never waits for the check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wire_check_mismatches_examples_and_releases() {
     let s = Setup::new(None).await;
@@ -247,7 +248,8 @@ async fn wire_check_mismatches_examples_and_releases() {
     let mut trunc = s.q("b-x", 4, now, "www.example.com", "allow", Value::Null);
     trunc["answer_id"] = json!(aid);
     trunc["truncated"] = json!(true);
-    trunc["answers"] = json!(["192.0.2.77"]);
+    trunc["cname"] = json!(["cdn.example.net"]);
+    trunc["answers"] = json!(["192.0.2.1"]);
     let mut missing = s.q("b-x", 5, now, "www.example.com", "allow", Value::Null);
     missing["answer_id"] = json!("00000000000000aa");
     missing["answers"] = json!(["192.0.2.77"]);
@@ -281,7 +283,7 @@ async fn wire_check_mismatches_examples_and_releases() {
         vec![
             (2, Some("ok".into())),
             (3, Some("mismatch".into())),
-            (4, Some("skipped".into())),
+            (4, Some("ok".into())),
             (5, Some("skipped".into()))
         ]
     );

@@ -3871,7 +3871,7 @@ export type EvidenceRecord = {
      */
     id: string;
     /**
-     * Only the preview is known (`truncated` or `answer_missing`).
+     * Only the preview is known: core doesn't hold the answer whole.
      */
     incomplete: boolean;
     listener: string;
@@ -5990,7 +5990,7 @@ export type LogDetail = {
      */
     id: string;
     /**
-     * Only the preview is known (`truncated` or `answer_missing`).
+     * Only the preview is known: core doesn't hold the answer whole.
      */
     incomplete: boolean;
     listener: string;
@@ -6163,7 +6163,7 @@ export type LogRecord = {
      */
     id: string;
     /**
-     * Only the preview is known (`truncated` or `answer_missing`).
+     * Only the preview is known: core doesn't hold the answer whole.
      */
     incomplete: boolean;
     listener: string;
@@ -7621,7 +7621,7 @@ export type OverblockComparison = {
     feed: string;
     /**
      * Why it is `inconclusive`: `not_reproduced` (the self-check isn't `ok`), `evidence` (the
-     * answer is missing, truncated or not held as wire data), `temporary_allow` (a temporary
+     * answer is missing or not held whole as wire data), `temporary_allow` (a temporary
      * allow decided one of the answer's values, and the record doesn't say which), `versions`
      * (one of the record's bundles had parts from two versions) or `budget` (the answer has more values the
      * feed's rules concern than one comparison rebuilds matchers for).
@@ -9605,7 +9605,7 @@ export type Reply = {
     decoded?: DecodedMessage | null;
     /**
      * Only the preview is known (a reply the edge made whose `response` was left out for size,
-     * or a `truncated`/`answer_missing` record).
+     * or a record whose answer core doesn't hold whole).
      */
     incomplete: boolean;
     rcode?: string | null;

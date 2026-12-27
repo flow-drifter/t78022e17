@@ -1192,6 +1192,66 @@ async fn aaaa_ipv4_mapped_response_preserves_aaaa_rrtype_for_dnstype_rules() {
     assert_eq!(fb_items[0]["qname"], "mapped-wrong-type.example", "{fb_ev}");
 }
 
+/// An answer with more than four addresses comes whole beside a cut preview, and is judged whole: here
+/// only its fifth address is blocked. One the edge left out for its size can't be judged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_whose_preview_was_cut_is_judged_whole() {
+    let s = Setup::new(None).await;
+    save(&s.c, "f-sec", "192.0.2.5\n").await;
+    build(&s.c, "b1").await.unwrap();
+    let (obj_o, _) = publish_now(&s).await;
+    save(&s.c, "f-sec", "192.0.2.5\n192.0.2.6\n").await;
+    build(&s.c, "b1").await.unwrap();
+    let (obj_t, _) = publish_next(&s, &obj_o).await;
+
+    let t0 = s.c.state.clock.now() - jiff::SignedDuration::from_secs(30);
+    let aid = "fe00000000000005";
+    let activation = |seq: u64, kind: &str| {
+        let ids = json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t,
+            "seq_start": 100, "seq_end": 104});
+        ev("boot-1", seq, t0, kind, ids)
+    };
+    let mut lines = vec![activation(100, "activation_started")];
+    let block = json!({"step": 5, "stage": "answer_ip", "bundle": "b1", "key": "192.0.2.5", "kind": "ip",
+        "value": "192.0.2.5"});
+    for (seq, qname, decision, reason, held) in [
+        (101, "blocked.example", "block", block, true),
+        (102, "allowed.example", "allow", Value::Null, true),
+        (103, "large.example", "allow", Value::Null, false),
+    ] {
+        let addrs = [1, 2, 3, 4, 5].map(|i| [192, 0, 2, i]);
+        let wire = common::logs::answer_wire(qname, &[], &addrs);
+        let mut q = q_with(&s, "boot-1", seq, t0, "p1", qname, decision, reason, Some(aid));
+        q["answers"] = json!(["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"]);
+        q["truncated"] = json!(true);
+        if held {
+            let (id, answer) = common::logs::answer_record("boot-1", 80 + seq, t0, &wire);
+            q["answer_id"] = json!(id);
+            lines.push(answer);
+        }
+        lines.push(q);
+    }
+    lines.push(activation(104, "activation_completed"));
+    s.post(lines).await;
+    s.drain().await;
+
+    let w = window_row(&s, aid).await;
+    assert_eq!(w["status"], "checked", "{w}");
+    assert_eq!(
+        (&w["determined_count"], &w["indeterminate_count"]),
+        (&json!(2), &json!(1)),
+        "{w}"
+    );
+    assert_eq!(
+        (&w["false_blocks"], &w["false_allows"]),
+        (&json!(0), &json!(1)),
+        "{w}"
+    );
+    let checked =
+        "SELECT group_concat(wire_check) FROM (SELECT wire_check FROM events WHERE answer_id IS NOT NULL)";
+    assert_eq!(s.part::<String>(t0, checked), "ok,ok");
+}
+
 /// 32. Bundles named by a profile that have no head in `manifest.bundles` (`missing_heads` in
 /// `edges/render.rs`) are skipped as no match rather than turning the whole window `unavailable`, and a
 /// scope bundle without rules holds no name; a head that IS named in `manifest.bundles` but missing from storage

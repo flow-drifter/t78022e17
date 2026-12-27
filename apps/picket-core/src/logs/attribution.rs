@@ -12,8 +12,8 @@
 //!    response-phase block the CNAME chain, addresses and targets of the referenced answer, else
 //!    its `response`, else the preview. Scope bundles and other profiles' bundles yield no matches.
 //! 3. Every match is stored with its feed, original text, line, format and role: `decisive`,
-//!    `also_matched` or `overridden` (by an exception or `$badfilter`). A `truncated` or
-//!    `answer_missing` record's attribution is `incomplete`.
+//!    `also_matched` or `overridden` (by an exception or `$badfilter`). The attribution
+//!    of a record whose answer core doesn't hold whole is `incomplete` ([`Rec::incomplete`]).
 //! 4. **Self-check** (#187): replay against what the edge logged, as the edge could evaluate it.
 //!    - **The edge view:** a bundle the record lists in `cold_unchecked` ran without its cold
 //!      part. Where replay's result there is a block by a key that could be cold (a plain block

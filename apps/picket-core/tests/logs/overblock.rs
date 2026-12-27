@@ -404,6 +404,8 @@ async fn a_later_block_keeps_the_explanation_and_a_whole_answer_alerts_once() {
         .collect();
     let allowed = f.alias(&mut lines, "p-allow", "www.allowed.example", &LATER);
     let other = f.alias(&mut lines, "p-a2", "www.other.example", &LATER);
+    // Its preview was cut, as with more than four addresses. The answer is whole all the same.
+    lines.last_mut().unwrap()["truncated"] = json!(true);
     f.s.post(lines).await;
     let an = &f.s.c.state.analysis;
     an.fail_at(FailPoint::AnalysisBeforeEffects);
@@ -492,7 +494,7 @@ async fn a_later_block_keeps_the_explanation_and_a_whole_answer_alerts_once() {
 }
 
 /// What the answer can't show stays inconclusive or quiet: a value blocked again at another stage,
-/// another feed's block of the same target, an answer that is missing or truncated, and a version
+/// another feed's block of the same target, an answer that is missing or too large, and a version
 /// that is gone. A query blocked before it was resolved is a candidate only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stages_evidence_and_history_bound_what_is_reported() {
@@ -540,7 +542,15 @@ async fn stages_evidence_and_history_bound_what_is_reported() {
     );
     let at = lines.len() - 1;
     lines[at]["cname"] = json!(["ok.cond.example"]);
-    let truncated = f.alias(&mut lines, "p-a", "www.truncated.example", &LATER);
+    // Left out for its size.
+    let truncated = f.rec(
+        &mut lines,
+        "p-a",
+        "www.truncated.example",
+        RecordType::A,
+        reason.clone(),
+        None,
+    );
     let at = lines.len() - 1;
     lines[at]["truncated"] = json!(true);
     lines[at]["cname"] = json!(["ok.cond.example"]);
