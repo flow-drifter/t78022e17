@@ -147,6 +147,7 @@ pub struct StoredAllow {
     /// IP allows: the device addresses the firewall pair was expanded across.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<String>,
+    /// When it was made, or its end last moved.
     #[serde(with = "picket_api::time::micros")]
     pub created_at: Timestamp,
     #[serde(with = "picket_api::time::micros")]
@@ -154,6 +155,29 @@ pub struct StoredAllow {
     /// Fields this release doesn't know, kept (README §2 Compatibility).
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// How far ahead of the clock an allow may be dated and still stand.
+const MAX_AHEAD: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
+
+impl StoredAllow {
+    /// Ends it at `end`, as judged at `now`. One dated ahead of `now` keeps its date.
+    pub fn shorten(&mut self, end: Timestamp, now: Timestamp) {
+        self.expires_at = end;
+        self.created_at = self.created_at.max(now);
+    }
+
+    /// [`over`].
+    pub fn over(&self, now: Timestamp) -> bool {
+        over(self.created_at, self.expires_at, now)
+    }
+}
+
+/// Whether an allow is over at `now`, by the synchronised clock: its end has passed, or it was made
+/// while the clock was ahead. How much of the latter is left can't be told, so it ends early
+/// rather than days late.
+pub fn over(created_at: Timestamp, expires_at: Timestamp, now: Timestamp) -> bool {
+    expires_at <= now || created_at > picket_api::time::saturating_add(now, MAX_AHEAD)
 }
 
 impl AllowsFile {
@@ -648,11 +672,11 @@ impl AllowsStore {
         ended
     }
 
-    /// Ends the allows whose expiry has passed (`action: expired`, `via: expiry`). Callers run it
+    /// Ends the allows that are [over](StoredAllow::over) (`action: expired`, `via: expiry`). Callers run it
     /// only once the wall clock is synchronised (README §2 Clocks). The expiry is checked in the
     /// same locked step that ends the allow, so one extended meanwhile is kept (#134).
     pub fn expire(&self, now: Timestamp) -> Vec<StoredAllow> {
-        self.end_where(|a| a.expires_at <= now, AllowAction::Expired, "expiry")
+        self.end_where(|a| a.over(now), AllowAction::Expired, "expiry")
     }
 
     fn log(&self, a: &StoredAllow, action: AllowAction, via: &str) {
@@ -988,6 +1012,22 @@ pub(crate) mod tests {
         s.end(&["a-1".into()], AllowAction::Revoked, "core");
         s.remove_address_held(&selected, "192.168.1.141");
         assert!(s.list().is_empty(), "a move must not revive a revoked allow");
+    }
+
+    /// Shortened while the clock was ahead, an allow is over once it is right; one dated ahead
+    /// before stays so when it is shortened after.
+    #[test]
+    fn an_allow_shortened_by_a_clock_that_was_ahead_is_over_when_it_is_right() {
+        let now = Timestamp::now();
+        let at = |h: i64| now + jiff::SignedDuration::from_hours(h);
+        let mut a = allow("a-1", AllowKind::Dns, 24 * 3600);
+        a.shorten(at(11), at(10));
+        assert!(!a.over(at(10)) && a.over(now));
+        a.shorten(at(1), now);
+        assert!(a.over(now));
+        let mut b = allow("a-2", AllowKind::Dns, 24 * 3600);
+        b.shorten(at(1), now);
+        assert!(!b.over(now) && b.over(at(1)));
     }
 
     #[test]

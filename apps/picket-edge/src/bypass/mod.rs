@@ -1381,7 +1381,7 @@ impl Bypass {
                     .allows
                     .list()
                     .into_iter()
-                    .filter(|a| a.device == text && (!edge.clock.synced() || a.expires_at > now))
+                    .filter(|a| a.device == text && (!edge.clock.synced() || !a.over(now)))
                     .collect();
                 active.sort_by(|a, b| a.allow_id.cmp(&b.allow_id));
                 let iter = active
@@ -1547,7 +1547,9 @@ impl Bypass {
         entry: Option<usize>,
     ) -> Result<(), Refusal> {
         let max_end = ends_by(check_now, lim.max_duration);
-        a.expires_at = a.expires_at.min(max_end);
+        if a.expires_at > max_end {
+            a.shorten(max_end, check_now);
+        }
         if a.kind == AllowKind::Dns {
             let others = WireName::from_text(&a.target)
                 .map(|w| self.ring.name_blocks(key, w.wire(), a.profile.as_deref()))
@@ -1838,7 +1840,10 @@ impl Bypass {
                     ));
                 }
                 let mut n = x.clone();
-                n.expires_at = end;
+                if n.expires_at != end {
+                    n.expires_at = end;
+                    n.created_at = ctx.now;
+                }
                 if let Some((_, t, l)) = governing {
                     n.block_time = Some(t);
                     n.block_ttl = Some(l);
@@ -2162,7 +2167,7 @@ impl Bypass {
             .allows
             .list()
             .into_iter()
-            .filter(|a| a.device == text && a.expires_at > now)
+            .filter(|a| a.device == text && !a.over(now))
             .collect();
         let gov_addrs = policy_addrs(&edge.neighbours.snapshot(), key, Some((src, ingress)));
         let gov = governing(
@@ -2251,7 +2256,7 @@ impl Bypass {
             .allows
             .list()
             .into_iter()
-            .filter(|a| a.device == text && a.expires_at > now)
+            .filter(|a| a.device == text && !a.over(now))
             .collect();
         active.sort_by(|a, b| a.allow_id.cmp(&b.allow_id));
         Ok(build_change_page(&active, &fresh, now))
@@ -2284,7 +2289,7 @@ impl Bypass {
         Ok(ended)
     }
 
-    /// Ends the allows whose end has passed by the synchronised clock. An IP allow's firewall entry
+    /// Ends the allows that are [over](StoredAllow::over) by the synchronised clock. An IP allow's firewall entry
     /// has a timeout of its own, by the monotonic clock: if the wall clock stepped forward past the
     /// end, the entry closes here, unless another of the device's allows still opens it.
     pub async fn end_expired(&self, edge: &Edge) -> anyhow::Result<()> {
@@ -2301,7 +2306,7 @@ impl Bypass {
             .allows
             .iter()
             .filter(|a| a.kind == AllowKind::Ip)
-            .partition(|a| a.expires_at <= now);
+            .partition(|a| a.over(now));
         for a in ended {
             let mut keys = allow_keys(a);
             keys.retain(|k| {
@@ -3068,7 +3073,7 @@ impl Bypass {
         if let Some(post_lim) = post_lim {
             let post_max_end = ends_by(self.now(), post_lim.max_duration);
             if n.expires_at > post_max_end {
-                n.expires_at = post_max_end;
+                n.shorten(post_max_end, self.now());
                 *shortened = true;
             }
         }
@@ -3277,7 +3282,7 @@ impl Bypass {
         };
         let max_end = ends_by(now, lim.max_duration);
         if changes[pos].0.expires_at > max_end {
-            changes[pos].0.expires_at = max_end;
+            changes[pos].0.shorten(max_end, now);
             changes[pos].1 = Some(AllowAction::Changed);
         }
         if secs_left(changes[pos].0.expires_at, now).is_none() {
@@ -3459,7 +3464,7 @@ impl Bypass {
         };
         // Only now, as the clock may have just stepped past its end and be set back: one that isn't
         // permitted goes above, since nothing may check it again.
-        if a.expires_at <= now {
+        if a.over(now) {
             return true;
         }
         let mut n = a.clone();
@@ -3468,7 +3473,7 @@ impl Bypass {
         let max_end = ends_by(now, l.max_duration);
         let mut shortened = a.expires_at > max_end;
         if shortened {
-            n.expires_at = max_end;
+            n.shorten(max_end, now);
         }
         let mut retained = None;
         if a.kind == AllowKind::Ip
@@ -10322,6 +10327,97 @@ pub(crate) mod tests {
         assert!(edge.fw.holds_allow(dev, &v4_pair_key(src, shared)));
         let left = edge.allows.list();
         assert_eq!(left.iter().map(|a| &*a.allow_id).collect::<Vec<_>>(), ["a-3"]);
+    }
+
+    /// What was made or extended while the clock was two days ahead ends once it is right: a stored
+    /// end days away would keep it open. A small step ends nothing.
+    #[tokio::test]
+    async fn an_allow_made_while_the_clock_was_ahead_ends_once_it_is_right() {
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, rt) = build_offline_test_edge(&cfg);
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
+            .expect("manual backend available");
+        let dev = "aa:bb:cc:dd:ee:01";
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        let mac = crate::neighbours::parse_mac(dev).unwrap();
+        edge.neighbours.replace_on(&on_br0(&[(src, mac)]));
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), true);
+        let (made, moved, near): (IpAddr, IpAddr, IpAddr) = (
+            "93.184.216.131".parse().unwrap(),
+            "93.184.216.132".parse().unwrap(),
+            "93.184.216.133".parse().unwrap(),
+        );
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        let days = 2 * 86_400;
+        let at = |s: i64| now + SignedDuration::from_secs(s);
+        let ip = |id: &str, dst, from: i64, secs| test_ip_allow(id, dev, src, dst, at(from), secs);
+        let name = |id: &str, from: i64, to: i64| StoredAllow {
+            device: dev.into(),
+            source_addr: src.to_string(),
+            profile: Some("lan".into()),
+            created_at: at(from),
+            expires_at: at(to),
+            ..crate::allows::tests::allow(id, AllowKind::Dns, 0)
+        };
+        for a in [
+            ip("a-made", made, days, 3600),
+            ip("a-moved", moved, 0, days + 7200),
+            ip("a-near", near, 30, 3600),
+            name("a-name", days, days + 3600),
+            name("a-longer", 0, days + 1800),
+        ] {
+            edge.allows.upsert(a).unwrap();
+        }
+        seed_initial_grants(&edge, &mut backend, dev, src, &[(made, 3600), (near, 3600)]).await;
+        edge.fw.set_seeded_for_test(true);
+
+        // The clock is ahead: of those made before, one gets an earlier end and one a later.
+        bypass.clock_skew_s.store(days, Ordering::SeqCst);
+        let entry = |id: &str| AllowEntry {
+            allow_id: Some(id.into()),
+            block_id: None,
+            ip: None,
+            subdomains: None,
+            expires_at: at(days + 3000).as_second(),
+        };
+        let entries = vec![entry("a-moved"), entry("a-longer")];
+        apply_change(&bypass, &edge, &rt, &DeviceKey::Mac(mac), src, entries, false)
+            .await
+            .unwrap();
+        assert_eq!(edge.allows.list().len(), 5);
+
+        bypass.clock_skew_s.store(0, Ordering::SeqCst);
+        bypass.end_expired(&edge).await.unwrap();
+        let left = edge.allows.list();
+        assert_eq!(left.iter().map(|a| &*a.allow_id).collect::<Vec<_>>(), ["a-near"]);
+        let op = backend.try_recv().expect("its firewall entry closes");
+        assert!(op.is_delete() && op.key() == v4_pair_key(src, made));
+        op.ack_ok();
+        assert!(backend.try_recv().is_err(), "the other stays");
+        assert!(edge.fw.holds_allow(dev, &v4_pair_key(src, near)));
+    }
+
+    /// A maximum that drops while a change waits for the firewall caps the allow by the clock of
+    /// then: if that was ahead, the allow ends once it is right.
+    #[tokio::test]
+    async fn an_allow_capped_while_the_clock_was_ahead_ends_once_it_is_right() {
+        let cfg = test_bypass_cfg(true, false);
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
+        let key = DeviceKey::Mac(crate::neighbours::parse_mac("aa:bb:cc:dd:ee:01").unwrap());
+        let now = Timestamp::now();
+        let ahead = now + SignedDuration::from_hours(2);
+        let lim = || Limits { max_duration: 3600 };
+        for (clock, over) in [(ahead, true), (now, false)] {
+            let mut a = crate::allows::tests::allow("a-1", AllowKind::Dns, 6 * 3600);
+            let prev = a.clone();
+            bypass
+                .recheck_plan_target_and_expiry(&edge, &key, &mut a, Some(&prev), &[], lim(), clock, None)
+                .unwrap();
+            assert_eq!(a.expires_at, clock + SignedDuration::from_hours(1));
+            assert_eq!(a.over(now), over);
+        }
     }
 
     /// Holding allows back opens nothing longer: one whose time runs out or that is withdrawn closes
