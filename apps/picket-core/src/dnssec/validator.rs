@@ -45,6 +45,8 @@
 //!   fallback answer's arrival). NXDOMAIN beside data of the question's type, or an alias with
 //!   more than one target, is never Secure; a loop, more than [`MAX_ALIAS_HOPS`] aliases or more
 //!   than [`MAX_STRAYS`] RRsets off the chain is Indeterminate.
+//! - **A logged answer without a verdict** as a whole is Bogus where one of the records that answer the
+//!   question is, judged by itself ([`answering`]).
 //! - **Wildcard expansions** (issue #205): hickory 0.26.4 judges an answer expanded from a
 //!   wildcard one label below its parent Bogus. Where it does, a positive answer whose every
 //!   expansion has RFC 4035 §5.3.4's closest-encloser proof among the NSEC records hickory
@@ -257,6 +259,10 @@ pub struct Verdict {
     pub requests: u32,
     /// Lookups made, those that needed no request included.
     pub lookups: u32,
+    /// Computing time of this judgement alone, as `time` is.
+    pub work: Duration,
+    /// Time taken, without the waits for the request rate.
+    pub time: Duration,
     /// The rcode of the fallback query's answer.
     pub rcode: Option<String>,
     /// The time cell the verdict holds for: `[lo, hi)` in Unix seconds of the logged answer's
@@ -849,12 +855,16 @@ pub struct SigWindow {
     pub at: u64,
 }
 
-/// What one validation may take, in all its judgements together. Over it the check ends and counts as failed.
+/// What one validation may take, in all its judgements together, and once more for a second round
+/// ([`validate_logged`]). Over it the check ends and counts as failed.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
+    pub requests: u32,
     pub lookups: u32,
     /// The time it computes, not that it waits.
     pub work: Duration,
+    /// The time it takes, without its waits for the request rate.
+    pub time: Duration,
 }
 
 impl Default for Limits {
@@ -862,8 +872,10 @@ impl Default for Limits {
     /// build on a fast x86_64 machine.
     fn default() -> Self {
         Self {
+            requests: MAX_REQUESTS_PER_VALIDATION,
             lookups: 1000,
             work: Duration::from_secs(2),
+            time: VALIDATION_TIMEOUT,
         }
     }
 }
@@ -1322,7 +1334,7 @@ impl Adapter {
     /// Sends one query, counted and paced.
     async fn request(&self, q: &Query) -> Result<(Vec<u8>, Option<Answered>), ResolveError> {
         if let Ok(mut t) = self.trace.lock() {
-            if t.requests >= MAX_REQUESTS_PER_VALIDATION {
+            if t.requests >= self.shared.limits.requests {
                 return Err(ResolveError::Failed(
                     "too many requests for one validation".into(),
                 ));
@@ -1448,9 +1460,23 @@ fn only_unsigned(m: &Message, judged: &Result<DnsResponse, NetError>) -> bool {
         && sets.all(|r| matches!(r.proof, Proof::Secure | Proof::Insecure) || unsigned_in(m, r))
 }
 
+/// Whether `r` is the signature of a set expanded from a wildcard.
+fn of_wildcard(r: &Record) -> bool {
+    matches!(&r.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().num_labels < r.name.num_labels())
+}
+
+/// Whether `r` is an NSEC or NSEC3 record, or the signature of one.
+fn is_proof(r: &Record) -> bool {
+    let of = match &r.data {
+        RData::DNSSEC(DNSSECRData::RRSIG(g)) => g.input().type_covered,
+        _ => r.record_type(),
+    };
+    matches!(of, RecordType::NSEC | RecordType::NSEC3)
+}
+
 /// `logged` with the signatures in `fresh`, a later reply to the same question, for its sets that came without
 /// one (issue #2632); `None` when that has none for them. Only signatures are taken: they have to fit the
-/// logged records.
+/// logged records. For a wildcard's, the proof that comes with it is taken too when the logged answer has none.
 fn with_signatures(logged: &Message, fresh: &Message) -> Option<Vec<u8>> {
     let missing = |s: &&Record| {
         let RData::DNSSEC(DNSSECRData::RRSIG(g)) = &s.data else {
@@ -1460,7 +1486,12 @@ fn with_signatures(logged: &Message, fresh: &Message) -> Option<Vec<u8>> {
         logged.answers.iter().any(|r| set(r) && unsigned_in(logged, r))
     };
     let mut m = logged.clone();
-    m.answers.extend(fresh.answers.iter().filter(missing).cloned());
+    let signatures: Vec<Record> = fresh.answers.iter().filter(missing).cloned().collect();
+    if m.authorities.is_empty() && signatures.iter().any(of_wildcard) {
+        m.authorities
+            .extend(fresh.authorities.iter().filter(|r| is_proof(r)).cloned());
+    }
+    m.answers.extend(signatures);
     (m.answers.len() > logged.answers.len()).then(|| m.to_vec().ok())?
 }
 
@@ -1879,7 +1910,7 @@ fn alias_at(m: &Message, name: &Name, rtype: RecordType) -> Result<Option<Name>,
             continue;
         };
         match &target {
-            Some(seen) if *seen != t => return Err(Ambiguous),
+            Some(seen) if *seen != t => return Err(Ambiguous((name.clone(), rtype))),
             _ => target = Some(t),
         }
     }
@@ -1902,9 +1933,9 @@ fn dname_above(m: &Message, name: &Name) -> Result<Option<(Name, Name)>, Ambiguo
     Ok(None)
 }
 
-/// An alias whose target can't be told ([`alias_at`]).
+/// An alias whose target can't be told ([`alias_at`]), as its set.
 #[derive(Debug)]
-struct Ambiguous;
+struct Ambiguous(RrsetKey);
 
 const AMBIGUOUS: &str = "an alias with more than one target";
 
@@ -1931,7 +1962,7 @@ fn shape(query: &Query, m: &Message) -> Shape {
     // judgement, unless a DNAME synthesises it.
     if qtype == RecordType::CNAME {
         return match aliases(&name) {
-            Err(Ambiguous) => Shape::Contradicts(AMBIGUOUS),
+            Err(Ambiguous(_)) => Shape::Contradicts(AMBIGUOUS),
             Ok((Some(_), _)) if nx => Shape::Contradicts(CONTRADICTS),
             Ok((cname, Some((to, owner)))) if !nx && cname.as_ref().is_none_or(|t| *t == to) => {
                 aliased(m, vec![(owner, RecordType::DNAME)], &[name], None)
@@ -1959,7 +1990,7 @@ fn shape(query: &Query, m: &Message) -> Shape {
             break None;
         }
         let (next, alias) = match aliases(&name) {
-            Err(Ambiguous) => return Shape::Contradicts(AMBIGUOUS),
+            Err(Ambiguous(_)) => return Shape::Contradicts(AMBIGUOUS),
             Ok((Some(t), dname)) if dname.as_ref().is_none_or(|(to, _)| *to != t) => {
                 (t, (name.clone(), RecordType::CNAME))
             }
@@ -2094,19 +2125,22 @@ fn zone_for(m: &Message, name: &Name) -> Option<Name> {
         .max_by_key(Name::num_labels)
 }
 
+/// Whether an NSEC is its zone's apex NSEC (SOA in its types). Two zones have an NSEC at a
+/// delegation point (the parent's, without SOA, and the child's apex NSEC, with SOA): each
+/// goes with its own zone, whatever the order of the section or the signatures present.
+fn apex(r: &Record) -> Option<bool> {
+    match &r.data {
+        RData::DNSSEC(DNSSECRData::NSEC(n)) => Some(n.type_set().contains(RecordType::SOA)),
+        _ => None,
+    }
+}
+
 /// The authority records that speak for `name` ([`zone_for`]): those its zone signed, with their
 /// signatures, and the zone's unsigned records (an unsigned zone's SOA, or a record stripped of
 /// its signature). `soa`: whether the zone's SOA is kept.
 fn authority_for(m: &Message, name: &Name, soa: bool) -> Vec<Record> {
     let Some(zone) = zone_for(m, name) else {
         return Vec::new();
-    };
-    // Whether an NSEC is its zone's apex NSEC (SOA in its types). Two zones have an NSEC at a
-    // delegation point (the parent's, without SOA, and the child's apex NSEC, with SOA): each
-    // goes with its own zone, whatever the order of the section or the signatures present.
-    let apex = |r: &Record| match &r.data {
-        RData::DNSSEC(DNSSECRData::NSEC(n)) => Some(n.type_set().contains(RecordType::SOA)),
-        _ => None,
     };
     // The zone that signed a record: the signer of the RRSIGs over its owner and type (for an
     // NSEC, one on the right side of its owner).
@@ -2225,18 +2259,10 @@ fn positive_part(m: &Message, (owner, rtype): &RrsetKey, class: DNSClass) -> Mes
                 _ => r.record_type() == *rtype,
             }
     });
-    let wildcard = p.answers.iter().any(|r| {
-        matches!(&r.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().num_labels < owner.num_labels())
-    });
-    p.authorities = if wildcard {
+    p.authorities = if p.answers.iter().any(of_wildcard) {
         authority_for(m, owner, false)
             .into_iter()
-            .filter(|r| match &r.data {
-                RData::DNSSEC(DNSSECRData::RRSIG(g)) => {
-                    matches!(g.input().type_covered, RecordType::NSEC | RecordType::NSEC3)
-                }
-                _ => matches!(r.record_type(), RecordType::NSEC | RecordType::NSEC3),
-            })
+            .filter(is_proof)
             .collect()
     } else {
         Vec::new()
@@ -2297,6 +2323,87 @@ fn parts(
         .collect()
 }
 
+/// The records of `whole` that answer `query`, each set as a response of its own, in the order they are
+/// followed: at most [`MAX_ALIAS_HOPS`] aliases, then the set or the denial at their end, or both where the
+/// answer contradicts itself. Without what can't count: signatures by a zone that doesn't contain the record,
+/// and in a denial what proves nothing.
+fn answering(query: &Query, whole: &Message) -> Vec<Part> {
+    let qtype = query.query_type();
+    if matches!(qtype, RecordType::ANY | RecordType::RRSIG) {
+        return Vec::new();
+    }
+    let nx = whole.metadata.response_code == ResponseCode::NXDomain;
+    let signers = |r: &Record| -> Vec<&Name> {
+        let signs = |s: &&Record| s.name == r.name;
+        whole
+            .authorities
+            .iter()
+            .filter(signs)
+            .filter_map(|s| match &s.data {
+                RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().type_covered == r.record_type() => {
+                    Some(&g.input().signer_name)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let counts = |r: &Record| match &r.data {
+        RData::DNSSEC(DNSSECRData::RRSIG(g)) => g.input().signer_name.zone_of(&r.name),
+        _ => true,
+    };
+    let mut m = whole.clone();
+    m.answers.retain(counts);
+    m.authorities.retain(|r| match r.record_type() {
+        RecordType::RRSIG => counts(r),
+        // One whose signature goes, here or in [`authority_for`], goes with it.
+        RecordType::NSEC | RecordType::NSEC3 => {
+            let by_its_zone = |s: &Name| apex(r).is_none_or(|apex| (*s == r.name) == apex);
+            signers(r).iter().any(|s| s.zone_of(&r.name) && by_its_zone(s))
+        }
+        // One that only a zone above signed goes, as in [`without_parents_soa`].
+        RecordType::SOA => nx || signers(r).is_empty() || signers(r).contains(&&r.name),
+        _ => false,
+    });
+    let mut name = query.name().to_lowercase();
+    let (mut chain, mut denied): (Vec<RrsetKey>, _) = (Vec::new(), None);
+    // Once more than the aliases, for what is at their end.
+    for _ in 0..=MAX_ALIAS_HOPS {
+        let answers = |r: &Record| r.record_type() == qtype && r.name.to_lowercase() == name;
+        let data = qtype != RecordType::CNAME && m.answers.iter().any(answers);
+        if data {
+            chain.push((name.clone(), qtype));
+        }
+        let (set, next) = match (alias_at(&m, &name, RecordType::CNAME), dname_above(&m, &name)) {
+            (Err(Ambiguous(set)), _) | (Ok(None), Err(Ambiguous(set))) => (set, None),
+            (Ok(Some(to)), Ok(Some((synthesised, owner)))) if to == synthesised => {
+                ((owner, RecordType::DNAME), Some(to))
+            }
+            (Ok(Some(to)), _) => ((name.clone(), RecordType::CNAME), Some(to)),
+            (Ok(None), Ok(Some((to, owner)))) => ((owner, RecordType::DNAME), Some(to)),
+            (Ok(None), Ok(None)) => {
+                denied = (nx || !data).then_some(name);
+                break;
+            }
+        };
+        let again = chain.contains(&set);
+        if !again {
+            chain.push(set);
+        }
+        match next {
+            Some(to) if !again && qtype != RecordType::CNAME => name = to,
+            _ => {
+                denied = (nx && qtype == RecordType::CNAME).then_some(name);
+                break;
+            }
+        }
+    }
+    if let Some(name) = &denied {
+        m.authorities
+            .retain(|r| r.record_type() != RecordType::SOA || r.name.zone_of(name));
+    }
+    parts(query, &m, &chain, denied.as_ref(), &[]).unwrap_or_default()
+}
+
 /// `m` without the signatures over RRsets that `judged`, hickory's result for it, didn't find
 /// Secure. hickory calls such an RRset Bogus also where nothing can be: in a zone that signs its
 /// records but has no DS in its parent, when the resolver answers the zone's DNSKEY query with no
@@ -2322,6 +2429,8 @@ fn unverified_removed(m: &Message, judged: &Result<DnsResponse, NetError>) -> Op
         RData::DNSSEC(DNSSECRData::RRSIG(g)) => {
             g.input().type_covered == RecordType::DS || secure(&r.name, g.input().type_covered)
         }
+        // It proves nothing without its signature, and hickory would look for the zone of each.
+        RData::DNSSEC(DNSSECRData::NSEC(_) | DNSSECRData::NSEC3(_)) => secure(&r.name, r.record_type()),
         _ => true,
     };
     let mut m = m.clone();
@@ -2672,7 +2781,66 @@ pub fn parse_qtype(text: &str) -> Option<RecordType> {
         .map(RecordType::from)
 }
 
-/// Validates one subject (core.md §8).
+/// Validates a logged answer. When it gets no verdict as a whole (a request failed, or it is over a limit), the
+/// records that answer the question are judged by themselves ([`answering`]): records beside them mustn't hold
+/// back a Bogus. That second round has the same [`Limits`] as the first, all its parts together. It ends at the
+/// first part without a verdict: then the answer has none either.
+pub async fn validate_logged(shared: &Shared, query: Query, wire: &[u8], as_of: u64) -> Verdict {
+    let subject = Subject::Logged {
+        query: query.clone(),
+        wire,
+    };
+    let mut whole = Box::pin(validate(shared, subject, as_of)).await;
+    let undecided = |v: &Verdict| {
+        v.failed.is_some() || v.unreachable || v.outcome.is_none_or(|o| o == Outcome::Indeterminate)
+    };
+    if whole.unreachable || !undecided(&whole) {
+        return whole;
+    }
+    let Ok(m) = Message::from_vec(wire) else {
+        return whole;
+    };
+    let parts = answering(&query, &m);
+    let size = |m: &Message| m.answers.len() + m.authorities.len() + m.additionals.len();
+    // Nothing was left out, so this would be the same check again.
+    if let [p] = parts.as_slice()
+        && whole.failed.is_some()
+        && Message::from_vec(&p.wire).is_ok_and(|p| size(&p) == size(&m))
+    {
+        return whole;
+    }
+    let mut shared = shared.clone();
+    for p in parts {
+        let subject = Subject::Logged {
+            query: p.question,
+            wire: &p.wire,
+        };
+        let part = Box::pin(validate(&shared, subject, as_of)).await;
+        whole.requests += part.requests;
+        whole.lookups += part.lookups;
+        if undecided(&part) {
+            break;
+        }
+        if part.outcome == Some(Outcome::Bogus) {
+            let proof = part.proof.unwrap_or_default();
+            return Verdict {
+                requests: whole.requests,
+                lookups: whole.lookups,
+                rcode: whole.rcode.or(part.rcode),
+                proof: Some(format!("{proof} (judged without the answer's other records)")),
+                ..part
+            };
+        }
+        let left = &mut shared.limits;
+        left.requests = left.requests.saturating_sub(part.requests);
+        left.lookups = left.lookups.saturating_sub(part.lookups);
+        left.work = left.work.saturating_sub(part.work);
+        left.time = left.time.saturating_sub(part.time);
+    }
+    whole
+}
+
+/// Validates one subject as a whole.
 pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verdict {
     let (query, logged, fallback) = match subject {
         Subject::Logged { query, wire } => (query.clone(), Some(Arc::new((query, wire.to_vec()))), None),
@@ -2743,12 +2911,13 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 return (Looked::Plain(whole), vec![whole_diag]);
             }
             // `first`, or for a Bogus one hickory's result for `wire` in the answer's place, if `takes` takes
-            // it. Whatever else comes of that, a failed request included, the first result stands as it was.
-            // With that look's proof errors.
+            // it. Whatever else comes of that, the first result stands as it was. A request that fails in that look
+            // counts only if `doubt`: the first look may have been wrong. With that look's proof errors.
             let rejudge = async |first: Result<DnsResponse, NetError>,
                                  q: &Query,
                                  wire: Vec<u8>,
                                  of: Option<Of>,
+                                 doubt: bool,
                                  takes: &(dyn Fn(Outcome, &Result<DnsResponse, NetError>) -> bool + Sync)| {
                 if outcome_of(&first).0 != Some(Outcome::Bogus) {
                     return (first, Vec::new());
@@ -2773,7 +2942,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 if outcome_of(&again).0.is_some_and(|o| takes(o, &again)) {
                     return (again, errors);
                 }
-                if let Ok(mut t) = trace.lock() {
+                if !doubt && let Ok(mut t) = trace.lock() {
                     (t.failed, t.unreachable, t.cut_unknown) = before;
                 }
                 (first, errors)
@@ -2801,8 +2970,11 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 // Once more while that finds another such zone, as hickory names one only where it gets to it.
                 for _ in 0..MAX_UNPROVED_LEVELS {
                     leave_out(&zones);
-                    let (again, kinds) =
-                        rejudge(judged, q, wire.clone(), None, &|o, _| o == Outcome::Insecure).await;
+                    // hickory found no DS or no key for a zone, so the answer may be an insecure one.
+                    let keyless = trace.lock().is_ok_and(|t| t.dnskeys.values().any(Vec::is_empty));
+                    let doubt = keyless || !zones.is_empty();
+                    let insecure = |o, _: &Result<DnsResponse, NetError>| o == Outcome::Insecure;
+                    let (again, kinds) = rejudge(judged, q, wire.clone(), None, doubt, &insecure).await;
                     judged = again;
                     let more: Vec<String> =
                         named(&kinds).into_iter().filter(|z| !zones.contains(z)).collect();
@@ -2820,7 +2992,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 Shape::Plain => {
                     let whole = match stripped.as_ref().and_then(|m| m.to_vec().ok()) {
                         Some(wire) => {
-                            rejudge(whole, &query, wire, None, &|o, _| o != Outcome::Bogus)
+                            rejudge(whole, &query, wire, None, true, &|o, _| o != Outcome::Bogus)
                                 .await
                                 .0
                         }
@@ -2853,7 +3025,9 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                                 o == Outcome::Secure
                                     || (o == Outcome::Insecure && faulty.iter().all(|k| secure.contains(k)))
                             };
-                            judged = rejudge(judged, &query, wire, Some(Of::Fallback), &takes).await.0;
+                            judged = rejudge(judged, &query, wire, Some(Of::Fallback), true, &takes)
+                                .await
+                                .0;
                         }
                     }
                     (Looked::Plain(judged), vec![whole_diag])
@@ -2928,6 +3102,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
     });
     let fut = CAPTURED.scope(captured.clone(), AS_OF.scope(times, fut));
     // The timeout bounds the validation's own work and requests.
+    let started = tokio::time::Instant::now();
     let mut fut = std::pin::pin!(fut);
     let mut work = Duration::ZERO;
     let bounded = std::future::poll_fn(|cx| {
@@ -2947,7 +3122,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         let ended = Looked::Plain(Err(NetError::from(why.to_string())));
         (ended.verdict(), Vec::new(), false)
     };
-    let done = match within(VALIDATION_TIMEOUT, &waits, bounded).await {
+    let done = match within(shared.limits.time, &waits, bounded).await {
         Some(Some(done)) => done,
         Some(None) => ended("the validation took too much work"),
         None => ended("the validation timed out"),
@@ -2966,6 +3141,8 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         diag.kinds
     };
     let mut v = Verdict {
+        work,
+        time: started.elapsed().saturating_sub(waits.total()),
         chain: std::mem::take(&mut t.chain),
         answered: std::mem::take(&mut t.answered),
         failed: t.failed.clone(),
@@ -4135,6 +4312,39 @@ mod tests {
         };
         assert_eq!(kept(RecordType::DNSKEY), ["a.test.", "A.test."]);
         assert_eq!(kept(RecordType::A), ["a.test.", "A.test.", "b.test."]);
+    }
+
+    #[test]
+    fn the_records_that_answer_are_followed_to_their_end() {
+        let answered = |qtype, rcode, records| {
+            let (q, m) = msg("h0.test.", qtype, rcode, records);
+            let questions = answering(&q, &m).into_iter().map(|p| p.question);
+            questions
+                .map(|q| format!("{} {}", q.name(), q.query_type()))
+                .collect::<Vec<_>>()
+        };
+        let hops = |n: usize| -> Vec<Record> {
+            (0..n)
+                .map(|i| cname(&format!("h{i}.test."), &format!("h{}.test.", i + 1)))
+                .collect()
+        };
+        let (address, ok, nx) = (RecordType::A, ResponseCode::NoError, ResponseCode::NXDomain);
+        let end = |n: usize| a(&format!("h{n}.test."));
+        for records in [[hops(16), vec![end(16)]].concat(), hops(16)] {
+            let parts = answered(address, ok, records);
+            assert_eq!((parts.len(), parts[16].as_str()), (17, "h16.test. A"));
+        }
+        assert_eq!(answered(address, ok, hops(40)).len(), 17);
+        // What contradicts the data is followed too.
+        let both = answered(
+            address,
+            ok,
+            vec![end(0), cname("h0.test.", "x.test."), a("x.test.")],
+        );
+        assert_eq!(both, ["h0.test. A", "h0.test. CNAME", "x.test. A"]);
+        assert_eq!(answered(address, nx, vec![end(0)]), ["h0.test. A", "h0.test. A"]);
+        let loops = vec![cname("h0.test.", "h1.test."), cname("h1.test.", "h0.test.")];
+        assert_eq!(answered(address, ok, loops), ["h0.test. CNAME", "h1.test. CNAME"]);
     }
 
     #[test]

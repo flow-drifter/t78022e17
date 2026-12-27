@@ -955,7 +955,7 @@ async fn check(state: &AppState, shared: &Shared, it: &Item) -> Verdict {
             if let Some(v) = state.dnssec.memo.get(id, t, now) {
                 return v;
             }
-            let v = validator::validate(shared, Subject::Logged { query, wire }, t).await;
+            let v = validator::validate_logged(shared, query, wire, t).await;
             state.dnssec.memo.put(id, &v);
             v
         }

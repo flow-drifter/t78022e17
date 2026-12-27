@@ -84,6 +84,10 @@ unsigned answer from a validating upstream is Insecure, never a failure; the cro
   three times more, if nothing else is wrong with the answer. A signature that comes then has to fit the logged records and hold at that time; without
   one the answer is Bogus. That goes for a record at the name or at the end of a CNAME chain, not for a
   denial, a DNAME or an answer that Core fetched itself.
+  When the answer as a whole gets no verdict (a request failed, or a limit was reached), Core judges the
+  records that answer the question by themselves: each alias in turn, then the data or the denial at the end.
+  The first that is Bogus without a failed request makes the answer Bogus; one without a verdict ends this. A
+  check takes at most twice its requests and time for it, waits for the request rate aside.
 - **Fallback** (class `fallback`: the answer is over 4 KiB or missing). Core asks again and validates
   the fresh answer as of now: it says what the name resolves to now, not what the client got.
 - **An upstream SERVFAIL**: core's own query, never retried, tells a bogus name from an
