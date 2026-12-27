@@ -460,4 +460,24 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
     expect(await screen.findByRole("link", { name: /Kids Profile.*Profile/i })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Block domain/i })).not.toBeInTheDocument();
   });
+
+  it("says on one of a device's alerts that further ones are left out", async () => {
+    const detail = makeTrafficDetail({
+      id: 206,
+      kind: "category_blocked",
+      omitted_since: "2026-12-19T10:04:00Z",
+      details: { name: "a.example" },
+    });
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [detail.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/206", body: detail },
+      { method: "GET", path: "/feeds", body: { items: SHARED_FEEDS, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: SHARED_BUNDLES, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: SHARED_PROFILES, next_cursor: null } },
+    ]);
+
+    renderLive("/alerts/206");
+    expect(await screen.findByText("Some alerts were left out")).toBeInTheDocument();
+    expect(screen.getByText(/some new alerts were left out since/)).toBeInTheDocument();
+  });
 });

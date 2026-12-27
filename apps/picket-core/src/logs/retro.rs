@@ -1543,6 +1543,7 @@ fn apply_hits_in(
             details,
         )
         .feed(&g.run.feed)
+        .quota(&g.device)
         .seen_on_edge(&g.rec.edge)
         .occurrences(g.n);
         // Its evidence: the device's records on its edge for names under the domain, in the
