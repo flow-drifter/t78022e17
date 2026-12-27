@@ -552,7 +552,7 @@ is kept. It is written as it is read, one run at
 a time: the changed shards' names are in key order, so the old file's cursor and one query of
 the build's new runs per changed shard, in name order, are merged as they go. What the commit holds for
 it is the writer's (its filter hashes up to 8 MiB, spilled past that, and the filter, 10 bits a run: 5
-MiB when the 2,000,000 address rules a build takes at most overlap so that they make 4,000,000 runs) and
+MiB when 2,000,000 address rules, once the most a build took, overlap so that they make 4,000,000 runs) and
 one decoded block of the old file, beside the new runs the build holds in memory (at most 65,536): about
 16 MiB at that size, and nearly all of it fixed. Before the code review of this step it held every new
 run of every changed shard at once, which a fresh build makes every shard (110 to 160 MB per million

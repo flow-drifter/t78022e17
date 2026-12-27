@@ -2377,7 +2377,7 @@ async fn segments(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
 /// address shards whose runs changed (every shard with runs, for a fresh build).
 async fn new_side_index(cx: &BuildCx, ctx: &Ctx, ip: &IpOutcome) -> Result<SideIndex> {
     let fresh = ctx.mode == Mode::Fresh;
-    let mut index = match ctx.prev.as_ref().filter(|_| !fresh) {
+    let index = match ctx.prev.as_ref().filter(|_| !fresh) {
         Some(p) => match &p.override_index {
             Some(b) => SideIndex::from_bytes(b)?,
             None => bail!("the previous head has no side index"),
@@ -2386,23 +2386,18 @@ async fn new_side_index(cx: &BuildCx, ctx: &Ctx, ip: &IpOutcome) -> Result<SideI
     };
     let (b, keyset) = (ctx.spec.id.clone(), cx.keys.clone());
     let changed: Vec<IpShardId> = ip.changed.keys().copied().collect();
-    let (keys, runs) = cx
-        .db
+    cx.db
         .read(move |c| {
+            let mut index = index;
             let build = keyset.build(c, &b, fresh);
-            let keys = build.masked_changes(side_index::MASK)?;
-            let mut runs = Vec::with_capacity(changed.len());
+            index.apply_keys(build.masked_changes(side_index::MASK)?);
+            // One shard's runs at a time: those of all can take hundreds of MiB.
             for id in changed {
-                runs.push((id, build.new_ip_runs(id)?));
+                index.set_runs(id, &build.new_ip_runs(id)?);
             }
-            Ok::<_, anyhow::Error>((keys, runs))
+            Ok::<_, anyhow::Error>(index)
         })
-        .await?;
-    index.apply_keys(keys);
-    for (id, rs) in &runs {
-        index.set_runs(*id, rs);
-    }
-    Ok(index)
+        .await
 }
 
 /// The head, every blob it names, and the sizes on the edge.

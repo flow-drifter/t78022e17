@@ -70,8 +70,16 @@ pub const ENTRIES_PER_STEP: usize = 20_000;
 pub const DESCENDANTS_PER_STEP: usize = 5_000;
 /// The most pattern rules a bundle holds (the `patterns.bin` reader's cap).
 pub const MAX_PATTERN_RULES: usize = picket_bundle::patterns::MAX_ENTRIES;
-/// The most IP rules a bundle folds in one build (README §2 Bounded; ~64 B each in RAM).
-pub const MAX_IP_RULES: usize = 2_000_000;
+/// The most IP rules a bundle folds in one build, counted as its feeds list them. Core sorts them on disk, but
+/// holds what it publishes: 10 million IPv4 addresses and 5 million names take it to 0.8 GiB
+/// (`docs/benchmarks/feed-update-limits.md`).
+pub const MAX_IP_RULES: usize = 10_000_000;
+/// The most of them for IPv6. Each takes 48 bytes on an edge and in Core. An IPv4 address with a plain block takes
+/// about 2 on an edge, any other 16.
+pub const MAX_IPV6_RULES: usize = 2_000_000;
+/// The most of them for IPv4 in one network like 10.0.0.0/8. A build compares the runs of each such shard, and those
+/// of all IPv6, with the ones before, all at once. The most in one of 12 public address lists is 98,000.
+pub const MAX_IN_ONE_NET: usize = 2_000_000;
 /// Rows one step of urlfilter's exact filing reads (core.md §3: bounded steps).
 pub const ORDER_ROWS_PER_STEP: usize = 100_000;
 /// Maximum entries kept in [`Ctx::ancestor_cache`] across `Phase::Keys` steps (bounded RAM).

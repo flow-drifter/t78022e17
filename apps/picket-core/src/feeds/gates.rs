@@ -22,9 +22,13 @@ pub const TOO_LARGE: &str = "too_large";
 /// The most rules at one name, address or pattern. A build reads those at a key together, and some of
 /// its steps compare them with each other. In 114 public lists the most is 5.
 pub const MAX_AT_ONE_KEY: u64 = 1_000;
-/// The most rules for IP addresses and ranges: a bundle can't be built with more. Host names, in hosts
-/// format too, have no such limit.
-pub const MAX_ADDRESS_RULES: u64 = crate::compiler::build::MAX_IP_RULES as u64;
+/// The most rules for IP addresses and ranges: half of what a bundle can be built with. The largest of 12 public
+/// address lists has 3.04 million. Host names, in hosts format too, have no such limit.
+pub const MAX_ADDRESS_RULES: u64 = 5_000_000;
+/// The most of them for IPv6, and the most for IPv4 in one network like 10.0.0.0/8: half of what a bundle can be
+/// built with. The largest of the 12 lists has 98,000 in one such network.
+pub const MAX_IPV6_RULES: u64 = 1_000_000;
+pub const MAX_IN_ONE_NET: u64 = 1_000_000;
 /// The most bytes of patterns ([`Load::pattern_bytes`]). A build holds several copies, some of them
 /// many times as long as the text. 114 public lists together have 0.07 MiB.
 pub const MAX_PATTERN_BYTES: u64 = 8 << 20;
@@ -163,6 +167,13 @@ pub fn size_gate(load: &Load, signatures: u64) -> Option<String> {
             such_as("rules for one name, address or pattern", line),
         ),
         (load.addresses, MAX_ADDRESS_RULES, "", "IP address rules (host names aren't limited in number)".into()),
+        (load.addresses_v6, MAX_IPV6_RULES, "", "IP address rules for IPv6".into()),
+        (
+            load.in_one_net.0,
+            MAX_IN_ONE_NET,
+            "",
+            format!("IP address rules in the network {}.0.0.0/8", load.in_one_net.1),
+        ),
         (
             load.pattern_bytes,
             MAX_PATTERN_BYTES,
@@ -405,6 +416,8 @@ mod tests {
         let load = |at_one_key, addresses, pattern_bytes, condition_bytes| Load {
             at_one_key: (at_one_key, "||x.example^".into()),
             addresses,
+            addresses_v6: MAX_IPV6_RULES,
+            in_one_net: (MAX_IN_ONE_NET, 10),
             pattern_bytes,
             condition_bytes,
             patterns: MAX_PATTERNS,
@@ -427,9 +440,9 @@ mod tests {
                 "1,001 rules for one name, address or pattern, such as \"||x.example^\". A feed can have 1,000;",
             ),
             (
-                load(1, 2_000_001, 0, 0),
+                load(1, 5_000_001, 0, 0),
                 0,
-                "2,000,001 IP address rules (host names aren't limited in number). A feed can have 2,000,000;",
+                "5,000,001 IP address rules (host names aren't limited in number). A feed can have 5,000,000;",
             ),
             (
                 load(1, 0, 8_388_609, 0),
@@ -450,6 +463,20 @@ mod tests {
             let reason = size_gate(&load, signatures).unwrap();
             assert!(reason.contains(says), "{reason}");
         }
+        let load = Load {
+            addresses_v6: MAX_IPV6_RULES + 1,
+            ..full.clone()
+        };
+        let reason = size_gate(&load, 0).unwrap();
+        let says = "have 1,000,001 IP address rules for IPv6. A feed can have 1,000,000;";
+        assert!(reason.contains(says), "{reason}");
+        let load = Load {
+            in_one_net: (MAX_IN_ONE_NET + 1, 10),
+            ..full.clone()
+        };
+        let reason = size_gate(&load, 0).unwrap();
+        let says = "have 1,000,001 IP address rules in the network 10.0.0.0/8. A feed can have 1,000,000;";
+        assert!(reason.contains(says), "{reason}");
         let load = Load {
             patterns: MAX_PATTERNS + 1,
             ..full.clone()
