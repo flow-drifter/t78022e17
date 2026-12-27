@@ -786,6 +786,49 @@ async fn bundle_cold_share_follows_the_last_24_hours_of_blocks() {
     assert_eq!(a.state, picket_core::alerts::AlertState::Resolved);
 }
 
+/// An open `bundle_cold_share` alert stays as it is while core takes no logs, and until the 24 hours it
+/// is judged by hold none of that pause: no blocks aren't 0 % then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_logs_end_no_cold_share_alert() {
+    let time = picket_core::clock::ManualTime::new();
+    let opts = picket_core::run::StartOptions {
+        time: Some(time.clone()),
+        disk_space: common::test_disk,
+        ..Default::default()
+    };
+    let s = Setup::start(None, opts).await;
+    let c = &s.c;
+    common::bundles::manual_feed(c, "f-cold", json!({})).await;
+    let feeds = json!([{"feed": "f-cold", "tier": "cold"}]);
+    let bundle = json!({"id": "b-tiered", "name": "b-tiered", "feeds": feeds});
+    put_entity(c, "bundles", "b-tiered", bundle).await;
+    blocks(c, time.now(), 1, "b-tiered", 100, 3, 0, "f-cold");
+    let alert = async || {
+        check_cold_share(c).await;
+        let a = c.state.alerts.get_by_key("bundle_cold_share:b-tiered").await;
+        let a = a.unwrap().unwrap();
+        (a.state, a.title.contains(" 3.0 %"))
+    };
+    let open = (picket_core::alerts::AlertState::Open, true);
+    assert_eq!(alert().await, open);
+
+    common::set_free(c.dir.path(), 0);
+    let below = "INSERT OR REPLACE INTO cold_share_state(bundle_id, below_since) VALUES ('b-tiered', '2020')";
+    let set = move |db: &mut rusqlite::Connection| Ok::<_, anyhow::Error>(db.execute(below, [])?);
+    c.state.db.write(set).await.unwrap();
+    time.advance(Duration::from_secs(30 * 3600));
+    assert_eq!(alert().await, open, "core takes no logs");
+    let kept = s
+        .scalar_core::<i64>("SELECT count(*) FROM cold_share_state")
+        .await;
+    assert_eq!(kept, 0, "the pause is no time below the limit");
+    common::set_free(c.dir.path(), picket_core::logs::room::RESERVE);
+    time.advance(Duration::from_secs(23 * 3600));
+    assert_eq!(alert().await, open, "its 24 hours hold some of the pause");
+    time.advance(Duration::from_secs(3600));
+    assert_eq!(alert().await.0, picket_core::alerts::AlertState::Resolved);
+}
+
 /// core.md §9 Thresholds: an operational kind fires only once its condition has held for its
 /// threshold (`alerts.delays.*`; `bundle_cold_share` has no default, so at once). With 12 h
 /// set, a share past 1 % raises at the first check 12 h after one first saw it there; it then

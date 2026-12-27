@@ -6,6 +6,8 @@
 
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::state::AppState;
 
@@ -51,7 +53,30 @@ pub async fn disks(state: &AppState) -> anyhow::Result<Vec<Disk>> {
 
 /// Whether the work on stored logs, which stores more, rests now.
 pub(super) async fn rests(state: &AppState) -> anyhow::Result<bool> {
-    Ok(lacking(state, 0).await?.is_some())
+    Ok(paused(state).await?.is_some())
+}
+
+/// Why core takes no logs now, if it doesn't: an error too, as the batch it meets is refused.
+pub(super) async fn paused(state: &AppState) -> anyhow::Result<Option<String>> {
+    // The time of the look, not of its answer.
+    let now = state.clock.instant();
+    let why = lacking(state, 0).await;
+    if !matches!(why, Ok(None)) {
+        state.logs_rested.store(Some(Arc::new(now)));
+    }
+    why
+}
+
+/// Whether records of the last `window` may be missing, as core takes no logs or took none at some time in
+/// it: having none of something then doesn't show that it ended. A restart forgets a pause that is over.
+pub(crate) async fn may_miss(state: &AppState, window: Duration) -> bool {
+    // Where the space can't be told, nor can this.
+    rests(state).await.unwrap_or(true)
+        || state
+            .logs_rested
+            .load()
+            .as_deref()
+            .is_some_and(|at| state.clock.instant().saturating_duration_since(*at) < window)
 }
 
 /// Why core must not write `needed` bytes more of logs, or of what it derives from them, now. The disk

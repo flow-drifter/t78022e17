@@ -2967,6 +2967,9 @@ pub async fn watch_once(state: &SharedState) -> CoreResult<()> {
     let settings = state.settings();
     let now = state.clock.now();
     let hour_ago = crate::util::ts(&(now - jiff::SignedDuration::from_hours(1)));
+    // The events of these times may not have come yet: too few of them end no alert then.
+    let repairs_missing = crate::logs::room::may_miss(state, Duration::from_secs(3600)).await;
+    let refusals_missing = crate::logs::room::may_miss(state, TLS_REFUSED_QUIET).await;
     if let Ok(mut known) = state.edges.known.lock() {
         known.retain(|(id, created)| model.edges.get(id).is_some_and(|e| e.created_at == *created));
     }
@@ -3000,11 +3003,13 @@ pub async fn watch_once(state: &SharedState) -> CoreResult<()> {
                 )?)
             })
             .await?;
-        fw_repairs_alert(state, id, &def.name, repairs).await;
+        if repairs > FW_REPAIRS_PER_HOUR || !repairs_missing {
+            fw_repairs_alert(state, id, &def.name, repairs).await;
+        }
         if let Err(e) = crash_loop_tick(state, id).await {
             tracing::warn!(edge = %id, error = %e, "edge_crash_loop check failed");
         }
-        if let Err(e) = tls_refused_tick(state, id).await {
+        if !refusals_missing && let Err(e) = tls_refused_tick(state, id).await {
             tracing::warn!(edge = %id, error = %e, "edge_tls_version_refused check failed");
         }
         firmware_check(state, def, live.hello.as_ref()).await;

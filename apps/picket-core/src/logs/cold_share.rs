@@ -23,6 +23,7 @@
 //!   a share hovering at the limit with a threshold set doesn't raise and resolve every hour. Since
 //!   when each has held is kept in `cold_share_state`, so that it survives a restart, measured by
 //!   the job's synchronised wall clock.
+//!   While records of the window may be missing ([`super::room::may_miss`]) an open alert stays.
 //!   A bundle deleted or left without a cold part resolves at once.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -216,6 +217,7 @@ impl ColdShareJob {
             return Ok(());
         };
         let tally = std::mem::take(&mut self.tally);
+        let missing = super::room::may_miss(&self.state, WINDOW.unsigned_abs()).await;
         let alerts = self.state.alerts.clone();
         let threshold = self
             .state
@@ -271,6 +273,9 @@ impl ColdShareJob {
                             alerts.condition_in(&tx, &spec, Some(since), threshold, now, &mut ch)?;
                         }
                         (Some(since), None)
+                    } else if missing && unsettled.contains_key(b) {
+                        // How long it has stayed below is counted anew.
+                        (None, None)
                     } else if let Some(&open) = unsettled.get(b) {
                         let since = since_of(&below_since);
                         let settles =

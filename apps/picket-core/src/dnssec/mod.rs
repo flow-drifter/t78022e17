@@ -1600,7 +1600,8 @@ async fn drop_old(state: &SharedState) -> anyhow::Result<()> {
 /// query was refused, validated nothing) and the time from which two names have been waiting. One
 /// name that keeps failing says nothing about the audit, unless it waits because no member of the
 /// group is reachable: then its own admission counts. An open alert follows the group and the
-/// count, and clears when the queue is empty or answers are validated again. The check waits for a
+/// count, and clears when the queue is empty, unless records may be missing
+/// ([`crate::logs::room::may_miss`]), or answers are validated again. The check waits for a
 /// synchronised clock: the stamps it compares are wall-clock times.
 pub async fn unavailable_check(state: &SharedState) -> anyhow::Result<()> {
     if !state.clock.synced() {
@@ -1668,6 +1669,14 @@ pub async fn unavailable_check(state: &SharedState) -> anyhow::Result<()> {
     let last = parse(last);
     let validating =
         last.is_some_and(|l| std::time::Duration::try_from(now - l).unwrap_or_default() < threshold);
+    // Nothing waits, but maybe because nothing came: that doesn't end an open alert.
+    if enabled
+        && oldest.is_none()
+        && !validating
+        && crate::logs::room::may_miss(state, threshold.max(std::time::Duration::from_secs(3600))).await
+    {
+        return Ok(());
+    }
     let held: Option<Timestamp> = (enabled && oldest.is_some() && !validating).then(|| {
         // One name alone: not held yet, which doesn't clear an open alert either.
         let stuck = stuck.into_iter().filter_map(parse).min().unwrap_or(now);
